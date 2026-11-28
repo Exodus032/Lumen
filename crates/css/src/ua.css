@@ -1,0 +1,116 @@
+/* Lumen user-agent stylesheet: a subset of the HTML Standard's rendering
+   section (https://html.spec.whatwg.org/multipage/rendering.html). */
+
+/* Hidden elements */
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title {
+  display: none;
+}
+[hidden]:not([hidden="until-found" i]) { display: none; }
+input[type="hidden" i] { display: none !important; }
+dialog:not([open]) { display: none; }
+[popover]:not(:popover-open) { display: none; }
+audio:not([controls]) { display: none; }
+select option, select optgroup { display: none; }
+
+/* Flow content */
+html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr, legend,
+listing, main, p, plaintext, pre, search, xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section,
+dl, dt, dd, ol, ul, menu, dir, fieldset, details, summary, optgroup, frameset, frame, option {
+  display: block;
+}
+
+body { margin: 8px; }
+blockquote, figure, listing, p, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em; }
+blockquote, figure { margin-left: 40px; margin-right: 40px; }
+address { font-style: italic; }
+listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; }
+center { text-align: -webkit-center; }
+dialog {
+  position: absolute; left: 0; right: 0; margin: auto; border: solid; padding: 1em;
+  background-color: Canvas; color: CanvasText;
+}
+
+/* Headings */
+h1, h2, h3, h4, h5, h6 { font-weight: bold; }
+h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2em; }
+h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.5em; }
+h3 { margin-top: 1em; margin-bottom: 1em; font-size: 1.17em; }
+h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1em; }
+h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
+h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
+
+/* Lists */
+dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0; }
+dd { margin-left: 40px; }
+dir, menu, ol, ul { padding-left: 40px; }
+li { display: list-item; text-align: match-parent; }
+dir, menu, ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+:is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
+details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; }
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
+
+/* Tables */
+table { display: table; box-sizing: border-box; text-indent: 0; }
+caption { display: table-caption; text-align: center; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: -webkit-center; }
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+
+/* Phrasing content */
+b, strong { font-weight: bolder; }
+i, cite, em, var, dfn { font-style: italic; }
+code, kbd, samp, tt { font-family: monospace; }
+small { font-size: smaller; }
+big { font-size: larger; }
+sub { vertical-align: sub; font-size: smaller; }
+sup { vertical-align: super; font-size: smaller; }
+u, ins { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+abbr[title], acronym[title] { text-decoration: underline dotted; }
+mark { background-color: Mark; color: MarkText; }
+nobr { white-space: nowrap; }
+rt { font-size: 50%; }
+
+/* Links */
+:link { color: #0000EE; }
+:visited { color: #551A8B; }
+:link, :visited { text-decoration: underline; cursor: pointer; }
+
+/* Rules and embedded content */
+hr {
+  color: gray; border-style: inset; border-width: 1px;
+  margin-top: 0.5em; margin-bottom: 0.5em; margin-left: auto; margin-right: auto; overflow: hidden;
+}
+iframe { border: 2px inset; }
+fieldset {
+  margin-left: 2px; margin-right: 2px; border: groove 2px ThreeDFace;
+  padding: 0.35em 0.75em 0.625em;
+}
+legend { padding-left: 2px; padding-right: 2px; }
+
+/* Form controls */
+input, select, textarea, button {
+  display: inline-block; font-family: sans-serif; font-size: 13.333px; font-weight: normal; font-style: normal;
+  letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0;
+  text-align: start; color: FieldText;
+}
+input, textarea { border: 2px inset #767676; padding: 1px 2px; background-color: Field; cursor: text; }
+textarea { white-space: pre-wrap; }
+select { border: 1px solid #767676; padding: 1px 0; background-color: Field; }
+button, input[type="button" i], input[type="submit" i], input[type="reset" i] {
+  border: 2px outset ButtonBorder; padding: 1px 6px; background-color: ButtonFace; color: ButtonText;
+  text-align: center; cursor: default;
+}
+input[type="checkbox" i], input[type="radio" i] {
+  margin: 3px 3px 3px 4px; padding: 0; border: none; width: 13px; height: 13px; cursor: default;
+}

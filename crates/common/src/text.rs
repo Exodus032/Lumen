@@ -1,0 +1,171 @@
+//! Text contract: font matching, shaping, metrics and glyph rasterization.
+//!
+//! Implemented by `lumen-text` (`CosmicTextSystem`). **One** instance per
+//! process is shared by every tab and by the shell chrome, so font data and
+//! glyph caches exist once. Layout does line breaking itself using
+//! [`ShapedText::breaks`]; the text system never wraps.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::style::{ComputedStyle, Direction, FontFamily, FontStyle, FontWeight};
+
+/// Opaque handle to a concrete font face, assigned by the [`TextSystem`] that
+/// produced it. Only meaningful to that same instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FontKey(pub u32);
+
+/// What font to use: the CSS font properties relevant for matching.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontDescriptor {
+    /// Preference order; generic families map to platform fonts.
+    pub families: Arc<[FontFamily]>,
+    /// px.
+    pub size: f32,
+    pub weight: FontWeight,
+    pub style: FontStyle,
+}
+
+impl FontDescriptor {
+    pub fn from_style(style: &ComputedStyle) -> FontDescriptor {
+        FontDescriptor {
+            families: style.font_family.clone(),
+            size: style.font_size,
+            weight: style.font_weight,
+            style: style.font_style,
+        }
+    }
+}
+
+/// Vertical metrics of the primary font in px (all non-negative).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FontMetrics {
+    /// Distance from baseline up to the top of the em box / ascender.
+    pub ascent: f32,
+    /// Distance from baseline down to the descender.
+    pub descent: f32,
+    pub line_gap: f32,
+    pub x_height: f32,
+    /// Distance **below** the baseline to the top of the underline.
+    pub underline_offset: f32,
+    pub underline_thickness: f32,
+}
+
+/// One shaped glyph. Glyphs are in **visual** order (left to right on
+/// screen): for a right-to-left run the clusters therefore descend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapedGlyph {
+    /// The face this glyph comes from (may differ per glyph due to fallback).
+    pub font: FontKey,
+    pub glyph_id: u16,
+    /// Byte offset in the shaped text of the cluster this glyph belongs to.
+    pub cluster: u32,
+    /// Pen advance in px.
+    pub x_advance: f32,
+    /// Offsets from the pen position in px (y positive = down).
+    pub x_offset: f32,
+    pub y_offset: f32,
+}
+
+/// A position where a line may start (UAX #14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BreakOpportunity {
+    /// Byte offset of the first character of the next line.
+    pub offset: usize,
+    /// Forced break (after a newline character).
+    pub mandatory: bool,
+}
+
+/// Result of shaping one run of text with one [`FontDescriptor`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedText {
+    pub glyphs: Vec<ShapedGlyph>,
+    /// Sum of advances, px.
+    pub width: f32,
+    /// Metrics of the primary (first matched) font.
+    pub metrics: FontMetrics,
+    /// Ascending; never contains offset 0; the end of text is included only
+    /// if it is a mandatory break.
+    pub breaks: Vec<BreakOpportunity>,
+}
+
+impl ShapedText {
+    /// Total advance of the glyphs whose cluster lies in `bytes`.
+    pub fn width_of(&self, bytes: Range<usize>) -> f32 {
+        self.glyphs
+            .iter()
+            .filter(|g| bytes.contains(&(g.cluster as usize)))
+            .map(|g| g.x_advance)
+            .sum()
+    }
+}
+
+/// Identifies one rasterized glyph image (cache key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphKey {
+    pub font: FontKey,
+    pub glyph_id: u16,
+    /// `f32::to_bits` of the size in **device** px (CSS size × scale).
+    pub size_bits: u32,
+    /// Horizontal sub-pixel position bucket, 0..4 (quarter pixels).
+    pub subpixel_x: u8,
+}
+
+impl GlyphKey {
+    pub fn new(font: FontKey, glyph_id: u16, size_px: f32, subpixel_x: u8) -> GlyphKey {
+        GlyphKey { font, glyph_id, size_bits: size_px.to_bits(), subpixel_x: subpixel_x.min(3) }
+    }
+
+    pub fn size_px(&self) -> f32 {
+        f32::from_bits(self.size_bits)
+    }
+}
+
+/// Pixel format of a [`GlyphImage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlyphFormat {
+    /// 1 byte coverage per pixel; tinted with the text color.
+    Alpha,
+    /// 4 bytes premultiplied RGBA per pixel (color emoji); not tinted.
+    Rgba,
+}
+
+/// A rasterized glyph bitmap in device pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphImage {
+    /// Offset from the pen position (on the baseline) to the bitmap's left edge.
+    pub left: i32,
+    /// Distance from the baseline **up** to the bitmap's top edge.
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub format: GlyphFormat,
+    /// Row-major, no padding; `width * height * bytes_per_pixel` bytes.
+    pub data: Vec<u8>,
+}
+
+/// Text contract. Implemented by `lumen-text`; `fakes::FixedWidthText` for tests.
+///
+/// Implementations cache aggressively but **bounded** (PLAN.md: glyph cache
+/// ≤ 4 MiB, shape cache ≤ 2 MiB) and must be cheap to call from many threads.
+pub trait TextSystem: Send + Sync {
+    /// Metrics of the primary font matched by `font`.
+    fn font_metrics(&self, font: &FontDescriptor) -> FontMetrics;
+
+    /// Shape `text` (already whitespace-processed by layout, and a single
+    /// bidi level: layout splits paragraphs into level runs with UAX #9
+    /// first) on one line in `direction`, with per-character font fallback
+    /// and script itemization. Never wraps; never fails (missing glyphs
+    /// become `.notdef`, glyph id 0). Break opportunities stay in logical
+    /// byte offsets.
+    fn shape_with_direction(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText;
+
+    /// [`Self::shape_with_direction`] for left-to-right text (UI strings,
+    /// LTR runs).
+    fn shape(&self, text: &str, font: &FontDescriptor) -> ShapedText {
+        self.shape_with_direction(text, font, Direction::Ltr)
+    }
+
+    /// Rasterize a glyph; `None` for empty glyphs (e.g. space).
+    fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>>;
+}

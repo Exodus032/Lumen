@@ -1,0 +1,26 @@
+[package]
+name = "lumen-shell"
+description = "WP8: browser shell (window, tabs, omnibox, history, tab discarding) and the `lumen` binary wiring everything."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lumen"
+path = "src/main.rs"
+
+[dependencies]
+lumen-common.workspace = true
+lumen-net.workspace = true
+lumen-html.workspace = true
+lumen-css.workspace = true
+lumen-text.workspace = true
+lumen-layout.workspace = true
+lumen-paint.workspace = true
+lumen-script.workspace = true
+lumen-page.workspace = true
+lumen-import.workspace = true
+winit.workspace = true
+softbuffer.workspace = true

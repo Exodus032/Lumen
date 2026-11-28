@@ -1,0 +1,12 @@
+[package]
+name = "lumen-page"
+description = "WP7: per-tab engine thread: navigation, subresource loading, pipeline orchestration, input."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+encoding_rs.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "lumen-paint"
+description = "WP6: display list building, tiny-skia rasterization and image decoding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+tiny-skia.workspace = true
+png.workspace = true
+zune-jpeg.workspace = true
+gif.workspace = true
+image-webp.workspace = true

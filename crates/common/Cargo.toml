@@ -1,0 +1,11 @@
+[package]
+name = "lumen-common"
+description = "Frozen cross-package contracts for the Lumen browser (types + traits + test fakes)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+url.workspace = true

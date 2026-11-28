@@ -1,0 +1,151 @@
+//! Tab discarding policy (PLAN.md §1.4): at most [`MAX_LIVE`] live engines
+//! (the active tab + the most recently used ones), and any background tab
+//! hidden for longer than [`HIDDEN_TIMEOUT`] is shut down.
+
+use std::time::{Duration, Instant};
+
+use lumen_common::msg::TabId;
+
+pub const MAX_LIVE: usize = 3;
+pub const HIDDEN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// What the policy needs to know about one tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabActivity {
+    pub id: TabId,
+    /// Has a running engine.
+    pub live: bool,
+    /// The visible (active) tab; never discarded.
+    pub visible: bool,
+    /// Last time the tab was active (or opened).
+    pub last_used: Instant,
+    /// When the tab was last hidden (`None` while visible).
+    pub hidden_since: Option<Instant>,
+}
+
+/// Tabs to shut down now: expired hidden tabs first, then the least recently
+/// used background tabs until at most `max_live` engines remain.
+pub fn tabs_to_discard(
+    tabs: &[TabActivity],
+    now: Instant,
+    max_live: usize,
+    timeout: Duration,
+) -> Vec<TabId> {
+    let mut discard = Vec::new();
+    let mut keep: Vec<&TabActivity> = Vec::new();
+    for t in tabs.iter().filter(|t| t.live) {
+        let expired = !t.visible
+            && t.hidden_since
+                .is_some_and(|h| now.saturating_duration_since(h) >= timeout);
+        if expired {
+            discard.push(t.id);
+        } else {
+            keep.push(t);
+        }
+    }
+    if keep.len() > max_live {
+        // Visible first, then most recently used.
+        keep.sort_by(|a, b| {
+            b.visible
+                .cmp(&a.visible)
+                .then(b.last_used.cmp(&a.last_used))
+        });
+        discard.extend(
+            keep[max_live.max(1)..]
+                .iter()
+                .filter(|t| !t.visible)
+                .map(|t| t.id),
+        );
+    }
+    discard
+}
+
+/// When the next hidden-timeout discard is due, if any.
+pub fn next_deadline(tabs: &[TabActivity], timeout: Duration) -> Option<Instant> {
+    tabs.iter()
+        .filter(|t| t.live && !t.visible)
+        .filter_map(|t| t.hidden_since)
+        .min()
+        .map(|h| h + timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(
+        id: u64,
+        live: bool,
+        visible: bool,
+        used_ago: u64,
+        hidden_ago: Option<u64>,
+        now: Instant,
+    ) -> TabActivity {
+        TabActivity {
+            id: TabId(id),
+            live,
+            visible,
+            last_used: now - Duration::from_secs(used_ago),
+            hidden_since: hidden_ago.map(|s| now - Duration::from_secs(s)),
+        }
+    }
+
+    #[test]
+    fn lru_cap() {
+        let now = Instant::now() + Duration::from_secs(86_400);
+        let tabs = [
+            tab(1, true, false, 50, Some(40), now),
+            tab(2, true, true, 0, None, now),
+            tab(3, true, false, 10, Some(5), now),
+            tab(4, true, false, 30, Some(20), now),
+            tab(5, true, false, 20, Some(15), now),
+            tab(6, false, false, 1, Some(1), now),
+        ];
+        let d = tabs_to_discard(&tabs, now, MAX_LIVE, HIDDEN_TIMEOUT);
+        assert_eq!(
+            d,
+            [TabId(4), TabId(1)],
+            "active + 2 most recently used survive"
+        );
+        assert!(tabs_to_discard(&tabs[..3], now, MAX_LIVE, HIDDEN_TIMEOUT).is_empty());
+    }
+
+    #[test]
+    fn visible_never_discarded_even_if_oldest() {
+        let now = Instant::now() + Duration::from_secs(86_400);
+        let tabs = [
+            tab(1, true, true, 5000, None, now),
+            tab(2, true, false, 1, Some(1), now),
+            tab(3, true, false, 2, Some(2), now),
+            tab(4, true, false, 3, Some(3), now),
+        ];
+        assert_eq!(
+            tabs_to_discard(&tabs, now, MAX_LIVE, HIDDEN_TIMEOUT),
+            [TabId(4)]
+        );
+    }
+
+    #[test]
+    fn hidden_timeout() {
+        let now = Instant::now() + Duration::from_secs(86_400);
+        let tabs = [
+            tab(1, true, true, 0, None, now),
+            tab(2, true, false, 700, Some(601), now),
+            tab(3, true, false, 100, Some(599), now),
+            tab(4, false, false, 9000, Some(9000), now),
+        ];
+        assert_eq!(
+            tabs_to_discard(&tabs, now, MAX_LIVE, HIDDEN_TIMEOUT),
+            [TabId(2)]
+        );
+        assert_eq!(
+            next_deadline(&tabs, HIDDEN_TIMEOUT),
+            Some(now - Duration::from_secs(1))
+        );
+        assert_eq!(
+            next_deadline(&tabs[2..], HIDDEN_TIMEOUT),
+            Some(now + Duration::from_secs(1))
+        );
+        assert_eq!(next_deadline(&tabs[..1], HIDDEN_TIMEOUT), None);
+    }
+}

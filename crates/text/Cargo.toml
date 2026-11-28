@@ -1,0 +1,13 @@
+[package]
+name = "lumen-text"
+description = "WP4: fonts, shaping, metrics and glyph rasterization (cosmic-text)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+cosmic-text.workspace = true
+unicode-linebreak.workspace = true

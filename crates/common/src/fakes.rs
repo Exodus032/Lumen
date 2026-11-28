@@ -1,0 +1,363 @@
+//! Small deterministic implementations of the contracts, for unit tests in
+//! every package (so no package needs another package's unfinished code).
+//!
+//! These are test aids, not production code; they are kept tiny on purpose.
+
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use crate::dom::{Attribute, Document, ElementData, NodeId, VisitedLinks};
+use crate::image::{DecodedImage, ImageDecoder};
+use crate::msg::{EngineEvent, EventSink, TabId};
+use crate::net::{Fetcher, Request, Response};
+use crate::style::{ComputedStyle, Direction, Display, FontWeight, StyleMap};
+use crate::text::{
+    BreakOpportunity, FontDescriptor, FontKey, FontMetrics, GlyphFormat, GlyphImage, GlyphKey, ShapedGlyph,
+    ShapedText, TextSystem,
+};
+use crate::{Error, Result, Url};
+
+/// Monospace fake: every `char` advances `0.5 × size`, ascent `0.8 × size`,
+/// descent `0.2 × size`. Glyph id = low 16 bits of the code point, font
+/// `FontKey(0)`. Break opportunities after every run of ASCII whitespace and
+/// mandatory after `'\n'`. `Direction::Rtl` only reverses the glyph order
+/// (visual order). Rasterizes every non-space glyph as a solid
+/// coverage box `advance × ascent` sitting on the baseline.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FixedWidthText;
+
+impl FixedWidthText {
+    pub fn advance(size: f32) -> f32 {
+        0.5 * size
+    }
+}
+
+impl TextSystem for FixedWidthText {
+    fn font_metrics(&self, font: &FontDescriptor) -> FontMetrics {
+        let s = font.size;
+        FontMetrics {
+            ascent: 0.8 * s,
+            descent: 0.2 * s,
+            line_gap: 0.0,
+            x_height: 0.5 * s,
+            underline_offset: 0.1 * s,
+            underline_thickness: (s / 16.0).max(1.0),
+        }
+    }
+
+    fn shape_with_direction(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText {
+        let adv = Self::advance(font.size);
+        let mut glyphs = Vec::with_capacity(text.len());
+        let mut breaks = Vec::new();
+        let mut prev_ws = false;
+        for (i, ch) in text.char_indices() {
+            if prev_ws && !ch.is_ascii_whitespace() {
+                breaks.push(BreakOpportunity { offset: i, mandatory: false });
+            }
+            glyphs.push(ShapedGlyph {
+                font: FontKey(0),
+                glyph_id: (ch as u32 & 0xFFFF) as u16,
+                cluster: i as u32,
+                x_advance: adv,
+                x_offset: 0.0,
+                y_offset: 0.0,
+            });
+            if ch == '\n' {
+                breaks.push(BreakOpportunity { offset: i + 1, mandatory: true });
+                prev_ws = false;
+            } else {
+                prev_ws = ch.is_ascii_whitespace();
+            }
+        }
+        breaks.dedup_by_key(|b| b.offset);
+        if direction == Direction::Rtl {
+            glyphs.reverse();
+        }
+        ShapedText { width: adv * glyphs.len() as f32, glyphs, metrics: self.font_metrics(font), breaks }
+    }
+
+    fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>> {
+        let ch = char::from_u32(key.glyph_id as u32)?;
+        if ch.is_whitespace() {
+            return None;
+        }
+        let size = key.size_px();
+        let width = Self::advance(size).round().max(1.0) as u32;
+        let height = (0.8 * size).round().max(1.0) as u32;
+        Some(Arc::new(GlyphImage {
+            left: 0,
+            top: height as i32,
+            width,
+            height,
+            format: GlyphFormat::Alpha,
+            data: vec![255; (width * height) as usize],
+        }))
+    }
+}
+
+/// Fetcher serving canned responses keyed by the full URL string; unknown
+/// URLs → `Error::Network("not found")`. Records every request URL.
+#[derive(Debug, Default)]
+pub struct MapFetcher {
+    responses: HashMap<String, Response>,
+    log: Mutex<Vec<Url>>,
+}
+
+impl MapFetcher {
+    pub fn new() -> MapFetcher {
+        MapFetcher::default()
+    }
+
+    /// Register a 200 response with the given content type and body.
+    pub fn with(mut self, url: &str, content_type: &str, body: impl Into<Vec<u8>>) -> MapFetcher {
+        let parsed = Url::parse(url).expect("MapFetcher::with: invalid URL");
+        self.responses.insert(
+            parsed.as_str().to_owned(),
+            Response {
+                url: parsed,
+                status: 200,
+                headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
+                body: body.into(),
+            },
+        );
+        self
+    }
+
+    /// Register an arbitrary response for `url`.
+    pub fn with_response(mut self, url: &str, response: Response) -> MapFetcher {
+        let parsed = Url::parse(url).expect("MapFetcher::with_response: invalid URL");
+        self.responses.insert(parsed.as_str().to_owned(), response);
+        self
+    }
+
+    /// URLs requested so far, in order.
+    pub fn requests(&self) -> Vec<Url> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Fetcher for MapFetcher {
+    fn fetch(&self, request: &Request) -> Result<Response> {
+        self.log.lock().unwrap().push(request.url.clone());
+        self.responses
+            .get(request.url.as_str())
+            .cloned()
+            .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))
+    }
+}
+
+/// [`VisitedLinks`] with an empty history.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoVisitedLinks;
+
+impl VisitedLinks for NoVisitedLinks {
+    fn is_visited(&self, _url: &Url) -> bool {
+        false
+    }
+}
+
+/// Event sink forwarding into an mpsc channel.
+#[derive(Debug)]
+pub struct ChannelSink(pub Sender<(TabId, EngineEvent)>);
+
+impl EventSink for ChannelSink {
+    fn send(&self, tab: TabId, event: EngineEvent) {
+        let _ = self.0.send((tab, event));
+    }
+}
+
+/// Decoder that ignores the bytes and returns an opaque `width × height`
+/// mid-grey image; empty input → `Error::Decode`.
+#[derive(Clone, Copy, Debug)]
+pub struct SolidImageDecoder {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ImageDecoder for SolidImageDecoder {
+    fn decode(&self, bytes: &[u8], _content_type: Option<&str>) -> Result<DecodedImage> {
+        if bytes.is_empty() {
+            return Err(Error::Decode("empty image".to_owned()));
+        }
+        let pixels = [128u8, 128, 128, 255].repeat((self.width * self.height) as usize);
+        Ok(DecodedImage { width: self.width, height: self.height, pixels })
+    }
+}
+
+/// Builds documents by hand without an HTML parser.
+///
+/// ```
+/// # use lumen_common::fakes::DocBuilder;
+/// let doc = DocBuilder::new("https://example.com/")
+///     .open("html", &[]).open("body", &[])
+///     .open("p", &[("class", "intro")]).text("Hello").close()
+///     .close().close()
+///     .finish();
+/// assert_eq!(doc.text_content(doc.root()), "Hello");
+/// ```
+#[derive(Debug)]
+pub struct DocBuilder {
+    doc: Document,
+    stack: Vec<NodeId>,
+}
+
+impl DocBuilder {
+    pub fn new(url: &str) -> DocBuilder {
+        let doc = Document::new(Url::parse(url).expect("DocBuilder: invalid URL"));
+        DocBuilder { stack: vec![doc.root()], doc }
+    }
+
+    /// Open an HTML element as a child of the current one and descend into it.
+    pub fn open(mut self, name: &str, attrs: &[(&str, &str)]) -> DocBuilder {
+        let attrs = attrs.iter().map(|(k, v)| Attribute::new(*k, *v)).collect();
+        let id = self.doc.create_element(name, attrs);
+        self.doc.append_child(*self.stack.last().unwrap(), id);
+        self.stack.push(id);
+        self
+    }
+
+    /// Append text to the current element.
+    pub fn text(mut self, text: &str) -> DocBuilder {
+        let parent = *self.stack.last().unwrap();
+        self.doc.append_text(parent, text);
+        self
+    }
+
+    /// Close the current element.
+    pub fn close(mut self) -> DocBuilder {
+        assert!(self.stack.len() > 1, "DocBuilder: close() without open()");
+        self.stack.pop();
+        self
+    }
+
+    /// The id of the element currently open (or the root).
+    pub fn current(&self) -> NodeId {
+        *self.stack.last().unwrap()
+    }
+
+    pub fn finish(self) -> Document {
+        self.doc
+    }
+}
+
+/// A crude "UA stylesheet" for tests that need a `StyleMap` without the css
+/// package: inherits per [`ComputedStyle::inherit_from`], sets `display` from
+/// the tag (`head/script/style/title/meta/link` → none, common block tags →
+/// block, `li` → list-item, `b/strong` → bold, else inline), then lets `tweak`
+/// adjust each element's style.
+pub fn simple_styles(doc: &Document, mut tweak: impl FnMut(NodeId, &ElementData, &mut ComputedStyle)) -> StyleMap {
+    let mut map = StyleMap::new(doc.len());
+    for id in doc.descendants(doc.root()) {
+        let Some(el) = doc.element(id) else { continue };
+        let parent_style = doc.ancestors(id).find_map(|a| map.get(a).cloned());
+        if parent_style.as_ref().is_some_and(|p| p.display == Display::None) {
+            continue;
+        }
+        let mut s = match &parent_style {
+            Some(p) => ComputedStyle::inherit_from(p),
+            None => ComputedStyle::default(),
+        };
+        s.display = match el.name.as_str() {
+            "head" | "script" | "style" | "title" | "meta" | "link" | "template" => Display::None,
+            "html" | "body" | "div" | "p" | "section" | "article" | "header" | "footer" | "nav" | "main"
+            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "pre" | "blockquote" | "form"
+            | "hr" | "figure" | "aside" => Display::Block,
+            "li" => Display::ListItem,
+            _ => Display::Inline,
+        };
+        if matches!(el.name.as_str(), "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th") {
+            s.font_weight = FontWeight::BOLD;
+        }
+        tweak(id, el, &mut s);
+        map.set(id, Arc::new(s));
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doc_builder_and_traversal() {
+        let doc = DocBuilder::new("https://example.com/a/")
+            .open("html", &[])
+            .open("head", &[])
+            .open("title", &[])
+            .text("  Hi \n there ")
+            .close()
+            .open("base", &[("href", "/b/")])
+            .close()
+            .close()
+            .open("body", &[])
+            .text("x")
+            .text("y")
+            .close()
+            .close()
+            .finish();
+        assert_eq!(doc.title().as_deref(), Some("Hi there"));
+        assert_eq!(doc.resolve_url("c.html").unwrap().as_str(), "https://example.com/b/c.html");
+        let body = doc.body().unwrap();
+        assert_eq!(doc.children(body).count(), 1, "adjacent text merges");
+        assert_eq!(doc.text_content(body), "xy");
+        let names: Vec<_> = doc.descendants(doc.root()).filter_map(|id| doc.element(id).map(|e| e.name.clone())).collect();
+        assert_eq!(names, ["html", "head", "title", "base", "body"]);
+    }
+
+    #[test]
+    fn insert_detach_keep_links_consistent() {
+        let mut doc = Document::new(Url::parse("about:blank").unwrap());
+        let root = doc.root();
+        let a = doc.create_element("a", vec![]);
+        let b = doc.create_element("b", vec![]);
+        let c = doc.create_element("c", vec![]);
+        doc.append_child(root, a);
+        doc.append_child(root, c);
+        doc.insert_before(root, b, c);
+        assert_eq!(doc.children(root).collect::<Vec<_>>(), [a, b, c]);
+        doc.detach(b);
+        assert_eq!(doc.children(root).collect::<Vec<_>>(), [a, c]);
+        doc.append_child(a, c);
+        assert_eq!(doc.children(root).collect::<Vec<_>>(), [a]);
+        assert_eq!(doc.ancestors(c).collect::<Vec<_>>(), [a, root]);
+    }
+
+    #[test]
+    fn fixed_width_shaping() {
+        let font = FontDescriptor::from_style(&ComputedStyle::default());
+        let shaped = FixedWidthText.shape("ab cd\nef", &font);
+        assert_eq!(shaped.width, 8.0 * 8.0);
+        assert_eq!(
+            shaped.breaks,
+            [BreakOpportunity { offset: 3, mandatory: false }, BreakOpportunity { offset: 6, mandatory: true }]
+        );
+        assert_eq!(shaped.width_of(0..2), 16.0);
+    }
+
+    #[test]
+    fn simple_styles_inherit_and_hide() {
+        let doc = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .open("head", &[])
+            .open("title", &[])
+            .close()
+            .close()
+            .open("body", &[])
+            .open("b", &[])
+            .close()
+            .close()
+            .close()
+            .finish();
+        let styles = simple_styles(&doc, |_, el, s| {
+            if el.is("body") {
+                s.font_size = 20.0;
+            }
+        });
+        let b = doc.elements_by_tag("b").next().unwrap();
+        assert_eq!(styles.get(b).unwrap().font_size, 20.0);
+        assert_eq!(styles.get(b).unwrap().font_weight, FontWeight::BOLD);
+        let title = doc.elements_by_tag("title").next().unwrap();
+        assert!(styles.get(title).is_none(), "descendant of display:none");
+    }
+}

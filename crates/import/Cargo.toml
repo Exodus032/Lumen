@@ -1,0 +1,13 @@
+[package]
+name = "lumen-import"
+description = "Imports bookmarks, history and cookies from other browsers (Chrome, Edge, Brave, Firefox)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+
+[dev-dependencies]

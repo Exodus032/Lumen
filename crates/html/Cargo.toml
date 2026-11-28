@@ -1,0 +1,13 @@
+[package]
+name = "lumen-html"
+description = "WP2: HTML5 parsing (html5ever) into the arena DOM, with charset detection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+html5ever.workspace = true
+encoding_rs.workspace = true

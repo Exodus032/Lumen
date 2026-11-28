@@ -1,0 +1,164 @@
+//! Layout contract: the positioned **fragment tree**.
+//!
+//! `lumen-layout` turns `Document + StyleMap` into a [`LayoutTree`] whose
+//! fragments carry **absolute document coordinates** (CSS px, origin = top-left
+//! of the initial containing block). The tree is consumed by the display-list
+//! builder (`lumen-paint`) and by hit testing (page engine, via
+//! [`LayoutTree::hit_test`]).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::dom::{Document, NodeId};
+use crate::geom::{EdgeSizes, Point, Rect, Size};
+use crate::image::ImageRef;
+use crate::style::{ComputedStyle, StyleMap};
+use crate::text::{FontKey, FontMetrics, TextSystem};
+
+/// Index of a fragment in [`LayoutTree::fragments`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FragmentId(pub u32);
+
+impl FragmentId {
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A glyph placed in document space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    pub font: FontKey,
+    pub glyph_id: u16,
+    /// Pen x in document px (shaping offsets already applied).
+    pub x: f32,
+    /// Baseline y in document px (shaping offsets already applied).
+    pub y: f32,
+}
+
+/// One line's worth of text from one text node in one style.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextFragment {
+    /// Font size in CSS px (the rasterizer multiplies by its scale).
+    pub font_size: f32,
+    pub metrics: FontMetrics,
+    /// Baseline y in document px.
+    pub baseline: f32,
+    pub glyphs: Vec<PositionedGlyph>,
+    /// Byte range in the source text node's data (for selection/find). For
+    /// generated content (`::before`/`::after`/`::marker`, whose fragments
+    /// carry the originating **element** as `node`) the range is empty.
+    pub text_range: std::ops::Range<usize>,
+    /// UAX #9 embedding level of this run (even = LTR, odd = RTL); glyphs are
+    /// already in visual order.
+    pub bidi_level: u8,
+}
+
+/// What a fragment is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FragmentKind {
+    /// A box (block, inline box, flex item, anonymous wrapper, …): paints
+    /// background and borders.
+    Box,
+    /// A run of text; `rect` is its ink-independent line-box slice.
+    Text(TextFragment),
+    /// A replaced image; `rect` is the border box, image fills the content box.
+    Image(ImageRef),
+}
+
+/// A positioned piece of a box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fragment {
+    /// Originating DOM node: the element for boxes/images/list markers, the
+    /// text node for text; `None` for anonymous boxes.
+    pub node: Option<NodeId>,
+    /// Style used for painting (anonymous boxes get an inherited style).
+    pub style: Arc<ComputedStyle>,
+    /// Border box in absolute document px.
+    pub rect: Rect,
+    /// Used border widths (px).
+    pub border: EdgeSizes,
+    /// Used padding (px).
+    pub padding: EdgeSizes,
+    pub kind: FragmentKind,
+    /// In paint (document) order.
+    pub children: Vec<FragmentId>,
+}
+
+impl Fragment {
+    pub fn padding_box(&self) -> Rect {
+        self.rect.deflate(&self.border)
+    }
+
+    pub fn content_box(&self) -> Rect {
+        self.padding_box().deflate(&self.padding)
+    }
+}
+
+/// The layout result for a whole document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutTree {
+    /// Arena; children always have larger indices than their parent, so index
+    /// order is a valid pre-order (document) traversal.
+    pub fragments: Vec<Fragment>,
+    /// The root element's fragment; `None` for an empty document.
+    pub root: Option<FragmentId>,
+    /// Scrollable size: at least the viewport, grown to cover all content.
+    pub document_size: Size,
+}
+
+impl LayoutTree {
+    pub fn get(&self, id: FragmentId) -> &Fragment {
+        &self.fragments[id.index()]
+    }
+
+    /// Append a fragment (caller links it into its parent's `children`).
+    pub fn push(&mut self, fragment: Fragment) -> FragmentId {
+        let id = FragmentId(u32::try_from(self.fragments.len()).expect("too many fragments"));
+        self.fragments.push(fragment);
+        id
+    }
+
+    /// The topmost DOM node at `point` (document px): the last fragment in
+    /// pre-order whose border box contains the point and that is visible.
+    /// For text this returns the **text node**; callers walk
+    /// `Document::ancestors` to find e.g. an enclosing `<a href>`. The root
+    /// element's fragment covers at least the viewport, so points below
+    /// short content hit `<html>`.
+    ///
+    /// Simplification: ignores z-index and overflow clipping.
+    pub fn hit_test(&self, point: Point) -> Option<NodeId> {
+        self.fragments
+            .iter()
+            .rev()
+            .filter(|f| f.node.is_some())
+            .filter(|f| f.style.visibility == crate::style::Visibility::Visible)
+            .find(|f| f.rect.contains(point))
+            .and_then(|f| f.node)
+    }
+
+    /// The first fragment generated by `node` (e.g. to scroll to `#anchor`).
+    pub fn first_fragment_for(&self, node: NodeId) -> Option<&Fragment> {
+        self.fragments.iter().find(|f| f.node == Some(node))
+    }
+}
+
+/// Decoded images for replaced elements, keyed by the `<img>` element.
+/// Missing entries lay out using `width`/`height` attributes or 0×0.
+pub type ImageMap = HashMap<NodeId, ImageRef>;
+
+/// Everything layout needs. Borrowed: layout never keeps references.
+pub struct LayoutInput<'a> {
+    pub document: &'a Document,
+    pub styles: &'a StyleMap,
+    /// Initial containing block size in CSS px.
+    pub viewport: Size,
+    pub text: &'a dyn TextSystem,
+    pub images: &'a ImageMap,
+}
+
+/// Layout contract. Implemented by `lumen-layout`.
+pub trait LayoutEngine: Send + Sync {
+    /// Full (non-incremental) layout of the document.
+    fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree;
+}

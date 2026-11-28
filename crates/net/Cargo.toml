@@ -1,0 +1,12 @@
+[package]
+name = "lumen-net"
+description = "WP1: blocking HTTP(S)/data:/file:/about: fetcher with shared pool, cookies and bounded memory cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+ureq.workspace = true

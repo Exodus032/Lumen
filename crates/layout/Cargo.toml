@@ -1,0 +1,13 @@
+[package]
+name = "lumen-layout"
+description = "WP5: box tree construction, block/inline/flex/grid layout (taffy + own inline layout)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+taffy.workspace = true
+unicode-bidi.workspace = true

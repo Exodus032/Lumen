@@ -1,0 +1,78 @@
+# Lumen — a lightweight, low-RAM web browser written in Rust.
+# See PLAN.md for architecture, work packages and ownership rules.
+#
+# Ownership: this file is owned by Main (integration). Package agents MUST NOT
+# edit it; request new shared dependencies via PLAN.md "Contract change requests".
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/common",
+    "crates/net",
+    "crates/html",
+    "crates/css",
+    "crates/text",
+    "crates/layout",
+    "crates/paint",
+    "crates/page",
+    "crates/import",
+    "crates/script",
+    "crates/shell",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# --- internal crates ---------------------------------------------------------
+lumen-common = { path = "crates/common" }
+lumen-net = { path = "crates/net" }
+lumen-html = { path = "crates/html" }
+lumen-css = { path = "crates/css" }
+lumen-text = { path = "crates/text" }
+lumen-layout = { path = "crates/layout" }
+lumen-paint = { path = "crates/paint" }
+lumen-page = { path = "crates/page" }
+lumen-script = { path = "crates/script" }
+lumen-import = { path = "crates/import" }
+
+# --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
+url = "2.5.9"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "brotli", "cookies"] }
+html5ever = "0.40.1"
+encoding_rs = "0.8.44"
+cssparser = "0.38.0"
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+unicode-linebreak = "0.1.5"
+taffy = "0.16.0"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+png = "0.18.1"
+zune-jpeg = "0.5.15"
+gif = "0.14.2"
+image-webp = "0.2.4"
+winit = "0.30.13"
+softbuffer = "0.4.8"
+# Phase 2 (PLAN.md §2): JavaScript engine (QuickJS-NG 0.18 via rquickjs; C, built
+# by the `cc` crate with the MinGW gcc of the x86_64-pc-windows-gnu toolchain).
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "classes", "properties", "loader", "macro"] }
+# Phase 2: UAX #9 bidi (layout).
+unicode-bidi = "0.3.18"
+
+[profile.dev]
+# Keep our own crates fast to compile but make heavy deps (text shaping,
+# rasterization, decompression) usable in tests.
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+# panic stays "unwind": a panicking tab thread must not take the browser down.
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "debuginfo"
