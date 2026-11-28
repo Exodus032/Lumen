@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use lumen_common::display::{DisplayList, FrameBufferMut, RasterParams, Rasterizer};
+use lumen_common::display::{DisplayItem, DisplayList, FrameBufferMut, RasterParams, Rasterizer};
 use lumen_common::msg::{EngineEvent, InputEvent, Modifiers, MouseButton, TabId};
 use lumen_common::style::{Color, Cursor};
 use lumen_common::text::TextSystem;
@@ -46,6 +46,16 @@ fn cookies_in(cookies: &[lumen_import::Cookie]) -> Vec<lumen_net::CookieIn> {
 /// The pages an import changes, reloaded when it finishes.
 fn shows_imported_data(url: &Url) -> bool {
     matches!(url.path(), "settings" | "bookmarks") && url.scheme() == "about"
+}
+
+/// A loaded page that painted no text and no image: JS-only sites serve an
+/// empty shell, so the window would otherwise be a blank white rectangle.
+fn rendered_nothing(frame: &lumen_common::msg::Frame) -> bool {
+    !frame.display_list.items.iter().any(|item| match item {
+        DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
+        DisplayItem::Image { .. } => true,
+        _ => false,
+    })
 }
 
 /// Wheel scroll per line ("notch"), CSS px.
@@ -825,6 +835,42 @@ impl App {
                     scale,
                 },
             );
+
+            // A blank page gets an explanation instead of a white rectangle.
+            if let Some(tab) = active
+                && matches!(tab.url().scheme(), "http" | "https")
+                && tab.frame().is_some_and(rendered_nothing)
+            {
+                let page = Rect::new(
+                    0.0,
+                    chrome_px as f32 / scale,
+                    w as f32 / scale,
+                    (h - chrome_px) as f32 / scale,
+                );
+                let (list, rect) = chrome::build_page_notice(
+                    tab.display_title(),
+                    tab.url().as_str(),
+                    page,
+                    &*self.text,
+                    &self.fonts,
+                );
+                let dest = Rect::new(
+                    (rect.x * scale).round(),
+                    (rect.y * scale).round(),
+                    (rect.width * scale).round(),
+                    (rect.height * scale).round(),
+                );
+                self.chrome_rasterizer.rasterize(
+                    &list,
+                    &*self.text,
+                    &mut target,
+                    &RasterParams {
+                        dest,
+                        scroll: rect.origin(),
+                        scale,
+                    },
+                );
+            }
 
             // Status bubble.
             if let Some(link) = active.and_then(|t| t.hovered_link()) {

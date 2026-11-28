@@ -658,6 +658,12 @@ Append-only. Format: `- [WPn] <what> — <why> — status: open|accepted|rejecte
   runs the import on a helper thread and writes `%APPDATA%\Lumen\{bookmarks,cookies}.tsv`.
   Chrome/Edge cookies are `v20` (app-bound, SYSTEM DPAPI scope) and are
   reported in a note instead of imported; Firefox cookies import fully.
+- [WP8] A loaded page that paints no glyph and no image gets a shell-drawn
+  notice (page title, URL, "this page needs JavaScript") instead of a blank
+  white area. Measured over 30 top sites: pages that ship their text as HTML
+  render (Wikipedia, BBC, GitHub, Hacker News, MDN, Netflix, CNN); the blank
+  ones (Facebook, TikTok, Reddit, `google.com`) serve an empty mount node and
+  build the document in script, which P2-Script will fix at the source.
 
 ### Phase 2
 

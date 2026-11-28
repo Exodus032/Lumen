@@ -39,6 +39,8 @@ const SELECTION: Color = Color::rgb(0xA8, 0xC7, 0xFA);
 const SPINNER_TRACK: Color = Color::rgb(0xC4, 0xC7, 0xC5);
 const BUBBLE_BG: Color = Color::rgb(0xF1, 0xF3, 0xF4);
 const BUBBLE_TEXT: Color = Color::rgb(0x3C, 0x40, 0x43);
+const NOTICE_BG: Color = Color::rgb(0xF1, 0xF3, 0xF4);
+const NOTICE_LINE: Color = Color::rgb(0xDA, 0xDC, 0xE0);
 
 /// What is under a chrome point.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -483,6 +485,82 @@ pub fn build_status_bubble(
     );
     list.push(DisplayItem::PopClip);
     (list, rect)
+}
+
+/// Shown instead of a blank page: some sites render nothing without JavaScript,
+/// and a white rectangle is indistinguishable from a broken browser.
+///
+/// Returns the list and the card's rect (in page CSS px).
+pub fn build_page_notice(
+    title: &str,
+    url: &str,
+    page: Rect,
+    text: &dyn TextSystem,
+    fonts: &Fonts,
+) -> (DisplayList, Rect) {
+    let padding = 24.0;
+    let width = (page.width - 48.0).clamp(240.0, 520.0);
+    let lines = [
+        "This page needs JavaScript".to_owned(),
+        truncate(title, 56),
+        "Lumen does not run scripts, so it rendered nothing.".to_owned(),
+        "Pages with HTML content work normally.".to_owned(),
+        truncate(url, 56),
+    ];
+    let shaped: Vec<ShapedText> = lines
+        .iter()
+        .map(|line| text.shape(line, &fonts.small))
+        .collect();
+    let line_h = 20.0;
+    let height = padding * 2.0 + line_h * shaped.len() as f32;
+    let rect = Rect::new(
+        page.x + ((page.width - width) / 2.0).max(0.0),
+        (page.y + (page.height - height) / 3.0).max(page.y),
+        width,
+        height,
+    );
+    let mut list = DisplayList::new(rect.size(), NOTICE_BG);
+    list.push(DisplayItem::Border {
+        rect,
+        widths: Edges::new(1.0, 1.0, 1.0, 1.0),
+        colors: Edges::all(NOTICE_LINE),
+        styles: Edges::all(BorderStyle::Solid),
+        radii: CornerRadii::uniform(8.0),
+    });
+    let inner = Rect::new(
+        rect.x + padding,
+        rect.y + padding,
+        (width - padding * 2.0).max(0.0),
+        height - padding * 2.0,
+    );
+    list.push(DisplayItem::PushClip {
+        rect,
+        radii: CornerRadii::uniform(8.0),
+    });
+    let count = shaped.len();
+    for (i, line) in shaped.iter().enumerate() {
+        let color = if i == 0 {
+            TEXT
+        } else if i == count - 1 {
+            ACCENT
+        } else {
+            BUBBLE_TEXT
+        };
+        let bounds = Rect::new(inner.x, inner.y + i as f32 * line_h, inner.width, line_h);
+        push_shaped(&mut list, line, &fonts.small, inner.x, bounds, color);
+    }
+    list.push(DisplayItem::PopClip);
+    (list, rect)
+}
+
+/// `s` cut to `max` characters, with an ellipsis when it was longer.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_owned();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
 }
 
 /// Shape and draw `s` starting at `x`, vertically centred in `bounds`.
