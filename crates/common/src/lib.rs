@@ -22,27 +22,40 @@
 //! - [`net`]     — [`net::Request`], [`net::Response`], [`net::Fetcher`].
 //! - [`dom`]     — arena DOM ([`dom::Document`], [`dom::NodeId`], mutation +
 //!   change log, element state) + [`dom::HtmlParser`], [`dom::VisitedLinks`].
+//! - [`forms`]   — form-control contract (phase 3): [`forms::InputType`],
+//!   [`forms::ControlState`], [`forms::Validity`].
+//! - [`datetime`] — date/time/color input values and editor formats.
 //! - [`style`]   — [`style::ComputedStyle`], [`style::StyleMap`], [`style::StyleEngine`].
 //! - [`text`]    — fonts/shaping/glyph contracts: [`text::TextSystem`].
 //! - [`image`]   — [`image::DecodedImage`], [`image::ImageDecoder`].
+//! - [`media`]   — media elements: [`media::VideoSurface`], [`media::MediaPlayer`],
+//!   the process-wide [`media::MediaService`] and [`media::VideoMap`].
 //! - [`layout`]  — fragment tree [`layout::LayoutTree`] + [`layout::LayoutEngine`].
 //! - [`display`] — [`display::DisplayList`], builder and [`display::Rasterizer`].
 //! - [`script`]  — JavaScript: [`script::ScriptService`], [`script::ScriptContext`],
 //!   [`script::ScriptHost`].
 //! - [`msg`]     — shell ⇄ engine messages, [`msg::TabSpawner`], [`msg::EventSink`].
+//! - [`prefs`]   — run-time engine preferences ([`prefs::EnginePrefs`], phase 4).
 //! - [`fakes`]   — tiny deterministic implementations for unit tests.
 
 #![forbid(unsafe_code)]
 
+pub mod autofill;
+pub mod canvas;
+pub mod datetime;
 pub mod display;
 pub mod dom;
 pub mod error;
 pub mod fakes;
+pub mod forms;
 pub mod geom;
 pub mod image;
 pub mod layout;
+pub mod media;
 pub mod msg;
 pub mod net;
+pub mod permissions;
+pub mod prefs;
 pub mod script;
 pub mod style;
 pub mod text;
@@ -72,11 +85,22 @@ pub struct EngineServices {
     pub layout: Arc<dyn layout::LayoutEngine>,
     pub display: Arc<dyn display::DisplayListBuilder>,
     pub images: Arc<dyn image::ImageDecoder>,
+    /// Canvas 2D surfaces and rasterizer (`<canvas>`, `OffscreenCanvas`);
+    /// implemented by `lumen-paint`, [`fakes::NoCanvas`] in tests without
+    /// canvas support.
+    pub canvas: Arc<dyn canvas::CanvasService>,
     /// JavaScript; `None` = disabled (pages parse with the scripting flag off
     /// and `<noscript>` renders).
     pub script: Option<Arc<dyn script::ScriptService>>,
+    /// Media decoding and playback (`<video>`/`<audio>`, MSE); implemented by
+    /// `lumen-media`, [`fakes::NoMedia`] in tests without media support.
+    pub media: Arc<dyn media::MediaService>,
     /// Global-history lookup for `:visited` (implemented by the shell).
     pub visited: Arc<dyn dom::VisitedLinks>,
+    /// User preferences the engines honour (phase 4): JavaScript on/off per
+    /// navigation (with `script: None` JavaScript stays off regardless),
+    /// third-party cookies, DNT/GPC. Written by the shell's settings.
+    pub prefs: Arc<prefs::EnginePrefs>,
 }
 
 impl std::fmt::Debug for EngineServices {

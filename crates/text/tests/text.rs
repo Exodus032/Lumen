@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
-use lumen_common::style::{FontFamily, FontStyle, FontWeight};
-use lumen_common::text::{BreakOpportunity, FontDescriptor, GlyphFormat, GlyphKey, TextSystem};
-use lumen_text::{CosmicTextSystem, GLYPH_CACHE_BUDGET, SHAPE_CACHE_BUDGET};
+use lumen_common::style::{Direction, FontFamily, FontStyle, FontWeight};
+use lumen_common::text::{
+    BreakOpportunity, FontDescriptor, GlyphFormat, GlyphKey, ShapedText, TextSystem,
+};
+use lumen_text::{GLYPH_CACHE_BUDGET, LumenTextSystem, SHAPE_CACHE_BUDGET};
 
 fn desc(
     families: &[FontFamily],
@@ -18,6 +20,7 @@ fn desc(
         size,
         weight,
         style,
+        scope: lumen_common::text::FontScope::NONE,
     }
 }
 
@@ -30,8 +33,8 @@ fn arial(size: f32) -> FontDescriptor {
     )
 }
 
-fn system_with(families: &[&str]) -> Option<CosmicTextSystem> {
-    let text = CosmicTextSystem::new();
+fn system_with(families: &[&str]) -> Option<LumenTextSystem> {
+    let text = LumenTextSystem::new();
     match families.iter().find(|f| !text.has_family(f)) {
         Some(missing) => {
             eprintln!("skipping: font family {missing:?} is not installed");
@@ -41,8 +44,8 @@ fn system_with(families: &[&str]) -> Option<CosmicTextSystem> {
     }
 }
 
-fn system_with_any(families: &[&str]) -> Option<CosmicTextSystem> {
-    let text = CosmicTextSystem::new();
+fn system_with_any(families: &[&str]) -> Option<LumenTextSystem> {
+    let text = LumenTextSystem::new();
     if families.iter().any(|f| text.has_family(f)) {
         Some(text)
     } else {
@@ -69,9 +72,13 @@ fn arial_metrics() {
         "{m:?}"
     );
     assert!(m.line_gap >= 0.0);
-    // Metrics scale linearly with size and match shape()'s metrics.
+    // Metrics scale with size (whole pixels, as Chrome's) and match
+    // shape()'s metrics.
     let m32 = text.font_metrics(&arial(32.0));
-    assert!((m32.ascent - 2.0 * m.ascent).abs() < 0.01);
+    assert!((m32.ascent - 2.0 * m.ascent).abs() <= 1.0);
+    assert_eq!(m.ascent.fract(), 0.0);
+    // Chrome's `normal` line height for 16 px Arial.
+    assert_eq!(m.ascent + m.descent + m.line_gap, 18.0);
     assert_eq!(text.shape("x", &arial(16.0)).metrics, m);
 }
 
@@ -120,6 +127,40 @@ fn bold_is_wider_than_regular() {
         regular.width
     );
     assert_ne!(bold.glyphs[0].font, regular.glyphs[0].font);
+}
+
+/// A family without a bold face is emboldened for bold requests, as in
+/// Chrome: more ink, the regular widths (Impact ships one weight).
+#[test]
+fn bold_without_a_bold_face_is_synthesized() {
+    let Some(text) = system_with(&["Impact"]) else {
+        return;
+    };
+    let impact = |weight| {
+        desc(
+            &[FontFamily::Named("Impact".into())],
+            36.0,
+            weight,
+            FontStyle::Normal,
+        )
+    };
+    let regular = text.shape("Hello", &impact(FontWeight::NORMAL));
+    let bold = text.shape("Hello", &impact(FontWeight::BOLD));
+    assert_eq!(bold.width, regular.width);
+    assert_ne!(bold.glyphs[0].font, regular.glyphs[0].font);
+    let ink = |shaped: &ShapedText| {
+        let g = &shaped.glyphs[0];
+        let image = text
+            .rasterize_glyph(&GlyphKey::new(g.font, g.glyph_id, 36.0, 0))
+            .expect("glyph");
+        image.data.iter().map(|&a| u32::from(a)).sum::<u32>()
+    };
+    assert!(
+        ink(&bold) > ink(&regular) * 11 / 10,
+        "{} vs {}",
+        ink(&bold),
+        ink(&regular)
+    );
 }
 
 #[test]
@@ -214,7 +255,7 @@ fn generic_and_unknown_families_resolve() {
 
 #[test]
 fn line_breaks() {
-    let text = CosmicTextSystem::new();
+    let text = LumenTextSystem::new();
     let font = arial(16.0);
     let shaped = text.shape("hello world", &font);
     assert_eq!(
@@ -394,23 +435,46 @@ fn caches_stay_under_budget() {
 }
 
 #[test]
-fn shape_results_are_cached_and_stable() {
-    let text = CosmicTextSystem::new();
+fn uncached_shaping_matches_cached_shaping() {
+    let text = LumenTextSystem::new();
     let font = arial(14.0);
+    for (s, dir) in [
+        ("uncached field value r", Direction::Ltr),
+        ("uncached field value ru", Direction::Ltr),
+        ("שלום uncached", Direction::Rtl),
+    ] {
+        let uncached = text.shape_uncached(s, &font, dir);
+        assert_eq!(uncached, text.shape_with_direction(s, &font, dir), "{s:?}");
+        // A cache hit is served too.
+        assert_eq!(text.shape_uncached(s, &font, dir), uncached, "{s:?}");
+    }
+}
+
+#[test]
+fn shape_results_are_cached_and_stable() {
+    let text = LumenTextSystem::new();
+    let font = arial(14.0);
+    let before = text.cache_usage();
     let first = text.shape("cache me if you can", &font);
+    let mid = text.cache_usage();
     let second = text.shape("cache me if you can", &font);
+    let after = text.cache_usage();
     assert_eq!(first, second);
+    // Counters are process-wide (other tests run concurrently): only lower
+    // bounds hold.
+    assert!(mid.shape_misses > before.shape_misses);
+    assert!(after.shape_hits > mid.shape_hits);
     // A different descriptor is a different cache entry.
     let bigger = text.shape("cache me if you can", &arial(28.0));
     assert!(bigger.width > first.width);
     // Separate handles share state (and therefore FontKeys).
-    let other = CosmicTextSystem::new();
+    let other = LumenTextSystem::new();
     assert_eq!(other.shape("cache me if you can", &font), first);
 }
 
 #[test]
 fn concurrent_shaping_from_8_threads() {
-    let text = Arc::new(CosmicTextSystem::new());
+    let text = Arc::new(LumenTextSystem::new());
     let samples = [
         "Hello World",
         "a你好b",
@@ -449,4 +513,128 @@ fn concurrent_shaping_from_8_threads() {
     for thread in threads {
         thread.join().expect("shaping thread panicked");
     }
+}
+
+fn clusters(shaped: &ShapedText) -> Vec<u32> {
+    shaped.glyphs.iter().map(|g| g.cluster).collect()
+}
+
+#[test]
+fn hebrew_shapes_right_to_left_in_visual_order() {
+    let Some(text) = system_with(&["Arial"]) else {
+        return;
+    };
+    let word = "שלום";
+    let rtl = text.shape_with_direction(word, &arial(16.0), Direction::Rtl);
+    let ltr = text.shape(word, &arial(16.0));
+    assert_eq!(rtl.glyphs.len(), 4);
+    assert!(rtl.glyphs.iter().all(|g| g.glyph_id != 0));
+    // Visual order: the logically first letter is drawn rightmost.
+    assert_eq!(clusters(&rtl), [6, 4, 2, 0]);
+    assert_eq!(clusters(&ltr), [0, 2, 4, 6]);
+    assert!(
+        (rtl.width - ltr.width).abs() < 0.01,
+        "{} vs {}",
+        rtl.width,
+        ltr.width
+    );
+    assert_eq!(rtl.breaks, ltr.breaks, "breaks stay logical");
+    // Same glyphs, mirrored order.
+    let mut ids: Vec<u16> = rtl.glyphs.iter().map(|g| g.glyph_id).collect();
+    ids.reverse();
+    assert_eq!(
+        ids,
+        ltr.glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>()
+    );
+    // Logical break offsets and width_of still work on RTL output.
+    let spaced = text.shape_with_direction("שלום עולם", &arial(16.0), Direction::Rtl);
+    assert_eq!(
+        spaced.breaks,
+        [BreakOpportunity {
+            offset: 9,
+            mandatory: false
+        }]
+    );
+    let first = spaced.width_of(0..9);
+    assert!(first > 0.0 && first < spaced.width);
+}
+
+#[test]
+fn rtl_brackets_are_mirrored() {
+    let Some(text) = system_with(&["Arial"]) else {
+        return;
+    };
+    let font = arial(16.0);
+    let rtl = text.shape_with_direction("(א)", &font, Direction::Rtl);
+    let close = text.shape(")", &font).glyphs[0].glyph_id;
+    let open = text.shape("(", &font).glyphs[0].glyph_id;
+    assert_eq!(clusters(&rtl), [3, 1, 0]);
+    // Logical "(" (cluster 0, drawn rightmost) uses the ")" glyph.
+    assert_eq!(rtl.glyphs[2].glyph_id, close);
+    assert_eq!(rtl.glyphs[0].glyph_id, open);
+}
+
+#[test]
+fn arabic_joins() {
+    let Some(text) = system_with_any(&["Arial", "Segoe UI", "Tahoma"]) else {
+        return;
+    };
+    let font = arial(20.0);
+    // "سلام": lam + alef form a mandatory ligature, so fewer glyphs than chars.
+    let word = "سلام";
+    let shaped = text.shape_with_direction(word, &font, Direction::Rtl);
+    assert!(shaped.glyphs.iter().all(|g| g.glyph_id != 0), "{shaped:?}");
+    assert!(
+        shaped.glyphs.len() < word.chars().count(),
+        "{} glyphs for {} chars",
+        shaped.glyphs.len(),
+        word.chars().count()
+    );
+    let cl = clusters(&shaped);
+    assert!(cl.windows(2).all(|w| w[0] >= w[1]), "descending: {cl:?}");
+    // Joined forms differ from the isolated letters: initial seen differs.
+    let joined = text.shape_with_direction("سس", &font, Direction::Rtl);
+    let isolated = text.shape_with_direction("س", &font, Direction::Rtl);
+    assert_eq!(joined.glyphs.len(), 2);
+    assert_ne!(joined.glyphs[1].glyph_id, isolated.glyphs[0].glyph_id);
+}
+
+#[test]
+fn rtl_mixed_script_falls_back_per_glyph() {
+    let Some(text) = system_with(&["Arial"]) else {
+        return;
+    };
+    if system_with_any(&["Microsoft YaHei", "SimSun", "Yu Gothic", "Noto Sans CJK SC"]).is_none() {
+        return;
+    }
+    // Hebrew (Arial) then Han (fallback face) in one RTL run.
+    let shaped = text.shape_with_direction("שלום你", &arial(16.0), Direction::Rtl);
+    assert_eq!(shaped.glyphs.len(), 5);
+    assert!(shaped.glyphs.iter().all(|g| g.glyph_id != 0), "{shaped:?}");
+    // Logically last character is visually first (leftmost).
+    assert_eq!(clusters(&shaped), [8, 6, 4, 2, 0]);
+    let han = shaped.glyphs[0].font;
+    assert!(shaped.glyphs[1..].iter().all(|g| g.font != han));
+    assert!(
+        shaped.glyphs[1..]
+            .iter()
+            .all(|g| g.font == shaped.glyphs[1].font)
+    );
+}
+
+#[test]
+fn shape_cache_distinguishes_directions() {
+    let text = LumenTextSystem::new();
+    let font = arial(13.0);
+    let ltr = text.shape("direction key", &font);
+    let rtl = text.shape_with_direction("direction key", &font, Direction::Rtl);
+    let ltr_again = text.shape_with_direction("direction key", &font, Direction::Ltr);
+    assert_eq!(ltr, ltr_again);
+    assert_ne!(ltr.glyphs, rtl.glyphs);
+    assert_eq!(rtl.glyphs.first().map(|g| g.cluster), Some(12));
+    assert_eq!(ltr.glyphs.first().map(|g| g.cluster), Some(0));
+    assert_eq!(
+        text.shape_with_direction("direction key", &font, Direction::Rtl),
+        rtl
+    );
 }

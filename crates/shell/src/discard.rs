@@ -21,6 +21,8 @@ pub struct TabActivity {
     pub last_used: Instant,
     /// When the tab was last hidden (`None` while visible).
     pub hidden_since: Option<Instant>,
+    /// Playing audio: never discarded (a page would stop making sound).
+    pub audible: bool,
 }
 
 /// Tabs to shut down now: expired hidden tabs first, then the least recently
@@ -35,6 +37,7 @@ pub fn tabs_to_discard(
     let mut keep: Vec<&TabActivity> = Vec::new();
     for t in tabs.iter().filter(|t| t.live) {
         let expired = !t.visible
+            && !t.audible
             && t.hidden_since
                 .is_some_and(|h| now.saturating_duration_since(h) >= timeout);
         if expired {
@@ -44,29 +47,31 @@ pub fn tabs_to_discard(
         }
     }
     if keep.len() > max_live {
-        // Visible first, then most recently used.
+        // Visible first, then audibly playing, then most recently used.
         keep.sort_by(|a, b| {
             b.visible
                 .cmp(&a.visible)
+                .then(b.audible.cmp(&a.audible))
                 .then(b.last_used.cmp(&a.last_used))
         });
         discard.extend(
             keep[max_live.max(1)..]
                 .iter()
-                .filter(|t| !t.visible)
+                .filter(|t| !t.visible && !t.audible)
                 .map(|t| t.id),
         );
     }
     discard
 }
 
-/// When the next hidden-timeout discard is due, if any.
+/// When the next hidden-timeout discard is due, if any (`None` also when
+/// the timeout is too long to represent, e.g. `Duration::MAX` = never).
 pub fn next_deadline(tabs: &[TabActivity], timeout: Duration) -> Option<Instant> {
     tabs.iter()
-        .filter(|t| t.live && !t.visible)
+        .filter(|t| t.live && !t.visible && !t.audible)
         .filter_map(|t| t.hidden_since)
         .min()
-        .map(|h| h + timeout)
+        .and_then(|h| h.checked_add(timeout))
 }
 
 #[cfg(test)]
@@ -87,7 +92,32 @@ mod tests {
             visible,
             last_used: now - Duration::from_secs(used_ago),
             hidden_since: hidden_ago.map(|s| now - Duration::from_secs(s)),
+            audible: false,
         }
+    }
+
+    #[test]
+    fn audible_tabs_are_never_discarded() {
+        let now = Instant::now() + Duration::from_secs(86_400);
+        let mut playing = tab(1, true, false, 5000, Some(5000), now);
+        playing.audible = true;
+        let tabs = [
+            playing,
+            tab(2, true, true, 0, None, now),
+            tab(3, true, false, 1, Some(1), now),
+            tab(4, true, false, 2, Some(2), now),
+        ];
+        let d = tabs_to_discard(&tabs, now, 1, HIDDEN_TIMEOUT);
+        assert!(
+            !d.contains(&TabId(1)),
+            "a page playing sound keeps its engine: {d:?}"
+        );
+        assert_eq!(d, [TabId(3), TabId(4)]);
+        // … and it does not drive the hidden-timeout deadline.
+        assert_eq!(
+            next_deadline(&tabs, HIDDEN_TIMEOUT),
+            Some(now + HIDDEN_TIMEOUT - Duration::from_secs(2))
+        );
     }
 
     #[test]

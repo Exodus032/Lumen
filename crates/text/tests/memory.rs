@@ -30,12 +30,13 @@ fn construction_and_first_shape_add_less_than_20_mb() {
         eprintln!("skipping: could not query process memory via PowerShell");
         return;
     };
-    let text = lumen_text::CosmicTextSystem::new();
+    let text = lumen_text::LumenTextSystem::new();
     let font = FontDescriptor {
         families: Arc::from([FontFamily::SansSerif]),
         size: 16.0,
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
+        scope: lumen_common::text::FontScope::NONE,
     };
     let shaped = text.shape("Hello World", &font);
     assert!(shaped.width > 0.0);

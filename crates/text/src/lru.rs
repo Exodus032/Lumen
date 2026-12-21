@@ -91,6 +91,19 @@ impl<K: Hash + Eq, V> ByteLru<K, V> {
         self.bytes = remaining;
     }
 
+    /// Keeps only the entries for which `keep` returns `true`.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let mut freed = 0;
+        self.map.retain(|k, slot| {
+            let kept = keep(k, &slot.value);
+            if !kept {
+                freed += slot.bytes;
+            }
+            kept
+        });
+        self.bytes -= freed;
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

@@ -24,15 +24,56 @@
 //! methods never call back into the context (no re-entrancy). All calls
 //! happen on the tab thread.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// A finished subresource fetch, as `PerformanceResourceTiming` reports it.
+/// `start`/`end` are Instant values (the script engine converts them to
+/// `performance.now()`-relative milliseconds).
+#[derive(Clone, Debug)]
+pub struct ResourceTiming {
+    pub url: String,
+    /// `PerformanceResourceTiming.initiatorType`: `script`, `link`, `img`,
+    /// `css`, `fetch`, `xmlhttprequest`, `other`.
+    pub initiator: String,
+    pub start: Instant,
+    pub end: Instant,
+    pub transfer_size: u64,
+    pub encoded_body_size: u64,
+    pub decoded_body_size: u64,
+}
+
+impl ResourceTiming {
+    /// A resource row whose request and response timestamps are `now` (hosts
+    /// that do not time their fetches).
+    pub fn now(
+        url: impl Into<String>,
+        initiator: impl Into<String>,
+        encoded_body_size: u64,
+    ) -> ResourceTiming {
+        let now = Instant::now();
+        ResourceTiming {
+            url: url.into(),
+            initiator: initiator.into(),
+            start: now,
+            end: now,
+            transfer_size: encoded_body_size,
+            encoded_body_size,
+            decoded_body_size: encoded_body_size,
+        }
+    }
+}
+
+use crate::canvas::CanvasImage;
 use crate::dom::{Document, NodeId};
+use crate::forms::{TextSelection, Validity};
 use crate::geom::{Point, Rect, Size};
+use crate::media::VideoSurfaceRef;
 use crate::msg::{DialogReply, DialogRequest, EngineEvent, KeyEvent, Modifiers, MouseButton};
-use crate::style::{ComputedStyle, PseudoElement};
+use crate::style::{ColorScheme, ComputedStyle, PseudoElement};
 use crate::{EngineServices, Url};
 
 /// Process-wide script service. Implemented by `lumen-script`.
@@ -41,7 +82,41 @@ pub trait ScriptService: Send + Sync {
     /// thread. `services` gives the context the fetcher (`fetch`, XHR,
     /// modules, `document.cookie`), the HTML parser (`innerHTML`) and the
     /// style engine (`querySelector`, `matches`).
-    fn create_context(&self, host: Rc<RefCell<dyn ScriptHost>>, services: &EngineServices) -> Box<dyn ScriptContext>;
+    fn create_context(
+        &self,
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: &EngineServices,
+    ) -> Box<dyn ScriptContext>;
+
+    /// Start compiling a classic script off the tab thread as soon as its
+    /// text is known (called on fetch helpers). `source` and `url` must be
+    /// exactly what a later [`ScriptContext::run_classic`] receives
+    /// (`external`: run with an element that has `src`), which then only
+    /// runs the compiled code; anything else is simply compiled there as
+    /// usual. `wait`: return once compiled, so the script reaches the tab
+    /// thread ready to run. Services without background compilation keep
+    /// this default, which does nothing.
+    fn precompile_classic(&self, source: &str, url: &Url, external: bool, wait: bool) {
+        let _ = (source, url, external, wait);
+    }
+}
+
+/// One child browsing context as script sees it (`window.frames`, named
+/// access, `iframe.contentWindow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameInfo {
+    /// The `<iframe>` element in the parent document.
+    pub element: NodeId,
+    /// `name` attribute (often the target name).
+    pub name: String,
+    /// Current child URL.
+    pub url: Url,
+    /// Serialized origin (`"null"` for an opaque sandboxed origin).
+    pub origin: String,
+    /// Same origin as the parent document (script may access its DOM).
+    pub same_origin: bool,
+    /// The child's document finished loading.
+    pub loaded: bool,
 }
 
 /// Viewport facts script can observe (`innerWidth`, `scrollY`,
@@ -56,6 +131,60 @@ pub struct ViewportInfo {
     pub visible: bool,
     /// The page area has keyboard focus.
     pub focused: bool,
+    /// The user's color-scheme preference (`SetColorScheme`), independent of
+    /// the page's used scheme; drives `prefers-color-scheme` in `matchMedia`.
+    pub preferred_color_scheme: ColorScheme,
+    /// The document is laid out for printing (`matchMedia('print')`);
+    /// `size` is then the page area.
+    pub print: bool,
+}
+
+/// A step of the print flow ([`ScriptHost::print`]), in order; script fires
+/// `beforeprint` after `Settings`, the media-query `change` events after
+/// `Media`, and `afterprint` and `change` events after `Pages` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintStep {
+    /// Get print settings (the shell is asked unless the browser started
+    /// the job). `false`: nothing is printed now (refused, already
+    /// printing, a frame, or deferred until `load`); no further steps.
+    Settings,
+    /// Switch the document to print media (page-area viewport).
+    Media,
+    /// Lay out and paginate, hand the pages to the shell, wait until its
+    /// print dialog closes and switch back to the screen.
+    Pages,
+}
+
+/// `scrollIntoView` alignment (CSSOM View `ScrollLogicalPosition`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollAlignment {
+    #[default]
+    Start,
+    Center,
+    End,
+    Nearest,
+}
+
+/// Inner-scroll geometry of a scroll-container element.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementScroll {
+    /// Current `scrollLeft`/`scrollTop`.
+    pub offset: Point,
+    /// `scrollWidth`/`scrollHeight` (content plus padding, at least the
+    /// client size).
+    pub scroll: Size,
+    /// `clientWidth`/`clientHeight` (padding box without scrollbar gutters).
+    pub client: Size,
+}
+
+/// A native-controls action the page applies to a media element's player
+/// (sent through [`ScriptContext::media_control`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaControl {
+    TogglePlay,
+    ToggleMute,
+    /// Fraction of the seekable duration, `0.0..=1.0`.
+    Seek(f64),
 }
 
 /// The page engine's side of the script contract (one per document).
@@ -70,7 +199,11 @@ pub trait ScriptHost {
     /// Apply pending DOM changes to styles and return the computed style of
     /// `element` (or of its pseudo-element). `None` for nodes without a style
     /// (detached, inside `display: none`, no such pseudo-element).
-    fn computed_style(&mut self, element: NodeId, pseudo: Option<PseudoElement>) -> Option<Arc<ComputedStyle>>;
+    fn computed_style(
+        &mut self,
+        element: NodeId,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<Arc<ComputedStyle>>;
 
     /// Bring style and layout up to date and return the border boxes (document
     /// px) of all fragments generated by `node`, in fragment order (empty when
@@ -78,22 +211,526 @@ pub trait ScriptHost {
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
 
+    /// Used margins and padding (px) of `node`'s first fragment, for the
+    /// resolved values of `margin-*`/`padding-*` (`getComputedStyle` gives
+    /// `auto` and percentages as px); `None` when not rendered.
+    fn layout_edges(
+        &mut self,
+        node: NodeId,
+    ) -> Option<(crate::geom::EdgeSizes, crate::geom::EdgeSizes)> {
+        let _ = node;
+        None
+    }
+
+    /// The border box of `node`'s first fragment in layout geometry (before
+    /// transforms), for the resolved values of `width`/`height` and the
+    /// origin properties; `None` when not rendered.
+    fn layout_box(&mut self, node: NodeId) -> Option<crate::geom::Rect> {
+        let _ = node;
+        None
+    }
+
+    /// The resolved `top`/`right`/`bottom`/`left` of `node`'s positioned box
+    /// ([`crate::layout::LayoutTree::resolved_insets`]); `None` when static
+    /// or not rendered.
+    fn layout_insets(&mut self, node: NodeId) -> Option<crate::geom::Edges<Option<f32>>> {
+        let _ = node;
+        None
+    }
+
+    /// Register the font file `data` as the script `FontFace` `face` for
+    /// this document (`document.fonts.add` of a loaded face) and relayout;
+    /// `false` when the data is not a usable font.
+    fn add_font_face(&mut self, face: crate::style::FontFace, data: Vec<u8>) -> bool {
+        let _ = (face, data);
+        false
+    }
+
+    /// The document's `@font-face` rules (`document.fonts` lists them) and
+    /// whether each was fetched for use.
+    fn css_font_faces(&mut self) -> Vec<(crate::style::FontFace, bool)> {
+        Vec::new()
+    }
+
+    /// Script changed the document's selection (`Selection` API): anchor
+    /// and focus boundary points (text offsets in UTF-16 code units),
+    /// `None` = no selection. The page paints it.
+    fn set_document_selection(&mut self, selection: Option<(NodeId, u32, NodeId, u32)>) {
+        let _ = selection;
+    }
+
+    /// `Selection.modify()`: the document selection moved or extended by
+    /// `granularity` (`character`, `word`, `line`, `lineboundary`, …) in
+    /// rendered order; the new anchor and focus, `None` when the host has
+    /// no rendering, no selection or does not know the granularity.
+    fn modify_selection(
+        &mut self,
+        extend: bool,
+        forward: bool,
+        granularity: &str,
+    ) -> Option<(NodeId, u32, NodeId, u32)> {
+        let _ = (extend, forward, granularity);
+        None
+    }
+
+    /// The document selection's text as `Selection.toString()` gives it
+    /// (rendered text with block line breaks, like `innerText`); `None`
+    /// when the host has no rendering (the range's text is used).
+    fn document_selection_text(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Used track lists of grid container `node`, for the resolved values
+    /// of `grid-template-columns`/`-rows`; `None` when it is not laid out
+    /// as a grid.
+    fn grid_tracks(&mut self, node: NodeId) -> Option<crate::layout::GridTracks> {
+        let _ = node;
+        None
+    }
+
+    /// Of `roots`, the `<script>` elements an insertion just connected that
+    /// run during the insertion (HTML "prepare the script element": an
+    /// inline classic script executes immediately, before the inserting call
+    /// returns): marked started and returned with their text, in order.
+    /// External, module and import-map scripts keep running as tasks.
+    fn start_inserted_scripts(&mut self, roots: &[NodeId]) -> Vec<(NodeId, String)> {
+        let _ = roots;
+        Vec::new()
+    }
+
+    /// The border box (document px, transformed) of `element`'s
+    /// pseudo-element `pseudo`, if it generated a box. `getComputedStyle`
+    /// reports the pseudo's own used size for `width`/`height` (the element's
+    /// fragments carry the pseudo box's own style, so this filters by it).
+    fn pseudo_rect(&mut self, element: NodeId, pseudo: PseudoElement) -> Option<Rect> {
+        let _ = (element, pseudo);
+        None
+    }
+
+    /// Bring layout up to date and return the topmost node painted at
+    /// `point` (document px), honoring `visibility` and `pointer-events`
+    /// ([`crate::layout::LayoutTree::hit_test_at`] with the current scroll);
+    /// for `elementFromPoint`. May be a text node. `None` when nothing is
+    /// laid out there.
+    fn hit_test(&mut self, point: Point) -> Option<NodeId> {
+        let _ = point;
+        None
+    }
+
+    /// Inner-scroll state of scroll-container `element` (`None` when it is
+    /// not one): offsets, `scrollWidth`/`scrollHeight`,
+    /// `clientWidth`/`clientHeight` without scrollbars.
+    fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {
+        let _ = element;
+        None
+    }
+
+    /// Set scroll-container `element`'s offsets (clamped to its range) and
+    /// return the applied `(scrollLeft, scrollTop)`; `None` when the element
+    /// does not scroll. Emits the element's `scroll` event asynchronously.
+    fn set_element_scroll(&mut self, element: NodeId, x: f32, y: f32) -> Option<Point> {
+        let _ = (element, x, y);
+        None
+    }
+
+    /// `scrollIntoView` of `element`: scrolls every scroll-container
+    /// ancestor (nearest first) and then the document viewport. Returns the
+    /// viewport target when the document must scroll.
+    fn scroll_element_into_view(
+        &mut self,
+        element: NodeId,
+        block: ScrollAlignment,
+        inline: ScrollAlignment,
+    ) -> Option<Point> {
+        let _ = (element, block, inline);
+        None
+    }
+
+    /// Move keyboard/scroll focus to the innermost scroll container around
+    /// `element` (pointer press, so arrow/Page keys scroll it).
+    fn focus_scroll_container(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
     /// Bring layout up to date and return the scrollable document size
     /// (`scrollWidth`/`scrollHeight` of the document element).
+    /// Intrinsic size and load state of an `<img>` (`naturalWidth`,
+    /// `complete`, `decode()`), connected or not.
+    fn image_state(&mut self, element: NodeId) -> (u32, u32, ImageState) {
+        let _ = element;
+        (0, 0, ImageState::Empty)
+    }
+
+    /// Bring styles up to date and return the computed value of custom
+    /// property `name` on `element` (`None` when unset).
+    fn custom_property(&mut self, element: NodeId, name: &str) -> Option<String> {
+        let _ = (element, name);
+        None
+    }
+
     fn document_size(&mut self) -> Size;
 
     fn viewport(&self) -> ViewportInfo;
 
+    /// Whether an [`crate::msg::EngineEvent::PermissionPrompt`] reaches
+    /// someone who answers it (the shell). Hosts that cannot show prompts
+    /// (tests) get every undecided permission request settled at once as
+    /// a dismissed prompt.
+    fn can_prompt(&self) -> bool {
+        false
+    }
+
+    /// A thread-safe closure that wakes the tab thread's event loop (an
+    /// engine command). Worker and network helper threads call it after
+    /// queueing an event, so idle pages need no polling. `None` in hosts
+    /// without an event loop (tests).
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+
     /// Forward a script-originated event to the shell. Script emits only
     /// `Console`, `OpenUrl`, `ScrollTo`, `HistoryUpdate` (after it has set
-    /// `document.url` itself) and `HistoryTraverse`; title changes are
-    /// detected by the page from the document.
+    /// `document.url` itself), `HistoryTraverse`, `AudioPlaying` and (during
+    /// user activation, `navigator.clipboard.writeText`) `SetClipboard`;
+    /// title changes are detected by the page from the document.
     fn emit(&mut self, event: EngineEvent);
 
     /// Show a modal dialog and block until the user answers (see
     /// [`DialogRequest`]); returns a cancelled reply if the tab is being
     /// navigated away or shut down meanwhile.
     fn dialog(&mut self, request: DialogRequest) -> DialogReply;
+
+    /// `window.print()` and the browser's print flow, one step at a time
+    /// (see [`PrintStep`]). `false` when printing is unavailable.
+    fn print(&mut self, step: PrintStep) -> bool {
+        let _ = step;
+        false
+    }
+
+    /// `src`, `srcset` or `sizes` of the disconnected `<img>` `element` was
+    /// set or removed (`new Image()` preloads). The change log skips
+    /// disconnected nodes, so script reports it here; the host fetches the
+    /// source and later dispatches `load`/`error` to `element` like for a
+    /// connected image. Default: images are not loaded (test hosts).
+    fn detached_image_changed(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
+    // --- canvas 2D (phase 5) --------------------------------------------------
+
+    /// The surface of the `<canvas>` `element`, created at its bitmap size
+    /// (or replaced when `alpha` differs from the earlier `getContext`
+    /// option). The page keeps the element→handle mapping (for painting the
+    /// canvas as a replaced box and for document lifetime) and returns the
+    /// handle; `None` when the bitmap is empty (0 area or over the 32 Mpx
+    /// budget).
+    fn canvas_element(
+        &mut self,
+        element: NodeId,
+        width: u32,
+        height: u32,
+        alpha: bool,
+    ) -> Option<u32> {
+        let _ = (element, width, height, alpha);
+        None
+    }
+
+    /// `canvas.width`/`canvas.height` changed: reset the bitmap to the new
+    /// size and clear it. Returns the (possibly new) surface handle.
+    fn canvas_reset(&mut self, element: NodeId, width: u32, height: u32) -> Option<u32> {
+        let _ = (element, width, height);
+        None
+    }
+
+    /// Decoded pixels of an `<img>`/`<video>` poster (`drawImage`,
+    /// `createPattern`, `createImageBitmap`): premultiplied RGBA8, `None`
+    /// while not loaded. Default: no pixels (test hosts).
+    fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+        let _ = element;
+        None
+    }
+
+    /// Media element `element` gained its surface (`Some`: attach; also sent
+    /// when its video size changed, meaning "relayout") or lost it (`None`:
+    /// detach). The page keeps its [`crate::media::VideoMap`] and invalidates
+    /// layout. Default: media elements show nothing (test hosts).
+    fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
+        let _ = (element, surface);
+    }
+
+    // --- form controls (phase 3, PLAN.md §9) ---------------------------------
+    //
+    // The page owns HTML's form semantics; script exposes them. None of these
+    // dispatch events (no re-entrancy): the script API that requires events
+    // (`requestSubmit`, `reset`, `checkValidity`/`reportValidity`, `select`,
+    // `click()` activation) fires them itself around these calls. Offsets
+    // are UTF-8 byte offsets into the value (script converts from UTF-16).
+    // The defaults describe a host without form support (test hosts).
+
+    /// Bring the form-derived [`crate::dom::ElementState`] flags (`CHECKED`,
+    /// `DISABLED`, `VALID`, …) up to date with DOM mutations made so far in
+    /// this task. Script calls it before selector matching
+    /// (`querySelector*`, `matches`, `closest`); every other form method
+    /// syncs on its own.
+    fn form_sync(&mut self) {}
+
+    /// The `value` IDL attribute of an `<input>` (any mode), `<textarea>` or
+    /// `<select>`; `None` for other elements.
+    fn control_value(&mut self, element: NodeId) -> Option<String> {
+        let _ = element;
+        None
+    }
+
+    /// Set the `value` IDL attribute (sanitized; text controls: dirty flag
+    /// set, caret moved to the end; `<select>`: selects the first option
+    /// with that value, else none). Returns `false` when not allowed
+    /// (`InvalidStateError`: a non-empty value on a file input).
+    fn set_control_value(&mut self, element: NodeId, value: &str) -> bool {
+        let _ = (element, value);
+        false
+    }
+
+    /// Set checkedness of a checkbox/radio (dirty; unchecks the rest of a
+    /// radio group) or selectedness of an `<option>` (dirty; single-select
+    /// `<select>` deselects the others).
+    fn set_checked(&mut self, element: NodeId, checked: bool) {
+        let _ = (element, checked);
+    }
+
+    /// Selection of a text control (`selectionStart`/`End`/`Direction`);
+    /// `None` when `element` is not one.
+    fn selection(&mut self, element: NodeId) -> Option<TextSelection> {
+        let _ = element;
+        None
+    }
+
+    /// `setSelectionRange`/`select()`/`selectionStart = …` (clamped to the
+    /// value and to `char` boundaries).
+    fn set_selection(&mut self, element: NodeId, selection: TextSelection) {
+        let _ = (element, selection);
+    }
+
+    /// Constraint validation state (`validity`, `willValidate`,
+    /// `validationMessage`).
+    fn validity(&mut self, element: NodeId) -> Validity {
+        let _ = element;
+        Validity::default()
+    }
+
+    /// `setCustomValidity(message)` (empty clears).
+    fn set_custom_validity(&mut self, element: NodeId, message: &str) {
+        let _ = (element, message);
+    }
+
+    /// `reportValidity()` found `element` invalid and its `invalid` event was
+    /// not canceled: focus it, scroll it into view and show the validation
+    /// bubble ([`EngineEvent::ValidationMessage`]).
+    fn show_validation_message(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
+    /// The form owner of a form-associated element (`form` attribute,
+    /// parser association, else nearest ancestor `<form>`).
+    fn form_owner(&mut self, element: NodeId) -> Option<NodeId> {
+        let _ = element;
+        None
+    }
+
+    /// The form's listed elements in tree order (`form.elements`).
+    fn form_elements(&mut self, form: NodeId) -> Vec<NodeId> {
+        let _ = form;
+        Vec::new()
+    }
+
+    /// The form's entry list for `submitter` (`new FormData(form, submitter)`;
+    /// a file input contributes one entry per selected file, or an empty
+    /// file entry).
+    fn form_entries(
+        &mut self,
+        form: NodeId,
+        submitter: Option<NodeId>,
+    ) -> Vec<(String, crate::forms::EntryValue)> {
+        let _ = (form, submitter);
+        Vec::new()
+    }
+
+    /// The selected files of file input `element` (`input.files`).
+    fn selected_files(&mut self, element: NodeId) -> Vec<crate::forms::SelectedFile> {
+        let _ = element;
+        Vec::new()
+    }
+
+    /// Replace the selected files of file input `element` without events
+    /// (`input.files = …`, `value = ''`).
+    fn set_selected_files(&mut self, element: NodeId, files: Vec<crate::forms::SelectedFile>) {
+        let _ = (element, files);
+    }
+
+    /// Open the file chooser for file input `element` (`click()`,
+    /// `showPicker()` during user activation; script checks activation):
+    /// emits [`crate::msg::EngineEvent::FileChooser`] and remembers the
+    /// input for the answer. `false` when `element` is no enabled file
+    /// input (or a chooser is already open).
+    fn open_file_chooser(&mut self, element: NodeId) -> bool {
+        let _ = element;
+        false
+    }
+
+    /// Open the date/time/color picker of `element` (`showPicker()` during
+    /// user activation; script checks activation): emits
+    /// [`crate::msg::EngineEvent::Picker`]. `false` when `element` is no
+    /// enabled, editable date/time/color input.
+    fn open_picker(&mut self, element: NodeId) -> bool {
+        let _ = element;
+        false
+    }
+
+    /// The files of the OS file drag being dispatched (empty without one);
+    /// script asks once per drag (`EventDetail::Drag::file_drag`).
+    fn drag_files(&self) -> Vec<crate::forms::SelectedFile> {
+        Vec::new()
+    }
+
+    /// Submit without events or validation (`form.submit()`, or after a
+    /// script-dispatched `submit` event was not canceled): build the request
+    /// from `method`/`action`/`enctype`/`target` (overridden by the
+    /// submitter's `form*` attributes) and emit `OpenUrl`.
+    fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        let _ = (form, submitter);
+    }
+
+    /// The reset algorithm without the `reset` event (`form.reset()` after
+    /// its event was not canceled).
+    fn reset_form(&mut self, form: NodeId) {
+        let _ = form;
+    }
+
+    /// The text being pasted while the page dispatches the trusted `paste`,
+    /// `beforeinput` and `input` events of one paste
+    /// (`clipboardData.getData('text/plain')`, `InputEvent.data` for
+    /// `insertFromPaste`); `None` otherwise.
+    fn clipboard_text(&self) -> Option<String> {
+        None
+    }
+
+    /// The text of the IME event being dispatched: `CompositionEvent.data`,
+    /// `InputEvent.data` of `insertCompositionText` and of a multi-character
+    /// `insertText` commit; `None` otherwise (`data` is then `null`, or
+    /// `""` for composition events).
+    fn event_text(&self) -> Option<String> {
+        None
+    }
+
+    /// An IME composition is in progress (`KeyboardEvent.isComposing`).
+    fn composing(&self) -> bool {
+        false
+    }
+
+    // --- CSSOM (site compat, 2026-12-09) ---------------------------------------
+    //
+    // Script owns the CSSOM objects (rule lists are parsed in JS); the host
+    // only receives the resulting sheet text. Each call is itself the change
+    // signal: the host re-parses the affected sheet and restyles at its next
+    // rendering update. Defaults: CSSOM changes don't render (test hosts).
+
+    /// The CSSOM sheet of `<style>` element `owner` was modified
+    /// (`insertRule`/`deleteRule`/`replaceSync` on it): use `css` as that
+    /// element's sheet source instead of its text. The override lasts until
+    /// the element's text changes again (then the host drops it and parses
+    /// the text, as browsers re-create the sheet) or the element is removed.
+    fn set_sheet_override(&mut self, owner: NodeId, css: &str) {
+        let _ = (owner, css);
+    }
+
+    /// Create or replace the text of constructed sheet `sheet`
+    /// (`new CSSStyleSheet()` + `replace`/`replaceSync`/`insertRule`/
+    /// `deleteRule`). Ids are chosen by script, unique per context; one
+    /// sheet may be adopted by many scopes and should be parsed once.
+    fn set_constructed_sheet(&mut self, sheet: u32, css: &str) {
+        let _ = (sheet, css);
+    }
+
+    /// Constructed sheet `sheet` was garbage-collected; it is no longer
+    /// adopted anywhere.
+    fn drop_constructed_sheet(&mut self, sheet: u32) {
+        let _ = sheet;
+    }
+
+    /// `adoptedStyleSheets` of `scope` (the document, [`NodeId::ROOT`], or a
+    /// shadow root) is now `sheets`, in order (cascade: after the scope's
+    /// own `<style>`/`<link>` sheets). Empty = none.
+    fn set_adopted_sheets(&mut self, scope: NodeId, sheets: &[u32]) {
+        let _ = (scope, sheets);
+    }
+
+    /// The document's child frames (empty without iframes).
+    fn frame_list(&mut self) -> Vec<FrameInfo> {
+        Vec::new()
+    }
+
+    /// `iframe.contentWindow.postMessage`: queue `json` for the child frame
+    /// if its origin matches `target_origin` (`"*"` always matches).
+    fn frame_post_message(&mut self, element: NodeId, json: &str, target_origin: &str) -> bool {
+        let _ = (element, json, target_origin);
+        false
+    }
+
+    /// `iframe.contentWindow.location = url`: navigate the child frame.
+    fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
+        let _ = (element, url);
+        false
+    }
+
+    /// `window.parent.postMessage` from a frame: queue `json` for the parent
+    /// window when its origin matches.
+    fn post_to_parent(&mut self, json: &str, target_origin: &str) -> bool {
+        let _ = (json, target_origin);
+        false
+    }
+
+    /// `window.parent.frames[key].postMessage` from a frame to a sibling
+    /// frame (`key`: its index or name in the parent's frame list).
+    fn post_to_sibling(&mut self, key: &str, json: &str, target_origin: &str) -> bool {
+        let _ = (key, json, target_origin);
+        false
+    }
+
+    /// Starts the same-origin `about:blank` browsing context of an
+    /// `<iframe>` element synchronously (its realm and initial document
+    /// exist when the call returns), as browsers do on insertion. The caller
+    /// must not hold a borrow of this host while calling it (the frame's
+    /// engine runs inside). The closure returns whether it started a frame.
+    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId) -> bool>> {
+        None
+    }
+}
+
+/// Creates linked same-origin child realms of one realm, also while that
+/// realm is running script (synchronous `about:blank` frames). Obtained with
+/// [`ScriptContext::child_realms`].
+pub trait ChildRealms {
+    /// A child realm for the frame `element` (origin and initial
+    /// `window.name`): the parent reaches its window as `contentWindow`, it
+    /// reaches the parent's as `window.parent`/`window.top`.
+    fn create(
+        &self,
+        element: NodeId,
+        origin: &str,
+        name: &str,
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: &EngineServices,
+    ) -> Option<Box<dyn ScriptContext>>;
+}
+
+/// Load state of an image element ([`ScriptHost::image_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageState {
+    /// No source to load (`complete`).
+    Empty,
+    Loading,
+    Loaded,
+    /// The source failed to load or decode (`complete`, no size).
+    Broken,
 }
 
 /// Where an event is dispatched. The document is `Node(NodeId::ROOT)`.
@@ -118,19 +755,98 @@ pub struct MouseDetail {
     pub click_count: u32,
 }
 
+/// `InputEvent.inputType` of a trusted `beforeinput`/`input` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InputKind {
+    InsertText,
+    /// Enter in a `<textarea>`.
+    InsertLineBreak,
+    InsertFromPaste,
+    DeleteContentBackward,
+    DeleteContentForward,
+    DeleteWordBackward,
+    DeleteWordForward,
+    DeleteByCut,
+    HistoryUndo,
+    HistoryRedo,
+    /// An IME composition update or commit (`isComposing` true; the data
+    /// comes from [`ScriptHost::event_text`]).
+    InsertCompositionText,
+}
+
+impl InputKind {
+    /// The DOM `inputType` string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InputKind::InsertText => "insertText",
+            InputKind::InsertLineBreak => "insertLineBreak",
+            InputKind::InsertFromPaste => "insertFromPaste",
+            InputKind::DeleteContentBackward => "deleteContentBackward",
+            InputKind::DeleteContentForward => "deleteContentForward",
+            InputKind::DeleteWordBackward => "deleteWordBackward",
+            InputKind::DeleteWordForward => "deleteWordForward",
+            InputKind::DeleteByCut => "deleteByCut",
+            InputKind::HistoryUndo => "historyUndo",
+            InputKind::HistoryRedo => "historyRedo",
+            InputKind::InsertCompositionText => "insertCompositionText",
+        }
+    }
+}
+
 /// Event-specific payload.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EventDetail {
     /// Plain `Event` (`load`, `DOMContentLoaded`, `resize`, `scroll`,
-    /// `hashchange`, `visibilitychange`, `submit`, `change`, …).
+    /// `hashchange`, `visibilitychange`, `change`, `select`, `reset`,
+    /// `invalid`, …).
     None,
     Mouse(MouseDetail),
     /// `keydown`/`keyup`/`keypress`.
     Key(KeyEvent),
     /// `focus`/`blur`/`focusin`/`focusout`.
-    Focus { related: Option<NodeId> },
-    /// `beforeinput`/`input`: the inserted character, `None` for deletions.
-    Input { data: Option<char> },
+    Focus {
+        related: Option<NodeId>,
+    },
+    /// `beforeinput`/`input` (`InputEvent`): `data` is the inserted
+    /// character for `InsertText`, `None` otherwise (for `InsertFromPaste`
+    /// script reads the text from [`ScriptHost::clipboard_text`]; for
+    /// `InsertCompositionText` and a `None` `InsertText`, from
+    /// [`ScriptHost::event_text`]).
+    Input {
+        kind: InputKind,
+        data: Option<char>,
+    },
+    /// `compositionstart`/`compositionupdate`/`compositionend`
+    /// (`CompositionEvent`; `data` from [`ScriptHost::event_text`]).
+    Composition,
+    /// `submit` (`SubmitEvent.submitter`).
+    Submit {
+        submitter: Option<NodeId>,
+    },
+    /// `copy`/`cut`/`paste` (`ClipboardEvent`; pasted text via
+    /// [`ScriptHost::clipboard_text`]).
+    Clipboard,
+    /// `dragstart`/`drag`/`dragenter`/`dragover`/`dragleave`/`drop`/
+    /// `dragend` (`DragEvent`): the pointer state; the realm keeps the drag
+    /// data store (`DataTransfer`) for the operation. Dispatch returns for
+    /// `dragover` whether the target accepts the drop (canceled with a
+    /// `dropEffect` other than `none`). `dropped`: for `dragend`, a `drop`
+    /// took place (else the operation is `none`). `file_drag`: the number
+    /// of the OS file drag this event belongs to (no source element; its
+    /// store holds [`ScriptHost::drag_files`], `types` = `["Files"]`), 0
+    /// for an in-page drag.
+    Drag {
+        mouse: MouseDetail,
+        dropped: bool,
+        file_drag: u32,
+    },
+    /// `wheel` (`WheelEvent`): the pointer state plus the scroll delta in
+    /// CSS px (`deltaMode` 0).
+    Wheel {
+        mouse: MouseDetail,
+        dx: f32,
+        dy: f32,
+    },
 }
 
 /// A trusted (user-agent generated) event for [`ScriptContext::dispatch_event`].
@@ -146,7 +862,12 @@ pub struct DomEvent {
 impl DomEvent {
     /// A plain event without payload.
     pub const fn simple(event_type: &'static str, bubbles: bool, cancelable: bool) -> DomEvent {
-        DomEvent { event_type, bubbles, cancelable, detail: EventDetail::None }
+        DomEvent {
+            event_type,
+            bubbles,
+            cancelable,
+            detail: EventDetail::None,
+        }
     }
 }
 
@@ -161,6 +882,14 @@ pub trait ScriptContext {
     /// URL); `element` is the `<script>` element (`document.currentScript`),
     /// `None` for synthetic scripts.
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>);
+
+    /// Evaluate `source` in the main realm and return the JSON string of its
+    /// completion value (test automation, `LUMEN_AUTOMATION=1`). Errors are
+    /// the exception message. The default: scripting is unavailable.
+    fn eval_to_string(&mut self, source: &str) -> Result<String, String> {
+        let _ = source;
+        Err("JavaScript is disabled".to_owned())
+    }
 
     /// Run a module script (`<script type=module>`); static imports are
     /// fetched synchronously through the fetcher (`Destination::Script`),
@@ -188,6 +917,67 @@ pub trait ScriptContext {
     /// `requestAnimationFrame` callbacks are registered.
     fn wants_animation_frame(&self) -> bool;
 
+    /// Run an editing command in the focused `contenteditable` host at the
+    /// current selection (`command` is an `InputEvent.inputType` such as
+    /// `insertText`, `deleteContentBackward`, `insertParagraph`,
+    /// `formatBold`, or `selectAll`; `data` its text): fires
+    /// `beforeinput`/`input` and mutates the DOM. `false` when nothing
+    /// applied (no editing host at the selection).
+    fn edit_command(&mut self, command: &str, data: Option<&str>) -> bool {
+        let _ = (command, data);
+        false
+    }
+
+    /// The `insertCompositionText` editing command: the selection (the IME
+    /// composition) becomes `text`, with the caret `cursor` UTF-16 units
+    /// into it before `input` fires. `false` when nothing applied.
+    fn edit_composition(&mut self, text: &str, cursor: u32) -> bool {
+        let _ = (text, cursor);
+        false
+    }
+
+    /// Run the browser's print flow (Ctrl+P, the menu, a `window.print()`
+    /// deferred until `load`) as `window.print()` would, without calling a
+    /// page override of it: `beforeprint`, [`ScriptHost::print`] steps,
+    /// media-query `change` events, `afterprint`. `false` when the realm
+    /// could not run it (the page then prints without events).
+    fn print(&mut self) -> bool {
+        false
+    }
+
+    /// The user changed the page's text selection (anchor and focus
+    /// boundary points, `None` = none): `getSelection()` reflects it and
+    /// `selectionchange` fires.
+    fn set_user_selection(&mut self, selection: Option<(NodeId, u32, NodeId, u32)>) {
+        let _ = selection;
+    }
+
+    /// A layout pass changed box geometry: resize/intersection observers
+    /// check their targets in the next animation frame (sizes also change
+    /// without script, e.g. when a stylesheet or font arrives).
+    fn layout_changed(&mut self) {}
+
+    /// A subresource the page loaded finished: record a
+    /// `PerformanceResourceTiming` entry. The default ignores it.
+    fn resource_timing(&mut self, timing: &ResourceTiming) {
+        let _ = timing;
+    }
+
+    /// The page painted its first frame (`first_paint`) or its first
+    /// contentful frame (`first_contentful`): record the corresponding
+    /// `PerformancePaintTiming` entry (each at most once). The default
+    /// ignores it.
+    fn paint_timing(&mut self, first_paint: bool, first_contentful: bool) {
+        let _ = (first_paint, first_contentful);
+    }
+
+    /// CSS animations/transitions started by the last style update: fire
+    /// their `animation*`/`transition*` events (start now, end after the
+    /// delay and duration).
+    fn motion(&mut self, starts: &[crate::style::MotionStart]) {
+        let _ = starts;
+    }
+
     /// Run the registered animation frame callbacks with
     /// `performance.now()`-style `timestamp_ms`.
     fn run_animation_frame(&mut self, timestamp_ms: f64);
@@ -201,4 +991,114 @@ pub trait ScriptContext {
 
     /// Bytes currently allocated by the JS heap (for budgets and MEMORY.md).
     fn heap_bytes(&self) -> usize;
+
+    /// Phase 3 (PLAN.md §9): whether `value` matches an `<input pattern>`
+    /// (`^(?:pattern)$` compiled with the `v` flag, compiled patterns cached
+    /// ≤ 16). `None` = invalid pattern or unsupported: the constraint is
+    /// ignored. The page asks only when a context already exists (it never
+    /// creates one just for validation).
+    fn pattern_matches(&mut self, pattern: &str, value: &str) -> Option<bool> {
+        let _ = (pattern, value);
+        None
+    }
+
+    /// A `<script type="importmap">` would run now (parser order, or when
+    /// inserted): parse `json` (relative URLs against `base`, the document's
+    /// base URL), validate and merge it into the context's import map;
+    /// errors go to the console. Later module resolution (static and
+    /// dynamic imports) uses the merged map. Default: ignored.
+    fn register_import_map(&mut self, json: &str, base: &Url) {
+        let _ = (json, base);
+    }
+
+    /// Media element `element` became connected (`<video>`, `<audio>`, or a
+    /// `<source>` child of a media element): run the resource-selection
+    /// algorithm when its `networkState` is `EMPTY`. Default: ignored.
+    fn media_inserted(&mut self, element: NodeId) {
+        let _ = element;
+    }
+
+    /// Apply a native-controls action (play/pause, mute, seek) to the media
+    /// element `element`. Default: ignored.
+    fn media_control(&mut self, element: NodeId, action: MediaControl) {
+        let _ = (element, action);
+    }
+
+    /// Deliver a cross-realm `message` event (`json` is the cloned data;
+    /// `frame` is the sending iframe in this realm when it came from a
+    /// child). The default drops it.
+    fn deliver_message(
+        &mut self,
+        json: &str,
+        origin: &str,
+        from_parent: bool,
+        frame: Option<NodeId>,
+    ) {
+        let _ = (json, origin, from_parent, frame);
+    }
+
+    /// `window.opener` exists (the tab was opened by `window.open` from a
+    /// document of `origin`; `None`: it does not).
+    fn set_opener(&mut self, origin: Option<&str>) {
+        let _ = origin;
+    }
+
+    /// A `message` from another window: the opener (`from: None`) or this
+    /// document's popup `from: Some(handle)`.
+    fn deliver_window_message(&mut self, json: &str, origin: &str, from: Option<u32>) {
+        let _ = (json, origin, from);
+    }
+
+    /// This document's popup `handle` was closed (`popup.closed`).
+    fn popup_closed(&mut self, handle: u32) {
+        let _ = handle;
+    }
+
+    /// Deliver a `message` event relayed from the sibling frame `name`
+    /// (`parent.frames[…].postMessage` between frames of one parent); its
+    /// `source` is that sibling's window.
+    fn deliver_sibling_message(&mut self, json: &str, origin: &str, name: &str) {
+        let _ = name;
+        self.deliver_message(json, origin, true, None);
+    }
+
+    /// A factory for realms of same-origin child frames **in this runtime**
+    /// (their objects cross directly, like the spec's same agent cluster)
+    /// that works without borrowing this context (see [`ChildRealms`]).
+    /// `None` when the implementation cannot share realms (the page then
+    /// isolates the frame like a cross-origin one).
+    fn child_realms(&mut self) -> Option<Rc<dyn ChildRealms>> {
+        None
+    }
+
+    /// The realm was created after its document's `load` (a script-free
+    /// document whose realm script asked for later): `document.readyState`
+    /// is `complete`.
+    fn document_complete(&mut self) {}
+
+    /// Downcast hook for implementation-specific access; `None` by default.
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
+
+    /// This realm belongs to an iframe: `window.parent`/`top` are a window
+    /// proxy (origin/same-origin of the parent document). Used for isolated
+    /// (cross-origin) frames, whose parent realm is not reachable.
+    fn set_frame_info(&mut self, origin: &str, same_origin: bool) {
+        let _ = (origin, same_origin);
+    }
+
+    /// The initial browsing-context name (`<iframe name>`): `window.name`.
+    fn set_window_name(&mut self, name: &str) {
+        let _ = name;
+    }
+
+    /// Markup script put into the stand-in document of the `about:blank`
+    /// frame `element` before its realm existed (`document.write` input,
+    /// else the serialized tree if script changed it); the frame's document
+    /// starts from it. `None` if script did not touch it.
+    fn blank_frame_markup(&mut self, element: NodeId) -> Option<String> {
+        let _ = element;
+        None
+    }
 }

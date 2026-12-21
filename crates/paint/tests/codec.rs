@@ -2,6 +2,7 @@
 //! WebP from tiny checked-in fixtures in `tests/fixtures/`.
 
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 use lumen_common::Error;
 use lumen_common::image::{DecodedImage, ImageDecoder};
@@ -99,11 +100,13 @@ fn png_gray_rgb16_and_palette_expand_to_rgba() {
     assert_eq!(indexed.pixels, [0, 0, 255, 255, 0, 0, 0, 0]);
 }
 
+/// An endlessly looping two-frame GIF.
 fn gif(screen: (u16, u16), frame: (u16, u16, u16, u16), indices: &[u8]) -> Vec<u8> {
     let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
     let mut out = Vec::new();
     {
         let mut encoder = gif::Encoder::new(&mut out, screen.0, screen.1, &palette).unwrap();
+        encoder.set_repeat(gif::Repeat::Infinite).unwrap();
         let f = gif::Frame {
             left: frame.0,
             top: frame.1,
@@ -114,7 +117,7 @@ fn gif(screen: (u16, u16), frame: (u16, u16, u16, u16), indices: &[u8]) -> Vec<u
             ..gif::Frame::default()
         };
         encoder.write_frame(&f).unwrap();
-        // A second frame that must be ignored.
+        // A second frame that the looping animation does not show.
         let second = gif::Frame {
             width: frame.2,
             height: frame.3,
@@ -144,6 +147,281 @@ fn gif_frame_is_placed_on_logical_screen() {
     assert_eq!(px(&img, 1, 1), [255, 0, 0, 255]);
     assert_eq!(px(&img, 2, 1), [0, 255, 0, 255]);
     assert_eq!(px(&img, 2, 2), [0, 0, 0, 0]);
+}
+
+/// A GIF played once (no looping extension) plays through and stops on its
+/// last frame: frames composite over the kept ones, transparent pixels show
+/// through, and background disposal clears a frame's area.
+#[test]
+fn gif_played_once_ends_on_its_last_frame() {
+    let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, 3, 1, &palette).unwrap();
+        let frame = |left: u16, width: u16, indices: Vec<u8>, dispose| gif::Frame {
+            left,
+            width,
+            height: 1,
+            transparent: Some(3),
+            dispose,
+            buffer: Cow::Owned(indices),
+            ..gif::Frame::default()
+        };
+        // Red everywhere, kept.
+        encoder
+            .write_frame(&frame(0, 3, vec![0, 0, 0], gif::DisposalMethod::Keep))
+            .unwrap();
+        // Green over the middle, transparent on the right; then cleared.
+        encoder
+            .write_frame(&frame(1, 2, vec![1, 3], gif::DisposalMethod::Background))
+            .unwrap();
+        // Blue on the right only.
+        encoder
+            .write_frame(&frame(2, 1, vec![2], gif::DisposalMethod::Keep))
+            .unwrap();
+    }
+    let img = decode(&out).unwrap();
+    let animation = img.animation.as_ref().expect("a 3-frame GIF animates");
+    assert_eq!(animation.frame_count(), 3);
+    // Delays of 0 are clamped to 100 ms, so one play lasts 300 ms.
+    let t0 = Instant::now();
+    let first = img.frame_at(t0).expect("animated");
+    assert_eq!(first[..4], [255, 0, 0, 255], "starts on the first frame");
+    assert_eq!(&img.pixels[..], &first[..]);
+    let middle = img.frame_at(t0 + Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        &middle[..],
+        [255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255],
+        "green over the kept red"
+    );
+    let last = img.frame_at(t0 + Duration::from_millis(200)).unwrap();
+    assert_eq!(
+        &last[..],
+        [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255],
+        "background disposal cleared the middle before the blue frame"
+    );
+    // A finite animation stops: the last frame stays and no repaint is due.
+    assert_eq!(
+        &img.frame_at(t0 + Duration::from_secs(10)).unwrap()[..],
+        &last[..]
+    );
+    assert_eq!(animation.next_change(t0 + Duration::from_millis(300)), None);
+    assert_eq!(animation.frame_index_at(t0 + Duration::from_secs(10)), 2);
+}
+
+/// A looping GIF advances on its delays, restarts at the end of a play, and
+/// wraps its clock (the shell schedules repaints from `next_change`).
+#[test]
+fn gif_loop_advances_frames_and_wraps() {
+    let img = decode(&gif((2, 2), (0, 0, 2, 2), &[0, 1, 2, 3])).unwrap();
+    let animation = img.animation.as_ref().expect("an endlessly looping GIF");
+    assert_eq!(animation.frame_count(), 2);
+    let t0 = Instant::now();
+    let first = img.frame_at(t0).expect("animated");
+    assert_eq!(&img.pixels[..], &first[..]);
+    // Frame delays of 0 (= 0 ms in the file) are clamped to 100 ms.
+    assert_eq!(animation.frame_index_at(t0 + Duration::from_millis(99)), 0);
+    assert_eq!(animation.frame_index_at(t0 + Duration::from_millis(100)), 1);
+    assert_eq!(
+        animation.next_change(t0),
+        Some(t0 + Duration::from_millis(100))
+    );
+    let second = img.frame_at(t0 + Duration::from_millis(100)).unwrap();
+    assert_eq!(second[..4], [0, 0, 255, 255], "second frame is solid blue");
+    assert_eq!(
+        animation.next_change(t0 + Duration::from_millis(100)),
+        Some(t0 + Duration::from_millis(200))
+    );
+    // The next play starts from the first frame, not a leftover canvas.
+    let wrapped = img.frame_at(t0 + Duration::from_millis(200)).unwrap();
+    assert_eq!(&wrapped[..], &first[..]);
+    assert_eq!(
+        animation.next_change(t0 + Duration::from_millis(200)),
+        Some(t0 + Duration::from_millis(300))
+    );
+}
+
+/// `DisposalMethod::Previous` restores the canvas the frame was painted over.
+#[test]
+fn gif_previous_disposal_restores_the_canvas() {
+    let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, 3, 1, &palette).unwrap();
+        let frame = |left: u16, indices: Vec<u8>, dispose| gif::Frame {
+            left,
+            width: 1,
+            height: 1,
+            transparent: Some(3),
+            dispose,
+            buffer: Cow::Owned(indices),
+            ..gif::Frame::default()
+        };
+        encoder
+            .write_frame(&gif::Frame {
+                width: 3,
+                height: 1,
+                buffer: Cow::Borrowed(&[0, 0, 0]),
+                ..gif::Frame::default()
+            })
+            .unwrap();
+        encoder
+            .write_frame(&frame(0, vec![1], gif::DisposalMethod::Previous))
+            .unwrap();
+        encoder
+            .write_frame(&gif::Frame {
+                left: 1,
+                width: 1,
+                height: 1,
+                transparent: Some(3),
+                buffer: Cow::Borrowed(&[2]),
+                ..gif::Frame::default()
+            })
+            .unwrap();
+    }
+    let img = decode(&out).unwrap();
+    let t0 = Instant::now();
+    let _ = img.frame_at(t0).unwrap();
+    let over = img.frame_at(t0 + Duration::from_millis(100)).unwrap();
+    assert_eq!(over[..4], [0, 255, 0, 255], "green covers red");
+    let restored = img.frame_at(t0 + Duration::from_millis(200)).unwrap();
+    assert_eq!(
+        &restored[..],
+        [255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255],
+        "the green pixel was restored before the blue frame was painted"
+    );
+}
+
+/// An animation that would exceed the per-image budget falls back to the
+/// settled still: a finite GIF shows its final frame, as before playback.
+#[test]
+fn gif_animation_above_budget_falls_back_to_the_settled_frame() {
+    let palette = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, 1000, 1000, &palette).unwrap();
+        for index in 0..3u8 {
+            let frame = gif::Frame {
+                width: 1000,
+                height: 1000,
+                buffer: Cow::Owned(vec![index; 1000 * 1000]),
+                ..gif::Frame::default()
+            };
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    let img = decode(&out).unwrap();
+    assert!(
+        img.animation.is_none(),
+        "3 full 1000x1000 frames exceed the 16 MiB animation budget"
+    );
+    assert_eq!((img.width, img.height), (1000, 1000));
+    // Played once: the settled frame is the last one (blue), not the first.
+    assert_eq!(px(&img, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(px(&img, 999, 999), [0, 0, 255, 255]);
+}
+
+/// A RIFF chunk (fourcc, little-endian size, padded payload).
+fn webp_chunk(fourcc: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + data.len() + 1);
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+/// An animated WebP: solid-colour RGBA frames with `(color, delay ms)` each,
+/// assembled from the lossless encoder's VP8L payloads.
+fn animated_webp(width: u16, height: u16, frames: &[([u8; 4], u16)]) -> Vec<u8> {
+    let mut chunks = Vec::new();
+    for (color, delay) in frames {
+        let pixels: Vec<u8> = color
+            .iter()
+            .copied()
+            .cycle()
+            .take(width as usize * height as usize * 4)
+            .collect();
+        let mut still = Vec::new();
+        image_webp::WebPEncoder::new(&mut still)
+            .encode(
+                &pixels,
+                u32::from(width),
+                u32::from(height),
+                image_webp::ColorType::Rgba8,
+            )
+            .unwrap();
+        let payload_len = u32::from_le_bytes(still[16..20].try_into().unwrap()) as usize;
+        let payload = &still[20..20 + payload_len];
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0u32.to_le_bytes()[..3]); // frame x / 2
+        frame.extend_from_slice(&0u32.to_le_bytes()[..3]); // frame y / 2
+        frame.extend_from_slice(&(u32::from(width) - 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(&(u32::from(height) - 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(&(u32::from(*delay)).to_le_bytes()[..3]);
+        frame.push(0); // alpha-blend, no disposal
+        frame.extend_from_slice(&webp_chunk(b"VP8L", payload));
+        chunks.extend_from_slice(&webp_chunk(b"ANMF", &frame));
+    }
+    let mut vp8x = vec![0b0001_0010, 0, 0, 0]; // alpha + animation
+    vp8x.extend_from_slice(&(u32::from(width) - 1).to_le_bytes()[..3]);
+    vp8x.extend_from_slice(&(u32::from(height) - 1).to_le_bytes()[..3]);
+    let mut anim = vec![0u8; 4]; // background colour
+    anim.extend_from_slice(&0u16.to_le_bytes()); // loop forever
+    let mut body = Vec::new();
+    body.extend_from_slice(b"WEBP");
+    body.extend_from_slice(&webp_chunk(b"VP8X", &vp8x));
+    body.extend_from_slice(&webp_chunk(b"ANIM", &anim));
+    body.extend_from_slice(&chunks);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Animated WebP frames play on their (composited) delays and loop.
+#[test]
+fn webp_animation_plays_frames() {
+    let bytes = animated_webp(2, 2, &[([255, 0, 0, 255], 100), ([0, 0, 255, 255], 50)]);
+    let img = decode(&bytes).unwrap();
+    let animation = img.animation.as_ref().expect("an animated WebP");
+    assert_eq!(animation.frame_count(), 2);
+    let t0 = Instant::now();
+    let first = img.frame_at(t0).expect("animated");
+    assert_px_close(first[..4].try_into().unwrap(), [255, 0, 0, 255], 1);
+    let second = img.frame_at(t0 + Duration::from_millis(100)).unwrap();
+    assert_px_close(second[..4].try_into().unwrap(), [0, 0, 255, 255], 1);
+    assert_eq!(
+        animation.next_change(t0 + Duration::from_millis(100)),
+        Some(t0 + Duration::from_millis(150))
+    );
+    let wrapped = img.frame_at(t0 + Duration::from_millis(150)).unwrap();
+    assert_px_close(wrapped[..4].try_into().unwrap(), [255, 0, 0, 255], 1);
+}
+
+/// An animated WebP above the animation budget falls back to the still
+/// first frame (the decoder is reset and read as a single image).
+#[test]
+fn webp_animation_above_budget_falls_back_to_the_still_frame() {
+    let bytes = animated_webp(
+        1000,
+        1000,
+        &[
+            ([255, 0, 0, 255], 100),
+            ([0, 0, 255, 255], 100),
+            ([0, 255, 0, 255], 100),
+        ],
+    );
+    let img = decode(&bytes).unwrap();
+    assert!(
+        img.animation.is_none(),
+        "3 full 1000x1000 frames exceed 16 MiB"
+    );
+    assert_eq!((img.width, img.height), (1000, 1000));
+    assert_px_close(px(&img, 0, 0), [255, 0, 0, 255], 1);
 }
 
 #[test]
@@ -259,4 +537,150 @@ fn huge_webp_header_is_too_large() {
 #[test]
 fn limit_is_32_megapixels() {
     assert_eq!(MAX_IMAGE_PIXELS, 32 * 1024 * 1024);
+}
+
+/// `img` (a vector image) rendered at `w × h`, as the rasterizer does.
+fn render(img: &DecodedImage, w: u32, h: u32) -> DecodedImage {
+    let vector = img.vector.as_ref().expect("SVG decodes to a vector image");
+    DecodedImage::raster(w, h, vector.render(w, h).expect("renders"))
+}
+
+#[test]
+fn svg_keeps_intrinsic_size_and_renders_at_any_size() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+        <rect width="10" height="10" fill="#f00"/>
+        <rect x="10" width="10" height="10" fill="#00f" fill-opacity="0.5"/>
+    </svg>"##;
+    let img = decode(svg).unwrap();
+    assert_eq!((img.width, img.height), (20, 10));
+    assert!(img.pixels.is_empty(), "no bitmap until painted");
+    assert_eq!(img.byte_size(), svg.len());
+    let at_size = render(&img, 20, 10);
+    assert_eq!(px(&at_size, 5, 5), [255, 0, 0, 255]);
+    // Premultiplied like every other decoded image.
+    assert_px_close(px(&at_size, 15, 5), [0, 0, 128, 128], 1);
+    // Twice the size (e.g. a 2× display): still crisp halves.
+    let double = render(&img, 40, 20);
+    assert_eq!(px(&double, 19, 10), [255, 0, 0, 255]);
+    assert_px_close(px(&double, 20, 10), [0, 0, 128, 128], 1);
+}
+
+/// An `<image>` with a `data:` raster (neal.fun's card art is a WebP
+/// inside an SVG) is drawn, not left blank.
+#[test]
+fn svg_embedded_raster_image_renders() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 20 20">
+        <image width="20" height="20" preserveAspectRatio="none" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP8zwACTGCSAQANHQEDgslx/wAAAABJRU5ErkJggg=="/>
+    </svg>"##;
+    let img = render(&decode(svg).unwrap(), 20, 20);
+    let [r, g, b, a] = px(&img, 10, 10);
+    assert!(
+        a == 255 && r > 200 && g < 50 && b < 50,
+        "{:?}",
+        [r, g, b, a]
+    );
+}
+
+/// A Codex icon as Wikipedia ships it (XML prolog, viewBox, one path) is
+/// sniffed without a content type; its alpha is the mask shape.
+#[test]
+fn svg_icon_with_prolog_and_viewbox_is_sniffed() {
+    let svg = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+        <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\" fill=\"#000\">\
+        <path d=\"M0 0h10v20H0z\"/></svg>";
+    let img = decode(svg.as_bytes()).unwrap();
+    assert_eq!((img.width, img.height), (20, 20));
+    let img = render(&img, 20, 20);
+    assert_eq!(px(&img, 2, 10)[3], 255, "inside the path");
+    assert_eq!(px(&img, 17, 10)[3], 0, "outside the path");
+    // Without `width`/`height`/`viewBox`: the 100×100 default.
+    let img = ImageCodec::new()
+        .decode(
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+            Some("image/svg+xml; charset=utf-8"),
+        )
+        .unwrap();
+    assert_eq!((img.width, img.height), (100, 100));
+}
+
+/// A huge intrinsic size costs nothing at decode time (Wikipedia's 595×945
+/// lock icon is drawn at 10×16); renders beyond the budget are refused.
+#[test]
+fn huge_svg_costs_nothing_until_drawn() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="50000">
+        <rect width="100%" height="100%" fill="#0f0"/></svg>"##;
+    let img = decode(svg).unwrap();
+    assert_eq!((img.width, img.height), (100_000, 50_000));
+    assert!(img.byte_size() < 1024);
+    let small = render(&img, 10, 5);
+    assert_eq!(px(&small, 9, 4), [0, 255, 0, 255]);
+    let vector = img.vector.as_ref().unwrap();
+    assert!(
+        vector.render(4096, 2048).is_none(),
+        "8 Mpx > MAX_SVG_PIXELS"
+    );
+}
+
+#[test]
+fn broken_or_non_svg_markup_is_a_decode_error() {
+    assert_decode_error(
+        b"<svg xmlns='http://www.w3.org/2000/svg'><rect",
+        "truncated SVG",
+    );
+    assert!(matches!(
+        ImageCodec::new().decode(b"<svg", Some("image/svg+xml")),
+        Err(Error::Decode(_))
+    ));
+    assert!(matches!(
+        decode(b"<!DOCTYPE html><html><body>not an image</body></html>"),
+        Err(Error::Decode(_))
+    ));
+}
+
+/// An SVG with only a `viewBox` has a ratio, not a natural size; `width`
+/// (or `height`) in absolute units gives one, a percentage does not.
+#[test]
+fn svg_natural_size_needs_absolute_width_or_height() {
+    let svg = |attrs: &str| {
+        decode(
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150" {attrs}><rect width="10" height="10"/></svg>"#)
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let bare = svg("");
+    assert!(!bare.natural_size);
+    assert_eq!((bare.width, bare.height), (300, 150), "the ratio");
+    assert!(svg(r#"width="40""#).natural_size);
+    assert!(!svg(r#"width="100%" height="100%""#).natural_size);
+}
+
+/// Hit testing inside an SVG follows the painted geometry: the topmost
+/// shape under the point (fill by winding rule, stroke by its width), in
+/// the viewport mapping `render` uses, with the ids of its groups.
+#[test]
+fn svg_hit_test_finds_the_topmost_painted_shape() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">
+        <rect id="back" width="20" height="10" fill="#eee"/>
+        <g id="grp"><circle id="dot" cx="5" cy="5" r="3" fill="#f00"/></g>
+        <path id="line" d="M12 1 L18 9" fill="none" stroke="#000" stroke-width="2"/>
+        <path id="ring" d="M0 0h4v4H0z M1 1h2v2H1z" fill-rule="evenodd" fill="#0f0"/>
+        <rect id="ghost" x="15" width="5" height="5" fill="none"/>
+    </svg>"##;
+    let img = decode(svg).unwrap();
+    let v = img.vector.as_ref().unwrap();
+    // Drawn at 40×20: twice the viewBox.
+    let hit = |x: f32, y: f32| v.hit_test(40.0, 20.0, x, y);
+    assert_eq!(hit(10.0, 10.0)[..2], ["dot", "grp"]);
+    // Next to the circle: the background rect.
+    assert_eq!(hit(16.0, 2.0)[0], "back");
+    // On the stroked line (no fill), and just off it.
+    assert_eq!(hit(30.0, 10.0)[0], "line");
+    assert_eq!(hit(34.0, 4.0)[0], "back");
+    // The even-odd hole shows the background.
+    assert_eq!(hit(1.0, 1.0)[0], "ring");
+    assert_eq!(hit(4.0, 4.0)[0], "back");
+    // Unpainted shapes are not hit; outside the drawing nothing is.
+    assert_eq!(hit(36.0, 2.0)[0], "back");
+    assert!(hit(50.0, 50.0).is_empty());
 }

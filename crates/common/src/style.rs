@@ -17,7 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dom::{ChangeLog, Document, NodeId};
-use crate::geom::{Edges, Size};
+use crate::geom::{Affine, AxisTransform, Edges, Rect, Size};
 use crate::text::TextSystem;
 use crate::{Error, Result, Url};
 
@@ -82,8 +82,36 @@ pub enum Display {
 impl Display {
     /// Participates in an inline formatting context as an inline-level box.
     pub fn is_inline_level(self) -> bool {
-        matches!(self, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable)
+        matches!(
+            self,
+            Display::Inline
+                | Display::InlineBlock
+                | Display::InlineFlex
+                | Display::InlineGrid
+                | Display::InlineTable
+        )
     }
+}
+
+/// `container-type`: which axes of a query container are size-contained and
+/// queryable (CSS Containment §3.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContainerType {
+    #[default]
+    Normal,
+    /// `inline-size`: the container answers inline-size queries; its block
+    /// size still depends on content.
+    InlineSize,
+    /// `size`: both axes are size-contained.
+    Size,
+}
+
+/// A query container's used **content-box** size in CSS px, as measured by
+/// layout for `@container` conditions.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContainerSize {
+    pub width: f32,
+    pub height: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -123,11 +151,81 @@ pub enum Overflow {
     Auto,
 }
 
+/// `overscroll-behavior-x/y` (CSS Overscroll Behavior 1): what a scroll
+/// container does with the scroll it cannot use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverscrollBehavior {
+    /// Chain to ancestors / pull-to-refresh.
+    #[default]
+    Auto,
+    /// Stop chaining: the ancestor does not scroll.
+    Contain,
+    /// Like `contain`, and additionally never bounce/refresh.
+    None,
+}
+
+impl OverscrollBehavior {
+    /// Whether scroll chaining stops at this container.
+    pub fn stops_chaining(self) -> bool {
+        self != OverscrollBehavior::Auto
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BoxSizing {
     #[default]
     ContentBox,
     BorderBox,
+}
+
+/// One edge of `border-image-slice`/`-width`/`-outset`: `auto` (width
+/// only), a number (image px for slices; a multiple of the border width
+/// otherwise) or a length/percentage (percentages of the image size for
+/// slices, of the border image area for widths).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BorderImageLength {
+    Auto,
+    Number(f32),
+    Length(LengthPercentage),
+}
+
+/// `border-image-source`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BorderImageSource {
+    Url(Url),
+    Gradient(Gradient),
+}
+
+/// Computed `border-image-*` (`border-image-repeat` is always `stretch`).
+/// Edges are top, right, bottom, left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderImage {
+    pub source: Option<BorderImageSource>,
+    pub slice: [BorderImageLength; 4],
+    /// `fill`: the middle part paints over the background.
+    pub fill: bool,
+    pub width: [BorderImageLength; 4],
+    pub outset: [BorderImageLength; 4],
+}
+
+impl BorderImage {
+    pub const INITIAL: BorderImage = BorderImage {
+        source: None,
+        slice: [BorderImageLength::Length(LengthPercentage::Percent(1.0)); 4],
+        fill: false,
+        width: [BorderImageLength::Number(1.0); 4],
+        outset: [BorderImageLength::Number(0.0); 4],
+    };
+}
+
+/// `scrollbar-width`. `thin` draws the same bars as `auto` here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollbarWidth {
+    #[default]
+    Auto,
+    Thin,
+    /// No scrollbars (the box still scrolls).
+    None,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -161,11 +259,18 @@ pub struct CalcLength {
 impl CalcLength {
     /// `px + percent × basis`, unclamped.
     pub const fn linear(px: f32, percent: f32) -> CalcLength {
-        CalcLength { px, percent, min_px: f32::NEG_INFINITY, max_px: f32::INFINITY }
+        CalcLength {
+            px,
+            percent,
+            min_px: f32::NEG_INFINITY,
+            max_px: f32::INFINITY,
+        }
     }
 
     pub fn resolve(self, basis: f32) -> f32 {
-        (self.px + self.percent * basis).max(self.min_px).min(self.max_px)
+        (self.px + self.percent * basis)
+            .max(self.min_px)
+            .min(self.max_px)
     }
 }
 
@@ -178,6 +283,12 @@ pub enum LengthPercentageAuto {
     Px(f32),
     Percent(f32),
     Calc(CalcLength),
+    /// `min-content`, `max-content` and `fit-content` sizes (CSS Sizing):
+    /// resolved by layout from the box's content, so not statically
+    /// resolvable. Only `width`, `height`, `min-*` and `max-*` produce them.
+    MinContent,
+    MaxContent,
+    FitContent,
 }
 
 impl LengthPercentageAuto {
@@ -186,7 +297,10 @@ impl LengthPercentageAuto {
     /// Resolve against `basis` (the containing block size); `Auto` → `None`.
     pub fn resolve(self, basis: f32) -> Option<f32> {
         match self {
-            LengthPercentageAuto::Auto => None,
+            LengthPercentageAuto::Auto
+            | LengthPercentageAuto::MinContent
+            | LengthPercentageAuto::MaxContent
+            | LengthPercentageAuto::FitContent => None,
             LengthPercentageAuto::Px(v) => Some(v),
             LengthPercentageAuto::Percent(p) => Some(p * basis),
             LengthPercentageAuto::Calc(c) => Some(c.resolve(basis)),
@@ -195,6 +309,16 @@ impl LengthPercentageAuto {
 
     pub fn is_auto(self) -> bool {
         matches!(self, LengthPercentageAuto::Auto)
+    }
+
+    /// `min-content` / `max-content` / `fit-content` (an intrinsic size).
+    pub fn is_intrinsic(self) -> bool {
+        matches!(
+            self,
+            LengthPercentageAuto::MinContent
+                | LengthPercentageAuto::MaxContent
+                | LengthPercentageAuto::FitContent
+        )
     }
 }
 
@@ -233,17 +357,109 @@ pub struct CornerRadius {
 }
 
 impl CornerRadius {
-    pub const ZERO: CornerRadius = CornerRadius { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO };
+    pub const ZERO: CornerRadius = CornerRadius {
+        x: LengthPercentage::ZERO,
+        y: LengthPercentage::ZERO,
+    };
 
     /// A circular radius of `px`.
     pub const fn px(px: f32) -> CornerRadius {
-        CornerRadius { x: LengthPercentage::Px(px), y: LengthPercentage::Px(px) }
+        CornerRadius {
+            x: LengthPercentage::Px(px),
+            y: LengthPercentage::Px(px),
+        }
     }
 
     /// Used radii in px for a border box of `size` (before the CSS
     /// overlapping-curves reduction, which the painter applies).
     pub fn resolve(self, size: Size) -> Size {
-        Size::new(self.x.resolve(size.width).max(0.0), self.y.resolve(size.height).max(0.0))
+        Size::new(
+            self.x.resolve(size.width).max(0.0),
+            self.y.resolve(size.height).max(0.0),
+        )
+    }
+}
+
+/// Computed `transform`, axis-aligned subset: its `translate()`/
+/// `translateX()`/`translateY()` and `scale()`/`scaleX()`/`scaleY()`
+/// functions composed in order into one scale followed by one translation
+/// (percentages of the element's own border box: `x` of its width, `y` of
+/// its height). Lists with any other function (`rotate`, `skew*`,
+/// `matrix*`, 3D functions) or a negative scale compute to `none`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    /// Non-negative.
+    pub scale_x: f32,
+    /// Non-negative.
+    pub scale_y: f32,
+    pub translate_x: LengthPercentage,
+    pub translate_y: LengthPercentage,
+}
+
+impl Transform {
+    /// The transform of an element with border box `rect` (document px)
+    /// and `transform-origin` `origin`, as a map of document positions:
+    /// `p ↦ origin + translate + scale · (p − origin)`.
+    pub fn resolve(&self, origin: TransformOrigin, rect: &crate::geom::Rect) -> AxisTransform {
+        let ox = rect.x + origin.x.resolve(rect.width);
+        let oy = rect.y + origin.y.resolve(rect.height);
+        AxisTransform {
+            scale_x: self.scale_x,
+            scale_y: self.scale_y,
+            offset_x: ox + self.translate_x.resolve(rect.width) - self.scale_x * ox,
+            offset_y: oy + self.translate_y.resolve(rect.height) - self.scale_y * oy,
+        }
+    }
+}
+
+/// One function of a `transform` list that rotates or skews (see
+/// [`ComputedStyle::transform_matrix`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformOp {
+    Translate(LengthPercentage, LengthPercentage),
+    Scale(f32, f32),
+    /// The linear part `(a, b, c, d)` of a rotation, skew or `matrix()`.
+    Linear([f32; 4]),
+}
+
+/// The full 2D map of a `transform` list `ops` of an element with border
+/// box `rect` (document px) about `origin`.
+pub fn transform_affine(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Affine {
+    let ox = rect.x + origin.x.resolve(rect.width);
+    let oy = rect.y + origin.y.resolve(rect.height);
+    let mut m = Affine::translate(ox, oy);
+    for op in ops {
+        let step = match op {
+            TransformOp::Translate(x, y) => {
+                Affine::translate(x.resolve(rect.width), y.resolve(rect.height))
+            }
+            TransformOp::Scale(a, d) => Affine([*a, 0.0, 0.0, *d, 0.0, 0.0]),
+            TransformOp::Linear([a, b, c, d]) => Affine([*a, *b, *c, *d, 0.0, 0.0]),
+        };
+        m = m.after(&step);
+    }
+    m.after(&Affine::translate(-ox, -oy))
+}
+
+/// Computed `transform-origin` against the border box (the z component
+/// is ignored).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformOrigin {
+    pub x: LengthPercentage,
+    pub y: LengthPercentage,
+}
+
+impl TransformOrigin {
+    /// The initial value, `50% 50%`.
+    pub const CENTER: TransformOrigin = TransformOrigin {
+        x: LengthPercentage::Percent(0.5),
+        y: LengthPercentage::Percent(0.5),
+    };
+}
+
+impl Default for TransformOrigin {
+    fn default() -> Self {
+        TransformOrigin::CENTER
     }
 }
 
@@ -301,7 +517,8 @@ pub enum FontStyle {
 /// `line-height`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum LineHeight {
-    /// UA-defined; Lumen uses 1.2 × font-size.
+    /// UA-defined: the primary font's ascent + descent + line gap
+    /// ([`ComputedStyle::line_height_with`]).
     #[default]
     Normal,
     /// Unitless multiplier of font-size (inherited as the number).
@@ -330,6 +547,31 @@ pub enum TextAlign {
     Right,
     Center,
     Justify,
+    /// `-webkit-left` (`<div align=left>`): aligns inline content like `left`
+    /// and also block-level children narrower than the container.
+    WebkitLeft,
+    /// `-webkit-right` (`<div align=right>`).
+    WebkitRight,
+    /// `-webkit-center` (`<center>`, `align=center`): centers inline content
+    /// and block-level children (tables included) narrower than the container.
+    WebkitCenter,
+}
+
+impl TextAlign {
+    /// The CSS keyword (computed value serialization).
+    pub fn as_css(self) -> &'static str {
+        match self {
+            TextAlign::Start => "start",
+            TextAlign::End => "end",
+            TextAlign::Left => "left",
+            TextAlign::Right => "right",
+            TextAlign::Center => "center",
+            TextAlign::Justify => "justify",
+            TextAlign::WebkitLeft => "-webkit-left",
+            TextAlign::WebkitRight => "-webkit-right",
+            TextAlign::WebkitCenter => "-webkit-center",
+        }
+    }
 }
 
 /// `text-decoration-line` flags.
@@ -341,7 +583,11 @@ pub struct TextDecorationLine {
 }
 
 impl TextDecorationLine {
-    pub const NONE: TextDecorationLine = TextDecorationLine { underline: false, overline: false, line_through: false };
+    pub const NONE: TextDecorationLine = TextDecorationLine {
+        underline: false,
+        overline: false,
+        line_through: false,
+    };
 
     pub fn is_none(self) -> bool {
         self == TextDecorationLine::NONE
@@ -355,6 +601,528 @@ pub enum TextTransform {
     Uppercase,
     Lowercase,
     Capitalize,
+}
+
+/// A CSS `<easing-function>` (`animation-timing-function`,
+/// `transition-timing-function`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum TimingFunction {
+    /// `ease` (the initial value).
+    #[default]
+    Ease,
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    /// `steps(1, jump-start)`.
+    StepStart,
+    /// `steps(1, jump-end)`.
+    StepEnd,
+    CubicBezier(f32, f32, f32, f32),
+    /// `steps(n, position)`.
+    Steps(u32, StepPosition),
+}
+
+/// Where a `steps()` easing jumps relative to each step interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepPosition {
+    JumpStart,
+    #[default]
+    JumpEnd,
+    JumpNone,
+    JumpBoth,
+}
+
+impl TimingFunction {
+    /// The eased progress for a linear progress `t` in `0..=1`.
+    pub fn eval(self, t: f32) -> f32 {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match self {
+            TimingFunction::Linear => t,
+            TimingFunction::Ease => cubic_bezier(0.25, 0.1, 0.25, 1.0, t),
+            TimingFunction::EaseIn => cubic_bezier(0.42, 0.0, 1.0, 1.0, t),
+            TimingFunction::EaseOut => cubic_bezier(0.0, 0.0, 0.58, 1.0, t),
+            TimingFunction::EaseInOut => cubic_bezier(0.42, 0.0, 0.58, 1.0, t),
+            TimingFunction::CubicBezier(a, b, c, d) => cubic_bezier(a, b, c, d, t),
+            TimingFunction::StepStart => steps(1, StepPosition::JumpStart, t),
+            TimingFunction::StepEnd => steps(1, StepPosition::JumpEnd, t),
+            TimingFunction::Steps(n, pos) => steps(n, pos, t),
+        }
+    }
+
+    /// A normalized CSS text form: `ease`, `cubic-bezier(…)`,
+    /// `steps(…)`. Parse errors → `None`.
+    pub fn from_css(text: &str) -> Option<TimingFunction> {
+        let text = text.trim();
+        match text {
+            "linear" => return Some(TimingFunction::Linear),
+            "ease" => return Some(TimingFunction::Ease),
+            "ease-in" => return Some(TimingFunction::EaseIn),
+            "ease-out" => return Some(TimingFunction::EaseOut),
+            "ease-in-out" => return Some(TimingFunction::EaseInOut),
+            "step-start" => return Some(TimingFunction::StepStart),
+            "step-end" => return Some(TimingFunction::StepEnd),
+            _ => {}
+        }
+        let (name, args) = text.split_once('(')?;
+        let args = args.strip_suffix(')')?.trim();
+        let nums: Vec<&str> = args.split(',').map(str::trim).collect();
+        match name.trim() {
+            "cubic-bezier" if nums.len() == 4 => {
+                let v: Vec<f32> = nums
+                    .iter()
+                    .filter_map(|n| n.parse::<f32>().ok().filter(|v| v.is_finite()))
+                    .collect();
+                (v.len() == 4).then(|| TimingFunction::CubicBezier(v[0], v[1], v[2], v[3]))
+            }
+            "steps" if !nums.is_empty() => {
+                let n: u32 = nums[0].parse().ok().filter(|&n| n > 0)?;
+                let pos = match nums.get(1).copied().unwrap_or("jump-end") {
+                    "start" | "jump-start" => StepPosition::JumpStart,
+                    "end" | "jump-end" => StepPosition::JumpEnd,
+                    "jump-none" => StepPosition::JumpNone,
+                    "jump-both" => StepPosition::JumpBoth,
+                    _ => return None,
+                };
+                Some(TimingFunction::Steps(n, pos))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `steps()` output for a linear progress `t`.
+fn steps(n: u32, pos: StepPosition, t: f32) -> f32 {
+    let n = n.max(1);
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let k = (t * n as f32).floor();
+    let (num, den) = match pos {
+        StepPosition::JumpStart => (k + 1.0, n as f32),
+        StepPosition::JumpEnd => (k, n as f32),
+        StepPosition::JumpNone if n > 1 => (k, (n - 1) as f32),
+        StepPosition::JumpNone => (0.0, 1.0),
+        StepPosition::JumpBoth => (k + 1.0, (n + 1) as f32),
+    };
+    (num / den).clamp(0.0, 1.0)
+}
+
+/// Cubic Bézier easing with control points `(x1, y1)` and `(x2, y2)`:
+/// solve for the parameter whose x is `t`, then return its y.
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let bez = |p: f32, q: f32, s: f32| {
+        let u = 1.0 - s;
+        3.0 * u * u * s * p + 3.0 * u * s * s * q + s * s * s
+    };
+    // Find s with bez(x1, x2, s) == t (the x curve is monotonic).
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let mut s = t;
+    for _ in 0..12 {
+        let x = bez(x1, x2, s);
+        if (x - t).abs() < 1e-5 {
+            break;
+        }
+        if x < t {
+            lo = s;
+        } else {
+            hi = s;
+        }
+        s = (lo + hi) * 0.5;
+    }
+    bez(y1, y2, s).clamp(0.0, 1.0)
+}
+
+/// `animation-direction`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimationDirection {
+    #[default]
+    Normal,
+    Reverse,
+    Alternate,
+    AlternateReverse,
+}
+
+impl AnimationDirection {
+    pub fn from_css(text: &str) -> Option<AnimationDirection> {
+        Some(match text {
+            "normal" => AnimationDirection::Normal,
+            "reverse" => AnimationDirection::Reverse,
+            "alternate" => AnimationDirection::Alternate,
+            "alternate-reverse" => AnimationDirection::AlternateReverse,
+            _ => return None,
+        })
+    }
+}
+
+/// `animation-fill-mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimationFillMode {
+    #[default]
+    None,
+    Forwards,
+    Backwards,
+    Both,
+}
+
+impl AnimationFillMode {
+    pub fn from_css(text: &str) -> Option<AnimationFillMode> {
+        Some(match text {
+            "none" => AnimationFillMode::None,
+            "forwards" => AnimationFillMode::Forwards,
+            "backwards" => AnimationFillMode::Backwards,
+            "both" => AnimationFillMode::Both,
+            _ => return None,
+        })
+    }
+
+    /// Applies before the active interval.
+    pub fn backwards(self) -> bool {
+        matches!(self, AnimationFillMode::Backwards | AnimationFillMode::Both)
+    }
+
+    /// Applies after the active interval.
+    pub fn forwards(self) -> bool {
+        matches!(self, AnimationFillMode::Forwards | AnimationFillMode::Both)
+    }
+}
+
+/// One running CSS animation of an element.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationRun {
+    pub name: Arc<str>,
+    /// Seconds.
+    pub duration: f32,
+    pub delay: f32,
+    /// `f32::INFINITY` for `infinite`.
+    pub iterations: f32,
+    pub direction: AnimationDirection,
+    pub fill: AnimationFillMode,
+    pub timing: TimingFunction,
+}
+
+/// One `transition` item (`property` lowercase; `all` for every property).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionItem {
+    pub property: Arc<str>,
+    /// Seconds.
+    pub duration: f32,
+    pub delay: f32,
+    pub timing: TimingFunction,
+}
+
+/// An animation or transition that started on `node` during a style
+/// update: the page turns it into `animation*`/`transition*` events.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MotionStart {
+    pub node: NodeId,
+    /// `animationName`, or `propertyName` of a transition.
+    pub name: Arc<str>,
+    pub transition: bool,
+    /// Seconds.
+    pub delay: f32,
+    pub duration: f32,
+    /// Iterations (`f32::INFINITY`: never ends); 1 for transitions.
+    pub iterations: f32,
+}
+
+/// `circle()`/`ellipse()` radius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeRadius {
+    Length(LengthPercentage),
+    ClosestSide,
+    FarthestSide,
+}
+
+/// A `clip-path` basic shape; lengths resolve against the border box.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipPath {
+    /// `inset()`: edges in from each side, circular `round` radii (tl, tr,
+    /// br, bl).
+    Inset {
+        insets: [LengthPercentage; 4],
+        radii: [LengthPercentage; 4],
+    },
+    Circle {
+        r: ShapeRadius,
+        x: LengthPercentage,
+        y: LengthPercentage,
+    },
+    Ellipse {
+        rx: ShapeRadius,
+        ry: ShapeRadius,
+        x: LengthPercentage,
+        y: LengthPercentage,
+    },
+    Polygon(Arc<[(LengthPercentage, LengthPercentage)]>),
+    /// `path()`: the outline flattened to px from the border box's
+    /// top-left corner, subpaths joined by bridges that are retraced (they
+    /// cancel under either fill rule); `d` is the path data as written.
+    Path {
+        d: Arc<str>,
+        points: Arc<[(f32, f32)]>,
+    },
+}
+
+/// A [`ClipPath`] laid over a box.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipShape {
+    /// A (rounded) rectangle; an ellipse is a rectangle with half-size radii.
+    Rounded(Rect, crate::display::CornerRadii),
+    Polygon(Vec<crate::geom::Point>),
+}
+
+impl ClipPath {
+    /// The shape over border box `b`.
+    pub fn resolve(&self, b: Rect) -> ClipShape {
+        let (w, h) = (b.width, b.height);
+        let side = |r: ShapeRadius, cx: f32, cy: f32, horizontal: Option<bool>| -> f32 {
+            let dx = [cx, w - cx];
+            let dy = [cy, h - cy];
+            let (near, far) = match horizontal {
+                Some(true) => (dx[0].min(dx[1]), dx[0].max(dx[1])),
+                Some(false) => (dy[0].min(dy[1]), dy[0].max(dy[1])),
+                None => (
+                    dx[0].min(dx[1]).min(dy[0]).min(dy[1]),
+                    dx[0].max(dx[1]).max(dy[0]).max(dy[1]),
+                ),
+            };
+            match r {
+                ShapeRadius::ClosestSide => near,
+                ShapeRadius::FarthestSide => far,
+                ShapeRadius::Length(l) => l.resolve(match horizontal {
+                    Some(true) => w,
+                    Some(false) => h,
+                    None => (w * w + h * h).sqrt() / std::f32::consts::SQRT_2,
+                }),
+            }
+            .max(0.0)
+        };
+        let ellipse = |cx: f32, cy: f32, rx: f32, ry: f32| {
+            ClipShape::Rounded(
+                Rect::new(b.x + cx - rx, b.y + cy - ry, 2.0 * rx, 2.0 * ry),
+                crate::display::CornerRadii([crate::geom::Size::new(rx, ry); 4]),
+            )
+        };
+        match self {
+            ClipPath::Inset { insets, radii } => {
+                let [t, r, bo, l] = [
+                    insets[0].resolve(h),
+                    insets[1].resolve(w),
+                    insets[2].resolve(h),
+                    insets[3].resolve(w),
+                ];
+                let rect = Rect::new(
+                    b.x + l,
+                    b.y + t,
+                    (w - l - r).max(0.0),
+                    (h - t - bo).max(0.0),
+                );
+                let rad = radii.map(|v| v.resolve(rect.width.min(rect.height)).max(0.0));
+                // Overlapping radii shrink like `border-radius`.
+                let f = [
+                    (rad[0] + rad[1], rect.width),
+                    (rad[3] + rad[2], rect.width),
+                    (rad[0] + rad[3], rect.height),
+                    (rad[1] + rad[2], rect.height),
+                ]
+                .iter()
+                .fold(1.0f32, |f, &(sum, len)| {
+                    if sum > len && sum > 0.0 {
+                        f.min(len / sum)
+                    } else {
+                        f
+                    }
+                });
+                ClipShape::Rounded(
+                    rect,
+                    crate::display::CornerRadii::circular(rad.map(|v| v * f)),
+                )
+            }
+            ClipPath::Circle { r, x, y } => {
+                let (cx, cy) = (x.resolve(w), y.resolve(h));
+                let r = side(*r, cx, cy, None);
+                ellipse(cx, cy, r, r)
+            }
+            ClipPath::Ellipse { rx, ry, x, y } => {
+                let (cx, cy) = (x.resolve(w), y.resolve(h));
+                ellipse(
+                    cx,
+                    cy,
+                    side(*rx, cx, cy, Some(true)),
+                    side(*ry, cx, cy, Some(false)),
+                )
+            }
+            ClipPath::Polygon(points) => ClipShape::Polygon(
+                points
+                    .iter()
+                    .map(|(px, py)| {
+                        crate::geom::Point::new(b.x + px.resolve(w), b.y + py.resolve(h))
+                    })
+                    .collect(),
+            ),
+            ClipPath::Path { points, .. } => ClipShape::Polygon(
+                points
+                    .iter()
+                    .map(|&(x, y)| crate::geom::Point::new(b.x + x, b.y + y))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// One `filter` function (amounts as fractions, angles in degrees,
+/// lengths in px).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FilterOp {
+    Grayscale(f32),
+    Sepia(f32),
+    Saturate(f32),
+    HueRotate(f32),
+    Invert(f32),
+    Opacity(f32),
+    Brightness(f32),
+    Contrast(f32),
+    /// Not a filter: the layer composites onto its backdrop with this
+    /// `mix-blend-mode` (the last op but an [`FilterOp::Affine`]).
+    Blend(BlendMode),
+    /// Not a filter: the layer is drawn through this map (device-independent
+    /// document coordinates; a `transform` that rotates or skews; always
+    /// the last op).
+    Affine(Affine),
+    /// Gaussian blur; the value is the standard deviation.
+    Blur(f32),
+    DropShadow {
+        x: f32,
+        y: f32,
+        /// Blur radius as in `box-shadow` (standard deviation `blur / 2`).
+        blur: f32,
+        color: Color,
+    },
+}
+
+/// `mix-blend-mode` (Compositing and Blending §5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
+}
+
+impl BlendMode {
+    /// The CSS keyword's mode.
+    pub fn from_keyword(s: &str) -> Option<BlendMode> {
+        use BlendMode as B;
+        Some(match s {
+            "normal" => B::Normal,
+            "multiply" => B::Multiply,
+            "screen" => B::Screen,
+            "overlay" => B::Overlay,
+            "darken" => B::Darken,
+            "lighten" => B::Lighten,
+            "color-dodge" => B::ColorDodge,
+            "color-burn" => B::ColorBurn,
+            "hard-light" => B::HardLight,
+            "soft-light" => B::SoftLight,
+            "difference" => B::Difference,
+            "exclusion" => B::Exclusion,
+            "hue" => B::Hue,
+            "saturation" => B::Saturation,
+            "color" => B::Color,
+            "luminosity" => B::Luminosity,
+            "plus-lighter" => B::PlusLighter,
+            _ => return None,
+        })
+    }
+}
+
+/// `word-break` (`break-word` is `normal` plus `overflow-wrap: anywhere`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    KeepAll,
+    BreakWord,
+}
+
+/// `overflow-wrap` (alias `word-wrap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    Anywhere,
+    BreakWord,
+}
+
+/// `text-box-trim` (not inherited): which sides of a block container's
+/// first/last line box are trimmed to `text-box-edge`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextBoxTrim {
+    #[default]
+    None,
+    TrimStart,
+    TrimEnd,
+    TrimBoth,
+}
+
+impl TextBoxTrim {
+    pub fn start(self) -> bool {
+        matches!(self, TextBoxTrim::TrimStart | TextBoxTrim::TrimBoth)
+    }
+    pub fn end(self) -> bool {
+        matches!(self, TextBoxTrim::TrimEnd | TextBoxTrim::TrimBoth)
+    }
+}
+
+/// The over edge `text-box-edge` trims to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextEdgeOver {
+    /// The font's ascent.
+    #[default]
+    Text,
+    Cap,
+    Ex,
+}
+
+/// The under edge `text-box-edge` trims to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextEdgeUnder {
+    /// The font's descent.
+    #[default]
+    Text,
+    Alphabetic,
+}
+
+/// `text-wrap-style` (inherited): how wrapping lines choose their breaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrapStyle {
+    #[default]
+    Auto,
+    /// Lines of (nearly) equal length (Chrome: blocks of up to 6 lines).
+    Balance,
+    /// Avoids a short last line (laid out like `auto` here).
+    Pretty,
+    Stable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -371,7 +1139,10 @@ pub enum WhiteSpace {
 impl WhiteSpace {
     /// Whether runs of spaces/tabs collapse.
     pub fn collapses_spaces(self) -> bool {
-        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine)
+        matches!(
+            self,
+            WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
+        )
     }
     /// Whether newlines are preserved as forced breaks.
     pub fn preserves_newlines(self) -> bool {
@@ -380,6 +1151,19 @@ impl WhiteSpace {
     /// Whether lines may wrap at soft break opportunities.
     pub fn wraps(self) -> bool {
         !matches!(self, WhiteSpace::Nowrap | WhiteSpace::Pre)
+    }
+    /// This value with `text-wrap-mode` replaced (`white-space` is its
+    /// shorthand together with `white-space-collapse`).
+    pub fn with_wrap(self, wrap: bool) -> WhiteSpace {
+        match (self, wrap) {
+            (WhiteSpace::Nowrap, true) => WhiteSpace::Normal,
+            (WhiteSpace::Pre, true) => WhiteSpace::PreWrap,
+            (WhiteSpace::Normal, false) => WhiteSpace::Nowrap,
+            (WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces, false) => {
+                WhiteSpace::Pre
+            }
+            (ws, _) => ws,
+        }
     }
 }
 
@@ -411,6 +1195,10 @@ pub enum ListStyleType {
     UpperAlpha,
     LowerRoman,
     UpperRoman,
+    /// `disclosure-closed` (▸, the marker of a closed `<details>`' summary).
+    DisclosureClosed,
+    /// `disclosure-open` (▾).
+    DisclosureOpen,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -465,6 +1253,9 @@ pub enum ItemAlignment {
     FlexEnd,
     Center,
     Baseline,
+    /// `anchor-center` (`*-self` only): centered on the default anchor box
+    /// for anchor-positioned boxes, `center` otherwise.
+    AnchorCenter,
 }
 
 /// One track of `grid-template-columns/rows`. `repeat(<integer>, …)` is
@@ -483,7 +1274,23 @@ pub enum TrackSize {
     /// `fit-content(<length-percentage>)`.
     FitContent(LengthPercentage),
     /// `repeat(auto-fill, …)` (`fit: false`) or `repeat(auto-fit, …)` (`fit: true`).
-    AutoRepeat { fit: bool, tracks: Arc<[TrackSize]> },
+    AutoRepeat {
+        fit: bool,
+        tracks: Arc<[TrackSize]>,
+    },
+    /// Mixed px+% track size (`calc(100% - 20px)`), resolved against the
+    /// grid container's inner size.
+    Calc(CalcLength),
+}
+
+/// `grid-auto-flow`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GridAutoFlow {
+    #[default]
+    Row,
+    Column,
+    RowDense,
+    ColumnDense,
 }
 
 /// `grid-column-start` etc.
@@ -494,6 +1301,80 @@ pub enum GridLine {
     /// 1-based line number; negative counts from the end.
     Line(i16),
     Span(u16),
+}
+
+/// A named grid line kept for CSSOM serialization (`grid-row-start: 2 foo`);
+/// layout uses the resolved [`GridLine`] instead. `lone` is a single
+/// `<custom-ident>`, which shorthand serialization may copy into an omitted
+/// end line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GridLineName {
+    /// Canonical text: `"foo"`, `"2 foo"` or `"span 2 foo"`.
+    pub text: Arc<str>,
+    /// No number or `span` in the text.
+    pub lone: bool,
+}
+
+/// A color space a computed color was specified in (CSS Color 4 §15).
+/// Rendering always uses the sRGB [`Color`]; this only affects
+/// `getComputedStyle()` serialization (`color(srgb …)`, `oklch(…)`, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorSpace {
+    Srgb,
+    SrgbLinear,
+    DisplayP3,
+    Lab,
+    Lch,
+    Oklab,
+    Oklch,
+    XyzD50,
+    XyzD65,
+}
+
+/// A computed color in its own color space (channels as that space's CSS
+/// convention: `lab`/`lch` L 0–100, `oklab`/`oklch` L 0–1, others 0–1;
+/// hues in degrees).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorOrigin {
+    pub space: ColorSpace,
+    pub channels: [f32; 3],
+    pub alpha: f32,
+}
+
+/// Which computed color property a [`ColorOrigin`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorSlot {
+    Color = 0,
+    BackgroundColor,
+    BorderTop,
+    BorderRight,
+    BorderBottom,
+    BorderLeft,
+    OutlineColor,
+    TextDecorationColor,
+    ColumnRuleColor,
+    CaretColor,
+    AccentColor,
+    TextFillColor,
+}
+
+impl ColorSlot {
+    pub const COUNT: usize = 12;
+    /// Slot of one `border-*-color` side (0 top … 3 left).
+    pub fn border(side: usize) -> ColorSlot {
+        match side {
+            0 => ColorSlot::BorderTop,
+            1 => ColorSlot::BorderRight,
+            2 => ColorSlot::BorderBottom,
+            _ => ColorSlot::BorderLeft,
+        }
+    }
+}
+
+/// Non-legacy color spaces of the style's color properties.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColorOrigins {
+    pub slots: [Option<ColorOrigin>; ColorSlot::COUNT],
 }
 
 /// `cursor` (subset).
@@ -513,6 +1394,353 @@ pub enum Cursor {
     Help,
 }
 
+/// `break-before` / `break-after` for paged media (printing): `page`
+/// (`left`, `right`, `recto`, `verso`, `always` and `page-break-*: always`)
+/// forces a page break, `avoid` (`avoid-page`) avoids one; column and other
+/// values are `Auto` here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BreakBetween {
+    #[default]
+    Auto,
+    Avoid,
+    Page,
+}
+
+/// `user-select` (also `-webkit-user-select`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UserSelect {
+    /// `auto` (computes to the parent's value, modelled by inheriting it),
+    /// `text`, `all`, `contain`: the text can be selected.
+    #[default]
+    Auto,
+    /// `none`: page text selection neither starts in nor includes it.
+    None,
+}
+
+/// `pointer-events`. Every value but `none` (including the SVG keywords)
+/// is `Auto`. `None` elements are skipped by hit testing, so the pointer
+/// reaches what is painted below them; their descendants are hit when
+/// they set `auto` again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerEvents {
+    #[default]
+    Auto,
+    None,
+}
+
+/// `appearance` (also `-webkit-appearance`; phase 3). Initial `None`; the UA
+/// stylesheet sets `Auto` on `input`, `select`, `textarea`, `button`.
+/// `Auto` lets layout/paint draw native widget parts (check mark, radio dot,
+/// dropdown arrow, range track); `None` turns a control into a plain box
+/// styled only by CSS (custom checkboxes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Appearance {
+    #[default]
+    None,
+    /// `auto` and every non-`none` keyword (`menulist`, `textfield`, …).
+    Auto,
+}
+
+/// `background-size` / `mask-size` of one image layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayerSize {
+    /// `<width> <height>`, each `auto` or a length/percentage of the
+    /// positioning area (`auto auto` = the image's intrinsic size; one
+    /// `auto` keeps the intrinsic aspect ratio).
+    Explicit(LengthPercentageAuto, LengthPercentageAuto),
+    Cover,
+    Contain,
+}
+
+impl Default for LayerSize {
+    fn default() -> Self {
+        LayerSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto)
+    }
+}
+
+/// `background-clip`: the area the background paints in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackgroundClip {
+    #[default]
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+    /// The glyphs of the element's (and its descendants') text.
+    Text,
+}
+
+/// Size, position and repetition of the first `background-*` / `mask-*`
+/// image layer. `Default` = initial values (`auto`, `0% 0%`, `repeat`).
+///
+/// Positions follow CSS: a percentage `p` places the image's point at `p`
+/// onto the positioning area's point at `p`, i.e. offset = `p × (area −
+/// image)`; edge offsets like `right 4px` become
+/// `Calc { percent: 1.0, px: -4.0 }` with the same basis. `space` and
+/// `round` are approximated as `repeat`.
+/// A `background-image` URL layer with its own geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLayer {
+    pub url: Url,
+    pub geometry: LayerGeometry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerGeometry {
+    pub size: LayerSize,
+    pub position_x: LengthPercentage,
+    pub position_y: LengthPercentage,
+    /// `false` = `no-repeat` on that axis.
+    pub repeat_x: bool,
+    pub repeat_y: bool,
+}
+
+impl LayerGeometry {
+    /// The initial values.
+    pub const INITIAL: LayerGeometry = LayerGeometry {
+        size: LayerSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto),
+        position_x: LengthPercentage::ZERO,
+        position_y: LengthPercentage::ZERO,
+        repeat_x: true,
+        repeat_y: true,
+    };
+}
+
+impl Default for LayerGeometry {
+    fn default() -> Self {
+        LayerGeometry::INITIAL
+    }
+}
+
+/// Computed `mask-image` (first layer).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum MaskImage {
+    #[default]
+    None,
+    /// Absolute URL of an image whose alpha channel masks the element.
+    Url(Arc<Url>),
+    /// A `linear-gradient()`/`radial-gradient()` whose alpha masks the
+    /// element (fade-out edges).
+    Gradient(Arc<Gradient>),
+    /// A mask Lumen cannot render (`conic-gradient()`, `element()`,
+    /// references to SVG `<mask>` elements). Paint skips the element's own
+    /// background and border so it never shows as an unmasked block.
+    Unsupported,
+}
+
+impl MaskImage {
+    pub fn is_none(&self) -> bool {
+        matches!(self, MaskImage::None)
+    }
+
+    pub fn url(&self) -> Option<&Url> {
+        match self {
+            MaskImage::Url(u) => Some(u),
+            _ => None,
+        }
+    }
+}
+
+/// One color stop of a [`Gradient`] (`currentColor` already resolved). A
+/// double-position stop (`red 10% 20%`) becomes two stops; color hints
+/// (bare `50%` between stops) are dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorStop {
+    pub color: Color,
+    /// `None` = auto: spread evenly between the neighbouring positioned
+    /// stops (first = 0%, last = 100%); paint fixes positions up per CSS
+    /// (also clamping a position below an earlier one to it). Percentages
+    /// are of the gradient line (linear) or ray (radial) length.
+    pub position: Option<LengthPercentage>,
+}
+
+/// Direction of a linear gradient.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LinearDirection {
+    /// Degrees, CSS convention: 0 = to top, 90 = to right, clockwise.
+    /// `to top|right|bottom|left` are converted to 0/90/180/270.
+    Angle(f32),
+    /// `to <corner>`: the angle depends on the box's aspect ratio (the
+    /// gradient line is perpendicular to the diagonal between the other
+    /// two corners).
+    Corner { right: bool, bottom: bool },
+}
+
+/// `circle` or `ellipse` of a radial gradient.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RadialShape {
+    Circle,
+    #[default]
+    Ellipse,
+}
+
+/// Ending-shape size of a radial gradient.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RadialSize {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    #[default]
+    FarthestCorner,
+    /// Horizontal and vertical radius (a circle has both equal, a length;
+    /// ellipse percentages are of the gradient box width/height).
+    Explicit(LengthPercentage, LengthPercentage),
+}
+
+/// Geometry of a [`Gradient`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    Linear(LinearDirection),
+    Radial {
+        shape: RadialShape,
+        size: RadialSize,
+        /// Center, against the gradient box (`50% 50%` = `center`).
+        position_x: LengthPercentage,
+        position_y: LengthPercentage,
+    },
+}
+
+/// A computed `linear-gradient()`/`radial-gradient()` (and their
+/// `repeating-`/`-webkit-` forms). Painted into the image layer's tile (the
+/// positioning area unless `background-size` says otherwise).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gradient {
+    pub kind: GradientKind,
+    /// At least two stops.
+    pub stops: Vec<ColorStop>,
+    /// `repeating-*-gradient()`: the stop pattern repeats along the line.
+    pub repeating: bool,
+}
+
+/// The first gradient layer of `background-image`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientLayer {
+    pub gradient: Gradient,
+    /// This layer's `background-size/position/repeat` (positioned in the
+    /// padding box, clipped to the border box like the url layer).
+    pub geometry: LayerGeometry,
+    /// URL layers ([`ComputedStyle::background_image`], then
+    /// [`ComputedStyle::background_layers`]) listed before it: it paints
+    /// below those and above the rest.
+    pub urls_above: u16,
+}
+
+/// One computed `box-shadow` layer. The shadow's silhouette is the border
+/// box (rounded by `border-radius`) expanded by `spread` and translated by
+/// `offset`; `blur` is a Gaussian's standard deviation × 2 (CSS Blur Radius),
+/// so paint blurs with `sigma = blur / 2`. An `inset` shadow paints inside
+/// the border box, above the background and below the content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    /// CSS blur radius in px (`>= 0`).
+    pub blur: f32,
+    pub spread: f32,
+    /// `currentColor` already resolved.
+    pub color: Color,
+    pub inset: bool,
+}
+
+/// `text-overflow` (not inherited; applies to block containers whose
+/// `overflow` is not `visible`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextOverflow {
+    #[default]
+    Clip,
+    /// Clipped inline content ends with "…" at the line's end edge.
+    Ellipsis,
+}
+
+/// `object-fit` of replaced elements (`<img>`, `<video>`, …).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+/// SVG `fill`/`stroke` paint (inherited; the `fill`/`stroke` presentation
+/// attributes of SVG elements map to them as hints).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SvgPaint {
+    #[default]
+    None,
+    Color(Color),
+    /// `currentColor`, kept unresolved: SVG resolves it against the `color`
+    /// of the element using the paint.
+    CurrentColor,
+    /// `url(#id)` paint server (gradient/pattern): the serializer keeps the
+    /// element's own attribute.
+    Url,
+}
+
+/// `font-display` of an `@font-face` rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontDisplay {
+    #[default]
+    Auto,
+    Block,
+    Swap,
+    Fallback,
+    Optional,
+}
+
+/// Format hint of an `@font-face` source (`format()`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontFormat {
+    Woff2,
+    Woff,
+    /// `truetype` / `opentype`.
+    OpenType,
+    /// `collection` (TTC/OTC).
+    Collection,
+}
+
+/// One usable `url()` entry of an `@font-face` `src` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontSource {
+    /// Absolute.
+    pub url: Url,
+    /// `None` = no `format()` hint (the bytes are sniffed anyway).
+    pub format: Option<FontFormat>,
+}
+
+/// A parsed `@font-face` rule (see [`Stylesheet::font_faces`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFace {
+    /// `font-family`, unquoted, as written.
+    pub family: Arc<str>,
+    /// The `src` entries Lumen can load, in order: try each until one
+    /// registers. Entries with an unsupported `format()` (e.g.
+    /// `embedded-opentype`, `svg`) or `tech()`, and `local()` entries, are
+    /// dropped at parse time; a rule left without sources is dropped.
+    pub sources: Arc<[FontSource]>,
+    /// `font-weight` range, inclusive (`400 700`; a single value `a` is
+    /// `a..=a`); `None` = `auto` (the initial value): a variable font's own
+    /// `wght` range, else `normal` (400).
+    pub weight: Option<(FontWeight, FontWeight)>,
+    /// `font-style` (`oblique <angle>` is `Oblique`).
+    pub style: FontStyle,
+    /// `unicode-range` as inclusive code point ranges; empty = all.
+    pub unicode_range: Arc<[(u32, u32)]>,
+    pub display: FontDisplay,
+}
+
+impl FontFace {
+    /// Whether the face's `unicode-range` includes `c`.
+    pub fn covers(&self, c: char) -> bool {
+        let c = c as u32;
+        self.unicode_range.is_empty()
+            || self
+                .unicode_range
+                .iter()
+                .any(|&(lo, hi)| lo <= c && c <= hi)
+    }
+}
+
 /// The computed style of one element. Field defaults ([`Default`]) are the
 /// CSS **initial** values. Inherited properties are listed in
 /// [`ComputedStyle::inherit_from`].
@@ -520,17 +1748,68 @@ pub enum Cursor {
 pub struct ComputedStyle {
     // --- box model / positioning -------------------------------------------
     pub display: Display,
+    /// An out-of-flow box whose `display` was block-level (not blockified
+    /// from inline-level): inside inline content its static position is
+    /// that of a block box (the container's start edge, below the current
+    /// line) rather than where an inline box would have been. Not
+    /// inherited.
+    pub block_origin: bool,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
     pub box_sizing: BoxSizing,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
+    pub overscroll_x: OverscrollBehavior,
+    pub overscroll_y: OverscrollBehavior,
     pub visibility: Visibility,
     /// 0..=1.
     pub opacity: f32,
+    /// `filter` functions in order; empty = `none`.
+    pub filter: Arc<[FilterOp]>,
+    /// CSS animations that run (named `@keyframes` exist); `None` = none.
+    pub animations: Option<Arc<[AnimationRun]>>,
+    /// `transition-*` items with a positive duration; `None` = none.
+    pub transitions: Option<Arc<[TransitionItem]>>,
+    /// `clip-path` basic shape (relative to the border box); `None` = `none`.
+    pub clip_path: Option<Arc<ClipPath>>,
+    /// `clip: rect()` edges in px from the border box's top-left corner
+    /// (top, right, bottom, left; `None` = `auto`, the border box edge);
+    /// `None` = `auto`. Applies to absolutely positioned boxes only.
+    pub clip: Option<[Option<f32>; 4]>,
+    /// `scrollbar-width`.
+    pub scrollbar_width: ScrollbarWidth,
+    /// `border-image-*`; `None` = initial values (no border image).
+    pub border_image: Option<Arc<BorderImage>>,
+    /// `backdrop-filter`: applied to what is painted behind the box (within
+    /// its border box) before its background.
+    pub backdrop_filter: Arc<[FilterOp]>,
+    /// `mix-blend-mode`.
+    pub mix_blend_mode: BlendMode,
     /// `None` = `auto`.
     pub z_index: Option<i32>,
+    /// `transform` (see [`Transform`] for the supported subset); `None` =
+    /// `none`. Not `none` makes the element a stacking context and the
+    /// containing block of its absolutely positioned and fixed
+    /// descendants.
+    pub transform: Option<Transform>,
+    pub transform_origin: TransformOrigin,
+    /// The transform turns the element's back to the viewer (an odd number
+    /// of half turns about the x or y axis; such rotations are otherwise
+    /// not rendered).
+    pub transform_flipped: bool,
+    /// The whole `translate`/`scale`/`transform` list when it rotates or
+    /// skews: [`ComputedStyle::transform`] keeps its translations and
+    /// scales for layout and hit testing, painting applies the full map.
+    pub transform_matrix: Option<Arc<[TransformOp]>>,
+    /// `backface-visibility: hidden`.
+    pub backface_hidden: bool,
+    /// `display: flow-root` (a block establishing a block formatting
+    /// context).
+    pub flow_root: bool,
+    /// Forms a stacking context by itself: `isolation: isolate`,
+    /// `will-change` naming a stacking property, `contain: paint|layout`.
+    pub isolate: bool,
     /// `top`/`right`/`bottom`/`left`.
     pub inset: Edges<LengthPercentageAuto>,
     pub width: LengthPercentageAuto,
@@ -556,17 +1835,82 @@ pub struct ComputedStyle {
 
     // --- background ----------------------------------------------------------
     pub background_color: Color,
-    /// First `url()` layer of `background-image`, absolute. Painting it is a stretch goal.
+    /// First `url()` layer of `background-image`, absolute (other non-URL
+    /// images are dropped).
     pub background_image: Option<Url>,
+    /// Further `url()` layers of `background-image` (below the first one),
+    /// in list order: the first listed paints on top.
+    pub background_layers: Arc<[ImageLayer]>,
+    /// `background-size/position/repeat` of that layer; `None` = initial
+    /// values (see [`ComputedStyle::background_geometry`]). Positioned in
+    /// the padding box, clipped to the border box.
+    pub background_geometry: Option<Arc<LayerGeometry>>,
+    /// Gradient layers of `background-image` (each with its own geometry),
+    /// in list order: the first listed paints on top.
+    pub background_gradients: Arc<[Arc<GradientLayer>]>,
+    /// `background-clip` of the painted layers (and the color).
+    pub background_clip: BackgroundClip,
+    /// `box-shadow`: outer shadows in declaration order, then inset ones in
+    /// declaration order (CSS Backgrounds §6: all outer shadows paint below
+    /// the background, all inset ones above it). Empty = `none`.
+    pub box_shadow: Arc<[BoxShadow]>,
+
+    // --- containment ---------------------------------------------------------
+    /// `container-type`; `Normal` = not a query container.
+    pub container_type: ContainerType,
+    /// `container-name` list (empty = no name; queries without a name then
+    /// cannot select it, a query with a name cannot either).
+    pub container_name: Arc<[Arc<str>]>,
+    /// `contain` keywords as specified (for `getComputedStyle`; paint
+    /// containment is folded into `isolate`).
+    pub contain: Contain,
+
+    // --- anchor positioning --------------------------------------------------
+    /// CSS Anchor Positioning properties and the anchor functions in insets,
+    /// sizes and margins; `None` = all initial. Not inherited.
+    pub anchor: Option<Arc<AnchorStyle>>,
+
+    // --- masking -------------------------------------------------------------
+    /// `mask-image` (also `-webkit-mask-image`); not `None` makes the
+    /// element a stacking context.
+    pub mask_image: MaskImage,
+    /// `mask-size/position/repeat`; `None` = initial values (see
+    /// [`ComputedStyle::mask_geometry`]). Positioned in and clipped to the
+    /// border box.
+    pub mask_geometry: Option<Arc<LayerGeometry>>,
+
+    // --- replaced content ------------------------------------------------------
+    /// Not inherited.
+    pub object_fit: ObjectFit,
+    /// `object-position` x/y (initial `50% 50%`); a percentage `p` places
+    /// the image's point at `p` onto the content box's point at `p`
+    /// (offset = `p × (box − image)`), like `background-position`.
+    pub object_position: (LengthPercentage, LengthPercentage),
+
+    // --- svg ---------------------------------------------------------------------
+    /// Inherited; initial black.
+    pub fill: SvgPaint,
+    /// Inherited; initial `none`.
+    pub stroke: SvgPaint,
+    /// `stroke-width` in user units (px); inherited; `None` = initial (1)
+    /// or a percentage.
+    pub stroke_width: Option<f32>,
 
     // --- text / fonts (mostly inherited) -------------------------------------
     pub color: Color,
+    /// Non-legacy color spaces of color properties, for `getComputedStyle()`
+    /// serialization; `None` when every color is legacy sRGB.
+    pub color_origins: Option<Arc<ColorOrigins>>,
     /// Shared so inheriting styles don't copy the family list.
     pub font_family: Arc<[FontFamily]>,
     /// px.
     pub font_size: f32,
     pub font_weight: FontWeight,
     pub font_style: FontStyle,
+    /// The document's web-font scope (`Document::font_scope`); inherited
+    /// from the root, so [`crate::text::FontDescriptor::from_style`] picks
+    /// it up.
+    pub font_scope: crate::text::FontScope,
     pub line_height: LineHeight,
     /// px; `normal` = 0.
     pub letter_spacing: f32,
@@ -579,11 +1923,43 @@ pub struct ComputedStyle {
     pub text_decoration_color: Color,
     pub text_transform: TextTransform,
     pub text_indent: LengthPercentage,
+    /// Not inherited.
+    pub text_overflow: TextOverflow,
+    /// `outline-width` in px; 0 when `outline-style` is `none`.
+    pub outline_width: f32,
+    /// `auto` computes to `Solid`.
+    pub outline_style: BorderStyle,
+    pub outline_color: Color,
+    pub outline_offset: f32,
+    /// `-webkit-line-clamp` (0 = `none`); applies with `display: -webkit-box`
+    /// and `-webkit-box-orient: vertical`.
+    pub line_clamp: u16,
+    /// `-webkit-box-orient: vertical` (or `block-axis`).
+    pub box_orient_vertical: bool,
     pub white_space: WhiteSpace,
+    /// Inherited.
+    pub text_wrap_style: TextWrapStyle,
+    /// `text-box-trim`. Not inherited.
+    pub text_box_trim: TextBoxTrim,
+    /// `text-box-edge`; `None` = `auto` (trims like `text`). Inherited.
+    pub text_box_edge: Option<(TextEdgeOver, TextEdgeUnder)>,
+    /// Inherited.
+    pub word_break: WordBreak,
+    /// Inherited.
+    pub overflow_wrap: OverflowWrap,
     pub vertical_align: VerticalAlign,
     pub list_style_type: ListStyleType,
     pub list_style_position: ListStylePosition,
     pub cursor: Cursor,
+    /// Inherited.
+    pub pointer_events: PointerEvents,
+    /// `user-select` (modelled as inherited: `auto` keeps the parent's).
+    pub user_select: UserSelect,
+    /// `print-color-adjust: exact` (also `-webkit-print-color-adjust`;
+    /// inherited): backgrounds and text colors print as they are even
+    /// without "Background graphics" (`economy`, the initial value, prints
+    /// backgrounds white and darkens light text, as in Chrome).
+    pub print_color_adjust_exact: bool,
 
     // --- flex ----------------------------------------------------------------
     pub flex_direction: FlexDirection,
@@ -598,16 +1974,55 @@ pub struct ComputedStyle {
     pub align_items: ItemAlignment,
     /// `None` = `auto`.
     pub align_self: Option<ItemAlignment>,
+    /// `legacy` computes to `Normal`.
+    pub justify_items: ItemAlignment,
+    /// `None` = `auto`.
+    pub justify_self: Option<ItemAlignment>,
     pub row_gap: LengthPercentage,
     pub column_gap: LengthPercentage,
+    /// `column-gap: normal` (1em in a multicol container, 0 for flex/grid).
+    pub column_gap_normal: bool,
+
+    // --- multi-column ---------------------------------------------------------
+    /// `column-count` (0 = `auto`).
+    pub column_count: u16,
+    /// `column-width` (`Auto` = unset).
+    pub column_width: LengthPercentageAuto,
+    /// `column-fill: auto` (false = `balance`).
+    pub column_fill_auto: bool,
+    /// `column-span: all`.
+    pub column_span_all: bool,
+    /// `column-rule-*`.
+    pub column_rule_width: f32,
+    pub column_rule_style: BorderStyle,
+    pub column_rule_color: Color,
+    /// `break-inside: avoid` (best effort: a multicol fragmentainer treats the
+    /// box as unbreakable; printing keeps the box on one page when it fits).
+    pub break_inside_avoid: bool,
+    /// `break-before` / `page-break-before` (printing).
+    pub break_before: BreakBetween,
+    /// `break-after` / `page-break-after` (printing).
+    pub break_after: BreakBetween,
 
     // --- grid ----------------------------------------------------------------
     pub grid_template_columns: Vec<TrackSize>,
     pub grid_template_rows: Vec<TrackSize>,
+    /// Line names of the template tracks (for `getComputedStyle`); `None`
+    /// when no line is named.
+    pub grid_template_line_names: Option<Arc<TemplateLineNames>>,
     pub grid_column_start: GridLine,
     pub grid_column_end: GridLine,
     pub grid_row_start: GridLine,
     pub grid_row_end: GridLine,
+    pub grid_auto_flow: GridAutoFlow,
+    /// Implicit track sizes (`grid-auto-columns`/`-rows`); empty = `auto`.
+    pub grid_auto_columns: Vec<TrackSize>,
+    pub grid_auto_rows: Vec<TrackSize>,
+    /// `grid-template-areas` row strings (empty = `none`), for CSSOM.
+    pub grid_template_areas: Arc<[Arc<str>]>,
+    /// Named grid lines (row-start, row-end, column-start, column-end)
+    /// kept for CSSOM serialization; layout uses the resolved lines above.
+    pub grid_line_names: Option<Arc<[Option<GridLineName>; 4]>>,
 
     // --- tables --------------------------------------------------------------
     /// Inherited.
@@ -641,6 +2056,30 @@ pub struct ComputedStyle {
     /// system colors are already resolved with it; paint uses the root's
     /// value for the default canvas color. Inherited.
     pub color_scheme: ColorScheme,
+    /// The `color-scheme` property as specified (for `getComputedStyle`).
+    /// Inherited.
+    pub color_scheme_spec: ColorSchemeSpec,
+
+    // --- form controls (phase 3) ---------------------------------------------
+    /// Not inherited.
+    pub appearance: Appearance,
+    /// `appearance: auto` with the UA's border and background untouched by
+    /// user or author declarations (Chrome's `IsControlStyled` is false):
+    /// paint draws the native frame (a 1 px ring with 2 px corners in the
+    /// border color) instead of the CSS border, whose widths still count
+    /// for layout. Not inherited.
+    pub native_frame: bool,
+    /// `accent-color` (checked checkbox/radio fill, range progress); `None` =
+    /// `auto` (paint's default accent for the used color scheme). Inherited.
+    pub accent_color: Option<Color>,
+    /// `caret-color`; `None` = `auto` (the text `color`). Inherited.
+    pub caret_color: Option<Color>,
+    /// `-webkit-text-fill-color`; `None` = `currentcolor` (glyphs paint in
+    /// `color`). Inherited.
+    pub text_fill_color: Option<Color>,
+    /// `text-shadow` in declaration order (the first paints on top); spread
+    /// and `inset` unused. Empty = `none`. Inherited.
+    pub text_shadow: Arc<[BoxShadow]>,
 }
 
 impl Default for ComputedStyle {
@@ -654,9 +2093,27 @@ impl Default for ComputedStyle {
             box_sizing: BoxSizing::ContentBox,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
+            overscroll_x: OverscrollBehavior::Auto,
+            overscroll_y: OverscrollBehavior::Auto,
             visibility: Visibility::Visible,
             opacity: 1.0,
+            filter: Arc::from([]),
+            backdrop_filter: Arc::from([]),
+            mix_blend_mode: BlendMode::Normal,
+            clip_path: None,
+            clip: None,
+            scrollbar_width: ScrollbarWidth::Auto,
+            border_image: None,
+            animations: None,
+            transitions: None,
             z_index: None,
+            transform: None,
+            transform_origin: TransformOrigin::CENTER,
+            transform_flipped: false,
+            transform_matrix: None,
+            backface_hidden: false,
+            isolate: false,
+            flow_root: false,
             inset: Edges::all(LengthPercentageAuto::Auto),
             width: LengthPercentageAuto::Auto,
             height: LengthPercentageAuto::Auto,
@@ -673,11 +2130,32 @@ impl Default for ComputedStyle {
             border_radius: [CornerRadius::ZERO; 4],
             background_color: Color::TRANSPARENT,
             background_image: None,
+            background_layers: Arc::from([]),
+            background_geometry: None,
+            background_gradients: Arc::from([]),
+            background_clip: BackgroundClip::BorderBox,
+            box_shadow: Arc::from([]),
+            container_type: ContainerType::Normal,
+            container_name: Arc::from([]),
+            contain: Contain::default(),
+            anchor: None,
+            object_fit: ObjectFit::Fill,
+            object_position: (
+                LengthPercentage::Percent(0.5),
+                LengthPercentage::Percent(0.5),
+            ),
+            fill: SvgPaint::Color(Color::BLACK),
+            stroke: SvgPaint::None,
+            stroke_width: None,
+            mask_image: MaskImage::None,
+            mask_geometry: None,
             color: Color::BLACK,
+            color_origins: None,
             font_family: Arc::from([FontFamily::Serif]),
             font_size: 16.0,
             font_weight: FontWeight::NORMAL,
             font_style: FontStyle::Normal,
+            font_scope: crate::text::FontScope::NONE,
             line_height: LineHeight::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -686,11 +2164,26 @@ impl Default for ComputedStyle {
             text_decoration_color: Color::BLACK,
             text_transform: TextTransform::None,
             text_indent: LengthPercentage::ZERO,
+            text_overflow: TextOverflow::Clip,
+            line_clamp: 0,
+            box_orient_vertical: false,
+            outline_width: 3.0,
+            outline_style: BorderStyle::None,
+            outline_color: Color::BLACK,
+            outline_offset: 0.0,
             white_space: WhiteSpace::Normal,
+            text_wrap_style: TextWrapStyle::Auto,
+            text_box_trim: TextBoxTrim::None,
+            text_box_edge: None,
+            word_break: WordBreak::Normal,
+            overflow_wrap: OverflowWrap::Normal,
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
             cursor: Cursor::Auto,
+            pointer_events: PointerEvents::Auto,
+            user_select: UserSelect::Auto,
+            print_color_adjust_exact: false,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             flex_grow: 0.0,
@@ -701,14 +2194,33 @@ impl Default for ComputedStyle {
             align_content: ContentDistribution::Normal,
             align_items: ItemAlignment::Normal,
             align_self: None,
+            justify_items: ItemAlignment::Normal,
+            justify_self: None,
             row_gap: LengthPercentage::ZERO,
             column_gap: LengthPercentage::ZERO,
+            column_gap_normal: true,
+            column_count: 0,
+            column_width: LengthPercentageAuto::Auto,
+            column_fill_auto: false,
+            column_span_all: false,
+            column_rule_width: 0.0,
+            column_rule_style: BorderStyle::None,
+            column_rule_color: Color::BLACK,
+            break_inside_avoid: false,
+            break_before: BreakBetween::Auto,
+            break_after: BreakBetween::Auto,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
+            grid_template_line_names: None,
             grid_column_start: GridLine::Auto,
             grid_column_end: GridLine::Auto,
             grid_row_start: GridLine::Auto,
             grid_row_end: GridLine::Auto,
+            grid_auto_flow: GridAutoFlow::Row,
+            grid_auto_columns: Vec::new(),
+            grid_auto_rows: Vec::new(),
+            grid_template_areas: Arc::from([]),
+            grid_line_names: None,
             border_collapse: BorderCollapse::Separate,
             border_spacing: Size::ZERO,
             caption_side: CaptionSide::Top,
@@ -720,51 +2232,216 @@ impl Default for ComputedStyle {
             counter_increment: None,
             counter_set: None,
             color_scheme: ColorScheme::Light,
+            color_scheme_spec: ColorSchemeSpec::default(),
+            appearance: Appearance::None,
+            native_frame: false,
+            block_origin: false,
+            accent_color: None,
+            caret_color: None,
+            text_fill_color: None,
+            text_shadow: Arc::from([]),
         }
     }
 }
 
 impl ComputedStyle {
+    /// Classic scrollbar gutters (vertical bar width, horizontal bar
+    /// height): `overflow: scroll` reserves them unless `scrollbar-width:
+    /// none`; `auto`/`hidden` keep none (overlay scrollbars).
+    pub fn scrollbar_gutters(&self) -> (f32, f32) {
+        if self.scrollbar_width == ScrollbarWidth::None {
+            return (0.0, 0.0);
+        }
+        let bar = |o: Overflow| {
+            if o == Overflow::Scroll {
+                crate::layout::SCROLLBAR_WIDTH
+            } else {
+                0.0
+            }
+        };
+        (bar(self.overflow_y), bar(self.overflow_x))
+    }
+
     /// Initial values for every property except the inherited ones, which are
     /// copied from `parent`. This is the starting point for a child element
     /// before its own declarations are applied (and what anonymous boxes use).
     ///
-    /// Inherited: color, font-*, line-height, letter/word-spacing, text-align,
-    /// text-decoration (propagated), text-transform, text-indent, white-space,
-    /// visibility, list-style-*, cursor, border-collapse, border-spacing,
-    /// caption-side, direction, color-scheme (used).
+    /// Inherited: color, font-* (and the font scope), line-height,
+    /// letter/word-spacing, text-align, text-decoration (propagated),
+    /// text-transform, text-indent, white-space, visibility, list-style-*,
+    /// cursor, pointer-events, border-collapse, border-spacing, caption-side, direction,
+    /// color-scheme (used), accent-color, caret-color, fill, stroke.
     pub fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
+        let mut color_origins = ColorOrigins::default();
+        if let Some(p) = parent.color_origins.as_deref() {
+            color_origins.slots[ColorSlot::Color as usize] = p.slots[ColorSlot::Color as usize];
+            color_origins.slots[ColorSlot::TextDecorationColor as usize] =
+                p.slots[ColorSlot::TextDecorationColor as usize];
+        }
         ComputedStyle {
             color: parent.color,
+            color_origins: (color_origins.slots.iter().any(Option::is_some))
+                .then(|| Arc::new(color_origins)),
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
             font_weight: parent.font_weight,
             font_style: parent.font_style,
+            font_scope: parent.font_scope,
+            fill: parent.fill,
+            stroke: parent.stroke,
+            stroke_width: parent.stroke_width,
             line_height: parent.line_height,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
             text_align: parent.text_align,
+            text_wrap_style: parent.text_wrap_style,
+            text_box_edge: parent.text_box_edge,
             text_decoration_line: parent.text_decoration_line,
             text_decoration_color: parent.text_decoration_color,
             text_transform: parent.text_transform,
             text_indent: parent.text_indent,
             white_space: parent.white_space,
+            word_break: parent.word_break,
+            overflow_wrap: parent.overflow_wrap,
             visibility: parent.visibility,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
             cursor: parent.cursor,
+            pointer_events: parent.pointer_events,
+            user_select: parent.user_select,
+            print_color_adjust_exact: parent.print_color_adjust_exact,
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
             caption_side: parent.caption_side,
             direction: parent.direction,
             color_scheme: parent.color_scheme,
+            color_scheme_spec: parent.color_scheme_spec,
+            accent_color: parent.accent_color,
+            caret_color: parent.caret_color,
+            text_fill_color: parent.text_fill_color,
+            text_shadow: parent.text_shadow.clone(),
             ..ComputedStyle::default()
         }
     }
 
-    /// Used line height in px.
+    /// Used line height in px without font metrics (`normal` = 1.2 ×
+    /// font-size); layout uses [`Self::line_height_with`].
     pub fn line_height_px(&self) -> f32 {
         self.line_height.resolve(self.font_size)
+    }
+
+    /// Used line height in px with the primary font's metrics: `normal` is
+    /// its ascent + descent + line gap, as in Chrome (1.2 × font-size when
+    /// the font reports none).
+    pub fn line_height_with(&self, m: &crate::text::FontMetrics) -> f32 {
+        match self.line_height {
+            LineHeight::Normal => match m.ascent + m.descent + m.line_gap {
+                n if n > 0.0 => n,
+                _ => 1.2 * self.font_size,
+            },
+            other => other.resolve(self.font_size),
+        }
+    }
+
+    /// The non-legacy color space of the `slot` color property, if any.
+    pub fn color_origin(&self, slot: ColorSlot) -> Option<ColorOrigin> {
+        self.color_origins.as_deref()?.slots[slot as usize]
+    }
+
+    /// Sets (or clears) the non-legacy color space of a color property.
+    pub fn set_color_origin(&mut self, slot: ColorSlot, origin: Option<ColorOrigin>) {
+        match origin {
+            Some(o) => match &mut self.color_origins {
+                Some(a) => Arc::make_mut(a).slots[slot as usize] = Some(o),
+                None => {
+                    let mut origins = ColorOrigins::default();
+                    origins.slots[slot as usize] = Some(o);
+                    self.color_origins = Some(Arc::new(origins));
+                }
+            },
+            None => {
+                if let Some(a) = &mut self.color_origins {
+                    Arc::make_mut(a).slots[slot as usize] = None;
+                    if a.slots.iter().all(Option::is_none) {
+                        self.color_origins = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The named line of one grid longhand (0 row-start, 1 row-end,
+    /// 2 column-start, 3 column-end), for CSSOM.
+    pub fn grid_line_name(&self, i: usize) -> Option<&GridLineName> {
+        self.grid_line_names.as_deref()?[i].as_ref()
+    }
+
+    /// Sets (or clears) the named line of one grid longhand.
+    pub fn set_grid_line_name(&mut self, i: usize, name: Option<GridLineName>) {
+        match name {
+            Some(n) => match &mut self.grid_line_names {
+                Some(a) => Arc::make_mut(a)[i] = Some(n),
+                None => {
+                    let mut names: [Option<GridLineName>; 4] = Default::default();
+                    names[i] = Some(n);
+                    self.grid_line_names = Some(Arc::new(names));
+                }
+            },
+            None => {
+                if let Some(a) = &mut self.grid_line_names {
+                    Arc::make_mut(a)[i] = None;
+                    if a.iter().all(Option::is_none) {
+                        self.grid_line_names = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `background-size/position/repeat` (initial values when unset).
+    pub fn background_geometry(&self) -> &LayerGeometry {
+        self.background_geometry
+            .as_deref()
+            .unwrap_or(&LayerGeometry::INITIAL)
+    }
+
+    /// `mask-size/position/repeat` (initial values when unset).
+    pub fn mask_geometry(&self) -> &LayerGeometry {
+        self.mask_geometry
+            .as_deref()
+            .unwrap_or(&LayerGeometry::INITIAL)
+    }
+
+    /// The image URLs painting needs (background image, mask image); the
+    /// page engine fetches them into [`crate::layout::CssImageMap`].
+    pub fn css_image_urls(&self) -> impl Iterator<Item = &Url> {
+        self.background_image
+            .iter()
+            .chain(self.background_layers.iter().map(|l| &l.url))
+            .chain(self.mask_image.url())
+            .chain(self.content_image())
+            .chain(self.border_image_url())
+    }
+
+    /// The `border-image-source` URL, if any.
+    pub fn border_image_url(&self) -> Option<&Url> {
+        match self.border_image.as_deref()?.source.as_ref()? {
+            BorderImageSource::Url(url) => Some(url),
+            BorderImageSource::Gradient(_) => None,
+        }
+    }
+
+    /// The first `content: url()` image of this (element or pseudo-element)
+    /// style. Such an element is a replaced box showing that image, like an
+    /// `<img>` (CSS Generated Content §2); Chrome also drops its children.
+    pub fn content_image(&self) -> Option<&Url> {
+        let Content::Items(items) = &self.content else {
+            return None;
+        };
+        items.iter().find_map(|item| match item {
+            ContentItem::Image(url) => Some(&**url),
+            _ => None,
+        })
     }
 
     /// Generates boxes at all (`display != none`).
@@ -786,6 +2463,30 @@ pub enum PseudoElement {
     Marker,
     FirstLine,
     FirstLetter,
+    /// `::placeholder` of `<input>`/`<textarea>` (phase 3).
+    Placeholder,
+    /// `::selection` — selected text (text controls and the page's text
+    /// selection; computed only where author rules match).
+    Selection,
+    /// `::backdrop` — the viewport-covering box below a top-layer element
+    /// (modal `<dialog>`, open popover, fullscreen element).
+    Backdrop,
+    /// `::-webkit-scrollbar`: only its hiding forms are supported, which
+    /// the style sheet turns into `scrollbar-width: none` on the element;
+    /// never in a [`StyleMap`].
+    Scrollbar,
+    /// `::-webkit-calendar-picker-indicator` of an `<input>` (date/time
+    /// picker icon, datalist arrow): `display`, `visibility`, `opacity`,
+    /// `background-image` (hiding the native icon) and absolute positioning
+    /// (the whole control opens the picker) are honoured.
+    CalendarPickerIndicator,
+    /// `::-webkit-datetime-edit` and its parts (`-fields-wrapper`, `-text`,
+    /// `-*-field`) of a date/time `<input>`: `color`, `opacity`, `display`.
+    DateTimeEdit,
+    /// `::-webkit-color-swatch-wrapper` of `<input type=color>`: `padding`.
+    ColorSwatchWrapper,
+    /// `::-webkit-color-swatch`: `border` (width, color) and `border-radius`.
+    ColorSwatch,
 }
 
 /// Computed styles of a document, indexed by [`NodeId`].
@@ -804,18 +2505,104 @@ pub enum PseudoElement {
 ///   `::marker` rule (layout falls back to its default marker otherwise);
 ///   `content` `Normal` means "the default bullet/number";
 /// - `FirstLine`/`FirstLetter`: only when a rule matched (block containers).
+/// - `Placeholder`: for `<input>`/`<textarea>` with a non-empty `placeholder`
+///   attribute (whether or not it is currently shown, so typing never
+///   restyles); UA default `color: GrayText`-like.
+/// - `Selection`: only when an author `::selection` rule matches a text
+///   control (layout falls back to the UA highlight colors for the used
+///   color scheme).
 ///
 /// Pseudo styles inherit from their originating element.
-#[derive(Clone, Debug, Default)]
+///
+/// The map also carries the style engine's private per-document state
+/// ([`StyleMap::engine_data`], e.g. lumen-css's rule index), so restyles
+/// reuse it. It is derived data: `clone` leaves it out and the engine
+/// rebuilds it on its next call.
+#[derive(Debug, Default)]
 pub struct StyleMap {
     styles: Vec<Option<Arc<ComputedStyle>>>,
     pseudo: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    engine: Option<Box<dyn Any + Send + Sync>>,
+    /// Some applicable rule is gated by `@container`: the page must feed
+    /// layout-measured container sizes back into the style engine and may
+    /// restyle after layout (pages without container queries keep zero
+    /// extra cost).
+    has_container_queries: bool,
+    /// Some computed value used the metrics of its font (`ex`, `ch`, the
+    /// `lh` of a `normal` line height): a web font arriving must restyle.
+    uses_font_metrics: bool,
+    /// Animations/transitions started by the last computation (drained by
+    /// the page with [`StyleMap::take_motion`]).
+    motion: Vec<MotionStart>,
+}
+
+impl Clone for StyleMap {
+    fn clone(&self) -> StyleMap {
+        StyleMap {
+            styles: self.styles.clone(),
+            pseudo: self.pseudo.clone(),
+            engine: None,
+            has_container_queries: self.has_container_queries,
+            uses_font_metrics: self.uses_font_metrics,
+            motion: Vec::new(),
+        }
+    }
 }
 
 impl StyleMap {
     /// A map with room for `node_count` nodes, all `None`.
     pub fn new(node_count: usize) -> StyleMap {
-        StyleMap { styles: vec![None; node_count], pseudo: HashMap::new() }
+        StyleMap {
+            styles: vec![None; node_count],
+            pseudo: HashMap::new(),
+            engine: None,
+            has_container_queries: false,
+            uses_font_metrics: false,
+            motion: Vec::new(),
+        }
+    }
+
+    /// Record an animation/transition start (style engine).
+    pub fn push_motion(&mut self, m: MotionStart) {
+        self.motion.push(m);
+    }
+
+    /// The starts recorded since the last call.
+    pub fn take_motion(&mut self) -> Vec<MotionStart> {
+        std::mem::take(&mut self.motion)
+    }
+
+    /// Some applicable rule carries an `@container` condition (the page then
+    /// feeds layout container sizes back and restyles after layout).
+    pub fn has_container_queries(&self) -> bool {
+        self.has_container_queries
+    }
+
+    /// Set by the style engine when it matched a container-gated rule.
+    pub fn set_has_container_queries(&mut self, has: bool) {
+        self.has_container_queries = has;
+    }
+
+    /// Some computed value depends on font metrics (`ex`/`ch` units, the
+    /// `lh` of `line-height: normal`): they change when a web font loads.
+    pub fn uses_font_metrics(&self) -> bool {
+        self.uses_font_metrics
+    }
+
+    /// Set by the style engine when a computed value used font metrics.
+    pub fn set_uses_font_metrics(&mut self, uses: bool) {
+        self.uses_font_metrics = uses;
+    }
+
+    /// The style engine's private state for this document (only the
+    /// engine that computed the map interprets it).
+    pub fn engine_data(&mut self) -> &mut Option<Box<dyn Any + Send + Sync>> {
+        &mut self.engine
+    }
+
+    /// [`Self::engine_data`] without requiring a mutable map.
+    pub fn engine_data_ref(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.engine.as_deref()
     }
 
     pub fn len(&self) -> usize {
@@ -851,7 +2638,8 @@ impl StyleMap {
     /// The style governing `id`: its own for elements, the nearest ancestor
     /// element's for text and other nodes.
     pub fn style_for<'a>(&'a self, doc: &Document, id: NodeId) -> Option<&'a Arc<ComputedStyle>> {
-        self.get(id).or_else(|| doc.ancestors(id).find_map(|a| self.get(a)))
+        self.get(id)
+            .or_else(|| doc.ancestors(id).find_map(|a| self.get(a)))
     }
 
     /// The style of `element`'s pseudo-element `which`, if it exists (see the
@@ -878,6 +2666,26 @@ impl StyleMap {
     pub fn has_pseudo_styles(&self) -> bool {
         !self.pseudo.is_empty()
     }
+
+    /// Lowercased names of every named family in the `font-family` lists
+    /// of the computed styles (elements and pseudo-elements): what the page
+    /// matches against [`FontFace::family`] to fetch only the web fonts in
+    /// use. One pass; lists shared between styles are visited once.
+    pub fn used_font_families(&self) -> std::collections::HashSet<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for style in self.styles.iter().flatten().chain(self.pseudo.values()) {
+            if !seen.insert(Arc::as_ptr(&style.font_family).cast::<FontFamily>()) {
+                continue;
+            }
+            for family in style.font_family.iter() {
+                if let FontFamily::Named(name) = family {
+                    names.insert(name.to_lowercase());
+                }
+            }
+        }
+        names
+    }
 }
 
 /// Light or dark color scheme (`prefers-color-scheme`, `color-scheme`,
@@ -899,6 +2707,28 @@ pub struct MediaContext {
     /// The user's preferred scheme (OS setting, `EngineCommand::SetColorScheme`):
     /// drives `prefers-color-scheme` and the used [`ComputedStyle::color_scheme`].
     pub color_scheme: ColorScheme,
+    /// Whether the document runs scripts: the `scripting` media feature
+    /// (`enabled`/`none`) and the UA rule hiding `<noscript>` when enabled.
+    /// Fixed per document (lumen-page sets it when the document is built).
+    pub scripting: bool,
+    /// The document is laid out for printing: media type `print` matches
+    /// instead of `screen`, `viewport` is the page area.
+    pub print: bool,
+}
+
+/// The page box from the document's `@page` rules (printing): `None`
+/// fields are not set by any rule and take the print settings' values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PageStyle {
+    /// `size`: the paper size in CSS px (width, height), orientation
+    /// applied. `auto` and invalid values leave it unset.
+    pub size: Option<Size>,
+    /// `size: landscape | portrait` without a size: the settings' paper
+    /// turned to that orientation (`true` = landscape).
+    pub landscape: Option<bool>,
+    /// `margin-top/right/bottom/left` in CSS px (percentages resolved
+    /// against the page width for all four, as in CSS).
+    pub margins: crate::geom::Edges<Option<f32>>,
 }
 
 /// Cascade origin of a stylesheet.
@@ -918,6 +2748,9 @@ pub struct StyleImport {
     /// The rule's media query list as written (e.g. `"screen and (min-width: 40em)"`);
     /// `None` when absent (= `all`).
     pub media: Option<String>,
+    /// `@import … layer(x)` (or a dotted `layer(a.b)`): the imported sheet's
+    /// rules and layer declarations are nested under this layer.
+    pub layer: Option<Box<str>>,
 }
 
 /// A parsed stylesheet. Opaque to everybody but the style engine that created
@@ -932,15 +2765,61 @@ pub trait Stylesheet: Any + Send + Sync + fmt::Debug {
     /// same way (depth ≤ 4, cycles skipped).
     fn imports(&self) -> Vec<StyleImport>;
     fn as_any(&self) -> &dyn Any;
+    /// The sheet's `@font-face` rules in order (also those inside
+    /// conditional rules: their conditions are ignored). The page fetches
+    /// the faces whose family is in use and registers them with
+    /// [`crate::text::TextSystem::register_web_font`] for the document's
+    /// [`crate::text::FontScope`].
+    fn font_faces(&self) -> &[FontFace] {
+        &[]
+    }
+
+    /// The same sheet with every rule and layer declaration nested under the
+    /// `@layer` path `prefix` (`@import … layer(x)`): rule layers become
+    /// `x.<rule layer>` (or `x`), and so do its own import layers and
+    /// [`Sheet::layer_decls`]. `None` when the engine cannot rewrite the
+    /// sheet (the page then keeps it unprefixed).
+    fn prefixed_layers(&self, _prefix: &str) -> Option<Arc<dyn Stylesheet>> {
+        None
+    }
+
+    /// The same sheet under the sheet-level media condition lists `media`
+    /// instead of the ones it was parsed with (a `<link>`'s `media`
+    /// attribute changed: no refetch). `None` when the engine cannot.
+    fn with_media(&self, _media: &[&str]) -> Option<Arc<dyn Stylesheet>> {
+        None
+    }
+}
+
+/// The stylesheets of one shadow root, in cascade order: its `<style>` and
+/// `<link rel=stylesheet>` sheets in tree order (imports before their
+/// importer), then its `adoptedStyleSheets`.
+#[derive(Clone, Debug)]
+pub struct ScopedSheets {
+    /// The shadow root ([`crate::dom::NodeData::ShadowRoot`]).
+    pub scope: NodeId,
+    pub sheets: Vec<Arc<dyn Stylesheet>>,
 }
 
 /// Everything the style engine needs to compute styles. Borrowed; the engine
 /// keeps no references.
 pub struct StyleInput<'a> {
     pub document: &'a Document,
-    /// Author sheets in cascade order (imports before their importer).
+    /// Document-level author sheets in cascade order (imports before their
+    /// importer; the document's `adoptedStyleSheets` last).
     pub author_sheets: &'a [Arc<dyn Stylesheet>],
+    /// Sheets of shadow trees, one entry per shadow root that has any
+    /// (order irrelevant). Their rules match only elements of that shadow
+    /// tree, plus `:host`/`:host()` on its host and `::slotted()` on the
+    /// host's slotted children; `::part()` rules of the document (or of an
+    /// enclosing shadow tree) reach `part=""` elements inside it.
+    pub scoped_sheets: &'a [ScopedSheets],
     pub media: &'a MediaContext,
+    /// Content-box sizes of query containers (`container-type != normal`)
+    /// measured by the last layout, by element node. Empty on the first pass
+    /// (conditions are false), then fed back after layout; pages without
+    /// `@container` rules leave it empty and never pay for it.
+    pub container_sizes: &'a HashMap<NodeId, ContainerSize>,
     /// Font metrics for `ex`/`ch`/`cap`/`ic` (shared text system).
     pub text: &'a dyn TextSystem,
 }
@@ -951,13 +2830,85 @@ pub enum StyleDamage {
     /// No computed style changed.
     #[default]
     None,
-    /// Only paint-only properties changed (colors, background color/image,
+    /// Only paint-only properties changed (colors, `background-*`, `mask-*`,
     /// border colors/styles that keep widths, visibility, opacity, cursor,
     /// text-decoration color): rebuild the display list from the existing
     /// layout tree after refreshing fragment styles.
     Repaint,
     /// Anything else changed: lay out again.
     Relayout,
+}
+
+/// `contain` keywords as specified: a set of the `SIZE`… bits (0 = `none`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Contain(pub u8);
+
+impl Contain {
+    pub const SIZE: u8 = 1;
+    pub const INLINE_SIZE: u8 = 2;
+    pub const LAYOUT: u8 = 4;
+    pub const STYLE: u8 = 8;
+    pub const PAINT: u8 = 16;
+    pub const STRICT: u8 = 32;
+    pub const CONTENT: u8 = 64;
+}
+
+/// `color-scheme` as specified: `LIGHT`/`DARK` listed (0 = `normal`),
+/// `ONLY`, and `DARK_FIRST` when `dark` was listed before `light`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ColorSchemeSpec(pub u8);
+
+impl ColorSchemeSpec {
+    pub const LIGHT: u8 = 1;
+    pub const DARK: u8 = 2;
+    pub const ONLY: u8 = 4;
+    pub const DARK_FIRST: u8 = 8;
+}
+
+/// Line names of a grid container's template tracks: `(name, 1-based
+/// line)` per axis, in declaration order (integer repeats expanded).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TemplateLineNames {
+    pub columns: Vec<(Arc<str>, i16)>,
+    pub rows: Vec<(Arc<str>, i16)>,
+}
+
+/// One declaration of a CSSOM declaration block (`el.style`, a rule's
+/// `style`): property name, stored value and priority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CssDecl {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+/// The declarations of a block's text (`;` outside strings and brackets).
+fn split_declarations(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut start) = (0i32, None::<char>, 0usize);
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth <= 0 => {
+                out.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&text[start..]);
+    out
 }
 
 /// Style contract. Implemented by `lumen-css`.
@@ -971,6 +2922,21 @@ pub trait StyleEngine: Send + Sync {
     /// Never fails: invalid rules are dropped per CSS error recovery.
     fn parse_stylesheet(&self, css: &str, base_url: &Url, media: &[&str]) -> Arc<dyn Stylesheet>;
 
+    /// [`Self::parse_stylesheet`] for a sheet owned by a document in the
+    /// given mode: in quirks mode unitless lengths in declaration blocks are
+    /// pixels (Quirks Mode §3.2), as in `style` attributes. Engines that do
+    /// not distinguish modes fall back to `parse_stylesheet`.
+    fn parse_stylesheet_quirks(
+        &self,
+        css: &str,
+        base_url: &Url,
+        media: &[&str],
+        quirks: bool,
+    ) -> Arc<dyn Stylesheet> {
+        let _ = quirks;
+        self.parse_stylesheet(css, base_url, media)
+    }
+
     /// Run selector matching + cascade + inheritance + computation for the
     /// whole document. The engine adds its own UA sheet and the `style=""`
     /// attributes itself; element state comes from [`crate::dom::ElementState`].
@@ -981,7 +2947,12 @@ pub trait StyleEngine: Send + Sync {
     /// report what changed. The engine chooses the invalidation scope
     /// (sibling combinators, `:has()`, inheritance). The default recomputes
     /// everything; `lumen-css` restyles incrementally.
-    fn restyle(&self, input: &StyleInput<'_>, styles: &mut StyleMap, changes: &ChangeLog) -> StyleDamage {
+    fn restyle(
+        &self,
+        input: &StyleInput<'_>,
+        styles: &mut StyleMap,
+        changes: &ChangeLog,
+    ) -> StyleDamage {
         if changes.is_empty() {
             return StyleDamage::None;
         }
@@ -989,26 +2960,214 @@ pub trait StyleEngine: Send + Sync {
         StyleDamage::Relayout
     }
 
+    /// [`Self::restyle`] when the document's sheet set or the media changed
+    /// as well (a `<style>`/`<link>` inserted, removed or loaded, `media`
+    /// toggled, `disabled` flipped): `input` carries the new sheets, `styles`
+    /// was computed with the old ones. Phase 4 (PLAN.md §10.6): the page
+    /// calls this instead of [`Self::compute_styles`] for such changes; the
+    /// default recomputes everything, `lumen-css` may diff the rule sets.
+    fn restyle_sheets(
+        &self,
+        input: &StyleInput<'_>,
+        styles: &mut StyleMap,
+        changes: &ChangeLog,
+    ) -> StyleDamage {
+        let _ = changes;
+        *styles = self.compute_styles(input);
+        StyleDamage::Relayout
+    }
+
+    /// The computed style of `element`, which `styles` (brought up to date
+    /// for `input`) holds none for because it is inside a `display: none`
+    /// subtree: `getComputedStyle` computes those on demand. Must leave
+    /// `styles` as it is; `None` when the engine cannot.
+    fn undisplayed_style(
+        &self,
+        input: &StyleInput<'_>,
+        styles: &mut StyleMap,
+        element: NodeId,
+    ) -> Option<Arc<ComputedStyle>> {
+        let _ = (input, styles, element);
+        None
+    }
+    /// Whether a CSS animation or transition is running (its values change
+    /// with time). The page then restyles again on the next animation frame;
+    /// when this stays `false` an idle page does no work.
+    fn motion_active(&self, _styles: &StyleMap) -> bool {
+        false
+    }
+
+    /// Advance running animations and transitions to now and restyle only
+    /// the elements they affect.
+    fn tick_motion(&self, _input: &StyleInput<'_>, _styles: &mut StyleMap) -> StyleDamage {
+        StyleDamage::None
+    }
+
     /// Elements matching the selector list `selectors` among the descendants
     /// of `scope` (tree order; `first_only` stops at the first match) —
     /// `querySelector(All)`. Invalid selectors → [`Error::Syntax`].
-    fn select(&self, doc: &Document, scope: NodeId, selectors: &str, first_only: bool) -> Result<Vec<NodeId>> {
+    fn select(
+        &self,
+        doc: &Document,
+        scope: NodeId,
+        selectors: &str,
+        first_only: bool,
+    ) -> Result<Vec<NodeId>> {
         let _ = (doc, scope, selectors, first_only);
-        Err(Error::Other("selector queries are not supported by this style engine".to_owned()))
+        Err(Error::Other(
+            "selector queries are not supported by this style engine".to_owned(),
+        ))
     }
 
     /// Whether `element` matches `selectors` (`matches()`, `closest()`).
     /// Invalid selectors → [`Error::Syntax`].
     fn matches(&self, doc: &Document, element: NodeId, selectors: &str) -> Result<bool> {
         let _ = (doc, element, selectors);
-        Err(Error::Other("selector queries are not supported by this style engine".to_owned()))
+        Err(Error::Other(
+            "selector queries are not supported by this style engine".to_owned(),
+        ))
     }
 
     /// Evaluate a media query list (`matchMedia(query).matches`) against
     /// `media`. Unparseable queries are `not all` → `Ok(false)`.
+    /// The computed value of custom property `name` (`--x`) on `element`
+    /// (`getComputedStyle(el).getPropertyValue('--x')`) from the engine's
+    /// state in `styles`; `None` when unset.
+    fn custom_property(
+        &self,
+        doc: &Document,
+        styles: &StyleMap,
+        element: NodeId,
+        name: &str,
+    ) -> Option<String> {
+        let _ = (doc, styles, element, name);
+        None
+    }
+
     fn media_matches(&self, query: &str, media: &MediaContext) -> Result<bool> {
         let _ = (query, media);
-        Err(Error::Other("media queries are not supported by this style engine".to_owned()))
+        Err(Error::Other(
+            "media queries are not supported by this style engine".to_owned(),
+        ))
+    }
+
+    /// `CSS.supports(condition)`, evaluated as the engine evaluates
+    /// `@supports` in style sheets; `None` when the engine cannot tell.
+    fn supports(&self, condition: &str) -> Option<bool> {
+        let _ = condition;
+        None
+    }
+
+    /// Whether `value` is a valid value of property `name` (inline style
+    /// writes drop invalid values, as in Chrome); `None` when the engine
+    /// does not model `name`.
+    fn declaration_valid(&self, name: &str, value: &str) -> Option<bool> {
+        let _ = (name, value);
+        None
+    }
+
+    /// CSSOM: the declarations of block `text` (a `style` attribute, a
+    /// rule body, a `cssText` write) as the engine models them; `quirks`:
+    /// unitless lengths are pixels; `descriptors`: an at-rule's descriptor
+    /// block. Default: valid declarations as written, the last one per
+    /// property winning.
+    fn cssom_parse(&self, text: &str, quirks: bool, descriptors: bool) -> Vec<CssDecl> {
+        let mut out: Vec<CssDecl> = Vec::new();
+        for part in split_declarations(text) {
+            let Some((name, value)) = part.split_once(':') else {
+                continue;
+            };
+            let mut value = value.trim();
+            let lower = value.to_ascii_lowercase();
+            let important =
+                lower.ends_with("important") && lower[..lower.len() - 9].trim_end().ends_with('!');
+            if important {
+                value = value[..value.len() - 9].trim_end();
+                value = value[..value.len() - 1].trim_end();
+            }
+            for (name, value) in self
+                .cssom_expand(name.trim(), value, quirks, descriptors)
+                .unwrap_or_default()
+            {
+                out.retain(|d| d.name != name);
+                out.push(CssDecl {
+                    name,
+                    value,
+                    important,
+                });
+            }
+        }
+        out
+    }
+
+    /// CSSOM `setProperty(name, value)`: the declarations it sets, `None`
+    /// when the value is invalid. Default: `name: value` as written when
+    /// [`Self::declaration_valid`] does not reject it (quirks documents
+    /// also keep unitless numbers).
+    fn cssom_expand(
+        &self,
+        name: &str,
+        value: &str,
+        quirks: bool,
+        descriptors: bool,
+    ) -> Option<Vec<(String, String)>> {
+        let name = if name.starts_with("--") {
+            name.to_owned()
+        } else {
+            name.to_ascii_lowercase()
+        };
+        let value = value.trim();
+        let numbers = || value.split_whitespace().all(|w| w.parse::<f64>().is_ok());
+        let ok = name.starts_with("--")
+            || (!value.is_empty()
+                && (descriptors
+                    || self.declaration_valid(&name, value) != Some(false)
+                    || quirks && numbers()));
+        ok.then(|| vec![(name, value.to_owned())])
+    }
+
+    /// CSSOM `cssText` of `decls`. Default: `name: value;` per declaration.
+    fn cssom_serialize(&self, decls: &[CssDecl]) -> String {
+        decls
+            .iter()
+            .map(|d| {
+                let imp = if d.important { " !important" } else { "" };
+                format!("{}: {}{imp};", d.name, d.value)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// CSSOM `getPropertyValue(name)` over `decls` and whether its priority
+    /// is `important` (`""` when unset or not representable). Default: the
+    /// declaration named `name`.
+    fn cssom_value(&self, decls: &[CssDecl], name: &str) -> (String, bool) {
+        decls.iter().find(|d| d.name == name).map_or_else(
+            || (String::new(), false),
+            |d| (d.value.clone(), d.important),
+        )
+    }
+
+    /// The descriptors of an `@font-face` block body `body` (`font-family:
+    /// …; src: …; font-weight: …`), URLs resolved against `base`, for the
+    /// script `FontFace` API; `None` when invalid or without a loadable
+    /// source.
+    fn parse_font_face(&self, body: &str, base: &Url) -> Option<FontFace> {
+        let _ = (body, base);
+        None
+    }
+
+    /// The page box of `sheets` (document order) under `media` (printing):
+    /// the `@page` rules without a page selector, later declarations
+    /// winning. Percentage margins resolve against `paper_width` (CSS px).
+    fn page_style(
+        &self,
+        sheets: &[Arc<dyn Stylesheet>],
+        media: &MediaContext,
+        paper_width: f32,
+    ) -> PageStyle {
+        let _ = (sheets, media, paper_width);
+        PageStyle::default()
     }
 }
 
@@ -1070,14 +3229,23 @@ pub enum Content {
 
 /// One item of `content`. Counters and quotes are resolved by layout while
 /// it builds boxes in tree order (counter scopes need the box tree).
-/// `url()` images are dropped by the style engine (phase-2 non-goal).
+/// `url()` images make the element (or generated box) a replaced box.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentItem {
     Text(Arc<str>),
     /// `counter(name, style)`.
-    Counter { name: Arc<str>, style: ListStyleType },
+    Counter {
+        name: Arc<str>,
+        style: ListStyleType,
+    },
+    /// `url()`: the element's replaced content.
+    Image(Arc<Url>),
     /// `counters(name, separator, style)`.
-    Counters { name: Arc<str>, separator: Arc<str>, style: ListStyleType },
+    Counters {
+        name: Arc<str>,
+        separator: Arc<str>,
+        style: ListStyleType,
+    },
     OpenQuote,
     CloseQuote,
     NoOpenQuote,
@@ -1089,4 +3257,347 @@ pub enum ContentItem {
 pub struct CounterChange {
     pub name: Arc<str>,
     pub value: i32,
+}
+
+// --- CSS Anchor Positioning ---------------------------------------------------
+
+/// A side (or position) of the anchor box named by `anchor()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    /// Start/end of the inset's axis in the containing block's writing mode.
+    Start,
+    End,
+    /// Start/end of the inset's axis in the element's own writing mode.
+    SelfStart,
+    SelfEnd,
+    /// The anchor's side on the same side as the inset property.
+    Inside,
+    /// The anchor's side opposite the inset property.
+    Outside,
+    Center,
+    /// A fraction (`25%` → `0.25`) of the way from the axis' start side.
+    Percent(f32),
+}
+
+/// The dimension `anchor-size()` measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorSize {
+    Width,
+    Height,
+    Block,
+    Inline,
+    SelfBlock,
+    SelfInline,
+}
+
+/// `anchor(<side>)` or `anchor-size(<size>?)` (`None` = the property's
+/// own axis).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnchorFn {
+    Side(AnchorSide),
+    Size(Option<AnchorSize>),
+}
+
+/// A computed length that refers to anchor boxes: a `calc()` tree whose
+/// leaves are lengths (px plus a percentage of the containing block) or
+/// `anchor()`/`anchor-size()` references, resolved during layout.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnchorLength {
+    Value(CalcLength),
+    /// A reference; `name` `None` = the default anchor (`position-anchor`).
+    /// An unresolvable reference takes its fallback, else invalidates the
+    /// whole property (it behaves as its initial value).
+    Ref {
+        name: Option<Arc<str>>,
+        func: AnchorFn,
+        fallback: Option<Box<AnchorLength>>,
+    },
+    Sum(Box<AnchorLength>, Box<AnchorLength>),
+    Scale(Box<AnchorLength>, f32),
+    Min(Vec<AnchorLength>),
+    Max(Vec<AnchorLength>),
+}
+
+impl AnchorLength {
+    /// Evaluate with `reference` resolving each anchor reference (`None` =
+    /// invalid) and `basis` for percentages; `None` when an invalid
+    /// reference has no fallback.
+    pub fn resolve(
+        &self,
+        basis: f32,
+        reference: &mut impl FnMut(Option<&str>, AnchorFn) -> Option<f32>,
+    ) -> Option<f32> {
+        Some(match self {
+            AnchorLength::Value(c) => c.resolve(basis),
+            AnchorLength::Ref {
+                name,
+                func,
+                fallback,
+            } => match reference(name.as_deref(), *func) {
+                Some(v) => v,
+                None => fallback.as_ref()?.resolve(basis, reference)?,
+            },
+            AnchorLength::Sum(a, b) => {
+                a.resolve(basis, reference)? + b.resolve(basis, reference)?
+            }
+            AnchorLength::Scale(a, k) => a.resolve(basis, reference)? * k,
+            AnchorLength::Min(v) => {
+                let mut out = f32::INFINITY;
+                for a in v {
+                    out = out.min(a.resolve(basis, reference)?);
+                }
+                out
+            }
+            AnchorLength::Max(v) => {
+                let mut out = f32::NEG_INFINITY;
+                for a in v {
+                    out = out.max(a.resolve(basis, reference)?);
+                }
+                out
+            }
+        })
+    }
+
+    /// The value when no anchor resolves (non-positioned elements): the
+    /// fallbacks, `None` when some reference has none.
+    pub fn without_anchors(&self, basis: f32) -> Option<f32> {
+        self.resolve(basis, &mut |_, _| None)
+    }
+
+    /// A lone reference with a fallback that needs no anchor: its value as a
+    /// plain length (`anchor(--a top, 10px)` computes to `10px` where
+    /// anchor functions do not apply).
+    pub fn plain_fallback(&self) -> Option<CalcLength> {
+        match self {
+            AnchorLength::Value(c) => Some(*c),
+            AnchorLength::Ref {
+                fallback: Some(f), ..
+            } => f.plain_fallback(),
+            _ => None,
+        }
+    }
+}
+
+/// The track(s) one `position-area` keyword selects in its axis of the
+/// 3×3 grid formed by the anchor box and the containing block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaTrack {
+    Start,
+    End,
+    /// Start and center tracks.
+    SpanStart,
+    /// Center and end tracks.
+    SpanEnd,
+    Center,
+    SpanAll,
+}
+
+/// How a `position-area` keyword names its axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaKeywordKind {
+    /// `left`/`right`/`top`/`bottom` (and `span-` forms).
+    Physical,
+    /// `x-start`, `y-end`, … (start/end in the containing block's writing
+    /// mode).
+    Axis,
+    /// `self-x-start`, … (the element's own writing mode).
+    SelfAxis,
+    /// `center` / `span-all`: either axis.
+    Any,
+}
+
+/// One horizontal or vertical `position-area` keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaKeyword {
+    pub kind: AreaKeywordKind,
+    pub track: AreaTrack,
+}
+
+/// Computed `position-area` (`none` = `None` in [`AnchorStyle::area`]),
+/// canonicalized like Chrome: a single axis keyword selects all tracks of
+/// the other axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionArea {
+    /// Physical / x- / y- keywords: horizontal then vertical.
+    Xy { x: AreaKeyword, y: AreaKeyword },
+    /// Logical keywords (`block-*`/`inline-*`, `start`/`end`): block axis
+    /// then inline axis; `own` = the `self-` forms.
+    Logical {
+        block: AreaTrack,
+        inline: AreaTrack,
+        own: bool,
+    },
+}
+
+/// A `position-try-fallbacks` flip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryTactic {
+    FlipBlock,
+    FlipInline,
+    FlipStart,
+    FlipX,
+    FlipY,
+}
+
+/// One `position-try-fallbacks` option: an `@position-try` rule name
+/// and/or flips, or a `position-area` value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TryOption {
+    Tactics {
+        rule: Option<Arc<str>>,
+        tactics: Arc<[TryTactic]>,
+    },
+    Area(PositionArea),
+}
+
+/// `position-try-order`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TryOrder {
+    #[default]
+    Normal,
+    MostWidth,
+    MostHeight,
+    MostBlockSize,
+    MostInlineSize,
+}
+
+/// `position-anchor`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PositionAnchor {
+    #[default]
+    Normal,
+    Auto,
+    None,
+    Name(Arc<str>),
+}
+
+/// The anchor positioning properties of an element; all initial =
+/// [`ComputedStyle::anchor`] `None`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnchorStyle {
+    /// `anchor-name` (empty = `none`).
+    pub names: Arc<[Arc<str>]>,
+    pub position_anchor: PositionAnchor,
+    pub area: Option<PositionArea>,
+    /// `position-try-fallbacks` (empty = `none`).
+    pub try_fallbacks: Arc<[TryOption]>,
+    pub try_order: TryOrder,
+    /// `top`, `right`, `bottom`, `left` using `anchor()`/`anchor-size()`
+    /// (the plain field in [`ComputedStyle::inset`] then holds the value
+    /// used where anchor functions do not apply: a lone fallback or `auto`).
+    pub inset: [Option<AnchorLength>; 4],
+    /// `width`, `height`, `min-width`, `min-height`, `max-width`,
+    /// `max-height` using `anchor-size()`.
+    pub size: [Option<AnchorLength>; 6],
+    /// `margin-top`, `-right`, `-bottom`, `-left` using `anchor-size()`.
+    pub margin: [Option<AnchorLength>; 4],
+}
+
+impl AnchorStyle {
+    /// Whether an absolutely positioned box with this style is placed
+    /// against an anchor: a default anchor, a position area or an anchor
+    /// function in its insets, sizes or margins.
+    pub fn positions(&self) -> bool {
+        matches!(self.position_anchor, PositionAnchor::Name(_))
+            || self.area.is_some()
+            || self.inset.iter().any(Option::is_some)
+            || self.size.iter().any(Option::is_some)
+            || self.margin.iter().any(Option::is_some)
+    }
+}
+
+impl ComputedStyle {
+    /// An absolutely positioned or fixed box placed by anchor positioning.
+    pub fn anchor_positioned(&self) -> bool {
+        matches!(self.position, Position::Absolute | Position::Fixed)
+            && self.anchor.as_ref().is_some_and(|a| a.positions())
+    }
+}
+
+impl AreaTrack {
+    /// The keyword with the given axis prefix (`""` for `start`/`end`),
+    /// e.g. `span-x-start`; `center`/`span-all` take no prefix.
+    fn word(self, start: &str, end: &str) -> String {
+        match self {
+            AreaTrack::Start => start.to_owned(),
+            AreaTrack::End => end.to_owned(),
+            AreaTrack::SpanStart => format!("span-{start}"),
+            AreaTrack::SpanEnd => format!("span-{end}"),
+            AreaTrack::Center => "center".to_owned(),
+            AreaTrack::SpanAll => "span-all".to_owned(),
+        }
+    }
+
+    fn logical(self, axis: &str, own: bool) -> String {
+        let own = if own { "self-" } else { "" };
+        self.word(&format!("{own}{axis}start"), &format!("{own}{axis}end"))
+    }
+}
+
+impl AreaKeyword {
+    fn css_text(self, horizontal: bool) -> String {
+        let (s, e) = match (self.kind, horizontal) {
+            (AreaKeywordKind::Physical, true) => ("left", "right"),
+            (AreaKeywordKind::Physical, false) => ("top", "bottom"),
+            (AreaKeywordKind::Axis, true) => ("x-start", "x-end"),
+            (AreaKeywordKind::Axis, false) => ("y-start", "y-end"),
+            (AreaKeywordKind::SelfAxis, true) => ("self-x-start", "self-x-end"),
+            (AreaKeywordKind::SelfAxis, false) => ("self-y-start", "self-y-end"),
+            (AreaKeywordKind::Any, _) => ("start", "end"),
+        };
+        self.track.word(s, e)
+    }
+}
+
+impl PositionArea {
+    /// Serialization as Chrome's `getComputedStyle` gives it.
+    pub fn css_text(&self) -> String {
+        match *self {
+            PositionArea::Xy { x, y } => match (x.track, y.track) {
+                (AreaTrack::SpanAll, AreaTrack::SpanAll) => "span-all".to_owned(),
+                (_, AreaTrack::SpanAll) => x.css_text(true),
+                (AreaTrack::SpanAll, _) => y.css_text(false),
+                (AreaTrack::Center, AreaTrack::Center) => "center".to_owned(),
+                _ => format!("{} {}", x.css_text(true), y.css_text(false)),
+            },
+            PositionArea::Logical { block, inline, own } => {
+                if block == inline {
+                    block.logical("", own)
+                } else if inline == AreaTrack::SpanAll {
+                    block.logical("block-", own)
+                } else if block == AreaTrack::SpanAll {
+                    inline.logical("inline-", own)
+                } else {
+                    format!("{} {}", block.logical("", own), inline.logical("", own))
+                }
+            }
+        }
+    }
+}
+
+impl TryOption {
+    /// Serialization as Chrome's `getComputedStyle` gives it.
+    pub fn css_text(&self) -> String {
+        match self {
+            TryOption::Area(a) => a.css_text(),
+            TryOption::Tactics { rule, tactics } => {
+                let mut words: Vec<&str> = Vec::new();
+                if let Some(r) = rule {
+                    words.push(r);
+                }
+                words.extend(tactics.iter().map(|t| match t {
+                    TryTactic::FlipBlock => "flip-block",
+                    TryTactic::FlipInline => "flip-inline",
+                    TryTactic::FlipStart => "flip-start",
+                    TryTactic::FlipX => "flip-x",
+                    TryTactic::FlipY => "flip-y",
+                }));
+                words.join(" ")
+            }
+        }
+    }
 }

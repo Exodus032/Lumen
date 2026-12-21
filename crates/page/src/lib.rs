@@ -1,49 +1,116 @@
-//! # lumen-page (WP7) — the per-tab engine
+//! # lumen-page (WP7, P2-Page) — the per-tab engine
 //!
 //! [`PageSpawner`] implements [`lumen_common::msg::TabSpawner`]: every live
 //! tab gets one named thread (`tab-<id>`) that owns that tab's document state
-//! and runs the whole pipeline (see `PLAN.md` §1.1 and WP7):
+//! and runs the whole pipeline (see `PLAN.md` §1.1, WP7 and §8):
 //!
 //! ```text
-//! Navigate ─▶ fetch ─▶ parse (by MIME) ─▶ stylesheets + @import (≤6 parallel)
-//!          ─▶ style ─▶ layout ─▶ display list ─▶ FrameReady
-//!          ─▶ <img> fetch + decode (≤6 parallel) ─▶ relayout ─▶ FrameReady ─▶ LoadFinished
+//! Navigate ─▶ fetch ─▶ parse (by MIME) ─▶ stylesheets + nested @import (≤6 parallel)
+//!          ─▶ style ─▶ scripts (blocking, defer/module) ─▶ DOMContentLoaded
+//!          ─▶ layout ─▶ display list ─▶ FrameReady ─▶ async scripts
+//!          ─▶ <img> fetch + decode in the background ─▶ FrameReady ─▶ load ─▶ GC ─▶ LoadFinished
+//!          (CSS images — `background-image`/`mask-image` of displayed elements and
+//!          their pseudo-elements — are fetched once per URL after each restyle;
+//!          they repaint on arrival and do not delay `load`)
 //! ```
 //!
-//! Events follow the order documented on [`EngineEvent`]. Additional
+//! **Event loop.** The tab thread waits on its command channel with
+//! `recv_timeout` until the earliest deadline: script timers
+//! (`ScriptContext::next_wakeup`), the next animation frame (16 ms, visible
+//! tabs only), a pending rendering update (≤ 1 frame per 16 ms) and
+//! background fetch completions (polled every 10 ms while in flight).
+//!
+//! **Rendering update.** DOM mutations are recorded in the document's
+//! change log (tracking is on after the first style). Each turn drains it,
+//! runs page-side effects (inserted scripts/sheets/images, `<title>`,
+//! `:visited`), hands it to `StyleEngine::restyle`, relayouts or repaints by
+//! damage, and emits one coalesced `FrameReady` (none while hidden).
+//!
+//! **JavaScript** (`EngineServices.script`): the document state lives in an
+//! `Rc<RefCell<…>>` implementing `ScriptHost`; the `ScriptContext` is
+//! created lazily — only for documents with an executable script, an inline
+//! `on*` handler about to see an event, or a `javascript:` URL — and dropped
+//! with the document, freeing the whole JS heap at once.
+//!
+//! **Forms** (PLAN.md §9): the page owns HTML's form semantics so they
+//! work with JavaScript off — `forms` (owners, validity, entry lists,
+//! encodings, the flag sync run before the first style, in every rendering
+//! update and for `ScriptHost::form_sync`), `editing` (text primitives and
+//! the focused control's undo history), `fields` (page-private state, caret
+//! protocol, host form methods) and `controls` (keys, pointer, activation,
+//! submission, popup and clipboard round trips). Trusted-click activation
+//! runs here; script only activates for `el.click()`.
+//!
+//! Events follow the order documented on `EngineEvent`. Additional
 //! behaviour decided here (not spelled out by the contract):
 //!
 //! * **Stop / superseded loads** end with
 //!   `LoadFailed { error: Error::Cancelled }` and **no** error page (the
 //!   shell keeps showing the last frame). Loads interrupted by `Shutdown` or
 //!   by dropping the command sender emit nothing more.
-//! * Commands are noticed between pipeline stages and while subresource
-//!   fetches run (the tab thread polls its channel while helper threads
-//!   fetch); in-flight requests finish but their results are ignored.
-//! * `Resize`/`SetVisible` arriving mid-load take effect immediately; input
-//!   arriving mid-load is processed once the load settles.
+//! * During the synchronous part of a load (up to the first frame and the
+//!   async scripts) commands are noticed between stages and while fetches
+//!   run; `Resize`/`SetVisible`/`ScrollPosition`/`SetColorScheme` apply
+//!   immediately, other commands are processed once that part settles.
+//! * While script shows a dialog every command is queued; `Stop`,
+//!   `Navigate` and `Shutdown` dismiss it as cancelled.
+//! * Popups (`OpenUrl` to a new tab) from script are only forwarded during a
+//!   trusted `click`/`keydown` dispatch.
+//! * Tab past the last focusable element clears focus and answers
+//!   `KeyUnhandled`, so the shell can move focus to its chrome.
 //! * A panic anywhere in the pipeline becomes `LoadFailed` (if a load was in
 //!   flight) plus a "this tab crashed" frame built directly from the
 //!   [`lumen_common::text::TextSystem`], so it works even when the style or
 //!   layout engine is the thing that panicked. The tab thread survives.
 //! * Before the first `Resize` the viewport is 1024×768 CSS px.
 //!
-//! Memory: after a frame the engine keeps only the `Document`, the author
-//! stylesheet `Arc`s (needed to restyle on resize), the `StyleMap`, the
-//! `LayoutTree` and the `ImageMap`. Response bodies are dropped right after
-//! parsing/decoding, and the display list is handed to the shell without the
-//! engine keeping a reference (it is rebuilt from the layout tree when
-//! needed, e.g. on `SetVisible(true)`).
+//! Memory: the engine keeps the `Document`, the author stylesheet `Arc`s,
+//! the `StyleMap`, the `LayoutTree`, the `ImageMap` and the decoded CSS
+//! images (plus the JS realm of scripted documents, garbage-collected after
+//! `load` and when the tab is hidden). Response bodies are dropped right
+//! after parsing/decoding, the change log is bounded (`MAX_TRACKED_CHANGES`),
+//! at most 6 fetch helpers run per tab, a full restyle or relayout frees the
+//! old styles/tree before building new ones (one generation at a time), and
+//! the display list is handed to the shell without the engine keeping a
+//! reference (it is rebuilt from the layout tree when needed, e.g. on
+//! `SetVisible(true)`). Inline scripts run padded with newlines up to their
+//! line in the HTML source, so errors report file lines.
 
 #![forbid(unsafe_code)]
 
+mod autofill;
+mod canvas;
+mod controls;
+mod css;
+mod datetime;
+mod dnd;
 mod docs;
+mod downloads;
+mod editing;
 mod engine;
+mod fields;
+mod files;
+mod find;
+mod forms;
+mod frames;
+mod images;
+mod ime;
 mod input;
+mod loader;
+mod memory;
+mod pdf;
 mod pipeline;
+mod print;
+mod refresh;
+mod richtext;
+mod scripts;
+mod selection;
+mod state;
+mod svg;
+mod view_source;
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::Sender;
 
 use lumen_common::EngineServices;
 use lumen_common::msg::{EngineCommand, EventSink, TabId, TabSpawner};
@@ -72,12 +139,14 @@ impl TabSpawner for PageSpawner {
     /// [`lumen_common::msg::EngineEvent::Exited`] to `Shutdown`, or silently
     /// when the returned sender is dropped.
     fn spawn(&self, tab: TabId, sink: Arc<dyn EventSink>) -> Sender<EngineCommand> {
-        let (tx, rx) = mpsc::channel::<EngineCommand>();
-        let engine = engine::Engine::new(self.services.clone(), tab, sink, rx);
+        let (tx, port) = engine::command_channel(&format!("tab-{}", tab.0));
+        let services = self.services.clone();
         std::thread::Builder::new()
             .name(format!("tab-{}", tab.0))
             .stack_size(TAB_STACK_SIZE)
-            .spawn(move || engine.run())
+            // The engine holds `Rc`s and the script context: built and
+            // dropped on its own thread.
+            .spawn(move || engine::Engine::new(services, tab, sink, port).run())
             .expect("failed to spawn tab thread");
         tx
     }

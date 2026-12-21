@@ -1,14 +1,19 @@
 //! Building inline formatting context content: white-space processing,
-//! `text-transform`, shaping and break-segment computation.
+//! `text-transform`, bidi level resolution, shaping, break-segment
+//! computation and `::first-line` restyling.
 
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
-use lumen_common::style::{ComputedStyle, TextTransform, VerticalAlign, WhiteSpace};
+use lumen_common::style::{
+    ComputedStyle, Direction, OverflowWrap, Position, TextTransform, VerticalAlign, WhiteSpace,
+    WordBreak,
+};
 use lumen_common::text::{FontDescriptor, FontMetrics, ShapedGlyph, TextSystem};
 use taffy::NodeId;
 
-use crate::inline::{FontInfo, InlineBox, InlineContent, Item, Seg, TextRun};
+use crate::bidi;
+use crate::inline::{FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap};
 
 /// Tab stops every 8 space advances (`tab-size: 8`).
 const TAB_SIZE: usize = 8;
@@ -18,10 +23,23 @@ pub(crate) fn font_info(text: &dyn TextSystem, style: &ComputedStyle) -> FontInf
     FontInfo::new(&m, style)
 }
 
+/// White-space-processed text waiting for bidi resolution and shaping.
+struct PendingRun {
+    dom: DomId,
+    generated: bool,
+    parent: Option<u32>,
+    shift: f32,
+    style: Arc<ComputedStyle>,
+    text: String,
+    map: Vec<(u32, u32)>,
+}
+
 /// Accumulates the content of one inline formatting context.
 pub(crate) struct RunBuilder<'t> {
     text: &'t dyn TextSystem,
+    container: Arc<ComputedStyle>,
     content: InlineContent,
+    pending: Vec<PendingRun>,
     /// Open inline boxes (indices into `content.boxes`).
     open: Vec<u32>,
     /// The previous character was a collapsible space (or we are at the start of a line).
@@ -32,19 +50,38 @@ pub(crate) struct RunBuilder<'t> {
     pub significant: bool,
     /// Out-of-flow boxes in this run (moved to the parent if the run is dropped).
     pub out_of_flow: Vec<NodeId>,
+    /// `::first-line` style of the block whose first formatted line this is.
+    first_line: Option<Arc<ComputedStyle>>,
+    /// The text is transient (the value of the text control being edited):
+    /// shaped without filling the shape cache.
+    transient: bool,
 }
 
 impl<'t> RunBuilder<'t> {
     pub fn new(text: &'t dyn TextSystem, container: &Arc<ComputedStyle>) -> RunBuilder<'t> {
+        let mut content = InlineContent::new(font_info(text, container), container);
+        content.line_clamp = crate::convert::line_clamp(container);
+        if content.line_clamp > 0 || crate::inline::ellipsis_enabled(container) {
+            content.ellipsis = Some(text.shape("…", &FontDescriptor::from_style(container)));
+        }
         RunBuilder {
             text,
-            content: InlineContent::new(font_info(text, container), container),
+            container: container.clone(),
+            content,
+            pending: Vec::new(),
             open: Vec::new(),
             prev_space: true,
             column: 0,
             significant: false,
             out_of_flow: Vec::new(),
+            first_line: None,
+            transient: false,
         }
+    }
+
+    /// Shape this content without filling the shape cache (see `transient`).
+    pub fn set_transient(&mut self) {
+        self.transient = true;
     }
 
     fn parent(&self) -> Option<u32> {
@@ -63,18 +100,27 @@ impl<'t> RunBuilder<'t> {
             .map_or(0.0, |b| self.content.boxes[b as usize].shift)
     }
 
+    /// Whether nothing that produces line content was added yet.
+    pub fn is_empty(&self) -> bool {
+        !self.significant
+    }
+
     /// Open an inline box. `start_edge` is false for continuations after a
     /// block-in-inline split.
     pub fn open_box(&mut self, dom: DomId, style: &Arc<ComputedStyle>, start_edge: bool) {
         let font = font_info(self.text, style);
         let parent_font = self.parent_font();
+        let edge_aligned = matches!(
+            style.vertical_align,
+            VerticalAlign::Top | VerticalAlign::Bottom
+        );
         let own = match style.vertical_align {
-            VerticalAlign::Baseline => 0.0,
+            VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => 0.0,
             VerticalAlign::Sub => -parent_font.font_size / 5.0,
             VerticalAlign::Super => parent_font.font_size / 3.0,
             VerticalAlign::Px(v) => v,
-            VerticalAlign::TextTop | VerticalAlign::Top => parent_font.ascent - font.ascent,
-            VerticalAlign::TextBottom | VerticalAlign::Bottom => font.descent - parent_font.descent,
+            VerticalAlign::TextTop => parent_font.ascent - font.ascent,
+            VerticalAlign::TextBottom => font.descent - parent_font.descent,
             VerticalAlign::Middle => {
                 parent_font.x_height / 2.0 - (font.ascent - font.descent) / 2.0
             }
@@ -89,14 +135,23 @@ impl<'t> RunBuilder<'t> {
             self.significant = true;
         }
         let idx = self.content.boxes.len() as u32;
+        let parent = self.parent();
+        let parent_root = parent.and_then(|p| self.content.boxes[p as usize].edge_root);
+        let edge_root = parent_root.or(edge_aligned.then_some(idx));
+        self.content.has_edge_boxes |= edge_aligned;
+        let positioned = style.position != Position::Static;
+        self.content.has_rel_boxes |= positioned;
         self.content.boxes.push(InlineBox {
             dom,
             style: style.clone(),
-            parent: self.parent(),
+            parent,
             start_edge,
             end_edge: true,
             font,
             shift: self.parent_shift() + own,
+            edge_root,
+            rtl: style.direction == Direction::Rtl,
+            positioned,
         });
         self.content.items.push(Item::Start(idx));
         self.open.push(idx);
@@ -145,18 +200,43 @@ impl<'t> RunBuilder<'t> {
         self.column = 0;
     }
 
-    /// Generated text (an `inside` list marker) attributed to element `dom`.
+    /// Generated text (`::before`/`::after` content, inside markers)
+    /// attributed to element `dom`, with normal white-space processing.
     pub fn push_generated(&mut self, dom: DomId, text: &str, style: &Arc<ComputedStyle>) {
-        self.flush_run(dom, true, text.to_owned(), Vec::new(), style);
-        self.prev_space = text.ends_with(' ');
+        self.push_text(dom, text, 0, style, true);
     }
 
-    /// Append a DOM text node's data, applying white-space processing.
-    pub fn push_text(&mut self, dom: DomId, src: &str, style: &Arc<ComputedStyle>) {
+    /// Append already-processed text (no white-space processing) whose
+    /// byte offsets map to source offsets through `map` (`(processed,
+    /// source)` checkpoints, see [`map_offset`]); used for masked password
+    /// values.
+    pub fn push_mapped(
+        &mut self,
+        dom: DomId,
+        text: String,
+        map: Vec<(u32, u32)>,
+        style: &Arc<ComputedStyle>,
+    ) {
+        self.column += text.chars().count();
+        self.prev_space = false;
+        self.flush_run(dom, false, text, map, style);
+    }
+
+    /// Append (a slice of) a DOM text node's data, applying white-space
+    /// processing. `base` is the byte offset of `src` in the node's data.
+    pub fn push_text(
+        &mut self,
+        dom: DomId,
+        src: &str,
+        base: usize,
+        style: &Arc<ComputedStyle>,
+        generated: bool,
+    ) {
         let ws = style.white_space;
         let mut out = String::new();
         let mut map: Vec<(u32, u32)> = Vec::new();
         let emit = |out: &mut String, map: &mut Vec<(u32, u32)>, ch: char, src_idx: usize| {
+            let src_idx = src_idx + base;
             let delta = src_idx as i64 - out.len() as i64;
             if map
                 .last()
@@ -177,7 +257,7 @@ impl<'t> RunBuilder<'t> {
                         }
                         self.flush_run(
                             dom,
-                            false,
+                            generated,
                             std::mem::take(&mut out),
                             std::mem::take(&mut map),
                             style,
@@ -202,7 +282,7 @@ impl<'t> RunBuilder<'t> {
                     '\n' => {
                         self.flush_run(
                             dom,
-                            false,
+                            generated,
                             std::mem::take(&mut out),
                             std::mem::take(&mut map),
                             style,
@@ -226,7 +306,7 @@ impl<'t> RunBuilder<'t> {
                 }
             }
         }
-        self.flush_run(dom, false, out, map, style);
+        self.flush_run(dom, generated, out, map, style);
     }
 
     fn flush_run(
@@ -241,43 +321,276 @@ impl<'t> RunBuilder<'t> {
             return;
         }
         let at_word_start = self
-            .content
-            .texts
+            .pending
             .last()
             .is_none_or(|r| r.text.ends_with(char::is_whitespace));
         let (text, map) = transform(text, map, style.text_transform, at_word_start);
-        let shaped = self.text.shape(&text, &FontDescriptor::from_style(style));
-        let run = TextRun::new(
+        self.significant = true;
+        let idx = self.pending.len() as u32;
+        self.pending.push(PendingRun {
             dom,
             generated,
-            self.parent(),
-            self.parent_shift(),
-            style.clone(),
+            parent: self.parent(),
+            shift: self.parent_shift(),
+            style: style.clone(),
             text,
             map,
-            shaped.glyphs,
-            shaped.metrics,
-            &shaped.breaks,
-        );
-        self.significant = true;
-        let idx = self.content.texts.len() as u32;
-        self.content.texts.push(run);
+        });
         self.content.items.push(Item::Text(idx));
     }
 
-    /// Finish the run: implicitly close boxes still open (split by a block).
+    /// This run holds the first formatted line of a block with a
+    /// `::first-line` style.
+    pub fn set_first_line(&mut self, style: Arc<ComputedStyle>) {
+        self.first_line = Some(style);
+    }
+
+    /// Finish the run: implicitly close boxes still open (split by a block),
+    /// resolve bidi levels, shape every level run.
     pub fn finish(mut self) -> InlineContent {
         while let Some(b) = self.open.pop() {
             self.content.boxes[b as usize].end_edge = false;
             self.content.items.push(Item::End(b));
         }
-        self.content
+        let text_sys = self.text;
+        let transient = self.transient;
+        let pending = std::mem::take(&mut self.pending);
+        let mut content = self.content;
+        let use_bidi = bidi::needs_bidi(
+            &self.container,
+            &content.boxes,
+            pending.iter().map(|p| p.text.as_str()),
+        );
+        if !use_bidi {
+            content.texts = pending
+                .into_iter()
+                .map(|p| shape_run(text_sys, p, 0, transient))
+                .collect();
+        } else {
+            let strs: Vec<&str> = pending.iter().map(|p| p.text.as_str()).collect();
+            let resolved = bidi::resolve(&content.items, &content.boxes, &strs, &self.container);
+            let mut texts = Vec::with_capacity(pending.len());
+            let mut items = Vec::with_capacity(content.items.len());
+            let mut levels = Vec::with_capacity(content.items.len());
+            let mut pending: Vec<Option<PendingRun>> = pending.into_iter().map(Some).collect();
+            for (i, item) in content.items.iter().enumerate() {
+                match *item {
+                    Item::Text(t) => {
+                        let p = pending[t as usize].take().expect("each text item once");
+                        let runs = &resolved.text_runs[t as usize];
+                        if runs.len() <= 1 {
+                            let level = runs.first().map_or(0, |r| r.2);
+                            items.push(Item::Text(texts.len() as u32));
+                            levels.push(level);
+                            texts.push(shape_run(text_sys, p, level, transient));
+                        } else {
+                            for &(s, e, level) in runs {
+                                let sub = PendingRun {
+                                    dom: p.dom,
+                                    generated: p.generated,
+                                    parent: p.parent,
+                                    shift: p.shift,
+                                    style: p.style.clone(),
+                                    text: p.text[s..e].to_owned(),
+                                    map: sub_map(&p.map, s, e),
+                                };
+                                items.push(Item::Text(texts.len() as u32));
+                                levels.push(level);
+                                texts.push(shape_run(text_sys, sub, level, transient));
+                            }
+                        }
+                    }
+                    other => {
+                        items.push(other);
+                        levels.push(resolved.item_levels[i]);
+                    }
+                }
+            }
+            let para = u8::from(self.container.direction == Direction::Rtl);
+            bidi::fill_edge_levels(&items, &mut levels, para);
+            content.items = items;
+            content.levels = levels;
+            content.texts = texts;
+        }
+        if let Some(fl) = self.first_line.take() {
+            content.first_line = Some(Box::new(first_line(
+                text_sys,
+                &content.texts,
+                &self.container,
+                &fl,
+            )));
+        }
+        // Kept until emission: drop the growth slack.
+        content.items.shrink_to_fit();
+        content.boxes.shrink_to_fit();
+        content
     }
 
     /// Whether the first formatted line of the container is in this run
     /// (`text-indent` applies).
     pub fn set_indent_applies(&mut self, applies: bool) {
         self.content.indent_applies = applies;
+    }
+}
+
+/// The `(processed, source)` map of the slice `s..e` of a processed text.
+fn sub_map(map: &[(u32, u32)], s: usize, e: usize) -> Vec<(u32, u32)> {
+    let mut out = vec![(0u32, map_offset(map, s) as u32)];
+    for &(p, src) in map {
+        let p = p as usize;
+        if p > s && p < e {
+            out.push(((p - s) as u32, src));
+        }
+    }
+    out
+}
+
+/// Shape one single-level run (glyphs stored in **logical** order).
+/// `transient` text (the value being edited) bypasses the shape cache.
+fn shape_run(text: &dyn TextSystem, p: PendingRun, level: u8, transient: bool) -> TextRun {
+    let rtl = level % 2 == 1;
+    let dir = if rtl { Direction::Rtl } else { Direction::Ltr };
+    let font = FontDescriptor::from_style(&p.style);
+    let shaped = if transient {
+        text.shape_uncached(&p.text, &font, dir)
+    } else {
+        text.shape_with_direction(&p.text, &font, dir)
+    };
+    let mut glyphs = shaped.glyphs;
+    if rtl {
+        glyphs.reverse();
+    }
+    let bounds = segment_bounds(&p.text, p.style.white_space, &shaped.breaks);
+    TextRun::new(
+        p.dom,
+        p.generated,
+        p.parent,
+        p.shift,
+        p.style,
+        p.text,
+        p.map,
+        glyphs,
+        shaped.metrics,
+        &bounds,
+        level,
+    )
+}
+
+/// `overflow-wrap` cuts words wider than this many ems.
+const LONG_WORD_EMS: f32 = 6.0;
+
+/// Segment boundaries (incl. 0 and the end) at soft break opportunities.
+fn segment_bounds(
+    text: &str,
+    ws: WhiteSpace,
+    breaks: &[lumen_common::text::BreakOpportunity],
+) -> Vec<usize> {
+    let len = text.len();
+    let mut bounds = Vec::with_capacity(breaks.len() + 2);
+    bounds.push(0usize);
+    if ws.wraps() {
+        bounds.extend(
+            breaks
+                .iter()
+                .filter(|b| b.offset > 0 && b.offset < len)
+                .map(|b| b.offset),
+        );
+    }
+    bounds.push(len);
+    bounds.dedup();
+    bounds
+}
+
+/// `::first-line` properties override the inherited values a run did not
+/// set itself (CSS: the pseudo-element is the innermost ancestor of the
+/// line's content). `text-transform` is not applied so segment structure
+/// stays identical to the normal runs.
+fn first_line_style(
+    run: &ComputedStyle,
+    container: &ComputedStyle,
+    fl: &ComputedStyle,
+) -> ComputedStyle {
+    let mut s = run.clone();
+    macro_rules! take {
+        ($($f:ident),*) => {$(
+            if run.$f == container.$f {
+                s.$f = fl.$f.clone();
+            }
+        )*};
+    }
+    take!(
+        color,
+        font_family,
+        font_size,
+        font_weight,
+        font_style,
+        line_height,
+        letter_spacing,
+        word_spacing,
+        text_decoration_line,
+        text_decoration_color
+    );
+    s
+}
+
+fn first_line(
+    text: &dyn TextSystem,
+    runs: &[TextRun],
+    container: &ComputedStyle,
+    fl: &Arc<ComputedStyle>,
+) -> FirstLine {
+    let mut cache: Vec<(*const ComputedStyle, Arc<ComputedStyle>)> = Vec::new();
+    let texts = runs
+        .iter()
+        .map(|r| {
+            let key = Arc::as_ptr(&r.style);
+            let style = match cache.iter().find(|(k, _)| *k == key) {
+                Some((_, s)) => s.clone(),
+                None => {
+                    let s = Arc::new(first_line_style(&r.style, container, fl));
+                    cache.push((key, s.clone()));
+                    s
+                }
+            };
+            let rtl = r.level % 2 == 1;
+            let dir = if rtl { Direction::Rtl } else { Direction::Ltr };
+            let shaped =
+                text.shape_with_direction(&r.text, &FontDescriptor::from_style(&style), dir);
+            let mut glyphs = shaped.glyphs;
+            if rtl {
+                glyphs.reverse();
+            }
+            // Break-opportunity bounds only: `segments` redoes in-word cuts.
+            let mut bounds: Vec<usize> = Vec::with_capacity(r.segs.len() + 1);
+            bounds.push(0);
+            bounds.extend(
+                r.segs
+                    .iter()
+                    .filter(|s| s.wrap_after == Wrap::None)
+                    .map(|s| s.end as usize)
+                    .filter(|&e| e < r.text.len()),
+            );
+            bounds.push(r.text.len());
+            bounds.dedup();
+            TextRun::new(
+                r.dom,
+                r.generated,
+                r.parent,
+                r.shift,
+                style,
+                r.text.to_string(),
+                r.map.to_vec(),
+                glyphs,
+                shaped.metrics,
+                &bounds,
+                r.level,
+            )
+        })
+        .collect();
+    let strut_style = first_line_style(container, container, fl);
+    FirstLine {
+        texts,
+        strut: font_info(text, &strut_style),
     }
 }
 
@@ -345,7 +658,8 @@ impl TextRun {
         map: Vec<(u32, u32)>,
         glyphs: Vec<ShapedGlyph>,
         metrics: FontMetrics,
-        breaks: &[lumen_common::text::BreakOpportunity],
+        bounds: &[usize],
+        level: u8,
     ) -> TextRun {
         let bytes = text.as_bytes();
         // Advances with letter- and word-spacing applied.
@@ -371,19 +685,20 @@ impl TextRun {
             parent,
             shift,
             style,
-            text,
-            map,
-            glyphs,
-            prefix,
+            text: text.into_boxed_str(),
+            map: map.into_boxed_slice(),
+            glyphs: glyphs.into_boxed_slice(),
+            prefix: prefix.into_boxed_slice(),
             metrics,
-            segs: Vec::new(),
+            segs: Box::default(),
+            level,
         };
-        run.segs = run.segments(breaks);
+        run.segs = run.segments(bounds).into_boxed_slice();
         run
     }
 
-    /// Split into unbreakable segments at soft break opportunities.
-    fn segments(&self, breaks: &[lumen_common::text::BreakOpportunity]) -> Vec<Seg> {
+    /// Split into unbreakable segments at the given boundaries.
+    fn segments(&self, bounds: &[usize]) -> Vec<Seg> {
         let ws = self.style.white_space;
         let len = self.text.len();
         let bytes = self.text.as_bytes();
@@ -391,105 +706,116 @@ impl TextRun {
             ws,
             WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine | WhiteSpace::PreWrap
         );
-        let mut bounds = Vec::with_capacity(breaks.len() + 2);
-        bounds.push(0usize);
-        if ws.wraps() {
-            bounds.extend(
-                breaks
-                    .iter()
-                    .filter(|b| b.offset > 0 && b.offset < len)
-                    .map(|b| b.offset),
-            );
-        }
-        bounds.push(len);
-        bounds.dedup();
-        let mut segs = Vec::with_capacity(bounds.len() - 1);
+        // Breaks inside words: `word-break: break-all` everywhere,
+        // `overflow-wrap` only in words long enough to plausibly overflow
+        // (a segment per character would cost memory on every paragraph).
+        let break_all = ws.wraps() && self.style.word_break == WordBreak::BreakAll;
+        let wrap = match (self.style.word_break, self.style.overflow_wrap) {
+            _ if !ws.wraps() => Wrap::None,
+            (WordBreak::BreakWord, _) | (_, OverflowWrap::Anywhere) => Wrap::Anywhere,
+            (_, OverflowWrap::BreakWord) => Wrap::Emergency,
+            _ => Wrap::None,
+        };
+        let long_word = LONG_WORD_EMS * self.style.font_size;
+        let mut cuts: Vec<usize> = Vec::new();
+        let mut segs = Vec::with_capacity(bounds.len().saturating_sub(1));
         for w in bounds.windows(2) {
             let (s, e) = (w[0], w[1]);
             let mut ws_start = e;
             while ws_start > s && bytes[ws_start - 1] == b' ' {
                 ws_start -= 1;
             }
-            let spaces = bytes[s..e].iter().filter(|&&b| b == b' ').count() as u32;
             let break_after = e < len || (ws.wraps() && bytes[len - 1] == b' ');
+            cuts.clear();
+            if break_all || (wrap != Wrap::None && self.width(s, ws_start) > long_word) {
+                cuts.extend(
+                    self.glyphs
+                        .iter()
+                        .map(|g| g.cluster as usize)
+                        .filter(|&c| c > s && c < ws_start),
+                );
+                cuts.sort_unstable();
+                cuts.dedup();
+            }
+            let mut a = s;
+            for &c in &cuts {
+                segs.push(Seg {
+                    start: a as u32,
+                    end: c as u32,
+                    ws_start: c as u32,
+                    width: self.width(a, c),
+                    trail: 0.0,
+                    spaces: 0,
+                    trail_spaces: 0,
+                    break_after: break_all,
+                    wrap_after: if break_all { Wrap::None } else { wrap },
+                });
+                a = c;
+            }
+            let spaces = bytes[a..e].iter().filter(|&&b| b == b' ').count() as u32;
             segs.push(Seg {
-                start: s as u32,
+                start: a as u32,
                 end: e as u32,
                 ws_start: if hangs { ws_start as u32 } else { e as u32 },
-                width: self.width(s, e),
+                width: self.width(a, e),
                 trail: if hangs { self.width(ws_start, e) } else { 0.0 },
                 spaces,
                 trail_spaces: if hangs { (e - ws_start) as u32 } else { 0 },
                 break_after,
+                wrap_after: Wrap::None,
             });
         }
         segs
     }
 }
 
-/// Build the outside/inside marker string for a list item.
-pub(crate) fn marker_text(
-    kind: lumen_common::style::ListStyleType,
-    ordinal: i32,
-) -> Option<String> {
-    use lumen_common::style::ListStyleType as L;
-    let s = match kind {
-        L::None => return None,
-        L::Disc => "\u{2022}".to_owned(),
-        L::Circle => "\u{25E6}".to_owned(),
-        L::Square => "\u{25AA}".to_owned(),
-        L::Decimal => format!("{ordinal}."),
-        L::LowerAlpha => format!("{}.", alpha(ordinal).to_lowercase()),
-        L::UpperAlpha => format!("{}.", alpha(ordinal)),
-        L::LowerRoman => format!("{}.", roman(ordinal).to_lowercase()),
-        L::UpperRoman => format!("{}.", roman(ordinal)),
+/// Split `src` (a text node's data) for `::first-letter`: returns the byte
+/// range of the first typographic letter unit (leading punctuation, one
+/// letter or digit, trailing punctuation), after leading white space.
+/// `None` if the text has no letter before other content.
+pub(crate) fn first_letter_range(src: &str) -> Option<(usize, usize)> {
+    let is_punct = |c: char| {
+        c.is_ascii_punctuation()
+            || matches!(
+                c,
+                '\u{00AB}'
+                    | '\u{00BB}'
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201A}'
+                    | '\u{201C}'
+                    | '\u{201D}'
+                    | '\u{201E}'
+                    | '\u{2039}'
+                    | '\u{203A}'
+                    | '\u{00BF}'
+                    | '\u{00A1}'
+            )
     };
-    Some(s + " ")
-}
-
-fn alpha(n: i32) -> String {
-    if n <= 0 {
-        return n.to_string();
-    }
-    let mut n = n as u32;
-    let mut out = Vec::new();
-    while n > 0 {
-        n -= 1;
-        out.push(b'A' + (n % 26) as u8);
-        n /= 26;
-    }
-    out.reverse();
-    String::from_utf8(out).unwrap_or_default()
-}
-
-fn roman(n: i32) -> String {
-    if !(1..4000).contains(&n) {
-        return n.to_string();
-    }
-    const TABLE: [(i32, &str); 13] = [
-        (1000, "M"),
-        (900, "CM"),
-        (500, "D"),
-        (400, "CD"),
-        (100, "C"),
-        (90, "XC"),
-        (50, "L"),
-        (40, "XL"),
-        (10, "X"),
-        (9, "IX"),
-        (5, "V"),
-        (4, "IV"),
-        (1, "I"),
-    ];
-    let mut n = n;
-    let mut out = String::new();
-    for (v, s) in TABLE {
-        while n >= v {
-            out.push_str(s);
-            n -= v;
+    let trimmed = src.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let start = src.len() - trimmed.len();
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some(&(_, c)) = chars.peek() {
+        if is_punct(c) {
+            chars.next();
+        } else {
+            break;
         }
     }
-    out
+    let (i, c) = chars.next()?;
+    if !c.is_alphanumeric() {
+        return None;
+    }
+    let after = start + i + c.len_utf8();
+    let mut end = after;
+    for (j, c) in src[after..].char_indices() {
+        if is_punct(c) {
+            end = after + j + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
 }
 
 #[cfg(test)]
@@ -497,14 +823,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinals() {
-        assert_eq!(alpha(1), "A");
-        assert_eq!(alpha(26), "Z");
-        assert_eq!(alpha(27), "AA");
-        assert_eq!(roman(1994), "MCMXCIV");
-        assert_eq!(
-            marker_text(lumen_common::style::ListStyleType::Decimal, 3).as_deref(),
-            Some("3. ")
-        );
+    fn first_letter_units() {
+        assert_eq!(first_letter_range("  Hello"), Some((2, 3)));
+        assert_eq!(first_letter_range("\u{201C}Quoted\u{201D}"), Some((0, 4)));
+        assert_eq!(first_letter_range("A."), Some((0, 2)));
+        assert_eq!(first_letter_range("   "), None);
+    }
+
+    #[test]
+    fn sub_maps_are_exact() {
+        let map = vec![(0, 2), (3, 7)];
+        assert_eq!(sub_map(&map, 1, 5), vec![(0, 3), (2, 7)]);
+        assert_eq!(map_offset(&sub_map(&map, 1, 5), 3), 8);
     }
 }

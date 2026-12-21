@@ -7,18 +7,36 @@
 //!   block-level boxes inside inline elements split those elements.
 //! * Flex/grid children are blockified; runs of text become anonymous items.
 //! * Floats and absolutely positioned boxes are blockified.
+//! * Pseudo-elements: `::before`/`::after` boxes as first/last children,
+//!   `::marker` replacing the default marker, `::first-line` restyling the
+//!   first formatted line, `::first-letter` boxes; counters and quotes are
+//!   resolved in tree order (`generated`).
+//! * Tables: wrapper + grid boxes with anonymous table objects, the slot
+//!   grid (`colspan`/`rowspan`) and collapsed borders (`table`).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId as DomId};
-use lumen_common::layout::ImageMap;
-use lumen_common::style::{ComputedStyle, Display, Float, ListStylePosition, Position, StyleMap};
-use lumen_common::text::{FontDescriptor, TextSystem};
+use lumen_common::dom::{
+    Document, ElementData, ElementState, Namespace, NodeData, NodeId as DomId,
+};
+use lumen_common::forms::InputType;
+use lumen_common::layout::{CssImageMap, ImageMap};
+use lumen_common::media::VideoMap;
+use lumen_common::style::{
+    BorderCollapse, BorderStyle, Color, ComputedStyle, Content, Direction, Display, Float,
+    LengthPercentage, LengthPercentageAuto, ListStylePosition, ListStyleType, Overflow, Position,
+    PseudoElement, StyleMap, TableLayout,
+};
+use lumen_common::text::{FontDescriptor, ShapedText, TextSystem};
 use taffy::NodeId;
 
-use crate::convert::{self, Inner, Role};
-use crate::inline_build::{RunBuilder, marker_text};
+use crate::anchor::Named;
+use crate::control::{self, AvgCharCache};
+use crate::convert::{self, Conv, Inner, Role};
+use crate::generated::{Generated, marker_text};
+use crate::inline_build::{RunBuilder, first_letter_range};
+use crate::subtree;
+use crate::table::{self, CellInfo, RowInfo, TableData};
 use crate::tree::{BoxKind, BoxNode, BoxTree, Marker, Replaced};
 
 /// How the parent lays out the box being built.
@@ -26,8 +44,17 @@ use crate::tree::{BoxKind, BoxNode, BoxTree, Marker, Replaced};
 enum ParentKind {
     /// A block container (block or inline formatting context), or the root.
     Flow,
-    /// A flex or grid container.
+    /// A flex or grid container (or a table part).
     Item,
+}
+
+/// A pending `::first-line`/`::first-letter` that the next formatted line
+/// (in the same flow) consumes. `token` identifies the block that set it.
+#[derive(Clone)]
+struct Pending {
+    token: u32,
+    element: DomId,
+    style: Arc<ComputedStyle>,
 }
 
 pub(crate) struct Builder<'a> {
@@ -35,9 +62,15 @@ pub(crate) struct Builder<'a> {
     styles: &'a StyleMap,
     text: &'a dyn TextSystem,
     images: &'a ImageMap,
+    css_images: Option<&'a CssImageMap>,
+    videos: &'a VideoMap,
     pub tree: BoxTree,
-    /// Last list-item ordinal per parent element.
-    counters: HashMap<DomId, i32>,
+    counters: Generated,
+    first_line: Option<Pending>,
+    first_letter: Option<Pending>,
+    next_token: u32,
+    /// Average character widths for control sizing (this layout only).
+    avg: AvgCharCache,
 }
 
 /// Children being collected for a block container.
@@ -51,15 +84,31 @@ struct Flow<'t> {
     anon: Option<Arc<ComputedStyle>>,
 }
 
+/// Open popovers and open `<dialog>`s are painted in the top layer.
+fn is_top_layer(doc: &Document, id: DomId, e: &ElementData) -> bool {
+    if e.namespace == Namespace::Html
+        && e.name == "dialog"
+        && e.attr("open").is_some()
+        && doc.element_state(id).contains(ElementState::MODAL)
+    {
+        return true;
+    }
+    e.attr("popover").is_some() && doc.element_state(id).contains(ElementState::POPOVER_OPEN)
+}
+
 fn is_out_of_flow(style: &ComputedStyle) -> bool {
     matches!(style.position, Position::Absolute | Position::Fixed) || style.float != Float::None
 }
 
-fn is_atomic_inline(display: Display) -> bool {
+fn is_table_part(display: Display) -> bool {
     matches!(
         display,
-        Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        Display::TableRowGroup | Display::TableRow | Display::TableCell | Display::TableCaption
     )
+}
+
+fn is_whitespace(t: &str) -> bool {
+    t.chars().all(|c| c.is_ascii_whitespace())
 }
 
 /// Parse an HTML dimension attribute (`"120"`, `"50%"`, `"80px"`).
@@ -79,35 +128,165 @@ fn parse_dimension(v: &str) -> Option<taffy::Dimension> {
     })
 }
 
-/// A non-percentage dimension attribute in px.
-fn attr_px(e: &ElementData, name: &str) -> Option<f32> {
+/// A non-negative integer attribute (`colspan`, `rowspan`, `span`).
+fn attr_int(e: &ElementData, name: &str) -> Option<u32> {
     let v = e.attr(name)?.trim();
+    let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    v[..end].parse().ok()
+}
+
+/// The `viewBox` aspect ratio (width / height) of an `<svg>` element.
+fn view_box_ratio(e: &ElementData) -> Option<f32> {
+    let mut nums = e
+        .attr("viewBox")?
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .skip(2)
+        .map(|s| s.parse::<f32>().ok());
+    let (w, h) = (nums.next()??, nums.next()??);
+    (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then_some(w / h)
+}
+
+/// An SVG length attribute (`24`, `1.5em`, `2rem`, `12pt`, `50%`): outer
+/// `<svg>` `width`/`height` are presentation attributes taking CSS lengths
+/// (icon sets use `1em`). `font`/`root_font` resolve `em`/`ex`/`rem`;
+/// unknown units → `None`. `Err(p)` is a percentage `p` (0–1).
+fn svg_length(v: &str, font: f32, root_font: f32) -> Option<Result<f32, f32>> {
+    let v = v.trim();
     let end = v
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+'))
         .unwrap_or(v.len());
-    if v[end..].starts_with('%') {
+    let n: f32 = v[..end].parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
         return None;
     }
-    v[..end]
-        .parse::<f32>()
-        .ok()
-        .filter(|n| n.is_finite() && *n >= 0.0)
+    let unit = v[end..].trim().to_ascii_lowercase();
+    let scale = match unit.as_str() {
+        "%" => return Some(Err(n / 100.0)),
+        "" | "px" => 1.0,
+        "em" => font,
+        "ex" | "ch" => font / 2.0,
+        "rem" => root_font,
+        "pt" => 4.0 / 3.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        _ => return None,
+    };
+    Some(Ok(n * scale))
+}
+
+/// An outer `<svg>`'s replaced box (SVG 2 §8.2 / CSS 2.2 §10.3.2): the
+/// natural size from absolute `width`/`height` attributes, the missing one
+/// from the `viewBox` ratio; with only a `viewBox` it has just a ratio (it
+/// fills the available width); with neither, 300×150. `image` is the
+/// subtree serialized and decoded by the page (keyed by the element).
+fn svg_replaced(
+    e: &ElementData,
+    image: Option<lumen_common::image::ImageRef>,
+    font: f32,
+    root_font: f32,
+) -> Replaced {
+    let ratio = view_box_ratio(e);
+    let px = |name: &str| svg_length(e.attr(name)?, font, root_font)?.ok();
+    let (w, h) = (px("width"), px("height"));
+    let natural = match (w, h, ratio) {
+        (Some(w), Some(h), _) => Some((w, h)),
+        (Some(w), None, Some(r)) => Some((w, w / r)),
+        (None, Some(h), Some(r)) => Some((h * r, h)),
+        (None, None, Some(_)) => None,
+        (w, h, None) => Some((w.unwrap_or(300.0), h.unwrap_or(150.0))),
+    };
+    Replaced {
+        image,
+        natural,
+        ratio,
+        video: None,
+        controls: false,
+    }
+}
+
+/// `<canvas>` intrinsic size: `width`/`height` content attributes parsed as
+/// non-negative integers (default 300×150), capped to the browser maximum
+/// dimension (the bitmap itself is capped by the canvas store).
+fn canvas_dim(e: &ElementData, name: &str, default: f32) -> f32 {
+    let Some(raw) = e.attr(name) else {
+        return default;
+    };
+    let raw = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let mut value: u64 = 0;
+    let mut digits = 0;
+    for b in raw.bytes() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        value = value.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+        digits += 1;
+        if digits > 12 {
+            break;
+        }
+    }
+    if digits == 0 {
+        default
+    } else {
+        value.min(65535) as f32
+    }
+}
+
+/// An anonymous box style inheriting from `parent` with `display`.
+fn anon_style(parent: &ComputedStyle, display: Display) -> Arc<ComputedStyle> {
+    let mut s = ComputedStyle::inherit_from(parent);
+    s.display = display;
+    Arc::new(s)
+}
+
+/// A row group / row under construction.
+struct GroupB {
+    node: NodeId,
+    /// 0 = header, 1 = body, 2 = footer.
+    kind: u8,
+    rows: Vec<RowB>,
+}
+
+struct RowB {
+    node: NodeId,
+    height: LengthPercentageAuto,
+    /// `(cell, colspan, rowspan)`; rowspan 0 = to the end of the group.
+    cells: Vec<(NodeId, u32, u32)>,
 }
 
 impl<'a> Builder<'a> {
+    /// The run's inline content, marked for the quirks-mode line height
+    /// rules of the document.
+    fn finish_run(&self, run: RunBuilder<'_>) -> crate::inline::InlineContent {
+        let mut content = run.finish();
+        content.quirks = self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+        content
+    }
+
     pub fn new(
         doc: &'a Document,
         styles: &'a StyleMap,
         text: &'a dyn TextSystem,
         images: &'a ImageMap,
+        css_images: Option<&'a CssImageMap>,
+        videos: &'a VideoMap,
     ) -> Builder<'a> {
         Builder {
             doc,
             styles,
             text,
             images,
+            css_images,
+            videos,
             tree: BoxTree::default(),
-            counters: HashMap::new(),
+            counters: Generated::default(),
+            first_line: None,
+            first_letter: None,
+            next_token: 0,
+            avg: AvgCharCache::default(),
         }
     }
 
@@ -121,95 +300,411 @@ impl<'a> Builder<'a> {
         Some(self.build_box(html, &style, ParentKind::Flow))
     }
 
+    /// Build the box of `el`, an out-of-flow element whose parent is a
+    /// block container, as the root of its own tree: the same box full
+    /// layout builds for it when no counter is in scope at `el` and no
+    /// quote is used (see [`crate::subtree`]).
+    pub fn build_subtree(&mut self, el: DomId, style: &Arc<ComputedStyle>) -> NodeId {
+        self.build_box(el, style, ParentKind::Flow)
+    }
+
+    /// Build the box of `el` as the root of its own tree, the way its
+    /// parent builds it in a full layout: as an item of a flex or grid
+    /// container with style `item_of`, else in a block container. The same
+    /// box when no counter crosses its edge ([`Self::counters_missed`],
+    /// [`BoxNode::counters_cross`]), no ancestor's
+    /// `::first-line`/`::first-letter` is pending and no quote is used
+    /// ([`Self::quotes_used`]; see [`crate::memo`]).
+    pub fn build_element(
+        &mut self,
+        el: DomId,
+        style: &Arc<ComputedStyle>,
+        item_of: Option<&ComputedStyle>,
+    ) -> NodeId {
+        match item_of {
+            None => self.build_box(el, style, ParentKind::Flow),
+            Some(container) => {
+                let b = self.build_box(el, style, ParentKind::Item);
+                self.adjust_item(b, style, container);
+                b
+            }
+        }
+    }
+
+    /// Some generated content used a quote.
+    pub fn quotes_used(&self) -> bool {
+        self.counters.quotes_used
+    }
+
+    /// Some counter operation found no instance in scope (in a box built
+    /// on its own, an outer one could have been).
+    pub fn counters_missed(&self) -> bool {
+        self.counters.missed
+    }
+
+    /// What a flex or grid container with style `container` changes on its
+    /// item box `b` (style `style`) after building it.
+    fn adjust_item(&mut self, b: NodeId, style: &ComputedStyle, container: &ComputedStyle) {
+        if style.container_type == lumen_common::style::ContainerType::Size
+            && style.height.is_auto()
+            && crate::convert::inner_display(container) == Inner::Grid
+        {
+            // A size container's auto height is 0 for its contents, yet
+            // the grid area still stretches it (grid rows here rarely size
+            // to content).
+            self.tree.node_mut(b).taffy.size.height = taffy::Dimension::auto();
+        }
+    }
+
     fn style(&self, id: DomId) -> Option<Arc<ComputedStyle>> {
         self.styles.get(id).cloned()
     }
 
-    /// Intrinsic data for replaced elements; `None` for normal elements.
-    fn replaced(&self, id: DomId, e: &ElementData, style: &ComputedStyle) -> Option<Replaced> {
+    fn pseudo(&self, id: DomId, which: PseudoElement) -> Option<Arc<ComputedStyle>> {
+        if !self.styles.has_pseudo_styles() {
+            return None;
+        }
+        self.styles.pseudo(id, which).cloned()
+    }
+
+    fn taffy_style(&mut self, style: &ComputedStyle, inner: Inner, role: Role) -> taffy::Style {
+        convert::taffy_style(style, inner, role, &mut self.tree.calcs)
+    }
+
+    /// `font-size` of `id` and of the root element (for `em`/`rem` in SVG
+    /// length attributes).
+    fn svg_fonts(&self, id: DomId) -> (f32, f32) {
+        let font = |n: Option<DomId>| {
+            n.and_then(|n| self.styles.get(n))
+                .map_or(16.0, |s| s.font_size)
+        };
+        (font(Some(id)), font(self.doc.document_element()))
+    }
+
+    /// Intrinsic data for replaced elements; `None` for normal elements
+    /// (form controls are [`control`] boxes, except `<input type=image>`
+    /// with a decoded image).
+    fn replaced(&self, id: DomId, e: &ElementData, style: &Arc<ComputedStyle>) -> Option<Replaced> {
         if e.namespace == Namespace::Svg && e.name == "svg" {
-            let w = attr_px(e, "width").unwrap_or(300.0);
-            let h = attr_px(e, "height").unwrap_or(150.0);
-            return Some(Replaced {
-                image: None,
-                natural: Some((w, h)),
-            });
+            let (font, root_font) = self.svg_fonts(id);
+            return Some(svg_replaced(
+                e,
+                self.images.get(&id).cloned(),
+                font,
+                root_font,
+            ));
         }
         if e.namespace != Namespace::Html {
             return None;
         }
-        let em = style.font_size;
-        let line = style.line_height_px();
+        // `content: url()` makes the element a replaced box showing that
+        // image, whatever it is (`<i>`, `<div>`); its children are dropped.
+        if let Some(url) = style.content_image() {
+            return Some(self.content_replaced(url));
+        }
         let natural = match e.name.as_str() {
             "img" => {
                 let image = self.images.get(&id).cloned();
-                let natural = image.as_ref().map(|i| (i.width as f32, i.height as f32));
-                return Some(Replaced { image, natural });
-            }
-            "iframe" | "video" | "canvas" | "embed" | "object" => (300.0, 150.0),
-            "textarea" => {
-                let cols = e
-                    .attr("cols")
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .unwrap_or(20.0);
-                let rows = e
-                    .attr("rows")
-                    .and_then(|v| v.trim().parse::<f32>().ok())
-                    .unwrap_or(2.0);
-                (cols * em * 0.5, rows * line)
-            }
-            "select" => (10.0 * em * 0.5 + 20.0, line),
-            "input" => match e.attr("type").map(str::to_ascii_lowercase).as_deref() {
-                Some("checkbox" | "radio") => (13.0, 13.0),
-                Some("range") => (129.0, 16.0),
-                Some("color") => (50.0, 27.0),
-                Some(t @ ("submit" | "button" | "reset")) => {
-                    let label = e.attr("value").unwrap_or(match t {
-                        "submit" => "Submit",
-                        "reset" => "Reset",
-                        _ => "",
-                    });
-                    let w = self
-                        .text
-                        .shape(label, &FontDescriptor::from_style(style))
-                        .width;
-                    (w + 16.0, line)
-                }
-                _ => {
-                    let size = e
-                        .attr("size")
+                // An SVG with only a viewBox has a ratio but no natural size.
+                let natural = image
+                    .as_ref()
+                    .filter(|i| i.natural_size)
+                    .map(|i| (i.width as f32, i.height as f32));
+                let own_ratio = image
+                    .as_ref()
+                    .filter(|i| !i.natural_size && i.height > 0)
+                    .map(|i| i.width as f32 / i.height as f32);
+                // Until the image is in, `width`/`height` attributes give its
+                // ratio (HTML maps them to `aspect-ratio: auto w / h`).
+                let attr = |n: &str| {
+                    e.attr(n)
                         .and_then(|v| v.trim().parse::<f32>().ok())
-                        .filter(|s| *s > 0.0)
-                        .unwrap_or(20.0);
-                    (size * em * 0.5, line)
-                }
-            },
+                        .filter(|v| *v > 0.0)
+                };
+                let ratio = match (natural, attr("width"), attr("height")) {
+                    (None, Some(w), Some(h)) => Some(w / h),
+                    _ => own_ratio,
+                };
+                return Some(Replaced {
+                    image,
+                    natural,
+                    ratio,
+                    video: None,
+                    controls: false,
+                });
+            }
+            "input" if InputType::of(e) == Some(InputType::Image) => {
+                let image = self.images.get(&id).cloned()?;
+                let natural = Some((image.width as f32, image.height as f32));
+                return Some(Replaced {
+                    image: Some(image),
+                    natural,
+                    ratio: None,
+                    video: None,
+                    controls: false,
+                });
+            }
+            // A video's natural size is its surface's once metadata is known
+            // (the page attaches it), else its poster's, else 300×150.
+            "video" => {
+                let image = self.images.get(&id).cloned();
+                let video = self.videos.get(&id).cloned();
+                let natural = video
+                    .as_ref()
+                    .and_then(|v| v.video_size())
+                    .map(|(w, h)| (w as f32, h as f32))
+                    .or_else(|| image.as_ref().map(|i| (i.width as f32, i.height as f32)))
+                    .unwrap_or((300.0, 150.0));
+                return Some(Replaced {
+                    image,
+                    natural: Some(natural),
+                    ratio: None,
+                    video,
+                    controls: e.attr("controls").is_some(),
+                });
+            }
+            // An audio element with controls paints its surface (there is no
+            // frame; the native bar is all that shows). Without controls the
+            // UA hides it (`audio:not([controls]){display:none}`), so it
+            // generates no box.
+            "audio" => {
+                let video = self.videos.get(&id).cloned()?;
+                return Some(Replaced {
+                    image: None,
+                    natural: Some((300.0, 54.0)),
+                    ratio: None,
+                    video: Some(video),
+                    controls: true,
+                });
+            }
+            // A canvas is a replaced box showing its bitmap (put in the
+            // image map by the page) at the width/height attribute size.
+            "canvas" => {
+                let image = self.images.get(&id).cloned();
+                let natural = (
+                    canvas_dim(e, "width", 300.0),
+                    canvas_dim(e, "height", 150.0),
+                );
+                return Some(Replaced {
+                    image,
+                    natural: Some(natural),
+                    ratio: None,
+                    video: None,
+                    controls: false,
+                });
+            }
+            "iframe" | "embed" | "object" => (300.0, 150.0),
             _ => return None,
         };
         Some(Replaced {
             image: None,
             natural: Some(natural),
+            ratio: None,
+            video: None,
+            controls: false,
         })
     }
 
-    /// Build the box generated by element `id` (which must generate one).
+    /// The replaced content of a `content: url()` box: the decoded image
+    /// (empty until it arrives) with its intrinsic size and ratio, exactly
+    /// like an `<img>` with that `src`.
+    fn content_replaced(&self, url: &lumen_common::Url) -> Replaced {
+        let image = self.css_images.and_then(|images| images.get(url)).cloned();
+        let natural = image
+            .as_ref()
+            .filter(|i| i.natural_size)
+            .map(|i| (i.width as f32, i.height as f32));
+        let ratio = image
+            .as_ref()
+            .filter(|i| !i.natural_size && i.height > 0)
+            .map(|i| i.width as f32 / i.height as f32);
+        Replaced {
+            image,
+            natural,
+            ratio,
+            video: None,
+            controls: false,
+        }
+    }
+
+    /// A box for `style`'s `content: url()` image, used for pseudo-elements
+    /// (an element's own content image goes through `replaced` instead).
+    fn content_box(
+        &mut self,
+        el: DomId,
+        style: &Arc<ComputedStyle>,
+        url: &lumen_common::Url,
+        parent: ParentKind,
+    ) -> NodeId {
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: true,
+        };
+        let ts = self.taffy_style(style, Inner::Flow, role);
+        self.tree.push(BoxNode::new(
+            BoxKind::Replaced(self.content_replaced(url)),
+            Some(el),
+            style.clone(),
+            ts,
+        ))
+    }
+
+    /// Build the box generated by element `id` (which must generate one),
+    /// applying its counters in tree order.
     fn build_box(&mut self, id: DomId, style: &Arc<ComputedStyle>, parent: ParentKind) -> NodeId {
         let doc = self.doc;
         let e = doc.element(id).expect("boxes are built for elements");
-        if let Some(rep) = self.replaced(id, e, style) {
+        let dom_parent = doc.flat_parent(id).unwrap_or(id);
+        // CSS Overflow 3 §3.3: with a `visible` root, the body's overflow
+        // applies to the viewport and the body box itself uses `visible`.
+        let propagated;
+        let style = if e.namespace == lumen_common::dom::Namespace::Html
+            && e.is("body")
+            && (style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible)
+            && doc.document_element() == Some(dom_parent)
+            && self.styles.get(dom_parent).is_some_and(|root| {
+                root.overflow_x == Overflow::Visible && root.overflow_y == Overflow::Visible
+            }) {
+            let mut used = (**style).clone();
+            used.overflow_x = Overflow::Visible;
+            used.overflow_y = Overflow::Visible;
+            propagated = Arc::new(used);
+            &propagated
+        } else if (style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible)
+            && doc.document_element() == Some(id)
+        {
+            // The root's overflow applies to the viewport (overlay
+            // scrollbars, see `viewport_overflow` in lumen-page); the root
+            // box itself uses `visible`: no gutter for `scroll` (Sky's
+            // `position: fixed` 100% consent overlay kept 15 px short) and
+            // no clip to a `height: 100%` root (`html { overflow-x: hidden;
+            // height: 100% }` painted nothing below the first screen).
+            let mut used = (**style).clone();
+            used.overflow_x = Overflow::Visible;
+            used.overflow_y = Overflow::Visible;
+            propagated = Arc::new(used);
+            &propagated
+        } else {
+            style
+        };
+        self.counters.open_box();
+        self.counters.enter(e, style, dom_parent);
+        // Boxes outside the parent's flow (floats, abspos, atomic inlines,
+        // flex/grid items) never hold the parent's first formatted line.
+        let own_flow = parent == ParentKind::Flow
+            && !is_out_of_flow(style)
+            && !style.display.is_inline_level();
+        let stash = if own_flow {
+            None
+        } else {
+            Some((self.first_line.take(), self.first_letter.take()))
+        };
+        // Quote nesting neither enters nor leaves a layout boundary, so its
+        // content can be laid out on its own (`crate::subtree`).
+        let quotes = subtree::is_candidate(doc, self.styles, id, style)
+            .then(|| self.counters.enter_boundary());
+        // Anchor positioning: named boxes in tree order (a slot taken
+        // before the descendants are built).
+        let named = style.anchor.as_ref().and_then(|a| {
+            let st = self.tree.anchors.get_or_insert_default();
+            (!a.names.is_empty()).then(|| {
+                st.named.push(Named::Box(NodeId::from(usize::MAX)));
+                st.named.len() - 1
+            })
+        });
+        let node = self.build_box_inner(id, e, style, parent);
+        if let Some(slot) = named
+            && let Some(st) = self.tree.anchors.as_mut()
+        {
+            st.named[slot] = Named::Box(node);
+        }
+        if is_top_layer(doc, id, e) {
+            let backdrop = self.styles.pseudo(id, PseudoElement::Backdrop).map(|ps| {
+                let modal = doc.element_state(id).contains(ElementState::MODAL);
+                (ps.clone(), modal)
+            });
+            let n = self.tree.node_mut(node);
+            n.top_layer = true;
+            n.backdrop = backdrop;
+        }
+        if let Some(outer) = quotes {
+            self.counters.leave_boundary(outer);
+        }
+        if let Some((fl, fle)) = stash {
+            self.first_line = fl;
+            self.first_letter = fle;
+        }
+        self.counters.leave(id);
+        self.tree.node_mut(node).counters_cross = self.counters.close_box();
+        node
+    }
+
+    fn build_box_inner(
+        &mut self,
+        id: DomId,
+        e: &ElementData,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+    ) -> NodeId {
+        if let Some(kind) = control::control_kind(id, e, self.images) {
+            self.first_line = None;
+            self.first_letter = None;
             let role = Role {
                 in_flow_parent: parent == ParentKind::Flow,
                 replaced: true,
-                ..Role::default()
             };
-            let mut ts = convert::taffy_style(style, Inner::Flow, role);
-            if style.width.is_auto()
-                && let Some(w) = e.attr("width").and_then(parse_dimension)
+            let ts = self.taffy_style(style, Inner::Flow, role);
+            let mut cx = control::Ctx {
+                doc: self.doc,
+                styles: self.styles,
+                text: self.text,
+                avg: &mut self.avg,
+                tree: &mut self.tree,
+            };
+            return control::build(&mut cx, id, e, style, kind, ts);
+        }
+        if let Some(rep) = self.replaced(id, e, style) {
+            self.first_line = None;
+            self.first_letter = None;
+            let role = Role {
+                in_flow_parent: parent == ParentKind::Flow,
+                replaced: true,
+            };
+            let mut ts = self.taffy_style(style, Inner::Flow, role);
+            let (font, root_font) = self.svg_fonts(id);
+            let attr_dim = |name: &str| {
+                let v = e.attr(name)?;
+                if e.namespace == Namespace::Svg {
+                    Some(match svg_length(v, font, root_font)? {
+                        Ok(px) => taffy::Dimension::length(px),
+                        Err(p) => taffy::Dimension::percent(p),
+                    })
+                } else {
+                    parse_dimension(v)
+                }
+            };
+            // HTML `width`/`height` of these and an `<svg>`'s are
+            // presentational hints in the cascade already (an explicit
+            // `width: auto` must beat them); other replaced elements size
+            // from the attributes here. `content: url()` ignores the
+            // element's attributes (they are not image size hints).
+            let hinted = match e.namespace {
+                Namespace::Html => matches!(
+                    e.name.as_str(),
+                    "img" | "video" | "canvas" | "iframe" | "embed" | "object"
+                ),
+                Namespace::Svg => e.name == "svg",
+                _ => false,
+            } || style.content_image().is_some();
+            if !hinted
+                && style.width.is_auto()
+                && let Some(w) = attr_dim("width")
             {
                 ts.size.width = w;
             }
-            if style.height.is_auto()
-                && let Some(h) = e.attr("height").and_then(parse_dimension)
+            if !hinted
+                && style.height.is_auto()
+                && let Some(h) = attr_dim("height")
             {
                 ts.size.height = h;
             }
@@ -220,43 +715,82 @@ impl<'a> Builder<'a> {
                 ts,
             ));
         }
-        let inner = convert::inner_display(style.display);
+        let inner = convert::inner_display(style);
+        if inner == Inner::Table {
+            self.first_line = None;
+            self.first_letter = None;
+            let children: Vec<DomId> = self.doc.flat_children(id).collect();
+            return self.build_table(Some(id), style, parent, &children);
+        }
         let role = Role {
             in_flow_parent: parent == ParentKind::Flow,
-            table_cell: style.display == Display::TableCell,
-            table: matches!(style.display, Display::Table | Display::InlineTable),
             replaced: false,
         };
-        let ts = convert::taffy_style(style, inner, role);
+        let mut ts = self.taffy_style(style, inner, role);
+        let button = e.namespace == Namespace::Html && e.name == "button";
+        if button && role.in_flow_parent && style.width == LengthPercentageAuto::Auto {
+            // A block-level button is a widget: `width: auto` shrink-wraps
+            // its content instead of filling the line (Photopea's
+            // `display: block; margin: 30px auto` buttons are centred pills).
+            ts.size.width = taffy::Dimension::fit_content();
+        }
         let node = self
             .tree
             .push(BoxNode::new(BoxKind::Block, Some(id), style.clone(), ts));
+        if inner == Inner::Flow && button {
+            self.tree.node_mut(node).center_content = true;
+        }
 
         let mut inside_marker = None;
         if style.display == Display::ListItem {
-            let ordinal = self.ordinal(id, e);
-            if let Some(text) = marker_text(style.list_style_type, ordinal) {
-                if style.list_style_position == ListStylePosition::Inside {
-                    inside_marker = Some(text);
-                } else {
-                    let shaped = self.text.shape(&text, &FontDescriptor::from_style(style));
-                    self.tree.node_mut(node).marker = Some(Box::new(Marker {
-                        shaped,
-                        line_height: style.line_height_px(),
-                    }));
-                }
-            }
+            inside_marker = self.marker(id, node, style);
         }
 
         match inner {
-            Inner::Flow => self.build_flow_children(node, id, style, inside_marker.as_deref()),
-            Inner::Flex | Inner::Grid => {
+            Inner::Flow => {
+                // This block's own first line/letter pseudo-elements take
+                // precedence over an ancestor's pending ones.
+                let token = self.next_token;
+                self.next_token += 1;
+                let saved_line = self.first_line.clone();
+                let saved_letter = self.first_letter.clone();
+                if let Some(s) = self.pseudo(id, PseudoElement::FirstLine) {
+                    self.first_line = Some(Pending {
+                        token,
+                        element: id,
+                        style: s,
+                    });
+                }
+                if let Some(s) = self.pseudo(id, PseudoElement::FirstLetter) {
+                    self.first_letter = Some(Pending {
+                        token,
+                        element: id,
+                        style: s,
+                    });
+                }
+                if crate::columns::is_multicol(style) {
+                    self.build_columns_children(node, id, style, inside_marker);
+                } else {
+                    self.build_flow_children(node, id, style, inside_marker);
+                }
+                // Unconsumed (no line inside): an ancestor's pending pseudo-element
+                // still applies to whatever line comes next.
+                if self.first_line.as_ref().is_some_and(|p| p.token == token) {
+                    self.first_line = saved_line;
+                }
+                if self.first_letter.as_ref().is_some_and(|p| p.token == token) {
+                    self.first_letter = saved_letter;
+                }
+            }
+            Inner::Flex | Inner::Grid | Inner::Table => {
+                self.first_line = None;
+                self.first_letter = None;
                 let children = self.build_item_children(id, style);
                 let n = self.tree.node_mut(node);
-                n.kind = if inner == Inner::Flex {
-                    BoxKind::Flex
-                } else {
+                n.kind = if inner == Inner::Grid {
                     BoxKind::Grid
+                } else {
+                    BoxKind::Flex
                 };
                 n.children = children;
             }
@@ -264,23 +798,62 @@ impl<'a> Builder<'a> {
         node
     }
 
-    /// The list-item ordinal (`<ol start>`, `<li value>`).
-    fn ordinal(&mut self, id: DomId, e: &ElementData) -> i32 {
-        let parent = self.doc.node(id).parent().unwrap_or(id);
-        let value = e.attr("value").and_then(|v| v.trim().parse::<i32>().ok());
-        let n = match (value, self.counters.get(&parent)) {
-            (Some(v), _) => v,
-            (None, Some(prev)) => prev.saturating_add(1),
-            (None, None) => self
-                .doc
-                .element(parent)
-                .filter(|p| p.is("ol"))
-                .and_then(|p| p.attr("start"))
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .unwrap_or(1),
-        };
-        self.counters.insert(parent, n);
-        n
+    /// The list item's marker: an outside marker is attached to `node`; an
+    /// inside marker is returned as generated text to put in the first line.
+    fn marker(
+        &mut self,
+        id: DomId,
+        node: NodeId,
+        style: &Arc<ComputedStyle>,
+    ) -> Option<(String, Arc<ComputedStyle>)> {
+        let pseudo = self.pseudo(id, PseudoElement::Marker);
+        let ms = pseudo.clone().unwrap_or_else(|| style.clone());
+        let outside = style.list_style_position == ListStylePosition::Outside;
+        let generated = matches!(
+            pseudo.as_ref().map(|p| &p.content),
+            Some(Content::None | Content::Items(_))
+        );
+        if outside
+            && !generated
+            && matches!(
+                ms.list_style_type,
+                ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square
+            )
+        {
+            let metrics = self.text.font_metrics(&FontDescriptor::from_style(&ms));
+            self.tree.node_mut(node).marker = Some(Box::new(Marker {
+                shaped: ShapedText {
+                    metrics,
+                    ..ShapedText::default()
+                },
+                line_height: ms.line_height_with(&metrics),
+                symbol: Some(ms.list_style_type),
+                style: ms,
+            }));
+            return None;
+        }
+        let text = match pseudo.as_ref().map(|p| &p.content) {
+            Some(Content::None) => None,
+            Some(Content::Items(items)) => {
+                let items = items.clone();
+                self.counters.enter_pseudo(&ms, id);
+                Some(self.counters.content_text(&items))
+            }
+            _ => marker_text(ms.list_style_type, self.counters.list_item()),
+        }
+        .filter(|t| !t.is_empty())?;
+        if !outside {
+            return Some((text, ms));
+        }
+        let shaped = self.text.shape(&text, &FontDescriptor::from_style(&ms));
+        let line_height = ms.line_height_with(&shaped.metrics);
+        self.tree.node_mut(node).marker = Some(Box::new(Marker {
+            shaped,
+            line_height,
+            style: ms,
+            symbol: None,
+        }));
+        None
     }
 
     fn build_flow_children(
@@ -288,7 +861,7 @@ impl<'a> Builder<'a> {
         node: NodeId,
         id: DomId,
         style: &Arc<ComputedStyle>,
-        inside_marker: Option<&str>,
+        inside_marker: Option<(String, Arc<ComputedStyle>)>,
     ) {
         let text = self.text;
         let mut flow = Flow {
@@ -298,22 +871,146 @@ impl<'a> Builder<'a> {
             open: Vec::new(),
             anon: None,
         };
-        if let Some(m) = inside_marker {
-            flow.run
-                .get_or_insert_with(|| RunBuilder::new(text, style))
-                .push_generated(id, m, style);
+        if let Some((m, ms)) = inside_marker {
+            let run = flow.run.get_or_insert_with(|| RunBuilder::new(text, style));
+            run.open_box(id, &ms, true);
+            run.push_generated(id, &m, &ms);
+            run.close_box();
         }
-        let doc = self.doc;
-        for child in doc.children(id) {
-            self.collect(child, style, &mut flow);
+        self.collect_pseudo(id, PseudoElement::Before, &mut flow);
+        self.collect_children(id, style, &mut flow);
+        self.collect_pseudo(id, PseudoElement::After, &mut flow);
+        self.finish_flow(node, flow);
+    }
+
+    /// A direct child that is a `column-span: all` box.
+    fn is_span_child(&self, child: DomId) -> bool {
+        self.style(child).is_some_and(|s| {
+            s.column_span_all
+                && !s.display.is_inline_level()
+                && !matches!(s.display, Display::None | Display::Contents)
+                && !is_out_of_flow(&s)
+        })
+    }
+
+    /// Build a multi-column container's children: per-group anonymous
+    /// wrappers (laid out at the column width) interleaved with its
+    /// `column-span: all` boxes.
+    fn build_columns_children(
+        &mut self,
+        node: NodeId,
+        id: DomId,
+        style: &Arc<ComputedStyle>,
+        inside_marker: Option<(String, Arc<ComputedStyle>)>,
+    ) {
+        let children: Vec<DomId> = self.doc.flat_children(id).collect();
+        let mut data = crate::columns::ColumnData::new(style);
+        let mut boxes: Vec<NodeId> = Vec::new();
+        let mut marker = inside_marker;
+        let mut start = 0usize;
+        let mut first = true;
+        for i in 0..children.len() {
+            if !self.is_span_child(children[i]) {
+                continue;
+            }
+            self.build_column_group(
+                id,
+                style,
+                &children[start..i],
+                first,
+                false,
+                marker.take(),
+                &mut boxes,
+                &mut data,
+            );
+            first = false;
+            if let Some(s) = self.style(children[i]) {
+                let b = self.build_box(children[i], &s, ParentKind::Flow);
+                boxes.push(b);
+            }
+            start = i + 1;
         }
-        let Some(run) = flow.run.take() else {
+        self.build_column_group(
+            id,
+            style,
+            &children[start..],
+            first,
+            true,
+            marker.take(),
+            &mut boxes,
+            &mut data,
+        );
+        let n = self.tree.node_mut(node);
+        n.kind = BoxKind::Columns(Box::new(data));
+        n.children = boxes;
+    }
+
+    /// One column group: an anonymous block wrapper holding the content
+    /// between two spanning boxes (laid out at the used column width).
+    #[allow(clippy::too_many_arguments)]
+    fn build_column_group(
+        &mut self,
+        id: DomId,
+        style: &Arc<ComputedStyle>,
+        children: &[DomId],
+        before: bool,
+        after: bool,
+        inside_marker: Option<(String, Arc<ComputedStyle>)>,
+        boxes: &mut Vec<NodeId>,
+        data: &mut crate::columns::ColumnData,
+    ) {
+        let mut flow = Flow {
+            container: style.clone(),
+            blocks: Vec::new(),
+            run: None,
+            open: Vec::new(),
+            anon: None,
+        };
+        if let Some((m, ms)) = inside_marker {
+            let run = flow
+                .run
+                .get_or_insert_with(|| RunBuilder::new(self.text, style));
+            run.open_box(id, &ms, true);
+            run.push_generated(id, &m, &ms);
+            run.close_box();
+        }
+        if before {
+            self.collect_pseudo(id, PseudoElement::Before, &mut flow);
+        }
+        self.collect_child_list(id, style, &mut flow, children);
+        if after {
+            self.collect_pseudo(id, PseudoElement::After, &mut flow);
+        }
+        if flow.blocks.is_empty() && flow.run.as_ref().is_none_or(|r| !r.significant) {
+            return;
+        }
+        let wrapper_style = anon_style(style, Display::Block);
+        let wrapper = self.tree.push(BoxNode::new(
+            BoxKind::Block,
+            None,
+            wrapper_style,
+            convert::anonymous_block(),
+        ));
+        self.finish_flow(wrapper, flow);
+        data.groups.push(crate::columns::ColumnGroup {
+            wrapper,
+            breaks: vec![0.0],
+            height: 0.0,
+        });
+        boxes.push(wrapper);
+    }
+
+    /// Turn collected flow content into the container's children (or its
+    /// own inline formatting context).
+    fn finish_flow(&mut self, node: NodeId, mut flow: Flow<'_>) {
+        let Some(mut run) = flow.run.take() else {
             self.tree.node_mut(node).children = flow.blocks;
             return;
         };
         if flow.blocks.is_empty() && run.significant {
             // The container itself establishes the inline formatting context.
-            let content = run.finish();
+            self.attach_first_line(&mut run);
+            let content = self.finish_run(run);
             let children = inline_children(&content);
             let n = self.tree.node_mut(node);
             n.kind = BoxKind::Inline(Box::new(content));
@@ -324,6 +1021,13 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A finished, significant run holds the next formatted line.
+    fn attach_first_line(&mut self, run: &mut RunBuilder<'_>) {
+        if let Some(p) = self.first_line.take() {
+            run.set_first_line(p.style);
+        }
+    }
+
     /// Wrap a finished run in an anonymous block (or drop it if it has no line content).
     fn close_run(&mut self, flow: &mut Flow<'_>, mut run: RunBuilder<'_>) {
         if !run.significant {
@@ -331,15 +1035,12 @@ impl<'a> Builder<'a> {
             return;
         }
         run.set_indent_applies(flow.blocks.is_empty());
-        let content = run.finish();
+        self.attach_first_line(&mut run);
+        let content = self.finish_run(run);
         let children = inline_children(&content);
         let anon = flow
             .anon
-            .get_or_insert_with(|| {
-                let mut s = ComputedStyle::inherit_from(&flow.container);
-                s.display = Display::Block;
-                Arc::new(s)
-            })
+            .get_or_insert_with(|| anon_style(&flow.container, Display::Block))
             .clone();
         let mut n = BoxNode::new(
             BoxKind::Inline(Box::new(content)),
@@ -352,14 +1053,200 @@ impl<'a> Builder<'a> {
         flow.blocks.push(id);
     }
 
+    /// Collect the children of `parent`, wrapping runs of misparented table
+    /// parts in anonymous tables.
+    fn collect_children(
+        &mut self,
+        parent: DomId,
+        parent_style: &Arc<ComputedStyle>,
+        flow: &mut Flow<'a>,
+    ) {
+        let children: Vec<DomId> = self.doc.flat_children(parent).collect();
+        self.collect_child_list(parent, parent_style, flow, &children);
+    }
+
+    /// [`Self::collect_children`] over an explicit child range (multi-column
+    /// groups split the children at `column-span: all` boxes).
+    fn collect_child_list(
+        &mut self,
+        _parent: DomId,
+        parent_style: &Arc<ComputedStyle>,
+        flow: &mut Flow<'a>,
+        children: &[DomId],
+    ) {
+        let doc = self.doc;
+        let mut parts: Vec<DomId> = Vec::new();
+        for &child in children {
+            match self.style(child) {
+                Some(s) if is_table_part(s.display) => {
+                    parts.push(child);
+                    continue;
+                }
+                _ => {}
+            }
+            if !parts.is_empty() {
+                if doc.text(child).is_some_and(is_whitespace) {
+                    parts.push(child);
+                    continue;
+                }
+                // Comments and undisplayed elements generate no box: they
+                // do not end the run (GitHub's cookie banner puts a comment
+                // between its icon and text cells).
+                let boxless = match doc.element(child) {
+                    Some(_) => self.style(child).is_none_or(|s| s.display == Display::None),
+                    None => doc.text(child).is_none(),
+                };
+                if boxless {
+                    continue;
+                }
+                self.flush_anon_table(&mut parts, parent_style, flow);
+            }
+            self.collect(child, parent_style, flow);
+        }
+        if !parts.is_empty() {
+            self.flush_anon_table(&mut parts, parent_style, flow);
+        }
+    }
+
+    fn flush_anon_table(
+        &mut self,
+        parts: &mut Vec<DomId>,
+        parent_style: &Arc<ComputedStyle>,
+        flow: &mut Flow<'a>,
+    ) {
+        let style = anon_style(parent_style, Display::Table);
+        let nodes = std::mem::take(parts);
+        // Preceding inline content comes first (it may hold the first line).
+        if let Some(run) = flow.run.take() {
+            self.close_run(flow, run);
+        }
+        let b = self.build_table(None, &style, ParentKind::Flow, &nodes);
+        self.place_box(b, &style, flow);
+    }
+
+    /// Place a built box in the flow according to its outer display.
+    fn place_box(&mut self, b: NodeId, style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {
+        let text = self.text;
+        if is_out_of_flow(style) {
+            match flow.run.as_mut() {
+                Some(run) if run.significant => {
+                    if style.float != Float::None
+                        && !matches!(style.position, Position::Absolute | Position::Fixed)
+                    {
+                        run.push_float(b);
+                    } else {
+                        run.push_abs(b);
+                    }
+                }
+                _ => flow.blocks.push(b),
+            }
+            return;
+        }
+        if style.display.is_inline_level() {
+            self.first_letter = None;
+            flow.run
+                .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
+                .push_atomic(b);
+            return;
+        }
+        // Block-level: split any open run.
+        if let Some(run) = flow.run.take() {
+            self.close_run(flow, run);
+        }
+        flow.blocks.push(b);
+        if !flow.open.is_empty() {
+            let mut run = RunBuilder::new(text, &flow.container);
+            for (d, s) in &flow.open {
+                run.open_box(*d, s, false);
+            }
+            flow.run = Some(run);
+        }
+    }
+
+    /// `::before`/`::after` of `el` as a child of the current flow.
+    fn collect_pseudo(&mut self, el: DomId, which: PseudoElement, flow: &mut Flow<'a>) {
+        let Some(ps) = self.pseudo(el, which) else {
+            return;
+        };
+        let Content::Items(items) = &ps.content else {
+            return;
+        };
+        if !ps.is_displayed() {
+            return;
+        }
+        self.counters.enter_pseudo(&ps, el);
+        let content = self.counters.content_text(items);
+        let image = ps.content_image().cloned();
+        if ps.display == Display::Inline && !is_out_of_flow(&ps) {
+            let text = self.text;
+            let run = flow
+                .run
+                .get_or_insert_with(|| RunBuilder::new(text, &flow.container));
+            run.open_box(el, &ps, true);
+            match &image {
+                Some(url) => {
+                    let b = self.content_box(el, &ps, url, ParentKind::Flow);
+                    run.push_atomic(b);
+                }
+                None if !content.is_empty() => run.push_generated(el, &content, &ps),
+                None => {}
+            }
+            run.close_box();
+            return;
+        }
+        let b = self.build_pseudo_box(el, &ps, &content, ParentKind::Flow);
+        self.place_box(b, &ps, flow);
+    }
+
+    /// A block-level, atomic or out-of-flow generated box with its text.
+    fn build_pseudo_box(
+        &mut self,
+        el: DomId,
+        ps: &Arc<ComputedStyle>,
+        content: &str,
+        parent: ParentKind,
+    ) -> NodeId {
+        if let Some(url) = ps.content_image() {
+            return self.content_box(el, ps, url, parent);
+        }
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: false,
+        };
+        let ts = self.taffy_style(ps, Inner::Flow, role);
+        let mut run = RunBuilder::new(self.text, ps);
+        if !content.is_empty() {
+            run.push_generated(el, content, ps);
+        }
+        let kind = if run.significant {
+            BoxKind::Inline(Box::new(self.finish_run(run)))
+        } else {
+            BoxKind::Block
+        };
+        self.tree.push(BoxNode::new(kind, Some(el), ps.clone(), ts))
+    }
+
     fn collect(&mut self, child: DomId, parent_style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {
         let doc = self.doc;
         let text = self.text;
         match &doc.node(child).data {
             NodeData::Text(t) => {
+                if let Some(p) = self.first_letter.clone()
+                    && flow.run.as_ref().is_none_or(RunBuilder::is_empty)
+                {
+                    match first_letter_range(t) {
+                        Some((s, e)) => {
+                            self.first_letter = None;
+                            self.push_first_letter(child, t, s, e, &p, parent_style, flow);
+                            return;
+                        }
+                        None if is_whitespace(t) => {}
+                        None => self.first_letter = None,
+                    }
+                }
                 flow.run
                     .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
-                    .push_text(child, t, parent_style);
+                    .push_text(child, t, 0, parent_style, false);
             }
             NodeData::Element(e) => {
                 let Some(style) = self.style(child) else {
@@ -368,73 +1255,113 @@ impl<'a> Builder<'a> {
                 match style.display {
                     Display::None | Display::TableColumn => return,
                     Display::Contents => {
-                        for gc in doc.children(child) {
-                            self.collect(gc, &style, flow);
-                        }
+                        self.counters
+                            .enter(e, &style, doc.flat_parent(child).unwrap_or(child));
+                        self.collect_pseudo(child, PseudoElement::Before, flow);
+                        self.collect_children(child, &style, flow);
+                        self.collect_pseudo(child, PseudoElement::After, flow);
+                        self.counters.leave(child);
                         return;
                     }
                     _ => {}
                 }
                 if e.is("br") {
+                    self.first_letter = None;
                     flow.run
                         .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
                         .push_break();
                     return;
                 }
-                if is_out_of_flow(&style) {
-                    let b = self.build_box(child, &style, ParentKind::Flow);
-                    match flow.run.as_mut() {
-                        Some(run) if run.significant => {
-                            if style.float != Float::None
-                                && !matches!(style.position, Position::Absolute | Position::Fixed)
-                            {
-                                run.push_float(b);
-                            } else {
-                                run.push_abs(b);
-                            }
-                        }
-                        _ => flow.blocks.push(b),
-                    }
-                    return;
-                }
-                let replaced = self.replaced(child, e, &style).is_some();
-                if replaced && style.display.is_inline_level() || is_atomic_inline(style.display) {
-                    let b = self.build_box(child, &style, ParentKind::Flow);
-                    flow.run
-                        .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
-                        .push_atomic(b);
-                    return;
-                }
-                if style.display == Display::Inline {
+                let replaced = self.replaced(child, e, &style).is_some()
+                    || control::control_kind(child, e, self.images).is_some();
+                if style.display == Display::Inline && !replaced && !is_out_of_flow(&style) {
+                    self.counters
+                        .enter(e, &style, doc.flat_parent(child).unwrap_or(child));
                     flow.run
                         .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
                         .open_box(child, &style, true);
-                    flow.open.push((child, style.clone()));
-                    for gc in doc.children(child) {
-                        self.collect(gc, &style, flow);
+                    if let Some(a) = &style.anchor {
+                        let st = self.tree.anchors.get_or_insert_default();
+                        if !a.names.is_empty() {
+                            st.named.push(Named::Inline(child));
+                        }
                     }
+                    flow.open.push((child, style.clone()));
+                    self.collect_pseudo(child, PseudoElement::Before, flow);
+                    self.collect_children(child, &style, flow);
+                    self.collect_pseudo(child, PseudoElement::After, flow);
                     flow.open.pop();
                     if let Some(run) = flow.run.as_mut() {
                         run.close_box();
                     }
+                    self.counters.leave(child);
                     return;
                 }
-                // Block-level: split any open run.
-                if let Some(run) = flow.run.take() {
+                // A block-level box splits the run *before* it is built, so the
+                // preceding inline content keeps the container's first line.
+                if !is_out_of_flow(&style)
+                    && !style.display.is_inline_level()
+                    && let Some(run) = flow.run.take()
+                {
                     self.close_run(flow, run);
                 }
                 let b = self.build_box(child, &style, ParentKind::Flow);
-                flow.blocks.push(b);
-                if !flow.open.is_empty() {
-                    let mut run = RunBuilder::new(text, &flow.container);
-                    for (d, s) in &flow.open {
-                        run.open_box(*d, s, false);
-                    }
-                    flow.run = Some(run);
-                }
+                self.place_box(b, &style, flow);
             }
             _ => {}
         }
+    }
+
+    /// Split a text node for `::first-letter` (range `s..e` of `t`).
+    #[allow(clippy::too_many_arguments)]
+    fn push_first_letter(
+        &mut self,
+        node: DomId,
+        t: &str,
+        s: usize,
+        e: usize,
+        p: &Pending,
+        parent_style: &Arc<ComputedStyle>,
+        flow: &mut Flow<'a>,
+    ) {
+        let text = self.text;
+        let ls = &p.style;
+        if ls.float != Float::None {
+            let ts = self.taffy_style(
+                ls,
+                Inner::Flow,
+                Role {
+                    in_flow_parent: true,
+                    replaced: false,
+                },
+            );
+            let mut letter = RunBuilder::new(text, ls);
+            letter.push_text(node, &t[s..e], s, ls, false);
+            let content = self.finish_run(letter);
+            let b = self.tree.push(BoxNode::new(
+                BoxKind::Inline(Box::new(content)),
+                Some(p.element),
+                ls.clone(),
+                ts,
+            ));
+            let run = flow
+                .run
+                .get_or_insert_with(|| RunBuilder::new(text, &flow.container));
+            run.push_text(node, &t[..s], 0, parent_style, false);
+            // Make the float part of the line content's run.
+            run.push_float(b);
+        } else {
+            let run = flow
+                .run
+                .get_or_insert_with(|| RunBuilder::new(text, &flow.container));
+            run.push_text(node, &t[..s], 0, parent_style, false);
+            run.open_box(p.element, ls, true);
+            run.push_text(node, &t[s..e], s, ls, false);
+            run.close_box();
+        }
+        flow.run
+            .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
+            .push_text(node, &t[e..], e, parent_style, false);
     }
 
     /// Children of a flex/grid container (blockified; text runs become anonymous items).
@@ -442,10 +1369,51 @@ impl<'a> Builder<'a> {
         let mut items: Vec<(i32, NodeId)> = Vec::new();
         let mut run: Option<RunBuilder<'a>> = None;
         let mut anon: Option<Arc<ComputedStyle>> = None;
+        self.pseudo_item(
+            id,
+            PseudoElement::Before,
+            style,
+            &mut items,
+            &mut run,
+            &mut anon,
+        );
         self.collect_items(id, style, style, &mut items, &mut run, &mut anon);
+        self.pseudo_item(
+            id,
+            PseudoElement::After,
+            style,
+            &mut items,
+            &mut run,
+            &mut anon,
+        );
         self.flush_item_run(style, &mut items, &mut run, &mut anon);
         items.sort_by_key(|&(order, _)| order);
         items.into_iter().map(|(_, n)| n).collect()
+    }
+
+    fn pseudo_item(
+        &mut self,
+        el: DomId,
+        which: PseudoElement,
+        container: &Arc<ComputedStyle>,
+        items: &mut Vec<(i32, NodeId)>,
+        run: &mut Option<RunBuilder<'a>>,
+        anon: &mut Option<Arc<ComputedStyle>>,
+    ) {
+        let Some(ps) = self.pseudo(el, which) else {
+            return;
+        };
+        let Content::Items(list) = &ps.content else {
+            return;
+        };
+        if !ps.is_displayed() {
+            return;
+        }
+        self.flush_item_run(container, items, run, anon);
+        self.counters.enter_pseudo(&ps, el);
+        let content = self.counters.content_text(list);
+        let b = self.build_pseudo_box(el, &ps, &content, ParentKind::Item);
+        items.push((ps.order, b));
     }
 
     fn collect_items(
@@ -458,30 +1426,61 @@ impl<'a> Builder<'a> {
         anon: &mut Option<Arc<ComputedStyle>>,
     ) {
         let doc = self.doc;
-        for child in doc.children(parent) {
+        let mut parts: Vec<DomId> = Vec::new();
+        for child in doc.flat_children(parent) {
+            if let Some(s) = self.style(child)
+                && is_table_part(s.display)
+            {
+                parts.push(child);
+                continue;
+            }
+            if !parts.is_empty() {
+                if doc.text(child).is_some_and(is_whitespace) {
+                    continue;
+                }
+                self.flush_item_run(container, items, run, anon);
+                let style = anon_style(container, Display::Table);
+                let nodes = std::mem::take(&mut parts);
+                let b = self.build_table(None, &style, ParentKind::Item, &nodes);
+                items.push((0, b));
+            }
             match &doc.node(child).data {
                 NodeData::Text(t) => {
-                    if run.is_none() && t.chars().all(|c| c.is_ascii_whitespace()) {
+                    if run.is_none() && is_whitespace(t) {
                         continue;
                     }
                     let anon_style = anon
-                        .get_or_insert_with(|| {
-                            let mut s = ComputedStyle::inherit_from(container);
-                            s.display = Display::Block;
-                            Arc::new(s)
-                        })
+                        .get_or_insert_with(|| anon_style(container, Display::Block))
                         .clone();
                     run.get_or_insert_with(|| RunBuilder::new(self.text, &anon_style))
-                        .push_text(child, t, parent_style);
+                        .push_text(child, t, 0, parent_style, false);
                 }
-                NodeData::Element(_) => {
+                NodeData::Element(e) => {
                     let Some(style) = self.style(child) else {
                         continue;
                     };
                     match style.display {
                         Display::None | Display::TableColumn => continue,
                         Display::Contents => {
+                            self.counters.enter(e, &style, parent);
+                            self.pseudo_item(
+                                child,
+                                PseudoElement::Before,
+                                container,
+                                items,
+                                run,
+                                anon,
+                            );
                             self.collect_items(child, container, &style, items, run, anon);
+                            self.pseudo_item(
+                                child,
+                                PseudoElement::After,
+                                container,
+                                items,
+                                run,
+                                anon,
+                            );
+                            self.counters.leave(child);
                             continue;
                         }
                         _ => {}
@@ -493,10 +1492,17 @@ impl<'a> Builder<'a> {
                         style.order
                     };
                     let b = self.build_box(child, &style, ParentKind::Item);
+                    self.adjust_item(b, &style, container);
                     items.push((order, b));
                 }
                 _ => {}
             }
+        }
+        if !parts.is_empty() {
+            self.flush_item_run(container, items, run, anon);
+            let style = anon_style(container, Display::Table);
+            let b = self.build_table(None, &style, ParentKind::Item, &parts);
+            items.push((0, b));
         }
     }
 
@@ -511,7 +1517,7 @@ impl<'a> Builder<'a> {
         if !r.significant {
             return;
         }
-        let content = r.finish();
+        let content = self.finish_run(r);
         let style = anon.clone().unwrap_or_else(|| container.clone());
         let mut n = BoxNode::new(
             BoxKind::Inline(Box::new(content)),
@@ -524,6 +1530,485 @@ impl<'a> Builder<'a> {
         }
         let id = self.tree.push(n);
         items.push((0, id));
+    }
+
+    // --- tables ------------------------------------------------------------------
+
+    /// `children` with `display: contents` elements replaced by their
+    /// children and undisplayed elements dropped.
+    fn flatten(&mut self, children: &[DomId], out: &mut Vec<DomId>) {
+        for &c in children {
+            match self.style(c) {
+                Some(s) if s.display == Display::Contents => {
+                    let grand: Vec<DomId> = self.doc.flat_children(c).collect();
+                    self.flatten(&grand, out);
+                }
+                Some(s) if s.display == Display::None => {}
+                Some(_) => out.push(c),
+                None if self.doc.text(c).is_some() => out.push(c),
+                None => {}
+            }
+        }
+    }
+
+    /// Build a table wrapper + grid for `dom` (`None`: anonymous table) whose
+    /// content is `children`.
+    fn build_table(
+        &mut self,
+        dom: Option<DomId>,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+        children: &[DomId],
+    ) -> NodeId {
+        // Wrapper: margins, position, float, width; paints nothing itself.
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: false,
+        };
+        let mut wts = self.taffy_style(style, Inner::Table, role);
+        wts.padding = taffy::Rect::zero();
+        wts.border = taffy::Rect::zero();
+        wts.box_sizing = taffy::BoxSizing::BorderBox;
+        wts.size.height = taffy::Dimension::auto();
+        wts.min_size.height = taffy::LengthPercentageAuto::auto();
+        wts.max_size.height = taffy::LengthPercentageAuto::auto();
+        let mut ws = (**style).clone();
+        ws.background_color = Color::TRANSPARENT;
+        ws.background_image = None;
+        ws.background_layers = Arc::from([]);
+        ws.background_gradients = Arc::from([]);
+        ws.border_width = lumen_common::geom::Edges::all(0.0);
+        ws.border_style = lumen_common::geom::Edges::all(BorderStyle::None);
+        ws.padding = lumen_common::geom::Edges::all(LengthPercentage::ZERO);
+        ws.overflow_x = Overflow::Visible;
+        ws.overflow_y = Overflow::Visible;
+        let wrapper = self
+            .tree
+            .push(BoxNode::new(BoxKind::TableWrapper, None, Arc::new(ws), wts));
+
+        // Grid: borders, padding, background; the table's `height` is its minimum.
+        let mut gs = (**style).clone();
+        gs.position = Position::Static;
+        gs.z_index = None;
+        gs.float = Float::None;
+        gs.inset = lumen_common::geom::Edges::all(LengthPercentageAuto::Auto);
+        gs.margin = lumen_common::geom::Edges::all(LengthPercentageAuto::ZERO);
+        gs.opacity = 1.0;
+        // The mask applies once, to the wrapper (table + captions).
+        gs.mask_image = lumen_common::style::MaskImage::None;
+        let gs = Arc::new(gs);
+        let mut gts = self.taffy_style(&gs, Inner::Flow, Role::default());
+        gts.size = taffy::Size::auto();
+        gts.max_size = taffy::Size::auto();
+        gts.min_size = taffy::Size {
+            width: taffy::LengthPercentageAuto::auto(),
+            height: Conv {
+                calcs: &mut self.tree.calcs,
+            }
+            .lpa(style.height),
+        };
+        gts.item_is_table = false;
+        let collapse = style.border_collapse == BorderCollapse::Collapse;
+        let grid = self
+            .tree
+            .push(BoxNode::new(BoxKind::Block, dom, gs.clone(), gts));
+
+        let mut flat = Vec::with_capacity(children.len());
+        self.flatten(children, &mut flat);
+        let mut captions: Vec<NodeId> = Vec::new();
+        let mut groups: Vec<GroupB> = Vec::new();
+        let mut col_widths: Vec<LengthPercentageAuto> = Vec::new();
+        // Consecutive rows / stray content outside row groups.
+        let mut stray_rows: Vec<RowB> = Vec::new();
+        let mut stray_cells: Vec<DomId> = Vec::new();
+        let doc = self.doc;
+        let parent_dom = dom
+            .or_else(|| children.first().and_then(|&c| doc.flat_parent(c)))
+            .unwrap_or_else(|| doc.root());
+        for &c in &flat {
+            let s = self.style(c);
+            let display = s.as_ref().map(|s| s.display);
+            match display {
+                Some(Display::TableCaption) => {
+                    self.flush_stray(
+                        &gs,
+                        &mut stray_rows,
+                        &mut stray_cells,
+                        parent_dom,
+                        &mut groups,
+                    );
+                    let s = s.expect("styled");
+                    let b = self.build_box(c, &s, ParentKind::Item);
+                    captions.push(b);
+                }
+                Some(Display::TableColumn) => self.columns(c, &mut col_widths),
+                Some(Display::TableRowGroup) => {
+                    self.flush_stray(
+                        &gs,
+                        &mut stray_rows,
+                        &mut stray_cells,
+                        parent_dom,
+                        &mut groups,
+                    );
+                    let s = s.expect("styled");
+                    let g = self.build_group(c, &s);
+                    groups.push(g);
+                }
+                Some(Display::TableRow) => {
+                    if !stray_cells.is_empty() {
+                        let cells = std::mem::take(&mut stray_cells);
+                        let r = self.anon_row(&gs, &cells, parent_dom);
+                        stray_rows.push(r);
+                    }
+                    let s = s.expect("styled");
+                    let r = self.build_row(c, &s);
+                    stray_rows.push(r);
+                }
+                _ => {
+                    if doc.text(c).is_some_and(is_whitespace) {
+                        continue;
+                    }
+                    stray_cells.push(c);
+                }
+            }
+        }
+        self.flush_stray(
+            &gs,
+            &mut stray_rows,
+            &mut stray_cells,
+            parent_dom,
+            &mut groups,
+        );
+
+        // Visual group order: first header, bodies, first footer.
+        let head = groups.iter().position(|g| g.kind == 0);
+        let foot = groups.iter().position(|g| g.kind == 2);
+        let mut order: Vec<usize> = Vec::with_capacity(groups.len());
+        order.extend(head);
+        order.extend((0..groups.len()).filter(|&i| Some(i) != head && Some(i) != foot));
+        order.extend(foot);
+
+        // Slot grid.
+        let mut data = TableData {
+            hspacing: if collapse {
+                0.0
+            } else {
+                style.border_spacing.width
+            },
+            vspacing: if collapse {
+                0.0
+            } else {
+                style.border_spacing.height
+            },
+            fixed: style.table_layout == TableLayout::Fixed && !style.width.is_auto(),
+            rtl: style.direction == Direction::Rtl,
+            ..TableData::default()
+        };
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        let mut cols = col_widths.len() as u32;
+        let mut group_nodes = Vec::with_capacity(groups.len());
+        for (gi, &g) in order.iter().enumerate() {
+            let group = &groups[g];
+            group_nodes.push(group.node);
+            let first = data.rows.len();
+            let last = first + group.rows.len();
+            for (ri, row) in group.rows.iter().enumerate() {
+                let r = first + ri;
+                data.rows.push(RowInfo {
+                    node: row.node,
+                    group: gi as u32,
+                    height: row.height,
+                });
+                if occupied.len() <= r {
+                    occupied.resize(r + 1, Vec::new());
+                }
+                let mut col = 0usize;
+                for &(cell, colspan, rowspan) in &row.cells {
+                    while occupied[r].get(col).copied().unwrap_or(false) {
+                        col += 1;
+                    }
+                    let rowspan = if rowspan == 0 {
+                        last - r
+                    } else {
+                        (rowspan as usize).min(last - r)
+                    };
+                    let colspan = colspan as usize;
+                    for rr in r..r + rowspan {
+                        if occupied.len() <= rr {
+                            occupied.resize(rr + 1, Vec::new());
+                        }
+                        let o = &mut occupied[rr];
+                        if o.len() < col + colspan {
+                            o.resize(col + colspan, false);
+                        }
+                        for slot in &mut o[col..col + colspan] {
+                            *slot = true;
+                        }
+                    }
+                    let n = self.tree.node(cell);
+                    data.cells.push(CellInfo {
+                        node: cell,
+                        row: r as u32,
+                        col: col as u32,
+                        rowspan: rowspan as u32,
+                        colspan: colspan as u32,
+                        width: n.style.width,
+                        height: n.style.height,
+                        padding_top: n.taffy.padding.top,
+                        padded: false,
+                    });
+                    col += colspan;
+                    cols = cols.max(col as u32);
+                }
+            }
+        }
+        data.cols = cols;
+        col_widths.resize(cols as usize, LengthPercentageAuto::Auto);
+        data.col_widths = col_widths;
+        data.groups = group_nodes.clone();
+        self.tree.node_mut(grid).children = group_nodes;
+        self.tree.node_mut(grid).kind = BoxKind::Table(Box::new(data));
+        if collapse {
+            table::collapse_borders(&mut self.tree, grid);
+        }
+
+        let (top, bottom): (Vec<NodeId>, Vec<NodeId>) = captions.into_iter().partition(|&c| {
+            self.tree.node(c).style.caption_side == lumen_common::style::CaptionSide::Top
+        });
+        let mut wchildren = top;
+        wchildren.push(grid);
+        wchildren.extend(bottom);
+        self.tree.node_mut(wrapper).children = wchildren;
+        wrapper
+    }
+
+    /// Record `<col>`/`<colgroup>` widths (`span` attributes).
+    fn columns(&mut self, el: DomId, out: &mut Vec<LengthPercentageAuto>) {
+        let doc = self.doc;
+        let Some(e) = doc.element(el) else { return };
+        let Some(style) = self.style(el) else { return };
+        let cols: Vec<DomId> = doc
+            .flat_children(el)
+            .filter(|&c| {
+                self.style(c)
+                    .is_some_and(|s| s.display == Display::TableColumn)
+            })
+            .collect();
+        if e.is("colgroup") && !cols.is_empty() {
+            for c in cols {
+                let (Some(ce), Some(cs)) = (doc.element(c), self.style(c)) else {
+                    continue;
+                };
+                let span = attr_int(ce, "span").unwrap_or(1).clamp(1, 1000);
+                let w = if cs.width.is_auto() {
+                    style.width
+                } else {
+                    cs.width
+                };
+                out.extend(std::iter::repeat_n(w, span as usize));
+            }
+        } else {
+            let span = attr_int(e, "span").unwrap_or(1).clamp(1, 1000);
+            out.extend(std::iter::repeat_n(style.width, span as usize));
+        }
+    }
+
+    /// Rows/stray cells collected outside a row group → an anonymous group.
+    fn flush_stray(
+        &mut self,
+        table_style: &Arc<ComputedStyle>,
+        rows: &mut Vec<RowB>,
+        cells: &mut Vec<DomId>,
+        parent_dom: DomId,
+        groups: &mut Vec<GroupB>,
+    ) {
+        if !cells.is_empty() {
+            let c = std::mem::take(cells);
+            let r = self.anon_row(table_style, &c, parent_dom);
+            rows.push(r);
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let style = anon_style(table_style, Display::TableRowGroup);
+        let mut n = BoxNode::new(BoxKind::TablePart, None, style, convert::anonymous_block());
+        let rows = std::mem::take(rows);
+        n.children = rows.iter().map(|r| r.node).collect();
+        let node = self.tree.push(n);
+        groups.push(GroupB {
+            node,
+            kind: 1,
+            rows,
+        });
+    }
+
+    fn build_group(&mut self, el: DomId, style: &Arc<ComputedStyle>) -> GroupB {
+        let doc = self.doc;
+        let e = doc.element(el).expect("element");
+        self.counters
+            .enter(e, style, doc.flat_parent(el).unwrap_or(el));
+        let kind = match e.name.as_str() {
+            "thead" => 0,
+            "tfoot" => 2,
+            _ => 1,
+        };
+        let node = self.tree.push(BoxNode::new(
+            BoxKind::TablePart,
+            Some(el),
+            style.clone(),
+            convert::anonymous_block(),
+        ));
+        let children: Vec<DomId> = doc.flat_children(el).collect();
+        let mut flat = Vec::new();
+        self.flatten(&children, &mut flat);
+        let mut rows: Vec<RowB> = Vec::new();
+        let mut stray: Vec<DomId> = Vec::new();
+        for c in flat {
+            match self.style(c) {
+                Some(s) if s.display == Display::TableRow => {
+                    if !stray.is_empty() {
+                        let cells = std::mem::take(&mut stray);
+                        let r = self.anon_row(style, &cells, el);
+                        rows.push(r);
+                    }
+                    let r = self.build_row(c, &s);
+                    rows.push(r);
+                }
+                Some(s) if s.display == Display::TableColumn => {}
+                _ if doc.text(c).is_some_and(is_whitespace) => {}
+                _ => stray.push(c),
+            }
+        }
+        if !stray.is_empty() {
+            let r = self.anon_row(style, &stray, el);
+            rows.push(r);
+        }
+        self.tree.node_mut(node).children = rows.iter().map(|r| r.node).collect();
+        self.counters.leave(el);
+        GroupB { node, kind, rows }
+    }
+
+    fn build_row(&mut self, el: DomId, style: &Arc<ComputedStyle>) -> RowB {
+        let doc = self.doc;
+        let e = doc.element(el).expect("element");
+        self.counters
+            .enter(e, style, doc.flat_parent(el).unwrap_or(el));
+        let node = self.tree.push(BoxNode::new(
+            BoxKind::TablePart,
+            Some(el),
+            style.clone(),
+            convert::anonymous_block(),
+        ));
+        let children: Vec<DomId> = doc.flat_children(el).collect();
+        let cells = self.row_cells(style, &children, el);
+        self.tree.node_mut(node).children = cells.iter().map(|c| c.0).collect();
+        self.counters.leave(el);
+        RowB {
+            node,
+            height: style.height,
+            cells,
+        }
+    }
+
+    /// An anonymous row around stray content.
+    fn anon_row(
+        &mut self,
+        parent: &Arc<ComputedStyle>,
+        content: &[DomId],
+        dom_parent: DomId,
+    ) -> RowB {
+        let style = anon_style(parent, Display::TableRow);
+        let node = self.tree.push(BoxNode::new(
+            BoxKind::TablePart,
+            None,
+            style.clone(),
+            convert::anonymous_block(),
+        ));
+        let cells = self.row_cells(&style, content, dom_parent);
+        self.tree.node_mut(node).children = cells.iter().map(|c| c.0).collect();
+        RowB {
+            node,
+            height: LengthPercentageAuto::Auto,
+            cells,
+        }
+    }
+
+    /// Cells of a row: cell elements, and anonymous cells around other content.
+    fn row_cells(
+        &mut self,
+        row_style: &Arc<ComputedStyle>,
+        children: &[DomId],
+        dom_parent: DomId,
+    ) -> Vec<(NodeId, u32, u32)> {
+        let doc = self.doc;
+        let mut flat = Vec::new();
+        self.flatten(children, &mut flat);
+        let mut cells = Vec::new();
+        let mut stray: Vec<DomId> = Vec::new();
+        for c in flat {
+            match self.style(c) {
+                Some(s) if s.display == Display::TableCell => {
+                    if !stray.is_empty() {
+                        let st = std::mem::take(&mut stray);
+                        cells.push(self.anon_cell(row_style, &st, dom_parent));
+                    }
+                    let e = doc.element(c).expect("element");
+                    let colspan = attr_int(e, "colspan").unwrap_or(1).clamp(1, 1000);
+                    let rowspan = attr_int(e, "rowspan").unwrap_or(1).min(65534);
+                    let b = self.build_box(c, &s, ParentKind::Item);
+                    self.prepare_cell(b);
+                    cells.push((b, colspan, rowspan));
+                }
+                Some(s) if s.display == Display::TableColumn => {}
+                _ if doc.text(c).is_some_and(is_whitespace) && stray.is_empty() => {}
+                _ => stray.push(c),
+            }
+        }
+        if !stray.is_empty() {
+            cells.push(self.anon_cell(row_style, &stray, dom_parent));
+        }
+        cells
+    }
+
+    /// Cells are sized by the table: their own sizes and margins are ignored by taffy.
+    fn prepare_cell(&mut self, b: NodeId) {
+        let ts = &mut self.tree.node_mut(b).taffy;
+        ts.size = taffy::Size::auto();
+        ts.min_size = taffy::Size::auto();
+        ts.max_size = taffy::Size::auto();
+        ts.margin = taffy::Rect::zero();
+        if ts.position != taffy::Position::Relative {
+            ts.position = taffy::Position::Static;
+        }
+        ts.float = taffy::Float::None;
+    }
+
+    fn anon_cell(
+        &mut self,
+        parent: &Arc<ComputedStyle>,
+        content: &[DomId],
+        dom_parent: DomId,
+    ) -> (NodeId, u32, u32) {
+        let style = anon_style(parent, Display::TableCell);
+        let node = self.tree.push(BoxNode::new(
+            BoxKind::Block,
+            None,
+            style.clone(),
+            convert::anonymous_block(),
+        ));
+        let mut flow = Flow {
+            container: style.clone(),
+            blocks: Vec::new(),
+            run: None,
+            open: Vec::new(),
+            anon: None,
+        };
+        let parent_style = self.style(dom_parent).unwrap_or_else(|| style.clone());
+        for &c in content {
+            self.collect(c, &parent_style, &mut flow);
+        }
+        self.finish_flow(node, flow);
+        (node, 1, 1)
     }
 }
 

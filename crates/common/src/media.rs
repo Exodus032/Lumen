@@ -1,0 +1,1206 @@
+//! Media contract: `<video>`/`<audio>` playback, MSE and shared frames.
+//!
+//! `lumen-media` implements the decoding/playback side ([`MediaPlayer`],
+//! [`VideoSurface`] and [`MediaService`]); `lumen-script` owns the players'
+//! lifetime and the JS state machine; the page maps media elements to
+//! surfaces through [`VideoMap`]; layout emits [`crate::layout::VideoFragment`]s,
+//! paint emits [`crate::display::DisplayItem::Video`] and the shell rasterizes
+//! them. Frames are shared through [`ImageRef`]; the contract never copies
+//! pixel buffers.
+//!
+//! Threading: a [`MediaPlayer`] lives on the tab thread (it is not `Send`),
+//! but its [`VideoSurface`] is `Send + Sync` and shared with layout, paint and
+//! the shell. Everything else here is plain data.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use crate::dom::NodeId;
+use crate::geom::Rect;
+use crate::image::ImageRef;
+use crate::net::{Fetcher, Request};
+
+/// Largest frame a surface holds; bigger streams are refused by
+/// `is_type_supported` (width/height params) or downscaled 2:1.
+pub const MAX_VIDEO_FRAME: (u32, u32) = (1920, 1080);
+
+/// `HTMLMediaElement.canPlayType` result (the empty string maps to [`No`]).
+///
+/// [`No`]: CanPlay::No
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanPlay {
+    No,
+    Maybe,
+    Probably,
+}
+
+impl CanPlay {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CanPlay::No => "",
+            CanPlay::Maybe => "maybe",
+            CanPlay::Probably => "probably",
+        }
+    }
+}
+
+/// `HTMLMediaElement.readyState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadyState {
+    #[default]
+    HaveNothing,
+    HaveMetadata,
+    HaveCurrentData,
+    HaveFutureData,
+    HaveEnoughData,
+}
+
+/// `MediaError.code`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaErrorCode {
+    Aborted = 1,
+    Network = 2,
+    Decode = 3,
+    SrcNotSupported = 4,
+}
+
+/// Reported by a player, drained in order by `MediaPlayer::take_events`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerEvent {
+    /// Script derives `loadedmetadata`/`loadeddata`/`canplay`/`canplaythrough`/
+    /// `waiting`/`playing` from the transitions.
+    ReadyState(ReadyState),
+    /// Seconds; `f64::INFINITY` = unbounded.
+    Duration(f64),
+    /// Video dimensions became known (`resize`).
+    VideoSize(u32, u32),
+    /// Bytes arrived (progressive).
+    Progress,
+    /// The whole resource was fetched → `networkState` IDLE + `suspend`.
+    Loaded,
+    /// The last requested seek finished.
+    Seeked,
+    Ended,
+    Error(MediaErrorCode, String),
+}
+
+/// Snapshot of a player's playback state (`HTMLMediaElement` getters).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlayerState {
+    pub current_time: f64,
+    /// Seconds; NaN = unknown.
+    pub duration: f64,
+    pub buffered: Vec<(f64, f64)>,
+    pub video_size: Option<(u32, u32)>,
+    pub has_audio: bool,
+    pub frames_decoded: u32,
+    pub frames_dropped: u32,
+    pub frames_presented: u32,
+}
+
+/// Where a player gets its media bytes.
+#[allow(clippy::large_enum_variant)] // one `Request` per player; a box would add an allocation on the tab thread for no benefit
+pub enum PlayerSource {
+    /// Progressive: the player fetches `request` itself on its own thread in
+    /// bounded `Range` chunks (the caller sets `CacheMode::NoStore`, referrer,
+    /// `top_level` and credentials).
+    Url {
+        request: Request,
+        fetcher: Arc<dyn Fetcher>,
+    },
+    /// MSE: bytes arrive through `MediaPlayer::append`.
+    MediaSource,
+}
+
+/// The pixels of one media element, shared by the player threads, the page's
+/// [`VideoMap`], layout fragments, display lists and the shell.
+pub trait VideoSurface: Send + Sync {
+    /// Frame to show now: premultiplied RGBA8, opaque, ≤ [`MAX_VIDEO_FRAME`].
+    /// `None` before the first frame (the poster shows) and for audio.
+    fn current_frame(&self) -> Option<ImageRef>;
+    /// Changes whenever [`Self::current_frame`] or [`Self::controls`] changes.
+    fn serial(&self) -> u64;
+    /// Natural size in CSS px once metadata is known (pixel aspect applied).
+    fn video_size(&self) -> Option<(u32, u32)>;
+    fn controls(&self) -> ControlsState;
+}
+
+/// State the native controls overlay draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ControlsState {
+    pub paused: bool,
+    pub muted: bool,
+    pub position: f64,
+    pub duration: f64,
+}
+
+/// `Arc<dyn VideoSurface>` with pointer equality (fragments and display items
+/// derive `PartialEq`).
+#[derive(Clone)]
+pub struct VideoSurfaceRef(pub Arc<dyn VideoSurface>);
+
+impl PartialEq for VideoSurfaceRef {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&other.0))
+    }
+}
+
+impl fmt::Debug for VideoSurfaceRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "VideoSurface({})", self.0.serial())
+    }
+}
+
+impl std::ops::Deref for VideoSurfaceRef {
+    type Target = dyn VideoSurface;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+/// Surfaces of a document's media elements (page → layout).
+pub type VideoMap = HashMap<NodeId, VideoSurfaceRef>;
+
+/// An empty [`VideoMap`], for hosts and tests without media elements (and for
+/// a document that has none yet).
+pub fn empty_video_map() -> &'static VideoMap {
+    static EMPTY: std::sync::LazyLock<VideoMap> = std::sync::LazyLock::new(VideoMap::new);
+    &EMPTY
+}
+
+/// Identifier of one `SourceBuffer` of a player.
+pub type SourceBufferId = u32;
+
+/// Result of one `SourceBuffer.appendBuffer`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppendResult {
+    /// An initialization segment was parsed.
+    pub init_segment: bool,
+    pub buffered: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppendError {
+    QuotaExceeded,
+    Decode(String),
+}
+
+/// One media element's playback engine. Owned by the script context on the tab
+/// thread; `Drop` stops its threads and frees its buffers.
+pub trait MediaPlayer {
+    fn surface(&self) -> VideoSurfaceRef;
+    fn play(&mut self);
+    fn pause(&mut self);
+    fn seek(&mut self, seconds: f64);
+    fn set_volume(&mut self, volume: f64, muted: bool);
+    fn set_rate(&mut self, rate: f64);
+    /// Cheap (atomics): the `currentTime` getter.
+    fn current_time(&self) -> f64;
+    fn state(&self) -> PlayerState;
+    fn take_events(&mut self) -> Vec<PlayerEvent>;
+    /// Loading/playing/seeking or events pending → script keeps polling.
+    fn active(&self) -> bool;
+    /// Playing, has audio, not muted, volume > 0.
+    fn audible(&self) -> bool;
+    // MSE (a `Url` player answers `None` / `Err` / no-op).
+    fn add_source_buffer(&mut self, mime: &str) -> Option<SourceBufferId>;
+    /// Runs the segment parser synchronously (cheap) and copies samples.
+    fn append(&mut self, sb: SourceBufferId, bytes: &[u8]) -> Result<AppendResult, AppendError>;
+    fn remove(&mut self, sb: SourceBufferId, start: f64, end: f64) -> Vec<(f64, f64)>;
+    /// `SourceBuffer.abort()`.
+    fn reset_parser(&mut self, sb: SourceBufferId);
+    fn set_timestamp_offset(&mut self, sb: SourceBufferId, offset: f64);
+    fn set_append_window(&mut self, sb: SourceBufferId, start: f64, end: f64);
+    fn change_type(&mut self, sb: SourceBufferId, mime: &str) -> bool;
+    fn buffered(&self, sb: SourceBufferId) -> Vec<(f64, f64)>;
+    fn set_duration(&mut self, seconds: f64);
+    fn end_of_stream(&mut self);
+    /// Route decoded audio into a Web Audio `MediaElementAudioSourceNode`
+    /// instead of the speakers (`None` detaches). Default: no-op (players
+    /// without audio).
+    fn set_audio_tap(&mut self, _tap: Option<Arc<AudioTap>>) {}
+}
+
+/// Process-wide. Implemented by `lumen-media` (`MediaEngine`) and, for tests,
+/// by [`crate::fakes::NoMedia`].
+pub trait MediaService: Send + Sync {
+    /// MIME + `codecs` parameter.
+    fn can_play_type(&self, mime: &str) -> CanPlay;
+    /// MSE `isTypeSupported`: also width/height/framerate/eotf params.
+    fn is_type_supported(&self, mime: &str) -> bool;
+    fn create_player(
+        &self,
+        source: PlayerSource,
+        video: bool,
+    ) -> crate::Result<Box<dyn MediaPlayer>>;
+    /// The process-wide Web Audio render engine (`lumen-media`), if this
+    /// service has one. Hosts without audio return `None` and the JS layer
+    /// keeps its silent graph.
+    fn audio_engine(&self) -> Option<Arc<dyn AudioEngine>> {
+        None
+    }
+    /// Open a PDF for the built-in viewer (`lumen-media`: Windows.Data.Pdf).
+    /// `None`: this service has no PDF renderer (PDF navigations download);
+    /// `Some(Err)`: the bytes are not a PDF it can load.
+    fn open_pdf(&self, bytes: Arc<Vec<u8>>) -> Option<crate::Result<Arc<dyn PdfDocument>>> {
+        let _ = bytes;
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PDF
+// ---------------------------------------------------------------------------
+
+/// Receives one page render: premultiplied RGBA8, `width * height * 4`
+/// bytes on an opaque white background (`None` if rendering failed).
+pub type PdfRenderDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
+
+/// A loaded PDF ([`MediaService::open_pdf`]). Renders run on the
+/// document's own worker thread, one at a time, in submission order.
+pub trait PdfDocument: Send + Sync {
+    fn page_count(&self) -> usize;
+    /// Page `index`'s size in CSS px at 100 % (1/96 in; points × 4/3),
+    /// with the page's own `/Rotate` applied.
+    fn page_size(&self, index: usize) -> crate::geom::Size;
+    /// Render page `index` scaled to `width × height` device px and hand
+    /// the pixels to `done` on the worker thread. Never blocks.
+    fn render(&self, index: usize, width: u32, height: u32, done: PdfRenderDone);
+}
+
+// ---------------------------------------------------------------------------
+// Web Audio
+// ---------------------------------------------------------------------------
+
+/// Decoded PCM: one `f32` vector per channel, all the same length.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioBufferData {
+    pub sample_rate: f64,
+    pub channels: Vec<Vec<f32>>,
+}
+
+impl AudioBufferData {
+    pub fn frames(&self) -> usize {
+        self.channels.first().map_or(0, Vec::len)
+    }
+
+    pub fn duration(&self) -> f64 {
+        if self.sample_rate > 0.0 {
+            self.frames() as f64 / self.sample_rate
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Kind of a live render-graph node. The destination is always node `0` and
+/// is created with the context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioNodeKind {
+    Gain,
+    Oscillator,
+    BufferSource,
+    ConstantSource,
+    Biquad,
+    IIRFilter,
+    Delay,
+    StereoPanner,
+    Panner,
+    Splitter,
+    Merger,
+    Analyser,
+    Convolver,
+    Compressor,
+    WaveShaper,
+    ScriptProcessor,
+    MediaElementSource,
+    MediaStreamSource,
+    MediaStreamDestination,
+    Worklet,
+}
+
+/// One automation point on an [`AudioParam`] timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AudioParamEvent {
+    SetValue {
+        time: f64,
+        value: f64,
+    },
+    LinearRamp {
+        time: f64,
+        value: f64,
+    },
+    ExponentialRamp {
+        time: f64,
+        value: f64,
+    },
+    SetTarget {
+        time: f64,
+        target: f64,
+        time_constant: f64,
+    },
+    ValueCurve {
+        time: f64,
+        duration: f64,
+        curve: Vec<f32>,
+    },
+    Cancel {
+        time: f64,
+    },
+    CancelAndHold {
+        time: f64,
+    },
+}
+
+/// Render commands sent from the tab thread to the audio thread (online
+/// contexts) or consumed by an offline render (never on the device thread).
+#[derive(Clone, Debug)]
+pub enum AudioCommand {
+    /// `node` / `kind`; `count` is the number of splitter outputs or merger
+    /// inputs (ignored by other kinds).
+    CreateNode {
+        node: u32,
+        kind: AudioNodeKind,
+        count: u32,
+        /// `AnalyserNode` window shared with the tab thread.
+        ring: Option<Arc<AnalyserRing>>,
+    },
+    RemoveNode {
+        node: u32,
+    },
+    /// `param < 255` connects to parameter `param` of `dst` (the output is
+    /// then not audible as a node input). `param == 255` connects to node
+    /// input `input`.
+    Connect {
+        src: u32,
+        dst: u32,
+        output: u8,
+        input: u8,
+        param: u8,
+    },
+    Disconnect {
+        src: u32,
+        dst: u32,
+        param: u8,
+    },
+    /// Intrinsic value (the AudioParam `value` setter).
+    SetParam {
+        node: u32,
+        param: u8,
+        value: f64,
+    },
+    Schedule {
+        node: u32,
+        param: u8,
+        event: AudioParamEvent,
+    },
+    SetBuffer {
+        node: u32,
+        buffer: Option<AudioBufferData>,
+    },
+    /// Numeric node option (see the JS chunk's `OPT` table).
+    SetOption {
+        node: u32,
+        option: u8,
+        value: f64,
+    },
+    /// PeriodicWave coefficients (`type = custom`).
+    SetWave {
+        node: u32,
+        real: Vec<f32>,
+        imag: Vec<f32>,
+    },
+    /// `createIIRFilter(feedforward, feedback)`.
+    SetIIR {
+        node: u32,
+        feedforward: Vec<f64>,
+        feedback: Vec<f64>,
+    },
+    Start {
+        node: u32,
+        when: f64,
+        offset: f64,
+        duration: f64,
+    },
+    Stop {
+        node: u32,
+        when: f64,
+    },
+    /// Route a media element player's decoded PCM into a
+    /// `MediaElementSource` node.
+    SetTap {
+        node: u32,
+        tap: Option<Arc<AudioTap>>,
+    },
+    /// The graph has no more work until a new command arrives (all sources
+    /// ended); the online engine may stop rendering.
+    SetState {
+        state: AudioContextState,
+    },
+    /// Attach a `ScriptProcessorNode`'s block exchange with the page.
+    SetScriptProcessor {
+        node: u32,
+        bridge: Arc<ScriptBridge>,
+    },
+    /// Attach an `AudioWorkletNode`'s quantum exchange with its worklet
+    /// thread (reshapes the node's inputs, outputs and parameters).
+    SetWorklet {
+        node: u32,
+        bridge: Arc<WorkletBridge>,
+    },
+}
+
+/// `BaseAudioContext.state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioContextState {
+    Suspended,
+    Running,
+    Closed,
+}
+
+impl AudioContextState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AudioContextState::Suspended => "suspended",
+            AudioContextState::Running => "running",
+            AudioContextState::Closed => "closed",
+        }
+    }
+}
+
+/// Analyser read mode (`AnalyserNode.get*Data`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalyserMode {
+    ByteTimeDomain,
+    FloatTimeDomain,
+    ByteFrequency,
+    FloatFrequency,
+}
+
+/// How to create a context through [`AudioEngine::create_context`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioContextDesc {
+    pub offline: bool,
+    /// Requested rate; for online contexts the engine uses the device rate
+    /// when this is `0.0`.
+    pub sample_rate: f64,
+    /// Offline framecount.
+    pub length: u32,
+    /// Offline channel count (online output is stereo).
+    pub channels: u16,
+    /// Online only: start running (the caller has sticky activation).
+    pub running: bool,
+}
+
+/// One context as seen by the JS layer.
+pub trait AudioContextHandle: Send + Sync {
+    /// Queue a graph/state command (never blocks).
+    fn send(&self, command: AudioCommand);
+    fn state(&self) -> AudioContextState;
+    /// Output-clock time in seconds; frozen while suspended or closed.
+    fn current_time(&self) -> f64;
+    fn sample_rate(&self) -> f64;
+    /// Render an offline context to completion (idempotent; `None` for online
+    /// or before commands settle).
+    fn render_offline(&self) -> Option<AudioBufferData>;
+    /// Latest analyser window, in the requested representation. Byte modes
+    /// return values in `0..=255`. The analyser's current options are passed
+    /// in (the engine does not duplicate the JS-side setters).
+    fn analyser_data(
+        &self,
+        node: u32,
+        mode: AnalyserMode,
+        fft_size: u32,
+        min_db: f64,
+        max_db: f64,
+        smoothing: f64,
+    ) -> Option<Vec<f32>>;
+    /// Nodes that ended since the last call (`onended` bookkeeping).
+    fn take_ended(&self) -> Vec<u32>;
+}
+
+/// Process-wide Web Audio engine (one audio thread, one WASAPI stream).
+/// Implemented by `lumen-media`; `None` from
+/// [`MediaService::audio_engine`] means the JS layer keeps its silent graph.
+pub trait AudioEngine: Send + Sync {
+    /// Default output device rate (fallback 48 kHz).
+    fn device_sample_rate(&self) -> f64;
+    fn create_context(&self, desc: AudioContextDesc) -> Option<Arc<dyn AudioContextHandle>>;
+    /// Decode a media file to PCM at `sample_rate` (WAV in Rust; MP3/AAC via
+    /// Media Foundation). Blocking: callers run it on a helper thread.
+    fn decode(&self, bytes: &[u8], sample_rate: f64) -> Result<AudioBufferData, String>;
+}
+
+/// Latest time-domain window of an `AnalyserNode`, written by the render
+/// graph once per quantum and read by the tab thread (FFT happens there).
+pub struct AnalyserRing {
+    inner: Mutex<AnalyserRingInner>,
+}
+
+struct AnalyserRingInner {
+    data: Vec<f32>,
+    pos: usize,
+    filled: bool,
+}
+
+impl Default for AnalyserRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AnalyserRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnalyserRing").finish_non_exhaustive()
+    }
+}
+
+impl AnalyserRing {
+    /// Largest `AnalyserNode.fftSize`.
+    pub const CAPACITY: usize = 32768;
+
+    pub fn new() -> AnalyserRing {
+        AnalyserRing {
+            inner: Mutex::new(AnalyserRingInner {
+                data: vec![0.0; Self::CAPACITY],
+                pos: 0,
+                filled: false,
+            }),
+        }
+    }
+
+    pub fn push(&self, samples: &[f32]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for &s in samples {
+            let pos = inner.pos;
+            inner.data[pos] = s;
+            inner.pos = (pos + 1) % Self::CAPACITY;
+        }
+        inner.filled = true;
+    }
+
+    /// The most recent `n` samples in time order (zero-padded while the ring
+    /// has not wrapped yet).
+    pub fn latest(&self, n: usize) -> Vec<f32> {
+        let n = n.min(Self::CAPACITY);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = vec![0.0f32; n];
+        let start = (inner.pos + Self::CAPACITY - n) % Self::CAPACITY;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = inner.data[(start + i) % Self::CAPACITY];
+        }
+        out
+    }
+}
+
+/// Interleaved PCM produced by a media element's audio thread and consumed by
+/// a `MediaElementAudioSourceNode`. One tap per element; the player pushes,
+/// the render graph reads (both sides are cheap, lock-guarded deque ops).
+pub struct AudioTap {
+    inner: Mutex<TapInner>,
+    /// The element is playing (paused/ended elements feed silence).
+    playing: std::sync::atomic::AtomicBool,
+}
+
+struct TapInner {
+    samples: std::collections::VecDeque<f32>,
+    rate: u32,
+    channels: u16,
+}
+
+impl Default for AudioTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for AudioTap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioTap").finish_non_exhaustive()
+    }
+}
+
+impl AudioTap {
+    /// Capacity in source frames (~2 s at 48 kHz).
+    const CAPACITY: usize = 96_000;
+
+    pub fn new() -> AudioTap {
+        AudioTap {
+            inner: Mutex::new(TapInner {
+                samples: std::collections::VecDeque::new(),
+                rate: 0,
+                channels: 0,
+            }),
+            playing: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        self.playing
+            .store(playing, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn playing(&self) -> bool {
+        self.playing.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Append interleaved samples. A format change clears the tap.
+    pub fn push(&self, samples: &[f32], rate: u32, channels: u16) {
+        if samples.is_empty() || rate == 0 || channels == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.rate != rate || inner.channels != channels {
+            inner.samples.clear();
+            inner.rate = rate;
+            inner.channels = channels;
+        }
+        let cap = Self::CAPACITY * channels as usize;
+        let free = cap.saturating_sub(inner.samples.len());
+        let take = free.min(samples.len());
+        inner.samples.extend(samples[..take].iter().copied());
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.samples.clear();
+    }
+
+    pub fn source_rate(&self) -> u32 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).rate
+    }
+
+    /// Fill one quantum by resampling the tap to `out_rate`; `pos` is the
+    /// fractional source-frame position (both channels). Returns `false`
+    /// (and writes silence) when the tap has no data.
+    pub fn read_quantum(
+        &self,
+        pos: &mut f64,
+        out_rate: f64,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let n = left.len().min(right.len());
+        for i in 0..n {
+            left[i] = 0.0;
+            right[i] = 0.0;
+        }
+        if !self.playing() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let channels = inner.channels.max(1) as usize;
+        let frames = inner.samples.len() / channels;
+        if frames < 2 || inner.rate == 0 {
+            return false;
+        }
+        let step = inner.rate as f64 / out_rate.max(1.0);
+        let mut read = *pos;
+        let mut wrote = false;
+        for i in 0..n {
+            let i0 = read.floor();
+            let frac = (read - i0) as f32;
+            if i0 < 0.0 || i0 as usize + 1 >= frames {
+                break;
+            }
+            let a = i0 as usize * channels;
+            let b = a + channels;
+            let s = &inner.samples;
+            let l = s[a] + (s[b] - s[a]) * frac;
+            let r = if channels > 1 {
+                s[a + 1] + (s[b + 1] - s[a + 1]) * frac
+            } else {
+                l
+            };
+            left[i] = l;
+            right[i] = r;
+            read += step;
+            wrote = true;
+        }
+        // Drop consumed frames so the deque does not grow.
+        let drop = (read.floor().max(0.0) as usize)
+            .saturating_sub(1)
+            .min(frames);
+        if drop > 0 {
+            inner.samples.drain(..drop * channels);
+            read -= drop as f64;
+        }
+        *pos = read;
+        wrote
+    }
+}
+
+/// Wakes another thread (the page's event loop, a worklet thread).
+pub type AudioNotify = Arc<dyn Fn() + Send + Sync>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One `audioprocess` block collected by the render graph.
+#[derive(Debug)]
+pub struct ScriptBlock {
+    pub seq: u64,
+    /// Context time at which the output produced for this block plays.
+    pub playback_time: f64,
+    /// `input_channels` vectors of `buffer_size` frames.
+    pub input: Vec<Vec<f32>>,
+}
+
+/// A `ScriptProcessorNode`'s exchange between the render graph and the page:
+/// the graph submits each full input block and plays the output block the
+/// page's `audioprocess` handler filled. Online bridges never block the
+/// audio thread (a late reply is an underrun, played as silence); offline
+/// bridges make the render thread wait for every reply, so offline output is
+/// deterministic (exactly one buffer of latency).
+pub struct ScriptBridge {
+    pub buffer_size: usize,
+    pub input_channels: usize,
+    pub output_channels: usize,
+    blocking: bool,
+    notify: Option<AudioNotify>,
+    inner: Mutex<ScriptInner>,
+    replied: std::sync::Condvar,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct ScriptInner {
+    next_seq: u64,
+    pending: std::collections::VecDeque<ScriptBlock>,
+    outputs: std::collections::VecDeque<(u64, Vec<Vec<f32>>)>,
+}
+
+impl fmt::Debug for ScriptBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptBridge")
+            .field("buffer_size", &self.buffer_size)
+            .field("blocking", &self.blocking)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScriptBridge {
+    /// Queued blocks per direction before the oldest is dropped (online: a
+    /// throttled or busy page must not grow memory without bound).
+    const MAX_QUEUED: usize = 8;
+
+    /// `notify` runs (on the audio thread) after each submitted block.
+    pub fn new(
+        buffer_size: usize,
+        input_channels: usize,
+        output_channels: usize,
+        blocking: bool,
+        notify: Option<AudioNotify>,
+    ) -> ScriptBridge {
+        ScriptBridge {
+            buffer_size,
+            input_channels,
+            output_channels,
+            blocking,
+            notify,
+            inner: Mutex::new(ScriptInner::default()),
+            replied: std::sync::Condvar::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn blocking(&self) -> bool {
+        self.blocking
+    }
+
+    /// Graph side: queue a full input block; returns its sequence number.
+    pub fn submit(&self, playback_time: f64, input: Vec<Vec<f32>>) -> u64 {
+        let seq = {
+            let mut inner = lock(&self.inner);
+            let seq = inner.next_seq;
+            inner.next_seq += 1;
+            if !self.blocking && inner.pending.len() >= Self::MAX_QUEUED {
+                inner.pending.pop_front();
+            }
+            inner.pending.push_back(ScriptBlock {
+                seq,
+                playback_time,
+                input,
+            });
+            seq
+        };
+        if let Some(notify) = &self.notify {
+            notify();
+        }
+        seq
+    }
+
+    /// Graph side: the output for block `seq`. Blocking bridges wait for the
+    /// page's reply (`None` once closed); others take the oldest queued
+    /// reply (`None`: underrun).
+    pub fn take_output(&self, seq: u64) -> Option<Vec<Vec<f32>>> {
+        let mut inner = lock(&self.inner);
+        if !self.blocking {
+            return inner.outputs.pop_front().map(|(_, out)| out);
+        }
+        loop {
+            if let Some(at) = inner.outputs.iter().position(|(s, _)| *s == seq) {
+                return inner.outputs.remove(at).map(|(_, out)| out);
+            }
+            if self.is_closed() {
+                return None;
+            }
+            inner = self.replied.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Page side: blocks waiting for an `audioprocess` event.
+    pub fn has_pending(&self) -> bool {
+        !lock(&self.inner).pending.is_empty()
+    }
+
+    pub fn take_pending(&self) -> Vec<ScriptBlock> {
+        lock(&self.inner).pending.drain(..).collect()
+    }
+
+    /// Page side: the output block of `seq` (`output_channels` vectors).
+    pub fn reply(&self, seq: u64, output: Vec<Vec<f32>>) {
+        let mut inner = lock(&self.inner);
+        if !self.blocking && inner.outputs.len() >= Self::MAX_QUEUED {
+            inner.outputs.pop_front();
+        }
+        inner.outputs.push_back((seq, output));
+        drop(inner);
+        self.replied.notify_all();
+    }
+
+    /// The page is gone: blocked renders continue with silence.
+    pub fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(lock(&self.inner));
+        self.replied.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// One `AudioWorkletProcessor` parameter (`parameterDescriptors` order).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorkletParam {
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    /// `automationRate: 'k-rate'` (one value per quantum).
+    pub k_rate: bool,
+}
+
+/// One render quantum for a worklet processor. `data` holds, in order: the
+/// channel count of every input (as `f32`, `0` = unconnected), each
+/// connected input's channels (128 frames each), then every parameter's 128
+/// values.
+#[derive(Debug)]
+pub struct WorkletQuantum {
+    pub seq: u64,
+    /// Context frame of the quantum's first sample (`currentFrame`).
+    pub frame: u64,
+    pub data: Vec<f32>,
+}
+
+/// Frames per Web Audio render quantum.
+pub const RENDER_QUANTUM: usize = 128;
+
+/// Exchange between the render graph and the thread running an
+/// `AudioWorkletNode`'s processor. The audio thread never waits on an online
+/// bridge: it queues the quantum and plays the oldest finished one (a fixed
+/// latency of about one device period; nothing finished yet is silence).
+/// Offline bridges wait for each quantum's output (no added latency).
+/// Sample vectors circulate through a small pool, so steady-state rendering
+/// does not allocate.
+pub struct WorkletBridge {
+    pub inputs: usize,
+    pub outputs: usize,
+    /// `outputChannelCount` (empty: computed per quantum).
+    pub output_channel_count: Vec<usize>,
+    pub params: Vec<WorkletParam>,
+    blocking: bool,
+    /// Wakes the worklet thread (requests queued).
+    wake: AudioNotify,
+    state: std::sync::atomic::AtomicU8,
+    inner: Mutex<WorkletInner>,
+    done: std::sync::Condvar,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct WorkletInner {
+    next_seq: u64,
+    requests: std::collections::VecDeque<WorkletQuantum>,
+    outputs: std::collections::VecDeque<(u64, Vec<f32>)>,
+    free: Vec<Vec<f32>>,
+}
+
+impl fmt::Debug for WorkletBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkletBridge")
+            .field("inputs", &self.inputs)
+            .field("outputs", &self.outputs)
+            .field("blocking", &self.blocking)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkletBridge {
+    const PENDING: u8 = 0;
+    const READY: u8 = 1;
+    const FAILED: u8 = 2;
+    /// Online queue bound per direction (≈ 85 ms at 48 kHz).
+    const MAX_QUEUED: usize = 32;
+
+    pub fn new(
+        inputs: usize,
+        outputs: usize,
+        output_channel_count: Vec<usize>,
+        params: Vec<WorkletParam>,
+        blocking: bool,
+        wake: AudioNotify,
+    ) -> WorkletBridge {
+        WorkletBridge {
+            inputs,
+            outputs,
+            output_channel_count,
+            params,
+            blocking,
+            wake,
+            state: std::sync::atomic::AtomicU8::new(Self::PENDING),
+            inner: Mutex::new(WorkletInner::default()),
+            done: std::sync::Condvar::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Channels of every output for a quantum whose inputs have
+    /// `input_channels` channels: `outputChannelCount` when given, else the
+    /// first input's count for a one-in/one-out node (at least 1), else 1.
+    pub fn output_channels(&self, input_channels: &[f32]) -> impl Iterator<Item = usize> + '_ {
+        let dynamic = if self.inputs == 1 && self.outputs == 1 {
+            (input_channels.first().copied().unwrap_or(0.0) as usize).max(1)
+        } else {
+            1
+        };
+        (0..self.outputs).map(move |o| {
+            self.output_channel_count
+                .get(o)
+                .copied()
+                .filter(|&c| c > 0)
+                .unwrap_or(dynamic)
+        })
+    }
+
+    /// An empty sample vector from the pool.
+    pub fn take_buffer(&self) -> Vec<f32> {
+        let mut buf = lock(&self.inner).free.pop().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
+    /// Return a consumed sample vector to the pool.
+    pub fn recycle(&self, buf: Vec<f32>) {
+        let mut inner = lock(&self.inner);
+        if inner.free.len() < 2 * Self::MAX_QUEUED + 4 {
+            inner.free.push(buf);
+        }
+    }
+
+    /// Graph side: run one quantum (`data` laid out as in
+    /// [`WorkletQuantum`]). Returns this quantum's output (online: the oldest
+    /// finished one), laid out output by output, channel by channel.
+    pub fn process(&self, frame: u64, data: Vec<f32>) -> Option<Vec<f32>> {
+        let mut inner = lock(&self.inner);
+        if self.blocking {
+            while self.state() == Self::PENDING && !self.is_closed() {
+                inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if self.state() != Self::READY || self.is_closed() {
+            inner.free.push(data);
+            return None;
+        }
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        if inner.requests.len() >= Self::MAX_QUEUED
+            && let Some(old) = inner.requests.pop_front()
+        {
+            inner.free.push(old.data);
+        }
+        let first = inner.requests.is_empty();
+        inner
+            .requests
+            .push_back(WorkletQuantum { seq, frame, data });
+        if first || self.blocking {
+            drop(inner);
+            (self.wake)();
+            inner = lock(&self.inner);
+        }
+        if !self.blocking {
+            return inner.outputs.pop_front().map(|(_, out)| out);
+        }
+        loop {
+            if let Some(at) = inner.outputs.iter().position(|(s, _)| *s == seq) {
+                return inner.outputs.remove(at).map(|(_, out)| out);
+            }
+            if self.is_closed() || self.state() != Self::READY {
+                return None;
+            }
+            inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Worklet side: queued quanta, oldest first.
+    pub fn take_requests(&self, out: &mut Vec<WorkletQuantum>) {
+        out.extend(lock(&self.inner).requests.drain(..));
+    }
+
+    /// Worklet side: the output of quantum `seq`; `input` goes back to the
+    /// pool.
+    pub fn reply(&self, seq: u64, output: Vec<f32>, input: Vec<f32>) {
+        let mut inner = lock(&self.inner);
+        inner.free.push(input);
+        if !self.blocking
+            && inner.outputs.len() >= Self::MAX_QUEUED
+            && let Some((_, old)) = inner.outputs.pop_front()
+        {
+            inner.free.push(old);
+        }
+        inner.outputs.push_back((seq, output));
+        drop(inner);
+        self.done.notify_all();
+    }
+
+    /// Worklet side: the processor was constructed (`true`) or failed / its
+    /// `process` threw (`false`: silence from now on).
+    pub fn set_ready(&self, ready: bool) {
+        self.state.store(
+            if ready { Self::READY } else { Self::FAILED },
+            std::sync::atomic::Ordering::Release,
+        );
+        drop(lock(&self.inner));
+        self.done.notify_all();
+    }
+
+    fn state(&self) -> u8 {
+        self.state.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The worklet thread or the page is gone.
+    pub fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(lock(&self.inner));
+        self.done.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Height of the native controls bar, CSS px.
+pub const CONTROLS_HEIGHT: f32 = 36.0;
+
+/// Native controls geometry, shared by the rasterizer (drawing) and the page
+/// (hit testing). All rectangles are in document px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlsLayout {
+    pub bar: Rect,
+    pub play: Rect,
+    pub track: Rect,
+    pub mute: Rect,
+}
+
+/// Controls geometry for a media element's content box.
+pub fn controls_layout(content: Rect) -> ControlsLayout {
+    let height = CONTROLS_HEIGHT.min(content.height.max(0.0));
+    let bar = Rect::new(
+        content.x,
+        content.y + content.height - height,
+        content.width.max(0.0),
+        height,
+    );
+    let button = height.min(36.0);
+    let play = Rect::new(bar.x, bar.y, button, height);
+    let mute = Rect::new(bar.x + bar.width - button, bar.y, button, height);
+    let inset = 8.0_f32.min((bar.width - 2.0 * button) / 2.0).max(0.0);
+    let track_x = play.x + button + inset;
+    let track_w = (mute.x - inset - track_x).max(0.0);
+    let track = Rect::new(
+        track_x,
+        bar.y + inset.min(height / 2.0),
+        track_w,
+        (height - 2.0 * inset).max(0.0),
+    );
+    ControlsLayout {
+        bar,
+        play,
+        track,
+        mute,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_script_bridge_waits_for_the_reply() {
+        let bridge = Arc::new(ScriptBridge::new(256, 1, 1, true, None));
+        let page = bridge.clone();
+        let replier = std::thread::spawn(move || {
+            loop {
+                let blocks = page.take_pending();
+                if let Some(block) = blocks.into_iter().next() {
+                    let out = block.input[0].iter().map(|s| -s).collect();
+                    page.reply(block.seq, vec![out]);
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let seq = bridge.submit(0.0, vec![vec![0.5; 256]]);
+        let out = bridge.take_output(seq).expect("reply");
+        replier.join().unwrap();
+        assert!(out[0].iter().all(|s| *s == -0.5));
+    }
+
+    #[test]
+    fn online_worklet_bridge_never_waits() {
+        let bridge = WorkletBridge::new(1, 1, Vec::new(), Vec::new(), false, Arc::new(|| {}));
+        // Not constructed yet: silence, no request queued.
+        assert!(bridge.process(0, vec![0.0]).is_none());
+        bridge.set_ready(true);
+        assert!(bridge.process(0, vec![0.0]).is_none());
+        let mut requests = Vec::new();
+        bridge.take_requests(&mut requests);
+        assert_eq!(requests.len(), 1);
+        let q = requests.pop().unwrap();
+        bridge.reply(q.seq, vec![1.0; 128], q.data);
+        assert_eq!(bridge.process(128, vec![0.0]).map(|o| o.len()), Some(128));
+        assert_eq!(bridge.output_channels(&[2.0]).collect::<Vec<_>>(), [2]);
+        assert_eq!(bridge.output_channels(&[0.0]).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn controls_fit_small_and_large_boxes() {
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0));
+        assert_eq!(l.bar, Rect::new(10.0, 184.0, 300.0, 36.0));
+        assert_eq!(l.play, Rect::new(10.0, 184.0, 36.0, 36.0));
+        assert_eq!(l.mute, Rect::new(274.0, 184.0, 36.0, 36.0));
+        assert!(l.track.x >= l.play.x + l.play.width);
+        assert!(l.track.x + l.track.width <= l.mute.x);
+
+        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0));
+        assert_eq!(l.bar, Rect::new(0.0, 0.0, 20.0, 10.0));
+        assert_eq!(l.track.width, 0.0);
+        assert!(l.track.height >= 0.0);
+    }
+}

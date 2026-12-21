@@ -88,6 +88,37 @@ pub(crate) fn image_document(url: &Url, title: &str) -> (Document, NodeId) {
     (doc, img)
 }
 
+/// A media document (direct link to a video or audio file): the element
+/// centred on dark, with controls, playing on load (Chromium's
+/// `MediaDocument`).
+pub(crate) fn media_document(url: &Url, video: bool) -> (Document, NodeId) {
+    let name = crate::downloads::url_filename(url);
+    let (mut doc, body) = skeleton(
+        url,
+        Some(&name),
+        "margin: 0; background-color: #0e0e0e; height: 100vh; display: flex; align-items: center; justify-content: center",
+    );
+    let style = if video {
+        "max-width: 100%; max-height: 100%"
+    } else {
+        "width: min(300px, 80%)"
+    };
+    let media = add(
+        &mut doc,
+        body,
+        if video { "video" } else { "audio" },
+        vec![
+            Attribute::new("controls", ""),
+            Attribute::new("autoplay", ""),
+            Attribute::new("name", "media"),
+            Attribute::new("style", style),
+            Attribute::new("src", url.as_str()),
+        ],
+        "",
+    );
+    (doc, media)
+}
+
 /// Title for an image document, like Chromium's `name.png (800×600)`.
 pub(crate) fn image_title(url: &Url, width: u32, height: u32) -> String {
     let name = url
@@ -101,15 +132,18 @@ pub(crate) fn image_title(url: &Url, width: u32, height: u32) -> String {
 }
 
 /// The page shown when a load fails (network error, unsupported content).
+/// Its title is the failed URL's host (the URL itself without one), so the
+/// tab no longer shows the previous page's title.
 pub(crate) fn error_document(url: &Url, error: &Error) -> Document {
     let heading = match error {
         Error::Network(_) | Error::Timeout => "This site can't be reached",
         Error::InvalidUrl(_) | Error::UnsupportedScheme(_) => "This address can't be opened",
         _ => "This page can't be displayed",
     };
+    let title = url.host_str().unwrap_or(url.as_str());
     let (mut doc, body) = skeleton(
         url,
-        None,
+        Some(title),
         "margin: 0; padding: 64px 48px; background-color: #ffffff; color: #202124; font-family: sans-serif",
     );
     add(
@@ -212,6 +246,7 @@ pub(crate) fn crash_list(text: &dyn TextSystem, viewport: Size, message: &str) -
             size,
             weight,
             style: FontStyle::Normal,
+            scope: lumen_common::text::FontScope::NONE,
         };
         let shaped = text.shape(line, &font);
         let mut pen = CRASH_MARGIN;
@@ -222,6 +257,7 @@ pub(crate) fn crash_list(text: &dyn TextSystem, viewport: Size, message: &str) -
                 let glyph = PositionedGlyph {
                     font: g.font,
                     glyph_id: g.glyph_id,
+                    cluster: 0,
                     x: pen + g.x_offset,
                     y: baseline + g.y_offset,
                 };

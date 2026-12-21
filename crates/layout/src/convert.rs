@@ -1,10 +1,12 @@
 //! `ComputedStyle` → `taffy::Style` mapping.
 
 use lumen_common::style::{
-    BoxSizing, CalcLength, Clear, ComputedStyle, ContentDistribution, Display, FlexDirection,
-    FlexWrap, Float, GridLine, ItemAlignment, LengthPercentage, LengthPercentageAuto, Overflow,
-    Position, TrackSize,
+    BoxSizing, CalcLength, Clear, ComputedStyle, ContainerType, ContentDistribution, Direction,
+    Display, FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, ItemAlignment,
+    LengthPercentage, LengthPercentageAuto, Overflow, Position, TextAlign, TrackSize,
 };
+
+use crate::tree::calc_handle;
 
 /// The layout algorithm a box uses for its children (its *inner* display).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,51 +15,161 @@ pub(crate) enum Inner {
     Flow,
     Flex,
     Grid,
+    /// Table wrapper + grid (our table layout).
+    Table,
 }
 
-/// The inner display type of an element's box (tables are approximated:
-/// table rows become flex rows, everything else in a table is a block).
-pub(crate) fn inner_display(display: Display) -> Inner {
-    match display {
-        Display::Flex | Display::InlineFlex | Display::TableRow => Inner::Flex,
+/// `-webkit-line-clamp` in effect: a vertical `-webkit-box` (parsed as
+/// flex) with a clamp lays out as a block container whose lines stop at
+/// the clamp.
+pub(crate) fn line_clamp(cs: &ComputedStyle) -> u16 {
+    if cs.line_clamp > 0
+        && cs.box_orient_vertical
+        && matches!(cs.display, Display::Flex | Display::InlineFlex)
+    {
+        cs.line_clamp
+    } else {
+        0
+    }
+}
+
+/// The inner display type of an element's box. Table-internal boxes
+/// (rows, groups, cells, captions) are block containers or are handled by
+/// the table builder.
+pub(crate) fn inner_display(cs: &ComputedStyle) -> Inner {
+    if line_clamp(cs) > 0 {
+        return Inner::Flow;
+    }
+    match cs.display {
+        Display::Flex | Display::InlineFlex => Inner::Flex,
         Display::Grid | Display::InlineGrid => Inner::Grid,
+        Display::Table | Display::InlineTable => Inner::Table,
         _ => Inner::Flow,
     }
 }
 
-/// Mixed `calc()` lengths are approximated by their percentage part (their px
-/// part when there is no percentage); taffy cannot express them directly.
-fn calc(c: CalcLength) -> taffy::LengthPercentage {
-    if c.percent == 0.0 {
-        taffy::LengthPercentage::length(c.resolve(0.0))
-    } else {
-        taffy::LengthPercentage::percent(c.percent)
-    }
+/// Converts lengths, registering mixed `calc()` values in the box tree's
+/// calc table so taffy resolves them exactly.
+pub(crate) struct Conv<'a> {
+    pub calcs: &'a mut Vec<CalcLength>,
 }
 
-fn lpa(v: LengthPercentageAuto) -> taffy::LengthPercentageAuto {
-    match v {
-        LengthPercentageAuto::Auto => taffy::LengthPercentageAuto::auto(),
-        LengthPercentageAuto::Px(px) => taffy::LengthPercentageAuto::length(px),
-        LengthPercentageAuto::Percent(p) => taffy::LengthPercentageAuto::percent(p),
-        LengthPercentageAuto::Calc(c) => calc(c).into(),
+impl Conv<'_> {
+    fn lp(&mut self, v: LengthPercentage) -> taffy::LengthPercentage {
+        match v {
+            LengthPercentage::Px(px) => taffy::LengthPercentage::length(px),
+            LengthPercentage::Percent(p) => taffy::LengthPercentage::percent(p),
+            LengthPercentage::Calc(c) => self.calc_lp(c),
+        }
     }
-}
 
-fn lp(v: LengthPercentage) -> taffy::LengthPercentage {
-    match v {
-        LengthPercentage::Px(px) => taffy::LengthPercentage::length(px),
-        LengthPercentage::Percent(p) => taffy::LengthPercentage::percent(p),
-        LengthPercentage::Calc(c) => calc(c),
+    fn calc_lp(&mut self, c: CalcLength) -> taffy::LengthPercentage {
+        if c.percent == 0.0 {
+            taffy::LengthPercentage::length(c.resolve(0.0))
+        } else {
+            taffy::LengthPercentage::calc(calc_handle(self.calcs, c))
+        }
     }
-}
 
-pub(crate) fn dimension(v: LengthPercentageAuto) -> taffy::Dimension {
-    match v {
-        LengthPercentageAuto::Auto => taffy::Dimension::auto(),
-        LengthPercentageAuto::Px(px) => taffy::Dimension::length(px),
-        LengthPercentageAuto::Percent(p) => taffy::Dimension::percent(p),
-        LengthPercentageAuto::Calc(c) => calc(c).into(),
+    pub fn lpa(&mut self, v: LengthPercentageAuto) -> taffy::LengthPercentageAuto {
+        match v {
+            LengthPercentageAuto::Auto
+            | LengthPercentageAuto::MinContent
+            | LengthPercentageAuto::MaxContent
+            | LengthPercentageAuto::FitContent => taffy::LengthPercentageAuto::auto(),
+            LengthPercentageAuto::Px(px) => taffy::LengthPercentageAuto::length(px),
+            LengthPercentageAuto::Percent(p) => taffy::LengthPercentageAuto::percent(p),
+            LengthPercentageAuto::Calc(c) => self.calc_lp(c).into(),
+        }
+    }
+
+    pub fn dimension(&mut self, v: LengthPercentageAuto) -> taffy::Dimension {
+        match v {
+            LengthPercentageAuto::Auto => taffy::Dimension::auto(),
+            LengthPercentageAuto::MinContent => taffy::Dimension::min_content(),
+            LengthPercentageAuto::MaxContent => taffy::Dimension::max_content(),
+            LengthPercentageAuto::FitContent => taffy::Dimension::fit_content(),
+            LengthPercentageAuto::Px(px) => taffy::Dimension::length(px),
+            LengthPercentageAuto::Percent(p) => taffy::Dimension::percent(p),
+            LengthPercentageAuto::Calc(c) => self.calc_lp(c).into(),
+        }
+    }
+
+    fn min_track(&mut self, t: &TrackSize) -> taffy::MinTrackSizingFunction {
+        match t {
+            TrackSize::Px(v) => taffy::MinTrackSizingFunction::length(*v),
+            TrackSize::Percent(p) => taffy::MinTrackSizingFunction::percent(*p),
+            TrackSize::MinContent => taffy::MinTrackSizingFunction::min_content(),
+            TrackSize::MaxContent => taffy::MinTrackSizingFunction::max_content(),
+            // `fr` is invalid as a minimum; nested minmax uses its own minimum.
+            TrackSize::MinMax(min, _) => self.min_track(min),
+            TrackSize::Calc(c) => taffy::MinTrackSizingFunction::calc(calc_handle(self.calcs, *c)),
+            TrackSize::Auto
+            | TrackSize::Fr(_)
+            | TrackSize::FitContent(_)
+            | TrackSize::AutoRepeat { .. } => taffy::MinTrackSizingFunction::auto(),
+        }
+    }
+
+    fn max_track(&mut self, t: &TrackSize) -> taffy::MaxTrackSizingFunction {
+        match t {
+            TrackSize::Auto | TrackSize::AutoRepeat { .. } => taffy::MaxTrackSizingFunction::auto(),
+            TrackSize::FitContent(lp) => match *lp {
+                LengthPercentage::Px(v) => taffy::MaxTrackSizingFunction::fit_content_px(v),
+                LengthPercentage::Percent(p) => {
+                    taffy::MaxTrackSizingFunction::fit_content_percent(p)
+                }
+                LengthPercentage::Calc(c) if c.percent == 0.0 => {
+                    taffy::MaxTrackSizingFunction::fit_content_px(c.resolve(0.0))
+                }
+                LengthPercentage::Calc(c) => {
+                    taffy::MaxTrackSizingFunction::fit_content_calc(calc_handle(self.calcs, c))
+                }
+            },
+            TrackSize::Px(v) => taffy::MaxTrackSizingFunction::length(*v),
+            TrackSize::Percent(p) => taffy::MaxTrackSizingFunction::percent(*p),
+            TrackSize::Fr(f) => taffy::MaxTrackSizingFunction::fr(*f),
+            TrackSize::MinContent => taffy::MaxTrackSizingFunction::min_content(),
+            TrackSize::MaxContent => taffy::MaxTrackSizingFunction::max_content(),
+            TrackSize::MinMax(_, max) => self.max_track(max),
+            TrackSize::Calc(c) => taffy::MaxTrackSizingFunction::calc(calc_handle(self.calcs, *c)),
+        }
+    }
+
+    fn track(&mut self, t: &TrackSize) -> taffy::TrackSizingFunction {
+        taffy::MinMax {
+            min: self.min_track(t),
+            max: self.max_track(t),
+        }
+    }
+
+    /// `grid-auto-columns`/`-rows` (no `repeat()` there).
+    fn auto_tracks(&mut self, tracks: &[TrackSize]) -> Vec<taffy::TrackSizingFunction> {
+        tracks
+            .iter()
+            .filter(|t| !matches!(t, TrackSize::AutoRepeat { .. }))
+            .map(|t| self.track(t))
+            .collect()
+    }
+
+    fn template(&mut self, tracks: &[TrackSize]) -> Vec<taffy::GridTemplateComponent<String>> {
+        tracks
+            .iter()
+            .map(|t| match t {
+                TrackSize::AutoRepeat { fit, tracks } => {
+                    taffy::GridTemplateComponent::Repeat(taffy::GridTemplateRepetition {
+                        count: if *fit {
+                            taffy::RepetitionCount::AutoFit
+                        } else {
+                            taffy::RepetitionCount::AutoFill
+                        },
+                        tracks: tracks.iter().map(|t| self.track(t)).collect(),
+                        line_names: Vec::new(),
+                    })
+                }
+                t => taffy::GridTemplateComponent::Single(self.track(t)),
+            })
+            .collect()
     }
 }
 
@@ -65,13 +177,16 @@ fn overflow(o: Overflow) -> taffy::Overflow {
     match o {
         Overflow::Visible => taffy::Overflow::Visible,
         Overflow::Clip => taffy::Overflow::Clip,
-        // Lumen never reserves scrollbar gutters inside the page; every
-        // non-visible value just makes the box a clipping BFC root.
-        Overflow::Hidden | Overflow::Scroll | Overflow::Auto => taffy::Overflow::Hidden,
+        // `overflow: scroll` reserves a classic scrollbar gutter in layout
+        // (Chrome on Windows); `auto`/`hidden` clip like hidden and use an
+        // overlay scrollbar, so they never change the box (see
+        // `crate::lib` docs).
+        Overflow::Scroll => taffy::Overflow::Scroll,
+        Overflow::Hidden | Overflow::Auto => taffy::Overflow::Hidden,
     }
 }
 
-fn items(a: ItemAlignment) -> taffy::AlignItems {
+pub(crate) fn items(a: ItemAlignment) -> taffy::AlignItems {
     match a {
         ItemAlignment::Normal => taffy::AlignItems::NORMAL,
         ItemAlignment::Stretch => taffy::AlignItems::STRETCH,
@@ -79,7 +194,8 @@ fn items(a: ItemAlignment) -> taffy::AlignItems {
         ItemAlignment::End => taffy::AlignItems::END,
         ItemAlignment::FlexStart => taffy::AlignItems::FLEX_START,
         ItemAlignment::FlexEnd => taffy::AlignItems::FLEX_END,
-        ItemAlignment::Center => taffy::AlignItems::CENTER,
+        // Anchor-positioned boxes get the anchor's center (`crate::anchor`).
+        ItemAlignment::Center | ItemAlignment::AnchorCenter => taffy::AlignItems::CENTER,
         ItemAlignment::Baseline => taffy::AlignItems::BASELINE,
     }
 }
@@ -99,42 +215,6 @@ fn content(c: ContentDistribution) -> taffy::AlignContent {
     }
 }
 
-fn min_track(t: &TrackSize) -> taffy::MinTrackSizingFunction {
-    match t {
-        TrackSize::Px(v) => taffy::MinTrackSizingFunction::length(*v),
-        TrackSize::Percent(p) => taffy::MinTrackSizingFunction::percent(*p),
-        TrackSize::MinContent => taffy::MinTrackSizingFunction::min_content(),
-        TrackSize::MaxContent => taffy::MinTrackSizingFunction::max_content(),
-        // `fr` is invalid as a minimum; nested minmax uses its own minimum.
-        TrackSize::MinMax(min, _) => min_track(min),
-        TrackSize::Auto
-        | TrackSize::Fr(_)
-        | TrackSize::FitContent(_)
-        | TrackSize::AutoRepeat { .. } => taffy::MinTrackSizingFunction::auto(),
-    }
-}
-
-fn max_track(t: &TrackSize) -> taffy::MaxTrackSizingFunction {
-    match t {
-        TrackSize::Auto | TrackSize::FitContent(_) | TrackSize::AutoRepeat { .. } => {
-            taffy::MaxTrackSizingFunction::auto()
-        }
-        TrackSize::Px(v) => taffy::MaxTrackSizingFunction::length(*v),
-        TrackSize::Percent(p) => taffy::MaxTrackSizingFunction::percent(*p),
-        TrackSize::Fr(f) => taffy::MaxTrackSizingFunction::fr(*f),
-        TrackSize::MinContent => taffy::MaxTrackSizingFunction::min_content(),
-        TrackSize::MaxContent => taffy::MaxTrackSizingFunction::max_content(),
-        TrackSize::MinMax(_, max) => max_track(max),
-    }
-}
-
-fn track(t: &TrackSize) -> taffy::TrackSizingFunction {
-    taffy::MinMax {
-        min: min_track(t),
-        max: max_track(t),
-    }
-}
-
 fn grid_line(l: GridLine) -> taffy::GridPlacement {
     match l {
         GridLine::Auto => taffy::GridPlacement::Auto,
@@ -149,68 +229,128 @@ fn grid_line(l: GridLine) -> taffy::GridPlacement {
 pub(crate) struct Role {
     /// The parent is a block container (floats only apply there).
     pub in_flow_parent: bool,
-    /// The box is a cell of an approximated table row (a flex item).
-    pub table_cell: bool,
-    /// The box is an approximated table (shrink-to-fit width).
-    pub table: bool,
     /// Replaced element (`<img>` etc.).
     pub replaced: bool,
 }
 
 /// Build the taffy style for a box with computed style `cs` and inner display `inner`.
-pub(crate) fn taffy_style(cs: &ComputedStyle, inner: Inner, role: Role) -> taffy::Style {
+pub(crate) fn taffy_style(
+    cs: &ComputedStyle,
+    inner: Inner,
+    role: Role,
+    calcs: &mut Vec<CalcLength>,
+) -> taffy::Style {
+    let mut c = Conv { calcs };
+    let mut size = taffy::Size {
+        width: c.dimension(cs.width),
+        height: c.dimension(cs.height),
+    };
+    // `container-type: size` size-containment: an auto block size does not
+    // depend on the contents (0), so a container's own size never depends on
+    // what is inside it (one style pass per layout iteration).
+    if cs.container_type == ContainerType::Size && cs.height.is_auto() {
+        size.height = taffy::Dimension::length(0.0);
+    }
+    // taffy has no intrinsic minimum sizes: a flex or grid item with an
+    // automatic width and `min-width: max-content | fit-content` is at least
+    // that wide, which (its content being what sizes the track or basis) is
+    // that width (GitHub's search dialog kept "Jump to" on one line).
+    if !role.in_flow_parent
+        && cs.width == LengthPercentageAuto::Auto
+        && !matches!(cs.position, Position::Absolute | Position::Fixed)
+    {
+        match cs.min_width {
+            LengthPercentageAuto::MaxContent => size.width = taffy::Dimension::max_content(),
+            LengthPercentageAuto::FitContent => size.width = taffy::Dimension::fit_content(),
+            _ => {}
+        }
+    }
     let mut s = taffy::Style {
         display: match inner {
-            Inner::Flow => taffy::Display::Block,
+            Inner::Flow | Inner::Table => taffy::Display::Block,
             Inner::Flex => taffy::Display::Flex,
             Inner::Grid => taffy::Display::Grid,
         },
+        direction: match cs.direction {
+            Direction::Ltr => taffy::Direction::Ltr,
+            Direction::Rtl => taffy::Direction::Rtl,
+        },
         item_is_replaced: role.replaced,
+        item_is_table: inner == Inner::Table,
         box_sizing: match cs.box_sizing {
             BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
             BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
         },
-        overflow: taffy::Point {
-            x: overflow(cs.overflow_x),
-            y: overflow(cs.overflow_y),
+        // A `flow-root` block establishes a BFC like a scroll container
+        // does (no margin collapsing through it, floats contained); taffy
+        // and the inline layout key both on the overflow.
+        // (Flex and grid items are independent formatting contexts anyway.)
+        overflow: if cs.flow_root
+            && role.in_flow_parent
+            && matches!(cs.overflow_x, Overflow::Visible | Overflow::Clip)
+            && matches!(cs.overflow_y, Overflow::Visible | Overflow::Clip)
+        {
+            taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Hidden,
+            }
+        } else {
+            taffy::Point {
+                x: overflow(cs.overflow_x),
+                y: overflow(cs.overflow_y),
+            }
         },
-        scrollbar_width: 0.0,
+        // `overflow: scroll` reserves classic scrollbar gutters in layout;
+        // `auto`/`hidden` keep none (overlay scrollbars, see `crate::lib`).
+        scrollbar_width: {
+            let (v, h) = cs.scrollbar_gutters();
+            v.max(h)
+        },
         position: match cs.position {
             Position::Static => taffy::Position::Static,
             Position::Relative | Position::Sticky => taffy::Position::Relative,
             Position::Absolute => taffy::Position::Absolute,
             Position::Fixed => taffy::Position::Fixed,
         },
-        inset: taffy::Rect {
-            left: lpa(cs.inset.left),
-            right: lpa(cs.inset.right),
-            top: lpa(cs.inset.top),
-            bottom: lpa(cs.inset.bottom),
+        // A sticky box lays out at its static position (a containing block
+        // like a relative one); its insets only constrain the scroll-time
+        // shift (`LayoutTree::sticky_shifts`), they are no relative offset.
+        inset: if cs.position == Position::Sticky {
+            taffy::Rect {
+                left: taffy::LengthPercentageAuto::auto(),
+                right: taffy::LengthPercentageAuto::auto(),
+                top: taffy::LengthPercentageAuto::auto(),
+                bottom: taffy::LengthPercentageAuto::auto(),
+            }
+        } else {
+            taffy::Rect {
+                left: c.lpa(cs.inset.left),
+                right: c.lpa(cs.inset.right),
+                top: c.lpa(cs.inset.top),
+                bottom: c.lpa(cs.inset.bottom),
+            }
         },
-        size: taffy::Size {
-            width: dimension(cs.width),
-            height: dimension(cs.height),
-        },
+        size,
         min_size: taffy::Size {
-            width: lpa(cs.min_width),
-            height: lpa(cs.min_height),
+            width: c.lpa(cs.min_width),
+            height: c.lpa(cs.min_height),
         },
         max_size: taffy::Size {
-            width: lpa(cs.max_width),
-            height: lpa(cs.max_height),
+            width: c.lpa(cs.max_width),
+            height: c.lpa(cs.max_height),
         },
         aspect_ratio: cs.aspect_ratio,
         margin: taffy::Rect {
-            left: lpa(cs.margin.left),
-            right: lpa(cs.margin.right),
-            top: lpa(cs.margin.top),
-            bottom: lpa(cs.margin.bottom),
+            left: c.lpa(cs.margin.left),
+            right: c.lpa(cs.margin.right),
+            top: c.lpa(cs.margin.top),
+            bottom: c.lpa(cs.margin.bottom),
         },
         padding: taffy::Rect {
-            left: lp(cs.padding.left),
-            right: lp(cs.padding.right),
-            top: lp(cs.padding.top),
-            bottom: lp(cs.padding.bottom),
+            left: c.lp(cs.padding.left),
+            right: c.lp(cs.padding.right),
+            top: c.lp(cs.padding.top),
+            bottom: c.lp(cs.padding.bottom),
         },
         border: taffy::Rect {
             left: taffy::LengthPercentage::length(cs.border_width.left),
@@ -220,11 +360,25 @@ pub(crate) fn taffy_style(cs: &ComputedStyle, inner: Inner, role: Role) -> taffy
         },
         align_items: items(cs.align_items),
         align_self: cs.align_self.map(items),
+        // Chrome aligns along the inline axis only in grid layout and for
+        // absolutely positioned boxes; block layout ignores `justify-*`.
+        justify_items: if inner == Inner::Grid {
+            items(cs.justify_items)
+        } else {
+            taffy::AlignItems::NORMAL
+        },
+        justify_self: if role.in_flow_parent
+            && !matches!(cs.position, Position::Absolute | Position::Fixed)
+        {
+            None
+        } else {
+            cs.justify_self.map(items)
+        },
         align_content: content(cs.align_content),
         justify_content: content(cs.justify_content),
         gap: taffy::Size {
-            width: lp(cs.column_gap),
-            height: lp(cs.row_gap),
+            width: c.lp(cs.column_gap),
+            height: c.lp(cs.row_gap),
         },
         flex_direction: match cs.flex_direction {
             FlexDirection::Row => taffy::FlexDirection::Row,
@@ -238,18 +392,31 @@ pub(crate) fn taffy_style(cs: &ComputedStyle, inner: Inner, role: Role) -> taffy
             FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
         },
         flex_grow: cs.flex_grow,
-        flex_shrink: cs.flex_shrink,
-        flex_basis: dimension(cs.flex_basis),
-        grid_template_columns: cs
-            .grid_template_columns
-            .iter()
-            .map(|t| taffy::GridTemplateComponent::Single(track(t)))
-            .collect(),
-        grid_template_rows: cs
-            .grid_template_rows
-            .iter()
-            .map(|t| taffy::GridTemplateComponent::Single(track(t)))
-            .collect(),
+        // taffy has no intrinsic `min-width` keywords. With an automatic
+        // width and basis the flex base size is the max-content width, so
+        // `min-width: max-content | fit-content` means "never shrink below
+        // the basis" (Microsoft's cookie banner buttons stayed in a row).
+        flex_shrink: if matches!(
+            cs.min_width,
+            LengthPercentageAuto::MaxContent | LengthPercentageAuto::FitContent
+        ) && cs.width == LengthPercentageAuto::Auto
+            && cs.flex_basis == LengthPercentageAuto::Auto
+        {
+            0.0
+        } else {
+            cs.flex_shrink
+        },
+        flex_basis: c.dimension(cs.flex_basis),
+        grid_template_columns: c.template(&cs.grid_template_columns),
+        grid_template_rows: c.template(&cs.grid_template_rows),
+        grid_auto_columns: c.auto_tracks(&cs.grid_auto_columns),
+        grid_auto_rows: c.auto_tracks(&cs.grid_auto_rows),
+        grid_auto_flow: match cs.grid_auto_flow {
+            GridAutoFlow::Row => taffy::GridAutoFlow::Row,
+            GridAutoFlow::Column => taffy::GridAutoFlow::Column,
+            GridAutoFlow::RowDense => taffy::GridAutoFlow::RowDense,
+            GridAutoFlow::ColumnDense => taffy::GridAutoFlow::ColumnDense,
+        },
         grid_column: taffy::Line {
             start: grid_line(cs.grid_column_start),
             end: grid_line(cs.grid_column_end),
@@ -257,6 +424,14 @@ pub(crate) fn taffy_style(cs: &ComputedStyle, inner: Inner, role: Role) -> taffy
         grid_row: taffy::Line {
             start: grid_line(cs.grid_row_start),
             end: grid_line(cs.grid_row_end),
+        },
+        // `-webkit-*` alignment (`<center>`, `align=`) also places block-level
+        // children narrower than this container.
+        text_align: match cs.text_align {
+            TextAlign::WebkitLeft => taffy::TextAlign::LegacyLeft,
+            TextAlign::WebkitRight => taffy::TextAlign::LegacyRight,
+            TextAlign::WebkitCenter => taffy::TextAlign::LegacyCenter,
+            _ => taffy::TextAlign::Auto,
         },
         ..taffy::Style::default()
     };
@@ -276,25 +451,6 @@ pub(crate) fn taffy_style(cs: &ComputedStyle, inner: Inner, role: Role) -> taffy
         Clear::Right => taffy::Clear::Right,
         Clear::Both => taffy::Clear::Both,
     };
-    if cs.display == Display::TableRow {
-        s.flex_direction = taffy::FlexDirection::Row;
-        s.flex_wrap = taffy::FlexWrap::NoWrap;
-        s.align_items = taffy::AlignItems::STRETCH;
-    }
-    if role.table_cell {
-        // Approximated table cell: content-based basis, leftover space shared equally.
-        if cs.width.is_auto() {
-            s.flex_grow = 1.0;
-            s.flex_shrink = 1.0;
-            s.flex_basis = taffy::Dimension::auto();
-        } else {
-            s.flex_grow = 0.0;
-            s.flex_basis = dimension(cs.width);
-        }
-    }
-    if role.table && cs.width.is_auto() {
-        s.size.width = taffy::Dimension::fit_content();
-    }
     s
 }
 

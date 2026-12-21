@@ -1,0 +1,568 @@
+//! `App` glue for form autofill (`autofill.rs` holds the stores and the
+//! list/bubble models): engine events (suggestion queries, submissions,
+//! login forms), the suggestion list's keys and pointer, the "Save
+//! password?" bubble under the omnibox key icon, drawing and automation.
+//! A child module of `app`, so it sees `App`'s fields; `app.rs` only calls
+//! the hooks below.
+//!
+//! Save flow (Chrome's provisional save): a submission with a credential
+//! the store does not hold yet waits for that tab's navigation to commit
+//! and finish loading; a login form of the same origin reported before the
+//! load ends means the sign-in failed (no offer).
+
+use std::time::Instant;
+
+use lumen_common::autofill::{AutofillCommand, AutofillEvent, AutofillQuery, Fill};
+use lumen_common::display::DisplayList;
+use lumen_common::msg::{self, EngineCommand, EngineEvent, InputEvent, Modifiers, TabId};
+use lumen_common::{Point, Rect};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta};
+use winit::window::CursorIcon;
+
+use super::{App, Hit, automation_enabled};
+use crate::autofill::{
+    BubbleAnswer, BubbleHit, BubbleLayout, RowKind, SaveBubble, SaveFlow, SuggestGeometry,
+    SuggestInput, Suggestions, build_rows, now_secs,
+};
+use crate::automation::Suggestion;
+use crate::chrome;
+use crate::internal::SETTINGS_URL;
+use crate::tabs::OpenMode;
+
+/// The window's autofill UI state.
+#[derive(Debug, Default)]
+pub(super) struct AutofillUi {
+    list: Option<Suggestions>,
+    /// A left press started on this list row (its release accepts).
+    list_pressed: Option<usize>,
+    bubble: Option<SaveBubble>,
+    bubble_hover: Option<BubbleHit>,
+    bubble_pressed: Option<BubbleHit>,
+    /// The pointer is over the key icon.
+    key_hover: bool,
+    /// A press on the key icon (its release toggles the bubble).
+    key_pressed: bool,
+    /// Submitted credentials waiting for their navigation.
+    saves: SaveFlow,
+}
+
+impl App {
+    fn active_tab(&self) -> Option<TabId> {
+        self.tabs.active().map(|t| t.id())
+    }
+
+    /// The suggestion list, if it belongs to the active tab.
+    fn shown_list(&self) -> Option<&Suggestions> {
+        let active = self.active_tab()?;
+        self.autofill.list.as_ref().filter(|l| l.tab == active)
+    }
+
+    /// The save bubble of the active tab.
+    fn shown_bubble(&self) -> Option<&SaveBubble> {
+        let active = self.active_tab()?;
+        self.autofill.bubble.as_ref().filter(|b| b.tab == active)
+    }
+
+    fn send_to(&self, tab: TabId, cmd: EngineCommand) {
+        if let Some((engine, _)) = self.tabs.engine_of(tab) {
+            let _ = engine.send(cmd);
+        }
+    }
+
+    /// Close the suggestion list; whether one was open.
+    pub(super) fn close_suggestions(&mut self) -> bool {
+        self.autofill.list_pressed = None;
+        let closed = self.autofill.list.take().is_some();
+        if closed {
+            if automation_enabled() {
+                eprintln!("lumen-suggestions-closed");
+            }
+            self.request_redraw();
+        }
+        closed
+    }
+
+    /// Engine events this module handles; `true` = consumed.
+    pub(super) fn autofill_event(&mut self, tab: TabId, event: &EngineEvent) -> bool {
+        match event {
+            EngineEvent::Autofill(event) => {
+                match event {
+                    AutofillEvent::Query(query) => self.suggest(tab, query),
+                    AutofillEvent::Hide => {
+                        if self.autofill.list.as_ref().is_some_and(|l| l.tab == tab) {
+                            self.close_suggestions();
+                        }
+                    }
+                    AutofillEvent::Submitted(form) => {
+                        self.autofill_stores
+                            .entries
+                            .record(&form.entries, now_secs());
+                        // Incognito windows fill saved passwords but never
+                        // write the profile: no save offers there.
+                        if let Some(c) = form.credential.as_ref().filter(|_| !self.incognito) {
+                            let offer = self.autofill_stores.passwords.offer(
+                                &form.origin,
+                                &c.username,
+                                &c.password,
+                            );
+                            self.autofill.saves.submitted(tab, &form.origin, c, offer);
+                        }
+                    }
+                    AutofillEvent::LoginForm { origin } => {
+                        // The login form is back after the submission: the
+                        // sign-in failed.
+                        self.autofill.saves.login_form(tab, origin);
+                        let saved = self.autofill_stores.passwords.for_origin(origin);
+                        if let [one] = saved.as_slice() {
+                            if automation_enabled() {
+                                eprintln!("lumen-autofill: filled {} {}", one.origin, one.username);
+                            }
+                            self.send_to(
+                                tab,
+                                EngineCommand::Autofill(AutofillCommand::FillLogin {
+                                    origin: origin.clone(),
+                                    username: one.username.clone(),
+                                    password: one.password.clone(),
+                                }),
+                            );
+                        }
+                    }
+                }
+                true
+            }
+            EngineEvent::LoadStarted { .. } => {
+                if self.autofill.list.as_ref().is_some_and(|l| l.tab == tab) {
+                    self.close_suggestions();
+                }
+                false
+            }
+            EngineEvent::NavigationCommitted { .. } => {
+                if self.autofill.bubble.as_ref().is_some_and(|b| b.tab == tab)
+                    && !self.autofill.saves.has(tab)
+                {
+                    self.autofill.bubble = None;
+                    self.request_redraw();
+                }
+                self.autofill.saves.committed(tab);
+                false
+            }
+            EngineEvent::LoadFinished => {
+                if let Some(bubble) = self.autofill.saves.load_finished(tab) {
+                    if automation_enabled() {
+                        eprintln!("{}", bubble.marker());
+                    }
+                    self.autofill.bubble = Some(bubble);
+                    self.autofill.bubble_hover = None;
+                    self.request_redraw();
+                }
+                false
+            }
+            EngineEvent::LoadFailed { .. } => {
+                self.autofill.saves.failed(tab);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Show, update or hide the list for `query` of `tab`.
+    fn suggest(&mut self, tab: TabId, query: &AutofillQuery) {
+        if self.active_tab() != Some(tab) {
+            return;
+        }
+        let same = self
+            .autofill
+            .list
+            .as_ref()
+            .is_some_and(|l| l.tab == tab && l.token == query.token);
+        // A refreshed datalist never reopens a list the user closed.
+        if query.trigger == lumen_common::autofill::Trigger::Refresh && !same {
+            return;
+        }
+        let rows = build_rows(
+            query,
+            &self.autofill_stores.entries,
+            &self.autofill_stores.passwords,
+        );
+        if rows.is_empty() {
+            self.close_suggestions();
+            return;
+        }
+        let before = self.autofill.list.as_ref().map(Suggestions::marker);
+        match self.autofill.list.as_mut().filter(|_| same) {
+            Some(list) => list.update(query, rows),
+            None => self.autofill.list = Some(Suggestions::new(tab, query, rows)),
+        }
+        let list = self.autofill.list.as_ref().expect("just set");
+        if automation_enabled() && before.as_ref() != Some(&list.marker()) {
+            eprintln!("{}", list.marker());
+        }
+        self.request_redraw();
+    }
+
+    /// Where the list is drawn (window CSS px).
+    fn suggestions_geometry(&mut self) -> Option<SuggestGeometry> {
+        let active = self.active_tab()?;
+        let map = self.page_map();
+        let window = self.window_rect();
+        let page_top = self.page_top();
+        let text = &*self.text;
+        let list = self.autofill.list.as_mut().filter(|l| l.tab == active)?;
+        let anchor = map.to_window(list.anchor);
+        let content_w = chrome::suggestions_content_width(list, text);
+        let area = Rect::new(window.x, page_top, window.width, window.max_y() - page_top);
+        Some(list.place(anchor, area, content_w))
+    }
+
+    /// Fill row `row` of the open list.
+    fn accept_suggestion(&mut self, row: usize) {
+        let Some(list) = self.autofill.list.take() else {
+            return;
+        };
+        self.autofill.list_pressed = None;
+        if automation_enabled() {
+            eprintln!("lumen-suggestions-closed");
+        }
+        self.request_redraw();
+        let Some(r) = list.rows.get(row) else { return };
+        let fill = match &r.kind {
+            RowKind::Entry => Fill::Entry,
+            RowKind::Datalist => Fill::Datalist,
+            RowKind::Credential { password } => {
+                if !self.incognito {
+                    self.autofill_stores
+                        .passwords
+                        .touch(&list.origin, &r.value, now_secs());
+                }
+                Fill::Credential {
+                    password: password.clone(),
+                }
+            }
+            RowKind::ManagePasswords => {
+                if let Ok(url) = lumen_common::Url::parse(&format!("{SETTINGS_URL}#passwords")) {
+                    self.tabs
+                        .open_tab(url, OpenMode::Foreground, None, Instant::now());
+                }
+                return;
+            }
+        };
+        self.send_to(
+            list.tab,
+            EngineCommand::Autofill(AutofillCommand::Accept {
+                token: list.token,
+                value: r.value.clone(),
+                fill,
+            }),
+        );
+    }
+
+    /// Forget entry row `row` (Shift+Delete).
+    fn delete_suggestion(&mut self, row: usize) {
+        let Some(list) = self.autofill.list.as_mut() else {
+            return;
+        };
+        let Some(r) = list.rows.get(row) else { return };
+        if r.kind != RowKind::Entry {
+            return;
+        }
+        self.autofill_stores.entries.remove(&list.name, &r.value);
+        if list.remove_row(row) {
+            if automation_enabled() {
+                eprintln!("{}", list.marker());
+            }
+            self.request_redraw();
+        } else {
+            self.close_suggestions();
+        }
+    }
+
+    /// A key for the page while the list may be shown; `true` = consumed
+    /// (the page does not get it).
+    pub(super) fn autofill_key(&mut self, key: &msg::Key, m: Modifiers) -> bool {
+        let active = self.active_tab();
+        let Some(list) = self
+            .autofill
+            .list
+            .as_mut()
+            .filter(|l| Some(l.tab) == active)
+        else {
+            return false;
+        };
+        match list.key(key, m) {
+            SuggestInput::Pass => false,
+            SuggestInput::Changed => {
+                self.request_page_redraw();
+                true
+            }
+            SuggestInput::Accept { row, pass } => {
+                self.accept_suggestion(row);
+                !pass
+            }
+            SuggestInput::Hide { pass } => {
+                self.close_suggestions();
+                !pass
+            }
+            SuggestInput::Delete(row) => {
+                self.delete_suggestion(row);
+                true
+            }
+        }
+    }
+
+    /// Key icon rect in the omnibox (left of the star), while the active
+    /// tab has a save offer.
+    fn key_icon_rect(&self) -> Option<Rect> {
+        self.shown_bubble()?;
+        let star = self.layout().star();
+        Some(Rect::new(
+            star.x - star.width - 2.0,
+            star.y,
+            star.width,
+            star.height,
+        ))
+    }
+
+    fn bubble_layout(&self) -> Option<BubbleLayout> {
+        let bubble = self.shown_bubble().filter(|b| b.open)?;
+        let icon = self.key_icon_rect()?;
+        let (primary, secondary) = bubble.buttons();
+        let measure = |s: &str| self.text.shape(s, &self.fonts.omnibox).width.ceil();
+        Some(BubbleLayout::new(
+            icon,
+            self.layout().width,
+            measure(primary),
+            measure(secondary),
+        ))
+    }
+
+    /// Overlays to draw (window CSS px): the key icon, the bubble, the list.
+    pub(super) fn autofill_overlays(&mut self) -> Vec<(DisplayList, Rect)> {
+        let mut out = Vec::new();
+        if let Some(icon) = self.key_icon_rect() {
+            let open = self.shown_bubble().is_some_and(|b| b.open);
+            out.push((
+                chrome::build_key_icon(icon, open, self.autofill.key_hover, &self.theme),
+                icon,
+            ));
+        }
+        if let (Some(layout), Some(bubble)) = (self.bubble_layout(), self.shown_bubble()) {
+            out.push((
+                chrome::build_password_bubble(
+                    bubble,
+                    &layout,
+                    self.autofill.bubble_hover,
+                    &*self.text,
+                    &self.theme,
+                    &self.fonts,
+                ),
+                layout.rect,
+            ));
+        }
+        if let Some(g) = self.suggestions_geometry()
+            && let Some(list) = self.shown_list()
+        {
+            out.push((
+                chrome::build_suggestions(list, &g, &*self.text, &self.theme),
+                g.rect,
+            ));
+        }
+        out
+    }
+
+    /// A pointer move; `true` when the list, bubble or key icon takes it.
+    pub(super) fn autofill_pointer(&mut self, p: Point) -> bool {
+        if self.page_pressed {
+            return false;
+        }
+        let key_hover = self.key_icon_rect().is_some_and(|r| r.contains(p));
+        if key_hover != self.autofill.key_hover {
+            self.autofill.key_hover = key_hover;
+            self.request_redraw();
+        }
+        let bubble_hit = self.bubble_layout().and_then(|l| l.hit(p));
+        if bubble_hit != self.autofill.bubble_hover {
+            self.autofill.bubble_hover = bubble_hit;
+            self.request_redraw();
+        }
+        let mut taken = key_hover || bubble_hit.is_some();
+        if !taken && let Some(g) = self.suggestions_geometry() {
+            if g.rect.contains(p) {
+                taken = true;
+                let row = Suggestions::row_at(&g, p);
+                if let Some(list) = self.autofill.list.as_mut()
+                    && list.hover(row)
+                {
+                    self.request_page_redraw();
+                }
+            }
+        }
+        if !taken {
+            return false;
+        }
+        if self.pointer_in_page {
+            self.pointer_in_page = false;
+            self.tabs.send_input(InputEvent::MouseLeave);
+        }
+        if self.hover != Hit::None {
+            self.hover = Hit::None;
+            self.request_redraw();
+        }
+        self.set_cursor(CursorIcon::Default);
+        true
+    }
+
+    /// A mouse button; `true` = consumed. Presses outside the list close
+    /// it and outside the bubble collapse it to the key icon (the press
+    /// still acts); rows, buttons and the icon act on release over the
+    /// part they were pressed on.
+    pub(super) fn autofill_button(&mut self, state: ElementState, button: MouseButton) -> bool {
+        let Some(p) = self.pointer else { return false };
+        let left = button == MouseButton::Left;
+        if state == ElementState::Released {
+            if std::mem::take(&mut self.autofill.key_pressed) {
+                if left
+                    && self.key_icon_rect().is_some_and(|r| r.contains(p))
+                    && let Some(b) = self.autofill.bubble.as_mut()
+                {
+                    b.open = !b.open;
+                    self.request_redraw();
+                }
+                return true;
+            }
+            if let Some(pressed) = self.autofill.bubble_pressed.take() {
+                let over = self.bubble_layout().and_then(|l| l.hit(p));
+                if left && over == Some(pressed) {
+                    match pressed {
+                        BubbleHit::Primary => self.answer_bubble(BubbleAnswer::Save),
+                        BubbleHit::Secondary => self.answer_bubble(BubbleAnswer::Never),
+                        BubbleHit::Close => self.answer_bubble(BubbleAnswer::Dismiss),
+                        BubbleHit::Body => false,
+                    };
+                }
+                return true;
+            }
+            if let Some(row) = self.autofill.list_pressed.take() {
+                let over = self
+                    .suggestions_geometry()
+                    .and_then(|g| Suggestions::row_at(&g, p));
+                if left && over == Some(row) {
+                    self.accept_suggestion(row);
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.key_icon_rect().is_some_and(|r| r.contains(p)) {
+            self.autofill.key_pressed = true;
+            return true;
+        }
+        if let Some(hit) = self.bubble_layout().and_then(|l| l.hit(p)) {
+            self.autofill.bubble_pressed = Some(hit);
+            return true;
+        }
+        if let Some(g) = self.suggestions_geometry() {
+            if g.rect.contains(p) {
+                self.autofill.list_pressed = Suggestions::row_at(&g, p);
+                return true;
+            }
+            self.close_suggestions();
+        }
+        if self.shown_bubble().is_some_and(|b| b.open) {
+            self.answer_bubble(BubbleAnswer::Dismiss);
+        }
+        false
+    }
+
+    /// A wheel turn; `true` when the list took it (over it). Scrolling
+    /// elsewhere closes the list, as Chrome.
+    pub(super) fn autofill_wheel(&mut self, delta: MouseScrollDelta) -> bool {
+        let Some(g) = self.suggestions_geometry() else {
+            return false;
+        };
+        if self.pointer.is_some_and(|p| g.rect.contains(p)) {
+            let rows = match delta {
+                MouseScrollDelta::LineDelta(_, y) => (-y * 3.0).round() as isize,
+                MouseScrollDelta::PixelDelta(p) => {
+                    (-p.y / self.scale / f64::from(crate::autofill::ROW_H)).round() as isize
+                }
+            };
+            if let Some(list) = self.autofill.list.as_mut()
+                && list.scroll(rows)
+            {
+                self.request_page_redraw();
+            }
+            return true;
+        }
+        self.close_suggestions();
+        false
+    }
+
+    /// Answer the active tab's save bubble; `false` when none is shown.
+    pub(super) fn answer_bubble(&mut self, answer: BubbleAnswer) -> bool {
+        let Some(active) = self.active_tab() else {
+            return false;
+        };
+        self.request_redraw();
+        self.autofill.bubble_hover = None;
+        let Some(bubble) = self.autofill.bubble.as_mut().filter(|b| b.tab == active) else {
+            return false;
+        };
+        let store = &self.autofill_stores.passwords;
+        let result = match answer {
+            BubbleAnswer::Dismiss => {
+                bubble.open = false;
+                "dismissed"
+            }
+            BubbleAnswer::Save => {
+                store.save(
+                    &bubble.origin,
+                    &bubble.username,
+                    &bubble.password,
+                    now_secs(),
+                );
+                self.autofill.bubble = None;
+                "saved"
+            }
+            BubbleAnswer::Never => {
+                // "Not now" on an update offer only drops it.
+                if !bubble.update {
+                    store.add_never(&bubble.origin);
+                }
+                self.autofill.bubble = None;
+                "never"
+            }
+        };
+        if automation_enabled() {
+            eprintln!("lumen-password-bubble: {result}");
+        }
+        true
+    }
+
+    /// Automation `suggest <N>|<value>`.
+    pub(super) fn automation_suggest(&mut self, pick: Suggestion) {
+        let row = self.shown_list().and_then(|l| match &pick {
+            Suggestion::Index(i) => (*i < l.rows.len()).then_some(*i),
+            Suggestion::Value(v) => l.rows.iter().position(|r| r.value == *v),
+        });
+        match row {
+            Some(row) => self.accept_suggestion(row),
+            None => eprintln!("lumen-automation: no such suggestion"),
+        }
+    }
+
+    /// Automation `suggest-delete <N>`.
+    pub(super) fn automation_suggest_delete(&mut self, row: usize) {
+        if self.shown_list().is_some_and(|l| row < l.rows.len()) {
+            self.delete_suggestion(row);
+        } else {
+            eprintln!("lumen-automation: no such suggestion");
+        }
+    }
+
+    /// Automation `password save|never|dismiss`.
+    pub(super) fn automation_password(&mut self, answer: BubbleAnswer) {
+        if !self.answer_bubble(answer) {
+            eprintln!("lumen-automation: no password bubble");
+        }
+    }
+}

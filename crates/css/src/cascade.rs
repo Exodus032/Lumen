@@ -1,34 +1,66 @@
 //! Selector matching, cascade, custom properties / `var()`, inheritance and
-//! computed values for a whole document, with style sharing.
+//! computed values, for a whole document (`compute_styles`) or
+//! incrementally (`restyle`), with style sharing.
+//!
+//! Both entry points run the same top-down traversal: an element is
+//! recomputed when it is new, marked dirty by the invalidation map
+//! ([`crate::deps`]), inside a dirty subtree, or when its parent's computed
+//! style changed. A recomputed style equal to the old one keeps the old
+//! `Arc`, so unchanged subtrees stop the propagation.
 //!
 //! Style sharing: an element's computed style is a pure function of its
-//! parent's computed style (and custom properties), the rules it matched
-//! (with their specificities) and its `style` attribute. Elements with an
-//! equal key reuse the same `Arc<ComputedStyle>`; the cache lives only for
-//! one `compute_styles` call.
+//! parent's computed style, the parent's auxiliary data (custom properties,
+//! grid line names), the rules it matched (with their specificities, and
+//! the visited-mode matches for visited links) and its `style` attribute.
+//! Elements with an equal key reuse the same `Arc<ComputedStyle>`; the cache
+//! lives only for one call.
+//!
+//! `:visited` privacy: everything is matched with `:visited` never matching
+//! and `:link` matching all links; for elements inside a visited link whose
+//! visited-mode matches differ, a second style is computed and only its
+//! colors are used.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use cssparser::{ParseError, Parser, Token};
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementData, NodeId};
-use lumen_common::geom::Edges;
+use lumen_common::dom::{
+    ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
+};
+use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
-    BorderStyle, Color, ComputedStyle, CornerRadius, Display, Float, FontWeight, LengthPercentage,
-    LengthPercentageAuto, LineHeight, MediaContext, Position, StyleMap, StyleOrigin,
-    TextDecorationLine, TrackSize, VerticalAlign,
+    AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
+    BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, CalcLength,
+    ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
+    ContainerType, Content, ContentItem, CornerRadius, Display, FilterOp, Float, FontStyle,
+    FontWeight, Gradient, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
+    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart,
+    Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
+    StyleOrigin, Stylesheet, SvgPaint, TextDecorationLine, TimingFunction, TrackSize, Transform,
+    TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
 };
+use lumen_common::text::{FontDescriptor, TextSystem};
 
-use crate::hints::presentational_hints;
+use crate::motion::{MOp, Motion, MotionProp, MotionValue};
+
+use crate::deps::{D_SELF, D_SUBTREE, Invalidation, invalidate};
+use crate::gradient::{KindSpec, RadialSizeSpec};
+use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
+use crate::hints::{meta_color_scheme_key, presentational_hints};
+use crate::index::{AncestorFilter, RuleIndex};
+use crate::layers::{self, SizeSpec};
 use crate::properties::{
-    ALL_PROPS, Expanded, LineHeightSpec, PROP_COUNT, Prop, PropName, TrackSpec, Unparsed,
-    VAlignSpec, Value, ValueCtx, WeightSpec, Wide, parse_value_text,
+    ALL_PROPS, ClipPathSpec, ContentPart, ContentSpec, EdgeSpec, Expanded, FilterSpec,
+    LineHeightSpec, PROP_COUNT, PaintSpec, Prop, PropName, RadiusSpec, SchemeSpec, TransformFn,
+    Unparsed, VAlignSpec, Value, ValueCtx, WeightSpec, Wide, parse_value_text,
 };
-use crate::selectors::{BucketKey, MatchCtx};
-use crate::sheet::{CustomDecl, CustomValue, DeclBlock, Sheet, StyleRule, parse_declaration_list};
-use crate::values::{Len, LenCtx, LenSpec, PResult, Unit, fail, lower};
+use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
+use crate::sheet::{
+    CustomDecl, CustomValue, DeclBlock, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+};
+use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
 /// Computed custom properties of an element (`--name` → token text).
 type CustomMap = HashMap<Arc<str>, Arc<str>>;
@@ -53,83 +85,56 @@ fn origin_level(o: StyleOrigin) -> u8 {
 
 const AUTHOR: u8 = 2;
 
+const PSEUDOS: [PseudoElement; 12] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::Marker,
+    PseudoElement::FirstLine,
+    PseudoElement::FirstLetter,
+    PseudoElement::Placeholder,
+    PseudoElement::Selection,
+    PseudoElement::Backdrop,
+    PseudoElement::CalendarPickerIndicator,
+    PseudoElement::DateTimeEdit,
+    PseudoElement::ColorSwatchWrapper,
+    PseudoElement::ColorSwatch,
+];
+
 /// A rule that survived media filtering.
 struct RuleRef<'a> {
     rule: &'a StyleRule,
     origin: u8,
+    /// Author-origin cascade layer rank: 0 = unlayered, 1..n = layers in
+    /// first-appearance order (see [`layer_ranks`]).
+    rank: u32,
 }
 
-#[derive(Clone, Copy)]
-struct Entry {
-    rule: u32,
-    sel: u32,
-}
-
-/// Rules bucketed by the subject compound's id / class / tag.
-#[derive(Default)]
-struct Index<'a> {
-    ids: HashMap<Cow<'a, str>, Vec<Entry>>,
-    classes: HashMap<Cow<'a, str>, Vec<Entry>>,
-    tags: HashMap<&'a str, Vec<Entry>>,
-    universal: Vec<Entry>,
-}
-
-impl<'a> Index<'a> {
-    fn build(rules: &[RuleRef<'a>], quirks: bool) -> Index<'a> {
-        let mut index = Index::default();
-        let key = |s: &'a str| {
-            if quirks {
-                Cow::Owned(s.to_ascii_lowercase())
-            } else {
-                Cow::Borrowed(s)
-            }
-        };
-        for (ri, r) in rules.iter().enumerate() {
-            for (si, sel) in r.rule.selectors.iter().enumerate() {
-                let e = Entry {
-                    rule: ri as u32,
-                    sel: si as u32,
-                };
-                match sel.bucket_key() {
-                    BucketKey::Id(id) => index.ids.entry(key(id)).or_default().push(e),
-                    BucketKey::Class(c) => index.classes.entry(key(c)).or_default().push(e),
-                    BucketKey::Tag(t) => index.tags.entry(t).or_default().push(e),
-                    BucketKey::Universal => index.universal.push(e),
-                }
-            }
+/// Document-wide author-origin layer ranks (`0` = unlayered, `1..n` in
+/// first-appearance order), from the sheets in cascade order: declared
+/// names first (`@layer a, b;` and block layers), then names only used by
+/// rules.
+fn layer_ranks(sheets: &[&Sheet]) -> HashMap<Box<str>, u32> {
+    let mut ranks: HashMap<Box<str>, u32> = HashMap::new();
+    let mut next = 1u32;
+    let put = |ranks: &mut HashMap<Box<str>, u32>, name: &str, next: &mut u32| {
+        if !ranks.contains_key(name) {
+            ranks.insert(name.into(), *next);
+            *next += 1;
         }
-        index
+    };
+    for s in sheets {
+        for d in &s.layer_decls {
+            put(&mut ranks, d, &mut next);
+        }
     }
-
-    fn for_candidates(&self, el: &ElementData, quirks: bool, mut f: impl FnMut(Entry)) {
-        let key = |s: &str| -> String {
-            if quirks {
-                s.to_ascii_lowercase()
-            } else {
-                s.to_owned()
+    for s in sheets {
+        for r in &s.rules {
+            if let Some(l) = r.layer.as_deref() {
+                put(&mut ranks, l, &mut next);
             }
-        };
-        if let Some(id) = el.id() {
-            let list = if quirks {
-                self.ids.get(key(id).as_str())
-            } else {
-                self.ids.get(id)
-            };
-            list.into_iter().flatten().copied().for_each(&mut f);
         }
-        for c in el.classes() {
-            let list = if quirks {
-                self.classes.get(key(c).as_str())
-            } else {
-                self.classes.get(c)
-            };
-            list.into_iter().flatten().copied().for_each(&mut f);
-        }
-        if let Some(list) = self.tags.get(&*lower(&el.name)) {
-            list.iter().copied().for_each(&mut f);
-        }
-        self.universal.iter().copied().for_each(f);
     }
+    ranks
 }
 
 /// One matched declaration block with its cascade position.
@@ -137,6 +142,199 @@ impl<'a> Index<'a> {
 struct Matched<'a> {
     block: &'a DeclBlock,
     origin: u8,
+    /// Cascade layer rank (0 = unlayered); the vector is already in
+    /// normal-declaration order, `!important` regroups by rank (see
+    /// [`cascade`]).
+    rank: u32,
+}
+
+/// Data children need from their parent besides its computed style.
+#[derive(Clone)]
+struct Aux {
+    customs: Arc<CustomMap>,
+    grid: Option<Arc<GridNames>>,
+}
+
+/// The rule index of one distinct list of shadow-tree sheets, shared by
+/// every shadow root with exactly these sheets (all instances of one
+/// component).
+struct ScopeGroup {
+    /// Sheet addresses (the group's identity).
+    key: Vec<usize>,
+    /// The sheets (only `CssEngine` ones): `index` positions refer to
+    /// them, and they keep the addresses unique while cached.
+    keep: Vec<Arc<dyn Stylesheet>>,
+    index: RuleIndex,
+}
+
+impl ScopeGroup {
+    fn sheet(&self, i: u32) -> &Sheet {
+        self.keep[i as usize]
+            .as_any()
+            .downcast_ref::<Sheet>()
+            .expect("only CssEngine sheets are kept")
+    }
+}
+
+/// Group the shadow roots of `input` by sheet list and index each distinct
+/// list once (reusing `old`'s indexes, built with the same media and
+/// quirks mode). Returns the groups and each shadow root's group.
+fn scope_groups(
+    input: &StyleInput<'_>,
+    quirks: bool,
+    old: &mut [ScopeGroup],
+) -> (Vec<ScopeGroup>, HashMap<NodeId, usize>) {
+    let mut groups: Vec<ScopeGroup> = Vec::new();
+    let mut scopes = HashMap::new();
+    for s in input.scoped_sheets {
+        let keep: Vec<Arc<dyn Stylesheet>> = s
+            .sheets
+            .iter()
+            .filter(|x| x.as_any().is::<Sheet>())
+            .cloned()
+            .collect();
+        if keep.is_empty() {
+            continue;
+        }
+        let key: Vec<usize> = keep
+            .iter()
+            .map(|x| Arc::as_ptr(x) as *const u8 as usize)
+            .collect();
+        let g = match groups.iter().position(|g| g.key == key) {
+            Some(g) => g,
+            None => {
+                let index = match old.iter_mut().find(|g| g.key == key) {
+                    // The old group keeps its key for `mark_shadow`.
+                    Some(o) => std::mem::take(&mut o.index),
+                    None => {
+                        let sheets: Vec<&Sheet> = keep
+                            .iter()
+                            .filter_map(|x| x.as_any().downcast_ref::<Sheet>())
+                            .collect();
+                        RuleIndex::build(&sheets, input.media, quirks)
+                    }
+                };
+                groups.push(ScopeGroup { key, keep, index });
+                groups.len() - 1
+            }
+        };
+        scopes.insert(s.scope, g);
+    }
+    (groups, scopes)
+}
+
+/// Per-document state kept in the `StyleMap` between (re)styles: the rule
+/// index of the sheet set and the fingerprints of elements' [`Aux`] data.
+struct DocCache {
+    /// The sheets (by address) the index was built from…
+    sheets: Vec<usize>,
+    /// …kept alive so no other sheet can reuse an address (and so a sheet
+    /// diff can still read the removed ones).
+    author: Vec<Arc<dyn Stylesheet>>,
+    media: MediaContext,
+    quirks: bool,
+    index: RuleIndex,
+    /// [`aux_fingerprint`] of every styled element whose `Aux` is its own,
+    /// i.e. not just its parent's custom properties without grid names.
+    /// Lets a restyle tell whether an element's children see different
+    /// custom properties / grid line names, without keeping the maps.
+    aux: HashMap<NodeId, (u64, Aux)>,
+    /// Bit per node: the element's (or its pseudo-elements') declarations
+    /// use `var()`/named grid lines or it has a `style` attribute, so a
+    /// change of the inherited [`Aux`] must recompute it.
+    aux_deps: Vec<u64>,
+    /// The base URL styles were resolved against (`style`/`background`).
+    base: Url,
+    /// The document URL `base` was computed with.
+    url: Url,
+    /// [`meta_color_scheme_key`] the root's hints used.
+    scheme: Option<Box<str>>,
+    /// Shadow-tree sheet groups and the group of each shadow root.
+    groups: Vec<ScopeGroup>,
+    scopes: HashMap<NodeId, usize>,
+    /// Running CSS animations and transitions (see [`crate::motion`]).
+    motion: Motion,
+    /// [`StyleInput::container_sizes`] the styles were computed with: a
+    /// restyle recomputes the subtrees of containers whose size changed.
+    container_sizes: HashMap<NodeId, ContainerSize>,
+}
+
+impl DocCache {
+    fn new(sheets: &[&Sheet], input: &StyleInput<'_>, quirks: bool, base: &Url) -> DocCache {
+        let (groups, scopes) = scope_groups(input, quirks, &mut []);
+        DocCache {
+            sheets: sheet_key(sheets),
+            author: input.author_sheets.to_vec(),
+            media: *input.media,
+            quirks,
+            index: RuleIndex::build(sheets, input.media, quirks),
+            aux: HashMap::new(),
+            aux_deps: Vec::new(),
+            base: base.clone(),
+            url: input.document.url.clone(),
+            scheme: meta_color_scheme_key(input.document),
+            groups,
+            scopes,
+            motion: Motion::default(),
+            container_sizes: input.container_sizes.clone(),
+        }
+    }
+
+    /// The sheet diff from this cache's sheet set to `sheets`: `Some((added,
+    /// removed))` when the sheets both have in common keep their order.
+    fn diff<'s>(&'s self, sheets: &[&'s Sheet]) -> Option<(Vec<&'s Sheet>, Vec<&'s Sheet>)> {
+        let new = sheet_key(sheets);
+        let old_set: HashSet<usize> = self.sheets.iter().copied().collect();
+        let new_set: HashSet<usize> = new.iter().copied().collect();
+        let kept_old = self.sheets.iter().filter(|a| new_set.contains(a));
+        let kept_new = new.iter().filter(|a| old_set.contains(a));
+        if !kept_old.eq(kept_new) {
+            return None;
+        }
+        let added = sheets
+            .iter()
+            .zip(&new)
+            .filter(|(_, a)| !old_set.contains(a))
+            .map(|(s, _)| *s)
+            .collect();
+        let removed = self
+            .author
+            .iter()
+            .filter_map(|s| s.as_any().downcast_ref::<Sheet>())
+            .filter(|&s| !new_set.contains(&(std::ptr::from_ref(s) as usize)))
+            .collect();
+        Some((added, removed))
+    }
+}
+
+fn sheet_key(sheets: &[&Sheet]) -> Vec<usize> {
+    sheets
+        .iter()
+        .map(|s| std::ptr::from_ref(*s) as usize)
+        .collect()
+}
+
+/// Content hash of what children see of an element's [`Aux`].
+fn aux_fingerprint(customs: u64, grid: Option<&GridNames>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    customs.hash(&mut h);
+    if let Some(g) = grid {
+        g.rows.hash(&mut h);
+        g.cols.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Order-independent content hash of a custom property map.
+fn customs_fingerprint(map: &CustomMap) -> u64 {
+    use std::hash::{Hash, Hasher};
+    map.iter().fold(map.len() as u64, |acc, (k, v)| {
+        let mut h = std::hash::DefaultHasher::new();
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc.wrapping_add(h.finish())
+    })
 }
 
 /// Style-sharing cache key.
@@ -144,195 +342,2276 @@ struct Matched<'a> {
 struct ShareKey<'d> {
     parent: usize,
     parent_customs: usize,
+    parent_grid: usize,
     rules: Vec<(u32, u32)>,
+    visited_rules: Option<Vec<(u32, u32)>>,
     inline: Option<&'d str>,
+    /// `cqw`/`cqh` bits (container query units depend on ancestor sizes).
+    cq: Option<(u32, u32)>,
 }
 
-/// Compute styles for every connected element of `doc`.
-pub(crate) fn compute_styles(doc: &Document, sheets: &[&Sheet], media: &MediaContext) -> StyleMap {
-    // 1. Media filtering (memoized per @media chain).
-    let mut memo: HashMap<*const crate::sheet::MediaChain, bool> = HashMap::new();
-    let mut rules = Vec::new();
-    for sheet in sheets {
-        let origin = origin_level(sheet.origin);
-        for rule in &sheet.rules {
-            let ok = match &rule.media {
-                None => true,
-                Some(chain) => *memo
-                    .entry(Arc::as_ptr(chain))
-                    .or_insert_with(|| chain.matches(media)),
+/// Pseudo-style sharing cache key.
+#[derive(Hash, PartialEq, Eq)]
+struct PseudoKey {
+    element: usize,
+    customs: usize,
+    which: PseudoElement,
+    rules: Vec<(u32, u32)>,
+    /// `cqw`/`cqh` bits (container query units depend on ancestor sizes).
+    cq: Option<(u32, u32)>,
+}
+
+/// Font-metrics cache key (`ex`/`ch`).
+#[derive(Hash, PartialEq, Eq)]
+struct MetricsKey {
+    families: usize,
+    size: u32,
+    weight: u16,
+    style: FontStyle,
+}
+
+/// Elements an `appearance` applies to (Chrome's effective appearance;
+/// `-webkit-appearance: button` on a `<div>` is ignored).
+fn is_appearance_control(el: &ElementData) -> bool {
+    el.namespace == Namespace::Html
+        && matches!(
+            el.name.as_str(),
+            "input" | "button" | "select" | "textarea" | "meter" | "progress"
+        )
+}
+
+/// `<input>`/`<textarea>`: the elements that may have `::placeholder` and
+/// `::selection` styles (independent of `type`, so changing it never
+/// changes which pseudo styles exist).
+fn is_text_control(el: &ElementData) -> bool {
+    el.namespace == lumen_common::dom::Namespace::Html && (el.is("input") || el.is("textarea"))
+}
+
+fn ptr<T: ?Sized>(a: &Arc<T>) -> usize {
+    Arc::as_ptr(a) as *const u8 as usize
+}
+
+fn is_visited_link(el: &ElementData) -> bool {
+    el.state.contains(ElementState::VISITED)
+        && el.namespace == Namespace::Html
+        && matches!(el.name.as_str(), "a" | "area")
+        && el.has_attr("href")
+}
+
+/// What [`run`] does.
+#[derive(Clone, Copy)]
+pub(crate) enum Mode<'c> {
+    /// Style the whole document into an empty map.
+    Compute,
+    /// Apply DOM changes; sheets and media as in the last call.
+    Restyle(&'c ChangeLog),
+    /// Apply DOM changes and a changed sheet set (same media and quirks
+    /// mode, else everything is recomputed).
+    Sheets(&'c ChangeLog),
+    /// Advance running animations/transitions and recompute only the
+    /// elements they affect.
+    Tick,
+    /// Compute the style of an element inside a `display: none` subtree
+    /// (unstyled by the other modes) into the cell, leaving `styles` and the
+    /// engine's cache as they are.
+    Probe(NodeId, &'c Cell<Option<Arc<ComputedStyle>>>),
+}
+
+/// Compute ([`Mode::Compute`], into an empty `styles`) or incrementally
+/// update styles. Returns the damage (irrelevant for a full compute into an
+/// empty map: callers of `compute_styles` ignore it).
+pub(crate) fn run(
+    sheets: &[&Sheet],
+    input: &StyleInput<'_>,
+    styles: &mut StyleMap,
+    mode: Mode<'_>,
+) -> StyleDamage {
+    let doc = input.document;
+    let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+    let tick = matches!(mode, Mode::Tick);
+    let probe = match mode {
+        Mode::Probe(id, out) => Some((id, out)),
+        _ => None,
+    };
+    let changes = match mode {
+        Mode::Compute | Mode::Tick | Mode::Probe(..) => None,
+        Mode::Restyle(ch) | Mode::Sheets(ch) => Some(ch),
+    };
+    let incremental = changes.is_some() || tick || probe.is_some();
+
+    // 1. The rule index (media-filtered), reused while the sheet set, media
+    // and quirks mode stay the same, else rebuilt. Without a usable cache
+    // (first compute, a cloned map, other media) everything is recomputed;
+    // with one, the change log and the sheet diff mark what to recompute.
+    let old = styles
+        .engine_data()
+        .take()
+        .and_then(|d| d.downcast::<DocCache>().ok())
+        .filter(|c| incremental && c.quirks == quirks && c.media == *input.media);
+    let (marks, cache, base) = match (changes, old) {
+        (Some(ch), Some(mut old)) => {
+            let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
+            let same = old.sheets == sheet_key(sheets);
+            let diff = match mode {
+                Mode::Sheets(_) if !same => old.diff(sheets),
+                _ if same => Some((Vec::new(), Vec::new())),
+                _ => None,
             };
-            if ok {
-                rules.push(RuleRef { rule, origin });
+            match diff {
+                None => {
+                    let base = doc.base_url();
+                    (None, DocCache::new(sheets, input, quirks, &base), base)
+                }
+                Some((added, removed)) => {
+                    let mut dep_sheets = sheets.to_vec();
+                    dep_sheets.extend(removed.iter().copied());
+                    for g in &groups {
+                        dep_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
+                    }
+                    let inv = invalidate(doc, &dep_sheets, ch);
+                    drop(dep_sheets);
+                    // The base URL moves only with `<base>` or the
+                    // document URL (`pushState`).
+                    let base = if !inv.head && old.url == doc.url {
+                        old.base.clone()
+                    } else {
+                        doc.base_url()
+                    };
+                    let mut marks = match inv.inv {
+                        Invalidation::Full => None,
+                        Invalidation::None => Some((Vec::new(), false)),
+                        Invalidation::Marked { marks } => Some((marks, true)),
+                    };
+                    if let Some((m, any)) = &mut marks {
+                        if m.is_empty() {
+                            m.resize(doc.len(), 0);
+                        }
+                        *any |= mark_head(doc, &old, &base, inv.head, m);
+                        if !added.is_empty() || !removed.is_empty() {
+                            *any |= mark_sheet_diff(doc, styles, &added, &removed, input.media, m);
+                        }
+                        *any |= mark_shadow(doc, ch, &old, &groups, &scopes, m);
+                        *any |= mark_containers(doc, &old.container_sizes, input, m);
+                    }
+                    if same && marks.as_ref().is_some_and(|(_, any)| !any) {
+                        old.groups = groups;
+                        old.scopes = scopes;
+                        *styles.engine_data() = Some(old);
+                        return StyleDamage::None;
+                    }
+                    let marks = marks.map(|(m, _)| m);
+                    if inv.head {
+                        old.scheme = meta_color_scheme_key(doc);
+                    }
+                    let cache = if same {
+                        DocCache {
+                            groups,
+                            scopes,
+                            ..*old
+                        }
+                    } else {
+                        DocCache {
+                            sheets: sheet_key(sheets),
+                            author: input.author_sheets.to_vec(),
+                            index: RuleIndex::build(sheets, input.media, quirks),
+                            groups,
+                            scopes,
+                            ..*old
+                        }
+                    };
+                    (marks, cache, base)
+                }
+            }
+        }
+        (None, Some(mut old)) if tick => {
+            // Advance the clock; only the elements whose motion changed
+            // need recomputing.
+            let dirty = old.motion.tick(std::time::Instant::now(), doc, styles);
+            if dirty.is_empty() {
+                *styles.engine_data() = Some(old);
+                return StyleDamage::None;
+            }
+            let mut marks = vec![0u8; doc.len()];
+            for id in dirty {
+                if let Some(m) = marks.get_mut(id.index()) {
+                    *m |= D_SELF;
+                }
+            }
+            mark_containers(doc, &old.container_sizes, input, &mut marks);
+            let base = if old.url == doc.url {
+                old.base.clone()
+            } else {
+                doc.base_url()
+            };
+            (Some(marks), *old, base)
+        }
+        (None, Some(old)) if probe.is_some() => {
+            let base = if old.url == doc.url {
+                old.base.clone()
+            } else {
+                doc.base_url()
+            };
+            (Some(Vec::new()), *old, base)
+        }
+        // Probing needs the rule index of a styled document.
+        _ if probe.is_some() => return StyleDamage::None,
+        _ => {
+            let base = doc.base_url();
+            (None, DocCache::new(sheets, input, quirks, &base), base)
+        }
+    };
+    let force_all = marks.is_none();
+    let DocCache {
+        sheets: sheet_ids,
+        author,
+        media: _,
+        quirks: _,
+        index,
+        aux: mut store,
+        mut aux_deps,
+        base: _,
+        url: _,
+        scheme,
+        groups,
+        scopes,
+        motion,
+        container_sizes,
+    } = cache;
+    if force_all {
+        store.clear();
+        aux_deps.clear();
+    }
+    let mut motion = motion;
+    motion.now = std::time::Instant::now();
+    let motion = RefCell::new(motion);
+    // All rules: the document's (UA, user, author), then each shadow-tree
+    // group's, at `offsets[g]`.
+    let mut rank_sheets: Vec<&Sheet> = sheets.to_vec();
+    for g in &groups {
+        rank_sheets.extend((0..g.keep.len() as u32).map(|i| g.sheet(i)));
+    }
+    let ranks = layer_ranks(&rank_sheets);
+    drop(rank_sheets);
+    let rank_of = |sheet: &Sheet, r: usize| -> u32 {
+        sheet.rules[r]
+            .layer
+            .as_deref()
+            .and_then(|l| ranks.get(l).copied())
+            .unwrap_or(0)
+    };
+    let mut rules: Vec<RuleRef<'_>> = index
+        .rules
+        .iter()
+        .map(|&(s, r)| {
+            let sheet = sheets[s as usize];
+            RuleRef {
+                rule: &sheet.rules[r as usize],
+                origin: origin_level(sheet.origin),
+                rank: rank_of(sheet, r as usize),
+            }
+        })
+        .collect();
+    let mut offsets = Vec::with_capacity(groups.len());
+    for g in &groups {
+        offsets.push(rules.len() as u32);
+        rules.extend(g.index.rules.iter().map(|&(s, r)| RuleRef {
+            rule: &g.sheet(s).rules[r as usize],
+            origin: AUTHOR,
+            rank: rank_of(g.sheet(s), r as usize),
+        }));
+    }
+    let mctx = MatchCtx::new(doc, quirks);
+    let mut vctx = MatchCtx::new(doc, quirks);
+    vctx.visited_mode = true;
+    let has_link_deps = has_link_deps(sheets);
+
+    // `@keyframes` by name across the applying sheets (later ones win).
+    let mut keyframes: HashMap<&str, &crate::keyframes::Keyframes> = HashMap::new();
+    for sheet in sheets
+        .iter()
+        .copied()
+        .chain(
+            groups
+                .iter()
+                .flat_map(|g| (0..g.keep.len() as u32).map(|i| g.sheet(i))),
+        )
+        .filter(|s| !s.keyframes.is_empty() && s.applies(input.media))
+    {
+        for kf in &sheet.keyframes {
+            if kf.media.as_ref().is_none_or(|m| m.matches(input.media)) {
+                keyframes.insert(&kf.name, kf);
             }
         }
     }
-    let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
-    let index = Index::build(&rules, quirks);
-    let mctx = MatchCtx { doc, quirks };
-    let base = doc.base_url();
-
-    let mut ctx = Ctx {
+    // `@property` registrations (the last one per name wins): the root
+    // starts from every initial value; non-inherited ones reset per element.
+    let mut registered: HashMap<&str, &crate::sheet::PropertyRule> = HashMap::new();
+    for sheet in sheets
+        .iter()
+        .filter(|s| !s.properties.is_empty() && s.applies(input.media))
+    {
+        for p in &sheet.properties {
+            registered.insert(&p.name, p);
+        }
+    }
+    let reset_customs: Vec<(Arc<str>, Option<Arc<str>>)> = registered
+        .values()
+        .filter(|p| !p.inherits)
+        .map(|p| (p.name.clone(), p.initial.clone()))
+        .collect();
+    let empty_customs = Arc::new(
+        registered
+            .values()
+            .filter_map(|p| Some((p.name.clone(), p.initial.clone()?)))
+            .collect::<CustomMap>(),
+    );
+    let typed_customs: Vec<&crate::sheet::PropertyRule> = registered
+        .values()
+        .copied()
+        .filter(|p| p.syntax != RegSyntax::Tokens)
+        .collect();
+    let ctx = Ctx {
         doc,
         rules: &rules,
         index: &index,
+        groups: &groups,
+        offsets: &offsets,
+        scopes: &scopes,
+        has_pseudo_rules: index.has_pseudo_rules()
+            || groups.iter().any(|g| g.index.has_pseudo_rules()),
         mctx: &mctx,
+        vctx: &vctx,
         base: &base,
-        media,
+        media: input.media,
+        text: input.text,
         quirks,
-        root_font: 16.0,
+        has_link_deps,
+        root_font: Cell::new(16.0),
+        root_line_height: Cell::new(19.2),
         cache: HashMap::new(),
-        matched_buf: Vec::new(),
-        empty_customs: Arc::new(CustomMap::new()),
+        pseudo_cache: HashMap::new(),
+        metrics: RefCell::new(HashMap::new()),
+        uses_metrics: Cell::new(false),
+        aux_dep: Cell::new(false),
+        container_sizes: input.container_sizes,
+        has_cq: Cell::new(false),
+        ancestors: Cell::new(None),
+        empty: Aux {
+            customs: empty_customs,
+            grid: None,
+        },
+        keyframes: &keyframes,
+        reset_customs: &reset_customs,
+        typed_customs: &typed_customs,
+        motion: &motion,
     };
+    if incremental
+        && let Some(r) = doc.document_element()
+        && let Some(s) = styles.get(r)
+    {
+        ctx.root_font.set(s.font_size);
+        let lh = ctx.line_height_of(s);
+        ctx.root_line_height.set(lh);
+    }
 
-    let mut map = StyleMap::new(doc.len());
-    let mut customs: Vec<Option<Arc<CustomMap>>> = vec![None; doc.len()];
-    let mut stack: Vec<NodeId> = doc.children(doc.root()).collect();
-    stack.reverse();
-    let mut children = Vec::new();
-    while let Some(id) = stack.pop() {
-        let Some(el) = doc.element(id) else { continue };
-        let parent = doc.node(id).parent().filter(|&p| doc.node(p).is_element());
-        let parent_style = parent.and_then(|p| map.get(p).cloned());
-        let parent_customs = parent.and_then(|p| customs[p.index()].clone());
-        let (style, cmap) =
-            ctx.style_element(id, el, parent_style.as_ref(), parent_customs.as_ref());
-        if parent.is_none() && doc.node(id).parent() == Some(NodeId::ROOT) {
-            ctx.root_font = style.font_size;
-        }
-        let displayed = style.display != Display::None;
-        map.set(id, style);
-        if displayed {
-            customs[id.index()] = Some(cmap);
-            children.clear();
-            children.extend(doc.children(id));
-            stack.extend(children.iter().rev());
+    let mut t = Traversal {
+        ctx,
+        marks,
+        incremental,
+        aux: vec![None; doc.len()],
+        store,
+        aux_deps,
+        fingerprints: HashMap::new(),
+        hidden: false,
+        damage: StyleDamage::None,
+    };
+    if let Some((id, out)) = probe {
+        out.set(t.probe(styles, id));
+    } else {
+        t.run(styles, force_all);
+    }
+    if t.ctx.has_cq.get() {
+        styles.set_has_container_queries(true);
+    }
+    if t.ctx.uses_metrics.get() {
+        styles.set_uses_font_metrics(true);
+    }
+    // Nodes can only stop being styled when the tree changed or an element
+    // became `display: none`.
+    let tree_changed = changes.is_some_and(|c| {
+        c.changes.iter().any(|c| {
+            matches!(
+                c,
+                DomChange::Children { .. }
+                    | DomChange::Recycled { .. }
+                    | DomChange::Inserted { .. }
+            )
+        })
+    });
+    if incremental && (force_all || tree_changed || t.hidden) && sweep(doc, styles, &mut t.store) {
+        t.damage = StyleDamage::Relayout;
+    }
+    let store = std::mem::take(&mut t.store);
+    let aux_deps = std::mem::take(&mut t.aux_deps);
+    let damage = t.damage;
+    drop(t);
+    drop(rules);
+    *styles.engine_data() = Some(Box::new(DocCache {
+        sheets: sheet_ids,
+        author,
+        media: *input.media,
+        quirks,
+        index,
+        aux: store,
+        aux_deps,
+        base,
+        url: doc.url.clone(),
+        scheme,
+        groups,
+        scopes,
+        motion: motion.into_inner(),
+        // A probe styles nothing: changed sizes stay pending.
+        container_sizes: if probe.is_some() || container_sizes == *input.container_sizes {
+            container_sizes
+        } else {
+            input.container_sizes.clone()
+        },
+    }));
+    damage
+}
+
+/// Mark the subtrees of query containers whose size differs between `old`
+/// and the input's (their descendants' `@container` queries and `cq*`
+/// units resolve against it; others keep their styles). Returns whether
+/// any was marked.
+fn mark_containers(
+    doc: &Document,
+    old: &HashMap<NodeId, ContainerSize>,
+    input: &StyleInput<'_>,
+    marks: &mut [u8],
+) -> bool {
+    let new = input.container_sizes;
+    let changed = old
+        .iter()
+        .filter(|&(id, s)| new.get(id) != Some(s))
+        .map(|(id, _)| id)
+        .chain(new.keys().filter(|id| !old.contains_key(id)));
+    let mut any = false;
+    for &id in changed {
+        if doc.element(id).is_some()
+            && let Some(m) = marks.get_mut(id.index())
+        {
+            *m |= D_SUBTREE;
+            any = true;
         }
     }
-    map
+    any
+}
+
+fn has_link_deps(sheets: &[&Sheet]) -> bool {
+    let visited_bit = ElementState::VISITED.bits().trailing_zeros() as usize;
+    sheets
+        .iter()
+        .any(|s| !s.deps.states[visited_bit].is_empty())
+}
+
+/// Mark what shadow DOM changes affect beyond the sheets' invalidation maps
+/// (which match within one tree): a shadow root whose sheets changed → its
+/// host's subtree; a host's attributes/state (`:host()`, slot assignment
+/// of `::part()` hosts) → its subtree; a host child's attributes/state →
+/// itself (`::slotted()`), its `slot` attribute or a slot's `name` →
+/// the host's subtree; child list changes that can move slot assignments
+/// → the host's subtree. Returns whether anything was marked.
+fn mark_shadow(
+    doc: &Document,
+    changes: &ChangeLog,
+    old: &DocCache,
+    groups: &[ScopeGroup],
+    scopes: &HashMap<NodeId, usize>,
+    marks: &mut [u8],
+) -> bool {
+    let mut any = false;
+    let mut mark = |id: NodeId, f: u8| {
+        if let Some(m) = marks.get_mut(id.index()) {
+            *m |= f;
+            any = true;
+        }
+    };
+    let host_of = |root: NodeId| {
+        (root.index() < doc.len())
+            .then(|| doc.shadow_host(root))
+            .flatten()
+    };
+    for (&root, &g) in scopes {
+        let before = old.scopes.get(&root).map(|&o| &old.groups[o].key);
+        if before != Some(&groups[g].key)
+            && let Some(h) = host_of(root)
+        {
+            mark(h, D_SUBTREE);
+        }
+    }
+    for &root in old.scopes.keys() {
+        if !scopes.contains_key(&root)
+            && let Some(h) = host_of(root)
+        {
+            mark(h, D_SUBTREE);
+        }
+    }
+    if !doc.has_shadow_roots() {
+        return any;
+    }
+    let is_host = |id: NodeId| doc.shadow_root(id).is_some();
+    for c in &changes.changes {
+        match c {
+            DomChange::Attribute { element: e, .. } | DomChange::State { element: e, .. } => {
+                let e = *e;
+                if is_host(e) {
+                    mark(e, D_SUBTREE);
+                }
+                let name = match c {
+                    DomChange::Attribute { name, .. } => &**name,
+                    _ => "",
+                };
+                let parent = doc.node(e).parent();
+                if let Some(p) = parent.filter(|&p| is_host(p)) {
+                    if name == "slot" {
+                        mark(p, D_SUBTREE);
+                    } else {
+                        mark(e, D_SELF);
+                    }
+                }
+                if name == "part" {
+                    mark(e, D_SELF);
+                }
+                if name == "name"
+                    && doc.element(e).is_some_and(|el| el.is("slot"))
+                    && let Some(h) = doc.containing_shadow_root(e).and_then(host_of)
+                {
+                    mark(h, D_SUBTREE);
+                }
+            }
+            DomChange::Children { parent } => {
+                let p = *parent;
+                if is_host(p) {
+                    mark(p, D_SUBTREE);
+                } else if let Some(h) = doc.containing_shadow_root(p).and_then(host_of)
+                    && doc.children(h).next().is_some()
+                {
+                    // Slots may have come or gone: the host's light
+                    // children move.
+                    mark(h, D_SUBTREE);
+                }
+            }
+            DomChange::Inserted { node } => {
+                if doc.node(*node).parent().is_some_and(is_host) {
+                    mark(*node, D_SUBTREE);
+                }
+            }
+            DomChange::Text { .. } | DomChange::Recycled { .. } => {}
+        }
+    }
+    any
+}
+
+/// Mark what changed in the document-level inputs of styling since `old`:
+/// the `<meta name=color-scheme>` (only re-read when `head` says the head
+/// or a `<meta>`/`<base>` changed) → the root; the base URL (also moved by
+/// `history.pushState`) → elements resolving URLs against it. Returns
+/// whether anything was marked.
+fn mark_head(doc: &Document, old: &DocCache, base: &Url, head: bool, marks: &mut [u8]) -> bool {
+    let mut any = false;
+    if head
+        && meta_color_scheme_key(doc) != old.scheme
+        && let Some(root) = doc.document_element()
+    {
+        marks[root.index()] |= D_SELF;
+        any = true;
+    }
+    if *base != old.base {
+        for id in doc.descendants(doc.root()) {
+            if doc
+                .element(id)
+                .is_some_and(|e| e.has_attr("style") || e.has_attr("background"))
+            {
+                marks[id.index()] |= D_SELF;
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// Mark the styled elements that a rule of an added or removed sheet
+/// matches now (with `:visited` too, inside visited links). Removed sheets'
+/// rules that matched before the DOM changes but no longer do are covered
+/// by their invalidation maps (the caller passes them to `invalidate`).
+/// Returns whether anything was marked.
+fn mark_sheet_diff(
+    doc: &Document,
+    styles: &StyleMap,
+    added: &[&Sheet],
+    removed: &[&Sheet],
+    media: &MediaContext,
+    marks: &mut [u8],
+) -> bool {
+    let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
+    let changed: Vec<&Sheet> = added.iter().chain(removed).copied().collect();
+    let index = RuleIndex::build(&changed, media, quirks);
+    if index.rules.is_empty() {
+        return false;
+    }
+    let mctx = MatchCtx::new(doc, quirks);
+    let mut vctx = MatchCtx::new(doc, quirks);
+    vctx.visited_mode = true;
+    let link_deps = has_link_deps(&changed);
+    let selector = |e: crate::index::Entry| {
+        let (s, r) = index.rules[e.rule as usize];
+        &changed[s as usize].rules[r as usize].selectors[e.sel as usize]
+    };
+    let mut any = false;
+    // Elements without an old style are new (styled anyway, with their
+    // subtrees) or inside `display: none` (styled once that changes).
+    let mut stack: Vec<(NodeId, bool)> = doc
+        .children(doc.root())
+        .filter(|&c| doc.node(c).is_element())
+        .map(|c| (c, false))
+        .collect();
+    while let Some((id, visited)) = stack.pop() {
+        let Some(el) = doc.element(id) else { continue };
+        let Some(style) = styles.get(id) else {
+            continue;
+        };
+        let visited = visited || is_visited_link(el);
+        let mut hit = false;
+        let ancestors = crate::index::AncestorFilter::of(doc, id, quirks);
+        for ix in [&index.elements, &index.pseudos] {
+            ix.for_candidates(el, quirks, &ancestors, |e| {
+                if !hit {
+                    let sel = selector(e);
+                    hit = mctx.matches(sel, id) || visited && link_deps && vctx.matches(sel, id);
+                }
+            });
+        }
+        if hit {
+            marks[id.index()] |= D_SELF;
+            any = true;
+        }
+        if style.display != Display::None {
+            stack.extend(
+                doc.children(id)
+                    .filter(|&c| doc.node(c).is_element())
+                    .map(|c| (c, visited)),
+            );
+        }
+    }
+    any
+}
+
+struct Frame {
+    id: NodeId,
+    /// The flat-tree parent element (what `id` inherits from).
+    parent: Option<NodeId>,
+    /// The shadow root whose tree `id` is in (`None`: the document tree).
+    tree: Option<NodeId>,
+    parent_changed: bool,
+    /// The parent's custom properties / grid line names changed.
+    parent_aux_changed: bool,
+    force: bool,
+    visited: bool,
+}
+
+/// The element children of `id` in the flat tree (= the DOM tree without
+/// shadow roots).
+fn element_children(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
+    let is_el = |c: &NodeId| doc.node(*c).is_element();
+    if doc.has_shadow_roots() {
+        out.extend(doc.flat_children(id).filter(is_el));
+    } else {
+        out.extend(doc.children(id).filter(is_el));
+    }
+}
+
+/// Drop the styles (and aux fingerprints) of nodes no longer styled:
+/// removed, recycled, or under a `display: none` ancestor. Returns whether
+/// any were dropped.
+fn sweep(doc: &Document, styles: &mut StyleMap, store: &mut HashMap<NodeId, (u64, Aux)>) -> bool {
+    let mut reach = vec![false; doc.len()];
+    let mut stack: Vec<NodeId> = doc.children(doc.root()).collect();
+    while let Some(id) = stack.pop() {
+        if !doc.node(id).is_element() {
+            continue;
+        }
+        reach[id.index()] = true;
+        if styles.get(id).is_some_and(|s| s.display != Display::None) {
+            element_children(doc, id, &mut stack);
+        }
+    }
+    let mut dropped = false;
+    for i in 0..styles.len() {
+        let id = NodeId::from_index(i);
+        if styles.get(id).is_some() && !reach.get(i).copied().unwrap_or(false) {
+            styles.remove(id);
+            dropped = true;
+        }
+    }
+    store.retain(|id, _| reach.get(id.index()).copied().unwrap_or(false));
+    dropped
+}
+
+struct Traversal<'a> {
+    ctx: Ctx<'a>,
+    marks: Option<Vec<u8>>,
+    incremental: bool,
+    aux: Vec<Option<Aux>>,
+    /// [`DocCache::aux`], updated for every recomputed element.
+    store: HashMap<NodeId, (u64, Aux)>,
+    /// [`DocCache::aux_deps`], updated for every recomputed element.
+    aux_deps: Vec<u64>,
+    /// [`customs_fingerprint`] by map address (the maps outlive the pass).
+    fingerprints: HashMap<usize, u64>,
+    /// Some element became `display: none` (its descendants lose their
+    /// styles).
+    hidden: bool,
+    damage: StyleDamage,
+}
+
+/// Computed value of custom property `name` on `element`: the map of the
+/// nearest flat-tree ancestor-or-self that has its own custom properties.
+pub(crate) fn custom_property(
+    doc: &Document,
+    styles: &StyleMap,
+    element: NodeId,
+    name: &str,
+) -> Option<String> {
+    let cache = styles.engine_data_ref()?.downcast_ref::<DocCache>()?;
+    let mut id = Some(element);
+    while let Some(e) = id {
+        if let Some((_, aux)) = cache.aux.get(&e) {
+            return aux.customs.get(name).map(|v| v.trim().to_owned());
+        }
+        id = parent_element(doc, e);
+    }
+    None
+}
+
+/// The flat-tree parent element of `id` (its parent for inheritance).
+fn parent_element(doc: &Document, id: NodeId) -> Option<NodeId> {
+    doc.flat_parent(id).filter(|&p| doc.node(p).is_element())
+}
+
+impl<'a> Traversal<'a> {
+    /// [`Mode::Probe`]: style `target` and its unstyled flat-tree ancestors
+    /// (below the nearest styled one) top-down, without storing anything.
+    fn probe(&mut self, styles: &StyleMap, target: NodeId) -> Option<Arc<ComputedStyle>> {
+        let doc = self.ctx.doc;
+        let mut chain = vec![target];
+        let mut top = parent_element(doc, target);
+        while let Some(p) = top
+            && styles.get(p).is_none()
+        {
+            chain.push(p);
+            top = parent_element(doc, p);
+        }
+        let top = top?;
+        let mut visited = false;
+        let mut a = Some(top);
+        while let Some(x) = a {
+            if doc.element(x).is_some_and(is_visited_link) {
+                visited = true;
+                break;
+            }
+            a = parent_element(doc, x);
+        }
+        let mut parent = styles.get(top).cloned();
+        let mut paux = self.aux_of(top);
+        for &id in chain.iter().rev() {
+            let el = doc.element(id)?;
+            visited |= is_visited_link(el);
+            let tree = doc.containing_shadow_root(id);
+            let (style, aux) =
+                self.ctx
+                    .style_element(id, styles, el, tree, parent.as_ref(), &paux, visited);
+            parent = Some(style);
+            paux = aux;
+        }
+        parent
+    }
+
+    fn bump(&mut self, d: StyleDamage) {
+        self.damage = self.damage.max(d);
+    }
+
+    fn aux_dep(&self, id: NodeId) -> bool {
+        let i = id.index();
+        self.aux_deps
+            .get(i / 64)
+            .is_some_and(|w| w & (1 << (i % 64)) != 0)
+    }
+
+    fn set_aux_dep(&mut self, id: NodeId, on: bool) {
+        let i = id.index();
+        if i / 64 >= self.aux_deps.len() {
+            if !on {
+                return;
+            }
+            self.aux_deps.resize(i / 64 + 1, 0);
+        }
+        let w = &mut self.aux_deps[i / 64];
+        if on {
+            *w |= 1 << (i % 64);
+        } else {
+            *w &= !(1 << (i % 64));
+        }
+    }
+
+    fn run(&mut self, styles: &mut StyleMap, force_all: bool) {
+        let doc = self.ctx.doc;
+        let motion = self.ctx.motion;
+        // Elements with a marked descendant: the only clean subtrees the
+        // walk must enter (unless what they inherit changed).
+        let mut dirty_below = vec![false; if self.marks.is_some() { doc.len() } else { 0 }];
+        if let Some(marks) = &self.marks {
+            for (i, _) in marks.iter().enumerate().filter(|(_, m)| **m != 0) {
+                let mut a = parent_element(doc, NodeId::from_index(i));
+                while let Some(p) = a {
+                    if std::mem::replace(&mut dirty_below[p.index()], true) {
+                        break;
+                    }
+                    a = parent_element(doc, p);
+                }
+            }
+        }
+        let mut stack: Vec<Frame> = doc
+            .children(doc.root())
+            .map(|id| Frame {
+                id,
+                parent: None,
+                tree: None,
+                parent_changed: false,
+                parent_aux_changed: false,
+                force: force_all,
+                visited: false,
+            })
+            .collect();
+        stack.reverse();
+        let mut children = Vec::new();
+        // The walk's current flat-tree path: each element with the ancestor
+        // filter of its children (a superset of their DOM ancestors').
+        let mut path: Vec<(NodeId, AncestorFilter)> = Vec::new();
+        while let Some(f) = stack.pop() {
+            let id = f.id;
+            let Some(el) = doc.element(id) else { continue };
+            let parent = f.parent;
+            let mark = self.marks.as_ref().map_or(0, |m| m[id.index()]);
+            let old = styles.get(id).cloned();
+            let visited = f.visited || is_visited_link(el);
+            // Children of an element whose custom properties / grid line
+            // names changed depend on them only through `var()`, named grid
+            // lines or their own custom properties.
+            let aux_dep =
+                f.parent_aux_changed && (self.aux_dep(id) || self.store.contains_key(&id));
+            let need = f.force || f.parent_changed || aux_dep || mark != 0 || old.is_none();
+            if !need
+                && !f.parent_aux_changed
+                && !dirty_below.get(id.index()).copied().unwrap_or(true)
+            {
+                // Nothing below can change.
+                continue;
+            }
+            while path.last().is_some_and(|&(n, _)| Some(n) != parent) {
+                path.pop();
+            }
+            let filter = match (parent, path.last()) {
+                (None, _) => AncestorFilter::EMPTY,
+                (Some(_), Some(&(_, filter))) => filter,
+                (Some(_), None) => AncestorFilter::of(doc, id, self.ctx.quirks),
+            };
+            self.ctx.ancestors.set(Some((id, filter)));
+            let mut changed = false;
+            // Skipped: same aux as the parent, so what children see changed
+            // with it.
+            let mut aux_changed = f.parent_aux_changed;
+            let mut child_force = f.force || mark & D_SUBTREE != 0;
+            let style = if need {
+                let paux = match parent {
+                    Some(p) => self.aux_of(p),
+                    None => self.ctx.empty.clone(),
+                };
+                let parent_style = parent.and_then(|p| styles.get(p).cloned());
+                self.ctx.aux_dep.set(false);
+                let (new, aux) = self.ctx.style_element(
+                    id,
+                    styles,
+                    el,
+                    f.tree,
+                    parent_style.as_ref(),
+                    &paux,
+                    visited,
+                );
+                if parent.is_none() && doc.node(id).parent() == Some(NodeId::ROOT) {
+                    if self.incremental && old.as_ref().map(|o| o.font_size) != Some(new.font_size)
+                    {
+                        // `rem` changed: everything may depend on it.
+                        child_force = true;
+                    }
+                    self.ctx.root_font.set(new.font_size);
+                    let lh = self.ctx.line_height_of(&new);
+                    if self.incremental
+                        && old.as_ref().map(|o| self.ctx.line_height_of(o)) != Some(lh)
+                    {
+                        // `rlh` changed: descendants may depend on it.
+                        child_force = true;
+                    }
+                    self.ctx.root_line_height.set(lh);
+                }
+                aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux_changed);
+                let style = match old {
+                    Some(o) if Arc::ptr_eq(&o, &new) || *o == *new => o,
+                    Some(o) => {
+                        motion_starts(id, Some(&o), &new, styles, &mut motion.borrow_mut());
+                        self.bump(classify(&o, &new));
+                        self.hidden |= new.display == Display::None && o.display != Display::None;
+                        styles.set(id, new.clone());
+                        // A change to non-inherited properties alone
+                        // (opacity/transform/`top`/colors) is not visible to
+                        // the children: they inherit nothing new.
+                        changed = inherited_changed(&o, &new);
+                        new
+                    }
+                    None => {
+                        if self.incremental {
+                            self.bump(StyleDamage::Relayout);
+                        }
+                        motion_starts(id, None, &new, styles, &mut motion.borrow_mut());
+                        styles.set(id, new.clone());
+                        changed = true;
+                        new
+                    }
+                };
+                self.update_pseudo(id, el, f.tree, &style, &aux, styles);
+                let dep = self.ctx.aux_dep.get();
+                self.set_aux_dep(id, dep);
+                self.aux[id.index()] = Some(aux);
+                style
+            } else {
+                old.expect("checked above")
+            };
+            if style.display != Display::None {
+                children.clear();
+                element_children(doc, id, &mut children);
+                if !children.is_empty() {
+                    let mut below = filter;
+                    below.add_element(el, self.ctx.quirks);
+                    path.push((id, below));
+                }
+                stack.extend(children.iter().rev().map(|&c| {
+                    let dom_parent = doc.node(c).parent();
+                    let tree = if dom_parent == Some(id) {
+                        f.tree
+                    } else if dom_parent.is_some_and(|p| doc.is_shadow_root(p)) {
+                        dom_parent
+                    } else {
+                        // Assigned to a slot: in its host's tree.
+                        doc.containing_shadow_root(c)
+                    };
+                    Frame {
+                        id: c,
+                        parent: Some(id),
+                        tree,
+                        parent_changed: changed,
+                        parent_aux_changed: aux_changed,
+                        force: child_force,
+                        visited,
+                    }
+                }));
+            }
+        }
+    }
+
+    /// Record `id`'s recomputed aux data (its parent's is `paux`) in the
+    /// store; returns whether its children see different data than before.
+    fn record_aux(&mut self, id: NodeId, paux: &Aux, aux: &Aux, parent_aux_changed: bool) -> bool {
+        let own = !Arc::ptr_eq(&aux.customs, &paux.customs) || aux.grid.is_some();
+        let new = own.then(|| {
+            let customs = *self
+                .fingerprints
+                .entry(ptr(&aux.customs))
+                .or_insert_with(|| customs_fingerprint(&aux.customs));
+            aux_fingerprint(customs, aux.grid.as_deref())
+        });
+        let old = match new {
+            Some(fp) => self.store.insert(id, (fp, aux.clone())),
+            None => self.store.remove(&id),
+        };
+        match (old.map(|(fp, _)| fp), new) {
+            (Some(o), Some(n)) => o != n,
+            // Both times the parent's custom properties and no grid names.
+            (None, None) => parent_aux_changed,
+            _ => true,
+        }
+    }
+
+    /// Aux data of `id` when this pass did not style it: its own from the
+    /// store, else its parent's custom properties and no grid names.
+    fn aux_of(&mut self, id: NodeId) -> Aux {
+        if let Some(a) = &self.aux[id.index()] {
+            return a.clone();
+        }
+        if self.store.is_empty() {
+            return self.ctx.empty.clone();
+        }
+        let aux = match self.store.get(&id) {
+            Some((_, a)) => a.clone(),
+            None => Aux {
+                customs: match parent_element(self.ctx.doc, id) {
+                    Some(p) => self.aux_of(p).customs,
+                    None => self.ctx.empty.customs.clone(),
+                },
+                grid: None,
+            },
+        };
+        self.aux[id.index()] = Some(aux.clone());
+        aux
+    }
+
+    fn update_pseudo(
+        &mut self,
+        id: NodeId,
+        el: &'a ElementData,
+        tree: Option<NodeId>,
+        style: &Arc<ComputedStyle>,
+        aux: &Aux,
+        styles: &mut StyleMap,
+    ) {
+        let has_rules = self.ctx.has_pseudo_rules;
+        if !has_rules && !styles.has_pseudo_styles() {
+            return;
+        }
+        let new: Vec<(PseudoElement, Arc<ComputedStyle>)> =
+            if has_rules && style.display != Display::None {
+                self.ctx.pseudo_styles(id, styles, el, tree, style, aux)
+            } else {
+                Vec::new()
+            };
+        let old: Vec<(PseudoElement, Arc<ComputedStyle>)> = if styles.has_pseudo_styles() {
+            PSEUDOS
+                .iter()
+                .filter_map(|&k| styles.pseudo(id, k).map(|s| (k, s.clone())))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let same = old.len() == new.len()
+            && old
+                .iter()
+                .zip(&new)
+                .all(|((k1, a), (k2, b))| k1 == k2 && (Arc::ptr_eq(a, b) || **a == **b));
+        if same {
+            return;
+        }
+        if self.incremental {
+            let d = if old.len() != new.len() || old.iter().zip(&new).any(|((a, _), (b, _))| a != b)
+            {
+                StyleDamage::Relayout
+            } else {
+                old.iter()
+                    .zip(&new)
+                    .map(|((_, a), (_, b))| classify(a, b))
+                    .max()
+                    .unwrap_or(StyleDamage::None)
+            };
+            self.bump(d);
+        }
+        if !old.is_empty() {
+            styles.remove_pseudo(id);
+        }
+        for (k, s) in new {
+            styles.set_pseudo(id, k, s);
+        }
+    }
+}
+
+/// Whether a child's computed style can differ because `old` and `new`
+/// (its parent's styles) differ: some inherited property changed, or one of
+/// the parent's properties that feeds a child's computation
+/// (`display` blockifies floats, text decorations pass down to children
+/// that inherit them) changed. `false` keeps the children's styles: a
+/// repaint-only change (opacity, transform, `top`, colors) stops here.
+fn inherited_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    if old == new {
+        return false;
+    }
+    // `new` with every non-inherited property (except the ones children
+    // read) taken from `old`: unequal only when an inherited one differs.
+    let mut t = new.clone();
+    for &p in ALL_PROPS {
+        if p.inherited()
+            || matches!(
+                p,
+                Prop::Display | Prop::TextDecorationLine | Prop::TextDecorationColor
+            )
+        {
+            continue;
+        }
+        copy_prop(p, &mut t, old);
+    }
+    t != *old
+}
+
+/// Record the animations and transitions that start when `id`'s style
+/// goes from `old` to `new`: animations not running before, and
+/// transitions of listed properties whose value changed (none when the
+/// element is or was `display: none`).
+fn motion_starts(
+    id: NodeId,
+    old: Option<&ComputedStyle>,
+    new: &ComputedStyle,
+    styles: &mut StyleMap,
+    motion: &mut Motion,
+) {
+    if new.display == Display::None {
+        motion.cancel(id);
+        return;
+    }
+    match &new.animations {
+        Some(runs) => {
+            let before = old.and_then(|o| o.animations.as_deref()).unwrap_or(&[]);
+            for run in runs.iter() {
+                if !before.iter().any(|b| b.name == run.name) {
+                    styles.push_motion(MotionStart {
+                        node: id,
+                        name: run.name.clone(),
+                        transition: false,
+                        delay: run.delay,
+                        duration: run.duration,
+                        iterations: run.iterations,
+                    });
+                    motion.start_anim(id, run);
+                }
+            }
+            motion.retain_anims(id, |name| runs.iter().any(|r| &*r.name == name));
+        }
+        None => motion.retain_anims(id, |_| false),
+    }
+    let (Some(items), Some(old)) = (&new.transitions, old) else {
+        return;
+    };
+    if old.display == Display::None {
+        return;
+    }
+    for (name, changed) in TRANSITIONABLE {
+        if !changed(old, new) {
+            continue;
+        }
+        // The last item naming the property (or `all`) applies.
+        let item = items.iter().rev().find(|t| {
+            &*t.property == "all"
+                || &*t.property == *name
+                || name.strip_prefix(&*t.property).is_some_and(|rest| rest.starts_with('-'))
+                // The individual transform properties compose into `transform`.
+                || (*name == "transform" && matches!(&*t.property, "translate" | "scale" | "rotate"))
+        });
+        if let Some(t) = item {
+            let prop = MotionProp::from_name(name);
+            // The value a transition itself produced must not start
+            // another one: while it runs, or in the restyle after it ends,
+            // the change is the transition's, not a style change.
+            let running = prop.is_some_and(|p| motion.has_trans(id, p));
+            let just_finished = prop.is_some_and(|p| motion.take_finished(id, p));
+            if running || just_finished {
+                continue;
+            }
+            styles.push_motion(MotionStart {
+                node: id,
+                name: Arc::from(*name),
+                transition: true,
+                delay: t.delay,
+                duration: t.duration,
+                iterations: 1.0,
+            });
+            if let Some(prop) = prop
+                && let (Some(from), Some(to)) = (
+                    computed_motion_value(old, prop),
+                    computed_motion_value(new, prop),
+                )
+            {
+                motion.start_trans(id, prop, t.duration, t.delay, t.timing, from, to);
+            }
+        }
+    }
+}
+
+/// Item `i` of a comma-separated list, repeating as the spec requires;
+/// `default` when the property is unset.
+fn nth<'x>(list: Option<&'x [Box<str>]>, i: usize, default: &'x str) -> &'x str {
+    match list {
+        Some(l) if !l.is_empty() => &l[i % l.len()],
+        _ => default,
+    }
+}
+
+/// The interpolable property a keyframe longhand drives.
+fn motion_prop_for(prop: Prop) -> Option<MotionProp> {
+    Some(match prop {
+        Prop::Opacity => MotionProp::Opacity,
+        Prop::Transform => MotionProp::Transform,
+        Prop::Color => MotionProp::Color,
+        Prop::BackgroundColor => MotionProp::BackgroundColor,
+        Prop::BorderTopColor => MotionProp::BorderTopColor,
+        Prop::BorderRightColor => MotionProp::BorderRightColor,
+        Prop::BorderBottomColor => MotionProp::BorderBottomColor,
+        Prop::BorderLeftColor => MotionProp::BorderLeftColor,
+        Prop::Width => MotionProp::Width,
+        Prop::Height => MotionProp::Height,
+        Prop::MaxWidth => MotionProp::MaxWidth,
+        Prop::MaxHeight => MotionProp::MaxHeight,
+        Prop::Top => MotionProp::Top,
+        Prop::Right => MotionProp::Right,
+        Prop::Bottom => MotionProp::Bottom,
+        Prop::Left => MotionProp::Left,
+        Prop::MarginTop => MotionProp::MarginTop,
+        Prop::MarginRight => MotionProp::MarginRight,
+        Prop::MarginBottom => MotionProp::MarginBottom,
+        Prop::MarginLeft => MotionProp::MarginLeft,
+        Prop::PaddingTop => MotionProp::PaddingTop,
+        Prop::PaddingRight => MotionProp::PaddingRight,
+        Prop::PaddingBottom => MotionProp::PaddingBottom,
+        Prop::PaddingLeft => MotionProp::PaddingLeft,
+        _ => return None,
+    })
+}
+
+/// The computed value of `prop` in `style`, for transitions and implicit
+/// keyframes.
+fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<MotionValue> {
+    Some(match prop {
+        MotionProp::Opacity => MotionValue::Opacity(style.opacity),
+        MotionProp::Transform => MotionValue::Transform(transform_ops_from_style(style)),
+        MotionProp::Color => MotionValue::Color(style.color),
+        MotionProp::BackgroundColor => MotionValue::Color(style.background_color),
+        MotionProp::BorderColor => MotionValue::BorderColors([
+            style.border_color.top,
+            style.border_color.right,
+            style.border_color.bottom,
+            style.border_color.left,
+        ]),
+        MotionProp::BorderTopColor => MotionValue::Color(style.border_color.top),
+        MotionProp::BorderRightColor => MotionValue::Color(style.border_color.right),
+        MotionProp::BorderBottomColor => MotionValue::Color(style.border_color.bottom),
+        MotionProp::BorderLeftColor => MotionValue::Color(style.border_color.left),
+        MotionProp::Width => MotionValue::LengthAuto(style.width),
+        MotionProp::Height => MotionValue::LengthAuto(style.height),
+        MotionProp::Top => MotionValue::LengthAuto(style.inset.top),
+        MotionProp::Right => MotionValue::LengthAuto(style.inset.right),
+        MotionProp::Bottom => MotionValue::LengthAuto(style.inset.bottom),
+        MotionProp::Left => MotionValue::LengthAuto(style.inset.left),
+        MotionProp::MarginTop => MotionValue::LengthAuto(style.margin.top),
+        MotionProp::MarginRight => MotionValue::LengthAuto(style.margin.right),
+        MotionProp::MarginBottom => MotionValue::LengthAuto(style.margin.bottom),
+        MotionProp::MarginLeft => MotionValue::LengthAuto(style.margin.left),
+        MotionProp::PaddingTop => MotionValue::Length(style.padding.top),
+        MotionProp::PaddingRight => MotionValue::Length(style.padding.right),
+        MotionProp::PaddingBottom => MotionValue::Length(style.padding.bottom),
+        MotionProp::PaddingLeft => MotionValue::Length(style.padding.left),
+        MotionProp::MaxWidth => MotionValue::LengthAuto(style.max_width),
+        MotionProp::MaxHeight => MotionValue::LengthAuto(style.max_height),
+    })
+}
+
+/// A computed style's transform as an interpolable function list: the
+/// painted list when it rotates/skews, else the axis scale + translation.
+fn transform_ops_from_style(style: &ComputedStyle) -> Vec<MOp> {
+    if let Some(ops) = &style.transform_matrix {
+        return ops
+            .iter()
+            .map(|op| match op {
+                TransformOp::Translate(x, y) => {
+                    MOp::Translate(crate::motion::lp_to_lin(*x), crate::motion::lp_to_lin(*y))
+                }
+                TransformOp::Scale(a, d) => MOp::Scale(*a, *d),
+                TransformOp::Linear(m) => linear_op(*m),
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    if let Some(t) = &style.transform {
+        if t.scale_x != 1.0 || t.scale_y != 1.0 {
+            out.push(MOp::Scale(t.scale_x, t.scale_y));
+        }
+        if !lp_is_zero(t.translate_x) || !lp_is_zero(t.translate_y) {
+            // The axis transform's translation is already scaled; the
+            // function list keeps it before the scale.
+            let (sx, sy) = (t.scale_x, t.scale_y);
+            let x = if sx != 0.0 {
+                lp_scale(t.translate_x, 1.0 / sx)
+            } else {
+                t.translate_x
+            };
+            let y = if sy != 0.0 {
+                lp_scale(t.translate_y, 1.0 / sy)
+            } else {
+                t.translate_y
+            };
+            out.push(MOp::Translate(
+                crate::motion::lp_to_lin(x),
+                crate::motion::lp_to_lin(y),
+            ));
+        }
+    }
+    out
+}
+
+/// The linear part of a 2D rotation by `deg` (quarter turns exact, as
+/// Chrome serializes them).
+fn rotation_matrix(deg: f32) -> [f32; 4] {
+    let (sin, cos) = if deg % 90.0 == 0.0 {
+        match ((deg / 90.0) as i64).rem_euclid(4) {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            2 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        }
+    } else {
+        deg.to_radians().sin_cos()
+    };
+    [cos, sin, -sin, cos]
+}
+
+/// Classify a computed linear part as a pure rotation (kept as an angle,
+/// so interpolating `rotate(0)` → `rotate(360deg)` turns) or a general
+/// matrix.
+fn linear_op(m: [f32; 4]) -> MOp {
+    let [a, b, c, d] = m;
+    let rotation =
+        (a - d).abs() < 1e-5 && (b + c).abs() < 1e-5 && (a * a + b * b - 1.0).abs() < 1e-3;
+    if rotation {
+        MOp::Rotate(b.atan2(a).to_degrees())
+    } else {
+        MOp::Linear(m)
+    }
+}
+
+fn lp_is_zero(l: LengthPercentage) -> bool {
+    match l {
+        LengthPercentage::Px(v) => v == 0.0,
+        LengthPercentage::Percent(p) => p == 0.0,
+        LengthPercentage::Calc(c) => c.px == 0.0 && c.percent == 0.0,
+    }
+}
+
+fn lp_scale(l: LengthPercentage, k: f32) -> LengthPercentage {
+    match l {
+        LengthPercentage::Px(v) => LengthPercentage::Px(v * k),
+        LengthPercentage::Percent(p) => LengthPercentage::Percent(p * k),
+        LengthPercentage::Calc(c) => LengthPercentage::Calc(CalcLength {
+            px: c.px * k,
+            percent: c.percent * k,
+            min_px: c.min_px,
+            max_px: c.max_px,
+        }),
+    }
+}
+
+/// Whether any CSS animation/transition runs in this document's styles.
+pub(crate) fn motion_active(styles: &StyleMap) -> bool {
+    styles
+        .engine_data_ref()
+        .and_then(|d| d.downcast_ref::<DocCache>())
+        .is_some_and(|c| c.motion.active())
+}
+
+/// Animatable longhands whose change starts a transition, with their
+/// change test (shorthand items such as `margin` match by prefix).
+type Changed = fn(&ComputedStyle, &ComputedStyle) -> bool;
+const TRANSITIONABLE: &[(&str, Changed)] = &[
+    ("opacity", |a, b| a.opacity != b.opacity),
+    ("transform", |a, b| {
+        a.transform != b.transform || a.transform_matrix != b.transform_matrix
+    }),
+    ("color", |a, b| a.color != b.color),
+    ("background-color", |a, b| {
+        a.background_color != b.background_color
+    }),
+    ("visibility", |a, b| a.visibility != b.visibility),
+    ("width", |a, b| a.width != b.width),
+    ("height", |a, b| a.height != b.height),
+    ("max-height", |a, b| a.max_height != b.max_height),
+    ("max-width", |a, b| a.max_width != b.max_width),
+    ("top", |a, b| a.inset.top != b.inset.top),
+    ("right", |a, b| a.inset.right != b.inset.right),
+    ("bottom", |a, b| a.inset.bottom != b.inset.bottom),
+    ("left", |a, b| a.inset.left != b.inset.left),
+    ("margin-top", |a, b| a.margin.top != b.margin.top),
+    ("margin-right", |a, b| a.margin.right != b.margin.right),
+    ("margin-bottom", |a, b| a.margin.bottom != b.margin.bottom),
+    ("margin-left", |a, b| a.margin.left != b.margin.left),
+    ("padding-top", |a, b| a.padding.top != b.padding.top),
+    ("padding-right", |a, b| a.padding.right != b.padding.right),
+    ("padding-bottom", |a, b| {
+        a.padding.bottom != b.padding.bottom
+    }),
+    ("padding-left", |a, b| a.padding.left != b.padding.left),
+    ("border-color", |a, b| a.border_color != b.border_color),
+    ("border-top-color", |a, b| {
+        a.border_color.top != b.border_color.top
+    }),
+    ("border-right-color", |a, b| {
+        a.border_color.right != b.border_color.right
+    }),
+    ("border-bottom-color", |a, b| {
+        a.border_color.bottom != b.border_color.bottom
+    }),
+    ("border-left-color", |a, b| {
+        a.border_color.left != b.border_color.left
+    }),
+    ("box-shadow", |a, b| a.box_shadow != b.box_shadow),
+    ("filter", |a, b| a.filter != b.filter),
+    ("font-size", |a, b| a.font_size != b.font_size),
+    ("fill", |a, b| a.fill != b.fill),
+    ("stroke", |a, b| a.stroke != b.stroke),
+    ("stroke-width", |a, b| a.stroke_width != b.stroke_width),
+];
+
+/// Damage between two computed styles of one element.
+pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage {
+    if old == new {
+        return StyleDamage::None;
+    }
+    // Copy the paint-only properties over; if what remains is equal, only
+    // painting changed.
+    let mut t = new.clone();
+    t.color = old.color;
+    t.background_color = old.background_color;
+    t.background_image.clone_from(&old.background_image);
+    t.background_layers.clone_from(&old.background_layers);
+    t.background_geometry.clone_from(&old.background_geometry);
+    t.background_gradients.clone_from(&old.background_gradients);
+    t.box_shadow.clone_from(&old.box_shadow);
+    t.container_name.clone_from(&old.container_name);
+    t.mask_image.clone_from(&old.mask_image);
+    t.mask_geometry.clone_from(&old.mask_geometry);
+    t.border_color = old.border_color;
+    t.border_style = old.border_style;
+    t.visibility = old.visibility;
+    t.opacity = old.opacity;
+    t.cursor = old.cursor;
+    t.pointer_events = old.pointer_events;
+    t.user_select = old.user_select;
+    t.text_decoration_color = old.text_decoration_color;
+    t.color_scheme = old.color_scheme;
+    t.accent_color = old.accent_color;
+    t.caret_color = old.caret_color;
+    t.text_fill_color = old.text_fill_color;
+    t.text_shadow.clone_from(&old.text_shadow);
+    t.background_clip = old.background_clip;
+    t.filter.clone_from(&old.filter);
+    t.backdrop_filter.clone_from(&old.backdrop_filter);
+    t.clip_path.clone_from(&old.clip_path);
+    t.clip = old.clip;
+    t.mix_blend_mode = old.mix_blend_mode;
+    t.transform_flipped = old.transform_flipped;
+    t.transform_matrix.clone_from(&old.transform_matrix);
+    t.backface_hidden = old.backface_hidden;
+    t.isolate = old.isolate;
+    t.animations.clone_from(&old.animations);
+    t.transitions.clone_from(&old.transitions);
+    t.outline_width = old.outline_width;
+    t.outline_style = old.outline_style;
+    t.outline_color = old.outline_color;
+    t.outline_offset = old.outline_offset;
+    t.native_frame = old.native_frame;
+    if t == *old {
+        StyleDamage::Repaint
+    } else {
+        StyleDamage::Relayout
+    }
 }
 
 struct Ctx<'a> {
     doc: &'a Document,
     rules: &'a [RuleRef<'a>],
-    index: &'a Index<'a>,
+    /// The document's rule index (UA, user and author sheets).
+    index: &'a RuleIndex,
+    /// Shadow-tree sheet groups, their rules' offsets in `rules`, and each
+    /// shadow root's group.
+    groups: &'a [ScopeGroup],
+    offsets: &'a [u32],
+    scopes: &'a HashMap<NodeId, usize>,
+    /// Some index has pseudo-element selectors.
+    has_pseudo_rules: bool,
     mctx: &'a MatchCtx<'a>,
+    vctx: &'a MatchCtx<'a>,
     base: &'a Url,
     media: &'a MediaContext,
+    text: &'a dyn TextSystem,
     quirks: bool,
-    root_font: f32,
-    cache: HashMap<ShareKey<'a>, (Arc<ComputedStyle>, Arc<CustomMap>)>,
-    matched_buf: Vec<(u32, u32)>,
-    empty_customs: Arc<CustomMap>,
+    has_link_deps: bool,
+    root_font: Cell<f32>,
+    /// Used `line-height` of the root element in px (for `rlh`).
+    root_line_height: Cell<f32>,
+    cache: HashMap<ShareKey<'a>, (Arc<ComputedStyle>, Aux)>,
+    pseudo_cache: HashMap<PseudoKey, Option<Arc<ComputedStyle>>>,
+    metrics: RefCell<HashMap<MetricsKey, (f32, f32, f32)>>,
+    /// A computed value used font metrics (`ex`/`ch`, `lh` of a `normal`
+    /// line height): see [`StyleMap::set_uses_font_metrics`].
+    uses_metrics: Cell<bool>,
+    /// Set by [`Ctx::style_element`]/[`Ctx::pseudo_styles`] when a used
+    /// declaration depends on the inherited [`Aux`].
+    aux_dep: Cell<bool>,
+    /// Container sizes from the layout pass, for `@container` queries.
+    container_sizes: &'a HashMap<NodeId, ContainerSize>,
+    /// A matched rule carries `@container` queries (see
+    /// [`StyleMap::set_has_container_queries`]).
+    has_cq: Cell<bool>,
+    /// The [`AncestorFilter`] of the element being styled, kept by the
+    /// top-down walk (else computed per element).
+    ancestors: Cell<Option<(NodeId, AncestorFilter)>>,
+    /// `@keyframes` rules by name (settled CSS animations).
+    keyframes: &'a HashMap<&'a str, &'a crate::keyframes::Keyframes>,
+    /// Registered (`@property`) custom properties that do not inherit, with
+    /// their initial values: every element starts from these.
+    reset_customs: &'a [(Arc<str>, Option<Arc<str>>)],
+    /// Registered custom properties with a typed syntax (`<length>` …):
+    /// their values compute per element ([`Ctx::compute_registered`]).
+    typed_customs: &'a [&'a crate::sheet::PropertyRule],
+    /// Running animations and transitions (`crate::motion`).
+    motion: &'a RefCell<Motion>,
+    empty: Aux,
 }
 
 impl<'a> Ctx<'a> {
-    fn style_element(
-        &mut self,
+    /// Every selector of an applicable rule that matches `id` (`pseudos`:
+    /// those styling a pseudo-element, else those without), as `f(rule,
+    /// selector, key)`. `key` is the specificity with the tree context in
+    /// its top bits, so contexts sort first: 0 = rules of the inner tree
+    /// (`:host`, `::slotted()`), 1 = the element's own tree, 2 = an outer
+    /// tree's `::part()` (normal declarations of outer contexts win).
+    /// Author rules of the document reach shadow trees only via
+    /// `::part()`; UA rules apply everywhere.
+    ///
+    /// Whether every `@container` query of `rule` holds for element `id`:
+    /// each query looks at the nearest ancestor with a non-`Normal`
+    /// `container-type` (skipping containers whose `container-name` does
+    /// not match when the query is named), whose size comes from
+    /// [`StyleInput::container_sizes`]; a missing size or no query
+    /// container fails it. Also records that container queries are used.
+    fn container_ok(&self, styles: &StyleMap, id: NodeId, rule: &StyleRule) -> bool {
+        if rule.container.is_empty() {
+            return true;
+        }
+        self.has_cq.set(true);
+        for q in &rule.container {
+            let mut found = None;
+            for a in self.doc.ancestors(id) {
+                let Some(st) = styles.get(a) else { continue };
+                if st.container_type == ContainerType::Normal {
+                    continue;
+                }
+                if let Some(name) = &q.name
+                    && !st.container_name.iter().any(|n| n == name)
+                {
+                    continue;
+                }
+                found = Some(a);
+                break;
+            }
+            let Some(size) = found.and_then(|a| self.container_sizes.get(&a)) else {
+                return false;
+            };
+            if !q.matches(*size, self.media, self.root_font.get()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reference px sizes for container query length units (`cqw`/`cqi`
+    /// and `cqh`/`cqb`) of element `id`: the nearest ancestor query
+    /// container eligible for each axis, from its measured content box, or
+    /// the viewport when no eligible container exists. `None` when layout
+    /// has measured no containers at all (then every `cq` unit uses the
+    /// viewport and no per-element walk is needed).
+    fn cq_ref(&self, styles: &StyleMap, id: NodeId) -> Option<(f32, f32)> {
+        if self.container_sizes.is_empty() {
+            return None;
+        }
+        let vp = self.media.viewport;
+        let (mut w, mut h) = (None, None);
+        for a in self.doc.ancestors(id) {
+            let Some(st) = styles.get(a) else { continue };
+            match st.container_type {
+                // `size` answers both axes.
+                ContainerType::Size => {
+                    if w.is_none() {
+                        w = Some(self.container_sizes.get(&a).map_or(vp.width, |s| s.width));
+                    }
+                    if h.is_none() {
+                        h = Some(self.container_sizes.get(&a).map_or(vp.height, |s| s.height));
+                    }
+                }
+                // `inline-size` answers only the inline axis.
+                ContainerType::InlineSize => {
+                    if w.is_none() {
+                        w = Some(self.container_sizes.get(&a).map_or(vp.width, |s| s.width));
+                    }
+                }
+                ContainerType::Normal => {}
+            }
+            if w.is_some() && h.is_some() {
+                break;
+            }
+        }
+        Some((w.unwrap_or(vp.width), h.unwrap_or(vp.height)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn for_matches(
+        &self,
+        mctx: &MatchCtx<'_>,
+        styles: &StyleMap,
         id: NodeId,
-        el: &'a ElementData,
-        parent: Option<&Arc<ComputedStyle>>,
-        parent_customs: Option<&Arc<CustomMap>>,
-    ) -> (Arc<ComputedStyle>, Arc<CustomMap>) {
-        // Selector matching.
-        let mut buf = std::mem::take(&mut self.matched_buf);
-        buf.clear();
+        el: &ElementData,
+        tree: Option<NodeId>,
+        pseudos: bool,
+        mut f: impl FnMut(u32, &'a Selector, u32),
+    ) {
+        const INNER: u32 = 0;
+        const OWN: u32 = 1 << 30;
+        const OUTER: u32 = 2 << 30;
         let rules = self.rules;
-        let mctx = self.mctx;
-        self.index.for_candidates(el, self.quirks, |e| {
-            let sel = &rules[e.rule as usize].rule.selectors[e.sel as usize];
-            if mctx.matches(sel, id) {
-                buf.push((e.rule, sel.specificity));
+        let sel_of =
+            |r: u32, s: u32| -> &'a Selector { &rules[r as usize].rule.selectors[s as usize] };
+        let doc_ix = if pseudos {
+            &self.index.pseudos
+        } else {
+            &self.index.elements
+        };
+        let ancestors = match self.ancestors.get() {
+            Some((n, filter)) if n == id => filter,
+            _ => AncestorFilter::of(self.doc, id, self.quirks),
+        };
+        doc_ix.for_candidates(el, self.quirks, &ancestors, |e| {
+            if tree.is_some() && rules[e.rule as usize].origin == AUTHOR {
+                return;
+            }
+            let sel = sel_of(e.rule, e.sel);
+            if mctx.matches(sel, id) && self.container_ok(styles, id, rules[e.rule as usize].rule) {
+                f(e.rule, sel, sel.specificity | OWN);
             }
         });
-        // One entry per rule (highest matching specificity), in cascade order.
-        buf.sort_unstable_by_key(|&(r, s)| (r, std::cmp::Reverse(s)));
-        buf.dedup_by_key(|e| e.0);
-        buf.sort_unstable_by_key(|&(r, s)| (rules[r as usize].origin, s, r));
-
-        let inline = el.attr("style").filter(|s| !s.trim().is_empty());
-        let hints = presentational_hints(self.doc, id, el, self.base);
-
-        let parent_customs = parent_customs.unwrap_or(&self.empty_customs).clone();
-        let key = hints.is_none().then(|| ShareKey {
-            parent: parent.map_or(0, |p| Arc::as_ptr(p) as usize),
-            parent_customs: Arc::as_ptr(&parent_customs) as usize,
-            rules: buf.clone(),
-            inline,
-        });
-        if let Some(k) = &key
-            && let Some(hit) = self.cache.get(k)
-        {
-            self.matched_buf = buf;
-            return hit.clone();
+        if self.scopes.is_empty() {
+            return;
         }
+        let doc = self.doc;
+        let group = |root: NodeId| {
+            self.scopes
+                .get(&root)
+                .map(|&g| (&self.groups[g].index, self.offsets[g]))
+        };
+        let kind = |sel: &Selector| sel.pseudo.is_some() == pseudos;
+        let prev = mctx.shadow.get();
+        // The element's own shadow tree.
+        if let Some(root) = tree
+            && let Some((ix, off)) = group(root)
+            && let Some(host) = doc.shadow_host(root)
+        {
+            mctx.shadow.set(Some((root, host)));
+            let list = if pseudos { &ix.pseudos } else { &ix.elements };
+            list.for_candidates(el, self.quirks, &ancestors, |e| {
+                let sel = sel_of(off + e.rule, e.sel);
+                if mctx.matches(sel, id)
+                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                {
+                    f(off + e.rule, sel, sel.specificity | OWN);
+                }
+            });
+        }
+        // `:host` rules of its own shadow root.
+        if let Some(root) = doc.shadow_root(id)
+            && let Some((ix, off)) = group(root)
+        {
+            mctx.shadow.set(Some((root, id)));
+            for e in &ix.hosts {
+                let sel = sel_of(off + e.rule, e.sel);
+                if kind(sel)
+                    && mctx.matches(sel, id)
+                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                {
+                    f(off + e.rule, sel, sel.specificity | INNER);
+                }
+            }
+        }
+        // `::slotted()` rules of the shadow tree it is assigned into: the
+        // root containing the assigned slot (its nearest slot, so
+        // re-projected content uses the tree that slots it directly).
+        if let Some(slot) = doc.assigned_slot(id)
+            && let Some(root) = doc.containing_shadow_root(slot)
+            && let Some(host) = doc.shadow_host(root)
+            && let Some((ix, off)) = group(root)
+            && !ix.slotted.is_empty()
+        {
+            mctx.shadow.set(Some((root, host)));
+            for e in &ix.slotted {
+                let sel = sel_of(off + e.rule, e.sel);
+                if let Some(ShadowPseudo::Slotted(arg)) = sel.shadow.as_deref()
+                    && kind(sel)
+                    && mctx.matches(sel, slot)
+                    && mctx.unscoped(|| arg.iter().any(|a| mctx.matches(a, id)))
+                    && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                {
+                    f(off + e.rule, sel, sel.specificity | INNER);
+                }
+            }
+        }
+        // `::part()` rules of the tree around its host.
+        if let Some(root) = tree
+            && let Some(names) = el.attr("part")
+            && let Some(host) = doc.shadow_host(root)
+        {
+            let target = match doc.containing_shadow_root(host) {
+                Some(o) => group(o)
+                    .zip(doc.shadow_host(o))
+                    .map(|((ix, off), h)| (ix, off, Some((o, h)))),
+                None => Some((self.index, 0, None)),
+            };
+            if let Some((ix, off, scope)) = target {
+                mctx.shadow.set(scope);
+                for e in &ix.parts {
+                    let sel = sel_of(off + e.rule, e.sel);
+                    if let Some(ShadowPseudo::Part(want)) = sel.shadow.as_deref()
+                        && kind(sel)
+                        && want
+                            .iter()
+                            .all(|w| names.split_ascii_whitespace().any(|n| n == &**w))
+                        && mctx.matches(sel, host)
+                        && self.container_ok(styles, id, rules[(off + e.rule) as usize].rule)
+                    {
+                        f(off + e.rule, sel, sel.specificity | OUTER);
+                    }
+                }
+            }
+        }
+        mctx.shadow.set(prev);
+    }
 
-        let inline_block = inline.map(|s| parse_declaration_list(s, Some(self.base)));
-        let mut matched: Vec<Matched<'_>> = Vec::with_capacity(buf.len() + 2);
-        // Presentational hints: author level, specificity 0, before author rules.
+    /// Matching rules for `id` (no pseudo-element), one entry per rule
+    /// (highest matching specificity), in cascade order.
+    fn match_rules(
+        &self,
+        mctx: &MatchCtx<'_>,
+        styles: &StyleMap,
+        id: NodeId,
+        el: &ElementData,
+        tree: Option<NodeId>,
+    ) -> Vec<(u32, u32)> {
+        let mut buf = Vec::new();
+        self.for_matches(mctx, styles, id, el, tree, false, |r, _, s| {
+            buf.push((r, s))
+        });
+        sort_matches(&mut buf, self.rules);
+        buf
+    }
+
+    /// Declaration blocks in cascade order: rules, presentational hints
+    /// (author level, before author rules) and the inline style.
+    fn matched<'m>(
+        &self,
+        buf: &[(u32, u32)],
+        hints: Option<&'m DeclBlock>,
+        inline: Option<&'m DeclBlock>,
+    ) -> Vec<Matched<'m>>
+    where
+        'a: 'm,
+    {
+        let rules = self.rules;
+        let mut matched: Vec<Matched<'m>> = Vec::with_capacity(buf.len() + 2);
         let first_author = buf
             .iter()
             .position(|&(r, _)| rules[r as usize].origin == AUTHOR)
             .unwrap_or(buf.len());
-        for (i, &(r, _)) in buf.iter().enumerate() {
+        for (i, &(r, _s)) in buf.iter().enumerate() {
             if i == first_author
-                && let Some(h) = &hints
+                && let Some(h) = hints
             {
                 matched.push(Matched {
                     block: h,
                     origin: AUTHOR,
+                    rank: 0,
                 });
             }
             let rr = &rules[r as usize];
             matched.push(Matched {
                 block: &rr.rule.block,
                 origin: rr.origin,
+                rank: rr.rank,
             });
         }
         if first_author == buf.len()
-            && let Some(h) = &hints
+            && let Some(h) = hints
         {
             matched.push(Matched {
                 block: h,
                 origin: AUTHOR,
+                rank: 0,
             });
         }
-        if let Some(b) = &inline_block {
+        if let Some(b) = inline {
+            // The `style` attribute wins normal declarations by position;
+            // for `!important` it must also beat every layered important
+            // rule, so it sits last in the first (rank 1) layer group.
             matched.push(Matched {
                 block: b,
                 origin: AUTHOR,
+                rank: 1,
             });
         }
+        matched
+    }
 
-        let customs = compute_customs(&parent_customs, &matched);
+    #[allow(clippy::too_many_arguments)]
+    fn style_element(
+        &mut self,
+        id: NodeId,
+        styles: &StyleMap,
+        el: &'a ElementData,
+        tree: Option<NodeId>,
+        parent: Option<&Arc<ComputedStyle>>,
+        paux: &Aux,
+        visited: bool,
+    ) -> (Arc<ComputedStyle>, Aux) {
+        #[cfg(test)]
+        STYLED.with(|c| c.set(c.get() + 1));
+        let buf = self.match_rules(self.mctx, styles, id, el, tree);
+        let visited_buf = (visited && self.has_link_deps)
+            .then(|| self.match_rules(self.vctx, styles, id, el, tree))
+            .filter(|v| *v != buf);
+
+        let inline = el.attr("style").filter(|s| !s.trim().is_empty());
+        if inline.is_some()
+            || buf
+                .iter()
+                .chain(visited_buf.iter().flatten())
+                .any(|&(r, _)| self.rules[r as usize].rule.uses_aux)
+        {
+            self.aux_dep.set(true);
+        }
+        let hints = presentational_hints(self.doc, id, el, self.base);
+        let cq = self.cq_ref(styles, id);
+        let key = hints.is_none().then(|| ShareKey {
+            parent: parent.map_or(0, ptr),
+            parent_customs: ptr(&paux.customs),
+            parent_grid: paux.grid.as_ref().map_or(0, ptr),
+            rules: buf.clone(),
+            visited_rules: visited_buf.clone(),
+            inline,
+            cq: cq.map(|(w, h)| (w.to_bits(), h.to_bits())),
+        });
+        // An element whose style is animated depends on the node itself:
+        // it must neither reuse nor seed the shared-style cache.
+        let animated = self.motion.borrow().has(id);
+        if !animated
+            && let Some(k) = &key
+            && let Some(hit) = self.cache.get(k)
+        {
+            if hit.0.display == Display::Contents {
+                self.aux_dep.set(true);
+            }
+            return hit.clone();
+        }
+
+        let inline_block = inline.map(|s| parse_declaration_list(s, Some(self.base), self.quirks));
+        let matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
+        let customs = compute_customs(&paux.customs, &matched, self.reset_customs);
         let is_root = self.doc.node(id).parent() == Some(NodeId::ROOT);
         let parent_style: &ComputedStyle = parent.map_or(initial_style(), |p| p);
-        let style = Builder::new(parent_style, is_root, self, &customs).build(&matched);
+        let grid_parent = paux.grid.as_deref();
+        let (mut style, grid) = Builder::new(
+            parent_style,
+            is_root,
+            self,
+            &customs,
+            id,
+            el,
+            None,
+            grid_parent,
+            cq,
+        )
+        .build(&matched);
+        let mut customs = customs;
+        if !self.typed_customs.is_empty() {
+            self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq);
+        }
+        if let Some(vbuf) = &visited_buf {
+            let vmatched = self.matched(vbuf, hints.as_ref(), inline_block.as_ref());
+            let vcustoms = compute_customs(&paux.customs, &vmatched, self.reset_customs);
+            let (v, _) = Builder::new(
+                parent_style,
+                is_root,
+                self,
+                &vcustoms,
+                id,
+                el,
+                None,
+                grid_parent,
+                cq,
+            )
+            .build(&vmatched);
+            style.color = v.color;
+            style.background_color = v.background_color;
+            style.border_color = v.border_color;
+            style.text_decoration_color = v.text_decoration_color;
+        }
         let style = Arc::new(style);
-        let customs = if customs.is_empty() && parent_customs.is_empty() {
-            parent_customs
+        let customs = if customs.is_empty() && paux.customs.is_empty() {
+            paux.customs.clone()
         } else {
             customs
         };
-        self.matched_buf = buf;
-        if let Some(k) = key {
-            self.cache.insert(k, (style.clone(), customs.clone()));
+        // A `display: contents` element generates no grid container of its
+        // own: its children are items of the parent's grid and resolve
+        // `grid-area` names against it. It depends on the parent's names.
+        let grid = match grid {
+            Some(g) => Some(Arc::new(g)),
+            None if style.display == Display::Contents => {
+                self.aux_dep.set(true);
+                paux.grid.clone()
+            }
+            None => None,
+        };
+        let aux = Aux { customs, grid };
+        if !animated && let Some(k) = key {
+            self.cache.insert(k, (style.clone(), aux.clone()));
         }
-        (style, customs)
+        (style, aux)
     }
+
+    /// Pseudo-element styles of `id` that exist per the `StyleMap`
+    /// invariant.
+    #[allow(clippy::too_many_arguments)]
+    fn pseudo_styles(
+        &mut self,
+        id: NodeId,
+        styles: &StyleMap,
+        el: &'a ElementData,
+        tree: Option<NodeId>,
+        style: &Arc<ComputedStyle>,
+        aux: &Aux,
+    ) -> Vec<(PseudoElement, Arc<ComputedStyle>)> {
+        let rules = self.rules;
+        let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
+        self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
+            if let Some(p) = sel.pseudo {
+                found.push((p, r, s));
+            }
+        });
+        if found.is_empty() {
+            return Vec::new();
+        }
+        if found
+            .iter()
+            .any(|&(_, r, _)| rules[r as usize].rule.uses_aux)
+        {
+            self.aux_dep.set(true);
+        }
+        let cq = self.cq_ref(styles, id);
+        let mut out = Vec::new();
+        for which in PSEUDOS {
+            let mut buf: Vec<(u32, u32)> = found
+                .iter()
+                .filter(|(p, ..)| *p == which)
+                .map(|&(_, r, s)| (r, s))
+                .collect();
+            if buf.is_empty() {
+                continue;
+            }
+            let eligible = match which {
+                PseudoElement::Before | PseudoElement::After => {
+                    buf.iter().any(|&(r, _)| rules[r as usize].rule.has_content)
+                }
+                PseudoElement::Marker => style.display == Display::ListItem,
+                PseudoElement::FirstLine | PseudoElement::FirstLetter => matches!(
+                    style.display,
+                    Display::Block
+                        | Display::ListItem
+                        | Display::InlineBlock
+                        | Display::TableCell
+                        | Display::TableCaption
+                ),
+                PseudoElement::Placeholder => {
+                    is_text_control(el) && el.attr("placeholder").is_some_and(|p| !p.is_empty())
+                }
+                // Text controls and page text selections use author
+                // `::selection` styles.
+                PseudoElement::Selection => {
+                    buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
+                }
+                // Only top-layer elements have a backdrop.
+                PseudoElement::Backdrop => self.doc.element_state(id).intersects(
+                    ElementState::MODAL
+                        .union(ElementState::POPOVER_OPEN)
+                        .union(ElementState::FULLSCREEN),
+                ),
+                // Style sheets fold it into `scrollbar-width`.
+                PseudoElement::Scrollbar => false,
+                // Any `<input>` (independent of `type`, so changing it never
+                // restyles); computed only where author rules match, layout
+                // falls back to Chrome's look otherwise.
+                PseudoElement::CalendarPickerIndicator
+                | PseudoElement::DateTimeEdit
+                | PseudoElement::ColorSwatchWrapper
+                | PseudoElement::ColorSwatch => {
+                    el.namespace == Namespace::Html
+                        && el.is("input")
+                        && buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
+                }
+            };
+            if !eligible {
+                continue;
+            }
+            sort_matches(&mut buf, rules);
+            let key = PseudoKey {
+                element: ptr(style),
+                customs: ptr(&aux.customs),
+                which,
+                rules: buf.clone(),
+                cq: cq.map(|(w, h)| (w.to_bits(), h.to_bits())),
+            };
+            let s = match self.pseudo_cache.get(&key) {
+                Some(hit) => hit.clone(),
+                None => {
+                    let matched = self.matched(&buf, None, None);
+                    let customs = compute_customs(&aux.customs, &matched, self.reset_customs);
+                    let mut b = Builder::new(
+                        style,
+                        false,
+                        self,
+                        &customs,
+                        id,
+                        el,
+                        Some(which),
+                        aux.grid.as_deref(),
+                        cq,
+                    );
+                    b.build_only(&matched);
+                    let used_attr = b.used_attr.get();
+                    let (s, _) = b.finish();
+                    let keep = match which {
+                        PseudoElement::Before | PseudoElement::After => {
+                            matches!(s.content, Content::Items(_)) && s.display != Display::None
+                        }
+                        _ => true,
+                    };
+                    let s = keep.then(|| Arc::new(s));
+                    if !used_attr {
+                        self.pseudo_cache.insert(key, s.clone());
+                    }
+                    s
+                }
+            };
+            if let Some(s) = s {
+                out.push((which, s));
+            }
+        }
+        out
+    }
+
+    /// `(ex, ch, normal line height)` in px for the primary font of
+    /// `style`. The normal line height is the font's ascent + descent +
+    /// line gap, like Chrome's used line spacing for `line-height: normal`.
+    fn font_metrics(&self, style: &ComputedStyle) -> (f32, f32, f32) {
+        self.uses_metrics.set(true);
+        self.metrics_of(style)
+    }
+
+    /// [`Self::font_metrics`] without marking the styles as depending on
+    /// them (the root line height kept for `rlh`, which marks on use).
+    fn metrics_of(&self, style: &ComputedStyle) -> (f32, f32, f32) {
+        let key = MetricsKey {
+            families: ptr(&style.font_family),
+            size: style.font_size.to_bits(),
+            weight: style.font_weight.0,
+            style: style.font_style,
+        };
+        if let Some(&m) = self.metrics.borrow().get(&key) {
+            return m;
+        }
+        let desc = FontDescriptor::from_style(style);
+        let half = style.font_size * 0.5;
+        let metrics = self.text.font_metrics(&desc);
+        let ex = metrics.x_height;
+        let ch = self.text.shape("0", &desc).width;
+        let normal = metrics.ascent + metrics.descent + metrics.line_gap;
+        let m = (
+            if ex > 0.0 { ex } else { half },
+            if ch > 0.0 { ch } else { half },
+            if normal > 0.0 {
+                normal
+            } else {
+                style.font_size * 1.2
+            },
+        );
+        self.metrics.borrow_mut().insert(key, m);
+        m
+    }
+
+    /// Computed values of the typed registered custom properties set on
+    /// this element (`style` is its computed style): `<length>` →
+    /// absolute px, `<number>`/`<integer>` evaluated. A value that does not
+    /// match its syntax is invalid at computed-value time: the inherited
+    /// value (inheriting) or the initial value. Inherited entries (the
+    /// parent's `Arc`) are already computed.
+    fn compute_registered(
+        &self,
+        customs: &mut Arc<CustomMap>,
+        parent: &CustomMap,
+        style: &ComputedStyle,
+        is_root: bool,
+        cq: Option<(f32, f32)>,
+    ) {
+        let mut out: Vec<(&Arc<str>, Option<Arc<str>>)> = Vec::new();
+        for p in self.typed_customs {
+            let Some(v) = customs.get(&p.name) else {
+                continue;
+            };
+            if parent.get(&p.name).is_some_and(|pv| Arc::ptr_eq(pv, v)) {
+                continue;
+            }
+            let computed =
+                match compute_typed(v, p.syntax, |spec| self.len_ctx(style, is_root, cq, spec)) {
+                    Some(c) if *c == **v => continue,
+                    Some(c) => Some(Arc::from(c)),
+                    None if p.inherits => parent.get(&p.name).cloned(),
+                    None => p.initial.clone(),
+                };
+            out.push((&p.name, computed));
+        }
+        if out.is_empty() {
+            return;
+        }
+        let map = Arc::make_mut(customs);
+        for (name, v) in out {
+            match v {
+                Some(v) => map.insert(name.clone(), v),
+                None => map.remove(name),
+            };
+        }
+    }
+
+    /// Length context for an element's own values (`em` = its font size;
+    /// on the root, `rem` is its own font size too). Font metrics and line
+    /// heights are only looked up when `spec` uses them.
+    fn len_ctx(
+        &self,
+        style: &ComputedStyle,
+        is_root: bool,
+        cq: Option<(f32, f32)>,
+        spec: &LenSpec,
+    ) -> LenCtx {
+        let (ex, ch) = if spec.needs_metrics() {
+            let (ex, ch, _) = self.font_metrics(style);
+            (ex, ch)
+        } else {
+            (style.font_size * 0.5, style.font_size * 0.5)
+        };
+        let (vw, vh) = (self.media.viewport.width, self.media.viewport.height);
+        let (cqw, cqh) = if spec.uses_cq_units() {
+            self.has_cq.set(true);
+            cq.unwrap_or((vw, vh))
+        } else {
+            (vw, vh)
+        };
+        // `lh` is the element's computed line height (`normal` = font
+        // metrics); on the root, `rlh` is its own line height.
+        let (lh, rlh) = if spec.uses_lh_units() {
+            // `rlh` reads the root's line height, possibly font metrics.
+            self.uses_metrics.set(true);
+            let lh = self.used_line_height(style);
+            (
+                lh,
+                if is_root {
+                    lh
+                } else {
+                    self.root_line_height.get()
+                },
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        LenCtx {
+            em: style.font_size,
+            rem: if is_root {
+                style.font_size
+            } else {
+                self.root_font.get()
+            },
+            ex,
+            ch,
+            vw,
+            vh,
+            cqw,
+            cqh,
+            lh,
+            rlh,
+        }
+    }
+
+    /// Used `line-height` of `style` in px: its declared value, or the
+    /// font-metrics based normal one.
+    fn used_line_height(&self, style: &ComputedStyle) -> f32 {
+        match style.line_height {
+            LineHeight::Normal => self.font_metrics(style).2,
+            other => other.resolve(style.font_size),
+        }
+    }
+
+    /// [`Self::used_line_height`] without marking a font-metrics dependence.
+    fn line_height_of(&self, style: &ComputedStyle) -> f32 {
+        match style.line_height {
+            LineHeight::Normal => self.metrics_of(style).2,
+            other => other.resolve(style.font_size),
+        }
+    }
+}
+
+/// One entry per rule (highest matching specificity), in cascade order.
+fn sort_matches(buf: &mut Vec<(u32, u32)>, rules: &[RuleRef<'_>]) {
+    buf.sort_unstable_by_key(|&(r, s)| (r, std::cmp::Reverse(s)));
+    buf.dedup_by_key(|e| e.0);
+    // Layers in declaration order (a later layer beats an earlier one),
+    // then unlayered rules (rank 0), applied last so they win normal
+    // declarations; `!important` regroups by layer (see
+    // [`important_order`]).
+    buf.sort_unstable_by_key(|&(r, s)| {
+        let rank = rules[r as usize].rank;
+        (rules[r as usize].origin, rank == 0, rank, s, r)
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Custom properties and var() substitution
 // ---------------------------------------------------------------------------
 
-fn compute_customs(parent: &Arc<CustomMap>, matched: &[Matched<'_>]) -> Arc<CustomMap> {
-    // Cascade: normal declarations in order, then important ones.
+fn compute_customs(
+    parent: &Arc<CustomMap>,
+    matched: &[Matched<'_>],
+    reset: &[(Arc<str>, Option<Arc<str>>)],
+) -> Arc<CustomMap> {
+    // Cascade: normal declarations in order, then important ones in reverse
+    // (origin and layer order reversed, so UA/layer winners come last).
     let mut winners: Vec<&CustomDecl> = Vec::new();
-    for important in [false, true] {
-        for m in matched {
-            for d in m.block.customs.iter().filter(|d| d.important == important) {
+    for m in matched {
+        for d in m.block.customs.iter().filter(|d| !d.important) {
+            match winners.iter_mut().find(|w| w.name == d.name) {
+                Some(w) => *w = d,
+                None => winners.push(d),
+            }
+        }
+    }
+    // Important: reverse origin order, unlayered before layers (loses), the
+    // earliest-declared layer last (wins).
+    for origin in (0..=2u8).rev() {
+        for m in important_order(matched, origin) {
+            for d in m.block.customs.iter().filter(|d| d.important) {
                 match winners.iter_mut().find(|w| w.name == d.name) {
                     Some(w) => *w = d,
                     None => winners.push(d),
@@ -340,10 +2619,22 @@ fn compute_customs(parent: &Arc<CustomMap>, matched: &[Matched<'_>]) -> Arc<Cust
             }
         }
     }
-    if winners.is_empty() {
+    // Non-inherited registered properties start from their initial value.
+    let resets = reset
+        .iter()
+        .any(|(name, init)| parent.get(name) != init.as_ref());
+    if winners.is_empty() && !resets {
         return parent.clone();
     }
     let mut map: CustomMap = (**parent).clone();
+    if resets {
+        for (name, init) in reset {
+            match init {
+                Some(v) => map.insert(name.clone(), v.clone()),
+                None => map.remove(name),
+            };
+        }
+    }
     let mut pending: HashMap<Arc<str>, Arc<str>> = HashMap::new();
     for d in winners {
         match &d.value {
@@ -389,6 +2680,55 @@ fn compute_customs(parent: &Arc<CustomMap>, matched: &[Matched<'_>]) -> Arc<Cust
         }
     }
     Arc::new(map)
+}
+
+/// `value` computed for a typed registered syntax (`None`: it does not
+/// match, invalid at computed-value time). `lctx` builds the length context
+/// for the parsed length.
+fn compute_typed(
+    value: &str,
+    syntax: RegSyntax,
+    lctx: impl FnOnce(&LenSpec) -> LenCtx,
+) -> Option<String> {
+    let mut p = Parser::new(value);
+    let num = |v: f32| {
+        let v = (v * 10_000.0).round() / 10_000.0;
+        if v == 0.0 { 0.0 } else { v }
+    };
+    match syntax {
+        RegSyntax::Tokens => None,
+        RegSyntax::Length | RegSyntax::LengthPercentage => {
+            let opts = if syntax == RegSyntax::Length {
+                crate::values::L
+            } else {
+                crate::values::LP
+            };
+            let spec = p
+                .parse_entirely(|i| crate::values::parse_length(i, opts))
+                .ok()?;
+            let l = spec.eval(&lctx(&spec))?;
+            let (px, pct) = (num(l.resolve(0.0)), num(l.pct * 100.0));
+            Some(if l.pct == 0.0 {
+                format!("{px}px")
+            } else if l.is_clamped() {
+                // A clamp around a percentage cannot resolve without its
+                // basis: keep the expression.
+                value.trim().to_owned()
+            } else if px == 0.0 {
+                format!("{pct}%")
+            } else {
+                format!("calc({pct}% + {px}px)")
+            })
+        }
+        RegSyntax::Number => {
+            let n = p.parse_entirely(crate::values::parse_number).ok()?;
+            Some(num(n).to_string())
+        }
+        RegSyntax::Integer => {
+            let n = p.parse_entirely(crate::values::parse_integer).ok()?;
+            Some(n.to_string())
+        }
+    }
 }
 
 fn contains_substitution(text: &str) -> bool {
@@ -518,12 +2858,32 @@ fn subst_into(
 struct Flags {
     /// Border color sides still at their initial `currentColor`.
     border_color_current: [bool; 4],
+    /// `outline-color` still `currentColor`.
+    outline_color_current: bool,
     /// Own `text-decoration-line`.
     own_deco: Option<TextDecorationLine>,
     /// Own `text-decoration-color`.
     deco_color: Option<Color>,
-    /// Percentage parts of border radii (resolved in `finish`).
-    radius_pct: [f32; 4],
+    /// Color space of the own `text-decoration-color`.
+    deco_origin: Option<lumen_common::style::ColorOrigin>,
+    /// Specified track lists and areas (for line names).
+    rows: Option<Arc<TrackList>>,
+    cols: Option<Arc<TrackList>>,
+    areas: Option<Arc<GridAreas>>,
+    /// Further `background-image` layers (computed in `finish`).
+    image_extras: Option<Arc<layers::ImageExtras>>,
+    /// Background geometry longhands given as lists (position-x,
+    /// position-y, size, repeat), for layers after the first.
+    bg_lists: [Option<Arc<[Value]>>; 4],
+    /// Specified gradient layers of `background-image` (computed in
+    /// `finish`, when the color and the longhand geometry are final).
+    gradient: Option<Arc<[layers::GradientLayerSpec]>>,
+    /// Specified `translate`, `scale` and `transform` functions: composed
+    /// in that order in `finish` when either individual property is set.
+    transform_parts: [Option<Arc<[TransformFn]>>; 4],
+    /// `isolation`, `will-change` and `contain` each asking for a
+    /// stacking context (combined into `ComputedStyle::isolate`).
+    isolate_parts: [bool; 3],
 }
 
 struct Builder<'b, 'a> {
@@ -531,8 +2891,20 @@ struct Builder<'b, 'a> {
     is_root: bool,
     ctx: &'b Ctx<'a>,
     customs: &'b CustomMap,
+    /// The element's node.
+    id: NodeId,
+    /// The element (or the originating element of a pseudo-element).
+    el: &'b ElementData,
+    pseudo: Option<PseudoElement>,
+    /// Line names of the grid container the box is placed in.
+    parent_grid: Option<&'b GridNames>,
     s: ComputedStyle,
     f: Flags,
+    /// `attr()` was resolved (result depends on the element's attributes).
+    used_attr: Cell<bool>,
+    /// `cqw`/`cqh` reference sizes (nearest query containers) in px, or
+    /// `None` when layout has measured no containers (viewport fallback).
+    cq: Option<(f32, f32)>,
 }
 
 fn side(p: Prop) -> usize {
@@ -582,33 +2954,177 @@ fn edge_get<T: Copy>(e: &Edges<T>, i: usize) -> T {
     }
 }
 
+/// Update one component of an optional layer geometry, keeping `None` for
+/// the initial values (so styles that only repeat defaults stay equal).
+fn set_geometry(slot: &mut Option<Arc<LayerGeometry>>, f: impl FnOnce(&mut LayerGeometry)) {
+    match slot {
+        Some(g) => f(Arc::make_mut(g)),
+        None => {
+            let mut g = LayerGeometry::INITIAL;
+            f(&mut g);
+            *slot = Some(Arc::new(g));
+        }
+    }
+    if slot.as_deref() == Some(&LayerGeometry::INITIAL) {
+        *slot = None;
+    }
+}
+
+/// Index of a background geometry longhand in `Flags::bg_lists`.
+fn bg_list_slot(prop: Prop) -> usize {
+    match prop {
+        Prop::BackgroundPositionX => 0,
+        Prop::BackgroundPositionY => 1,
+        Prop::BackgroundSize => 2,
+        _ => 3,
+    }
+}
+
+/// Copy one component of a layer geometry (`prop` is a `*-position-x/y`,
+/// `*-size` or `*-repeat` longhand).
+fn copy_geometry(prop: Prop, dst: &mut Option<Arc<LayerGeometry>>, src: &LayerGeometry) {
+    use Prop as P;
+    set_geometry(dst, |g| match prop {
+        P::BackgroundPositionX | P::MaskPositionX => g.position_x = src.position_x,
+        P::BackgroundPositionY | P::MaskPositionY => g.position_y = src.position_y,
+        P::BackgroundSize | P::MaskSize => g.size = src.size,
+        _ => (g.repeat_x, g.repeat_y) = (src.repeat_x, src.repeat_y),
+    });
+}
+
 /// Copy the computed value of `prop` from `src` into `dst`.
+/// Initial `border-image-*` values are stored as `None` (so styles stay
+/// comparable and allocate nothing).
+fn initial_border_image_is_none(slot: &mut Option<Arc<BorderImage>>) {
+    if slot.as_deref() == Some(&BorderImage::INITIAL) {
+        *slot = None;
+    }
+}
+
+/// Index of a sizing property in [`AnchorStyle::size`].
+fn size_slot(p: Prop) -> usize {
+    match p {
+        Prop::Width => 0,
+        Prop::Height => 1,
+        Prop::MinWidth => 2,
+        Prop::MinHeight => 3,
+        Prop::MaxWidth => 4,
+        _ => 5,
+    }
+}
+
+/// Copy one anchor positioning property (`f`) from `src` to `dst`; an
+/// all-initial result drops the struct.
+fn copy_anchor(
+    dst: &mut ComputedStyle,
+    src: &ComputedStyle,
+    f: impl FnOnce(&mut AnchorStyle, &AnchorStyle),
+) {
+    if dst.anchor.is_none() && src.anchor.is_none() {
+        return;
+    }
+    let initial;
+    let from = match src.anchor.as_deref() {
+        Some(a) => a,
+        None => {
+            initial = AnchorStyle::default();
+            &initial
+        }
+    };
+    let slot = dst.anchor.get_or_insert_with(Default::default);
+    f(Arc::make_mut(slot), from);
+    if **slot == AnchorStyle::default() {
+        dst.anchor = None;
+    }
+}
+
 fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
     use Prop as P;
     let i = side(prop);
     match prop {
-        P::Display => dst.display = src.display,
+        P::Display => {
+            dst.display = src.display;
+            dst.flow_root = src.flow_root;
+        }
         P::Position => dst.position = src.position,
         P::Float => dst.float = src.float,
         P::Clear => dst.clear = src.clear,
         P::BoxSizing => dst.box_sizing = src.box_sizing,
         P::OverflowX => dst.overflow_x = src.overflow_x,
         P::OverflowY => dst.overflow_y = src.overflow_y,
+        P::OverscrollBehaviorX => dst.overscroll_x = src.overscroll_x,
+        P::OverscrollBehaviorY => dst.overscroll_y = src.overscroll_y,
         P::Visibility => dst.visibility = src.visibility,
         P::Opacity => dst.opacity = src.opacity,
-        P::ZIndex => dst.z_index = src.z_index,
-        P::Top | P::Right | P::Bottom | P::Left => {
-            *edge(&mut dst.inset, i) = edge_get(&src.inset, i)
+        P::Filter => dst.filter = src.filter.clone(),
+        P::BackdropFilter => dst.backdrop_filter = src.backdrop_filter.clone(),
+        P::MixBlendMode => dst.mix_blend_mode = src.mix_blend_mode,
+        P::ClipPath => dst.clip_path.clone_from(&src.clip_path),
+        P::Clip => dst.clip = src.clip,
+        P::BorderImageSource
+        | P::BorderImageSlice
+        | P::BorderImageWidth
+        | P::BorderImageOutset
+        | P::BorderImageRepeat => {
+            let from = src.border_image.as_deref().unwrap_or(&BorderImage::INITIAL);
+            let to = Arc::make_mut(
+                dst.border_image
+                    .get_or_insert_with(|| Arc::new(BorderImage::INITIAL)),
+            );
+            match prop {
+                P::BorderImageSource => to.source.clone_from(&from.source),
+                P::BorderImageSlice => {
+                    to.slice = from.slice;
+                    to.fill = from.fill;
+                }
+                P::BorderImageWidth => to.width = from.width,
+                P::BorderImageOutset => to.outset = from.outset,
+                _ => {}
+            }
+            initial_border_image_is_none(&mut dst.border_image);
         }
-        P::Width => dst.width = src.width,
-        P::Height => dst.height = src.height,
-        P::MinWidth => dst.min_width = src.min_width,
-        P::MinHeight => dst.min_height = src.min_height,
-        P::MaxWidth => dst.max_width = src.max_width,
-        P::MaxHeight => dst.max_height = src.max_height,
+        P::ScrollbarWidth => dst.scrollbar_width = src.scrollbar_width,
+        P::ZIndex => dst.z_index = src.z_index,
+        P::Transform => {
+            dst.transform = src.transform;
+            dst.transform_matrix.clone_from(&src.transform_matrix);
+        }
+        // Composed into `transform` (`Builder::finish`).
+        P::Translate | P::Rotate | P::Scale => {}
+        P::TransformOrigin => dst.transform_origin = src.transform_origin,
+        P::BackfaceVisibility => dst.backface_hidden = src.backface_hidden,
+        // Combined into `isolate` in `Builder::finish`.
+        P::Isolation | P::WillChange => {}
+        P::Contain => dst.contain = src.contain,
+        P::Top | P::Right | P::Bottom | P::Left => {
+            *edge(&mut dst.inset, i) = edge_get(&src.inset, i);
+            copy_anchor(dst, src, |d, s| d.inset[i].clone_from(&s.inset[i]));
+        }
+        P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight => {
+            match prop {
+                P::Width => dst.width = src.width,
+                P::Height => dst.height = src.height,
+                P::MinWidth => dst.min_width = src.min_width,
+                P::MinHeight => dst.min_height = src.min_height,
+                P::MaxWidth => dst.max_width = src.max_width,
+                _ => dst.max_height = src.max_height,
+            }
+            let k = size_slot(prop);
+            copy_anchor(dst, src, |d, s| d.size[k].clone_from(&s.size[k]));
+        }
+        P::AnchorName => copy_anchor(dst, src, |d, s| d.names.clone_from(&s.names)),
+        P::PositionAnchor => copy_anchor(dst, src, |d, s| {
+            d.position_anchor.clone_from(&s.position_anchor)
+        }),
+        P::PositionArea => copy_anchor(dst, src, |d, s| d.area = s.area),
+        P::PositionTryFallbacks => copy_anchor(dst, src, |d, s| {
+            d.try_fallbacks.clone_from(&s.try_fallbacks)
+        }),
+        P::PositionTryOrder => copy_anchor(dst, src, |d, s| d.try_order = s.try_order),
         P::AspectRatio => dst.aspect_ratio = src.aspect_ratio,
         P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft => {
-            *edge(&mut dst.margin, i) = edge_get(&src.margin, i)
+            *edge(&mut dst.margin, i) = edge_get(&src.margin, i);
+            copy_anchor(dst, src, |d, s| d.margin[i].clone_from(&s.margin[i]));
         }
         P::PaddingTop | P::PaddingRight | P::PaddingBottom | P::PaddingLeft => {
             *edge(&mut dst.padding, i) = edge_get(&src.padding, i)
@@ -627,7 +3143,29 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius => dst.border_radius[i] = src.border_radius[i],
         P::BackgroundColor => dst.background_color = src.background_color,
-        P::BackgroundImage => dst.background_image.clone_from(&src.background_image),
+        P::BackgroundImage => {
+            dst.background_image.clone_from(&src.background_image);
+            dst.background_layers.clone_from(&src.background_layers);
+            dst.background_gradients
+                .clone_from(&src.background_gradients);
+        }
+        P::BoxShadow => dst.box_shadow.clone_from(&src.box_shadow),
+        P::TextShadow => dst.text_shadow.clone_from(&src.text_shadow),
+        P::ContainerType => dst.container_type = src.container_type,
+        P::BackgroundClip => dst.background_clip = src.background_clip,
+        P::ContainerName => dst.container_name.clone_from(&src.container_name),
+        P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundSize
+        | P::BackgroundRepeat => copy_geometry(
+            prop,
+            &mut dst.background_geometry,
+            src.background_geometry(),
+        ),
+        P::MaskImage => dst.mask_image.clone_from(&src.mask_image),
+        P::MaskPositionX | P::MaskPositionY | P::MaskSize | P::MaskRepeat => {
+            copy_geometry(prop, &mut dst.mask_geometry, src.mask_geometry())
+        }
         P::Color => dst.color = src.color,
         P::FontFamily => dst.font_family = src.font_family.clone(),
         P::FontSize => dst.font_size = src.font_size,
@@ -637,15 +3175,29 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::LetterSpacing => dst.letter_spacing = src.letter_spacing,
         P::WordSpacing => dst.word_spacing = src.word_spacing,
         P::TextAlign => dst.text_align = src.text_align,
+        P::TextWrapStyle => dst.text_wrap_style = src.text_wrap_style,
+        P::TextBoxTrim => dst.text_box_trim = src.text_box_trim,
+        P::TextBoxEdge => dst.text_box_edge = src.text_box_edge,
         P::TextDecorationLine => dst.text_decoration_line = src.text_decoration_line,
         P::TextDecorationColor => dst.text_decoration_color = src.text_decoration_color,
         P::TextTransform => dst.text_transform = src.text_transform,
         P::TextIndent => dst.text_indent = src.text_indent,
         P::WhiteSpace => dst.white_space = src.white_space,
+        P::WordBreak => dst.word_break = src.word_break,
+        P::LineClamp => dst.line_clamp = src.line_clamp,
+        P::OutlineWidth => dst.outline_width = src.outline_width,
+        P::OutlineStyle => dst.outline_style = src.outline_style,
+        P::OutlineColor => dst.outline_color = src.outline_color,
+        P::OutlineOffset => dst.outline_offset = src.outline_offset,
+        P::BoxOrient => dst.box_orient_vertical = src.box_orient_vertical,
+        P::OverflowWrap => dst.overflow_wrap = src.overflow_wrap,
+        P::TextWrapMode => dst.white_space = dst.white_space.with_wrap(src.white_space.wraps()),
         P::VerticalAlign => dst.vertical_align = src.vertical_align,
         P::ListStyleType => dst.list_style_type = src.list_style_type,
         P::ListStylePosition => dst.list_style_position = src.list_style_position,
         P::Cursor => dst.cursor = src.cursor,
+        P::PointerEvents => dst.pointer_events = src.pointer_events,
+        P::UserSelect => dst.user_select = src.user_select,
         P::FlexDirection => dst.flex_direction = src.flex_direction,
         P::FlexWrap => dst.flex_wrap = src.flex_wrap,
         P::FlexGrow => dst.flex_grow = src.flex_grow,
@@ -656,18 +3208,134 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::AlignContent => dst.align_content = src.align_content,
         P::AlignItems => dst.align_items = src.align_items,
         P::AlignSelf => dst.align_self = src.align_self,
+        P::JustifyItems => dst.justify_items = src.justify_items,
+        P::JustifySelf => dst.justify_self = src.justify_self,
         P::RowGap => dst.row_gap = src.row_gap,
-        P::ColumnGap => dst.column_gap = src.column_gap,
-        P::GridTemplateColumns => dst
-            .grid_template_columns
-            .clone_from(&src.grid_template_columns),
-        P::GridTemplateRows => dst.grid_template_rows.clone_from(&src.grid_template_rows),
+        P::ColumnGap => {
+            dst.column_gap = src.column_gap;
+            dst.column_gap_normal = src.column_gap_normal;
+        }
+        P::ColumnCount => dst.column_count = src.column_count,
+        P::ColumnWidth => dst.column_width = src.column_width,
+        P::ColumnFill => dst.column_fill_auto = src.column_fill_auto,
+        P::ColumnSpan => dst.column_span_all = src.column_span_all,
+        P::ColumnRuleWidth => dst.column_rule_width = src.column_rule_width,
+        P::ColumnRuleStyle => dst.column_rule_style = src.column_rule_style,
+        P::ColumnRuleColor => dst.column_rule_color = src.column_rule_color,
+        P::BreakInside => dst.break_inside_avoid = src.break_inside_avoid,
+        P::BreakBefore => dst.break_before = src.break_before,
+        P::BreakAfter => dst.break_after = src.break_after,
+        P::PrintColorAdjust => dst.print_color_adjust_exact = src.print_color_adjust_exact,
+        P::GridTemplateColumns => {
+            dst.grid_template_columns
+                .clone_from(&src.grid_template_columns);
+            let names = src
+                .grid_template_line_names
+                .as_ref()
+                .map(|n| n.columns.clone());
+            set_line_names(dst, names, None);
+        }
+        P::GridTemplateRows => {
+            dst.grid_template_rows.clone_from(&src.grid_template_rows);
+            let names = src
+                .grid_template_line_names
+                .as_ref()
+                .map(|n| n.rows.clone());
+            set_line_names(dst, None, names);
+        }
         P::GridColumnStart => dst.grid_column_start = src.grid_column_start,
         P::GridColumnEnd => dst.grid_column_end = src.grid_column_end,
         P::GridRowStart => dst.grid_row_start = src.grid_row_start,
         P::GridRowEnd => dst.grid_row_end = src.grid_row_end,
+        // Areas also produce line names (kept by the builder).
+        P::GridTemplateAreas => {
+            dst.grid_template_areas.clone_from(&src.grid_template_areas);
+        }
+        P::GridAutoFlow => dst.grid_auto_flow = src.grid_auto_flow,
+        P::GridAutoColumns => dst.grid_auto_columns.clone_from(&src.grid_auto_columns),
+        P::GridAutoRows => dst.grid_auto_rows.clone_from(&src.grid_auto_rows),
+        P::BorderCollapse => dst.border_collapse = src.border_collapse,
+        P::BorderSpacing => dst.border_spacing = src.border_spacing,
+        P::CaptionSide => dst.caption_side = src.caption_side,
+        P::TableLayout => dst.table_layout = src.table_layout,
+        P::Direction => dst.direction = src.direction,
+        P::UnicodeBidi => dst.unicode_bidi = src.unicode_bidi,
+        P::Content => dst.content.clone_from(&src.content),
+        P::CounterReset => dst.counter_reset.clone_from(&src.counter_reset),
+        P::CounterIncrement => dst.counter_increment.clone_from(&src.counter_increment),
+        P::CounterSet => dst.counter_set.clone_from(&src.counter_set),
+        P::ColorScheme => {
+            dst.color_scheme = src.color_scheme;
+            dst.color_scheme_spec = src.color_scheme_spec;
+        }
+        P::Appearance => dst.appearance = src.appearance,
+        P::AccentColor => dst.accent_color = src.accent_color,
+        P::CaretColor => dst.caret_color = src.caret_color,
+        P::TextFillColor => dst.text_fill_color = src.text_fill_color,
+        P::ObjectFit => dst.object_fit = src.object_fit,
+        P::ObjectPosition => dst.object_position = src.object_position,
+        P::TextOverflow => dst.text_overflow = src.text_overflow,
+        P::Fill => dst.fill = src.fill,
+        P::Stroke => dst.stroke = src.stroke,
+        P::StrokeWidth => dst.stroke_width = src.stroke_width,
+        // Consumed by the animation layer, not computed.
+        P::AnimationName
+        | P::AnimationDuration
+        | P::AnimationDelay
+        | P::AnimationIterationCount
+        | P::AnimationDirection
+        | P::AnimationFillMode
+        | P::AnimationTimingFunction
+        | P::TransitionProperty
+        | P::TransitionDuration
+        | P::TransitionDelay
+        | P::TransitionTimingFunction => {}
+    }
+    // Non-legacy color spaces (`color(…)`, `oklch(…)`) and named grid
+    // lines follow the computed color/line they belong to.
+    if let Some(slot) = color_slot(prop) {
+        dst.set_color_origin(slot, src.color_origin(slot));
+    }
+    if let Some(i) = grid_name_slot(prop) {
+        dst.set_grid_line_name(i, src.grid_line_name(i).cloned());
     }
 }
+
+/// The color property a longhand sets, for its [`ColorSlot`].
+fn color_slot(prop: Prop) -> Option<ColorSlot> {
+    use Prop as P;
+    Some(match prop {
+        P::Color => ColorSlot::Color,
+        P::BackgroundColor => ColorSlot::BackgroundColor,
+        P::BorderTopColor => ColorSlot::BorderTop,
+        P::BorderRightColor => ColorSlot::BorderRight,
+        P::BorderBottomColor => ColorSlot::BorderBottom,
+        P::BorderLeftColor => ColorSlot::BorderLeft,
+        P::OutlineColor => ColorSlot::OutlineColor,
+        P::TextDecorationColor => ColorSlot::TextDecorationColor,
+        P::ColumnRuleColor => ColorSlot::ColumnRuleColor,
+        P::AccentColor => ColorSlot::AccentColor,
+        P::CaretColor => ColorSlot::CaretColor,
+        P::TextFillColor => ColorSlot::TextFillColor,
+        _ => return None,
+    })
+}
+
+/// Index (row-start, row-end, column-start, column-end) of a grid line
+/// longhand, for [`GridLineName`](lumen_common::style::GridLineName).
+fn grid_name_slot(prop: Prop) -> Option<usize> {
+    use Prop as P;
+    Some(match prop {
+        P::GridRowStart => 0,
+        P::GridRowEnd => 1,
+        P::GridColumnStart => 2,
+        P::GridColumnEnd => 3,
+        _ => return None,
+    })
+}
+
+/// An element's running animations and transition items.
+type MotionLists = (Option<Arc<[AnimationRun]>>, Option<Arc<[TransitionItem]>>);
 
 /// Winning declaration per longhand.
 type Winners<'m> = [Option<(&'m Value, u8)>; PROP_COUNT];
@@ -681,66 +3349,332 @@ fn cascade<'m>(matched: &[Matched<'m>], origin_limit: u8) -> Winners<'m> {
             w[d.prop as usize] = Some((&d.value, m.origin));
         }
     }
-    // Important declarations: reverse origin order (UA important wins).
-    for origin in (0..origin_limit).rev() {
-        for m in matched.iter().filter(|m| m.origin == origin) {
-            for d in m.block.decls.iter().filter(|d| d.important) {
-                w[d.prop as usize] = Some((&d.value, m.origin));
+    // Important declarations: reverse origin order (UA important wins), and
+    // within one origin unlayered declarations first (they lose), then the
+    // layers latest-declared first, so the earliest-declared layer ends
+    // last and wins.
+    if matched
+        .iter()
+        .any(|m| m.origin < origin_limit && m.block.decls.iter().any(|d| d.important))
+    {
+        for origin in (0..origin_limit).rev() {
+            for m in important_order(matched, origin) {
+                for d in m.block.decls.iter().filter(|d| d.important) {
+                    w[d.prop as usize] = Some((&d.value, m.origin));
+                }
             }
         }
     }
     w
 }
 
+/// `matched` entries of `origin` in `!important` order: unlayered ones
+/// first (they lose), then the layers from the latest-declared to the
+/// earliest (which wins); rules keep their cascade order within a layer.
+/// The inline `style` block (rank 1, last in `matched`) ends up last.
+fn important_order<'x, 'm>(matched: &'x [Matched<'m>], origin: u8) -> Vec<&'x Matched<'m>> {
+    let mut v: Vec<&Matched<'m>> = matched.iter().filter(|m| m.origin == origin).collect();
+    v.sort_by_key(|m| (m.rank != 0, std::cmp::Reverse(m.rank)));
+    v
+}
+
+/// Properties whose user or author value turns a control's native look off.
+const NATIVE_LOOK_PROPS: [Prop; 18] = [
+    Prop::BorderTopWidth,
+    Prop::BorderRightWidth,
+    Prop::BorderBottomWidth,
+    Prop::BorderLeftWidth,
+    Prop::BorderTopStyle,
+    Prop::BorderRightStyle,
+    Prop::BorderBottomStyle,
+    Prop::BorderLeftStyle,
+    Prop::BorderTopColor,
+    Prop::BorderRightColor,
+    Prop::BorderBottomColor,
+    Prop::BorderLeftColor,
+    Prop::BorderTopLeftRadius,
+    Prop::BorderTopRightRadius,
+    Prop::BorderBottomRightRadius,
+    Prop::BorderBottomLeftRadius,
+    Prop::BackgroundColor,
+    Prop::BackgroundImage,
+];
+
+/// Properties others depend on, applied first in this order.
+const FIRST: [Prop; 7] = [
+    Prop::ColorScheme,
+    Prop::FontFamily,
+    Prop::FontStyle,
+    Prop::FontWeight,
+    Prop::FontSize,
+    // `lh` uses the element's line height.
+    Prop::LineHeight,
+    Prop::Color,
+];
+
+/// Replace the column and/or row line names of `s` (`None` keeps an axis).
+fn set_line_names(
+    s: &mut ComputedStyle,
+    columns: Option<Vec<(Arc<str>, i16)>>,
+    rows: Option<Vec<(Arc<str>, i16)>>,
+) {
+    let old = s.grid_template_line_names.take();
+    let (old_c, old_r) = old.map_or_else(Default::default, |n| {
+        let n = Arc::unwrap_or_clone(n);
+        (n.columns, n.rows)
+    });
+    let names = lumen_common::style::TemplateLineNames {
+        columns: columns.unwrap_or(old_c),
+        rows: rows.unwrap_or(old_r),
+    };
+    s.grid_template_line_names =
+        (!names.columns.is_empty() || !names.rows.is_empty()).then(|| Arc::new(names));
+}
+
+/// Used color scheme for a `color-scheme` value and the user preference.
+fn used_scheme(spec: SchemeSpec, preferred: ColorScheme) -> ColorScheme {
+    match (spec.light, spec.dark) {
+        (_, true) if preferred == ColorScheme::Dark => ColorScheme::Dark,
+        (false, true) => ColorScheme::Dark,
+        _ => ColorScheme::Light,
+    }
+}
+
+/// The plain value of an anchor-dependent length where anchor functions
+/// do not apply: a lone reference's fallback, else `auto`.
+fn plain_fallback(a: &AnchorLength) -> LengthPercentageAuto {
+    a.plain_fallback().map_or(LengthPercentageAuto::Auto, |c| {
+        lin_to_lpa(Lin {
+            px: c.px,
+            pct: c.percent,
+            min: c.min_px,
+            max: c.max_px,
+        })
+    })
+}
+
+/// [`lin_to_lpa`] without `auto` (translations).
+fn lin_to_lp(l: Lin) -> LengthPercentage {
+    match lin_to_lpa(l) {
+        LengthPercentageAuto::Px(v) => LengthPercentage::Px(v),
+        LengthPercentageAuto::Percent(p) => LengthPercentage::Percent(p),
+        LengthPercentageAuto::Calc(c) => LengthPercentage::Calc(c),
+        _ => LengthPercentage::ZERO,
+    }
+}
+
+/// `Lin` → computed `<length-percentage> | auto` (clamps that can never bind
+/// for a non-negative basis are dropped).
+fn lin_to_lpa(mut l: Lin) -> LengthPercentageAuto {
+    if l.pct >= 0.0 && l.min <= l.px {
+        l.min = f32::NEG_INFINITY;
+    }
+    if l.pct <= 0.0 && l.max >= l.px {
+        l.max = f32::INFINITY;
+    }
+    if l.pct == 0.0 {
+        return LengthPercentageAuto::Px(l.resolve(0.0));
+    }
+    if !l.is_clamped() && l.px == 0.0 {
+        return LengthPercentageAuto::Percent(l.pct);
+    }
+    LengthPercentageAuto::Calc(CalcLength {
+        px: l.px,
+        percent: l.pct,
+        min_px: l.min,
+        max_px: l.max,
+    })
+}
+
 impl<'b, 'a> Builder<'b, 'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         parent: &'b ComputedStyle,
         is_root: bool,
         ctx: &'b Ctx<'a>,
         customs: &'b CustomMap,
+        id: NodeId,
+        el: &'b ElementData,
+        pseudo: Option<PseudoElement>,
+        parent_grid: Option<&'b GridNames>,
+        cq: Option<(f32, f32)>,
     ) -> Self {
         let mut s = ComputedStyle::inherit_from(parent);
         s.border_width = Edges::all(3.0);
+        if is_root {
+            // Inherited from here by every element (web fonts).
+            s.font_scope = ctx.doc.font_scope;
+        }
         Builder {
             parent,
             is_root,
             ctx,
             customs,
+            id,
+            el,
+            pseudo,
+            parent_grid,
             s,
             f: Flags {
                 border_color_current: [true; 4],
+                outline_color_current: true,
                 own_deco: None,
                 deco_color: None,
-                radius_pct: [0.0; 4],
+                deco_origin: None,
+                rows: None,
+                cols: None,
+                areas: None,
+                gradient: None,
+                image_extras: None,
+                bg_lists: [None, None, None, None],
+                transform_parts: [None, None, None, None],
+                isolate_parts: [false; 3],
             },
+            used_attr: Cell::new(false),
+            cq,
         }
     }
 
-    /// Length context for the element's own properties (`em` = own font
-    /// size; on the root, `rem` is its own font size too).
-    fn lctx(&self) -> LenCtx {
-        LenCtx {
-            em: self.s.font_size,
-            rem: if self.is_root {
-                self.s.font_size
-            } else {
-                self.ctx.root_font
-            },
-            vw: self.ctx.media.viewport.width,
-            vh: self.ctx.media.viewport.height,
-        }
+    /// Length context for the element's own properties ([`Ctx::len_ctx`]
+    /// with the style computed so far).
+    fn lctx_for(&self, spec: &LenSpec) -> LenCtx {
+        self.ctx.len_ctx(&self.s, self.is_root, self.cq, spec)
     }
 
-    fn build(mut self, matched: &[Matched<'_>]) -> ComputedStyle {
-        let winners = cascade(matched, 3);
-        let mut shorthand_cache: Vec<(*const Unparsed, Option<Expanded>)> = Vec::new();
-        // `color` and `font-size` first: other values depend on them.
-        let order = [Prop::Color, Prop::FontSize].into_iter().chain(
-            ALL_PROPS
+    /// Reference px sizes for `cq` length units in `spec`. Marks the
+    /// document as using container queries so layout feeds the measured
+    /// container sizes back and re-styles once.
+    fn cq_units(&self, spec: &LenSpec) -> (f32, f32) {
+        let (vw, vh) = (
+            self.ctx.media.viewport.width,
+            self.ctx.media.viewport.height,
+        );
+        if !spec.uses_cq_units() {
+            return (vw, vh);
+        }
+        self.ctx.has_cq.set(true);
+        self.cq.unwrap_or((vw, vh))
+    }
+
+    /// The final keyframe blocks of the element's finished animations.
+    fn settled_animations(&self, w: &Winners<'_>) -> Vec<&'a DeclBlock> {
+        let list = |p: Prop| match w[p as usize] {
+            Some((Value::Anim(l), _)) => Some(&**l),
+            _ => None,
+        };
+        let lists = crate::keyframes::AnimLists {
+            names: list(Prop::AnimationName),
+            counts: list(Prop::AnimationIterationCount),
+            directions: list(Prop::AnimationDirection),
+            fills: list(Prop::AnimationFillMode),
+        };
+        if lists.names.is_none() || self.ctx.keyframes.is_empty() {
+            return Vec::new();
+        }
+        let motion = self.ctx.motion.borrow();
+        crate::keyframes::settled_blocks(
+            &lists,
+            |name| self.ctx.keyframes.get(name).copied(),
+            |name| self.pseudo.is_none() && motion.running(self.id, name),
+        )
+    }
+    fn build(mut self, matched: &[Matched<'_>]) -> (ComputedStyle, Option<GridNames>) {
+        self.build_only(matched);
+        self.finish()
+    }
+
+    /// The element's running animations and transition items (for the
+    /// page's `animation*`/`transition*` events).
+    fn motion_lists(&self, w: &Winners<'_>) -> MotionLists {
+        let list = |p: Prop| match w[p as usize] {
+            Some((Value::Anim(l), _)) => Some(&**l),
+            _ => None,
+        };
+        let at = |l: Option<&[Box<str>]>, i: usize, default: f32| -> f32 {
+            match l {
+                Some(l) if !l.is_empty() => match &*l[i % l.len()] {
+                    "infinite" => f32::INFINITY,
+                    v => v.parse().unwrap_or(default),
+                },
+                _ => default,
+            }
+        };
+        let animations = list(Prop::AnimationName).and_then(|names| {
+            let (durs, delays, counts) = (
+                list(Prop::AnimationDuration),
+                list(Prop::AnimationDelay),
+                list(Prop::AnimationIterationCount),
+            );
+            let (dirs, fills, timings) = (
+                list(Prop::AnimationDirection),
+                list(Prop::AnimationFillMode),
+                list(Prop::AnimationTimingFunction),
+            );
+            let runs: Vec<AnimationRun> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| &***n != "none" && self.ctx.keyframes.contains_key(&***n))
+                .map(|(i, n)| AnimationRun {
+                    name: Arc::from(&**n),
+                    duration: at(durs, i, 0.0).max(0.0),
+                    delay: at(delays, i, 0.0),
+                    iterations: at(counts, i, 1.0).max(0.0),
+                    direction: AnimationDirection::from_css(nth(dirs, i, "normal"))
+                        .unwrap_or_default(),
+                    fill: AnimationFillMode::from_css(nth(fills, i, "none")).unwrap_or_default(),
+                    timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
+                })
+                .collect();
+            (!runs.is_empty()).then(|| runs.into())
+        });
+        let transitions = list(Prop::TransitionProperty).and_then(|props| {
+            let (durs, delays, timings) = (
+                list(Prop::TransitionDuration),
+                list(Prop::TransitionDelay),
+                list(Prop::TransitionTimingFunction),
+            );
+            let items: Vec<TransitionItem> = props
+                .iter()
+                .enumerate()
+                .map(|(i, p)| TransitionItem {
+                    property: Arc::from(&**p),
+                    duration: at(durs, i, 0.0),
+                    delay: at(delays, i, 0.0),
+                    timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
+                })
+                .filter(|t| t.duration > 0.0 && &*t.property != "none")
+                .collect();
+            (!items.is_empty()).then(|| items.into())
+        });
+        (animations, transitions)
+    }
+
+    fn build_only(&mut self, matched: &[Matched<'_>]) {
+        let first = cascade(matched, 3);
+        (self.s.animations, self.s.transitions) = self.motion_lists(&first);
+        // Finished CSS animations that fill forwards: their final keyframes
+        // form the animation origin (above normal declarations, below
+        // `!important` ones; `keyframes.rs`).
+        let settled = self.settled_animations(&first);
+        let extended: Vec<Matched<'_>>;
+        let winners = if settled.is_empty() {
+            first
+        } else {
+            extended = matched
                 .iter()
                 .copied()
-                .filter(|p| !matches!(p, Prop::Color | Prop::FontSize)),
-        );
+                .chain(settled.into_iter().map(|block| Matched {
+                    block,
+                    origin: AUTHOR,
+                    rank: 0,
+                }))
+                .collect();
+            cascade(&extended, 3)
+        };
+        let mut shorthand_cache: Vec<(*const Unparsed, Option<Expanded>)> = Vec::new();
+        let order = FIRST
+            .into_iter()
+            .chain(ALL_PROPS.iter().copied().filter(|p| !FIRST.contains(p)));
         for prop in order {
             let Some((value, origin)) = winners[prop as usize] else {
                 continue;
@@ -775,7 +3709,300 @@ impl<'b, 'a> Builder<'b, 'a> {
                 v => self.apply(prop, v),
             }
         }
-        self.finish()
+        // Chrome's `LayoutTheme::IsControlStyled`: an author border,
+        // border radius or background turns the native look off.
+        self.s.native_frame = self.s.appearance == Appearance::Auto
+            && !NATIVE_LOOK_PROPS
+                .iter()
+                .any(|&p| matches!(winners[p as usize], Some((_, origin)) if origin > 0));
+        self.apply_motion();
+    }
+
+    /// Apply running animations and transitions (the interpolation origin
+    /// above the cascade).
+    fn apply_motion(&mut self) {
+        if self.pseudo.is_some() {
+            return;
+        }
+        let cell = self.ctx.motion;
+        if cell.borrow().is_empty() {
+            return;
+        }
+        let motion = cell.borrow();
+        let now = motion.now;
+        // (property, current value, new target) of transitions whose
+        // underlying value changed mid-flight.
+        let mut retargets: Vec<(MotionProp, MotionValue, MotionValue)> = Vec::new();
+        if let Some(list) = motion.trans.get(&self.id) {
+            for t in list {
+                let Some(p) = t.progress(now) else { continue };
+                let Some(to) = computed_motion_value(&self.s, t.prop) else {
+                    continue;
+                };
+                let current = t
+                    .from
+                    .interpolate(&t.to, p)
+                    .or_else(|| t.from.interpolate(&to, p));
+                if let Some(v) = &current {
+                    self.set_motion_value(t.prop, v.clone());
+                    if to != t.to {
+                        retargets.push((t.prop, v.clone(), to));
+                    }
+                }
+            }
+        }
+        if let Some(list) = motion.anims.get(&self.id) {
+            for anim in list {
+                let declared = self
+                    .s
+                    .animations
+                    .as_deref()
+                    .is_some_and(|runs| runs.iter().any(|r| r.name == anim.name));
+                if !declared {
+                    continue;
+                }
+                let Some(progress) = anim.progress(now) else {
+                    continue;
+                };
+                self.apply_animation(&anim.name, progress);
+            }
+        }
+        drop(motion);
+        for (prop, from, to) in retargets {
+            cell.borrow_mut().restart_trans(self.id, prop, from, to);
+        }
+    }
+
+    /// Interpolate the keyframes of animation `name` at `progress` and set
+    /// the supported properties.
+    fn apply_animation(&mut self, name: &str, progress: f32) {
+        let map = self.ctx.keyframes;
+        let Some(kf) = map.get(name).copied() else {
+            return;
+        };
+        let mut updates: Vec<(MotionProp, MotionValue)> = Vec::new();
+        self.keyframe_values(kf, progress, &mut updates);
+        for (prop, value) in updates {
+            self.set_motion_value(prop, value);
+        }
+    }
+
+    /// One animated value per property declared by `kf`, at `progress`.
+    fn keyframe_values(
+        &self,
+        kf: &crate::keyframes::Keyframes,
+        progress: f32,
+        out: &mut Vec<(MotionProp, MotionValue)>,
+    ) {
+        let mut order: Vec<usize> = (0..kf.frames.len()).collect();
+        order.sort_by(|&a, &b| kf.frames[a].0.total_cmp(&kf.frames[b].0));
+        let mut props: Vec<Prop> = Vec::new();
+        for &i in &order {
+            for d in &kf.frames[i].1.decls {
+                if motion_prop_for(d.prop).is_some() && !props.contains(&d.prop) {
+                    props.push(d.prop);
+                }
+            }
+        }
+        for prop in props {
+            let Some(mprop) = motion_prop_for(prop) else {
+                continue;
+            };
+            // The keyframes that declare this property, merged by offset.
+            let mut frames: Vec<(f32, Option<&Value>)> = Vec::new();
+            for &i in &order {
+                let (off, block) = &kf.frames[i];
+                let Some(d) = block.decls.iter().rev().find(|d| d.prop == prop) else {
+                    continue;
+                };
+                match frames.last_mut() {
+                    Some(last) if (last.0 - off).abs() < 1e-6 => last.1 = Some(&d.value),
+                    _ => frames.push((*off, Some(&d.value))),
+                }
+            }
+            let Some(first) = frames.first() else {
+                continue;
+            };
+            if first.0 > 0.0 {
+                frames.insert(0, (0.0, None));
+            }
+            if frames.last().is_some_and(|f| f.0 < 1.0) {
+                frames.push((1.0, None));
+            }
+            let mut lo = 0;
+            for (i, (off, _)) in frames.iter().enumerate() {
+                if *off <= progress + 1e-6 {
+                    lo = i;
+                }
+            }
+            let hi = (lo + 1).min(frames.len() - 1);
+            let (lo_off, lo_val) = frames[lo];
+            let (hi_off, hi_val) = frames[hi];
+            let t = if hi_off > lo_off {
+                ((progress - lo_off) / (hi_off - lo_off)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let at = |v: Option<&Value>| match v {
+                Some(v) => self.motion_keyframe_value(prop, mprop, v),
+                None => computed_motion_value(&self.s, mprop),
+            };
+            let (Some(a), Some(b)) = (at(lo_val), at(hi_val)) else {
+                continue;
+            };
+            if let Some(v) = a.interpolate(&b, t) {
+                out.push((mprop, v));
+            }
+        }
+    }
+
+    /// A keyframe declaration's value as an interpolable value.
+    fn motion_keyframe_value(
+        &self,
+        prop: Prop,
+        mprop: MotionProp,
+        v: &Value,
+    ) -> Option<MotionValue> {
+        Some(match v {
+            Value::Number(n) if prop == Prop::Opacity => MotionValue::Opacity(n.clamp(0.0, 1.0)),
+            Value::Color(c) => MotionValue::Color(c.resolve(self.s.color, self.s.color_scheme)),
+            Value::Transform(t) => {
+                MotionValue::Transform(self.transform_fn_ops(t.as_deref().unwrap_or(&[])))
+            }
+            Value::Visibility(v) => MotionValue::Visibility(*v),
+            Value::Length(l) => match mprop {
+                MotionProp::PaddingTop
+                | MotionProp::PaddingRight
+                | MotionProp::PaddingBottom
+                | MotionProp::PaddingLeft => MotionValue::Length(self.lp(l)),
+                _ => MotionValue::LengthAuto(self.lpa(l)),
+            },
+            _ => return None,
+        })
+    }
+
+    /// A specified transform list as interpolable functions.
+    fn transform_fn_ops(&self, fns: &[TransformFn]) -> Vec<MOp> {
+        let zero = Lin::linear(0.0, 0.0);
+        fns.iter()
+            .filter_map(|f| match f {
+                TransformFn::Translate(x, y) => Some(MOp::Translate(
+                    self.lin(x).unwrap_or(zero),
+                    self.lin(y).unwrap_or(zero),
+                )),
+                TransformFn::Scale(a, b) => Some(MOp::Scale(*a, *b)),
+                TransformFn::Rotate(deg) => Some(MOp::Rotate(*deg)),
+                TransformFn::Linear(m) => Some(MOp::Linear(*m)),
+                TransformFn::Flip => None,
+            })
+            .collect()
+    }
+
+    /// Set one property to an interpolated value (overwriting the cascade).
+    fn set_motion_value(&mut self, prop: MotionProp, value: MotionValue) {
+        match (prop, value) {
+            (MotionProp::Opacity, MotionValue::Opacity(v)) => self.s.opacity = v,
+            (MotionProp::Color, MotionValue::Color(c)) => {
+                self.s.color = c;
+                self.s.set_color_origin(ColorSlot::Color, None);
+            }
+            (MotionProp::BackgroundColor, MotionValue::Color(c)) => {
+                self.s.background_color = c;
+                self.s.set_color_origin(ColorSlot::BackgroundColor, None);
+            }
+            (MotionProp::BorderColor, MotionValue::BorderColors(cs)) => {
+                for (i, c) in cs.into_iter().enumerate() {
+                    *edge(&mut self.s.border_color, i) = c;
+                    self.s.set_color_origin(ColorSlot::border(i), None);
+                    self.f.border_color_current[i] = false;
+                }
+            }
+            (prop, MotionValue::Color(c))
+                if matches!(
+                    prop,
+                    MotionProp::BorderTopColor
+                        | MotionProp::BorderRightColor
+                        | MotionProp::BorderBottomColor
+                        | MotionProp::BorderLeftColor
+                ) =>
+            {
+                let i = match prop {
+                    MotionProp::BorderTopColor => 0,
+                    MotionProp::BorderRightColor => 1,
+                    MotionProp::BorderBottomColor => 2,
+                    _ => 3,
+                };
+                *edge(&mut self.s.border_color, i) = c;
+                self.s.set_color_origin(ColorSlot::border(i), None);
+                self.f.border_color_current[i] = false;
+            }
+            (MotionProp::Transform, MotionValue::Transform(ops)) => {
+                self.f.transform_parts = [None, None, None, None];
+                let (transform, matrix) = self.ops_to_transform(&ops);
+                self.s.transform = transform;
+                self.s.transform_matrix = matrix;
+                self.s.transform_flipped = false;
+            }
+            (MotionProp::Width, MotionValue::LengthAuto(v)) => self.s.width = v,
+            (MotionProp::Height, MotionValue::LengthAuto(v)) => self.s.height = v,
+            (MotionProp::MaxWidth, MotionValue::LengthAuto(v)) => self.s.max_width = v,
+            (MotionProp::MaxHeight, MotionValue::LengthAuto(v)) => self.s.max_height = v,
+            (MotionProp::Top, MotionValue::LengthAuto(v)) => self.s.inset.top = v,
+            (MotionProp::Right, MotionValue::LengthAuto(v)) => self.s.inset.right = v,
+            (MotionProp::Bottom, MotionValue::LengthAuto(v)) => self.s.inset.bottom = v,
+            (MotionProp::Left, MotionValue::LengthAuto(v)) => self.s.inset.left = v,
+            (MotionProp::MarginTop, MotionValue::LengthAuto(v)) => self.s.margin.top = v,
+            (MotionProp::MarginRight, MotionValue::LengthAuto(v)) => self.s.margin.right = v,
+            (MotionProp::MarginBottom, MotionValue::LengthAuto(v)) => self.s.margin.bottom = v,
+            (MotionProp::MarginLeft, MotionValue::LengthAuto(v)) => self.s.margin.left = v,
+            (MotionProp::PaddingTop, MotionValue::Length(v)) => self.s.padding.top = v,
+            (MotionProp::PaddingRight, MotionValue::Length(v)) => self.s.padding.right = v,
+            (MotionProp::PaddingBottom, MotionValue::Length(v)) => self.s.padding.bottom = v,
+            (MotionProp::PaddingLeft, MotionValue::Length(v)) => self.s.padding.left = v,
+            _ => {}
+        }
+    }
+
+    /// The computed transform fields of an interpolated list.
+    fn ops_to_transform(&self, ops: &[MOp]) -> (Option<Transform>, Option<Arc<[TransformOp]>>) {
+        let (mut sx, mut sy) = (1.0f32, 1.0f32);
+        let (mut tx, mut ty) = (Lin::linear(0.0, 0.0), Lin::linear(0.0, 0.0));
+        let mut general = false;
+        for op in ops {
+            match op {
+                MOp::Translate(x, y) => {
+                    tx = tx.add(x.scale(sx));
+                    ty = ty.add(y.scale(sy));
+                }
+                MOp::Scale(a, b) => {
+                    if *a < 0.0 || *b < 0.0 {
+                        general = true;
+                    }
+                    sx *= a;
+                    sy *= b;
+                }
+                MOp::Rotate(deg) => general |= deg.rem_euclid(360.0) != 0.0,
+                MOp::Linear(_) => general = true,
+            }
+        }
+        let transform = (sx >= 0.0 && sy >= 0.0).then(|| Transform {
+            scale_x: sx,
+            scale_y: sy,
+            translate_x: lin_to_lp(tx),
+            translate_y: lin_to_lp(ty),
+        });
+        let matrix = general.then(|| {
+            ops.iter()
+                .map(|op| match op {
+                    MOp::Translate(x, y) => TransformOp::Translate(lin_to_lp(*x), lin_to_lp(*y)),
+                    MOp::Scale(a, b) => TransformOp::Scale(*a, *b),
+                    MOp::Rotate(deg) => TransformOp::Linear(rotation_matrix(*deg)),
+                    MOp::Linear(m) => TransformOp::Linear(*m),
+                })
+                .collect::<Vec<_>>()
+                .into()
+        });
+        (transform, matrix)
     }
 
     fn resolve_unparsed(
@@ -828,6 +4055,19 @@ impl<'b, 'a> Builder<'b, 'a> {
             initial_style()
         };
         copy_prop(prop, &mut self.s, src);
+        if matches!(
+            prop,
+            Prop::BackgroundPositionX
+                | Prop::BackgroundPositionY
+                | Prop::BackgroundSize
+                | Prop::BackgroundRepeat
+        ) {
+            self.f.bg_lists[bg_list_slot(prop)] = None;
+        }
+        if prop == Prop::BackgroundImage {
+            self.f.image_extras = None;
+            self.f.gradient = None;
+        }
         match prop {
             Prop::BorderTopColor
             | Prop::BorderRightColor
@@ -835,44 +4075,168 @@ impl<'b, 'a> Builder<'b, 'a> {
             | Prop::BorderLeftColor => {
                 self.f.border_color_current[side(prop)] = !inherit;
             }
+            Prop::OutlineColor => self.f.outline_color_current = !inherit,
             Prop::TextDecorationLine => {
                 self.f.own_deco = (w == Wide::Inherit).then_some(self.parent.text_decoration_line);
             }
             Prop::TextDecorationColor => {
                 self.f.deco_color =
                     (w == Wide::Inherit).then_some(self.parent.text_decoration_color);
+                self.f.deco_origin = (w == Wide::Inherit)
+                    .then(|| self.parent.color_origin(ColorSlot::TextDecorationColor))
+                    .flatten();
             }
-            Prop::BorderTopLeftRadius
-            | Prop::BorderTopRightRadius
-            | Prop::BorderBottomRightRadius
-            | Prop::BorderBottomLeftRadius => self.f.radius_pct[side(prop)] = 0.0,
+            Prop::GridTemplateRows => self.f.rows = None,
+            Prop::GridTemplateColumns => self.f.cols = None,
+            Prop::GridTemplateAreas => self.f.areas = None,
             _ => {}
         }
     }
 
-    /// `<length-percentage> | auto` → computed. Mixed `px + %` (from calc)
-    /// is approximated as a percentage using the viewport width.
-    fn lpa(&self, spec: &LenSpec) -> LengthPercentageAuto {
-        if let LenSpec::Len(Len {
-            v,
-            unit: Unit::Percent,
-        }) = spec
-        {
-            return LengthPercentageAuto::Percent(*v);
-        }
-        match spec.eval(&self.lctx()) {
-            None => LengthPercentageAuto::Auto,
-            Some((px, 0.0)) => LengthPercentageAuto::Px(px),
-            Some((0.0, pct)) => LengthPercentageAuto::Percent(pct),
-            Some((px, pct)) => {
-                let vw = self.ctx.media.viewport.width;
-                if vw > 0.0 {
-                    LengthPercentageAuto::Percent(pct + px / vw)
-                } else {
-                    LengthPercentageAuto::Percent(pct)
+    fn lin(&self, spec: &LenSpec) -> Option<Lin> {
+        spec.eval(&self.lctx_for(spec))
+    }
+
+    /// Computed `transform` of the supported functions: composed left to
+    /// right into one scale and one translation (`p ↦ S·p + T`, each
+    /// translation scaled by the scales before it); `None` (= `none`) for
+    /// a negative scale.
+    fn transform(&self, fns: &[TransformFn]) -> Option<Transform> {
+        let zero = Lin::linear(0.0, 0.0);
+        let (mut sx, mut sy) = (1.0f32, 1.0f32);
+        let (mut tx, mut ty) = (zero, zero);
+        for f in fns {
+            match f {
+                TransformFn::Translate(x, y) => {
+                    tx = tx.add(self.lin(x).unwrap_or(zero).scale(sx));
+                    ty = ty.add(self.lin(y).unwrap_or(zero).scale(sy));
                 }
+                TransformFn::Scale(a, b) => {
+                    if *a < 0.0 || *b < 0.0 {
+                        return None;
+                    }
+                    sx *= a;
+                    sy *= b;
+                }
+                TransformFn::Flip | TransformFn::Linear(_) | TransformFn::Rotate(_) => {}
             }
         }
+        Some(Transform {
+            scale_x: sx,
+            scale_y: sy,
+            translate_x: lin_to_lp(tx),
+            translate_y: lin_to_lp(ty),
+        })
+    }
+
+    /// The whole list as painted when it rotates, skews or mirrors (see
+    /// [`ComputedStyle::transform_matrix`]); `None` for axis-aligned lists.
+    fn transform_ops(&self, fns: &[TransformFn]) -> Option<Arc<[TransformOp]>> {
+        let general = fns.iter().any(|f| match f {
+            TransformFn::Linear(_) | TransformFn::Rotate(_) => true,
+            TransformFn::Scale(a, b) => *a < 0.0 || *b < 0.0,
+            _ => false,
+        });
+        if !general {
+            return None;
+        }
+        let zero = Lin::linear(0.0, 0.0);
+        let lp = |l: &LenSpec| lin_to_lp(self.lin(l).unwrap_or(zero));
+        Some(
+            fns.iter()
+                .filter_map(|f| match f {
+                    TransformFn::Translate(x, y) => Some(TransformOp::Translate(lp(x), lp(y))),
+                    TransformFn::Scale(a, b) => Some(TransformOp::Scale(*a, *b)),
+                    TransformFn::Rotate(deg) => Some(TransformOp::Linear(rotation_matrix(*deg))),
+                    TransformFn::Linear(m) => Some(TransformOp::Linear(*m)),
+                    TransformFn::Flip => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// `<length-percentage> | auto` → computed.
+    fn lpa(&self, spec: &LenSpec) -> LengthPercentageAuto {
+        match spec {
+            LenSpec::MinContent => return LengthPercentageAuto::MinContent,
+            LenSpec::MaxContent => return LengthPercentageAuto::MaxContent,
+            LenSpec::FitContent => return LengthPercentageAuto::FitContent,
+            _ => {}
+        }
+        if let LenSpec::Len(l) = spec
+            && l.unit == crate::values::Unit::Percent
+        {
+            return LengthPercentageAuto::Percent(l.v);
+        }
+        self.lin(spec)
+            .map_or(LengthPercentageAuto::Auto, lin_to_lpa)
+    }
+
+    /// Resolves an `auto | <color>` value (`accent-color`, `caret-color`,
+    /// `-webkit-text-fill-color`) and records its color space.
+    fn auto_color(
+        &mut self,
+        spec: Option<ColorSpec>,
+        slot: ColorSlot,
+        scheme: ColorScheme,
+    ) -> Option<Color> {
+        let c = spec?;
+        let (color, origin) =
+            c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
+        self.s.set_color_origin(slot, origin);
+        Some(color)
+    }
+
+    /// Records the named line of a grid longhand for CSSOM (`2 foo`,
+    /// `span 2 foo`); numbers/`auto` are serialized from the resolved value.
+    fn grid_line_name(&mut self, i: usize, spec: &crate::grid::GridLineSpec) {
+        use crate::grid::GridLineSpec as G;
+        let name = match spec {
+            G::Named { name, nth } => Some(GridLineName {
+                text: match nth {
+                    Some(n) => format!("{n} {name}"),
+                    None => name.to_string(),
+                }
+                .into(),
+                lone: nth.is_none(),
+            }),
+            G::Span {
+                n,
+                name: Some(name),
+            } => Some(GridLineName {
+                text: if *n == 1 {
+                    format!("span {name}")
+                } else {
+                    format!("span {n} {name}")
+                }
+                .into(),
+                lone: false,
+            }),
+            _ => None,
+        };
+        self.s.set_grid_line_name(i, name);
+    }
+
+    /// Computed layer geometry holding the component `v` specifies (a
+    /// position fills both axes; the caller copies the one it needs).
+    fn layer_value(&self, v: &Value) -> LayerGeometry {
+        let mut g = LayerGeometry::INITIAL;
+        match v {
+            Value::Pos(p) => {
+                let c = layers::computed_position(p.from_end, self.lp(&p.len));
+                (g.position_x, g.position_y) = (c, c);
+            }
+            Value::LayerSize(s) => {
+                g.size = match s {
+                    SizeSpec::Cover => LayerSize::Cover,
+                    SizeSpec::Contain => LayerSize::Contain,
+                    SizeSpec::Explicit(w, h) => LayerSize::Explicit(self.lpa(w), self.lpa(h)),
+                }
+            }
+            Value::Repeat(x, y) => (g.repeat_x, g.repeat_y) = (*x, *y),
+            _ => {}
+        }
+        g
     }
 
     fn lp(&self, spec: &LenSpec) -> LengthPercentage {
@@ -881,11 +4245,12 @@ impl<'b, 'a> Builder<'b, 'a> {
             LengthPercentageAuto::Px(v) => LengthPercentage::Px(v),
             LengthPercentageAuto::Percent(p) => LengthPercentage::Percent(p),
             LengthPercentageAuto::Calc(c) => LengthPercentage::Calc(c),
+            _ => LengthPercentage::ZERO,
         }
     }
 
     fn px(&self, spec: &LenSpec, basis: f32) -> f32 {
-        spec.px(&self.lctx(), basis)
+        spec.px(&self.lctx_for(spec), basis)
     }
 
     fn track(&self, t: &TrackSpec) -> TrackSize {
@@ -897,12 +4262,67 @@ impl<'b, 'a> Builder<'b, 'a> {
             TrackSpec::MinMax(a, b) => {
                 TrackSize::MinMax(Box::new(self.track(a)), Box::new(self.track(b)))
             }
+            TrackSpec::FitContent(l) => TrackSize::FitContent(self.lp(l)),
             TrackSpec::Len(l) => match self.lpa(l) {
                 LengthPercentageAuto::Auto => TrackSize::Auto,
                 LengthPercentageAuto::Px(v) => TrackSize::Px(v),
                 LengthPercentageAuto::Percent(p) => TrackSize::Percent(p),
-                LengthPercentageAuto::Calc(_) => TrackSize::Auto,
+                LengthPercentageAuto::Calc(c) if c.percent != 0.0 => TrackSize::Calc(c),
+                LengthPercentageAuto::Calc(c) => TrackSize::Px(c.resolve(0.0)),
+                LengthPercentageAuto::MinContent => TrackSize::MinContent,
+                LengthPercentageAuto::MaxContent => TrackSize::MaxContent,
+                LengthPercentageAuto::FitContent => TrackSize::FitContent(LengthPercentage::ZERO),
             },
+        }
+    }
+
+    fn tracks(&self, list: &TrackList) -> Vec<TrackSize> {
+        list.items
+            .iter()
+            .map(|item| match item {
+                TrackItem::Track(t) => self.track(t),
+                TrackItem::AutoRepeat { fit, tracks } => TrackSize::AutoRepeat {
+                    fit: *fit,
+                    tracks: tracks.iter().map(|t| self.track(t)).collect(),
+                },
+            })
+            .collect()
+    }
+
+    fn content(&self, spec: &ContentSpec) -> Content {
+        match spec {
+            ContentSpec::Normal => Content::Normal,
+            ContentSpec::None => Content::None,
+            ContentSpec::Items(parts) => Content::Items(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text(t) => ContentItem::Text(t.clone()),
+                        ContentPart::Attr(a) => {
+                            self.used_attr.set(true);
+                            ContentItem::Text(Arc::from(self.el.attr(a).unwrap_or("")))
+                        }
+                        ContentPart::Counter { name, style } => ContentItem::Counter {
+                            name: name.clone(),
+                            style: *style,
+                        },
+                        ContentPart::Counters {
+                            name,
+                            separator,
+                            style,
+                        } => ContentItem::Counters {
+                            name: name.clone(),
+                            separator: separator.clone(),
+                            style: *style,
+                        },
+                        ContentPart::Image(url) => ContentItem::Image(url.clone()),
+                        ContentPart::OpenQuote => ContentItem::OpenQuote,
+                        ContentPart::CloseQuote => ContentItem::CloseQuote,
+                        ContentPart::NoOpenQuote => ContentItem::NoOpenQuote,
+                        ContentPart::NoCloseQuote => ContentItem::NoCloseQuote,
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -910,21 +4330,138 @@ impl<'b, 'a> Builder<'b, 'a> {
         use Prop as P;
         use Value as V;
         let i = side(prop);
-        let s = &mut self.s;
+        let scheme = self.s.color_scheme;
         match (prop, v) {
-            (P::Display, V::Display(d)) => s.display = *d,
-            (P::Position, V::Position(p)) => s.position = *p,
-            (P::Float, V::Float(f)) => s.float = *f,
-            (P::Clear, V::Clear(c)) => s.clear = *c,
-            (P::BoxSizing, V::BoxSizing(b)) => s.box_sizing = *b,
-            (P::OverflowX, V::Overflow(o)) => s.overflow_x = *o,
-            (P::OverflowY, V::Overflow(o)) => s.overflow_y = *o,
-            (P::Visibility, V::Visibility(x)) => s.visibility = *x,
-            (P::Opacity, V::Number(n)) => s.opacity = n.clamp(0.0, 1.0),
-            (P::ZIndex, V::ZIndex(z)) => s.z_index = *z,
+            (P::Display, V::Display(d, flow_root)) => {
+                self.s.display = *d;
+                self.s.flow_root = *flow_root;
+            }
+            (P::Position, V::Position(p)) => self.s.position = *p,
+            (P::Float, V::Float(f)) => self.s.float = *f,
+            (P::Clear, V::Clear(c)) => self.s.clear = *c,
+            (P::BoxSizing, V::BoxSizing(b)) => self.s.box_sizing = *b,
+            (P::OverflowX, V::Overflow(o)) => self.s.overflow_x = *o,
+            (P::OverflowY, V::Overflow(o)) => self.s.overflow_y = *o,
+            (P::OverscrollBehaviorX, V::OverscrollBehavior(o)) => self.s.overscroll_x = *o,
+            (P::OverscrollBehaviorY, V::OverscrollBehavior(o)) => self.s.overscroll_y = *o,
+            (P::Visibility, V::Visibility(x)) => self.s.visibility = *x,
+            (P::ScrollbarWidth, V::ScrollbarWidth(x)) => self.s.scrollbar_width = *x,
+            (P::BorderImageSource, V::BorderImageSource(spec)) => {
+                let source = spec.as_ref().map(|s| match s {
+                    layers::ImageSpec::Url(url) => BorderImageSource::Url((**url).clone()),
+                    layers::ImageSpec::Gradient(g) => BorderImageSource::Gradient(self.gradient(g)),
+                });
+                self.border_image_mut().source = source;
+                initial_border_image_is_none(&mut self.s.border_image);
+            }
+            (
+                P::BorderImageSlice | P::BorderImageWidth | P::BorderImageOutset,
+                V::BorderImageEdges(edges, fill),
+            ) => {
+                let edges = edges.each_ref().map(|e| match e {
+                    EdgeSpec::Auto => BorderImageLength::Auto,
+                    EdgeSpec::Number(n) => BorderImageLength::Number(*n),
+                    EdgeSpec::Len(l) => BorderImageLength::Length(self.lp(l)),
+                });
+                let bi = self.border_image_mut();
+                match prop {
+                    P::BorderImageSlice => {
+                        bi.slice = edges;
+                        bi.fill = *fill;
+                    }
+                    P::BorderImageWidth => bi.width = edges,
+                    _ => bi.outset = edges,
+                }
+                initial_border_image_is_none(&mut self.s.border_image);
+            }
+            (P::BorderImageRepeat, _) => {}
+            (P::Opacity, V::Number(n)) => self.s.opacity = n.clamp(0.0, 1.0),
+            (P::ZIndex, V::ZIndex(z)) => self.s.z_index = *z,
+            (P::Clip, V::ClipRect(edges)) => {
+                self.s.clip = edges
+                    .as_ref()
+                    .map(|e| e.each_ref().map(|l| l.as_ref().map(|l| self.px(l, 0.0))));
+            }
+            (P::BackfaceVisibility, V::Flag(hidden)) => self.s.backface_hidden = *hidden,
+            (P::Isolation, V::Flag(f)) => self.f.isolate_parts[0] = *f,
+            (P::WillChange, V::Flag(f)) => self.f.isolate_parts[1] = *f,
+            (P::Contain, V::Integer(bits)) => {
+                use lumen_common::style::Contain as C;
+                let bits = *bits as u8;
+                self.f.isolate_parts[2] =
+                    bits & (C::PAINT | C::LAYOUT | C::STRICT | C::CONTENT) != 0;
+                self.s.contain = C(bits);
+            }
+            (P::Transform, V::Transform(t)) => {
+                self.s.transform = t.as_deref().and_then(|fns| self.transform(fns));
+                self.s.transform_matrix = t.as_deref().and_then(|fns| self.transform_ops(fns));
+                self.s.transform_flipped = t.as_deref().is_some_and(|fns| {
+                    fns.iter()
+                        .filter(|f| matches!(f, TransformFn::Flip))
+                        .count()
+                        % 2
+                        == 1
+                });
+                self.f.transform_parts[3] = t.clone();
+            }
+            (P::Translate, V::Transform(t)) => self.f.transform_parts[0] = t.clone(),
+            (P::Rotate, V::Transform(t)) => self.f.transform_parts[1] = t.clone(),
+            (P::Scale, V::Transform(t)) => self.f.transform_parts[2] = t.clone(),
+            (P::TransformOrigin, V::Origin(x, y)) => {
+                self.s.transform_origin = TransformOrigin {
+                    x: self.lp(x),
+                    y: self.lp(y),
+                }
+            }
             (P::Top | P::Right | P::Bottom | P::Left, V::Length(l)) => {
                 let c = self.lpa(l);
                 *edge(&mut self.s.inset, i) = c;
+            }
+            (P::Top | P::Right | P::Bottom | P::Left, V::Anchored(c)) => {
+                let a = self.anchor_length(c);
+                *edge(&mut self.s.inset, i) = plain_fallback(&a);
+                self.anchor_mut().inset[i] = Some(a);
+            }
+            (
+                P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight,
+                V::Anchored(c),
+            ) => {
+                let a = self.anchor_length(c);
+                let plain = plain_fallback(&a);
+                match prop {
+                    P::Width => self.s.width = plain,
+                    P::Height => self.s.height = plain,
+                    P::MinWidth => self.s.min_width = plain,
+                    P::MinHeight => self.s.min_height = plain,
+                    P::MaxWidth => self.s.max_width = plain,
+                    _ => self.s.max_height = plain,
+                }
+                self.anchor_mut().size[size_slot(prop)] = Some(a);
+            }
+            (P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft, V::Anchored(c)) => {
+                let a = self.anchor_length(c);
+                *edge(&mut self.s.margin, i) = match plain_fallback(&a) {
+                    LengthPercentageAuto::Auto => LengthPercentageAuto::ZERO,
+                    l => l,
+                };
+                self.anchor_mut().margin[i] = Some(a);
+            }
+            (P::AnchorName, V::AnchorNames(n)) if !n.is_empty() => {
+                self.anchor_mut().names = n.clone()
+            }
+            (P::PositionAnchor, V::PositionAnchor(p))
+                if *p != lumen_common::style::PositionAnchor::Normal =>
+            {
+                self.anchor_mut().position_anchor = p.clone()
+            }
+            (P::PositionArea, V::PositionArea(Some(a))) => self.anchor_mut().area = Some(*a),
+            (P::PositionTryFallbacks, V::TryFallbacks(l)) if !l.is_empty() => {
+                self.anchor_mut().try_fallbacks = l.clone()
+            }
+            (P::PositionTryOrder, V::TryOrder(o))
+                if *o != lumen_common::style::TryOrder::Normal =>
+            {
+                self.anchor_mut().try_order = *o
             }
             (P::Width, V::Length(l)) => self.s.width = self.lpa(l),
             (P::Height, V::Length(l)) => self.s.height = self.lpa(l),
@@ -932,7 +4469,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::MinHeight, V::Length(l)) => self.s.min_height = self.lpa(l),
             (P::MaxWidth, V::Length(l)) => self.s.max_width = self.lpa(l),
             (P::MaxHeight, V::Length(l)) => self.s.max_height = self.lpa(l),
-            (P::AspectRatio, V::AspectRatio(a)) => s.aspect_ratio = *a,
+            (P::AspectRatio, V::AspectRatio(a)) => self.s.aspect_ratio = *a,
             (P::MarginTop | P::MarginRight | P::MarginBottom | P::MarginLeft, V::Length(l)) => {
                 let c = self.lpa(l);
                 *edge(&mut self.s.margin, i) = c;
@@ -951,12 +4488,15 @@ impl<'b, 'a> Builder<'b, 'a> {
             (
                 P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle,
                 V::BorderStyle(b),
-            ) => *edge(&mut s.border_style, i) = *b,
+            ) => *edge(&mut self.s.border_style, i) = *b,
             (
                 P::BorderTopColor | P::BorderRightColor | P::BorderBottomColor | P::BorderLeftColor,
                 V::Color(c),
             ) => {
-                *edge(&mut s.border_color, i) = c.resolve(s.color);
+                let (color, origin) =
+                    c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
+                *edge(&mut self.s.border_color, i) = color;
+                self.s.set_color_origin(ColorSlot::border(i), origin);
                 self.f.border_color_current[i] = false;
             }
             (
@@ -964,32 +4504,165 @@ impl<'b, 'a> Builder<'b, 'a> {
                 | P::BorderTopRightRadius
                 | P::BorderBottomRightRadius
                 | P::BorderBottomLeftRadius,
-                V::Length(l),
+                V::Radius(h, v),
             ) => {
-                let (px, pct) = l.eval(&self.lctx()).unwrap_or((0.0, 0.0));
-                self.s.border_radius[i] = CornerRadius::px(px.max(0.0));
-                self.f.radius_pct[i] = pct.max(0.0);
+                self.s.border_radius[i] = CornerRadius {
+                    x: self.lp(h),
+                    y: self.lp(v),
+                };
             }
-            (P::BackgroundColor, V::Color(c)) => s.background_color = c.resolve(s.color),
-            (P::BackgroundImage, V::Image(u)) => s.background_image = u.as_deref().cloned(),
-            (P::Color, V::Color(c)) => s.color = c.resolve(self.parent.color),
-            (P::FontFamily, V::FontFamily(f)) => s.font_family = f.clone(),
+            (P::BackgroundColor, V::Color(c)) => {
+                let (color, origin) =
+                    c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
+                self.s.background_color = color;
+                self.s.set_color_origin(ColorSlot::BackgroundColor, origin);
+            }
+            (P::BackgroundImage, V::Image(u, g, extras)) => {
+                self.s.background_image = u.as_deref().cloned();
+                self.s.background_layers = Arc::from([]);
+                self.s.background_gradients = Arc::from([]);
+                self.f.gradient = g.clone();
+                self.f.image_extras = extras.clone();
+            }
+            (
+                P::BackgroundPositionX
+                | P::BackgroundPositionY
+                | P::BackgroundSize
+                | P::BackgroundRepeat,
+                V::Layers(list),
+            ) => {
+                // The first entry is the first layer's; the list is kept
+                // for the further layers (`finish`).
+                self.apply(prop, &list[0]);
+                self.f.bg_lists[bg_list_slot(prop)] = Some(list.clone());
+            }
+            (P::BoxShadow, V::Shadows(list)) => {
+                let current = self.s.color;
+                let shadows: Arc<[BoxShadow]> = list
+                    .iter()
+                    .map(|s| s.compute(|l| self.px(l, 0.0), current, scheme))
+                    .collect();
+                self.s.box_shadow = shadows;
+            }
+            (P::ClipPath, V::ClipPath(spec)) => {
+                self.s.clip_path = spec.as_deref().map(|c| Arc::new(self.clip_path(c)));
+            }
+            (P::MixBlendMode, V::Blend(b)) => self.s.mix_blend_mode = *b,
+            (P::Filter | P::BackdropFilter, V::Filter(list)) => {
+                let current = self.s.color;
+                let ops: Arc<[FilterOp]> = list
+                    .iter()
+                    .map(|f| match f {
+                        FilterSpec::Op(op) => *op,
+                        FilterSpec::Blur(l) => FilterOp::Blur(self.px(l, 0.0).max(0.0)),
+                        FilterSpec::DropShadow(s) => {
+                            let b = s.compute(|l| self.px(l, 0.0), current, scheme);
+                            FilterOp::DropShadow {
+                                x: b.offset_x,
+                                y: b.offset_y,
+                                blur: b.blur,
+                                color: b.color,
+                            }
+                        }
+                    })
+                    .collect();
+                if prop == P::Filter {
+                    self.s.filter = ops;
+                } else {
+                    self.s.backdrop_filter = ops;
+                }
+            }
+            (P::TextShadow, V::Shadows(list)) => {
+                let current = self.s.color;
+                self.s.text_shadow = list
+                    .iter()
+                    .map(|s| s.compute(|l| self.px(l, 0.0), current, scheme))
+                    .collect();
+            }
+            (P::ContainerType, V::ContainerType(t)) => self.s.container_type = *t,
+            (P::BackgroundClip, V::BackgroundClip(c)) => self.s.background_clip = *c,
+            (P::ContainerName, V::ContainerNames(n)) => self.s.container_name = n.clone(),
+            (P::MaskImage, V::Mask(m)) => {
+                self.s.mask_image = match m {
+                    layers::MaskSpec::Image(m) => m.clone(),
+                    layers::MaskSpec::Gradient(g) => {
+                        lumen_common::style::MaskImage::Gradient(Arc::new(self.gradient(g)))
+                    }
+                }
+            }
+            (
+                P::BackgroundPositionX
+                | P::BackgroundPositionY
+                | P::BackgroundSize
+                | P::BackgroundRepeat
+                | P::MaskPositionX
+                | P::MaskPositionY
+                | P::MaskSize
+                | P::MaskRepeat,
+                V::Pos(_) | V::LayerSize(_) | V::Repeat(..),
+            ) => {
+                let computed = self.layer_value(v);
+                let slot = if matches!(
+                    prop,
+                    P::MaskPositionX | P::MaskPositionY | P::MaskSize | P::MaskRepeat
+                ) {
+                    &mut self.s.mask_geometry
+                } else {
+                    &mut self.s.background_geometry
+                };
+                copy_geometry(prop, slot, &computed);
+            }
+            (P::Color, V::Color(c)) => {
+                let inherited_origin = self.s.color_origin(ColorSlot::Color);
+                let (color, origin) = c.resolve_full(self.parent.color, inherited_origin, scheme);
+                self.s.color = color;
+                self.s.set_color_origin(ColorSlot::Color, origin);
+            }
+            (P::FontFamily, V::FontFamily(f)) => self.s.font_family = f.clone(),
             (P::FontSize, V::Length(l)) => {
                 let pf = self.parent.font_size;
+                let (ex, ch) = if l.needs_metrics() {
+                    let (ex, ch, _) = self.ctx.font_metrics(self.parent);
+                    (ex, ch)
+                } else {
+                    (pf * 0.5, pf * 0.5)
+                };
+                let (cqw, cqh) = self.cq_units(l);
                 let lctx = LenCtx {
                     em: pf,
                     rem: if self.is_root {
                         16.0
                     } else {
-                        self.ctx.root_font
+                        self.ctx.root_font.get()
                     },
-                    ..self.lctx()
+                    ex,
+                    ch,
+                    vw: self.ctx.media.viewport.width,
+                    vh: self.ctx.media.viewport.height,
+                    cqw,
+                    cqh,
+                    // `font-size` computes before `line-height`, so `lh`
+                    // is the parent's used line height here.
+                    lh: if l.uses_lh_units() {
+                        self.ctx.used_line_height(self.parent)
+                    } else {
+                        0.0
+                    },
+                    rlh: if l.uses_lh_units() {
+                        if self.is_root {
+                            19.2
+                        } else {
+                            self.ctx.root_line_height.get()
+                        }
+                    } else {
+                        0.0
+                    },
                 };
                 self.s.font_size = l.px(&lctx, pf).max(0.0);
             }
             (P::FontWeight, V::FontWeight(w)) => {
                 let p = self.parent.font_weight.0;
-                s.font_weight = FontWeight(match w {
+                self.s.font_weight = FontWeight(match w {
                     WeightSpec::Abs(n) => *n,
                     WeightSpec::Bolder => match p {
                         0..350 => 400,
@@ -1004,7 +4677,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     },
                 });
             }
-            (P::FontStyle, V::FontStyle(f)) => s.font_style = *f,
+            (P::FontStyle, V::FontStyle(f)) => self.s.font_style = *f,
             (P::LineHeight, V::LineHeight(l)) => {
                 let fs = self.s.font_size;
                 self.s.line_height = match l {
@@ -1015,51 +4688,404 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             (P::LetterSpacing, V::Length(l)) => self.s.letter_spacing = self.px(l, 0.0),
             (P::WordSpacing, V::Length(l)) => self.s.word_spacing = self.px(l, 0.0),
-            (P::TextAlign, V::TextAlign(t)) => s.text_align = *t,
+            (P::TextAlign, V::TextAlign(t)) => self.s.text_align = *t,
             (P::TextDecorationLine, V::TextDecoration(d)) => self.f.own_deco = Some(*d),
-            (P::TextDecorationColor, V::Color(c)) => self.f.deco_color = Some(c.resolve(s.color)),
-            (P::TextTransform, V::TextTransform(t)) => s.text_transform = *t,
+            (P::TextDecorationColor, V::Color(c)) => {
+                let (color, origin) =
+                    c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
+                self.f.deco_color = Some(color);
+                self.f.deco_origin = origin;
+            }
+            (P::TextTransform, V::TextTransform(t)) => self.s.text_transform = *t,
             (P::TextIndent, V::Length(l)) => self.s.text_indent = self.lp(l),
-            (P::WhiteSpace, V::WhiteSpace(w)) => s.white_space = *w,
+            (P::WhiteSpace, V::WhiteSpace(w)) => self.s.white_space = *w,
+            (P::WordBreak, V::WordBreak(w)) => self.s.word_break = *w,
+            (P::OutlineWidth, V::Length(l)) => self.s.outline_width = self.px(l, 0.0).max(0.0),
+            (P::OutlineStyle, V::BorderStyle(b)) => self.s.outline_style = *b,
+            (P::OutlineOffset, V::Length(l)) => self.s.outline_offset = self.px(l, 0.0),
+            (P::OutlineColor, V::Color(ColorSpec::CurrentColor)) => {
+                self.f.outline_color_current = true;
+            }
+            (P::OutlineColor, V::Color(c)) => {
+                let (color, origin) =
+                    c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
+                self.s.outline_color = color;
+                self.s.set_color_origin(ColorSlot::OutlineColor, origin);
+                self.f.outline_color_current = false;
+            }
+            (P::LineClamp, V::Integer(n)) => {
+                self.s.line_clamp = (*n).clamp(0, u16::MAX as i32) as u16
+            }
+            (P::BoxOrient, V::BoxOrient(v)) => self.s.box_orient_vertical = *v,
+            (P::OverflowWrap, V::OverflowWrap(w)) => self.s.overflow_wrap = *w,
+            (P::TextWrapMode, V::WrapMode(w)) => {
+                self.s.white_space = self.s.white_space.with_wrap(*w)
+            }
+            (P::TextWrapStyle, V::WrapStyle(w)) => self.s.text_wrap_style = *w,
+            (P::TextBoxTrim, V::TextBoxTrim(t)) => self.s.text_box_trim = *t,
+            (P::TextBoxEdge, V::TextBoxEdge(e)) => self.s.text_box_edge = *e,
             (P::VerticalAlign, V::VerticalAlign(va)) => {
                 self.s.vertical_align = match va {
                     VAlignSpec::Kw(k) => *k,
-                    VAlignSpec::Len(l) => VerticalAlign::Px(self.px(l, self.s.line_height_px())),
+                    VAlignSpec::Len(l) => {
+                        VerticalAlign::Px(self.px(l, self.ctx.used_line_height(&self.s)))
+                    }
                 };
             }
-            (P::ListStyleType, V::ListStyleType(t)) => s.list_style_type = *t,
-            (P::ListStylePosition, V::ListStylePosition(p)) => s.list_style_position = *p,
-            (P::Cursor, V::Cursor(c)) => s.cursor = *c,
-            (P::FlexDirection, V::FlexDirection(d)) => s.flex_direction = *d,
-            (P::FlexWrap, V::FlexWrap(w)) => s.flex_wrap = *w,
-            (P::FlexGrow, V::Number(n)) => s.flex_grow = *n,
-            (P::FlexShrink, V::Number(n)) => s.flex_shrink = *n,
+            (P::ListStyleType, V::ListStyleType(t)) => self.s.list_style_type = *t,
+            (P::ListStylePosition, V::ListStylePosition(p)) => self.s.list_style_position = *p,
+            (P::Cursor, V::Cursor(c)) => self.s.cursor = *c,
+            (P::PointerEvents, V::PointerEvents(p)) => self.s.pointer_events = *p,
+            (P::UserSelect, V::UserSelect(u)) => self.s.user_select = *u,
+            (P::Appearance, V::Appearance(a)) => self.s.appearance = *a,
+            (P::AccentColor, V::AutoColor(c)) => {
+                let resolved = self.auto_color(*c, ColorSlot::AccentColor, scheme);
+                self.s.accent_color = resolved;
+            }
+            (P::CaretColor, V::AutoColor(c)) => {
+                let resolved = self.auto_color(*c, ColorSlot::CaretColor, scheme);
+                self.s.caret_color = resolved;
+            }
+            (P::TextFillColor, V::AutoColor(c)) => {
+                let resolved = self.auto_color(*c, ColorSlot::TextFillColor, scheme);
+                self.s.text_fill_color = resolved;
+            }
+            (P::ObjectFit, V::ObjectFit(f)) => self.s.object_fit = *f,
+            (P::ObjectPosition, V::ObjectPos(x, y)) => {
+                self.s.object_position = (
+                    layers::computed_position(x.from_end, self.lp(&x.len)),
+                    layers::computed_position(y.from_end, self.lp(&y.len)),
+                )
+            }
+            (P::TextOverflow, V::TextOverflow(t)) => self.s.text_overflow = *t,
+            (P::Fill | P::Stroke, V::Paint(p)) => {
+                let paint = match p {
+                    PaintSpec::None => SvgPaint::None,
+                    PaintSpec::Url => SvgPaint::Url,
+                    PaintSpec::Color(ColorSpec::CurrentColor) => SvgPaint::CurrentColor,
+                    PaintSpec::Color(c) => SvgPaint::Color(c.resolve(self.s.color, scheme)),
+                };
+                if prop == P::Fill {
+                    self.s.fill = paint;
+                } else {
+                    self.s.stroke = paint;
+                }
+            }
+            (P::StrokeWidth, V::Number(n)) => self.s.stroke_width = Some(*n),
+            (P::StrokeWidth, V::Length(l)) => {
+                self.s.stroke_width = match self.lpa(l) {
+                    LengthPercentageAuto::Px(v) => Some(v),
+                    _ => None,
+                }
+            }
+            (P::FlexDirection, V::FlexDirection(d)) => self.s.flex_direction = *d,
+            (P::FlexWrap, V::FlexWrap(w)) => self.s.flex_wrap = *w,
+            (P::FlexGrow, V::Number(n)) => self.s.flex_grow = *n,
+            (P::FlexShrink, V::Number(n)) => self.s.flex_shrink = *n,
             (P::FlexBasis, V::Length(l)) => self.s.flex_basis = self.lpa(l),
-            (P::Order, V::Integer(n)) => s.order = *n,
-            (P::JustifyContent, V::Content(c)) => s.justify_content = *c,
-            (P::AlignContent, V::Content(c)) => s.align_content = *c,
-            (P::AlignItems, V::Items(a)) => s.align_items = *a,
-            (P::AlignSelf, V::AlignSelf(a)) => s.align_self = *a,
+            (P::Order, V::Integer(n)) => self.s.order = *n,
+            (P::JustifyContent, V::Content(c)) => self.s.justify_content = *c,
+            (P::AlignContent, V::Content(c)) => self.s.align_content = *c,
+            (P::AlignItems, V::Items(a)) => self.s.align_items = *a,
+            (P::AlignSelf, V::AlignSelf(a)) => self.s.align_self = *a,
+            (P::JustifyItems, V::Items(a)) => self.s.justify_items = *a,
+            (P::JustifySelf, V::AlignSelf(a)) => self.s.justify_self = *a,
             (P::RowGap, V::Length(l)) => self.s.row_gap = self.lp(l),
-            (P::ColumnGap, V::Length(l)) => self.s.column_gap = self.lp(l),
+            (P::ColumnGap, V::Length(l)) => {
+                self.s.column_gap_normal = matches!(l, LenSpec::Auto);
+                self.s.column_gap = if self.s.column_gap_normal {
+                    LengthPercentage::ZERO
+                } else {
+                    self.lp(l)
+                };
+            }
+            (P::ColumnCount, V::ColumnCount(n)) => self.s.column_count = *n,
+            (P::ColumnWidth, V::Length(l)) => self.s.column_width = self.lpa(l),
+            (P::ColumnFill, V::Flag(b)) => self.s.column_fill_auto = *b,
+            (P::ColumnSpan, V::Flag(b)) => self.s.column_span_all = *b,
+            (P::ColumnRuleWidth, V::Length(l)) => {
+                self.s.column_rule_width = self.px(l, 0.0).max(0.0)
+            }
+            (P::ColumnRuleStyle, V::BorderStyle(b)) => self.s.column_rule_style = *b,
+            (P::ColumnRuleColor, V::Color(c)) => {
+                let (color, origin) =
+                    c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
+                self.s.column_rule_color = color;
+                self.s.set_color_origin(ColorSlot::ColumnRuleColor, origin);
+            }
+            (P::BreakInside, V::Flag(b)) => self.s.break_inside_avoid = *b,
+            (P::BreakBefore, V::Break(b)) => self.s.break_before = *b,
+            (P::BreakAfter, V::Break(b)) => self.s.break_after = *b,
+            (P::PrintColorAdjust, V::Flag(b)) => self.s.print_color_adjust_exact = *b,
             (P::GridTemplateColumns, V::Tracks(t)) => {
-                self.s.grid_template_columns = t.iter().map(|t| self.track(t)).collect();
+                self.s.grid_template_columns = self.tracks(t);
+                set_line_names(&mut self.s, Some(t.names.clone()), None);
+                self.f.cols = Some(t.clone());
             }
             (P::GridTemplateRows, V::Tracks(t)) => {
-                self.s.grid_template_rows = t.iter().map(|t| self.track(t)).collect();
+                self.s.grid_template_rows = self.tracks(t);
+                set_line_names(&mut self.s, None, Some(t.names.clone()));
+                self.f.rows = Some(t.clone());
             }
-            (P::GridColumnStart, V::GridLine(g)) => s.grid_column_start = *g,
-            (P::GridColumnEnd, V::GridLine(g)) => s.grid_column_end = *g,
-            (P::GridRowStart, V::GridLine(g)) => s.grid_row_start = *g,
-            (P::GridRowEnd, V::GridLine(g)) => s.grid_row_end = *g,
+            (P::GridTemplateAreas, V::Areas(a)) => {
+                self.f.areas = a.clone();
+                self.s.grid_template_areas =
+                    a.as_ref().map_or_else(Arc::default, |a| a.rows.clone());
+            }
+            (P::GridAutoFlow, V::AutoFlow(f)) => self.s.grid_auto_flow = *f,
+            (P::GridAutoColumns, V::Tracks(t)) => self.s.grid_auto_columns = self.tracks(t),
+            (P::GridAutoRows, V::Tracks(t)) => self.s.grid_auto_rows = self.tracks(t),
+            (P::GridColumnStart, V::GridLine(g)) => {
+                self.s.grid_column_start = GridNames::resolve(self.parent_grid, g, false, true);
+                self.grid_line_name(2, g);
+            }
+            (P::GridColumnEnd, V::GridLine(g)) => {
+                self.s.grid_column_end = GridNames::resolve(self.parent_grid, g, false, false);
+                self.grid_line_name(3, g);
+            }
+            (P::GridRowStart, V::GridLine(g)) => {
+                self.s.grid_row_start = GridNames::resolve(self.parent_grid, g, true, true);
+                self.grid_line_name(0, g);
+            }
+            (P::GridRowEnd, V::GridLine(g)) => {
+                self.s.grid_row_end = GridNames::resolve(self.parent_grid, g, true, false);
+                self.grid_line_name(1, g);
+            }
+            (P::BorderCollapse, V::BorderCollapse(b)) => self.s.border_collapse = *b,
+            (P::BorderSpacing, V::Spacing(h, v)) => {
+                self.s.border_spacing =
+                    Size::new(self.px(h, 0.0).max(0.0), self.px(v, 0.0).max(0.0));
+            }
+            (P::CaptionSide, V::CaptionSide(c)) => self.s.caption_side = *c,
+            (P::TableLayout, V::TableLayout(t)) => self.s.table_layout = *t,
+            (P::Direction, V::Direction(d)) => self.s.direction = *d,
+            (P::UnicodeBidi, V::UnicodeBidi(u)) => self.s.unicode_bidi = *u,
+            (P::Content, V::GenContent(c)) => self.s.content = self.content(c),
+            (P::CounterReset, V::Counters(c)) => self.s.counter_reset.clone_from(c),
+            (P::CounterIncrement, V::Counters(c)) => self.s.counter_increment.clone_from(c),
+            (P::CounterSet, V::Counters(c)) => self.s.counter_set.clone_from(c),
+            (P::ColorScheme, V::ColorScheme(c)) => {
+                use lumen_common::style::ColorSchemeSpec as S;
+                self.s.color_scheme = used_scheme(*c, self.ctx.media.color_scheme);
+                let bit = |on: bool, b: u8| if on { b } else { 0 };
+                self.s.color_scheme_spec = S(bit(c.light, S::LIGHT)
+                    | bit(c.dark, S::DARK)
+                    | bit(c.only, S::ONLY)
+                    | bit(c.dark_first, S::DARK_FIRST));
+            }
             // A value of the wrong type cannot come out of the parsers.
             _ => {}
         }
     }
 
-    fn finish(mut self) -> ComputedStyle {
+    /// The style's anchor positioning values, made unique for writing.
+    fn anchor_mut(&mut self) -> &mut AnchorStyle {
+        Arc::make_mut(self.s.anchor.get_or_insert_with(Default::default))
+    }
+
+    /// Computed value of a length using anchor functions.
+    fn anchor_length(&self, c: &Arc<crate::values::Calc>) -> AnchorLength {
+        let spec = LenSpec::Calc(c.clone());
+        c.anchor_length(&self.lctx_for(&spec))
+    }
+
+    /// The style's `border-image-*` values, made unique for writing.
+    fn border_image_mut(&mut self) -> &mut BorderImage {
+        Arc::make_mut(
+            self.s
+                .border_image
+                .get_or_insert_with(|| Arc::new(BorderImage::INITIAL)),
+        )
+    }
+
+    /// The computed gradient of `g` (`currentColor` stops use the final
+    /// `color`).
+    fn gradient(&self, g: &crate::gradient::GradientSpec) -> Gradient {
+        let scheme = self.s.color_scheme;
+        let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
+        let kind = match &g.kind {
+            KindSpec::Linear(d) => GradientKind::Linear(*d),
+            KindSpec::Radial { shape, size, x, y } => GradientKind::Radial {
+                shape: *shape,
+                size: match size {
+                    RadialSizeSpec::Keyword(k) => *k,
+                    RadialSizeSpec::Explicit(a, b) => RadialSize::Explicit(self.lp(a), self.lp(b)),
+                },
+                position_x: pos(x),
+                position_y: pos(y),
+            },
+        };
+        let stops = g
+            .stops
+            .iter()
+            .map(|s| ColorStop {
+                color: s.color.resolve(self.s.color, scheme),
+                position: s.position.as_ref().map(|p| self.lp(p)),
+            })
+            .collect();
+        Gradient {
+            kind,
+            stops,
+            repeating: g.repeating,
+        }
+    }
+
+    /// The computed gradient layer of `spec` (`currentColor` stops use the
+    /// final `color`; without its own geometry it takes its entry of the
+    /// longhands).
+    fn gradient_layer(&self, spec: &layers::GradientLayerSpec) -> GradientLayer {
+        let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
+        let geometry = match &spec.geometry {
+            Some(gs) => {
+                let size = self.layer_value(&Value::LayerSize(gs.size.clone())).size;
+                LayerGeometry {
+                    size,
+                    position_x: pos(&gs.x),
+                    position_y: pos(&gs.y),
+                    repeat_x: gs.repeat.0,
+                    repeat_y: gs.repeat.1,
+                }
+            }
+            None => self.layer_geometry_at(spec.index),
+        };
+        GradientLayer {
+            gradient: self.gradient(&spec.gradient),
+            geometry,
+            urls_above: spec.urls_above.min(usize::from(u16::MAX)) as u16,
+        }
+    }
+
+    /// The geometry of background layer `index`: each longhand's entry for
+    /// it (lists repeat), else the longhand's single value.
+    fn layer_geometry_at(&self, index: usize) -> LayerGeometry {
+        let mut g = *self.s.background_geometry();
+        for (slot, prop) in [
+            Prop::BackgroundPositionX,
+            Prop::BackgroundPositionY,
+            Prop::BackgroundSize,
+            Prop::BackgroundRepeat,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(list) = &self.f.bg_lists[slot] {
+                let v = self.layer_value(&list[index % list.len()]);
+                match prop {
+                    Prop::BackgroundPositionX => g.position_x = v.position_x,
+                    Prop::BackgroundPositionY => g.position_y = v.position_y,
+                    Prop::BackgroundSize => g.size = v.size,
+                    _ => (g.repeat_x, g.repeat_y) = (v.repeat_x, v.repeat_y),
+                }
+            }
+        }
+        g
+    }
+
+    /// The computed `clip-path` shape of `spec`.
+    fn clip_path(&self, spec: &ClipPathSpec) -> ClipPath {
+        let radius = |r: &RadiusSpec| match r {
+            RadiusSpec::Length(l) => ShapeRadius::Length(self.lp(l)),
+            RadiusSpec::ClosestSide => ShapeRadius::ClosestSide,
+            RadiusSpec::FarthestSide => ShapeRadius::FarthestSide,
+        };
+        let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
+        match spec {
+            ClipPathSpec::Inset { insets, radii } => ClipPath::Inset {
+                insets: insets.each_ref().map(|l| self.lp(l)),
+                radii: radii.each_ref().map(|l| self.lp(l)),
+            },
+            ClipPathSpec::Circle(r, x, y) => ClipPath::Circle {
+                r: radius(r),
+                x: pos(x),
+                y: pos(y),
+            },
+            ClipPathSpec::Ellipse(rx, ry, x, y) => ClipPath::Ellipse {
+                rx: radius(rx),
+                ry: radius(ry),
+                x: pos(x),
+                y: pos(y),
+            },
+            ClipPathSpec::Polygon(points) => ClipPath::Polygon(
+                points
+                    .iter()
+                    .map(|(x, y)| (self.lp(x), self.lp(y)))
+                    .collect(),
+            ),
+            ClipPathSpec::Path(d, points) => ClipPath::Path {
+                d: d.clone(),
+                points: points.clone(),
+            },
+        }
+    }
+
+    /// Geometry given with a `background` shorthand layer.
+    fn own_layer_geometry(&self, gs: &layers::LayerGeomSpec) -> LayerGeometry {
+        let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
+        LayerGeometry {
+            size: self.layer_value(&Value::LayerSize(gs.size.clone())).size,
+            position_x: pos(&gs.x),
+            position_y: pos(&gs.y),
+            repeat_x: gs.repeat.0,
+            repeat_y: gs.repeat.1,
+        }
+    }
+
+    fn finish(mut self) -> (ComputedStyle, Option<GridNames>) {
         let parent = self.parent;
+        self.s.isolate = self.f.isolate_parts.iter().any(|&f| f);
+        if let [t, r, s, fns] = &self.f.transform_parts
+            && (t.is_some() || r.is_some() || s.is_some())
+        {
+            // `translate`, `rotate`, `scale`, then `transform`.
+            let all: Vec<TransformFn> = [t, r, s, fns]
+                .into_iter()
+                .flatten()
+                .flat_map(|l| l.iter().cloned())
+                .collect();
+            self.s.transform = self.transform(&all);
+            self.s.transform_matrix = self.transform_ops(&all);
+            self.s.transform_flipped = all
+                .iter()
+                .filter(|f| matches!(f, TransformFn::Flip))
+                .count()
+                % 2
+                == 1;
+        }
+        if let Some(extras) = self.f.image_extras.take() {
+            let layers: Vec<ImageLayer> = extras
+                .layers
+                .iter()
+                .map(|l| ImageLayer {
+                    url: (*l.url).clone(),
+                    geometry: match &l.geometry {
+                        Some(gs) => self.own_layer_geometry(gs),
+                        None => self.layer_geometry_at(l.index),
+                    },
+                })
+                .collect();
+            // The first URL layer takes its own entry of the lists.
+            if extras.url_index != 0 && self.f.bg_lists.iter().any(Option::is_some) {
+                let g = self.layer_geometry_at(extras.url_index);
+                self.s.background_geometry = (g != LayerGeometry::INITIAL).then(|| Arc::new(g));
+            }
+            self.s.background_layers = layers.into();
+        }
+        if let Some(specs) = self.f.gradient.take() {
+            self.s.background_gradients = specs
+                .iter()
+                .map(|s| Arc::new(self.gradient_layer(s)))
+                .collect();
+        }
         let s = &mut self.s;
+
+        // CSS Overflow 3 §3 (as Chrome computes it): `visible` beside an
+        // axis that is neither `visible` nor `clip` computes to `auto`.
+        let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+        if s.overflow_y == Overflow::Visible && scrolls(s.overflow_x) {
+            s.overflow_y = Overflow::Auto;
+        } else if s.overflow_x == Overflow::Visible && scrolls(s.overflow_y) {
+            s.overflow_x = Overflow::Auto;
+        }
 
         // CSS 2 §9.7: position vs. float vs. display.
         if matches!(s.position, Position::Absolute | Position::Fixed) {
@@ -1069,10 +5095,23 @@ impl<'b, 'a> Builder<'b, 'a> {
             && matches!(
                 parent.display,
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            )
+            && !matches!(
+                self.pseudo,
+                Some(PseudoElement::Marker | PseudoElement::FirstLine | PseudoElement::FirstLetter)
             );
+        s.block_origin = s.is_out_of_flow() && !s.display.is_inline_level();
         if self.is_root || s.is_out_of_flow() || parent_is_container {
             s.display = blockify(s.display);
         }
+        // Chrome: a form control with an appearance (`<button>`, `<input>`,
+        // `<select>`, `<textarea>`, …) is atomic: `inline` computes to
+        // `inline-block`.
+        let control = self.pseudo.is_none() && is_appearance_control(self.el);
+        if control && s.appearance == Appearance::Auto && s.display == Display::Inline {
+            s.display = Display::InlineBlock;
+        }
+        s.native_frame &= control;
 
         // Text decorations propagate to in-flow, non-atomic descendants.
         let atomic = matches!(
@@ -1080,31 +5119,49 @@ impl<'b, 'a> Builder<'b, 'a> {
             Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid
         );
         let propagate = !self.is_root && !atomic && !s.is_out_of_flow();
-        let (mut lines, mut deco_color) = if propagate {
-            (parent.text_decoration_line, parent.text_decoration_color)
+        let color_origin = s.color_origin(ColorSlot::Color);
+        let (mut lines, mut deco_color, mut deco_origin) = if propagate {
+            (
+                parent.text_decoration_line,
+                parent.text_decoration_color,
+                parent.color_origin(ColorSlot::TextDecorationColor),
+            )
         } else {
-            (TextDecorationLine::NONE, s.color)
+            (TextDecorationLine::NONE, s.color, color_origin)
         };
+        // A `display: contents` element has no box to decorate: its own
+        // lines reach neither its text nor its children (Chrome).
         if let Some(own) = self.f.own_deco
             && !own.is_none()
+            && s.display != Display::Contents
         {
             lines.underline |= own.underline;
             lines.overline |= own.overline;
             lines.line_through |= own.line_through;
-            deco_color = self.f.deco_color.unwrap_or(s.color);
+            if let Some(c) = self.f.deco_color {
+                deco_color = c;
+                deco_origin = self.f.deco_origin;
+            } else {
+                deco_color = s.color;
+                deco_origin = color_origin;
+            }
         }
         if lines.is_none() {
             deco_color = s.color;
+            deco_origin = color_origin;
         }
         s.text_decoration_line = lines;
         s.text_decoration_color = deco_color;
+        s.set_color_origin(ColorSlot::TextDecorationColor, deco_origin);
 
         // Borders: `currentColor` initial, widths zeroed without a style,
         // snapped to device pixels like browsers do.
         let dpr = self.ctx.media.device_pixel_ratio.max(0.01);
+        let color_origin = s.color_origin(ColorSlot::Color);
         for i in 0..4 {
             if self.f.border_color_current[i] {
                 *edge(&mut s.border_color, i) = s.color;
+                s.set_color_origin(ColorSlot::border(i), color_origin);
             }
             let style = edge_get(&s.border_style, i);
             let w = edge(&mut s.border_width, i);
@@ -1115,26 +5172,22 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         }
 
-        // Percentage radii need the box size; use a px width/height if
-        // known, else a large radius (painters clamp overlapping radii).
-        for i in 0..4 {
-            let pct = self.f.radius_pct[i];
-            if pct > 0.0 {
-                let basis = match (s.width, s.height) {
-                    (LengthPercentageAuto::Px(w), LengthPercentageAuto::Px(h)) => Some(w.min(h)),
-                    (LengthPercentageAuto::Px(w), _) => Some(w),
-                    (_, LengthPercentageAuto::Px(h)) => Some(h),
-                    _ => None,
-                };
-                let extra = match basis {
-                    Some(b) => pct * b,
-                    None if pct >= 0.5 => 1.0e4,
-                    None => pct * 100.0,
-                };
-                s.border_radius[i] = CornerRadius::px(s.border_radius[i].x.resolve(0.0) + extra);
-            }
+        if self.f.outline_color_current {
+            s.outline_color = s.color;
+            s.set_color_origin(ColorSlot::OutlineColor, color_origin);
         }
-        self.s
+        if s.outline_style == BorderStyle::None {
+            s.outline_width = 0.0;
+        } else if s.outline_width > 0.0 {
+            s.outline_width = ((s.outline_width * dpr).floor() / dpr).max(1.0 / dpr);
+        }
+
+        let grid = GridNames::build(
+            self.f.rows.as_deref(),
+            self.f.cols.as_deref(),
+            self.f.areas.as_deref(),
+        );
+        (self.s, grid)
     }
 }
 
@@ -1151,5 +5204,925 @@ fn blockify(d: Display) -> Display {
         | Display::TableCaption
         | Display::TableColumn => Display::Block,
         other => other,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Elements styled (including aux recomputations) on this thread.
+    static STYLED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    static NO_SIZES: std::sync::LazyLock<
+        std::collections::HashMap<lumen_common::dom::NodeId, lumen_common::style::ContainerSize>,
+    > = std::sync::LazyLock::new(std::collections::HashMap::new);
+    use lumen_common::fakes::{DocBuilder, FixedWidthText};
+    use lumen_common::style::{ColorScheme, LengthPercentage, LengthPercentageAuto, StyleEngine};
+
+    use super::*;
+    use crate::CssEngine;
+
+    const CSS: &str = "
+        :root { --gap: 3px }
+        .wide { --gap: 9px }
+        .same { --gap: 3px }
+        .thick { padding-top: 2px }
+        span { margin-left: var(--gap) }
+        div:has(> .mark) { z-index: 1 }
+        div:has(> .deep) span { padding-left: 4px }
+        .js .tgt { padding-top: 5px }
+        .js + .tgt { padding-bottom: 6px }
+    ";
+
+    fn styled() -> usize {
+        STYLED.with(|c| c.replace(0))
+    }
+
+    struct Fixture {
+        engine: CssEngine,
+        sheets: Vec<Arc<dyn Stylesheet>>,
+        media: MediaContext,
+        doc: Document,
+    }
+
+    impl Fixture {
+        /// `<html><head><body>` with 200 `<div><span>`.
+        fn new() -> Fixture {
+            let engine = CssEngine::new();
+            let base = Url::parse("https://example.com/").unwrap();
+            let sheets = vec![engine.parse_stylesheet(CSS, &base, &[])];
+            let mut b = DocBuilder::new("https://example.com/")
+                .open("html", &[])
+                .open("head", &[])
+                .close()
+                .open("body", &[]);
+            for _ in 0..200 {
+                b = b.open("div", &[]).open("span", &[]).close().close();
+            }
+            let mut doc = b.close().close().finish();
+            doc.set_change_tracking(true);
+            Fixture {
+                engine,
+                sheets,
+                media: MediaContext {
+                    viewport: Size::new(800.0, 600.0),
+                    device_pixel_ratio: 1.0,
+                    color_scheme: ColorScheme::Light,
+                    scripting: false,
+                    print: false,
+                },
+                doc,
+            }
+        }
+
+        fn input(&self) -> StyleInput<'_> {
+            StyleInput {
+                document: &self.doc,
+                author_sheets: &self.sheets,
+                scoped_sheets: &[],
+                container_sizes: &NO_SIZES,
+                media: &self.media,
+                text: &FixedWidthText,
+            }
+        }
+
+        fn compute(&self) -> StyleMap {
+            self.engine.compute_styles(&self.input())
+        }
+
+        fn restyle(&mut self, map: &mut StyleMap) -> StyleDamage {
+            let changes = self.doc.take_changes();
+            self.engine.restyle(&self.input(), map, &changes)
+        }
+
+        fn root(&self) -> NodeId {
+            self.doc.document_element().unwrap()
+        }
+
+        fn spans(&self) -> Vec<NodeId> {
+            self.doc
+                .descendants(self.doc.root())
+                .filter(|&n| self.doc.element(n).is_some_and(|e| e.is("span")))
+                .collect()
+        }
+
+        /// `map` equals a full recompute (which resets the counter).
+        fn assert_fresh(&self, map: &StyleMap) {
+            let fresh = self.compute();
+            for id in self.doc.ids() {
+                assert_eq!(map.get(id), fresh.get(id), "{id:?}");
+            }
+            styled();
+        }
+    }
+
+    fn margin(map: &StyleMap, id: NodeId) -> LengthPercentageAuto {
+        map.get(id).unwrap().margin.left
+    }
+
+    #[test]
+    fn root_change_without_custom_property_change_stays_local() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        assert_eq!(styled(), 403);
+        // A non-inherited change on the root recomputes only the root: the
+        // children inherit nothing new, and the custom properties every
+        // span uses are unchanged.
+        let root = f.root();
+        f.doc.set_attribute(root, "class", "thick");
+        assert_eq!(f.restyle(&mut map), StyleDamage::Relayout);
+        assert_eq!(styled(), 1);
+        // Equal custom properties from another rule: only the root again.
+        f.doc.set_attribute(root, "class", "same");
+        f.restyle(&mut map);
+        assert_eq!(styled(), 1);
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn inherited_properties_reach_children_non_inherited_ones_do_not() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        let spans = f.spans();
+        let div = f.doc.node(spans[3]).parent().unwrap();
+        styled();
+        // `opacity` is not inherited: the child's style cannot change.
+        f.doc.set_attribute(div, "style", "opacity:0.4");
+        f.restyle(&mut map);
+        assert_eq!(styled(), 1, "only the div");
+        // `color` is: the child is recomputed (and its color changes).
+        f.doc.set_attribute(div, "style", "color:#123456");
+        f.restyle(&mut map);
+        assert_eq!(styled(), 2, "the div and its span");
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn cascade_layers_lose_to_unlayered_and_reverse_for_important() {
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        // Later sheet, but inside a layer: unlayered rules still win normal
+        // declarations; `!important` reverses layer order.
+        let sheets = vec![
+            engine.parse_stylesheet(
+                ".x{z-index:1} .y{z-index:1!important} .z{z-index:1!important}",
+                &base,
+                &[],
+            ),
+            engine.parse_stylesheet(
+                "@layer brand{.x{z-index:2} .y{z-index:2!important} .z{z-index:2}}",
+                &base,
+                &[],
+            ),
+        ];
+        let mut doc = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .open("head", &[])
+            .close()
+            .open("body", &[])
+            .open("div", &[("id", "x"), ("class", "x")])
+            .close()
+            .open("div", &[("id", "y"), ("class", "y")])
+            .close()
+            .open("div", &[("id", "z"), ("class", "z")])
+            .close()
+            .close()
+            .close()
+            .finish();
+        doc.set_change_tracking(true);
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let text = FixedWidthText;
+        let input = StyleInput {
+            document: &doc,
+            author_sheets: &sheets,
+            scoped_sheets: &[],
+            container_sizes: &NO_SIZES,
+            media: &media,
+            text: &text,
+        };
+        let map = engine.compute_styles(&input);
+        let find = |id: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).and_then(|e| e.id()) == Some(id))
+                .unwrap()
+        };
+        assert_eq!(
+            map.get(find("x")).unwrap().z_index,
+            Some(1),
+            "unlayered normal wins"
+        );
+        assert_eq!(
+            map.get(find("y")).unwrap().z_index,
+            Some(2),
+            "layered important beats unlayered important"
+        );
+        assert_eq!(
+            map.get(find("z")).unwrap().z_index,
+            Some(1),
+            "unlayered important beats layered normal"
+        );
+    }
+
+    #[test]
+    fn custom_property_change_reaches_every_user() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        let root = f.root();
+        let spans = f.spans();
+        assert_eq!(margin(&map, spans[150]), LengthPercentageAuto::Px(3.0));
+        f.doc.set_attribute(root, "class", "wide");
+        f.restyle(&mut map);
+        assert!(
+            spans
+                .iter()
+                .all(|&s| margin(&map, s) == LengthPercentageAuto::Px(9.0))
+        );
+        // Overridden lower down: only that subtree sees the old value.
+        let div = f.doc.node(spans[7]).parent().unwrap();
+        f.doc.set_attribute(div, "style", "--gap: 3px");
+        styled();
+        f.restyle(&mut map);
+        assert_eq!(
+            styled(),
+            2,
+            "the div, its span (the root's custom properties are kept)"
+        );
+        assert_eq!(margin(&map, spans[7]), LengthPercentageAuto::Px(3.0));
+        assert_eq!(margin(&map, spans[8]), LengthPercentageAuto::Px(9.0));
+        f.doc.set_attribute(root, "class", "");
+        f.restyle(&mut map);
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn has_anchor_marks_do_not_restyle_the_document() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        styled();
+        // `:has()` marks the ancestors of the change (and their preceding
+        // siblings) that can be anchors (`div`s here); the root among them
+        // must not drag in all elements.
+        let span = f.spans()[199];
+        f.doc.set_attribute(span, "class", "mark");
+        f.restyle(&mut map);
+        assert_eq!(styled(), 200, "the divs whose z-index changed");
+        let div = f.doc.node(span).parent().unwrap();
+        assert_eq!(map.get(div).unwrap().z_index, Some(1));
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn class_change_restyles_by_the_names_that_changed() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        styled();
+        let span = f.spans()[3];
+        // `.thick` is only ever a subject: just the span (the custom
+        // properties it inherits from the root are kept between restyles).
+        f.doc.set_attribute(span, "class", "thick");
+        f.restyle(&mut map);
+        assert_eq!(styled(), 1);
+        // Re-setting the same names changes nothing.
+        f.doc.set_attribute(span, "class", " thick ");
+        assert_eq!(f.restyle(&mut map), StyleDamage::None);
+        assert_eq!(styled(), 0);
+        // `.deep` sits in a `:has()` left of a descendant combinator: the
+        // anchor (the span's `div`) now matches `div:has(> .deep)`, so its
+        // subjects (the span) are recomputed — not the whole document.
+        f.doc.set_attribute(span, "class", "thick deep");
+        f.restyle(&mut map);
+        assert_eq!(styled(), 1, "the span under the new `:has()` anchor");
+        let padding = |map: &StyleMap| map.get(span).unwrap().padding.left;
+        assert_eq!(padding(&map), LengthPercentage::Px(4.0));
+        // Removing it is a change of `deep` too.
+        f.doc.set_attribute(span, "class", "thick");
+        f.restyle(&mut map);
+        assert_eq!(padding(&map), LengthPercentage::ZERO);
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn structural_invalidation_with_a_featureless_subject_stays_bounded() {
+        // `.g > :first-child > *`: the subject (`*`) has no feature, so the
+        // candidate check uses the selector with its `:nth-*` dropped. A
+        // child list change of `.g` must mark the elements that gained or
+        // lost `:first-child` (here the old first child's span), without
+        // switching to a whole-document D_SUBTREE invalidation.
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let sheets = vec![engine.parse_stylesheet(
+            ".g > :first-child > * { padding-left: 5px }",
+            &base,
+            &[],
+        )];
+        let mut doc = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .open("head", &[])
+            .close()
+            .open("body", &[])
+            .open("div", &[("id", "g"), ("class", "g")])
+            .open("div", &[("id", "a")])
+            .open("span", &[("id", "s1")])
+            .close()
+            .close()
+            .open("div", &[("id", "b")])
+            .open("span", &[("id", "s2")])
+            .close()
+            .close()
+            .close()
+            .close()
+            .close()
+            .finish();
+        doc.set_change_tracking(true);
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let text = FixedWidthText;
+        fn input<'a>(
+            d: &'a Document,
+            sheets: &'a [Arc<dyn Stylesheet>],
+            media: &'a MediaContext,
+            text: &'a FixedWidthText,
+        ) -> StyleInput<'a> {
+            StyleInput {
+                document: d,
+                author_sheets: sheets,
+                scoped_sheets: &[],
+                container_sizes: &NO_SIZES,
+                media,
+                text,
+            }
+        }
+        let find = |d: &Document, id: &str| {
+            d.descendants(d.root())
+                .find(|&n| d.element(n).and_then(|e| e.id()) == Some(id))
+                .unwrap()
+        };
+        let pad =
+            |map: &StyleMap, d: &Document, id: &str| map.get(find(d, id)).unwrap().padding.left;
+        let mut map = engine.compute_styles(&input(&doc, &sheets, &media, &text));
+        assert_eq!(pad(&map, &doc, "s1"), LengthPercentage::Px(5.0));
+        assert_eq!(pad(&map, &doc, "s2"), LengthPercentage::ZERO);
+        doc.take_changes();
+        styled();
+        let g = find(&doc, "g");
+        let a = find(&doc, "a");
+        let z = doc.create_element("div", vec![]);
+        let z_span = doc.create_element("span", vec![]);
+        doc.append_child(z, z_span);
+        doc.insert_before(g, z, a);
+        let ch = doc.take_changes();
+        engine.restyle(&input(&doc, &sheets, &media, &text), &mut map, &ch);
+        // `#a` is no longer `:first-child`: its span lost the padding.
+        assert_eq!(pad(&map, &doc, "s1"), LengthPercentage::ZERO);
+        // The new first child's span gained it; `#s2` still has no padding.
+        assert_eq!(
+            map.get(z_span).unwrap().padding.left,
+            LengthPercentage::Px(5.0)
+        );
+        assert_eq!(pad(&map, &doc, "s2"), LengthPercentage::ZERO);
+        assert!(styled() < 20, "no whole-document restyle");
+        let fresh = engine.compute_styles(&input(&doc, &sheets, &media, &text));
+        for id in doc.ids() {
+            assert_eq!(map.get(id), fresh.get(id), "{id:?}");
+        }
+    }
+
+    /// Restyle harness for one sheet over `<body>` holding `rows`
+    /// `<div class=row><span></span></div>` (ids `r0`…, `s0`…).
+    struct Small {
+        engine: CssEngine,
+        sheets: Vec<Arc<dyn Stylesheet>>,
+        media: MediaContext,
+        doc: Document,
+        sizes: HashMap<NodeId, ContainerSize>,
+    }
+
+    impl Small {
+        fn new(css: &str, rows: usize) -> Small {
+            let engine = CssEngine::new();
+            let base = Url::parse("https://example.com/").unwrap();
+            let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+            let mut b = DocBuilder::new("https://example.com/")
+                .open("html", &[])
+                .open("head", &[])
+                .close()
+                .open("body", &[]);
+            for i in 0..rows {
+                let (r, s) = (format!("r{i}"), format!("s{i}"));
+                b = b
+                    .open("div", &[("id", r.as_str()), ("class", "row")])
+                    .open("span", &[("id", s.as_str())])
+                    .close()
+                    .close();
+            }
+            let mut doc = b.close().close().finish();
+            doc.set_change_tracking(true);
+            Small {
+                engine,
+                sheets,
+                media: MediaContext {
+                    viewport: Size::new(800.0, 600.0),
+                    device_pixel_ratio: 1.0,
+                    color_scheme: ColorScheme::Light,
+                    scripting: false,
+                    print: false,
+                },
+                doc,
+                sizes: HashMap::new(),
+            }
+        }
+
+        fn input(&self) -> StyleInput<'_> {
+            StyleInput {
+                document: &self.doc,
+                author_sheets: &self.sheets,
+                scoped_sheets: &[],
+                container_sizes: &self.sizes,
+                media: &self.media,
+                text: &FixedWidthText,
+            }
+        }
+
+        fn id(&self, id: &str) -> NodeId {
+            self.doc.element_by_id(id).unwrap()
+        }
+
+        fn compute(&mut self) -> StyleMap {
+            let map = self.engine.compute_styles(&self.input());
+            self.doc.take_changes();
+            styled();
+            map
+        }
+
+        /// Restyle; returns how many elements were recomputed.
+        fn restyle(&mut self, map: &mut StyleMap) -> usize {
+            let changes = self.doc.take_changes();
+            self.engine.restyle(&self.input(), map, &changes);
+            styled()
+        }
+
+        fn assert_fresh(&self, map: &StyleMap) {
+            let fresh = self.engine.compute_styles(&self.input());
+            for id in self.doc.ids() {
+                assert_eq!(map.get(id), fresh.get(id), "{id:?}");
+            }
+            styled();
+        }
+    }
+
+    #[test]
+    fn attribute_selector_tests_bound_class_change_invalidation() {
+        // CNN's `:nth-child(1 of [class^=container]) …` rules: a class
+        // change that leaves every `[class…]` test as it was restyles only
+        // what the changed names affect, not every sibling subtree.
+        let mut f = Small::new(
+            ".row:nth-child(1 of [class^=box]) span { padding-left: 5px }",
+            50,
+        );
+        let mut map = f.compute();
+        let r3 = f.id("r3");
+        f.doc.set_attribute(r3, "class", "row seen");
+        assert!(f.restyle(&mut map) <= 1, "no sibling subtree restyle");
+        // A change that flips the test still restyles what depends on it.
+        f.doc.set_attribute(r3, "class", "box row");
+        f.restyle(&mut map);
+        let s3 = f.id("s3");
+        assert_eq!(map.get(s3).unwrap().padding.left, LengthPercentage::Px(5.0));
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn nth_of_in_a_subject_restyles_siblings_not_their_subtrees() {
+        let mut f = Small::new(".row:nth-child(1 of .on) { padding-left: 5px }", 50);
+        let mut map = f.compute();
+        let r7 = f.id("r7");
+        f.doc.set_attribute(r7, "class", "row on");
+        let n = f.restyle(&mut map);
+        assert!(n <= 50, "the 50 rows at most, not their spans ({n})");
+        assert_eq!(map.get(r7).unwrap().padding.left, LengthPercentage::Px(5.0));
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn child_list_change_searches_only_matching_structural_subtrees() {
+        // `.lead:first-child .x`: only below a `.lead` child can a subject
+        // change, so appending to `<body>` checks no row's subtree.
+        let mut f = Small::new(
+            ".lead:first-child span { padding-left: 5px } .row:not(:last-child) span { padding-top: 1px }",
+            50,
+        );
+        let mut map = f.compute();
+        let body = f.doc.body().unwrap();
+        let extra = f.doc.create_element("p", vec![]);
+        f.doc.append_child(body, extra);
+        f.restyle(&mut map);
+        // `.row:not(:last-child)` has no class filter: the last row's span
+        // gains padding-top; the result stays exact.
+        f.assert_fresh(&map);
+        let lead = f.id("r0");
+        f.doc.set_attribute(lead, "class", "row lead");
+        f.restyle(&mut map);
+        let s0 = f.id("s0");
+        assert_eq!(map.get(s0).unwrap().padding.left, LengthPercentage::Px(5.0));
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn container_size_change_restyles_only_that_container() {
+        let mut f = Small::new(
+            ".row { container-type: inline-size } @container (min-width: 300px) { span { padding-left: 5px } }",
+            50,
+        );
+        let mut map = f.compute();
+        let r1 = f.id("r1");
+        for i in 0..50 {
+            let r = f.id(&format!("r{i}"));
+            f.sizes.insert(
+                r,
+                ContainerSize {
+                    width: 100.0,
+                    height: 10.0,
+                },
+            );
+        }
+        // First sizes: every container's subtree.
+        f.restyle(&mut map);
+        f.sizes.insert(
+            r1,
+            ContainerSize {
+                width: 400.0,
+                height: 10.0,
+            },
+        );
+        let n = f.restyle(&mut map);
+        assert!(n <= 2, "the resized container and its span ({n})");
+        let s1 = f.id("s1");
+        assert_eq!(map.get(s1).unwrap().padding.left, LengthPercentage::Px(5.0));
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn child_list_change_restyles_only_structural_candidates() {
+        // `.b:first-child`: appending to a parent with many `.a` children
+        // restyles the candidates with class `b` (and the new child), not
+        // every child (Airbnb's atomic structural rules under `<body>`).
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let sheets = vec![engine.parse_stylesheet(
+            ".b:first-child { padding-left: 5px } .a { padding-top: 1px }",
+            &base,
+            &[],
+        )];
+        let mut b = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .open("head", &[])
+            .close()
+            .open("body", &[])
+            .open("div", &[("id", "p")])
+            .open("div", &[("id", "first"), ("class", "b")])
+            .close();
+        for _ in 0..40 {
+            b = b.open("div", &[("class", "a")]).close();
+        }
+        let mut doc = b.close().close().close().finish();
+        doc.set_change_tracking(true);
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let text = FixedWidthText;
+        fn input<'a>(
+            d: &'a Document,
+            sheets: &'a [Arc<dyn Stylesheet>],
+            media: &'a MediaContext,
+            text: &'a FixedWidthText,
+        ) -> StyleInput<'a> {
+            StyleInput {
+                document: d,
+                author_sheets: sheets,
+                scoped_sheets: &[],
+                container_sizes: &NO_SIZES,
+                media,
+                text,
+            }
+        }
+        let find = |d: &Document, id: &str| {
+            d.descendants(d.root())
+                .find(|&n| d.element(n).and_then(|e| e.id()) == Some(id))
+                .unwrap()
+        };
+        let mut map = engine.compute_styles(&input(&doc, &sheets, &media, &text));
+        doc.take_changes();
+        styled();
+        let p = find(&doc, "p");
+        let first = find(&doc, "first");
+        // A new first child: `#first` loses `:first-child`.
+        let z = doc.create_element("div", vec![lumen_common::dom::Attribute::new("class", "b")]);
+        doc.insert_before(p, z, first);
+        let ch = doc.take_changes();
+        engine.restyle(&input(&doc, &sheets, &media, &text), &mut map, &ch);
+        assert_eq!(map.get(first).unwrap().padding.left, LengthPercentage::ZERO);
+        assert_eq!(map.get(z).unwrap().padding.left, LengthPercentage::Px(5.0));
+        assert!(styled() < 10, "only `.b` children and the new one");
+        let fresh = engine.compute_styles(&input(&doc, &sheets, &media, &text));
+        for id in doc.ids() {
+            assert_eq!(map.get(id), fresh.get(id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn cloned_map_restyles_from_scratch() {
+        let mut f = Fixture::new();
+        let map = f.compute();
+        let mut copy = map.clone();
+        let root = f.root();
+        f.doc.set_attribute(root, "class", "wide");
+        styled();
+        f.restyle(&mut copy);
+        assert_eq!(styled(), 403, "no rule index / fingerprints in a clone");
+        f.assert_fresh(&copy);
+        // The restyled copy carries them again.
+        f.doc.set_attribute(root, "class", "wide thick");
+        f.restyle(&mut copy);
+        assert_eq!(styled(), 1, "the root; its custom properties are unchanged");
+        f.assert_fresh(&copy);
+    }
+
+    /// Give spans 10 and 20 class `tgt` (before the first compute).
+    fn with_targets(f: &mut Fixture) -> [NodeId; 2] {
+        let spans = f.spans();
+        for i in [10, 20] {
+            f.doc.set_attribute(spans[i], "class", "tgt");
+        }
+        f.doc.take_changes();
+        [spans[10], spans[20]]
+    }
+
+    #[test]
+    fn descendant_class_change_restyles_only_possible_subjects() {
+        let mut f = Fixture::new();
+        let targets = with_targets(&mut f);
+        let mut map = f.compute();
+        styled();
+        // `.js` left of a descendant combinator with subject `.tgt`: just
+        // the two `.tgt` spans, not all 403.
+        let root = f.root();
+        f.doc.set_attribute(root, "class", "js");
+        assert_eq!(f.restyle(&mut map), StyleDamage::Relayout);
+        assert_eq!(styled(), 2);
+        assert!(
+            targets
+                .iter()
+                .all(|&t| map.get(t).unwrap().padding.top == LengthPercentage::Px(5.0))
+        );
+        f.assert_fresh(&map);
+        // Sibling position: `.js + .tgt` only checks `.tgt` siblings.
+        let div = f.doc.node(targets[0]).parent().unwrap();
+        let next = f.doc.node(div).next_sibling().unwrap();
+        f.doc.set_attribute(next, "class", "tgt");
+        f.restyle(&mut map);
+        styled();
+        f.doc.set_attribute(div, "class", "js");
+        f.restyle(&mut map);
+        let n = styled();
+        assert!(n <= 5, "the `.tgt` elements below and after the div, {n}");
+        assert_eq!(
+            map.get(next).unwrap().padding.bottom,
+            LengthPercentage::Px(6.0)
+        );
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn head_children_and_color_scheme_meta() {
+        let mut f = Fixture::new();
+        let mut map = f.compute();
+        styled();
+        // A script or style element inserted into the head restyles the
+        // head's children, not the document.
+        let head = f.doc.head().unwrap();
+        let script = f.doc.create_element("script", Vec::new());
+        f.doc.append_child(head, script);
+        f.restyle(&mut map);
+        assert!(styled() <= 2);
+        f.assert_fresh(&map);
+        // `<meta name=color-scheme>` changes the root's used scheme.
+        let meta = f.doc.create_element("meta", Vec::new());
+        f.doc.set_attribute(meta, "name", "color-scheme");
+        f.doc.set_attribute(meta, "content", "dark");
+        f.doc.append_child(head, meta);
+        f.restyle(&mut map);
+        assert_eq!(map.get(f.root()).unwrap().color_scheme, ColorScheme::Dark);
+        f.assert_fresh(&map);
+        f.doc.set_attribute(meta, "content", "light");
+        f.restyle(&mut map);
+        assert_eq!(map.get(f.root()).unwrap().color_scheme, ColorScheme::Light);
+        f.assert_fresh(&map);
+    }
+
+    #[test]
+    fn restyle_sheets_restyles_what_the_diff_matches() {
+        let mut f = Fixture::new();
+        let targets = with_targets(&mut f);
+        let mut map = f.compute();
+        styled();
+        let base = Url::parse("https://example.com/").unwrap();
+        let extra = f.engine.parse_stylesheet(".tgt { z-index: 2 }", &base, &[]);
+        f.sheets.push(extra);
+        let changes = f.doc.take_changes();
+        let d = f.engine.restyle_sheets(&f.input(), &mut map, &changes);
+        assert_eq!(d, StyleDamage::Relayout);
+        assert_eq!(styled(), 2, "the two `.tgt` spans");
+        assert_eq!(map.get(targets[1]).unwrap().z_index, Some(2));
+        f.assert_fresh(&map);
+        // An unmatched sheet changes nothing; removal restores.
+        f.sheets.push(
+            f.engine
+                .parse_stylesheet(".nothing { color: red }", &base, &[]),
+        );
+        let d = f.engine.restyle_sheets(&f.input(), &mut map, &changes);
+        assert_eq!((d, styled()), (StyleDamage::None, 0));
+        f.sheets.remove(1);
+        let d = f.engine.restyle_sheets(&f.input(), &mut map, &changes);
+        assert_eq!(d, StyleDamage::Relayout);
+        assert_eq!(styled(), 2);
+        assert_eq!(map.get(targets[1]).unwrap().z_index, None);
+        f.assert_fresh(&map);
+        // Reordered sheets recompute everything.
+        f.sheets.insert(
+            0,
+            f.engine.parse_stylesheet("span { z-index: 1 }", &base, &[]),
+        );
+        f.engine.restyle_sheets(&f.input(), &mut map, &changes);
+        f.assert_fresh(&map);
+        f.sheets.swap(0, 2);
+        f.engine.restyle_sheets(&f.input(), &mut map, &changes);
+        assert_eq!(styled(), 403);
+        f.assert_fresh(&map);
+    }
+
+    /// A one-element document with `css`, its element `#x` styled.
+    fn motion_fixture(css: &str) -> (CssEngine, Document, Vec<Arc<dyn Stylesheet>>, NodeId) {
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+        let mut doc = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .close()
+            .open("body", &[])
+            .open("div", &[("id", "x")])
+            .close()
+            .close()
+            .finish();
+        doc.set_change_tracking(true);
+        let x = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.is("div")))
+            .unwrap();
+        (engine, doc, sheets, x)
+    }
+
+    fn motion_input<'a>(
+        doc: &'a Document,
+        sheets: &'a [Arc<dyn Stylesheet>],
+        media: &'a MediaContext,
+    ) -> StyleInput<'a> {
+        StyleInput {
+            document: doc,
+            author_sheets: sheets,
+            scoped_sheets: &[],
+            container_sizes: &NO_SIZES,
+            media,
+            text: &FixedWidthText,
+        }
+    }
+
+    #[test]
+    fn finite_animation_interpolates_then_settles() {
+        let (engine, doc, sheets, x) = motion_fixture(
+            "@keyframes fade { from { opacity: 0 } to { opacity: 1 } } \
+             #x { animation: fade .4s linear both }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let input = motion_input(&doc, &sheets, &media);
+        let mut map = engine.compute_styles(&input);
+        assert!(engine.motion_active(&map), "the animation just started");
+        // The first tick puts it at progress ~0 (fill `both` holds 0).
+        engine.tick_motion(&input, &mut map);
+        let start = map.get(x).unwrap().opacity;
+        assert!(start < 0.05, "starts transparent: {start}");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        engine.tick_motion(&input, &mut map);
+        let mid = map.get(x).unwrap().opacity;
+        assert!(mid > 0.1 && mid < 0.9, "interpolated: {mid}");
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        engine.tick_motion(&input, &mut map);
+        assert_eq!(map.get(x).unwrap().opacity, 1.0, "final keyframe");
+        assert!(!engine.motion_active(&map), "finished: idle again");
+    }
+
+    #[test]
+    fn infinite_rotation_advances_without_ending() {
+        let (engine, doc, sheets, x) = motion_fixture(
+            "@keyframes spin { to { transform: rotate(360deg) } } \
+             #x { animation: spin 2s linear infinite }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let input = motion_input(&doc, &sheets, &media);
+        let mut map = engine.compute_styles(&input);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        engine.tick_motion(&input, &mut map);
+        let matrix = map
+            .get(x)
+            .unwrap()
+            .transform_matrix
+            .clone()
+            .expect("rotated painted list");
+        let TransformOp::Linear(m) = matrix[0] else {
+            panic!("{matrix:?}");
+        };
+        // A quarter turn after ~250 ms of a 2 s animation: the matrix must
+        // not be the identity.
+        assert!(
+            (m[0] - 1.0).abs() > 1e-3 || m[1].abs() > 1e-3,
+            "turned: {m:?}"
+        );
+        assert!(engine.motion_active(&map), "infinite never finishes");
+    }
+
+    #[test]
+    fn transition_interpolates_from_the_old_value() {
+        let (engine, doc, sheets, x) = motion_fixture(
+            "#x { opacity: 0; background-color: #08f; color: #001; \
+             transition: opacity .4s linear, background-color .4s linear, color .4s linear } \
+             #x.go { opacity: 1; background-color: rgb(255, 51, 0); color: #fff }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let mut doc = doc;
+        let mut map = engine.compute_styles(&motion_input(&doc, &sheets, &media));
+        assert_eq!(map.get(x).unwrap().opacity, 0.0);
+        doc.set_attribute(x, "class", "go");
+        let changes = doc.take_changes();
+        let input = motion_input(&doc, &sheets, &media);
+        engine.restyle(&input, &mut map, &changes);
+        assert!(engine.motion_active(&map), "the transition started");
+        engine.tick_motion(&input, &mut map);
+        let start = map.get(x).unwrap().opacity;
+        assert!(start < 0.05, "holds the old value: {start}");
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            engine.tick_motion(&input, &mut map);
+        }
+        {
+            let s = map.get(x).unwrap();
+            let mid = s.opacity;
+            assert!(mid > 0.05 && mid < 0.95, "interpolated: {mid}");
+            let bg = s.background_color;
+            assert!(
+                bg.r > 20 && bg.r < 240 && bg.b > 20,
+                "background interpolates: {bg:?}"
+            );
+            let fg = s.color;
+            assert!(fg.r < 240 && fg.b > 10, "color interpolates: {fg:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        engine.tick_motion(&input, &mut map);
+        assert_eq!(map.get(x).unwrap().opacity, 1.0);
+        assert_eq!(map.get(x).unwrap().background_color, Color::rgb(255, 51, 0));
+        assert!(!engine.motion_active(&map));
     }
 }

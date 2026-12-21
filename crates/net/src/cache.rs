@@ -63,7 +63,6 @@ pub(crate) fn cache_key(url: &Url) -> &str {
 
 impl MemoryCache {
     /// Bytes currently charged against [`CACHE_BUDGET`].
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

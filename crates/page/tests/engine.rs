@@ -1,517 +1,24 @@
 //! End-to-end tests of the tab engine with fake services only.
+//! Phase-1 behaviour: loading, errors, links, resize, visibility, cancellation.
 
-use std::any::Any;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+mod common;
+
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, DisplayListBuilder};
-use lumen_common::dom::{Document, HtmlParser, NodeId};
-use lumen_common::fakes::{
-    ChannelSink, DocBuilder, FixedWidthText, MapFetcher, NoVisitedLinks, SolidImageDecoder,
-    simple_styles,
-};
-use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
-use lumen_common::layout::{Fragment, FragmentKind, LayoutEngine, LayoutInput, LayoutTree};
+use common::*;
+use lumen_common::Error;
+use lumen_common::display::DisplayItem;
+use lumen_common::fakes::{DocBuilder, MapFetcher};
+use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
-    Disposition, EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId,
-    TabSpawner,
+    ContextMenuRequest, Disposition, EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers,
+    MouseButton,
 };
-use lumen_common::net::{CacheMode, Fetcher, Request, Response};
-use lumen_common::style::{
-    Color, ColorScheme, Cursor, Display, MediaContext, StyleEngine, StyleImport, StyleInput,
-    StyleMap, StyleOrigin, Stylesheet,
-};
-use lumen_common::{EngineServices, Error, Result, Url};
-use lumen_page::PageSpawner;
-
-const TIMEOUT: Duration = Duration::from_secs(10);
-const TAB: TabId = TabId(7);
-const HOME: &str = "https://example.com/";
-
-// --- fakes -------------------------------------------------------------------
-
-/// Returns a prebuilt document per URL (fragment ignored); unknown URLs get
-/// a body containing the response bytes as text.
-#[derive(Default)]
-struct FakeHtml {
-    docs: HashMap<String, Document>,
-    parses: AtomicUsize,
-}
-
-impl HtmlParser for FakeHtml {
-    fn parse(
-        &self,
-        bytes: &[u8],
-        _charset_hint: Option<&str>,
-        url: &Url,
-        _scripting: bool,
-    ) -> Document {
-        self.parses.fetch_add(1, Ordering::SeqCst);
-        let mut key = url.clone();
-        key.set_fragment(None);
-        let mut doc = match self.docs.get(key.as_str()) {
-            Some(doc) => doc.clone(),
-            None => DocBuilder::new(url.as_str())
-                .open("html", &[])
-                .open("body", &[])
-                .text(&String::from_utf8_lossy(bytes))
-                .finish(),
-        };
-        doc.url = url.clone();
-        doc
-    }
-
-    fn parse_fragment(&self, _doc: &mut Document, _context: NodeId, _html: &str) -> Vec<NodeId> {
-        Vec::new()
-    }
-
-    fn serialize(&self, _doc: &Document, _node: NodeId, _include_node: bool) -> String {
-        String::new()
-    }
-}
-
-#[derive(Debug)]
-struct FakeSheet {
-    css: String,
-    imports: Vec<Url>,
-}
-
-impl Stylesheet for FakeSheet {
-    fn origin(&self) -> StyleOrigin {
-        StyleOrigin::Author
-    }
-    fn imports(&self) -> Vec<StyleImport> {
-        self.imports
-            .iter()
-            .map(|url| StyleImport {
-                url: url.clone(),
-                media: None,
-            })
-            .collect()
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// Lines `@import <url>;` become imports; styles come from `simple_styles`
-/// (`data-cursor="move"` sets `cursor: move`, `hidden` sets display none).
-#[derive(Default)]
-struct FakeStyle {
-    /// Per `compute_styles` call: the sheets' CSS text in order, and the media.
-    calls: Mutex<Vec<(Vec<String>, MediaContext)>>,
-}
-
-impl StyleEngine for FakeStyle {
-    fn parse_stylesheet(&self, css: &str, base_url: &Url, _media: &[&str]) -> Arc<dyn Stylesheet> {
-        let imports = css
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("@import "))
-            .filter_map(|u| base_url.join(u.trim().trim_end_matches(';')).ok())
-            .collect();
-        Arc::new(FakeSheet {
-            css: css.to_owned(),
-            imports,
-        })
-    }
-
-    fn compute_styles(&self, input: &StyleInput<'_>) -> StyleMap {
-        let (doc, author_sheets, media) = (input.document, input.author_sheets, input.media);
-        let sheets = author_sheets
-            .iter()
-            .map(|s| {
-                s.as_any()
-                    .downcast_ref::<FakeSheet>()
-                    .expect("our sheet")
-                    .css
-                    .clone()
-            })
-            .collect();
-        self.calls.lock().unwrap().push((sheets, *media));
-        simple_styles(doc, |_, el, s| {
-            if el.attr("data-cursor") == Some("move") {
-                s.cursor = Cursor::Move;
-            }
-            if el.has_attr("hidden") {
-                s.display = Display::None;
-            }
-        })
-    }
-}
-
-/// Info recorded per layout call.
-#[derive(Clone, Debug)]
-struct LayoutCall {
-    viewport: Size,
-    images: Vec<NodeId>,
-    text: String,
-    tree: LayoutTree,
-}
-
-/// One 20px-high, viewport-wide row per displayed element and text node,
-/// stacked in document order.
-#[derive(Default)]
-struct FakeLayout {
-    calls: Mutex<Vec<LayoutCall>>,
-    panic: AtomicBool,
-}
-
-impl FakeLayout {
-    fn last(&self) -> LayoutCall {
-        self.calls
-            .lock()
-            .unwrap()
-            .last()
-            .cloned()
-            .expect("layout ran")
-    }
-}
-
-impl LayoutEngine for FakeLayout {
-    fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree {
-        if self.panic.load(Ordering::SeqCst) {
-            panic!("fake layout exploded");
-        }
-        let doc = input.document;
-        let mut tree = LayoutTree::default();
-        for id in doc.descendants(doc.root()) {
-            let owner = if doc.node(id).is_element() {
-                Some(id)
-            } else {
-                doc.node(id).parent()
-            };
-            let Some(style) = owner
-                .and_then(|o| input.styles.get(o))
-                .filter(|s| s.is_displayed())
-            else {
-                continue;
-            };
-            if !(doc.node(id).is_element() || doc.node(id).is_text()) {
-                continue;
-            }
-            let kind = match input.images.get(&id) {
-                Some(image) => FragmentKind::Image(image.clone()),
-                None => FragmentKind::Box,
-            };
-            let y = 20.0 * tree.fragments.len() as f32;
-            let fid = tree.push(Fragment {
-                node: Some(id),
-                style: style.clone(),
-                rect: Rect::new(0.0, y, input.viewport.width, 20.0),
-                border: EdgeSizes::ZERO,
-                padding: EdgeSizes::ZERO,
-                kind,
-                children: Vec::new(),
-            });
-            tree.root.get_or_insert(fid);
-        }
-        let content_height = 20.0 * tree.fragments.len() as f32;
-        tree.document_size = Size::new(
-            input.viewport.width,
-            content_height.max(input.viewport.height),
-        );
-        let mut images: Vec<NodeId> = input.images.keys().copied().collect();
-        images.sort();
-        self.calls.lock().unwrap().push(LayoutCall {
-            viewport: input.viewport,
-            images,
-            text: doc.text_content(doc.root()),
-            tree: tree.clone(),
-        });
-        tree
-    }
-}
-
-/// One `Rect` per fragment.
-struct FakeDisplay;
-
-impl DisplayListBuilder for FakeDisplay {
-    fn build(&self, tree: &LayoutTree) -> DisplayList {
-        let mut list = DisplayList::new(tree.document_size, Color::WHITE);
-        for f in &tree.fragments {
-            list.push(DisplayItem::Rect {
-                rect: f.rect,
-                color: Color::BLACK,
-                radii: CornerRadii::ZERO,
-            });
-        }
-        list
-    }
-}
-
-/// Wraps a `MapFetcher`; requests for `gate` block until released.
-struct GatedFetcher {
-    inner: MapFetcher,
-    gate: String,
-    started: Mutex<Sender<()>>,
-    release: Mutex<Receiver<()>>,
-}
-
-impl Fetcher for GatedFetcher {
-    fn fetch(&self, request: &Request) -> Result<Response> {
-        if request.url.as_str() == self.gate {
-            self.started.lock().unwrap().send(()).unwrap();
-            self.release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
-        }
-        self.inner.fetch(request)
-    }
-}
-
-/// Records the cache mode of every request.
-struct ModeFetcher {
-    inner: MapFetcher,
-    modes: Mutex<Vec<(String, CacheMode)>>,
-}
-
-impl Fetcher for ModeFetcher {
-    fn fetch(&self, request: &Request) -> Result<Response> {
-        self.modes
-            .lock()
-            .unwrap()
-            .push((request.url.to_string(), request.cache));
-        self.inner.fetch(request)
-    }
-}
-
-// --- harness -------------------------------------------------------------------
-
-struct Harness {
-    tx: Sender<EngineCommand>,
-    events: Receiver<(TabId, EngineEvent)>,
-    html: Arc<FakeHtml>,
-    style: Arc<FakeStyle>,
-    layout: Arc<FakeLayout>,
-}
-
-impl Harness {
-    fn new(fetcher: Arc<dyn Fetcher>, docs: Vec<Document>) -> Harness {
-        let html = Arc::new(FakeHtml {
-            docs: docs.into_iter().map(|d| (d.url.to_string(), d)).collect(),
-            parses: AtomicUsize::new(0),
-        });
-        let style = Arc::new(FakeStyle::default());
-        let layout = Arc::new(FakeLayout::default());
-        let services = EngineServices {
-            fetcher,
-            html: html.clone(),
-            style: style.clone(),
-            text: Arc::new(FixedWidthText),
-            layout: layout.clone(),
-            display: Arc::new(FakeDisplay),
-            images: Arc::new(SolidImageDecoder {
-                width: 2,
-                height: 2,
-            }),
-            script: None,
-            visited: Arc::new(NoVisitedLinks),
-        };
-        let (etx, events) = mpsc::channel();
-        let tx = PageSpawner::new(services).spawn(TAB, Arc::new(ChannelSink(etx)));
-        tx.send(EngineCommand::Resize {
-            viewport: Size::new(800.0, 600.0),
-            scale: 1.0,
-        })
-        .unwrap();
-        Harness {
-            tx,
-            events,
-            html,
-            style,
-            layout,
-        }
-    }
-
-    fn send(&self, cmd: EngineCommand) {
-        self.tx.send(cmd).unwrap();
-    }
-
-    fn navigate(&self, url: &str) {
-        self.send(EngineCommand::Navigate {
-            url: url_of(url),
-            kind: LoadKind::Normal,
-        });
-    }
-
-    fn input(&self, event: InputEvent) {
-        self.send(EngineCommand::Input(event));
-    }
-
-    fn next(&self) -> EngineEvent {
-        let (tab, event) = self.events.recv_timeout(TIMEOUT).expect("engine event");
-        assert_eq!(tab, TAB);
-        event
-    }
-
-    /// Events up to and including the first matching one.
-    fn until(&self, mut done: impl FnMut(&EngineEvent) -> bool) -> Vec<EngineEvent> {
-        let mut out = Vec::new();
-        loop {
-            let event = self.next();
-            let stop = done(&event);
-            out.push(event);
-            if stop {
-                return out;
-            }
-        }
-    }
-
-    fn until_loaded(&self) -> Vec<EngineEvent> {
-        self.until(|e| {
-            matches!(
-                e,
-                EngineEvent::LoadFinished | EngineEvent::LoadFailed { .. }
-            )
-        })
-    }
-
-    /// Shut down; returns the events before `Exited` and checks the thread
-    /// ended (it dropped its sink, disconnecting the event channel).
-    fn shutdown(self) -> Vec<EngineEvent> {
-        self.send(EngineCommand::Shutdown);
-        let mut events = self.until(|e| *e == EngineEvent::Exited);
-        events.pop();
-        assert_thread_ended(&self.events);
-        events
-    }
-}
-
-fn assert_thread_ended(events: &Receiver<(TabId, EngineEvent)>) {
-    match events.recv_timeout(TIMEOUT) {
-        Err(RecvTimeoutError::Disconnected) => {}
-        other => panic!("tab thread still alive: {other:?}"),
-    }
-}
-
-fn url_of(s: &str) -> Url {
-    Url::parse(s).unwrap()
-}
-
-fn names(events: &[EngineEvent]) -> Vec<&'static str> {
-    events
-        .iter()
-        .map(|e| match e {
-            EngineEvent::LoadStarted { .. } => "LoadStarted",
-            EngineEvent::NavigationCommitted { .. } => "NavigationCommitted",
-            EngineEvent::TitleChanged(_) => "TitleChanged",
-            EngineEvent::FrameReady(_) => "FrameReady",
-            EngineEvent::LoadFinished => "LoadFinished",
-            EngineEvent::LoadFailed { .. } => "LoadFailed",
-            EngineEvent::LinkHovered(_) => "LinkHovered",
-            EngineEvent::CursorChanged(_) => "CursorChanged",
-            EngineEvent::OpenUrl { .. } => "OpenUrl",
-            EngineEvent::ScrollTo(_) => "ScrollTo",
-            EngineEvent::Exited => "Exited",
-            other => panic!("unexpected event {other:?}"),
-        })
-        .collect()
-}
-
-fn frames(events: &[EngineEvent]) -> Vec<&lumen_common::msg::Frame> {
-    events
-        .iter()
-        .filter_map(|e| match e {
-            EngineEvent::FrameReady(f) => Some(f),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Node ids of interest in [`home_doc`].
-struct Home {
-    doc: Document,
-    link: NodeId,
-    intro_text: NodeId,
-    img: NodeId,
-    section: NodeId,
-}
-
-fn home_doc() -> Home {
-    let b = DocBuilder::new(HOME)
-        .open("html", &[])
-        .open("head", &[])
-        .open("title", &[])
-        .text("  Test   Page ")
-        .close()
-        .open("link", &[("rel", "stylesheet"), ("href", "/a.css")])
-        .close()
-        .open("style", &[])
-        .text("inline1")
-        .close()
-        .open(
-            "link",
-            &[
-                ("rel", "stylesheet"),
-                ("href", "print.css"),
-                ("media", "print"),
-            ],
-        )
-        .close()
-        .open(
-            "link",
-            &[("rel", "alternate stylesheet"), ("href", "alt.css")],
-        )
-        .close()
-        .open("link", &[("rel", "Stylesheet"), ("href", "/c.css")])
-        .close()
-        .close()
-        .open("body", &[])
-        .open("p", &[])
-        .text("Intro");
-    let intro = b.current();
-    let b = b.close().open("a", &[("href", "/next?q=1")]).text("Next");
-    let link = b.current();
-    let b = b.close().open("img", &[("src", "img.png")]);
-    let img = b.current();
-    let b = b
-        .close()
-        .open("img", &[("src", "img.png")])
-        .close()
-        .open("img", &[("src", "hidden.png"), ("hidden", "")])
-        .close()
-        .open("p", &[("id", "sec")])
-        .text("Section");
-    let section = b.current();
-    let doc = b.close().close().close().finish();
-    let intro_text = doc.node(intro).first_child().unwrap();
-    Home {
-        doc,
-        link,
-        intro_text,
-        img,
-        section,
-    }
-}
-
-fn home_fetcher() -> MapFetcher {
-    MapFetcher::new()
-        .with(HOME, "text/html; charset=utf-8", "<html>")
-        .with(
-            "https://example.com/a.css",
-            "text/css",
-            "@import /imp.css;\nsheet-a",
-        )
-        .with("https://example.com/imp.css", "text/css", "sheet-imp")
-        .with("https://example.com/c.css", "text/css", "sheet-c")
-        .with("https://example.com/print.css", "text/css", "sheet-print")
-        .with("https://example.com/alt.css", "text/css", "sheet-alt")
-        .with("https://example.com/img.png", "image/png", "PNG")
-        .with("https://example.com/hidden.png", "image/png", "PNG")
-}
-
-/// Center of the first fragment of `node` in the last layout.
-fn point_of(h: &Harness, node: NodeId) -> Point {
-    let rect = h
-        .layout
-        .last()
-        .tree
-        .first_fragment_for(node)
-        .expect("node laid out")
-        .rect;
-    Point::new(rect.x + 1.0, rect.y + rect.height / 2.0)
-}
+use lumen_common::net::CacheMode;
+use lumen_common::style::{ColorScheme, Cursor, MediaContext};
 
 // --- tests ---------------------------------------------------------------------
 
@@ -545,8 +52,10 @@ fn successful_load_event_order() {
     assert_eq!(frame.document_size.width, 800.0);
     assert!(!frame.display_list.items.is_empty());
 
-    // Stylesheets in document order, imports before their importer; print
-    // and alternate sheets are not even fetched.
+    // Stylesheets in document order, imports before their importer; a
+    // print sheet loads too (its `load` event drives the async-CSS idiom;
+    // its media list keeps it inactive) and alternate sheets are not even
+    // fetched.
     let calls = h.style.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(
@@ -555,6 +64,7 @@ fn successful_load_event_order() {
             "sheet-imp",
             "@import /imp.css;\nsheet-a",
             "inline1",
+            "sheet-print",
             "sheet-c"
         ]
     );
@@ -564,13 +74,15 @@ fn successful_load_event_order() {
             viewport: Size::new(800.0, 600.0),
             device_pixel_ratio: 1.0,
             color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
         }
     );
     let requested: Vec<String> = fetcher.requests().iter().map(|u| u.to_string()).collect();
     assert!(
-        !requested.iter().any(|u| u.ends_with("print.css")
-            || u.ends_with("alt.css")
-            || u.ends_with("hidden.png"))
+        !requested
+            .iter()
+            .any(|u| u.ends_with("alt.css") || u.ends_with("hidden.png"))
     );
     // The image used twice is fetched once; display:none images not at all.
     assert_eq!(
@@ -593,7 +105,13 @@ fn network_error_emits_load_failed_then_error_page() {
     h.navigate("https://missing.test/x");
     let mut events = h.until_loaded();
     events.push(h.next());
-    assert_eq!(names(&events), ["LoadStarted", "LoadFailed", "FrameReady"]);
+    events.push(h.next());
+    assert_eq!(
+        names(&events),
+        ["LoadStarted", "LoadFailed", "TitleChanged", "FrameReady"]
+    );
+    // The tab shows the failed host, not the previous page's title.
+    assert_eq!(events[2], EngineEvent::TitleChanged("missing.test".into()));
     match &events[1] {
         EngineEvent::LoadFailed { url, error } => {
             assert_eq!(url.as_str(), "https://missing.test/x");
@@ -634,34 +152,9 @@ fn network_error_emits_load_failed_then_error_page() {
     let events = h.shutdown();
     assert!(events.contains(&EngineEvent::OpenUrl {
         url: url_of("https://missing.test/x"),
-        disposition: Disposition::CurrentTab
+        disposition: Disposition::CurrentTab,
+        post: None,
     }));
-}
-
-#[test]
-fn unsupported_content_type_fails_after_commit() {
-    let fetcher = MapFetcher::new().with(
-        "https://example.com/f.bin",
-        "application/octet-stream",
-        "xx",
-    );
-    let h = Harness::new(Arc::new(fetcher), vec![]);
-    h.navigate("https://example.com/f.bin");
-    let mut events = h.until_loaded();
-    events.push(h.next());
-    assert_eq!(
-        names(&events),
-        [
-            "LoadStarted",
-            "NavigationCommitted",
-            "LoadFailed",
-            "FrameReady"
-        ]
-    );
-    assert!(
-        matches!(&events[2], EngineEvent::LoadFailed { error: Error::Other(m), .. } if m.contains("octet-stream"))
-    );
-    h.shutdown();
 }
 
 #[test]
@@ -813,6 +306,7 @@ fn reload_bypasses_cache_and_refetches() {
     h.send(EngineCommand::Navigate {
         url: url_of("https://example.com/#sec"),
         kind: LoadKind::Reload,
+        post: None,
     });
     let events = h.until_loaded();
     assert_eq!(names(&events)[0], "LoadStarted");
@@ -887,15 +381,19 @@ fn link_hover_and_clicks() {
     h.input(InputEvent::MouseMove {
         pos: Point::new(5.0, 10_000.0),
     });
+    // Queued pointer moves coalesce to the latest: let this one land first.
+    let mut events = h.until(|e| *e == EngineEvent::CursorChanged(Cursor::Default));
     h.input(InputEvent::MouseMove { pos: on_link });
     h.input(InputEvent::MouseLeave);
 
     let open = |disposition| EngineEvent::OpenUrl {
         url: next.clone(),
         disposition,
+        post: None,
     };
+    events.extend(h.shutdown());
     assert_eq!(
-        h.shutdown(),
+        events,
         [
             EngineEvent::LinkHovered(Some(next.clone())),
             EngineEvent::CursorChanged(Cursor::Pointer),
@@ -903,6 +401,11 @@ fn link_hover_and_clicks() {
             open(Disposition::NewBackgroundTab),
             open(Disposition::NewBackgroundTab),
             open(Disposition::NewForegroundTab),
+            // The right click: the shell's context menu for the link.
+            EngineEvent::ContextMenu(ContextMenuRequest {
+                link: Some(next.clone()),
+                ..ContextMenuRequest::default()
+            }),
             // Released over plain text.
             EngineEvent::LinkHovered(None),
             EngineEvent::CursorChanged(Cursor::Text),
@@ -963,6 +466,8 @@ fn resize_restyles_and_emits_new_frame() {
             viewport: Size::new(500.0, 300.0),
             device_pixel_ratio: 2.0,
             color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
         }
     );
     // Same size again: nothing to do.
@@ -1226,4 +731,256 @@ fn input_before_any_page_is_ignored() {
     h.send(EngineCommand::Stop);
     h.send(EngineCommand::SetVisible(true));
     assert!(h.shutdown().is_empty());
+}
+
+#[test]
+fn css_images_are_fetched_once_and_handed_to_paint() {
+    let doc = DocBuilder::new(HOME)
+        .open("html", &[])
+        .open("body", &[])
+        .open("div", &[("data-mask", "icon.svg")])
+        .close()
+        .open("span", &[("data-bg", "bg.png")])
+        .close()
+        .open("p", &[("data-bg", "/bg.png")])
+        .close()
+        .open("div", &[("hidden", ""), ("data-bg", "hidden.png")])
+        .close()
+        .open("i", &[("data-bg", "missing.png")])
+        .close()
+        .close()
+        .close()
+        .finish();
+    let fetcher = Arc::new(
+        MapFetcher::new()
+            .with(HOME, "text/html", "<html>")
+            .with("https://example.com/icon.svg", "image/svg+xml", "<svg/>")
+            .with("https://example.com/bg.png", "image/png", "PNG"),
+    );
+    let h = Harness::new(fetcher.clone(), vec![doc]);
+    h.navigate(HOME);
+    h.until_loaded();
+    let want = ["https://example.com/bg.png", "https://example.com/icon.svg"];
+    let count = |path: &str| {
+        fetcher
+            .requests()
+            .iter()
+            .filter(|u| u.path() == path)
+            .count()
+    };
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    // The failing fetch runs concurrently with the painted ones and may
+    // start after they land.
+    while count("/missing.png") == 0
+        || h.display
+            .css_images
+            .lock()
+            .unwrap()
+            .last()
+            .is_none_or(|l| l != &want)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "CSS images never painted"
+        );
+        h.next_within(Duration::from_millis(20));
+    }
+    h.shutdown();
+    assert_eq!(count("/bg.png"), 1, "shared URL fetched once");
+    assert_eq!(count("/icon.svg"), 1);
+    assert_eq!(count("/missing.png"), 1, "failures are not retried");
+    assert_eq!(
+        count("/hidden.png"),
+        0,
+        "undisplayed elements fetch nothing"
+    );
+}
+
+/// A page whose head declares `<meta http-equiv=refresh content=…>`.
+fn refresh_page(url: &str, content: &str) -> lumen_common::dom::Document {
+    DocBuilder::new(url)
+        .open("html", &[])
+        .open("head", &[])
+        .open("meta", &[("http-equiv", "Refresh"), ("content", content)])
+        .close()
+        .close()
+        .open("body", &[])
+        .text("interstitial")
+        .finish()
+}
+
+fn next_open_url(h: &Harness, wait: Duration) -> Option<(String, Disposition)> {
+    let deadline = std::time::Instant::now() + wait;
+    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match h.next_within(left)? {
+            EngineEvent::OpenUrl {
+                url, disposition, ..
+            } => return Some((url.to_string(), disposition)),
+            _ => continue,
+        }
+    }
+    None
+}
+
+#[test]
+fn meta_refresh_navigates_after_load_replacing_the_entry() {
+    let page = "https://shop.test/";
+    let fetcher = MapFetcher::new().with(page, "text/html", "<html>");
+    let h = Harness::new(
+        Arc::new(fetcher),
+        vec![refresh_page(page, "0; URL='/?bm-verify=AAQ'")],
+    );
+    h.navigate(page);
+    let events = h.until_loaded();
+    assert!(!names(&events).contains(&"OpenUrl"), "not before load");
+    assert_eq!(
+        next_open_url(&h, Duration::from_secs(2)),
+        Some((
+            "https://shop.test/?bm-verify=AAQ".to_owned(),
+            Disposition::CurrentTabReplace
+        ))
+    );
+    // Once only.
+    assert_eq!(next_open_url(&h, Duration::from_millis(300)), None);
+    h.shutdown();
+}
+
+#[test]
+fn refresh_header_reload_waits_the_minimum_and_stop_cancels() {
+    let page = "https://news.test/live";
+    let response = lumen_common::net::Response {
+        url: url_of(page),
+        status: 200,
+        headers: vec![
+            ("Content-Type".to_owned(), "text/html".to_owned()),
+            // No URL: reload the document itself; 0 s is raised to 1 s.
+            ("Refresh".to_owned(), "0".to_owned()),
+        ],
+        body: b"<html>".to_vec(),
+    };
+    let fetcher = MapFetcher::new().with_response(page, response);
+    let h = Harness::new(
+        Arc::new(fetcher),
+        // The header comes first, so the meta (to elsewhere) is ignored.
+        vec![refresh_page(page, "0; url=/elsewhere")],
+    );
+    h.navigate(page);
+    h.until_loaded();
+    let loaded = std::time::Instant::now();
+    assert_eq!(
+        next_open_url(&h, Duration::from_secs(3)),
+        Some((page.to_owned(), Disposition::CurrentTabReplace))
+    );
+    assert!(loaded.elapsed() >= Duration::from_millis(900));
+
+    // The shell reloads; this time the user stops before it comes due.
+    h.navigate(page);
+    h.until_loaded();
+    h.send(EngineCommand::Stop);
+    assert_eq!(next_open_url(&h, Duration::from_millis(1500)), None);
+    h.shutdown();
+}
+
+/// A navigation answered with an attachment or a type no document shows
+/// becomes a download (body included) and ends like a stopped load: no
+/// commit, the current document stays. Direct media links get a media
+/// document.
+#[test]
+fn attachments_and_unknown_types_download() {
+    use lumen_common::Url;
+    use lumen_common::net::Response;
+    let pdf = Url::parse("https://example.com/files/report.pdf").unwrap();
+    let fetcher = Arc::new(
+        MapFetcher::new()
+            .with("https://example.com/readme.txt", "text/plain", "hello")
+            .with(pdf.as_str(), "application/pdf", "%PDF-1.7")
+            .with_response(
+                "https://example.com/export",
+                Response {
+                    url: Url::parse("https://example.com/export").unwrap(),
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_owned(), "text/csv".to_owned()),
+                        (
+                            "Content-Disposition".to_owned(),
+                            "attachment; filename=\"data 2026.csv\"".to_owned(),
+                        ),
+                    ],
+                    body: b"a,b\n1,2\n".to_vec(),
+                },
+            )
+            .with("https://example.com/clip.mp4", "video/mp4", "MP4"),
+    );
+    let h = Harness::new(fetcher, vec![]);
+    h.navigate("https://example.com/readme.txt");
+    h.until_loaded();
+    for (url, name, body) in [
+        (pdf.as_str(), "report.pdf", &b"%PDF-1.7"[..]),
+        (
+            "https://example.com/export",
+            "data 2026.csv",
+            &b"a,b\n1,2\n"[..],
+        ),
+    ] {
+        h.navigate(url);
+        let events = h.until_loaded();
+        assert_eq!(
+            names(&events),
+            ["LoadStarted", "Download", "LoadFailed"],
+            "{url}"
+        );
+        let EngineEvent::Download(d) = &events[1] else {
+            unreachable!()
+        };
+        assert_eq!(d.filename, name);
+        assert_eq!(d.body.as_deref().map(Vec::as_slice), Some(body));
+        assert!(matches!(
+            &events[2],
+            EngineEvent::LoadFailed {
+                error: lumen_common::Error::Cancelled,
+                ..
+            }
+        ));
+    }
+    // The text document is still the current one.
+    assert_eq!(h.layout.last().text, "hello");
+    h.navigate("https://example.com/clip.mp4");
+    let events = h.until_loaded();
+    assert!(
+        names(&events).contains(&"NavigationCommitted"),
+        "{:?}",
+        names(&events)
+    );
+    h.shutdown();
+}
+
+/// `view-source:` fetches the inner URL and shows its source as numbered
+/// rows (no script runs).
+#[test]
+fn view_source_lists_the_fetched_source() {
+    let fetcher = Arc::new(MapFetcher::new().with(
+        "https://example.com/p.html",
+        "text/html",
+        "<p class=\"a\">hi</p>\n<script>x()</script>\n",
+    ));
+    let h = Harness::new(fetcher.clone(), vec![]);
+    h.navigate("view-source:https://example.com/p.html");
+    let events = h.until_loaded();
+    assert!(
+        events.iter().any(|e| matches!(e, EngineEvent::NavigationCommitted { url } if url.as_str() == "view-source:https://example.com/p.html")),
+        "{events:?}"
+    );
+    // (The fake parser hands the generated listing to layout verbatim.)
+    let text = h.layout.last().text;
+    assert!(text.contains("<td class=\"line-number\">2</td>"), "{text}");
+    assert!(
+        text.contains("&lt;script&gt;</span>x()<span class=\"html-tag\">&lt;/script&gt;"),
+        "{text}"
+    );
+    assert_eq!(
+        h.html.parses.load(Ordering::SeqCst),
+        1,
+        "only the generated listing is parsed"
+    );
+    h.shutdown();
 }

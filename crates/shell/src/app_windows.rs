@@ -1,0 +1,562 @@
+//! Multiple browser windows (Ctrl+N, Ctrl+Shift+N, Ctrl+Shift+W, tab
+//! tear-off): [`Browser`] is the winit `ApplicationHandler`; it owns every
+//! window's [`App`] and routes events to them (window events by window id,
+//! engine events by the window holding the tab, automation to the current
+//! window). Windows of one profile share its stores; the incognito profile
+//! is built on the first incognito window and dropped with the last one.
+//!
+//! What an incognito profile isolates: its own in-memory cookie jar,
+//! HTTP memory cache, HTTP/2 connections and Alt-Svc memory (a fresh
+//! `NetFetcher` without a cookie file), its own script engine (in-memory
+//! `localStorage`/IndexedDB/Cache Storage, service worker registrations,
+//! `BroadcastChannel`/`SharedWorker` routing), its own in-memory history
+//! (and `:visited` set) and closed-tab list; it never writes the session
+//! (`session.tsv`), history, cookies or site storage. Shared with normal
+//! windows: bookmarks, settings, the downloads list and the downloaded
+//! files, per-host zoom levels, and the process-wide compiled-script cache
+//! of large public scripts (`CodeCache`, keyed by URL and text).
+//!
+//! A child module of `app`, so it sees `App`'s fields.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use lumen_common::EngineServices;
+use lumen_common::display::Rasterizer;
+use lumen_common::msg::{EngineEvent, TabSpawner};
+use lumen_common::prefs::EnginePrefs;
+use lumen_common::text::TextSystem;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::window::WindowId;
+
+use super::{App, Compaction, Options, UserEvent, automation_enabled};
+use crate::ShellDeps;
+use crate::automation::Command;
+use crate::downloads::{DownloadEvent, Downloads};
+use crate::history::GlobalHistory;
+use crate::internal::Pages;
+use crate::settings::Settings;
+use crate::sys;
+use crate::tabs::{Deliver, SharedHistory, Tab, TabIds};
+use crate::zoom::ZoomMap;
+
+/// Offset (physical px) of each further window from the first one's
+/// `--position`, like a cascade.
+const CASCADE: i32 = 32;
+
+/// What every window shares, whatever its profile.
+#[derive(Clone)]
+pub(super) struct Common {
+    pub text: Arc<dyn TextSystem>,
+    pub rasterizer: Arc<dyn Rasterizer>,
+    pub proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
+    /// Engine events into the loop (`UserEvent::Engine`).
+    pub deliver: Deliver,
+    pub prefs: Arc<EnginePrefs>,
+    pub js_enabled: bool,
+    /// A `UserEvent::VideoFrame` is queued.
+    pub video_frame: Arc<AtomicBool>,
+    /// Tab ids, unique across windows.
+    pub tab_ids: TabIds,
+    pub downloads: Rc<RefCell<Downloads>>,
+    pub zoom_map: Rc<RefCell<ZoomMap>>,
+    /// The normal profile's engine services, the template of the
+    /// incognito profile's.
+    services: EngineServices,
+}
+
+/// The stores a window's tabs use: the normal profile or the incognito one.
+#[derive(Clone)]
+pub(super) struct Profile {
+    pub incognito: bool,
+    pub pages: Arc<Pages>,
+    pub fetcher: Arc<lumen_net::NetFetcher>,
+    pub spawner: Arc<dyn TabSpawner>,
+    pub history: SharedHistory,
+    pub script: Option<Arc<lumen_script::ScriptEngine>>,
+    /// Autocomplete entries and saved passwords.
+    pub autofill: Arc<crate::autofill::Stores>,
+}
+
+impl Profile {
+    /// A fresh incognito profile over `normal`'s bookmarks and settings
+    /// (see the module docs for what it isolates).
+    fn incognito(normal: &Profile, common: &Common) -> Profile {
+        let fetcher = Arc::new(lumen_net::NetFetcher::new().with_prefs(Arc::clone(&common.prefs)));
+        let inner: Arc<dyn lumen_common::net::Fetcher> = fetcher.clone();
+        let pages = Arc::new(normal.pages.incognito(inner));
+        // No storage directory, service worker file or code cache builder:
+        // the engine keeps everything in memory.
+        // Permission decisions stay in memory, over the normal profile's
+        // blocks (never its grants).
+        let script = normal.script.as_ref().map(|engine| {
+            Arc::new(
+                lumen_script::ScriptEngine::new()
+                    .with_permissions(lumen_common::permissions::PermissionStore::incognito(
+                        &engine.permissions(),
+                    ))
+                    .with_devices(Arc::new(crate::permissions::SystemDevices)),
+            )
+        });
+        let history = GlobalHistory::in_memory();
+        let mut services = common.services.clone();
+        services.fetcher = match &script {
+            Some(engine) => Arc::new(lumen_script::ServiceWorkerFetcher::new(
+                pages.clone(),
+                engine.service_workers(),
+            )),
+            None => pages.clone(),
+        };
+        services.script = script.clone().map(|e| e as _);
+        services.visited = history.visited();
+        // Autocomplete entries stay in memory; saved passwords are the
+        // normal profile's, only read here (no save offers in incognito).
+        let autofill = Arc::new(crate::autofill::Stores {
+            entries: crate::autofill::AutocompleteStore::in_memory(),
+            passwords: Arc::clone(&normal.autofill.passwords),
+        });
+        Profile {
+            incognito: true,
+            pages,
+            fetcher,
+            spawner: Arc::new(lumen_page::PageSpawner::new(services)),
+            history: Rc::new(RefCell::new(history)),
+            script,
+            autofill,
+        }
+    }
+}
+
+/// What a new window opens with.
+pub(super) enum WindowInit {
+    /// The first window: the command-line URLs, else the startup setting.
+    Startup,
+    /// Ctrl+N / Ctrl+Shift+N: a new-tab page.
+    NewTab,
+    /// A tab dragged out of another window (engine and history kept).
+    Adopt(Box<Tab>),
+}
+
+/// A window operation a window asks the [`Browser`] for.
+pub(super) enum WindowRequest {
+    /// Ctrl+N / Ctrl+Shift+N.
+    Open { incognito: bool },
+    /// Ctrl+Shift+W.
+    Close,
+    /// A tab dropped away from its strip: a new window of the same profile
+    /// with its outer top-left at `at` (physical desktop px).
+    TearOff {
+        tab: Box<Tab>,
+        at: Option<(i32, i32)>,
+    },
+}
+
+/// Every browser window, and the profiles behind them.
+pub(super) struct Browser {
+    windows: Vec<App>,
+    /// The window automation commands go to: the last one created, focused
+    /// or chosen with `window N`.
+    current: usize,
+    started: bool,
+    common: Common,
+    normal: Profile,
+    /// Exists while an incognito window is open.
+    incognito: Option<Profile>,
+    /// The first window's options (later windows take its size and
+    /// headless mode).
+    options: Options,
+    /// Windows created so far (cascade offsets).
+    opened: i32,
+    /// The settings every window shows (one window applying new ones makes
+    /// the others follow).
+    settings: Settings,
+    /// Memory handed back after engines shut down.
+    compaction: Compaction,
+}
+
+impl Browser {
+    pub(super) fn new(
+        deps: ShellDeps,
+        proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
+        options: Options,
+    ) -> Browser {
+        let sink_proxy = Arc::clone(&proxy);
+        let deliver: Deliver = Arc::new(move |tab, epoch, event| {
+            if let Ok(p) = sink_proxy.lock() {
+                let _ = p.send_event(UserEvent::Engine(tab, epoch, event));
+            }
+        });
+        // Players call this on every presented frame and controls change; the
+        // flag coalesces the notifications into at most one queued event.
+        let video_frame = Arc::new(AtomicBool::new(false));
+        let frame_flag = Arc::clone(&video_frame);
+        let frame_proxy = Arc::clone(&proxy);
+        deps.media.set_frame_waker(Arc::new(move || {
+            if !frame_flag.swap(true, Ordering::AcqRel)
+                && let Ok(p) = frame_proxy.lock()
+            {
+                let _ = p.send_event(UserEvent::VideoFrame);
+            }
+        }));
+        let common = Common {
+            text: Arc::clone(&deps.services.text),
+            rasterizer: deps.rasterizer,
+            proxy,
+            deliver,
+            prefs: Arc::clone(&deps.services.prefs),
+            js_enabled: deps.services.script.is_some(),
+            video_frame,
+            tab_ids: Rc::new(Cell::new(1)),
+            downloads: Rc::default(),
+            zoom_map: Rc::default(),
+            services: deps.services,
+        };
+        let autofill = Arc::new(crate::autofill::Stores {
+            entries: crate::autofill::AutocompleteStore::load(
+                crate::autofill::AutocompleteStore::default_path(),
+            ),
+            passwords: Arc::new(crate::autofill::PasswordStore::load(
+                crate::autofill::PasswordStore::default_path(),
+            )),
+        });
+        deps.pages.set_passwords(Arc::clone(&autofill.passwords));
+        let normal = Profile {
+            incognito: false,
+            pages: deps.pages,
+            fetcher: deps.fetcher,
+            spawner: deps.spawner,
+            history: Rc::new(RefCell::new(deps.history)),
+            script: deps.script,
+            autofill,
+        };
+        Browser {
+            windows: Vec::new(),
+            current: 0,
+            started: false,
+            common,
+            normal,
+            incognito: None,
+            options,
+            opened: 0,
+            settings: deps.settings,
+            compaction: Compaction::default(),
+        }
+    }
+
+    /// Create and show a window.
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        incognito: bool,
+        init: WindowInit,
+        at: Option<(i32, i32)>,
+    ) {
+        let profile = if incognito {
+            self.incognito
+                .get_or_insert_with(|| Profile::incognito(&self.normal, &self.common))
+                .clone()
+        } else {
+            self.normal.clone()
+        };
+        let first = matches!(init, WindowInit::Startup);
+        // Later windows: the current window's size; cascaded from the first
+        // one's position (an OS-chosen position without one).
+        let size = self
+            .windows
+            .get(self.current)
+            .and_then(|w| {
+                let g = w.gfx.as_ref()?;
+                Some((
+                    (f64::from(g.size.0) / w.scale).round() as u32,
+                    (f64::from(g.size.1) / w.scale).round() as u32,
+                ))
+            })
+            .or(self.options.size);
+        let position = at.or_else(|| {
+            self.options.position.map(|(x, y)| {
+                let step = CASCADE * self.opened;
+                (x + step, y + step)
+            })
+        });
+        let options = Options {
+            size,
+            position,
+            headless: self.options.headless,
+            urls: if first {
+                std::mem::take(&mut self.options.urls)
+            } else {
+                Vec::new()
+            },
+        };
+        let mut app = App::new(&self.common, profile, self.settings.clone(), options, init);
+        match app.start(event_loop) {
+            Ok(()) => {
+                self.opened += 1;
+                self.windows.push(app);
+                self.current = self.windows.len() - 1;
+                self.report_windows();
+            }
+            Err(e) => {
+                eprintln!("lumen: {e}");
+                app.tabs.shutdown_all();
+                if self.windows.is_empty() {
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    /// Close window `idx` with all its tabs; the last window exits. The
+    /// session (`Startup::Continue`) is the last normal window to close;
+    /// closing the last incognito window discards the incognito profile.
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
+        if idx >= self.windows.len() {
+            return;
+        }
+        let mut app = self.windows.remove(idx);
+        if !app.incognito && self.windows.iter().all(|w| w.incognito) {
+            app.save_state();
+            app.fetcher.save_cookies();
+        }
+        app.tabs.shutdown_all();
+        drop(app);
+        if self.incognito.is_some() && !self.windows.iter().any(|w| w.incognito) {
+            self.incognito = None;
+        }
+        self.report_windows();
+        if self.windows.is_empty() {
+            event_loop.exit();
+            return;
+        }
+        if self.current > idx {
+            self.current -= 1;
+        }
+        self.current = self.current.min(self.windows.len() - 1);
+    }
+
+    /// Automation: `lumen-windows: N` whenever the window count changes.
+    fn report_windows(&self) {
+        if automation_enabled() {
+            eprintln!("lumen-windows: {}", self.windows.len());
+        }
+    }
+
+    fn window_index(&self, id: WindowId) -> Option<usize> {
+        self.windows.iter().position(|w| w.window_id() == id)
+    }
+
+    /// After window `idx` handled an event: run the window operations it
+    /// asked for, and make the other windows follow its settings and
+    /// bookmarks.
+    fn after(&mut self, event_loop: &ActiveEventLoop, idx: usize) {
+        let Some(app) = self.windows.get_mut(idx) else {
+            return;
+        };
+        let requests = std::mem::take(&mut app.requests);
+        let bookmarks = std::mem::take(&mut app.bookmarks_changed);
+        let settings = (app.settings != self.settings).then(|| app.settings.clone());
+        let incognito = app.incognito;
+        if let Some(settings) = settings {
+            for (i, w) in self.windows.iter_mut().enumerate() {
+                if i != idx {
+                    w.apply_settings(settings.clone());
+                }
+            }
+            self.settings = settings;
+        }
+        if bookmarks {
+            for (i, w) in self.windows.iter_mut().enumerate() {
+                if i != idx {
+                    w.refresh_bar_items();
+                    w.request_redraw();
+                }
+            }
+        }
+        let mut close = false;
+        for request in requests {
+            match request {
+                WindowRequest::Open { incognito } => {
+                    self.open_window(event_loop, incognito, WindowInit::NewTab, None);
+                }
+                WindowRequest::TearOff { tab, at } => {
+                    self.open_window(event_loop, incognito, WindowInit::Adopt(tab), at);
+                }
+                WindowRequest::Close => close = true,
+            }
+        }
+        if close {
+            self.close_window(event_loop, idx);
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for Browser {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !std::mem::replace(&mut self.started, true) {
+            self.open_window(event_loop, false, WindowInit::Startup, None);
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let idx = match event {
+            UserEvent::Automation(Command::Window(n)) => {
+                if n < self.windows.len() {
+                    self.current = n;
+                    eprintln!("lumen-window: {n}");
+                } else {
+                    eprintln!("lumen-automation: no window {n}");
+                }
+                return;
+            }
+            UserEvent::Automation(cmd) => {
+                let idx = self.current;
+                let Some(app) = self.windows.get_mut(idx) else {
+                    return;
+                };
+                app.automation(cmd, event_loop);
+                idx
+            }
+            UserEvent::Engine(tab, epoch, event) => {
+                if let EngineEvent::EvalResult(result) = &event {
+                    match result {
+                        Ok(json) => eprintln!("lumen-eval: {json}"),
+                        Err(e) => eprintln!("lumen-eval: error: {e}"),
+                    }
+                }
+                let Some(idx) = self.windows.iter().position(|w| w.tabs.has_tab(tab)) else {
+                    return;
+                };
+                self.windows[idx].engine_event(tab, epoch, event);
+                idx
+            }
+            UserEvent::VideoFrame => {
+                self.common.video_frame.store(false, Ordering::Release);
+                for w in &mut self.windows {
+                    w.video_frame();
+                }
+                return;
+            }
+            UserEvent::Download(event) => {
+                // The list is shared: one window updates it (and the
+                // downloads pages), every window redraws its button.
+                let current = self.current;
+                if let Some(app) = self.windows.get_mut(current) {
+                    app.download_event(&event);
+                }
+                let finished = !matches!(event, DownloadEvent::Progress { .. });
+                for (i, w) in self.windows.iter_mut().enumerate() {
+                    if finished && i != current {
+                        w.update_downloads_page();
+                    }
+                    w.request_redraw();
+                }
+                return;
+            }
+            UserEvent::Paste(id, text) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].paste_text(&text);
+                idx
+            }
+            UserEvent::Imported(id, applied) => {
+                let idx = self.window_index(id).unwrap_or(self.current);
+                let Some(app) = self.windows.get_mut(idx) else {
+                    return;
+                };
+                app.finish_import(*applied);
+                idx
+            }
+            UserEvent::Frame(id, event) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].frame_event(event);
+                idx
+            }
+            UserEvent::Print(id, event) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].print_event(event);
+                idx
+            }
+            UserEvent::Notification(id, click) => {
+                // The documents hear it through the store; a click also
+                // shows the tab that made it.
+                let tab = crate::permissions::notification_event(id, click);
+                let Some(tab) = tab.filter(|_| click) else {
+                    return;
+                };
+                let Some(idx) = self.windows.iter().position(|w| w.tabs.has_tab(tab)) else {
+                    return;
+                };
+                self.current = idx;
+                self.windows[idx].focus_tab(tab);
+                idx
+            }
+            UserEvent::SavePage(id, req, path) => {
+                let Some(idx) = self.window_index(id) else {
+                    return;
+                };
+                self.windows[idx].save_page_to(*req, path);
+                idx
+            }
+        };
+        self.after(event_loop, idx);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(idx) = self.window_index(id) else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => {
+                self.close_window(event_loop, idx);
+                return;
+            }
+            WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } => self.current = idx,
+            _ => {}
+        }
+        self.windows[idx].window_event(event);
+        self.after(event_loop, idx);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut deadline = None;
+        let (mut live, mut live_web) = (0, 0);
+        for w in &mut self.windows {
+            deadline = [deadline, w.about_to_wait(now)].into_iter().flatten().min();
+            live += w.tabs.live_count();
+            live_web += w.tabs.live_web_count();
+        }
+        if let Some(cleanup) = self.compaction.poll(now, live, live_web) {
+            if cleanup.trim_text {
+                // Every handle trims the one process-wide shape cache.
+                lumen_text::LumenTextSystem::new().trim_caches();
+            }
+            sys::compact_heaps();
+        }
+        match [deadline, self.compaction.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+        {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        for w in &mut self.windows {
+            w.tabs.shutdown_all();
+        }
+        self.normal.fetcher.save_cookies();
+    }
+}

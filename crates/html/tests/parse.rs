@@ -1,5 +1,7 @@
 use lumen_common::Url;
-use lumen_common::dom::{Document, HtmlParser, Namespace, NodeData, NodeId, QuirksMode};
+use lumen_common::dom::{
+    Document, HtmlParser, Namespace, NodeData, NodeId, QuirksMode, ShadowRootMode,
+};
 use lumen_html::Html5everParser;
 
 fn url() -> Url {
@@ -24,7 +26,7 @@ fn ser(doc: &Document, id: NodeId) -> String {
 
 fn ser_into(doc: &Document, id: NodeId, out: &mut String) {
     match &doc.node(id).data {
-        NodeData::Document => {}
+        NodeData::Document | NodeData::ShadowRoot(_) => {}
         NodeData::Doctype { name } => {
             out.push_str(&format!("<!{name}>"));
             return;
@@ -240,6 +242,36 @@ fn comments_dropped_and_text_merged() {
     assert_eq!(doc.text(kids[0]), Some("abc"));
 }
 
+/// With scripting on, comments are nodes (React hydration boundaries, Lit
+/// markers) and keep the text around them apart; `<?…>` is a bogus comment.
+#[test]
+fn comments_kept_when_scripting() {
+    let doc = Html5everParser::new().parse(
+        b"<!-- top --><p>a<!--$-->b<?lit$1$>c</p>",
+        None,
+        &url(),
+        true,
+    );
+    let p = doc.elements_by_tag("p").next().unwrap();
+    assert_eq!(ser(&doc, p), "<p>a<!--$-->b<!--?lit$1$-->c</p>");
+    let first = doc.node(doc.root()).first_child().unwrap();
+    assert_eq!(doc.node(first).data, NodeData::Comment(" top ".into()));
+
+    let mut doc = parse("<div id=t></div>");
+    let div = doc.elements_by_tag("div").next().unwrap();
+    let nodes = Html5everParser::new().parse_fragment(&mut doc, div, "x<!---->y<?lit$2$>");
+    let kinds: Vec<_> = nodes.iter().map(|&n| doc.node(n).data.clone()).collect();
+    assert_eq!(
+        kinds,
+        [
+            NodeData::Text("x".into()),
+            NodeData::Comment(String::new()),
+            NodeData::Text("y".into()),
+            NodeData::Comment("?lit$2$".into()),
+        ]
+    );
+}
+
 #[test]
 fn attribute_names_lowercase_and_deduplicated() {
     let doc = parse("<DIV CLASS='a b' Id=main DATA-X=1 class=dup>x</DIV>");
@@ -305,16 +337,81 @@ fn template_contents_are_children() {
         body_of("<body><template><tr><td>cell</td></tr></template>"),
         "<template><tr><td>cell</td></tr></template>"
     );
-    assert_eq!(
-        body_of("<body><template shadowrootmode=open><b>s</b></template>"),
-        "<template shadowrootmode=\"open\"><b>s</b></template>"
-    );
     // Templates before <body> land in <head>.
     let doc = parse("<template><p>h</p></template>");
     let head = doc.head().unwrap();
     assert_eq!(
         doc.children(head).map(|c| ser(&doc, c)).collect::<String>(),
         "<template><p>h</p></template>"
+    );
+}
+
+#[test]
+fn declarative_shadow_root() {
+    let doc = parse(
+        "<body><div id=h><template shadowrootmode=\"open\" shadowrootdelegatesfocus=>\
+         <b>s</b>t</template><i>light</i></div><p>after</p>",
+    );
+    let host = doc
+        .descendants(doc.root())
+        .find(|&id| doc.element(id).is_some_and(|e| e.id() == Some("h")))
+        .unwrap();
+    let root = doc.shadow_root(host).expect("shadow root attached");
+    let data = doc.shadow_root_data(root).unwrap();
+    assert_eq!(data.mode, ShadowRootMode::Open);
+    assert!(data.delegates_focus);
+    assert_eq!(
+        doc.children(root).map(|c| ser(&doc, c)).collect::<String>(),
+        "<b>s</b>t"
+    );
+    // The template is consumed: it is neither in the light tree nor
+    // serialized, and the host keeps its light children.
+    assert_eq!(body(&doc), "<div id=\"h\"><i>light</i></div><p>after</p>");
+}
+
+#[test]
+fn declarative_shadow_root_closed_and_fallback() {
+    let doc = parse("<body><div id=c><template shadowrootmode=closed>x</template></div>");
+    let host = doc
+        .descendants(doc.root())
+        .find(|&id| doc.element(id).is_some_and(|e| e.id() == Some("c")))
+        .unwrap();
+    let root = doc.shadow_root(host).expect("closed shadow root");
+    let data = doc.shadow_root_data(root).unwrap();
+    assert_eq!(data.mode, ShadowRootMode::Closed);
+    assert!(!data.delegates_focus);
+    assert_eq!(
+        doc.children(root).map(|c| ser(&doc, c)).collect::<String>(),
+        "x"
+    );
+
+    // A mode other than open|closed is an ordinary template.
+    let doc = parse("<body><div><template shadowrootmode=none><b>s</b></template></div>");
+    assert!(!doc.has_shadow_roots());
+    assert_eq!(
+        body(&doc),
+        "<div><template shadowrootmode=\"none\"><b>s</b></template></div>"
+    );
+
+    // An element that is not a valid shadow host keeps its template too.
+    let doc = parse("<body><a id=x href=#><template shadowrootmode=open><b>s</b></template></a>");
+    assert!(!doc.has_shadow_roots());
+    assert_eq!(
+        body(&doc),
+        "<a id=\"x\" href=\"#\"><template shadowrootmode=\"open\"><b>s</b></template></a>"
+    );
+
+    // A custom element is a valid host.
+    let doc = parse("<body><my-el><template shadowrootmode=open><b>s</b></template></my-el>");
+    let host = doc
+        .descendants(doc.root())
+        .find(|&id| doc.element(id).is_some_and(|e| e.name == "my-el"))
+        .unwrap();
+    assert_eq!(
+        doc.children(doc.shadow_root(host).unwrap())
+            .map(|c| ser(&doc, c))
+            .collect::<String>(),
+        "<b>s</b>"
     );
 }
 
@@ -472,4 +569,35 @@ fn bench_one_megabyte() {
     if !cfg!(debug_assertions) {
         assert!(elapsed.as_millis() < 150, "1 MB parse took {elapsed:?}");
     }
+}
+
+fn first_named(doc: &Document, name: &str) -> NodeId {
+    doc.descendants(NodeId::ROOT)
+        .find(|&id| doc.element(id).is_some_and(|e| e.is(name)))
+        .unwrap()
+}
+
+#[test]
+fn misnested_table_form_records_parser_form() {
+    let doc = parse("<table><form id=f><tr><td><input name=a></td></tr></form></table>");
+    let form = doc.element_by_id("f").unwrap();
+    let input = first_named(&doc, "input");
+    assert!(!doc.ancestors(input).any(|a| a == form));
+    assert_eq!(doc.control(input).unwrap().parser_form, Some(form));
+    assert_eq!(doc.controls().count(), 1);
+}
+
+#[test]
+fn ordinary_form_creates_no_control_state() {
+    let doc = parse("<form id=f><input name=a><select><option>x</select></form><input form=f>");
+    assert!(doc.controls().next().is_none());
+}
+
+#[test]
+fn fragment_parse_records_no_parser_form() {
+    let mut doc = parse("<table><form id=f><tr><td id=c></td></tr></form></table>");
+    let cell = doc.element_by_id("c").unwrap();
+    let nodes = Html5everParser::new().parse_fragment(&mut doc, cell, "<input name=b>");
+    assert_eq!(nodes.len(), 1);
+    assert!(doc.controls().next().is_none());
 }

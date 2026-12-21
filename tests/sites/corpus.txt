@@ -1,0 +1,32 @@
+# Visual compatibility corpus: one site per line, `<slug> <url>`.
+# Used by crates/shell/examples/sites.ps1 (Lumen) and the reference capture
+# described in tests/sites/README.md. Lines starting with # are ignored.
+# static / document-style
+example         https://example.com/
+wikipedia-rust  https://en.wikipedia.org/wiki/Rust_(programming_language)
+gnu             https://www.gnu.org/
+w3c             https://www.w3.org/
+rust-lang       https://www.rust-lang.org/
+rust-book       https://doc.rust-lang.org/book/
+mdn-html        https://developer.mozilla.org/en-US/docs/Web/HTML
+# legacy / text-first
+hn              https://news.ycombinator.com/
+old-reddit      https://old.reddit.com/
+ddg-html        https://html.duckduckgo.com/html/?q=rust
+lite-cnn        https://lite.cnn.com/
+text-npr        https://text.npr.org/
+so-questions    https://stackoverflow.com/questions
+# JS-heavy / app-style
+google          https://www.google.com/
+duckduckgo      https://duckduckgo.com/
+reddit          https://www.reddit.com/
+github          https://github.com/
+github-rust     https://github.com/rust-lang/rust
+docs-rs         https://docs.rs/
+crates-io       https://crates.io/
+bbc-news        https://www.bbc.com/news
+apple           https://www.apple.com/
+microsoft       https://www.microsoft.com/
+amazon          https://www.amazon.com/
+youtube         https://www.youtube.com/
+imdb            https://www.imdb.com/

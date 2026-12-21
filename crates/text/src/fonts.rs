@@ -2,25 +2,30 @@
 //! rasterization. Everything here runs under the process-wide font mutex.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cosmic_text::fontdb::{self, Family, Query, Stretch, Style, Weight};
-use cosmic_text::harfrust::{Direction as HbDirection, Script, ShapePlan, UnicodeBuffer};
-use cosmic_text::skrifa::{self, MetadataProvider, Tag};
-use cosmic_text::{
-    CacheKey, CacheKeyFlags, Font, FontSystem, SubpixelBin, SwashCache, SwashContent,
-};
-use lumen_common::style::{Direction, FontFamily, FontStyle};
+use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight};
+use harfrust::{Buffer, Direction as HbDirection, Script, ShapeOptions, ShapePlan, ShaperFont};
+use lumen_common::style::{Direction, FontFace, FontFamily, FontStyle};
 use lumen_common::text::{
-    FontDescriptor, FontKey, FontMetrics, GlyphFormat, GlyphImage, GlyphKey, ShapedGlyph,
-    ShapedText,
+    ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, GlyphImage, GlyphKey,
+    GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
 };
+use skrifa::font::Blob;
+use skrifa::font::glyph::outline::DrawOptions;
+use skrifa::font::variation::Variation;
+use skrifa::raw::{FontRef, TableProvider};
+use skrifa::{DrawMemory, Font, GlyphId, HintOptions, PathSink, RasterTarget, ScalerFont, Tag};
 
 use crate::breaks::break_opportunities;
-use crate::fallback;
+use crate::{fallback, raster};
 
 /// Shape plans kept (plans are expensive to build, a few KiB each).
 const MAX_PLANS: usize = 16;
+/// Scalers kept (a hinted scaler runs the font's setup programs for its
+/// size; glyphs of one face and size are usually rasterized together).
+const MAX_SCALERS: usize = 8;
 /// Memoized family-list → font chain resolutions.
 const MAX_CHAINS: usize = 256;
 /// Memoized `(family name, weight, style)` lookups.
@@ -29,21 +34,47 @@ const MAX_NAMED: usize = 1024;
 const MAX_LAST_RESORT: usize = 4096;
 /// Largest glyph size (device px) that is rasterized; larger → `None`.
 pub(crate) const MAX_GLYPH_SIZE: f32 = 2048.0;
+/// Skew of upright faces used for italic requests (tan 14°, as swash and
+/// cosmic-text did before).
+const FAKE_ITALIC_SKEW: f32 = 0.249_328;
 
 /// Key used when the system has no fonts at all; never rasterizes.
 const NO_FONT: FontKey = FontKey(u32::MAX);
 
-/// One concrete face instance behind a [`FontKey`] (index into `faces`).
+/// Keys of web-font faces have this bit set (system faces index `faces`).
+const WEB_KEY: u32 = 1 << 31;
+
+/// Where a face's data comes from: the system database or the n-th web
+/// font registered in its scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FaceId {
+    System(fontdb::ID),
+    Web(u32),
+}
+
+/// Synthetic bold's stroke width at `size` px (Skia's fake bold: 1/24 of the
+/// size at 9 px down to 1/32 at 36 px and up): outlines grow by half of it
+/// on every side. Advances stay (Chrome lays out synthetic bold with the
+/// regular face's widths).
+fn fake_bold_extra(size: f32) -> f32 {
+    let t = ((size - 9.0) / 27.0).clamp(0.0, 1.0);
+    size * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0))
+}
+
+/// One concrete face instance behind a [`FontKey`].
 struct Face {
-    id: fontdb::ID,
-    /// Effective weight: the face's own weight, or the requested instance of
-    /// a variable `wght` axis.
-    weight: Weight,
+    /// Whose fonts `font` belongs to ([`FontScope::NONE`] = system fonts).
+    scope: FontScope,
     /// Upright face used for an italic/oblique request: skewed at raster time.
     fake_italic: bool,
-    /// Face index inside the font file (collections).
-    index: u32,
-    font: Arc<Font>,
+    /// Face lighter than 600 used for a bold (≥ 600) request: emboldened at
+    /// raster time (Chrome's synthetic bold).
+    fake_bold: bool,
+    /// The face at its instance location (variable `wght`). Owns its data
+    /// (a memory map for system fonts); clones share it.
+    font: Font,
+    /// A web font's `unicode-range` (`None` = all characters).
+    ranges: Option<Arc<[(u32, u32)]>>,
     /// Memo of cmap lookups for U+0000..U+00FF (bit per code point).
     latin1_known: [u64; 4],
     latin1_has: [u64; 4],
@@ -51,42 +82,65 @@ struct Face {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FaceSpec {
-    id: fontdb::ID,
+    scope: FontScope,
+    id: FaceId,
     weight: u16,
     fake_italic: bool,
+    fake_bold: bool,
 }
 
-type ChainKey = (Arc<[FontFamily]>, u16, FontStyle);
+type ChainKey = (Arc<[FontFamily]>, u16, FontStyle, FontScope);
 
-/// State behind the font mutex. `FontKey(n)` is `faces[n]`; faces are never
-/// removed, so keys stay valid for the process lifetime.
+/// One registered `@font-face` of a document.
+struct WebFace {
+    /// Lowercased.
+    family: Box<str>,
+    /// Inclusive weight range of the rule.
+    weight: (u16, u16),
+    style: FontStyle,
+    /// Empty = all characters.
+    ranges: Arc<[(u32, u32)]>,
+    /// The decoded file's first face at its default location.
+    font: Font,
+}
+
+/// State behind the font mutex. System faces: `FontKey(n)` is `faces[n]`,
+/// never removed, so those keys stay valid for the process lifetime. Web
+/// faces: keys with [`WEB_KEY`] set, never reused, removed with their scope.
 pub(crate) struct FontState {
-    system: FontSystem,
-    swash: SwashCache,
+    db: Arc<Database>,
     /// Lowercased family name → name as stored in fontdb (CSS family names are
     /// case-insensitive, fontdb matching is not).
     family_names: HashMap<String, String>,
+    /// Memory maps of the system font files used so far (one per file, so
+    /// the faces of a collection share it); kept for the process lifetime.
+    maps: HashMap<PathBuf, Option<Blob>>,
+    /// Loaded system faces at their default location.
+    bases: HashMap<fontdb::ID, Option<Font>>,
     faces: Vec<Face>,
     face_keys: HashMap<FaceSpec, FontKey>,
-    /// `wght` axis range per face; `None` for static fonts.
-    weight_axes: HashMap<fontdb::ID, Option<(f32, f32)>>,
     chains: HashMap<ChainKey, Arc<[FontKey]>>,
     named: HashMap<(&'static str, u16, FontStyle), Option<FontKey>>,
     /// HarfBuzz shape plans per (face, script, direction), bounded.
-    plans: VecDeque<(FontKey, Script, HbDirection, ShapePlan)>,
+    plans: VecDeque<(FontKey, Option<Script>, HbDirection, ShapePlan)>,
+    /// Hinted scalers per (face, size bits), bounded.
+    scalers: VecDeque<(FontKey, u32, ScalerFont)>,
     /// Scratch list of `(byte range, face)` font runs, reused across calls.
     runs: Vec<(std::ops::Range<usize>, FontKey)>,
     /// Per-character memo of the full-font scan in `last_resort`.
     last_resort: HashMap<char, Option<fontdb::ID>>,
-    buffer: Option<UnicodeBuffer>,
+    buffer: Option<Buffer>,
+    /// Web fonts per document scope (empty without `@font-face`).
+    web: HashMap<FontScope, Vec<WebFace>>,
+    /// Instanced web faces by key.
+    web_faces: HashMap<u32, Face>,
+    next_web_key: u32,
 }
 
 impl FontState {
-    /// Scans system fonts (metadata only; font files are memory-mapped later,
-    /// on first use of each face).
-    pub(crate) fn new() -> FontState {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+    /// Font state over the system font database `db` (metadata only; font
+    /// files are memory-mapped on first use of each face).
+    pub(crate) fn new(db: Arc<Database>) -> FontState {
         let mut family_names = HashMap::new();
         for face in db.faces() {
             for (name, _) in &face.families {
@@ -97,19 +151,149 @@ impl FontState {
         }
         family_names.shrink_to_fit();
         FontState {
-            system: FontSystem::new_with_locale_and_db("en-US".to_owned(), db),
-            swash: SwashCache::new(),
+            db,
             family_names,
+            maps: HashMap::new(),
+            bases: HashMap::new(),
             faces: Vec::new(),
             face_keys: HashMap::new(),
-            weight_axes: HashMap::new(),
             chains: HashMap::new(),
             named: HashMap::new(),
             plans: VecDeque::new(),
+            scalers: VecDeque::new(),
             runs: Vec::new(),
             last_resort: HashMap::new(),
             buffer: None,
+            web: HashMap::new(),
+            web_faces: HashMap::new(),
+            next_web_key: 0,
         }
+    }
+
+    /// The face behind `key` (system or web).
+    fn face(&self, key: FontKey) -> Option<&Face> {
+        if key.0 & WEB_KEY != 0 {
+            self.web_faces.get(&key.0)
+        } else {
+            self.faces.get(key.0 as usize)
+        }
+    }
+
+    fn face_mut(&mut self, key: FontKey) -> Option<&mut Face> {
+        if key.0 & WEB_KEY != 0 {
+            self.web_faces.get_mut(&key.0)
+        } else {
+            self.faces.get_mut(key.0 as usize)
+        }
+    }
+
+    // ---- web fonts ------------------------------------------------------
+
+    /// Decodes `data` and registers it as `face` for `scope`.
+    pub(crate) fn register_web_font(
+        &mut self,
+        scope: FontScope,
+        face: &FontFace,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        if scope == FontScope::NONE {
+            return Err("web fonts need a document font scope".to_owned());
+        }
+        let data = crate::webfont::decode(data)?;
+        if let Err(e) = FontRef::from_index(&data, 0) {
+            return Err(format!("unreadable font: {e}"));
+        }
+        let Some(font) = Font::new(data, 0) else {
+            return Err("the font file has no usable face".to_owned());
+        };
+        // `auto`: a variable font's own `wght` range (Chrome applies a bold
+        // request to the axis: Anthropic's headline), else `normal`.
+        let (lo, hi) = match face.weight {
+            Some((lo, hi)) => (lo.0, hi.0),
+            None => match font.axes().get_by_tag(Tag::new(b"wght")) {
+                Some(axis) => (
+                    axis.min_value().round() as u16,
+                    axis.max_value().round() as u16,
+                ),
+                None => (400, 400),
+            },
+        };
+        self.web.entry(scope).or_default().push(WebFace {
+            family: face.family.to_lowercase().into(),
+            weight: (lo.min(hi).clamp(1, 1000), hi.max(lo).clamp(1, 1000)),
+            style: face.style,
+            ranges: face.unicode_range.clone(),
+            font,
+        });
+        self.chains.retain(|k, _| k.3 != scope);
+        Ok(())
+    }
+
+    /// Frees `scope`'s web fonts; returns the keys that became invalid.
+    pub(crate) fn drop_scope(&mut self, scope: FontScope) -> Vec<FontKey> {
+        if self.web.remove(&scope).is_none() {
+            return Vec::new();
+        }
+        let gone: Vec<FontKey> = self
+            .web_faces
+            .iter()
+            .filter(|(_, f)| f.scope == scope)
+            .map(|(&k, _)| FontKey(k))
+            .collect();
+        for key in &gone {
+            self.web_faces.remove(&key.0);
+        }
+        self.face_keys.retain(|spec, _| spec.scope != scope);
+        self.chains.retain(|k, _| k.3 != scope);
+        self.plans.retain(|(k, ..)| !gone.contains(k));
+        self.scalers.retain(|(k, ..)| !gone.contains(k));
+        gone
+    }
+
+    /// Keys of the web faces of `scope` that CSS font matching selects for
+    /// family `name` at `weight`/`style`: the best style class, then the
+    /// best weight (CSS Fonts 4 §5.2), all faces with that match (subsets
+    /// differing in `unicode-range`), the last-defined first.
+    fn web_family(
+        &mut self,
+        scope: FontScope,
+        name: &str,
+        weight: u16,
+        style: FontStyle,
+    ) -> Vec<FontKey> {
+        let Some(faces) = self.web.get(&scope) else {
+            return Vec::new();
+        };
+        let name = name.to_lowercase();
+        let score = |f: &WebFace| (style_rank(style, f.style), weight_rank(weight, f.weight));
+        let Some(best) = faces.iter().filter(|f| *f.family == *name).map(score).min() else {
+            return Vec::new();
+        };
+        /// Face, base font, weight within the rule's range, synthetic
+        /// italic, unicode ranges.
+        type Pick = (FaceId, Font, u16, bool, Option<Arc<[(u32, u32)]>>);
+        let picked: Vec<Pick> = faces
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, f)| *f.family == *name && score(f) == best)
+            .map(|(i, f)| {
+                (
+                    FaceId::Web(i as u32),
+                    f.font.clone(),
+                    weight.clamp(f.weight.0, f.weight.1),
+                    style != FontStyle::Normal && f.style == FontStyle::Normal,
+                    (!f.ranges.is_empty()).then(|| Arc::clone(&f.ranges)),
+                )
+            })
+            .collect();
+        picked
+            .into_iter()
+            .filter_map(|(id, base, w, fake, ranges)| {
+                let own = base.default_attributes().weight.value().round() as u16;
+                self.instance(scope, id, &base, own, w, weight, fake, ranges)
+            })
+            .collect()
     }
 
     pub(crate) fn has_family(&self, name: &str) -> bool {
@@ -121,7 +305,7 @@ impl FontState {
     /// Best face of family `name` (case-insensitive) for weight/style.
     fn query_family(&self, name: &str, weight: u16, style: FontStyle) -> Option<fontdb::ID> {
         let canonical = self.family_names.get(&name.to_lowercase())?;
-        self.system.db().query(&Query {
+        self.db.query(&Query {
             families: &[Family::Name(canonical)],
             weight: Weight(weight),
             stretch: Stretch::Normal,
@@ -133,43 +317,126 @@ impl FontState {
         })
     }
 
-    /// Key of face `id` instanced for the requested weight/style; loads the
-    /// face (mmap + shaper tables) the first time.
-    fn face_for(&mut self, id: fontdb::ID, weight: u16, style: FontStyle) -> Option<FontKey> {
-        let db = self.system.db();
-        let info = db.face(id)?;
-        let (face_weight, face_style, index) = (info.weight, info.style, info.index);
-        let axis = *self.weight_axes.entry(id).or_insert_with(|| {
-            db.with_face_data(id, |data, index| {
-                let font = skrifa::FontRef::from_index(data, index).ok()?;
-                let axis = font.axes().get_by_tag(Tag::new(b"wght"))?;
-                Some((axis.min_value(), axis.max_value()))
-            })
-            .flatten()
-        });
-        let weight = match axis {
-            Some((lo, hi)) => (f32::from(weight)).clamp(lo, hi).round() as u16,
-            None => face_weight.0,
+    /// The memory map of system font file `path` (mapped once per file).
+    fn map_file(&mut self, path: &Path) -> Option<Blob> {
+        if let Some(blob) = self.maps.get(path) {
+            return blob.clone();
+        }
+        let blob = map_font_file(path);
+        self.maps.insert(path.to_owned(), blob.clone());
+        blob
+    }
+
+    /// System face `id` at its default location, loaded on first use.
+    fn system_base(&mut self, id: fontdb::ID) -> Option<Font> {
+        if let Some(font) = self.bases.get(&id) {
+            return font.clone();
+        }
+        let info = self.db.face(id)?;
+        let index = info.index;
+        let font = match &info.source {
+            Source::File(path) => {
+                let path = path.clone();
+                self.map_file(&path).and_then(|blob| Font::new(blob, index))
+            }
+            // The system scan only adds files; anything else is read once.
+            _ => self
+                .db
+                .with_face_data(id, |data, index| Font::new(data.to_vec(), index))
+                .flatten(),
         };
+        self.bases.insert(id, font.clone());
+        font
+    }
+
+    /// Key of system face `id` instanced for the requested weight/style.
+    fn face_for(&mut self, id: fontdb::ID, weight: u16, style: FontStyle) -> Option<FontKey> {
+        let info = self.db.face(id)?;
+        let (upright, face_weight) = (info.style == Style::Normal, info.weight.0);
+        let fake_italic = style != FontStyle::Normal && upright;
+        let base = self.system_base(id)?;
+        self.instance(
+            FontScope::NONE,
+            FaceId::System(id),
+            &base,
+            face_weight,
+            weight,
+            weight,
+            fake_italic,
+            None,
+        )
+    }
+
+    /// Key of face `id` of `scope` instanced at `weight` (clamped to a
+    /// variable `wght` axis; static faces keep their own `face_weight`).
+    /// A `requested` weight of 600 or more on a lighter result is
+    /// synthesized.
+    #[allow(clippy::too_many_arguments)]
+    fn instance(
+        &mut self,
+        scope: FontScope,
+        id: FaceId,
+        base: &Font,
+        face_weight: u16,
+        weight: u16,
+        requested: u16,
+        fake_italic: bool,
+        ranges: Option<Arc<[(u32, u32)]>>,
+    ) -> Option<FontKey> {
+        let axis = base.axes().get_by_tag(Tag::new(b"wght"));
+        let weight = match &axis {
+            Some(axis) => (f32::from(weight))
+                .clamp(axis.min_value(), axis.max_value())
+                .round() as u16,
+            None => face_weight,
+        };
+        let fake_bold = requested >= 600 && weight < 600;
         let spec = FaceSpec {
+            scope,
             id,
             weight,
-            fake_italic: style != FontStyle::Normal && face_style == Style::Normal,
+            fake_italic,
+            fake_bold,
         };
         if let Some(&key) = self.face_keys.get(&spec) {
             return Some(key);
         }
-        let font = self.system.get_font(id, Weight(weight))?;
-        let key = FontKey(u32::try_from(self.faces.len()).ok()?);
-        self.faces.push(Face {
-            id,
-            weight: Weight(weight),
-            fake_italic: spec.fake_italic,
-            index,
+        let font = match axis {
+            Some(_) => base
+                .instance_builder()
+                .variations([Variation::new(Tag::new(b"wght"), f32::from(weight))])
+                .build(),
+            None => base.clone(),
+        };
+        let face = Face {
+            scope,
+            fake_italic,
+            fake_bold,
             font,
+            ranges,
             latin1_known: [0; 4],
             latin1_has: [0; 4],
-        });
+        };
+        let key = if scope == FontScope::NONE {
+            let key = FontKey(
+                u32::try_from(self.faces.len())
+                    .ok()
+                    .filter(|&n| n < WEB_KEY)?,
+            );
+            self.faces.push(face);
+            key
+        } else {
+            // Never reused: a dropped scope's keys must not alias new faces
+            // in the glyph cache. 2^31 − 1 web faces per process.
+            let n = self.next_web_key;
+            if n >= WEB_KEY - 1 {
+                return None;
+            }
+            self.next_web_key += 1;
+            let key = FontKey(WEB_KEY | n);
+            self.web_faces.insert(key.0, face);
+            key
+        };
         self.face_keys.insert(spec, key);
         Some(key)
     }
@@ -202,16 +469,31 @@ impl FontState {
     }
 
     /// Faces for the descriptor's family list, in preference order, deduped.
-    /// Falls back to the default (serif) family, then to any installed face.
-    /// Empty only when the system has no fonts.
+    /// A named family with web fonts registered in the descriptor's scope
+    /// resolves to those (all `unicode-range` subsets of the best match)
+    /// instead of system fonts. Falls back to the default (serif) family,
+    /// then to any installed face. Empty only when the system has no fonts.
     fn chain(&mut self, font: &FontDescriptor) -> Arc<[FontKey]> {
         let (weight, style) = (font.weight.0.clamp(1, 1000), font.style);
-        let key: ChainKey = (Arc::clone(&font.families), weight, style);
+        let key: ChainKey = (Arc::clone(&font.families), weight, style, font.scope);
         if let Some(chain) = self.chains.get(&key) {
             return Arc::clone(chain);
         }
         let mut chain = Vec::new();
         for family in font.families.iter() {
+            if let FontFamily::Named(name) = family
+                && self.web.contains_key(&font.scope)
+            {
+                let web = self.web_family(font.scope, name, weight, style);
+                if !web.is_empty() {
+                    for key in web {
+                        if !chain.contains(&key) {
+                            chain.push(key);
+                        }
+                    }
+                    continue;
+                }
+            }
             let found = match (family, fallback::generic_names(family)) {
                 (_, Some(names)) => self.first_named(names, weight, style),
                 (FontFamily::Named(name), None) => match self.query_family(name, weight, style) {
@@ -231,11 +513,11 @@ impl FontState {
             let any = self
                 .first_named(fallback::DEFAULT_FAMILY, weight, style)
                 .or_else(|| {
-                    let db = self.system.db();
-                    let id = db
+                    let id = self
+                        .db
                         .faces()
                         .find(|f| f.style == Style::Normal)
-                        .or_else(|| db.faces().next())?
+                        .or_else(|| self.db.faces().next())?
                         .id;
                     self.face_for(id, weight, style)
                 });
@@ -249,16 +531,22 @@ impl FontState {
         chain
     }
 
-    /// Whether face `key` maps `c` to a glyph.
+    /// Whether face `key` maps `c` to a glyph (within its `unicode-range`).
     fn covers(&mut self, key: FontKey, c: char) -> bool {
-        let face = &mut self.faces[key.0 as usize];
+        let Some(face) = self.face_mut(key) else {
+            return false;
+        };
         let cp = c as u32;
+        if let Some(ranges) = &face.ranges
+            && !ranges.iter().any(|&(lo, hi)| lo <= cp && cp <= hi)
+        {
+            return false;
+        }
         let (word, bit) = ((cp / 64) as usize, 1u64 << (cp % 64));
         if cp < 256 && face.latin1_known[word] & bit != 0 {
             return face.latin1_has[word] & bit != 0;
         }
-        let has = skrifa::FontRef::from_index(face.font.data(), face.index)
-            .is_ok_and(|font| font.charmap().map(c).is_some());
+        let has = face.font.charmap().map_unicode(c).is_some();
         if cp < 256 {
             face.latin1_known[word] |= bit;
             if has {
@@ -291,14 +579,16 @@ impl FontState {
         if let Some(&id) = self.last_resort.get(&c) {
             return id;
         }
-        let db = self.system.db();
+        let db = &self.db;
         let mut any = None;
         let mut upright = None;
         for face in db.faces() {
             let has = db
                 .with_face_data(face.id, |data, index| {
-                    skrifa::FontRef::from_index(data, index)
-                        .is_ok_and(|font| font.charmap().map(c).is_some())
+                    FontRef::from_index(data, index)
+                        .ok()
+                        .and_then(|font| font.cmap().ok())
+                        .is_some_and(|cmap| cmap.map_codepoint(c).is_some())
                 })
                 .unwrap_or(false);
             if has {
@@ -334,6 +624,13 @@ impl FontState {
             return prev;
         }
         if fallback::skip_fallback(c) {
+            // Private use (icon fonts): only a face of the family list that
+            // maps it, never a fallback search.
+            if !c.is_control()
+                && let Some(&key) = chain.iter().find(|&&key| self.covers(key, c))
+            {
+                return Some(key);
+            }
             return prev.or_else(|| chain.first().copied());
         }
         if fallback::wants_emoji(c, next)
@@ -359,23 +656,66 @@ impl FontState {
     // ---- metrics & shaping ----------------------------------------------
 
     fn metrics_of(&self, key: FontKey, size: f32) -> FontMetrics {
-        let m = self.faces[key.0 as usize].font.metrics();
+        let Some(face) = self.face(key) else {
+            return fallback_metrics(size);
+        };
+        let m = face.font.metrics();
         let scale = size / f32::from(m.units_per_em.max(1));
-        let (underline_offset, underline_thickness) = match m.underline {
-            Some(d) if d.thickness > 0.0 => (-d.offset * scale, d.thickness * scale),
+        let line = m.h_line().unwrap_or_default();
+        let (underline_offset, underline_thickness) = match face.font.style_metrics().underline {
+            Some(d) if d.thickness.to_f32() > 0.0 => {
+                (-d.position.to_f32() * scale, d.thickness.to_f32() * scale)
+            }
             _ => (size / 10.0, size / 14.0),
         };
+        // Whole pixels, as Chrome's font metrics on Windows (so `normal`
+        // line heights and baselines match it).
         FontMetrics {
-            ascent: (m.ascent * scale).max(0.0),
-            descent: (-m.descent * scale).max(0.0),
-            line_gap: (m.leading * scale).max(0.0),
+            ascent: (line.ascender.to_f32() * scale).round().max(0.0),
+            descent: (-line.descender.to_f32() * scale).round().max(0.0),
+            line_gap: (line.line_gap.to_f32() * scale).round().max(0.0),
             x_height: m
                 .x_height
+                .map(|x| x.to_f32())
                 .filter(|x| *x > 0.0)
                 .map_or(0.5 * size, |x| x * scale),
+            cap_height: m
+                .cap_height
+                .map(|x| x.to_f32())
+                .filter(|x| *x > 0.0)
+                .map_or(0.7 * size, |x| x * scale),
             underline_offset: underline_offset.max(0.0),
             underline_thickness: underline_thickness.max(0.0),
         }
+    }
+
+    /// Chrome's text-control character widths for the primary font (matched
+    /// against Chrome 159 on Windows for Arial, Times New Roman, Verdana,
+    /// Segoe UI, Consolas and Courier New): the advance of `x`, rounded when
+    /// the OS/2 average is narrower than it; the maximum is the rounded
+    /// width of the `head` bounding box. `None` without a usable face.
+    pub(crate) fn control_char_widths(
+        &mut self,
+        font: &FontDescriptor,
+    ) -> Option<ControlCharWidths> {
+        let size = sanitize_size(font.size);
+        let &primary = self.chain(font).first()?;
+        let face = self.face(primary)?;
+        let m = face.font.metrics();
+        let scale = size / f32::from(m.units_per_em.max(1));
+        let x = face.font.charmap().map_unicode('x')?;
+        let x = face.font.glyph_metrics().h_advance(x) * scale;
+        let avg = match m.average_char_width.map(|a| a.to_f32()) {
+            Some(a) if a * scale < x - 0.01 => x.round(),
+            _ => x,
+        };
+        let width = (m.bounds.x_max - m.bounds.x_min).to_f32();
+        let max = if width > 0.0 {
+            (width * scale).round().max(avg)
+        } else {
+            avg
+        };
+        Some(ControlCharWidths { avg, max })
     }
 
     pub(crate) fn font_metrics(&mut self, font: &FontDescriptor) -> FontMetrics {
@@ -453,7 +793,10 @@ impl FontState {
         direction: Direction,
         out: &mut Vec<ShapedGlyph>,
     ) {
-        let font = Arc::clone(&self.faces[key.0 as usize].font);
+        let Some(face) = self.face(key) else {
+            return;
+        };
+        let font = face.font.clone();
         let run = &text[range.clone()];
         let has_controls = run.bytes().any(|b| b.is_ascii_control());
         let hb_direction = match direction {
@@ -461,6 +804,7 @@ impl FontState {
             Direction::Rtl => HbDirection::RightToLeft,
         };
         let mut buffer = self.buffer.take().unwrap_or_default();
+        buffer.clear();
         buffer.set_direction(hb_direction);
         if has_controls {
             let cleaned: String = run
@@ -486,110 +830,200 @@ impl FontState {
                 if self.plans.len() >= MAX_PLANS {
                     self.plans.pop_front();
                 }
-                let plan = ShapePlan::new(font.shaper(), hb_direction, Some(script), None, &[]);
+                let plan = ShapePlan::new(&font, hb_direction, script, buffer.language(), &[]);
                 self.plans.push_back((key, script, hb_direction, plan));
                 self.plans.len() - 1
             }
         };
-        let shaped = font
-            .shaper()
-            .shape_with_plan(&self.plans[plan_index].3, buffer, &[]);
-        let scale = size / f32::from(font.metrics().units_per_em.max(1));
-        let bytes = text.as_bytes();
-        out.reserve(shaped.len());
-        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-            let cluster = range.start + info.cluster as usize;
-            let zero_width =
-                has_controls && bytes[cluster].is_ascii_control() && bytes[cluster] != b'\t';
-            out.push(ShapedGlyph {
-                font: key,
-                glyph_id: u16::try_from(info.glyph_id).unwrap_or(0),
-                cluster: cluster as u32,
-                x_advance: if zero_width {
-                    0.0
-                } else {
-                    pos.x_advance as f32 * scale
-                },
-                x_offset: pos.x_offset as f32 * scale,
-                y_offset: -(pos.y_offset as f32) * scale,
-            });
+        let shaper = ShaperFont::new(&font);
+        let options = ShapeOptions::new().plan(Some(&self.plans[plan_index].3));
+        if harfrust::shape(&shaper, &mut buffer, options).is_ok() {
+            let scale = size / f32::from(font.units_per_em().max(1));
+            let bytes = text.as_bytes();
+            out.reserve(buffer.len());
+            for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
+                let cluster = range.start + info.cluster as usize;
+                let zero_width =
+                    has_controls && bytes[cluster].is_ascii_control() && bytes[cluster] != b'\t';
+                out.push(ShapedGlyph {
+                    font: key,
+                    glyph_id: u16::try_from(info.glyph_id).unwrap_or(0),
+                    cluster: cluster as u32,
+                    x_advance: if zero_width {
+                        0.0
+                    } else {
+                        pos.x_advance as f32 * scale
+                    },
+                    x_offset: pos.x_offset as f32 * scale,
+                    y_offset: -(pos.y_offset as f32) * scale,
+                });
+            }
         }
-        self.buffer = Some(shaped.clear());
+        self.buffer = Some(buffer);
     }
 
     // ---- rasterization ----------------------------------------------------
 
+    /// Glyph outline in font units (canvas `strokeText`).
+    pub(crate) fn outline(&mut self, key: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
+        let face = self.face(key)?;
+        let units_per_em = f32::from(face.font.units_per_em().max(1));
+        let glyph = face
+            .font
+            .outline_glyphs()
+            .get(GlyphId::new(u32::from(glyph_id)))?;
+        let mut pen = OutlinePen::default();
+        glyph
+            .draw(&DrawOptions::new(), DrawMemory::Scratch, &mut pen)
+            .ok()?;
+        Some(GlyphOutline {
+            units_per_em,
+            verbs: pen.verbs,
+            points: pen.points,
+        })
+    }
+
+    /// The hinted scaler of face `key` at `size` px (cached).
+    fn scaler(&mut self, key: FontKey, font: &Font, size: f32) -> &ScalerFont {
+        let bits = size.to_bits();
+        let index = match self
+            .scalers
+            .iter()
+            .position(|(k, b, _)| *k == key && *b == bits)
+        {
+            Some(i) => i,
+            None => {
+                if self.scalers.len() >= MAX_SCALERS {
+                    self.scalers.pop_front();
+                }
+                // swash's hinting before: FreeType-style light LCD hinting
+                // that keeps horizontal metrics, classic ClearType rounding.
+                let hinting = HintOptions::auto_fallback()
+                    .with_target(RasterTarget::Lcd)
+                    .with_preserve_linear_metrics(true)
+                    .with_classic_cleartype(true);
+                let mut scaler = ScalerFont::hinted(font.clone(), size, hinting);
+                if scaler.hinting_error().is_some() {
+                    // Broken hinting programs: draw unhinted, as swash did.
+                    scaler = ScalerFont::force_unhinted(font.clone(), Some(size));
+                }
+                self.scalers.push_back((key, bits, scaler));
+                self.scalers.len() - 1
+            }
+        };
+        &self.scalers[index].2
+    }
+
+    /// Rasterizes one glyph: a COLR color glyph, else a color bitmap
+    /// (`sbix`/`CBDT`), else the hinted outline as a coverage mask. Fake
+    /// italics are skewed; `subpixel_x` shifts the glyph by quarter pixels.
     pub(crate) fn rasterize(&mut self, key: &GlyphKey) -> Option<GlyphImage> {
         let size = key.size_px();
         if !(size > 0.0 && size <= MAX_GLYPH_SIZE) {
             return None;
         }
-        let face = self.faces.get(key.font.0 as usize)?;
-        let cache_key = CacheKey {
-            font_id: face.id,
-            glyph_id: key.glyph_id,
-            font_size_bits: key.size_bits,
-            x_bin: match key.subpixel_x {
-                0 => SubpixelBin::Zero,
-                1 => SubpixelBin::One,
-                2 => SubpixelBin::Two,
-                _ => SubpixelBin::Three,
-            },
-            y_bin: SubpixelBin::Zero,
-            font_weight: face.weight,
-            flags: if face.fake_italic {
-                CacheKeyFlags::FAKE_ITALIC
-            } else {
-                CacheKeyFlags::empty()
-            },
+        let face = self.face(key.font)?;
+        let font = face.font.clone();
+        let skew = if face.fake_italic {
+            FAKE_ITALIC_SKEW
+        } else {
+            0.0
         };
-        let image = self.swash.get_image_uncached(&mut self.system, cache_key)?;
-        let (width, height) = (image.placement.width, image.placement.height);
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let (format, mut data) = match image.content {
-            SwashContent::Mask => (GlyphFormat::Alpha, image.data),
-            SwashContent::SubpixelMask => (
-                GlyphFormat::Alpha,
-                image
-                    .data
-                    .chunks_exact(4)
-                    .map(|p| p[0].max(p[1]).max(p[2]))
-                    .collect(),
-            ),
-            SwashContent::Color => {
-                let mut data = image.data;
-                // Color outlines are composited premultiplied by swash; embedded
-                // PNG bitmaps (sbix/CBDT) come out straight-alpha.
-                if format!("{:?}", image.source).starts_with("ColorBitmap") {
-                    premultiply(&mut data);
-                }
-                (GlyphFormat::Rgba, data)
-            }
+        let embolden = if face.fake_bold {
+            fake_bold_extra(size) / 2.0
+        } else {
+            0.0
         };
-        let bpp = if format == GlyphFormat::Rgba { 4 } else { 1 };
-        if data.len() != width as usize * height as usize * bpp {
-            return None;
-        }
-        data.shrink_to_fit();
-        Some(GlyphImage {
-            left: image.placement.left,
-            top: image.placement.top,
-            width,
-            height,
-            format,
-            data,
-        })
+        let offset = f32::from(key.subpixel_x.min(3)) * 0.25;
+        let glyph = GlyphId::new(u32::from(key.glyph_id));
+        let image = if let Some(color) = font.color_glyphs().get(glyph) {
+            raster::color_image(&font, &color, size, skew, offset)
+        } else if let Some(bitmap) = raster::bitmap_image(&font, glyph, size) {
+            Some(bitmap)
+        } else {
+            let scaler = self.scaler(key.font, &font, size);
+            raster::outline_image(scaler, glyph, skew, offset, embolden)
+        }?;
+        (image.width > 0 && image.height > 0).then_some(image)
     }
 }
 
-fn premultiply(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
-        let a = u16::from(px[3]);
-        for c in &mut px[..3] {
-            *c = ((u16::from(*c) * a + 127) / 255) as u8;
-        }
+/// Memory-maps a system font file (read-only, shared with other processes
+/// that map it).
+#[allow(unsafe_code)]
+fn map_font_file(path: &Path) -> Option<Blob> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the map is read-only; a font file changed on disk while mapped
+    // could show torn data, the same trade-off fontdb's `memmap` feature and
+    // every browser make for installed fonts (Windows also refuses to
+    // replace a mapped file). Parsing tolerates arbitrary bytes.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(Blob::Shared(Arc::new(map)))
+}
+
+/// Collects an outline as [`GlyphOutline`] verbs and points.
+#[derive(Default)]
+struct OutlinePen {
+    verbs: Vec<OutlineVerb>,
+    points: Vec<(f32, f32)>,
+}
+
+impl PathSink for OutlinePen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.verbs.push(OutlineVerb::Move);
+        self.points.push((x, y));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.verbs.push(OutlineVerb::Line);
+        self.points.push((x, y));
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.verbs.push(OutlineVerb::Quad);
+        self.points.extend([(cx0, cy0), (x, y)]);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.verbs.push(OutlineVerb::Cubic);
+        self.points.extend([(cx0, cy0), (cx1, cy1), (x, y)]);
+    }
+
+    fn close(&mut self) {
+        self.verbs.push(OutlineVerb::Close);
+    }
+}
+
+/// CSS font-style matching order (lower = better) of a face with style
+/// `face` for a request of `wanted`: italic → italic, oblique, normal;
+/// oblique → oblique, italic, normal; normal → normal, oblique, italic.
+fn style_rank(wanted: FontStyle, face: FontStyle) -> u8 {
+    use FontStyle::{Italic, Normal, Oblique};
+    match (wanted, face) {
+        (a, b) if a == b => 0,
+        (Italic, Oblique) | (Oblique, Italic) | (Normal, Oblique) => 1,
+        _ => 2,
+    }
+}
+
+/// CSS font-weight matching order (CSS Fonts 4 §5.2 step 4; lower =
+/// better) of a face with weight range `range` for a request of `wanted`.
+fn weight_rank(wanted: u16, (lo, hi): (u16, u16)) -> (u8, u16) {
+    if (lo..=hi).contains(&wanted) {
+        return (0, 0);
+    }
+    // The face's closest weight to the request.
+    let near = wanted.clamp(lo, hi);
+    let (below, above) = (near < wanted, near > wanted);
+    let dist = near.abs_diff(wanted);
+    match wanted {
+        // 400–500: heavier up to 500, then lighter, then heavier than 500.
+        400..=500 if above && near <= 500 => (1, dist),
+        400..=500 if below => (2, dist),
+        400..=500 => (3, dist),
+        // Light requests look lighter first, bold ones heavier first.
+        _ if wanted < 400 && below || wanted > 500 && above => (1, dist),
+        _ => (2, dist),
     }
 }
 
@@ -607,12 +1041,12 @@ fn fallback_metrics(size: f32) -> FontMetrics {
         descent: 0.2 * size,
         line_gap: 0.0,
         x_height: 0.5 * size,
+        cap_height: 0.7 * size,
         underline_offset: 0.1 * size,
         underline_thickness: size / 14.0,
     }
 }
 
-/// Degenerate shaping when no font is installed: one `.notdef` per char.
 /// Degenerate shaping when no font is installed: one `.notdef` per char, in
 /// visual order.
 fn shape_without_fonts(
@@ -649,10 +1083,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn premultiply_scales_color_by_alpha() {
-        let mut px = [255, 128, 0, 128, 10, 20, 30, 255, 200, 200, 200, 0];
-        premultiply(&mut px);
-        assert_eq!(px, [128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+    fn css_weight_and_style_matching_order() {
+        let best = |wanted: u16, faces: &[(u16, u16)]| {
+            *faces
+                .iter()
+                .min_by_key(|&&range| weight_rank(wanted, range))
+                .unwrap()
+        };
+        let faces = [(300, 300), (400, 400), (500, 500), (700, 700)];
+        assert_eq!(best(400, &faces), (400, 400));
+        assert_eq!(best(450, &[(300, 300), (500, 500), (700, 700)]), (500, 500));
+        assert_eq!(best(450, &[(300, 300), (700, 700)]), (300, 300));
+        assert_eq!(best(600, &faces), (700, 700));
+        assert_eq!(best(600, &[(300, 300), (500, 500)]), (500, 500));
+        assert_eq!(best(200, &[(300, 300), (100, 100)]), (100, 100));
+        assert_eq!(best(800, &[(100, 900)]), (100, 900));
+        assert_eq!(style_rank(FontStyle::Italic, FontStyle::Italic), 0);
+        assert!(
+            style_rank(FontStyle::Italic, FontStyle::Oblique)
+                < style_rank(FontStyle::Italic, FontStyle::Normal)
+        );
+        assert!(
+            style_rank(FontStyle::Normal, FontStyle::Oblique)
+                < style_rank(FontStyle::Normal, FontStyle::Italic)
+        );
     }
 
     #[test]

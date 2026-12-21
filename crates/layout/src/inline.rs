@@ -1,4 +1,5 @@
-//! Inline formatting contexts: line breaking, alignment and baselines.
+//! Inline formatting contexts: line breaking, bidi reordering, alignment
+//! and baselines.
 //!
 //! An IFC is a taffy node whose layout is computed here. Its taffy children
 //! are the atomic inlines (`<img>`, inline-block, …), floats and absolutely
@@ -8,15 +9,20 @@
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
-use lumen_common::style::{ComputedStyle, LengthPercentage, TextAlign, VerticalAlign, WhiteSpace};
-use lumen_common::text::{FontMetrics, ShapedGlyph};
+use lumen_common::style::{
+    BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
+    TextAlign, TextBoxTrim, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
+    VerticalAlign, WhiteSpace,
+};
+use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
 use taffy::{
     AvailableSpace, AxisStaticEdge, AxisStaticPosition, Baselines, BlockContext,
-    BlockFormattingContext, CollapsibleMarginSet, FloatInsets, Layout, LayoutOutput,
-    LayoutPartialTree, MaybeMath, MaybeResolve, NodeId, OofCandidate, OofCandidates,
+    BlockFormattingContext, CollapsibleMarginSet, ContainingBlockClaims, FloatInsets, Layout,
+    LayoutOutput, LayoutPartialTree, MaybeMath, MaybeResolve, NodeId, OofCandidate, OofCandidates,
     OofPositioningArea, RequestedAxis, ResolveOrZero, RunMode, ScrollableOverflow, SizingMode,
 };
 
+use crate::bidi;
 use crate::tree::{BoxKind, BoxTree, TaffyInput, relative_offset};
 
 /// Tolerance for "fits on the line" comparisons.
@@ -28,6 +34,7 @@ pub(crate) struct FontInfo {
     pub ascent: f32,
     pub descent: f32,
     pub x_height: f32,
+    pub cap_height: f32,
     pub font_size: f32,
     pub line_height: f32,
 }
@@ -38,8 +45,9 @@ impl FontInfo {
             ascent: m.ascent,
             descent: m.descent,
             x_height: m.x_height,
+            cap_height: m.cap_height,
             font_size: style.font_size,
-            line_height: style.line_height_px(),
+            line_height: style.line_height_with(m),
         }
     }
 
@@ -58,19 +66,59 @@ impl FontInfo {
     }
 }
 
-/// A non-atomic inline box (`<span>`, `<a>`, …).
+/// A non-atomic inline box (`<span>`, `<a>`, `::before`, …).
 #[derive(Debug)]
 pub(crate) struct InlineBox {
     pub dom: DomId,
     pub style: Arc<ComputedStyle>,
     pub parent: Option<u32>,
-    /// Has its start (left) edges in this IFC (false for a continuation after a block split).
+    /// Has its logical start edges in this IFC (false for a continuation after a block split).
     pub start_edge: bool,
-    /// Has its end (right) edges in this IFC.
+    /// Has its logical end edges in this IFC.
     pub end_edge: bool,
     pub font: FontInfo,
-    /// Baseline shift (y up) relative to the root inline box baseline.
+    /// Static baseline shift (y up) relative to the root inline box baseline
+    /// (line-box-aligned boxes add a per-line delta).
     pub shift: f32,
+    /// Outermost `vertical-align: top/bottom` ancestor-or-self: such a
+    /// subtree is aligned to the line box, not to the baseline.
+    pub edge_root: Option<u32>,
+    /// `direction: rtl` (its start edges are on the right).
+    pub rtl: bool,
+    /// `position` is not static: offsets apply, and it is the containing
+    /// block of absolutely positioned descendants.
+    pub positioned: bool,
+}
+
+impl InlineBox {
+    /// Whether the box has its physical left/right edges in this IFC.
+    pub fn left_edge_present(&self) -> bool {
+        if self.rtl {
+            self.end_edge
+        } else {
+            self.start_edge
+        }
+    }
+
+    pub fn right_edge_present(&self) -> bool {
+        if self.rtl {
+            self.start_edge
+        } else {
+            self.end_edge
+        }
+    }
+}
+
+/// An `overflow-wrap` break opportunity: taken only when the line has no
+/// other one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Wrap {
+    #[default]
+    None,
+    /// `overflow-wrap: break-word`: ignored for min-content.
+    Emergency,
+    /// `overflow-wrap: anywhere`: also a min-content break.
+    Anywhere,
 }
 
 /// An unbreakable piece of a text run.
@@ -87,25 +135,33 @@ pub(crate) struct Seg {
     pub spaces: u32,
     pub trail_spaces: u32,
     pub break_after: bool,
+    pub wrap_after: Wrap,
 }
 
-/// White-space-processed, shaped text of one DOM text node (or generated text).
+/// White-space-processed, shaped text of one DOM text node (or generated
+/// text) at one bidi level. Its arrays are boxed slices: exact size, and
+/// 8 bytes less per field than a `Vec` (one run per text node and level
+/// stays alive until emission).
 #[derive(Debug)]
 pub(crate) struct TextRun {
-    /// The text node (or the list item element for generated marker text).
+    /// The text node (or the originating element for generated content).
     pub dom: DomId,
     pub generated: bool,
     pub parent: Option<u32>,
     pub shift: f32,
     pub style: Arc<ComputedStyle>,
-    pub text: String,
+    pub text: Box<str>,
     /// `(processed offset, source offset)` checkpoints.
-    pub map: Vec<(u32, u32)>,
-    pub glyphs: Vec<ShapedGlyph>,
+    pub map: Box<[(u32, u32)]>,
+    /// Glyphs in **logical** order (ascending clusters; RTL runs are
+    /// reversed back to visual order when emitted).
+    pub glyphs: Box<[ShapedGlyph]>,
     /// Prefix sums of spaced glyph advances (`len = glyphs + 1`).
-    pub prefix: Vec<f32>,
+    pub prefix: Box<[f32]>,
     pub metrics: FontMetrics,
-    pub segs: Vec<Seg>,
+    pub segs: Box<[Seg]>,
+    /// UAX #9 embedding level (odd = right-to-left).
+    pub level: u8,
 }
 
 impl TextRun {
@@ -126,6 +182,10 @@ impl TextRun {
         crate::inline_build::map_offset(&self.map, p)
     }
 
+    pub fn rtl(&self) -> bool {
+        self.level % 2 == 1
+    }
+
     fn font(&self) -> FontInfo {
         FontInfo::new(&self.metrics, &self.style)
     }
@@ -142,6 +202,14 @@ pub(crate) enum Item {
     Break { parent: Option<u32> },
 }
 
+/// `::first-line` restyling of the IFC's first line: the same runs shaped
+/// with the first-line style (identical segment structure).
+#[derive(Debug)]
+pub(crate) struct FirstLine {
+    pub texts: Vec<TextRun>,
+    pub strut: FontInfo,
+}
+
 /// Content of an inline formatting context plus the result of its last full layout.
 #[derive(Debug)]
 pub(crate) struct InlineContent {
@@ -153,9 +221,41 @@ pub(crate) struct InlineContent {
     pub text_align: TextAlign,
     pub text_indent: LengthPercentage,
     pub white_space: WhiteSpace,
+    /// `text-wrap-style: balance` of the container.
+    pub balance: bool,
+    /// The container's `direction` (paragraph base direction).
+    pub direction: Direction,
     /// Whether this IFC holds the container's first formatted line.
     pub indent_applies: bool,
+    /// Bidi level per item; empty when everything is level 0.
+    pub levels: Vec<u8>,
+    pub first_line: Option<Box<FirstLine>>,
+    /// Some inline box is `vertical-align: top/bottom`.
+    pub has_edge_boxes: bool,
+    /// Some inline box is positioned (relative offsets / containing block).
+    pub has_rel_boxes: bool,
+    /// `text-overflow: ellipsis` applies: a shaped "…" in the container's
+    /// font, appended at the clipping edge of an overflowing single line.
+    pub ellipsis: Option<ShapedText>,
+    /// `-webkit-line-clamp` of the container (0 = none).
+    pub line_clamp: u16,
+    /// The document is in quirks mode: the line height calculation quirk
+    /// (Quirks Mode §3.3) applies, so `<td><img height=5></td>` is 5px tall.
+    pub quirks: bool,
+    /// The container's `text-box-trim` and `text-box-edge`.
+    pub text_box: (TextBoxTrim, Option<(TextEdgeOver, TextEdgeUnder)>),
     pub result: Option<InlineResult>,
+}
+
+/// Whether the container is a single-line clipping box with
+/// `text-overflow: ellipsis` (CSS Overflow §3).
+pub(crate) fn ellipsis_enabled(style: &ComputedStyle) -> bool {
+    style.text_overflow == TextOverflow::Ellipsis
+        && style.overflow_x != Overflow::Visible
+        && matches!(
+            style.white_space,
+            WhiteSpace::Nowrap | WhiteSpace::Pre | WhiteSpace::PreLine
+        )
 }
 
 impl InlineContent {
@@ -168,28 +268,108 @@ impl InlineContent {
             text_align: container.text_align,
             text_indent: container.text_indent,
             white_space: container.white_space,
+            balance: container.text_wrap_style == TextWrapStyle::Balance,
+            direction: container.direction,
             indent_applies: true,
+            levels: Vec::new(),
+            first_line: None,
+            has_edge_boxes: false,
+            has_rel_boxes: false,
+            ellipsis: None,
+            line_clamp: 0,
+            quirks: false,
+            text_box: (container.text_box_trim, container.text_box_edge),
             result: None,
         }
     }
 
-    fn parent_font(&self, parent: Option<u32>) -> (FontInfo, f32) {
+    /// The text runs used on line `line` (`::first-line` runs on line 0).
+    pub fn texts_for(&self, line: usize) -> &[TextRun] {
+        match &self.first_line {
+            Some(fl) if line == 0 => &fl.texts,
+            _ => &self.texts,
+        }
+    }
+
+    fn strut_for(&self, line: usize) -> FontInfo {
+        match &self.first_line {
+            Some(fl) if line == 0 => fl.strut,
+            _ => self.strut,
+        }
+    }
+
+    fn parent_font(&self, parent: Option<u32>, strut: FontInfo) -> (FontInfo, f32) {
         match parent {
             Some(b) => (self.boxes[b as usize].font, self.boxes[b as usize].shift),
-            None => (self.strut, 0.0),
+            None => (strut, 0.0),
+        }
+    }
+
+    fn edge_root(&self, parent: Option<u32>) -> Option<u32> {
+        parent.and_then(|b| self.boxes[b as usize].edge_root)
+    }
+
+    /// Whether `b` is `parent` or one of its ancestors.
+    fn is_ancestor(&self, b: u32, mut parent: Option<u32>) -> bool {
+        while let Some(p) = parent {
+            if p == b {
+                return true;
+            }
+            parent = self.boxes[p as usize].parent;
+        }
+        false
+    }
+
+    /// The box of float or absolutely positioned item `i`.
+    pub fn item_node(&self, i: u32) -> NodeId {
+        match self.items[i as usize] {
+            Item::Float { node, .. } | Item::Abs { node, .. } | Item::Atomic { node, .. } => node,
+            other => unreachable!("{other:?} has no box"),
+        }
+    }
+
+    /// The inline box containing float, absolutely positioned or break item `i`.
+    pub fn item_parent(&self, i: u32) -> Option<u32> {
+        match self.items[i as usize] {
+            Item::Float { parent, .. }
+            | Item::Abs { parent, .. }
+            | Item::Atomic { parent, .. }
+            | Item::Break { parent } => parent,
+            other => unreachable!("{other:?} has no recorded parent"),
         }
     }
 }
 
+/// What a piece is. Kept to 12 bytes (out-of-flow boxes and breaks refer
+/// to their [`Item`] by index): every IFC's last layout keeps one piece
+/// per segment until emission.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PieceKind {
-    Text { run: u32, seg: u32 },
+    Text {
+        run: u32,
+        seg: u32,
+    },
     Start(u32),
     End(u32),
     Atomic(u32),
-    Float { node: NodeId, parent: Option<u32> },
-    Abs { node: NodeId, parent: Option<u32> },
-    Break { parent: Option<u32> },
+    /// `Item::Float` at this index of [`InlineContent::items`].
+    Float(u32),
+    /// `Item::Abs` at this index of [`InlineContent::items`].
+    Abs(u32),
+    /// `Item::Break` at this index of [`InlineContent::items`].
+    Break(u32),
+}
+
+impl PieceKind {
+    /// The inline box the piece belongs to (its own box for edges).
+    pub fn owner(self, ic: &InlineContent, atoms: &[Atom]) -> Option<u32> {
+        match self {
+            PieceKind::Text { run, .. } => ic.texts[run as usize].parent,
+            PieceKind::Start(b) | PieceKind::End(b) => Some(b),
+            PieceKind::Atomic(a) => atoms[a as usize].parent,
+            PieceKind::Float(i) | PieceKind::Abs(i) | PieceKind::Break(i) => ic.item_parent(i),
+        }
+    }
 }
 
 /// A line-breaking unit.
@@ -200,23 +380,28 @@ pub(crate) struct Piece {
     pub trail: f32,
     pub break_before: bool,
     pub break_after: bool,
+    pub wrap_after: Wrap,
     /// Placed x (content-box coordinates).
     pub x: f32,
     /// Trailing spaces hang at the end of the line (excluded from the fragment).
     pub trim: bool,
+    /// Bidi level.
+    pub level: u8,
     placed: bool,
 }
 
 impl Piece {
-    fn new(kind: PieceKind, width: f32) -> Piece {
+    fn new(kind: PieceKind, width: f32, level: u8) -> Piece {
         Piece {
             kind,
             width,
             trail: 0.0,
             break_before: false,
             break_after: false,
+            wrap_after: Wrap::None,
             x: 0.0,
             trim: false,
+            level,
             placed: false,
         }
     }
@@ -272,19 +457,74 @@ pub(crate) struct InlineResult {
     pub pieces: Vec<Piece>,
     pub atoms: Vec<Atom>,
     pub lines: Vec<LineOut>,
+    /// Visual order: for line `l`, `visual[l.start..l.end]` are piece
+    /// indices left to right. Empty = logical order (no bidi).
+    pub visual: Vec<u32>,
+    /// Per line: baseline-shift deltas of line-box-aligned boxes
+    /// (`vertical-align: top/bottom`); empty when there are none.
+    pub edge_deltas: Vec<Vec<(u32, f32)>>,
+    /// Cumulative relative offset per inline box; empty when none is positioned.
+    pub box_rel: Vec<(f32, f32)>,
+    /// Absolutely positioned boxes laid out against inline containing blocks.
+    pub inline_hoisted: Vec<NodeId>,
+    /// Lines stopped at `-webkit-line-clamp` with content left over: the
+    /// last line ends in an ellipsis.
+    pub clamped: bool,
+    /// `text-box-trim` removed this much above the first line: the lines
+    /// (laid out from 0) are drawn this much higher.
+    pub trim_start: f32,
+}
+
+impl InlineResult {
+    /// The piece index at visual position `k`.
+    pub fn visual_at(&self, k: usize) -> usize {
+        if self.visual.is_empty() {
+            k
+        } else {
+            self.visual[k] as usize
+        }
+    }
+
+    /// Baseline-shift delta for content whose innermost box is `parent` on `line`.
+    pub fn delta(&self, ic: &InlineContent, line: usize, parent: Option<u32>) -> f32 {
+        if self.edge_deltas.is_empty() {
+            return 0.0;
+        }
+        delta_of(&self.edge_deltas[line], ic.edge_root(parent))
+    }
+
+    /// Relative offset of content whose innermost box is `parent`.
+    pub fn rel(&self, parent: Option<u32>) -> (f32, f32) {
+        match parent {
+            Some(b) if !self.box_rel.is_empty() => self.box_rel[b as usize],
+            _ => (0.0, 0.0),
+        }
+    }
+}
+
+fn delta_of(deltas: &[(u32, f32)], root: Option<u32>) -> f32 {
+    match root {
+        Some(r) => deltas
+            .iter()
+            .find(|(b, _)| *b == r)
+            .map_or(0.0, |(_, d)| *d),
+        None => 0.0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sizing {
     Min,
     Max,
-    Definite(f32),
+    /// Content width, and content height when definite (percentage
+    /// heights of atomic inlines resolve against it).
+    Definite(f32, Option<f32>),
 }
 
 impl Sizing {
     fn basis(self) -> Option<f32> {
         match self {
-            Sizing::Definite(w) => Some(w),
+            Sizing::Definite(w, _) => Some(w),
             _ => None,
         }
     }
@@ -294,11 +534,11 @@ fn lp(v: LengthPercentage, basis: Option<f32>) -> f32 {
     v.resolve(basis.unwrap_or(0.0))
 }
 
-fn lpa(v: lumen_common::style::LengthPercentageAuto, basis: Option<f32>) -> f32 {
+fn lpa(v: LengthPercentageAuto, basis: Option<f32>) -> f32 {
     v.resolve(basis.unwrap_or(0.0)).unwrap_or(0.0)
 }
 
-fn input(
+pub(crate) fn input(
     known: taffy::Size<Option<f32>>,
     parent: taffy::Size<Option<f32>>,
     avail: taffy::Size<AvailableSpace>,
@@ -325,7 +565,7 @@ fn edges(
     basis: Option<f32>,
 ) -> (taffy::Rect<f32>, taffy::Rect<f32>, taffy::Rect<f32>) {
     let s = &tree.node(node).taffy;
-    let calc = |_, _| 0.0;
+    let calc = |v, b| tree.resolve_calc_value(v, b);
     let margin = s.margin.resolve_or_zero(basis, calc);
     let border = s.border.resolve_or_zero(basis, calc);
     let padding = s.padding.resolve_or_zero(basis, calc);
@@ -340,7 +580,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
     let basis = sizing.basis();
     let (margin, border, padding) = edges(tree, node, basis);
     let (avail, run_mode) = match sizing {
-        Sizing::Definite(w) => (
+        Sizing::Definite(w, _) => (
             AvailableSpace::Definite((w - margin.left - margin.right).max(0.0)),
             RunMode::PerformLayout,
         ),
@@ -353,7 +593,10 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
             taffy::Size::NONE,
             taffy::Size {
                 width: basis,
-                height: None,
+                height: match sizing {
+                    Sizing::Definite(_, h) => h,
+                    _ => None,
+                },
             },
             taffy::Size {
                 width: avail,
@@ -368,6 +611,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         n.taffy.overflow.x.is_scroll_container() || n.taffy.overflow.y.is_scroll_container();
     let baseline = match &n.kind {
         BoxKind::Replaced(_) => None,
+        BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
         BoxKind::Inline(_) | BoxKind::Block => out.baselines.last.or(out.baselines.first),
         _ => out.baselines.first,
@@ -385,20 +629,23 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
     }
 }
 
-/// Inline-axis start/end widths of an inline box (margin + border + padding).
-fn box_edges(b: &InlineBox, basis: Option<f32>) -> (f32, f32) {
+/// Physical left/right widths (margin + border + padding) of an inline box.
+fn side_widths(b: &InlineBox, basis: Option<f32>) -> (f32, f32) {
     let s = &b.style;
-    let start = if b.start_edge {
-        lpa(s.margin.left, basis) + s.border_width.left + lp(s.padding.left, basis)
-    } else {
-        0.0
-    };
-    let end = if b.end_edge {
-        lpa(s.margin.right, basis) + s.border_width.right + lp(s.padding.right, basis)
-    } else {
-        0.0
-    };
-    (start, end)
+    (
+        lpa(s.margin.left, basis) + s.border_width.left + lp(s.padding.left, basis),
+        lpa(s.margin.right, basis) + s.border_width.right + lp(s.padding.right, basis),
+    )
+}
+
+/// Inline-axis start/end widths of an inline box (by its own direction).
+fn box_edges(b: &InlineBox, basis: Option<f32>) -> (f32, f32) {
+    let (left, right) = side_widths(b, basis);
+    let (start, end) = if b.rtl { (right, left) } else { (left, right) };
+    (
+        if b.start_edge { start } else { 0.0 },
+        if b.end_edge { end } else { 0.0 },
+    )
 }
 
 /// Turn the content into line-breaking pieces, measuring atomics/floats for `sizing`.
@@ -409,17 +656,29 @@ fn build_pieces(
     atoms: &mut Vec<Atom>,
 ) -> Vec<Piece> {
     let basis = sizing.basis();
-    let mut pieces: Vec<Piece> =
-        Vec::with_capacity(ic.items.len() + ic.texts.iter().map(|t| t.segs.len()).sum::<usize>());
+    // Exact: one piece per non-text item and per text segment.
+    let count = ic
+        .items
+        .iter()
+        .map(|item| match *item {
+            Item::Text(r) => ic.texts[r as usize].segs.len(),
+            _ => 1,
+        })
+        .sum();
+    let mut pieces: Vec<Piece> = Vec::with_capacity(count);
     // Moves the preceding break opportunity after a "transparent" piece.
     fn transparent(pieces: &mut [Piece], mut p: Piece) -> Piece {
         if let Some(last) = pieces.last_mut() {
             p.break_after = last.break_after;
+            p.wrap_after = last.wrap_after;
             last.break_after = false;
+            last.wrap_after = Wrap::None;
         }
         p
     }
-    for item in &ic.items {
+    for (idx, item) in ic.items.iter().enumerate() {
+        let level = ic.levels.get(idx).copied().unwrap_or(0);
+        let item_index = idx as u32;
         match *item {
             Item::Text(r) => {
                 for (si, seg) in ic.texts[r as usize].segs.iter().enumerate() {
@@ -429,19 +688,21 @@ fn build_pieces(
                             seg: si as u32,
                         },
                         seg.width,
+                        level,
                     );
                     p.trail = seg.trail;
                     p.break_after = seg.break_after;
+                    p.wrap_after = seg.wrap_after;
                     pieces.push(p);
                 }
             }
             Item::Start(b) => {
                 let (start, _) = box_edges(&ic.boxes[b as usize], basis);
-                pieces.push(Piece::new(PieceKind::Start(b), start));
+                pieces.push(Piece::new(PieceKind::Start(b), start, level));
             }
             Item::End(b) => {
                 let (_, end) = box_edges(&ic.boxes[b as usize], basis);
-                let p = transparent(&mut pieces, Piece::new(PieceKind::End(b), end));
+                let p = transparent(&mut pieces, Piece::new(PieceKind::End(b), end, level));
                 pieces.push(p);
             }
             Item::Atomic { node, parent } => {
@@ -452,8 +713,22 @@ fn build_pieces(
                 let mut p = Piece::new(
                     PieceKind::Atomic(atoms.len() as u32),
                     atom.size.width + atom.margin.left + atom.margin.right,
+                    level,
                 );
-                p.break_before = wraps;
+                // The opportunity before an atomic precedes the opening
+                // edges of the inline boxes it starts (their padding moves
+                // to the next line with it, as in Chrome).
+                if wraps {
+                    let opening = pieces
+                        .iter()
+                        .rev()
+                        .take_while(|q| matches!(q.kind, PieceKind::Start(_)))
+                        .count();
+                    match pieces.len().checked_sub(opening) {
+                        Some(k) if opening > 0 => pieces[k].break_before = true,
+                        _ => p.break_before = true,
+                    }
+                }
                 p.break_after = wraps;
                 atoms.push(atom);
                 pieces.push(p);
@@ -461,7 +736,7 @@ fn build_pieces(
             Item::Float { node, parent } => {
                 // Floats take no inline space; intrinsic sizing needs their width.
                 let width = match sizing {
-                    Sizing::Definite(_) => 0.0,
+                    Sizing::Definite(..) => 0.0,
                     _ => {
                         let a = measure_atom(tree, node, parent, sizing);
                         a.size.width + a.margin.left + a.margin.right
@@ -469,18 +744,18 @@ fn build_pieces(
                 };
                 let p = transparent(
                     &mut pieces,
-                    Piece::new(PieceKind::Float { node, parent }, width),
+                    Piece::new(PieceKind::Float(item_index), width, level),
                 );
                 pieces.push(p);
             }
-            Item::Abs { node, parent } => {
+            Item::Abs { .. } => {
                 let p = transparent(
                     &mut pieces,
-                    Piece::new(PieceKind::Abs { node, parent }, 0.0),
+                    Piece::new(PieceKind::Abs(item_index), 0.0, level),
                 );
                 pieces.push(p);
             }
-            Item::Break { parent } => pieces.push(Piece::new(PieceKind::Break { parent }, 0.0)),
+            Item::Break { .. } => pieces.push(Piece::new(PieceKind::Break(item_index), 0.0, level)),
         }
     }
     pieces
@@ -502,7 +777,11 @@ fn min_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
     let mut cur = indent(ic, None).max(0.0);
     let mut trail = 0.0f32;
     for (i, p) in pieces.iter().enumerate() {
-        if i > 0 && (pieces[i - 1].break_after || p.break_before) {
+        if i > 0
+            && (pieces[i - 1].break_after
+                || p.break_before
+                || pieces[i - 1].wrap_after == Wrap::Anywhere)
+        {
             best = best.max(cur - trail);
             cur = 0.0;
             trail = 0.0;
@@ -580,8 +859,9 @@ fn compute_inline_inner(
     inputs: TaffyInput,
     ctx: Option<&mut BlockContext<'_>>,
 ) -> LayoutOutput {
-    let style = &tree.node(id).taffy;
-    let calc = |_, _| 0.0;
+    let t: &BoxTree = tree;
+    let style = &t.node(id).taffy;
+    let calc = |v, b| t.resolve_calc_value(v, b);
     let parent = inputs.parent_size;
     let padding = style.padding.resolve_or_zero(parent.width, calc);
     let border = style.border.resolve_or_zero(parent.width, calc);
@@ -645,13 +925,22 @@ fn compute_inline_inner(
 
     let perform = inputs.run_mode == RunMode::PerformLayout;
     let mut candidates = OofCandidates::new();
+    // The percentage basis for atomic heights. An anonymous box is skipped
+    // (CSS 2 §9.2.1.1): its parent's basis applies (w3schools' consent
+    // iframe, `height: 100%` beside a fixed backdrop sibling).
+    let content_h = match known.height {
+        Some(h) => Some((h - pb.height).max(0.0)),
+        None if tree.node(id).dom.is_none() => inputs.parent_size.height,
+        None => None,
+    };
     let lines = match ctx {
-        Some(ctx) if perform && !is_scroll => {
+        Some(ctx) if !is_scroll => {
             let mut lines = layout_lines(
                 tree,
                 id,
                 ic,
                 content_w,
+                content_h,
                 inset,
                 inputs.run_mode,
                 ctx,
@@ -669,6 +958,7 @@ fn compute_inline_inner(
                 id,
                 ic,
                 content_w,
+                content_h,
                 inset,
                 inputs.run_mode,
                 &mut ctx,
@@ -767,19 +1057,108 @@ fn find_slot(
     )
 }
 
-/// Place a float that occurs in inline content at content-box y `y`.
-#[allow(clippy::too_many_arguments)]
-fn place_float(
-    tree: &mut BoxTree,
+/// Most lines `text-wrap: balance` evens out (Chrome's limit); longer
+/// paragraphs wrap normally.
+const BALANCE_MAX_LINES: usize = 6;
+
+/// The width `text-wrap: balance` breaks lines at: the narrowest that keeps
+/// the line count of normal wrapping at `content_w` (so the lines come out
+/// nearly equal), or infinity when balancing does not apply (one line, too
+/// many lines, floats reaching beside the lines, `::first-line`,
+/// `line-clamp`).
+fn balanced_width(
+    ic: &InlineContent,
+    pieces: &[Piece],
+    content_w: f32,
+    first_indent: f32,
+    floats: bool,
+) -> f32 {
+    if !ic.balance
+        || !ic.white_space.wraps()
+        || floats
+        || ic.first_line.is_some()
+        || ic.line_clamp > 0
+        || pieces.iter().any(|p| matches!(p.kind, PieceKind::Float(_)))
+    {
+        return f32::INFINITY;
+    }
+    let lines = count_lines(pieces, content_w, first_indent);
+    if !(2..=BALANCE_MAX_LINES).contains(&lines) {
+        return f32::INFINITY;
+    }
+    // Binary search to 1/4 px for the narrowest width with as many lines.
+    let (mut lo, mut hi) = (0.0f32, content_w);
+    while hi - lo > 0.25 {
+        let mid = (lo + hi) * 0.5;
+        if count_lines(pieces, mid, first_indent) > lines {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// Lines normal wrapping makes from `pieces` at `width` (floats ignored;
+/// stops counting past [`BALANCE_MAX_LINES`]).
+fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
+    let n = pieces.len();
+    let mut lines = 0;
+    let mut i = 0;
+    while i < n && lines <= BALANCE_MAX_LINES {
+        let avail = width - if lines == 0 { first_indent } else { 0.0 };
+        lines += 1;
+        let mut w = 0.0f32;
+        let mut last_bp: Option<usize> = None;
+        let mut last_wrap: Option<usize> = None;
+        let mut j = i;
+        i = loop {
+            if j == n {
+                break n;
+            }
+            if j > i && (pieces[j - 1].break_after || pieces[j].break_before) {
+                last_bp = Some(j);
+            } else if j > i && pieces[j - 1].wrap_after != Wrap::None {
+                last_wrap = Some(j);
+            }
+            let p = pieces[j];
+            if let Some(bp) = last_bp.or(last_wrap)
+                && p.width > 0.0
+                && w + p.width - p.trail > avail + EPS
+            {
+                break bp;
+            }
+            if matches!(p.kind, PieceKind::Break(_)) {
+                break j + 1;
+            }
+            w += p.width;
+            j += 1;
+        };
+    }
+    lines
+}
+
+/// Everything `place_float` needs besides the float itself.
+struct FloatEnv<'a, 'b> {
     id: NodeId,
-    node: NodeId,
-    y: f32,
     content_w: f32,
     inset: taffy::Rect<f32>,
     run_mode: RunMode,
-    ctx: &mut BlockContext<'_>,
-    candidates: &mut OofCandidates,
-) {
+    ctx: &'a mut BlockContext<'b>,
+    candidates: &'a mut OofCandidates,
+}
+
+/// Place a float that occurs in inline content at content-box y `y`.
+/// With `max_width`, a float whose margin box is wider is not placed
+/// (returns `false`): it does not fit beside the line's content.
+fn place_float(
+    tree: &mut BoxTree,
+    env: &mut FloatEnv<'_, '_>,
+    node: NodeId,
+    y: f32,
+    max_width: Option<f32>,
+) -> bool {
+    let content_w = env.content_w;
     let (margin, border, padding) = edges(tree, node, Some(content_w));
     let avail = (content_w - margin.left - margin.right).max(0.0);
     let mut out = tree.compute_node(
@@ -794,29 +1173,33 @@ fn place_float(
                 width: AvailableSpace::Definite(avail),
                 height: AvailableSpace::MaxContent,
             },
-            run_mode,
+            env.run_mode,
         ),
         None,
     );
+    let margin_box = taffy::Size {
+        width: out.size.width + margin.left + margin.right,
+        height: out.size.height + margin.top + margin.bottom,
+    };
+    if max_width.is_some_and(|m| margin_box.width > m + EPS) {
+        return false;
+    }
     let style = &tree.node(node).taffy;
     let direction = match style.float {
         taffy::Float::Right => taffy::FloatDirection::Right,
         _ => taffy::FloatDirection::Left,
     };
-    let margin_box = taffy::Size {
-        width: out.size.width + margin.left + margin.right,
-        height: out.size.height + margin.top + margin.bottom,
-    };
-    let pos = ctx.place_floated_box(
+    let pos = env.ctx.place_floated_box(
         u64::from(node),
         margin_box,
-        y + inset.top,
+        y + env.inset.top,
         direction,
         style.clear,
         false,
     );
     let rel = relative_offset(
-        style,
+        tree,
+        node,
         taffy::Size {
             width: content_w,
             height: 0.0,
@@ -826,13 +1209,8 @@ fn place_float(
         x: pos.x + margin.left + rel.x,
         y: pos.y + margin.top + rel.y,
     };
-    if run_mode == RunMode::PerformLayout {
-        let order = tree
-            .node(id)
-            .children
-            .iter()
-            .position(|&c| c == node)
-            .unwrap_or(0) as u32;
+    if env.run_mode == RunMode::PerformLayout {
+        let order = child_order(tree, env.id, node);
         tree.set_unrounded_layout(
             node,
             &Layout {
@@ -846,65 +1224,98 @@ fn place_float(
             },
         );
         out.oof_candidates.translate(location);
-        candidates.append(&mut out.oof_candidates);
+        env.candidates.append(&mut out.oof_candidates);
     }
+    true
 }
 
-fn piece_parent(ic: &InlineContent, atoms: &[Atom], kind: PieceKind) -> Option<u32> {
-    match kind {
-        PieceKind::Text { run, .. } => ic.texts[run as usize].parent,
-        PieceKind::Start(b) | PieceKind::End(b) => Some(b),
-        PieceKind::Atomic(a) => atoms[a as usize].parent,
-        PieceKind::Float { parent, .. }
-        | PieceKind::Abs { parent, .. }
-        | PieceKind::Break { parent } => parent,
-    }
+fn child_order(tree: &BoxTree, parent: NodeId, child: NodeId) -> u32 {
+    tree.node(parent)
+        .children
+        .iter()
+        .position(|&c| c == child)
+        .unwrap_or(0) as u32
 }
 
 /// Vertical extent of one line relative to its root baseline (y down).
-/// Also records each atom's final baseline shift. Returns `(top, bottom)`.
+/// Records each atom's final baseline shift and the deltas of
+/// line-box-aligned (`top`/`bottom`) inline boxes. Returns `(top, bottom)`.
+#[allow(clippy::too_many_arguments)]
 fn line_extent(
     ic: &InlineContent,
+    texts: &[TextRun],
+    strut: FontInfo,
     pieces: &[Piece],
     atoms: &mut [Atom],
     shifts: &mut [f32],
     stamp: &mut [u32],
     line_no: u32,
+    deltas: &mut Vec<(u32, f32)>,
 ) -> (f32, f32) {
-    let mut top = -ic.strut.above();
-    let mut bottom = ic.strut.below();
-    let mut include = |shift: f32, above: f32, below: f32| {
-        top = top.min(-shift - above);
-        bottom = bottom.max(-shift + below);
+    // The line height quirk: inline boxes (the root one included) holding
+    // no text or line break on this line, without vertical borders or
+    // padding, do not contribute to the line height.
+    let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
+    let root_counts = !ic.quirks
+        || pieces
+            .iter()
+            .any(|p| text_like(p) && p.kind.owner(ic, atoms).is_none());
+    let (mut top, mut bottom) = if root_counts {
+        (-strut.above(), strut.below())
+    } else {
+        (0.0, 0.0)
+    };
+    // Subtrees aligned to the line box: (root, above, below) relative to the root's baseline.
+    let mut subs: Vec<(u32, f32, f32)> = Vec::new();
+    let mut include = |root: Option<u32>, shift: f32, above: f32, below: f32| match root {
+        None => {
+            top = top.min(-shift - above);
+            bottom = bottom.max(-shift + below);
+        }
+        Some(r) => {
+            let rel = shift - ic.boxes[r as usize].shift;
+            match subs.iter_mut().find(|s| s.0 == r) {
+                Some(s) => {
+                    s.1 = s.1.max(rel + above);
+                    s.2 = s.2.max(below - rel);
+                }
+                None => subs.push((r, rel + above, below - rel)),
+            }
+        }
     };
     let mut edge_aligned: Vec<u32> = Vec::new();
     for p in pieces {
-        let mut b = piece_parent(ic, atoms, p.kind);
+        let counts = !ic.quirks || text_like(p);
+        let mut b = p.kind.owner(ic, atoms);
         while let Some(x) = b {
             if stamp[x as usize] == line_no {
                 break;
             }
-            stamp[x as usize] = line_no;
             let bx = &ic.boxes[x as usize];
-            include(bx.shift, bx.font.above(), bx.font.below());
             b = bx.parent;
+            if !counts && !has_vertical_edges(&bx.style) {
+                continue;
+            }
+            stamp[x as usize] = line_no;
+            include(bx.edge_root, bx.shift, bx.font.above(), bx.font.below());
         }
         match p.kind {
             PieceKind::Text { run, .. } => {
-                let r = &ic.texts[run as usize];
+                let r = &texts[run as usize];
                 let f = r.font();
-                include(r.shift, f.above(), f.below());
+                include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
             }
             PieceKind::Atomic(a) => {
                 let atom = &atoms[a as usize];
                 let (above, below) = atom.above_below();
-                let (pf, ps) = ic.parent_font(atom.parent);
+                let (pf, ps) = ic.parent_font(atom.parent, strut);
+                let root = ic.edge_root(atom.parent);
                 let shift = match atom.valign {
-                    VerticalAlign::Top | VerticalAlign::Bottom => {
+                    VerticalAlign::Top | VerticalAlign::Bottom if root.is_none() => {
                         edge_aligned.push(a);
                         continue;
                     }
-                    VerticalAlign::Baseline => ps,
+                    VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => ps,
                     VerticalAlign::Sub => ps - pf.font_size / 5.0,
                     VerticalAlign::Super => ps + pf.font_size / 3.0,
                     VerticalAlign::Px(v) => ps + v,
@@ -913,9 +1324,32 @@ fn line_extent(
                     VerticalAlign::TextBottom => ps - pf.descent + below,
                 };
                 shifts[a as usize] = shift;
-                include(shift, above, below);
+                include(root, shift, above, below);
             }
             _ => {}
+        }
+    }
+    deltas.clear();
+    for (r, above, below) in subs {
+        let h = above + below;
+        let at_top = ic.boxes[r as usize].style.vertical_align == VerticalAlign::Top;
+        if bottom - top < h {
+            if at_top {
+                bottom = top + h;
+            } else {
+                top = bottom - h;
+            }
+        }
+        let baseline_y = if at_top { top + above } else { bottom - below };
+        deltas.push((r, -baseline_y - ic.boxes[r as usize].shift));
+    }
+    if !deltas.is_empty() {
+        for p in pieces {
+            if let PieceKind::Atomic(a) = p.kind
+                && let Some(root) = ic.edge_root(atoms[a as usize].parent)
+            {
+                shifts[a as usize] += delta_of(deltas, Some(root));
+            }
         }
     }
     for a in edge_aligned {
@@ -931,6 +1365,18 @@ fn line_extent(
     (top, bottom)
 }
 
+/// Whether an inline box has top or bottom borders or padding (such boxes
+/// keep their line height in quirks mode).
+fn has_vertical_edges(style: &ComputedStyle) -> bool {
+    let border =
+        |w: f32, s: BorderStyle| w > 0.0 && !matches!(s, BorderStyle::None | BorderStyle::Hidden);
+    let padded = |p: &LengthPercentage| !matches!(p, LengthPercentage::Px(v) if *v == 0.0);
+    border(style.border_width.top, style.border_style.top)
+        || border(style.border_width.bottom, style.border_style.bottom)
+        || padded(&style.padding.top)
+        || padded(&style.padding.bottom)
+}
+
 fn is_content(p: &Piece) -> bool {
     match p.kind {
         PieceKind::Text { .. } | PieceKind::Atomic(_) | PieceKind::Break { .. } => true,
@@ -939,12 +1385,90 @@ fn is_content(p: &Piece) -> bool {
     }
 }
 
+/// Cumulative `position: relative` offsets of the inline boxes.
+fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(ic.boxes.len());
+    for b in &ic.boxes {
+        let (px, py) = b.parent.map_or((0.0, 0.0), |p| out[p as usize]);
+        let s = &b.style;
+        let (dx, dy) = if s.position == lumen_common::style::Position::Relative
+            || s.position == lumen_common::style::Position::Sticky
+        {
+            let left = s.inset.left.resolve(content_w);
+            let right = s.inset.right.resolve(content_w);
+            // Percentages of an auto-height containing block behave as `auto`.
+            let vertical = |v: LengthPercentageAuto| match v {
+                LengthPercentageAuto::Percent(_) => None,
+                v => v.resolve(0.0),
+            };
+            let top = vertical(s.inset.top);
+            let bottom = vertical(s.inset.bottom);
+            (
+                left.or(right.map(|r| -r)).unwrap_or(0.0),
+                top.or(bottom.map(|b| -b)).unwrap_or(0.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        out.push((px + dx, py + dy));
+    }
+    out
+}
+
+/// The `text-box-trim` amounts above the first and below the last line of
+/// the container's own lines: from the line box edge to the root inline
+/// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
+/// baseline; `text`/`auto`: its ascent/descent).
+fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
+    let (trim, edge) = ic.text_box;
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+        return (0.0, 0.0);
+    };
+    if trim == TextBoxTrim::None {
+        return (0.0, 0.0);
+    }
+    let (over, under) = edge.unwrap_or_default();
+    let strut = ic.strut;
+    let start = if trim.start() && ic.indent_applies {
+        let o = match over {
+            TextEdgeOver::Text => strut.ascent,
+            TextEdgeOver::Cap => strut.cap_height,
+            TextEdgeOver::Ex => strut.x_height,
+        };
+        first.baseline - o - first.top
+    } else {
+        0.0
+    };
+    let end = if trim.end() {
+        let u = match under {
+            TextEdgeUnder::Text => strut.descent,
+            TextEdgeUnder::Alphabetic => 0.0,
+        };
+        last.top + last.height - (last.baseline + u)
+    } else {
+        0.0
+    };
+    (start, end)
+}
+
+/// The nearest positioned inline box at or above `parent`.
+fn positioned_ancestor(ic: &InlineContent, mut parent: Option<u32>) -> Option<u32> {
+    while let Some(p) = parent {
+        if ic.boxes[p as usize].positioned {
+            return Some(p);
+        }
+        parent = ic.boxes[p as usize].parent;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn layout_lines(
     tree: &mut BoxTree,
     id: NodeId,
     ic: &mut InlineContent,
     content_w: f32,
+    content_h: Option<f32>,
     inset: taffy::Rect<f32>,
     run_mode: RunMode,
     ctx: &mut BlockContext<'_>,
@@ -953,29 +1477,86 @@ fn layout_lines(
     let perform = run_mode == RunMode::PerformLayout;
     ctx.apply_content_box_inset(FloatInsets::new(inset.left, inset.right));
     let mut atoms = Vec::new();
-    let mut pieces = build_pieces(tree, ic, Sizing::Definite(content_w), &mut atoms);
+    let mut pieces = build_pieces(tree, ic, Sizing::Definite(content_w, content_h), &mut atoms);
     let n = pieces.len();
+    // `::first-line`: line 0 is broken with the first-line runs' widths.
+    let normal_widths: Option<Vec<(f32, f32)>> = ic.first_line.as_ref().map(|fl| {
+        let normal = pieces.iter().map(|p| (p.width, p.trail)).collect();
+        for p in &mut pieces {
+            if let PieceKind::Text { run, seg } = p.kind {
+                let s = fl.texts[run as usize].segs[seg as usize];
+                p.width = s.width;
+                p.trail = s.trail;
+            }
+        }
+        normal
+    });
+    let rtl = ic.direction == Direction::Rtl;
+    let bidi = !ic.levels.is_empty();
     let first_indent = indent(ic, Some(content_w));
-    let strut_h = ic.strut.line_height.max(ic.strut.ascent + ic.strut.descent);
+    // Width lines break at (alignment still uses the full slot).
+    let wrap_width = balanced_width(
+        ic,
+        &pieces,
+        content_w,
+        first_indent,
+        ctx.has_active_floats(inset.top),
+    );
     let mut shifts = vec![0.0f32; atoms.len()];
     let mut stamp = vec![u32::MAX; ic.boxes.len()];
+    let box_rel = if ic.has_rel_boxes {
+        box_offsets(ic, content_w)
+    } else {
+        Vec::new()
+    };
+    let rel_of = |parent: Option<u32>| match parent {
+        Some(b) if !box_rel.is_empty() => box_rel[b as usize],
+        _ => (0.0, 0.0),
+    };
     let mut lines: Vec<LineOut> = Vec::new();
+    let mut visual: Vec<u32> = Vec::new();
+    let mut edge_deltas: Vec<Vec<(u32, f32)>> = Vec::new();
+    let mut deltas: Vec<(u32, f32)> = Vec::new();
+    let mut deferred: Vec<NodeId> = Vec::new();
+    // Abspos boxes whose containing block is an inline box: (box, candidate).
+    let mut inline_cb: Vec<(u32, OofCandidate)> = Vec::new();
     let mut first_baseline = None;
     let mut last_baseline = None;
     let mut y = 0.0f32;
     let mut first_line = true;
     let mut i = 0usize;
+    let mut env = FloatEnv {
+        id,
+        content_w,
+        inset,
+        run_mode,
+        ctx,
+        candidates,
+    };
 
+    let mut clamped = false;
     while i < n {
+        let line_no = lines.len();
+        if ic.line_clamp > 0 && line_no == ic.line_clamp as usize {
+            clamped = pieces[i..].iter().any(|p| {
+                matches!(p.kind, PieceKind::Text { .. } | PieceKind::Atomic(_))
+                    && p.width - p.trail > 0.0
+            });
+            break;
+        }
+        let strut = ic.strut_for(line_no);
+        let strut_h = strut.line_height.max(strut.ascent + strut.descent);
         let mut after = None;
         let mut attempts = 0;
         let (end, slot, avail, forced) = loop {
-            let (mut slot, slot_y) = find_slot(ctx, y, strut_h, inset, content_w, after);
+            let (mut slot, slot_y) = find_slot(env.ctx, y, strut_h, inset, content_w, after);
             y = slot_y;
             let ind = if first_line { first_indent } else { 0.0 };
             let mut avail = slot.width - ind;
             let mut w = 0.0f32;
             let mut last_bp: Option<usize> = None;
+            // `overflow-wrap` opportunity, used when the line has no other.
+            let mut last_wrap: Option<usize> = None;
             let mut j = i;
             let mut forced = false;
             let end = loop {
@@ -984,11 +1565,17 @@ fn layout_lines(
                 }
                 if j > i && (pieces[j - 1].break_after || pieces[j].break_before) {
                     last_bp = Some(j);
+                } else if j > i && pieces[j - 1].wrap_after != Wrap::None {
+                    last_wrap = Some(j);
                 }
                 let p = pieces[j];
-                if let Some(bp) = last_bp
-                    && p.width > 0.0
-                    && w + p.width - p.trail > avail + EPS
+                // A piece of only hanging spaces never moves to the next
+                // line: after an atomic inline wider than the line, the
+                // space before the next one hangs instead of making an
+                // empty line (Steam's cookie buttons sat 14 px apart).
+                if let Some(bp) = last_bp.or(last_wrap)
+                    && p.width - p.trail > 0.0
+                    && w + p.width - p.trail > avail.min(wrap_width) + EPS
                 {
                     break bp;
                 }
@@ -997,13 +1584,31 @@ fn layout_lines(
                         forced = true;
                         break j + 1;
                     }
-                    PieceKind::Float { node, .. } if !pieces[j].placed => {
-                        pieces[j].placed = true;
-                        place_float(
-                            tree, id, node, y, content_w, inset, run_mode, ctx, candidates,
-                        );
-                        slot = find_slot(ctx, y, strut_h, inset, content_w, None).0;
-                        avail = slot.width - ind;
+                    PieceKind::Float(item) if !pieces[j].placed => {
+                        let node = ic.item_node(item);
+                        // The unbreakable content continuing after the float decides
+                        // whether its anchor stays on this line.
+                        let mut follow = 0.0f32;
+                        let mut follow_trail = 0.0f32;
+                        let mut k = j + 1;
+                        while k < n && !(pieces[k - 1].break_after || pieces[k].break_before) {
+                            follow += pieces[k].width;
+                            follow_trail = pieces[k].trail;
+                            k += 1;
+                        }
+                        let anchor_moves =
+                            last_bp.is_some() && w + follow - follow_trail > avail + EPS;
+                        if !anchor_moves {
+                            pieces[j].placed = true;
+                            let room = (w > 0.0).then_some((avail - w).max(0.0));
+                            if place_float(tree, &mut env, node, y, room) {
+                                slot = find_slot(env.ctx, y, strut_h, inset, content_w, None).0;
+                                avail = slot.width - ind;
+                            } else {
+                                // Does not fit beside the line's content: below it.
+                                deferred.push(node);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1019,6 +1624,15 @@ fn layout_lines(
             }
             break (end, slot, avail, forced);
         };
+        if let Some(normal) = &normal_widths
+            && line_no == 0
+        {
+            for (p, &(w, t)) in pieces[end..].iter_mut().zip(&normal[end..]) {
+                p.width = w;
+                p.trail = t;
+            }
+        }
+        let texts = ic.texts_for(line_no);
 
         // Hanging trailing spaces.
         let mut hang = 0.0;
@@ -1030,7 +1644,7 @@ fn layout_lines(
                 | PieceKind::Abs { .. }
                 | PieceKind::Break { .. } => continue,
                 PieceKind::Text { run, seg } => {
-                    let s = ic.texts[run as usize].segs[seg as usize];
+                    let s = texts[run as usize].segs[seg as usize];
                     if s.trail_spaces > 0 {
                         hang = s.trail;
                         hang_spaces = s.trail_spaces;
@@ -1046,34 +1660,58 @@ fn layout_lines(
         let phantom = !pieces[i..end].iter().any(is_content);
 
         let (top, bottom) = if phantom {
+            deltas.clear();
             (0.0, 0.0)
         } else {
             line_extent(
                 ic,
+                texts,
+                strut,
                 &pieces[i..end],
                 &mut atoms,
                 &mut shifts,
                 &mut stamp,
-                lines.len() as u32,
+                line_no as u32,
+                &mut deltas,
             )
         };
         let height = bottom - top;
         let baseline = y - top;
+        // A line taller than its strut (a tall inline-block) avoids every
+        // float beside its whole height (CSS 2 §9.5, as Chrome): take the
+        // slot for that height when it is narrower and the content still
+        // fits there.
+        let (slot, avail) = if height > strut_h + EPS && env.ctx.has_floats() {
+            let (tall, tall_y) = find_slot(env.ctx, y, height, inset, content_w, None);
+            let tall_avail = tall.width - ind;
+            let narrower = (tall.x - slot.x).abs() > EPS || tall.width < slot.width - EPS;
+            if tall_y <= y + EPS && narrower && used <= tall_avail + EPS {
+                (tall, tall_avail)
+            } else {
+                (slot, avail)
+            }
+        } else {
+            (slot, avail)
+        };
 
-        // Horizontal alignment.
+        // Horizontal alignment (`start`/`end` follow `direction`).
         let free = (avail - used).max(0.0);
         let mut extra = 0.0;
+        let start_offset = if rtl { free } else { 0.0 };
         let offset = match ic.text_align {
-            TextAlign::Start | TextAlign::Left => 0.0,
-            TextAlign::End | TextAlign::Right => free,
-            TextAlign::Center => free / 2.0,
+            TextAlign::Left | TextAlign::WebkitLeft => 0.0,
+            TextAlign::Right | TextAlign::WebkitRight => free,
+            TextAlign::Start => start_offset,
+            TextAlign::End => free - start_offset,
+            TextAlign::Center | TextAlign::WebkitCenter => free / 2.0,
             TextAlign::Justify => {
+                let mut justified = false;
                 if !forced && end < n && !phantom {
                     let opportunities: u32 = pieces[i..end]
                         .iter()
                         .filter_map(|p| match p.kind {
                             PieceKind::Text { run, seg } => {
-                                Some(ic.texts[run as usize].segs[seg as usize].spaces)
+                                Some(texts[run as usize].segs[seg as usize].spaces)
                             }
                             _ => None,
                         })
@@ -1081,19 +1719,30 @@ fn layout_lines(
                         - hang_spaces;
                     if opportunities > 0 {
                         extra = free / opportunities as f32;
+                        justified = true;
                     }
                 }
-                0.0
+                if justified { 0.0 } else { start_offset }
             }
         };
-        let mut x = slot.x + ind + offset;
-        for p in &mut pieces[i..end] {
+        let order: Vec<usize> = if bidi {
+            let lv: Vec<u8> = pieces[i..end].iter().map(|p| p.level).collect();
+            let o: Vec<usize> = bidi::visual_order(&lv).into_iter().map(|k| i + k).collect();
+            visual.extend(o.iter().map(|&k| k as u32));
+            o
+        } else {
+            Vec::new()
+        };
+        let mut x = slot.x + offset + if rtl { 0.0 } else { ind };
+        for k in i..end {
+            let pi = if bidi { order[k - i] } else { k };
+            let p = &mut pieces[pi];
             p.x = x;
             let mut adv = p.width;
             if extra != 0.0
                 && let PieceKind::Text { run, seg } = p.kind
             {
-                let s = ic.texts[run as usize].segs[seg as usize];
+                let s = texts[run as usize].segs[seg as usize];
                 let spaces = if p.trim {
                     s.spaces - s.trail_spaces
                 } else {
@@ -1101,37 +1750,39 @@ fn layout_lines(
                 };
                 adv += extra * spaces as f32;
             }
+            if p.trim {
+                adv -= hang;
+            }
             x += adv;
         }
 
         // Place atomics, record out-of-flow static positions.
-        for p in &pieces[i..end] {
+        for (k, p) in pieces[i..end].iter().enumerate() {
             match p.kind {
                 PieceKind::Atomic(a) if perform => {
                     let atom = &mut atoms[a as usize];
                     let (above, _) = atom.above_below();
                     let margin_top_y = match atom.valign {
-                        VerticalAlign::Top => y,
-                        VerticalAlign::Bottom => y + height - atom.margin_height(),
+                        VerticalAlign::Top if ic.edge_root(atom.parent).is_none() => y,
+                        VerticalAlign::Bottom if ic.edge_root(atom.parent).is_none() => {
+                            y + height - atom.margin_height()
+                        }
                         _ => baseline - shifts[a as usize] - above,
                     };
                     let rel = relative_offset(
-                        &tree.node(atom.node).taffy,
+                        tree,
+                        atom.node,
                         taffy::Size {
                             width: content_w,
                             height: 0.0,
                         },
                     );
+                    let (bx, by) = rel_of(atom.parent);
                     let location = taffy::Point {
-                        x: inset.left + p.x + atom.margin.left + rel.x,
-                        y: inset.top + margin_top_y + atom.margin.top + rel.y,
+                        x: inset.left + p.x + atom.margin.left + rel.x + bx,
+                        y: inset.top + margin_top_y + atom.margin.top + rel.y + by,
                     };
-                    let order = tree
-                        .node(id)
-                        .children
-                        .iter()
-                        .position(|&c| c == atom.node)
-                        .unwrap_or(0) as u32;
+                    let order = child_order(tree, id, atom.node);
                     tree.set_unrounded_layout(
                         atom.node,
                         &Layout {
@@ -1146,27 +1797,37 @@ fn layout_lines(
                     );
                     let mut c = std::mem::take(&mut atom.candidates);
                     c.translate(location);
-                    candidates.append(&mut c);
+                    env.candidates.append(&mut c);
                 }
-                PieceKind::Abs { node, .. } if perform => {
-                    let order = tree
-                        .node(id)
-                        .children
-                        .iter()
-                        .position(|&c| c == node)
-                        .unwrap_or(0) as u32;
-                    candidates.push(OofCandidate {
+                PieceKind::Abs(item) if perform => {
+                    let (node, parent) = (ic.item_node(item), ic.item_parent(item));
+                    let order = child_order(tree, id, node);
+                    let (bx, by) = rel_of(parent);
+                    // A box that was block-level before blockification
+                    // starts a block of its own: at the container's start
+                    // edge, below this line if content precedes it on it
+                    // (Chrome; an inline one stays where it was written).
+                    let (sx, sy) = if tree.node(node).style.block_origin {
+                        let after = pieces[i..i + k].iter().any(|q| q.width > 0.0);
+                        (inset.left, inset.top + if after { y + height } else { y })
+                    } else {
+                        (inset.left + p.x + bx, inset.top + y + by)
+                    };
+                    let candidate = OofCandidate {
                         node,
                         order,
                         position: tree.node(node).taffy.position,
                         static_position: taffy::Point {
-                            x: AxisStaticPosition::from_edge(
-                                inset.left + p.x,
-                                AxisStaticEdge::Start,
-                            ),
-                            y: AxisStaticPosition::from_edge(inset.top + y, AxisStaticEdge::Start),
+                            x: AxisStaticPosition::from_edge(sx, AxisStaticEdge::Start),
+                            y: AxisStaticPosition::from_edge(sy, AxisStaticEdge::Start),
                         },
-                    });
+                    };
+                    match positioned_ancestor(ic, parent) {
+                        Some(cb) if candidate.position == taffy::Position::Absolute => {
+                            inline_cb.push((cb, candidate))
+                        }
+                        _ => env.candidates.push(candidate),
+                    }
                 }
                 _ => {}
             }
@@ -1176,6 +1837,9 @@ fn layout_lines(
             first_baseline.get_or_insert(baseline);
             last_baseline = Some(baseline);
             first_line = false;
+        }
+        if ic.has_edge_boxes {
+            edge_deltas.push(deltas.clone());
         }
         lines.push(LineOut {
             start: i as u32,
@@ -1187,21 +1851,160 @@ fn layout_lines(
         });
         y += height;
         i = end;
+        for node in deferred.drain(..) {
+            place_float(tree, &mut env, node, y, None);
+        }
     }
 
-    let floats = ctx.floated_content_height_contribution();
+    // `text-box-trim`: the content box loses the space above the first
+    // line's over edge and below the last line's under edge.
+    let (trim_start, trim_end) = text_box_trims(ic, &lines);
+    let first_baseline = first_baseline.map(|b| b - trim_start);
+    let last_baseline = last_baseline.map(|b| b - trim_start);
+    let y = y - trim_start - trim_end;
+    let floats = env.ctx.floated_content_height_contribution();
     if perform {
-        ic.result = Some(InlineResult {
+        let mut res = InlineResult {
             pieces,
             atoms,
             lines,
-        });
+            visual,
+            edge_deltas,
+            box_rel,
+            inline_hoisted: Vec::new(),
+            clamped,
+            trim_start,
+        };
+        let mut boxes: Vec<u32> = inline_cb.iter().map(|(b, _)| *b).collect();
+        boxes.sort_unstable();
+        boxes.dedup();
+        for b in boxes {
+            let cands: Vec<OofCandidate> = inline_cb
+                .iter()
+                .filter(|(cb, _)| *cb == b)
+                .map(|(_, c)| *c)
+                .collect();
+            let area = inline_cb_area(ic, &res, b, content_w, inset);
+            let r = taffy::compute_oof_layout_for_area(
+                tree,
+                id,
+                &cands,
+                area,
+                taffy::Direction::Ltr,
+                ContainingBlockClaims {
+                    absolute: true,
+                    fixed: false,
+                },
+            );
+            res.inline_hoisted.extend(r.hoisted);
+            let mut unclaimed = r.unclaimed;
+            env.candidates.append(&mut unclaimed);
+        }
+        ic.result = Some(res);
     }
     Lines {
         height: y,
         first_baseline,
         last_baseline,
         floats_bottom: (floats > f32::NEG_INFINITY).then_some(floats),
+    }
+}
+
+/// Horizontal extent `(x0, x1, left_edge, right_edge)` of inline box `b`'s
+/// border box on `line` (content-box x), from the pieces it contains.
+pub(crate) fn box_span(
+    ic: &InlineContent,
+    res: &InlineResult,
+    line: &LineOut,
+    b: u32,
+    basis: f32,
+) -> Option<(f32, f32, bool, bool)> {
+    let bx = &ic.boxes[b as usize];
+    let (ml, mr) = (
+        lpa(bx.style.margin.left, Some(basis)),
+        lpa(bx.style.margin.right, Some(basis)),
+    );
+    let mut span: Option<(f32, f32, bool, bool)> = None;
+    for k in line.start..line.end {
+        let p = &res.pieces[k as usize];
+        let owner = p.kind.owner(ic, &res.atoms);
+        if !ic.is_ancestor(b, owner) {
+            continue;
+        }
+        let (mut x0, mut x1) = (p.x, p.x + p.width);
+        let (mut l, mut r) = (false, false);
+        let left_piece = matches!(
+            (p.kind, bx.rtl),
+            (PieceKind::Start(o), false) | (PieceKind::End(o), true) if o == b
+        );
+        let right_piece = matches!(
+            (p.kind, bx.rtl),
+            (PieceKind::End(o), false) | (PieceKind::Start(o), true) if o == b
+        );
+        if left_piece && bx.left_edge_present() {
+            x0 += ml;
+            l = true;
+        }
+        if right_piece && bx.right_edge_present() {
+            x1 -= mr;
+            r = true;
+        }
+        if p.trim {
+            x1 = x0.max(x1 - p.trail);
+        }
+        span = Some(match span {
+            None => (x0, x1, l, r),
+            Some((a, c, sl, sr)) => (a.min(x0), c.max(x1), sl || l, sr || r),
+        });
+    }
+    span
+}
+
+/// The containing block formed by positioned inline box `b` (CSS 2.2
+/// §10.1): from the first fragment's padding-box top-left to the last
+/// fragment's padding-box bottom-right, relative to the IFC border box.
+pub(crate) fn inline_cb_area(
+    ic: &InlineContent,
+    res: &InlineResult,
+    b: u32,
+    content_w: f32,
+    inset: taffy::Rect<f32>,
+) -> OofPositioningArea {
+    let bx = &ic.boxes[b as usize];
+    let s = &bx.style;
+    let pt = s.padding.top.resolve(content_w);
+    let pbm = s.padding.bottom.resolve(content_w);
+    let frag = |li: usize| -> Option<(f32, f32, f32, f32)> {
+        let line = &res.lines[li];
+        let (x0, x1, l, r) = box_span(ic, res, line, b, content_w)?;
+        let shift = bx.shift + res.delta(ic, li, Some(b));
+        let top = line.baseline - shift - bx.font.ascent - pt;
+        let bottom = line.baseline - shift + bx.font.descent + pbm;
+        let left = x0 + if l { s.border_width.left } else { 0.0 };
+        let right = x1 - if r { s.border_width.right } else { 0.0 };
+        Some((left, top, right, bottom))
+    };
+    let first = (0..res.lines.len()).find_map(frag);
+    let last = (0..res.lines.len()).rev().find_map(frag);
+    let (rx, ry) = res.rel(Some(b));
+    match (first, last) {
+        (Some(f), Some(l)) => OofPositioningArea {
+            size: taffy::Size {
+                width: (l.2 - f.0).max(0.0),
+                height: (l.3 - f.1).max(0.0),
+            },
+            offset: taffy::Point {
+                x: inset.left + f.0 + rx,
+                y: inset.top + f.1 + ry,
+            },
+        },
+        _ => OofPositioningArea {
+            size: taffy::Size::ZERO,
+            offset: taffy::Point {
+                x: inset.left + rx,
+                y: inset.top + ry,
+            },
+        },
     }
 }
 

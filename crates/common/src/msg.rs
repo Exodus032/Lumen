@@ -18,12 +18,13 @@
 //!   its scroll offset); the engine learns the scroll offset only for script
 //!   (`scrollY`, viewport-relative rects) via [`EngineCommand::ScrollPosition`].
 
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 use crate::display::DisplayList;
-use crate::geom::{Point, Size};
-use crate::style::{ColorScheme, Cursor};
+use crate::forms::SelectedFile;
+use crate::geom::{EdgeSizes, Point, Rect, Size};
+use crate::style::{Color, ColorScheme, Cursor};
 use crate::{Error, Url};
 
 /// Identifies a tab for the lifetime of the process (never reused).
@@ -82,6 +83,8 @@ pub enum NamedKey {
     Meta,
     CapsLock,
     ContextMenu,
+    /// A key the IME consumes while it is enabled (`Process`, keyCode 229).
+    Process,
     /// `F1`..=`F24`.
     F(u8),
 }
@@ -107,14 +110,31 @@ pub struct KeyEvent {
 /// is sent only while the page area has keyboard focus
 /// ([`EngineCommand::SetFocus`]) and after the shell's own shortcuts
 /// (Ctrl+T/W/L/R/Tab, Alt+←/→, F5 …) have been filtered out.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
-    MouseMove { pos: Point },
-    MouseDown { pos: Point, button: MouseButton, modifiers: Modifiers },
+    MouseMove {
+        pos: Point,
+    },
+    MouseDown {
+        pos: Point,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
     /// A completed click is MouseDown followed by MouseUp on the same link.
-    MouseUp { pos: Point, button: MouseButton, modifiers: Modifiers },
+    MouseUp {
+        pos: Point,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
     /// Pointer left the page area.
     MouseLeave,
+    /// Wheel over the page: scroll by `dx`/`dy` document px at `pos` (used
+    /// to route the scroll into the frame under the pointer).
+    Wheel {
+        pos: Point,
+        dx: f32,
+        dy: f32,
+    },
     /// The engine answers every `KeyDown` it does not consume (no
     /// `preventDefault()`, no focused editable element) with
     /// [`EngineEvent::KeyUnhandled`]; the shell then runs its default action
@@ -122,8 +142,24 @@ pub enum InputEvent {
     KeyDown(KeyEvent),
     KeyUp(KeyEvent),
     /// Committed character input (after `KeyDown`; IME commits are split into
-    /// chars): `keypress`/`beforeinput`/`input` for the focused element.
+    /// chars): `keypress`, then for a focused text control `beforeinput`/
+    /// `input` and the insertion (PLAN.md §9). Control characters are ignored.
     Text(char),
+    /// IME composition (preedit) update for the focused text control or
+    /// editing host: `text` replaces the composition (the first one starts
+    /// it: `compositionstart`), `cursor` is the IME caret as a byte offset
+    /// into `text` (`None`: at its end). An empty `text` cancels a
+    /// composition in progress (`compositionend` with `""`).
+    Composition {
+        text: String,
+        cursor: Option<usize>,
+    },
+    /// IME commit: `committed` replaces the composition, which ends
+    /// (`compositionend`); without a composition it is inserted as one
+    /// `insertText` edit.
+    CompositionEnd {
+        committed: String,
+    },
 }
 
 /// A JavaScript dialog kind.
@@ -174,17 +210,122 @@ pub struct ConsoleMessage {
     pub source: Option<(Url, u32)>,
 }
 
+/// A request body of a navigation (form submission with `method=post`).
+/// The navigation's method is POST exactly when one is present. Travels as
+/// `Arc<PostData>` so messages stay small and the shell keeps it in session
+/// history (for a confirmed resubmission) without copying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostData {
+    /// The `Content-Type` request header: `application/x-www-form-urlencoded`,
+    /// `multipart/form-data; boundary=…` or `text/plain;charset=UTF-8`.
+    pub content_type: String,
+    /// The encoded entry list.
+    pub body: Vec<u8>,
+    /// URL of the submitting document: sent as `Referer`, its origin as
+    /// `Origin` (servers' CSRF checks need them on POST).
+    pub referrer: Option<Url>,
+}
+
+/// Where the focused text control's caret is (phase 3): the shell draws and
+/// blinks the caret itself over the page raster (no engine round-trip per
+/// blink) and positions the IME candidate window at it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextInputState {
+    /// Caret rectangle, document CSS px (≈ 1 px wide, line-box tall).
+    pub caret: Rect,
+    /// `caret-color` (resolved; `auto` = the control's text color).
+    pub color: Color,
+    /// The control's visible text area (padding box), document px: the shell
+    /// clips the caret to it.
+    pub clip: Rect,
+    /// `false` while the selection is not collapsed: no caret is drawn (the
+    /// rect still positions the IME window).
+    pub show_caret: bool,
+    /// A password field: the shell disables the IME (as Windows does).
+    pub password: bool,
+}
+
+/// One row of a [`SelectPopup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectPopupItem {
+    /// The option's label (or the `<optgroup>`'s `label`), whitespace collapsed.
+    pub label: String,
+    /// An `<optgroup>` heading: drawn bold, never selectable.
+    pub group: bool,
+    /// Inside an `<optgroup>`: drawn indented.
+    pub indented: bool,
+    /// Selectable (not a disabled option, not in a disabled group).
+    pub enabled: bool,
+}
+
+/// The dropdown list of a `<select>` (single selection, display size 1),
+/// opened by a click, Alt+↓/F4 or Space. Drawn and driven by the shell (it
+/// may extend beyond the page area); answered with
+/// [`EngineCommand::SelectPopupReply`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectPopup {
+    /// The `<select>`'s border box, document px; the list opens below it
+    /// (above when there is no room), at least as wide.
+    pub anchor: Rect,
+    pub items: Vec<SelectPopupItem>,
+    /// Index into `items` of the selected option (initially highlighted).
+    pub selected: Option<usize>,
+    /// The `<select>`'s computed font size, CSS px (row height follows it).
+    pub font_size: f32,
+}
+
+/// A date/time/color picker request (Chrome's calendar, time list and
+/// color chooser popups), opened by a click on the picker indicator (the
+/// color button), Alt+↓/↑, F4, Enter/Space on the indicator or
+/// `showPicker()`. Drawn and driven by the shell.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickerRequest {
+    /// `Date`, `Month`, `Week`, `Time`, `DateTimeLocal` or `Color`.
+    pub input: crate::forms::InputType,
+    /// The control's border box, document px; the picker opens below it
+    /// (above when there is no room).
+    pub anchor: Rect,
+    /// The current (sanitized) value; `""` when empty.
+    pub value: String,
+    /// Sanitized `min`/`max` values (`""` when absent or invalid).
+    pub min: String,
+    pub max: String,
+    /// The allowed value step in numbers (ms, months for `Month`); `None`
+    /// for `step=any` (and colors), with its base.
+    pub step: Option<f64>,
+    pub step_base: f64,
+}
+
+/// A constraint-validation message to show next to a control (interactive
+/// validation blocked a submission, or `reportValidity()`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValidationMessage {
+    /// The invalid control's border box, document px; the bubble points at it.
+    pub anchor: Rect,
+    pub text: String,
+}
+
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
     /// Load `url`, replacing the current document. Same-document fragment
     /// changes (only `#hash` differs) must not refetch: commit + `ScrollTo`.
-    Navigate { url: Url, kind: LoadKind },
+    /// `post`: send a POST with this body (form submission, or a
+    /// resubmission the user confirmed) — never a same-document navigation
+    /// and never served from the cache.
+    Navigate {
+        url: Url,
+        kind: LoadKind,
+        post: Option<Arc<PostData>>,
+    },
     /// Abort the current load; keep showing whatever was last rendered.
     Stop,
     /// Viewport size in CSS px and device scale; triggers relayout + new frame.
     /// The shell sends this once right after spawning, before `Navigate`.
-    Resize { viewport: Size, scale: f32 },
+    Resize {
+        viewport: Size,
+        scale: f32,
+    },
     Input(InputEvent),
     /// Tab became visible / hidden. Hidden engines must not emit frames and
     /// should drop rebuildable caches (display list, decoded images may be
@@ -197,14 +338,172 @@ pub enum EngineCommand {
     /// The page area gained (`true`) or lost keyboard focus (omnibox focused,
     /// window deactivated).
     SetFocus(bool),
+    /// The `<iframe name>` of this frame's element changed: update
+    /// `window.name` (a browsing-context rename does not reload the frame).
+    SetWindowName(String),
     /// The OS light/dark preference; sent right after spawning (with
     /// `Resize`) and whenever it changes. Until then: `Light`.
     SetColorScheme(ColorScheme),
     /// Answer to the pending [`EngineEvent::Dialog`].
     DialogReply(DialogReply),
+    /// Clipboard text for the paste the engine asked for with
+    /// [`EngineEvent::RequestPaste`] (empty when the clipboard has no text).
+    Paste(String),
+    /// Answer to [`EngineEvent::FileChooser`]: the chosen files (empty: the
+    /// user canceled; the input gets a `cancel` event).
+    FilesChosen(Vec<SelectedFile>),
+    /// Files dragged from the OS over the page area (`pos` in document px):
+    /// HTML drag events with `DataTransfer.types` = `["Files"]`. `files`
+    /// starts the drag (with `Over`, or `Drop` without a preceding `Over`)
+    /// and may be empty otherwise.
+    FileDrag {
+        phase: FileDragPhase,
+        pos: Point,
+        files: Vec<SelectedFile>,
+    },
+    /// Find in page (Ctrl+F): highlight every case-insensitive match of
+    /// `query` in the rendered text and make one active (scrolled into
+    /// view). A changed query starts from the top of the viewport; the same
+    /// query with `next` moves the active match forward (`forward`) or
+    /// back. An empty query clears. Answered with [`EngineEvent::FindReply`].
+    Find {
+        query: String,
+        forward: bool,
+        next: bool,
+    },
+    /// The find bar closed: highlights go away and the active match becomes
+    /// the page selection.
+    StopFind,
+    /// Answer to [`EngineEvent::Picker`]: `value` (when `Some`) becomes the
+    /// control's value (date/time: `input` + `change`; color: `input`, and
+    /// `change` once the picker closes after a change); `close` ends the
+    /// picker (`value: None, close: true` = dismissed).
+    PickerReply { value: Option<String>, close: bool },
+    /// Answer to [`EngineEvent::SelectPopup`]: the chosen index into its
+    /// `items`, or `None` when dismissed (Escape, click outside, tab switch).
+    SelectPopupReply(Option<usize>),
+    /// Fill form fields from the profile's autofill data (a chosen
+    /// suggestion, saved credentials on load).
+    Autofill(crate::autofill::AutofillCommand),
+    /// The script engine queued an event (worker message, fetch completion):
+    /// the tab thread should run its pending work. Sent by the engine's own
+    /// waker, never by the shell.
+    Wake,
+    /// Report this engine's memory use (phase 4, `about:settings` "About");
+    /// answered with one [`EngineEvent::Memory`].
+    ReportMemory,
+    /// Run `source` in the active document's main realm (test automation;
+    /// the shell only sends it with `LUMEN_AUTOMATION=1`). Answered with one
+    /// [`EngineEvent::EvalResult`].
+    Eval {
+        source: String,
+    },
+    /// The tab was opened by `window.open` from a document of origin
+    /// `opener` (`None`: the opener is gone): `window.opener` exists. Kept
+    /// across this tab's navigations.
+    SetOpener(Option<String>),
+    /// A `postMessage` from another window: the opener (`from: None`) or
+    /// this document's popup `from: Some(handle)`; `origin` is the sender's.
+    WindowMessage {
+        json: String,
+        origin: String,
+        from: Option<u32>,
+    },
+    /// This document's popup `handle` was closed.
+    PopupClosed(u32),
+    /// Print the document with these settings (Ctrl+P, the menu), or the
+    /// answer to [`EngineEvent::PrintRequest`]. The engine fires
+    /// `beforeprint`, lays the document out for paper and answers with one
+    /// [`EngineEvent::PrintJob`] (no pages when there is nothing to print,
+    /// or a job is already running); script stays blocked until
+    /// [`EngineCommand::PrintDone`].
+    Print(PrintSettings),
+    /// The print dialog for the last [`EngineEvent::PrintJob`] closed (the
+    /// pages are printing, saved or canceled), or the shell refuses an
+    /// [`EngineEvent::PrintRequest`]: the document returns to the screen,
+    /// `afterprint` fires and `window.print()` returns.
+    PrintDone,
     /// Drop everything and end the thread (tab closed or discarded); the
     /// engine replies with [`EngineEvent::Exited`].
     Shutdown,
+}
+
+/// How to lay a document out for printing ([`EngineCommand::Print`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintSettings {
+    /// Portrait paper size, CSS px (96 per inch); `@page { size }` wins.
+    pub paper: Size,
+    /// Page margins, CSS px; `@page { margin }` wins.
+    pub margins: EdgeSizes,
+    /// "Background graphics": backgrounds and colors print as on screen
+    /// (off: Chrome's default, see `ComputedStyle::print_color_adjust_exact`).
+    pub backgrounds: bool,
+}
+
+impl PrintSettings {
+    /// ISO A4 as headless Chrome rounds it (596 × 842 pt).
+    pub const A4: Size = Size::new(596.0 * 96.0 / 72.0, 842.0 * 96.0 / 72.0);
+    /// US Letter (8.5 × 11 in).
+    pub const LETTER: Size = Size::new(816.0, 1056.0);
+    /// Chrome's "Default" margins: 1 cm, which Chrome rounds to 28 pt.
+    pub const DEFAULT_MARGIN: f32 = 28.0 * 96.0 / 72.0;
+
+    /// Chrome's defaults on `paper`: default margins, no backgrounds.
+    pub fn new(paper: Size) -> PrintSettings {
+        PrintSettings {
+            paper,
+            margins: EdgeSizes::all(Self::DEFAULT_MARGIN),
+            backgrounds: false,
+        }
+    }
+}
+
+/// A document laid out for paper ([`EngineEvent::PrintJob`]): one display
+/// list of the whole printed document and the slice of it on each page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintJob {
+    /// The printed document (print layout px; viewport-fixed content in
+    /// `PushFixed` repeats on every page, as in Chrome).
+    pub list: Arc<DisplayList>,
+    /// Paper size, CSS px.
+    pub paper: Size,
+    /// The page area on the paper (margins applied), CSS px.
+    pub area: Rect,
+    /// Layout px to paper CSS px: below 1 when content wider than the page
+    /// area was laid out wider and shrunk to fit (at most 2×, as Chrome).
+    pub scale: f32,
+    /// Each page's document slice `top..bottom` (layout px), in order;
+    /// empty: nothing to print.
+    pub pages: Vec<(f32, f32)>,
+    /// The document title (else its URL): the print job's name.
+    pub title: String,
+}
+
+/// Step of an OS file drag ([`EngineCommand::FileDrag`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileDragPhase {
+    /// Entered or moved over the page: `dragenter`/`dragleave` as the
+    /// element under the pointer changes, then `dragover`.
+    Over,
+    /// Released: `drop` where the last `dragover` was canceled (it gets
+    /// the files); otherwise, or when `drop` is not canceled, a file input
+    /// under the pointer takes the files and anywhere else the tab
+    /// navigates to the first file (Chrome).
+    Drop,
+    /// Left the page or canceled: `dragleave`.
+    Leave,
+}
+
+/// A file input asks for files ([`EngineEvent::FileChooser`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileChooserRequest {
+    /// `multiple`: allow several files.
+    pub multiple: bool,
+    /// `webkitdirectory`: pick a folder; every file below it is chosen.
+    pub directory: bool,
+    /// The `accept` tokens, trimmed and lowercased (`.png`, `image/*`,
+    /// `text/plain`); empty: any file.
+    pub accept: Vec<String>,
 }
 
 /// A renderable snapshot of the page.
@@ -235,7 +534,10 @@ pub enum Disposition {
 /// Engine → shell. For one navigation the order is:
 /// `LoadStarted` → `NavigationCommitted` → `TitleChanged`? → `FrameReady`+ →
 /// (`LoadFinished` | `LoadFailed`). A `LoadFailed` caused by a fetch or
-/// content error is followed by a `FrameReady` with an error page.
+/// content error is followed by `TitleChanged` (the error page's title: the
+/// URL's host) and a `FrameReady` with an error page. A committed document
+/// without a title sends no `TitleChanged`: a non-fragment
+/// `NavigationCommitted` means "no title" until one arrives.
 ///
 /// Exceptions:
 /// - A load abandoned by `Stop` or by a superseding `Navigate` ends with
@@ -248,23 +550,64 @@ pub enum Disposition {
 ///
 /// After `LoadFinished`, script may keep producing `FrameReady`,
 /// `TitleChanged`, `Console`, `Dialog`, `HistoryUpdate`, `CursorChanged` and
-/// `OpenUrl` events for as long as the document lives.
+/// `OpenUrl` events for as long as the document lives; user input on form
+/// controls additionally produces `TextInput`, `SelectPopup`,
+/// `ValidationMessage`, `SetClipboard`, `RequestPaste` and `FileChooser`
+/// (PLAN.md §9).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineEvent {
-    LoadStarted { url: Url },
+    LoadStarted {
+        url: Url,
+    },
     /// The response arrived; `url` is the final URL after redirects. The shell
     /// updates the omnibox and the current session-history entry.
-    NavigationCommitted { url: Url },
+    NavigationCommitted {
+        url: Url,
+    },
+    /// The document's title changed (`<title>` parsed, `document.title`
+    /// set). `""`: the title went away (removed by script); show the URL.
     TitleChanged(String),
     FrameReady(Frame),
     LoadFinished,
-    LoadFailed { url: Url, error: Error },
+    LoadFailed {
+        url: Url,
+        error: Error,
+    },
     /// Hovered link target (for the status bubble); `None` when leaving a link.
     LinkHovered(Option<Url>),
     CursorChanged(Cursor),
-    /// User activated a link or script navigated (`location.href = …`,
-    /// `window.open`); the shell decides and sends `Navigate`.
-    OpenUrl { url: Url, disposition: Disposition },
+    /// User activated a link, submitted a form, or script navigated
+    /// (`location.href = …`, `window.open`, `form.submit()`); the shell
+    /// decides and sends `Navigate` (passing `post` through).
+    OpenUrl {
+        url: Url,
+        disposition: Disposition,
+        /// Form submission with `method=post`.
+        post: Option<Arc<PostData>>,
+    },
+    /// `window.open(url, …)` with an opener (user gesture): the shell opens
+    /// `url` in a new foreground tab whose `window.opener` is this document;
+    /// `handle` names that window in later window events.
+    OpenPopup {
+        url: Url,
+        handle: u32,
+    },
+    /// `postMessage` to another window: this document's opener (`to:
+    /// None`) or its popup `to: Some(handle)`; delivered only when `target`
+    /// (`*`, or an origin) matches the receiver's origin.
+    WindowMessage {
+        to: Option<u32>,
+        json: String,
+        target: String,
+    },
+    /// `popup.close()` (`Some(handle)`) or `window.close()` (`None`; only
+    /// a script-opened tab closes).
+    CloseWindow(Option<u32>),
+    /// `popup.location = url`.
+    NavigatePopup {
+        handle: u32,
+        url: Url,
+    },
     /// Scroll so that this document point is at the top of the viewport
     /// (fragment navigation, `window.scrollTo`, `scrollIntoView`).
     ScrollTo(Point),
@@ -275,7 +618,10 @@ pub enum EngineEvent {
     /// a `Navigate` to a URL its current document pushed (or started with) as
     /// a same-document traversal: `NavigationCommitted` + `popstate`, no
     /// refetch (PLAN.md §8).
-    HistoryUpdate { url: Url, replace: bool },
+    HistoryUpdate {
+        url: Url,
+        replace: bool,
+    },
     /// `history.back()`/`forward()`/`go(delta)`: move in session history.
     HistoryTraverse(i32),
     /// A `KeyDown` the page did not consume; the shell applies its default.
@@ -284,8 +630,171 @@ pub enum EngineEvent {
     Console(ConsoleMessage),
     /// A modal JavaScript dialog; answer with [`EngineCommand::DialogReply`].
     Dialog(DialogRequest),
+    /// The focused element is a text control (`Some`: caret moved, control
+    /// scrolled, focus arrived) or focus left text controls (`None`; also
+    /// implied by a new document). Sent only on change.
+    TextInput(Option<TextInputState>),
+    /// Open (`Some`) or close (`None`: the `<select>` lost focus, was removed
+    /// or the document went away) the dropdown list.
+    SelectPopup(Option<SelectPopup>),
+    /// Open (`Some`) or close (`None`: the control lost focus, was removed
+    /// or the document went away) a date/time/color picker; answered with
+    /// [`EngineCommand::PickerReply`].
+    Picker(Option<PickerRequest>),
+    /// Autofill: suggestions for the focused field, submitted forms, login
+    /// forms found (see [`crate::autofill`]).
+    Autofill(crate::autofill::AutofillEvent),
+    /// Show (`Some`) or hide (`None`) a validation bubble; the shell also
+    /// hides it on its own after ~5 s and on navigation.
+    ValidationMessage(Option<ValidationMessage>),
+    /// Copy/cut in a text control (or `navigator.clipboard.writeText` during
+    /// user activation): put this text on the system clipboard.
+    SetClipboard(String),
+    /// Ctrl+V (or Shift+Insert) in a focused text control was not prevented:
+    /// read the clipboard and answer with [`EngineCommand::Paste`].
+    RequestPaste,
+    /// A file input was activated with user activation: open the file
+    /// chooser and answer with [`EngineCommand::FilesChosen`] (empty when
+    /// canceled).
+    FileChooser(FileChooserRequest),
+    /// A page asks for permissions nobody decided yet: show the prompt
+    /// and answer through the profile's
+    /// [`PermissionStore`](crate::permissions::PermissionStore) (the page
+    /// hears the outcome from the store, not through a command).
+    PermissionPrompt(crate::permissions::PermissionPrompt),
+    /// Show or close a page notification (the origin may show them); a
+    /// click or close goes back through
+    /// `PermissionStore::notification_event`.
+    Notification(crate::permissions::NotificationAction),
+    /// This tab started (`true`) or stopped (`false`) producing audible sound
+    /// (a media element is playing with audio). Sent only on change; the shell
+    /// never discards an audible tab.
+    AudioPlaying(bool),
+    /// Save `url` as a file instead of displaying it: a navigation answered
+    /// with `Content-Disposition: attachment` or a type no document shows
+    /// (its body comes along), or an `<a download>` activation (the shell
+    /// fetches it). The tab keeps its current document.
+    Download(DownloadRequest),
+    /// Reply to [`EngineCommand::Find`]: the number of matches and the
+    /// active one (1-based; 0 when there is none).
+    FindReply {
+        matches: u32,
+        active: u32,
+    },
+    /// A right click whose `contextmenu` event nobody canceled: the shell
+    /// opens its context menu for what was under the pointer.
+    ContextMenu(ContextMenuRequest),
+    /// `window.print()`: answer with [`EngineCommand::Print`] to print or
+    /// [`EngineCommand::PrintDone`] to refuse (script waits for either).
+    PrintRequest,
+    /// The pages of a print job ([`EngineCommand::Print`]); the engine
+    /// waits for [`EngineCommand::PrintDone`].
+    PrintJob(Box<PrintJob>),
+    /// Reply to [`EngineCommand::ReportMemory`].
+    Memory(TabMemory),
+    /// The committed document is the built-in PDF viewer (top level only;
+    /// until the next non-fragment `NavigationCommitted`): Ctrl+wheel over
+    /// the page zooms the PDF (the shell sends Ctrl+= / Ctrl+- keys) rather
+    /// than the page.
+    PdfViewer,
+    /// Reply to [`EngineCommand::Eval`]: the JSON-stringified completion value
+    /// (test automation only).
+    EvalResult(Result<String, String>),
     /// Reply to `Shutdown`; the engine thread is about to exit.
     Exited,
+}
+
+/// A file to save (see [`EngineEvent::Download`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DownloadRequest {
+    pub url: Url,
+    /// Suggested file name (sanitized for the file system): the
+    /// `download` attribute, `Content-Disposition` or the URL's last path
+    /// segment.
+    pub filename: String,
+    /// MIME essence of the response, when known.
+    pub mime: Option<String>,
+    /// The already fetched body (navigation downloads); `None`: fetch `url`
+    /// (same-origin, `blob:` or `data:` links with `download`).
+    pub body: Option<Arc<Vec<u8>>>,
+}
+
+impl DownloadRequest {
+    /// The URL's last path segment (percent-decoded), else its host, else
+    /// `download`.
+    pub fn name_from_url(url: &Url) -> String {
+        url.path_segments()
+            .and_then(|mut s| s.next_back())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                String::from_utf8_lossy(&crate::net::percent_decode(s.as_bytes())).into_owned()
+            })
+            .or_else(|| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "download".to_owned())
+    }
+
+    /// A file name Windows accepts: path separators and reserved
+    /// characters become `_`, leading/trailing dots and spaces go, empty
+    /// becomes `download`.
+    pub fn sanitize_name(name: &str) -> String {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let cleaned: String = base
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+        if trimmed.is_empty() {
+            "download".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+}
+
+/// What a right click was over (see [`EngineEvent::ContextMenu`]); the
+/// shell opens the menu at its pointer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextMenuRequest {
+    /// The enclosing link's target.
+    pub link: Option<Url>,
+    /// The image's source (an `<img>` was clicked).
+    pub image: Option<Url>,
+    /// The selected text: the page selection, or the focused text
+    /// control's when the click was in it.
+    pub selection: Option<String>,
+    /// The click was in an editable text control (cut/paste apply).
+    pub editable: bool,
+}
+
+/// What one tab's engine holds, in bytes (estimates from the owning data
+/// structures, not allocator truth). Shared caches (fonts, glyphs, HTTP
+/// cache) are process-wide and not included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TabMemory {
+    /// DOM arena incl. text and attributes.
+    pub dom: u64,
+    /// Computed styles (shared `Arc`s counted once).
+    pub style: u64,
+    /// Layout tree (fragments, glyph runs).
+    pub layout: u64,
+    /// The current display list.
+    pub display: u64,
+    /// Decoded images.
+    pub images: u64,
+    /// JavaScript heap (`ScriptContext::heap_bytes`), 0 without a context.
+    pub script: u64,
+    /// DOM nodes, for orientation.
+    pub nodes: u32,
+}
+
+impl TabMemory {
+    pub fn total(&self) -> u64 {
+        self.dom + self.style + self.layout + self.display + self.images + self.script
+    }
 }
 
 /// Receives engine events. Implemented by the shell (wakes the UI loop);

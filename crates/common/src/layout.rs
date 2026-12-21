@@ -9,15 +9,29 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::Url;
 use crate::dom::{Document, NodeId};
-use crate::geom::{EdgeSizes, Point, Rect, Size};
+use crate::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use crate::image::ImageRef;
-use crate::style::{ComputedStyle, StyleMap};
+use crate::media::{VideoMap, VideoSurfaceRef};
+use crate::style::{
+    BlendMode, ComputedStyle, ContainerSize, Display, Float, Overflow, PointerEvents, Position,
+    StyleMap, Visibility,
+};
 use crate::text::{FontKey, FontMetrics, TextSystem};
 
 /// Index of a fragment in [`LayoutTree::fragments`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FragmentId(pub u32);
+
+/// A hit test result: the node, its fragment, and the point in that
+/// fragment's untransformed layout coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FragmentHit {
+    pub node: NodeId,
+    pub fragment: FragmentId,
+    pub local: Point,
+}
 
 impl FragmentId {
     pub const fn index(self) -> usize {
@@ -30,6 +44,11 @@ impl FragmentId {
 pub struct PositionedGlyph {
     pub font: FontKey,
     pub glyph_id: u16,
+    /// Byte offset of the glyph's cluster in the source text node, relative
+    /// to its fragment's `text_range.start` (saturating; 0 for generated
+    /// text). Page text selection maps pointer positions and selected
+    /// ranges to glyphs through it.
+    pub cluster: u16,
     /// Pen x in document px (shaping offsets already applied).
     pub x: f32,
     /// Baseline y in document px (shaping offsets already applied).
@@ -47,7 +66,10 @@ pub struct TextFragment {
     pub glyphs: Vec<PositionedGlyph>,
     /// Byte range in the source text node's data (for selection/find). For
     /// generated content (`::before`/`::after`/`::marker`, whose fragments
-    /// carry the originating **element** as `node`) the range is empty.
+    /// carry the originating **element** as `node`) the range is empty. For
+    /// the inner text of a form control (`node` = the control element,
+    /// phase 3) it indexes the control's **value** (empty for placeholder
+    /// text and button labels; password bullets map back to the value).
     pub text_range: std::ops::Range<usize>,
     /// UAX #9 embedding level of this run (even = LTR, odd = RTL); glyphs are
     /// already in visual order.
@@ -64,6 +86,110 @@ pub enum FragmentKind {
     Text(TextFragment),
     /// A replaced image; `rect` is the border box, image fills the content box.
     Image(ImageRef),
+    /// A video/audio media element; `rect` is the border box, the surface's
+    /// frame (or `poster`) fills the content box. Paint emits
+    /// [`crate::display::DisplayItem::Video`].
+    Video(VideoFragment),
+    /// An embedded frame (iframe): `rect` is the border box; paint emits
+    /// [`crate::display::DisplayItem::Frame`] at the content box with this
+    /// live child content (document list, scroll). The page engine sets this
+    /// kind after layout for elements it has a frame for.
+    Frame(crate::display::FrameContentRef),
+    /// A form control's border box (phase 3: `<input>` except `hidden`,
+    /// `<textarea>`, `<select>`): paints background and borders like `Box`,
+    /// then the [`Widget`] part; its children are clipped to the padding box
+    /// whatever `overflow` says. Children: anonymous selection-highlight
+    /// boxes (style = `::selection` or the UA highlight), then the inner
+    /// text (value, placeholder with the `::placeholder` style, masked
+    /// password, button label, selected option label), already offset by
+    /// the control's scroll offset; list-box `<select>`s contain their
+    /// options' boxes. `<button>` is an ordinary `Box`. The
+    /// [`crate::dom::ElementState`] is the element's flags copied by layout
+    /// (paint reads `DISABLED` and `FOCUS_VISIBLE` from it).
+    Control(Widget, crate::dom::ElementState),
+}
+
+/// What a [`FragmentKind::Video`] shows: the shared surface (frames + controls
+/// state), the poster image and whether native controls are requested.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoFragment {
+    pub surface: VideoSurfaceRef,
+    pub poster: Option<ImageRef>,
+    pub controls: bool,
+}
+
+/// The natively drawn part of a form control (only with `appearance:
+/// auto`; `appearance: none` controls are `Widget::Plain`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Widget {
+    /// Nothing beyond CSS boxes: text fields, textareas, push buttons, file
+    /// inputs, list boxes, `appearance: none` controls.
+    Plain,
+    /// Paint draws a check mark (or a dash when `indeterminate`) when
+    /// checked, filling the box with the accent color.
+    Checkbox { checked: bool, indeterminate: bool },
+    /// Paint draws the circle and, when checked, the accent dot.
+    Radio { checked: bool },
+    /// Drop-down `<select>`: a chevron at the inline end of the content box.
+    Dropdown,
+    /// `<input type=range>`: track across the content box, thumb at
+    /// `fraction` (0 = min … 1 = max, of the content width).
+    Range { fraction: f32 },
+    /// A text-like control with a `::-webkit-calendar-picker-indicator`
+    /// (date/time pickers, datalists): `icon` (a `size` px glyph box) ends
+    /// `end` px before the content box's inline end, vertically centred,
+    /// drawn in the text color × `opacity` (0: hidden, its space stays
+    /// reserved). `focused`: the indicator has keyboard focus (a focus ring
+    /// `pad` px outside the glyph box).
+    Indicator {
+        icon: crate::display::Icon,
+        size: Size,
+        end: f32,
+        pad: f32,
+        opacity: f32,
+        focused: bool,
+    },
+    /// `<input type=color>`: the `::-webkit-color-swatch` rectangle `inset`
+    /// px inside the content box, filled with `color`, with a `border` px
+    /// frame in `border_color` and corner `radius`.
+    Swatch {
+        color: crate::style::Color,
+        inset: EdgeSizes,
+        border: f32,
+        border_color: crate::style::Color,
+        radius: f32,
+    },
+}
+
+/// Editing geometry of the **focused** text control (text-entry `<input>`
+/// or `<textarea>`), for caret placement, pointer hit-testing and keeping
+/// the caret in view (page engine). Only the focused control gets one, so
+/// its cost is bounded by one field's text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextControlGeometry {
+    pub element: NodeId,
+    /// The visible text area (padding box), document px.
+    pub clip: Rect,
+    /// The scroll offset layout used: `ControlState::scroll` adjusted so the
+    /// selection's focus is inside `clip`, clamped to the content. The page
+    /// stores it back into `ControlState::scroll`.
+    pub scroll: Point,
+    /// Visual lines, top to bottom (exactly one for `<input>`; an empty
+    /// value still has one line), positions already scrolled.
+    pub lines: Vec<CaretLine>,
+}
+
+/// One visual line of a [`TextControlGeometry`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaretLine {
+    /// Line box top and height, document px.
+    pub top: f32,
+    pub height: f32,
+    /// Caret stops `(byte offset into the value, x in document px)` at
+    /// cluster boundaries, ascending by offset, including the line's start
+    /// and end offsets (a soft-wrapped line's end equals the next line's
+    /// start; the caret there belongs to the next line).
+    pub stops: Vec<(u32, f32)>,
 }
 
 /// A positioned piece of a box.
@@ -81,6 +207,9 @@ pub struct Fragment {
     /// Used padding (px).
     pub padding: EdgeSizes,
     pub kind: FragmentKind,
+    /// Used margins (px) resolved by layout; the scrollable overflow of an
+    /// ancestor includes this fragment's margin box (CSS Overflow 3).
+    pub margin: EdgeSizes,
     /// In paint (document) order.
     pub children: Vec<FragmentId>,
 }
@@ -95,7 +224,103 @@ impl Fragment {
     }
 }
 
+/// Width of the classic scrollbar Lumen paints (Chrome on Windows reserves
+/// the same gutter — CSS px at 100%).
+pub const SCROLLBAR_WIDTH: f32 = 15.0;
+
+/// Current scroll offsets of a document's inner scroll containers, by
+/// element. Owned by the page state (offsets survive relayout) and mirrored
+/// into [`LayoutTree::scroll`] so paint, hit testing and geometry queries see
+/// the same values without extra plumbing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScrollState {
+    /// Inner scroll-container offsets, by element.
+    pub offsets: HashMap<NodeId, Point>,
+    /// Document (window) scroll offset: the scrollport of `position: sticky`
+    /// boxes whose nearest scroll container is the viewport.
+    pub document: Point,
+    /// Viewport size in CSS px (the size of that scrollport).
+    pub viewport: Size,
+}
+
+impl ScrollState {
+    pub fn offset(&self, element: NodeId) -> Point {
+        self.offsets.get(&element).copied().unwrap_or(Point::ZERO)
+    }
+}
+
 /// The layout result for a whole document.
+/// A top-layer element's `::backdrop` box ([`LayoutTree::backdrops`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    /// The backdrop's own (viewport-sized, anonymous) fragment.
+    pub fragment: FragmentId,
+    /// The element it belongs to: hit testing reports it for points on the
+    /// backdrop, as events on `::backdrop` target its element.
+    pub owner: NodeId,
+    /// A modal dialog's backdrop: everything below it is inert, so it
+    /// catches every point its element does not.
+    pub modal: bool,
+}
+
+/// State a [`LayoutEngine`] keeps with a tree it produced so it can relay
+/// out parts of it later ([`LayoutEngine::relayout_subtrees`]); opaque to
+/// everyone else. A cache, not part of the tree's value: a clone starts
+/// without it (the next relayout of the clone may be a full one) and
+/// comparisons ignore it.
+#[derive(Default)]
+pub struct LayoutMemo(Option<Box<dyn std::any::Any + Send + Sync>>);
+
+impl LayoutMemo {
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> LayoutMemo {
+        LayoutMemo(Some(Box::new(value)))
+    }
+
+    pub fn get_mut<T: std::any::Any>(&mut self) -> Option<&mut T> {
+        self.0.as_mut()?.downcast_mut()
+    }
+
+    pub fn take<T: std::any::Any>(&mut self) -> Option<T> {
+        match self.0.take()?.downcast::<T>() {
+            Ok(value) => Some(*value),
+            Err(other) => {
+                self.0 = Some(other);
+                None
+            }
+        }
+    }
+}
+
+impl Clone for LayoutMemo {
+    fn clone(&self) -> LayoutMemo {
+        LayoutMemo(None)
+    }
+}
+
+impl std::fmt::Debug for LayoutMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "LayoutMemo(..)"
+        } else {
+            "LayoutMemo(-)"
+        })
+    }
+}
+
+impl PartialEq for LayoutMemo {
+    fn eq(&self, _: &LayoutMemo) -> bool {
+        true
+    }
+}
+
+/// A grid container's used track sizes and line names, serialized as the
+/// resolved values of `grid-template-columns`/`-rows` (`"100px 200px"`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTracks {
+    pub columns: String,
+    pub rows: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayoutTree {
     /// Arena; children always have larger indices than their parent, so index
@@ -103,8 +328,99 @@ pub struct LayoutTree {
     pub fragments: Vec<Fragment>,
     /// The root element's fragment; `None` for an empty document.
     pub root: Option<FragmentId>,
+    /// Top-layer roots in paint order (document order): open popovers and
+    /// open `<dialog>`s. They paint after everything else regardless of
+    /// any ancestor's z-index, stacking context, transform, opacity or clip
+    /// (top layer, CSS Position §5), and hit testing tests them first.
+    /// Fragments in a listed root's subtree inherit nothing from ancestors
+    /// above the root.
+    pub top_layer: Vec<FragmentId>,
+    /// `::backdrop` boxes of top-layer elements (each also listed in
+    /// `top_layer`, right before its element's fragment).
+    pub backdrops: Vec<Backdrop>,
     /// Scrollable size: at least the viewport, grown to cover all content.
     pub document_size: Size,
+    /// Content-box sizes of query containers (`container-type != normal`),
+    /// by element node, measured by this layout. The page feeds this back to
+    /// the style engine for `@container` conditions (empty when no element
+    /// is a container).
+    pub container_sizes: HashMap<NodeId, ContainerSize>,
+    /// Decoded CSS images (`background-image`, `mask-image`) by absolute
+    /// URL, for the display-list builder. Layout leaves it empty; the page
+    /// engine sets it (sharing one `Arc` per document) before every
+    /// `DisplayListBuilder::build`. An element whose mask image is missing
+    /// here (loading or failed) is not painted at all.
+    pub css_images: Arc<CssImageMap>,
+    /// The document is shown in an `<iframe>`: without a root or body
+    /// background its canvas is transparent (the embedder shows through,
+    /// as in browsers) instead of white. Set by the page engine like
+    /// `css_images`.
+    pub transparent_canvas: bool,
+    /// Painted for printing without "Background graphics" (set by the page
+    /// engine like `css_images`): backgrounds of elements without
+    /// `print-color-adjust: exact` paint white (images and gradients
+    /// dropped), their light text is darkened, the canvas is white —
+    /// Chrome's print economy.
+    pub printing: bool,
+    /// Editing geometry of the focused text control, if any (phase 3).
+    pub text_control: Option<Box<TextControlGeometry>>,
+    /// CSS transforms: `(fragment, its own transform)` for every fragment
+    /// of an element whose `transform` is not `none`, ascending by
+    /// fragment, resolved by [`crate::style::Transform::resolve`] against
+    /// the fragment's `rect`. All geometry in the tree (rects, glyphs, caret
+    /// geometry) is untransformed layout geometry; a fragment is painted
+    /// and hit where its own and all its ancestors' transforms (innermost
+    /// first) map it — see [`LayoutTree::accumulated_transforms`]. Empty
+    /// on pages without transforms.
+    pub transforms: Vec<(FragmentId, AxisTransform)>,
+    /// Per inner scroll-container element: its **scrollable overflow rect**
+    /// in absolute document px — the padding box grown to cover the margin
+    /// boxes of every descendant whose containing block is inside, plus
+    /// positioned descendants belonging to it (viewport-fixed ones excluded;
+    /// CSS Overflow 3). Empty when no element scrolls. Layout fills this in;
+    /// the page derives `scrollWidth`/`scrollHeight` and clamp ranges from
+    /// it.
+    pub scroll_overflow: HashMap<NodeId, Rect>,
+    /// Used track lists of grid containers laid out by the grid algorithm,
+    /// by element: the resolved values of `grid-template-columns` and
+    /// `grid-template-rows` (`getComputedStyle`). Empty without grids.
+    pub grid_tracks: HashMap<NodeId, GridTracks>,
+    /// Anchor-positioned elements and their default anchor element
+    /// (`position-anchor`), as layout placed them: painting, hit testing
+    /// and geometry queries move such an element (and its subtree) by the
+    /// scroll offsets that move its anchor but not itself, as Chrome does.
+    /// Empty without anchor positioning.
+    pub anchored: Vec<(NodeId, NodeId)>,
+    /// Elements laid out in a `position-area`, with that area (absolute
+    /// layout px): it is their containing block for the resolved values of
+    /// their insets ([`LayoutTree::resolved_insets`]).
+    pub position_areas: Vec<(NodeId, Rect)>,
+    /// Current inner scroll offsets (page state; empty until something
+    /// scrolls). Paint translates the contents of a scroll-container element
+    /// by `-offset`, hit testing and geometry queries follow.
+    pub scroll: Arc<ScrollState>,
+    /// Text highlights as painted (find-in-page matches, then the page's
+    /// text selection): glyph runs per text fragment, sorted by fragment
+    /// (set by the page before painting; `None` without any).
+    pub highlights: Option<Arc<[HighlightSpan]>>,
+    /// The layout engine's private state for incremental relayout.
+    pub memo: LayoutMemo,
+}
+
+/// A highlighted part of one text fragment: glyphs `glyphs.0..glyphs.1`
+/// (visual order) covering `x0..x1` in document px, painted with
+/// `background` behind (none when transparent) and in `color`, with a thin
+/// underline in `color` when `underline` (IME composition text). Later
+/// spans of a fragment paint over earlier ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HighlightSpan {
+    pub fragment: u32,
+    pub glyphs: (u32, u32),
+    pub x0: f32,
+    pub x1: f32,
+    pub background: crate::style::Color,
+    pub color: crate::style::Color,
+    pub underline: bool,
 }
 
 impl LayoutTree {
@@ -119,27 +435,1335 @@ impl LayoutTree {
         id
     }
 
-    /// The topmost DOM node at `point` (document px): the last fragment in
-    /// pre-order whose border box contains the point and that is visible.
-    /// For text this returns the **text node**; callers walk
-    /// `Document::ancestors` to find e.g. an enclosing `<a href>`. The root
-    /// element's fragment covers at least the viewport, so points below
-    /// short content hit `<html>`.
-    ///
-    /// Simplification: ignores z-index and overflow clipping.
-    pub fn hit_test(&self, point: Point) -> Option<NodeId> {
+    /// The transform mapping each fragment's layout geometry to where it is
+    /// painted (index = fragment): its own [`Self::transforms`] entry, then
+    /// its ancestors' outwards. `None` when nothing is transformed.
+    pub fn accumulated_transforms(&self) -> Option<Vec<AxisTransform>> {
+        if self.transforms.is_empty() {
+            return None;
+        }
+        let n = self.fragments.len();
+        let mut acc = vec![AxisTransform::IDENTITY; n];
+        let mut own = self.transforms.iter().peekable();
+        for i in 0..n {
+            if let Some(&&(id, t)) = own.peek()
+                && id.index() == i
+            {
+                acc[i] = t.then_outer(&acc[i]);
+                own.next();
+            }
+            let a = acc[i];
+            for c in &self.fragments[i].children {
+                if c.index() > i && c.index() < n {
+                    acc[c.index()] = a;
+                }
+            }
+        }
+        Some(acc)
+    }
+
+    /// The border boxes of `node`'s fragments as painted (transformed).
+    pub fn visual_rects(&self, node: NodeId) -> Vec<Rect> {
+        // The element's own boxes share its style; `::before`/`::after`
+        // and marker boxes carry the node too but their own style, and
+        // are not part of the element's client rects.
+        let Some(own) = self.fragments.iter().find(|f| f.node == Some(node)) else {
+            return Vec::new();
+        };
+        self.visual_rects_of_style(node, &own.style)
+    }
+
+    /// The border boxes of the fragments of `node` whose style is exactly
+    /// `style` (as painted): the element's own boxes for its style, a
+    /// pseudo-element's boxes for the pseudo's computed style.
+    pub fn visual_rects_of_style(&self, node: NodeId, style: &Arc<ComputedStyle>) -> Vec<Rect> {
+        self.visual_rects_in(node, style, &GeometryTables::default())
+    }
+
+    fn visual_rects_in(
+        &self,
+        node: NodeId,
+        style: &Arc<ComputedStyle>,
+        geometry: &GeometryTables,
+    ) -> Vec<Rect> {
+        let acc = geometry
+            .transforms
+            .get_or_init(|| self.accumulated_transforms());
+        let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
         self.fragments
             .iter()
-            .rev()
-            .filter(|f| f.node.is_some())
-            .filter(|f| f.style.visibility == crate::style::Visibility::Visible)
-            .find(|f| f.rect.contains(point))
-            .and_then(|f| f.node)
+            .enumerate()
+            .filter(|(_, f)| f.node == Some(node) && Arc::ptr_eq(&f.style, style))
+            .map(|(i, f)| {
+                let rect = shift_rect(&f.rect, shifts.as_ref().and_then(|s| s.get(i)));
+                acc.as_ref().map_or(rect, |a| a[i].apply_rect(&rect))
+            })
+            .collect()
+    }
+
+    /// [`Self::visual_rects`] in the coordinates script sees (document px
+    /// at document scroll `scroll`): boxes fixed to the viewport sit at
+    /// their viewport position plus `scroll`, so `rect - scroll` (the
+    /// client rect) does not depend on how far the page is scrolled.
+    pub fn document_rects(&self, node: NodeId, scroll: Point) -> Vec<Rect> {
+        self.document_rects_in(node, scroll, &GeometryTables::default())
+    }
+
+    /// [`Self::document_rects`] with derived tables computed for this tree
+    /// and scroll state (by an earlier query or fresh).
+    pub fn document_rects_in(
+        &self,
+        node: NodeId,
+        scroll: Point,
+        geometry: &GeometryTables,
+    ) -> Vec<Rect> {
+        // The element's own boxes share its style; `::before`/`::after`
+        // and marker boxes carry the node too but their own style, and
+        // are not part of the element's client rects.
+        let Some(own) = self.fragments.iter().find(|f| f.node == Some(node)) else {
+            return Vec::new();
+        };
+        let mut rects = self.visual_rects_in(node, &own.style, geometry);
+        self.offset_fixed_in(node, scroll, &mut rects, geometry);
+        rects
+    }
+
+    /// [`Self::visual_rect_of_style`] in script coordinates (see
+    /// [`Self::document_rects`]).
+    pub fn document_rect_of_style(
+        &self,
+        node: NodeId,
+        style: &Arc<ComputedStyle>,
+        scroll: Point,
+    ) -> Option<Rect> {
+        let mut rects: Vec<Rect> = self.visual_rect_of_style(node, style).into_iter().collect();
+        self.offset_fixed(node, scroll, &mut rects);
+        rects.pop()
+    }
+
+    /// Shift `rects` (boxes of `node`) by the document scroll when `node`'s
+    /// first box is fixed to the viewport.
+    fn offset_fixed(&self, node: NodeId, scroll: Point, rects: &mut [Rect]) {
+        self.offset_fixed_in(node, scroll, rects, &GeometryTables::default());
+    }
+
+    fn offset_fixed_in(
+        &self,
+        node: NodeId,
+        scroll: Point,
+        rects: &mut [Rect],
+        geometry: &GeometryTables,
+    ) {
+        if scroll == Point::ZERO || rects.is_empty() {
+            return;
+        }
+        let Some(i) = self.fragments.iter().position(|f| f.node == Some(node)) else {
+            return;
+        };
+        let fixed = geometry.fixed.get_or_init(|| self.viewport_fixed());
+        if fixed
+            .as_ref()
+            .is_some_and(|v| v.get(i).copied().unwrap_or(false))
+        {
+            for r in rects {
+                r.x += scroll.x;
+                r.y += scroll.y;
+            }
+        }
+    }
+
+    /// The first border box of [`Self::visual_rects_of_style`], if any.
+    pub fn visual_rect_of_style(&self, node: NodeId, style: &Arc<ComputedStyle>) -> Option<Rect> {
+        let i = self
+            .fragments
+            .iter()
+            .position(|f| f.node == Some(node) && Arc::ptr_eq(&f.style, style))?;
+        let rect = self.fragments[i].rect;
+        let rect = shift_rect(&rect, self.scroll_shifts().as_ref().and_then(|s| s.get(i)));
+        Some(
+            self.accumulated_transforms()
+                .map_or(rect, |a| a[i].apply_rect(&rect)),
+        )
+    }
+
+    /// The accumulated transform of `node`'s first fragment; `None` when
+    /// it is untransformed or not rendered.
+    pub fn transform_of(&self, node: NodeId) -> Option<AxisTransform> {
+        let acc = self.accumulated_transforms()?;
+        let i = self.fragments.iter().position(|f| f.node == Some(node))?;
+        Some(acc[i]).filter(|t| !t.is_identity())
+    }
+
+    /// The border box of `node`'s first fragment as painted.
+    pub fn visual_rect(&self, node: NodeId) -> Option<Rect> {
+        let i = self.fragments.iter().position(|f| f.node == Some(node))?;
+        let mut rect = self.fragments[i].rect;
+        if let Some(shift) = self.scroll_shifts().as_ref().and_then(|s| s.get(i)) {
+            rect = shift_rect(&rect, Some(shift));
+        }
+        Some(
+            self.transform_of(node)
+                .map_or(rect, |t| t.apply_rect(&rect)),
+        )
+    }
+
+    /// The topmost DOM node at `point` (document px) in **painting order**:
+    /// the fragment painted last whose border box, as painted (transforms
+    /// applied), contains the point, that is visible, not `pointer-events:
+    /// none`, not clipped away by an `overflow` ancestor's padding box (with
+    /// the same absolute/fixed containing-block escape paint uses) and
+    /// inside the `clip-path` of itself and its ancestors. Stacking follows
+    /// the display-list builder's CSS 2.2 Appendix E order (z-index, floats,
+    /// inline content, stacking contexts). For text this returns the **text
+    /// node**; callers walk `Document::ancestors` to find e.g. an enclosing
+    /// `<a href>`. The root element's fragment covers at least the viewport,
+    /// so points below short content hit `<html>`.
+    pub fn hit_test(&self, point: Point) -> Option<NodeId> {
+        self.hit_test_at(point, Point::ZERO)
+    }
+
+    /// [`Self::hit_test`] when the shell's scroll offset is `scroll`: a
+    /// viewport-fixed fragment is hit where it is painted (the scroll
+    /// offset does not move it), everything else where it scrolls to.
+    /// Inner scroll containers shift their content by [`LayoutTree::scroll`]
+    /// exactly as paint does ([`Self::scroll_shifts`]).
+    pub fn hit_test_at(&self, point: Point, scroll: Point) -> Option<NodeId> {
+        self.hit_test_detail(point, scroll).map(|h| h.node)
+    }
+
+    /// [`Self::hit_test_at`] with the fragment that was hit and the point in
+    /// its untransformed layout coordinates (for hit testing inside
+    /// replaced content, e.g. the shapes of an inline `<svg>`).
+    pub fn hit_test_detail(&self, point: Point, scroll: Point) -> Option<FragmentHit> {
+        let n = self.fragments.len();
+        if n == 0 {
+            return None;
+        }
+        let fixed = self.viewport_fixed();
+        let acc = self.accumulated_transforms();
+        HIT_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let HitScratch {
+                parent,
+                order,
+                shifts,
+                scroll: scroll_scratch,
+                buffers,
+                entries,
+            } = &mut *scratch;
+            // Per-fragment inner-scroll translations, into a recycled buffer
+            // (paint's clip-chain rules; `None` when nothing scrolls).
+            let scroll_shifts = self
+                .scroll_shifts_into(shifts, scroll_scratch)
+                .then_some(shifts.as_slice());
+            // Parent links, as the display-list builder builds them.
+            parent.clear();
+            parent.resize(n, NO_PARENT);
+            for (i, f) in self.fragments.iter().enumerate() {
+                for c in &f.children {
+                    if c.index() > i && c.index() < n {
+                        parent[c.index()] = i as u32;
+                    }
+                }
+            }
+            // Top-layer roots are independent of their DOM ancestors.
+            for &root in &self.top_layer {
+                if let Some(slot) = parent.get_mut(root.index()) {
+                    *slot = NO_PARENT;
+                }
+            }
+            // Fragments in painting order (bottom to top), duplicates allowed:
+            // a fragment's own box, content or widget is tested where it is
+            // painted. Top-layer roots paint after everything else.
+            order.clear();
+            {
+                let mut walk = PaintOrder {
+                    tree: self,
+                    parent,
+                    order,
+                    buffers,
+                    entries,
+                };
+                if let Some(root) = self.root
+                    && root.index() < n
+                {
+                    walk.emit_stacking_context(root.0);
+                }
+                for &root in &self.top_layer {
+                    if root.index() < n {
+                        walk.emit_stacking_context(root.0);
+                    }
+                }
+            }
+            for &i in order.iter().rev() {
+                let i = i as usize;
+                // Below a modal dialog's backdrop the document is inert.
+                if let Some(b) = self.backdrops.iter().find(|b| b.fragment.index() == i)
+                    && b.modal
+                {
+                    return Some(FragmentHit {
+                        node: b.owner,
+                        fragment: FragmentId(i as u32),
+                        local: point,
+                    });
+                }
+                if let Some(local) = self.point_in_fragment(
+                    i,
+                    point,
+                    scroll,
+                    fixed.as_deref(),
+                    acc.as_deref(),
+                    scroll_shifts,
+                    parent,
+                ) && let Some(node) = self.fragments[i].node
+                {
+                    return Some(FragmentHit {
+                        node,
+                        fragment: FragmentId(i as u32),
+                        local,
+                    });
+                }
+            }
+            None
+        })
+    }
+
+    /// Whether painted fragment `i` covers `point`: visible, hit-testable,
+    /// inside its transformed border box, its own `clip-path` and every
+    /// clipping ancestor. `Some(the point in the fragment's layout
+    /// coordinates)` when it does.
+    #[allow(clippy::too_many_arguments)]
+    fn point_in_fragment(
+        &self,
+        i: usize,
+        point: Point,
+        scroll: Point,
+        fixed: Option<&[bool]>,
+        acc: Option<&[AxisTransform]>,
+        scroll_shifts: Option<&[Point]>,
+        parent: &[u32],
+    ) -> Option<Point> {
+        let f = &self.fragments[i];
+        if f.node.is_none()
+            || f.style.visibility != Visibility::Visible
+            || f.style.pointer_events != PointerEvents::Auto
+        {
+            return None;
+        }
+        let local = local_point(i, point, scroll, fixed, acc, scroll_shifts)?;
+        if !f.rect.contains(local) {
+            return None;
+        }
+        if let Some(shape) = &f.style.clip_path
+            && !clip_shape_contains(&shape.resolve(f.rect), local)
+        {
+            return None;
+        }
+        // Ancestor clipping follows paint's clip chains: in-flow fragments
+        // are clipped by every `overflow` ancestor, absolute ones only from
+        // their containing block outwards, fixed ones only by transformed
+        // ancestors. `clip-path` on any ancestor clips all descendants.
+        let mut route = ClipRoute::of(&f.style);
+        let mut a = parent[i];
+        while a != NO_PARENT {
+            let ai = a as usize;
+            let Some(af) = self.fragments.get(ai) else {
+                break;
+            };
+            let ancestor_point = local_point(ai, point, scroll, fixed, acc, scroll_shifts)?;
+            if let Some(shape) = &af.style.clip_path
+                && !clip_shape_contains(&shape.resolve(af.rect), ancestor_point)
+            {
+                return None;
+            }
+            let clips_children = af.style.overflow_x != Overflow::Visible
+                || af.style.overflow_y != Overflow::Visible
+                || matches!(af.kind, FragmentKind::Control(..));
+            if clips_children
+                && route.clips(&af.style)
+                && !af.padding_box().contains(ancestor_point)
+            {
+                return None;
+            }
+            route = ClipRoute::of(&af.style);
+            a = parent[ai];
+        }
+        Some(local)
+    }
+
+    /// Per fragment: painted at the viewport (`position: fixed` outside any
+    /// transformed ancestor, and everything inside such an element). `None`
+    /// when the document has no viewport-fixed content.
+    pub fn viewport_fixed(&self) -> Option<Vec<bool>> {
+        if !self
+            .fragments
+            .iter()
+            .any(|f| f.style.position == Position::Fixed)
+        {
+            return None;
+        }
+        let n = self.fragments.len();
+        let mut fixed = vec![false; n];
+        let mut any = false;
+        let root = self.root?;
+        // (fragment, inside a fixed element, a transform is above it)
+        let mut stack = vec![(root, false, false)];
+        while let Some((id, inside, transformed)) = stack.pop() {
+            let i = id.index();
+            let Some(f) = self.fragments.get(i) else {
+                continue;
+            };
+            let is_box = !matches!(f.kind, FragmentKind::Text(_));
+            let root_fixed = is_box && f.style.position == Position::Fixed && !transformed;
+            let here = inside || root_fixed;
+            fixed[i] = here;
+            any |= here;
+            let below_transformed = transformed || (is_box && f.style.transform.is_some());
+            for &c in f.children.iter().rev() {
+                stack.push((c, here, below_transformed));
+            }
+        }
+        any.then_some(fixed)
     }
 
     /// The first fragment generated by `node` (e.g. to scroll to `#anchor`).
     pub fn first_fragment_for(&self, node: NodeId) -> Option<&Fragment> {
         self.fragments.iter().find(|f| f.node == Some(node))
+    }
+
+    /// Chrome's resolved values of `top`, `right`, `bottom` and `left` for
+    /// `node`'s positioned box (CSSOM: used values), in px: for absolutely
+    /// positioned and fixed boxes specified lengths resolved against the
+    /// containing block's padding box (the viewport for the initial
+    /// containing block, the area for a `position-area`), `auto` and anchor
+    /// functions as the margin box's distance from it (`auto` is 0 in a
+    /// position area); for relative boxes the computed values with
+    /// percentages resolved and `auto` the negation of the opposite side
+    /// (0 when both are `auto`); for sticky boxes the non-`auto` ones with
+    /// percentages of the scrollport (`None` sides stay `auto`). `None` when
+    /// the box is static or not rendered.
+    pub fn resolved_insets(&self, node: NodeId) -> Option<Edges<Option<f32>>> {
+        let i = self
+            .fragments
+            .iter()
+            .position(|f| f.node == Some(node) && !matches!(f.kind, FragmentKind::Text(_)))?;
+        let f = &self.fragments[i];
+        let style = &f.style;
+        if style.position == Position::Static {
+            return None;
+        }
+        let mut parent = vec![NO_PARENT; i + 1];
+        for (p, frag) in self.fragments[..i].iter().enumerate() {
+            for c in &frag.children {
+                if c.index() <= i {
+                    parent[c.index()] = p as u32;
+                }
+            }
+        }
+        let up = |p: u32| (p != NO_PARENT).then_some(p as usize);
+        let ancestor_ids = || std::iter::successors(up(parent[i]), |&p| up(parent[p]));
+        let ancestors = || ancestor_ids().map(|p| &self.fragments[p]);
+        let viewport = Rect::new(
+            0.0,
+            0.0,
+            self.scroll.viewport.width,
+            self.scroll.viewport.height,
+        );
+        let inset = &style.inset;
+        match style.position {
+            Position::Absolute | Position::Fixed => {
+                let fixed = style.position == Position::Fixed;
+                let area = self
+                    .position_areas
+                    .iter()
+                    .find(|(n, _)| *n == node)
+                    .map(|&(_, r)| r);
+                let cb = area.unwrap_or_else(|| {
+                    ancestors()
+                        .find(|a| {
+                            a.style.transform.is_some()
+                                || (!fixed && a.style.position != Position::Static)
+                        })
+                        .map_or(viewport, Fragment::padding_box)
+                });
+                // A specified length is its used value (percentages of the
+                // containing block); `auto` (0 in a position area) and
+                // anchor functions resolve to the margin box's distance
+                // from the containing block's padding box.
+                let m = f.margin;
+                let (x0, y0) = (f.rect.x - m.left, f.rect.y - m.top);
+                let (x1, y1) = (f.rect.max_x() + m.right, f.rect.max_y() + m.bottom);
+                let anchored = |side: usize| {
+                    style
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|a| a.inset[side].is_some())
+                };
+                let used = |side: usize,
+                            v: crate::style::LengthPercentageAuto,
+                            basis: f32,
+                            distance: f32| {
+                    if anchored(side) {
+                        distance
+                    } else {
+                        v.resolve(basis)
+                            .unwrap_or(if area.is_some() { 0.0 } else { distance })
+                    }
+                };
+                Some(Edges {
+                    top: Some(used(0, inset.top, cb.height, y0 - cb.y)),
+                    right: Some(used(1, inset.right, cb.width, cb.max_x() - x1)),
+                    bottom: Some(used(2, inset.bottom, cb.height, cb.max_y() - y1)),
+                    left: Some(used(3, inset.left, cb.width, x0 - cb.x)),
+                })
+            }
+            Position::Relative => {
+                // Percentages: the containing block (nearest block
+                // container) content box.
+                let cb = ancestors()
+                    .find(|a| a.style.display != crate::style::Display::Inline)
+                    .map_or(viewport, Fragment::content_box);
+                let pair = |a: crate::style::LengthPercentageAuto,
+                            b: crate::style::LengthPercentageAuto,
+                            basis: f32| {
+                    match (a.resolve(basis), b.resolve(basis)) {
+                        (Some(a), Some(b)) => (a, b),
+                        (Some(a), None) => (a, -a),
+                        (None, Some(b)) => (-b, b),
+                        (None, None) => (0.0, 0.0),
+                    }
+                };
+                let (top, bottom) = pair(inset.top, inset.bottom, cb.height);
+                let (left, right) = pair(inset.left, inset.right, cb.width);
+                Some(Edges {
+                    top: Some(top),
+                    right: Some(right),
+                    bottom: Some(bottom),
+                    left: Some(left),
+                })
+            }
+            // Sticky: percentages of the nearest scrollport.
+            _ => {
+                let port = ancestor_ids()
+                    .find(|&p| self.is_scroll_container(p))
+                    .and_then(|p| self.scroll_client_rect(p))
+                    .unwrap_or(viewport);
+                Some(Edges {
+                    top: inset.top.resolve(port.height),
+                    right: inset.right.resolve(port.width),
+                    bottom: inset.bottom.resolve(port.height),
+                    left: inset.left.resolve(port.width),
+                })
+            }
+        }
+    }
+
+    // --- inner scroll containers ---------------------------------------------
+
+    /// Whether fragment `i` is an **inner scroll container**: a box element
+    /// whose `overflow` is `auto`, `scroll` or `hidden` on some axis (hidden
+    /// boxes are scrolled by script, CSS Overflow 3). The root element is not
+    /// one: the shell scrolls the document (`scrollTop` of the root element
+    /// maps to the viewport).
+    pub fn is_scroll_container(&self, i: usize) -> bool {
+        if Some(FragmentId(i as u32)) == self.root {
+            return false;
+        }
+        let Some(f) = self.fragments.get(i) else {
+            return false;
+        };
+        if !matches!(f.kind, FragmentKind::Box) || f.node.is_none() {
+            return false;
+        }
+        let scrollable = |o: crate::style::Overflow| {
+            matches!(
+                o,
+                crate::style::Overflow::Auto
+                    | crate::style::Overflow::Scroll
+                    | crate::style::Overflow::Hidden
+            )
+        };
+        scrollable(f.style.overflow_x) || scrollable(f.style.overflow_y)
+    }
+
+    /// The element of inner scroll-container fragment `i`, if it is one.
+    pub fn scroll_container(&self, i: usize) -> Option<NodeId> {
+        self.is_scroll_container(i)
+            .then(|| self.fragments[i].node)
+            .flatten()
+    }
+
+    /// Fragments that clip their content with `overflow: hidden/auto/scroll`
+    /// (for hit testing: the nearest such ancestor's padding box is the
+    /// visible area). Same predicate as [`Self::is_scroll_container`].
+    pub fn clips_overflow_at(&self, i: usize) -> bool {
+        self.fragments.get(i).is_some_and(|f| {
+            let hidden = |o: crate::style::Overflow| o != crate::style::Overflow::Visible;
+            hidden(f.style.overflow_x) || hidden(f.style.overflow_y)
+        })
+    }
+
+    /// The area inside scroll-container fragment `i` that shows content: its
+    /// padding box minus the classic scrollbar gutters layout reserved
+    /// (`overflow: scroll`). `None` when `i` is not a scroll container.
+    pub fn scroll_client_rect(&self, i: usize) -> Option<Rect> {
+        if !self.is_scroll_container(i) {
+            return None;
+        }
+        let f = &self.fragments[i];
+        let (gutter_x, gutter_y) = f.style.scrollbar_gutters();
+        let padding = f.padding_box();
+        Some(Rect::new(
+            padding.x,
+            padding.y,
+            (padding.width - gutter_x).max(0.0),
+            (padding.height - gutter_y).max(0.0),
+        ))
+    }
+
+    /// `(scroll size, client size)` of inner scroll-container element
+    /// `node`, in CSS px: `scrollWidth`/`scrollHeight` and
+    /// `clientWidth`/`clientHeight`. `None` for non-containers.
+    pub fn scroll_extent(&self, node: NodeId) -> Option<(Size, Size)> {
+        let overflow = *self.scroll_overflow.get(&node)?;
+        let i = self
+            .fragments
+            .iter()
+            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
+        let client_rect = self.scroll_client_rect(i)?;
+        let client = client_rect.size();
+        // Overflow measured from the padding-box origin, never below the
+        // client area.
+        let padding = self.fragments[i].padding_box();
+        let scroll = Size::new(
+            client.width.max(overflow.max_x() - padding.x),
+            client.height.max(overflow.max_y() - padding.y),
+        );
+        Some((scroll, client))
+    }
+
+    /// The scroll range of inner scroll-container `node`: the largest
+    /// `(scrollLeft, scrollTop)`.
+    pub fn scroll_range(&self, node: NodeId) -> Option<Point> {
+        let (scroll, client) = self.scroll_extent(node)?;
+        Some(Point::new(
+            (scroll.width - client.width).max(0.0),
+            (scroll.height - client.height).max(0.0),
+        ))
+    }
+
+    /// Per fragment, the translation **painting applies** for the scroll
+    /// offsets of its scroll-container ancestors (index = fragment; the
+    /// fragment's own offset is not included, so a container's own box and
+    /// padding-box clip do not move). It is the negative of the accumulated
+    /// offsets: a painted point maps back to layout coordinates by
+    /// subtracting it. Fixed fragments and absolutely positioned ones whose
+    /// containing block escapes a scroller are unaffected, matching paint's
+    /// clip chains. `None` when no inner scroll offset is set.
+    ///
+    /// Allocates; hot callers pass recycled buffers to
+    /// [`Self::scroll_shifts_into`].
+    pub fn scroll_shifts(&self) -> Option<Vec<Point>> {
+        let mut own = Vec::new();
+        let mut scratch = ScrollScratch::default();
+        self.scroll_shifts_into(&mut own, &mut scratch)
+            .then_some(own)
+    }
+
+    /// [`Self::scroll_shifts`] filling caller-provided buffers; `false`
+    /// (leaving `own` empty) when no inner scroll offset is set.
+    pub fn scroll_shifts_into(&self, own: &mut Vec<Point>, scratch: &mut ScrollScratch) -> bool {
+        own.clear();
+        let sticky_any = self.fragments.iter().any(|f| {
+            !matches!(f.kind, FragmentKind::Text(_)) && f.style.position == Position::Sticky
+        });
+        let anchored_scroll = !self.anchored.is_empty()
+            && (!self.scroll.offsets.is_empty() || self.scroll.document != Point::ZERO);
+        if self.scroll.offsets.is_empty() && !sticky_any && !anchored_scroll {
+            return false;
+        }
+        let n = self.fragments.len();
+        let ScrollScratch {
+            parent,
+            child,
+            abs,
+            fix,
+            sticky,
+        } = scratch;
+        parent.clear();
+        parent.resize(n, u32::MAX);
+        for (i, f) in self.fragments.iter().enumerate() {
+            for c in &f.children {
+                if c.index() > i && c.index() < n {
+                    parent[c.index()] = i as u32;
+                }
+            }
+        }
+        // A top-layer root paints independently of its DOM ancestors (and of
+        // their scroll offsets), like the paint builder's parent links.
+        for &root in &self.top_layer {
+            if let Some(slot) = parent.get_mut(root.index()) {
+                *slot = u32::MAX;
+            }
+        }
+        let _ = self.sticky_deltas(parent, sticky);
+        // Trans**lations**: painting moves content by the negative of the
+        // offsets, and by sticky displacements.
+        let fixed = self.viewport_fixed();
+        own.clear();
+        own.resize(n, Point::ZERO);
+        child.clear();
+        child.resize(n, Point::ZERO);
+        abs.clear();
+        abs.resize(n, Point::ZERO);
+        fix.clear();
+        fix.resize(n, Point::ZERO);
+        for i in 0..n {
+            let f = &self.fragments[i];
+            let p = parent[i];
+            let (pc, pa, pf) = if p == u32::MAX {
+                (Point::ZERO, Point::ZERO, Point::ZERO)
+            } else {
+                let p = p as usize;
+                (child[p], abs[p], fix[p])
+            };
+            let is_box = !matches!(f.kind, FragmentKind::Text(_));
+            let fixed_here = fixed.as_ref().is_some_and(|v| v[i]);
+            // Only the fixed subtree's root ignores its ancestors' inner
+            // scroll offsets; inside it (dialogs, popup menus) scroll
+            // containers still move their content.
+            let fixed_parent = p != u32::MAX && fixed.as_ref().is_some_and(|v| v[p as usize]);
+            let transformed = is_box && f.style.transform.is_some();
+            let mut shift = if fixed_here && !fixed_parent {
+                pf
+            } else if is_box && f.style.position == Position::Absolute {
+                pa
+            } else {
+                pc
+            };
+            if let Some(delta) = sticky.get(i) {
+                shift = Point::new(shift.x + delta.x, shift.y + delta.y);
+            }
+            own[i] = shift;
+            let offset = self
+                .scroll_container(i)
+                .map_or(Point::ZERO, |node| self.scroll.offset(node));
+            child[i] = Point::new(shift.x - offset.x, shift.y - offset.y);
+            abs[i] = if (is_box && f.style.position != Position::Static) || transformed {
+                child[i]
+            } else {
+                pa
+            };
+            fix[i] = if transformed { child[i] } else { pf };
+        }
+        if anchored_scroll {
+            self.follow_anchors(parent, fixed.as_deref(), own);
+        }
+        true
+    }
+
+    /// Anchor scroll compensation: each anchor-positioned element (and its
+    /// subtree) takes its default anchor's scroll translation instead of
+    /// its own, including the document scroll when exactly one of them is
+    /// fixed to the viewport.
+    fn follow_anchors(&self, parent: &[u32], fixed: Option<&[bool]>, own: &mut [Point]) {
+        let box_of = |node: NodeId| {
+            self.fragments
+                .iter()
+                .position(|f| f.node == Some(node) && !matches!(f.kind, FragmentKind::Text(_)))
+        };
+        let is_fixed = |i: usize| fixed.is_some_and(|v| v[i]);
+        let mut inside = vec![false; own.len()];
+        for &(el, anchor) in &self.anchored {
+            let (Some(p), Some(a)) = (box_of(el), box_of(anchor)) else {
+                continue;
+            };
+            let mut dx = own[a].x - own[p].x;
+            let mut dy = own[a].y - own[p].y;
+            let doc = self.scroll.document;
+            match (is_fixed(p), is_fixed(a)) {
+                (true, false) => {
+                    dx -= doc.x;
+                    dy -= doc.y;
+                }
+                (false, true) => {
+                    dx += doc.x;
+                    dy += doc.y;
+                }
+                _ => {}
+            }
+            if dx == 0.0 && dy == 0.0 {
+                continue;
+            }
+            // The subtree is contiguous in pre-order.
+            let mut i = p;
+            while i < own.len() && (i == p || parent[i] != u32::MAX && inside[parent[i] as usize]) {
+                inside[i] = true;
+                own[i] = Point::new(own[i].x + dx, own[i].y + dy);
+                i += 1;
+            }
+            inside[p..i].fill(false);
+        }
+    }
+
+    /// Whether some box is `position: sticky` (its paint position depends
+    /// on the document scroll offset).
+    pub fn has_sticky(&self) -> bool {
+        self.fragments.iter().any(|f| {
+            !matches!(f.kind, FragmentKind::Text(_)) && f.style.position == Position::Sticky
+        })
+    }
+
+    /// Own sticky displacements (`position: sticky`), index = fragment,
+    /// translation in document px from the current scroll state; `None`
+    /// when the tree has no sticky box. Callers that already built the
+    /// parent links pass them in.
+    pub fn sticky_shifts(&self) -> Option<Vec<Point>> {
+        let n = self.fragments.len();
+        if !self.fragments.iter().any(|f| {
+            !matches!(f.kind, FragmentKind::Text(_)) && f.style.position == Position::Sticky
+        }) {
+            return None;
+        }
+        let mut parent = vec![u32::MAX; n];
+        for (i, f) in self.fragments.iter().enumerate() {
+            for c in &f.children {
+                if c.index() > i && c.index() < n {
+                    parent[c.index()] = i as u32;
+                }
+            }
+        }
+        for &root in &self.top_layer {
+            if let Some(slot) = parent.get_mut(root.index()) {
+                *slot = u32::MAX;
+            }
+        }
+        let mut out = Vec::new();
+        self.sticky_deltas(&parent, &mut out)?;
+        Some(out)
+    }
+
+    /// Fill `out` with the sticky displacement of every fragment (zero for
+    /// the others); `None` when there is no sticky box.
+    fn sticky_deltas(&self, parent: &[u32], out: &mut Vec<Point>) -> Option<()> {
+        let n = self.fragments.len();
+        out.clear();
+        let mut any = false;
+        for f in &self.fragments {
+            let sticky =
+                !matches!(f.kind, FragmentKind::Text(_)) && f.style.position == Position::Sticky;
+            any |= sticky;
+        }
+        if !any {
+            return None;
+        }
+        out.resize(n, Point::ZERO);
+        for i in 0..n {
+            let f = &self.fragments[i];
+            if matches!(f.kind, FragmentKind::Text(_)) || f.style.position != Position::Sticky {
+                continue;
+            }
+            // Containing block: nearest box ancestor's padding box (the
+            // sticky box never leaves it).
+            let mut cb = self
+                .root
+                .map_or(f.rect, |r| self.fragments[r.index()].padding_box());
+            let mut p = parent[i];
+            while p != u32::MAX {
+                let pf = &self.fragments[p as usize];
+                if !matches!(pf.kind, FragmentKind::Text(_)) {
+                    cb = pf.padding_box();
+                    break;
+                }
+                p = parent[p as usize];
+            }
+            // Scrollport in layout coordinates: the nearest scroll
+            // container's client box (plus its own offset), else the
+            // document viewport.
+            let mut port = Rect::new(
+                0.0,
+                0.0,
+                self.scroll.viewport.width,
+                self.scroll.viewport.height,
+            );
+            let mut port_offset = self.scroll.document;
+            let mut q = parent[i];
+            while q != u32::MAX {
+                if self.is_scroll_container(q as usize) {
+                    if let Some(r) = self.scroll_client_rect(q as usize) {
+                        port = r;
+                        if let Some(node) = self.fragments[q as usize].node {
+                            port_offset = self.scroll.offset(node);
+                        }
+                    }
+                    break;
+                }
+                q = parent[q as usize];
+            }
+            let style = &f.style;
+            let (mut dx, mut dy) = (0.0f32, 0.0f32);
+            if let Some(left) = style.inset.left.resolve(cb.width) {
+                let want = port.x + left + port_offset.x - f.rect.x;
+                if want > 0.0 {
+                    dx = want.min((cb.max_x() - f.rect.max_x()).max(0.0));
+                }
+            }
+            if let Some(right) = style.inset.right.resolve(cb.width) {
+                let want = port.max_x() - right + port_offset.x - f.rect.max_x();
+                if want < 0.0 {
+                    dx = want.max((cb.x - f.rect.x).min(0.0));
+                }
+            }
+            if let Some(top) = style.inset.top.resolve(cb.height) {
+                let want = port.y + top + port_offset.y - f.rect.y;
+                if want > 0.0 {
+                    dy = want.min((cb.max_y() - f.rect.max_y()).max(0.0));
+                }
+            }
+            if let Some(bottom) = style.inset.bottom.resolve(cb.height) {
+                let want = port.max_y() - bottom + port_offset.y - f.rect.max_y();
+                if want < 0.0 {
+                    dy = want.max((cb.y - f.rect.y).min(0.0));
+                }
+            }
+            out[i] = Point::new(dx, dy);
+        }
+        Some(())
+    }
+}
+
+/// Recycled buffers for [`LayoutTree::scroll_shifts_into`] (hit testing calls
+/// it per query; the vectors keep their capacity between calls).
+#[derive(Debug, Default)]
+pub struct ScrollScratch {
+    parent: Vec<u32>,
+    child: Vec<Point>,
+    abs: Vec<Point>,
+    fix: Vec<Point>,
+    sticky: Vec<Point>,
+}
+
+/// Sentinel parent index for the root and for top-layer roots.
+const NO_PARENT: u32 = u32::MAX;
+
+/// Reused buffers for [`LayoutTree::hit_test_at`]'s paint-order walk: parent
+/// links, the painting order, the per-fragment inner-scroll shifts and a
+/// small pool of traversal buffers, so a hit test allocates nothing once
+/// warm.
+#[derive(Default)]
+struct HitScratch {
+    parent: Vec<u32>,
+    order: Vec<u32>,
+    shifts: Vec<Point>,
+    scroll: ScrollScratch,
+    buffers: Vec<Vec<u32>>,
+    entries: Vec<Vec<(u32, u8)>>,
+}
+
+std::thread_local! {
+    static HIT_SCRATCH: std::cell::RefCell<HitScratch> =
+        std::cell::RefCell::new(HitScratch::default());
+}
+
+// Roles in `PaintOrder::emit_contents`, mirroring the paint builder's
+// `paint_contents` passes.
+const ROLE_BLOCK: u8 = 0;
+const ROLE_FLOAT: u8 = 1;
+const ROLE_TEXT: u8 = 2;
+const ROLE_INLINE_BOX: u8 = 3;
+const ROLE_INLINE_REPLACED: u8 = 4;
+const ROLE_REPLACED_CONTENT: u8 = 5;
+const ROLE_CONTROL_CONTENT: u8 = 6;
+const ROLE_ATOMIC: u8 = 7;
+
+/// Produces fragment indices in display-list painting order, mirroring the
+/// paint builder's CSS 2.2 Appendix E traversal (`paint_stacking_context` /
+/// `paint_contents` / `paint_atomically`). A fragment may appear more than
+/// once when it paints several parts at different steps (block background
+/// and replaced content, a control's box and its widget).
+struct PaintOrder<'a> {
+    tree: &'a LayoutTree,
+    parent: &'a [u32],
+    order: &'a mut Vec<u32>,
+    buffers: &'a mut Vec<Vec<u32>>,
+    entries: &'a mut Vec<Vec<(u32, u8)>>,
+}
+
+impl<'a> PaintOrder<'a> {
+    fn frag(&self, i: u32) -> &'a Fragment {
+        &self.tree.fragments[i as usize]
+    }
+
+    fn is_box(&self, i: u32) -> bool {
+        !matches!(self.frag(i).kind, FragmentKind::Text(_))
+    }
+
+    fn is_positioned(&self, i: u32) -> bool {
+        self.is_box(i) && self.frag(i).style.position != Position::Static
+    }
+
+    /// The paint builder's `is_stacking_context`, verbatim.
+    fn is_stacking_context(&self, i: u32) -> bool {
+        if self.tree.root.is_some_and(|r| r.0 == i) {
+            return true;
+        }
+        if !self.is_box(i) {
+            return false;
+        }
+        let style = &self.frag(i).style;
+        let z = style.z_index.is_some();
+        match style.position {
+            Position::Fixed | Position::Sticky => return true,
+            Position::Relative | Position::Absolute if z => return true,
+            _ => {}
+        }
+        if style.opacity < 1.0
+            || !style.mask_image.is_none()
+            || style.transform.is_some()
+            || !style.filter.is_empty()
+            || style.mix_blend_mode != BlendMode::Normal
+            || style.clip_path.is_some()
+            || style.isolate
+        {
+            return true;
+        }
+        let p = self.parent[i as usize];
+        z && p != NO_PARENT
+            && matches!(
+                self.frag(p).style.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            )
+    }
+
+    fn z_index(&self, i: u32) -> i32 {
+        self.frag(i).style.z_index.unwrap_or(0)
+    }
+
+    fn take_buffer(&mut self) -> Vec<u32> {
+        self.buffers.pop().unwrap_or_default()
+    }
+
+    fn give_buffer(&mut self, mut buffer: Vec<u32>) {
+        buffer.clear();
+        if self.buffers.len() < 16 {
+            self.buffers.push(buffer);
+        }
+    }
+
+    /// Push children in reverse so popping yields pre-order.
+    fn push_children(&self, stack: &mut Vec<u32>, i: u32) {
+        stack.extend(
+            self.frag(i)
+                .children
+                .iter()
+                .rev()
+                .map(|c| c.0)
+                .filter(|&c| self.parent[c as usize] == i),
+        );
+    }
+
+    fn is_top(&self, i: u32) -> bool {
+        self.tree.top_layer.contains(&FragmentId(i))
+    }
+
+    /// Steps 1–7 for a stacking context rooted at `i`.
+    fn emit_stacking_context(&mut self, i: u32) {
+        // Step 1: own background, border, image/video/frame or widget.
+        self.order.push(i);
+        let mut negative = self.take_buffer();
+        let mut zero = self.take_buffer();
+        let mut positive = self.take_buffer();
+        self.collect_layers(i, &mut negative, &mut zero, &mut positive);
+        negative.sort_by_key(|&c| self.z_index(c));
+        positive.sort_by_key(|&c| self.z_index(c));
+        for &c in &negative {
+            self.emit_stacking_context(c);
+        }
+        self.emit_contents(i);
+        for &c in &zero {
+            if self.is_stacking_context(c) {
+                self.emit_stacking_context(c);
+            } else {
+                self.emit_atomically(c);
+            }
+        }
+        for &c in &positive {
+            self.emit_stacking_context(c);
+        }
+        self.give_buffer(negative);
+        self.give_buffer(zero);
+        self.give_buffer(positive);
+    }
+
+    /// Step 1 then steps 3–5 for a float, inline-block or `z-index: auto`
+    /// positioned box (`paint_atomically`).
+    fn emit_atomically(&mut self, i: u32) {
+        self.order.push(i);
+        self.emit_contents(i);
+    }
+
+    /// Partition the descendants of stacking context `sc` that belong to it
+    /// (stopping at nested stacking contexts) into negative z, the
+    /// z-auto/zero list and positive z, in tree order.
+    fn collect_layers(
+        &mut self,
+        sc: u32,
+        negative: &mut Vec<u32>,
+        zero: &mut Vec<u32>,
+        positive: &mut Vec<u32>,
+    ) {
+        let mut stack = self.take_buffer();
+        self.push_children(&mut stack, sc);
+        while let Some(c) = stack.pop() {
+            if self.is_top(c) {
+                continue;
+            }
+            if self.is_stacking_context(c) {
+                match self.z_index(c) {
+                    z if z < 0 => negative.push(c),
+                    0 => zero.push(c),
+                    _ => positive.push(c),
+                }
+                continue;
+            }
+            if self.is_positioned(c) {
+                zero.push(c);
+            }
+            self.push_children(&mut stack, c);
+        }
+        self.give_buffer(stack);
+    }
+
+    /// Steps 3–5 for the descendants of `layer`, mirroring `paint_contents`:
+    /// all block backgrounds, then floats, then inline content in tree order.
+    fn emit_contents(&mut self, layer: u32) {
+        let mut entries = self.entries.pop().unwrap_or_default();
+        entries.clear();
+        {
+            let mut stack = self.take_buffer();
+            self.push_children(&mut stack, layer);
+            while let Some(c) = stack.pop() {
+                if self.is_top(c) {
+                    continue;
+                }
+                let f = self.frag(c);
+                if matches!(f.kind, FragmentKind::Text(_)) {
+                    entries.push((c, ROLE_TEXT));
+                    continue;
+                }
+                if self.is_positioned(c) || self.is_stacking_context(c) {
+                    continue;
+                }
+                let style = &f.style;
+                let inline_level = style.display.is_inline_level();
+                // Decide the role, then (for flow boxes) recurse after the
+                // immutable borrow of the fragment ends.
+                let mut descend = false;
+                let role = if style.float != Float::None {
+                    ROLE_FLOAT
+                } else if matches!(f.kind, FragmentKind::Control(..)) {
+                    if inline_level {
+                        ROLE_ATOMIC
+                    } else {
+                        entries.push((c, ROLE_BLOCK));
+                        ROLE_CONTROL_CONTENT
+                    }
+                } else if matches!(
+                    f.kind,
+                    FragmentKind::Image(_) | FragmentKind::Video(_) | FragmentKind::Frame(_)
+                ) {
+                    if inline_level {
+                        ROLE_INLINE_REPLACED
+                    } else {
+                        entries.push((c, ROLE_BLOCK));
+                        ROLE_REPLACED_CONTENT
+                    }
+                } else if inline_level && style.display != Display::Inline {
+                    ROLE_ATOMIC
+                } else {
+                    descend = true;
+                    if inline_level {
+                        ROLE_INLINE_BOX
+                    } else {
+                        ROLE_BLOCK
+                    }
+                };
+                entries.push((c, role));
+                if descend {
+                    self.push_children(&mut stack, c);
+                }
+            }
+            self.give_buffer(stack);
+        }
+        // Step 3: block backgrounds and borders.
+        for &(c, role) in entries.iter() {
+            if role == ROLE_BLOCK {
+                self.order.push(c);
+            }
+        }
+        // Step 4: floats, each painted atomically.
+        for &(c, role) in entries.iter() {
+            if role == ROLE_FLOAT {
+                self.emit_atomically(c);
+            }
+        }
+        // Step 5: inline content in tree order.
+        for &(c, role) in entries.iter() {
+            match role {
+                ROLE_TEXT | ROLE_INLINE_BOX | ROLE_INLINE_REPLACED | ROLE_REPLACED_CONTENT => {
+                    self.order.push(c);
+                }
+                ROLE_CONTROL_CONTENT => {
+                    self.order.push(c);
+                    self.emit_contents(c);
+                }
+                ROLE_ATOMIC => self.emit_atomically(c),
+                _ => {}
+            }
+        }
+        entries.clear();
+        if self.entries.len() < 16 {
+            self.entries.push(entries);
+        }
+    }
+}
+
+/// Which clip chain a fragment's ancestors use (paint's `child_clip` /
+/// `abs_clip` / `fixed_clip`).
+#[derive(Clone, Copy)]
+enum ClipRoute {
+    /// `position: static`/`relative`/`sticky`: every clipping ancestor.
+    Normal,
+    /// `position: absolute`: only ancestors at or above the containing
+    /// block (positioned or transformed).
+    Absolute,
+    /// `position: fixed`: only transformed ancestors (`containing block`).
+    Fixed,
+}
+
+impl ClipRoute {
+    fn of(style: &ComputedStyle) -> ClipRoute {
+        match style.position {
+            Position::Fixed => ClipRoute::Fixed,
+            Position::Absolute => ClipRoute::Absolute,
+            _ => ClipRoute::Normal,
+        }
+    }
+
+    /// Whether this ancestor's `overflow` clip applies to the fragment.
+    fn clips(self, style: &ComputedStyle) -> bool {
+        match self {
+            ClipRoute::Normal => true,
+            ClipRoute::Absolute => style.position != Position::Static || style.transform.is_some(),
+            ClipRoute::Fixed => style.transform.is_some(),
+        }
+    }
+}
+
+/// Where `point` falls in fragment `i`'s untransformed layout box: the
+/// viewport-fixed scroll shift, then the fragment's accumulated transform.
+fn local_point(
+    i: usize,
+    point: Point,
+    scroll: Point,
+    fixed: Option<&[bool]>,
+    acc: Option<&[AxisTransform]>,
+    scroll_shifts: Option<&[Point]>,
+) -> Option<Point> {
+    let mut p = point;
+    if let Some(shifts) = scroll_shifts {
+        p = Point::new(p.x - shifts[i].x, p.y - shifts[i].y);
+    }
+    if fixed.is_some_and(|fixed| fixed[i]) {
+        p = Point::new(p.x - scroll.x, p.y - scroll.y);
+    }
+    match acc {
+        None => Some(p),
+        Some(a) => a[i].invert(p),
+    }
+}
+
+/// Whether the resolved clip shape contains layout point `p`.
+fn clip_shape_contains(shape: &crate::style::ClipShape, p: Point) -> bool {
+    use crate::style::ClipShape;
+    match shape {
+        ClipShape::Rounded(rect, radii) => rounded_rect_contains(*rect, *radii, p),
+        ClipShape::Polygon(points) => polygon_contains(points, p),
+    }
+}
+
+/// `rect` with `border-radius`-like elliptical corners (a circle when the
+/// two half-axes are equal). Radii larger than the box are clamped.
+fn rounded_rect_contains(rect: Rect, radii: crate::display::CornerRadii, p: Point) -> bool {
+    if !rect.contains(p) {
+        return false;
+    }
+    let max = Size::new(rect.width * 0.5, rect.height * 0.5);
+    let [tl, tr, br, bl] = radii
+        .0
+        .map(|s| Size::new(s.width.min(max.width), s.height.min(max.height)));
+    let within = |corner: Size, cx: f32, cy: f32| {
+        if corner.width <= 0.0 || corner.height <= 0.0 {
+            return true;
+        }
+        let dx = (p.x - cx) / corner.width;
+        let dy = (p.y - cy) / corner.height;
+        dx * dx + dy * dy <= 1.0
+    };
+    if p.x < rect.x + tl.width && p.y < rect.y + tl.height {
+        return within(tl, rect.x + tl.width, rect.y + tl.height);
+    }
+    if p.x > rect.max_x() - tr.width && p.y < rect.y + tr.height {
+        return within(tr, rect.max_x() - tr.width, rect.y + tr.height);
+    }
+    if p.x > rect.max_x() - br.width && p.y > rect.max_y() - br.height {
+        return within(br, rect.max_x() - br.width, rect.max_y() - br.height);
+    }
+    if p.x < rect.x + bl.width && p.y > rect.max_y() - bl.height {
+        return within(bl, rect.x + bl.width, rect.max_y() - bl.height);
+    }
+    true
+}
+
+/// Even-odd point-in-polygon test.
+fn polygon_contains(points: &[Point], p: Point) -> bool {
+    let n = points.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (pi, pj) = (points[i], points[j]);
+        if (pi.y > p.y) != (pj.y > p.y) {
+            let t = (p.y - pi.y) / (pj.y - pi.y);
+            if p.x < pi.x + t * (pj.x - pi.x) {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Per-fragment geometry derived from a [`LayoutTree`] and its scroll state
+/// ([`LayoutTree::accumulated_transforms`], [`LayoutTree::scroll_shifts`],
+/// [`LayoutTree::viewport_fixed`]), each computed on first use. Valid until
+/// the tree's fragments, transforms or scroll state change: a page answering
+/// a run of geometry queries in between (`getBoundingClientRect` in a loop)
+/// keeps one instead of redoing passes over every fragment per call.
+#[derive(Default)]
+pub struct GeometryTables {
+    transforms: std::cell::OnceCell<Option<Vec<AxisTransform>>>,
+    shifts: std::cell::OnceCell<Option<Vec<Point>>>,
+    fixed: std::cell::OnceCell<Option<Vec<bool>>>,
+}
+
+/// `rect` moved by a paint translation ([`LayoutTree::scroll_shifts`]).
+fn shift_rect(rect: &Rect, shift: Option<&Point>) -> Rect {
+    match shift {
+        Some(p) if *p != Point::ZERO => rect.translate(p.x, p.y),
+        _ => *rect,
     }
 }
 
@@ -147,18 +1771,78 @@ impl LayoutTree {
 /// Missing entries lay out using `width`/`height` attributes or 0×0.
 pub type ImageMap = HashMap<NodeId, ImageRef>;
 
+/// Decoded CSS images (`background-image`, `mask-image`) keyed by absolute
+/// URL; each URL is fetched and decoded once per document and the `Arc`
+/// shared by every element using it.
+pub type CssImageMap = HashMap<Url, ImageRef>;
+
 /// Everything layout needs. Borrowed: layout never keeps references.
 pub struct LayoutInput<'a> {
+    /// Form controls (phase 3) are read from here too: values, selections
+    /// and scroll offsets via `Document::control` (absent = DOM defaults),
+    /// `CHECKED`/`INDETERMINATE`/`PLACEHOLDER_SHOWN` element state, and
+    /// `Document::focused` for [`LayoutTree::text_control`].
     pub document: &'a Document,
     pub styles: &'a StyleMap,
     /// Initial containing block size in CSS px.
     pub viewport: Size,
     pub text: &'a dyn TextSystem,
     pub images: &'a ImageMap,
+    /// Decoded CSS images: `content: url()` replaced elements get their
+    /// intrinsic size and pixels from here (painting reads them from
+    /// [`LayoutTree::css_images`] after layout). `None` in bare layout
+    /// tests (no decoded images).
+    pub css_images: Option<&'a CssImageMap>,
+    /// Media surfaces of the document's `<video>`/`<audio>` elements.
+    pub videos: &'a VideoMap,
 }
 
 /// Layout contract. Implemented by `lumen-layout`.
 pub trait LayoutEngine: Send + Sync {
     /// Full (non-incremental) layout of the document.
     fn layout(&self, input: &LayoutInput<'_>) -> LayoutTree;
+
+    /// Incremental relayout after changes confined to `controls` (text-entry
+    /// `<input>`s / `<textarea>`s): value, selection, scroll offset, focus or
+    /// form flags changed; the DOM tree, attributes and layout-affecting
+    /// styles did not. `tree` is the previous result for the same document,
+    /// styles and viewport. Returns `true` when `tree` was patched to equal
+    /// what [`Self::layout`] would return now; `false` (tree untouched) when
+    /// that is not possible — the caller then lays out fully. The default
+    /// never patches.
+    fn relayout_controls(
+        &self,
+        input: &LayoutInput<'_>,
+        tree: &mut LayoutTree,
+        controls: &[NodeId],
+    ) -> bool {
+        let _ = (input, tree, controls);
+        false
+    }
+
+    /// Recompute [`LayoutTree::scroll_overflow`] after an incremental
+    /// relayout patched fragments in place (the page calls this between
+    /// patching and clamping scroll offsets). The default leaves it as is.
+    fn refresh_scroll_overflow(&self, tree: &mut LayoutTree) {
+        let _ = tree;
+    }
+
+    /// Incremental relayout after changes confined to the descendants of
+    /// the `roots` elements: their children, text, attributes, state and
+    /// computed styles (and the roots' pseudo-element styles) may have
+    /// changed; the roots' own attributes, state and styles and everything
+    /// outside their subtrees did not. `tree` is the previous result for the
+    /// same document and viewport. Returns `true` when `tree` was patched to
+    /// equal what [`Self::layout`] would return now; `false` (tree
+    /// untouched) when that is not possible — the caller then lays out
+    /// fully. The default never patches.
+    fn relayout_subtrees(
+        &self,
+        input: &LayoutInput<'_>,
+        tree: &mut LayoutTree,
+        roots: &[NodeId],
+    ) -> bool {
+        let _ = (input, tree, roots);
+        false
+    }
 }

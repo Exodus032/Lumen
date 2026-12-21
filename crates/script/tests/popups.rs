@@ -1,0 +1,226 @@
+//! Popup semantics: modal `<dialog>` (focus, close events, `method=dialog`,
+//! Escape), popover focus restoration, `<details>` toggle events, focus
+//! events inside shadow trees, and script-opened windows.
+
+mod support;
+
+use lumen_common::dom::{ElementState, NodeId};
+use lumen_common::msg::{EngineEvent, Key, KeyEvent, Modifiers, NamedKey};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget};
+use support::*;
+
+fn by_id(f: &Fixture, id: &str) -> NodeId {
+    f.host.borrow().doc.element_by_id(id).unwrap()
+}
+
+/// Run queued tasks (setTimeout 0).
+fn settle(f: &mut Fixture) {
+    for _ in 0..4 {
+        f.ctx.run_pending(std::time::Instant::now() + std::time::Duration::from_millis(5));
+    }
+}
+
+const DIALOG: &str = "
+  const opener = document.createElement('button'); opener.id = 'opener'; document.body.append(opener);
+  const dlg = document.createElement('dialog'); dlg.id = 'dlg';
+  dlg.innerHTML = '<form method=dialog><p>Sure?</p><button id=ok value=yes>OK</button></form>';
+  document.body.append(dlg);
+  window.seen = [];
+  for (const t of ['close', 'cancel', 'toggle']) dlg.addEventListener(t, e => seen.push(t + (e.newState ? ':' + e.newState : '')));
+  opener.focus();
+";
+
+#[test]
+fn show_modal_focuses_inside_and_close_restores_focus() {
+    let mut f = fixture();
+    f.run(DIALOG);
+    f.run("dlg.showModal(); seen.push('active=' + document.activeElement.id);");
+    let dlg = by_id(&f, "dlg");
+    assert!(
+        f.host.borrow().doc.element_state(dlg).contains(ElementState::MODAL),
+        "the page sees the dialog as modal (top layer + backdrop)"
+    );
+    f.run("dlg.close('done'); seen.push('after=' + document.activeElement.id + ' rv=' + dlg.returnValue + ' open=' + dlg.open);");
+    assert!(!f.host.borrow().doc.element_state(dlg).contains(ElementState::MODAL));
+    settle(&mut f);
+    assert_eq!(
+        f.eval("seen.join()"),
+        "active=ok,after=opener rv=done open=false,toggle:open,close,toggle:closed",
+        "{:?}",
+        f.errors()
+    );
+}
+
+#[test]
+fn escape_cancels_a_modal_dialog_unless_prevented() {
+    let mut f = fixture();
+    f.run(DIALOG);
+    f.run("dlg.showModal();");
+    let ok = by_id(&f, "ok");
+    let esc = DomEvent {
+        event_type: "keydown",
+        bubbles: true,
+        cancelable: true,
+        detail: EventDetail::Key(KeyEvent {
+            key: Key::Named(NamedKey::Escape),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        }),
+    };
+    f.run("dlg.addEventListener('cancel', e => { if (!window.allow) e.preventDefault(); }, { once: true });");
+    f.ctx.dispatch_event(EventTarget::Node(ok), &esc);
+    assert_eq!(f.eval("dlg.open"), "true", "a canceled `cancel` keeps it open");
+    f.ctx.dispatch_event(EventTarget::Node(ok), &esc);
+    assert_eq!(f.eval("dlg.open"), "false");
+    settle(&mut f);
+    assert_eq!(f.eval("seen.filter(s => s !== 'toggle:open').join()"), "cancel,cancel,close,toggle:closed");
+}
+
+#[test]
+fn method_dialog_submission_closes_with_the_submitter_value() {
+    let mut f = fixture();
+    f.run(DIALOG);
+    f.run("dlg.showModal();");
+    let form = f.host.borrow().doc.descendants(by_id(&f, "dlg")).find(|&n| {
+        f.host.borrow().doc.element(n).is_some_and(|e| e.is("form"))
+    });
+    let ok = by_id(&f, "ok");
+    let submit = DomEvent {
+        event_type: "submit",
+        bubbles: true,
+        cancelable: true,
+        detail: EventDetail::Submit { submitter: Some(ok) },
+    };
+    f.ctx.dispatch_event(EventTarget::Node(form.unwrap()), &submit);
+    assert_eq!(f.eval("dlg.open + ' ' + dlg.returnValue"), "false yes");
+}
+
+#[test]
+fn hiding_a_popover_returns_focus_to_its_invoker() {
+    let mut f = fixture();
+    f.run(
+        "const t = document.createElement('button'); t.id = 't'; document.body.append(t);
+         const p = document.createElement('div'); p.id = 'p'; p.popover = 'auto';
+         p.innerHTML = '<button id=item>Item</button>'; document.body.append(p);
+         t.focus(); p.showPopover(); document.getElementById('item').focus(); p.hidePopover();",
+    );
+    assert_eq!(f.eval("document.activeElement.id"), "t", "{:?}", f.errors());
+}
+
+#[test]
+fn details_toggle_is_a_toggle_event_with_states() {
+    let mut f = fixture();
+    f.run(
+        "const d = document.createElement('details'); d.id = 'd'; document.body.append(d);
+         window.seen = []; d.addEventListener('toggle', e => seen.push(e.constructor.name + ':' + e.oldState + '>' + e.newState));",
+    );
+    let d = by_id(&f, "d");
+    f.host.borrow_mut().doc.set_attribute(d, "open", "");
+    // The page queues `toggle` for the attribute change.
+    f.ctx
+        .dispatch_event(EventTarget::Node(d), &DomEvent::simple("toggle", false, false));
+    assert_eq!(f.eval("seen.join()"), "ToggleEvent:closed>open", "{:?}", f.errors());
+}
+
+#[test]
+fn focus_moving_inside_a_shadow_tree_is_invisible_outside() {
+    let mut f = fixture();
+    f.run(
+        "const host = document.createElement('div'); host.id = 'host'; document.body.append(host);
+         const root = host.attachShadow({ mode: 'open' });
+         root.innerHTML = '<button id=x>x</button><button id=y>y</button>';
+         window.seen = [];
+         window.addEventListener('focusin', e => seen.push('win:' + e.target.id));
+         root.addEventListener('focusin', e => seen.push('root:' + e.target.id));
+         root.getElementById('x').focus();
+         root.getElementById('y').focus();
+         seen.push('active=' + document.activeElement.id + ' inner=' + root.activeElement.id);",
+    );
+    assert_eq!(
+        f.eval("seen.join()"),
+        "root:x,win:host,root:y,active=host inner=y",
+        "{:?}",
+        f.errors()
+    );
+}
+
+#[test]
+fn window_open_returns_a_window_routed_through_the_shell() {
+    let mut f = fixture();
+    // `window.open` needs a user gesture: run it from a trusted click.
+    f.run(
+        "window.w = null;
+         document.body.addEventListener('click', () => { w = window.open('https://auth.example/login', 'auth', 'popup,width=400'); });",
+    );
+    let body = f.host.borrow().doc.body().unwrap();
+    f.ctx.dispatch_event(
+        EventTarget::Node(body),
+        &DomEvent::simple("click", true, true),
+    );
+    assert_eq!(f.eval("w !== null && w.closed === false"), "true", "{:?}", f.errors());
+    let handle = f
+        .host
+        .borrow()
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::OpenPopup { url, handle } => {
+                assert_eq!(url.as_str(), "https://auth.example/login");
+                Some(*handle)
+            }
+            _ => None,
+        })
+        .expect("OpenPopup");
+    f.run("w.postMessage({ hi: 1 }, 'https://auth.example');");
+    assert!(f.host.borrow().events.iter().any(|e| matches!(
+        e,
+        EngineEvent::WindowMessage { to: Some(h), target, .. } if *h == handle && target == "https://auth.example"
+    )));
+    // The popup answers; its `source` is the popup window.
+    f.run("window.got = ''; addEventListener('message', e => { got = e.data + ':' + (e.source === w) + ':' + e.origin; });");
+    f.ctx
+        .deliver_window_message("\"ok\"", "https://auth.example", Some(handle));
+    settle(&mut f);
+    assert_eq!(f.eval("got"), "ok:true:https://auth.example");
+    f.ctx.popup_closed(handle);
+    assert_eq!(f.eval("w.closed"), "true");
+}
+
+#[test]
+fn a_script_opened_tab_sees_its_opener() {
+    let mut f = fixture();
+    assert_eq!(f.eval("window.opener"), "null");
+    f.ctx.set_opener(Some("https://app.example"));
+    f.run("opener.postMessage('token', 'https://app.example'); window.close();");
+    let events = &f.host.borrow().events;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        EngineEvent::WindowMessage { to: None, target, .. } if target == "https://app.example"
+    )));
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::CloseWindow(None))));
+}
+
+#[test]
+fn removing_a_focused_popup_fires_focusout_before_it_leaves() {
+    let mut f = fixture();
+    f.run(
+        "const pop = document.createElement('div'); document.body.append(pop);
+         const root = pop.attachShadow({ mode: 'open' });
+         root.innerHTML = '<button id=close>x</button>';
+         window.seen = [];
+         document.addEventListener('focusout', e => seen.push('out:' + e.target.localName + ':' + e.composedPath().length));
+         root.getElementById('close').focus();
+         pop.remove();
+         seen.push('active=' + document.activeElement.localName);
+         const box = document.createElement('div'); box.innerHTML = '<input id=i>'; document.body.append(box);
+         box.querySelector('input').focus();
+         box.innerHTML = '';
+         seen.push('active=' + document.activeElement.localName);",
+    );
+    assert_eq!(
+        f.eval("seen.join()"),
+        "out:div:7,active=body,out:input:6,active=body",
+        "{:?}",
+        f.errors()
+    );
+}

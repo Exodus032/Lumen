@@ -1,0 +1,20 @@
+[package]
+name = "lumen-media"
+description = "Media playback for Lumen: Media Foundation H.264/AAC decode, WASAPI audio, players and shared video surfaces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lumen-common.workspace = true
+lewton.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+# Examples play a real URL through the network fetcher (not linked into the
+# library).
+lumen-net.workspace = true

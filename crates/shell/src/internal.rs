@@ -1,5 +1,12 @@
-//! Internal pages (`about:settings`, `about:bookmarks`), the bookmark store
-//! and the import status shown on the settings page.
+//! Internal pages (`about:settings`, `about:bookmarks`, the themed
+//! `about:newtab`), the bookmark store and the import status shown on the
+//! settings page.
+//!
+//! Phase 4 (PLAN.md §10.5): `about:settings` is the settings UI. Its forms
+//! submit with GET to `about:settings?…`; the shell applies such URLs only
+//! when they come from a tab whose current document is internal
+//! (`TabManager::is_internal`), never from web content — this module only
+//! renders pages and never changes state while serving a request.
 //!
 //! The pages are generated HTML served by a [`Fetcher`] wrapper, so they go
 //! through the normal pipeline (style, layout, paint) like any document and
@@ -9,13 +16,28 @@
 //! State is behind a `Mutex` because the fetcher is called on tab threads
 //! while the UI thread updates bookmarks and status.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use lumen_common::net::{Destination, Fetcher, Method, Request, Response};
+use lumen_common::msg::TabMemory;
+use lumen_common::net::{
+    Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method, Request,
+    Response, ResponseHead, WebSocketConn, WebSocketRequest,
+};
+use lumen_common::style::{Color, ColorScheme};
 use lumen_common::{Result, Url};
 use lumen_import::{Bookmark, Kind, Profile, Report};
 
+use crate::chrome::BarItem;
+use crate::history::HistoryEntry;
+use crate::listing::{self, DownloadRow};
+use crate::settings::{
+    LIVE_TABS_MAX, LIVE_TABS_MIN, MAX_STARTUP_PAGES, REVISION_FIELD, SearchEngine, Settings,
+    Startup, ZOOM_LEVELS,
+};
+use crate::theme::{Theme, ThemeId};
 
 pub const SETTINGS_URL: &str = "about:settings";
 pub const BOOKMARKS_URL: &str = "about:bookmarks";
@@ -47,15 +69,24 @@ impl Bookmarks {
             items: Vec::new(),
             path,
         };
-        if let Some(text) = store.path.as_deref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        if let Some(text) = store
+            .path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
             for line in text.lines() {
                 let mut cols = line.split('\t');
-                let (Some(folder), Some(title), Some(url)) = (cols.next(), cols.next(), cols.next())
+                let (Some(folder), Some(title), Some(url)) =
+                    (cols.next(), cols.next(), cols.next())
                 else {
                     continue;
                 };
                 store.items.push(Bookmark {
-                    folder: folder.split('\u{1f}').filter(|f| !f.is_empty()).map(str::to_owned).collect(),
+                    folder: folder
+                        .split('\u{1f}')
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
                     title: title.to_owned(),
                     url: url.to_owned(),
                 });
@@ -66,6 +97,28 @@ impl Bookmarks {
 
     pub fn items(&self) -> &[Bookmark] {
         &self.items
+    }
+
+    pub fn contains(&self, url: &str) -> bool {
+        self.items.iter().any(|b| b.url == url)
+    }
+
+    /// Ctrl+D / the omnibox star: bookmark `url` on the bookmarks bar, or
+    /// remove it when already saved (anywhere). Whether it is bookmarked now.
+    pub fn toggle(&mut self, url: &str, title: &str) -> bool {
+        let bookmarked = if self.contains(url) {
+            self.items.retain(|b| b.url != url);
+            false
+        } else {
+            self.items.push(Bookmark {
+                folder: vec![BAR_FOLDER.to_owned()],
+                title: if title.trim().is_empty() { url } else { title }.to_owned(),
+                url: url.to_owned(),
+            });
+            true
+        };
+        self.save();
+        bookmarked
     }
 
     /// Add imported bookmarks, skipping URLs already stored. Returns how many
@@ -108,11 +161,44 @@ impl Bookmarks {
     }
 }
 
+/// One tab on the About section's memory table (refreshed by the shell
+/// from `EngineEvent::Memory` reports).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryRow {
+    pub title: String,
+    pub url: String,
+    /// The tab has an engine (discarded tabs hold only a snapshot).
+    pub live: bool,
+    /// The engine's last report (`None`: not measured yet).
+    pub memory: Option<TabMemory>,
+}
+
 /// Internal pages plus the state they render, wrapping the real fetcher.
 pub struct Pages {
     inner: Arc<dyn Fetcher>,
-    bookmarks: Mutex<Bookmarks>,
+    /// Shared with the incognito profile's pages ([`Pages::incognito`]).
+    bookmarks: Arc<Mutex<Bookmarks>>,
     status: Mutex<Status>,
+    /// The settings `about:settings` shows (kept in step by the shell) and
+    /// their revision.
+    settings: Mutex<Shown>,
+    /// The theme `about:newtab` (and the settings page) are drawn in.
+    theme: Mutex<Theme>,
+    /// One-shot messages for one settings render each (`notice_url`).
+    notices: Mutex<Notices>,
+    /// The About section's per-tab memory table.
+    memory: Mutex<Vec<MemoryRow>>,
+    /// `--disable-javascript`: the JavaScript setting cannot turn it on.
+    script_unavailable: AtomicBool,
+    /// History as `about:history` renders it (copied by the shell when such
+    /// a page loads).
+    history: Mutex<Vec<HistoryEntry>>,
+    /// The session's downloads for `about:downloads`, newest first.
+    downloads: Mutex<Vec<DownloadRow>>,
+    /// The normal profile's site permissions ("Site settings").
+    permissions: Mutex<Option<Arc<lumen_common::permissions::PermissionStore>>>,
+    /// The normal profile's saved passwords ("Passwords").
+    passwords: Mutex<Option<Arc<crate::autofill::PasswordStore>>>,
 }
 
 impl std::fmt::Debug for Pages {
@@ -123,17 +209,231 @@ impl std::fmt::Debug for Pages {
     }
 }
 
+/// The settings the pages show; `revision` grows with every change and is
+/// rendered into each section form, so a form from an outdated page (the
+/// settings changed in another tab) is recognised and not applied
+/// (`settings::is_stale_form`).
+#[derive(Debug, Default)]
+struct Shown {
+    settings: Settings,
+    revision: u64,
+}
+
+/// Query field of `about:settings?notice=<id>`: the URL the shell loads in
+/// the one tab that should show notice `<id>` (`Pages::notice_url`).
+pub const NOTICE_FIELD: &str = "notice";
+
+/// Notices waiting for their render at most (a tab closed before its
+/// render leaves one behind; the oldest go first).
+const MAX_PENDING_NOTICES: usize = 4;
+
+/// Results of settings actions ("Cleared cookies.", "Not saved: …"), each
+/// shown by exactly one render: the one of the URL `notice_url` returned.
+#[derive(Debug, Default)]
+struct Notices {
+    next: u64,
+    pending: Vec<(u64, String)>,
+}
+
+/// The folder Ctrl+D saves into (shown on the bookmarks bar).
+const BAR_FOLDER: &str = "Bookmarks bar";
+
+/// Folder names other browsers give their bookmarks bar (first folder
+/// level of an imported bookmark), compared case-insensitively.
+const BAR_FOLDERS: [&str; 4] = [
+    "bookmarks bar",
+    "bookmarks toolbar",
+    "toolbar",
+    "favorites bar",
+];
+
+/// Bookmarks-bar items at most.
+const MAX_BAR_ITEMS: usize = 20;
+
 impl Pages {
     pub fn new(inner: Arc<dyn Fetcher>, bookmarks: Bookmarks) -> Pages {
         Pages {
             inner,
-            bookmarks: Mutex::new(bookmarks),
+            bookmarks: Arc::new(Mutex::new(bookmarks)),
             status: Mutex::default(),
+            settings: Mutex::default(),
+            theme: Mutex::default(),
+            notices: Mutex::default(),
+            memory: Mutex::default(),
+            script_unavailable: AtomicBool::new(false),
+            history: Mutex::default(),
+            downloads: Mutex::default(),
+            permissions: Mutex::default(),
+            passwords: Mutex::default(),
         }
     }
 
+    /// The pages of an incognito profile over its own fetcher `inner`:
+    /// the same bookmarks (Chrome shows and edits them in incognito), the
+    /// current settings and JavaScript availability; its own history,
+    /// downloads, notices and memory table.
+    pub fn incognito(&self, inner: Arc<dyn Fetcher>) -> Pages {
+        let pages = Pages {
+            inner,
+            bookmarks: Arc::clone(&self.bookmarks),
+            status: Mutex::default(),
+            settings: Mutex::default(),
+            theme: Mutex::default(),
+            notices: Mutex::default(),
+            memory: Mutex::default(),
+            script_unavailable: AtomicBool::new(
+                self.script_unavailable
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            history: Mutex::default(),
+            downloads: Mutex::default(),
+            // Site settings show (and edit) the normal profile's decisions.
+            permissions: Mutex::new(self.permissions()),
+            // Saved passwords are shared with incognito windows.
+            passwords: Mutex::new(self.passwords()),
+        };
+        pages.set_settings(self.settings_snapshot());
+        pages
+    }
+
+    /// The site permissions "Site settings" lists and edits.
+    pub fn set_permissions(&self, store: Arc<lumen_common::permissions::PermissionStore>) {
+        *lock(&self.permissions) = Some(store);
+    }
+
+    pub fn permissions(&self) -> Option<Arc<lumen_common::permissions::PermissionStore>> {
+        lock(&self.permissions).clone()
+    }
+
+    /// The saved passwords the "Passwords" section lists and edits.
+    pub fn set_passwords(&self, store: Arc<crate::autofill::PasswordStore>) {
+        *lock(&self.passwords) = Some(store);
+    }
+
+    pub fn passwords(&self) -> Option<Arc<crate::autofill::PasswordStore>> {
+        lock(&self.passwords).clone()
+    }
+
+    /// The history `about:history` shows (set right before it loads).
+    pub fn set_history(&self, entries: &[HistoryEntry]) {
+        let mut shown = lock(&self.history);
+        shown.clear();
+        shown.extend_from_slice(entries);
+    }
+
+    /// The downloads `about:downloads` shows (newest first).
+    pub fn set_downloads(&self, rows: Vec<DownloadRow>) {
+        *lock(&self.downloads) = rows;
+    }
+
+    /// Whether `url` is bookmarked (the omnibox star).
+    pub fn is_bookmarked(&self, url: &str) -> bool {
+        self.bookmarks().contains(url)
+    }
+
+    /// Bookmark `url` or remove its bookmark; whether it is bookmarked now.
+    pub fn toggle_bookmark(&self, url: &str, title: &str) -> bool {
+        self.bookmarks().toggle(url, title)
+    }
+
+    /// The settings the pages show (called at startup and after changes);
+    /// a different value starts a new revision.
+    pub fn set_settings(&self, settings: Settings) {
+        let mut shown = lock(&self.settings);
+        if shown.settings != settings {
+            shown.settings = settings;
+            shown.revision += 1;
+        }
+    }
+
+    /// A copy of the settings the pages show.
+    pub fn settings_snapshot(&self) -> Settings {
+        lock(&self.settings).settings.clone()
+    }
+
+    /// The revision of the settings the pages show.
+    pub fn settings_revision(&self) -> u64 {
+        lock(&self.settings).revision
+    }
+
+    /// The theme internal pages are drawn in.
+    pub fn set_theme(&self, theme: Theme) {
+        *lock(&self.theme) = theme;
+    }
+
+    /// Register `notice` for one render and return the URL that shows it:
+    /// `about:settings?notice=<id>`. The first fetch of that URL takes the
+    /// notice; every later render (reload, history, other tabs) has none.
+    pub fn notice_url(&self, notice: String) -> Url {
+        let mut notices = lock(&self.notices);
+        notices.next += 1;
+        let id = notices.next;
+        if notices.pending.len() == MAX_PENDING_NOTICES {
+            notices.pending.remove(0);
+        }
+        notices.pending.push((id, notice));
+        Url::parse(&format!("{SETTINGS_URL}?{NOTICE_FIELD}={id}")).expect("static URL")
+    }
+
+    /// The notice `url` was made for, if it is still waiting for its render.
+    fn take_notice(&self, url: &Url) -> Option<String> {
+        let id: u64 = url
+            .query_pairs()
+            .find(|(k, _)| k == NOTICE_FIELD)?
+            .1
+            .parse()
+            .ok()?;
+        let mut notices = lock(&self.notices);
+        let i = notices.pending.iter().position(|(n, _)| *n == id)?;
+        Some(notices.pending.remove(i).1)
+    }
+
+    /// The per-tab memory table of the About section.
+    pub fn set_memory(&self, rows: Vec<MemoryRow>) {
+        *lock(&self.memory) = rows;
+    }
+
+    /// Lumen runs without a script engine (`--disable-javascript`).
+    pub fn set_script_unavailable(&self) {
+        self.script_unavailable.store(true, Ordering::Relaxed);
+    }
+
+    /// Items for the bookmarks bar: the bookmarks directly in another
+    /// browser's bookmarks-bar folder, else the first saved ones (at most
+    /// [`MAX_BAR_ITEMS`]).
+    pub fn bar_items(&self) -> Vec<BarItem> {
+        let store = self.bookmarks();
+        let in_bar = |b: &&Bookmark| {
+            b.folder.len() == 1
+                && BAR_FOLDERS
+                    .iter()
+                    .any(|f| b.folder[0].eq_ignore_ascii_case(f))
+        };
+        let bar: Vec<&Bookmark> = store.items().iter().filter(in_bar).collect();
+        let chosen: Vec<&Bookmark> = if bar.is_empty() {
+            store.items().iter().collect()
+        } else {
+            bar
+        };
+        chosen
+            .into_iter()
+            .filter_map(|b| {
+                let url = Url::parse(&b.url).ok()?;
+                let title = if b.title.trim().is_empty() {
+                    url.host_str().unwrap_or(url.as_str()).to_owned()
+                } else {
+                    b.title.trim().to_owned()
+                };
+                Some(BarItem { title, url })
+            })
+            .take(MAX_BAR_ITEMS)
+            .collect()
+    }
+
     fn bookmarks(&self) -> MutexGuard<'_, Bookmarks> {
-        self.bookmarks.lock().unwrap_or_else(PoisonError::into_inner)
+        self.bookmarks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn status(&self) -> MutexGuard<'_, Status> {
@@ -169,19 +469,63 @@ impl Pages {
         };
         (!report.sources.is_empty(), bookmarks)
     }
-
 }
 
 impl Fetcher for Pages {
     fn fetch(&self, request: &Request) -> Result<Response> {
         if request.destination == Destination::Document && request.method == Method::Get {
             match request.url.path() {
-                "settings" => return Ok(page_html(&request.url, "Settings", &self.settings_body())),
-                "bookmarks" => return Ok(page_html(&request.url, "Bookmarks", &self.bookmarks_body())),
+                "settings" => {
+                    let theme = lock(&self.theme).clone();
+                    let body = self.settings_body(&request.url, &theme);
+                    return Ok(page_html(&request.url, "Settings", &body, &theme));
+                }
+                "bookmarks" => {
+                    return Ok(self.page(&request.url, "Bookmarks", &self.bookmarks_body()));
+                }
+                "history" => {
+                    let q = request
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "q")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let body = listing::history_body(
+                        &lock(&self.history),
+                        &q,
+                        now,
+                        crate::sys::local_utc_offset(),
+                    );
+                    return Ok(self.page(&request.url, "History", &body));
+                }
+                "downloads" => {
+                    let body = listing::downloads_body(&lock(&self.downloads));
+                    return Ok(self.page(&request.url, "Downloads", &body));
+                }
+                "newtab" => {
+                    let theme = self
+                        .theme
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    let (template, name) = {
+                        let shown = lock(&self.settings);
+                        let settings = &shown.settings;
+                        (
+                            settings.search_template().to_owned(),
+                            settings.search_name(),
+                        )
+                    };
+                    let html = crate::newtab::html(&theme, &template, name);
+                    return Ok(html_response(&request.url, html));
+                }
                 "import" => {
                     // Reached by a typed URL or reload; the shell handles
                     // clicks. Point back at settings.
-                    return Ok(page_html(
+                    return Ok(self.page(
                         &request.url,
                         "Import",
                         "<h1>Import</h1><p>Start an import from <a href=\"about:settings\">Settings</a>.</p>",
@@ -193,6 +537,33 @@ impl Fetcher for Pages {
         self.inner.fetch(request)
     }
 
+    fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
+        if matches!(request.url.scheme(), "http" | "https" | "blob") {
+            return self.inner.fetch_stream(request, out);
+        }
+        let response = self.fetch(request)?;
+        let head = ResponseHead {
+            url: response.url,
+            status: response.status,
+            headers: response.headers,
+        };
+        if !out.head(head) {
+            return Ok(());
+        }
+        if !response.body.is_empty() {
+            out.chunk(&response.body);
+        }
+        Ok(())
+    }
+
+    fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
+        self.inner.register_blob(url, content_type, bytes);
+    }
+
+    fn revoke_blob(&self, url: &Url) {
+        self.inner.revoke_blob(url);
+    }
+
     fn document_cookies(&self, url: &Url) -> String {
         self.inner.document_cookies(url)
     }
@@ -200,28 +571,269 @@ impl Fetcher for Pages {
     fn set_document_cookie(&self, url: &Url, cookie: &str) {
         self.inner.set_document_cookie(url, cookie);
     }
+
+    fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
+        self.inner.websocket(request)
+    }
+
+    fn event_source(
+        self: std::sync::Arc<Self>,
+        request: EventSourceRequest,
+    ) -> Result<EventSourceConn> {
+        self.inner.clone().event_source(request)
+    }
 }
 
 impl Pages {
-    fn settings_body(&self) -> String {
+    /// An internal page in the current theme.
+    fn page(&self, url: &Url, title: &str, body: &str) -> Response {
+        let theme = lock(&self.theme).clone();
+        page_html(url, title, body, &theme)
+    }
+
+    /// The settings UI (PLAN.md §10.5): one GET form per section, each
+    /// with a hidden `section` field, submitting to `about:settings`; theme
+    /// choices and actions are links. No script; every interpolated string
+    /// is escaped.
+    fn settings_body(&self, url: &Url, theme: &Theme) -> String {
+        let (s, rev) = {
+            let shown = lock(&self.settings);
+            (shown.settings.clone(), shown.revision)
+        };
+        let notice = self.take_notice(url);
+        let mut html = String::with_capacity(12 * 1024);
+        html.push_str(
+            "<div class=\"settings\"><nav class=\"side\"><h1>Settings</h1>\
+             <a class=\"item\" href=\"#appearance\">Appearance</a>\
+             <a class=\"item\" href=\"#startup\">On startup</a>\
+             <a class=\"item\" href=\"#search\">Search engine</a>\
+             <a class=\"item\" href=\"#privacy\">Privacy and security</a>\
+             <a class=\"item\" href=\"#passwords\">Passwords</a>\
+             <a class=\"item\" href=\"#sites\">Site settings</a>\
+             <a class=\"item\" href=\"#javascript\">JavaScript</a>\
+             <a class=\"item\" href=\"#performance\">Performance</a>\
+             <span class=\"sep\"></span>\
+             <a class=\"item\" href=\"#import\">Import</a>\
+             <a class=\"item\" href=\"#about\">About Lumen</a>\
+             <span class=\"sep\"></span>\
+             <a class=\"item\" href=\"about:bookmarks\">Bookmarks</a></nav>\
+             <div class=\"panes\">",
+        );
+        if let Some(notice) = notice {
+            let _ = write!(html, "<p class=\"note\">{}</p>", esc(&notice));
+        }
+        self.appearance_section(&mut html, &s, rev, theme);
+        startup_section(&mut html, &s, rev);
+        search_section(&mut html, &s, rev);
+        privacy_section(&mut html, &s, rev);
+        self.passwords_section(&mut html);
+        self.sites_section(&mut html);
+        self.javascript_section(&mut html, &s, rev);
+        performance_section(&mut html, &s, rev);
+        self.import_section(&mut html);
+        self.about_section(&mut html);
+        html.push_str("</div></div>");
+        html
+    }
+
+    fn appearance_section(&self, html: &mut String, s: &Settings, rev: u64, theme: &Theme) {
+        html.push_str(
+            "<section id=\"appearance\"><h2>Appearance</h2>\
+             <p class=\"label\">Theme</p><div class=\"themes\">",
+        );
+        for id in ThemeId::ALL {
+            // Preview: strip color behind the active-tab color and accent.
+            // `System` shows the palette it currently resolves to.
+            let p = crate::theme::resolve(id, theme.scheme);
+            let _ = write!(
+                html,
+                "<a class=\"theme{}\" href=\"about:settings?theme={}\">\
+                 <span class=\"swatch\" style=\"background:{}\">\
+                 <span class=\"swatch-tab\" style=\"background:{}\"></span>\
+                 <span class=\"swatch-bar\" style=\"background:{}\"></span></span>\
+                 <span class=\"theme-name\">{}</span></a>",
+                if id == s.theme { " on" } else { "" },
+                id.as_str(),
+                css(p.frame),
+                css(p.tab_active),
+                css(p.accent),
+                esc(id.label())
+            );
+        }
+        html.push_str("</div>");
+        form_start(html, "appearance", rev);
+        let mut zooms: Vec<u16> = ZOOM_LEVELS.to_vec();
+        if !zooms.contains(&s.page_zoom) {
+            zooms.push(s.page_zoom);
+            zooms.sort_unstable();
+        }
+        let options: Vec<(String, String)> = zooms
+            .iter()
+            .map(|z| (z.to_string(), format!("{z} %")))
+            .collect();
+        html.push_str("<p class=\"row\"><label>Page zoom ");
+        select(html, "page_zoom", &options, &s.page_zoom.to_string());
+        html.push_str("</label></p>");
+        checkbox(
+            html,
+            "show_bookmarks_bar",
+            s.show_bookmarks_bar,
+            "Show bookmarks bar",
+            "Bookmarks from another browser's bookmarks bar, else the first saved ones.",
+        );
+        form_end(html);
+    }
+
+    /// "Passwords": saved sign-ins per site (password hidden) with a
+    /// "Remove" link each, and the sites never offered saving; actions go
+    /// through the settings bridge (`action=password-remove`,
+    /// `action=never-remove`).
+    fn passwords_section(&self, html: &mut String) {
+        html.push_str(
+            "<section id=\"passwords\"><h2>Passwords</h2>\
+             <p class=\"muted\">Lumen offers to save passwords you sign in with and fills them \
+             in when you come back. They are encrypted for your Windows account.</p>",
+        );
+        let store = self.passwords();
+        let saved = store.as_ref().map(|s| s.all()).unwrap_or_default();
+        if saved.is_empty() {
+            html.push_str("<p class=\"muted\">No saved passwords.</p>");
+        }
+        for c in &saved {
+            let user = if c.username.is_empty() {
+                "(no username)"
+            } else {
+                c.username.as_str()
+            };
+            let _ = write!(
+                html,
+                "<p class=\"row\"><span class=\"label\">{}</span> {} \
+                 <span class=\"muted\">{}</span> \
+                 <a href=\"about:settings?action=password-remove&amp;origin={}&amp;username={}\">Remove</a></p>",
+                esc(&c.origin),
+                esc(user),
+                crate::autofill::DOTS,
+                esc(&query_component(&c.origin)),
+                esc(&query_component(&c.username))
+            );
+        }
+        let never = store.as_ref().map(|s| s.never_sites()).unwrap_or_default();
+        if !never.is_empty() {
+            html.push_str("<p class=\"label\">Never saved</p>");
+            for origin in &never {
+                let _ = write!(
+                    html,
+                    "<p class=\"row\">{} <a href=\"about:settings?action=never-remove&amp;origin={}\">Remove</a></p>",
+                    esc(origin),
+                    esc(&query_component(origin))
+                );
+            }
+        }
+        html.push_str("</section>");
+    }
+
+    /// "Site settings": every origin with a decision, one form each (a
+    /// select per permission, Chrome's "Ask (default)/Allow/Block") and a
+    /// "Reset permissions" link; actions go through the settings bridge
+    /// (`action=site`, `action=site-reset`).
+    fn sites_section(&self, html: &mut String) {
+        use lumen_common::permissions::{PermissionName, Setting};
+        html.push_str(
+            "<section id=\"sites\"><h2>Site settings</h2>\
+             <p class=\"muted\">Location, notifications, camera, microphone and clipboard \
+             decisions you made when sites asked.</p>",
+        );
+        let rows = self.permissions().map(|p| p.sites()).unwrap_or_default();
+        if rows.is_empty() {
+            html.push_str("<p class=\"muted\">No site has asked for a permission yet.</p>");
+        }
+        let options: Vec<(String, String)> = [
+            ("ask", "Ask (default)"),
+            ("allow", "Allow"),
+            ("block", "Block"),
+        ]
+        .iter()
+        .map(|&(v, l)| (v.to_owned(), l.to_owned()))
+        .collect();
+        for row in rows {
+            let _ = write!(
+                html,
+                "<form method=\"get\" action=\"about:settings\" class=\"site\">\
+                 <input type=\"hidden\" name=\"action\" value=\"site\">\
+                 <input type=\"hidden\" name=\"origin\" value=\"{0}\">\
+                 <p class=\"label\">{0}</p>",
+                esc(&row.origin)
+            );
+            let mut automatic = Vec::new();
+            for name in PermissionName::ALL {
+                if name == PermissionName::PersistentStorage {
+                    continue;
+                }
+                let current = row.permissions.iter().find(|p| p.0 == name).map_or(
+                    Setting::Ask,
+                    |&(_, s, auto)| {
+                        if auto {
+                            automatic.push(name.label());
+                            Setting::Ask
+                        } else {
+                            s
+                        }
+                    },
+                );
+                let _ = write!(html, "<p class=\"row\"><label>{} ", esc(name.label()));
+                select(html, name.as_str(), &options, current.as_str());
+                html.push_str("</label></p>");
+            }
+            if !automatic.is_empty() {
+                let _ = write!(
+                    html,
+                    "<p class=\"muted small\">Blocked automatically after repeated dismissals: {}</p>",
+                    esc(&automatic.join(", "))
+                );
+            }
+            let _ = write!(
+                html,
+                "<p class=\"row\"><button type=\"submit\">Save</button> \
+                 <a href=\"about:settings?action=site-reset&amp;origin={}\">Reset permissions</a></p></form>",
+                esc(&query_component(&row.origin))
+            );
+        }
+        html.push_str("</section>");
+    }
+
+    fn javascript_section(&self, html: &mut String, s: &Settings, rev: u64) {
+        html.push_str("<section id=\"javascript\"><h2>JavaScript</h2>");
+        if self.script_unavailable.load(Ordering::Relaxed) {
+            html.push_str(
+                "<p class=\"warn\">Lumen was started with --disable-javascript; \
+                 JavaScript stays off until it is started without it.</p>",
+            );
+        }
+        form_start(html, "javascript", rev);
+        checkbox(
+            html,
+            "javascript",
+            s.javascript,
+            "Sites can use JavaScript",
+            "Applies to pages loaded from now on; open pages keep their mode until reloaded.",
+        );
+        form_end(html);
+    }
+
+    fn import_section(&self, html: &mut String) {
         let status = self.status().clone();
-        let mut html = String::from(
-            "<h1>Settings</h1>\
-             <nav><a href=\"about:bookmarks\">Bookmarks</a></nav>\
-             <h2>Import browser data</h2>\
+        html.push_str(
+            "<section id=\"import\"><h2>Import browser data</h2>\
              <p class=\"muted\">Copies bookmarks, history and cookies out of another browser installed \
              on this computer. Nothing in that browser is changed.</p>",
         );
         if status.running {
             html.push_str("<p class=\"note\">Import running…</p>");
         } else if !status.summary.is_empty() {
-            html.push_str(&format!("<p class=\"note\">{}</p>", esc(&status.summary)));
+            let _ = write!(html, "<p class=\"note\">{}</p>", esc(&status.summary));
         }
-        for note in &status.notes {
-            html.push_str(&format!("<p class=\"warn\">{}</p>", esc(note)));
-        }
-        for error in &status.errors {
-            html.push_str(&format!("<p class=\"warn\">{}</p>", esc(error)));
+        for note in status.notes.iter().chain(&status.errors) {
+            let _ = write!(html, "<p class=\"warn\">{}</p>", esc(note));
         }
 
         let profiles = lumen_import::detect();
@@ -230,16 +842,13 @@ impl Pages {
         }
         html.push_str("<table>");
         for browser in lumen_import::source::BROWSERS {
-            let own: Vec<&Profile> = profiles.iter().filter(|p| p.browser.id == browser.id).collect();
-            if own.is_empty() {
-                continue;
-            }
-            for profile in own {
-                html.push_str(&format!(
+            for profile in profiles.iter().filter(|p| p.browser.id == browser.id) {
+                let _ = write!(
+                    html,
                     "<tr><td class=\"name\">{}<br><span class=\"muted\">{}</span></td><td>",
                     esc(browser.name),
                     esc(&profile.label)
-                ));
+                );
                 html.push_str(&link("Import all", profile, None));
                 for kind in [Kind::Bookmarks, Kind::History, Kind::Cookies] {
                     html.push_str(&link(
@@ -251,8 +860,66 @@ impl Pages {
                 html.push_str("</td></tr>");
             }
         }
-        html.push_str("</table>");
-        html
+        html.push_str("</table></section>");
+    }
+
+    fn about_section(&self, html: &mut String) {
+        let _ = write!(
+            html,
+            "<section id=\"about\"><h2>About Lumen</h2>\
+             <p>Lumen {}, a low-memory browser.</p><p>Browser process memory (private): <b>{}</b></p>",
+            esc(env!("CARGO_PKG_VERSION")),
+            crate::sys::process_private_bytes().map_or_else(|| "unknown".to_owned(), mb)
+        );
+        let rows = lock(&self.memory).clone();
+        if rows.is_empty() {
+            html.push_str(
+                "<p class=\"muted\">Per-tab figures appear after the tabs report them: \
+                 use Refresh.</p>",
+            );
+        } else {
+            html.push_str(
+                "<table><tr><th>Tab</th><th>Total</th><th>DOM</th><th>Style</th><th>Layout</th>\
+                 <th>Display</th><th>Images</th><th>Script</th></tr>",
+            );
+            for row in &rows {
+                let _ = write!(
+                    html,
+                    "<tr><td class=\"name\">{}<br><span class=\"muted small\">{}</span></td>",
+                    esc(&row.title),
+                    esc(&row.url)
+                );
+                match (row.live, row.memory) {
+                    (false, _) => {
+                        html.push_str("<td colspan=\"7\" class=\"muted\">discarded (0 MB)</td>")
+                    }
+                    (true, None) => {
+                        html.push_str("<td colspan=\"7\" class=\"muted\">not measured yet</td>")
+                    }
+                    (true, Some(m)) => {
+                        for bytes in [
+                            m.total(),
+                            m.dom,
+                            m.style,
+                            m.layout,
+                            m.display,
+                            m.images,
+                            m.script,
+                        ] {
+                            let _ = write!(html, "<td class=\"num\">{}</td>", mb(bytes));
+                        }
+                    }
+                }
+                html.push_str("</tr>");
+            }
+            html.push_str("</table>");
+        }
+        html.push_str(
+            "<p><a class=\"btn\" href=\"about:settings?action=refresh\">Refresh</a> \
+             <span class=\"muted small\">Estimates from each tab's own data structures; \
+             shared caches (fonts, images in flight, HTTP cache) are counted once in the process figure.</span></p>\
+             </section>",
+        );
     }
 
     fn bookmarks_body(&self) -> String {
@@ -271,10 +938,7 @@ impl Pages {
         for bookmark in store.items() {
             if last_folder != Some(bookmark.folder.as_slice()) {
                 if !bookmark.folder.is_empty() {
-                    html.push_str(&format!(
-                        "<h2>{}</h2>",
-                        esc(&bookmark.folder.join(" / "))
-                    ));
+                    html.push_str(&format!("<h2>{}</h2>", esc(&bookmark.folder.join(" / "))));
                 }
                 last_folder = Some(bookmark.folder.as_slice());
             }
@@ -290,7 +954,9 @@ impl Pages {
 
 fn capitalized(s: &str) -> String {
     let mut chars = s.chars();
-    chars.next().map_or_else(String::new, |c| c.to_uppercase().collect::<String>() + chars.as_str())
+    chars.next().map_or_else(String::new, |c| {
+        c.to_uppercase().collect::<String>() + chars.as_str()
+    })
 }
 
 /// `about:import` link for one profile and optional kind.
@@ -307,30 +973,337 @@ fn link(text: &str, profile: &Profile, kind: Option<Kind>) -> String {
     format!("<a class=\"btn\" href=\"{href}\">{text}</a> ")
 }
 
-fn page_html(url: &Url, title: &str, body: &str) -> Response {
+/// The theme's color as CSS.
+fn css(c: Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+fn page_html(url: &Url, title: &str, body: &str, theme: &Theme) -> Response {
+    // The settings page is two columns (section menu left, panes right).
+    let main_class = if url.path() == "settings" {
+        " class=\"wide\""
+    } else {
+        ""
+    };
+    let scheme = match theme.scheme {
+        ColorScheme::Light => "light",
+        ColorScheme::Dark => "dark",
+    };
+    let (bg, text, surface, surface_text, muted, line, accent, hi, hi_text, warning) = (
+        css(theme.ntp_background),
+        css(theme.ntp_text),
+        css(theme.surface),
+        css(theme.surface_text),
+        css(theme.surface_muted),
+        css(theme.surface_line),
+        css(theme.accent),
+        css(theme.highlight),
+        css(theme.highlight_text),
+        css(theme.warning),
+    );
     let html = format!(
         "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>{title}</title>\
-         <style>body{{font-family:sans-serif;margin:24px;color:#202124;max-width:50em}}\
-         h1{{font-weight:300;font-size:2em;margin:0 0 .6em}}h2{{font-size:1.15em;margin:1.4em 0 .4em}}\
-         a{{color:#1a73e8}}nav a{{margin-right:1em}}.muted{{color:#5f6368}}.small{{font-size:.85em}}\
-         .note{{background:#e8f0fe;padding:8px 10px;border-radius:4px}}\
-         .warn{{background:#fef7e0;padding:8px 10px;border-radius:4px}}\
-         table{{border-collapse:collapse;width:100%}}td{{padding:8px 4px;border-bottom:1px solid #e0e0e0;vertical-align:top}}\
-         td.name{{width:14em}}.btn{{display:inline-block;padding:3px 9px;border:1px solid #dadce0;\
-         border-radius:14px;text-decoration:none}}</style></head>\n<body>{body}</body></html>\n"
+         <meta name=\"color-scheme\" content=\"{scheme}\">\
+         <style>body{{font-family:sans-serif;margin:0;background:{bg};color:{text}}}\
+         main{{max-width:48em;margin:0 auto;padding:24px}}\
+         main.wide{{max-width:none;margin:0;padding:0}}\
+         .settings{{display:block}}\
+         .side{{position:fixed;top:24px;left:24px;width:230px;margin:0;z-index:1}}\
+         .side h1{{font-size:1.5em;margin:0 0 16px 10px}}\
+         .side .item{{display:block;padding:7px 12px;margin:0 0 2px;border-radius:16px;\
+         color:{surface_text};text-decoration:none}}\
+         .side .item:hover,.side .item:focus{{background:{hi};color:{hi_text}}}\
+         .side .sep{{display:block;height:1px;margin:12px 10px;background:{line}}}\
+         .panes{{margin-left:280px;margin-right:24px;padding-top:24px;max-width:56em}}\
+         h1{{font-weight:300;font-size:2em;margin:0 0 .5em}}h2{{font-size:1.15em;margin:0 0 .5em;padding-top:14px}}\
+         section{{background:{surface};color:{surface_text};border:1px solid {line};border-radius:8px;\
+         padding:0 18px 10px;margin:0 0 16px}}\
+         a{{color:{accent}}}nav{{margin:0 0 16px}}nav a{{margin-right:.8em}}.muted{{color:{muted}}}\
+         .small{{font-size:.85em}}.label{{font-weight:bold;margin:8px 0 4px}}.row{{margin:8px 0}}\
+         .note{{background:{hi};color:{hi_text};padding:8px 10px;border-radius:4px}}\
+         .warn{{border-left:4px solid {warning};padding:6px 10px}}\
+         table{{border-collapse:collapse;width:100%}}\
+         td,th{{padding:6px 4px;border-bottom:1px solid {line};vertical-align:top;text-align:left}}\
+         td.name{{width:14em}}td.num{{text-align:right;white-space:nowrap}}\
+         input.wide{{width:28em}}button{{padding:4px 16px}}\
+         .btn{{display:inline-block;padding:3px 10px;margin:2px 0;border:1px solid {line};\
+         border-radius:14px;text-decoration:none}}\
+         .btn.on{{background:{hi};color:{hi_text};border-color:{accent};font-weight:bold}}\
+         .themes{{margin:4px 0 10px}}\
+         .theme{{display:inline-block;margin:0 8px 8px 0;padding:5px;border:1px solid {line};\
+         border-radius:8px;text-decoration:none;color:{surface_text};vertical-align:top}}\
+         .theme.on{{border-color:{accent};background:{hi};color:{hi_text};font-weight:bold}}\
+         .swatch{{display:block;width:92px;height:46px;border:1px solid {line};border-radius:5px}}\
+         .swatch-tab{{display:block;width:58px;height:24px;margin:6px 0 0 6px;border-radius:4px}}\
+         .swatch-bar{{display:block;height:5px;margin-top:9px;border-radius:3px}}\
+         .theme-name{{display:block;font-size:.85em;margin-top:4px}}\
+         td.time{{width:6em;white-space:nowrap;font-variant-numeric:tabular-nums}}\
+         a.x{{color:{muted};text-decoration:none;padding:0 8px}}</style></head>\n\
+         <body><main{main_class}>{body}</main></body></html>\n"
     );
+    html_response(url, html)
+}
+
+/// `bytes` as megabytes (MiB, like `MEMORY.md`).
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Opens a section form: GET to `about:settings`, hidden `section` and the
+/// settings revision it shows.
+fn form_start(html: &mut String, section: &str, rev: u64) {
+    let _ = write!(
+        html,
+        "<form method=\"get\" action=\"about:settings\">\
+         <input type=\"hidden\" name=\"section\" value=\"{section}\">\
+         <input type=\"hidden\" name=\"{REVISION_FIELD}\" value=\"{rev}\">"
+    );
+}
+
+/// The Save button, closing the form and its section.
+fn form_end(html: &mut String) {
+    html.push_str("<p class=\"row\"><button type=\"submit\">Save</button></p></form></section>");
+}
+
+fn checkbox(html: &mut String, name: &str, checked: bool, label: &str, help: &str) {
+    let _ = write!(
+        html,
+        "<p class=\"row\"><label><input type=\"checkbox\" name=\"{name}\"{}> {}</label>",
+        if checked { " checked" } else { "" },
+        esc(label)
+    );
+    if !help.is_empty() {
+        let _ = write!(html, "<br><span class=\"muted small\">{}</span>", esc(help));
+    }
+    html.push_str("</p>");
+}
+
+fn radio(html: &mut String, name: &str, value: &str, checked: bool, label: &str) {
+    let _ = write!(
+        html,
+        "<p class=\"row\"><label><input type=\"radio\" name=\"{name}\" value=\"{}\"{}> {}</label></p>",
+        esc(value),
+        if checked { " checked" } else { "" },
+        esc(label)
+    );
+}
+
+/// `s` percent-encoded for a query value (unreserved characters stay).
+fn query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn select(html: &mut String, name: &str, options: &[(String, String)], selected: &str) {
+    let _ = write!(html, "<select name=\"{name}\">");
+    for (value, label) in options {
+        let _ = write!(
+            html,
+            "<option value=\"{}\"{}>{}</option>",
+            esc(value),
+            if value == selected { " selected" } else { "" },
+            esc(label)
+        );
+    }
+    html.push_str("</select>");
+}
+
+fn startup_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str("<section id=\"startup\"><h2>On startup</h2>");
+    form_start(html, "startup", rev);
+    for v in Startup::ALL {
+        radio(html, "startup", v.as_str(), v == s.startup, v.label());
+    }
+    html.push_str(
+        "<p class=\"label\">Pages</p><p class=\"muted small\">Used with \"Open a specific page \
+         or set of pages\". Leave a field empty to remove it.</p>",
+    );
+    for page in &s.startup_pages {
+        let _ = write!(
+            html,
+            "<p><input class=\"wide\" type=\"text\" name=\"startup_page\" value=\"{}\"></p>",
+            esc(page)
+        );
+    }
+    if s.startup_pages.len() < MAX_STARTUP_PAGES {
+        html.push_str(
+            "<p><input class=\"wide\" type=\"text\" name=\"startup_page\" value=\"\" \
+             placeholder=\"Add a page, e.g. example.com\"></p>",
+        );
+    }
+    form_end(html);
+}
+
+fn search_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str(
+        "<section id=\"search\"><h2>Search engine</h2>\
+         <p class=\"muted small\">Used for searches typed in the address bar and on the New Tab page.</p>",
+    );
+    form_start(html, "search", rev);
+    for engine in SearchEngine::ALL {
+        radio(
+            html,
+            "search",
+            engine.as_str(),
+            engine == s.search,
+            engine.label(),
+        );
+    }
+    let _ = write!(
+        html,
+        "<p class=\"row\"><label>Custom search URL, %s marks the query<br>\
+         <input class=\"wide\" type=\"text\" name=\"search_custom\" value=\"{}\" \
+         placeholder=\"https://example.com/search?q=%s\"></label></p>",
+        esc(&s.search_custom)
+    );
+    form_end(html);
+}
+
+fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str("<section id=\"privacy\"><h2>Privacy and security</h2>");
+    form_start(html, "privacy", rev);
+    checkbox(
+        html,
+        "block_third_party_cookies",
+        s.block_third_party_cookies,
+        "Block third-party cookies",
+        "Requests a page makes to other sites neither send nor store cookies.",
+    );
+    checkbox(
+        html,
+        "do_not_track",
+        s.do_not_track,
+        "Send a \"Do Not Track\" request",
+        "Adds DNT: 1 to every request; sites may ignore it.",
+    );
+    checkbox(
+        html,
+        "global_privacy_control",
+        s.global_privacy_control,
+        "Send Global Privacy Control",
+        "Adds Sec-GPC: 1 to every request and tells scripts through navigator.globalPrivacyControl.",
+    );
+    checkbox(
+        html,
+        "download_pdfs",
+        s.download_pdfs,
+        "Download PDFs",
+        "PDF files are saved to your downloads instead of opening in Lumen's PDF viewer.",
+    );
+    html.push_str("<p class=\"row\"><button type=\"submit\">Save</button></p></form>");
+    html.push_str(
+        "<p class=\"label\" id=\"clear\">Clear browsing data</p>\
+         <form method=\"get\" action=\"about:settings\">\
+         <input type=\"hidden\" name=\"action\" value=\"clear\">",
+    );
+    for (value, label, checked) in [
+        (
+            "history",
+            "Browsing history (also resets visited link colors)",
+            true,
+        ),
+        (
+            "cookies",
+            "Cookies and site data (signs you out of most sites)",
+            false,
+        ),
+        ("cache", "Cached files", true),
+        ("downloads", "Download history (the files stay)", false),
+        (
+            "sites",
+            "Site settings (permissions sites were given or denied)",
+            false,
+        ),
+        ("passwords", "Passwords and other sign-in data", false),
+        ("autofill", "Autofill form data", false),
+    ] {
+        let _ = write!(
+            html,
+            "<p class=\"row\"><label><input type=\"checkbox\" name=\"what\" value=\"{value}\"{}> {}</label></p>",
+            if checked { " checked" } else { "" },
+            esc(label)
+        );
+    }
+    html.push_str(
+        "<p class=\"row\"><button type=\"submit\">Clear data</button></p></form></section>",
+    );
+}
+
+fn performance_section(html: &mut String, s: &Settings, rev: u64) {
+    html.push_str(
+        "<section id=\"performance\"><h2>Performance and memory</h2>\
+         <p class=\"muted small\">Tabs beyond the limit, and hidden tabs after the timeout, are \
+         discarded: their memory is freed and they reload when shown again.</p>",
+    );
+    form_start(html, "performance", rev);
+    let tabs: Vec<(String, String)> = (LIVE_TABS_MIN..=LIVE_TABS_MAX)
+        .map(|n| (n.to_string(), n.to_string()))
+        .collect();
+    html.push_str("<p class=\"row\"><label>Tabs kept loaded at most ");
+    select(html, "max_live_tabs", &tabs, &s.max_live_tabs.to_string());
+    html.push_str("</label></p>");
+    let mut minutes: Vec<u16> = vec![0, 1, 5, 10, 15, 30, 60, 120, 240];
+    if !minutes.contains(&s.discard_after_minutes) {
+        minutes.push(s.discard_after_minutes);
+        minutes.sort_unstable();
+    }
+    let minutes: Vec<(String, String)> = minutes
+        .into_iter()
+        .map(|m| {
+            let label = match m {
+                0 => "never".to_owned(),
+                1 => "after 1 minute".to_owned(),
+                m => format!("after {m} minutes"),
+            };
+            (m.to_string(), label)
+        })
+        .collect();
+    html.push_str("<p class=\"row\"><label>Discard hidden tabs ");
+    select(
+        html,
+        "discard_after_minutes",
+        &minutes,
+        &s.discard_after_minutes.to_string(),
+    );
+    html.push_str("</label></p>");
+    checkbox(
+        html,
+        "throttle_background",
+        s.throttle_background,
+        "Throttle background tabs",
+        "Timers of hidden tabs run at most once a second.",
+    );
+    form_end(html);
+}
+
+/// A `200 text/html` response with `html` as its body.
+fn html_response(url: &Url, html: String) -> Response {
     Response {
         url: url.clone(),
         status: 200,
         headers: vec![
-            ("Content-Type".to_owned(), "text/html; charset=utf-8".to_owned()),
+            (
+                "Content-Type".to_owned(),
+                "text/html; charset=utf-8".to_owned(),
+            ),
             ("Content-Length".to_owned(), html.len().to_string()),
         ],
         body: html.into_bytes(),
     }
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -345,7 +1318,7 @@ fn esc(s: &str) -> String {
 }
 
 /// Percent-encode everything outside the unreserved set.
-fn pct_encode(s: &str) -> String {
+pub(crate) fn pct_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -403,16 +1376,13 @@ pub struct Applied {
 /// Run one import to completion (called on a helper thread).
 pub fn run_import(request: &ImportRequest) -> Applied {
     let report = lumen_import::import(&request.browser, &request.profile, &request.kinds);
-    Applied {
-        report,
-        added: 0,
-    }
+    Applied { report, added: 0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
     }
@@ -450,6 +1420,38 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_toggle_adds_to_the_bar_then_removes() {
+        let dir = std::env::temp_dir().join(format!("lumen-bm-test-{}", std::process::id()));
+        let path = dir.join("bookmarks.tsv");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Bookmarks::load(Some(path.clone()));
+        assert!(store.toggle("https://a.test/", "A page"));
+        assert!(store.contains("https://a.test/"));
+        assert_eq!(store.items()[0].folder, [BAR_FOLDER]);
+        assert!(store.toggle("https://b.test/", " "));
+        assert_eq!(
+            store.items()[1].title,
+            "https://b.test/",
+            "untitled: the URL"
+        );
+        // Persisted: a fresh load sees both.
+        assert_eq!(Bookmarks::load(Some(path.clone())).items().len(), 2);
+        assert!(!store.toggle("https://a.test/", "A page"));
+        assert!(!store.contains("https://a.test/"));
+        let pages = Pages::new(Arc::new(lumen_common::fakes::MapFetcher::new()), store);
+        assert!(pages.is_bookmarked("https://b.test/"));
+        assert!(
+            pages
+                .bar_items()
+                .iter()
+                .any(|b| b.url.as_str() == "https://b.test/")
+        );
+        assert!(!pages.toggle_bookmark("https://b.test/", ""));
+        assert!(Bookmarks::load(Some(path)).items().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bookmarks_dedupe_by_url() {
         let dir = std::env::temp_dir().join(format!("lumen-bm-{}", std::process::id()));
         let path = dir.join("b.tsv");
@@ -483,12 +1485,16 @@ mod tests {
         assert!(ok);
         assert_eq!(added, 1);
 
-        let settings = pages.fetch(&Request::get(u(SETTINGS_URL), Destination::Document)).unwrap();
+        let settings = pages
+            .fetch(&Request::get(u(SETTINGS_URL), Destination::Document))
+            .unwrap();
         let body = String::from_utf8(settings.body).unwrap();
         assert!(body.contains("Imported 1 bookmarks"));
         assert!(body.contains("3 cookies skipped"));
 
-        let page = pages.fetch(&Request::get(u(BOOKMARKS_URL), Destination::Document)).unwrap();
+        let page = pages
+            .fetch(&Request::get(u(BOOKMARKS_URL), Destination::Document))
+            .unwrap();
         let body = String::from_utf8(page.body).unwrap();
         assert!(body.contains("https://example.test/"));
         assert!(body.contains("<h2>Bar</h2>"));
@@ -504,5 +1510,165 @@ mod tests {
         assert!(pages.fetch(&req).is_err());
         req.destination = Destination::Document;
         assert!(pages.fetch(&req).is_ok());
+    }
+
+    fn bookmark(folder: &[&str], title: &str, url: &str) -> Bookmark {
+        Bookmark {
+            folder: folder.iter().map(|f| (*f).to_owned()).collect(),
+            title: title.into(),
+            url: url.into(),
+        }
+    }
+
+    #[test]
+    fn bar_items_prefer_the_bookmarks_bar_folder() {
+        let inner: Arc<dyn Fetcher> = Arc::new(lumen_common::fakes::MapFetcher::new());
+        let pages = Pages::new(inner, Bookmarks::default());
+        assert!(pages.bar_items().is_empty());
+        let report = Report {
+            bookmarks: vec![
+                bookmark(&["Other bookmarks"], "Other", "https://other.test/"),
+                bookmark(&["Bookmarks bar"], "Bar", "https://bar.test/"),
+                bookmark(&["Bookmarks bar", "Sub"], "Nested", "https://nested.test/"),
+                bookmark(&["toolbar"], "", "https://untitled.test/x"),
+                bookmark(&["Bookmarks bar"], "Bad", "not a url"),
+            ],
+            ..Report::default()
+        };
+        pages.apply(&report);
+        let items = pages.bar_items();
+        let got: Vec<(&str, &str)> = items
+            .iter()
+            .map(|b| (b.title.as_str(), b.url.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Bar", "https://bar.test/"),
+                ("untitled.test", "https://untitled.test/x")
+            ]
+        );
+
+        // Without a bar folder: the first saved bookmarks, at most 20.
+        let pages = Pages::new(
+            Arc::new(lumen_common::fakes::MapFetcher::new()),
+            Bookmarks::default(),
+        );
+        let report = Report {
+            bookmarks: (0..30)
+                .map(|i| bookmark(&["Menu"], &format!("B{i}"), &format!("https://b{i}.test/")))
+                .collect(),
+            ..Report::default()
+        };
+        pages.apply(&report);
+        let items = pages.bar_items();
+        assert_eq!(items.len(), MAX_BAR_ITEMS);
+        assert_eq!(items[0].title, "B0");
+    }
+
+    #[test]
+    fn internal_pages_use_the_theme() {
+        let inner: Arc<dyn Fetcher> = Arc::new(lumen_common::fakes::MapFetcher::new());
+        let pages = Pages::new(inner, Bookmarks::default());
+        let theme = crate::theme::resolve(ThemeId::Dark, ColorScheme::Light);
+        pages.set_theme(theme.clone());
+        for url in [SETTINGS_URL, BOOKMARKS_URL] {
+            let body = pages
+                .fetch(&Request::get(u(url), Destination::Document))
+                .unwrap()
+                .body;
+            let body = String::from_utf8(body).unwrap();
+            assert!(body.contains(&format!("background:{}", css(theme.ntp_background))));
+            assert!(body.contains(&format!(
+                "content=\"{}\"",
+                match theme.scheme {
+                    ColorScheme::Light => "light",
+                    ColorScheme::Dark => "dark",
+                }
+            )));
+            assert!(!body.contains("<script"));
+        }
+    }
+
+    #[test]
+    fn settings_page_shows_notice_memory_and_js_flag() {
+        let inner: Arc<dyn Fetcher> = Arc::new(lumen_common::fakes::MapFetcher::new());
+        let pages = Pages::new(inner, Bookmarks::default());
+        let fetch_url = |pages: &Pages, url: &Url| {
+            String::from_utf8(
+                pages
+                    .fetch(&Request::get(url.clone(), Destination::Document))
+                    .unwrap()
+                    .body,
+            )
+            .unwrap()
+        };
+        let fetch = |pages: &Pages| fetch_url(pages, &u(SETTINGS_URL));
+        let html = fetch(&pages);
+        assert!(html.contains("use Refresh"));
+        assert!(!html.contains("--disable-javascript"));
+        assert!(html.contains(env!("CARGO_PKG_VERSION")));
+        let cleared = pages.notice_url("Cleared cookies.".into());
+        pages.set_script_unavailable();
+        pages.set_memory(vec![
+            MemoryRow {
+                title: "Live".into(),
+                url: "https://live.test/".into(),
+                live: true,
+                memory: Some(TabMemory {
+                    dom: 1 << 20,
+                    script: 1 << 20,
+                    ..TabMemory::default()
+                }),
+            },
+            MemoryRow {
+                title: "Gone".into(),
+                url: "https://gone.test/".into(),
+                live: false,
+                memory: None,
+            },
+        ]);
+        let note = "<p class=\"note\">Cleared cookies.</p>";
+        // Other settings renders never show it.
+        assert!(!fetch(&pages).contains(note));
+        let html = fetch_url(&pages, &cleared);
+        assert!(html.contains(note));
+        assert!(html.contains("--disable-javascript"));
+        assert!(html.contains("<td class=\"num\">2.0 MB</td>"), "total");
+        assert!(html.contains("discarded"));
+    }
+
+    #[test]
+    fn notices_show_once_in_their_own_render() {
+        let inner: Arc<dyn Fetcher> = Arc::new(lumen_common::fakes::MapFetcher::new());
+        let pages = Pages::new(inner, Bookmarks::default());
+        let shows = |url: &Url, text: &str| {
+            let body = pages
+                .fetch(&Request::get(url.clone(), Destination::Document))
+                .unwrap()
+                .body;
+            String::from_utf8(body)
+                .unwrap()
+                .contains(&format!("<p class=\"note\">{text}</p>"))
+        };
+        let a = pages.notice_url("Not saved A".into());
+        let b = pages.notice_url("Not saved B".into());
+        assert_ne!(a, b);
+        assert!(a.as_str().starts_with("about:settings?notice="));
+        // Each tab's render shows only its own notice, exactly once.
+        assert!(!shows(&u(SETTINGS_URL), "Not saved A"));
+        assert!(shows(&b, "Not saved B"));
+        assert!(!shows(&b, "Not saved B"), "reload shows nothing");
+        assert!(!shows(&a, "Not saved B"));
+        assert!(!shows(&a, "Not saved A"), "consumed by the render above");
+        // Unrendered notices are bounded; the oldest go first.
+        let urls: Vec<Url> = (0..MAX_PENDING_NOTICES + 1)
+            .map(|i| pages.notice_url(format!("n{i}")))
+            .collect();
+        assert!(!shows(&urls[0], "n0"));
+        assert!(shows(
+            &urls[MAX_PENDING_NOTICES],
+            &format!("n{MAX_PENDING_NOTICES}")
+        ));
     }
 }

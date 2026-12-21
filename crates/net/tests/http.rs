@@ -6,9 +6,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use lumen_common::net::LUMEN_USER_AGENT;
 use lumen_common::net::{CacheMode, Destination, Fetcher, Method, Request};
+use lumen_common::prefs::EnginePrefs;
 use lumen_common::{Error, Url};
-use lumen_net::{BODY_LIMIT, NetFetcher, USER_AGENT};
+use lumen_net::{ACCEPT_LANGUAGE, BODY_LIMIT, NetFetcher};
 
 /// One request as seen by the test server.
 #[derive(Clone, Debug)]
@@ -206,8 +208,10 @@ fn ok_with_body_and_default_headers() {
 
     let seen = server.last("/hello");
     assert_eq!(seen.method, "GET");
-    assert_eq!(seen.header("user-agent"), Some(USER_AGENT));
+    assert_eq!(seen.header("user-agent"), Some(LUMEN_USER_AGENT));
     assert!(seen.header("accept").unwrap().starts_with("text/html"));
+    // Akamai bot walls reject requests without it (text.npr.org, microsoft.com).
+    assert_eq!(seen.header("accept-language"), Some(ACCEPT_LANGUAGE));
     let encodings = seen.header("accept-encoding").unwrap();
     assert!(
         encodings.contains("gzip") && encodings.contains("br"),
@@ -224,6 +228,10 @@ fn ok_with_body_and_default_headers() {
             .header("accept")
             .unwrap()
             .starts_with("text/css")
+    );
+    assert_eq!(
+        server.last("/s.css").header("accept-language"),
+        Some(ACCEPT_LANGUAGE)
     );
 }
 
@@ -268,29 +276,95 @@ fn redirect_loop_is_an_error() {
     assert_eq!(server.hits("/loop"), 11);
 }
 
+/// A zlib stream (`Content-Encoding: deflate`) with one stored block.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(data.len()).unwrap();
+    let mut out = vec![0x78, 0x01, 0x01];
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// A zstd frame (RFC 8878) holding one raw block: magic, a single-segment
+/// frame header with a one-byte content size, a last raw block.
+fn zstd_raw(data: &[u8]) -> Vec<u8> {
+    let len = u8::try_from(data.len()).unwrap();
+    let mut out = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, len];
+    out.extend_from_slice(&(1 | u32::from(len) << 3).to_le_bytes()[..3]);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Every coding of Chrome's `Accept-Encoding` (`gzip, deflate, br, zstd`)
+/// is decoded on HTTP/1.1: ureq decodes gzip and br, the fetcher deflate
+/// and zstd.
 #[test]
-fn gzip_and_brotli_bodies_are_decoded() {
+fn every_advertised_content_coding_is_decoded() {
     let text = b"Hello, compressed world! Hello, compressed world!";
-    let gz = gzip_stored(text);
-    let br = brotli_uncompressed(text);
-    let server = Server::start(move |req| match req.path.as_str() {
-        "/gz" => reply(
+    let bodies = [
+        ("gzip", gzip_stored(text)),
+        ("br", brotli_uncompressed(text)),
+        ("deflate", zlib_stored(text)),
+        ("zstd", zstd_raw(text)),
+    ];
+    let served = bodies.clone();
+    let server = Server::start(move |req| {
+        let (coding, body) = served
+            .iter()
+            .find(|(c, _)| req.path == format!("/{c}"))
+            .unwrap();
+        reply(
             200,
-            &[("Content-Type", "text/plain"), ("Content-Encoding", "gzip")],
-            &gz,
-        ),
-        _ => reply(
-            200,
-            &[("Content-Type", "text/plain"), ("Content-Encoding", "br")],
-            &br,
-        ),
+            &[("Content-Type", "text/plain"), ("Content-Encoding", coding)],
+            body,
+        )
     });
     let fetcher = NetFetcher::new();
-    for path in ["/gz", "/br"] {
-        let res = fetcher.fetch(&get(server.url(path))).unwrap();
-        assert_eq!(res.body, text, "{path}");
-        assert_eq!(res.header("content-encoding"), None, "{path}");
+    for (coding, _) in &bodies {
+        let res = fetcher
+            .fetch(&get(server.url(&format!("/{coding}"))))
+            .unwrap();
+        assert_eq!(res.body, text, "{coding}");
+        assert_eq!(res.header("content-encoding"), None, "{coding}");
     }
+    assert_eq!(
+        server.last("/zstd").header("accept-encoding"),
+        Some("gzip, deflate, br, zstd")
+    );
+}
+
+/// An empty or cut-off body labelled gzip keeps what decodes (Chrome); a
+/// corrupt one is still an error.
+#[test]
+fn truncated_gzip_bodies_keep_the_decoded_part() {
+    let gz = gzip_stored(b"partial body");
+    let cut = gz[..gz.len() - 8].to_vec();
+    let server = Server::start(move |req| {
+        let body: &[u8] = match req.path.as_str() {
+            "/empty" => b"",
+            "/cut" => &cut,
+            _ => b"\x1f\x8b garbage that is not deflate",
+        };
+        reply(
+            200,
+            &[("Content-Type", "text/plain"), ("Content-Encoding", "gzip")],
+            body,
+        )
+    });
+    let fetcher = NetFetcher::new();
+    assert_eq!(fetcher.fetch(&get(server.url("/empty"))).unwrap().body, b"");
+    assert_eq!(
+        fetcher.fetch(&get(server.url("/cut"))).unwrap().body,
+        b"partial body"
+    );
+    assert!(fetcher.fetch(&get(server.url("/bad"))).is_err());
 }
 
 #[test]
@@ -479,6 +553,7 @@ fn post_head_headers_and_referrer() {
         referrer: Some(server.url("/page?q=1#frag")),
         headers: vec![
             ("Accept".into(), "custom/type".into()),
+            ("Accept-Language".into(), "de".into()),
             ("X-Test".into(), "yes".into()),
         ],
         ..Request::get(server.url("/img"), Destination::Image)
@@ -491,6 +566,13 @@ fn post_head_headers_and_referrer() {
     );
     assert_eq!(seen.header("accept"), Some("custom/type"));
     assert_eq!(seen.header("x-test"), Some("yes"));
+    let languages: Vec<_> = seen
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(languages, ["de"]);
 }
 
 #[test]
@@ -597,7 +679,11 @@ fn imported_cookies_are_sent_and_persisted() {
 
     let req = Request::get(server.url("/set"), Destination::Document);
     fetcher.fetch(&req).unwrap();
-    let sent = server.last("/set").header("cookie").unwrap_or_default().to_owned();
+    let sent = server
+        .last("/set")
+        .header("cookie")
+        .unwrap_or_default()
+        .to_owned();
     assert!(sent.contains("session=abc"), "{sent}");
     assert!(sent.contains("temp=x"), "{sent}");
 
@@ -609,9 +695,77 @@ fn imported_cookies_are_sent_and_persisted() {
     // A fresh fetcher on the same file sends the persisted cookie.
     let again = NetFetcher::with_cookie_file(path.clone());
     again.fetch(&req).unwrap();
-    let sent = server.last("/set").header("cookie").unwrap_or_default().to_owned();
+    let sent = server
+        .last("/set")
+        .header("cookie")
+        .unwrap_or_default()
+        .to_owned();
     assert!(sent.contains("session=abc"), "{sent}");
     assert!(!sent.contains("temp=x"), "{sent}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn web_cookies_with_an_expiry_survive_a_restart() {
+    let server = Server::start(|s| match s.path.as_str() {
+        "/set" => reply(
+            200,
+            &[
+                ("Set-Cookie", "consent=yes; Path=/; Max-Age=3600; HttpOnly"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"ok",
+        ),
+        "/session" => reply(
+            200,
+            &[
+                ("Set-Cookie", "temp=1; Path=/"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"ok",
+        ),
+        "/delete" => reply(200, &[("Set-Cookie", "consent=; Path=/; Max-Age=0")], b"ok"),
+        _ => reply(200, &[("Content-Type", "text/plain")], b"ok"),
+    });
+    let dir = std::env::temp_dir().join(format!("lumen-web-cookies-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("cookies.tsv");
+    let _ = std::fs::remove_file(&path);
+
+    let fetcher = NetFetcher::with_cookie_file(path.clone());
+    fetcher.fetch(&get(server.url("/set"))).unwrap();
+    fetcher.fetch(&get(server.url("/session"))).unwrap();
+    fetcher.set_document_cookie(&server.url("/"), "pref=dark; Path=/; Max-Age=3600");
+    fetcher.save_cookies();
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("consent\tyes"), "{saved}");
+    assert!(saved.contains("pref\tdark"), "{saved}");
+    assert!(!saved.contains("temp"), "{saved}");
+
+    // A fresh fetcher on the same file sends the persisted web cookies.
+    let again = NetFetcher::with_cookie_file(path.clone());
+    again.fetch(&get(server.url("/check"))).unwrap();
+    let sent = server
+        .last("/check")
+        .header("cookie")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(sent, "consent=yes; pref=dark");
+
+    // A deletion removes the persisted copy (no ghost cookie after restart).
+    again.fetch(&get(server.url("/delete"))).unwrap();
+    again.save_cookies();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("consent"), "{saved}");
+    let third = NetFetcher::with_cookie_file(path.clone());
+    third.fetch(&get(server.url("/check"))).unwrap();
+    let sent = server
+        .last("/check")
+        .header("cookie")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(sent, "pref=dark");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -742,4 +896,513 @@ fn script_written_cookie_reaches_the_jar() {
     assert_eq!(fetcher.document_cookies(&url), "theme=light");
     fetcher.set_document_cookie(&url, "theme=gone; Max-Age=0");
     assert_eq!(fetcher.document_cookies(&url), "");
+}
+
+#[test]
+fn server_cookies_reach_document_cookie_unless_httponly() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/login" => {
+            let mut out =
+                b"HTTP/1.1 200 X\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n".to_vec();
+            out.extend_from_slice(b"Set-Cookie: visible=1; Path=/\r\n");
+            out.extend_from_slice(b"Set-Cookie: secret=2; Path=/; HttpOnly\r\n\r\nok");
+            out
+        }
+        _ => reply(200, &[("Content-Type", "text/plain")], b"ok"),
+    });
+    let fetcher = NetFetcher::new();
+    fetcher.fetch(&get(server.url("/login"))).unwrap();
+    let page = server.url("/page");
+    assert_eq!(fetcher.document_cookies(&page), "visible=1");
+
+    // Script cannot overwrite (or create) an HttpOnly cookie.
+    fetcher.set_document_cookie(&page, "secret=forged; Path=/");
+    fetcher.set_document_cookie(&page, "other=3; Path=/; HttpOnly");
+    // A script cookie is sent on the next request.
+    fetcher.set_document_cookie(&page, "script=4; Path=/");
+    assert_eq!(fetcher.document_cookies(&page), "script=4; visible=1");
+    fetcher.fetch(&get(server.url("/next"))).unwrap();
+    let sent = server.last("/next").header("cookie").unwrap().to_owned();
+    let mut pairs: Vec<&str> = sent.split("; ").collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, ["script=4", "secret=2", "visible=1"], "{sent}");
+}
+
+#[test]
+fn credentials_omit_sends_and_stores_no_cookies() {
+    use lumen_common::net::Credentials;
+    let server = Server::start(|req| match req.path.as_str() {
+        "/set" => reply(
+            200,
+            &[
+                ("Set-Cookie", "anon=1; Path=/"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"ok",
+        ),
+        _ => reply(200, &[("Content-Type", "text/plain")], b"ok"),
+    });
+    let fetcher = NetFetcher::new();
+    fetcher.set_document_cookie(&server.url("/"), "ambient=1; Path=/");
+    let omit = |path: &str| Request {
+        credentials: Credentials::Omit,
+        ..get(server.url(path))
+    };
+
+    fetcher.fetch(&omit("/omit")).unwrap();
+    assert_eq!(server.last("/omit").header("cookie"), None);
+    fetcher.fetch(&omit("/set")).unwrap();
+    fetcher.fetch(&omit("/omit")).unwrap();
+    assert_eq!(server.last("/omit").header("cookie"), None);
+    assert_eq!(fetcher.document_cookies(&server.url("/")), "ambient=1");
+
+    // The same requests with credentials carry the jar.
+    fetcher.fetch(&get(server.url("/with"))).unwrap();
+    assert_eq!(server.last("/with").header("cookie"), Some("ambient=1"));
+}
+
+#[test]
+fn put_delete_patch_options_reach_the_server() {
+    let server = Server::start(|req| {
+        let body = format!("{} {}", req.method, String::from_utf8_lossy(&req.body));
+        reply(200, &[("Content-Type", "text/plain")], body.as_bytes())
+    });
+    let fetcher = NetFetcher::new();
+    for (method, name, body) in [
+        (Method::Put, "PUT", Some(b"put-body".to_vec())),
+        (Method::Delete, "DELETE", None),
+        (Method::Patch, "PATCH", Some(b"patch-body".to_vec())),
+        (Method::Options, "OPTIONS", None),
+    ] {
+        let request = Request {
+            method,
+            body: body.clone(),
+            ..get(server.url("/res"))
+        };
+        let res = fetcher.fetch(&request).unwrap();
+        let seen = server.last("/res");
+        assert_eq!(seen.method, name);
+        assert_eq!(seen.body, body.clone().unwrap_or_default(), "{name}");
+        let expected = format!(
+            "{name} {}",
+            String::from_utf8_lossy(&body.unwrap_or_default())
+        );
+        assert_eq!(res.body, expected.as_bytes(), "{name}");
+    }
+}
+
+#[test]
+fn unsafe_methods_invalidate_the_cache() {
+    let server = Server::start(|_| {
+        reply(
+            200,
+            &[
+                ("Content-Type", "text/plain"),
+                ("Cache-Control", "max-age=600"),
+            ],
+            b"v",
+        )
+    });
+    let fetcher = NetFetcher::new();
+    for method in [Method::Put, Method::Delete, Method::Patch] {
+        let before = server.hits("/c");
+        fetcher.fetch(&get(server.url("/c"))).unwrap();
+        fetcher.fetch(&get(server.url("/c"))).unwrap();
+        assert!(server.hits("/c") <= before + 1, "{method:?}: cached GET");
+        let unsafe_request = Request {
+            method,
+            ..get(server.url("/c"))
+        };
+        fetcher.fetch(&unsafe_request).unwrap();
+        let after = server.hits("/c");
+        fetcher.fetch(&get(server.url("/c"))).unwrap();
+        assert_eq!(server.hits("/c"), after + 1, "{method:?}: GET after write");
+    }
+}
+
+#[test]
+fn redirect_hop_cookies_keep_their_attributes() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/login" => {
+            let mut out = b"HTTP/1.1 303 X\r\nContent-Length: 0\r\nLocation: /home\r\n".to_vec();
+            out.extend_from_slice(b"Set-Cookie: sid=1; Path=/; HttpOnly\r\n");
+            out.extend_from_slice(b"Set-Cookie: ui=2; Path=/\r\n\r\n");
+            out
+        }
+        _ => reply(200, &[("Content-Type", "text/plain")], b"home"),
+    });
+    let fetcher = NetFetcher::new();
+    let login = Request {
+        method: Method::Post,
+        body: Some(b"user=a".to_vec()),
+        headers: vec![(
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )],
+        ..get(server.url("/login"))
+    };
+    let res = fetcher.fetch(&login).unwrap();
+    assert_eq!(res.url, server.url("/home"));
+    let home = server.last("/home");
+    assert_eq!(home.method, "GET");
+    assert_eq!(home.header("content-type"), None);
+    assert!(home.header("cookie").is_some_and(|c| c.contains("sid=1")));
+    assert_eq!(fetcher.document_cookies(&server.url("/")), "ui=2");
+}
+
+#[test]
+fn post_navigation_semantics() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/see-other" => reply(303, &[("Location", "/result")], b""),
+        "/found" => reply(302, &[("Location", "/result")], b""),
+        "/temp" => reply(307, &[("Location", "/echo")], b""),
+        "/perm" => reply(308, &[("Location", "/echo")], b""),
+        "/echo" | "/cached" => reply(
+            200,
+            &[
+                ("Content-Type", "text/plain"),
+                ("Cache-Control", "max-age=3600"),
+            ],
+            format!("{} {}", req.method, String::from_utf8_lossy(&req.body)).as_bytes(),
+        ),
+        _ => reply(
+            200,
+            &[("Content-Type", "text/plain")],
+            req.method.as_bytes(),
+        ),
+    });
+    let fetcher = NetFetcher::new();
+    let body: Vec<u8> = b"a=%C3%A9&b=\xff\x00\r\n".to_vec();
+    let post = |path: &str| Request {
+        method: Method::Post,
+        body: Some(body.clone()),
+        referrer: Some(server.url("/form.html#x")),
+        headers: vec![
+            (
+                "Content-Type".into(),
+                "multipart/form-data; boundary=--X".into(),
+            ),
+            (
+                "Origin".into(),
+                server.url("/").origin().ascii_serialization(),
+            ),
+        ],
+        ..get(server.url(path))
+    };
+
+    // Body and headers arrive byte-exact.
+    fetcher.fetch(&post("/plain")).unwrap();
+    let seen = server.last("/plain");
+    assert_eq!((seen.method.as_str(), &seen.body), ("POST", &body));
+    assert_eq!(
+        seen.header("content-type"),
+        Some("multipart/form-data; boundary=--X")
+    );
+    assert_eq!(seen.header("origin"), Some(server.base.as_str()));
+    assert_eq!(
+        seen.header("referer"),
+        Some(server.url("/form.html").as_str())
+    );
+
+    // 303 and 302-after-POST become body-less GETs.
+    for path in ["/see-other", "/found"] {
+        let res = fetcher.fetch(&post(path)).unwrap();
+        assert_eq!(res.body, b"GET");
+        let seen = server.last("/result");
+        assert_eq!(seen.method, "GET");
+        assert!(seen.body.is_empty());
+        assert_eq!(seen.header("content-type"), None);
+        assert_eq!(seen.header("content-length").unwrap_or("0"), "0");
+    }
+
+    // 307/308 resend method and body.
+    for path in ["/temp", "/perm"] {
+        fetcher.fetch(&post(path)).unwrap();
+        let seen = server.last("/echo");
+        assert_eq!((seen.method.as_str(), &seen.body), ("POST", &body));
+        assert_eq!(
+            seen.header("content-type"),
+            Some("multipart/form-data; boundary=--X")
+        );
+    }
+
+    // A (cacheable-looking) POST response is never served for a later GET,
+    // and the POST invalidates the GET cached before it.
+    let hits = server.hits("/echo");
+    let res = fetcher.fetch(&get(server.url("/echo"))).unwrap();
+    assert_eq!(res.body, b"GET ");
+    assert_eq!(server.hits("/echo"), hits + 1);
+    fetcher.fetch(&get(server.url("/cached"))).unwrap();
+    fetcher.fetch(&get(server.url("/cached"))).unwrap();
+    assert_eq!(server.hits("/cached"), 1);
+    assert!(
+        fetcher
+            .fetch(&post("/cached"))
+            .unwrap()
+            .body
+            .starts_with(b"POST ")
+    );
+    assert_eq!(
+        fetcher.fetch(&get(server.url("/cached"))).unwrap().body,
+        b"GET "
+    );
+    assert_eq!(server.hits("/cached"), 3);
+
+    // Local schemes treat POST as GET.
+    let as_post = |url: &str| Request {
+        method: Method::Post,
+        body: Some(b"x=1".to_vec()),
+        headers: vec![("Content-Type".into(), "text/plain".into())],
+        ..get(Url::parse(url).unwrap())
+    };
+    assert_eq!(
+        fetcher.fetch(&as_post("data:text/plain,hi")).unwrap().body,
+        b"hi"
+    );
+    assert_eq!(fetcher.fetch(&as_post("about:blank")).unwrap().status, 200);
+    let path = std::env::temp_dir().join(format!("lumen-net-post-{}.txt", std::process::id()));
+    std::fs::write(&path, b"disk").unwrap();
+    let res = fetcher.fetch(&as_post(Url::from_file_path(&path).unwrap().as_str()));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(res.unwrap().body, b"disk");
+}
+
+/// Phase 4 (§10.8): fetchers sharing one live `EnginePrefs`.
+fn fetcher_with(prefs: lumen_common::prefs::Prefs) -> (NetFetcher, Arc<EnginePrefs>) {
+    let shared = Arc::new(EnginePrefs::new(prefs));
+    (NetFetcher::new().with_prefs(Arc::clone(&shared)), shared)
+}
+
+fn cookie_server() -> Server {
+    Server::start(|req| match req.path.as_str() {
+        "/set" => reply(
+            200,
+            &[
+                ("Set-Cookie", "first=1; Path=/"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"ok",
+        ),
+        "/set-tracker" => reply(
+            200,
+            &[
+                ("Set-Cookie", "tracker=1; Path=/"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"ok",
+        ),
+        "/hop" => reply(
+            302,
+            &[("Location", req.header("x-next").unwrap_or("/check"))],
+            b"",
+        ),
+        _ => reply(200, &[("Content-Type", "text/plain")], b"ok"),
+    })
+}
+
+#[test]
+fn third_party_cookies_are_blocked_per_request() {
+    let server = cookie_server();
+    let (fetcher, prefs) = fetcher_with(lumen_common::prefs::Prefs {
+        block_third_party_cookies: true,
+        ..Default::default()
+    });
+    let with_top = |path: &str, top: &str| Request {
+        top_level: Some(Url::parse(top).unwrap()),
+        ..Request::get(server.url(path), Destination::Image)
+    };
+    // Same site (127.0.0.1, any port): cookies are stored and sent.
+    let first_party = server.url("/page").to_string();
+    fetcher.fetch(&with_top("/set", &first_party)).unwrap();
+    fetcher.fetch(&with_top("/check", &first_party)).unwrap();
+    assert_eq!(server.last("/check").header("cookie"), Some("first=1"));
+    let other_port = first_party.replace(&server.base, "http://127.0.0.1:1");
+    fetcher.fetch(&with_top("/check", &other_port)).unwrap();
+    assert_eq!(server.last("/check").header("cookie"), Some("first=1"));
+    // Navigations (no top-level document) are first-party.
+    fetcher.fetch(&get(server.url("/check"))).unwrap();
+    assert_eq!(server.last("/check").header("cookie"), Some("first=1"));
+
+    // Third party: nothing sent, nothing stored.
+    let third = "https://news.example.com/article";
+    fetcher.fetch(&with_top("/check", third)).unwrap();
+    assert_eq!(server.last("/check").header("cookie"), None);
+    fetcher.fetch(&with_top("/set-tracker", third)).unwrap();
+    assert_eq!(server.last("/set-tracker").header("cookie"), None);
+    assert_eq!(fetcher.document_cookies(&server.url("/")), "first=1");
+    // About pages have no site: their network requests are third-party.
+    fetcher.fetch(&with_top("/check", "about:blank")).unwrap();
+    assert_eq!(server.last("/check").header("cookie"), None);
+
+    // A first-party request redirected to another site loses its cookies
+    // on that hop (localhost and 127.0.0.1 are different sites).
+    let localhost = server.url("/").as_str().replace("127.0.0.1", "localhost");
+    fetcher.set_document_cookie(&Url::parse(&localhost).unwrap(), "local=1; Path=/");
+    let hop = Request {
+        url: Url::parse(&format!("{localhost}hop")).unwrap(),
+        headers: vec![("X-Next".into(), server.url("/after-hop").to_string())],
+        ..with_top("/hop", &localhost)
+    };
+    fetcher.fetch(&hop).unwrap();
+    assert_eq!(server.last("/hop").header("cookie"), Some("local=1"));
+    assert_eq!(server.last("/after-hop").header("cookie"), None);
+
+    // The pref is read per request: switching it off sends cookies again.
+    prefs.set(lumen_common::prefs::Prefs::default());
+    fetcher.fetch(&with_top("/check", third)).unwrap();
+    assert_eq!(server.last("/check").header("cookie"), Some("first=1"));
+    fetcher.fetch(&with_top("/set-tracker", third)).unwrap();
+    let mut stored: Vec<String> = fetcher
+        .document_cookies(&server.url("/"))
+        .split("; ")
+        .map(str::to_owned)
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(stored, ["first=1", "tracker=1"]);
+}
+
+#[test]
+fn privacy_headers_follow_prefs() {
+    let server = Server::start(|_| reply(200, &[("Content-Type", "text/plain")], b"ok"));
+    let (fetcher, prefs) = fetcher_with(lumen_common::prefs::Prefs::default());
+    let check = |dnt: Option<&str>, gpc: Option<&str>| {
+        fetcher.fetch(&get(server.url("/p"))).unwrap();
+        let seen = server.last("/p");
+        assert_eq!(seen.header("dnt"), dnt);
+        assert_eq!(seen.header("sec-gpc"), gpc);
+    };
+    check(None, None);
+    prefs.set(lumen_common::prefs::Prefs {
+        do_not_track: true,
+        ..Default::default()
+    });
+    check(Some("1"), None);
+    prefs.set(lumen_common::prefs::Prefs {
+        global_privacy_control: true,
+        ..Default::default()
+    });
+    check(None, Some("1"));
+    prefs.set(lumen_common::prefs::Prefs {
+        do_not_track: true,
+        global_privacy_control: true,
+        ..Default::default()
+    });
+    check(Some("1"), Some("1"));
+    // A fetcher without `with_prefs` sends neither.
+    NetFetcher::new().fetch(&get(server.url("/p"))).unwrap();
+    assert_eq!(server.last("/p").header("dnt"), None);
+    assert_eq!(server.last("/p").header("sec-gpc"), None);
+}
+
+#[test]
+fn redirects_to_local_schemes_are_refused() {
+    let server = cookie_server();
+    let fetcher = NetFetcher::new();
+    let file = Url::from_file_path(std::env::temp_dir())
+        .unwrap()
+        .to_string();
+    for target in [
+        "about:settings?theme=dark",
+        "about:blank",
+        &file,
+        "data:text/html,hi",
+        "javascript:alert(1)",
+    ] {
+        let request = Request {
+            headers: vec![("X-Next".into(), target.into())],
+            ..get(server.url("/hop"))
+        };
+        match fetcher.fetch(&request) {
+            Err(Error::Network(message)) => assert!(message.contains("refused"), "{message}"),
+            other => panic!("{target}: {other:?}"),
+        }
+    }
+    // http(s) redirects still work.
+    let request = Request {
+        headers: vec![("X-Next".into(), "/check".into())],
+        ..get(server.url("/hop"))
+    };
+    assert_eq!(fetcher.fetch(&request).unwrap().url, server.url("/check"));
+}
+
+#[test]
+fn clear_cache_and_cookies() {
+    use lumen_net::CookieIn;
+    let server = Server::start(|req| match req.path.as_str() {
+        "/set" => reply(
+            200,
+            &[
+                ("Set-Cookie", "live=1; Path=/"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"ok",
+        ),
+        _ => reply(
+            200,
+            &[
+                ("Cache-Control", "max-age=600"),
+                ("Content-Type", "text/plain"),
+            ],
+            b"cached body",
+        ),
+    });
+    let dir = std::env::temp_dir().join(format!("lumen-clear-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("cookies.tsv");
+    let _ = std::fs::remove_file(&path);
+    let fetcher = NetFetcher::with_cookie_file(path.clone());
+
+    // Cache.
+    assert_eq!(fetcher.cache_bytes(), 0);
+    fetcher.fetch(&get(server.url("/res"))).unwrap();
+    fetcher.fetch(&get(server.url("/res"))).unwrap();
+    assert_eq!(server.hits("/res"), 1);
+    assert!(fetcher.cache_bytes() > 0);
+    fetcher.clear_cache();
+    assert_eq!(fetcher.cache_bytes(), 0);
+    fetcher.fetch(&get(server.url("/res"))).unwrap();
+    assert_eq!(server.hits("/res"), 2);
+
+    // Cookies: server-set, script-set and imported (persisted) ones.
+    fetcher.fetch(&get(server.url("/set"))).unwrap();
+    fetcher.set_document_cookie(&server.url("/"), "script=1; Path=/");
+    let imported = fetcher.import_cookies(&[CookieIn {
+        domain: "127.0.0.1".into(),
+        domain_suffixed: false,
+        path: "/".into(),
+        name: "kept".into(),
+        value: "v".into(),
+        expires: Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600,
+        ),
+        secure: false,
+        http_only: false,
+    }]);
+    assert_eq!(imported, 1);
+    fetcher.save_cookies();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("kept\tv"));
+    fetcher.fetch(&get(server.url("/before-clear"))).unwrap();
+    let sent = server
+        .last("/before-clear")
+        .header("cookie")
+        .unwrap()
+        .to_owned();
+    let mut pairs: Vec<&str> = sent.split("; ").collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, ["kept=v", "live=1", "script=1"], "{sent}");
+
+    fetcher.clear_cookies();
+    assert_eq!(fetcher.document_cookies(&server.url("/")), "");
+    // (A path not cached yet: the responses here are cacheable.)
+    fetcher.fetch(&get(server.url("/after-clear"))).unwrap();
+    assert_eq!(server.last("/after-clear").header("cookie"), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    // Nothing comes back from the file either.
+    let reopened = NetFetcher::with_cookie_file(path.clone());
+    assert_eq!(reopened.document_cookies(&server.url("/")), "");
+    let _ = std::fs::remove_dir_all(&dir);
 }

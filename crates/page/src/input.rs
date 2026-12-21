@@ -1,36 +1,78 @@
-//! Pointer input: link hover, cursor and link activation.
+//! User input → trusted DOM events and their default actions (PLAN.md §8.2
+//! "Events"): hover/active designations from hit tests, mouse events with
+//! enter/leave, clicks (≤ 500 ms double clicks), link activation, focus on
+//! mousedown, Tab navigation, Enter on links, `KeyUnhandled` for keys the
+//! page does not consume, plus the link status bubble and cursor.
+
+use std::time::{Duration, Instant};
 
 use lumen_common::Url;
-use lumen_common::dom::{Document, NodeId};
-use lumen_common::geom::Point;
-use lumen_common::msg::{Disposition, EngineEvent, InputEvent, Modifiers, MouseButton};
-use lumen_common::style::Cursor;
+use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::geom::{Point, Size};
+use lumen_common::msg::{
+    ContextMenuRequest, Disposition, DownloadRequest, EngineEvent, InputEvent, Key, KeyEvent,
+    Modifiers, MouseButton, NamedKey,
+};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
+use lumen_common::style::{Cursor, Overflow, StyleMap, Visibility};
 
-use crate::engine::{Content, Engine, Page};
+use crate::engine::Engine;
 
-/// Pointer state of a tab, used to emit events only on change.
+/// Longest gap between two clicks of a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+/// Pointer and click state of a tab, used to emit events only on change.
 #[derive(Debug)]
-pub(crate) struct Hover {
+pub(crate) struct Pointer {
     /// Last reported `LinkHovered` target.
     pub link: Option<Url>,
     /// Last reported cursor.
     pub cursor: Cursor,
-    /// Link and button of the last `MouseDown` on a link.
-    pub pressed: Option<(Url, MouseButton)>,
+    /// Element under the pointer (mouseover/out, `:hover`).
+    pub over: Option<NodeId>,
+    /// Last pointer position (document coordinates).
+    pub pos: Point,
+    /// The document scroll offset `pos` was taken at.
+    pub pos_scroll: Point,
+    /// The pointer is over the page (a move arrived since the last leave).
+    pub inside: bool,
+    /// DOM `buttons` mask.
+    pub buttons: u16,
+    /// Element and button of the last `MouseDown`.
+    pub down: Option<(NodeId, MouseButton)>,
+    /// Click count of the current press (`detail`).
+    pub count: u32,
+    /// Target, button and time of the last press (double-click detection).
+    pub last_press: Option<(NodeId, MouseButton, Instant)>,
+    /// A primary press on a draggable element: the source and where.
+    pub drag_press: Option<(NodeId, Point)>,
+    /// The HTML drag in progress.
+    pub drag: Option<crate::dnd::DragSession>,
 }
 
-impl Default for Hover {
-    fn default() -> Hover {
-        Hover {
+impl Default for Pointer {
+    fn default() -> Pointer {
+        Pointer {
             link: None,
             cursor: Cursor::Default,
-            pressed: None,
+            over: None,
+            pos: Point::ZERO,
+            pos_scroll: Point::ZERO,
+            inside: false,
+            buttons: 0,
+            down: None,
+            count: 0,
+            last_press: None,
+            drag_press: None,
+            drag: None,
         }
     }
 }
 
 /// What is under the pointer.
-struct Target {
+pub(crate) struct Hit {
+    /// The element (text designates its parent).
+    pub(crate) element: Option<NodeId>,
     link: Option<Link>,
     cursor: Cursor,
 }
@@ -41,109 +83,1098 @@ struct Link {
     blank: bool,
 }
 
+fn button_bit(button: MouseButton) -> u16 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 4,
+        MouseButton::Back => 8,
+        MouseButton::Forward => 16,
+    }
+}
+
 impl Engine {
     pub(crate) fn input(&mut self, event: InputEvent) {
+        if self.route_to_frame(&event) {
+            return;
+        }
+        if matches!(event, InputEvent::MouseDown { .. }) {
+            self.focus_frame = None;
+        }
+        if matches!(event, InputEvent::MouseDown { .. } | InputEvent::KeyDown(_)) {
+            self.autofill_gesture();
+        }
         match event {
-            InputEvent::MouseMove { pos } => {
-                let target = self.target_at(pos);
-                self.set_hover(target.link.map(|l| l.url), target.cursor);
-            }
+            InputEvent::MouseMove { pos } => self.mouse_move(pos),
             InputEvent::MouseLeave => {
-                self.hover.pressed = None;
-                self.set_hover(None, Cursor::Default);
+                self.pointer.down = None;
+                self.pointer.inside = false;
+                self.update_hover(None, Modifiers::default());
+                self.set_link_hover(None, Cursor::Default);
             }
-            InputEvent::MouseDown { pos, button, .. } => {
-                let target = self.target_at(pos);
-                self.hover.pressed = match button {
-                    MouseButton::Left | MouseButton::Middle => {
-                        target.link.as_ref().map(|l| (l.url.clone(), button))
-                    }
-                    _ => None,
-                };
-                self.set_hover(target.link.map(|l| l.url), target.cursor);
-            }
+            InputEvent::MouseDown {
+                pos,
+                button,
+                modifiers,
+            } => self.mouse_down(pos, button, modifiers),
             InputEvent::MouseUp {
                 pos,
                 button,
                 modifiers,
-            } => {
-                let pressed = self.hover.pressed.take();
-                let target = self.target_at(pos);
-                if let (Some((url, pressed_button)), Some(link)) = (pressed, &target.link)
-                    && pressed_button == button
-                    && link.url == url
-                    && url.scheme() != "javascript"
-                {
-                    let disposition = disposition(button, modifiers, link.blank);
-                    self.emit(EngineEvent::OpenUrl { url, disposition });
+            } => self.mouse_up(pos, button, modifiers),
+            InputEvent::KeyDown(key) => self.key_down(key),
+            InputEvent::KeyUp(key) => {
+                self.text_suppressed = false;
+                if let Some(target) = self.key_target() {
+                    self.dispatch(target, key_event("keyup", key));
                 }
-                self.set_hover(target.link.map(|l| l.url), target.cursor);
             }
-            // Nothing on the page consumes keys yet: the shell keeps its defaults.
-            InputEvent::KeyDown(key) => self.emit(EngineEvent::KeyUnhandled(key)),
-            InputEvent::KeyUp(_) | InputEvent::Text(_) => {}
+            InputEvent::Text(ch) => self.text_input(ch),
+            InputEvent::Composition { text, cursor } => self.ime_composition(&text, cursor),
+            InputEvent::CompositionEnd { committed } => self.ime_commit(&committed),
+            InputEvent::Wheel { pos, dx, dy } => self.wheel(pos, dx, dy),
         }
     }
 
+    /// Wheel over the page: the innermost scroll container under the
+    /// pointer that can scroll in the direction consumes first, then its
+    /// ancestors and finally the document (overscroll chaining).
+    fn wheel(&mut self, pos: Point, dx: f32, dy: f32) {
+        self.pointer.pos = pos;
+        self.pointer.inside = true;
+        self.pointer.pos_scroll = self.scroll;
+        let hit = self.state().and_then(|s| {
+            let mut st = s.borrow_mut();
+            st.update_style();
+            st.flush_layout();
+            st.layout.hit_test_at(pos, self.scroll)
+        });
+        let (mut rx, mut ry) = (dx, dy);
+        // A canceled `wheel` event suppresses the scroll (listeners on the
+        // window, document and body are passive by default, as in Chrome).
+        if let Some(element) = hit.and_then(|node| {
+            let state = self.state()?;
+            let st = state.borrow();
+            event_path(&st.doc, node).find(|&n| st.doc.node(n).is_element())
+        }) {
+            let detail = EventDetail::Wheel {
+                mouse: MouseDetail {
+                    pos: self.pointer.pos,
+                    ..self.mouse(MouseButton::Left, Modifiers::default(), None)
+                },
+                dx,
+                dy,
+            };
+            let prevented = self.dispatch(
+                EventTarget::Node(element),
+                DomEvent {
+                    event_type: "wheel",
+                    bubbles: true,
+                    cancelable: true,
+                    detail,
+                },
+            );
+            if prevented {
+                return;
+            }
+        }
+        if let Some(node) = hit
+            && let Some(state) = self.state()
+        {
+            let (ux, uy) = state.borrow_mut().scroll_chain(node, rx, ry);
+            rx = ux;
+            ry = uy;
+        }
+        if rx != 0.0 || ry != 0.0 {
+            self.scroll_document_by(rx, ry);
+        }
+    }
+
+    /// Move the document viewport scroll by `(dx, dy)`, clamped to the
+    /// scrollable size; emits `ScrollTo` (and the window `scroll` event).
+    pub(crate) fn scroll_document_by(&mut self, mut dx: f32, mut dy: f32) {
+        // `overflow: hidden|clip` on the viewport (the root's, else the
+        // propagated body's) blocks user scrolling of that axis.
+        if let Some((ox, oy)) = self.state().map(|s| s.borrow().viewport_overflow()) {
+            let blocked = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Clip);
+            if blocked(ox) {
+                dx = 0.0;
+            }
+            if blocked(oy) {
+                dy = 0.0;
+            }
+        }
+        let max = self
+            .state()
+            .map_or(Size::ZERO, |s| s.borrow().layout.document_size);
+        let x = (self.scroll.x + dx).clamp(0.0, (max.width - self.viewport.width).max(0.0));
+        let y = (self.scroll.y + dy).clamp(0.0, (max.height - self.viewport.height).max(0.0));
+        let p = Point::new(x, y);
+        if self.move_document_scroll(p) {
+            self.emit(EngineEvent::ScrollTo(p));
+        }
+    }
+
+    /// The scroll container keyboard scrolling targets: the last pressed
+    /// scroll container, else the focused element's nearest scroll-container
+    /// ancestor.
+    fn scroll_key_target(&mut self) -> Option<NodeId> {
+        let state = self.state()?;
+        let mut st = state.borrow_mut();
+        st.update_style();
+        st.flush_layout();
+        if let Some(n) = st.scroll_focus
+            && st.doc.is_connected(n)
+            && st.layout.scroll_overflow.contains_key(&n)
+        {
+            return Some(n);
+        }
+        let focused = st.doc.focused()?;
+        event_path(&st.doc, focused)
+            .filter(|&n| st.doc.node(n).is_element())
+            .find(|&n| st.layout.scroll_overflow.contains_key(&n))
+    }
+
+    /// Default scrolling for an unconsumed key: arrows/Page/Space scroll the
+    /// focused scroll container (chaining outward, then the document);
+    /// Home/End go to its start/end. Returns whether the key was handled.
+    fn scroll_key(&mut self, key: KeyEvent) -> bool {
+        let m = key.modifiers;
+        if m.alt || m.meta || m.ctrl {
+            return false;
+        }
+        let scrolls = matches!(
+            key.key,
+            Key::Named(
+                NamedKey::ArrowDown
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowRight
+                    | NamedKey::ArrowLeft
+                    | NamedKey::PageDown
+                    | NamedKey::PageUp
+                    | NamedKey::Home
+                    | NamedKey::End
+            ) | Key::Character(' ')
+        );
+        if !scrolls {
+            return false;
+        }
+        // Without a scroll container to target the shell scrolls the
+        // document.
+        let Some(target) = self.scroll_key_target() else {
+            return false;
+        };
+        // Chromium's `ScrollableArea::PageStep`: 87.5 % of the scroller's
+        // visible height, truncated to whole pixels.
+        let visible = self
+            .state()
+            .and_then(|state| {
+                let st = state.borrow();
+                st.layout
+                    .scroll_extent(target)
+                    .map(|(_, client)| client.height)
+            })
+            .unwrap_or(self.viewport.height);
+        let page = (visible * 0.875).floor();
+        const ARROW: f32 = 40.0;
+        let step = match key.key {
+            Key::Named(NamedKey::ArrowDown) => Some((0.0, ARROW)),
+            Key::Named(NamedKey::ArrowUp) => Some((0.0, -ARROW)),
+            Key::Named(NamedKey::ArrowRight) => Some((ARROW, 0.0)),
+            Key::Named(NamedKey::ArrowLeft) => Some((-ARROW, 0.0)),
+            Key::Named(NamedKey::PageDown) => Some((0.0, page)),
+            Key::Named(NamedKey::PageUp) => Some((0.0, -page)),
+            Key::Character(' ') => Some((0.0, if m.shift { -page } else { page })),
+            _ => None,
+        };
+        if let Some((dx, dy)) = step {
+            let (rx, ry) = match self.state() {
+                Some(state) => state.borrow_mut().scroll_chain(target, dx, dy),
+                None => (dx, dy),
+            };
+            if rx != 0.0 || ry != 0.0 {
+                // The container is at its end: the rest chains to the document.
+                self.scroll_document_by(rx, ry);
+            }
+            return true;
+        }
+        let far = if matches!(key.key, Key::Named(NamedKey::End)) {
+            1e9
+        } else {
+            -1e9
+        };
+        // Home/End never chain into the document.
+        let _ = self
+            .state()
+            .map(|state| state.borrow_mut().scroll_chain(target, 0.0, far));
+        true
+    }
+
+    /// Forget pointer state (new document) and clear the status bubble.
+    pub(crate) fn reset_pointer(&mut self) {
+        let (link, cursor) = (self.pointer.link.take(), self.pointer.cursor);
+        self.pointer = Pointer {
+            link,
+            cursor,
+            ..Pointer::default()
+        };
+        self.set_link_hover(None, Cursor::Default);
+    }
+
+    fn mouse(
+        &self,
+        button: MouseButton,
+        modifiers: Modifiers,
+        related: Option<NodeId>,
+    ) -> MouseDetail {
+        MouseDetail {
+            pos: self.pointer.pos,
+            button,
+            buttons: self.pointer.buttons,
+            modifiers,
+            related,
+            click_count: 0,
+        }
+    }
+
+    /// Detail of `mousedown`/`mouseup`/`click`: carries the click count.
+    fn press(&self, button: MouseButton, modifiers: Modifiers) -> MouseDetail {
+        MouseDetail {
+            click_count: self.pointer.count,
+            ..self.mouse(button, modifiers, None)
+        }
+    }
+
+    pub(crate) fn dispatch_mouse(
+        &mut self,
+        node: NodeId,
+        event_type: &'static str,
+        bubbles: bool,
+        detail: MouseDetail,
+    ) -> bool {
+        self.dispatch(
+            EventTarget::Node(node),
+            DomEvent {
+                event_type,
+                bubbles,
+                cancelable: bubbles,
+                detail: EventDetail::Mouse(detail),
+            },
+        )
+    }
+
+    /// After a scroll: re-hit the still pointer and move `:hover`, the
+    /// boundary events and the link/cursor state to what is now under it.
+    /// Skipped while a button is held (a drag keeps its target).
+    pub(crate) fn hover_after_scroll(&mut self) {
+        if !self.pointer.inside || self.pointer.buttons != 0 {
+            return;
+        }
+        // The pointer stays put on screen: its document position moves
+        // with the document scroll.
+        let (p, was) = (self.pointer.pos, self.pointer.pos_scroll);
+        self.pointer.pos = Point::new(p.x + self.scroll.x - was.x, p.y + self.scroll.y - was.y);
+        self.pointer.pos_scroll = self.scroll;
+        let Some(hit) = self.hit(self.pointer.pos) else {
+            return;
+        };
+        self.update_hover(hit.element, Modifiers::default());
+        self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
+    }
+
+    fn mouse_move(&mut self, pos: Point) {
+        self.pointer.pos = pos;
+        self.pointer.inside = true;
+        self.pointer.pos_scroll = self.scroll;
+        if self.pointer.buttons & button_bit(MouseButton::Left) != 0 {
+            if self.drag_mouse_move(pos) {
+                return;
+            }
+            self.control_mouse_move(pos);
+            self.selection_mouse_move(pos);
+        }
+        let Some(hit) = self.hit(pos) else {
+            return;
+        };
+        self.update_hover(hit.element, Modifiers::default());
+        if let Some(element) = hit.element {
+            let detail = self.mouse(MouseButton::Left, Modifiers::default(), None);
+            self.dispatch_mouse(element, "mousemove", true, detail);
+        }
+        self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
+    }
+
+    /// Move `:hover` and fire `mouseout`/`mouseleave`/`mouseover`/
+    /// `mouseenter` for the change.
+    fn update_hover(&mut self, new: Option<NodeId>, modifiers: Modifiers) {
+        let old = self.pointer.over;
+        if old == new {
+            return;
+        }
+        self.pointer.over = new;
+        let Some(state) = self.state() else { return };
+        let (old_chain, new_chain) = {
+            let mut st = state.borrow_mut();
+            st.doc.set_hover(new);
+            let old = old.filter(|&o| st.doc.is_connected(o));
+            (element_chain(&st.doc, old), element_chain(&st.doc, new))
+        };
+        let detail = |engine: &Engine, related| engine.mouse(MouseButton::Left, modifiers, related);
+        if let Some(&o) = old_chain.first() {
+            self.dispatch_mouse(o, "mouseout", true, detail(self, new));
+            for &n in old_chain.iter().filter(|n| !new_chain.contains(n)) {
+                self.dispatch_mouse(n, "mouseleave", false, detail(self, new));
+            }
+        }
+        if let Some(&n) = new_chain.first() {
+            self.dispatch_mouse(n, "mouseover", true, detail(self, old));
+            for &e in new_chain.iter().rev().filter(|e| !old_chain.contains(e)) {
+                self.dispatch_mouse(e, "mouseenter", false, detail(self, old));
+            }
+        }
+    }
+
+    fn mouse_down(&mut self, pos: Point, button: MouseButton, modifiers: Modifiers) {
+        self.pointer.pos = pos;
+        self.pointer.inside = true;
+        self.pointer.pos_scroll = self.scroll;
+        let Some(hit) = self.hit(pos) else {
+            return;
+        };
+        self.update_hover(hit.element, modifiers);
+        self.pointer.buttons |= button_bit(button);
+        let Some(element) = hit.element else {
+            self.pointer.down = None;
+            self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
+            return;
+        };
+        let now = Instant::now();
+        self.pointer.count = match self.pointer.last_press {
+            Some((node, b, at))
+                if node == element && b == button && now.duration_since(at) <= DOUBLE_CLICK =>
+            {
+                self.pointer.count + 1
+            }
+            _ => 1,
+        };
+        self.pointer.last_press = Some((element, button, now));
+        self.pointer.down = Some((element, button));
+        if let Some(state) = self.state() {
+            state.borrow_mut().note_scroll_focus(element);
+        }
+        let detail = self.press(button, modifiers);
+        // Disabled form controls get pointer events but no mouse events
+        // (Chrome): no mousedown/mouseup/click on them or inside them.
+        let prevented = if self.click_blocked(element) {
+            self.dispatch_mouse(element, "pointerdown", true, detail);
+            false
+        } else {
+            self.dispatch_mouse(element, "mousedown", true, detail)
+        };
+        if let Some(state) = self.state()
+            && button == MouseButton::Left
+        {
+            let mut st = state.borrow_mut();
+            st.doc.set_active(Some(element));
+            st.doc.pointer_focus = true;
+        }
+        if !prevented && button == MouseButton::Left {
+            let focus = self.state().and_then(|s| {
+                let st = s.borrow();
+                event_path(&st.doc, element).find(|&n| {
+                    st.doc
+                        .element(n)
+                        .is_some_and(|e| is_focusable(e) || is_open_dialog(e))
+                })
+            });
+            self.move_focus(focus, false);
+            self.control_mouse_down(element, pos, modifiers);
+            let draggable = self.drag_mouse_down(element, pos);
+            self.selection_mouse_down(element, pos, modifiers, draggable);
+        }
+        if !prevented && button == MouseButton::Right {
+            self.selection_right_press(pos);
+        }
+        self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
+    }
+
+    fn mouse_up(&mut self, pos: Point, button: MouseButton, modifiers: Modifiers) {
+        self.pointer.pos = pos;
+        self.pointer.pos_scroll = self.scroll;
+        self.pointer.buttons &= !button_bit(button);
+        if button == MouseButton::Left && self.drag_mouse_up() {
+            // A drag's release: no mouse events, no click (Chrome).
+            self.pointer.down = None;
+            if let Some(state) = self.state() {
+                state.borrow_mut().doc.set_active(None);
+            }
+            self.control_mouse_up();
+            self.selection_mouse_up();
+            if let Some(hit) = self.hit(pos) {
+                self.update_hover(hit.element, modifiers);
+                self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
+            }
+            return;
+        }
+        let Some(hit) = self.hit(pos) else {
+            return;
+        };
+        self.update_hover(hit.element, modifiers);
+        let state = self.state();
+        if let Some(element) = hit.element {
+            let detail = self.press(button, modifiers);
+            let event = if self.click_blocked(element) {
+                "pointerup"
+            } else {
+                "mouseup"
+            };
+            self.dispatch_mouse(element, event, true, detail);
+        }
+        if let Some(state) = &state
+            && button == MouseButton::Left
+        {
+            state.borrow_mut().doc.set_active(None);
+        }
+        if button == MouseButton::Left {
+            self.control_mouse_up();
+            self.selection_mouse_up();
+        }
+        let down = self.pointer.down.take();
+        if let (Some((pressed, pressed_button)), Some(released), Some(state)) =
+            (down, hit.element, &state)
+            && pressed_button == button
+        {
+            // The click target: nearest common inclusive ancestor.
+            let target = {
+                let st = state.borrow();
+                let chain = element_chain(&st.doc, Some(pressed));
+                event_path(&st.doc, released).find(|n| chain.contains(n))
+            };
+            if let Some(target) = target {
+                self.click(target, button, modifiers, pos);
+            }
+        }
+        self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
+    }
+
+    /// `click` (+ `dblclick`) / `auxclick` / `contextmenu` and their
+    /// default actions (activation behaviour, links).
+    fn click(&mut self, target: NodeId, button: MouseButton, modifiers: Modifiers, pos: Point) {
+        let detail = self.press(button, modifiers);
+        self.with_activation(|engine| match button {
+            MouseButton::Left if engine.pdf_click(target) => {}
+            MouseButton::Left => {
+                engine.activation_click(target, detail, Some(pos), false);
+                if detail.click_count == 2 && !engine.click_blocked(target) {
+                    engine.dispatch_mouse(target, "dblclick", true, detail);
+                }
+            }
+            MouseButton::Middle => {
+                if !engine.dispatch_mouse(target, "auxclick", true, detail) {
+                    engine.activate_link(target, button, modifiers);
+                }
+            }
+            MouseButton::Right => {
+                if !engine.dispatch_mouse(target, "contextmenu", true, detail) {
+                    engine.request_context_menu(target);
+                }
+            }
+            MouseButton::Back | MouseButton::Forward => {
+                engine.dispatch_mouse(target, "auxclick", true, detail);
+            }
+        });
+    }
+
+    /// Tell the shell what a right click on `target` was over.
+    fn request_context_menu(&mut self, target: NodeId) {
+        let Some(state) = self.state() else { return };
+        let request = {
+            let mut st = state.borrow_mut();
+            st.update_style();
+            st.flush_layout();
+            let doc = &st.doc;
+            let image = doc
+                .element(target)
+                .filter(|e| e.is("img"))
+                .and_then(|e| e.attr("src"))
+                .and_then(|src| doc.resolve_url(src));
+            let control = std::iter::once(target)
+                .chain(doc.ancestors(target))
+                .find(|&n| crate::forms::is_text_control(doc, n));
+            let editable = control.is_some_and(|c| st.is_editable_text(c));
+            let selection = match control {
+                Some(c) if doc.focused() == Some(c) => {
+                    let (value, sel) = st.text_state(c);
+                    let (a, b) = (sel.start as usize, sel.end as usize);
+                    value.get(a.min(b)..a.max(b)).map(str::to_owned)
+                }
+                _ => Some(st.selection_text()),
+            }
+            .filter(|s| !s.is_empty());
+            ContextMenuRequest {
+                link: enclosing_link(doc, target).map(|l| l.url),
+                image,
+                selection,
+                editable,
+            }
+        };
+        self.emit(EngineEvent::ContextMenu(request));
+    }
+
+    /// Clicks inside disabled form controls are not dispatched.
+    fn click_blocked(&self, target: NodeId) -> bool {
+        self.state().is_some_and(|s| {
+            let st = s.borrow();
+            event_path(&st.doc, target).any(|n| {
+                matches!(
+                    crate::forms::kind(&st.doc, n),
+                    Some(
+                        crate::forms::Kind::Input(_)
+                            | crate::forms::Kind::Button
+                            | crate::forms::Kind::Select
+                            | crate::forms::Kind::Textarea
+                    )
+                ) && crate::forms::is_disabled(&st.doc, n)
+            })
+        })
+    }
+
+    /// Follow the link enclosing `node`: `OpenUrl`, or run a `javascript:` URL.
+    pub(crate) fn activate_link(
+        &mut self,
+        node: NodeId,
+        button: MouseButton,
+        modifiers: Modifiers,
+    ) {
+        let link = self
+            .state()
+            .and_then(|s| enclosing_link(&s.borrow().doc, node));
+        let Some(link) = link else { return };
+        // `<a download>`: same-origin, `blob:` and `data:` targets are saved
+        // (cross-origin ones navigate, as in Chrome).
+        if button == MouseButton::Left
+            && let Some(filename) = self.state().and_then(|s| {
+                let st = s.borrow();
+                let el = event_path(&st.doc, node)
+                    .find_map(|n| st.doc.element(n).filter(|e| e.is("a") || e.is("area")))?;
+                let name = el.attr("download")?;
+                let same_origin = matches!(link.url.scheme(), "blob" | "data")
+                    || link.url.origin() == st.doc.url.origin();
+                same_origin.then(|| {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        crate::downloads::sanitize(&crate::downloads::url_filename(&link.url))
+                    } else {
+                        crate::downloads::sanitize(name)
+                    }
+                })
+            })
+        {
+            self.emit(EngineEvent::Download(DownloadRequest {
+                url: link.url,
+                filename,
+                mime: None,
+                body: None,
+            }));
+            return;
+        }
+        if link.url.scheme() == "javascript" {
+            if button == MouseButton::Left {
+                self.with_script(|ctx| ctx.run_javascript_url(&link.url));
+            }
+            return;
+        }
+        let disposition = disposition(button, modifiers, link.blank);
+        self.emit(EngineEvent::OpenUrl {
+            url: link.url,
+            disposition,
+            post: None,
+        });
+    }
+
     /// Emit `LinkHovered` / `CursorChanged` for whatever changed.
-    pub(crate) fn set_hover(&mut self, link: Option<Url>, cursor: Cursor) {
-        if self.hover.link != link {
-            self.hover.link = link.clone();
+    pub(crate) fn set_link_hover(&mut self, link: Option<Url>, cursor: Cursor) {
+        if self.pointer.link != link {
+            self.pointer.link = link.clone();
             self.emit(EngineEvent::LinkHovered(link));
         }
-        if self.hover.cursor != cursor {
-            self.hover.cursor = cursor;
+        if self.pointer.cursor != cursor {
+            self.pointer.cursor = cursor;
             self.emit(EngineEvent::CursorChanged(cursor));
         }
     }
 
-    fn target_at(&self, pos: Point) -> Target {
-        match &self.content {
-            Content::Page(page) => page_target(page, pos),
-            Content::Blank | Content::Crashed(_) => Target {
+    /// Hit test with up-to-date style and layout; `None` without a page.
+    pub(crate) fn hit(&mut self, pos: Point) -> Option<Hit> {
+        let state = self.state()?;
+        let mut st = state.borrow_mut();
+        st.update_style();
+        st.flush_layout();
+        let Some(node) = st.hit_node(pos, self.scroll) else {
+            return Some(Hit {
+                element: None,
                 link: None,
                 cursor: Cursor::Default,
-            },
+            });
+        };
+        let doc = &st.doc;
+        let element = event_path(doc, node).find(|&n| doc.node(n).is_element());
+        let link = enclosing_link(doc, node);
+        let style_cursor = st
+            .styles
+            .style_for(doc, node)
+            .map_or(Cursor::Auto, |s| s.cursor);
+        let text_control = element.is_some_and(|e| crate::forms::is_text_control(doc, e));
+        let cursor = match style_cursor {
+            Cursor::Auto if link.is_some() => Cursor::Pointer,
+            Cursor::Auto if doc.node(node).is_text() || text_control => Cursor::Text,
+            Cursor::Auto => Cursor::Default,
+            explicit => explicit,
+        };
+        Some(Hit {
+            element,
+            link,
+            cursor,
+        })
+    }
+
+    // --- keyboard and focus ------------------------------------------------------
+
+    /// Key events go to the focused element, else `<body>`, else the root.
+    pub(crate) fn key_target(&self) -> Option<EventTarget> {
+        let state = self.state()?;
+        let st = state.borrow();
+        let doc = &st.doc;
+        let node = doc
+            .focused()
+            .or_else(|| doc.body())
+            .or_else(|| doc.document_element())
+            .unwrap_or(NodeId::ROOT);
+        Some(EventTarget::Node(node))
+    }
+
+    fn key_down(&mut self, key: KeyEvent) {
+        self.text_suppressed = false;
+        if self.pointer.drag.is_some() && key.key == Key::Named(NamedKey::Escape) {
+            self.drag_cancel();
+            return;
+        }
+        let Some(target) = self.key_target() else {
+            self.emit(EngineEvent::KeyUnhandled(key));
+            return;
+        };
+        let consumed = self.with_activation(|engine| {
+            if engine.dispatch(target, key_event("keydown", key)) {
+                // A canceled keydown suppresses the character it produces
+                // (named keys produce none, or control characters).
+                engine.text_suppressed = matches!(key.key, Key::Character(_));
+                return true;
+            }
+            // A key the IME took has no default action (Chrome's keyCode
+            // 229 keydown).
+            if key.key == Key::Named(NamedKey::Process) {
+                return true;
+            }
+            if let Some(consumed) = engine.pdf_key(key) {
+                return consumed;
+            }
+            if let Some(consumed) = engine.control_key(key) {
+                return consumed;
+            }
+            if let Some(consumed) = engine.rich_key(key) {
+                return consumed;
+            }
+            // Shift+Arrow/Home/End extend a page selection (editable content
+            // took them above).
+            if engine.extend_selection_key(key) {
+                return true;
+            }
+            // Page text selection shortcuts (editable content took them
+            // above).
+            if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
+                match key.key {
+                    Key::Character('c' | 'C') if engine.copy_page_selection() => return true,
+                    Key::Character('a' | 'A') => {
+                        engine.select_all_page();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            let plain = !(key.modifiers.ctrl || key.modifiers.alt || key.modifiers.meta);
+            match key.key {
+                Key::Named(NamedKey::Tab) if plain => {
+                    return engine.focus_step(!key.modifiers.shift);
+                }
+                Key::Named(NamedKey::Enter) => {
+                    if engine.dispatch(target, key_event("keypress", key)) {
+                        return true;
+                    }
+                    if engine.enter_activation(key.modifiers) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            if plain && engine.scroll_key(key) {
+                return true;
+            }
+            // Editable content swallows other keys, but not browser
+            // shortcuts: they go back to the shell as unhandled.
+            let shortcut = browser_chord(key)
+                || (key.modifiers.ctrl
+                    && !key.modifiers.alt
+                    && matches!(key.key, Key::Character(_)));
+            !shortcut
+                && engine.state().is_some_and(|s| {
+                    let st = s.borrow();
+                    st.doc
+                        .focused()
+                        .and_then(|f| st.doc.element(f))
+                        .is_some_and(is_editable)
+                })
+        });
+        if !consumed {
+            self.emit(EngineEvent::KeyUnhandled(key));
         }
     }
 }
 
-fn page_target(page: &Page, pos: Point) -> Target {
-    let Some(hit) = page.layout.hit_test(pos) else {
-        return Target {
-            link: None,
-            cursor: Cursor::Default,
+/// A key no editor uses but the browser binds (Chrome's editing command
+/// table has no entry for it on Windows): Alt chords (Alt+Left = Back,
+/// Alt+D) except Alt+Backspace, function keys, Ctrl+Shift+Delete (clear
+/// browsing data), Ctrl+PageUp/PageDown with or without Shift (tab
+/// switching and moving). Text controls and editing hosts leave these
+/// unhandled so the shell can run its shortcut.
+pub(crate) fn browser_chord(key: KeyEvent) -> bool {
+    let m = key.modifiers;
+    match key.key {
+        Key::Named(NamedKey::F(_)) => true,
+        Key::Named(NamedKey::Backspace) => false,
+        Key::Named(NamedKey::Delete) => m.ctrl && m.shift && !m.alt,
+        Key::Named(NamedKey::PageUp | NamedKey::PageDown) if m.ctrl => true,
+        _ => m.alt && !m.ctrl,
+    }
+}
+
+impl Engine {
+    /// Enter on a focused link: synthetic `click` + link activation.
+    /// Returns whether Enter was consumed.
+    fn enter_activation(&mut self, modifiers: Modifiers) -> bool {
+        let Some(state) = self.state() else {
+            return false;
         };
+        let focused = {
+            let st = state.borrow();
+            let Some(focused) = st.doc.focused() else {
+                return false;
+            };
+            let Some(el) = st.doc.element(focused) else {
+                return false;
+            };
+            if !((el.is("a") || el.is("area")) && el.has_attr("href")) {
+                return false;
+            }
+            focused
+        };
+        self.synthetic_click(focused, modifiers);
+        true
+    }
+
+    /// Sequential focus navigation. Returns `false` when it ran off either
+    /// end (focus is cleared; the shell may move focus to its chrome).
+    fn focus_step(&mut self, forward: bool) -> bool {
+        let Some(state) = self.state() else {
+            return false;
+        };
+        let next = {
+            let st = state.borrow();
+            let order = tab_order(&st.doc, &st.styles);
+            let current = st
+                .doc
+                .focused()
+                .and_then(|f| order.iter().position(|&n| n == f));
+            match (current, forward) {
+                (None, true) => order.first().copied(),
+                (None, false) => order.last().copied(),
+                (Some(i), true) => order.get(i + 1).copied(),
+                (Some(i), false) => i.checked_sub(1).map(|i| order[i]),
+            }
+        };
+        self.move_focus(next, true);
+        self.date_focus_entered(next, forward);
+        if let Some(next) = next {
+            self.scroll_into_view(next);
+        }
+        next.is_some()
+    }
+
+    /// Move focus with `blur`/`focusout` → `focus`/`focusin`; keyboard focus
+    /// also sets `:focus-visible`.
+    /// HTML "focus fixup": a focused element that was removed, hidden
+    /// (`display: none` on it or an ancestor, not `visibility: visible`) or
+    /// disabled loses focus, with `blur`/`focusout` (Chrome) — a popup's
+    /// button closing the popup must not keep focus inside it.
+    pub(crate) fn focus_fixup(&mut self) {
+        let Some(state) = self.state() else { return };
+        let lost = {
+            let st = state.borrow();
+            let Some(f) = st.doc.focused() else { return };
+            !st.doc.is_connected(f) || !focus_rendered(&st.doc, &st.styles, f)
+        };
+        if lost {
+            self.move_focus(None, false);
+        }
+    }
+
+    pub(crate) fn move_focus(&mut self, new: Option<NodeId>, keyboard: bool) {
+        let Some(state) = self.state() else { return };
+        let old = state.borrow().doc.focused();
+        if old == new {
+            if let Some(n) = new
+                && keyboard
+            {
+                state
+                    .borrow_mut()
+                    .doc
+                    .set_element_state(n, ElementState::FOCUS_VISIBLE, true);
+            }
+            return;
+        }
+        // An IME composition ends with the text kept, then `change` (user
+        // edits since focus) comes before `blur`.
+        self.finish_composition();
+        let owed = state.borrow_mut().end_session();
+        if let Some(changed) = owed {
+            self.dispatch(
+                EventTarget::Node(changed),
+                DomEvent::simple("change", true, false),
+            );
+        }
+        let focus = |event_type, bubbles, related| DomEvent {
+            event_type,
+            bubbles,
+            cancelable: false,
+            detail: EventDetail::Focus { related },
+        };
+        if let Some(o) = old {
+            self.dispatch(EventTarget::Node(o), focus("blur", false, new));
+            self.dispatch(EventTarget::Node(o), focus("focusout", true, new));
+        }
+        {
+            let mut st = state.borrow_mut();
+            // A blur handler may have removed the new target.
+            let new = new.filter(|&n| st.doc.is_connected(n));
+            st.doc.set_focus(new);
+            if keyboard {
+                st.doc.pointer_focus = false;
+            }
+            if let Some(n) = new
+                && keyboard
+            {
+                st.doc
+                    .set_element_state(n, ElementState::FOCUS_VISIBLE, true);
+            }
+            // Begin the new control's session, close a stale popup.
+            let _ = st.reconcile_focus();
+        }
+        if let Some(n) = new {
+            self.dispatch(EventTarget::Node(n), focus("focus", false, old));
+            self.dispatch(EventTarget::Node(n), focus("focusin", true, old));
+        }
+    }
+}
+
+pub(crate) fn key_event(event_type: &'static str, key: KeyEvent) -> DomEvent {
+    DomEvent {
+        event_type,
+        bubbles: true,
+        cancelable: true,
+        detail: EventDetail::Key(key),
+    }
+}
+
+/// Whether the focused element `f` is still rendered and focusable: it
+/// and its flat-tree ancestors have computed styles, none is
+/// `display: none`, `f` is visible and not a disabled form control.
+fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
+    let Some(style) = styles.get(f) else {
+        return false;
     };
-    let link = enclosing_link(&page.doc, hit);
-    let style_cursor = page
-        .styles
-        .style_for(&page.doc, hit)
-        .map_or(Cursor::Auto, |s| s.cursor);
-    let cursor = match style_cursor {
-        Cursor::Auto if link.is_some() => Cursor::Pointer,
-        Cursor::Auto if page.doc.node(hit).is_text() => Cursor::Text,
-        Cursor::Auto => Cursor::Default,
-        explicit => explicit,
-    };
-    Target { link, cursor }
+    if !style.is_displayed() || style.visibility != Visibility::Visible {
+        return false;
+    }
+    if crate::forms::kind(doc, f).is_some() && crate::forms::is_disabled(doc, f) {
+        return false;
+    }
+    let mut n = doc.flat_parent(f);
+    while let Some(a) = n {
+        if doc.element(a).is_some() {
+            match styles.get(a) {
+                Some(s) if s.display != lumen_common::style::Display::None => {}
+                _ => return false,
+            }
+        }
+        n = doc.flat_parent(a);
+    }
+    true
+}
+
+/// `node` and its ancestors along the event path (DOM "get the parent"):
+/// a slotted node's assigned slot, a shadow root's host, else the parent.
+/// What hit testing, activation and `:hover`/`:active` chains follow, so
+/// links and controls in shadow trees work around slotted content.
+pub(crate) fn event_path(doc: &Document, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(Some(node), move |&n| {
+        doc.assigned_slot(n).or_else(|| doc.node(n).parent())
+    })
+}
+
+/// `node`'s inclusive ancestor elements along the event path, nearest first.
+fn element_chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
+    let Some(node) = node else { return Vec::new() };
+    event_path(doc, node)
+        .filter(|&n| doc.node(n).is_element())
+        .collect()
+}
+
+/// Focusable per PLAN.md §8.2: `a[href]`, `area[href]`, enabled form
+/// controls, `[tabindex]`, editing hosts.
+/// An open `<dialog>`: Chrome focuses it for a press on its own area or
+/// its backdrop (not a sequential focus stop).
+fn is_open_dialog(el: &ElementData) -> bool {
+    el.namespace == Namespace::Html && el.name == "dialog" && el.has_attr("open")
+}
+
+pub(crate) fn is_focusable(el: &ElementData) -> bool {
+    // `DISABLED` covers controls inside `<fieldset disabled>` too.
+    let disabled = el.has_attr("disabled") || el.state.contains(ElementState::DISABLED);
+    let control = el.namespace == Namespace::Html
+        && matches!(el.name.as_str(), "button" | "select" | "textarea" | "input");
+    if control && disabled {
+        return false;
+    }
+    if el
+        .attr("tabindex")
+        .is_some_and(|t| t.trim().parse::<i32>().is_ok())
+    {
+        return true;
+    }
+    if el.namespace != Namespace::Html {
+        return false;
+    }
+    match el.name.as_str() {
+        "a" | "area" => el.has_attr("href"),
+        // A `<details>` summary is a focus stop (Chrome focuses it on click).
+        "summary" => true,
+        "button" | "select" | "textarea" => !disabled,
+        "input" => {
+            !disabled
+                && !el
+                    .attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+        }
+        _ => el
+            .attr("contenteditable")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+    }
+}
+
+/// Elements that consume plain keys when focused (text entry).
+fn is_editable(el: &ElementData) -> bool {
+    const NON_TEXT_INPUTS: [&str; 10] = [
+        "button", "checkbox", "radio", "submit", "reset", "image", "hidden", "file", "color",
+        "range",
+    ];
+    if el.namespace != Namespace::Html {
+        return false;
+    }
+    match el.name.as_str() {
+        "textarea" | "select" => true,
+        "input" => !el.attr("type").is_some_and(|t| {
+            NON_TEXT_INPUTS
+                .iter()
+                .any(|n| t.trim().eq_ignore_ascii_case(n))
+        }),
+        _ => el
+            .attr("contenteditable")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+    }
+}
+
+/// The children a node has in the flat tree: a shadow host's shadow children,
+/// a `<slot>`'s assigned nodes (its fallback children when none are assigned)
+/// and the ordinary children otherwise. Sequential focus navigation follows
+/// this order, so Polymer components' controls are reachable by Tab.
+fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    if doc.is_shadow_root(node) {
+        return doc.children(node).collect();
+    }
+    if let Some(el) = doc.element(node) {
+        if el.is("slot") {
+            let assigned: Vec<NodeId> = doc.assigned_nodes(node).collect();
+            return if assigned.is_empty() {
+                doc.children(node).collect()
+            } else {
+                assigned
+            };
+        }
+        if let Some(root) = doc.shadow_root(node) {
+            return doc.children(root).collect();
+        }
+    }
+    doc.children(node).collect()
+}
+
+fn collect_tabbables(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    out: &mut Vec<(i32, NodeId)>,
+) {
+    if let Some(el) = doc.element(node)
+        && is_focusable(el)
+        && let Some(style) = styles.get(node)
+        && style.is_displayed()
+        && style.visibility == Visibility::Visible
+    {
+        let index = el
+            .attr("tabindex")
+            .and_then(|t| t.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        if index >= 0 {
+            out.push((if index > 0 { index } else { i32::MAX }, node));
+        }
+    }
+    for child in flat_children(doc, node) {
+        collect_tabbables(doc, styles, child, out);
+    }
+}
+
+/// Rendered, focusable elements with `tabindex ≥ 0`, in sequential
+/// navigation order: positive `tabindex` ascending, then flat-tree order.
+fn tab_order(doc: &Document, styles: &StyleMap) -> Vec<NodeId> {
+    let mut order = Vec::new();
+    for child in flat_children(doc, NodeId::ROOT) {
+        collect_tabbables(doc, styles, child, &mut order);
+    }
+    order.sort_by_key(|&(index, _)| index);
+    order.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The nearest `<a href>`/`<area href>` at or above `node`, resolved.
 fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
-    std::iter::once(node)
-        .chain(doc.ancestors(node))
-        .find_map(|id| {
-            let el = doc.element(id)?;
-            if !(el.is("a") || el.is("area")) {
-                return None;
-            }
-            let url = doc.resolve_url(el.attr("href")?)?;
-            let blank = el
-                .attr("target")
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
-            Some(Link { url, blank })
-        })
+    event_path(doc, node).find_map(|id| {
+        let el = doc.element(id)?;
+        if !(el.is("a") || el.is("area")) {
+            return None;
+        }
+        let url = doc.resolve_url(el.attr("href")?)?;
+        let blank = el
+            .attr("target")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
+        Some(Link { url, blank })
+    })
 }
 
 /// Ctrl/Cmd or middle click → background tab; with Shift → foreground tab;
@@ -165,6 +1196,8 @@ fn disposition(button: MouseButton, modifiers: Modifiers, blank: bool) -> Dispos
 
 #[cfg(test)]
 mod tests {
+    use lumen_common::dom::Attribute;
+
     use super::*;
 
     #[test]
@@ -199,6 +1232,96 @@ mod tests {
         assert_eq!(
             disposition(MouseButton::Left, ctrl, true),
             Disposition::NewBackgroundTab
+        );
+    }
+
+    #[test]
+    fn flat_tree_children_expand_shadow_roots_and_slots() {
+        use lumen_common::dom::{ShadowRootData, ShadowRootMode};
+        let mut doc = lumen_common::fakes::DocBuilder::new("https://a.test/")
+            .open("html", &[])
+            .open("body", &[])
+            .open("x-host", &[])
+            .open("button", &[("id", "light")])
+            .close()
+            .close()
+            .close()
+            .finish();
+        let host = doc.elements_by_tag("x-host").next().unwrap();
+        let light = doc.element_by_id("light").unwrap();
+        let root = doc
+            .attach_shadow(
+                host,
+                ShadowRootData {
+                    mode: ShadowRootMode::Open,
+                    delegates_focus: false,
+                },
+            )
+            .unwrap();
+        let inner = doc.create_element("button", vec![Attribute::new("id", "inner")]);
+        doc.append_child(root, inner);
+        let slot = doc.create_element("slot", vec![]);
+        doc.append_child(root, slot);
+        // A host's flat children are its shadow tree's children; a slot's are
+        // its assigned light children (sequential focus follows this order).
+        assert_eq!(flat_children(&doc, host), [inner, slot]);
+        assert_eq!(flat_children(&doc, slot), [light]);
+        assert_eq!(flat_children(&doc, light), Vec::<NodeId>::new());
+    }
+
+    #[test]
+    fn focusable_and_editable() {
+        let el = |name: &str, attrs: &[(&str, &str)]| {
+            ElementData::new(
+                name,
+                attrs.iter().map(|(k, v)| Attribute::new(*k, *v)).collect(),
+            )
+        };
+        assert!(is_focusable(&el("a", &[("href", "/")])));
+        assert!(!is_focusable(&el("a", &[])));
+        assert!(is_focusable(&el("div", &[("tabindex", "-1")])));
+        assert!(!is_focusable(&el("div", &[("tabindex", "x")])));
+        assert!(!is_focusable(&el("button", &[("disabled", "")])));
+        assert!(!is_focusable(&el("input", &[("type", "hidden")])));
+        assert!(is_editable(&el("input", &[])));
+        assert!(!is_editable(&el("input", &[("type", "checkbox")])));
+        assert!(is_editable(&el("div", &[("contenteditable", "")])));
+        assert!(!is_editable(&el("a", &[("href", "/")])));
+    }
+
+    #[test]
+    fn slotted_content_activates_the_shadow_link_around_its_slot() {
+        use lumen_common::dom::{ShadowRootData, ShadowRootMode};
+        let mut doc = lumen_common::fakes::DocBuilder::new("https://a.test/")
+            .open("html", &[])
+            .open("body", &[])
+            .open("x-link", &[])
+            .text("label")
+            .finish();
+        let host = doc.elements_by_tag("x-link").next().unwrap();
+        let label = doc.children(host).next().unwrap();
+        assert!(enclosing_link(&doc, label).is_none());
+        let root = doc
+            .attach_shadow(
+                host,
+                ShadowRootData {
+                    mode: ShadowRootMode::Open,
+                    delegates_focus: false,
+                },
+            )
+            .unwrap();
+        let a = doc.create_element("a", vec![Attribute::new("href", "/next")]);
+        doc.append_child(root, a);
+        let slot = doc.create_element("slot", vec![]);
+        doc.append_child(a, slot);
+        let link = enclosing_link(&doc, label).expect("link via the slot");
+        assert_eq!(link.url.as_str(), "https://a.test/next");
+        assert_eq!(
+            element_chain(&doc, Some(label)),
+            [slot, a, host]
+                .into_iter()
+                .chain(doc.ancestors(host).filter(|&n| doc.node(n).is_element()))
+                .collect::<Vec<_>>()
         );
     }
 }

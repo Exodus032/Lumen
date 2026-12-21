@@ -1,16 +1,21 @@
 //! Presentational hints: legacy HTML attributes (`bgcolor`, `<font color>`,
-//! `align`, `width`…) mapped to author-level declarations with specificity
-//! zero (HTML §15.3).
+//! `align`, `width`, `dir`, `cellspacing`…) mapped to author-level
+//! declarations with specificity zero (HTML §15.3), the document-level
+//! `<meta name=color-scheme>`, and the HTML directionality algorithm
+//! (`dir=auto`, `<bdi>`, `:dir()`).
 
 use std::sync::Arc;
 
+use cssparser::Parser;
 use lumen_common::Url;
-use lumen_common::dom::{Document, ElementData, Namespace, NodeId};
+use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
 use lumen_common::style::{
-    BorderStyle, Color, Float, ListStyleType, TextAlign, VerticalAlign, WhiteSpace,
+    BorderStyle, Color, Direction, Float, ListStyleType, TextAlign, VerticalAlign, WhiteSpace,
 };
 
-use crate::properties::{Prop, PropName, VAlignSpec, Value, ValueCtx, lookup, parse_value_text};
+use crate::properties::{
+    Prop, PropName, Unparsed, VAlignSpec, Value, ValueCtx, lookup, parse_value_text,
+};
 use crate::sheet::DeclBlock;
 use crate::values::{ColorSpec, Len, LenSpec, parse_color_str};
 
@@ -72,6 +77,89 @@ fn table_of(doc: &Document, id: NodeId) -> Option<&ElementData> {
         .find(|e| e.is("table"))
 }
 
+/// Attributes that feed presentational hints on the element itself.
+pub(crate) const HINT_ATTRS: &[&str] = &[
+    "bgcolor",
+    "fill",
+    "stroke",
+    "stroke-width",
+    "background",
+    "text",
+    "color",
+    "face",
+    "size",
+    "align",
+    "valign",
+    "width",
+    "height",
+    "nowrap",
+    "border",
+    "frameborder",
+    "hspace",
+    "vspace",
+    "type",
+    "cellspacing",
+    "dir",
+];
+
+/// Table attributes whose hints apply to the table's cells.
+pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] = &["cellpadding", "border"];
+
+/// SVG presentation attributes Lumen styles: `fill`, `stroke` (and an
+/// `<svg>`'s `width`/`height`). A value
+/// containing `var()` (resolved at computed-value time, as Chrome does for
+/// presentation attributes) is kept unparsed; e.g. GitHub's hero background
+/// uses `fill="var(--brand-color-canvas-subtle)"`.
+fn svg_hints(el: &ElementData) -> Option<DeclBlock> {
+    let mut b = DeclBlock::default();
+    // An `<svg>`'s `width`/`height` are presentation attributes: author
+    // CSS (even `width: auto`) overrides them.
+    if el.name == "svg" {
+        for (name, prop) in [("width", Prop::Width), ("height", Prop::Height)] {
+            let Some(v) = el.attr(name).map(str::trim).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let text = if v.parse::<f32>().is_ok() {
+                format!("{v}px")
+            } else {
+                v.to_owned()
+            };
+            if let Ok(mut parsed) =
+                parse_value_text(PropName::Long(prop), &text, &ValueCtx { base: None })
+                && let Some((p, value)) = parsed.pop()
+                && !matches!(value, Value::Length(LenSpec::Auto))
+            {
+                b.push(p, value);
+            }
+        }
+    }
+    if let Some(w) = el
+        .attr("stroke-width")
+        .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+        .filter(|w| *w >= 0.0 && w.is_finite())
+    {
+        b.push(Prop::StrokeWidth, Value::Number(w));
+    }
+    for (name, prop) in [("fill", Prop::Fill), ("stroke", Prop::Stroke)] {
+        if let Some(v) = el.attr(name) {
+            let raw = v.trim();
+            if let Ok(p) = Parser::new(raw).parse_entirely(crate::properties::svg_paint) {
+                b.push(prop, Value::Paint(p));
+            } else if raw.contains("var(") {
+                b.push(
+                    prop,
+                    Value::Unparsed(Arc::new(Unparsed {
+                        text: raw.into(),
+                        shorthand: None,
+                        base: None,
+                    })),
+                );
+            }
+        }
+    }
+    (!b.is_empty()).then_some(b)
+}
+
 /// Hints for `el`, or `None` when it has no relevant attributes.
 pub(crate) fn presentational_hints(
     doc: &Document,
@@ -79,8 +167,12 @@ pub(crate) fn presentational_hints(
     el: &ElementData,
     base: &Url,
 ) -> Option<DeclBlock> {
+    let is_root = doc.node(id).parent() == Some(NodeId::ROOT);
+    if el.namespace == Namespace::Svg {
+        return svg_hints(el);
+    }
     if el.namespace != Namespace::Html
-        || el.attrs.is_empty() && !matches!(el.name.as_str(), "td" | "th")
+        || el.attrs.is_empty() && !matches!(el.name.as_str(), "td" | "th" | "bdi") && !is_root
     {
         return None;
     }
@@ -88,6 +180,9 @@ pub(crate) fn presentational_hints(
     let name = el.name.as_str();
     let attr = |n: &str| el.attr(n);
 
+    if is_root && let Some(scheme) = meta_color_scheme(doc) {
+        b.push(Prop::ColorScheme, scheme);
+    }
     if let Some(v) = attr("bgcolor")
         && matches!(
             name,
@@ -101,10 +196,36 @@ pub(crate) fn presentational_hints(
         && matches!(name, "body" | "table" | "td" | "th")
         && let Ok(u) = base.join(v.trim())
     {
-        b.push(Prop::BackgroundImage, Value::Image(Some(Arc::new(u))));
+        b.push(
+            Prop::BackgroundImage,
+            Value::Image(Some(Arc::new(u)), None, None),
+        );
     }
     if name == "body"
         && let Some(c) = attr("text").and_then(color)
+    {
+        b.push(Prop::Color, c);
+    }
+    // `<body link/vlink/alink>`: the legacy default colors of links in the
+    // document (HTML §15.3.1). Chrome applies them to `:link`, `:visited`
+    // and `:active`; here they are specificity-0 author hints, so an author
+    // rule still wins.
+    if matches!(name, "a" | "area")
+        && attr("href").is_some()
+        && let Some(c) = doc
+            .ancestors(id)
+            .filter_map(|a| doc.element(a))
+            .find(|e| e.is("body"))
+            .and_then(|body| {
+                let which = if el.state.contains(ElementState::ACTIVE) {
+                    "alink"
+                } else if el.state.contains(ElementState::VISITED) {
+                    "vlink"
+                } else {
+                    "link"
+                };
+                body.attr(which).and_then(color)
+            })
     {
         b.push(Prop::Color, c);
     }
@@ -125,8 +246,22 @@ pub(crate) fn presentational_hints(
     }
     if let Some(a) = attr("align").map(|a| a.trim().to_ascii_lowercase()) {
         match name {
-            "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "caption" | "legend" | "td"
-            | "th" | "tr" | "thead" | "tbody" | "tfoot" => {
+            // Like Chrome: `align` on these maps to the legacy `-webkit-*`
+            // keywords, which also align block-level children (tables).
+            "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "td" | "th" | "tr"
+            | "thead" | "tbody" | "tfoot" => {
+                let t = match a.as_str() {
+                    "left" => Some(TextAlign::WebkitLeft),
+                    "right" => Some(TextAlign::WebkitRight),
+                    "center" | "middle" => Some(TextAlign::WebkitCenter),
+                    "justify" => Some(TextAlign::Justify),
+                    _ => None,
+                };
+                if let Some(t) = t {
+                    b.push(Prop::TextAlign, Value::TextAlign(t));
+                }
+            }
+            "caption" | "legend" => {
                 let t = match a.as_str() {
                     "left" => Some(TextAlign::Left),
                     "right" => Some(TextAlign::Right),
@@ -236,10 +371,17 @@ pub(crate) fn presentational_hints(
             }
         }
     }
-    if name == "table"
-        && let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension)
-    {
-        border(&mut b, l.v, BorderStyle::Outset);
+    if name == "table" {
+        if let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension) {
+            border(&mut b, l.v, BorderStyle::Outset);
+        }
+        // `cellspacing` maps to `border-spacing` (percentages are ignored).
+        if let Some(LenSpec::Len(l)) = attr("cellspacing").and_then(dimension)
+            && l.unit == crate::values::Unit::Px
+        {
+            let v = LenSpec::Len(l);
+            b.push(Prop::BorderSpacing, Value::Spacing(v.clone(), v));
+        }
     }
     if name == "img"
         && let Some(LenSpec::Len(l)) = attr("border").and_then(non_zero_dimension)
@@ -255,6 +397,15 @@ pub(crate) fn presentational_hints(
             b.push(Prop::MarginTop, Value::Length(v.clone()));
             b.push(Prop::MarginBottom, Value::Length(v));
         }
+    }
+    // `<iframe frameborder>` (HTML §15.3.9, obsolete): only a non-zero
+    // integer keeps the UA `2px inset` border; `0` and non-numbers remove
+    // it. Chrome ignores the also-obsolete `border` attribute here.
+    if matches!(name, "iframe" | "frame")
+        && let Some(v) = attr("frameborder")
+        && !v.trim().parse::<i32>().is_ok_and(|n| n != 0)
+    {
+        border(&mut b, 0.0, BorderStyle::Inset);
     }
     if let Some(t) = attr("type")
         && matches!(name, "ol" | "ul" | "li")
@@ -275,7 +426,50 @@ pub(crate) fn presentational_hints(
             b.push(Prop::ListStyleType, Value::ListStyleType(ty));
         }
     }
+    // `dir` (HTML §15.3.6): direction from the attribute; `auto` (and `<bdi>`
+    // without `dir`) from the first strong character.
+    let dir = match attr("dir")
+        .map(|d| d.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ltr") => Some(Direction::Ltr),
+        Some("rtl") => Some(Direction::Rtl),
+        Some("auto") => Some(auto_direction(doc, id)),
+        _ if name == "bdi" => Some(auto_direction(doc, id)),
+        _ => None,
+    };
+    if let Some(d) = dir {
+        b.push(Prop::Direction, Value::Direction(d));
+    }
     (!b.is_empty()).then_some(b)
+}
+
+/// `<meta name=color-scheme>` in the document: the first one whose
+/// `content` is valid, with its parsed value.
+fn meta_color_scheme_entry(doc: &Document) -> Option<(&str, Value)> {
+    doc.elements_by_tag("meta").find_map(|m| {
+        let e = doc.element(m)?;
+        if !e.attr("name")?.trim().eq_ignore_ascii_case("color-scheme") {
+            return None;
+        }
+        let content = e.attr("content")?;
+        let mut p = Parser::new(content);
+        let v = p.parse_entirely(|i| {
+            crate::properties::parse_longhand(Prop::ColorScheme, i, &ValueCtx { base: None })
+        });
+        v.ok().map(|v| (content, v))
+    })
+}
+
+/// `<meta name=color-scheme content=…>` in the document (first valid one).
+fn meta_color_scheme(doc: &Document) -> Option<Value> {
+    meta_color_scheme_entry(doc).map(|(_, v)| v)
+}
+
+/// The `content` of the `<meta name=color-scheme>` the root's hints use
+/// (restyles compare it to tell whether the root must be recomputed).
+pub(crate) fn meta_color_scheme_key(doc: &Document) -> Option<Box<str>> {
+    meta_color_scheme_entry(doc).map(|(c, _)| c.into())
 }
 
 fn border(b: &mut DeclBlock, width: f32, style: BorderStyle) {
@@ -294,5 +488,99 @@ fn border(b: &mut DeclBlock, width: f32, style: BorderStyle) {
         Prop::BorderLeftStyle,
     ] {
         b.push(p, Value::BorderStyle(style));
+    }
+}
+
+/// Bidi class of `c` restricted to what the directionality algorithm needs:
+/// `Some(Rtl)` for R/AL, `Some(Ltr)` for L, `None` for weak/neutral.
+fn strong_direction(c: char) -> Option<Direction> {
+    let u = c as u32;
+    let rtl = matches!(u,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF);
+    if rtl {
+        Some(Direction::Rtl)
+    } else if c.is_alphabetic() {
+        Some(Direction::Ltr)
+    } else {
+        None
+    }
+}
+
+/// HTML "auto directionality": the first strong character of the
+/// element's descendant text, skipping `script`/`style`/`textarea` and
+/// descendants with their own `dir` attribute (and `<bdi>`); LTR when none.
+pub(crate) fn auto_direction(doc: &Document, id: NodeId) -> Direction {
+    let mut stack: Vec<NodeId> = doc.children(id).collect();
+    stack.reverse();
+    while let Some(n) = stack.pop() {
+        let node = doc.node(n);
+        if let Some(t) = node.as_text() {
+            if let Some(d) = t.chars().find_map(strong_direction) {
+                return d;
+            }
+        } else if let Some(e) = node.as_element() {
+            let skip = e.has_attr("dir")
+                || (e.namespace == Namespace::Html
+                    && matches!(e.name.as_str(), "script" | "style" | "textarea" | "bdi"));
+            if !skip {
+                let start = stack.len();
+                stack.extend(doc.children(n));
+                stack[start..].reverse();
+            }
+        }
+    }
+    Direction::Ltr
+}
+
+/// The element's directionality (HTML §3.2.6.4), used by `:dir()`.
+pub(crate) fn directionality(doc: &Document, id: NodeId) -> Direction {
+    for n in std::iter::once(id).chain(doc.ancestors(id)) {
+        let Some(e) = doc.element(n) else { continue };
+        match e
+            .attr("dir")
+            .map(|d| d.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("ltr") => return Direction::Ltr,
+            Some("rtl") => return Direction::Rtl,
+            Some("auto") => return auto_direction(doc, n),
+            _ if e.is("bdi") => return auto_direction(doc, n),
+            _ => {}
+        }
+    }
+    Direction::Ltr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_common::fakes::DocBuilder;
+
+    #[test]
+    fn auto_directionality() {
+        let doc = DocBuilder::new("https://example.com/")
+            .open("div", &[("id", "a"), ("dir", "auto")])
+            .open("span", &[("dir", "ltr")])
+            .text("Hello")
+            .close()
+            .text("123 שלום")
+            .close()
+            .finish();
+        let a = doc.element_by_id("a").unwrap();
+        assert_eq!(auto_direction(&doc, a), Direction::Rtl);
+        assert_eq!(directionality(&doc, a), Direction::Rtl);
+    }
+
+    #[test]
+    fn svg_fill_var_is_kept_for_substitution() {
+        let el = ElementData {
+            name: "svg".to_owned(),
+            namespace: Namespace::Svg,
+            attrs: vec![lumen_common::dom::Attribute::new("fill", "var(--tint)")],
+            state: lumen_common::dom::ElementState::NONE,
+        };
+        let block = svg_hints(&el).unwrap();
+        assert!(block.decls.iter().any(|d| d.prop == Prop::Fill
+            && matches!(&d.value, Value::Unparsed(u) if &*u.text == "var(--tint)")));
     }
 }

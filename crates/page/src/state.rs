@@ -1,0 +1,3620 @@
+//! Per-document state, shared with script as its [`ScriptHost`], and the
+//! style half of the rendering update: change log → side effects (scripts,
+//! sheets, images, title, `:visited`) → `restyle` → damage.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use encoding_rs::Encoding;
+use lumen_common::display::FrameContentRef;
+use lumen_common::dom::{
+    ChangeLog, Document, DomChange, ElementState, MAX_TRACKED_CHANGES, Namespace, NodeId,
+};
+use lumen_common::forms::{InputType, TextSelection, Validity};
+use lumen_common::geom::{Point, Rect, Size};
+use lumen_common::layout::{
+    CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutInput, LayoutTree,
+};
+use lumen_common::media::{VideoMap, VideoSurfaceRef};
+use lumen_common::msg::{
+    ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
+};
+use lumen_common::script::{
+    DomEvent, ElementScroll, EventTarget, ImageState, ScriptHost, ScrollAlignment, ViewportInfo,
+};
+use lumen_common::style::{
+    Color, ComputedStyle, ContainerSize, Display, FontFace, MediaContext, Overflow, PseudoElement,
+    ScopedSheets, StyleDamage, StyleInput, StyleMap, Stylesheet,
+};
+use lumen_common::text::FontScope;
+use lumen_common::{EngineServices, Url};
+
+use crate::css::{self, SheetDecl};
+use crate::engine::{Commands, Outbox, layout_page};
+use crate::fields::FormUi;
+use crate::forms::{self, Kind};
+use crate::frames::FrameBridge;
+use crate::images;
+use crate::loader::{FetchCx, Loader, Payload, Target, Work};
+use crate::scripts::{self, FragmentMarks};
+use crate::svg;
+
+/// Most URLs remembered as "this document's" (committed, pushed, or reached
+/// by fragment navigation) for same-document traversal.
+const MAX_HISTORY: usize = 64;
+/// Layout/style passes for `@container` feedback (CSS Containment §4: the
+/// first pass assumes false, then layout-measured sizes are fed back; a
+/// second pass converges for size-contained containers).
+const CONTAINER_PASSES: usize = 3;
+
+/// Attributes whose change forces a relayout (PLAN.md §8.2).
+const LAYOUT_ATTRS: [&str; 10] = [
+    "colspan", "rowspan", "width", "height", "src", "srcset", "size", "cols", "rows", "span",
+];
+
+/// Attributes of form elements whose change forces a relayout (the
+/// displayed value, placeholder, widget kind, range position, labels).
+const FORM_LAYOUT_ATTRS: [&str; 9] = [
+    "value",
+    "placeholder",
+    "type",
+    "multiple",
+    "min",
+    "max",
+    "step",
+    "label",
+    "selected",
+];
+
+/// State flags that layout copies into control fragments (widgets,
+/// placeholder text): a change relayouts even when no style rule uses them.
+const LAYOUT_STATES: ElementState = ElementState::CHECKED
+    .union(ElementState::INDETERMINATE)
+    .union(ElementState::DISABLED)
+    .union(ElementState::FOCUS_VISIBLE)
+    .union(ElementState::PLACEHOLDER_SHOWN);
+
+/// More changed subtrees than this between two layouts: lay out fully
+/// (scattered changes rarely sit inside layout boundaries).
+const MAX_DIRTY_SUBTREES: usize = 16;
+
+const PSEUDOS: [PseudoElement; 6] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::Marker,
+    PseudoElement::FirstLine,
+    PseudoElement::FirstLetter,
+    PseudoElement::Backdrop,
+];
+
+/// Stylesheets contributed by one `<style>`/`<link>` element.
+pub(crate) struct SheetSource {
+    pub element: NodeId,
+    /// [`NodeId::ROOT`] or the shadow root whose tree holds `element`.
+    pub scope: NodeId,
+    /// Identity of the declaration (kind, text/URL, media): a change means
+    /// re-parse/re-fetch.
+    pub key: u64,
+    /// For a `<link>`: its URL's identity without the media, so a changed
+    /// `media` attribute re-applies the loaded sheet instead of refetching.
+    pub link: Option<u64>,
+    /// Imports first, then the element's own sheet (empty while loading).
+    pub sheets: Vec<Arc<dyn Stylesheet>>,
+}
+
+/// A script ready to run as a task.
+pub(crate) struct ReadyScript {
+    pub node: NodeId,
+    pub kind: scripts::ScriptKind,
+    pub url: Url,
+    pub source: String,
+    pub external: bool,
+}
+
+/// Work queued for the event loop.
+pub(crate) enum Task {
+    Event(EventTarget, DomEvent),
+    Script(ReadyScript),
+    /// A `javascript:` form action.
+    JavascriptUrl(Url),
+    /// A `<video>`/`<audio>` (or a `<source>` child's parent) became
+    /// connected: script runs resource selection.
+    MediaInserted(NodeId),
+}
+
+/// Byte budget of [`DocState::preloaded`] (decoded RGBA): ≈ 70 thumbnails
+/// of 60 × 60 px, the size of a search-suggestion list's preloads.
+const PRELOAD_KEEP_BYTES: usize = 1 << 20;
+
+/// A disconnected `<img>`'s chosen source and its outcome (`None` while the
+/// fetch runs, then whether it decoded).
+struct DetachedImage {
+    url: Option<Url>,
+    loaded: Option<bool>,
+    /// The decoded source once loaded (`drawImage`, `naturalWidth`).
+    image: Option<lumen_common::image::ImageRef>,
+}
+
+/// Everything a document needs besides its tree.
+pub(crate) struct DocParts {
+    pub services: EngineServices,
+    pub out: Outbox,
+    pub cmds: Rc<Commands>,
+    pub fetch: FetchCx,
+    pub marks: Arc<Mutex<FragmentMarks>>,
+    pub encoding: &'static Encoding,
+    pub error_page: bool,
+    pub scripting: bool,
+    pub viewport: ViewportInfo,
+    pub reported_title: Option<String>,
+    pub frame_bridge: Rc<FrameBridge>,
+}
+
+/// Most pending animation/transition starts kept for script.
+const MOTION_LIMIT: usize = 4096;
+/// Minimum spacing of motion ticks driven by [`DocState::update_style`]:
+/// below a frame (frames tick every time) but bounds script read loops.
+const MOTION_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// One document and everything derived from it. Lives in an
+/// `Rc<RefCell<…>>` shared with the script context (PLAN.md §8.2 "Roles").
+pub(crate) struct DocState {
+    pub doc: Document,
+    pub error_page: bool,
+    /// Document encoding: fallback for scripts and stylesheets.
+    pub encoding: &'static Encoding,
+    /// JavaScript is enabled (inserted scripts are collected).
+    pub scripting: bool,
+    pub sources: Vec<SheetSource>,
+    /// Document-scope author sheets in cascade order (flattened `sources`
+    /// of [`NodeId::ROOT`], then the document's adopted sheets).
+    pub sheets: Vec<Arc<dyn Stylesheet>>,
+    /// Sheets of each connected shadow tree (its `<style>`/`<link>`s, then
+    /// its adopted sheets); empty without shadow roots.
+    scoped_sheets: Vec<ScopedSheets>,
+    /// Content-box sizes of query containers the current styles were
+    /// computed with (the last layout that changed them); empty without
+    /// `@container` rules. See [`Self::flush_layout`].
+    used_container_sizes: HashMap<NodeId, ContainerSize>,
+    /// CSSOM-modified `<style>` sheets: element → (its text when the
+    /// override was set, the sheet's CSS). Used while the text is unchanged.
+    sheet_overrides: HashMap<NodeId, (String, String)>,
+    /// Constructed sheets (`new CSSStyleSheet()`), parsed once each.
+    constructed: HashMap<u32, Arc<dyn Stylesheet>>,
+    /// `adoptedStyleSheets` per scope (document or shadow root).
+    adopted: HashMap<NodeId, Vec<u32>>,
+    /// Known outermost inline `<svg>` elements (bug 2): what their image in
+    /// `images` was made from. Empty on pages without inline SVG.
+    svgs: HashMap<NodeId, SvgEntry>,
+    /// `<svg>`s whose subtree changed (or that are new): serialize again.
+    svg_checks: Vec<NodeId>,
+    /// Decoded inline SVGs by markup hash (`None`: failed to decode); many
+    /// icons share one markup. Entries no `<svg>` uses are dropped after
+    /// every check.
+    svg_cache: HashMap<u64, Option<lumen_common::image::ImageRef>>,
+    /// Styles changed: an `<svg>`'s `color` or display may differ.
+    svg_restyled: bool,
+    /// `@font-face` rules fetched or being fetched ([`face_key`]).
+    fonts_requested: HashSet<u64>,
+    /// Look for newly used `@font-face` rules at the next style update.
+    fonts_scan: bool,
+    /// Some used face was skipped because no character of the document is
+    /// in its `unicode-range`: text changes rescan.
+    fonts_skipped: bool,
+    pub styles: StyleMap,
+    pub media: MediaContext,
+    pub layout: LayoutTree,
+    /// Derived geometry of `layout` for script queries; reset whenever its
+    /// fragments or scroll state change ([`Self::geometry_changed`]).
+    geometry: GeometryTables,
+    pub images: ImageMap,
+    /// Media surfaces of this document's `<video>`/`<audio>` elements
+    /// (attached and detached by script, fed to layout).
+    pub videos: VideoMap,
+    /// Canvas 2D surfaces of this document (element → handle + snapshot
+    /// revision). Released with the element/document.
+    pub(crate) canvases: crate::canvas::CanvasMap,
+    /// Decoded CSS images (`background-image`, `mask-image`) by URL; the
+    /// `Arc` is handed to every layout tree before painting.
+    pub css_images: Arc<CssImageMap>,
+    /// Embedded frame content by `<iframe>` element: the live child display
+    /// list, its scroll and size. The page's frame runtime owns the entries;
+    /// layout marks the matching fragments [`FragmentKind::Frame`].
+    pub frame_contents: HashMap<NodeId, FrameContentRef>,
+    /// Script's view of this document's frames and its parent realm.
+    pub frame_bridge: Rc<FrameBridge>,
+    /// CSS image URLs fetched or being fetched (once per document; failures
+    /// are not retried).
+    css_requested: HashSet<Url>,
+    /// URLs used by `content: url()`: those boxes size from the decoded
+    /// image, so its arrival must relay out (unlike background images).
+    content_image_urls: HashSet<Url>,
+    /// Styles changed since CSS image URLs were last collected.
+    css_scan: bool,
+    /// The source URL chosen for each `<img>` (loaded or loading).
+    image_srcs: HashMap<NodeId, Url>,
+    /// `<img>` elements whose source must be (re)selected.
+    image_checks: Vec<NodeId>,
+    /// Disconnected `<img>`s whose source script set (`new Image()`
+    /// preloads, see [`Self::check_detached_image`]): the source and its
+    /// outcome. They fetch without being displayed; the decoded pixels are
+    /// not kept. Entries live until the node is recycled (≈ 100 B each).
+    detached_images: HashMap<NodeId, DetachedImage>,
+    /// Connected images whose selected source failed to load.
+    failed_images: HashSet<NodeId>,
+    /// Decoded images of recent disconnected-`<img>` preloads, newest last,
+    /// ≤ [`PRELOAD_KEEP_BYTES`]: a CSS image of the same URL (the usual
+    /// reason to preload) takes it instead of fetching and decoding again.
+    pub(crate) preloaded: Vec<(Url, lumen_common::image::ImageRef)>,
+    /// Layout is out of date. Write through [`Self::invalidate_layout`],
+    /// [`Self::invalidate_subtree`] and [`Self::invalidate_control`].
+    pub layout_dirty: bool,
+    /// With `layout_dirty`: a full layout is needed. Otherwise only
+    /// `dirty_subtrees` and `dirty_controls` changed and `flush_layout`
+    /// tries the incremental relayouts.
+    full_layout: bool,
+    /// Elements whose descendants changed (children, text, attributes,
+    /// styles), for `relayout_subtrees`.
+    dirty_subtrees: Vec<NodeId>,
+    /// Elements just inserted (alone) into a connected parent: once styled,
+    /// an undisplayed one (`<script>`, a hidden container) changes no
+    /// layout; a displayed one makes its parent a dirty subtree.
+    inserted_elements: Vec<NodeId>,
+    /// Text controls whose value, selection, scroll, focus or flags
+    /// changed, for `relayout_controls`.
+    dirty_controls: Vec<NodeId>,
+    /// The shell's frame is outdated (display list must be rebuilt).
+    pub paint_dirty: bool,
+    /// A layout pass ran since the engine last told script (observers).
+    pub layout_ran: bool,
+    /// Elements whose `scroll` event is owed at the next animation frame
+    /// (one per element per frame).
+    pub scroll_events: Vec<NodeId>,
+    /// Elements whose `scroll` event fired last frame: their `scrollend`
+    /// fires at the next animation frame.
+    pub scroll_ended: Vec<NodeId>,
+    /// Innermost scroll container of the last pointer press (or of the
+    /// focused element): keyboard scrolling targets it first.
+    pub scroll_focus: Option<NodeId>,
+    /// Animations/transitions started by style updates since the engine
+    /// last handed them to script.
+    pub motion: Vec<lumen_common::style::MotionStart>,
+    /// When running CSS animations/transitions last advanced: they tick at
+    /// most once per frame interval, not on every script layout read (a
+    /// read/write loop would clone and re-cascade the styles each time).
+    motion_ticked: Option<std::time::Instant>,
+    /// `<link rel=preload|modulepreload|prefetch>`s that got their `load`.
+    link_events: HashSet<NodeId>,
+    /// The parser's stylesheet `<link>`s (fetched before scripts ran) and
+    /// whether their sheet loaded; their events are queued after the
+    /// parser's scripts.
+    parser_links: Vec<(NodeId, bool)>,
+    /// Since the last emitted display list, layout changed only inside these
+    /// roots (incremental relayouts), so `DisplayListBuilder::patch` may
+    /// update that list; `None`: anything else changed (full layout,
+    /// repaint-only restyle, CSS image) — build afresh.
+    pub patch_roots: Option<Vec<NodeId>>,
+    restyle_all: bool,
+    /// [`Self::used_container_sizes`] changed since the last style update.
+    containers_changed: bool,
+    sheets_dirty: bool,
+    /// The author sheet set changed since the last style update (inserted,
+    /// removed or loaded sheets): restyle with `restyle_sheets`.
+    sheets_changed: bool,
+    /// A shadow root's `adoptedStyleSheets` entry was dropped with a
+    /// recycled node: the flattened scoped list must be rebuilt once.
+    adopted_dirty: bool,
+    title_dirty: bool,
+    reported_title: Option<String>,
+    /// Changes whose side effects ran but that were not restyled yet.
+    pending: ChangeLog,
+    /// "Already started" `<script>` elements.
+    pub started: HashSet<NodeId>,
+    /// `<a>`/`<area>` elements whose `:visited` state was looked up (again
+    /// only when their `href` changes).
+    links: HashSet<NodeId>,
+    pub tasks: VecDeque<Task>,
+    /// URLs this document committed, pushed or fragment-navigated to.
+    pub history: Vec<Url>,
+    pub viewport: ViewportInfo,
+    /// Inside a trusted `click`/`keydown` dispatch: popups allowed.
+    pub user_activation: bool,
+    /// Page-private form state (editing session, popup, drag, paste, …).
+    pub forms: FormUi,
+    /// The page's text selection (`getSelection()`), painted when not
+    /// collapsed.
+    pub selection: Option<crate::selection::PageSelection>,
+    /// A mouse text selection in progress, extended by pointer moves until
+    /// release.
+    pub selection_drag: Option<crate::selection::SelectionDrag>,
+    /// Files dragged from the OS over this document.
+    pub file_drag: Option<crate::dnd::FileDrag>,
+    /// Find in page: query, matches and the active one (`None`: bar closed).
+    pub find: Option<crate::find::FindState>,
+    /// The IME composition in progress (`ime.rs`).
+    pub(crate) ime: Option<crate::ime::Composition>,
+    /// The text of the IME event being dispatched (`event_text`).
+    pub(crate) ime_text: Option<String>,
+    /// Settings of a print job the browser started (Ctrl+P), taken by
+    /// [`Self::print_begin`]; `None`: `window.print()` asks the shell.
+    pub print_settings: Option<lumen_common::msg::PrintSettings>,
+    /// The document is laid out for print (see `print.rs`).
+    pub(crate) print_session: Option<Box<crate::print::PrintSession>>,
+    /// `window.print()` ran before `load`: print once loaded.
+    pub print_after_load: bool,
+    /// This document is the built-in PDF viewer (`pdf/mod.rs`).
+    pub(crate) pdf: Option<Box<crate::pdf::PdfView>>,
+    /// Bumped by every layout pass and every highlight (selection, find)
+    /// change: the painted highlight spans are recomputed when the pair
+    /// differs from `highlights_key`.
+    pub layout_epoch: u64,
+    pub highlight_epoch: u64,
+    pub highlights_key: Option<(u64, u64)>,
+    marks: Arc<Mutex<FragmentMarks>>,
+    pub loader: Loader,
+    /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
+    /// still to come; taken when due or canceled.
+    pub refresh: Option<crate::refresh::Refresh>,
+    /// A refresh was declared (later declarations are ignored, even after
+    /// the first was canceled).
+    refresh_declared: bool,
+    /// The `load` event fired: declared refreshes start their timer at once.
+    pub(crate) completely_loaded: bool,
+    pub(crate) services: EngineServices,
+    pub out: Outbox,
+    pub(crate) cmds: Rc<Commands>,
+    /// Set by the engine when the script context is created: worker/fetch
+    /// helper threads call it to wake the tab thread.
+    pub waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The script context's factory for same-origin child frame realms.
+    pub(crate) child_realms: Option<Rc<dyn lumen_common::script::ChildRealms>>,
+    /// Starts an `about:blank` frame from script (see
+    /// [`crate::engine::Engine::install_frame_starter`]).
+    pub(crate) frame_starter: Option<Rc<dyn Fn(NodeId) -> bool>>,
+    /// Frames script started that the engine has not listed yet.
+    pub(crate) started_frames: Vec<crate::frames::StartedFrame>,
+}
+
+impl DocState {
+    /// An inline element's client rects also cover the block-level children
+    /// it contains, each as wide as the anonymous block-in-inline box around
+    /// it (its block container's content box), and drop the empty line
+    /// fragments around them (Chrome: a custom element left `display:
+    /// inline` around its `<header>` measures the header; Microsoft's nav
+    /// sized its overflow menu from a 0 px wrapper).
+    fn with_block_in_inline_boxes(&self, node: NodeId, own: Vec<Rect>) -> Vec<Rect> {
+        use lumen_common::style::{Display, Position};
+        let inline = |id: NodeId| {
+            self.styles
+                .get(id)
+                .is_some_and(|s| s.display == Display::Inline)
+        };
+        if !inline(node) {
+            return own;
+        }
+        let blocks: Vec<NodeId> = self
+            .doc
+            .flat_children(node)
+            .filter(|&c| {
+                self.styles.get(c).is_some_and(|s| {
+                    !s.display.is_inline_level()
+                        && s.display != Display::None
+                        && s.display != Display::Contents
+                        && s.float == lumen_common::style::Float::None
+                        && !matches!(s.position, Position::Absolute | Position::Fixed)
+                })
+            })
+            .collect();
+        if blocks.is_empty() {
+            return own;
+        }
+        // The block container the anonymous block-in-inline boxes fill.
+        let container =
+            std::iter::successors(self.doc.flat_parent(node), |&p| self.doc.flat_parent(p))
+                .find(|&p| !inline(p))
+                .and_then(|p| self.layout.first_fragment_for(p))
+                .map(|f| f.content_box());
+        let mut out: Vec<Rect> = own.into_iter().filter(|r| r.width > 0.0).collect();
+        for b in blocks {
+            for r in self
+                .layout
+                .document_rects_in(b, self.viewport.scroll, &self.geometry)
+            {
+                out.push(match container {
+                    Some(c) => Rect::new(c.x, r.y, c.width, r.height),
+                    None => r,
+                });
+            }
+        }
+        out
+    }
+
+    /// A document whose first styles were computed with change tracking off;
+    /// turns tracking on. Every `<img>` is queued for source selection.
+    pub fn new(
+        mut doc: Document,
+        sources: Vec<SheetSource>,
+        styles: StyleMap,
+        media: MediaContext,
+        images: ImageMap,
+        parts: DocParts,
+    ) -> DocState {
+        doc.set_change_tracking(true);
+        // One walk: `<img>`/`<video poster>` for source selection, links
+        // (the page marked `:visited` before the first style), inline SVG.
+        let mut image_checks = Vec::new();
+        let mut links = HashSet::new();
+        let mut svg_checks = Vec::new();
+        let mut media_checks = Vec::new();
+        for id in doc.shadow_including_descendants(NodeId::ROOT) {
+            let Some(el) = doc.element(id) else { continue };
+            if images::is_image_element(el) {
+                image_checks.push(id);
+            } else if el.is("a") || el.is("area") {
+                links.insert(id);
+            } else if el.namespace == Namespace::Svg && svg::is_outermost_svg(&doc, id) {
+                svg_checks.push(id);
+            }
+            if el.namespace == Namespace::Html {
+                if el.is("video") || el.is("audio") {
+                    media_checks.push(id);
+                } else if el.is("source")
+                    && let Some(parent) = doc.node(id).parent()
+                    && doc
+                        .element(parent)
+                        .is_some_and(|m| m.is("video") || m.is("audio"))
+                {
+                    media_checks.push(parent);
+                }
+            }
+        }
+        let mut parser_links: Vec<(NodeId, bool)> = sources
+            .iter()
+            .filter(|s| doc.element(s.element).is_some_and(|e| e.is("link")))
+            .map(|s| (s.element, !s.sheets.is_empty()))
+            .collect();
+        parser_links.sort();
+        let history = vec![doc.url.clone()];
+        let mut state = DocState {
+            error_page: parts.error_page,
+            encoding: parts.encoding,
+            scripting: parts.scripting,
+            sheets: Vec::new(),
+            scoped_sheets: Vec::new(),
+            used_container_sizes: HashMap::new(),
+            sheet_overrides: HashMap::new(),
+            constructed: HashMap::new(),
+            adopted: HashMap::new(),
+            svgs: HashMap::new(),
+            svg_checks,
+            svg_cache: HashMap::new(),
+            svg_restyled: false,
+            fonts_requested: HashSet::new(),
+            fonts_scan: true,
+            fonts_skipped: false,
+            sources,
+            styles,
+            media,
+            layout: LayoutTree::default(),
+            geometry: GeometryTables::default(),
+            // Pre-decoded images (image documents) are kept as they are.
+            image_srcs: HashMap::new(),
+            images,
+            videos: VideoMap::new(),
+            canvases: HashMap::new(),
+            css_images: Arc::default(),
+            frame_contents: HashMap::new(),
+            frame_bridge: parts.frame_bridge,
+            css_requested: HashSet::new(),
+            content_image_urls: HashSet::new(),
+            css_scan: true,
+            image_checks,
+            detached_images: HashMap::new(),
+            failed_images: HashSet::new(),
+            preloaded: Vec::new(),
+            layout_dirty: true,
+            full_layout: true,
+            dirty_subtrees: Vec::new(),
+            inserted_elements: Vec::new(),
+            dirty_controls: Vec::new(),
+            paint_dirty: true,
+            layout_ran: false,
+            scroll_events: Vec::new(),
+            scroll_ended: Vec::new(),
+            scroll_focus: None,
+            motion: Vec::new(),
+            motion_ticked: None,
+            link_events: HashSet::new(),
+            parser_links,
+            patch_roots: None,
+            restyle_all: false,
+            containers_changed: false,
+            sheets_dirty: false,
+            sheets_changed: false,
+            adopted_dirty: false,
+            title_dirty: false,
+            reported_title: parts.reported_title,
+            pending: ChangeLog::default(),
+            started: HashSet::new(),
+            links,
+            tasks: VecDeque::new(),
+            history,
+            viewport: parts.viewport,
+            user_activation: false,
+            forms: FormUi::default(),
+            selection: None,
+            selection_drag: None,
+            file_drag: None,
+            find: None,
+            ime: None,
+            ime_text: None,
+            print_settings: None,
+            print_session: None,
+            print_after_load: false,
+            pdf: None,
+            layout_epoch: 0,
+            highlight_epoch: 0,
+            highlights_key: None,
+            marks: parts.marks,
+            loader: Loader::new(parts.fetch),
+            refresh: None,
+            refresh_declared: false,
+            completely_loaded: false,
+            services: parts.services,
+            out: parts.out,
+            cmds: parts.cmds,
+            waker: None,
+            child_realms: None,
+            frame_starter: None,
+            started_frames: Vec::new(),
+            doc,
+        };
+        state
+            .image_checks
+            .retain(|id| !state.images.contains_key(id));
+        for id in media_checks {
+            state.tasks.push_back(Task::MediaInserted(id));
+        }
+        // The first styles were computed from exactly these sheets.
+        state.flatten_sheets();
+        state.sheets_changed = false;
+        state
+    }
+
+    /// Styles, layout or the frame are out of date.
+    pub fn needs_update(&self) -> bool {
+        self.layout_dirty
+            || self.paint_dirty
+            || self.restyle_all
+            || self.sheets_dirty
+            || !self.pending.is_empty()
+            || !self.image_checks.is_empty()
+            || !self.svg_checks.is_empty()
+            || self.doc.has_changes()
+            || self.sheets_changed
+    }
+
+    /// New media (viewport, scale, color scheme): full restyle, and
+    /// responsive images may pick another source. `scripting` stays the
+    /// document's own (fixed when it was built).
+    pub fn set_media(&mut self, media: MediaContext) {
+        let media = MediaContext {
+            scripting: self.media.scripting,
+            ..media
+        };
+        if media == self.media {
+            return;
+        }
+        self.media = media;
+        self.restyle_all = true;
+        let doc = &self.doc;
+        self.image_checks
+            .extend(doc.elements_by_tag("img").filter(|&img| {
+                doc.element(img).is_some_and(|e| e.has_attr("srcset"))
+                    || doc
+                        .node(img)
+                        .parent()
+                        .is_some_and(|p| doc.element(p).is_some_and(|e| e.is("picture")))
+            }));
+    }
+
+    /// Remember a URL as belonging to this document (bounded; the URL the
+    /// document started with is kept).
+    pub fn remember_url(&mut self, url: Url) {
+        if self.history.contains(&url) {
+            return;
+        }
+        if self.history.len() >= MAX_HISTORY {
+            self.history.remove(1);
+        }
+        self.history.push(url);
+    }
+
+    // --- rendering update (style half) --------------------------------------
+
+    /// Apply all DOM changes: side effects first, then restyle (or a full
+    /// style computation after sheet/media changes or log overflow), then
+    /// image source selection and the title.
+    pub fn update_style(&mut self) {
+        self.restyle(true);
+        self.check_images();
+        self.check_css_images();
+        self.check_svgs();
+        self.check_fonts();
+        self.check_title();
+        self.sync_canvases();
+    }
+
+    /// The style half of [`DocState::update_style`] for script layout
+    /// queries (`getBoundingClientRect`, `getComputedStyle`, scroll
+    /// geometry): the image/SVG/font/title scans stay flagged for the next
+    /// rendering update, so a script read/write loop does not rescan the
+    /// whole document on every read. Running animations keep their values
+    /// from the last frame (they advance once per frame, as in the HTML
+    /// event loop's "update animations" step).
+    pub fn update_style_query(&mut self) {
+        self.restyle(false);
+    }
+
+    fn restyle(&mut self, frame: bool) {
+        let started = std::time::Instant::now();
+        let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
+        self.restyle_inner(frame);
+        if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
+            eprintln!(
+                "lumen-engine: style {} {} ms",
+                if full { "full" } else { "incremental" },
+                started.elapsed().as_millis()
+            );
+        }
+    }
+
+    fn restyle_inner(&mut self, frame: bool) {
+        self.collect_changes();
+        if std::mem::take(&mut self.sheets_dirty) {
+            self.rebuild_sheets();
+        }
+        if self.pending.overflowed {
+            self.restyle_all = true;
+        }
+        let sheets_changed = std::mem::take(&mut self.sheets_changed);
+        let containers_changed = std::mem::take(&mut self.containers_changed);
+        self.fonts_scan |= sheets_changed;
+        // Whether this call recomputed styles already (then running motion
+        // was interpolated at `now` by the cascade, so no separate tick is
+        // needed unless an animation just started).
+        let mut restyled = false;
+        if std::mem::take(&mut self.restyle_all) {
+            self.pending = ChangeLog::default();
+            // Free the old tree and styles first (the layout holds style
+            // `Arc`s) so the peak is one generation, not two; layout is
+            // dirty now, so every reader flushes before looking at it.
+            // Inner scroll offsets carry over to the next layout (draw.io's
+            // centred canvas jumped to 0,0 on every full restyle).
+            let scroll = Arc::clone(&self.layout.scroll);
+            self.layout = LayoutTree {
+                scroll,
+                ..LayoutTree::default()
+            };
+            self.styles = StyleMap::new(0);
+            let input = StyleInput {
+                document: &self.doc,
+                author_sheets: &self.sheets,
+                scoped_sheets: &self.scoped_sheets,
+                container_sizes: &self.used_container_sizes,
+                media: &self.media,
+                text: self.services.text.as_ref(),
+            };
+            self.styles = self.services.style.compute_styles(&input);
+            self.invalidate_layout();
+            self.css_scan = true;
+            self.queue_unloaded_images();
+            restyled = true;
+        } else if sheets_changed || containers_changed || !self.pending.is_empty() {
+            let input = StyleInput {
+                document: &self.doc,
+                author_sheets: &self.sheets,
+                scoped_sheets: &self.scoped_sheets,
+                container_sizes: &self.used_container_sizes,
+                media: &self.media,
+                text: self.services.text.as_ref(),
+            };
+            let log = std::mem::take(&mut self.pending);
+            // Repaint-only damage reuses the layout tree (also when only
+            // text controls or subtrees are relaid out); keep the old styles
+            // to retarget its fragments or find the changed subtrees.
+            let old = (!self.needs_full_layout()).then(|| self.styles.clone());
+            let style = &self.services.style;
+            let damage = if sheets_changed {
+                style.restyle_sheets(&input, &mut self.styles, &log)
+            } else {
+                style.restyle(&input, &mut self.styles, &log)
+            };
+            self.apply_style_damage(damage, old);
+            restyled = true;
+        }
+        let now = std::time::Instant::now();
+        if restyled {
+            self.motion_ticked = Some(now);
+        }
+        let started = self.styles.take_motion();
+        let started_any = !started.is_empty();
+        // Bounded: a page that never runs script must not accumulate.
+        if started_any && self.motion.len() < MOTION_LIMIT {
+            self.motion.extend(started);
+        }
+        // Running CSS animations and transitions advance once per frame.
+        // (A restyle without new starts already interpolated at `now`.)
+        let tick_due = self
+            .motion_ticked
+            .is_none_or(|t| now.duration_since(t) >= MOTION_TICK_INTERVAL);
+        if (started_any || (frame && !restyled && tick_due))
+            && self.services.style.motion_active(&self.styles)
+        {
+            self.motion_ticked = Some(now);
+            let input = StyleInput {
+                document: &self.doc,
+                author_sheets: &self.sheets,
+                scoped_sheets: &self.scoped_sheets,
+                container_sizes: &self.used_container_sizes,
+                media: &self.media,
+                text: self.services.text.as_ref(),
+            };
+            let old = (!self.needs_full_layout()).then(|| self.styles.clone());
+            let damage = self.services.style.tick_motion(&input, &mut self.styles);
+            self.apply_style_damage(damage, old);
+        }
+        if self.css_scan {
+            // Styles changed: colors/display of inline SVGs, used fonts.
+            self.svg_restyled = true;
+            self.fonts_scan = true;
+        }
+    }
+
+    /// Apply a restyle's damage: refresh fragments and repaint for
+    /// paint-only changes, relayout the changed subtrees otherwise.
+    fn apply_style_damage(&mut self, damage: StyleDamage, old: Option<StyleMap>) {
+        match damage {
+            StyleDamage::None => {}
+            StyleDamage::Repaint => {
+                if let Some(old) = old {
+                    refresh_fragment_styles(&mut self.layout, &self.doc, &old, &self.styles);
+                }
+                self.geometry_changed();
+                self.paint_dirty = true;
+                self.patch_roots = None;
+                self.css_scan = true;
+            }
+            StyleDamage::Relayout => {
+                match old.and_then(|old| style_roots(&self.doc, &old, &self.styles)) {
+                    Some(roots) => roots.into_iter().for_each(|r| self.invalidate_subtree(r)),
+                    None => self.invalidate_layout(),
+                }
+                self.css_scan = true;
+                self.queue_unloaded_images();
+            }
+        }
+    }
+
+    /// Bring layout up to date (after [`Self::update_style`]): incrementally
+    /// when only subtrees inside layout boundaries and text controls changed
+    /// and layout can patch them, else a full layout (the old tree is freed
+    /// first). When styles use `@container` queries, feed the sizes this
+    /// layout measured back to the cascade and lay out again (bounded; the
+    /// first pass assumes every condition is false, and a second pass
+    /// normally converges because containers are size-contained).
+    pub fn flush_layout(&mut self) {
+        self.settle_insertions();
+        for pass in 0..CONTAINER_PASSES {
+            if !self.layout_dirty {
+                return;
+            }
+            self.layout_pass();
+            if self.recheck_svg_sizes() && self.layout_dirty {
+                self.layout_pass();
+            }
+            if !self.styles.has_container_queries()
+                || self.layout.container_sizes == self.used_container_sizes
+            {
+                return;
+            }
+            if pass + 1 == CONTAINER_PASSES {
+                // Circular sizes (or too many passes): keep this layout and
+                // record the sizes so no further restyle is attempted.
+                self.used_container_sizes = self.layout.container_sizes.clone();
+                return;
+            }
+            self.used_container_sizes = self.layout.container_sizes.clone();
+            // The engine restyles the subtrees of the containers whose size
+            // changed (a full restyle threw the layout away as well).
+            self.containers_changed = true;
+            self.update_style();
+        }
+    }
+
+    /// After a layout: re-serialize the rendered roots without a `viewBox`
+    /// whose used size changed (their markup carries it) and lay out again
+    /// with the new images. `true` if any changed.
+    fn recheck_svg_sizes(&mut self) -> bool {
+        let doc = &self.doc;
+        let pending: HashSet<NodeId> = self
+            .svgs
+            .iter()
+            .filter(|&(&id, e)| {
+                e.key.is_some()
+                    && doc
+                        .element(id)
+                        .is_some_and(|el| el.attr("viewBox").is_none())
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if pending.is_empty() {
+            return false;
+        }
+        // One pass over the fragments for all of them.
+        let mut changed: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        for f in &self.layout.fragments {
+            if let Some(id) = f.node
+                && pending.contains(&id)
+                && seen.insert(id)
+                && let Some(now) = content_size(f)
+                && self.svgs.get(&id).is_some_and(|e| e.size != Some(now))
+            {
+                changed.push(id);
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        self.svg_checks.extend(changed);
+        self.check_svgs();
+        true
+    }
+
+    /// One layout computation, incrementally when possible.
+    fn layout_pass(&mut self) {
+        let started = std::time::Instant::now();
+        let patched = self.layout_pass_inner();
+        self.layout_epoch += 1;
+        if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
+            eprintln!(
+                "lumen-engine: layout {} {} ms ({} fragments)",
+                if patched { "patch" } else { "full" },
+                started.elapsed().as_millis(),
+                self.layout.fragments.len()
+            );
+        }
+    }
+
+    /// [`Self::layout_pass`]; `true` when the tree was patched in place.
+    fn layout_pass_inner(&mut self) -> bool {
+        // Inner scroll offsets survive relayout (and are clamped to the new
+        // ranges below).
+        let scroll_state = Arc::clone(&self.layout.scroll);
+        // A removed media element keeps its surface until script drops the
+        // player; layout only needs connected elements.
+        if !self.videos.is_empty() {
+            let doc = &self.doc;
+            self.videos.retain(|&node, _| doc.is_connected(node));
+        }
+        let subtrees = std::mem::take(&mut self.dirty_subtrees);
+        let mut controls = std::mem::take(&mut self.dirty_controls);
+        let input = LayoutInput {
+            document: &self.doc,
+            styles: &self.styles,
+            viewport: self.media.viewport,
+            text: self.services.text.as_ref(),
+            images: &self.images,
+            css_images: Some(&self.css_images),
+            videos: &self.videos,
+        };
+        let layout = &self.services.layout;
+        let patched = !std::mem::take(&mut self.full_layout)
+            && (subtrees.is_empty()
+                || layout.relayout_subtrees(&input, &mut self.layout, &subtrees))
+            && (controls.is_empty() || {
+                // Focus moves relayout both ends, even if one was not logged.
+                let focused = self
+                    .doc
+                    .focused()
+                    .filter(|&f| forms::is_text_control(&self.doc, f));
+                let painted = self.layout.text_control.as_ref().map(|g| g.element);
+                for el in [focused, painted].into_iter().flatten() {
+                    if focused != painted && !controls.contains(&el) {
+                        controls.push(el);
+                    }
+                }
+                layout.relayout_controls(&input, &mut self.layout, &controls)
+            });
+        if patched {
+            // Fragments were patched in place: refresh the scrollable-overflow
+            // rects the page clamps inner offsets against.
+            self.services
+                .layout
+                .refresh_scroll_overflow(&mut self.layout);
+            if let Some(roots) = &mut self.patch_roots {
+                roots.extend(subtrees);
+                roots.extend(controls);
+            }
+            // Splicing a grown subtree in doubles the fragment vector (a
+            // Wikipedia-sized tree: +3 MB for a suggestion menu); keep at
+            // most 1/8 headroom.
+            let fragments = &mut self.layout.fragments;
+            if fragments.capacity() > fragments.len() + fragments.len() / 4 + 64 {
+                fragments.shrink_to(fragments.len() + fragments.len() / 8);
+            }
+        } else {
+            self.patch_roots = None;
+            self.layout = LayoutTree::default();
+            self.layout = layout_page(
+                &self.services,
+                &self.doc,
+                &self.styles,
+                &self.images,
+                &self.css_images,
+                &self.videos,
+                self.media.viewport,
+            );
+        }
+        self.layout_dirty = false;
+        self.paint_dirty = true;
+        self.layout_ran = true;
+        self.apply_frame_fragments();
+        // Offsets of a fresh tree start empty; restore the page's and clamp
+        // them to the new scroll ranges (elements that stopped scrolling or
+        // were removed are dropped).
+        self.layout.scroll = scroll_state;
+        self.clamp_scroll();
+        self.store_used_scroll();
+        self.geometry_changed();
+        patched
+    }
+
+    /// The layout tree's fragments or scroll state changed: derived
+    /// geometry is recomputed on the next query.
+    pub(crate) fn geometry_changed(&mut self) {
+        self.geometry = GeometryTables::default();
+    }
+
+    /// Clamp the inner scroll offsets to the fresh layout's ranges and forget
+    /// the ones whose element is gone or no longer scrolls.
+    fn clamp_scroll(&mut self) {
+        let stale: Vec<NodeId> = self
+            .layout
+            .scroll
+            .offsets
+            .keys()
+            .copied()
+            .filter(|&n| !self.doc.is_connected(n) || !self.layout.scroll_overflow.contains_key(&n))
+            .collect();
+        let ranges: Vec<(NodeId, Point)> = self
+            .layout
+            .scroll
+            .offsets
+            .keys()
+            .filter_map(|&n| self.layout.scroll_range(n).map(|r| (n, r)))
+            .collect();
+        let scroll = Arc::make_mut(&mut self.layout.scroll);
+        for n in stale {
+            scroll.offsets.remove(&n);
+        }
+        for (n, range) in ranges {
+            if let Some(offset) = scroll.offsets.get_mut(&n) {
+                offset.x = offset.x.clamp(0.0, range.x);
+                offset.y = offset.y.clamp(0.0, range.y);
+            }
+        }
+    }
+
+    /// Mark the fragments of `<iframe>` elements that have a frame runtime
+    /// as [`FragmentKind::Frame`] (paint then emits the child content) and
+    /// restore ones whose frame went away. Called after every layout and by
+    /// the engine when the frame set changes without a relayout.
+    pub fn apply_frame_fragments(&mut self) {
+        for fragment in &mut self.layout.fragments {
+            let Some(node) = fragment.node else { continue };
+            let is_frame = self.doc.element(node).is_some_and(|e| {
+                e.namespace == Namespace::Html
+                    && (e.is("iframe") || crate::frames::embedded_pdf(&self.doc, e).is_some())
+            });
+            if !is_frame || matches!(fragment.kind, FragmentKind::Text(_)) {
+                continue;
+            }
+            match self.frame_contents.get(&node) {
+                Some(content) => fragment.kind = FragmentKind::Frame(content.clone()),
+                None if matches!(fragment.kind, FragmentKind::Frame(_)) => {
+                    fragment.kind = FragmentKind::Box;
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Something beyond confined subtree and text-control changes: full
+    /// layout.
+    pub fn invalidate_layout(&mut self) {
+        self.layout_dirty = true;
+        self.full_layout = true;
+        self.dirty_subtrees.clear();
+        self.dirty_controls.clear();
+        self.inserted_elements.clear();
+    }
+
+    /// Only descendants of `element` changed (children, text, their
+    /// attributes or styles): layout may relay out the subtree alone, unless
+    /// a full layout is pending anyway. Changes in disconnected trees do not
+    /// matter (inserting them is a change of a connected parent).
+    pub(crate) fn invalidate_subtree(&mut self, element: NodeId) {
+        if self.needs_full_layout() || !self.doc.is_connected(element) {
+            return;
+        }
+        // A shadow tree's content is its host's (flat-tree) content.
+        let element = self.doc.shadow_host(element).unwrap_or(element);
+        if self.doc.element(element).is_none() {
+            self.invalidate_layout();
+            return;
+        }
+        let doc = &self.doc;
+        let inside = |el: NodeId, root: NodeId| el == root || doc.ancestors(el).any(|a| a == root);
+        if self.dirty_subtrees.iter().any(|&r| inside(element, r)) {
+            return;
+        }
+        self.dirty_subtrees.retain(|&r| !inside(r, element));
+        if self.dirty_subtrees.len() == MAX_DIRTY_SUBTREES {
+            self.invalidate_layout();
+        } else {
+            self.layout_dirty = true;
+            self.dirty_subtrees.push(element);
+        }
+    }
+
+    /// Element `node` was inserted: decided once it is styled
+    /// ([`Self::settle_insertions`]).
+    fn invalidate_inserted(&mut self, node: NodeId) {
+        if self.needs_full_layout() {
+            return;
+        }
+        self.layout_dirty = true;
+        self.inserted_elements.push(node);
+    }
+
+    /// After the restyle: an inserted element that generates no box (it or
+    /// an ancestor is undisplayed, `<script>` included) changes no layout;
+    /// any other makes its parent a dirty subtree. Form controls read
+    /// their undisplayed options, SVG images their undisplayed content.
+    fn settle_insertions(&mut self) {
+        if self.inserted_elements.is_empty() {
+            return;
+        }
+        // Styles not brought up to date: assume every insertion shows.
+        let styled = self.pending.is_empty() && !self.doc.has_changes();
+        for node in std::mem::take(&mut self.inserted_elements) {
+            if !self.doc.is_connected(node) {
+                // Removed again: the removal invalidated its parent.
+                continue;
+            }
+            let mut hidden = false;
+            for a in std::iter::once(node).chain(self.doc.ancestors(node)) {
+                let Some(e) = self.doc.element(a) else {
+                    continue;
+                };
+                if e.namespace == Namespace::Svg
+                    || (e.namespace == Namespace::Html
+                        && matches!(
+                            e.name.as_str(),
+                            "select" | "datalist" | "optgroup" | "option" | "textarea"
+                        ))
+                {
+                    hidden = false;
+                    break;
+                }
+                hidden |= self
+                    .styles
+                    .get(a)
+                    .is_none_or(|s| s.display == Display::None);
+            }
+            if !styled || !hidden {
+                match self.doc.node(node).parent() {
+                    Some(parent) => self.invalidate_subtree(parent),
+                    None => self.invalidate_layout(),
+                }
+            }
+        }
+        // Only hidden insertions: nothing to lay out (or repaint).
+        if !self.full_layout && self.dirty_subtrees.is_empty() && self.dirty_controls.is_empty() {
+            self.layout_dirty = false;
+        }
+    }
+
+    /// Only text control `element`'s value, selection, scroll, focus or
+    /// flags changed: its fragments can be relaid out alone, unless a full
+    /// layout is pending anyway. Other controls relayout fully.
+    pub fn invalidate_control(&mut self, element: NodeId) {
+        if !forms::is_text_control(&self.doc, element) {
+            self.invalidate_layout();
+        } else if !self.needs_full_layout() && !self.dirty_controls.contains(&element) {
+            self.layout_dirty = true;
+            self.dirty_controls.push(element);
+        }
+    }
+
+    /// A full layout is pending.
+    fn needs_full_layout(&self) -> bool {
+        self.layout_dirty && self.full_layout
+    }
+
+    /// Drain the change log and run its side effects, accumulating the
+    /// entries for the next restyle.
+    pub fn collect_changes(&mut self) {
+        let started = std::mem::take(&mut lock(&self.marks).started);
+        self.started.extend(started);
+        // Side effects may record more changes (`:visited`); those have no
+        // side effects of their own, so this settles quickly.
+        for _ in 0..4 {
+            // Form flags first, so the restyle sees them.
+            self.sync_forms_pending();
+            if !self.doc.has_changes() {
+                break;
+            }
+            let log = self.doc.take_changes();
+            self.forms.log_drained();
+            self.process(&log);
+            merge_log(&mut self.pending, log);
+        }
+        // Every `Recycled` entry above is purged: the slots may be reused.
+        // A recycled shadow root must leave the scoped sheet list before
+        // its id can name a new root.
+        if std::mem::take(&mut self.adopted_dirty) {
+            self.flatten_sheets();
+        }
+        self.doc.release_recycled();
+        self.check_popup();
+        self.autofill_refresh();
+    }
+
+    fn process(&mut self, log: &ChangeLog) {
+        if log.overflowed {
+            self.rescan();
+            return;
+        }
+        let mut roots: HashSet<NodeId> = HashSet::new();
+        for (i, change) in log.changes.iter().enumerate() {
+            match change {
+                DomChange::Children { parent } => {
+                    // An element inserted (by itself) into `parent`: whether
+                    // that changes layout depends on its style.
+                    match log.changes.get(i + 1) {
+                        Some(DomChange::Inserted { node })
+                            if self.doc.element(*node).is_some()
+                                && self.doc.node(*node).parent() == Some(*parent) =>
+                        {
+                            self.invalidate_inserted(*node);
+                        }
+                        _ => self.invalidate_subtree(*parent),
+                    }
+                    roots.insert(*parent);
+                    self.svg_changed(*parent);
+                    self.fonts_scan |= self.fonts_skipped;
+                }
+                DomChange::Text { node } => {
+                    if let Some(parent) = self.doc.node(*node).parent() {
+                        self.invalidate_subtree(parent);
+                        self.content_changed(parent);
+                        self.svg_changed(parent);
+                    }
+                    self.fonts_scan |= self.fonts_skipped;
+                }
+                DomChange::Attribute { element, name, .. } => {
+                    self.svg_changed(*element);
+                    self.attribute_changed(*element, name)
+                }
+                DomChange::State { element, changed } => {
+                    let control = forms::kind(&self.doc, *element).is_some();
+                    if (control && changed.intersects(LAYOUT_STATES))
+                        || (changed.contains(ElementState::FOCUS)
+                            && forms::is_text_control(&self.doc, *element))
+                    {
+                        self.invalidate_control(*element);
+                    }
+                }
+                DomChange::Recycled { node } => self.purge(*node),
+                // Covered by the parent's `Children` entry recorded just before.
+                DomChange::Inserted { .. } => {}
+            }
+        }
+        if roots.is_empty() {
+            return;
+        }
+        if self
+            .sources
+            .iter()
+            .any(|s| !self.doc.is_connected(s.element))
+        {
+            self.sheets_dirty = true;
+        }
+        // An inserted subtree is covered by one entry on its connected parent:
+        // walk it (once, skipping roots inside other roots *of the same
+        // tree*). `descendants` stays in the light tree, so each walked
+        // element's shadow tree is walked too: a shadow root attached and
+        // filled in the same batch (`attachShadow` + `<style>`) would
+        // otherwise be missed and its sheets never reach the cascade.
+        let mut roots: Vec<NodeId> = roots
+            .iter()
+            .copied()
+            .filter(|&r| self.doc.is_connected(r))
+            .filter(|&r| {
+                let tree = self.doc.root_node(r);
+                !self
+                    .doc
+                    .ancestors(r)
+                    .any(|a| roots.contains(&a) && self.doc.root_node(a) == tree)
+            })
+            .collect();
+        roots.sort();
+        for root in roots {
+            self.content_changed(root);
+            let mut stack = vec![root];
+            if let Some(shadow) = self.doc.shadow_root(root) {
+                stack.push(shadow);
+            }
+            let mut seen: HashSet<NodeId> = stack.iter().copied().collect();
+            while let Some(scope) = stack.pop() {
+                let inside: Vec<NodeId> = self.doc.descendants(scope).collect();
+                for node in inside {
+                    self.inserted(node);
+                    if let Some(shadow) = self.doc.shadow_root(node)
+                        && seen.insert(shadow)
+                    {
+                        stack.push(shadow);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Log overflow: everything may have changed.
+    fn rescan(&mut self) {
+        self.restyle_all = true;
+        self.invalidate_layout();
+        self.sheets_dirty = true;
+        self.title_dirty = true;
+        let all: Vec<NodeId> = self
+            .doc
+            .shadow_including_descendants(NodeId::ROOT)
+            .collect();
+        for node in all {
+            self.inserted(node);
+        }
+    }
+
+    /// The children or text of `node` changed.
+    fn content_changed(&mut self, node: NodeId) {
+        let Some(el) = self.doc.element(node) else {
+            if node == NodeId::ROOT {
+                self.title_dirty = true;
+            }
+            return;
+        };
+        if el.namespace != Namespace::Html {
+            return;
+        }
+        match el.name.as_str() {
+            "style" => self.sheets_dirty = true,
+            "title" | "head" | "html" => self.title_dirty = true,
+            "script" => self.script_candidate(node),
+            "picture" => self.check_picture(node),
+            _ => {}
+        }
+    }
+
+    /// A connected node that may be new.
+    fn inserted(&mut self, node: NodeId) {
+        let Some(el) = self.doc.element(node) else {
+            return;
+        };
+        if el.namespace == Namespace::Svg {
+            if svg::is_outermost_svg(&self.doc, node) {
+                self.svg_checks.push(node);
+            }
+            return;
+        }
+        if el.namespace != Namespace::Html {
+            return;
+        }
+        match el.name.as_str() {
+            "script" => self.script_candidate(node),
+            "style" => {
+                if !self.has_source(node) {
+                    self.sheets_dirty = true;
+                }
+            }
+            "link" => {
+                if !self.has_source(node) && css::stylesheet_link(&self.doc, el).is_some() {
+                    self.sheets_dirty = true;
+                }
+                if css::preload_link(&self.doc, el) {
+                    self.preload_loaded(node);
+                }
+            }
+            // Already-known images and links keep their state when moved;
+            // their attribute changes are handled in `attribute_changed`.
+            "img" if !self.image_srcs.contains_key(&node) => self.image_checks.push(node),
+            "video" => {
+                if !self.image_srcs.contains_key(&node) {
+                    self.image_checks.push(node);
+                }
+                self.tasks.push_back(Task::MediaInserted(node));
+            }
+            "audio" => self.tasks.push_back(Task::MediaInserted(node)),
+            "source" => {
+                if let Some(parent) = self.doc.node(node).parent()
+                    && self
+                        .doc
+                        .element(parent)
+                        .is_some_and(|e| e.is("video") || e.is("audio"))
+                {
+                    self.tasks.push_back(Task::MediaInserted(parent));
+                }
+            }
+            "a" | "area" if self.links.insert(node) => self.mark_visited(node),
+            "base" => self.recheck_all_images(),
+            "title" => self.title_dirty = true,
+            "meta" => self.meta_inserted(node),
+            _ => {}
+        }
+    }
+
+    fn attribute_changed(&mut self, element: NodeId, name: &str) {
+        let relayout = self.doc.element(element).is_some_and(|el| {
+            LAYOUT_ATTRS.contains(&name)
+                || (FORM_LAYOUT_ATTRS.contains(&name)
+                    && forms::kind_of(el).is_some_and(|k| k != Kind::Form && k != Kind::Fieldset))
+        });
+        // The element's own box may change: its parent's content changed.
+        if relayout && let Some(parent) = self.doc.node(element).parent() {
+            self.invalidate_subtree(parent);
+        }
+        let Some(el) = self.doc.element(element) else {
+            return;
+        };
+        // `<details open>` changed (summary click or script): one queued
+        // `toggle` (a ToggleEvent built by script from the current state).
+        if name == "open" && el.namespace == Namespace::Html && el.is("details") {
+            let pending = self.tasks.iter().any(|t| {
+                matches!(t, Task::Event(EventTarget::Node(n), e) if *n == element && e.event_type == "toggle")
+            });
+            if !pending {
+                self.tasks.push_back(Task::Event(
+                    EventTarget::Node(element),
+                    DomEvent::simple("toggle", false, false),
+                ));
+            }
+        }
+        if el.namespace != Namespace::Html || !self.doc.is_connected(element) {
+            return;
+        }
+        match (el.name.as_str(), name) {
+            ("img", "src" | "srcset" | "sizes") | ("video", "poster") => {
+                self.image_checks.push(element)
+            }
+            ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
+                if let Some(parent) = self.doc.node(element).parent() {
+                    self.check_picture(parent);
+                }
+            }
+            ("script", "src") => self.script_candidate(element),
+            ("style", "media" | "type") => self.sheets_dirty = true,
+            ("link", "rel" | "href" | "media" | "type" | "disabled") => {
+                self.sheets_dirty = true;
+                if name == "rel" || name == "href" {
+                    self.link_events.remove(&element);
+                    if css::preload_link(&self.doc, el) {
+                        self.preload_loaded(element);
+                    }
+                }
+            }
+            ("a" | "area", "href") => {
+                self.links.insert(element);
+                self.mark_visited(element);
+            }
+            ("base", "href") => self.recheck_all_images(),
+            _ => {}
+        }
+    }
+
+    /// A resource hint (`preload`, `modulepreload`, `prefetch`) counts as
+    /// loaded when inserted: its `load` fires once (pages chain on it, e.g.
+    /// `onload="this.rel='stylesheet'"`); the resource itself is fetched
+    /// when used.
+    fn preload_loaded(&mut self, link: NodeId) {
+        if self.link_events.insert(link) {
+            self.tasks.push_back(Task::Event(
+                EventTarget::Node(link),
+                DomEvent::simple("load", false, false),
+            ));
+        }
+    }
+
+    /// `load`/`error` for the parser's links: their sheets were fetched
+    /// before the document's scripts ran, which may listen for them.
+    pub(crate) fn queue_parser_link_events(&mut self) {
+        for (link, ok) in std::mem::take(&mut self.parser_links) {
+            if !self.doc.is_connected(link) {
+                continue;
+            }
+            self.tasks.push_back(Task::Event(
+                EventTarget::Node(link),
+                DomEvent::simple(if ok { "load" } else { "error" }, false, false),
+            ));
+        }
+        let hints: Vec<NodeId> = self
+            .doc
+            .descendants(NodeId::ROOT)
+            .filter(|&n| {
+                self.doc
+                    .element(n)
+                    .is_some_and(|e| e.is("link") && css::preload_link(&self.doc, e))
+            })
+            .collect();
+        for link in hints {
+            self.preload_loaded(link);
+        }
+    }
+
+    /// Drop every side-table entry of a recycled node.
+    fn purge(&mut self, node: NodeId) {
+        if let Some(entry) = self.canvases.remove(&node) {
+            self.services.canvas.release(entry.handle);
+        }
+        self.images.remove(&node);
+        self.videos.remove(&node);
+        self.image_srcs.remove(&node);
+        self.failed_images.remove(&node);
+        self.detached_images.remove(&node);
+        self.image_checks.retain(|&n| n != node);
+        self.svgs.remove(&node);
+        self.svg_checks.retain(|&n| n != node);
+        self.sheet_overrides.remove(&node);
+        if self.adopted.remove(&node).is_some() {
+            self.adopted_dirty = true;
+        }
+        self.started.remove(&node);
+        self.links.remove(&node);
+        self.link_events.remove(&node);
+        self.forms.purge(node);
+        self.tasks.retain(|task| match task {
+            Task::Event(EventTarget::Node(n), _) => *n != node,
+            Task::Script(script) => script.node != node,
+            Task::MediaInserted(n) => *n != node,
+            Task::Event(EventTarget::Window, _) | Task::JavascriptUrl(_) => true,
+        });
+    }
+
+    /// `node` (an element or a text's parent) changed: if it is part of an
+    /// inline SVG, that `<svg>` is serialized again at the next check.
+    fn svg_changed(&mut self, node: NodeId) {
+        if let Some(svg) = svg::outermost_svg_of(&self.doc, node)
+            && self.doc.is_connected(svg)
+        {
+            self.svg_checks.push(svg);
+        }
+    }
+
+    fn has_source(&self, element: NodeId) -> bool {
+        self.sources.iter().any(|s| s.element == element)
+    }
+
+    fn mark_visited(&mut self, link: NodeId) {
+        let visited = self
+            .doc
+            .element(link)
+            .and_then(|e| e.attr("href"))
+            .and_then(|href| self.doc.resolve_url(href))
+            .is_some_and(|url| self.services.visited.is_visited(&url));
+        self.doc
+            .set_element_state(link, ElementState::VISITED, visited);
+    }
+
+    // --- scripts -------------------------------------------------------------
+
+    /// A connected `<script>` that may need to run (inserted, got text or a
+    /// `src`): runs as a separate task once its source is available.
+    fn script_candidate(&mut self, node: NodeId) {
+        if !self.scripting
+            || self.error_page
+            || self.started.contains(&node)
+            || !self.doc.is_connected(node)
+            || css::in_template(&self.doc, node)
+        {
+            return;
+        }
+        let Some(el) = self.doc.element(node) else {
+            return;
+        };
+        let Some(kind) = scripts::script_kind(el) else {
+            return;
+        };
+        let src = el.attr("src").map(str::to_owned);
+        let charset = el.attr("charset").map(str::to_owned);
+        let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
+        if src.is_none() && self.doc.children(node).next().is_none() {
+            // Empty inline script: not started; text inserted later runs it.
+            return;
+        }
+        self.started.insert(node);
+        if nomodule {
+            return;
+        }
+        if kind == scripts::ScriptKind::ImportMap && src.is_some() {
+            // External import maps are not supported by any browser.
+            self.tasks.push_back(Task::Event(
+                EventTarget::Node(node),
+                DomEvent::simple("error", false, false),
+            ));
+            return;
+        }
+        match src {
+            Some(src) => match self
+                .doc
+                .resolve_url(&src)
+                .filter(|_| !src.trim().is_empty())
+            {
+                Some(url) => self.loader.push(
+                    Target::Script {
+                        node,
+                        kind,
+                        url: url.clone(),
+                    },
+                    Work::Script {
+                        url,
+                        charset,
+                        fallback: self.encoding,
+                        classic: kind == scripts::ScriptKind::Classic,
+                    },
+                ),
+                None => self.tasks.push_back(Task::Event(
+                    EventTarget::Node(node),
+                    DomEvent::simple("error", false, false),
+                )),
+            },
+            None => self.tasks.push_back(Task::Script(ReadyScript {
+                node,
+                kind,
+                url: self.doc.url.clone(),
+                source: self.doc.text_content(node),
+                external: false,
+            })),
+        }
+    }
+
+    // --- stylesheets ---------------------------------------------------------
+
+    /// Re-derive the sheet list from the document: unchanged declarations
+    /// keep their sheets, new `<style>`s are parsed, new `<link>`s (and
+    /// `@import`s of new `<style>`s) load in the background.
+    fn rebuild_sheets(&mut self) {
+        // CSSOM overrides last while their `<style>`'s text is unchanged.
+        let doc = &self.doc;
+        self.sheet_overrides
+            .retain(|&el, (text, _)| doc.text_content(el) == *text);
+        let decls = css::sheet_decls(&self.doc, &self.sheet_overrides);
+        let base = self.doc.base_url();
+        let mut old = std::mem::take(&mut self.sources);
+        for decl in decls {
+            let (element, key, scope) = (decl.element(), decl.key(), decl.scope());
+            if let Some(i) = old
+                .iter()
+                .position(|s| s.element == element && s.key == key)
+            {
+                let mut source = old.swap_remove(i);
+                // Moved into or out of a shadow tree.
+                source.scope = scope;
+                self.sources.push(source);
+                continue;
+            }
+            let link = crate::pipeline::decl_link(&decl);
+            // Only the `media` of a loaded `<link>` changed (the async-CSS
+            // idiom `media="print" onload="this.media='all'"`): its sheet
+            // applies under the new media at once, as in Chrome.
+            if let (Some(l), SheetDecl::Link { media, .. }) = (link, &decl)
+                && let Some(i) = old
+                    .iter()
+                    .position(|s| s.element == element && s.link == Some(l) && s.sheets.len() == 1)
+                && let Some(sheet) = old[i].sheets[0].with_media(&css::media_refs(media))
+            {
+                old.swap_remove(i);
+                self.sources.push(SheetSource {
+                    element,
+                    scope,
+                    key,
+                    link,
+                    sheets: vec![sheet],
+                });
+                continue;
+            }
+            let sheets = match decl {
+                SheetDecl::Inline { css, media, .. } => {
+                    let sheet = self.services.style.parse_stylesheet_quirks(
+                        &css,
+                        &base,
+                        &css::media_refs(&media),
+                        self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks,
+                    );
+                    if !sheet.imports().is_empty() {
+                        self.loader.push(
+                            Target::Sheet {
+                                element,
+                                key,
+                                inline: true,
+                            },
+                            Work::Imports {
+                                sheet: sheet.clone(),
+                                media,
+                                fallback: self.encoding,
+                            },
+                        );
+                    }
+                    vec![sheet]
+                }
+                SheetDecl::Link { url, media, .. } => {
+                    self.loader.push(
+                        Target::Sheet {
+                            element,
+                            key,
+                            inline: false,
+                        },
+                        Work::Tree {
+                            url,
+                            media,
+                            fallback: self.encoding,
+                        },
+                    );
+                    Vec::new()
+                }
+            };
+            self.sources.push(SheetSource {
+                element,
+                scope,
+                key,
+                link,
+                sheets,
+            });
+        }
+        self.flatten_sheets();
+    }
+
+    /// Derive the cascade's sheet lists from `sources` and the adopted
+    /// sheets; any difference from the current lists means `sheets_changed`.
+    fn flatten_sheets(&mut self) {
+        let (sheets, scoped) = cascade_sheets(&self.doc, &self.sources, |scope| {
+            let registered = (scope == NodeId::ROOT)
+                .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
+                .flatten();
+            self.adopted
+                .get(&scope)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.constructed.get(id).cloned())
+                .chain(registered)
+                .collect()
+        });
+        let same_list = |a: &[Arc<dyn Stylesheet>], b: &[Arc<dyn Stylesheet>]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
+        };
+        let same = same_list(&sheets, &self.sheets)
+            && scoped.len() == self.scoped_sheets.len()
+            && scoped
+                .iter()
+                .zip(&self.scoped_sheets)
+                .all(|(a, b)| a.scope == b.scope && same_list(&a.sheets, &b.sheets));
+        if !same {
+            self.sheets = sheets;
+            self.scoped_sheets = scoped;
+            self.sheets_changed = true;
+        }
+    }
+
+    // --- background fetches --------------------------------------------------
+
+    /// Apply finished background fetches: images (+ `load`/`error` events),
+    /// inserted external scripts (→ tasks) and stylesheets (→ full restyle).
+    pub fn poll_loader(&mut self) {
+        for (target, payload) in self.loader.drain() {
+            match (target, payload) {
+                (Target::Image(url), Payload::Image(image)) => {
+                    let mut nodes: Vec<NodeId> = self
+                        .image_srcs
+                        .iter()
+                        .filter(|(_, u)| **u == url)
+                        .map(|(n, _)| *n)
+                        .collect();
+                    nodes.sort();
+                    for node in nodes {
+                        let event = match &image {
+                            Some(image) => {
+                                self.images.insert(node, image.clone());
+                                self.failed_images.remove(&node);
+                                "load"
+                            }
+                            None => {
+                                self.images.remove(&node);
+                                self.failed_images.insert(node);
+                                "error"
+                            }
+                        };
+                        // The image's size only affects its parent's subtree.
+                        match self.doc.node(node).parent() {
+                            Some(parent) => self.invalidate_subtree(parent),
+                            None => self.invalidate_layout(),
+                        }
+                        // A poster is not the `<video>`'s resource: no event.
+                        if self.doc.element(node).is_some_and(|e| e.is("img")) {
+                            self.tasks.push_back(Task::Event(
+                                EventTarget::Node(node),
+                                DomEvent::simple(event, false, false),
+                            ));
+                        }
+                    }
+                    // Disconnected images get their event, not the pixels
+                    // (those that also have this source as a connected
+                    // `<img>` got it above).
+                    let loaded = image.is_some();
+                    let event = if loaded { "load" } else { "error" };
+                    let srcs = &self.image_srcs;
+                    let mut detached: Vec<NodeId> = self
+                        .detached_images
+                        .iter_mut()
+                        .filter(|(_, d)| d.loaded.is_none() && d.url.as_ref() == Some(&url))
+                        .filter_map(|(n, d)| {
+                            d.loaded = Some(loaded);
+                            d.image.clone_from(&image);
+                            (srcs.get(n) != Some(&url)).then_some(*n)
+                        })
+                        .collect();
+                    detached.sort();
+                    if let Some(image) = image.filter(|_| !detached.is_empty()) {
+                        self.keep_preloaded(url, image);
+                    }
+                    for node in detached {
+                        self.tasks.push_back(Task::Event(
+                            EventTarget::Node(node),
+                            DomEvent::simple(event, false, false),
+                        ));
+                    }
+                }
+                // Images no element names any more were forgotten meanwhile.
+                (Target::CssImage(url), Payload::Image(Some(image)))
+                    if self.css_requested.contains(&url) =>
+                {
+                    // `content: url()` boxes size from the image, so their
+                    // subtree must be laid out again; backgrounds just repaint.
+                    let content = self.content_image_urls.contains(&url);
+                    Arc::make_mut(&mut self.css_images).insert(url, image);
+                    self.patch_roots = None;
+                    self.paint_dirty = true;
+                    if content {
+                        self.invalidate_layout();
+                    }
+                }
+                (Target::Script { node, kind, url }, Payload::Script(source)) => {
+                    self.tasks.push_back(match source {
+                        Some(source) => Task::Script(ReadyScript {
+                            node,
+                            kind,
+                            url,
+                            source,
+                            external: true,
+                        }),
+                        None => Task::Event(
+                            EventTarget::Node(node),
+                            DomEvent::simple("error", false, false),
+                        ),
+                    });
+                }
+                (
+                    Target::Sheet {
+                        element,
+                        key,
+                        inline,
+                    },
+                    Payload::Sheets(sheets),
+                ) => {
+                    let Some(source) = self
+                        .sources
+                        .iter_mut()
+                        .find(|s| s.element == element && s.key == key)
+                    else {
+                        continue;
+                    };
+                    if inline {
+                        let own = source.sheets.pop();
+                        source.sheets = sheets;
+                        source.sheets.extend(own);
+                    } else {
+                        let event = if sheets.is_empty() { "error" } else { "load" };
+                        source.sheets = sheets;
+                        self.tasks.push_back(Task::Event(
+                            EventTarget::Node(element),
+                            DomEvent::simple(event, false, false),
+                        ));
+                    }
+                    self.flatten_sheets();
+                    self.sheets_changed = true;
+                }
+                (Target::Font { face, source }, Payload::Font(data)) => {
+                    self.font_arrived(face, source, data)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // --- images ----------------------------------------------------------------
+
+    fn check_picture(&mut self, picture: NodeId) {
+        let imgs: Vec<NodeId> = self
+            .doc
+            .children(picture)
+            .filter(|&c| self.doc.element(c).is_some_and(|e| e.is("img")))
+            .collect();
+        self.image_checks.extend(imgs);
+    }
+
+    /// Every connected `<img>` and `<video>`, shadow trees included.
+    fn image_elements(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let doc = &self.doc;
+        doc.shadow_including_descendants(NodeId::ROOT)
+            .filter(|&id| doc.element(id).is_some_and(images::is_image_element))
+    }
+
+    fn recheck_all_images(&mut self) {
+        let all: Vec<NodeId> = self.image_elements().collect();
+        self.image_checks.extend(all);
+    }
+
+    /// After a relayout-level restyle: `<img>`s and posters that were not
+    /// displayed before may be now.
+    fn queue_unloaded_images(&mut self) {
+        let srcs = &self.image_srcs;
+        let images = &self.images;
+        let unloaded: Vec<NodeId> = self
+            .image_elements()
+            .filter(|id| !srcs.contains_key(id) && !images.contains_key(id))
+            .collect();
+        self.image_checks.extend(unloaded);
+    }
+
+    /// (Re)select the source of queued `<img>`s (`srcset`, `<picture>`) and
+    /// start fetches for new choices. Displayed images only (plus
+    /// disconnected ones, see [`Self::check_detached_image`]); an image
+    /// keeps showing its old bitmap until the new one arrives.
+    fn check_images(&mut self) {
+        if self.image_checks.is_empty() {
+            return;
+        }
+        let mut checks = std::mem::take(&mut self.image_checks);
+        checks.sort();
+        checks.dedup();
+        for img in checks {
+            let Some(el) = self
+                .doc
+                .element(img)
+                .filter(|e| images::is_image_element(e))
+            else {
+                continue;
+            };
+            let is_img = el.is("img");
+            if !self.doc.is_connected(img) {
+                if is_img {
+                    self.check_detached_image(img);
+                }
+                continue;
+            }
+            if !self.styles.get(img).is_some_and(|s| s.is_displayed()) {
+                continue;
+            }
+            let wanted =
+                images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
+            let Some(url) = wanted else {
+                if self.image_srcs.remove(&img).is_some() && self.images.remove(&img).is_some() {
+                    self.invalidate_layout();
+                }
+                continue;
+            };
+            if self.image_srcs.get(&img) == Some(&url) {
+                continue;
+            }
+            self.image_srcs.insert(img, url.clone());
+            self.failed_images.remove(&img);
+            let shared = self
+                .image_srcs
+                .iter()
+                .find(|(n, u)| **n != img && **u == url && self.images.contains_key(n))
+                .and_then(|(n, _)| self.images.get(n).cloned());
+            if let Some(image) = shared {
+                self.images.insert(img, image);
+                self.invalidate_layout();
+                if is_img {
+                    self.tasks.push_back(Task::Event(
+                        EventTarget::Node(img),
+                        DomEvent::simple("load", false, false),
+                    ));
+                }
+            } else if !self.loader.is_loading_image(&url) {
+                self.loader
+                    .push(Target::Image(url.clone()), Work::Image(url));
+            }
+        }
+    }
+
+    /// The decoded source of a loaded disconnected `<img>`.
+    pub(crate) fn detached_images_image(
+        &self,
+        element: NodeId,
+    ) -> Option<lumen_common::image::ImageRef> {
+        self.detached_images.get(&element)?.image.clone()
+    }
+
+    /// Remember a preload's pixels for a CSS image that may ask for them
+    /// next, dropping the oldest beyond [`PRELOAD_KEEP_BYTES`].
+    fn keep_preloaded(&mut self, url: Url, image: lumen_common::image::ImageRef) {
+        if image.byte_size() > PRELOAD_KEEP_BYTES {
+            return;
+        }
+        self.preloaded.retain(|(u, _)| *u != url);
+        self.preloaded.push((url, image));
+        let mut total: usize = self.preloaded.iter().map(|(_, i)| i.byte_size()).sum();
+        while total > PRELOAD_KEEP_BYTES {
+            total -= self.preloaded.remove(0).1.byte_size();
+        }
+    }
+
+    /// A disconnected `<img>` (`new Image()`, `img.src = …` before insertion)
+    /// fetches its source like a browser does, so scripts waiting for its
+    /// `load` (e.g. Wikipedia's search-suggestion thumbnails, shown only
+    /// after a preload) proceed. Every source change gets exactly one
+    /// `load`/`error` (lumen-script keeps the element alive until then): no
+    /// usable source fires `error`, a source already fetched for this
+    /// element fires its outcome again, one still loading fires on arrival.
+    fn check_detached_image(&mut self, img: NodeId) {
+        let url = images::choose_source(&self.doc, img, &self.media, self.services.style.as_ref());
+        let known = self
+            .detached_images
+            .get(&img)
+            .filter(|d| d.url == url)
+            .map(|d| d.loaded);
+        let fire = match (&url, known) {
+            // Arrives with the fetch already running for it.
+            (Some(_), Some(None)) => return,
+            (Some(_), Some(Some(loaded))) => Some(loaded),
+            (Some(url), None) => {
+                if !self.loader.is_loading_image(url) {
+                    self.loader
+                        .push(Target::Image(url.clone()), Work::Image(url.clone()));
+                }
+                None
+            }
+            (None, _) => Some(false),
+        };
+        if let Some(loaded) = fire {
+            self.tasks.push_back(Task::Event(
+                EventTarget::Node(img),
+                DomEvent::simple(if loaded { "load" } else { "error" }, false, false),
+            ));
+        }
+        let image = self
+            .detached_images
+            .get(&img)
+            .filter(|d| d.url == url)
+            .and_then(|d| d.image.clone());
+        self.detached_images.insert(
+            img,
+            DetachedImage {
+                url,
+                loaded: fire,
+                image,
+            },
+        );
+    }
+
+    /// Start fetches for the CSS image URLs of displayed elements and their
+    /// pseudo-elements that were not requested yet, and forget the images
+    /// no element's style names any more (removed search suggestions'
+    /// thumbnails would otherwise stay decoded for the document's life).
+    fn check_css_images(&mut self) {
+        if !std::mem::take(&mut self.css_scan) {
+            return;
+        }
+        let styles = &self.styles;
+        let mut used: HashSet<&Url> = HashSet::new();
+        let mut content_urls: HashSet<Url> = HashSet::new();
+        for id in self.doc.shadow_including_descendants(NodeId::ROOT) {
+            if !self.doc.node(id).is_element() {
+                continue;
+            }
+            let Some(style) = styles.get(id) else {
+                continue;
+            };
+            let displayed = style.is_displayed();
+            let pseudos = PSEUDOS.iter().filter_map(|&which| styles.pseudo(id, which));
+            for s in std::iter::once(style).chain(pseudos) {
+                // `content: url()` boxes size from the image (a background
+                // image never changes layout).
+                if let Some(url) = s.content_image() {
+                    content_urls.insert(url.clone());
+                }
+                for url in s.css_image_urls() {
+                    used.insert(url);
+                    if displayed && !self.css_requested.contains(url) {
+                        self.css_requested.insert(url.clone());
+                        // Just preloaded by a disconnected `<img>` (Wikipedia's
+                        // thumbnails): no second fetch and decode.
+                        match self.preloaded.iter().position(|(u, _)| u == url) {
+                            Some(i) => {
+                                let (url, image) = self.preloaded.swap_remove(i);
+                                if content_urls.contains(&url) {
+                                    self.layout_dirty = true;
+                                }
+                                Arc::make_mut(&mut self.css_images).insert(url, image);
+                                self.patch_roots = None;
+                                self.paint_dirty = true;
+                            }
+                            None => self
+                                .loader
+                                .push(Target::CssImage(url.clone()), Work::Image(url.clone())),
+                        }
+                    }
+                }
+            }
+        }
+        self.content_image_urls = content_urls;
+        self.css_requested.retain(|url| used.contains(url));
+        if self.css_images.keys().any(|url| !used.contains(url)) {
+            Arc::make_mut(&mut self.css_images).retain(|url, _| used.contains(url));
+        }
+    }
+
+    // --- inline SVG ----------------------------------------------------------
+
+    /// Serialize and decode the outermost `<svg>`s whose subtree changed and,
+    /// after a restyle, those whose display or `color` changed; the image
+    /// goes into `images` under the `<svg>` (layout draws it as the
+    /// replaced box's content). Identical markup decodes once.
+    fn check_svgs(&mut self) {
+        let restyled = std::mem::take(&mut self.svg_restyled) && !self.svgs.is_empty();
+        if self.svg_checks.is_empty() && !restyled {
+            return;
+        }
+        let mut forced: Vec<NodeId> = std::mem::take(&mut self.svg_checks);
+        if !forced.is_empty() {
+            // Icons drawing `<use>` targets elsewhere (sprites) follow them.
+            forced.extend(
+                self.svgs
+                    .iter()
+                    .filter(|(_, e)| e.external_refs)
+                    .map(|(&id, _)| id),
+            );
+        }
+        forced.sort();
+        forced.dedup();
+        let mut candidates = forced.clone();
+        if restyled {
+            candidates.extend(self.svgs.keys().copied());
+            candidates.sort();
+            candidates.dedup();
+        }
+        for svg in candidates {
+            if !self.doc.is_connected(svg) || !svg::is_outermost_svg(&self.doc, svg) {
+                if self.svgs.remove(&svg).is_some_and(|e| e.key.is_some()) {
+                    self.images.remove(&svg);
+                }
+                continue;
+            }
+            let style = self.styles.get(svg).filter(|s| s.is_displayed());
+            let entry = self.svgs.entry(svg).or_default();
+            let Some(color) = style.map(|s| s.color) else {
+                // Not rendered: nothing to decode (until it is displayed).
+                entry.key = None;
+                self.images.remove(&svg);
+                continue;
+            };
+            if entry.key.is_some() && entry.color == color && forced.binary_search(&svg).is_err() {
+                continue;
+            }
+            let size = unscaled_svg_size(&self.doc, &self.layout, svg);
+            let style_engine = &self.services.style;
+            let (doc, styles) = (&self.doc, &self.styles);
+            let vars = |element: NodeId, name: &str| {
+                style_engine.custom_property(doc, styles, element, name)
+            };
+            let markup = svg::markup(&self.doc, svg, color, size, &self.styles, &vars);
+            entry.color = color;
+            entry.size = size;
+            entry.external_refs = markup.external_refs;
+            if entry.key == Some(markup.key) {
+                continue;
+            }
+            entry.key = Some(markup.key);
+            let decoder = &self.services.images;
+            let image = self
+                .svg_cache
+                .entry(markup.key)
+                .or_insert_with(|| {
+                    decoder
+                        .decode(markup.text.as_bytes(), Some("image/svg+xml"))
+                        .ok()
+                        .map(Arc::new)
+                })
+                .clone();
+            match image {
+                Some(image) => {
+                    self.images.insert(svg, image);
+                }
+                None => {
+                    self.images.remove(&svg);
+                }
+            }
+            match self.doc.node(svg).parent() {
+                Some(parent) => self.invalidate_subtree(parent),
+                None => self.invalidate_layout(),
+            }
+            self.patch_roots = None;
+        }
+        let used: HashSet<u64> = self.svgs.values().filter_map(|e| e.key).collect();
+        self.svg_cache.retain(|key, _| used.contains(key));
+    }
+
+    // --- web fonts -------------------------------------------------------------
+
+    /// Start fetches for the document's `@font-face` rules whose family some
+    /// element uses and whose `unicode-range` covers a character of the
+    /// document (Google Fonts subsets), once per rule. Costs one pass over
+    /// the sheets on pages without web fonts.
+    fn check_fonts(&mut self) {
+        if !std::mem::take(&mut self.fonts_scan) || self.doc.font_scope == FontScope::NONE {
+            return;
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut candidates: Vec<(u64, &FontFace)> = Vec::new();
+        for face in self.sheets.iter().flat_map(|s| s.font_faces()) {
+            let key = face_key(face);
+            if !face.sources.is_empty() && !self.fonts_requested.contains(&key) && seen.insert(key)
+            {
+                candidates.push((key, face));
+            }
+        }
+        if candidates.is_empty() {
+            self.fonts_skipped = false;
+            return;
+        }
+        let used = self.styles.used_font_families();
+        candidates.retain(|(_, face)| used.contains(&face.family.to_lowercase()));
+        let covered = faces_covering(&self.doc, &candidates);
+        self.fonts_skipped = covered.iter().any(|c| !c);
+        let jobs: Vec<(u64, FontFace)> = candidates
+            .iter()
+            .zip(covered)
+            .filter(|(_, covered)| *covered)
+            .map(|((key, face), _)| (*key, (*face).clone()))
+            .collect();
+        for (key, face) in jobs {
+            self.fonts_requested.insert(key);
+            let url = face.sources[0].url.clone();
+            self.loader
+                .push(Target::Font { face, source: 0 }, Work::Font(url));
+        }
+    }
+
+    /// Source `source` of `face` was fetched (`None`: failed): register it
+    /// for this document and relayout, else try the next source.
+    fn font_arrived(&mut self, face: FontFace, source: usize, data: Option<Vec<u8>>) {
+        let scope = self.doc.font_scope;
+        let registered = data.is_some_and(|data| {
+            self.services
+                .text
+                .register_web_font(scope, &face, data)
+                .is_ok()
+        });
+        if registered {
+            self.web_font_registered();
+            return;
+        }
+        if let Some(next) = face.sources.get(source + 1) {
+            let url = next.url.clone();
+            self.loader.push(
+                Target::Font {
+                    face,
+                    source: source + 1,
+                },
+                Work::Font(url),
+            );
+        }
+    }
+
+    /// A web font was registered: text using it relays out.
+    fn web_font_registered(&mut self) {
+        // `font-display: swap` for all: the fallback rendered so far.
+        // Lengths in `ch`/`ex` were computed with the fallback's metrics
+        // (stripe.com's `max-width: 32ch` heading).
+        if self.styles.uses_font_metrics() {
+            self.restyle_all = true;
+        }
+        self.invalidate_layout();
+        self.patch_roots = None;
+    }
+
+    /// Report a changed `document.title`; a title that went away is
+    /// reported as `""` (the shell then shows the URL).
+    fn check_title(&mut self) {
+        if !std::mem::take(&mut self.title_dirty) || self.error_page {
+            return;
+        }
+        let title = self.doc.title();
+        if title != self.reported_title {
+            self.out
+                .emit(EngineEvent::TitleChanged(title.clone().unwrap_or_default()));
+            self.reported_title = title;
+        }
+    }
+
+    // --- declarative refresh -------------------------------------------------
+
+    /// After the document was installed: the `Refresh` response header, then
+    /// the parser-inserted `<meta http-equiv=refresh>` elements in tree order
+    /// (the first valid declaration wins).
+    pub fn scan_refresh(&mut self, header: Option<&str>) {
+        if let Some(content) = header {
+            self.declare_refresh(content);
+        }
+        let metas: Vec<NodeId> = self.doc.elements_by_tag("meta").collect();
+        for meta in metas {
+            self.meta_inserted(meta);
+        }
+    }
+
+    /// A connected `<meta>` (parsed or inserted by script).
+    fn meta_inserted(&mut self, meta: NodeId) {
+        if self.refresh_declared || self.error_page || css::in_template(&self.doc, meta) {
+            return;
+        }
+        let Some(el) = self.doc.element(meta) else {
+            return;
+        };
+        if el.namespace != Namespace::Html
+            || !el
+                .attr("http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+        {
+            return;
+        }
+        if let Some(content) = el.attr("content").map(str::to_owned) {
+            self.declare_refresh(&content);
+        }
+    }
+
+    fn declare_refresh(&mut self, content: &str) {
+        if self.refresh_declared {
+            return;
+        }
+        let Some(mut refresh) = crate::refresh::parse(content, &self.doc.url, &self.doc.base_url())
+        else {
+            return;
+        };
+        self.refresh_declared = true;
+        if self.completely_loaded {
+            refresh.arm(std::time::Instant::now());
+        }
+        self.refresh = Some(refresh);
+    }
+
+    /// The document fired `load`: a declared refresh starts its timer.
+    pub fn completely_loaded(&mut self, now: std::time::Instant) {
+        self.completely_loaded = true;
+        if let Some(refresh) = &mut self.refresh {
+            refresh.arm(now);
+        }
+    }
+
+    /// The pending refresh, if it is due at `now` (taken).
+    pub fn due_refresh(&mut self, now: std::time::Instant) -> Option<Url> {
+        if self.refresh.as_ref()?.at? > now {
+            return None;
+        }
+        self.refresh.take().map(|r| r.url)
+    }
+
+    // --- events ------------------------------------------------------------------
+
+    /// Whether an inline `on<type>` handler could see `event` at `target`
+    /// (inclusive ancestors for bubbling events; `<body>` carries the
+    /// window's handlers).
+    pub fn has_inline_handler(&self, target: EventTarget, event: &DomEvent) -> bool {
+        let attr = format!("on{}", event.event_type.to_ascii_lowercase());
+        let has = |n: NodeId| self.doc.element(n).is_some_and(|e| e.has_attr(&attr));
+        match target {
+            EventTarget::Window => self.doc.body().is_some_and(has),
+            EventTarget::Node(node) => {
+                if node.index() >= self.doc.len() {
+                    return false;
+                }
+                has(node)
+                    || (event.bubbles
+                        && (self.doc.ancestors(node).any(has) || self.doc.body().is_some_and(has)))
+            }
+        }
+    }
+}
+
+/// Where `pos`/`len` (an element in a scroll container's content
+/// coordinates) should scroll to so the element is visible in a `view` px
+/// client area (CSSOM View `scrollIntoView` alignment, clamped to the
+/// container's range).
+fn align_scroll(
+    pos: f32,
+    len: f32,
+    view: f32,
+    current: f32,
+    max: f32,
+    align: ScrollAlignment,
+) -> f32 {
+    let target = match align {
+        ScrollAlignment::Start => pos,
+        ScrollAlignment::Center => pos - (view - len) / 2.0,
+        ScrollAlignment::End => pos + len - view,
+        ScrollAlignment::Nearest => {
+            let shown = pos - current;
+            if shown < 0.0 {
+                pos
+            } else if shown + len > view {
+                pos + len - view
+            } else {
+                current
+            }
+        }
+    };
+    target.clamp(0.0, max.max(0.0))
+}
+
+impl DocState {
+    /// The node under `point` (with the shell scroll `scroll`) as
+    /// [`LayoutTree::hit_test_at`] finds it, except that a hit on an inline
+    /// `<svg>` lands on the shape painted there (Chrome targets the
+    /// `<path>`/`<circle>`/`<use>` under the pointer; the `<svg>` only where
+    /// nothing is painted).
+    pub(crate) fn hit_node(&self, point: Point, scroll: Point) -> Option<NodeId> {
+        let hit = self.layout.hit_test_detail(point, scroll)?;
+        Some(self.svg_shape_at(hit).unwrap_or(hit.node))
+    }
+
+    fn svg_shape_at(&self, hit: FragmentHit) -> Option<NodeId> {
+        let f = self.layout.fragments.get(hit.fragment.index())?;
+        let FragmentKind::Image(image) = &f.kind else {
+            return None;
+        };
+        let vector = image.vector.as_ref()?;
+        if !crate::svg::is_outermost_svg(&self.doc, hit.node) {
+            return None;
+        }
+        let content = f.content_box();
+        let chain = vector.hit_test(
+            content.width,
+            content.height,
+            hit.local.x - content.x,
+            hit.local.y - content.y,
+        );
+        let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
+        // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
+        // the hit on the `<svg>`.
+        let ignored = self
+            .styles
+            .get(target)
+            .is_some_and(|s| s.pointer_events != lumen_common::style::PointerEvents::Auto);
+        (!ignored).then_some(target)
+    }
+
+    /// The viewport's used overflow (CSS Overflow 3 §3.3): the root
+    /// element's, or the body's when the root's is `visible` on both axes.
+    pub fn viewport_overflow(&self) -> (Overflow, Overflow) {
+        let visible = (Overflow::Visible, Overflow::Visible);
+        let Some(root) = self.doc.document_element() else {
+            return visible;
+        };
+        let of = |id: NodeId| self.styles.get(id).map(|s| (s.overflow_x, s.overflow_y));
+        let root_overflow = of(root).unwrap_or(visible);
+        if root_overflow != visible {
+            return root_overflow;
+        }
+        self.doc
+            .children(root)
+            .find(|&c| {
+                self.doc
+                    .element(c)
+                    .is_some_and(|e| e.namespace == Namespace::Html && e.is("body"))
+            })
+            .and_then(of)
+            .unwrap_or(visible)
+    }
+
+    /// Inner-scroll geometry of `element` (flush first); `None` when it is
+    /// not an inner scroll container.
+    pub fn scroll_info(&mut self, element: NodeId) -> Option<ElementScroll> {
+        self.update_style_query();
+        self.flush_layout();
+        let (scroll, client) = self.layout.scroll_extent(element)?;
+        Some(ElementScroll {
+            offset: self.layout.scroll.offset(element),
+            scroll,
+            client,
+        })
+    }
+
+    /// Set inner scroll offsets of `element` (clamped to its range); records
+    /// the element's `scroll` event. `None` when it does not scroll.
+    pub fn set_scroll_offset(&mut self, element: NodeId, to: Point) -> Option<Point> {
+        self.update_style_query();
+        self.flush_layout();
+        let range = self.layout.scroll_range(element)?;
+        let to = Point::new(to.x.clamp(0.0, range.x), to.y.clamp(0.0, range.y));
+        let current = self.layout.scroll.offset(element);
+        if to == current {
+            return Some(to);
+        }
+        Arc::make_mut(&mut self.layout.scroll)
+            .offsets
+            .insert(element, to);
+        self.geometry_changed();
+        self.paint_dirty = true;
+        if !self.scroll_events.contains(&element) {
+            self.scroll_events.push(element);
+        }
+        Some(to)
+    }
+
+    /// The raw (unscrolled, untransformed) border box of `element`'s
+    /// fragments, unioned.
+    pub(crate) fn raw_rect(&self, element: NodeId) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for f in self
+            .layout
+            .fragments
+            .iter()
+            .filter(|f| f.node == Some(element))
+        {
+            out = Some(match out {
+                Some(r) => r.union(&f.rect),
+                None => f.rect,
+            });
+        }
+        out
+    }
+
+    /// Scroll `from`'s nearest scroll-container ancestors by `(dx, dy)`,
+    /// innermost first (overscroll chaining; `overscroll-behavior:
+    /// contain|none` stops it). Returns the part no scroller applied.
+    pub fn scroll_chain(&mut self, from: NodeId, mut dx: f32, mut dy: f32) -> (f32, f32) {
+        self.update_style_query();
+        self.flush_layout();
+        if dx == 0.0 && dy == 0.0 {
+            return (0.0, 0.0);
+        }
+        let chain: Vec<NodeId> = crate::input::event_path(&self.doc, from)
+            .filter(|&n| self.doc.node(n).is_element())
+            .collect();
+        for el in chain {
+            if !self.layout.scroll_overflow.contains_key(&el) {
+                continue;
+            }
+            let Some(range) = self.layout.scroll_range(el) else {
+                continue;
+            };
+            // `overflow: hidden` scrolls only programmatically (CSS Overflow
+            // 3), `clip` not at all: user scrolling passes through.
+            let (user_x, user_y, stop_x, stop_y) =
+                self.styles.get(el).map_or((true, true, false, false), |s| {
+                    let scrollable = |o: lumen_common::style::Overflow| {
+                        matches!(
+                            o,
+                            lumen_common::style::Overflow::Auto
+                                | lumen_common::style::Overflow::Scroll
+                        )
+                    };
+                    (
+                        scrollable(s.overflow_x),
+                        scrollable(s.overflow_y),
+                        s.overscroll_x.stops_chaining(),
+                        s.overscroll_y.stops_chaining(),
+                    )
+                });
+            // A non-user-scrollable axis consumes nothing: the delta passes
+            // on to the outer scrollers and the document.
+            let offset = self.layout.scroll.offset(el);
+            let nx = if user_x {
+                (offset.x + dx).clamp(0.0, range.x)
+            } else {
+                offset.x
+            };
+            let ny = if user_y {
+                (offset.y + dy).clamp(0.0, range.y)
+            } else {
+                offset.y
+            };
+            dx -= nx - offset.x;
+            dy -= ny - offset.y;
+            if nx != offset.x || ny != offset.y {
+                self.set_scroll_offset(el, Point::new(nx, ny));
+                // Chrome latches a scroll to the scroller that moved: the
+                // part past its end does not chain to outer scrollers (a
+                // popup's list does not scroll the page below it).
+                return (0.0, 0.0);
+            }
+            if stop_x {
+                dx = 0.0;
+            }
+            if stop_y {
+                dy = 0.0;
+            }
+            if dx == 0.0 && dy == 0.0 {
+                break;
+            }
+        }
+        (dx, dy)
+    }
+
+    /// `scrollIntoView` of `element`: scrolls every scroll-container ancestor
+    /// (nearest first), then returns the document viewport target the engine
+    /// must emit as `ScrollTo` (`None`: not rendered).
+    pub fn scroll_into_view_all(
+        &mut self,
+        element: NodeId,
+        block: ScrollAlignment,
+        inline: ScrollAlignment,
+    ) -> Option<Point> {
+        self.update_style_query();
+        self.flush_layout();
+        let raw = self.raw_rect(element)?;
+        let chain: Vec<NodeId> = crate::input::event_path(&self.doc, element)
+            .skip(1)
+            .filter(|&n| self.doc.node(n).is_element())
+            .collect();
+        for el in chain {
+            let Some((scroll, client)) = self.layout.scroll_extent(el) else {
+                continue;
+            };
+            let Some(range) = self.layout.scroll_range(el) else {
+                continue;
+            };
+            let Some(i) = self
+                .layout
+                .fragments
+                .iter()
+                .position(|f| f.node == Some(el) && matches!(f.kind, FragmentKind::Box))
+            else {
+                continue;
+            };
+            let padding = self.layout.fragments[i].padding_box();
+            let _ = scroll;
+            let offset = self.layout.scroll.offset(el);
+            let x = align_scroll(
+                raw.x - padding.x,
+                raw.width,
+                client.width,
+                offset.x,
+                range.x,
+                inline,
+            );
+            let y = align_scroll(
+                raw.y - padding.y,
+                raw.height,
+                client.height,
+                offset.y,
+                range.y,
+                block,
+            );
+            self.set_scroll_offset(el, Point::new(x, y));
+        }
+        // The document viewport scrolls last, against the scrolled position.
+        let rect = self.layout.visual_rect(element)?;
+        let view = self.viewport.size;
+        let scroll = self.viewport.scroll;
+        let max = self.layout.document_size;
+        let x = align_scroll(
+            rect.x,
+            rect.width,
+            view.width,
+            scroll.x,
+            (max.width - view.width).max(0.0),
+            inline,
+        );
+        let y = align_scroll(
+            rect.y,
+            rect.height,
+            view.height,
+            scroll.y,
+            (max.height - view.height).max(0.0),
+            block,
+        );
+        Some(Point::new(x, y))
+    }
+
+    /// Remember which scroll container keyboard scrolling should target for
+    /// `element` (its innermost scroll-container ancestor, or itself).
+    pub fn note_scroll_focus(&mut self, element: NodeId) {
+        self.update_style_query();
+        self.flush_layout();
+        self.scroll_focus = crate::input::event_path(&self.doc, element)
+            .filter(|&n| self.doc.node(n).is_element())
+            .find(|&n| self.layout.scroll_overflow.contains_key(&n));
+    }
+}
+
+impl ScriptHost for DocState {
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.waker.clone()
+    }
+
+    /// Prompts go to the shell (frames forward theirs).
+    fn can_prompt(&self) -> bool {
+        true
+    }
+
+    fn document(&self) -> &Document {
+        &self.doc
+    }
+
+    fn document_mut(&mut self) -> &mut Document {
+        &mut self.doc
+    }
+
+    fn detached_image_changed(&mut self, element: NodeId) {
+        if self.doc.element(element).is_some_and(|e| e.is("img")) {
+            self.image_checks.push(element);
+        }
+    }
+
+    fn start_inserted_scripts(&mut self, roots: &[NodeId]) -> Vec<(NodeId, String)> {
+        if !self.scripting || self.error_page {
+            return Vec::new();
+        }
+        // Scripts `innerHTML` & co. created since the last change drain are
+        // "already started" (a subtree built that way and then inserted).
+        let inert = std::mem::take(&mut lock(&self.marks).started);
+        self.started.extend(inert);
+        let mut ready = Vec::new();
+        for &node in roots {
+            let Some(el) = self.doc.element(node) else {
+                continue;
+            };
+            // `script_candidate` handles the rest when the change log is
+            // processed (and skips what started here).
+            if el.namespace != Namespace::Html
+                || !el.is("script")
+                || el.has_attr("src")
+                || el.has_attr("nomodule")
+                || scripts::script_kind(el) != Some(scripts::ScriptKind::Classic)
+                || self.started.contains(&node)
+                || !self.doc.is_connected(node)
+                || self.doc.children(node).next().is_none()
+                || css::in_template(&self.doc, node)
+            {
+                continue;
+            }
+            self.started.insert(node);
+            ready.push((node, self.doc.text_content(node)));
+        }
+        ready
+    }
+
+    fn canvas_element(
+        &mut self,
+        element: NodeId,
+        width: u32,
+        height: u32,
+        alpha: bool,
+    ) -> Option<u32> {
+        DocState::canvas_element(self, element, width, height, alpha)
+    }
+
+    fn canvas_reset(&mut self, element: NodeId, width: u32, height: u32) -> Option<u32> {
+        DocState::canvas_reset(self, element, width, height)
+    }
+
+    fn image_state(&mut self, element: NodeId) -> (u32, u32, ImageState) {
+        // Cheap (no restyle): scripts poll `complete` in loops. A source not
+        // looked at yet counts as loading.
+        if let Some(image) = self.images.get(&element) {
+            return (image.width, image.height, ImageState::Loaded);
+        }
+        if let Some(d) = self.detached_images.get(&element) {
+            return match (&d.url, d.loaded, &d.image) {
+                (None, _, _) => (0, 0, ImageState::Empty),
+                (Some(_), None, _) => (0, 0, ImageState::Loading),
+                (Some(_), Some(true), Some(image)) => {
+                    (image.width, image.height, ImageState::Loaded)
+                }
+                (Some(_), Some(_), _) => (0, 0, ImageState::Broken),
+            };
+        }
+        if self.failed_images.contains(&element) {
+            return (0, 0, ImageState::Broken);
+        }
+        let has_source = self.doc.element(element).is_some_and(|e| {
+            e.attr("src").is_some_and(|v| !v.trim().is_empty())
+                || e.attr("srcset").is_some_and(|v| !v.trim().is_empty())
+        });
+        // Undisplayed connected images are not fetched (they report no
+        // source rather than loading forever).
+        let fetched_here = !self.doc.is_connected(element)
+            || self.styles.get(element).is_some_and(|s| s.is_displayed());
+        if self.image_srcs.contains_key(&element) || (has_source && fetched_here) {
+            return (0, 0, ImageState::Loading);
+        }
+        (0, 0, ImageState::Empty)
+    }
+
+    fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
+        DocState::image_pixels(self, element)
+    }
+
+    fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
+        match surface {
+            Some(surface) => {
+                self.videos.insert(element, surface);
+            }
+            None => {
+                self.videos.remove(&element);
+            }
+        }
+        // The replaced box's intrinsic size (or the frame) may have changed.
+        self.invalidate_layout();
+    }
+
+    fn computed_style(
+        &mut self,
+        element: NodeId,
+        pseudo: Option<PseudoElement>,
+    ) -> Option<Arc<ComputedStyle>> {
+        self.update_style_query();
+        if !self.doc.is_connected(element) {
+            return None;
+        }
+        match pseudo {
+            None => self.styles.get(element).cloned().or_else(|| {
+                // Inside `display: none`: computed on demand, like Chrome.
+                if !self.doc.node(element).is_element() {
+                    return None;
+                }
+                let input = StyleInput {
+                    document: &self.doc,
+                    author_sheets: &self.sheets,
+                    scoped_sheets: &self.scoped_sheets,
+                    container_sizes: &self.used_container_sizes,
+                    media: &self.media,
+                    text: self.services.text.as_ref(),
+                };
+                self.services
+                    .style
+                    .undisplayed_style(&input, &mut self.styles, element)
+            }),
+            Some(which) => self.styles.pseudo(element, which).cloned(),
+        }
+    }
+
+    fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
+        self.update_style_query();
+        self.flush_layout();
+        let rects = self
+            .layout
+            .document_rects_in(node, self.viewport.scroll, &self.geometry);
+        self.with_block_in_inline_boxes(node, rects)
+    }
+
+    fn layout_edges(
+        &mut self,
+        node: NodeId,
+    ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout
+            .first_fragment_for(node)
+            .map(|f| (f.margin, f.padding))
+    }
+
+    fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout.first_fragment_for(node).map(|f| f.rect)
+    }
+
+    fn layout_insets(&mut self, node: NodeId) -> Option<lumen_common::geom::Edges<Option<f32>>> {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout.resolved_insets(node)
+    }
+
+    fn add_font_face(&mut self, face: FontFace, data: Vec<u8>) -> bool {
+        let scope = self.doc.font_scope;
+        if scope == FontScope::NONE
+            || self
+                .services
+                .text
+                .register_web_font(scope, &face, data)
+                .is_err()
+        {
+            return false;
+        }
+        self.web_font_registered();
+        true
+    }
+
+    fn css_font_faces(&mut self) -> Vec<(FontFace, bool)> {
+        self.sheets
+            .iter()
+            .flat_map(|s| s.font_faces())
+            .map(|f| (f.clone(), self.fonts_requested.contains(&face_key(f))))
+            .collect()
+    }
+
+    fn set_document_selection(&mut self, selection: Option<(NodeId, u32, NodeId, u32)>) {
+        let selection = selection.and_then(|(a, ao, f, fo)| {
+            let ok = |n: NodeId| n.index() < self.doc.len() && self.doc.is_connected(n);
+            (ok(a) && ok(f)).then_some(crate::selection::PageSelection {
+                anchor: crate::selection::Boundary {
+                    node: a,
+                    offset: ao,
+                },
+                focus: crate::selection::Boundary {
+                    node: f,
+                    offset: fo,
+                },
+            })
+        });
+        self.selection_drag = None;
+        self.set_page_selection(selection);
+    }
+
+    fn document_selection_text(&mut self) -> Option<String> {
+        self.update_style_query();
+        self.flush_layout();
+        Some(self.selection_text())
+    }
+
+    fn modify_selection(
+        &mut self,
+        extend: bool,
+        forward: bool,
+        granularity: &str,
+    ) -> Option<(NodeId, u32, NodeId, u32)> {
+        self.update_style_query();
+        self.flush_layout();
+        let next = self.modified_selection(extend, forward, granularity)?;
+        Some((
+            next.anchor.node,
+            next.anchor.offset,
+            next.focus.node,
+            next.focus.offset,
+        ))
+    }
+
+    fn grid_tracks(&mut self, node: NodeId) -> Option<lumen_common::layout::GridTracks> {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout.grid_tracks.get(&node).cloned()
+    }
+
+    fn pseudo_rect(
+        &mut self,
+        element: NodeId,
+        pseudo: lumen_common::style::PseudoElement,
+    ) -> Option<Rect> {
+        self.update_style_query();
+        self.flush_layout();
+        let style = self.styles.pseudo(element, pseudo)?.clone();
+        self.layout
+            .document_rect_of_style(element, &style, self.viewport.scroll)
+    }
+
+    fn hit_test(&mut self, point: Point) -> Option<NodeId> {
+        self.update_style_query();
+        self.flush_layout();
+        self.hit_node(point, self.viewport.scroll)
+    }
+
+    fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {
+        self.scroll_info(element)
+    }
+
+    fn set_element_scroll(&mut self, element: NodeId, x: f32, y: f32) -> Option<Point> {
+        self.set_scroll_offset(element, Point::new(x, y))
+    }
+
+    fn scroll_element_into_view(
+        &mut self,
+        element: NodeId,
+        block: ScrollAlignment,
+        inline: ScrollAlignment,
+    ) -> Option<Point> {
+        self.scroll_into_view_all(element, block, inline)
+    }
+
+    fn focus_scroll_container(&mut self, element: NodeId) {
+        self.note_scroll_focus(element);
+    }
+
+    fn custom_property(&mut self, element: NodeId, name: &str) -> Option<String> {
+        self.update_style_query();
+        if !self.doc.is_connected(element) {
+            return None;
+        }
+        let style = std::sync::Arc::clone(&self.services.style);
+        style.custom_property(&self.doc, &self.styles, element, name)
+    }
+
+    fn document_size(&mut self) -> Size {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout.document_size
+    }
+
+    fn viewport(&self) -> ViewportInfo {
+        self.viewport
+    }
+
+    fn emit(&mut self, event: EngineEvent) {
+        match &event {
+            EngineEvent::HistoryUpdate { url, .. } => self.remember_url(url.clone()),
+            // A script navigation replaces the document: no refresh after it.
+            EngineEvent::OpenUrl {
+                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+                ..
+            } => self.refresh = None,
+            EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
+                ..
+            } if !self.user_activation => {
+                self.out.emit(EngineEvent::Console(ConsoleMessage {
+                    level: ConsoleLevel::Warn,
+                    text: format!(
+                        "Blocked a popup to {url} (not triggered by a click or key press)"
+                    ),
+                    source: None,
+                }));
+                return;
+            }
+            _ => {}
+        }
+        self.out.emit(event);
+    }
+
+    fn dialog(&mut self, request: DialogRequest) -> DialogReply {
+        if self.cmds.cancel_pending() {
+            return DialogReply::default();
+        }
+        self.out.emit(EngineEvent::Dialog(request));
+        self.cmds.wait_dialog_reply()
+    }
+
+    fn print(&mut self, step: lumen_common::script::PrintStep) -> bool {
+        use lumen_common::script::PrintStep;
+        match step {
+            PrintStep::Settings => self.print_begin(),
+            PrintStep::Media => {
+                self.print_media();
+                true
+            }
+            PrintStep::Pages => {
+                self.print_pages();
+                true
+            }
+        }
+    }
+
+    fn form_sync(&mut self) {
+        self.sync_forms_pending();
+    }
+
+    fn control_value(&mut self, element: NodeId) -> Option<String> {
+        self.sync_forms_pending();
+        // Credentials filled on load stay hidden until the user interacts.
+        if self.forms.autofill.is_gated(element) {
+            return Some(String::new());
+        }
+        forms::value(&self.doc, element)
+    }
+
+    fn set_control_value(&mut self, element: NodeId, value: &str) -> bool {
+        self.script_set_value(element, value)
+    }
+
+    fn set_checked(&mut self, element: NodeId, checked: bool) {
+        self.sync_forms_pending();
+        forms::set_checked(&mut self.doc, element, checked);
+        self.sync_forms();
+    }
+
+    fn selection(&mut self, element: NodeId) -> Option<TextSelection> {
+        self.text_selection(element)
+    }
+
+    fn set_selection(&mut self, element: NodeId, selection: TextSelection) {
+        if forms::is_text_control(&self.doc, element) {
+            self.select_text(element, selection);
+        }
+    }
+
+    fn validity(&mut self, element: NodeId) -> Validity {
+        self.sync_forms_pending();
+        let mut misses = Vec::new();
+        let validity = forms::validity(&self.doc, element, &self.forms.patterns, &mut misses);
+        self.forms.pattern_misses.extend(misses);
+        validity
+    }
+
+    fn set_custom_validity(&mut self, element: NodeId, message: &str) {
+        self.custom_validity(element, message);
+    }
+
+    fn show_validation_message(&mut self, element: NodeId) {
+        self.host_show_validation(element);
+    }
+
+    fn form_owner(&mut self, element: NodeId) -> Option<NodeId> {
+        forms::form_owner(&self.doc, element)
+    }
+
+    fn form_elements(&mut self, form: NodeId) -> Vec<NodeId> {
+        forms::form_elements(&self.doc, form)
+    }
+
+    fn form_entries(
+        &mut self,
+        form: NodeId,
+        submitter: Option<NodeId>,
+    ) -> Vec<(String, lumen_common::forms::EntryValue)> {
+        self.sync_forms_pending();
+        forms::entry_list(&self.doc, form, submitter, (0, 0))
+    }
+
+    fn selected_files(&mut self, element: NodeId) -> Vec<lumen_common::forms::SelectedFile> {
+        forms::files(&self.doc, element).to_vec()
+    }
+
+    fn set_selected_files(
+        &mut self,
+        element: NodeId,
+        files: Vec<lumen_common::forms::SelectedFile>,
+    ) {
+        if forms::kind(&self.doc, element) == Some(forms::Kind::Input(InputType::File)) {
+            forms::set_files(&mut self.doc, element, files);
+            self.sync_control(element);
+        }
+    }
+
+    fn open_file_chooser(&mut self, element: NodeId) -> bool {
+        self.request_files(element)
+    }
+
+    fn open_picker(&mut self, element: NodeId) -> bool {
+        DocState::open_picker(self, element)
+    }
+
+    fn drag_files(&self) -> Vec<lumen_common::forms::SelectedFile> {
+        self.file_drag
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.files.clone())
+    }
+
+    fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
+        if self.forms.submitting == Some(form) {
+            // `form.submit()` inside its own `submit` event: one submission,
+            // after the event.
+            self.forms.deferred_submit = true;
+            return;
+        }
+        self.sync_forms_pending();
+        self.submit_now(form, submitter, (0, 0));
+    }
+
+    fn reset_form(&mut self, form: NodeId) {
+        self.reset_now(form);
+    }
+
+    fn clipboard_text(&self) -> Option<String> {
+        self.forms.clipboard.clone()
+    }
+
+    fn event_text(&self) -> Option<String> {
+        self.ime_text.clone()
+    }
+
+    fn composing(&self) -> bool {
+        self.ime.is_some()
+    }
+
+    fn set_sheet_override(&mut self, owner: NodeId, css: &str) {
+        let text = self.doc.text_content(owner);
+        self.sheet_overrides.insert(owner, (text, css.to_owned()));
+        self.sheets_dirty = true;
+    }
+
+    fn set_constructed_sheet(&mut self, sheet: u32, css: &str) {
+        let base = self.doc.base_url();
+        let parsed = self.services.style.parse_stylesheet_quirks(
+            css,
+            &base,
+            &[],
+            self.doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks,
+        );
+        self.constructed.insert(sheet, parsed);
+        if sheet == REGISTERED_PROPERTIES_SHEET
+            || self.adopted.values().any(|ids| ids.contains(&sheet))
+        {
+            self.flatten_sheets();
+        }
+    }
+
+    fn drop_constructed_sheet(&mut self, sheet: u32) {
+        self.constructed.remove(&sheet);
+        for ids in self.adopted.values_mut() {
+            ids.retain(|&id| id != sheet);
+        }
+        self.flatten_sheets();
+    }
+
+    fn set_adopted_sheets(&mut self, scope: NodeId, sheets: &[u32]) {
+        if sheets.is_empty() {
+            self.adopted.remove(&scope);
+        } else {
+            self.adopted.insert(scope, sheets.to_vec());
+        }
+        self.flatten_sheets();
+    }
+
+    fn frame_list(&mut self) -> Vec<lumen_common::script::FrameInfo> {
+        let mut out = self.frame_bridge.list();
+        // Frames whose runtime the engine has not created yet still have a
+        // WindowProxy (`contentWindow` right after appendChild); synthesize
+        // their entry from the element.
+        for id in self.doc.shadow_including_descendants(NodeId::ROOT) {
+            if out.iter().any(|f| f.element == id) {
+                continue;
+            }
+            let Some(el) = self.doc.element(id) else {
+                continue;
+            };
+            if el.namespace != Namespace::Html || !el.is("iframe") {
+                continue;
+            }
+            let srcdoc = el.has_attr("srcdoc");
+            let src = el.attr("src").unwrap_or("").trim().to_owned();
+            // `about:blank` (and a `javascript:` src, which leaves it)
+            // inherits the parent's origin.
+            let javascript = src
+                .get(..11)
+                .is_some_and(|s| s.eq_ignore_ascii_case("javascript:"));
+            let (url, same_origin) = if srcdoc {
+                (
+                    Url::parse("about:srcdoc").unwrap_or_else(|_| self.doc.url.clone()),
+                    true,
+                )
+            } else if src.is_empty() || src.starts_with("about:blank") || javascript {
+                (
+                    Url::parse("about:blank").unwrap_or_else(|_| self.doc.url.clone()),
+                    true,
+                )
+            } else {
+                let url = self
+                    .doc
+                    .resolve_url(&src)
+                    .unwrap_or_else(|| self.doc.url.clone());
+                (url.clone(), url.origin() == self.doc.url.origin())
+            };
+            out.push(lumen_common::script::FrameInfo {
+                element: id,
+                name: el.attr("name").unwrap_or("").to_owned(),
+                origin: if same_origin {
+                    self.doc.url.origin().ascii_serialization()
+                } else {
+                    url.origin().ascii_serialization()
+                },
+                url,
+                same_origin,
+                loaded: false,
+            });
+        }
+        out
+    }
+
+    fn frame_post_message(&mut self, element: NodeId, json: &str, target_origin: &str) -> bool {
+        let sender = self.doc.url.origin().ascii_serialization();
+        self.frame_bridge
+            .post_to_child(element, json, target_origin, &sender)
+    }
+
+    fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
+        let Some(url) = self.doc.resolve_url(url) else {
+            return false;
+        };
+        self.frame_bridge.navigate_child(element, url)
+    }
+
+    fn post_to_parent(&mut self, json: &str, target_origin: &str) -> bool {
+        let origin = self.doc.url.origin().ascii_serialization();
+        self.frame_bridge
+            .post_to_parent(json, target_origin, &origin)
+    }
+
+    fn post_to_sibling(&mut self, key: &str, json: &str, target_origin: &str) -> bool {
+        let origin = self.doc.url.origin().ascii_serialization();
+        self.frame_bridge
+            .post_to_sibling(key, json, target_origin, &origin)
+    }
+
+    fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId) -> bool>> {
+        self.frame_starter.clone()
+    }
+}
+
+impl Drop for DocState {
+    /// The document's web fonts and canvas bitmaps go with it.
+    fn drop(&mut self) {
+        if self.doc.font_scope != FontScope::NONE {
+            self.services.text.drop_font_scope(self.doc.font_scope);
+        }
+        for entry in self.canvases.drain() {
+            self.services.canvas.release(entry.1.handle);
+        }
+    }
+}
+
+/// The used content-box size of `svg` in `layout` when it has no `viewBox`
+/// (then its user units are CSS px and the markup carries the size).
+fn unscaled_svg_size(doc: &Document, layout: &LayoutTree, svg: NodeId) -> Option<(f32, f32)> {
+    if doc.element(svg)?.attr("viewBox").is_some() {
+        return None;
+    }
+    content_size(layout.first_fragment_for(svg)?)
+}
+
+/// `f`'s content-box size, in 1/64 px steps; `None` when empty.
+fn content_size(f: &lumen_common::layout::Fragment) -> Option<(f32, f32)> {
+    let snap = |v: f32| (v * 64.0).round() / 64.0;
+    let w = snap(f.rect.width - f.border.left - f.border.right - f.padding.left - f.padding.right);
+    let h = snap(f.rect.height - f.border.top - f.border.bottom - f.padding.top - f.padding.bottom);
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+/// What an inline `<svg>`'s current image was made from.
+#[derive(Default)]
+struct SvgEntry {
+    /// The computed `color` it was serialized with.
+    color: Color,
+    /// The used content-box size written into the markup of a root without
+    /// a `viewBox` (whose user units are CSS px); `None` with a `viewBox`
+    /// or before its first layout.
+    size: Option<(f32, f32)>,
+    /// Markup hash (`svg_cache` key); `None` = not rendered (not displayed).
+    key: Option<u64>,
+    /// It copies `<use>` targets from elsewhere in the document.
+    external_refs: bool,
+}
+
+/// Constructed-sheet id the script engine keeps `CSS.registerProperty`
+/// registrations in (as `@property` rules; constructed sheets count from
+/// 1). It applies to the whole document after its adopted sheets, so a
+/// registration wins over `@property` rules of the same name.
+const REGISTERED_PROPERTIES_SHEET: u32 = 0;
+
+/// The cascade's sheet lists from `sources` (tree order) plus each scope's
+/// adopted sheets (`adopted`): the document's author sheets, and per shadow
+/// root (by id) that has any, its own list. Disconnected roots are included
+/// too: a component may adopt its sheets before it is inserted, and the
+/// list must already be current when its subtree is first styled.
+pub(crate) fn cascade_sheets(
+    doc: &Document,
+    sources: &[SheetSource],
+    adopted: impl Fn(NodeId) -> Vec<Arc<dyn Stylesheet>>,
+) -> (Vec<Arc<dyn Stylesheet>>, Vec<ScopedSheets>) {
+    let list = |scope: NodeId| -> Vec<Arc<dyn Stylesheet>> {
+        sources
+            .iter()
+            .filter(|s| s.scope == scope)
+            .flat_map(|s| s.sheets.iter().cloned())
+            .chain(adopted(scope))
+            .collect()
+    };
+    let sheets = list(NodeId::ROOT);
+    let mut scoped: Vec<ScopedSheets> = Vec::new();
+    if doc.has_shadow_roots() {
+        let mut roots: Vec<NodeId> = doc.shadow_roots().map(|(_, root)| root).collect();
+        roots.sort();
+        for scope in roots {
+            let sheets = list(scope);
+            if !sheets.is_empty() {
+                scoped.push(ScopedSheets { scope, sheets });
+            }
+        }
+    }
+    (sheets, scoped)
+}
+
+/// Identity of an `@font-face` rule (equal rules in two sheets fetch once).
+fn face_key(face: &FontFace) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    face.family.hash(&mut hasher);
+    for source in face.sources.iter() {
+        source.url.as_str().hash(&mut hasher);
+    }
+    face.unicode_range.hash(&mut hasher);
+    format!("{:?}{:?}", face.weight, face.style).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// For each face, whether its `unicode-range` covers some character of the
+/// document's text (light DOM and shadow trees). One pass over the text,
+/// only when some face has a range.
+fn faces_covering(doc: &Document, faces: &[(u64, &FontFace)]) -> Vec<bool> {
+    let mut covered: Vec<bool> = faces
+        .iter()
+        .map(|(_, f)| f.unicode_range.is_empty())
+        .collect();
+    if covered.iter().all(|&c| c) {
+        return covered;
+    }
+    let mut ascii = [false; 128];
+    let mut other: HashSet<char> = HashSet::new();
+    let roots = std::iter::once(NodeId::ROOT).chain(
+        doc.shadow_roots()
+            .map(|(_, root)| root)
+            .filter(|&root| doc.is_connected(root)),
+    );
+    for root in roots {
+        for id in doc.descendants(root) {
+            for c in doc.text(id).unwrap_or_default().chars() {
+                match ascii.get_mut(c as usize) {
+                    Some(seen) => *seen = true,
+                    None => {
+                        other.insert(c);
+                    }
+                }
+            }
+        }
+    }
+    let chars = (0u8..128)
+        .filter(|&b| ascii[usize::from(b)])
+        .map(char::from)
+        .chain(other);
+    for c in chars {
+        for (i, (_, face)) in faces.iter().enumerate() {
+            covered[i] |= face.covers(c);
+        }
+    }
+    covered
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Append `log` to `into`, collapsing to "overflowed" past the bound.
+fn merge_log(into: &mut ChangeLog, log: ChangeLog) {
+    if into.overflowed {
+        return;
+    }
+    if log.overflowed || into.changes.len() + log.changes.len() > MAX_TRACKED_CHANGES {
+        into.changes = Vec::new();
+        into.overflowed = true;
+    } else {
+        into.changes.extend(log.changes);
+    }
+}
+
+/// After a repaint-only restyle: point fragments at the new styles. Every
+/// style `Arc` that was replaced (elements, and pseudo-elements) is mapped
+/// to its successor; text fragments share their parent's `Arc`, so they
+/// follow too. Anonymous boxes keep their (inherited, unpainted) style.
+fn refresh_fragment_styles(
+    layout: &mut LayoutTree,
+    doc: &Document,
+    old: &StyleMap,
+    new: &StyleMap,
+) {
+    // Keyed by `(old style pointer, element)`: many elements share one
+    // computed style `Arc` (identical list items), and a repaint restyle
+    // changes only some of them (`:hover`). Remapping by the pointer alone
+    // would give every sibling the changed element's style.
+    let mut remap: HashMap<(usize, NodeId), Arc<ComputedStyle>> = HashMap::new();
+    let pseudo = old.has_pseudo_styles() || new.has_pseudo_styles();
+    for id in doc.ids() {
+        if let (Some(o), Some(n)) = (old.get(id), new.get(id))
+            && !Arc::ptr_eq(o, n)
+        {
+            remap.insert((Arc::as_ptr(o) as usize, id), n.clone());
+        }
+        if pseudo {
+            for which in PSEUDOS {
+                if let (Some(o), Some(n)) = (old.pseudo(id, which), new.pseudo(id, which))
+                    && !Arc::ptr_eq(o, n)
+                {
+                    remap.insert((Arc::as_ptr(o) as usize, id), n.clone());
+                }
+            }
+        }
+    }
+    if remap.is_empty() {
+        return;
+    }
+    for fragment in &mut layout.fragments {
+        // A fragment's style is its element's; a text fragment's is its
+        // parent element's. Generated content and list rows carry the
+        // originating element in `node` as well.
+        let Some(node) = fragment.node else {
+            continue;
+        };
+        let Some(id) = doc.element(node).map(|_| node).or_else(|| {
+            doc.node(node)
+                .parent()
+                .filter(|&p| doc.element(p).is_some())
+        }) else {
+            continue;
+        };
+        if let Some(style) = remap.get(&(Arc::as_ptr(&fragment.style) as usize, id)) {
+            fragment.style = style.clone();
+        }
+    }
+}
+
+/// After a relayout restyle: the `relayout_subtrees` roots covering every
+/// connected element whose computed style changed (its parent: the
+/// element's own box may change) or whose pseudo-element styles changed
+/// (the element). `None` when the document element changed, nothing
+/// visible changed (the damage came from elsewhere) or the change is too
+/// scattered to be worth it.
+fn style_roots(doc: &Document, old: &StyleMap, new: &StyleMap) -> Option<Vec<NodeId>> {
+    let same = |a: Option<&Arc<ComputedStyle>>, b: Option<&Arc<ComputedStyle>>| match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let pseudo = old.has_pseudo_styles() || new.has_pseudo_styles();
+    let mut changed: HashSet<NodeId> = HashSet::new();
+    for id in doc.ids() {
+        if doc.element(id).is_none() {
+            continue;
+        }
+        let own = !same(old.get(id), new.get(id));
+        let generated = pseudo
+            && PSEUDOS
+                .into_iter()
+                .chain([PseudoElement::Placeholder, PseudoElement::Selection])
+                .any(|which| !same(old.pseudo(id, which), new.pseudo(id, which)));
+        if !(own || generated) || !doc.is_connected(id) {
+            continue;
+        }
+        // No box before or after (a new `<script>`, content of a hidden
+        // container): nothing to lay out. Form controls read their
+        // undisplayed options.
+        let boxless = |s: Option<&Arc<ComputedStyle>>| s.is_none_or(|s| s.display == Display::None);
+        if boxless(old.get(id))
+            && boxless(new.get(id))
+            && !std::iter::once(id).chain(doc.ancestors(id)).any(|a| {
+                doc.element(a).is_some_and(|e| {
+                    e.namespace == Namespace::Html
+                        && matches!(
+                            e.name.as_str(),
+                            "select" | "datalist" | "optgroup" | "option" | "textarea"
+                        )
+                })
+            })
+        {
+            continue;
+        }
+        changed.insert(if own {
+            doc.node(id)
+                .parent()
+                .filter(|&p| doc.element(p).is_some())?
+        } else {
+            id
+        });
+    }
+    // A re-rendered subtree changes many nested elements: keep the outermost.
+    let mut roots: Vec<NodeId> = changed
+        .iter()
+        .copied()
+        .filter(|&r| !doc.ancestors(r).any(|a| changed.contains(&a)))
+        .collect();
+    roots.sort();
+    (!roots.is_empty() && roots.len() <= MAX_DIRTY_SUBTREES).then_some(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_common::fakes::DocBuilder;
+    use lumen_common::geom::EdgeSizes;
+    use lumen_common::layout::{Fragment, FragmentKind};
+
+    fn frag(node: NodeId, style: &Arc<ComputedStyle>) -> Fragment {
+        Fragment {
+            node: Some(node),
+            style: style.clone(),
+            rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+            border: EdgeSizes::ZERO,
+            padding: EdgeSizes::ZERO,
+            kind: FragmentKind::Box,
+            margin: EdgeSizes::ZERO,
+            children: Vec::new(),
+        }
+    }
+
+    /// A repaint restyle changes one element of a group that shares one
+    /// computed style (`:hover` on identical list items): only that element's
+    /// fragments may take the new style, never its siblings'.
+    #[test]
+    fn repaint_restyle_keeps_a_shared_style_on_unchanged_siblings() {
+        let doc = DocBuilder::new("https://e.test/")
+            .open("html", &[])
+            .open("body", &[])
+            .open("a", &[("id", "a1")])
+            .text("one")
+            .close()
+            .open("a", &[("id", "a2")])
+            .text("two")
+            .close()
+            .open("a", &[("id", "a3")])
+            .text("three")
+            .close()
+            .close()
+            .close()
+            .finish();
+        let a1 = doc.element_by_id("a1").unwrap();
+        let a2 = doc.element_by_id("a2").unwrap();
+        let a3 = doc.element_by_id("a3").unwrap();
+        let shared = Arc::new(ComputedStyle::default());
+        let hovered = Arc::new(ComputedStyle::default());
+        let pshared = Arc::new(ComputedStyle::default());
+        let pnew = Arc::new(ComputedStyle::default());
+        let mut old = StyleMap::new(doc.len());
+        for a in [a1, a2, a3] {
+            old.set(a, shared.clone());
+            old.set_pseudo(a, PseudoElement::Marker, pshared.clone());
+        }
+        let mut new = old.clone();
+        new.set(a2, hovered.clone());
+        new.set_pseudo(a2, PseudoElement::Marker, pnew.clone());
+
+        let mut layout = LayoutTree::default();
+        for a in [a1, a2, a3] {
+            layout.fragments.push(frag(a, &shared));
+            layout
+                .fragments
+                .push(frag(doc.children(a).next().unwrap(), &shared));
+            layout.fragments.push(frag(a, &pshared));
+        }
+        refresh_fragment_styles(&mut layout, &doc, &old, &new);
+
+        let style = |node: NodeId, pat: &Arc<ComputedStyle>| {
+            layout
+                .fragments
+                .iter()
+                .filter(|f| f.node == Some(node) && Arc::ptr_eq(&f.style, pat))
+                .count()
+        };
+        // The hovered element and its text take the new style...
+        assert_eq!(style(a2, &hovered), 1, "hovered box");
+        assert_eq!(
+            style(doc.children(a2).next().unwrap(), &hovered),
+            1,
+            "hovered text"
+        );
+        assert_eq!(style(a2, &pnew), 1, "hovered marker");
+        // ...and every sibling keeps the one it had.
+        for a in [a1, a3] {
+            assert_eq!(style(a, &shared), 1, "sibling box");
+            assert_eq!(style(a, &pshared), 1, "sibling marker");
+            assert_eq!(style(a, &hovered) + style(a, &pnew), 0, "no leak");
+        }
+    }
+}

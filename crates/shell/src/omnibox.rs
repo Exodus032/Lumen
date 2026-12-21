@@ -1,23 +1,55 @@
 //! Omnibox: input classification (URL vs. search) and the single-line text
-//! editing model (caret, selection, inline autocomplete).
+//! editing model (caret, selection, inline autocomplete), also used by the
+//! `prompt()` dialog field.
 
 use std::ops::Range;
 
 use lumen_common::Url;
+use lumen_common::msg::{Key, Modifiers, NamedKey};
 use lumen_common::text::ShapedText;
 
 use crate::history::{Completion, GlobalHistory};
+use crate::keys;
+
+/// Result of [`Omnibox::edit_key`] the caller has to act on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// The text, caret or selection changed (or the key was an editing no-op).
+    Handled,
+    /// Put this text on the clipboard (Ctrl+C / Ctrl+X).
+    Copy(String),
+    /// Fetch the clipboard and [`Omnibox::insert`] it (Ctrl+V).
+    Paste,
+    /// Not an editing key (Enter, Escape, Tab, …).
+    Unhandled,
+}
 
 /// The page shown by new tabs (served by the fetcher).
 pub const NEW_TAB_URL: &str = "about:newtab";
 
-/// Search endpoint for non-URL input (a no-JS page).
-const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
+/// Prefix of a page-source URL (`view-source:https://example.com/`).
+pub const VIEW_SOURCE: &str = "view-source:";
+
+/// `view-source:<url>` for a page whose source can be shown (http, https,
+/// file, data; not internal pages or another source view).
+pub fn view_source_url(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https" | "file" | "data") {
+        return None;
+    }
+    Url::parse(&format!("{VIEW_SOURCE}{url}")).ok()
+}
+
+/// Search template for non-URL input when none is configured (a no-JS
+/// page); `%s` stands for the query.
+pub const DEFAULT_SEARCH: &str = "https://html.duckduckgo.com/html/?q=%s";
 
 /// Classify omnibox input: URL-looking input becomes a URL (scheme added when
-/// missing), anything else a search URL. `None` for blank input.
+/// missing), anything else a search URL from `search_template`. `None` for
+/// blank input.
 ///
 /// Rules, in order:
+/// 0. `view-source:<input>` → `view-source:` + the URL `<input>` stands for
+///    by rules 1–5 (`view-source:example.com` → `view-source:https://example.com/`);
 /// 1. explicit `http:`, `https:`, `file:`, `about:`, `data:` → parsed as is;
 /// 2. absolute Windows paths (`C:\x.html`, `C:/x.html`) → `file:` URL;
 /// 3. input containing whitespace → search;
@@ -26,12 +58,51 @@ const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 ///    `10.0.0.1`, `[::1]:80`) → `https://` added, except loopback/private/
 ///    dotless hosts which get `http://` (dev servers rarely speak TLS);
 /// 6. otherwise → search.
-pub fn classify(input: &str) -> Option<Url> {
+///
+/// A leading `?` forces a search for the rest (Ctrl+K / Ctrl+E start one).
+pub fn classify(input: &str, search_template: &str) -> Option<Url> {
+    let s = input.trim();
+    if let Some(query) = s.strip_prefix('?') {
+        let query = query.trim();
+        return (!query.is_empty()).then(|| search_url(query, search_template));
+    }
+    if s.is_empty() {
+        return None;
+    }
+    input_url(s).or_else(|| Some(search_url(s, search_template)))
+}
+
+/// Ctrl+Enter: `https://www.<input>.com` for a dotless host (`example`,
+/// `example/path` → `https://www.example.com/path`; `www.example` gets only
+/// the `.com`); `None` when the input already names a domain, has a scheme,
+/// a port or white space (Enter's target applies then).
+pub fn www_com_url(input: &str) -> Option<Url> {
+    let s = input.trim();
+    let end = s.find(['/', '?', '#']).unwrap_or(s.len());
+    let (host, rest) = s.split_at(end);
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    if bare.is_empty()
+        || bare.contains('.')
+        || !bare.chars().all(|c| c.is_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    Url::parse(&format!("https://www.{bare}.com{rest}")).ok()
+}
+
+/// Rules 1–5 of [`classify`]: the URL `input` stands for, or `None` when it
+/// is blank or would be searched.
+pub fn input_url(input: &str) -> Option<Url> {
     let s = input.trim();
     if s.is_empty() {
         return None;
     }
     let lower = s.to_ascii_lowercase();
+    if lower.starts_with(VIEW_SOURCE) {
+        let inner = input_url(&s[VIEW_SOURCE.len()..])
+            .filter(|u| matches!(u.scheme(), "http" | "https" | "file" | "data"))?;
+        return Url::parse(&format!("{VIEW_SOURCE}{inner}")).ok();
+    }
     if ["http:", "https:", "file:", "about:", "data:"]
         .iter()
         .any(|p| lower.starts_with(p))
@@ -43,27 +114,37 @@ pub fn classify(input: &str) -> Option<Url> {
         return Some(url);
     }
     if s.chars().any(char::is_whitespace) {
-        return Some(search_url(s));
+        return None;
     }
     if s.contains("://")
         && let Ok(url) = Url::parse(s)
     {
         return Some(url);
     }
-    if let Some(local) = host_kind(s) {
-        let scheme = if local { "http" } else { "https" };
-        if let Ok(url) = Url::parse(&format!("{scheme}://{s}")) {
-            return Some(url);
-        }
-    }
-    Some(search_url(s))
+    let local = host_kind(s)?;
+    let scheme = if local { "http" } else { "https" };
+    Url::parse(&format!("{scheme}://{s}")).ok()
 }
 
-/// The search URL for `query`.
-pub fn search_url(query: &str) -> Url {
-    let mut url = Url::parse(SEARCH_URL).expect("static search URL");
-    url.query_pairs_mut().append_pair("q", query);
-    url
+/// The search URL for `query`: every `%s` of `template` replaced by the
+/// query, form-encoded (space → `+`, like a GET form). A template that does
+/// not give a valid URL falls back to [`DEFAULT_SEARCH`].
+pub fn search_url(query: &str, template: &str) -> Url {
+    let mut encoded = String::with_capacity(query.len() * 3);
+    for b in query.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                encoded.push(b as char);
+            }
+            b' ' => encoded.push('+'),
+            _ => encoded.push_str(&format!("%{b:02X}")),
+        }
+    }
+    let fill = |t: &str| Url::parse(&t.replace("%s", &encoded)).ok();
+    fill(template)
+        .filter(|_| template.contains("%s"))
+        .or_else(|| fill(DEFAULT_SEARCH))
+        .expect("default search template is a valid URL")
 }
 
 /// Text shown in the omnibox for a page URL (empty for the new-tab page).
@@ -147,6 +228,9 @@ pub struct Omnibox {
     /// Inline autocomplete currently shown: `text` = typed prefix + the
     /// selected completion suffix.
     completion: Option<Completion>,
+    /// Search URL template (`Settings::search_template`); empty =
+    /// [`DEFAULT_SEARCH`].
+    search_template: String,
 }
 
 impl Omnibox {
@@ -307,12 +391,109 @@ impl Omnibox {
         }
     }
 
-    /// Where Enter goes: the accepted completion's exact URL, else [`classify`].
+    /// Where Enter goes: the accepted completion's exact URL, else
+    /// [`Omnibox::classify`].
     pub fn target(&self) -> Option<Url> {
         match &self.completion {
             Some(c) if c.text == self.text => Some(c.url.clone()),
-            _ => classify(&self.text),
+            _ => self.classify(&self.text),
         }
+    }
+
+    /// The text the user typed (without a shown inline completion).
+    fn typed(&self) -> &str {
+        match &self.completion {
+            Some(c) if c.text == self.text => &self.text[..self.selection().start],
+            _ => &self.text,
+        }
+    }
+
+    /// Where Ctrl+Enter goes: [`www_com_url`] of the typed text, else
+    /// Enter's [`Omnibox::target`].
+    pub fn ctrl_enter_target(&self) -> Option<Url> {
+        www_com_url(self.typed()).or_else(|| self.target())
+    }
+
+    /// Ctrl+K / Ctrl+E: focus for a search, the field holding just the `?`
+    /// that marks one (typed text replaces nothing and follows it).
+    pub fn focus_search(&mut self) {
+        self.focus("?");
+        self.caret = self.text.len();
+        self.anchor = self.caret;
+    }
+
+    /// Shift+Delete on the shown suggestion: drop it, keep what was typed,
+    /// and return the history URL it stood for (the caller forgets it).
+    pub fn remove_completion(&mut self) -> Option<Url> {
+        let c = self.completion.take_if(|c| c.text == self.text)?;
+        let typed = self.selection().start;
+        self.text.truncate(typed);
+        self.caret = typed;
+        self.anchor = typed;
+        Some(c.url)
+    }
+
+    /// [`classify`] with this omnibox's search engine.
+    pub fn classify(&self, input: &str) -> Option<Url> {
+        let template = if self.search_template.is_empty() {
+            DEFAULT_SEARCH
+        } else {
+            &self.search_template
+        };
+        classify(input, template)
+    }
+
+    /// Use `template` (`%s` = the query) for searches from now on.
+    pub fn set_search_template(&mut self, template: &str) {
+        if self.search_template != template {
+            self.search_template = template.to_owned();
+        }
+    }
+
+    /// Apply an editing key: Backspace/Delete (Ctrl = by word), arrows
+    /// (Shift extends, Ctrl = by word), Home/End, Ctrl+A/C/X/V, and typed
+    /// `text`. `history` enables inline autocomplete for typed text.
+    pub fn edit_key(
+        &mut self,
+        key: Key,
+        m: Modifiers,
+        text: Option<&str>,
+        history: Option<&GlobalHistory>,
+    ) -> Edit {
+        let (ctrl, shift) = (m.ctrl, m.shift);
+        match key {
+            Key::Named(NamedKey::Backspace) => {
+                if ctrl {
+                    self.move_left(true, true);
+                }
+                self.backspace();
+            }
+            Key::Named(NamedKey::Delete) => {
+                if ctrl {
+                    self.move_right(true, true);
+                }
+                self.delete();
+            }
+            Key::Named(NamedKey::ArrowLeft) => self.move_left(shift, ctrl),
+            Key::Named(NamedKey::ArrowRight) => self.move_right(shift, ctrl),
+            Key::Named(NamedKey::Home) => self.home(shift),
+            Key::Named(NamedKey::End) => self.end(shift),
+            Key::Character(c) if ctrl && !m.alt => match c.to_ascii_lowercase() {
+                'a' => self.select_all(),
+                'c' => return Edit::Copy(self.selected_text().to_owned()),
+                'x' => return Edit::Copy(self.cut()),
+                'v' => return Edit::Paste,
+                _ => {}
+            },
+            _ => {
+                let typed: String = keys::text_chars(text, m).collect();
+                if typed.is_empty() {
+                    return Edit::Unhandled;
+                }
+                self.insert(&typed, history);
+            }
+        }
+        Edit::Handled
     }
 }
 
@@ -377,11 +558,87 @@ mod tests {
     use lumen_common::text::{FontDescriptor, TextSystem};
 
     fn c(s: &str) -> String {
-        classify(s).map(|u| u.to_string()).unwrap_or_default()
+        classify(s, DEFAULT_SEARCH)
+            .map(|u| u.to_string())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn search_templates_encode_the_query() {
+        let q = "a b&c=d%s/é";
+        assert_eq!(
+            search_url(q, "https://www.google.com/search?q=%s").as_str(),
+            "https://www.google.com/search?q=a+b%26c%3Dd%25s%2F%C3%A9"
+        );
+        assert_eq!(
+            search_url(
+                "x y",
+                "https://en.wikipedia.org/wiki/Special:Search?search=%s"
+            )
+            .as_str(),
+            "https://en.wikipedia.org/wiki/Special:Search?search=x+y"
+        );
+        assert_eq!(
+            search_url("x", "https://s.test/%s/r?k=%s").as_str(),
+            "https://s.test/x/r?k=x"
+        );
+        // Unusable templates fall back to the default engine.
+        assert_eq!(
+            search_url("x", "no template").as_str(),
+            "https://html.duckduckgo.com/html/?q=x"
+        );
+        assert_eq!(
+            search_url("x", "https://s.test/").as_str(),
+            "https://html.duckduckgo.com/html/?q=x"
+        );
+        let mut o = Omnibox::new();
+        o.set_search_template("https://www.bing.com/search?q=%s");
+        assert_eq!(
+            o.classify("rust lang").unwrap().as_str(),
+            "https://www.bing.com/search?q=rust+lang"
+        );
+        assert_eq!(
+            o.classify("example.com").unwrap().as_str(),
+            "https://example.com/"
+        );
+        assert_eq!(input_url("two words"), None);
+        assert_eq!(input_url("foo"), None);
+        assert_eq!(
+            input_url("example.com").unwrap().as_str(),
+            "https://example.com/"
+        );
     }
 
     #[test]
     fn classification() {
+        assert_eq!(
+            c("view-source:https://example.com/"),
+            "view-source:https://example.com/"
+        );
+        assert_eq!(
+            c("view-source:example.com"),
+            "view-source:https://example.com/"
+        );
+        assert_eq!(
+            c("VIEW-SOURCE:localhost:8080/a"),
+            "view-source:http://localhost:8080/a"
+        );
+        assert_eq!(
+            c("view-source:about:settings"),
+            "https://html.duckduckgo.com/html/?q=view-source%3Aabout%3Asettings",
+            "no source view of internal pages"
+        );
+        assert_eq!(
+            view_source_url(&Url::parse("https://a.test/x?y").unwrap())
+                .unwrap()
+                .as_str(),
+            "view-source:https://a.test/x?y"
+        );
+        assert_eq!(view_source_url(&Url::parse("about:history").unwrap()), None);
+        assert_eq!(
+            view_source_url(&Url::parse("view-source:https://a.test/").unwrap()),
+            None
+        );
         assert_eq!(c("example.com"), "https://example.com/");
         assert_eq!(c("  example.com/a?b=1 "), "https://example.com/a?b=1");
         assert_eq!(c("localhost:8080"), "http://localhost:8080/");
@@ -408,7 +665,7 @@ mod tests {
             "https://html.duckduckgo.com/html/?q=foo%3Abar"
         );
         assert_eq!(c("a&b"), "https://html.duckduckgo.com/html/?q=a%26b");
-        assert!(classify("   ").is_none());
+        assert!(classify("   ", DEFAULT_SEARCH).is_none());
     }
 
     #[test]
@@ -480,6 +737,49 @@ mod tests {
         // Mismatch: no completion.
         o.insert("z", Some(&h));
         assert_eq!(o.text(), "exaz");
+    }
+
+    #[test]
+    fn search_mode_ctrl_enter_and_removing_suggestions() {
+        // Ctrl+K: `?` forces a search, even for URL-looking input.
+        let mut o = Omnibox::new();
+        o.focus_search();
+        assert_eq!((o.text(), o.selection()), ("?", 1..1));
+        o.insert("example.com", None);
+        assert_eq!(
+            o.target().unwrap().as_str(),
+            "https://html.duckduckgo.com/html/?q=example.com"
+        );
+        assert_eq!(c("?"), "", "nothing to search");
+        // Ctrl+Enter: www. + .com for a dotless host, typed text only.
+        assert_eq!(
+            www_com_url("example").unwrap().as_str(),
+            "https://www.example.com/"
+        );
+        assert_eq!(
+            www_com_url("www.news/a?b").unwrap().as_str(),
+            "https://www.news.com/a?b"
+        );
+        for input in ["example.org", "a b", "localhost:8080", "", "https://x"] {
+            assert_eq!(www_com_url(input), None, "{input}");
+        }
+        let mut h = GlobalHistory::in_memory();
+        h.add_visit(&Url::parse("https://wiki.test/x").unwrap(), "Wiki");
+        let mut o = Omnibox::new();
+        o.focus("");
+        o.insert("wi", Some(&h));
+        assert_eq!(o.text(), "wiki.test/x");
+        assert_eq!(
+            o.ctrl_enter_target().unwrap().as_str(),
+            "https://www.wi.com/"
+        );
+        // Shift+Delete on the suggestion: gone, the typed text stays.
+        assert_eq!(
+            o.remove_completion().map(|u| u.to_string()),
+            Some("https://wiki.test/x".to_owned())
+        );
+        assert_eq!((o.text(), o.caret()), ("wi", 2));
+        assert_eq!(o.remove_completion(), None, "no suggestion left");
     }
 
     #[test]

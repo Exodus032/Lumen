@@ -1,39 +1,60 @@
 //! The box tree and its taffy integration (low-level taffy API: we own the
 //! tree, taffy runs block/flex/grid, our inline layout runs for inline
-//! formatting contexts).
+//! formatting contexts, our table layout runs for tables).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::image::ImageRef;
-use lumen_common::style::ComputedStyle;
+use lumen_common::media::VideoSurfaceRef;
+use lumen_common::style::{CalcLength, ComputedStyle, ListStyleType};
 use lumen_common::text::ShapedText;
 use taffy::{
-    AvailableSpace, BlockContext, Cache, CacheTree, CoreStyle, Layout, LayoutBlockContainer,
-    LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer, LayoutOutput,
-    LayoutPartialTree, MaybeMath, MaybeResolve, NodeId, ResolveOrZero, RunMode, SizingMode,
-    TraversePartialTree, compute_block_layout, compute_cached_layout, compute_flexbox_layout,
-    compute_grid_layout, compute_oof_layout,
+    AvailableSpace, BlockContext, Cache, CacheTree, CalcHandle, CoreStyle, Layout,
+    LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer, LayoutGridContainer,
+    LayoutOutput, LayoutPartialTree, MaybeMath, MaybeResolve, NodeId, ResolveOrZero, RunMode,
+    SizingMode, TraversePartialTree, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_grid_layout, compute_oof_layout,
 };
 
+use crate::control::{self, ControlBox};
 use crate::inline::{self, InlineContent};
+use crate::table::{self, TableData};
 
 pub(crate) type TaffyInput = taffy::LayoutInput;
 
 /// A replaced element's intrinsic data.
 #[derive(Debug)]
 pub(crate) struct Replaced {
-    /// The decoded image, if any (`<img>` with an `ImageMap` entry).
+    /// The decoded image, if any (`<img>`, `<video>` poster or inline
+    /// `<svg>` with an `ImageMap` entry).
     pub image: Option<ImageRef>,
     /// Natural size in CSS px (image size, or a UA default for other replaced elements).
     pub natural: Option<(f32, f32)>,
+    /// Natural aspect ratio (width / height) when it doesn't follow from
+    /// `natural` (an `<svg>` `viewBox`).
+    pub ratio: Option<f32>,
+    /// The playback surface of a `<video>`/`<audio>` element, if the page
+    /// attached one; its frame fills the content box.
+    pub video: Option<VideoSurfaceRef>,
+    /// The element has the `controls` attribute (native bar is drawn).
+    pub controls: bool,
 }
 
-/// An outside list marker, positioned left of the list item's first line.
+/// An outside list marker, positioned beside the list item's first line.
 #[derive(Debug)]
 pub(crate) struct Marker {
+    /// The shaped marker text; no glyphs for a [`Marker::symbol`] (only
+    /// the font metrics).
     pub shaped: ShapedText,
     pub line_height: f32,
+    /// The marker's style (`::marker` style or the list item's own).
+    pub style: Arc<ComputedStyle>,
+    /// A default `disc`/`circle`/`square` marker: drawn as a shape with
+    /// Chromium's geometry (size and gap from the font ascent) instead of
+    /// the bullet glyph.
+    pub symbol: Option<ListStyleType>,
 }
 
 #[derive(Debug)]
@@ -45,6 +66,18 @@ pub(crate) enum BoxKind {
     Flex,
     Grid,
     Replaced(Replaced),
+    /// Form control (`<input>` except `hidden`, `<textarea>`, `<select>`):
+    /// an atomic, replaced-like box with an anonymous inner text box.
+    Control(Box<ControlBox>),
+    /// Table wrapper box: captions plus the table grid box (our table layout).
+    TableWrapper,
+    /// Table grid box: row groups → rows → cells (our table layout).
+    Table(Box<TableData>),
+    /// Multi-column container: anonymous per-group wrappers (laid out at the
+    /// column width) and `column-span: all` boxes, fragmented into columns.
+    Columns(Box<crate::columns::ColumnData>),
+    /// Row group or row: positioned by the table layout of its table.
+    TablePart,
 }
 
 #[derive(Debug)]
@@ -56,11 +89,31 @@ pub(crate) struct BoxNode {
     pub taffy: taffy::Style,
     pub children: Vec<NodeId>,
     pub marker: Option<Box<Marker>>,
+    /// Open popover / modal dialog: its fragment roots the top layer.
+    pub top_layer: bool,
+    /// Top-layer element's `::backdrop` style, and whether it is a modal
+    /// dialog (its backdrop makes the rest of the document inert).
+    pub backdrop: Option<(Arc<ComputedStyle>, bool)>,
     cache: Cache,
     pub layout: Layout,
     pub hoisted: Vec<NodeId>,
     /// First baseline (from the border-box top) of the last full layout.
     pub first_baseline: Option<f32>,
+    /// A `<button>`: in-flow content shorter than the content box is
+    /// centered vertically in it ([`crate::emit::content_shift`]).
+    pub center_content: bool,
+    /// An element's box: its first and last computation in
+    /// [`BoxTree::calls`] ([`NO_CALL`] if none), for [`crate::memo`].
+    pub calls: (u32, u32),
+    /// Laid out at least once inside its parent's block formatting context
+    /// (margins and that context's floats cross its edges).
+    pub in_context: bool,
+    /// Some computation returned out-of-flow descendants it does not
+    /// contain: never recorded.
+    pub escapes: bool,
+    /// An element box whose subtree used a counter instance created before
+    /// it, or that created one in scope after it: never recorded.
+    pub counters_cross: bool,
 }
 
 impl BoxNode {
@@ -77,17 +130,83 @@ impl BoxNode {
             taffy,
             children: Vec::new(),
             marker: None,
+            top_layer: false,
+            backdrop: None,
             cache: Cache::new(),
             layout: Layout::with_order(0),
             hoisted: Vec::new(),
             first_baseline: None,
+            center_content: false,
+            calls: (NO_CALL, NO_CALL),
+            in_context: false,
+            escapes: false,
+            counters_cross: false,
         }
     }
+}
+
+/// No (further) computation in [`BoxTree::calls`].
+pub(crate) const NO_CALL: u32 = u32::MAX;
+
+/// What a box's layout computation returns that its parent reads:
+/// [`LayoutOutput`] without the scrollable overflow (nothing in layout
+/// reads it), the out-of-flow candidates (recorded only when empty) and
+/// the positioning area (used by the box's own out-of-flow pass only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Outcome {
+    size: taffy::Size<f32>,
+    baselines: taffy::Baselines,
+    top_margin: taffy::CollapsibleMarginSet,
+    bottom_margin: taffy::CollapsibleMarginSet,
+    collapse_through: bool,
+}
+
+impl Outcome {
+    pub fn of(o: &LayoutOutput) -> Outcome {
+        Outcome {
+            size: o.size,
+            baselines: o.baselines,
+            top_margin: o.top_margin,
+            bottom_margin: o.bottom_margin,
+            collapse_through: o.margins_can_collapse_through,
+        }
+    }
+}
+
+/// One recorded layout computation of an element box (a cache miss), and
+/// the box's next one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Call {
+    pub inputs: TaffyInput,
+    /// Run inside the parent's block formatting context.
+    pub in_bfc: bool,
+    pub outcome: Outcome,
+    pub next: u32,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct BoxTree {
     pub nodes: Vec<BoxNode>,
+    /// `calc()` values referenced by [`CalcHandle`]s in the taffy styles
+    /// (handle bits = `(index + 1) << 3`).
+    pub calcs: Vec<CalcLength>,
+    /// The layout computations of element boxes, in order, each box's
+    /// linked from [`BoxNode::calls`] ([`crate::memo`]).
+    pub calls: Vec<Call>,
+    /// The grid algorithm's last track sizing per grid container box: out
+    /// of flow boxes resolve their grid areas from it, emission serializes
+    /// it for `getComputedStyle` ([`lumen_common::layout::GridTracks`]).
+    pub grids: HashMap<NodeId, taffy::DetailedLayoutInfo<String>>,
+    /// Anchor positioning state; `None` when no box uses anchor
+    /// positioning ([`crate::anchor`]).
+    pub anchors: Option<Box<crate::anchor::Anchors>>,
+}
+
+/// Register a mixed length so taffy can resolve it exactly through
+/// [`LayoutPartialTree::resolve_calc_value`].
+pub(crate) fn calc_handle(calcs: &mut Vec<CalcLength>, c: CalcLength) -> CalcHandle {
+    calcs.push(c);
+    CalcHandle::from_bits((calcs.len() as u64) << 3)
 }
 
 impl BoxTree {
@@ -106,6 +225,11 @@ impl BoxTree {
         &mut self.nodes[usize::from(id)]
     }
 
+    /// Forget a box's cached layout (its style changed between passes).
+    pub(crate) fn clear_layout_cache(&mut self, id: NodeId) {
+        self.node_mut(id).cache.clear();
+    }
+
     /// Layout entry point for every node (with an optional block formatting
     /// context for children of block containers).
     pub fn compute_node(
@@ -117,18 +241,83 @@ impl BoxTree {
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             return taffy::compute_hidden_layout(self, id);
         }
+        let mut inputs = inputs;
+        // Inline-size containment (`container-type: inline-size | size`):
+        // the box's min/max-content width ignores its contents (CSS
+        // Containment §3.2), so a query container never widens the track
+        // or shrink-to-fit box it sits in (tailwindcss.com's code panel
+        // widened its whole grid column to 1544 px).
+        if inputs.known_dimensions.width.is_none()
+            && matches!(
+                self.nodes[usize::from(id)].style.container_type,
+                lumen_common::style::ContainerType::InlineSize
+                    | lumen_common::style::ContainerType::Size
+            )
+            && self.nodes[usize::from(id)].taffy.size.width.is_auto()
+        {
+            let style = &self.nodes[usize::from(id)].taffy;
+            let parent = inputs.parent_size.width;
+            let calc = |v, b| self.resolve_calc_value(v, b);
+            let pb = style
+                .padding
+                .resolve_or_zero(parent, calc)
+                .horizontal_axis_sum()
+                + style
+                    .border
+                    .resolve_or_zero(parent, calc)
+                    .horizontal_axis_sum();
+            inputs.known_dimensions.width = Some(pb);
+        }
+        let in_context = ctx.is_some();
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
             let idx = usize::from(id);
             let mut output = match &tree.nodes[idx].kind {
-                BoxKind::Block => compute_block_layout(tree, id, inputs, ctx),
+                BoxKind::Block | BoxKind::TablePart => compute_block_layout(tree, id, inputs, ctx),
                 BoxKind::Flex => compute_flexbox_layout(tree, id, inputs),
                 BoxKind::Grid => compute_grid_layout(tree, id, inputs),
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
+                BoxKind::Control(_) => control::compute_control(tree, id, inputs),
+                BoxKind::TableWrapper => table::compute_wrapper(tree, id, inputs),
+                BoxKind::Table(_) => table::compute_table(tree, id, inputs),
+                BoxKind::Columns(_) => crate::columns::compute_columns(tree, id, inputs, ctx),
             };
             if inputs.run_mode == RunMode::PerformLayout {
                 tree.nodes[idx].first_baseline = output.baselines.first;
                 compute_oof_layout(tree, id, &mut output);
+                // Boxes positioned against inline containing blocks inside this IFC.
+                if let BoxKind::Inline(ic) = &tree.nodes[idx].kind
+                    && let Some(r) = &ic.result
+                    && !r.inline_hoisted.is_empty()
+                {
+                    let extra = r.inline_hoisted.clone();
+                    tree.nodes[idx].hoisted.extend(extra);
+                }
+            }
+            let node = &mut tree.nodes[idx];
+            node.in_context |= in_context;
+            // Replaced boxes have no descendants that could change (and so
+            // are never relaid out on their own).
+            if node.dom.is_some() && !node.escapes && !matches!(node.kind, BoxKind::Replaced(_)) {
+                if output.oof_candidates.is_empty() {
+                    let at = tree.calls.len() as u32;
+                    tree.calls.push(Call {
+                        inputs,
+                        in_bfc: in_context,
+                        outcome: Outcome::of(&output),
+                        next: NO_CALL,
+                    });
+                    let node = &mut tree.nodes[idx];
+                    match node.calls {
+                        (NO_CALL, _) => node.calls = (at, at),
+                        (first, last) => {
+                            tree.calls[last as usize].next = at;
+                            node.calls = (first, at);
+                        }
+                    }
+                } else {
+                    node.escapes = true;
+                }
             }
             output
         })
@@ -137,15 +326,34 @@ impl BoxTree {
 
 /// Sizing of replaced elements (CSS 2.2 §10.3.2 / §10.6.2 with the §10.4 constraints).
 fn compute_replaced(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
-    let node = tree.node(id);
-    let BoxKind::Replaced(r) = &node.kind else {
+    let BoxKind::Replaced(r) = &tree.node(id).kind else {
         unreachable!("compute_replaced on a non-replaced box")
     };
+    let natural = r.natural.unwrap_or((0.0, 0.0));
+    let ratio = r
+        .ratio
+        .or_else(|| (natural.0 > 0.0 && natural.1 > 0.0).then(|| natural.0 / natural.1));
+    replaced_size(tree, id, inputs, natural, ratio)
+}
+
+/// Replaced-element sizing of box `id` with content-box size `natural`
+/// (`(0, 0)` = none) and natural aspect ratio `natural_ratio` (images and
+/// SVGs; `None` for form controls). Without a natural size, a ratio sizes
+/// the box from the available width (300 px when that is indefinite).
+pub(crate) fn replaced_size(
+    tree: &BoxTree,
+    id: NodeId,
+    inputs: TaffyInput,
+    natural: (f32, f32),
+    natural_ratio: Option<f32>,
+) -> LayoutOutput {
+    let t = tree;
+    let node = t.node(id);
     let style = &node.taffy;
     let parent = inputs.parent_size;
-    let zero_calc = |_, _| 0.0;
-    let padding = style.padding.resolve_or_zero(parent.width, zero_calc);
-    let border = style.border.resolve_or_zero(parent.width, zero_calc);
+    let calc = |v, b| t.resolve_calc_value(v, b);
+    let padding = style.padding.resolve_or_zero(parent.width, calc);
+    let border = style.border.resolve_or_zero(parent.width, calc);
     let pb = (padding + border).sum_axes();
     // Work in content-box sizes.
     let border_box = style.box_sizing == taffy::BoxSizing::BorderBox;
@@ -157,9 +365,9 @@ fn compute_replaced(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> Layou
         }
     };
     let (spec, min, max) = if inputs.sizing_mode == SizingMode::InherentSize {
-        let s = style.size.maybe_resolve(parent, zero_calc);
-        let mn = style.min_size.maybe_resolve(parent, zero_calc);
-        let mx = style.max_size.maybe_resolve(parent, zero_calc);
+        let s = style.size.maybe_resolve(parent, calc);
+        let mn = style.min_size.maybe_resolve(parent, calc);
+        let mx = style.max_size.maybe_resolve(parent, calc);
         (
             taffy::Size {
                 width: bb_adj(s.width, pb.width),
@@ -187,10 +395,23 @@ fn compute_replaced(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> Layou
             .height
             .map(|h| (h - pb.height).max(0.0)),
     };
-    let natural = r.natural.unwrap_or((0.0, 0.0));
-    let ratio = style
-        .aspect_ratio
-        .or_else(|| (natural.0 > 0.0 && natural.1 > 0.0).then(|| natural.0 / natural.1));
+    let ratio = style.aspect_ratio.or(natural_ratio);
+    // Compressible replaced elements (CSS Sizing 3 §5.2.2): a percentage
+    // `width`/`max-width` makes the min-content contribution zero, so a
+    // huge logo at `width: 50%` cannot force its container wide.
+    let pct = |tag: usize| tag & taffy::style::CompactLength::PERCENTAGE_BIT != 0;
+    if inputs.available_space.width == AvailableSpace::MinContent
+        && known.width.is_none()
+        && (pct(style.size.width.into_raw().tag()) || pct(style.max_size.width.into_raw().tag()))
+    {
+        let h = known
+            .height
+            .unwrap_or(if ratio.is_some() { 0.0 } else { natural.1 });
+        return LayoutOutput::from_outer_size(taffy::Size {
+            width: pb.width,
+            height: h + pb.height,
+        });
+    }
     let clamp_w = |w: f32| w.maybe_min(max.width).maybe_max(min.width);
     let clamp_h = |h: f32| h.maybe_min(max.height).maybe_max(min.height);
 
@@ -220,12 +441,24 @@ fn compute_replaced(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> Layou
         (None, None) => {
             let (mut w, mut h) = natural;
             if w == 0.0 && h == 0.0 {
-                // No natural size: honour a lone aspect ratio against the available width.
-                if let (Some(r), AvailableSpace::Definite(avail)) =
-                    (style.aspect_ratio, inputs.available_space.width)
-                {
-                    w = (avail - pb.width).max(0.0);
-                    h = w / r;
+                // No natural size: honour a lone aspect ratio against the
+                // available width (a natural ratio alone, e.g. an `<svg>`
+                // with just a `viewBox`, falls back to 300 px wide).
+                match (
+                    style.aspect_ratio,
+                    natural_ratio,
+                    inputs.available_space.width,
+                ) {
+                    (Some(r), _, AvailableSpace::Definite(avail))
+                    | (None, Some(r), AvailableSpace::Definite(avail)) => {
+                        w = (avail - pb.width).max(0.0);
+                        h = w / r;
+                    }
+                    (None, Some(r), _) => {
+                        w = 300.0;
+                        h = w / r;
+                    }
+                    _ => {}
                 }
             }
             let cw = clamp_w(w);
@@ -279,11 +512,22 @@ impl TraversePartialTree for BoxTree {
 }
 
 impl LayoutPartialTree for BoxTree {
-    type CoreContainerStyle<'a> = &'a taffy::Style;
+    type CoreContainerStyle<'a> = ContainerStyle<'a>;
     type CustomIdent = String;
 
-    fn get_core_container_style(&self, id: NodeId) -> &taffy::Style {
-        &self.node(id).taffy
+    fn get_core_container_style(&self, id: NodeId) -> ContainerStyle<'_> {
+        let node = self.node(id);
+        ContainerStyle {
+            style: &node.taffy,
+            transformed: node.style.transform.is_some(),
+        }
+    }
+
+    fn resolve_calc_value(&self, val: CalcHandle, basis: f32) -> f32 {
+        let index = (val.to_bits() >> 3) as usize;
+        self.calcs
+            .get(index.wrapping_sub(1))
+            .map_or(0.0, |c| c.resolve(basis))
     }
 
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
@@ -292,6 +536,82 @@ impl LayoutPartialTree for BoxTree {
 
     fn compute_child_layout(&mut self, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
         self.compute_node(id, inputs, None)
+    }
+}
+
+/// A box's taffy style as a containing block: a transformed box (CSS
+/// Transforms §2) is the containing block of its absolutely positioned and
+/// fixed descendants. Everything else is the taffy style's.
+#[derive(Clone, Copy)]
+pub(crate) struct ContainerStyle<'a> {
+    style: &'a taffy::Style,
+    transformed: bool,
+}
+
+impl CoreStyle for ContainerStyle<'_> {
+    type CustomIdent = String;
+
+    fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
+        if self.transformed {
+            taffy::ContainingBlockClaims::ALL
+        } else {
+            self.style.is_containing_block()
+        }
+    }
+
+    fn box_generation_mode(&self) -> taffy::BoxGenerationMode {
+        self.style.box_generation_mode()
+    }
+    fn is_block(&self) -> bool {
+        self.style.is_block()
+    }
+    fn is_compressible_replaced(&self) -> bool {
+        self.style.is_compressible_replaced()
+    }
+    fn is_replaced(&self) -> bool {
+        self.style.is_replaced()
+    }
+    fn box_sizing(&self) -> taffy::BoxSizing {
+        self.style.box_sizing()
+    }
+    fn direction(&self) -> taffy::Direction {
+        self.style.direction()
+    }
+    fn overflow(&self) -> taffy::Point<taffy::Overflow> {
+        self.style.overflow()
+    }
+    fn scrollbar_width(&self) -> f32 {
+        self.style.scrollbar_width()
+    }
+    fn position(&self) -> taffy::Position {
+        self.style.position()
+    }
+    fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        self.style.inset()
+    }
+    fn size(&self) -> taffy::Size<taffy::Dimension> {
+        self.style.size()
+    }
+    fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        self.style.min_size()
+    }
+    fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+        self.style.max_size()
+    }
+    fn aspect_ratio(&self) -> Option<f32> {
+        self.style.aspect_ratio()
+    }
+    fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        self.style.margin()
+    }
+    fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        self.style.padding()
+    }
+    fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        self.style.border()
+    }
+    fn contain(&self) -> taffy::Contain {
+        self.style.contain()
     }
 }
 
@@ -308,6 +628,26 @@ impl LayoutContainingBlock for BoxTree {
 
     fn add_hoisted_children(&mut self, id: NodeId, hoisted: &[NodeId]) {
         self.node_mut(id).hoisted.extend_from_slice(hoisted);
+    }
+
+    fn get_detailed_layout_info(&self, id: NodeId) -> &taffy::DetailedLayoutInfo<String> {
+        self.grids
+            .get(&id)
+            .unwrap_or(&taffy::DetailedLayoutInfo::None)
+    }
+
+    fn prepare_anchored(
+        &mut self,
+        id: NodeId,
+        owner: NodeId,
+        option: usize,
+        area: taffy::OofPositioningArea,
+    ) -> Option<taffy::AnchoredSetup> {
+        crate::anchor::prepare(self, id, owner, option, area)
+    }
+
+    fn anchored_fits(&mut self, id: NodeId, layout: &Layout) -> bool {
+        crate::anchor::fits(self, id, layout)
     }
 }
 
@@ -371,14 +711,25 @@ impl LayoutGridContainer for BoxTree {
     fn get_grid_child_style(&self, id: NodeId) -> &taffy::Style {
         &self.node(id).taffy
     }
+
+    fn set_detailed_grid_info(&mut self, id: NodeId, info: taffy::DetailedGridInfo<String>) {
+        self.grids
+            .insert(id, taffy::DetailedLayoutInfo::Grid(Box::new(info)));
+    }
 }
 
-/// Resolve a `position: relative` offset for a box placed by our inline layout.
-pub(crate) fn relative_offset(style: &taffy::Style, cb: taffy::Size<f32>) -> taffy::Point<f32> {
+/// Resolve a `position: relative` offset for box `id` placed by our own
+/// layout (inline or table) inside a containing block of size `cb`.
+pub(crate) fn relative_offset(
+    tree: &BoxTree,
+    id: NodeId,
+    cb: taffy::Size<f32>,
+) -> taffy::Point<f32> {
+    let style = &tree.node(id).taffy;
     if style.position != taffy::Position::Relative {
         return taffy::Point::ZERO;
     }
-    let calc = |_, _| 0.0;
+    let calc = |v, b| tree.resolve_calc_value(v, b);
     let left = style.inset.left.maybe_resolve(Some(cb.width), calc);
     let right = style.inset.right.maybe_resolve(Some(cb.width), calc);
     let top = style.inset.top.maybe_resolve(Some(cb.height), calc);

@@ -1,6 +1,6 @@
 [package]
 name = "lumen-text"
-description = "WP4: fonts, shaping, metrics and glyph rasterization (cosmic-text)."
+description = "WP4: fonts, shaping, metrics and glyph rasterization (fontdb, harfrust, skrifa)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,5 +9,11 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
-cosmic-text.workspace = true
+fontdb.workspace = true
+harfrust.workspace = true
+skrifa.workspace = true
+memmap2.workspace = true
+png.workspace = true
 unicode-linebreak.workspace = true
+wuff.workspace = true
+brotli-decompressor.workspace = true

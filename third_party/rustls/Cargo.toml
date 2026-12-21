@@ -1,0 +1,51 @@
+# Vendored rustls 0.23.46 with Lumen's ClientHello patch (see README-patch.md).
+# The manifest is pruned to the crates available in the offline registry:
+# optional providers/compression backends (aws-lc-rs, brotli, zlib, hashbrown)
+# are removed, and only the ring provider / std / tls12 features remain.
+[package]
+name = "rustls"
+version = "0.23.46"
+edition = "2021"
+rust-version = "1.71"
+license = "Apache-2.0 OR ISC OR MIT"
+description = "Rustls is a modern TLS library written in Rust (Lumen vendor patch)."
+homepage = "https://github.com/rustls/rustls"
+repository = "https://github.com/rustls/rustls"
+build = "build.rs"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[features]
+default = ["logging", "std", "tls12"]
+custom-provider = []
+hashbrown = []
+logging = ["log"]
+ring = ["dep:ring", "webpki/ring"]
+std = ["webpki/std", "pki-types/std", "once_cell/std"]
+tls12 = []
+
+[lib]
+name = "rustls"
+path = "src/lib.rs"
+
+[dependencies]
+log = { version = "0.4.8", optional = true }
+once_cell = { version = "1.16", default-features = false, features = ["alloc", "race"] }
+pki-types = { package = "rustls-pki-types", version = "1.12", features = ["alloc"] }
+ring = { version = "0.17", optional = true }
+subtle = { version = "2.5.0", default-features = false }
+webpki = { package = "rustls-webpki", version = "0.103.14", default-features = false, features = ["alloc"] }
+zeroize = { version = "1.8" }
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = [
+    "cfg(bench)",
+    "cfg(coverage_nightly)",
+    "cfg(read_buf)",
+    "cfg(rustls_docsrs)",
+]

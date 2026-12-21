@@ -2,9 +2,19 @@
 //!
 //! Selectors are stored right-to-left (subject compound first) so matching
 //! starts at the element and walks ancestors/siblings only when needed.
+//!
+//! Supported beyond the basics: dynamic pseudo-classes read from
+//! [`ElementState`] (`:hover :active :focus :focus-within :focus-visible
+//! :target :visited`), `:has()` (relative selectors), `:dir()`, CSS nesting
+//! (`&`, resolved at parse time to `:is(<parent list>)`) and the
+//! pseudo-elements `::before ::after ::marker ::first-line ::first-letter`
+//! (recorded on the selector, matched against the originating element).
+
+use std::cell::Cell;
 
 use cssparser::{Parser, Token, parse_nth};
-use lumen_common::dom::{Document, ElementData, Namespace, NodeId};
+use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeId};
+use lumen_common::style::{Direction, PseudoElement};
 
 use crate::values::{PResult, fail, lower};
 
@@ -20,6 +30,15 @@ pub(crate) enum Combinator {
     NextSibling,
     /// `a ~ b`
     SubsequentSibling,
+}
+
+impl Combinator {
+    pub fn is_sibling(self) -> bool {
+        matches!(
+            self,
+            Combinator::NextSibling | Combinator::SubsequentSibling
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,20 +84,91 @@ pub(crate) enum Simple {
     Class(Box<str>),
     Attr(Box<AttrSel>),
     Root,
+    /// `:scope` (and `&` outside of nesting): the query scope, or the root
+    /// element in stylesheets.
+    Scope,
     Empty,
+    /// `:link`: every link while matching normally; only unvisited links in
+    /// visited mode (see [`MatchCtx::visited_mode`]).
     Link,
-    Checked,
-    Disabled,
+    /// `:visited`: only matches in visited mode.
+    Visited,
+    /// `:any-link`.
+    AnyLink,
+    /// `:hover`, `:active`, `:focus`, `:focus-within`, `:focus-visible`,
+    /// `:target` and the form states set by the page (`:checked`,
+    /// `:indeterminate`, `:disabled`, `:read-write`, `:placeholder-shown`,
+    /// `:default`, `:valid`, `:invalid`).
+    State(ElementState),
+    /// `:enabled`: a disableable element without `DISABLED`.
     Enabled,
+    /// `:read-only`: any element without `READ_WRITE`.
+    ReadOnly,
     Required,
     Optional,
     Open,
     Lang(Box<str>),
+    Dir(Direction),
     Nth(Box<Nth>),
     Not(Box<[Selector]>),
     Is(Box<[Selector]>),
-    /// Dynamic states (`:hover`…), `:visited` and pseudo-elements: never match.
+    /// `:has()`: relative selectors whose leftmost compound is
+    /// [`Simple::HasAnchor`].
+    Has(Box<[Selector]>),
+    /// The element `:has()` is evaluated on.
+    HasAnchor,
+    /// `:defined`: not a custom element (no `-` in its name), or one that
+    /// was upgraded ([`ElementState::DEFINED`]).
+    Defined,
+    /// `:host` / `:host(<compound>)`: the shadow host, and only while
+    /// matching a rule of its shadow tree (see [`MatchCtx::shadow`]).
+    Host(Option<Box<[Selector]>>),
+    /// `:host-context(<compound>)`: the shadow host when it or a
+    /// shadow-including ancestor matches.
+    HostContext(Box<[Selector]>),
+    /// Unsupported states and pseudo-elements: never match.
     Never,
+}
+
+/// A shadow-tree pseudo-element ending a selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShadowPseudo {
+    /// `::slotted(<compound>)`: the selector's compounds match the `<slot>`
+    /// (in its shadow tree), the list the element assigned to it.
+    Slotted(Box<[Selector]>),
+    /// `::part(<ident>+)`: the selector's compounds match the shadow host
+    /// (in the host's tree); the element must carry every name in its
+    /// `part` attribute.
+    Part(Box<[Box<str>]>),
+}
+
+/// Whether a simple selector makes its compound able to match the
+/// featureless shadow host.
+fn mentions_host(s: &Simple) -> bool {
+    match s {
+        Simple::Host(_) | Simple::HostContext(_) => true,
+        Simple::Is(list) => list
+            .iter()
+            .any(|sel| sel.compounds.len() == 1 && sel.compounds[0].iter().any(mentions_host)),
+        _ => false,
+    }
+}
+
+/// Whether a simple selector contains `:has()` anywhere (directly or inside
+/// `:not()`/`:is()`/`:nth-child(… of S)`/…), so whether its match can have
+/// been changed by a change inside that `:has()`.
+fn mentions_has(s: &Simple) -> bool {
+    let in_list = |l: &[Selector]| {
+        l.iter()
+            .any(|sel| sel.compounds.iter().flatten().any(mentions_has))
+    };
+    match s {
+        Simple::Has(_) => true,
+        Simple::Not(l) | Simple::Is(l) | Simple::HostContext(l) => in_list(l),
+        Simple::Host(arg) => arg.as_deref().is_some_and(in_list),
+        Simple::Nth(n) => n.of.as_deref().is_some_and(in_list),
+        _ => false,
+    }
 }
 
 /// A complex selector, right-to-left.
@@ -90,6 +180,10 @@ pub(crate) struct Selector {
     pub combinators: Box<[Combinator]>,
     /// Packed `(a << 20) | (b << 10) | c`.
     pub specificity: u32,
+    /// The pseudo-element this selector styles (`p::before`), if any.
+    pub pseudo: Option<PseudoElement>,
+    /// `::slotted()` / `::part()` (possibly followed by [`Self::pseudo`]).
+    pub shadow: Option<Box<ShadowPseudo>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,24 +217,192 @@ fn max_spec(list: &[Selector]) -> Spec {
     Spec::unpack(list.iter().map(|s| s.specificity).max().unwrap_or(0))
 }
 
+/// Parsing context.
+#[derive(Clone, Copy)]
+struct Ctx<'p> {
+    /// The enclosing style rule's selector list (CSS nesting); `&` becomes
+    /// `:is(<list>)`. `None` at top level, where `&` means `:scope`.
+    nest: Option<&'p [Selector]>,
+    /// Set when `&` was seen.
+    amp: Option<&'p Cell<bool>>,
+    /// Inside `:is()`/`:not()`/`:has()`/`of S`: no pseudo-elements.
+    nested: bool,
+    /// Inside `:has()`: no nested `:has()`.
+    in_has: bool,
+    /// The roots of the enclosing `@scope` rule: `:scope` becomes
+    /// `:is(<roots>)` (specificity of one pseudo-class).
+    scope: Option<&'p [Selector]>,
+}
+
+impl Ctx<'_> {
+    const TOP: Ctx<'static> = Ctx {
+        nest: None,
+        amp: None,
+        nested: false,
+        in_has: false,
+        scope: None,
+    };
+
+    fn inner(self) -> Self {
+        Ctx {
+            nested: true,
+            ..self
+        }
+    }
+}
+
 /// Parse a strict selector list (any invalid selector invalidates the list).
 pub(crate) fn parse_selector_list(input: &mut Parser<'_>) -> PResult<Vec<Selector>> {
-    input.parse_comma_separated(parse_complex)
+    input.parse_comma_separated(|i| parse_complex(i, Ctx::TOP))
+}
+
+/// A strict selector list where `:scope` names the `@scope` roots `scope`
+/// (scoping limits).
+pub(crate) fn parse_scoped_selector_list(
+    input: &mut Parser<'_>,
+    scope: &[Selector],
+) -> PResult<Vec<Selector>> {
+    let ctx = Ctx {
+        scope: Some(scope),
+        ..Ctx::TOP
+    };
+    input.parse_comma_separated(|i| parse_complex(i, ctx))
+}
+
+/// Parse the selector list of a rule nested in a style rule whose selectors
+/// are `parent`. Selectors without `&` are relative to it (`> a` → `& > a`,
+/// `a` → `& a`). Inside `@scope`, `scope` holds its roots (`parent` too):
+/// `:scope` names them like `&`.
+pub(crate) fn parse_nested_selector_list(
+    input: &mut Parser<'_>,
+    parent: &[Selector],
+    scope: Option<&[Selector]>,
+) -> PResult<Vec<Selector>> {
+    input.parse_comma_separated(|i| {
+        let amp = Cell::new(false);
+        let ctx = Ctx {
+            nest: Some(parent),
+            amp: Some(&amp),
+            nested: false,
+            in_has: false,
+            scope,
+        };
+        let lead = parse_leading_combinator(i);
+        let sel = parse_complex(i, ctx)?;
+        if lead.is_none() && amp.get() {
+            return Ok(sel);
+        }
+        Ok(append_compound(
+            sel,
+            lead.unwrap_or(Combinator::Descendant),
+            vec![Simple::Is(parent_list(parent))],
+            max_spec(parent),
+        ))
+    })
+}
+
+/// `parent` without pseudo-element selectors (which cannot be nested).
+fn parent_list(parent: &[Selector]) -> Box<[Selector]> {
+    parent
+        .iter()
+        .filter(|s| s.pseudo.is_none())
+        .cloned()
+        .collect()
+}
+
+/// Keep `sel` (a rule selector inside `@scope (roots) to (limits)`) out of
+/// the subtrees of its scoping limits: the subject must not be, or be
+/// inside, a `limits` element below a root. Scoping adds no specificity.
+pub(crate) fn exclude_scope_limits(sel: &mut Selector, roots: &[Selector], limits: &[Selector]) {
+    let root = || vec![Simple::Is(parent_list(roots))];
+    let mut excluded = Vec::with_capacity(limits.len() * 2);
+    for l in limits {
+        // `R L` and `R L *`.
+        excluded.push(append_compound(
+            l.clone(),
+            Combinator::Descendant,
+            root(),
+            Spec::default(),
+        ));
+        let mut inside = single(Vec::new());
+        inside.compounds = std::iter::once(Box::default())
+            .chain(l.compounds.iter().cloned())
+            .collect();
+        inside.combinators = std::iter::once(Combinator::Descendant)
+            .chain(l.combinators.iter().copied())
+            .collect();
+        excluded.push(append_compound(
+            inside,
+            Combinator::Descendant,
+            root(),
+            Spec::default(),
+        ));
+    }
+    let mut subject = std::mem::take(&mut sel.compounds[0]).into_vec();
+    subject.push(Simple::Not(excluded.into_boxed_slice()));
+    sel.compounds[0] = subject.into_boxed_slice();
+}
+
+fn append_compound(
+    mut sel: Selector,
+    comb: Combinator,
+    compound: Vec<Simple>,
+    spec: Spec,
+) -> Selector {
+    let mut compounds = sel.compounds.into_vec();
+    compounds.push(compound.into_boxed_slice());
+    let mut combinators = sel.combinators.into_vec();
+    combinators.push(comb);
+    let mut s = Spec::unpack(sel.specificity);
+    s.add(spec);
+    sel.compounds = compounds.into_boxed_slice();
+    sel.combinators = combinators.into_boxed_slice();
+    sel.specificity = s.pack();
+    sel
+}
+
+fn parse_leading_combinator(input: &mut Parser<'_>) -> Option<Combinator> {
+    input
+        .try_parse(|i| -> PResult<Combinator> {
+            match i.next()? {
+                Token::Delim('>') => Ok(Combinator::Child),
+                Token::Delim('+') => Ok(Combinator::NextSibling),
+                Token::Delim('~') => Ok(Combinator::SubsequentSibling),
+                _ => fail(),
+            }
+        })
+        .ok()
 }
 
 /// Forgiving list for `:is()`/`:where()`: invalid entries are dropped.
-fn parse_forgiving_list(input: &mut Parser<'_>) -> Vec<Selector> {
-    input.parse_comma_separated_ignoring_errors(parse_complex)
+fn parse_forgiving_list(input: &mut Parser<'_>, ctx: Ctx<'_>) -> Vec<Selector> {
+    input.parse_comma_separated_ignoring_errors(|i| parse_complex(i, ctx.inner()))
 }
 
-fn parse_complex(input: &mut Parser<'_>) -> PResult<Selector> {
+fn parse_strict_list(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Vec<Selector>> {
+    input.parse_comma_separated(|i| parse_complex(i, ctx.inner()))
+}
+
+fn parse_complex(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Selector> {
     let mut compounds = Vec::new();
     let mut combinators = Vec::new();
     let mut spec = Spec::default();
+    let mut pseudo = None;
+    let mut shadow = None;
     loop {
-        let (compound, s) = parse_compound(input)?;
+        let (compound, s, pe, sh) = parse_compound(input, ctx)?;
         compounds.push(compound.into_boxed_slice());
         spec.add(s);
+        if pe.is_some() || sh.is_some() {
+            // Nothing may follow a pseudo-element.
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return fail();
+            }
+            pseudo = pe;
+            shadow = sh.map(Box::new);
+            break;
+        }
         let mut saw_ws = false;
         let comb = loop {
             let state = input.state();
@@ -170,10 +432,19 @@ fn parse_complex(input: &mut Parser<'_>) -> PResult<Selector> {
         compounds: compounds.into_boxed_slice(),
         combinators: combinators.into_boxed_slice(),
         specificity: spec.pack(),
+        pseudo,
+        shadow,
     })
 }
 
-fn parse_compound(input: &mut Parser<'_>) -> PResult<(Vec<Simple>, Spec)> {
+type Compound = (
+    Vec<Simple>,
+    Spec,
+    Option<PseudoElement>,
+    Option<ShadowPseudo>,
+);
+
+fn parse_compound(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Compound> {
     let mut simples = Vec::new();
     let mut spec = Spec::default();
     let mut any = false;
@@ -220,16 +491,66 @@ fn parse_compound(input: &mut Parser<'_>) -> PResult<(Vec<Simple>, Spec)> {
                 }
                 _ => return fail(),
             },
+            Token::Delim('&') => {
+                match ctx.nest {
+                    Some(parent) => {
+                        spec.add(max_spec(parent));
+                        simples.push(Simple::Is(parent_list(parent)));
+                    }
+                    None => simples.push(Simple::Scope),
+                }
+                if let Some(amp) = ctx.amp {
+                    amp.set(true);
+                }
+            }
             Token::SquareBracketBlock => {
                 spec.b += 1;
                 let attr = input.parse_nested_block(parse_attr)?;
                 simples.push(Simple::Attr(Box::new(attr)));
             }
-            Token::Colon => {
-                let (simple, s) = parse_pseudo(input)?;
-                spec.add(s);
-                simples.push(simple);
-            }
+            Token::Colon => match parse_pseudo(input, ctx)? {
+                Pseudo::Class(simple, s) => {
+                    spec.add(s);
+                    simples.push(simple);
+                }
+                Pseudo::Element(pe) => {
+                    if ctx.nested {
+                        return fail();
+                    }
+                    spec.c += 1;
+                    match pe {
+                        Some(pe) => return Ok((simples, spec, Some(pe), None)),
+                        None => simples.push(Simple::Never),
+                    }
+                }
+                Pseudo::Shadow(sh, s) => {
+                    if ctx.nested {
+                        return fail();
+                    }
+                    spec.add(s);
+                    // `::part(x)::before`, `::slotted(x)::after`.
+                    let after = input.try_parse(|i| -> PResult<Option<PseudoElement>> {
+                        for _ in 0..2 {
+                            if !matches!(i.next_including_whitespace()?, Token::Colon) {
+                                return fail();
+                            }
+                        }
+                        match i.next_including_whitespace()?.clone() {
+                            Token::Ident(n) => Ok(pseudo_element(&lower(&n))),
+                            _ => fail(),
+                        }
+                    });
+                    let pe = match after {
+                        Ok(Some(pe)) => Some(pe),
+                        Ok(None) => {
+                            simples.push(Simple::Never);
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    return Ok((simples, spec, pe, Some(sh)));
+                }
+            },
             _ => {
                 input.reset(&state);
                 break;
@@ -240,7 +561,7 @@ fn parse_compound(input: &mut Parser<'_>) -> PResult<(Vec<Simple>, Spec)> {
     if !any {
         return fail();
     }
-    Ok((simples, spec))
+    Ok((simples, spec, None, None))
 }
 
 /// After `first` (an ident or `*` = `None`): if a `|` follows, `first` was a
@@ -305,26 +626,101 @@ fn parse_attr(input: &mut Parser<'_>) -> PResult<AttrSel> {
 }
 
 const B: Spec = Spec { a: 0, b: 1, c: 0 };
-const C: Spec = Spec { a: 0, b: 0, c: 1 };
 
-fn parse_pseudo(input: &mut Parser<'_>) -> PResult<(Simple, Spec)> {
+enum Pseudo {
+    Class(Simple, Spec),
+    /// A pseudo-element; `None` = one Lumen does not style (never matches).
+    Element(Option<PseudoElement>),
+    /// `::slotted()` / `::part()`.
+    Shadow(ShadowPseudo, Spec),
+}
+
+/// The argument of `::slotted()`, `:host()`, `:host-context()`: one
+/// compound selector.
+fn parse_compound_arg(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Box<[Selector]>> {
+    let sel = parse_complex(input, ctx.inner())?;
+    if sel.compounds.len() != 1 {
+        return fail();
+    }
+    Ok(Box::new([sel]))
+}
+
+/// `::slotted(…)` / `::part(…)` after `::`.
+fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
+    let c = Spec { a: 0, b: 0, c: 1 };
+    match name {
+        "slotted" => {
+            let list = parse_compound_arg(input, ctx)?;
+            let mut s = c;
+            s.add(max_spec(&list));
+            Ok(Pseudo::Shadow(ShadowPseudo::Slotted(list), s))
+        }
+        "part" => {
+            let mut names = Vec::new();
+            while let Ok(n) = input.try_parse(|i| i.expect_ident_cloned()) {
+                names.push(n.as_ref().into());
+            }
+            if names.is_empty() || !input.is_exhausted() {
+                return fail();
+            }
+            Ok(Pseudo::Shadow(ShadowPseudo::Part(names.into()), c))
+        }
+        _ => {
+            while input.next().is_ok() {}
+            Ok(Pseudo::Element(None))
+        }
+    }
+}
+
+fn pseudo_element(name: &str) -> Option<PseudoElement> {
+    Some(match name {
+        "before" => PseudoElement::Before,
+        "placeholder" | "-webkit-input-placeholder" => PseudoElement::Placeholder,
+        "selection" => PseudoElement::Selection,
+        "after" => PseudoElement::After,
+        "marker" => PseudoElement::Marker,
+        "first-line" => PseudoElement::FirstLine,
+        "first-letter" => PseudoElement::FirstLetter,
+        "backdrop" => PseudoElement::Backdrop,
+        "-webkit-scrollbar" => PseudoElement::Scrollbar,
+        "-webkit-calendar-picker-indicator" => PseudoElement::CalendarPickerIndicator,
+        "-webkit-color-swatch-wrapper" => PseudoElement::ColorSwatchWrapper,
+        "-webkit-color-swatch" => PseudoElement::ColorSwatch,
+        n if n.starts_with("-webkit-datetime-edit") => PseudoElement::DateTimeEdit,
+        _ => return None,
+    })
+}
+
+fn parse_pseudo(input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
     let tok = input.next_including_whitespace()?.clone();
     match &tok {
-        // Pseudo-element: never matches.
-        Token::Colon => {
-            match input.next_including_whitespace()?.clone() {
-                Token::Ident(_) => {}
-                Token::Function(_) => input.parse_nested_block(|i| {
-                    while i.next().is_ok() {}
-                    Ok(())
-                })?,
-                _ => return fail(),
+        Token::Colon => match input.next_including_whitespace()?.clone() {
+            Token::Ident(name) => Ok(Pseudo::Element(pseudo_element(&lower(&name)))),
+            Token::Function(name) => {
+                let name = lower(&name).into_owned();
+                input.parse_nested_block(|i| parse_shadow_pseudo(&name, i, ctx))
             }
-            Ok((Simple::Never, C))
-        }
+            _ => fail(),
+        },
         Token::Ident(name) => {
-            let simple = match &*lower(name) {
-                "root" | "scope" => Simple::Root,
+            let name = lower(name);
+            if &*name == "scope"
+                && let Some(roots) = ctx.scope
+            {
+                if let Some(amp) = ctx.amp {
+                    amp.set(true);
+                }
+                let spec = Spec { a: 0, b: 1, c: 0 };
+                return Ok(Pseudo::Class(Simple::Is(parent_list(roots)), spec));
+            }
+            // Legacy single-colon pseudo-elements.
+            if matches!(&*name, "before" | "after" | "first-line" | "first-letter") {
+                return Ok(Pseudo::Element(pseudo_element(&name)));
+            }
+            let state = |s: ElementState| Simple::State(s);
+            let simple = match &*name {
+                "root" => Simple::Root,
+                "scope" => Simple::Scope,
                 "first-child" => nth(1, false, false),
                 "last-child" => nth(1, true, false),
                 "only-child" => Simple::Is(Box::new([single(vec![
@@ -338,40 +734,47 @@ fn parse_pseudo(input: &mut Parser<'_>) -> PResult<(Simple, Spec)> {
                     nth(1, true, true),
                 ])])),
                 "empty" => Simple::Empty,
-                "link" | "any-link" | "-webkit-any-link" => Simple::Link,
-                "checked" => Simple::Checked,
-                "disabled" => Simple::Disabled,
+                "link" => Simple::Link,
+                "visited" => Simple::Visited,
+                "any-link" | "-webkit-any-link" => Simple::AnyLink,
+                "hover" => state(ElementState::HOVER),
+                "active" => state(ElementState::ACTIVE),
+                "focus" => state(ElementState::FOCUS),
+                "focus-within" => state(ElementState::FOCUS_WITHIN),
+                "focus-visible" | "-moz-focusring" => state(ElementState::FOCUS_VISIBLE),
+                "target" => state(ElementState::TARGET),
+                "checked" => state(ElementState::CHECKED),
+                "indeterminate" => state(ElementState::INDETERMINATE),
+                "disabled" => state(ElementState::DISABLED),
                 "enabled" => Simple::Enabled,
+                "read-write" => state(ElementState::READ_WRITE),
+                "read-only" => Simple::ReadOnly,
+                "placeholder-shown" => state(ElementState::PLACEHOLDER_SHOWN),
+                "default" => state(ElementState::DEFAULT),
+                "valid" => state(ElementState::VALID),
+                "invalid" => state(ElementState::INVALID),
                 "required" => Simple::Required,
                 "optional" => Simple::Optional,
                 "open" => Simple::Open,
-                "defined" => return Ok((Simple::Is(Box::new([universal()])), B)),
-                "visited" | "hover" | "active" | "focus" | "focus-within" | "focus-visible"
-                | "target" | "target-within" | "placeholder-shown" | "invalid" | "valid"
-                | "user-invalid" | "user-valid" | "indeterminate" | "autofill"
-                | "-webkit-autofill" | "fullscreen" | "modal" | "popover-open" | "playing"
-                | "paused" | "picture-in-picture" | "current" | "past" | "future"
-                | "local-link" | "blank" | "read-write" | "in-range" | "out-of-range"
-                | "default" | "closed" | "host" => Simple::Never,
-                "read-only" => Simple::Is(Box::new([universal()])),
-                // Legacy single-colon pseudo-elements.
-                "before" | "after" | "first-line" | "first-letter" => {
-                    return Ok((Simple::Never, C));
-                }
+                "defined" => Simple::Defined,
+                "popover-open" => state(ElementState::POPOVER_OPEN),
+                "fullscreen" | "-webkit-full-screen" => state(ElementState::FULLSCREEN),
+                "modal" => state(ElementState::MODAL),
+                "autofill" | "-webkit-autofill" => state(ElementState::AUTOFILL),
+                "host" => Simple::Host(None),
+                "target-within" | "user-invalid" | "user-valid" | "playing" | "paused"
+                | "picture-in-picture" | "current" | "past" | "future" | "local-link" | "blank"
+                | "in-range" | "out-of-range" | "closed" => Simple::Never,
                 _ => return fail(),
             };
-            Ok((simple, B))
+            Ok(Pseudo::Class(simple, B))
         }
         Token::Function(name) => {
             let name = lower(name).into_owned();
-            input.parse_nested_block(|i| parse_functional_pseudo(&name, i))
+            input.parse_nested_block(|i| parse_functional_pseudo(&name, i, ctx))
         }
         _ => fail(),
     }
-}
-
-fn universal() -> Selector {
-    single(Vec::new())
 }
 
 fn single(simples: Vec<Simple>) -> Selector {
@@ -379,6 +782,8 @@ fn single(simples: Vec<Simple>) -> Selector {
         compounds: Box::new([simples.into_boxed_slice()]),
         combinators: Box::new([]),
         specificity: 0,
+        pseudo: None,
+        shadow: None,
     }
 }
 
@@ -392,35 +797,58 @@ fn nth(b: i32, from_end: bool, of_type: bool) -> Simple {
     }))
 }
 
-fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>) -> PResult<(Simple, Spec)> {
+fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
+    let class = |s: Simple, spec: Spec| Ok(Pseudo::Class(s, spec));
     match name {
         "not" => {
-            let list = parse_selector_list(input)?;
+            let list = parse_strict_list(input, ctx)?;
             let s = max_spec(&list);
-            Ok((Simple::Not(list.into_boxed_slice()), s))
+            class(Simple::Not(list.into_boxed_slice()), s)
         }
         "is" | "matches" | "-webkit-any" | "-moz-any" => {
-            let list = parse_forgiving_list(input);
+            let list = parse_forgiving_list(input, ctx);
             let s = max_spec(&list);
-            Ok((Simple::Is(list.into_boxed_slice()), s))
+            class(Simple::Is(list.into_boxed_slice()), s)
         }
-        "where" => Ok((
-            Simple::Is(parse_forgiving_list(input).into_boxed_slice()),
+        "where" => class(
+            Simple::Is(parse_forgiving_list(input, ctx).into_boxed_slice()),
             Spec::default(),
-        )),
+        ),
+        "has" => {
+            if ctx.in_has {
+                return fail();
+            }
+            let inner = Ctx {
+                nested: true,
+                in_has: true,
+                ..ctx
+            };
+            let list = input.parse_comma_separated(|i| {
+                let lead = parse_leading_combinator(i).unwrap_or(Combinator::Descendant);
+                let sel = parse_complex(i, inner)?;
+                Ok(append_compound(
+                    sel,
+                    lead,
+                    vec![Simple::HasAnchor],
+                    Spec::default(),
+                ))
+            })?;
+            let s = max_spec(&list);
+            class(Simple::Has(list.into_boxed_slice()), s)
+        }
         "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
             let (a, b) = parse_nth(input)?;
             let of_type = name.ends_with("of-type");
             let mut spec = B;
             let of = if !of_type && input.try_parse(|i| i.expect_ident_matching("of")).is_ok() {
-                let list = parse_selector_list(input)?;
+                let list = parse_strict_list(input, ctx)?;
                 spec.add(max_spec(&list));
                 Some(list.into_boxed_slice())
             } else {
                 None
             };
             let from_end = name.contains("last");
-            Ok((
+            class(
                 Simple::Nth(Box::new(Nth {
                     a,
                     b,
@@ -429,28 +857,36 @@ fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>) -> PResult<(Simpl
                     of,
                 })),
                 spec,
-            ))
+            )
         }
         "lang" => {
             let langs = input
                 .parse_comma_separated(|i| Ok(i.expect_ident_or_string()?.to_ascii_lowercase()))?;
             // Only the first range is matched (multiple ranges are rare).
-            Ok((Simple::Lang(langs[0].clone().into()), B))
+            class(Simple::Lang(langs[0].clone().into()), B)
         }
         "dir" => {
-            let d = input.expect_ident()?.to_ascii_lowercase();
-            Ok((
-                if d == "ltr" {
-                    Simple::Is(Box::new([universal()]))
-                } else {
-                    Simple::Never
-                },
-                B,
-            ))
+            let d = match &*input.expect_ident()?.to_ascii_lowercase() {
+                "ltr" => Direction::Ltr,
+                "rtl" => Direction::Rtl,
+                _ => return fail(),
+            };
+            class(Simple::Dir(d), B)
         }
-        "host" | "host-context" | "state" | "current" | "past" | "future" => {
+        "host" | "host-context" => {
+            let list = parse_compound_arg(input, ctx)?;
+            let mut s = B;
+            s.add(max_spec(&list));
+            let simple = if name == "host" {
+                Simple::Host(Some(list))
+            } else {
+                Simple::HostContext(list)
+            };
+            class(simple, s)
+        }
+        "state" | "current" | "past" | "future" => {
             while input.next().is_ok() {}
-            Ok((Simple::Never, B))
+            class(Simple::Never, B)
         }
         _ => fail(),
     }
@@ -465,6 +901,20 @@ pub(crate) struct MatchCtx<'a> {
     pub doc: &'a Document,
     /// Quirks mode: class and id selectors match ASCII case-insensitively.
     pub quirks: bool,
+    /// `:scope` element (`querySelector`); `None` = the root element.
+    pub scope: Option<NodeId>,
+    /// `false`: `:visited` never matches and `:link` matches every link (what
+    /// all non-color properties see, for privacy). `true`: real link state,
+    /// used only to compute the colors of visited links.
+    pub visited_mode: bool,
+    /// The element the innermost `:has()` is evaluated on.
+    anchor: Cell<Option<NodeId>>,
+    /// `(shadow root, host)` while matching a rule of that shadow tree: the
+    /// host is the parent of the root's top-level elements, featureless
+    /// (only compounds with `:host`/`:host-context()` match it) and has no
+    /// ancestors or siblings. `None`: document-tree rules, where `:host`
+    /// never matches.
+    pub shadow: Cell<Option<(NodeId, NodeId)>>,
 }
 
 enum Res {
@@ -474,17 +924,56 @@ enum Res {
     NotMatchedGlobally,
 }
 
-impl MatchCtx<'_> {
+fn is_link(el: &ElementData) -> bool {
+    el.namespace == Namespace::Html
+        && matches!(el.name.as_str(), "a" | "area")
+        && el.has_attr("href")
+}
+
+impl<'a> MatchCtx<'a> {
+    pub fn new(doc: &'a Document, quirks: bool) -> MatchCtx<'a> {
+        MatchCtx {
+            doc,
+            quirks,
+            scope: None,
+            visited_mode: false,
+            anchor: Cell::new(None),
+            shadow: Cell::new(None),
+        }
+    }
+
     fn el(&self, id: NodeId) -> &ElementData {
         self.doc.element(id).expect("matching a non-element")
     }
 
+    fn is_scope_host(&self, id: NodeId) -> bool {
+        self.shadow.get().is_some_and(|(_, h)| h == id)
+    }
+
+    /// `f` with the shadow context cleared (compound arguments of `:host()`,
+    /// `::slotted()` match in the element's own tree).
+    pub fn unscoped<R>(&self, f: impl FnOnce() -> R) -> R {
+        let prev = self.shadow.replace(None);
+        let r = f();
+        self.shadow.set(prev);
+        r
+    }
+
     fn parent_element(&self, id: NodeId) -> Option<NodeId> {
         let p = self.doc.node(id).parent()?;
-        self.doc.node(p).is_element().then_some(p)
+        if self.doc.node(p).is_element() {
+            return (!self.is_scope_host(id)).then_some(p);
+        }
+        match self.shadow.get() {
+            Some((root, host)) if root == p => Some(host),
+            _ => None,
+        }
     }
 
     fn prev_element(&self, id: NodeId) -> Option<NodeId> {
+        if self.is_scope_host(id) {
+            return None;
+        }
         let mut cur = self.doc.node(id).prev_sibling();
         while let Some(c) = cur {
             if self.doc.node(c).is_element() {
@@ -506,7 +995,8 @@ impl MatchCtx<'_> {
         None
     }
 
-    /// Does `sel` match element `el`?
+    /// Does `sel` match element `el`? (The pseudo-element part, if any, is
+    /// not checked here.)
     pub fn matches(&self, sel: &Selector, el: NodeId) -> bool {
         matches!(self.match_from(sel, 0, el), Res::Matched)
     }
@@ -562,8 +1052,22 @@ impl MatchCtx<'_> {
         }
     }
 
-    fn match_compound(&self, compound: &[Simple], el: NodeId) -> bool {
+    pub(crate) fn match_compound(&self, compound: &[Simple], el: NodeId) -> bool {
+        if self.is_scope_host(el) && !compound.iter().any(mentions_host) {
+            return false;
+        }
         compound.iter().all(|s| self.match_simple(s, el))
+    }
+
+    /// [`Self::match_compound`] with every simple selector that mentions
+    /// `:has()` (also inside `:not()`/`:is()`/`:nth-child(… of S)`/…)
+    /// treated as matching. A superset of what the compound matched before
+    /// and after a change inside its `:has()`: invalidation uses it to find
+    /// the anchors a change can turn on or off.
+    pub(crate) fn match_compound_relaxed(&self, compound: &[Simple], el: NodeId) -> bool {
+        compound
+            .iter()
+            .all(|s| mentions_has(s) || self.match_simple(s, el))
     }
 
     fn eq_ident(&self, a: &str, b: &str) -> bool {
@@ -585,28 +1089,37 @@ impl MatchCtx<'_> {
                 }
             }
             Simple::Id(v) => el.id().is_some_and(|i| self.eq_ident(i, v)),
-            Simple::Class(c) => el.classes().any(|x| self.eq_ident(x, c)),
+            Simple::Class(c) if self.quirks => el.classes().any(|x| self.eq_ident(x, c)),
+            Simple::Class(c) => el.attr("class").is_some_and(|list| has_token(list, c)),
             Simple::Attr(a) => match_attr(el, a),
-            Simple::Root => self.doc.node(id).parent() == Some(NodeId::ROOT),
+            // The document element, also of a script-created document (a
+            // fragment marked `#doc`: `DOMParser`, `createHTMLDocument`).
+            Simple::Root => match self.doc.node(id).parent() {
+                Some(NodeId::ROOT) => true,
+                Some(p) => self
+                    .doc
+                    .element(p)
+                    .is_some_and(|e| e.name == "#document-fragment" && e.has_attr("#doc")),
+                None => false,
+            },
+            Simple::Scope => match self.scope {
+                Some(s) => s == id,
+                None => self.doc.node(id).parent() == Some(NodeId::ROOT),
+            },
             Simple::Empty => self.doc.children(id).all(|c| match self.doc.text(c) {
                 Some(t) => t.is_empty(),
                 None => !self.doc.node(c).is_element(),
             }),
             Simple::Link => {
-                el.namespace == Namespace::Html
-                    && matches!(el.name.as_str(), "a" | "area")
-                    && el.has_attr("href")
+                is_link(el) && !(self.visited_mode && el.state.contains(ElementState::VISITED))
             }
-            Simple::Checked => {
-                (el.is("input")
-                    && el.has_attr("checked")
-                    && el.attr("type").is_some_and(|t| {
-                        t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio")
-                    }))
-                    || (el.is("option") && el.has_attr("selected"))
+            Simple::Visited => {
+                self.visited_mode && is_link(el) && el.state.contains(ElementState::VISITED)
             }
-            Simple::Disabled => is_form_control(el) && el.has_attr("disabled"),
-            Simple::Enabled => is_form_control(el) && !el.has_attr("disabled"),
+            Simple::AnyLink => is_link(el),
+            Simple::State(f) => el.state.contains(*f),
+            Simple::Enabled => is_form_control(el) && !el.state.contains(ElementState::DISABLED),
+            Simple::ReadOnly => !el.state.contains(ElementState::READ_WRITE),
             Simple::Required => is_input_like(el) && el.has_attr("required"),
             Simple::Optional => is_input_like(el) && !el.has_attr("required"),
             Simple::Open => (el.is("details") || el.is("dialog")) && el.has_attr("open"),
@@ -620,11 +1133,58 @@ impl MatchCtx<'_> {
                         || (l.starts_with(&**range) && l.as_bytes().get(range.len()) == Some(&b'-'))
                 })
             }
+            Simple::Dir(d) => crate::hints::directionality(self.doc, id) == *d,
             Simple::Nth(n) => self.match_nth(n, id),
             Simple::Not(list) => !self.matches_any(list, id),
             Simple::Is(list) => self.matches_any(list, id),
+            Simple::Has(list) => self.match_has(list, id),
+            Simple::HasAnchor => self.anchor.get() == Some(id),
+            Simple::Defined => !el.name.contains('-') || el.state.contains(ElementState::DEFINED),
+            Simple::Host(arg) => {
+                self.is_scope_host(id)
+                    && arg
+                        .as_deref()
+                        .is_none_or(|l| self.unscoped(|| self.matches_any(l, id)))
+            }
+            Simple::HostContext(list) => {
+                self.is_scope_host(id)
+                    && self.unscoped(|| {
+                        std::iter::once(id)
+                            .chain(self.doc.ancestors(id))
+                            .filter(|&a| self.doc.node(a).is_element())
+                            .any(|a| self.matches_any(list, a))
+                    })
+            }
             Simple::Never => false,
         }
+    }
+
+    fn match_has(&self, list: &[Selector], anchor: NodeId) -> bool {
+        let prev = self.anchor.replace(Some(anchor));
+        let found = list.iter().any(|rel| {
+            let siblings = rel.combinators.last().is_some_and(|c| c.is_sibling());
+            if siblings {
+                let mut cur = self.next_element(anchor);
+                while let Some(s) = cur {
+                    if self.matches(rel, s)
+                        || self
+                            .doc
+                            .descendants(s)
+                            .any(|d| self.doc.node(d).is_element() && self.matches(rel, d))
+                    {
+                        return true;
+                    }
+                    cur = self.next_element(s);
+                }
+                false
+            } else {
+                self.doc
+                    .descendants(anchor)
+                    .any(|d| self.doc.node(d).is_element() && self.matches(rel, d))
+            }
+        });
+        self.anchor.set(prev);
+        found
     }
 
     fn match_nth(&self, n: &Nth, id: NodeId) -> bool {
@@ -732,15 +1292,35 @@ const CASE_INSENSITIVE_ATTRS: &[&str] = &[
     "vlink",
 ];
 
+/// Whether ASCII-whitespace-separated `list` contains `token` (a substring
+/// search instead of splitting the list for every class selector tested).
+fn has_token(list: &str, token: &str) -> bool {
+    let bytes = list.as_bytes();
+    !token.is_empty()
+        && !token.bytes().any(|b| b.is_ascii_whitespace())
+        && list.match_indices(token).any(|(i, _)| {
+            (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && bytes
+                    .get(i + token.len())
+                    .is_none_or(u8::is_ascii_whitespace)
+        })
+}
+
 fn match_attr(el: &ElementData, a: &AttrSel) -> bool {
-    let Some(attr) = el
+    let value = el
         .attrs
         .iter()
         .find(|x| x.name.eq_ignore_ascii_case(&a.name))
-    else {
+        .map(|x| x.value.as_str());
+    attr_value_matches(el, a, value)
+}
+
+/// Whether attribute selector `a` matches `el` when its attribute has
+/// `value` (`None`: absent); `el` decides the default case sensitivity.
+pub(crate) fn attr_value_matches(el: &ElementData, a: &AttrSel, value: Option<&str>) -> bool {
+    let Some(v) = value else {
         return false;
     };
-    let v = attr.value.as_str();
     let sel = &*a.value;
     let ci = a.case_insensitive.unwrap_or_else(|| {
         el.namespace == Namespace::Html && CASE_INSENSITIVE_ATTRS.contains(&&*a.name)
@@ -799,6 +1379,13 @@ pub(crate) enum BucketKey<'a> {
 }
 
 impl Selector {
+    /// The subject compound can match a shadow host (`:host`, `:host()`,
+    /// `:host-context()`): only those selectors of a shadow tree's rules
+    /// apply to its host.
+    pub fn subject_has_host(&self) -> bool {
+        self.compounds[0].iter().any(mentions_host)
+    }
+
     /// Most selective key of the subject compound.
     pub fn bucket_key(&self) -> BucketKey<'_> {
         let subject = &self.compounds[0];
@@ -818,7 +1405,8 @@ impl Selector {
         key
     }
 
-    /// True if the selector can never match (e.g. contains a pseudo-element).
+    /// True if the selector can never match (e.g. an unsupported
+    /// pseudo-element or state).
     pub fn never_matches(&self) -> bool {
         self.compounds
             .iter()
@@ -851,6 +1439,48 @@ mod tests {
         assert_eq!(spec(":where(#a, .b) p"), (0, 0, 1));
         assert_eq!(spec("li:nth-child(2n+1 of .x)"), (0, 2, 1));
         assert_eq!(spec("a::before"), (0, 0, 2));
+        assert_eq!(spec("a:hover"), (0, 1, 1));
+        assert_eq!(spec("div:has(> #a, .b)"), (1, 0, 1));
+    }
+
+    #[test]
+    fn pseudo_elements() {
+        let p = |s: &str| parse_selector_list(&mut Parser::new(s)).map(|l| l[0].pseudo);
+        assert_eq!(p("p::before").ok(), Some(Some(PseudoElement::Before)));
+        assert_eq!(p("p:after").ok(), Some(Some(PseudoElement::After)));
+        assert_eq!(p("li::marker").ok(), Some(Some(PseudoElement::Marker)));
+        assert_eq!(p("p").ok(), Some(None));
+        assert!(p("p::before span").is_err());
+        assert!(p(":is(p::before)").is_ok(), "forgiving list drops it");
+        assert!(p(":not(p::before)").is_err());
+        assert_eq!(p("::selection").ok(), Some(Some(PseudoElement::Selection)));
+        assert_eq!(
+            p("input::-webkit-input-placeholder").ok(),
+            Some(Some(PseudoElement::Placeholder))
+        );
+        assert_eq!(
+            p("input::placeholder").ok(),
+            Some(Some(PseudoElement::Placeholder))
+        );
+        assert_eq!(
+            p("::-webkit-scrollbar").ok(),
+            Some(Some(PseudoElement::Scrollbar))
+        );
+        assert!(p("::-webkit-scrollbar-thumb").unwrap().is_none());
+    }
+
+    #[test]
+    fn nesting() {
+        let parent = parse_selector_list(&mut Parser::new(".a, #b")).unwrap();
+        let nested = |s: &str| {
+            let l = parse_nested_selector_list(&mut Parser::new(s), &parent, None).unwrap();
+            let sp = Spec::unpack(l[0].specificity);
+            (l[0].compounds.len(), (sp.a, sp.b, sp.c))
+        };
+        assert_eq!(nested("&:hover"), (1, (1, 1, 0)));
+        assert_eq!(nested(".c"), (2, (1, 1, 0)));
+        assert_eq!(nested("> p"), (2, (1, 0, 1)));
+        assert_eq!(nested("p &"), (2, (1, 0, 1)));
     }
 
     #[test]
@@ -866,7 +1496,9 @@ mod tests {
             ".",
             "#",
             "a!b",
-            ":has(b)",
+            ":has()",
+            ":has(:has(a))",
+            ":dir(up)",
         ] {
             assert!(
                 parse_selector_list(&mut Parser::new(s)).is_err(),

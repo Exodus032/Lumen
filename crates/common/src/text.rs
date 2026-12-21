@@ -1,6 +1,6 @@
 //! Text contract: font matching, shaping, metrics and glyph rasterization.
 //!
-//! Implemented by `lumen-text` (`CosmicTextSystem`). **One** instance per
+//! Implemented by `lumen-text` (`LumenTextSystem`). **One** instance per
 //! process is shared by every tab and by the shell chrome, so font data and
 //! glyph caches exist once. Layout does line breaking itself using
 //! [`ShapedText::breaks`]; the text system never wraps.
@@ -8,7 +8,27 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::style::{ComputedStyle, Direction, FontFamily, FontStyle, FontWeight};
+use crate::style::{ComputedStyle, Direction, FontFace, FontFamily, FontStyle, FontWeight};
+
+/// The web fonts of one document: faces registered with
+/// [`TextSystem::register_web_font`] are matched only by descriptors of the
+/// same scope (before system fonts), so two tabs defining the same family
+/// name never see each other's fonts. [`FontScope::NONE`] = system fonts
+/// only (browser chrome, documents without `@font-face`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FontScope(pub u64);
+
+impl FontScope {
+    /// No web fonts.
+    pub const NONE: FontScope = FontScope(0);
+
+    /// A scope no other caller in this process has received (the page
+    /// engine takes one per document).
+    pub fn new_unique() -> FontScope {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        FontScope(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
 
 /// Opaque handle to a concrete font face, assigned by the [`TextSystem`] that
 /// produced it. Only meaningful to that same instance.
@@ -24,6 +44,8 @@ pub struct FontDescriptor {
     pub size: f32,
     pub weight: FontWeight,
     pub style: FontStyle,
+    /// Whose web fonts may match (see [`FontScope`]).
+    pub scope: FontScope,
 }
 
 impl FontDescriptor {
@@ -33,6 +55,7 @@ impl FontDescriptor {
             size: style.font_size,
             weight: style.font_weight,
             style: style.font_style,
+            scope: style.font_scope,
         }
     }
 }
@@ -46,6 +69,8 @@ pub struct FontMetrics {
     pub descent: f32,
     pub line_gap: f32,
     pub x_height: f32,
+    /// Height of capital letters above the baseline (`text-box-edge: cap`).
+    pub cap_height: f32,
     /// Distance **below** the baseline to the top of the underline.
     pub underline_offset: f32,
     pub underline_thickness: f32,
@@ -113,7 +138,12 @@ pub struct GlyphKey {
 
 impl GlyphKey {
     pub fn new(font: FontKey, glyph_id: u16, size_px: f32, subpixel_x: u8) -> GlyphKey {
-        GlyphKey { font, glyph_id, size_bits: size_px.to_bits(), subpixel_x: subpixel_x.min(3) }
+        GlyphKey {
+            font,
+            glyph_id,
+            size_bits: size_px.to_bits(),
+            subpixel_x: subpixel_x.min(3),
+        }
     }
 
     pub fn size_px(&self) -> f32 {
@@ -144,6 +174,36 @@ pub struct GlyphImage {
     pub data: Vec<u8>,
 }
 
+/// One verb of a [`GlyphOutline`] (`Close` consumes no points).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineVerb {
+    Move,
+    Line,
+    Quad,
+    Cubic,
+    Close,
+}
+
+/// A glyph outline in font units for `strokeText`/`isPointInStroke`-style
+/// stroking: `points` holds `(x, y)` pairs in the order the verbs consume
+/// them (move/line 1, quad 2, cubic 3; y is up).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphOutline {
+    /// Font units per em (font units → px = size / units_per_em).
+    pub units_per_em: f32,
+    pub verbs: Vec<OutlineVerb>,
+    pub points: Vec<(f32, f32)>,
+}
+
+/// Character widths text controls are sized with (Chrome's
+/// `LayoutTextControl`): `size`/`cols` × `avg`, and single-line fields add
+/// `max - avg` (the widest glyph's overhang).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlCharWidths {
+    pub avg: f32,
+    pub max: f32,
+}
+
 /// Text contract. Implemented by `lumen-text`; `fakes::FixedWidthText` for tests.
 ///
 /// Implementations cache aggressively but **bounded** (PLAN.md: glyph cache
@@ -158,7 +218,12 @@ pub trait TextSystem: Send + Sync {
     /// and script itemization. Never wraps; never fails (missing glyphs
     /// become `.notdef`, glyph id 0). Break opportunities stay in logical
     /// byte offsets.
-    fn shape_with_direction(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText;
+    fn shape_with_direction(
+        &self,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+    ) -> ShapedText;
 
     /// [`Self::shape_with_direction`] for left-to-right text (UI strings,
     /// LTR runs).
@@ -166,6 +231,63 @@ pub trait TextSystem: Send + Sync {
         self.shape_with_direction(text, font, Direction::Ltr)
     }
 
+    /// [`Self::shape_with_direction`] for transient text (the value of the
+    /// text control being edited): may read a shape cache but must not add
+    /// to it, so typing does not evict the page's own runs.
+    fn shape_uncached(
+        &self,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+    ) -> ShapedText {
+        self.shape_with_direction(text, font, direction)
+    }
+
+    /// [`ControlCharWidths`] of the primary font matched by `font`. The
+    /// default (test fakes) averages `a`–`z` and adds no overhang.
+    fn control_char_widths(&self, font: &FontDescriptor) -> ControlCharWidths {
+        const SAMPLE: &str = "abcdefghijklmnopqrstuvwxyz";
+        let avg = self.shape(SAMPLE, font).width / SAMPLE.len() as f32;
+        ControlCharWidths { avg, max: avg }
+    }
+
     /// Rasterize a glyph; `None` for empty glyphs (e.g. space).
     fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>>;
+
+    /// Outline of a glyph in font units (canvas `strokeText`); `None` when
+    /// the face has no outline (bitmap color glyphs) or the system cannot
+    /// provide outlines.
+    fn glyph_outline(&self, font: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
+        let _ = (font, glyph_id);
+        None
+    }
+
+    /// Register the font file `data` (TrueType/OpenType/collection, WOFF or
+    /// WOFF2; sniffed, not trusted from the `format()` hint) as the face
+    /// described by the `@font-face` rule `face` (family, weight range,
+    /// style, `unicode-range`) for documents of `scope`. From now on, a
+    /// descriptor of that scope naming `face.family` matches it (CSS font
+    /// matching over the family's registered faces) before any system font;
+    /// characters outside its `unicode-range` or cmap fall back as usual.
+    /// Shapes cached for the scope are dropped, so the caller relays out.
+    /// The text system keeps the decoded font (not `data`) until
+    /// [`Self::drop_font_scope`]. Errors: not a font, unsupported format,
+    /// [`FontScope::NONE`], or a text system without web-font support.
+    fn register_web_font(
+        &self,
+        scope: FontScope,
+        face: &FontFace,
+        data: Vec<u8>,
+    ) -> crate::Result<()> {
+        let _ = (scope, face, data);
+        Err(crate::Error::Other(
+            "web fonts are not supported by this text system".to_owned(),
+        ))
+    }
+
+    /// Free every web font of `scope` and the caches derived from them (the
+    /// page calls this when the document goes away). Idempotent.
+    fn drop_font_scope(&self, scope: FontScope) {
+        let _ = scope;
+    }
 }

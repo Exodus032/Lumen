@@ -10,3 +10,8 @@ publish.workspace = true
 [dependencies]
 lumen-common.workspace = true
 encoding_rs.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+# Service worker tests drive the real script engine behind the fetcher.
+lumen-script.workspace = true

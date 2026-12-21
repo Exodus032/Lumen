@@ -1,0 +1,13 @@
+/* Lumen quirks-mode additions to the UA stylesheet (Chromium's quirks.css):
+   applied only to documents in quirks mode. */
+
+/* Tables don't inherit the surrounding text styles (so `<center>` doesn't
+   center cell text, and `<font>` sizes stop at the table). */
+table {
+  white-space: normal; line-height: normal; font-weight: normal; font-size: medium;
+  font-style: normal; text-align: start;
+}
+img[align="left" i] { margin-right: 3px; }
+img[align="right" i] { margin-left: 3px; }
+input:not([type="image" i]), textarea { box-sizing: border-box; }
+form { margin-bottom: 1em; }

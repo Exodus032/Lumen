@@ -18,9 +18,17 @@ lumen-html.workspace = true
 lumen-css.workspace = true
 lumen-text.workspace = true
 lumen-layout.workspace = true
+lumen-media.workspace = true
 lumen-paint.workspace = true
 lumen-script.workspace = true
 lumen-page.workspace = true
 lumen-import.workspace = true
 winit.workspace = true
 softbuffer.workspace = true
+# Test automation `capture`: write the softbuffer framebuffer as PNG.
+png.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+# The native file chooser (IFileOpenDialog, `sys::pick_files`).
+windows.workspace = true

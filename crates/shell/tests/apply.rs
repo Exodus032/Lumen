@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use lumen_common::net::Fetcher;
 use lumen_common::Url;
+use lumen_common::net::Fetcher;
 use lumen_shell::internal::Bookmarks;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -133,7 +133,9 @@ fn history_import_counts_only_web_urls() {
     assert_eq!(history.entries().len(), 1);
     assert!(history.entries()[0].url.starts_with("https://example.com"));
     assert_eq!(
-        lumen_shell::history::GlobalHistory::open(path).entries().len(),
+        lumen_shell::history::GlobalHistory::open(path)
+            .entries()
+            .len(),
         1
     );
 }

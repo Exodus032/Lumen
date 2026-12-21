@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MediaElementAudioSource</title>
+<style>button{position:absolute;left:10px;top:10px;width:220px;height:100px;font-size:18px}pre{position:absolute;left:250px;top:10px}</style>
+<audio id="a" src="out/progressive.mp4" loop></audio>
+<button id="b">Play through graph</button>
+<pre id="log"></pre>
+<script>
+const results = window.results = {};
+let ctx = null, analyser = null;
+const log = (k, v) => { results[k] = v; document.getElementById('log').textContent = JSON.stringify(results, null, 1); };
+function peak() {
+  const t = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(t);
+  let p = 0;
+  for (const s of t) p = Math.max(p, Math.abs(s));
+  return p;
+}
+async function run() {
+  const el = document.getElementById('a');
+  log('el', [typeof el.play, el.readyState, el.src]);
+  try { await el.play(); log('played', el.paused); } catch (e) { log('playError', String(e)); }
+  ctx = window.audioCtx = new AudioContext();
+  log('ctx', [ctx.state, ctx.sampleRate]);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.connect(ctx.destination);
+  const src = ctx.createMediaElementSource(el);
+  src.connect(analyser);
+  results.state = ctx.state;
+  results.media = { paused: el.paused, time: el.currentTime, duration: el.duration };
+  setTimeout(() => { results.peak1 = peak(); log('peak1', results.peak1); }, 400);
+  setTimeout(() => {
+    results.peak2 = peak();
+    results.media2 = { time: el.currentTime, paused: el.paused };
+    log('peak2', results.peak2);
+  }, 900);
+}
+window.run = run;
+document.getElementById('b').onclick = () => run().catch(e => log('error', String(e)));
+</script>

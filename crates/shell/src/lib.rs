@@ -7,25 +7,66 @@
 //!
 //! Modules:
 //! - `omnibox`  — input → URL/search classification, single-line editing model.
-//! - `session`  — per-tab back/forward list.
-//! - `history`  — global history (`%APPDATA%\Lumen\history.tsv`), autocomplete.
+//! - `keys`     — key routing (shortcut / omnibox / dialog / popup / page), DOM keys.
+//! - `dialog`   — tab-modal `alert`/`confirm`/`prompt` (and "Resend form data?") state.
+//! - `session`  — per-tab back/forward list (with kept POST bodies).
+//! - `history`  — global history (`%APPDATA%\Lumen\history.tsv`), autocomplete,
+//!   the `:visited` set.
 //! - `internal` — `about:settings`/`about:bookmarks`, bookmark store, import status.
 //! - `discard`  — live-engine cap / hidden-timeout policy.
+//! - `caret`    — text-control caret blinking and its pixel overlay.
+//! - `popup`    — `<select>` drop-down list state and geometry.
+//! - `bubble`   — constraint-validation bubble timeout.
+//! - `autofill` — autocomplete entries, saved passwords (DPAPI), the
+//!   suggestion list and "Save password?" bubble models.
+//! - `clipboard` — system clipboard (copy, paste on a helper thread).
 //! - `tabs`     — tab model + engine lifecycle (window-free, testable).
-//! - `chrome`   — chrome geometry, hit testing, display lists.
-//! - `app`      — winit `ApplicationHandler`, input, shortcuts, drawing.
+//! - `chrome`   — chrome geometry, hit testing, display lists (incl. dialogs,
+//!   select lists, validation bubbles, IME preedit).
+//! - `app`      — winit `ApplicationHandler`, input, IME, shortcuts, drawing;
+//!   phase 4 splits it by owner: `app_frame` (window frame glue),
+//!   `app_settings` (live settings, the `about:settings` bridge) and
+//!   `app_windows` (the `Browser` owning every window, profiles, incognito).
+//! - `frame`    — frameless window: caption buttons, hit regions (phase 4).
+//! - `theme`    — chrome themes and palettes (phase 4).
+//! - `settings` — user settings and `settings.tsv` (phase 4).
+//! - `newtab`   — the themed `about:newtab` page (phase 4).
+//! - `sys`      — the shell's only `unsafe` code: Win32 calls (phase 4).
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied everywhere except the `sys` module (PLAN.md §10.2).
+#![deny(unsafe_code)]
 
 mod app;
+pub mod autofill;
+mod automation;
+mod bubble;
+mod caret;
 mod chrome;
 mod clipboard;
+mod context_menu;
+mod dialog;
 mod discard;
+mod downloads;
+mod files;
+mod find;
+mod frame;
 pub mod history;
 pub mod internal;
+mod keys;
+mod listing;
+mod newtab;
 mod omnibox;
+mod picker;
+mod popup;
+mod print;
 mod session;
+pub mod permissions;
+pub mod settings;
+#[allow(unsafe_code)]
+mod sys;
 mod tabs;
+pub mod theme;
+mod zoom;
 
 use std::sync::Arc;
 
@@ -35,8 +76,12 @@ use lumen_common::msg::TabSpawner;
 
 /// Everything the shell needs, built by `main`.
 pub struct ShellDeps {
-    /// Global history, shared with the engine's `:visited` lookup.
-    pub visited: Arc<std::sync::Mutex<history::GlobalHistory>>,
+    /// User settings, loaded by `main` (it needs them to build the engine
+    /// services: `services.prefs` starts as `settings.engine_prefs()`).
+    pub settings: settings::Settings,
+    /// Global history; `main` hands its [`history::GlobalHistory::visited`]
+    /// set to the engines as `services.visited`.
+    pub history: history::GlobalHistory,
     /// The concrete fetcher, so cookie imports can be persisted.
     pub fetcher: Arc<lumen_net::NetFetcher>,
     /// Internal pages (`about:settings`, `about:bookmarks`), wrapping the
@@ -44,18 +89,26 @@ pub struct ShellDeps {
     pub pages: Arc<internal::Pages>,
     /// Shared engine services; the shell uses `services.text` for chrome text.
     pub services: EngineServices,
+    /// The media engine (`services.media`), kept concrete so the shell can
+    /// install its frame waker.
+    pub media: Arc<lumen_media::MediaEngine>,
     pub spawner: Arc<dyn TabSpawner>,
-    /// Rasterizes the page area.
+    /// The concrete script engine behind `services.script` ("Clear
+    /// browsing data" clears its site storage); `None` without JavaScript.
+    pub script: Option<Arc<lumen_script::ScriptEngine>>,
+    /// Rasterizes the page area, the chrome, notices, dialogs and the status
+    /// bubble (one scratch buffer, kept at the largest recent target size).
     pub rasterizer: Arc<dyn Rasterizer>,
-    /// A separate instance for the chrome strip and status bubble, so each
-    /// rasterizer's scratch buffer keeps a stable size between frames instead
-    /// of being reallocated for every differently sized target.
-    pub chrome_rasterizer: Arc<dyn Rasterizer>,
 }
 
-/// Run the browser until the window closes. `start_urls` are the command-line
+/// Run the browser until the last window closes. `start_urls` are the command-line
 /// arguments: URLs or omnibox-style input, each opened in a tab (the first
 /// active), plus the option `--size=WxH` (initial window size in CSS px).
 pub fn run(deps: ShellDeps, start_urls: Vec<String>) -> lumen_common::Result<()> {
+    sys::high_resolution_timers();
+    // Date/time inputs use the OS user locale's formats, as Chrome does.
+    if let Some(locale) = picker::os_date_locale() {
+        lumen_common::datetime::set_locale(locale);
+    }
     app::run(deps, start_urls)
 }

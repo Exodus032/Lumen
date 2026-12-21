@@ -11,3 +11,9 @@ publish.workspace = true
 lumen-common.workspace = true
 taffy.workspace = true
 unicode-bidi.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+# End-to-end tests (`tests/transforms.rs`): real parsing and cascade.
+lumen-css.workspace = true
+lumen-html.workspace = true

@@ -2,7 +2,7 @@
 //! [`MediaContext`]) and `@supports` conditions (evaluated at parse time).
 
 use cssparser::{Parser, Token};
-use lumen_common::style::MediaContext;
+use lumen_common::style::{ColorScheme, MediaContext};
 
 use crate::properties::{PropName, ValueCtx, lookup, parse_value_text};
 use crate::selectors::parse_selector_list;
@@ -17,9 +17,19 @@ pub(crate) struct MediaList {
 #[derive(Clone, Debug, PartialEq)]
 struct MediaQuery {
     negated: bool,
-    /// `None` = `all`; `Some(false)` = a type Lumen never is (print, speech…).
-    type_matches: Option<bool>,
+    /// `None` = `all`.
+    media_type: Option<MediaType>,
     cond: Option<Cond>,
+}
+
+/// A media type of a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaType {
+    Screen,
+    /// Matches while the document is laid out for printing.
+    Print,
+    /// A type Lumen never is (speech, tv, …) or an invalid query.
+    Never,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,7 +98,13 @@ impl MediaList {
 
 impl MediaQuery {
     fn matches(&self, ctx: &MediaContext) -> bool {
-        let r = self.type_matches.unwrap_or(true) && self.cond.as_ref().is_none_or(|c| c.eval(ctx));
+        let type_matches = match self.media_type {
+            None => true,
+            Some(MediaType::Screen) => !ctx.print,
+            Some(MediaType::Print) => ctx.print,
+            Some(MediaType::Never) => false,
+        };
+        let r = type_matches && self.cond.as_ref().is_none_or(|c| c.eval(ctx));
         r != self.negated
     }
 }
@@ -107,15 +123,10 @@ impl Cond {
 
 impl Feature {
     fn eval(&self, ctx: &MediaContext) -> bool {
-        let lctx = LenCtx {
-            em: 16.0,
-            rem: 16.0,
-            vw: ctx.viewport.width,
-            vh: ctx.viewport.height,
-        };
+        let lctx = LenCtx::approx(16.0, ctx.viewport.width, ctx.viewport.height);
         let num = |v: &MValue| -> Option<f32> {
             match v {
-                MValue::Length(l) => l.eval(&lctx).map(|(px, _)| px),
+                MValue::Length(l) => l.eval(&lctx).map(|l| l.resolve(0.0)),
                 MValue::Number(n) => Some(*n),
                 MValue::Ident(_) => None,
             }
@@ -154,7 +165,13 @@ impl Feature {
             ),
             "color" => numeric(8.0),
             "color-index" | "monochrome" | "grid" => numeric(0.0),
-            "prefers-color-scheme" => ident(&["light"], true),
+            "prefers-color-scheme" => ident(
+                match ctx.color_scheme {
+                    ColorScheme::Light => &["light"],
+                    ColorScheme::Dark => &["dark"],
+                },
+                true,
+            ),
             "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data" => {
                 ident(&["no-preference"], false)
             }
@@ -162,16 +179,30 @@ impl Feature {
             "forced-colors" | "inverted-colors" => ident(&["none"], false),
             "hover" | "any-hover" => ident(&["hover"], true),
             "pointer" | "any-pointer" => ident(&["fine"], true),
-            "scripting" => ident(&["none"], false),
+            "scripting" => {
+                if ctx.scripting {
+                    ident(&["enabled"], true)
+                } else {
+                    ident(&["none"], false)
+                }
+            }
+            "update" if ctx.print => ident(&["none"], false),
             "update" => ident(&["fast"], true),
             "display-mode" => ident(&["browser"], true),
             "color-gamut" => ident(&["srgb"], true),
             "dynamic-range" | "video-dynamic-range" => ident(&["standard"], true),
+            "overflow-block" if ctx.print => ident(&["paged"], true),
             "overflow-block" => ident(&["scroll"], true),
+            "overflow-inline" if ctx.print => ident(&["none"], false),
             "overflow-inline" => ident(&["scroll"], true),
             _ => false,
         }
     }
+}
+
+/// Parse a media query list from text (`media` attributes, `matchMedia`).
+pub(crate) fn parse_media_str(text: &str) -> MediaList {
+    parse_media_list(&mut Parser::new(text))
 }
 
 /// Parse a media query list (the `@media` prelude). Never fails: invalid
@@ -186,7 +217,7 @@ pub(crate) fn parse_media_list(input: &mut Parser<'_>) -> MediaList {
             while i.next().is_ok() {}
             MediaQuery {
                 negated: false,
-                type_matches: Some(false),
+                media_type: Some(MediaType::Never),
                 cond: None,
             }
         });
@@ -205,10 +236,12 @@ fn parse_query(input: &mut Parser<'_>) -> PResult<MediaQuery> {
             negated = id == "not";
             id = ident_lower(i)?;
         }
-        let type_matches = match id.as_str() {
-            "all" | "screen" => true,
+        let media_type = match id.as_str() {
+            "all" => None,
+            "screen" => Some(MediaType::Screen),
+            "print" => Some(MediaType::Print),
             "and" | "or" | "not" | "only" | "layer" => return fail(),
-            _ => false,
+            _ => Some(MediaType::Never),
         };
         let cond = if i.try_parse(|i| i.expect_ident_matching("and")).is_ok() {
             Some(parse_condition(i, false)?)
@@ -218,7 +251,7 @@ fn parse_query(input: &mut Parser<'_>) -> PResult<MediaQuery> {
         i.expect_exhausted()?;
         Ok(MediaQuery {
             negated,
-            type_matches: Some(type_matches),
+            media_type,
             cond,
         })
     });
@@ -229,7 +262,7 @@ fn parse_query(input: &mut Parser<'_>) -> PResult<MediaQuery> {
     input.expect_exhausted()?;
     Ok(MediaQuery {
         negated: false,
-        type_matches: None,
+        media_type: None,
         cond: Some(cond),
     })
 }
@@ -493,13 +526,31 @@ fn supports_decl(input: &mut Parser<'_>) -> PResult<bool> {
     if name.starts_with("--") {
         return Ok(true);
     }
-    let Some(prop): Option<PropName> = lookup(&lower(&name)) else {
-        return Ok(false);
-    };
-    if text.to_ascii_lowercase().contains("var(") {
-        return Ok(true);
+    Ok(declaration_valid(&name, text).unwrap_or(false))
+}
+
+/// `CSS.supports(conditionText)`: an `@supports` condition, or a bare
+/// declaration (`display: grid`) as if parenthesized (Chrome).
+pub(crate) fn supports_str(text: &str) -> bool {
+    parse_supports(&mut Parser::new(text))
+        || (!text.trim_start().starts_with('(')
+            && parse_supports(&mut Parser::new(&format!("({text})"))))
+}
+
+/// Whether `value` parses for property `name` (CSS-wide keywords and
+/// `var()` always do); `None` when the engine does not model `name`.
+pub(crate) fn declaration_valid(name: &str, value: &str) -> Option<bool> {
+    let prop: PropName = lookup(&lower(name))?;
+    let value = value.trim();
+    let lower_value = value.to_ascii_lowercase();
+    if matches!(
+        lower_value.as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+    ) || lower_value.contains("var(")
+    {
+        return Some(true);
     }
-    Ok(parse_value_text(prop, text, &ValueCtx { base: None }).is_ok())
+    Some(parse_value_text(prop, value, &ValueCtx { base: None }).is_ok())
 }
 
 #[cfg(test)]
@@ -513,6 +564,8 @@ mod tests {
             viewport: Size::new(w, 600.0),
             device_pixel_ratio: 1.0,
             color_scheme: lumen_common::style::ColorScheme::Light,
+            scripting: false,
+            print: false,
         })
     }
 
@@ -534,6 +587,34 @@ mod tests {
         assert!(mq("(prefers-color-scheme: light)", 500.0));
         assert!(!mq("(prefers-color-scheme: dark)", 500.0));
         assert!(mq("not (prefers-color-scheme: dark)", 500.0));
+        let dark = parse_media_list(&mut Parser::new("(prefers-color-scheme: dark)"));
+        assert!(dark.matches(&MediaContext {
+            viewport: Size::new(500.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Dark,
+            scripting: false,
+            print: false,
+        }));
+        assert!(mq("(scripting: none)", 500.0));
+        assert!(!mq("(scripting)", 500.0));
+        let scripted = MediaContext {
+            viewport: Size::new(500.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: true,
+            print: false,
+        };
+        for (q, want) in [
+            ("(scripting: enabled)", true),
+            ("(scripting)", true),
+            ("(scripting: none)", false),
+        ] {
+            assert_eq!(
+                parse_media_list(&mut Parser::new(q)).matches(&scripted),
+                want,
+                "{q}"
+            );
+        }
         assert!(mq("(min-width: 100px) and (max-width: 900px)", 500.0));
         assert!(mq("(max-width: 100px) or (orientation: portrait)", 500.0));
         assert!(!mq("(unknown-feature: 3)", 500.0));
@@ -542,6 +623,35 @@ mod tests {
         assert!(mq("(-webkit-min-device-pixel-ratio: 1)", 500.0));
         assert!(!mq("(min-resolution: 2dppx)", 500.0));
         assert!(mq("only screen and (max-width: 600px)", 500.0));
+    }
+
+    #[test]
+    fn print_media_type_matches_while_printing() {
+        let printing = MediaContext {
+            viewport: Size::new(720.0, 1048.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: true,
+        };
+        for (q, want) in [
+            ("print", true),
+            ("screen", false),
+            ("not screen", true),
+            ("only print and (min-width: 700px)", true),
+            ("print and (min-width: 721px)", false),
+            ("all", true),
+            ("speech", false),
+            ("(overflow-block: paged)", true),
+            ("(update)", false),
+        ] {
+            assert_eq!(
+                parse_media_list(&mut Parser::new(q)).matches(&printing),
+                want,
+                "{q}"
+            );
+        }
+        assert!(!mq("(overflow-block: paged)", 500.0));
     }
 
     fn sup(s: &str) -> bool {
@@ -558,7 +668,9 @@ mod tests {
         assert!(sup("(display: bogus) or (color: red)"));
         assert!(sup("(--x: anything)"));
         assert!(sup("selector(a > b)"));
-        assert!(!sup("selector(a::before)"));
+        assert!(sup("selector(a::before)"));
+        assert!(sup("selector(a::-webkit-scrollbar)"));
+        assert!(!sup("selector(a::-webkit-scrollbar-thumb)"));
         assert!(!sup("font-tech(color-COLRv1)"));
     }
 }

@@ -1,0 +1,1432 @@
+//! Form autofill in the shell (Chrome's autofill popup, "Autocomplete
+//! entries" and the password manager), window-free: the profile stores, the
+//! suggestion list model (rows, highlight, keys, geometry) and the
+//! "Save password?" bubble model. The engine reports fields and
+//! submissions ([`lumen_common::autofill`]); `app_autofill` glues this to
+//! the window and `chrome` draws it.
+//!
+//! Stores, per profile (`%APPDATA%\Lumen`):
+//! - `autocomplete.tsv`: `name\tvalue\tcount\tlast_used` (escaped TSV),
+//!   at most [`MAX_ENTRIES`] entries, least recently used dropped first,
+//!   entries unused for [`RETENTION_SECS`] expire (Chrome: 13 months).
+//! - `passwords.tsv`: `c\torigin\tusername\t<hex DPAPI blob>\tlast_used`
+//!   per credential and `n\torigin` per "Never" site; the password is
+//!   encrypted for the Windows user with `CryptProtectData`.
+//!
+//! Incognito: its own in-memory autocomplete store (never on disk); the
+//! normal profile's passwords fill there as in Chrome, but an incognito
+//! window never offers to save (Chrome would save into the profile) and
+//! never touches the store, so nothing of it reaches the disk.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use lumen_common::autofill::{AutofillQuery, DatalistOption, LoginRole, Trigger};
+use lumen_common::msg::{Key, Modifiers, NamedKey, TabId};
+use lumen_common::{Point, Rect};
+
+/// Autocomplete entries kept at most.
+pub const MAX_ENTRIES: usize = 2000;
+/// Entries not used for this long expire (≈ 13 months).
+pub const RETENTION_SECS: u64 = 395 * 24 * 3600;
+/// Autocomplete entries offered at once (Chrome shows a handful).
+const MAX_ENTRY_ROWS: usize = 6;
+
+/// Seconds since the Unix epoch.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `\`, tab and line breaks escaped for one TSV field.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Write `text` to `path` through a temporary file (no half-written store).
+fn write_atomic(path: &Path, text: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn lower(s: &str) -> String {
+    s.to_lowercase()
+}
+
+// --- autocomplete entries -----------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    name: String,
+    value: String,
+    count: u32,
+    last_used: u64,
+}
+
+/// Values typed into named fields of submitted forms (Chrome's
+/// "Autocomplete entries"), keyed by field name across sites.
+#[derive(Debug)]
+pub struct AutocompleteStore {
+    entries: Mutex<Vec<Entry>>,
+    /// `None`: memory only (incognito, tests).
+    path: Option<PathBuf>,
+}
+
+impl AutocompleteStore {
+    /// `%APPDATA%\Lumen\autocomplete.tsv`.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("autocomplete.tsv"))
+    }
+
+    pub fn in_memory() -> AutocompleteStore {
+        AutocompleteStore {
+            entries: Mutex::default(),
+            path: None,
+        }
+    }
+
+    /// Load `path` (missing or damaged lines are skipped; expired entries
+    /// dropped).
+    pub fn load(path: Option<PathBuf>) -> AutocompleteStore {
+        let now = now_secs();
+        let mut entries = Vec::new();
+        if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            for line in text.lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                let [name, value, count, used] = f.as_slice() else {
+                    continue;
+                };
+                let (Ok(count), Ok(last_used)) = (count.parse(), used.parse::<u64>()) else {
+                    continue;
+                };
+                if now.saturating_sub(last_used) > RETENTION_SECS {
+                    continue;
+                }
+                entries.push(Entry {
+                    name: unescape(name),
+                    value: unescape(value),
+                    count,
+                    last_used,
+                });
+            }
+        }
+        entries.truncate(MAX_ENTRIES);
+        AutocompleteStore {
+            entries: Mutex::new(entries),
+            path,
+        }
+    }
+
+    /// Whether the store writes to disk.
+    pub fn persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        lock(&self.entries).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Remember submitted `(name, value)` pairs at time `now`; the least
+    /// recently used entries go beyond [`MAX_ENTRIES`].
+    pub fn record(&self, pairs: &[(String, String)], now: u64) {
+        if pairs.is_empty() {
+            return;
+        }
+        let mut entries = lock(&self.entries);
+        for (name, value) in pairs {
+            match entries
+                .iter_mut()
+                .find(|e| e.name == *name && e.value == *value)
+            {
+                Some(e) => {
+                    e.count = e.count.saturating_add(1);
+                    e.last_used = now;
+                }
+                None => entries.push(Entry {
+                    name: name.clone(),
+                    value: value.clone(),
+                    count: 1,
+                    last_used: now,
+                }),
+            }
+        }
+        if entries.len() > MAX_ENTRIES {
+            entries.sort_by_key(|e| std::cmp::Reverse(e.last_used));
+            entries.truncate(MAX_ENTRIES);
+        }
+        self.save(&entries);
+    }
+
+    /// Values of field `name` starting with `prefix` (case-insensitive),
+    /// most used first, at most `limit`.
+    pub fn suggestions(&self, name: &str, prefix: &str, limit: usize) -> Vec<String> {
+        let prefix = lower(prefix);
+        let entries = lock(&self.entries);
+        let mut found: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| e.name == name && lower(&e.value).starts_with(&prefix))
+            .collect();
+        found.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_used.cmp(&a.last_used)));
+        found
+            .into_iter()
+            .take(limit)
+            .map(|e| e.value.clone())
+            .collect()
+    }
+
+    /// Shift+Delete on a suggestion.
+    pub fn remove(&self, name: &str, value: &str) -> bool {
+        let mut entries = lock(&self.entries);
+        let before = entries.len();
+        entries.retain(|e| !(e.name == name && e.value == value));
+        let removed = entries.len() != before;
+        if removed {
+            self.save(&entries);
+        }
+        removed
+    }
+
+    /// "Clear browsing data" → autofill form data.
+    pub fn clear(&self) {
+        let mut entries = lock(&self.entries);
+        entries.clear();
+        self.save(&entries);
+    }
+
+    fn save(&self, entries: &[Entry]) {
+        let Some(path) = &self.path else { return };
+        let mut text = String::new();
+        for e in entries {
+            text.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                escape(&e.name),
+                escape(&e.value),
+                e.count,
+                e.last_used
+            ));
+        }
+        write_atomic(path, &text);
+    }
+}
+
+// --- passwords ------------------------------------------------------------------------------
+
+/// One saved credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    pub last_used: u64,
+}
+
+/// What submitting a credential means for the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOffer {
+    /// Already saved as is (or the site is on the "Never" list).
+    Nothing,
+    /// New username for the site: "Save password?".
+    Save,
+    /// Known username with another password: "Update password?".
+    Update,
+}
+
+#[derive(Debug, Default)]
+struct Passwords {
+    credentials: Vec<Credential>,
+    never: Vec<String>,
+}
+
+/// Saved passwords per origin, encrypted on disk with DPAPI.
+#[derive(Debug)]
+pub struct PasswordStore {
+    inner: Mutex<Passwords>,
+    path: Option<PathBuf>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+impl PasswordStore {
+    /// `%APPDATA%\Lumen\passwords.tsv`.
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("passwords.tsv"))
+    }
+
+    pub fn in_memory() -> PasswordStore {
+        PasswordStore {
+            inner: Mutex::default(),
+            path: None,
+        }
+    }
+
+    /// Load `path`; credentials that do not decrypt (another Windows user,
+    /// damaged lines) are skipped.
+    pub fn load(path: Option<PathBuf>) -> PasswordStore {
+        let mut inner = Passwords::default();
+        if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            for line in text.lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                match f.as_slice() {
+                    ["c", origin, username, blob, used] => {
+                        let password = unhex(blob)
+                            .and_then(|b| crate::sys::unprotect_data(&b))
+                            .and_then(|p| String::from_utf8(p).ok());
+                        if let Some(password) = password {
+                            inner.credentials.push(Credential {
+                                origin: unescape(origin),
+                                username: unescape(username),
+                                password,
+                                last_used: used.parse().unwrap_or(0),
+                            });
+                        }
+                    }
+                    ["n", origin] => inner.never.push(unescape(origin)),
+                    _ => {}
+                }
+            }
+        }
+        PasswordStore {
+            inner: Mutex::new(inner),
+            path,
+        }
+    }
+
+    /// Credentials of `origin`, most recently used first.
+    pub fn for_origin(&self, origin: &str) -> Vec<Credential> {
+        let mut found: Vec<Credential> = lock(&self.inner)
+            .credentials
+            .iter()
+            .filter(|c| c.origin == origin)
+            .cloned()
+            .collect();
+        found.sort_by_key(|c| std::cmp::Reverse(c.last_used));
+        found
+    }
+
+    /// Every saved credential, by origin then username.
+    pub fn all(&self) -> Vec<Credential> {
+        let mut all = lock(&self.inner).credentials.clone();
+        all.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.username.cmp(&b.username)));
+        all
+    }
+
+    /// Sites the user chose "Never" for.
+    pub fn never_sites(&self) -> Vec<String> {
+        let mut v = lock(&self.inner).never.clone();
+        v.sort();
+        v
+    }
+
+    pub fn is_never(&self, origin: &str) -> bool {
+        lock(&self.inner).never.iter().any(|o| o == origin)
+    }
+
+    /// What to offer after `username`/`password` were submitted on `origin`.
+    pub fn offer(&self, origin: &str, username: &str, password: &str) -> SaveOffer {
+        let inner = lock(&self.inner);
+        if inner.never.iter().any(|o| o == origin) {
+            return SaveOffer::Nothing;
+        }
+        match inner
+            .credentials
+            .iter()
+            .find(|c| c.origin == origin && c.username == username)
+        {
+            Some(c) if c.password == password => SaveOffer::Nothing,
+            Some(_) => SaveOffer::Update,
+            None => SaveOffer::Save,
+        }
+    }
+
+    /// Save or update a credential.
+    pub fn save(&self, origin: &str, username: &str, password: &str, now: u64) {
+        let mut inner = lock(&self.inner);
+        match inner
+            .credentials
+            .iter_mut()
+            .find(|c| c.origin == origin && c.username == username)
+        {
+            Some(c) => {
+                c.password = password.to_owned();
+                c.last_used = now;
+            }
+            None => inner.credentials.push(Credential {
+                origin: origin.to_owned(),
+                username: username.to_owned(),
+                password: password.to_owned(),
+                last_used: now,
+            }),
+        }
+        self.write(&inner);
+    }
+
+    /// "Never" for this site: no more save offers.
+    pub fn add_never(&self, origin: &str) {
+        let mut inner = lock(&self.inner);
+        if !inner.never.iter().any(|o| o == origin) {
+            inner.never.push(origin.to_owned());
+            self.write(&inner);
+        }
+    }
+
+    pub fn remove_never(&self, origin: &str) -> bool {
+        let mut inner = lock(&self.inner);
+        let before = inner.never.len();
+        inner.never.retain(|o| o != origin);
+        let removed = inner.never.len() != before;
+        if removed {
+            self.write(&inner);
+        }
+        removed
+    }
+
+    /// A credential was filled: it becomes the most recent one.
+    pub fn touch(&self, origin: &str, username: &str, now: u64) {
+        let mut inner = lock(&self.inner);
+        if let Some(c) = inner
+            .credentials
+            .iter_mut()
+            .find(|c| c.origin == origin && c.username == username)
+        {
+            c.last_used = now;
+            self.write(&inner);
+        }
+    }
+
+    pub fn remove(&self, origin: &str, username: &str) -> bool {
+        let mut inner = lock(&self.inner);
+        let before = inner.credentials.len();
+        inner
+            .credentials
+            .retain(|c| !(c.origin == origin && c.username == username));
+        let removed = inner.credentials.len() != before;
+        if removed {
+            self.write(&inner);
+        }
+        removed
+    }
+
+    /// "Clear browsing data" → passwords (and the "Never" list).
+    pub fn clear(&self) {
+        let mut inner = lock(&self.inner);
+        *inner = Passwords::default();
+        self.write(&inner);
+    }
+
+    fn write(&self, inner: &Passwords) {
+        let Some(path) = &self.path else { return };
+        let mut text = String::new();
+        for c in &inner.credentials {
+            // Without an encrypted copy nothing of the password is written.
+            let Some(blob) = crate::sys::protect_data(c.password.as_bytes()) else {
+                continue;
+            };
+            text.push_str(&format!(
+                "c\t{}\t{}\t{}\t{}\n",
+                escape(&c.origin),
+                escape(&c.username),
+                hex(&blob),
+                c.last_used
+            ));
+        }
+        for o in &inner.never {
+            text.push_str(&format!("n\t{}\n", escape(o)));
+        }
+        write_atomic(path, &text);
+    }
+}
+
+/// A profile's autofill stores.
+#[derive(Debug)]
+pub struct Stores {
+    pub entries: AutocompleteStore,
+    pub passwords: std::sync::Arc<PasswordStore>,
+}
+
+// --- the suggestion list --------------------------------------------------------------------
+
+/// Height of a one-line row (CSS px).
+pub const ROW_H: f32 = 32.0;
+/// Height of a row with a second (label) line.
+pub const ROW2_H: f32 = 44.0;
+/// Height of the hairline between groups.
+pub const SEPARATOR_H: f32 = 9.0;
+/// Horizontal padding inside rows.
+pub const ROW_PAD: f32 = 16.0;
+/// Most list height before it scrolls.
+const MAX_H: f32 = 320.0;
+/// Text shown for password dots.
+pub const DOTS: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Entry,
+    Datalist,
+    Credential {
+        password: String,
+    },
+    /// "Manage passwords" footer: opens the settings' Passwords section.
+    ManagePasswords,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub value: String,
+    /// Second line (muted), or empty.
+    pub label: String,
+    pub kind: RowKind,
+}
+
+impl Row {
+    pub fn height(&self) -> f32 {
+        if self.label.is_empty() { ROW_H } else { ROW2_H }
+    }
+
+    /// The automation marker text of this row.
+    pub fn marker(&self) -> String {
+        match &self.kind {
+            RowKind::Credential { .. } => format!("{} (password)", self.value),
+            RowKind::ManagePasswords => "[Manage passwords]".to_owned(),
+            _ if self.label.is_empty() => self.value.clone(),
+            _ => format!("{} ({})", self.value, self.label),
+        }
+    }
+}
+
+/// Rows for `query`: saved credentials on login fields, else autocomplete
+/// entries (minus datalist values) then the datalist, as Chrome's
+/// `AutofillExternalDelegate`. Empty: show nothing.
+pub fn build_rows(
+    query: &AutofillQuery,
+    entries: &AutocompleteStore,
+    passwords: &PasswordStore,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if matches!(query.login, Some(LoginRole::Username | LoginRole::Password)) {
+        let typed = lower(&query.value);
+        let filter = query.login == Some(LoginRole::Username) && query.trigger == Trigger::Typing;
+        rows.extend(
+            passwords
+                .for_origin(&query.origin)
+                .into_iter()
+                .filter(|c| !filter || lower(&c.username).starts_with(&typed))
+                .map(|c| Row {
+                    value: c.username,
+                    label: DOTS.to_owned(),
+                    kind: RowKind::Credential {
+                        password: c.password,
+                    },
+                }),
+        );
+        if !rows.is_empty() {
+            rows.push(Row {
+                value: "Manage passwords".to_owned(),
+                label: String::new(),
+                kind: RowKind::ManagePasswords,
+            });
+            return rows;
+        }
+    }
+    if query.entries {
+        rows.extend(
+            entries
+                .suggestions(&query.name, &query.value, MAX_ENTRY_ROWS)
+                .into_iter()
+                .filter(|v| !query.datalist.iter().any(|o| o.value == *v))
+                .map(|value| Row {
+                    value,
+                    label: String::new(),
+                    kind: RowKind::Entry,
+                }),
+        );
+    }
+    rows.extend(
+        query
+            .datalist
+            .iter()
+            .map(|DatalistOption { value, label }| Row {
+                value: value.clone(),
+                label: label.clone(),
+                kind: RowKind::Datalist,
+            }),
+    );
+    // The only suggestion being what is typed shows nothing (Chrome).
+    if rows.len() == 1 && rows[0].value == query.value {
+        rows.clear();
+    }
+    rows
+}
+
+/// What a key or click asks of the shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestInput {
+    /// Not the list's key: the page gets it.
+    Pass,
+    /// Highlight or scroll changed: redraw.
+    Changed,
+    /// Fill row `i` (`pass`: the key still goes to the page — Tab).
+    Accept { row: usize, pass: bool },
+    /// Close the list (`pass`: the key still goes to the page).
+    Hide { pass: bool },
+    /// Shift+Delete: forget entry row `i`.
+    Delete(usize),
+}
+
+/// The open suggestion list of one tab.
+#[derive(Clone, Debug)]
+pub struct Suggestions {
+    pub tab: TabId,
+    pub token: u64,
+    /// The field's border box, document px.
+    pub anchor: Rect,
+    pub name: String,
+    pub origin: String,
+    pub rows: Vec<Row>,
+    highlighted: Option<usize>,
+    /// First visible row.
+    top: usize,
+}
+
+/// Where the list is drawn (window CSS px): its rect, each visible row's
+/// rect and the separators.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuggestGeometry {
+    pub rect: Rect,
+    pub rows: Vec<(usize, Rect)>,
+    pub separators: Vec<Rect>,
+    pub scrollbar: bool,
+}
+
+impl Suggestions {
+    pub fn new(tab: TabId, query: &AutofillQuery, rows: Vec<Row>) -> Suggestions {
+        Suggestions {
+            tab,
+            token: query.token,
+            anchor: query.anchor,
+            name: query.name.clone(),
+            origin: query.origin.clone(),
+            rows,
+            highlighted: None,
+            top: 0,
+        }
+    }
+
+    /// New rows for the same field: the highlight stays on the same value.
+    pub fn update(&mut self, query: &AutofillQuery, rows: Vec<Row>) {
+        let keep = self
+            .highlighted
+            .and_then(|h| self.rows.get(h))
+            .and_then(|r| rows.iter().position(|n| n == r));
+        self.anchor = query.anchor;
+        self.rows = rows;
+        self.highlighted = keep;
+        self.top = self.top.min(self.rows.len().saturating_sub(1));
+    }
+
+    pub fn highlighted(&self) -> Option<usize> {
+        self.highlighted
+    }
+
+    /// A separator goes above row `i` (between entries/credentials and the
+    /// datalist or the footer).
+    pub fn separator_before(&self, i: usize) -> bool {
+        i > 0
+            && match (&self.rows[i - 1].kind, &self.rows[i].kind) {
+                (RowKind::Entry, RowKind::Datalist) => true,
+                (_, RowKind::ManagePasswords) => true,
+                _ => false,
+            }
+    }
+
+    /// Placement under `anchor` (window px; above when there is no room
+    /// below) inside `window`, at least as wide as the field and its widest
+    /// row (`content_w`).
+    pub fn place(&mut self, anchor: Rect, window: Rect, content_w: f32) -> SuggestGeometry {
+        let width = (content_w + 2.0 * ROW_PAD)
+            .max(anchor.width)
+            .max(160.0)
+            .min(window.width - 8.0)
+            .max(0.0);
+        let below = window.max_y() - anchor.max_y() - 4.0;
+        let above = anchor.y - window.y - 4.0;
+        let full: f32 = (0..self.rows.len())
+            .map(|i| self.rows[i].height() + self.sep_h(i))
+            .sum::<f32>()
+            + 2.0 * 4.0;
+        let room = if full <= below || below >= above {
+            below
+        } else {
+            above
+        };
+        let max_h = room.min(MAX_H).max(ROW_H + 8.0);
+        // Rows from `top` that fit; the highlight stays visible.
+        if let Some(h) = self.highlighted {
+            if h < self.top {
+                self.top = h;
+            }
+            while self.top < h && self.height_from(self.top, h + 1) > max_h {
+                self.top += 1;
+            }
+        }
+        let mut rows = Vec::new();
+        let mut separators = Vec::new();
+        let mut y = 4.0;
+        let mut i = self.top;
+        while i < self.rows.len() {
+            let sep = if i > self.top { self.sep_h(i) } else { 0.0 };
+            let h = self.rows[i].height();
+            if y + sep + h + 4.0 > max_h && !rows.is_empty() {
+                break;
+            }
+            if sep > 0.0 {
+                separators.push(Rect::new(0.0, y, width, sep));
+            }
+            y += sep;
+            rows.push((i, Rect::new(0.0, y, width, h)));
+            y += h;
+            i += 1;
+        }
+        // Pull the list back if the last rows would leave space at the end.
+        while self.top > 0 && i == self.rows.len() && {
+            let extra = self.sep_h(self.top) + self.rows[self.top - 1].height();
+            y + extra + 4.0 <= max_h
+        } {
+            self.top -= 1;
+            return self.place(anchor, window, content_w);
+        }
+        let height = y + 4.0;
+        let scrollbar = self.top > 0 || i < self.rows.len();
+        let x = anchor.x.min(window.max_x() - width - 4.0).max(window.x);
+        let top_y = if room == below || full <= below {
+            anchor.max_y()
+        } else {
+            anchor.y - height
+        };
+        let origin = Point::new(x, top_y);
+        let shift = |r: Rect| Rect::new(r.x + origin.x, r.y + origin.y, r.width, r.height);
+        SuggestGeometry {
+            rect: Rect::new(x, top_y, width, height),
+            rows: rows.into_iter().map(|(i, r)| (i, shift(r))).collect(),
+            separators: separators.into_iter().map(shift).collect(),
+            scrollbar,
+        }
+    }
+
+    fn sep_h(&self, i: usize) -> f32 {
+        if self.separator_before(i) {
+            SEPARATOR_H
+        } else {
+            0.0
+        }
+    }
+
+    fn height_from(&self, from: usize, to: usize) -> f32 {
+        (from..to)
+            .map(|i| self.rows[i].height() + if i > from { self.sep_h(i) } else { 0.0 })
+            .sum::<f32>()
+            + 8.0
+    }
+
+    /// The row under `p`.
+    pub fn row_at(g: &SuggestGeometry, p: Point) -> Option<usize> {
+        g.rows.iter().find(|(_, r)| r.contains(p)).map(|&(i, _)| i)
+    }
+
+    /// The pointer is over `row` (`None`: off the rows).
+    pub fn hover(&mut self, row: Option<usize>) -> bool {
+        if row.is_some() && row != self.highlighted {
+            self.highlighted = row;
+            return true;
+        }
+        false
+    }
+
+    /// Scroll by `rows` rows (wheel).
+    pub fn scroll(&mut self, rows: isize) -> bool {
+        let max = self.rows.len().saturating_sub(1) as isize;
+        let top = (self.top as isize + rows).clamp(0, max) as usize;
+        let changed = top != self.top;
+        self.top = top;
+        changed
+    }
+
+    /// A key while the list is shown (Chrome's
+    /// `AutofillPopupController::HandleKeyPressEvent`).
+    pub fn key(&mut self, key: &Key, m: Modifiers) -> SuggestInput {
+        let n = self.rows.len();
+        if n == 0 || m.ctrl || m.alt || m.meta {
+            return SuggestInput::Pass;
+        }
+        match key {
+            Key::Named(NamedKey::ArrowDown) => {
+                self.highlighted = Some(self.highlighted.map_or(0, |h| (h + 1) % n));
+                SuggestInput::Changed
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.highlighted = Some(self.highlighted.map_or(n - 1, |h| (h + n - 1) % n));
+                SuggestInput::Changed
+            }
+            Key::Named(NamedKey::PageDown) => {
+                self.highlighted = Some(n - 1);
+                SuggestInput::Changed
+            }
+            Key::Named(NamedKey::PageUp) => {
+                self.highlighted = Some(0);
+                SuggestInput::Changed
+            }
+            Key::Named(NamedKey::Escape) => SuggestInput::Hide { pass: false },
+            Key::Named(NamedKey::Enter) => match self.highlighted {
+                Some(row) => SuggestInput::Accept { row, pass: false },
+                None => SuggestInput::Hide { pass: true },
+            },
+            Key::Named(NamedKey::Tab) => match self.highlighted {
+                Some(row) => SuggestInput::Accept { row, pass: true },
+                None => SuggestInput::Hide { pass: true },
+            },
+            Key::Named(NamedKey::Delete) if m.shift => match self.highlighted {
+                Some(row) if self.rows[row].kind == RowKind::Entry => SuggestInput::Delete(row),
+                _ => SuggestInput::Pass,
+            },
+            _ => SuggestInput::Pass,
+        }
+    }
+
+    /// Drop row `i` (a deleted entry); `false` when no row is left.
+    pub fn remove_row(&mut self, i: usize) -> bool {
+        if i < self.rows.len() {
+            self.rows.remove(i);
+        }
+        self.highlighted = match self.highlighted {
+            Some(h) if h >= self.rows.len() => self.rows.len().checked_sub(1),
+            h => h,
+        };
+        !self.rows.is_empty()
+    }
+
+    /// `lumen-suggestions: a|b (label)|…` for automation.
+    pub fn marker(&self) -> String {
+        let rows: Vec<String> = self.rows.iter().map(Row::marker).collect();
+        format!("lumen-suggestions: {}", rows.join("|"))
+    }
+}
+
+// --- the save bubble ---------------------------------------------------------------------
+
+/// A "Save password?" / "Update password?" offer of one tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveBubble {
+    pub tab: TabId,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    pub update: bool,
+    /// Shown open (else only the omnibox key icon is left).
+    pub open: bool,
+}
+
+/// A credential submitted by a tab, waiting for its navigation.
+#[derive(Debug)]
+struct PendingSave {
+    tab: TabId,
+    origin: String,
+    username: String,
+    password: String,
+    update: bool,
+    /// The navigation committed; the offer shows when its load finishes.
+    committed: bool,
+}
+
+/// Chrome's provisional save: a submitted credential the store does not
+/// hold yet is offered once that tab's navigation commits and finishes
+/// loading; a login form of the same origin reported before the load ends
+/// means the sign-in failed (no offer); a failed load drops it.
+#[derive(Debug, Default)]
+pub struct SaveFlow {
+    pending: Vec<PendingSave>,
+}
+
+impl SaveFlow {
+    /// A form with a credential was submitted (`offer` from
+    /// [`PasswordStore::offer`]).
+    pub fn submitted(
+        &mut self,
+        tab: TabId,
+        origin: &str,
+        credential: &lumen_common::autofill::SubmittedCredential,
+        offer: SaveOffer,
+    ) {
+        self.pending.retain(|p| p.tab != tab);
+        if offer == SaveOffer::Nothing {
+            return;
+        }
+        self.pending.push(PendingSave {
+            tab,
+            origin: origin.to_owned(),
+            username: credential.username.clone(),
+            password: credential.password.clone(),
+            update: offer == SaveOffer::Update,
+            committed: false,
+        });
+    }
+
+    /// Whether `tab` has an offer in flight.
+    pub fn has(&self, tab: TabId) -> bool {
+        self.pending.iter().any(|p| p.tab == tab)
+    }
+
+    pub fn committed(&mut self, tab: TabId) {
+        for p in self.pending.iter_mut().filter(|p| p.tab == tab) {
+            p.committed = true;
+        }
+    }
+
+    /// The new document of `tab` has a login form on `origin`.
+    pub fn login_form(&mut self, tab: TabId, origin: &str) {
+        self.pending
+            .retain(|p| !(p.tab == tab && p.committed && p.origin == origin));
+    }
+
+    pub fn failed(&mut self, tab: TabId) {
+        self.pending.retain(|p| p.tab != tab);
+    }
+
+    /// `tab` finished loading: the bubble to show, if any.
+    pub fn load_finished(&mut self, tab: TabId) -> Option<SaveBubble> {
+        let i = self
+            .pending
+            .iter()
+            .position(|p| p.tab == tab && p.committed)?;
+        let p = self.pending.remove(i);
+        Some(SaveBubble {
+            tab,
+            origin: p.origin,
+            username: p.username,
+            password: p.password,
+            update: p.update,
+            open: true,
+        })
+    }
+}
+
+/// An answer to the bubble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BubbleAnswer {
+    /// Save / Update.
+    Save,
+    /// Never (save offers only) / "Not now" (update offers).
+    Never,
+    /// ✕ or a click elsewhere: collapse to the key icon.
+    Dismiss,
+}
+
+impl SaveBubble {
+    pub fn title(&self) -> &'static str {
+        if self.update {
+            "Update password?"
+        } else {
+            "Save password?"
+        }
+    }
+
+    /// Button labels: (primary, secondary).
+    pub fn buttons(&self) -> (&'static str, &'static str) {
+        if self.update {
+            ("Update", "Not now")
+        } else {
+            ("Save", "Never")
+        }
+    }
+
+    /// `lumen-password-bubble: save|update <origin> <username>`.
+    pub fn marker(&self) -> String {
+        format!(
+            "lumen-password-bubble: {} {} {}",
+            if self.update { "update" } else { "save" },
+            self.origin,
+            self.username
+        )
+    }
+}
+
+/// Parts of the open bubble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BubbleHit {
+    Close,
+    Primary,
+    Secondary,
+    Body,
+}
+
+/// The bubble's layout (window CSS px) under the key icon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BubbleLayout {
+    pub rect: Rect,
+    pub title: Rect,
+    pub close: Rect,
+    /// Username / password rows: label column and value column.
+    pub user_label: Rect,
+    pub user_value: Rect,
+    pub pass_label: Rect,
+    pub pass_value: Rect,
+    pub primary: Rect,
+    pub secondary: Rect,
+}
+
+/// Bubble width.
+pub const BUBBLE_W: f32 = 320.0;
+
+impl BubbleLayout {
+    /// Under `icon` (the omnibox key icon), right-aligned with it, inside a
+    /// window `width` wide; `primary_w`/`secondary_w` are the button label
+    /// widths.
+    pub fn new(icon: Rect, width: f32, primary_w: f32, secondary_w: f32) -> BubbleLayout {
+        let w = BUBBLE_W;
+        let x = (icon.max_x() + 8.0 - w).min(width - w - 8.0).max(0.0);
+        let rect = Rect::new(x, icon.max_y() + 8.0, w, 168.0);
+        let pad = 16.0;
+        let label_w = 80.0;
+        let row = |y: f32| {
+            (
+                Rect::new(rect.x + pad, rect.y + y, label_w, 28.0),
+                Rect::new(
+                    rect.x + pad + label_w,
+                    rect.y + y,
+                    w - 2.0 * pad - label_w,
+                    28.0,
+                ),
+            )
+        };
+        let (user_label, user_value) = row(52.0);
+        let (pass_label, pass_value) = row(84.0);
+        let bw = |t: f32| (t + 32.0).max(72.0);
+        let primary = Rect::new(
+            rect.max_x() - pad - bw(primary_w),
+            rect.y + 124.0,
+            bw(primary_w),
+            32.0,
+        );
+        let secondary = Rect::new(
+            primary.x - 8.0 - bw(secondary_w),
+            primary.y,
+            bw(secondary_w),
+            32.0,
+        );
+        BubbleLayout {
+            rect,
+            title: Rect::new(rect.x + pad, rect.y + 12.0, w - 2.0 * pad - 32.0, 28.0),
+            close: Rect::new(rect.max_x() - 40.0, rect.y + 12.0, 28.0, 28.0),
+            user_label,
+            user_value,
+            pass_label,
+            pass_value,
+            primary,
+            secondary,
+        }
+    }
+
+    pub fn hit(&self, p: Point) -> Option<BubbleHit> {
+        if !self.rect.contains(p) {
+            return None;
+        }
+        Some(if self.close.contains(p) {
+            BubbleHit::Close
+        } else if self.primary.contains(p) {
+            BubbleHit::Primary
+        } else if self.secondary.contains(p) {
+            BubbleHit::Secondary
+        } else {
+            BubbleHit::Body
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-autofill-{name}-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn query(name: &str, value: &str) -> AutofillQuery {
+        AutofillQuery {
+            token: 1,
+            anchor: Rect::new(10.0, 10.0, 200.0, 24.0),
+            origin: "https://example.com".into(),
+            name: name.into(),
+            value: value.into(),
+            entries: true,
+            datalist: Vec::new(),
+            login: None,
+            trigger: Trigger::Click,
+        }
+    }
+
+    #[test]
+    fn entries_persist_rank_and_filter_by_prefix() {
+        let dir = temp("entries");
+        let path = dir.join("autocomplete.tsv");
+        let store = AutocompleteStore::load(Some(path.clone()));
+        let t = now_secs();
+        store.record(&[("city".into(), "Paris".into())], t - 30);
+        store.record(&[("city".into(), "Prague".into())], t - 20);
+        store.record(&[("city".into(), "Paris".into())], t - 10);
+        store.record(&[("q".into(), "tab\there\nnewline".into())], t);
+        let store = AutocompleteStore::load(Some(path));
+        assert_eq!(
+            store.suggestions("city", "p", 6),
+            ["Paris", "Prague"],
+            "most used first"
+        );
+        assert_eq!(store.suggestions("city", "PR", 6), ["Prague"]);
+        assert_eq!(store.suggestions("q", "", 6), ["tab\there\nnewline"]);
+        assert!(
+            store.suggestions("other", "", 6).is_empty(),
+            "keyed by name"
+        );
+        assert!(store.remove("city", "Paris"));
+        assert_eq!(store.suggestions("city", "", 6), ["Prague"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn entry_store_is_bounded_and_expires() {
+        let store = AutocompleteStore::in_memory();
+        let pairs: Vec<(String, String)> = (0..MAX_ENTRIES + 10)
+            .map(|i| ("n".to_owned(), format!("v{i}")))
+            .collect();
+        for (i, p) in pairs.iter().enumerate() {
+            store.record(std::slice::from_ref(p), i as u64 + 1);
+        }
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert!(
+            store.suggestions("n", "v0", 100).iter().all(|v| v != "v0"),
+            "oldest dropped"
+        );
+        let dir = temp("expiry");
+        let path = dir.join("autocomplete.tsv");
+        let old = now_secs() - RETENTION_SECS - 10;
+        std::fs::write(
+            &path,
+            format!("a\told\t1\t{old}\na\tnew\t1\t{}\nbroken\n", now_secs()),
+        )
+        .unwrap();
+        let store = AutocompleteStore::load(Some(path));
+        assert_eq!(store.suggestions("a", "", 6), ["new"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incognito_entries_never_touch_disk() {
+        let dir = temp("incognito");
+        let store = AutocompleteStore::in_memory();
+        assert!(!store.persistent());
+        store.record(&[("q".into(), "secret".into())], 1);
+        assert_eq!(store.suggestions("q", "", 6), ["secret"]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_round_trip_and_encrypted_file() {
+        let blob = crate::sys::protect_data(b"hunter2").expect("protect");
+        assert!(!blob.windows(7).any(|w| w == b"hunter2"));
+        assert_eq!(
+            crate::sys::unprotect_data(&blob).as_deref(),
+            Some(&b"hunter2"[..])
+        );
+        assert_eq!(crate::sys::unprotect_data(b"garbage"), None);
+
+        let dir = temp("passwords");
+        let path = dir.join("passwords.tsv");
+        let store = PasswordStore::load(Some(path.clone()));
+        assert_eq!(
+            store.offer("https://a.test", "alice", "pw1"),
+            SaveOffer::Save
+        );
+        store.save("https://a.test", "alice", "pw1", 10);
+        store.add_never("https://b.test");
+        assert_eq!(
+            store.offer("https://a.test", "alice", "pw1"),
+            SaveOffer::Nothing
+        );
+        assert_eq!(
+            store.offer("https://a.test", "alice", "pw2"),
+            SaveOffer::Update
+        );
+        assert_eq!(store.offer("https://b.test", "x", "y"), SaveOffer::Nothing);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("pw1"), "the password is encrypted: {text}");
+        let store = PasswordStore::load(Some(path));
+        let creds = store.for_origin("https://a.test");
+        assert_eq!(creds.len(), 1);
+        assert_eq!(
+            (creds[0].username.as_str(), creds[0].password.as_str()),
+            ("alice", "pw1")
+        );
+        assert!(store.is_never("https://b.test"));
+        assert!(store.remove("https://a.test", "alice"));
+        assert!(store.for_origin("https://a.test").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rows_merge_entries_datalist_and_credentials() {
+        let entries = AutocompleteStore::in_memory();
+        entries.record(
+            &[("b".into(), "Chrome".into()), ("b".into(), "Lynx".into())],
+            1,
+        );
+        let passwords = PasswordStore::in_memory();
+        let mut q = query("b", "");
+        q.datalist = vec![
+            DatalistOption {
+                value: "Chrome".into(),
+                label: String::new(),
+            },
+            DatalistOption {
+                value: "Edge".into(),
+                label: "Microsoft Edge".into(),
+            },
+        ];
+        let rows = build_rows(&q, &entries, &passwords);
+        let v: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(
+            v,
+            ["Lynx", "Chrome", "Edge"],
+            "entries minus datalist values first"
+        );
+        let s = Suggestions::new(TabId(1), &q, rows);
+        assert!(s.separator_before(1) && !s.separator_before(2));
+        assert_eq!(
+            s.marker(),
+            "lumen-suggestions: Lynx|Chrome|Edge (Microsoft Edge)"
+        );
+
+        // Only suggestion equal to the typed text: nothing.
+        let q = query("b", "Lynx");
+        let only = build_rows(&q, &entries, &passwords);
+        assert!(only.is_empty());
+
+        passwords.save("https://example.com", "alice", "pw", 1);
+        passwords.save("https://example.com", "bob", "pw2", 2);
+        let mut q = query("user", "a");
+        q.login = Some(LoginRole::Username);
+        let rows = build_rows(&q, &entries, &passwords);
+        let v: Vec<String> = rows.iter().map(Row::marker).collect();
+        assert_eq!(
+            v,
+            ["bob (password)", "alice (password)", "[Manage passwords]"]
+        );
+        q.trigger = Trigger::Typing;
+        let rows = build_rows(&q, &entries, &passwords);
+        assert_eq!(rows.len(), 2, "typing filters by username prefix");
+    }
+
+    #[test]
+    fn save_offer_waits_for_a_successful_navigation() {
+        use lumen_common::autofill::SubmittedCredential;
+        let cred = SubmittedCredential {
+            username: "alice".into(),
+            password: "pw".into(),
+            new_password: false,
+        };
+        let (a, b) = (TabId(1), TabId(2));
+        let o = "https://a.test";
+        let mut flow = SaveFlow::default();
+        // Success: submit → commit → load finished shows the bubble once.
+        flow.submitted(a, o, &cred, SaveOffer::Save);
+        assert_eq!(flow.load_finished(a), None, "not before the commit");
+        flow.committed(a);
+        flow.login_form(a, "https://other.test");
+        let bubble = flow.load_finished(a).expect("offer");
+        assert!(bubble.open && !bubble.update);
+        assert_eq!(bubble.title(), "Save password?");
+        assert_eq!(bubble.buttons(), ("Save", "Never"));
+        assert_eq!(
+            bubble.marker(),
+            "lumen-password-bubble: save https://a.test alice"
+        );
+        assert!(!bubble.marker().contains("pw"), "no password in markers");
+        assert_eq!(flow.load_finished(a), None);
+        // The login form comes back: the sign-in failed.
+        flow.submitted(a, o, &cred, SaveOffer::Update);
+        flow.committed(a);
+        flow.login_form(a, o);
+        assert_eq!(flow.load_finished(a), None);
+        // A failed load or an already saved credential: nothing.
+        flow.submitted(b, o, &cred, SaveOffer::Save);
+        flow.failed(b);
+        flow.committed(b);
+        assert_eq!(flow.load_finished(b), None);
+        flow.submitted(b, o, &cred, SaveOffer::Nothing);
+        assert!(!flow.has(b));
+        // Update offers say so.
+        flow.submitted(b, o, &cred, SaveOffer::Update);
+        flow.committed(b);
+        let bubble = flow.load_finished(b).unwrap();
+        assert_eq!(
+            (bubble.title(), bubble.buttons()),
+            ("Update password?", ("Update", "Not now"))
+        );
+    }
+
+    #[test]
+    fn keys_move_wrap_accept_and_delete() {
+        let q = query("b", "");
+        let rows = vec![
+            Row {
+                value: "a".into(),
+                label: String::new(),
+                kind: RowKind::Entry,
+            },
+            Row {
+                value: "b".into(),
+                label: String::new(),
+                kind: RowKind::Datalist,
+            },
+        ];
+        let mut s = Suggestions::new(TabId(1), &q, rows);
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Enter), none),
+            SuggestInput::Hide { pass: true }
+        );
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::ArrowDown), none),
+            SuggestInput::Changed
+        );
+        assert_eq!(s.highlighted(), Some(0));
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Delete), shift),
+            SuggestInput::Delete(0)
+        );
+        s.key(&Key::Named(NamedKey::ArrowDown), none);
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Delete), shift),
+            SuggestInput::Pass,
+            "datalist rows stay"
+        );
+        s.key(&Key::Named(NamedKey::ArrowDown), none);
+        assert_eq!(s.highlighted(), Some(0), "wraps");
+        s.key(&Key::Named(NamedKey::ArrowUp), none);
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Enter), none),
+            SuggestInput::Accept {
+                row: 1,
+                pass: false
+            }
+        );
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Tab), none),
+            SuggestInput::Accept { row: 1, pass: true }
+        );
+        assert_eq!(s.key(&Key::Character('x'), none), SuggestInput::Pass);
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Escape), none),
+            SuggestInput::Hide { pass: false }
+        );
+        assert!(s.remove_row(1));
+        assert_eq!(s.highlighted(), Some(0));
+    }
+
+    #[test]
+    fn list_opens_below_or_above_and_scrolls() {
+        let q = query("b", "");
+        let rows: Vec<Row> = (0..30)
+            .map(|i| Row {
+                value: format!("v{i}"),
+                label: String::new(),
+                kind: RowKind::Datalist,
+            })
+            .collect();
+        let mut s = Suggestions::new(TabId(1), &q, rows);
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let g = s.place(Rect::new(10.0, 100.0, 200.0, 24.0), window, 50.0);
+        assert_eq!(g.rect.y, 124.0, "below the field");
+        assert!(g.rect.height <= 320.0 && g.scrollbar);
+        assert_eq!(g.rect.width, 200.0, "field width");
+        let g = s.place(Rect::new(10.0, 560.0, 200.0, 24.0), window, 50.0);
+        assert!(g.rect.max_y() <= 560.0 + 0.01, "above when no room below");
+        for _ in 0..12 {
+            s.key(&Key::Named(NamedKey::ArrowDown), Modifiers::default());
+        }
+        let g = s.place(Rect::new(10.0, 100.0, 200.0, 24.0), window, 50.0);
+        assert!(
+            g.rows.iter().any(|&(i, _)| i == 11),
+            "highlight kept visible"
+        );
+        let p = g.rows[0].1.origin();
+        assert_eq!(
+            Suggestions::row_at(&g, Point::new(p.x + 5.0, p.y + 5.0)),
+            Some(g.rows[0].0)
+        );
+    }
+}

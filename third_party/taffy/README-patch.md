@@ -1,0 +1,38 @@
+# taffy 0.16.0, patched for Lumen
+
+Vendored from crates.io (`[patch.crates-io]` in the workspace `Cargo.toml`).
+All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
+`src/compute/block.rs` and `src/compute/float.rs`, marked `Lumen patch`.
+
+- `determine_container_main_size`: the definite available space handed to
+  it is the content-box space, while the line lengths it compares against
+  are outer sizes. A multi-line (wrapping) container with an automatic main
+  size now fills the available space plus its own padding and border
+  (before, a wrapping row with `max-width` and padding came out one padding
+  width too narrow: npmjs.com's package header). The `flexbox_balance`
+  branch adds the inset the same way.
+- Column containers measure an item whose cross size (width) is auto and
+  not stretched at its fit-content width first, and pass that width as a
+  known size when measuring the item's height: for its flex base size and
+  automatic minimum size (`determine_flex_base_size`) and for the
+  container's own intrinsic size (`determine_container_main_size`). The
+  item's contents then resolve percentage widths as they will in the final
+  layout (npmjs.com's wrapping header put its 2/3 and 1/3 columns on
+  separate lines while being measured and came out ~600 px too tall).
+- `compute_in_flow_root_layout`: the root box is block-level whatever its
+  inner display, so a flex or grid root with an automatic width fills the
+  initial containing block like a block root (a column flex `<html>` was as
+  wide as its widest unbreakable line, and so was its stretched `<body>`:
+  learn.microsoft.com was 2832 px wide).
+- `src/compute/block.rs` (float layout): forced clearance (a relevant
+  float adjoining the margin strut the item's top margin would collapse
+  into) is decided before the item's own layout merges its top-adjoining
+  floats into that strut. A `clear: both` block whose first child is a
+  float was cleared to the floats above it even when an earlier sibling
+  had already moved past them, so it overlapped that sibling (python.org's
+  slideshow covered its main navigation).
+- `src/compute/float.rs` `find_content_slot`: asked for a slot after the
+  last float segment, it returned the requested `min_y` instead of the
+  bottom of that segment, so a line too wide for the space beside the
+  lowest float stayed beside it at full width, overlapping the float
+  (Netflix's OneTrust banner buttons covered its text).

@@ -13,6 +13,7 @@ members = [
     "crates/css",
     "crates/text",
     "crates/layout",
+    "crates/media",
     "crates/paint",
     "crates/page",
     "crates/import",
@@ -35,6 +36,7 @@ lumen-html = { path = "crates/html" }
 lumen-css = { path = "crates/css" }
 lumen-text = { path = "crates/text" }
 lumen-layout = { path = "crates/layout" }
+lumen-media = { path = "crates/media" }
 lumen-paint = { path = "crates/paint" }
 lumen-page = { path = "crates/page" }
 lumen-script = { path = "crates/script" }
@@ -46,7 +48,16 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzi
 html5ever = "0.40.1"
 encoding_rs = "0.8.44"
 cssparser = "0.38.0"
-cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+# Text stack of lumen-text, pinned to the versions usvg 0.50 links for SVG
+# `<text>` so the binary has one copy of each (2026-12-17: replaced
+# cosmic-text 0.19 + swash, which linked two more read-fonts/skrifa and a
+# second harfrust/fontdb). No fontdb/skrifa defaults: no fontconfig, no
+# autohinter shaping. memmap2 maps system font files (already in the lock
+# file through fontdb).
+fontdb = { version = "0.24.0", default-features = false, features = ["std", "fs", "memmap"] }
+harfrust = "0.15.0"
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
+memmap2 = "0.9.12"
 unicode-linebreak = "0.1.5"
 taffy = "0.16.0"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
@@ -61,18 +72,163 @@ softbuffer = "0.4.8"
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "classes", "properties", "loader", "macro"] }
 # Phase 2: UAX #9 bidi (layout).
 unicode-bidi = "0.3.18"
+# SVG images (`<img>`, `background-image`, `mask-image`; lumen-paint). No
+# default features: no svgz; renders paths onto our tiny-skia 0.12. `<text>`
+# shares lumen-text's font stack versions and its font database
+# (`lumen_text::system_fonts`), so there is one system-font scan.
+resvg = { version = "0.50.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+# CSS `clip-path: path()` data (lumen-css); already linked by usvg.
+svgtypes = "0.16.2"
+# Phase 3 (PLAN.md §9): grapheme/word boundaries for caret movement, deletion
+# and double-click selection in text controls (lumen-page).
+unicode-segmentation = "1.13.3"
+# Site compat 2026-12-09 (PLAN.md §2): WOFF/WOFF2 web-font decoding in
+# lumen-text. No default features: WOFF2's brotli goes through the
+# `brotli-decompressor` 5 that ureq already links (wuff's own default would
+# pull a second major version); WOFF1's zlib through flate2 (already linked).
+wuff = { version = "0.2.10", default-features = false, features = ["z"] }
+brotli-decompressor = "5.0.3"
+# TLS/HTTP fingerprint parity (session 10): zstd content coding in lumen-net
+# (Chrome's `Accept-Encoding: gzip, deflate, br, zstd`). Pure-Rust decoder,
+# MIT, no dependencies without its default `hash` feature.
+ruzstd = { version = "0.7.3", default-features = false, features = ["std"] }
+# Web-platform wave 2026-12-11: CompressionStream/DecompressionStream
+# (gzip, deflate, deflate-raw) in lumen-script. Already linked through
+# ureq/wuff, so +0 new crates.
+flate2 = "1.1.11"
+# Web-platform wave 2026-12-11: WebAssembly (`WebAssembly` namespace, wasm 3.0
+# MVP+reference types+bulk memory) in lumen-script. Interpreter, no JIT/codegen;
+# no default features: no `wat` (JS only accepts bytes; tests add it as a
+# dev-dependency) and no `memory64`.
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "simd"] }
+# Web-platform wave 2026-12-11: WebSocket handshake and framing (RFC 6455) in
+# lumen-net. TLS through the rustls 0.23 already linked by ureq (webpki roots,
+# ring provider); no native-tls, no second rustls major.
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# Phase 4 (PLAN.md §10.6): safe `&mut [u32]` ↔ `&mut [u8]` casts so lumen-paint
+# can rasterize straight into the window buffer (no window-sized scratch
+# pixmap, −7.4 MB at 1080p). Already in the lock file through softbuffer/winit.
+bytemuck = "1.25.2"
+# Phase 4 (PLAN.md §10): Win32 for the shell only — frameless-window
+# non-client hit testing (Snap Layouts need WM_NCHITTEST → HTMAXBUTTON),
+# DWM corner/shadow attributes, process memory for about:settings. Already
+# in the lock file through softbuffer; used solely by `lumen-shell`'s
+# `sys` module (the shell's one `unsafe` island, §10.2).
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_System_Memory",
+    "Win32_Security_Cryptography",
+    # Printing (lumen-shell `sys::print_dialog`, `sys::PrinterJob`):
+    # PrintDlgEx and the GDI print job (StartDoc/StartPage/EndDoc).
+    "Win32_Storage_Xps",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Phase 5 (media, PLAN.md): Media Foundation H.264/AAC decode + WASAPI audio
+# and the COM/threading plumbing for them, used by `lumen-media`'s `sys`
+# module (the second `unsafe` island) and `lumen-shell`'s `sys` (the file
+# chooser). No extra native build: the generated bindings link the system
+# DLLs directly.
+windows = { version = "0.101.0", default-features = false, features = [
+    "std",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    # File chooser (lumen-shell `sys::pick_files`): IFileOpenDialog.
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    # Built-in PDF viewer (lumen-media `sys::pdf`): Windows.Data.Pdf over
+    # in-memory WinRT streams.
+    "Data_Pdf",
+    "Foundation",
+    "Storage_Streams",
+    # Site permissions (lumen-shell `permissions.rs`): toast notifications,
+    # Geolocator positions and capture/output device enumeration (WinRT).
+    "Foundation_Collections",
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Devices_Geolocation",
+    "Devices_Enumeration",
+] }
+# Web Audio 2026-12-17: Ogg/WebM Vorbis for `decodeAudioData` in lumen-media
+# (Media Foundation has no Vorbis decoder). Pure Rust, no unsafe; no default
+# features: our own Ogg page reader feeds it packets, so the `ogg` crate is not
+# linked (adds only `tinyvec`, already in the lock file, and `byteorder`).
+lewton = { version = "0.10.2", default-features = false }
+
+# Site compat 2026-12-11: QuickJS-NG 0.18 async module evaluation bug fix
+# (async cycle root evaluated before its promise is created left every later
+# `import()` of the cycle pending). See third_party/rquickjs-sys/README-patch.md.
+[patch.crates-io]
+rquickjs-sys = { path = "third_party/rquickjs-sys" }
+# Chrome-shaped ClientHello (GREASE, fixed extension order, Chrome cipher /
+# group / signature order) for HTTP/3 and TCP TLS; see
+# third_party/rustls/README-patch.md.
+rustls = { path = "third_party/rustls" }
+taffy = { path = "third_party/taffy" }
 
 [profile.dev]
 # Keep our own crates fast to compile but make heavy deps (text shaping,
 # rasterization, decompression) usable in tests.
 opt-level = 0
+# Full DWARF is embedded in every windows-gnu executable: each integration
+# test binary statically links the whole engine and weighed ~600 MB, and
+# target/debug grew past 100 GB. Line tables keep file:line in panics.
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+# Dependencies keep their symbols (function names in backtraces), no DWARF.
+debug = false
 
 [profile.release]
 # panic stays "unwind": a panicking tab thread must not take the browser down.
-lto = "thin"
+# Fat: −1.37 MB against "thin" (20.59 → 19.22 MB), same JS/layout speed;
+# a release relink takes longer.
+lto = "fat"
 codegen-units = 1
 debug = false
-strip = "debuginfo"
+# Symbols too (−4.2 MB on disk, same RAM); panic backtraces lose function names.
+strip = "symbols"
+
+# Cold code (run once per page, connection or session) optimized for size:
+# SVG/XML parsing, TLS handshakes and HTTP plumbing, wasm validation, window
+# setup, settings/import parsing, Ogg decoding, IDNA/ICU tables.
+[profile.release.package]
+wasmparser.opt-level = "s"
+usvg.opt-level = "s"
+roxmltree.opt-level = "s"
+svgtypes.opt-level = "s"
+simplecss.opt-level = "s"
+rustls.opt-level = "s"
+rustls-webpki.opt-level = "s"
+ureq.opt-level = "s"
+ureq-proto.opt-level = "s"
+tungstenite.opt-level = "s"
+cookie_store.opt-level = "s"
+time.opt-level = "s"
+winit.opt-level = "s"
+toml_edit.opt-level = "s"
+winnow.opt-level = "s"
+lumen-import.opt-level = "s"
+lewton.opt-level = "s"
+idna.opt-level = "s"
+icu_normalizer.opt-level = "s"
+icu_properties.opt-level = "s"
+icu_collections.opt-level = "s"

@@ -20,6 +20,16 @@ pub(crate) fn break_opportunities(text: &str) -> Vec<BreakOpportunity> {
     let ends_hard = text.chars().next_back().is_some_and(is_hard_break);
     linebreaks(text)
         .filter(|&(offset, _)| offset != 0 && (offset != text.len() || ends_hard))
+        // Like Chrome (ICU's tailoring), no break after a solidus before a
+        // letter or digit: URLs and `and/or` stay whole.
+        .filter(|&(offset, op)| {
+            op == unicode_linebreak::BreakOpportunity::Mandatory
+                || !text[..offset].ends_with('/')
+                || !text[offset..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric)
+        })
         .map(|(offset, op)| BreakOpportunity {
             offset,
             mandatory: op == unicode_linebreak::BreakOpportunity::Mandatory,
@@ -61,6 +71,15 @@ mod tests {
     fn cjk_breaks_between_ideographs() {
         // Each ideograph is 3 bytes; breaks are allowed between them.
         assert_eq!(break_opportunities("你好世"), vec![soft(3), soft(6)]);
+    }
+
+    #[test]
+    fn no_break_after_a_solidus_inside_a_word() {
+        assert_eq!(
+            break_opportunities("see a/b and https://x.io/y"),
+            vec![soft(4), soft(8), soft(12)]
+        );
+        assert_eq!(break_opportunities("a/ b"), vec![soft(3)]);
     }
 
     #[test]

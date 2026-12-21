@@ -4,10 +4,10 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use lumen_common::net::{Method, Request, Response};
+use lumen_common::net::{Method, Request, Response, mime_from_extension};
 use lumen_common::{Error, Result, Url};
 
-use crate::sniff::{mime_from_extension, sniff};
+use crate::sniff::sniff;
 use crate::{BODY_LIMIT, without_fragment};
 
 /// Built-in `about:newtab` page.
@@ -86,26 +86,7 @@ pub(crate) fn fetch_data(request: &Request) -> Result<Response> {
     Ok(finish(request, synthetic(url, &mime, body)))
 }
 
-/// Decode `%XX` escapes; malformed escapes are kept verbatim.
-pub(crate) fn percent_decode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'%'
-            && let (Some(h), Some(l)) = (
-                input.get(i + 1).and_then(|c| (*c as char).to_digit(16)),
-                input.get(i + 2).and_then(|c| (*c as char).to_digit(16)),
-            )
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(input[i]);
-        i += 1;
-    }
-    out
-}
+pub(crate) use lumen_common::net::percent_decode;
 
 /// WHATWG forgiving-base64 decode.
 fn forgiving_base64(input: &[u8]) -> Option<Vec<u8>> {
@@ -263,6 +244,15 @@ mod tests {
     #[test]
     fn percent_decoding_keeps_malformed_escapes() {
         assert_eq!(percent_decode(b"a%20b%zz%4"), b"a b%zz%4");
+    }
+
+    /// Codex icons on Wikipedia: unencoded markup with `%23` for `#`.
+    #[test]
+    fn svg_data_url_with_raw_markup() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="%23000"><path d="m16.7 8-6 6H9.3l-6-6 1.4-1.4 5.3 5.3 5.3-5.3z"/></svg>"#;
+        let r = fetch_data(&get(&format!("data:image/svg+xml;utf8,{svg}"))).unwrap();
+        assert_eq!(r.mime_type().as_deref(), Some("image/svg+xml"));
+        assert_eq!(r.body, svg.replace("%23", "#").as_bytes());
     }
 
     #[test]

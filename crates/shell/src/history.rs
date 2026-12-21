@@ -1,5 +1,6 @@
 //! Global browsing history: omnibox autocomplete source, persisted as an
-//! append-only TSV file (`%APPDATA%\Lumen\history.tsv`).
+//! append-only TSV file (`%APPDATA%\Lumen\history.tsv`), and the `:visited`
+//! lookup ([`Visited`]) the engines query from their threads.
 //!
 //! File format, one visit (or one compacted entry) per line:
 //! `unix_seconds \t visit_count \t url \t title`. Every visit appends a line;
@@ -8,8 +9,10 @@
 //! in-memory list holds at most `cap` distinct URLs (~a few hundred KiB).
 
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_common::Url;
@@ -24,6 +27,8 @@ pub struct HistoryEntry {
     pub visits: u32,
     /// Unix seconds of the last visit.
     pub last_visit: u64,
+    /// [`url_key`] of `url`, kept so the visited set rebuilds without rehashing.
+    key: u64,
 }
 
 /// An inline autocomplete suggestion.
@@ -42,6 +47,8 @@ pub struct GlobalHistory {
     path: Option<PathBuf>,
     file_lines: usize,
     cap: usize,
+    /// Mirror of `entries` as URL keys, shared with the engines.
+    visited: Arc<Visited>,
 }
 
 impl GlobalHistory {
@@ -52,6 +59,7 @@ impl GlobalHistory {
             path: None,
             file_lines: 0,
             cap: HISTORY_CAP,
+            visited: Arc::default(),
         }
     }
 
@@ -72,6 +80,7 @@ impl GlobalHistory {
             path: Some(path),
             file_lines: 0,
             cap: cap.max(5),
+            visited: Arc::default(),
         };
         let content = h
             .path
@@ -96,8 +105,21 @@ impl GlobalHistory {
         }
         if h.file_lines > h.cap {
             h.compact();
+        } else {
+            h.rebuild_visited();
         }
         h
+    }
+
+    /// The `:visited` lookup over this history, for `EngineServices.visited`;
+    /// it follows every later visit, import and eviction.
+    pub fn visited(&self) -> Arc<Visited> {
+        self.visited.clone()
+    }
+
+    fn rebuild_visited(&self) {
+        self.visited
+            .replace(self.entries.iter().map(|e| e.key).collect());
     }
 
     pub fn entries(&self) -> &[HistoryEntry] {
@@ -114,7 +136,11 @@ impl GlobalHistory {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let title = sanitize(title);
-        self.record(url.as_str(), &title, 1, now);
+        if self.record(url.as_str(), &title, 1, now) {
+            self.rebuild_visited();
+        } else {
+            self.visited.insert(url_key(url.as_str()));
+        }
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -130,7 +156,8 @@ impl GlobalHistory {
         }
     }
 
-    fn record(&mut self, url: &str, title: &str, visits: u32, secs: u64) {
+    /// Merge one visit into the list; returns whether old entries were evicted.
+    fn record(&mut self, url: &str, title: &str, visits: u32, secs: u64) -> bool {
         let mut entry = match self.entries.iter().position(|e| e.url == url) {
             Some(i) => self.entries.remove(i),
             None => HistoryEntry {
@@ -138,6 +165,7 @@ impl GlobalHistory {
                 title: String::new(),
                 visits: 0,
                 last_visit: 0,
+                key: url_key(url),
             },
         };
         entry.visits = entry.visits.saturating_add(visits);
@@ -149,7 +177,9 @@ impl GlobalHistory {
         if self.entries.len() > self.cap {
             let excess = self.entries.len() - self.cap;
             self.entries.drain(..excess);
+            return true;
         }
+        false
     }
 
     /// Merge visits imported from another browser: newest `cap` entries stay
@@ -167,7 +197,12 @@ impl GlobalHistory {
             if url.scheme() != "http" && url.scheme() != "https" {
                 continue;
             }
-            self.record(&visit.url, &sanitize(&visit.title), visit.visits.max(1), visit.last_visit);
+            self.record(
+                &visit.url,
+                &sanitize(&visit.title),
+                visit.visits.max(1),
+                visit.last_visit,
+            );
             added += 1;
         }
         if added > 0 {
@@ -183,6 +218,25 @@ impl GlobalHistory {
             let excess = self.entries.len() - keep;
             self.entries.drain(..excess);
         }
+        self.rebuild_visited();
+        self.rewrite_file();
+    }
+
+    /// `about:history`'s remove button: forget `url` (and its `:visited`
+    /// state); the file is rewritten without it. Whether it was there.
+    pub fn remove(&mut self, url: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.url != url);
+        if self.entries.len() == before {
+            return false;
+        }
+        self.rebuild_visited();
+        self.rewrite_file();
+        true
+    }
+
+    /// Write `entries` as the whole file (one line each).
+    fn rewrite_file(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
         };
@@ -199,6 +253,24 @@ impl GlobalHistory {
             .and_then(|()| fs::rename(&tmp, &path));
         match result {
             Ok(()) => self.file_lines = self.entries.len(),
+            Err(e) => eprintln!("lumen: history: {e}"),
+        }
+    }
+
+    /// "Clear browsing data": forget every entry, empty the `:visited` set
+    /// (engines see it on their next restyle) and truncate the file.
+    pub fn clear(&mut self) {
+        self.entries = Vec::new();
+        self.rebuild_visited();
+        let Some(path) = &self.path else {
+            return;
+        };
+        let result = match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => self.file_lines = 0,
             Err(e) => eprintln!("lumen: history: {e}"),
         }
     }
@@ -231,18 +303,62 @@ impl GlobalHistory {
     }
 }
 
-/// `:visited` lookup backed by global history (fragment ignored).
-#[derive(Debug)]
-pub struct Visited(pub std::sync::Arc<std::sync::Mutex<GlobalHistory>>);
+/// The `:visited` lookup (`EngineServices.visited`): a sorted list of the
+/// [`url_key`]s of every global-history URL, mirrored by [`GlobalHistory`]
+/// at startup and on every visit, import and eviction. 8 B per entry (≤ 40 KB
+/// at the 5,000-entry cap); engines take a read lock for one binary search.
+#[derive(Debug, Default)]
+pub struct Visited {
+    keys: RwLock<Vec<u64>>,
+}
+
+impl Visited {
+    fn insert(&self, key: u64) {
+        let mut keys = self.keys.write().unwrap_or_else(PoisonError::into_inner);
+        if let Err(i) = keys.binary_search(&key) {
+            keys.insert(i, key);
+        }
+    }
+
+    fn replace(&self, mut keys: Vec<u64>) {
+        keys.sort_unstable();
+        keys.dedup();
+        keys.shrink_to_fit();
+        *self.keys.write().unwrap_or_else(PoisonError::into_inner) = keys;
+    }
+
+    /// Number of distinct (fragment-less) URLs.
+    pub fn len(&self) -> usize {
+        self.keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 impl lumen_common::dom::VisitedLinks for Visited {
     fn is_visited(&self, url: &Url) -> bool {
-        let target = url.as_str().split('#').next().unwrap_or_default();
-        self.0
-            .lock()
-            .map(|h| h.entries().iter().any(|e| e.url.split('#').next() == Some(target)))
-            .unwrap_or(false)
+        let key = url_key(url.as_str());
+        self.keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .binary_search(&key)
+            .is_ok()
     }
+}
+
+/// Hash of a serialized URL without its fragment (the first `#` starts it).
+/// `DefaultHasher::new()` uses fixed keys, so values are stable within the
+/// process, which is all the in-memory set needs.
+pub fn url_key(url: &str) -> u64 {
+    let base = url.split_once('#').map_or(url, |(b, _)| b);
+    let mut h = DefaultHasher::new();
+    base.hash(&mut h);
+    h.finish()
 }
 
 /// The URL as typed by users: full, without scheme, without scheme + `www.`;
@@ -382,5 +498,69 @@ mod tests {
         );
         assert!(h.autocomplete("zzz").is_none());
         assert!(h.autocomplete("exa mple").is_none());
+    }
+
+    #[test]
+    fn visited_set_follows_history() {
+        use lumen_common::dom::VisitedLinks;
+        let path = temp_path("visited");
+        let mut h = GlobalHistory::open_with_cap(path.clone(), 5);
+        let v = h.visited();
+        assert!(v.is_empty());
+        h.add_visit(&u("https://a.com/x#top"), "");
+        assert!(v.is_visited(&u("https://a.com/x")));
+        assert!(
+            v.is_visited(&u("https://a.com/x#other")),
+            "fragment ignored"
+        );
+        assert!(!v.is_visited(&u("https://a.com/")));
+        h.add_visit(&u("about:blank"), "");
+        assert!(!v.is_visited(&u("about:blank")), "not recorded");
+        for i in 0..5 {
+            h.add_visit(&u(&format!("https://s{i}.com/")), "");
+        }
+        assert!(
+            !v.is_visited(&u("https://a.com/x")),
+            "evicted with its entry"
+        );
+        assert!(v.is_visited(&u("https://s4.com/")));
+        assert_eq!(v.len(), h.entries().len());
+        // Fed at startup from the file.
+        let reloaded = GlobalHistory::open_with_cap(path.clone(), 5);
+        assert!(reloaded.visited().is_visited(&u("https://s4.com/")));
+        assert_eq!(reloaded.visited().len(), reloaded.entries().len());
+        // Imports feed it too.
+        let mut h = GlobalHistory::in_memory();
+        let visits = [lumen_import::Visit {
+            url: "https://imported.test/".into(),
+            title: "I".into(),
+            visits: 2,
+            last_visit: 1,
+        }];
+        h.import(&visits);
+        assert!(h.visited().is_visited(&u("https://imported.test/")));
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn clear_empties_entries_visited_and_file() {
+        use lumen_common::dom::VisitedLinks;
+        let path = temp_path("clear");
+        let mut h = GlobalHistory::open(path.clone());
+        h.add_visit(&u("https://a.com/"), "A");
+        h.add_visit(&u("https://b.com/"), "B");
+        let v = h.visited();
+        assert!(v.is_visited(&u("https://a.com/")));
+        h.clear();
+        assert!(h.entries().is_empty());
+        assert!(v.is_empty());
+        assert!(!v.is_visited(&u("https://a.com/")));
+        assert!(h.autocomplete("a.c").is_none());
+        assert!(GlobalHistory::open(path.clone()).entries().is_empty());
+        // Recording continues afterwards.
+        h.add_visit(&u("https://c.com/"), "C");
+        assert_eq!(GlobalHistory::open(path.clone()).entries().len(), 1);
+        assert!(v.is_visited(&u("https://c.com/")));
+        let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 }

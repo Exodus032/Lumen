@@ -10,3 +10,17 @@ publish.workspace = true
 [dependencies]
 lumen-common.workspace = true
 rquickjs.workspace = true
+flate2.workspace = true
+wasmi.workspace = true
+# ECMA-402: the system UI language (`Win32_Globalization`); ICU itself is
+# linked from icu.dll by `intl.rs`.
+windows-sys.workspace = true
+
+[dev-dependencies]
+# Hand-authored `.wasm` fixtures in tests (WAT text assembled at test time).
+wat = "1.264.0"
+# The real Web Audio engine for the ScriptProcessor/AudioWorklet render tests
+# (offline contexts only; not linked into the library).
+lumen-media.workspace = true
+# The real CSSOM declaration-block model for the inline/rule style tests.
+lumen-css.workspace = true

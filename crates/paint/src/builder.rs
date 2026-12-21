@@ -2,7 +2,8 @@
 //! Appendix E painting order.
 //!
 //! For each **stacking context** (the root, positioned boxes with a z-index,
-//! `fixed`/`sticky` boxes, `opacity < 1`, z-indexed flex/grid items):
+//! `fixed`/`sticky` boxes, `opacity < 1`, masks, transforms, z-indexed
+//! flex/grid items):
 //!
 //! 1. its own background and border;
 //! 2. child stacking contexts with negative z-index (by z, then tree order);
@@ -20,37 +21,178 @@
 //! descendant stacking contexts still belong to the enclosing stacking
 //! context, as the spec requires.
 //!
-//! Clipping: `overflow != visible` clips descendants to the padding box.
+//! Clipping: `overflow != visible` clips descendants to the padding box,
+//! rounded by the padding-edge curve when the box has a `border-radius`.
 //! Absolutely positioned descendants are clipped only by ancestors at or above
-//! their containing block (nearest positioned ancestor); fixed ones not at all.
-//! Clips are emitted lazily as balanced `PushClip`/`PopClip` pairs around the
-//! items that need them.
+//! their containing block (nearest positioned or transformed ancestor); fixed
+//! ones only by those at or above their nearest transformed ancestor.
+//! A replaced image with `border-radius` is clipped to its content-edge
+//! curve. Clips are emitted lazily as balanced `PushClip`/`PopClip` pairs
+//! around the items that need them. Form controls (`FragmentKind::Control`)
+//! always clip their children to the (rounded) padding box.
+//!
+//! Transforms ([`LayoutTree::transforms`], axis-aligned): every item of a
+//! fragment is mapped by the fragment's accumulated transform (its own and
+//! its ancestors'), clips and masks included; glyph positions follow both
+//! axes, glyph outlines scale by the vertical factor (the font size).
+//!
+//! Form controls paint like boxes, then their native [`Widget`] part (only
+//! present with `appearance: auto`) over the box: a checked/indeterminate
+//! checkbox is filled with the accent color and gets an `Icon::Check`/`Dash`
+//! in a contrasting color; a radio is a ring with an accent dot built from
+//! round `Rect`s; drop-downs get an `Icon::ChevronDown` at the inline end of
+//! the content box; a range is a rounded track (accent up to the thumb) and
+//! a round thumb. Unchecked checkboxes/radios without a CSS border get a
+//! native field-colored frame. Accent: `accent-color`, else
+//! [`ACCENT_LIGHT`]/[`ACCENT_DARK`] by the used color scheme; controls whose
+//! element state (carried by the fragment) is `DISABLED` use `GrayText`, and
+//! `FOCUS_VISIBLE` checkboxes, radios and ranges get a 2 px accent focus
+//! ring 1 px outside the widget. Children (selection
+//! highlight boxes, then the inner text) paint in tree order as usual.
+//!
+//! Corner radii: `border-radius` is resolved against the border box (`x`
+//! percentages of its width, `y` of its height) and scaled down uniformly so
+//! adjacent curves don't overlap (CSS Backgrounds §5.5); inner curves (padding
+//! and content edge) are the outer radii minus the border/padding widths.
+//!
+//! Canvas: the root's (else the body's) background; with neither, white, or
+//! [`DARK_CANVAS`] when the root's used `color-scheme` is dark.
 //!
 //! Opacity is approximated by multiplying the product of ancestor opacities
 //! into item colors and into `Image::opacity`.
+//!
+//! Images: the first `background-image` layer paints after the background
+//! color (positioned in the padding box per `background-size/position/
+//! repeat`, clipped to the rounded border box). `mask-image` makes the
+//! element a stacking context and becomes a mask clip node over its own
+//! painting and every descendant's (positioned ones included); a mask whose
+//! image is not in [`LayoutTree::css_images`] (loading or failed) hides the
+//! element like transparent black, and an unsupported mask (gradients,
+//! SVG `<mask>` references) suppresses the element's own background and
+//! border so it never shows as an unmasked block.
 
-use lumen_common::display::{CornerRadii, DisplayItem, DisplayList};
-use lumen_common::geom::{Edges, Rect};
-use lumen_common::layout::{Fragment, FragmentId, FragmentKind, LayoutTree, TextFragment};
-use lumen_common::style::{
-    BorderStyle, Color, ComputedStyle, Display, Float, Overflow, Position, Visibility,
+mod patch;
+
+pub(crate) use patch::patch;
+
+use std::sync::Arc;
+
+use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, GlyphRun, Icon, ImageTiling};
+use lumen_common::dom::{ElementState, NodeId};
+use lumen_common::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
+use lumen_common::image::{DecodedImage, ImageRef};
+use lumen_common::layout::{
+    Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
+use lumen_common::style::{
+    BackgroundClip, BlendMode, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
+    ClipShape, Color, ColorScheme, ComputedStyle, Direction, Display, FilterOp, Float, Gradient,
+    GradientLayer, LayerGeometry, LayerSize, MaskImage, Overflow, Position, ScrollbarWidth,
+    Visibility, transform_affine,
+};
+
+/// Default canvas color when the root's used color scheme is dark.
+pub const DARK_CANVAS: Color = Color::rgb(0x12, 0x12, 0x12);
+
+/// Classic scrollbar track/thumb (light theme).
+const SCROLLBAR_TRACK: Color = Color::rgb(0xf1, 0xf1, 0xf1);
+const SCROLLBAR_THUMB: Color = Color::rgb(0xc1, 0xc1, 0xc1);
+/// Overlay scrollbar thumb (`overflow: auto`, see the module docs).
+const OVERLAY_THUMB: Color = Color::rgba(0x00, 0x00, 0x00, 0x55);
+/// Overlay scrollbar thickness.
+const OVERLAY_WIDTH: f32 = 8.0;
 
 /// Sentinel for "no parent" / "no clip".
 const NONE: u32 = u32::MAX;
 
-pub(crate) fn build(tree: &LayoutTree) -> DisplayList {
+/// Build the display list of `tree` with room for `capacity` items, and
+/// remember on this thread how it was painted for [`patch::patch`].
+pub(crate) fn build(tree: &LayoutTree, capacity: usize) -> DisplayList {
     let Some(root) = tree.root.filter(|r| r.index() < tree.fragments.len()) else {
+        patch::forget();
         return DisplayList::new(tree.document_size, Color::WHITE);
     };
     let mut builder = Builder::new(tree, root);
+    builder.init_all();
+    builder.list.items.reserve_exact(capacity);
     builder.paint_stacking_context(root.0);
-    builder.finish()
+    builder.paint_top_layer();
+    builder.finish_recorded()
+}
+
+/// Clip-node key slots: a node's key is `fragment * SLOTS + slot`, the same
+/// node in every build of a tree (one node per fragment and slot), so keys
+/// identify nodes across builds and patches.
+const SLOTS: u64 = 16;
+const SLOT_MASK: u64 = 0;
+const SLOT_ABS_MASK: u64 = 1;
+const SLOT_FIXED_MASK: u64 = 2;
+const SLOT_CHILDREN: u64 = 3;
+const SLOT_IMAGE: u64 = 4;
+const SLOT_BACKGROUND: u64 = 5;
+const SLOT_BACKGROUND_CLIP: u64 = 6;
+const SLOT_FILTER: u64 = 7;
+const SLOT_ABS_FILTER: u64 = 8;
+const SLOT_FIXED_FILTER: u64 = 9;
+const SLOT_CLIP_PATH: u64 = 10;
+const SLOT_ABS_CLIP_PATH: u64 = 11;
+const SLOT_FIXED_CLIP_PATH: u64 = 12;
+const SLOT_CLIP: u64 = 13;
+const SLOT_ABS_CLIP: u64 = 14;
+const SLOT_FIXED_CLIP: u64 = 15;
+
+fn clip_key(frag: u32, slot: u64) -> u64 {
+    u64::from(frag) * SLOTS + slot
 }
 
 struct ClipNode {
-    rect: Rect,
+    kind: ClipKind,
     parent: u32,
+    /// See [`SLOTS`].
+    key: u64,
+    /// Content shift (px, document space) of the box this clip belongs to:
+    /// the scroll offsets of the scroll-container ancestors its content
+    /// inherits (own offset included for the `SLOT_CHILDREN` clip of a
+    /// scroll container). Items and nested clips are translated by it.
+    scroll: Point,
+}
+
+#[derive(Clone)]
+enum ClipKind {
+    Rect {
+        rect: Rect,
+        radii: CornerRadii,
+    },
+    Mask {
+        image: ImageRef,
+        tiling: ImageTiling,
+    },
+    GradientMask {
+        gradient: Arc<Gradient>,
+        tiling: ImageTiling,
+    },
+    /// `background-clip: text`: the glyphs (already mapped).
+    Text {
+        runs: Arc<[GlyphRun]>,
+    },
+    /// `clip-path: polygon()` (mapped points).
+    Polygon {
+        points: Arc<[Point]>,
+    },
+    /// `filter`: a layer over the element's painting (mapped bounds).
+    Filter {
+        ops: Arc<[FilterOp]>,
+        bounds: Rect,
+    },
+}
+
+/// What a fragment's `mask-image` does to its painting.
+enum MaskLayer {
+    None,
+    /// Image missing or empty: paint nothing (transparent black mask).
+    Hidden,
+    Layer(ImageRef, ImageTiling),
+    Gradient(Arc<Gradient>, ImageTiling),
 }
 
 /// What a fragment contributes to its layer's painting passes.
@@ -68,8 +210,39 @@ enum Role {
     InlineReplaced,
     /// Step 5: image content of a block-level replaced element.
     ReplacedContent,
+    /// Step 5: widget and contents of a block-level form control.
+    ControlContent,
     /// Step 5: inline-block & co., painted atomically.
     Atomic,
+}
+
+/// A painting call whose item range [`patch`] can replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitKind {
+    /// `paint_stacking_context` (every stacking context).
+    Sc,
+    /// `paint_atomically` of a positioned box or a form control.
+    Atomic,
+    /// Step-3 background/border of a block-level form control.
+    Deco,
+    /// Step-5 widget and contents of a block-level form control.
+    Content,
+}
+
+/// Where one painting call put its items: `start..end` in the list, for
+/// fragment `frag` (subtree `frag..end_frag`, DOM node `node`). `seq` and
+/// `done` order the recorded calls by start and by completion (they tell
+/// apart calls that start or end at the same list position).
+#[derive(Clone, Copy, Debug)]
+struct Unit {
+    frag: u32,
+    end_frag: u32,
+    node: Option<NodeId>,
+    kind: UnitKind,
+    start: u32,
+    end: u32,
+    seq: u32,
+    done: u32,
 }
 
 struct Builder<'a> {
@@ -80,6 +253,11 @@ struct Builder<'a> {
     opacity: Vec<f32>,
     /// Clip node applying to the fragment's own painting.
     self_clip: Vec<u32>,
+    /// Clip node for the fragment's in-flow children, its absolutely
+    /// positioned descendants and its fixed descendants.
+    child_clip: Vec<u32>,
+    abs_clip: Vec<u32>,
+    fixed_clip: Vec<u32>,
     clips: Vec<ClipNode>,
     /// Fragment whose background was propagated to the canvas.
     canvas_source: u32,
@@ -87,79 +265,409 @@ struct Builder<'a> {
     /// Clip nodes currently pushed, outermost first.
     active: Vec<u32>,
     chain: Vec<u32>,
+    /// Accumulated transform per initialized fragment (`None`: nothing
+    /// transformed).
+    transforms: Option<Vec<AxisTransform>>,
+    /// Transform of the fragment being painted, applied by [`Self::emit`].
+    xf: AxisTransform,
+    /// Painting calls (see [`UnitKind`]) in completion order.
+    units: Vec<Unit>,
+    /// `(item index, clip key)` of every `PushClip`/`PushMask` emitted.
+    pushes: Vec<(u32, u64)>,
+    /// Painting calls started so far (`Unit::seq`).
+    calls: u32,
+    /// Fragments painted at the viewport (`position: fixed` with no
+    /// transformed ancestor); `None` when there are none.
+    fixed: Option<Vec<bool>>,
+    /// Fragment is a top-layer root (see [`LayoutTree::top_layer`]).
+    top: Vec<bool>,
+    /// Per-fragment paint translation from inner scroll offsets and sticky
+    /// displacements (`LayoutTree::scroll_shifts`), `None` when nothing moves.
+    shift: Option<Vec<Point>>,
+    /// Translation applied to the items being emitted (of the fragment
+    /// [`Self::enter`] entered).
+    item_shift: Point,
+    /// Stacking contexts painted as an isolated group (a layer with a
+    /// transparent backdrop) because a descendant has a `mix-blend-mode`;
+    /// `None` when nothing blends.
+    isolate: Option<Vec<bool>>,
 }
 
 impl<'a> Builder<'a> {
+    /// A builder with no fragment initialized yet ([`Self::init`]).
     fn new(tree: &'a LayoutTree, root: FragmentId) -> Builder<'a> {
         let n = tree.fragments.len();
-        let mut parent = vec![NONE; n];
-        for (i, f) in tree.fragments.iter().enumerate() {
-            for c in &f.children {
-                // Children always follow their parent; ignore malformed links.
-                if c.index() > i && c.index() < n {
-                    parent[c.index()] = i as u32;
-                }
+        let (background, canvas_source) = canvas_background(tree, root);
+        let mut top = vec![false; n];
+        for &id in &tree.top_layer {
+            if let Some(slot) = top.get_mut(id.index()) {
+                *slot = true;
             }
         }
-
-        let mut opacity = vec![1.0f32; n];
-        let mut self_clip = vec![NONE; n];
-        let mut child_clip = vec![NONE; n];
-        let mut abs_clip = vec![NONE; n];
-        let mut clips = Vec::new();
-        for (i, f) in tree.fragments.iter().enumerate() {
-            let p = parent[i];
-            let parent_of = |v: &[u32]| if p == NONE { NONE } else { v[p as usize] };
-            let parent_opacity = if p == NONE { 1.0 } else { opacity[p as usize] };
-            let is_box = !matches!(f.kind, FragmentKind::Text(_));
-            let style = &f.style;
-            opacity[i] = if is_box {
-                parent_opacity * style.opacity.clamp(0.0, 1.0)
-            } else {
-                parent_opacity
-            };
-            let own = match (is_box, style.position) {
-                (true, Position::Fixed) => NONE,
-                (true, Position::Absolute) => parent_of(&abs_clip),
-                _ => parent_of(&child_clip),
-            };
-            self_clip[i] = own;
-            child_clip[i] = if is_box && clips_overflow(style) {
-                clips.push(ClipNode {
-                    rect: f.padding_box(),
-                    parent: own,
-                });
-                (clips.len() - 1) as u32
-            } else {
-                own
-            };
-            abs_clip[i] = if is_box && style.position != Position::Static {
-                child_clip[i]
-            } else {
-                parent_of(&abs_clip)
-            };
-        }
-
-        let (background, canvas_source) = canvas_background(tree, root);
         Builder {
             tree,
             root: root.0,
-            parent,
-            opacity,
-            self_clip,
-            clips,
+            parent: vec![NONE; n],
+            opacity: vec![1.0f32; n],
+            self_clip: vec![NONE; n],
+            child_clip: vec![NONE; n],
+            abs_clip: vec![NONE; n],
+            fixed_clip: vec![NONE; n],
+            clips: Vec::new(),
             canvas_source,
             list: DisplayList::new(tree.document_size, background),
             active: Vec::new(),
             chain: Vec::new(),
+            transforms: (!tree.transforms.is_empty()).then(|| vec![AxisTransform::IDENTITY; n]),
+            xf: AxisTransform::IDENTITY,
+            units: Vec::new(),
+            pushes: Vec::new(),
+            calls: 0,
+            fixed: tree.viewport_fixed(),
+            top,
+            shift: tree.scroll_shifts(),
+            item_shift: Point::ZERO,
+            isolate: None,
         }
     }
 
-    fn finish(mut self) -> DisplayList {
+    /// Link and initialize every fragment.
+    fn init_all(&mut self) {
+        let n = self.tree.fragments.len();
+        for (i, f) in self.tree.fragments.iter().enumerate() {
+            for c in &f.children {
+                // Children always follow their parent; ignore malformed links.
+                if c.index() > i && c.index() < n {
+                    self.parent[c.index()] = i as u32;
+                }
+            }
+        }
+        for i in 0..n {
+            if self.top[i] {
+                // The top layer is independent of its DOM ancestors.
+                self.parent[i] = NONE;
+            }
+        }
+        self.mark_isolation(0..n as u32);
+        for i in 0..n {
+            self.init(i);
+        }
+    }
+
+    /// A blending element mixes with its stacking context's painting only:
+    /// that context becomes an isolated group (the root's group is the
+    /// canvas itself). Parent links of `candidates` must be set.
+    fn mark_isolation(&mut self, candidates: impl Iterator<Item = u32>) {
+        let n = self.tree.fragments.len();
+        for i in candidates {
+            if !self.is_box(i) || self.frag(i).style.mix_blend_mode == BlendMode::Normal {
+                continue;
+            }
+            let mut p = self.parent[i as usize];
+            while p != NONE && !self.is_stacking_context(p) {
+                p = self.parent[p as usize];
+            }
+            if p != NONE && p != self.root {
+                self.isolate.get_or_insert_with(|| vec![false; n])[p as usize] = true;
+            }
+        }
+    }
+
+    /// Paint the top layer (open popovers/dialogs) after everything else, in
+    /// document order; each root is independent of its DOM ancestors
+    /// (z-index, stacking contexts, transforms, opacity, clips).
+    fn paint_top_layer(&mut self) {
+        let roots = self.tree.top_layer.clone();
+        for r in roots {
+            if r.index() < self.tree.fragments.len() {
+                self.paint_stacking_context(r.0);
+            }
+        }
+    }
+
+    /// Opacity, clip nodes and transform of fragment `i`, whose parent link
+    /// is set and whose parent (if any) is initialized.
+    fn init(&mut self, i: usize) {
+        let tree = self.tree;
+        let f = &tree.fragments[i];
+        let p = self.parent[i];
+        let parent_of = |v: &[u32]| if p == NONE { NONE } else { v[p as usize] };
+        let parent_opacity = if p == NONE {
+            1.0
+        } else {
+            self.opacity[p as usize]
+        };
+        let is_box = !matches!(f.kind, FragmentKind::Text(_));
+        let style = &f.style;
+        self.opacity[i] = if is_box {
+            parent_opacity * style.opacity.clamp(0.0, 1.0)
+        } else {
+            parent_opacity
+        };
+        if is_box && style.backface_hidden {
+            // Turned away from the viewer by its own and its ancestors' half
+            // turns about the x/y axis (card flips): hidden with its subtree.
+            let mut flipped = style.transform_flipped;
+            let mut a = p;
+            while a != NONE {
+                flipped ^= tree.fragments[a as usize].style.transform_flipped;
+                a = self.parent[a as usize];
+            }
+            if flipped {
+                self.opacity[i] = 0.0;
+            }
+        }
+        let (base, xf) = match &mut self.transforms {
+            Some(t) => {
+                let base = if p == NONE {
+                    AxisTransform::IDENTITY
+                } else {
+                    t[p as usize]
+                };
+                let at = tree.transforms.partition_point(|(id, _)| id.index() < i);
+                t[i] = match tree.transforms.get(at) {
+                    Some((id, own)) if id.index() == i => own.then_outer(&base),
+                    _ => base,
+                };
+                (base, t[i])
+            }
+            None => (AxisTransform::IDENTITY, AxisTransform::IDENTITY),
+        };
+        // A rotating or skewing `transform`: its subtree is painted with the
+        // axis-aligned part layout applied (`xf`), then drawn through the
+        // map turning that into the full transform under the ancestors'.
+        let affine = style
+            .transform_matrix
+            .as_ref()
+            .filter(|_| is_box)
+            .and_then(|ops| {
+                let full = transform_affine(ops, style.transform_origin, &f.rect);
+                let undo = Affine::of_axis(&xf).invert()?;
+                Some(Affine::of_axis(&base).after(&full).after(&undo))
+            });
+        let mask = match is_box.then(|| mask_layer(tree, f)) {
+            Some(MaskLayer::Layer(image, tiling)) => Some(ClipKind::Mask {
+                image,
+                tiling: map_tiling(&xf, tiling),
+            }),
+            Some(MaskLayer::Gradient(gradient, tiling)) => Some(ClipKind::GradientMask {
+                gradient,
+                tiling: map_tiling(&xf, tiling),
+            }),
+            Some(MaskLayer::Hidden) => {
+                self.opacity[i] = 0.0;
+                None
+            }
+            _ => None,
+        };
+        // `filter` applies under `mask-image` (CSS Masking §1): its layer
+        // sits inside the mask node.
+        let blend = style.mix_blend_mode != BlendMode::Normal;
+        let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
+        let filter = (is_box && (!style.filter.is_empty() || blend || isolate || affine.is_some()))
+            .then(|| {
+                let end = subtree_end(tree, i as u32) as usize;
+                let content = tree.fragments[i + 1..end]
+                    .iter()
+                    .map(|d| d.rect)
+                    .filter(|r| !r.is_empty())
+                    .fold(f.rect, |a, r| a.union(&r));
+                let reach = filter_reach(&style.filter);
+                let ops = if blend || affine.is_some() {
+                    // The blend mode and the map ride on the layer as its last ops.
+                    let mut ops = style.filter.to_vec();
+                    if blend {
+                        ops.push(FilterOp::Blend(style.mix_blend_mode));
+                    }
+                    ops.extend(affine.map(FilterOp::Affine));
+                    ops.into()
+                } else {
+                    style.filter.clone()
+                };
+                (
+                    ops,
+                    xf.apply_rect(&content.inflate(&EdgeSizes::new(reach, reach, reach, reach))),
+                )
+            });
+        let clip_path =
+            style
+                .clip_path
+                .as_ref()
+                .filter(|_| is_box)
+                .map(|c| match c.resolve(f.rect) {
+                    ClipShape::Rounded(rect, radii) => ClipKind::Rect {
+                        rect: xf.apply_rect(&rect),
+                        radii: map_radii(&xf, radii),
+                    },
+                    ClipShape::Polygon(points) => ClipKind::Polygon {
+                        points: points.iter().map(|&p| xf.apply(p)).collect(),
+                    },
+                });
+        // `clip: rect()` (absolutely positioned boxes only): edges from the
+        // border box's top-left corner, `auto` = that border box edge.
+        let clip_rect = style
+            .clip
+            .filter(|_| is_box && matches!(style.position, Position::Absolute | Position::Fixed))
+            .map(|[top, right, bottom, left]| {
+                let b = f.rect;
+                let x0 = b.x + left.unwrap_or(0.0);
+                let y0 = b.y + top.unwrap_or(0.0);
+                let x1 = b.x + right.unwrap_or(b.width);
+                let y1 = b.y + bottom.unwrap_or(b.height);
+                ClipKind::Rect {
+                    rect: xf.apply_rect(&Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))),
+                    radii: Default::default(),
+                }
+            });
+        let base = match (is_box, style.position) {
+            (true, Position::Fixed) => parent_of(&self.fixed_clip),
+            (true, Position::Absolute) => parent_of(&self.abs_clip),
+            _ => parent_of(&self.child_clip),
+        };
+        let frag = i as u32;
+        // Effects over the element and all descendants, including
+        // positioned ones whose clip chains bypass this box (one node per
+        // effect and distinct parent chain), outermost first: `mask-image`,
+        // `clip-path`, then the `filter` layer (CSS Masking §1 order).
+        let mut effects: Vec<(ClipKind, [u64; 3])> = Vec::new();
+        if let Some(kind) = mask {
+            effects.push((kind, [SLOT_MASK, SLOT_ABS_MASK, SLOT_FIXED_MASK]));
+        }
+        if let Some(kind) = clip_rect {
+            effects.push((kind, [SLOT_CLIP, SLOT_ABS_CLIP, SLOT_FIXED_CLIP]));
+        }
+        if let Some(kind) = clip_path {
+            effects.push((
+                kind,
+                [SLOT_CLIP_PATH, SLOT_ABS_CLIP_PATH, SLOT_FIXED_CLIP_PATH],
+            ));
+        }
+        if let Some((ops, bounds)) = filter {
+            effects.push((
+                ClipKind::Filter { ops, bounds },
+                [SLOT_FILTER, SLOT_ABS_FILTER, SLOT_FIXED_FILTER],
+            ));
+        }
+        // Scroll offsets and sticky displacements translate the whole
+        // subtree; the per-fragment vector already follows paint's
+        // containing-block routing for positioned descendants.
+        let own_shift = self.frag_shift(frag);
+        let clips = &mut self.clips;
+        let mut chain = |parent: u32, which: usize, shift: Point| {
+            effects.iter().fold(parent, |p, (kind, slots)| {
+                clips.push(ClipNode {
+                    kind: kind.clone(),
+                    parent: p,
+                    key: clip_key(frag, slots[which]),
+                    scroll: shift,
+                });
+                (clips.len() - 1) as u32
+            })
+        };
+        let own = chain(base, 0, own_shift);
+        self.self_clip[i] = own;
+        // Controls clip their contents (highlight boxes, inner text,
+        // list-box rows) to the padding box whatever `overflow` says.
+        let clips_children = clips_overflow(style) || matches!(f.kind, FragmentKind::Control(..));
+        // The padding box (client area) moves with the element, not with its
+        // own scroll offset; content translation comes from `self.shift`.
+        let child_scroll = own_shift;
+        self.child_clip[i] = if is_box && clips_children {
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: xf.apply_rect(&f.padding_box()),
+                    radii: map_radii(&xf, inner_radii(border_radii(f), &f.border)),
+                },
+                parent: own,
+                key: clip_key(frag, SLOT_CHILDREN),
+                scroll: child_scroll,
+            });
+            (self.clips.len() - 1) as u32
+        } else {
+            own
+        };
+        let positioned = is_box && style.position != Position::Static;
+        // A transformed box contains its absolutely positioned and
+        // fixed descendants (layout placed them against it).
+        let transformed = is_box && style.transform.is_some();
+        let (pabs, pfix) = (parent_of(&self.abs_clip), parent_of(&self.fixed_clip));
+        let (pabs_shift, pfix_shift) = (own_shift, own_shift);
+        let child = self.child_clip[i];
+        let clips = &mut self.clips;
+        let mut chain = |parent: u32, which: usize, shift: Point| {
+            effects.iter().fold(parent, |p, (kind, slots)| {
+                clips.push(ClipNode {
+                    kind: kind.clone(),
+                    parent: p,
+                    key: clip_key(frag, slots[which]),
+                    scroll: shift,
+                });
+                (clips.len() - 1) as u32
+            })
+        };
+        let abs = if positioned || transformed {
+            child
+        } else if effects.is_empty() {
+            pabs
+        } else if pabs == base {
+            own
+        } else {
+            chain(pabs, 1, pabs_shift)
+        };
+        self.abs_clip[i] = abs;
+        self.fixed_clip[i] = if transformed {
+            child
+        } else if effects.is_empty() {
+            pfix
+        } else if pfix == base {
+            own
+        } else if pfix == pabs && !positioned {
+            abs
+        } else {
+            chain(pfix, 2, pfix_shift)
+        };
+    }
+
+    /// Pop the remaining clips and remember the painting for [`patch`].
+    fn finish_recorded(mut self) -> DisplayList {
         for _ in self.active.drain(..) {
             self.list.push(DisplayItem::PopClip);
         }
+        patch::store(patch::Table::new(
+            &self.list,
+            self.tree.fragments.len(),
+            self.units,
+            self.pushes,
+        ));
         self.list
+    }
+
+    /// One past the last fragment of `i`'s subtree (fragments are in
+    /// pre-order).
+    fn subtree_end(&self, i: u32) -> u32 {
+        subtree_end(self.tree, i)
+    }
+
+    /// Start a painting call: its first list position and `Unit::seq`.
+    fn begin(&mut self) -> (usize, u32) {
+        self.calls += 1;
+        (self.list.items.len(), self.calls - 1)
+    }
+
+    /// Record that the painting call of kind `kind` for fragment `i`
+    /// (started by [`Self::begin`]) emitted the items from `start` to the
+    /// current end of the list.
+    fn record(&mut self, i: u32, kind: UnitKind, (start, seq): (usize, u32)) {
+        self.units.push(Unit {
+            frag: i,
+            end_frag: self.subtree_end(i),
+            node: self.frag(i).node,
+            kind,
+            start: start as u32,
+            end: self.list.items.len() as u32,
+            seq,
+            done: self.units.len() as u32,
+        });
     }
 
     fn frag(&self, i: u32) -> &'a Fragment {
@@ -190,7 +698,14 @@ impl<'a> Builder<'a> {
             Position::Relative | Position::Absolute if z => return true,
             _ => {}
         }
-        if style.opacity < 1.0 {
+        if style.opacity < 1.0
+            || !style.mask_image.is_none()
+            || style.transform.is_some()
+            || !style.filter.is_empty()
+            || style.mix_blend_mode != BlendMode::Normal
+            || style.clip_path.is_some()
+            || style.isolate
+        {
             return true;
         }
         let p = self.parent[i as usize];
@@ -209,6 +724,16 @@ impl<'a> Builder<'a> {
 
     /// Steps 1–7 for a real stacking context rooted at `i`.
     fn paint_stacking_context(&mut self, i: u32) {
+        let start = self.begin();
+        // The outermost viewport-fixed element of a subtree: the rasterizer
+        // must ignore the scroll offset for everything painted in here.
+        let fixed = self.fixed_root(i);
+        if fixed {
+            // Fixed content is not clipped by scrolling ancestors: pop them
+            // through `emit` (deterministic for patches); the next item
+            // re-pushes what it needs.
+            self.emit(NONE, DisplayItem::PushFixed);
+        }
         let (mut negative, zero, mut positive) = self.collect_layers(i);
         negative.sort_by_key(|&c| self.z_index(c));
         positive.sort_by_key(|&c| self.z_index(c));
@@ -228,20 +753,60 @@ impl<'a> Builder<'a> {
         for c in positive {
             self.paint_stacking_context(c);
         }
+        if fixed {
+            self.emit(NONE, DisplayItem::PopFixed);
+        }
+        self.record(i, UnitKind::Sc, start);
+    }
+
+    /// Whether `i` starts a viewport-fixed subtree (the outermost
+    /// `position: fixed` element): the rasterizer shifts the viewport
+    /// origin there, so nested fixed elements need no marker of their own.
+    fn fixed_root(&self, i: u32) -> bool {
+        let Some(fixed) = &self.fixed else {
+            return false;
+        };
+        let p = self.parent[i as usize];
+        fixed.get(i as usize).copied().unwrap_or(false)
+            && (p == NONE || !fixed.get(p as usize).copied().unwrap_or(false))
     }
 
     /// Steps 1 and 3–5 for a float, inline-block or `z-index: auto`
     /// positioned box.
     fn paint_atomically(&mut self, i: u32) {
+        let start = self.begin();
         self.paint_own(i);
         self.paint_contents(i);
+        if self.is_positioned(i) || matches!(self.frag(i).kind, FragmentKind::Control(..)) {
+            self.record(i, UnitKind::Atomic, start);
+        }
     }
 
-    /// A layer root's own background, border and (if replaced) image.
+    /// Step 3 of a block-level form control: its background and border.
+    fn paint_control_deco(&mut self, i: u32) {
+        let start = self.begin();
+        self.paint_box_decorations(i);
+        self.record(i, UnitKind::Deco, start);
+    }
+
+    /// Step 5 of a block-level form control: its widget and contents.
+    fn paint_control_content(&mut self, i: u32) {
+        let start = self.begin();
+        self.paint_widget(i);
+        self.paint_contents(i);
+        self.record(i, UnitKind::Content, start);
+    }
+
+    /// A layer root's own background, border and (if replaced) image or (if
+    /// a form control) widget.
     fn paint_own(&mut self, i: u32) {
         self.paint_box_decorations(i);
-        if matches!(self.frag(i).kind, FragmentKind::Image(_)) {
-            self.paint_image(i);
+        match self.frag(i).kind {
+            FragmentKind::Image(_) => self.paint_image(i),
+            FragmentKind::Video(_) => self.paint_video(i),
+            FragmentKind::Frame(_) => self.paint_frame(i),
+            FragmentKind::Control(..) => self.paint_widget(i),
+            FragmentKind::Box | FragmentKind::Text(_) => {}
         }
     }
 
@@ -253,6 +818,9 @@ impl<'a> Builder<'a> {
         let mut stack: Vec<u32> = Vec::new();
         self.push_children(&mut stack, sc);
         while let Some(c) = stack.pop() {
+            if self.top[c as usize] {
+                continue;
+            }
             if self.is_stacking_context(c) {
                 match self.z_index(c) {
                     z if z < 0 => negative.push(c),
@@ -289,6 +857,9 @@ impl<'a> Builder<'a> {
         let mut stack: Vec<u32> = Vec::new();
         self.push_children(&mut stack, layer);
         while let Some(c) = stack.pop() {
+            if self.top[c as usize] {
+                continue;
+            }
             let f = self.frag(c);
             if matches!(f.kind, FragmentKind::Text(_)) {
                 entries.push((c, Role::Text));
@@ -301,7 +872,19 @@ impl<'a> Builder<'a> {
             let inline_level = style.display.is_inline_level();
             if style.float != Float::None {
                 entries.push((c, Role::Float));
-            } else if matches!(f.kind, FragmentKind::Image(_)) {
+            } else if matches!(f.kind, FragmentKind::Control(..)) {
+                // Controls are atomic (replaced-like): their widget and
+                // clipped contents paint together.
+                if inline_level {
+                    entries.push((c, Role::Atomic));
+                } else {
+                    entries.push((c, Role::Block));
+                    entries.push((c, Role::ControlContent));
+                }
+            } else if matches!(
+                f.kind,
+                FragmentKind::Image(_) | FragmentKind::Video(_) | FragmentKind::Frame(_)
+            ) {
                 if inline_level {
                     entries.push((c, Role::InlineReplaced));
                 } else {
@@ -325,7 +908,11 @@ impl<'a> Builder<'a> {
 
         for &(c, role) in &entries {
             if role == Role::Block {
-                self.paint_box_decorations(c);
+                if matches!(self.frag(c).kind, FragmentKind::Control(..)) {
+                    self.paint_control_deco(c);
+                } else {
+                    self.paint_box_decorations(c);
+                }
             }
         }
         for &(c, role) in &entries {
@@ -338,10 +925,144 @@ impl<'a> Builder<'a> {
                 Role::Text => self.paint_text(c),
                 Role::InlineBox => self.paint_box_decorations(c),
                 Role::InlineReplaced => self.paint_own(c),
-                Role::ReplacedContent => self.paint_image(c),
+                Role::ReplacedContent => self.paint_replaced(c),
+                Role::ControlContent => self.paint_control_content(c),
                 Role::Atomic => self.paint_atomically(c),
                 Role::Block | Role::Float => {}
             }
+        }
+        // Scrollbars of scroll containers paint above their content (and
+        // below positioned descendants of this layer).
+        for &(c, role) in &entries {
+            // Only boxes painted by this call (atomic ones emit their own).
+            if matches!(role, Role::Block | Role::InlineBox) {
+                self.paint_scrollbars(c);
+            }
+        }
+        self.paint_scrollbars(layer);
+    }
+
+    /// A scroll container's scrollbars, above its content: classic 15 px
+    /// gutters for `overflow: scroll` (layout reserved the space), overlay
+    /// thumbs for `auto`/`hidden` while the box is scrolled.
+    fn paint_scrollbars(&mut self, i: u32) {
+        let Some(node) = self.tree.scroll_container(i as usize) else {
+            return;
+        };
+        let (Some((scroll, client)), Some(range)) =
+            (self.tree.scroll_extent(node), self.tree.scroll_range(node))
+        else {
+            return;
+        };
+        let f = self.frag(i);
+        let pad = f.padding_box();
+        // A `visibility: hidden` scroller paints no scrollbars either
+        // (vuejs.org's closed nav flyouts left their thumbs across the hero).
+        if pad.width <= 0.0 || pad.height <= 0.0 || f.style.visibility != Visibility::Visible {
+            return;
+        }
+        if f.style.scrollbar_width == ScrollbarWidth::None {
+            return;
+        }
+        let offset = self.tree.scroll.offset(node);
+        let (gutter_v, gutter_h) = f.style.scrollbar_gutters();
+        let (vbar, hbar) = (gutter_v > 0.0, gutter_h > 0.0);
+        self.enter(i);
+        let clip = self.self_clip[i as usize];
+        let track = if vbar || hbar {
+            Some((gutter_v, gutter_h))
+        } else {
+            None
+        };
+        if let Some((gutter_v, gutter_h)) = track {
+            if vbar {
+                self.emit(
+                    clip,
+                    DisplayItem::Rect {
+                        rect: Rect::new(
+                            pad.max_x() - gutter_v,
+                            pad.y,
+                            gutter_v,
+                            (pad.height - gutter_h).max(0.0),
+                        ),
+                        color: SCROLLBAR_TRACK,
+                        radii: CornerRadii::ZERO,
+                    },
+                );
+            }
+            if hbar {
+                self.emit(
+                    clip,
+                    DisplayItem::Rect {
+                        rect: Rect::new(
+                            pad.x,
+                            pad.max_y() - gutter_h,
+                            (pad.width - gutter_v).max(0.0),
+                            gutter_h,
+                        ),
+                        color: SCROLLBAR_TRACK,
+                        radii: CornerRadii::ZERO,
+                    },
+                );
+            }
+        }
+        // Vertical thumb.
+        let (vx, vw) = if vbar {
+            (pad.max_x() - gutter_v, gutter_v)
+        } else {
+            (pad.max_x() - OVERLAY_WIDTH - 2.0, OVERLAY_WIDTH)
+        };
+        let thumb_shown = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
+        if thumb_shown(f.style.overflow_y)
+            && scroll.height > client.height
+            && pad.height >= gutter_h
+        {
+            let track_len = (pad.height - gutter_h).max(0.0);
+            // At least 20 px, but never longer than a shorter track
+            // (SoundCloud's 15 px scrollers panicked in `clamp`).
+            let len = (track_len * client.height / scroll.height)
+                .max(20.0)
+                .min(track_len);
+            let pos = if range.y > 0.0 {
+                offset.y / range.y * (track_len - len)
+            } else {
+                0.0
+            };
+            let color = if vbar { SCROLLBAR_THUMB } else { OVERLAY_THUMB };
+            self.emit(
+                clip,
+                DisplayItem::Rect {
+                    rect: Rect::new(vx, pad.y + pos, vw, len),
+                    color,
+                    radii: CornerRadii::ZERO,
+                },
+            );
+        }
+        // Horizontal thumb.
+        let (hy, hh) = if hbar {
+            (pad.max_y() - gutter_h, gutter_h)
+        } else {
+            (pad.max_y() - OVERLAY_WIDTH - 2.0, OVERLAY_WIDTH)
+        };
+        if thumb_shown(f.style.overflow_x) && scroll.width > client.width && pad.width >= gutter_v {
+            let track_len = (pad.width - gutter_v).max(0.0);
+            let len = (track_len * client.width / scroll.width)
+                .max(20.0)
+                .min(track_len);
+            let pos = if range.x > 0.0 {
+                offset.x / range.x * (track_len - len)
+            } else {
+                0.0
+            };
+            let color = if hbar { SCROLLBAR_THUMB } else { OVERLAY_THUMB };
+            self.emit(
+                clip,
+                DisplayItem::Rect {
+                    rect: Rect::new(pad.x + pos, hy, len, hh),
+                    color,
+                    radii: CornerRadii::ZERO,
+                },
+            );
         }
     }
 
@@ -354,7 +1075,26 @@ impl<'a> Builder<'a> {
         (f.style.visibility == Visibility::Visible && op > 0.0).then_some(op)
     }
 
+    /// Make fragment `i`'s transform the one [`Self::emit`] applies.
+    fn enter(&mut self, i: u32) {
+        if let Some(t) = &self.transforms {
+            self.xf = t[i as usize];
+        }
+        self.item_shift = self.frag_shift(i);
+    }
+
+    /// The paint translation of fragment `i` (inner scroll offsets and
+    /// sticky displacements of it and its ancestors).
+    fn frag_shift(&self, i: u32) -> Point {
+        self.shift
+            .as_ref()
+            .and_then(|s| s.get(i as usize))
+            .copied()
+            .unwrap_or(Point::ZERO)
+    }
+
     fn paint_box_decorations(&mut self, i: u32) {
+        self.enter(i);
         let Some(op) = self.visible_opacity(i) else {
             return;
         };
@@ -363,13 +1103,50 @@ impl<'a> Builder<'a> {
             return;
         }
         let style: &ComputedStyle = &f.style;
+        if style.mask_image == MaskImage::Unsupported {
+            return;
+        }
         let clip = self.self_clip[i as usize];
-        let size = f.rect.size();
-        let radii = CornerRadii::circular(style.border_radius.map(|r| r.resolve(size).width));
-        let background = style.background_color.with_opacity(op);
-        if i != self.canvas_source && !background.is_transparent() {
+        let native = style.native_frame && f.border != EdgeSizes::ZERO;
+        let radii = match border_radii(f) {
+            r if native && r.is_zero() => CornerRadii::uniform(NATIVE_FRAME_RADIUS),
+            r => r,
+        };
+        // All outer shadows paint below the background, inset ones above it
+        // and below the border (CSS Backgrounds §6).
+        for shadow in style.box_shadow.iter().filter(|s| !s.inset) {
+            self.emit_shadow(clip, f.rect, radii, shadow, op);
+        }
+        if !style.backdrop_filter.is_empty() {
             self.emit(
                 clip,
+                DisplayItem::BackdropFilter {
+                    rect: f.rect,
+                    radii,
+                    ops: style.backdrop_filter.clone(),
+                },
+            );
+        }
+        let mut background = style.background_color.with_opacity(op);
+        let has_layers = !style.background_gradients.is_empty()
+            || style.background_image.is_some()
+            || !style.background_layers.is_empty();
+        let paints_background =
+            (i != self.canvas_source && !background.is_transparent()) || has_layers;
+        // Printing without background graphics: a background (color or
+        // image) becomes plain white, as in Chrome's print economy.
+        let economy = self.tree.printing && !style.print_color_adjust_exact;
+        if economy && paints_background {
+            background = Color::WHITE.with_opacity(op);
+        }
+        let bg_clip = if paints_background {
+            self.background_clip(i, clip)
+        } else {
+            clip
+        };
+        if i != self.canvas_source && !background.is_transparent() {
+            self.emit(
+                bg_clip,
                 DisplayItem::Rect {
                     rect: f.rect,
                     color: background,
@@ -377,38 +1154,321 @@ impl<'a> Builder<'a> {
                 },
             );
         }
+        if !economy {
+            self.paint_background_layers(i, bg_clip, radii, op);
+        }
+        for shadow in style.box_shadow.iter().filter(|s| s.inset) {
+            self.emit_shadow(clip, f.rect, radii, shadow, op);
+        }
 
-        let styles = style.border_style;
-        let painted = |w: f32, s: BorderStyle| {
-            if w > 0.0 && !matches!(s, BorderStyle::None | BorderStyle::Hidden) {
-                w
-            } else {
-                0.0
+        if native {
+            // Chrome's native control frame: a 1 px ring in the (UA) border
+            // color; the CSS widths only reserve space.
+            let color = style.border_color.top.with_opacity(op);
+            if !color.is_transparent() {
+                self.emit(
+                    clip,
+                    DisplayItem::Border {
+                        rect: f.rect,
+                        widths: EdgeSizes::new(1.0, 1.0, 1.0, 1.0),
+                        colors: Edges::new(color, color, color, color),
+                        styles: Edges::new(
+                            BorderStyle::Solid,
+                            BorderStyle::Solid,
+                            BorderStyle::Solid,
+                            BorderStyle::Solid,
+                        ),
+                        radii,
+                    },
+                );
             }
-        };
-        let widths = Edges::new(
-            painted(f.border.top, styles.top),
-            painted(f.border.right, styles.right),
-            painted(f.border.bottom, styles.bottom),
-            painted(f.border.left, styles.left),
-        );
-        let colors = style.border_color.map(|c| c.with_opacity(op));
-        let any_visible = [
-            (widths.top, colors.top),
-            (widths.right, colors.right),
-            (widths.bottom, colors.bottom),
-            (widths.left, colors.left),
-        ]
-        .iter()
-        .any(|&(w, c)| w > 0.0 && !c.is_transparent());
-        if any_visible {
+        } else if !self.paint_border_image(i, clip, op)
+            && let Some((widths, colors)) = painted_border(f, op)
+        {
             self.emit(
                 clip,
                 DisplayItem::Border {
                     rect: f.rect,
                     widths,
                     colors,
-                    styles,
+                    styles: style.border_style,
+                    radii,
+                },
+            );
+        }
+        // Outline: outside the border box (by `outline-offset`), not
+        // affecting layout; corners follow the border radii.
+        let ow = style.outline_width;
+        let color = style.outline_color.with_opacity(op);
+        if ow > 0.0 && style.outline_style != BorderStyle::None && !color.is_transparent() {
+            let out = style.outline_offset + ow;
+            let grow = |r: Size| {
+                if r.width > 0.0 && r.height > 0.0 {
+                    Size::new((r.width + out).max(0.0), (r.height + out).max(0.0))
+                } else {
+                    r
+                }
+            };
+            self.emit(
+                clip,
+                DisplayItem::Border {
+                    rect: f.rect.inflate(&EdgeSizes::new(out, out, out, out)),
+                    widths: EdgeSizes::new(ow, ow, ow, ow),
+                    colors: Edges::new(color, color, color, color),
+                    styles: Edges::new(
+                        style.outline_style,
+                        style.outline_style,
+                        style.outline_style,
+                        style.outline_style,
+                    ),
+                    radii: CornerRadii(radii.0.map(grow)),
+                },
+            );
+        }
+    }
+
+    /// The natively drawn part of a form control, over its CSS box (see
+    /// [`Widget`]), in the accent color ([`ControlColors`]; gray when the
+    /// element is `DISABLED`), then a focus ring around checkboxes, radios
+    /// and ranges when it is `FOCUS_VISIBLE`. Checkboxes and radios without
+    /// a visible CSS border get a native frame (field fill and a 1 px ring)
+    /// when unchecked.
+    fn paint_widget(&mut self, i: u32) {
+        self.enter(i);
+        let f = self.frag(i);
+        let FragmentKind::Control(widget, state) = f.kind else {
+            return;
+        };
+        if widget == Widget::Plain {
+            return;
+        }
+        let Some(op) = self.visible_opacity(i) else {
+            return;
+        };
+        if f.rect.is_empty() || f.style.mask_image == MaskImage::Unsupported {
+            return;
+        }
+        let clip = self.self_clip[i as usize];
+        let disabled = state.contains(ElementState::DISABLED);
+        let colors = ControlColors::new(&f.style, disabled, op);
+        let framed = painted_border(f, 1.0).is_some();
+        let rtl = f.style.direction == Direction::Rtl;
+        // The shape the focus ring surrounds (checkbox, radio, range).
+        let mut focus_shape = None;
+        match widget {
+            Widget::Plain => {}
+            Widget::Checkbox {
+                checked,
+                indeterminate,
+            } => {
+                let radii = match border_radii(f) {
+                    r if r.is_zero() => CornerRadii::uniform(CHECKBOX_RADIUS),
+                    r => r,
+                };
+                let icon = if indeterminate {
+                    Some(Icon::Dash)
+                } else {
+                    checked.then_some(Icon::Check)
+                };
+                if let Some(icon) = icon {
+                    self.fill(clip, f.rect, colors.accent, radii);
+                    self.emit(
+                        clip,
+                        DisplayItem::Icon {
+                            rect: f.rect,
+                            icon,
+                            color: colors.on_accent,
+                        },
+                    );
+                } else if !framed {
+                    self.native_frame(clip, f.rect, radii, &colors);
+                }
+                focus_shape = Some((f.rect, radii));
+            }
+            Widget::Radio { checked } => {
+                let r = f.rect;
+                let s = r.width.min(r.height);
+                let circle = Rect::new(r.x + (r.width - s) / 2.0, r.y + (r.height - s) / 2.0, s, s);
+                let round = CornerRadii::uniform(s / 2.0);
+                if checked {
+                    let ring = (s * RADIO_RING).max(1.0);
+                    let gap = circle.deflate(&Edges::all(ring));
+                    let dot = circle.deflate(&Edges::all(s * (1.0 - RADIO_DOT) / 2.0));
+                    self.fill(clip, circle, colors.accent, round);
+                    self.fill(clip, gap, colors.field, round);
+                    self.fill(clip, dot, colors.accent, round);
+                } else if !framed {
+                    self.native_frame(clip, circle, round, &colors);
+                }
+                focus_shape = Some((circle, round));
+            }
+            Widget::Dropdown => {
+                // Layout keeps `arrow_area` px at the inline end of the
+                // content box free of text: the chevron is the largest
+                // square centred in that area.
+                let c = f.content_box();
+                let area = arrow_area(f.style.font_size).min(c.width);
+                let side = area.min(c.height);
+                if side > 0.0 {
+                    let start = if rtl { c.x } else { c.max_x() - area };
+                    let x = start + (area - side) / 2.0;
+                    let y = c.y + (c.height - side) / 2.0;
+                    self.emit(
+                        clip,
+                        DisplayItem::Icon {
+                            rect: Rect::new(x, y, side, side),
+                            icon: Icon::ChevronDown,
+                            color: colors.text,
+                        },
+                    );
+                }
+            }
+            Widget::Range { fraction } => {
+                let c = f.content_box();
+                let d = c.height.min(c.width).min(RANGE_THUMB);
+                if c.is_empty() || d <= 0.0 {
+                    return;
+                }
+                let fraction = if fraction.is_finite() {
+                    fraction.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let t = (d * RANGE_TRACK).max(1.0);
+                let cy = c.y + c.height / 2.0;
+                let travel = (c.width - d) * fraction;
+                let cx = if rtl {
+                    c.max_x() - d / 2.0 - travel
+                } else {
+                    c.x + d / 2.0 + travel
+                };
+                let track = Rect::new(c.x, cy - t / 2.0, c.width, t);
+                let track_radii = CornerRadii::uniform(t / 2.0);
+                let done = if rtl {
+                    Rect::new(cx, track.y, track.max_x() - cx, t)
+                } else {
+                    Rect::new(c.x, track.y, cx - c.x, t)
+                };
+                self.fill(clip, track, colors.track, track_radii);
+                self.ring(clip, track, colors.track_frame, track_radii);
+                self.fill(clip, done, colors.accent, track_radii);
+                self.fill(
+                    clip,
+                    Rect::new(cx - d / 2.0, cy - d / 2.0, d, d),
+                    colors.accent,
+                    CornerRadii::uniform(d / 2.0),
+                );
+                focus_shape = Some((f.rect, CornerRadii::uniform(CHECKBOX_RADIUS)));
+            }
+            Widget::Indicator {
+                icon,
+                size,
+                end,
+                pad,
+                opacity,
+                focused,
+            } => {
+                let c = f.content_box();
+                let x = if rtl {
+                    c.x + end
+                } else {
+                    c.max_x() - end - size.width
+                };
+                let glyph = Rect::new(x, c.y + (c.height - size.height) / 2.0, size.width, size.height);
+                let color = colors.text.with_opacity(opacity.clamp(0.0, 1.0));
+                if !glyph.is_empty() && !color.is_transparent() {
+                    self.emit(
+                        clip,
+                        DisplayItem::Icon {
+                            rect: glyph,
+                            icon,
+                            color,
+                        },
+                    );
+                }
+                // Chrome rings the focused indicator's padding box.
+                if focused {
+                    let ring = glyph.inflate(&Edges::all(pad));
+                    self.ring(clip, ring.inflate(&Edges::all(1.0)), colors.text, CornerRadii::default());
+                    self.ring(clip, ring, colors.text, CornerRadii::default());
+                }
+            }
+            Widget::Swatch {
+                color,
+                inset,
+                border,
+                border_color,
+                radius,
+            } => {
+                let swatch = f.content_box().deflate(&inset);
+                if swatch.is_empty() {
+                    return;
+                }
+                let radii = CornerRadii::uniform(radius);
+                self.fill(clip, swatch, color.with_opacity(op), radii);
+                if border > 0.0 && !border_color.is_transparent() {
+                    self.emit(
+                        clip,
+                        DisplayItem::Border {
+                            rect: swatch,
+                            widths: Edges::all(border),
+                            colors: Edges::all(border_color.with_opacity(op)),
+                            styles: Edges::all(BorderStyle::Solid),
+                            radii,
+                        },
+                    );
+                }
+            }
+        }
+        let focus_visible = state.contains(ElementState::FOCUS_VISIBLE);
+        if let Some((rect, radii)) = focus_shape.filter(|_| focus_visible) {
+            self.focus_ring(clip, rect, radii, colors.accent);
+        }
+    }
+
+    /// A [`FOCUS_RING`] px accent ring [`FOCUS_GAP`] px outside `rect`,
+    /// following its corners.
+    fn focus_ring(&mut self, clip: u32, rect: Rect, radii: CornerRadii, color: Color) {
+        let out = FOCUS_GAP + FOCUS_RING;
+        let rect = rect.inflate(&Edges::all(out));
+        let radii = CornerRadii(radii.0.map(|r| Size::new(r.width + out, r.height + out)));
+        if !rect.is_empty() && !color.is_transparent() {
+            self.emit(
+                clip,
+                DisplayItem::Border {
+                    rect,
+                    widths: Edges::all(FOCUS_RING),
+                    colors: Edges::all(color),
+                    styles: Edges::all(BorderStyle::Solid),
+                    radii,
+                },
+            );
+        }
+    }
+
+    /// Field-colored fill plus a 1 px frame ring (unchecked checkbox/radio
+    /// without a CSS border).
+    fn native_frame(&mut self, clip: u32, rect: Rect, radii: CornerRadii, colors: &ControlColors) {
+        self.fill(clip, rect, colors.field, radii);
+        self.ring(clip, rect, colors.frame, radii);
+    }
+
+    fn fill(&mut self, clip: u32, rect: Rect, color: Color, radii: CornerRadii) {
+        if !rect.is_empty() && !color.is_transparent() {
+            self.emit(clip, DisplayItem::Rect { rect, color, radii });
+        }
+    }
+
+    /// A solid 1 px ring inside `rect`.
+    fn ring(&mut self, clip: u32, rect: Rect, color: Color, radii: CornerRadii) {
+        if !rect.is_empty() && !color.is_transparent() {
+            self.emit(
+                clip,
+                DisplayItem::Border {
+                    rect,
+                    widths: Edges::all(1.0),
+                    colors: Edges::all(color),
+                    styles: Edges::all(BorderStyle::Solid),
                     radii,
                 },
             );
@@ -416,6 +1476,7 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_image(&mut self, i: u32) {
+        self.enter(i);
         let Some(opacity) = self.visible_opacity(i) else {
             return;
         };
@@ -427,17 +1488,153 @@ impl<'a> Builder<'a> {
         if rect.is_empty() || image.width == 0 || image.height == 0 {
             return;
         }
+        let mut clip = self.self_clip[i as usize];
+        let inset = Edges::new(
+            f.border.top + f.padding.top,
+            f.border.right + f.padding.right,
+            f.border.bottom + f.padding.bottom,
+            f.border.left + f.padding.left,
+        );
+        let radii = inner_radii(border_radii(f), &inset);
+        if !radii.is_zero() {
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: self.xf.apply_rect(&rect),
+                    radii: map_radii(&self.xf, radii),
+                },
+                parent: clip,
+                key: clip_key(i, SLOT_IMAGE),
+                scroll: self.frag_shift(i),
+            });
+            clip = (self.clips.len() - 1) as u32;
+        }
         self.emit(
-            self.self_clip[i as usize],
+            clip,
             DisplayItem::Image {
                 rect,
                 image: image.clone(),
+                fit: f.style.object_fit,
+                position: f.style.object_position,
                 opacity,
             },
         );
     }
 
+    /// A block-level replaced box's content (image or media surface).
+    fn paint_replaced(&mut self, i: u32) {
+        match self.frag(i).kind {
+            FragmentKind::Image(_) => self.paint_image(i),
+            FragmentKind::Video(_) => self.paint_video(i),
+            FragmentKind::Frame(_) => self.paint_frame(i),
+            _ => {}
+        }
+    }
+
+    /// An iframe's content: its live child document display list, painted
+    /// clipped to the content box (rounded by the inner border radii) and
+    /// scrolled by the frame's own offset at raster time.
+    fn paint_frame(&mut self, i: u32) {
+        self.enter(i);
+        let Some(opacity) = self.visible_opacity(i) else {
+            return;
+        };
+        if opacity <= 0.0 {
+            return;
+        }
+        let f = self.frag(i);
+        let FragmentKind::Frame(content) = &f.kind else {
+            return;
+        };
+        let rect = f.content_box();
+        if rect.is_empty() {
+            return;
+        }
+        let mut clip = self.self_clip[i as usize];
+        let inset = Edges::new(
+            f.border.top + f.padding.top,
+            f.border.right + f.padding.right,
+            f.border.bottom + f.padding.bottom,
+            f.border.left + f.padding.left,
+        );
+        let radii = inner_radii(border_radii(f), &inset);
+        if !radii.is_zero() {
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: self.xf.apply_rect(&rect),
+                    radii: map_radii(&self.xf, radii),
+                },
+                parent: clip,
+                key: clip_key(i, SLOT_IMAGE),
+                scroll: self.frag_shift(i),
+            });
+            clip = (self.clips.len() - 1) as u32;
+        }
+        self.emit(
+            clip,
+            DisplayItem::Frame {
+                rect,
+                content: content.clone(),
+            },
+        );
+    }
+
+    /// A video/audio surface: its content box (clipped to the inner border
+    /// radii) filled by the current frame or the poster, fitted per
+    /// `object-fit`/`object-position` at raster time, plus the native
+    /// controls bar when the element has `controls`.
+    fn paint_video(&mut self, i: u32) {
+        self.enter(i);
+        let Some(opacity) = self.visible_opacity(i) else {
+            return;
+        };
+        let f = self.frag(i);
+        let FragmentKind::Video(video) = &f.kind else {
+            return;
+        };
+        let rect = f.content_box();
+        if rect.is_empty() {
+            return;
+        }
+        if video.surface.current_frame().is_none() && video.poster.is_none() && !video.controls {
+            return;
+        }
+        let mut clip = self.self_clip[i as usize];
+        let inset = Edges::new(
+            f.border.top + f.padding.top,
+            f.border.right + f.padding.right,
+            f.border.bottom + f.padding.bottom,
+            f.border.left + f.padding.left,
+        );
+        let radii = inner_radii(border_radii(f), &inset);
+        if !radii.is_zero() {
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: self.xf.apply_rect(&rect),
+                    radii: map_radii(&self.xf, radii),
+                },
+                parent: clip,
+                key: clip_key(i, SLOT_IMAGE),
+                scroll: self.frag_shift(i),
+            });
+            clip = (self.clips.len() - 1) as u32;
+        }
+        let style: &ComputedStyle = &f.style;
+        self.emit(
+            clip,
+            DisplayItem::Video {
+                rect,
+                surface: video.surface.clone(),
+                poster: video.poster.clone(),
+                fit: style.object_fit,
+                position: style.object_position,
+                opacity,
+                controls: video.controls,
+            },
+        );
+    }
+
     fn paint_text(&mut self, i: u32) {
+        self.enter(i);
         let Some(op) = self.visible_opacity(i) else {
             return;
         };
@@ -460,16 +1657,105 @@ impl<'a> Builder<'a> {
                 self.emit_line(clip, f, lines.overline, lines.thickness, deco_color);
             }
         }
-        let color = style.color.with_opacity(op);
-        if !text.glyphs.is_empty() && !color.is_transparent() {
-            self.emit(
-                clip,
-                DisplayItem::Glyphs {
-                    color,
-                    font_size: text.font_size,
-                    glyphs: text.glyphs.clone(),
-                },
-            );
+        // Shadows under the text (and its decorations), the first on top.
+        if !text.glyphs.is_empty() && !style.text_shadow.is_empty() {
+            let run = Arc::new(GlyphRun {
+                font_size: text.font_size,
+                glyphs: text.glyphs.clone(),
+            });
+            for shadow in style.text_shadow.iter().rev() {
+                let color = shadow.color.with_opacity(op);
+                if color.is_transparent() {
+                    continue;
+                }
+                self.emit(
+                    clip,
+                    DisplayItem::TextShadow {
+                        run: Arc::clone(&run),
+                        color,
+                        offset: Point::new(shadow.offset_x, shadow.offset_y),
+                        blur: shadow.blur,
+                    },
+                );
+            }
+        }
+        let mut color = style.text_fill_color.unwrap_or(style.color);
+        if self.tree.printing && !style.print_color_adjust_exact {
+            color = color_for_white_background(color);
+        }
+        let color = color.with_opacity(op);
+        let spans = self.tree.highlights.as_deref().map_or(&[][..], |spans| {
+            let a = spans.partition_point(|s| s.fragment < i);
+            let b = spans.partition_point(|s| s.fragment <= i);
+            &spans[a..b]
+        });
+        if spans.is_empty() {
+            if !text.glyphs.is_empty() && !color.is_transparent() {
+                self.emit(
+                    clip,
+                    DisplayItem::Glyphs {
+                        color,
+                        font_size: text.font_size,
+                        glyphs: text.glyphs.clone(),
+                    },
+                );
+            }
+        } else {
+            // Highlights (find matches, the text selection, IME
+            // composition): backgrounds under the line slice, a composition
+            // underline, their glyphs in the highlight color; a later span
+            // wins where they overlap.
+            let n = text.glyphs.len();
+            let mut colors = vec![color; n];
+            for span in spans {
+                if !span.background.is_transparent() {
+                    self.emit(
+                        clip,
+                        DisplayItem::Rect {
+                            rect: Rect::new(span.x0, f.rect.y, span.x1 - span.x0, f.rect.height),
+                            color: span.background.with_opacity(op),
+                            radii: CornerRadii::ZERO,
+                        },
+                    );
+                }
+                if span.underline {
+                    let lines = DecorationLines::new(text);
+                    self.emit(
+                        clip,
+                        DisplayItem::Rect {
+                            rect: Rect::new(
+                                span.x0,
+                                lines.underline,
+                                span.x1 - span.x0,
+                                lines.thickness,
+                            ),
+                            color: span.color.with_opacity(op),
+                            radii: CornerRadii::ZERO,
+                        },
+                    );
+                }
+                let (a, b) = (
+                    (span.glyphs.0 as usize).min(n),
+                    (span.glyphs.1 as usize).min(n),
+                );
+                colors[a..b].fill(span.color.with_opacity(op));
+            }
+            let mut k = 0;
+            while k < n {
+                let c = colors[k];
+                let run = colors[k..].iter().take_while(|&&x| x == c).count();
+                if !c.is_transparent() {
+                    self.emit(
+                        clip,
+                        DisplayItem::Glyphs {
+                            color: c,
+                            font_size: text.font_size,
+                            glyphs: text.glyphs[k..k + run].to_vec(),
+                        },
+                    );
+                }
+                k += run;
+            }
         }
         if let Some(lines) = lines.as_ref().filter(|_| deco.line_through) {
             self.emit_line(clip, f, lines.line_through, lines.thickness, deco_color);
@@ -488,8 +1774,285 @@ impl<'a> Builder<'a> {
         );
     }
 
-    /// Append `item` under clip node `clip`, adjusting the pushed clips.
-    fn emit(&mut self, clip: u32, item: DisplayItem) {
+    /// Emit one `box-shadow` layer of a box with border box `rect` and used
+    /// `radii`, at effective opacity `op`.
+    fn emit_shadow(
+        &mut self,
+        clip: u32,
+        rect: Rect,
+        radii: CornerRadii,
+        shadow: &BoxShadow,
+        op: f32,
+    ) {
+        let color = shadow.color.with_opacity(op);
+        if color.is_transparent() {
+            return;
+        }
+        self.emit(
+            clip,
+            DisplayItem::BoxShadow {
+                rect,
+                radii,
+                color,
+                offset: Point::new(shadow.offset_x, shadow.offset_y),
+                blur: shadow.blur,
+                spread: shadow.spread,
+                inset: shadow.inset,
+            },
+        );
+    }
+
+    /// The clip node the background of fragment `i` paints under
+    /// (`background-clip`): `clip` for the border box, else a clip to its
+    /// padding/content box or to the glyphs of its subtree's text.
+    fn background_clip(&mut self, i: u32, clip: u32) -> u32 {
+        let f = self.frag(i);
+        let kind = match f.style.background_clip {
+            BackgroundClip::BorderBox => return clip,
+            BackgroundClip::PaddingBox => ClipKind::Rect {
+                rect: self.xf.apply_rect(&f.padding_box()),
+                radii: CornerRadii::ZERO,
+            },
+            BackgroundClip::ContentBox => ClipKind::Rect {
+                rect: self.xf.apply_rect(&f.content_box()),
+                radii: CornerRadii::ZERO,
+            },
+            BackgroundClip::Text => {
+                let end = subtree_end(self.tree, i);
+                let runs: Vec<GlyphRun> = (i..end)
+                    .filter_map(|j| match &self.tree.fragments[j as usize].kind {
+                        FragmentKind::Text(text) if !text.glyphs.is_empty() => Some(GlyphRun {
+                            font_size: text.font_size,
+                            glyphs: text.glyphs.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                ClipKind::Text {
+                    runs: map_runs(&self.xf, &runs),
+                }
+            }
+        };
+        self.clips.push(ClipNode {
+            kind,
+            parent: clip,
+            key: clip_key(i, SLOT_BACKGROUND_CLIP),
+            scroll: self.frag_shift(i),
+        });
+        (self.clips.len() - 1) as u32
+    }
+
+    /// The background layers after the background color: the further
+    /// `url()` layers (bottom up), then the first `url()` layer and the
+    /// first gradient layer in CSS layer order (the first listed paints on
+    /// top), positioned in the padding box and clipped to the (rounded)
+    /// border box.
+    /// `border-image`: the source cut by the slices into corners, edges and
+    /// a middle, each stretched into its part of the border image area (the
+    /// border box grown by `border-image-outset`; the middle only with
+    /// `fill`). `false` when there is nothing to draw it from (no source,
+    /// an image not loaded), so the regular border paints instead.
+    fn paint_border_image(&mut self, i: u32, clip: u32, opacity: f32) -> bool {
+        let f = self.frag(i);
+        let Some(bi) = f.style.border_image.as_deref() else {
+            return false;
+        };
+        let Some(source) = &bi.source else {
+            return false;
+        };
+        let b = f.border;
+        let border = [b.top, b.right, b.bottom, b.left];
+        let outset: [f32; 4] = std::array::from_fn(|k| match bi.outset[k] {
+            BorderImageLength::Number(n) => n * border[k],
+            BorderImageLength::Length(l) => l.resolve(0.0),
+            BorderImageLength::Auto => 0.0,
+        });
+        let area = f
+            .rect
+            .inflate(&EdgeSizes::new(outset[0], outset[1], outset[2], outset[3]));
+        if area.is_empty() {
+            return true;
+        }
+        enum Src {
+            Image(ImageRef),
+            Gradient(Arc<GradientLayer>),
+        }
+        let (src, iw, ih) = match source {
+            BorderImageSource::Url(url) => match self.tree.css_images.get(url) {
+                Some(img) => (Src::Image(img.clone()), img.width as f32, img.height as f32),
+                None => return false,
+            },
+            // A gradient is as large as the border image area.
+            BorderImageSource::Gradient(g) => (
+                Src::Gradient(Arc::new(GradientLayer {
+                    gradient: g.clone(),
+                    geometry: LayerGeometry::INITIAL,
+                    urls_above: 0,
+                })),
+                area.width,
+                area.height,
+            ),
+        };
+        if iw <= 0.0 || ih <= 0.0 {
+            return true;
+        }
+        let intrinsic = matches!(src, Src::Image(_));
+        // Slices in image px, clamped to the image.
+        let basis = [ih, iw, ih, iw];
+        let slice: [f32; 4] = std::array::from_fn(|k| {
+            match bi.slice[k] {
+                BorderImageLength::Number(n) => n,
+                BorderImageLength::Length(l) => l.resolve(basis[k]),
+                BorderImageLength::Auto => basis[k],
+            }
+            .clamp(0.0, basis[k])
+        });
+        let area_basis = [area.height, area.width, area.height, area.width];
+        let mut width: [f32; 4] = std::array::from_fn(|k| match bi.width[k] {
+            BorderImageLength::Number(n) => n * border[k],
+            BorderImageLength::Length(l) => l.resolve(area_basis[k]),
+            // `auto`: the slice's own size, else the border width.
+            BorderImageLength::Auto if intrinsic => slice[k],
+            BorderImageLength::Auto => border[k],
+        });
+        // Opposite widths that overlap shrink proportionally.
+        let fit = (area.width / (width[1] + width[3]))
+            .min(area.height / (width[0] + width[2]))
+            .min(1.0);
+        if fit < 1.0 {
+            width = width.map(|w| w * fit);
+        }
+        let dx = [
+            area.x,
+            area.x + width[3],
+            area.max_x() - width[1],
+            area.max_x(),
+        ];
+        let dy = [
+            area.y,
+            area.y + width[0],
+            area.max_y() - width[2],
+            area.max_y(),
+        ];
+        let sx = [0.0, slice[3], iw - slice[1], iw];
+        let sy = [0.0, slice[0], ih - slice[2], ih];
+        for r in 0..3 {
+            for c in 0..3 {
+                if r == 1 && c == 1 && !bi.fill {
+                    continue;
+                }
+                let dest = Rect::new(dx[c], dy[r], dx[c + 1] - dx[c], dy[r + 1] - dy[r]);
+                let (sw, sh) = (sx[c + 1] - sx[c], sy[r + 1] - sy[r]);
+                if dest.width <= 0.0 || dest.height <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+                    continue;
+                }
+                let (kx, ky) = (dest.width / sw, dest.height / sh);
+                let tiling = ImageTiling {
+                    area: dest,
+                    tile: Rect::new(dest.x - sx[c] * kx, dest.y - sy[r] * ky, iw * kx, ih * ky),
+                    repeat_x: false,
+                    repeat_y: false,
+                };
+                let item = match &src {
+                    Src::Image(image) => DisplayItem::TiledImage {
+                        image: image.clone(),
+                        tiling,
+                        opacity,
+                    },
+                    Src::Gradient(layer) => DisplayItem::Gradient {
+                        tiling,
+                        layer: layer.clone(),
+                        opacity,
+                    },
+                };
+                self.emit(clip, item);
+            }
+        }
+        true
+    }
+
+    fn paint_background_layers(&mut self, i: u32, clip: u32, radii: CornerRadii, opacity: f32) {
+        let f = self.frag(i);
+        let style = f.style.clone();
+        if style.background_gradients.is_empty()
+            && style.background_image.is_none()
+            && style.background_layers.is_empty()
+        {
+            return;
+        }
+        let (padding_box, border_box) = (f.padding_box(), f.rect);
+        let mut clip = clip;
+        if !radii.is_zero() {
+            self.clips.push(ClipNode {
+                kind: ClipKind::Rect {
+                    rect: self.xf.apply_rect(&f.rect),
+                    radii: map_radii(&self.xf, radii),
+                },
+                parent: clip,
+                key: clip_key(i, SLOT_BACKGROUND),
+                scroll: self.frag_shift(i),
+            });
+            clip = (self.clips.len() - 1) as u32;
+        }
+        // Bottom up. Top to bottom the layers are: the gradients with no URL
+        // layer above them, the first URL layer, the gradients below it, the
+        // second URL layer, …
+        let urls = usize::from(style.background_image.is_some()) + style.background_layers.len();
+        for above in (0..=urls).rev() {
+            for layer in style.background_gradients.iter().rev() {
+                if usize::from(layer.urls_above) != above {
+                    continue;
+                }
+                if let Some(tiling) = gradient_tiling(&layer.geometry, padding_box, border_box) {
+                    self.emit(
+                        clip,
+                        DisplayItem::Gradient {
+                            tiling,
+                            layer: layer.clone(),
+                            opacity,
+                        },
+                    );
+                }
+            }
+            let Some(index) = above.checked_sub(1) else {
+                continue;
+            };
+            let (url, geometry) = match (&style.background_image, index) {
+                (Some(url), 0) => (url, style.background_geometry()),
+                (Some(_), k) => {
+                    let l = &style.background_layers[k - 1];
+                    (&l.url, &l.geometry)
+                }
+                (None, k) => {
+                    let l = &style.background_layers[k];
+                    (&l.url, &l.geometry)
+                }
+            };
+            if let Some(img) = self.tree.css_images.get(url)
+                && let Some(tiling) = layer_tiling(geometry, img, padding_box, border_box)
+            {
+                self.emit(
+                    clip,
+                    DisplayItem::TiledImage {
+                        image: img.clone(),
+                        tiling,
+                        opacity,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Append `item` (mapped by the current fragment's transform) under
+    /// clip node `clip`, adjusting the pushed clips.
+    fn emit(&mut self, clip: u32, mut item: DisplayItem) {
+        if !self.xf.is_identity() {
+            map_item(&self.xf, &mut item);
+        }
+        let shift = self.item_shift;
+        if shift != Point::ZERO {
+            translate_item(&mut item, shift.x, shift.y);
+        }
         if self.active.last().copied().unwrap_or(NONE) != clip {
             self.chain.clear();
             let mut c = clip;
@@ -510,14 +2073,173 @@ impl<'a> Builder<'a> {
             }
             for &c in &self.chain[common..] {
                 self.active.push(c);
-                self.list.push(DisplayItem::PushClip {
-                    rect: self.clips[c as usize].rect,
-                    radii: CornerRadii::ZERO,
-                });
+                let node = &self.clips[c as usize];
+                let geom_shift = node.scroll;
+                self.pushes.push((self.list.items.len() as u32, node.key));
+                let mut pushed = match &node.kind {
+                    ClipKind::Rect { rect, radii } => DisplayItem::PushClip {
+                        rect: *rect,
+                        radii: *radii,
+                    },
+                    ClipKind::Text { runs } => DisplayItem::PushTextMask { runs: runs.clone() },
+                    ClipKind::Polygon { points } => DisplayItem::PushClipPolygon {
+                        points: points.clone(),
+                    },
+                    ClipKind::Filter { ops, bounds } => DisplayItem::PushFilter {
+                        ops: ops.clone(),
+                        bounds: *bounds,
+                    },
+                    ClipKind::Mask { image, tiling } => DisplayItem::PushMask {
+                        image: image.clone(),
+                        tiling: *tiling,
+                    },
+                    ClipKind::GradientMask { gradient, tiling } => DisplayItem::PushGradientMask {
+                        gradient: gradient.clone(),
+                        tiling: *tiling,
+                    },
+                };
+                // The clip shape belongs to the element's own frame.
+                if geom_shift != Point::ZERO {
+                    translate_item(&mut pushed, geom_shift.x, geom_shift.y);
+                }
+                self.list.push(pushed);
             }
         }
         self.list.push(item);
     }
+}
+
+/// Corner radii under an axis-aligned transform.
+fn map_radii(xf: &AxisTransform, r: CornerRadii) -> CornerRadii {
+    CornerRadii(r.0.map(|s| Size::new(s.width * xf.scale_x, s.height * xf.scale_y)))
+}
+
+fn map_tiling(xf: &AxisTransform, t: ImageTiling) -> ImageTiling {
+    ImageTiling {
+        area: xf.apply_rect(&t.area),
+        tile: xf.apply_rect(&t.tile),
+        ..t
+    }
+}
+
+/// Apply `xf` to an item's geometry. Glyph outlines scale by `scale_y`
+/// only (the font size); with unequal scales their positions still follow
+/// both axes.
+fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
+    match item {
+        DisplayItem::Rect { rect, radii, .. } | DisplayItem::PushClip { rect, radii } => {
+            *rect = xf.apply_rect(rect);
+            *radii = map_radii(xf, *radii);
+        }
+        DisplayItem::Border {
+            rect,
+            widths,
+            radii,
+            ..
+        } => {
+            *rect = xf.apply_rect(rect);
+            *widths = Edges::new(
+                widths.top * xf.scale_y,
+                widths.right * xf.scale_x,
+                widths.bottom * xf.scale_y,
+                widths.left * xf.scale_x,
+            );
+            *radii = map_radii(xf, *radii);
+        }
+        DisplayItem::Glyphs {
+            font_size, glyphs, ..
+        } => {
+            *font_size *= xf.scale_y;
+            for g in glyphs {
+                let p = xf.apply(Point::new(g.x, g.y));
+                (g.x, g.y) = (p.x, p.y);
+            }
+        }
+        DisplayItem::Image { rect, .. } | DisplayItem::Icon { rect, .. } => {
+            *rect = xf.apply_rect(rect);
+        }
+        DisplayItem::Video { rect, .. } => {
+            *rect = xf.apply_rect(rect);
+        }
+        DisplayItem::Frame { rect, .. } => {
+            *rect = xf.apply_rect(rect);
+        }
+        DisplayItem::BoxShadow {
+            rect,
+            radii,
+            offset,
+            blur,
+            ..
+        } => {
+            *rect = xf.apply_rect(rect);
+            *radii = map_radii(xf, *radii);
+            let p = xf.apply(*offset);
+            let z = xf.apply(Point::ZERO);
+            *offset = Point::new(p.x - z.x, p.y - z.y);
+            *blur *= (xf.scale_x + xf.scale_y) * 0.5;
+        }
+        DisplayItem::TiledImage { tiling, .. }
+        | DisplayItem::PushMask { tiling, .. }
+        | DisplayItem::PushGradientMask { tiling, .. }
+        | DisplayItem::Gradient { tiling, .. } => {
+            *tiling = map_tiling(xf, *tiling);
+        }
+        DisplayItem::PushTextMask { runs } => {
+            *runs = map_runs(xf, runs);
+        }
+        DisplayItem::PushFilter { bounds, .. } => *bounds = xf.apply_rect(bounds),
+        DisplayItem::PushClipPolygon { points } => {
+            *points = points.iter().map(|&p| xf.apply(p)).collect();
+        }
+        DisplayItem::BackdropFilter { rect, radii, .. } => {
+            *rect = xf.apply_rect(rect);
+            *radii = map_radii(xf, *radii);
+        }
+        DisplayItem::TextShadow {
+            run, offset, blur, ..
+        } => {
+            *run = Arc::new(map_runs(xf, std::slice::from_ref(&**run))[0].clone());
+            *offset = Point::new(offset.x * xf.scale_x, offset.y * xf.scale_y);
+            *blur *= (xf.scale_x + xf.scale_y) * 0.5;
+        }
+        DisplayItem::PopClip | DisplayItem::PushFixed | DisplayItem::PopFixed => {}
+    }
+}
+
+/// Translate `item`'s painted geometry by `(dx, dy)` px (scroll offsets).
+fn translate_item(item: &mut DisplayItem, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    map_item(
+        &AxisTransform {
+            scale_x: 1.0,
+            scale_y: 1.0,
+            offset_x: dx,
+            offset_y: dy,
+        },
+        item,
+    );
+}
+
+fn map_runs(xf: &AxisTransform, runs: &[GlyphRun]) -> Arc<[GlyphRun]> {
+    runs.iter()
+        .map(|r| GlyphRun {
+            font_size: r.font_size * xf.scale_y,
+            glyphs: r
+                .glyphs
+                .iter()
+                .map(|g| {
+                    let p = xf.apply(Point::new(g.x, g.y));
+                    PositionedGlyph {
+                        x: p.x,
+                        y: p.y,
+                        ..*g
+                    }
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// Vertical positions (top edges, document px) of text decoration lines.
@@ -555,16 +2277,370 @@ impl DecorationLines {
     }
 }
 
+/// The fragment's mask layer (masks are positioned in and clipped to the
+/// border box).
+fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
+    let url = match &f.style.mask_image {
+        MaskImage::Url(url) => url,
+        MaskImage::Gradient(g) => {
+            return match gradient_tiling(f.style.mask_geometry(), f.rect, f.rect) {
+                Some(tiling) => MaskLayer::Gradient(g.clone(), tiling),
+                None => MaskLayer::Hidden,
+            };
+        }
+        MaskImage::None | MaskImage::Unsupported => return MaskLayer::None,
+    };
+    let Some(image) = tree.css_images.get(&**url) else {
+        return MaskLayer::Hidden;
+    };
+    match layer_tiling(f.style.mask_geometry(), image, f.rect, f.rect) {
+        Some(tiling) => MaskLayer::Layer(image.clone(), tiling),
+        None => MaskLayer::Hidden,
+    }
+}
+
+/// How far `filter` can spread painting past the content (blur tails,
+/// drop-shadow offsets), in px.
+fn filter_reach(ops: &[FilterOp]) -> f32 {
+    ops.iter()
+        .map(|op| match *op {
+            FilterOp::Blur(sigma) => 3.0 * sigma,
+            FilterOp::DropShadow { x, y, blur, .. } => x.abs().max(y.abs()) + 1.5 * blur,
+            _ => 0.0,
+        })
+        .sum()
+}
+
+/// One past the last fragment of `i`'s subtree (fragments are in pre-order).
+fn subtree_end(tree: &LayoutTree, i: u32) -> u32 {
+    let n = tree.fragments.len();
+    let mut e = i as usize;
+    while let Some(c) = tree.fragments[e].children.last()
+        && c.index() > e
+        && c.index() < n
+    {
+        e = c.index();
+    }
+    (e + 1) as u32
+}
+
+/// Place one image layer per CSS Backgrounds §3.9–3.10: used tile size from
+/// `size` (intrinsic size, aspect ratio, `cover`/`contain`), offset by
+/// `position` within `positioning` (percentages of the free space), painted
+/// inside `painting`. `None` when the tile is empty.
+fn layer_tiling(
+    geometry: &LayerGeometry,
+    image: &DecodedImage,
+    positioning: Rect,
+    painting: Rect,
+) -> Option<ImageTiling> {
+    let (iw, ih) = (image.width as f32, image.height as f32);
+    if iw <= 0.0 || ih <= 0.0 || painting.is_empty() {
+        return None;
+    }
+    let (aw, ah) = (positioning.width, positioning.height);
+    let (w, h) = match geometry.size {
+        LayerSize::Cover | LayerSize::Contain => {
+            let (sx, sy) = (aw / iw, ah / ih);
+            let s = if geometry.size == LayerSize::Cover {
+                sx.max(sy)
+            } else {
+                sx.min(sy)
+            };
+            (iw * s, ih * s)
+        }
+        LayerSize::Explicit(width, height) => match (width.resolve(aw), height.resolve(ah)) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * ih / iw),
+            (None, Some(h)) => (h * iw / ih, h),
+            (None, None) => (iw, ih),
+        },
+    };
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let x = positioning.x + geometry.position_x.resolve(aw - w);
+    let y = positioning.y + geometry.position_y.resolve(ah - h);
+    if !(x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    Some(ImageTiling {
+        area: painting,
+        tile: Rect::new(x, y, w, h),
+        repeat_x: geometry.repeat_x,
+        repeat_y: geometry.repeat_y,
+    })
+}
+
+/// Place a gradient layer: its gradient box is `background-size` (initial
+/// `auto` = the positioning area) at `background-position`, painted inside
+/// `painting`, repeated as `background-repeat` flags.
+fn gradient_tiling(
+    geometry: &LayerGeometry,
+    positioning: Rect,
+    painting: Rect,
+) -> Option<ImageTiling> {
+    if painting.is_empty() {
+        return None;
+    }
+    let (aw, ah) = (positioning.width, positioning.height);
+    let (w, h) = match geometry.size {
+        LayerSize::Cover | LayerSize::Contain => (aw, ah),
+        LayerSize::Explicit(width, height) => (
+            width.resolve(aw).unwrap_or(aw),
+            height.resolve(ah).unwrap_or(ah),
+        ),
+    };
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let x = positioning.x + geometry.position_x.resolve(aw - w);
+    let y = positioning.y + geometry.position_y.resolve(ah - h);
+    if !(x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    Some(ImageTiling {
+        area: painting,
+        tile: Rect::new(x, y, w, h),
+        repeat_x: geometry.repeat_x,
+        repeat_y: geometry.repeat_y,
+    })
+}
+
+/// Painted border sides of `f` (widths zeroed for `none`/`hidden` sides)
+/// and their colors times `opacity`; `None` when no side is visible.
+fn painted_border(f: &Fragment, opacity: f32) -> Option<(EdgeSizes, Edges<Color>)> {
+    let styles = f.style.border_style;
+    let painted = |w: f32, s: BorderStyle| {
+        if w > 0.0 && !matches!(s, BorderStyle::None | BorderStyle::Hidden) {
+            w
+        } else {
+            0.0
+        }
+    };
+    let widths = Edges::new(
+        painted(f.border.top, styles.top),
+        painted(f.border.right, styles.right),
+        painted(f.border.bottom, styles.bottom),
+        painted(f.border.left, styles.left),
+    );
+    let colors = f.style.border_color.map(|c| c.with_opacity(opacity));
+    [
+        (widths.top, colors.top),
+        (widths.right, colors.right),
+        (widths.bottom, colors.bottom),
+        (widths.left, colors.left),
+    ]
+    .iter()
+    .any(|&(w, c)| w > 0.0 && !c.is_transparent())
+    .then_some((widths, colors))
+}
+
+/// Default `accent-color: auto` for a light used color scheme.
+pub const ACCENT_LIGHT: Color = Color::rgb(0x00, 0x75, 0xFF);
+/// Default `accent-color: auto` for a dark used color scheme.
+pub const ACCENT_DARK: Color = Color::rgb(0x99, 0xC8, 0xFF);
+/// `GrayText` per scheme (as resolved by the style engine): the accent of
+/// disabled controls.
+const GRAY_TEXT_LIGHT: Color = Color::rgb(0x6D, 0x6D, 0x6D);
+const GRAY_TEXT_DARK: Color = Color::rgb(0x8E, 0x8E, 0x8E);
+/// Opacity of a disabled control's native frame (the UA sheet's disabled
+/// border alpha).
+const DISABLED_FRAME: f32 = 0.3;
+/// Focus ring of checkboxes, radios and ranges (whose UA `:focus-visible`
+/// style has no border): width and gap outside the widget, px.
+const FOCUS_RING: f32 = 2.0;
+const FOCUS_GAP: f32 = 1.0;
+/// Corner radius of a checkbox without a CSS `border-radius`.
+const CHECKBOX_RADIUS: f32 = 2.0;
+/// Corner radius of a native control frame (buttons, fields, selects).
+const NATIVE_FRAME_RADIUS: f32 = 2.0;
+/// Checked radio: accent ring width and dot diameter, fractions of the size.
+const RADIO_RING: f32 = 0.1;
+const RADIO_DOT: f32 = 0.5;
+/// Range: largest thumb diameter (px) and track thickness (of the thumb).
+const RANGE_THUMB: f32 = 16.0;
+const RANGE_TRACK: f32 = 0.25;
+
+/// Colors of a control's native parts, opacity already applied.
+struct ControlColors {
+    /// Checked fill, radio ring/dot, range progress and thumb: the
+    /// `accent-color`, else [`ACCENT_LIGHT`]/[`ACCENT_DARK`]; `GrayText`
+    /// when the control is disabled.
+    accent: Color,
+    /// Check mark/dash on the accent: white or black, whichever contrasts.
+    on_accent: Color,
+    /// The text color (drop-down chevron, as native selects draw it).
+    text: Color,
+    /// Native frame of unchecked checkboxes/radios.
+    field: Color,
+    frame: Color,
+    /// Unfilled range track.
+    track: Color,
+    track_frame: Color,
+}
+
+impl ControlColors {
+    fn new(style: &ComputedStyle, disabled: bool, opacity: f32) -> ControlColors {
+        let dark = style.color_scheme == ColorScheme::Dark;
+        let gray = if dark {
+            GRAY_TEXT_DARK
+        } else {
+            GRAY_TEXT_LIGHT
+        };
+        let accent = if disabled {
+            gray
+        } else {
+            style
+                .accent_color
+                .unwrap_or(if dark { ACCENT_DARK } else { ACCENT_LIGHT })
+        };
+        // Relative luminance (sRGB weights, no linearization) decides the
+        // mark color, as `AccentColorText` does for the defaults.
+        let luma = 0.2126 * f32::from(accent.r)
+            + 0.7152 * f32::from(accent.g)
+            + 0.0722 * f32::from(accent.b);
+        let on_accent = if luma > 127.5 {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        };
+        let (field, frame, track, track_frame) = if dark {
+            let c = Color::rgb(0x3B, 0x3B, 0x3B);
+            (
+                c,
+                Color::rgb(0x85, 0x85, 0x85),
+                c,
+                Color::rgb(0x85, 0x85, 0x85),
+            )
+        } else {
+            (
+                Color::WHITE,
+                Color::rgb(0x76, 0x76, 0x76),
+                Color::rgb(0xEF, 0xEF, 0xEF),
+                Color::rgb(0xB2, 0xB2, 0xB2),
+            )
+        };
+        let o = |c: Color| c.with_opacity(opacity);
+        ControlColors {
+            accent: o(accent),
+            on_accent: o(on_accent),
+            text: o(style.color),
+            field: o(field),
+            // Disabled frames fade like the UA sheet's disabled borders.
+            frame: o(frame).with_opacity(if disabled { DISABLED_FRAME } else { 1.0 }),
+            track: o(track),
+            track_frame: o(track_frame).with_opacity(if disabled { DISABLED_FRAME } else { 1.0 }),
+        }
+    }
+}
+
+/// Width layout reserves for a drop-down `<select>`'s arrow at the inline
+/// end of its content box (`lumen-layout`'s `arrow_area`; 17 px at the UA
+/// 13.333 px font).
+fn arrow_area(font_size: f32) -> f32 {
+    (font_size * 1.25).max(12.0).round()
+}
+
 fn clips_overflow(style: &ComputedStyle) -> bool {
     style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible
+}
+
+/// Used radii of `f`'s border box: `border-radius` resolved against the
+/// border box, then all radii scaled by one factor so that the radii along
+/// each side fit its length (CSS Backgrounds §5.5). A corner with a zero
+/// radius on either axis is square.
+fn border_radii(f: &Fragment) -> CornerRadii {
+    let size = f.rect.size();
+    let mut r = f.style.border_radius.map(|c| {
+        let s = c.resolve(size);
+        if s.width > 0.0 && s.height > 0.0 && s.width.is_finite() && s.height.is_finite() {
+            s
+        } else {
+            Size::ZERO
+        }
+    });
+    let [tl, tr, br, bl] = r;
+    // In f64: `rounded-full` is `calc(infinity * 1px)` (f32::MAX), and two
+    // of those overflow an f32 sum.
+    let w = |s: Size| f64::from(s.width);
+    let h = |s: Size| f64::from(s.height);
+    let factor = [
+        (w(tl) + w(tr), size.width),
+        (w(bl) + w(br), size.width),
+        (h(tl) + h(bl), size.height),
+        (h(tr) + h(br), size.height),
+    ]
+    .iter()
+    .fold(1.0f64, |f, &(sum, len)| {
+        let len = f64::from(len.max(0.0));
+        if sum > len && sum > 0.0 {
+            f.min(len / sum)
+        } else {
+            f
+        }
+    });
+    if factor < 1.0 {
+        for s in &mut r {
+            *s = Size::new((w(*s) * factor) as f32, (h(*s) * factor) as f32);
+        }
+    }
+    CornerRadii(r)
+}
+
+/// Radii of the curve `inset` inside an outer curve (padding edge: inset by
+/// the borders; content edge: by borders + padding). Corners whose radius
+/// shrinks to zero on either axis become square.
+fn inner_radii(outer: CornerRadii, inset: &EdgeSizes) -> CornerRadii {
+    let [tl, tr, br, bl] = outer.0;
+    let sub = |s: Size, h: f32, v: f32| {
+        let (w, hh) = ((s.width - h).max(0.0), (s.height - v).max(0.0));
+        if w > 0.0 && hh > 0.0 {
+            Size::new(w, hh)
+        } else {
+            Size::ZERO
+        }
+    };
+    CornerRadii([
+        sub(tl, inset.left, inset.top),
+        sub(tr, inset.right, inset.top),
+        sub(br, inset.right, inset.bottom),
+        sub(bl, inset.left, inset.bottom),
+    ])
+}
+
+/// Text color printed without background graphics (Blink's
+/// `TextColorForWhiteBackground`): colors close to white (squared RGB
+/// distance ≤ 255²) are darkened like `Color::Dark()`, others kept.
+fn color_for_white_background(c: Color) -> Color {
+    let d = |v: u8| (255 - i32::from(v)).pow(2);
+    if d(c.r) + d(c.g) + d(c.b) > 65025 {
+        return c;
+    }
+    // Near white, so the brightest channel is well above zero.
+    let v = f32::from(c.r.max(c.g).max(c.b)) / 255.999_98;
+    let k = ((v - 0.33) / v).max(0.0);
+    let dark = |v: u8| (k * f32::from(v)) as u8;
+    Color::rgba(dark(c.r), dark(c.g), dark(c.b), c.a)
 }
 
 /// Canvas background per CSS Backgrounds §2.11.2: the root element's
 /// background, or the body's if the root's is transparent (the body is taken
 /// to be the root's first block-level element child box). Returns the color
-/// (white if neither has one) and the fragment whose background moved to the
-/// canvas (or `NONE`).
+/// (white, or [`DARK_CANVAS`] for a dark root color scheme, if neither has
+/// one) and the fragment whose background moved to the canvas (or `NONE`).
 fn canvas_background(tree: &LayoutTree, root: FragmentId) -> (Color, u32) {
+    let (color, source) = canvas_background_of(tree, root);
+    // Printing without background graphics: a white page (the canvas
+    // source keeps an `exact` background).
+    let exact = source != NONE && tree.get(FragmentId(source)).style.print_color_adjust_exact;
+    if tree.printing && !exact {
+        return (Color::WHITE, source);
+    }
+    (color, source)
+}
+
+fn canvas_background_of(tree: &LayoutTree, root: FragmentId) -> (Color, u32) {
     let root_frag = tree.get(root);
     if !root_frag.style.background_color.is_transparent() {
         return (root_frag.style.background_color, root.0);
@@ -584,6 +2660,8 @@ fn canvas_background(tree: &LayoutTree, root: FragmentId) -> (Color, u32) {
         Some(b) if !tree.get(b).style.background_color.is_transparent() => {
             (tree.get(b).style.background_color, b.0)
         }
+        _ if root_frag.style.color_scheme == ColorScheme::Dark => (DARK_CANVAS, NONE),
+        _ if tree.transparent_canvas => (Color::TRANSPARENT, NONE),
         _ => (Color::WHITE, NONE),
     }
 }

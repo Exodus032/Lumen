@@ -10,10 +10,14 @@
 //! The shell also builds small display lists for its own chrome (tab strip,
 //! omnibox) with the same item types.
 
+use std::sync::{Arc, Mutex};
+
+use crate::dom::NodeId;
 use crate::geom::{EdgeSizes, Edges, Point, Rect, Size};
 use crate::image::ImageRef;
 use crate::layout::{LayoutTree, PositionedGlyph};
-use crate::style::{BorderStyle, Color};
+use crate::media::VideoSurfaceRef;
+use crate::style::{BorderStyle, Color, GradientLayer, LengthPercentage, ObjectFit};
 use crate::text::TextSystem;
 
 /// One paint operation. Coordinates in CSS px (document space for pages,
@@ -21,19 +25,271 @@ use crate::text::TextSystem;
 #[derive(Clone, Debug, PartialEq)]
 pub enum DisplayItem {
     /// Filled (optionally rounded) rectangle.
-    Rect { rect: Rect, color: Color, radii: CornerRadii },
+    Rect {
+        rect: Rect,
+        color: Color,
+        radii: CornerRadii,
+    },
     /// Border ring inside `rect` (the border box).
-    Border { rect: Rect, widths: EdgeSizes, colors: Edges<Color>, styles: Edges<BorderStyle>, radii: CornerRadii },
+    Border {
+        rect: Rect,
+        widths: EdgeSizes,
+        colors: Edges<Color>,
+        styles: Edges<BorderStyle>,
+        radii: CornerRadii,
+    },
     /// Glyph run in one color and size; each glyph names its own font.
-    Glyphs { color: Color, font_size: f32, glyphs: Vec<PositionedGlyph> },
-    /// Image scaled to fill `rect`. `opacity` in `0.0..=1.0` (accumulated
-    /// ancestor opacity) is multiplied into the image's alpha.
-    Image { rect: Rect, image: ImageRef, opacity: f32 },
+    Glyphs {
+        color: Color,
+        font_size: f32,
+        glyphs: Vec<PositionedGlyph>,
+    },
+    /// One `text-shadow` layer of a glyph run: the glyphs' coverage moved by
+    /// `offset`, blurred by `blur` (CSS blur radius; Gaussian sigma
+    /// `blur / 2`) and filled with `color`.
+    TextShadow {
+        run: Arc<GlyphRun>,
+        color: Color,
+        offset: Point,
+        blur: f32,
+    },
+    /// Image scaled into `rect`. `opacity` in `0.0..=1.0` (accumulated
+    /// ancestor opacity) is multiplied into the image's alpha. `fit` and
+    /// `position` are the element's `object-fit`/`object-position`: the
+    /// rasterizer fits the image's own size into `rect` (the content box) at
+    /// draw time, like [`DisplayItem::Video`].
+    Image {
+        rect: Rect,
+        image: ImageRef,
+        fit: ObjectFit,
+        position: (LengthPercentage, LengthPercentage),
+        opacity: f32,
+    },
+    /// A media element's surface. `rect` is the content box; the rasterizer
+    /// fits the current frame or `poster` by `fit`/`position` against the
+    /// frame's own size at draw time, so a resolution switch needs no
+    /// relayout. `opacity` as for [`DisplayItem::Image`]; `controls` draws the
+    /// native bar from [`crate::media::controls_layout`]. A `Video` item draws
+    /// nothing while the surface has no frame and there is no poster.
+    Video {
+        rect: Rect,
+        surface: VideoSurfaceRef,
+        poster: Option<ImageRef>,
+        fit: ObjectFit,
+        position: (LengthPercentage, LengthPercentage),
+        opacity: f32,
+        controls: bool,
+    },
+    /// One `box-shadow` layer: the shadow of a box's border box (rounded by
+    /// `radii`), offset and spread (in CSS px) and blurred with `blur` (the
+    /// CSS blur radius; paint uses `blur / 2` as the Gaussian sigma). Outer
+    /// shadows paint below the background, inset ones above it (and below
+    /// the content), clipped to the border box.
+    BoxShadow {
+        rect: Rect,
+        radii: CornerRadii,
+        color: Color,
+        offset: Point,
+        blur: f32,
+        spread: f32,
+        inset: bool,
+    },
+    /// A CSS background gradient layer: `gradient` painted inside
+    /// `tiling.tile` (its gradient box), repeated as flagged and visible only
+    /// inside `tiling.area` (the padding box clipped to the border box).
+    Gradient {
+        tiling: ImageTiling,
+        layer: Arc<GradientLayer>,
+        opacity: f32,
+    },
+    /// A CSS background image: `image` scaled to `tiling.tile`, repeated as
+    /// flagged, painted only inside `tiling.area`. `opacity` as for `Image`.
+    TiledImage {
+        image: ImageRef,
+        tiling: ImageTiling,
+        opacity: f32,
+    },
     /// Intersect the clip with `rect` (rounded by `radii`, e.g. `overflow:
     /// hidden` or an `<img>` with `border-radius`) until the matching
     /// [`DisplayItem::PopClip`].
-    PushClip { rect: Rect, radii: CornerRadii },
+    PushClip {
+        rect: Rect,
+        radii: CornerRadii,
+    },
+    /// Multiply the clip by the alpha channel of `image` laid out by
+    /// `tiling` (`mask-image`: zero outside `tiling.area` and outside the
+    /// tiles) until the matching [`DisplayItem::PopClip`].
+    PushMask {
+        image: ImageRef,
+        tiling: ImageTiling,
+    },
+    /// [`DisplayItem::PushMask`] with a gradient for the image (painted
+    /// into each tile like a background gradient layer).
+    PushGradientMask {
+        gradient: Arc<crate::style::Gradient>,
+        tiling: ImageTiling,
+    },
+    /// Multiply the clip by the coverage of `runs` (`background-clip:
+    /// text`: the background shows through the element's glyphs) until the
+    /// matching [`DisplayItem::PopClip`].
+    PushTextMask {
+        runs: Arc<[GlyphRun]>,
+    },
+    /// Intersect the clip with the polygon `points` (CSS `clip-path:
+    /// polygon()`, non-zero fill) until the matching
+    /// [`DisplayItem::PopClip`].
+    PushClipPolygon {
+        points: Arc<[Point]>,
+    },
+    /// Run the pixels already painted inside `rect` (rounded by `radii`)
+    /// through `ops` (CSS `backdrop-filter`), before the box's background.
+    BackdropFilter {
+        rect: Rect,
+        radii: CornerRadii,
+        ops: Arc<[crate::style::FilterOp]>,
+    },
+    /// Paint everything until the matching [`DisplayItem::PopClip`] into a
+    /// layer, then composite it through `ops` (CSS `filter`). `bounds` is
+    /// the content's extent (blur and shadow spread included): the layer
+    /// never extends past it.
+    PushFilter {
+        ops: Arc<[crate::style::FilterOp]>,
+        bounds: Rect,
+    },
     PopClip,
+    /// A vector glyph (form-control widgets, phase 3; chrome icons such as
+    /// the close ×), anti-aliased, scaled to fill `rect` (keeping its aspect
+    /// ratio, centred).
+    Icon {
+        rect: Rect,
+        icon: Icon,
+        color: Color,
+    },
+    /// An embedded frame's content (a nested document's display list) painted
+    /// inside `rect` (the iframe content box, parent document coordinates),
+    /// scrolled by the frame's own scroll offset and clipped to `rect`. The
+    /// content is live: the page engine replaces it in place when the child
+    /// repaints, so the parent list does not have to be rebuilt.
+    Frame {
+        rect: Rect,
+        content: FrameContentRef,
+    },
+    /// Everything until the matching [`DisplayItem::PopFixed`] is painted at
+    /// the viewport (`position: fixed` with no transformed ancestor): the
+    /// rasterizer ignores the scroll offset there, so it stays put. Clips
+    /// opened outside keep their (scrolled) device geometry; clips opened
+    /// inside follow the fixed coordinates.
+    PushFixed,
+    /// End of [`DisplayItem::PushFixed`].
+    PopFixed,
+}
+
+/// Glyphs of one size (a text fragment's run) for [`DisplayItem::PushTextMask`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRun {
+    pub font_size: f32,
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+/// Live content of one embedded frame: the child document's last display
+/// list (document coordinates), its scroll offset and its content size.
+/// Cloned cheaply (`Arc`); shared between the parent's [`DisplayItem::Frame`]
+/// and the page engine that updates it when the child repaints.
+#[derive(Debug, Default)]
+pub struct FrameContent {
+    state: Mutex<FrameContentState>,
+}
+
+#[derive(Debug, Default)]
+struct FrameContentState {
+    list: Option<Arc<DisplayList>>,
+    scroll: Point,
+    size: Size,
+    /// Increases with every [`FrameContentRef::set`].
+    serial: u64,
+}
+
+/// A shared handle to a [`FrameContent`]. Two handles are equal only when
+/// they are the same frame (the rasterizer reads the live state; damage
+/// tracking reads [`Self::serial`]).
+#[derive(Clone, Debug, Default)]
+pub struct FrameContentRef(Arc<FrameContent>);
+
+impl FrameContentRef {
+    pub fn new() -> FrameContentRef {
+        FrameContentRef(Arc::new(FrameContent::default()))
+    }
+
+    /// Replace the painted content (child display list, scroll, size) and
+    /// bump the serial.
+    pub fn set(&self, list: Option<Arc<DisplayList>>, scroll: Point, size: Size) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.list = list;
+        state.scroll = scroll;
+        state.size = size;
+        state.serial = state.serial.wrapping_add(1);
+    }
+
+    /// Only the scroll offset changed (a child scroll, no relayout).
+    pub fn set_scroll(&self, scroll: Point) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.scroll != scroll {
+            state.scroll = scroll;
+            state.serial = state.serial.wrapping_add(1);
+        }
+    }
+
+    /// The content to paint right now.
+    pub fn snapshot(&self) -> (Option<Arc<DisplayList>>, Point, Size) {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.list.clone(), state.scroll, state.size)
+    }
+
+    pub fn serial(&self) -> u64 {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.serial
+    }
+}
+
+impl PartialEq for FrameContentRef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FrameContentRef {}
+
+/// Shapes for [`DisplayItem::Icon`]. Circles and boxes need no icon: they
+/// are `Rect`/`Border` items with radii.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Icon {
+    /// Check mark of a checked checkbox (stroke ≈ 1/6 of the rect height).
+    Check,
+    /// Horizontal bar of an indeterminate checkbox.
+    Dash,
+    /// Downward chevron of a drop-down `<select>`.
+    ChevronDown,
+    /// Chrome's date picker indicator (Material "event" calendar glyph,
+    /// drawn over the whole square).
+    Calendar,
+    /// Chrome's time picker indicator (Material "schedule" clock glyph).
+    Clock,
+    /// Close mark × (tab and window close buttons): two diagonals across
+    /// the whole square, stroke 1/10 of its side.
+    Close,
+    /// Loudspeaker (tab strip: the tab is playing audio): a speaker outline
+    /// with two sound waves, stroke 1/12 of the side.
+    Speaker,
+}
+
+/// Layout of a CSS image layer: one tile at `tile` (position and used size,
+/// px), repeated along the flagged axes, visible only inside `area`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageTiling {
+    pub area: Rect,
+    pub tile: Rect,
+    pub repeat_x: bool,
+    pub repeat_y: bool,
 }
 
 /// Used corner radii in px, `[top-left, top-right, bottom-right,
@@ -52,7 +308,12 @@ impl CornerRadii {
 
     /// Circular corners with per-corner radii (tl, tr, br, bl).
     pub const fn circular(r: [f32; 4]) -> CornerRadii {
-        CornerRadii([Size::new(r[0], r[0]), Size::new(r[1], r[1]), Size::new(r[2], r[2]), Size::new(r[3], r[3])])
+        CornerRadii([
+            Size::new(r[0], r[0]),
+            Size::new(r[1], r[1]),
+            Size::new(r[2], r[2]),
+            Size::new(r[3], r[3]),
+        ])
     }
 
     pub fn is_zero(&self) -> bool {
@@ -73,7 +334,11 @@ pub struct DisplayList {
 
 impl DisplayList {
     pub fn new(size: Size, background: Color) -> DisplayList {
-        DisplayList { items: Vec::new(), size, background }
+        DisplayList {
+            items: Vec::new(),
+            size,
+            background,
+        }
     }
 
     pub fn push(&mut self, item: DisplayItem) {
@@ -88,6 +353,29 @@ pub trait DisplayListBuilder: Send + Sync {
     /// `overflow != visible` → clip; `visibility: hidden` → skip; `opacity`
     /// approximated by alpha multiplication). Text decorations become `Rect`s.
     fn build(&self, tree: &LayoutTree) -> DisplayList;
+
+    /// [`Self::build`] with room for `capacity` items reserved up front —
+    /// the caller's estimate, typically the length of the list it built
+    /// last for the same page — so the new list does not regrow (and
+    /// briefly exist twice) while the previous frame's list is still alive.
+    /// The default ignores the hint.
+    fn build_with_capacity(&self, tree: &LayoutTree, capacity: usize) -> DisplayList {
+        let _ = capacity;
+        self.build(tree)
+    }
+
+    /// Bring `list` (built earlier from the same document) up to date after
+    /// an incremental relayout confined to the subtrees of `roots`
+    /// (`LayoutEngine::relayout_subtrees` / `relayout_controls` returned
+    /// `true` for them). Returns `true` when `list` now equals what
+    /// [`Self::build`] would return for `tree`; `false` (list untouched)
+    /// when it cannot — the caller builds fully. Phase 4 (PLAN.md §10.6):
+    /// typing on Wikipedia rebuilt all ≈ 9,800 items per key (6–8 ms). The
+    /// default never patches.
+    fn patch(&self, tree: &LayoutTree, list: &mut DisplayList, roots: &[NodeId]) -> bool {
+        let _ = (tree, list, roots);
+        false
+    }
 }
 
 /// A mutable view of a window-sized pixel buffer in the softbuffer format:
@@ -108,6 +396,10 @@ pub struct RasterParams {
     pub scroll: Point,
     /// Device pixels per CSS px (window scale factor).
     pub scale: f32,
+    /// The point of viewport-fixed content (`PushFixed`) that maps to
+    /// `dest`'s top-left corner: zero when `dest` is the whole viewport; a
+    /// redraw of a sub-rectangle moves it like `scroll`.
+    pub fixed_offset: Point,
 }
 
 /// Software rasterizer. Implemented by `lumen-paint` (`Painter`, tiny-skia).
@@ -115,5 +407,11 @@ pub trait Rasterizer: Send + Sync {
     /// Fill `params.dest` with `list.background`, then draw the items that
     /// intersect the visible region. Glyph bitmaps come from `text`
     /// (`TextSystem::rasterize_glyph` at `font_size * scale`).
-    fn rasterize(&self, list: &DisplayList, text: &dyn TextSystem, target: &mut FrameBufferMut<'_>, params: &RasterParams);
+    fn rasterize(
+        &self,
+        list: &DisplayList,
+        text: &dyn TextSystem,
+        target: &mut FrameBufferMut<'_>,
+        params: &RasterParams,
+    );
 }

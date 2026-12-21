@@ -1,15 +1,20 @@
-//! # lumen-html (WP2) — HTML parsing
+//! # lumen-html (WP2) — HTML parsing and serialization
 //!
 //! Implements [`lumen_common::dom::HtmlParser`] with html5ever's spec-compliant
-//! tree builder feeding an arena [`Document`] (see `PLAN.md` WP2).
+//! tree builder feeding an arena [`Document`] (see `PLAN.md` WP2, §8 P2-HtmlNet).
 //!
 //! * Encoding: BOM, then the transport `charset_hint`, then a `<meta>` prescan
 //!   of the first 1024 bytes, then UTF-8; decoded with `encoding_rs`
 //!   (malformed sequences become U+FFFD).
 //! * The scripting flag comes from the caller: off (JavaScript disabled) →
 //!   `<noscript>` content is parsed as markup; on → it is raw text.
-//! * Comments are dropped, adjacent text is merged, `<template>` contents
+//! * Comments are kept when scripting is on (fragment parses always) and
+//!   dropped otherwise; adjacent text is merged, `<template>` contents
 //!   become children of the template element, SVG/MathML namespaces are kept.
+//! * `parse_fragment` runs the HTML fragment parsing algorithm (scripting
+//!   on, the document's quirks mode, the context's nearest `<form>`) into
+//!   the caller's document; `serialize` is the fragment serialization
+//!   algorithm.
 //!
 //! RAM: the input is decoded in fixed 16 KiB chunks that are fed to the
 //! tokenizer one at a time, so no full decoded copy of the page is held.
@@ -17,15 +22,18 @@
 #![forbid(unsafe_code)]
 
 mod encoding;
+mod serialize;
 mod sink;
 
+use html5ever::driver::parse_fragment_for_element;
+use html5ever::interface::QuirksMode;
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{ParseOpts, parse_document};
 use lumen_common::Url;
-use lumen_common::dom::{Document, HtmlParser, NodeId};
+use lumen_common::dom::{self, Document, HtmlParser, NodeId};
 
-use crate::sink::DomSink;
+use crate::sink::{DomSink, Handle};
 
 /// Size of the decode buffer handed to the tokenizer per step.
 const DECODE_CHUNK: usize = 16 * 1024;
@@ -57,7 +65,7 @@ impl HtmlParser for Html5everParser {
             },
             ..ParseOpts::default()
         };
-        let mut parser = parse_document(DomSink::new(url), opts);
+        let mut parser = parse_document(DomSink::new(url, scripting), opts);
 
         let mut decoder = encoding.new_decoder_without_bom_handling();
         let mut src = &bytes[bom_len..];
@@ -76,13 +84,66 @@ impl HtmlParser for Html5everParser {
         parser.finish()
     }
 
-    /// Scaffold: fragment parsing lands with P2-Html.
-    fn parse_fragment(&self, _doc: &mut Document, _context: NodeId, _html: &str) -> Vec<NodeId> {
-        Vec::new()
+    /// Nodes are created in `doc` and returned detached, in order. Comments
+    /// are kept (fragments come from script). A non-element `context` (the
+    /// document itself) parses as if it were `<body>`.
+    fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {
+        let quirks_mode = match doc.quirks_mode {
+            dom::QuirksMode::Quirks => QuirksMode::Quirks,
+            dom::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
+            dom::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
+        };
+        let url = doc.url.clone();
+        let mut taken = std::mem::replace(doc, Document::new(url));
+        let stand_in = match taken.element(context) {
+            Some(_) => None,
+            None => Some(taken.create_element("body", Vec::new())),
+        };
+        let context = stand_in.unwrap_or(context);
+        let form = std::iter::once(context)
+            .chain(taken.ancestors(context))
+            .find(|&id| {
+                taken
+                    .element(id)
+                    .is_some_and(|e| e.namespace == dom::Namespace::Html && e.is("form"))
+            });
+
+        let sink = DomSink::for_fragment(taken);
+        let placeholder = sink.document();
+        let opts = ParseOpts {
+            tree_builder: TreeBuilderOpts {
+                scripting_enabled: true,
+                quirks_mode,
+                ..TreeBuilderOpts::default()
+            },
+            ..ParseOpts::default()
+        };
+        let parser = parse_fragment_for_element(
+            sink,
+            opts,
+            Handle::Node(context),
+            true,
+            form.map(Handle::Node),
+        );
+        *doc = parser.one(StrTendril::from_slice(html));
+
+        // The tree builder put an `<html>` root under the placeholder; the
+        // fragment is that root's children.
+        let mut nodes = Vec::new();
+        if let Some(root) = doc.node(placeholder).first_child() {
+            while let Some(child) = doc.node(root).first_child() {
+                doc.detach(child);
+                nodes.push(child);
+            }
+        }
+        doc.recycle(placeholder);
+        if let Some(stand_in) = stand_in {
+            doc.recycle(stand_in);
+        }
+        nodes
     }
 
-    /// Scaffold: serialization lands with P2-Html.
-    fn serialize(&self, _doc: &Document, _node: NodeId, _include_node: bool) -> String {
-        String::new()
+    fn serialize(&self, doc: &Document, node: NodeId, include_node: bool) -> String {
+        serialize::serialize(doc, node, include_node)
     }
 }

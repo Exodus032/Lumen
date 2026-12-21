@@ -1,0 +1,443 @@
+//! Media natives: the `M` object the `media` chunk builds on first use
+//! (`N.media()`), plus the delivery of player events into the JS state
+//! machine. Payloads arrive as `PlayerEvent`s drained on the tab thread;
+//! everything else is a thin forwarding call into the player.
+//!
+//! Players live in [`Shared::media`](crate::shared::Shared::media) for the
+//! whole context (dropped when the element detaches or the context dies);
+//! script only sees ids. The page learns about surfaces through
+//! [`ScriptHost::media_surface_changed`](lumen_common::script::ScriptHost::media_surface_changed).
+
+use std::rc::Rc;
+
+use lumen_common::dom::NodeId;
+use lumen_common::media::{
+    AppendError, MediaErrorCode, MediaPlayer, PlayerEvent, PlayerSource, ReadyState,
+};
+use lumen_common::net::{CacheMode, Credentials, Destination, Request};
+use rquickjs::{Array, Ctx, Function, Object, Result, Value};
+
+use crate::natives::{Nullable, js_bytes, node};
+use crate::shared::{MediaSlot, Shared};
+
+fn add_player(sh: &Shared, player: Box<dyn MediaPlayer>, element: Option<NodeId>) -> u32 {
+    let surface = player.surface();
+    let id = {
+        let mut media = sh.media.borrow_mut();
+        let id = media.next_id;
+        media.next_id = id.wrapping_add(1).max(1);
+        media.players.insert(
+            id,
+            MediaSlot {
+                player,
+                element,
+                surface: surface.clone(),
+            },
+        );
+        id
+    };
+    if let Some(el) = element {
+        sh.host
+            .borrow_mut()
+            .media_surface_changed(el, Some(surface));
+    }
+    id
+}
+
+fn flat(ranges: &[(f64, f64)]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(ranges.len() * 2);
+    for &(a, b) in ranges {
+        out.push(a);
+        out.push(b);
+    }
+    out
+}
+
+fn ready_index(r: ReadyState) -> u8 {
+    match r {
+        ReadyState::HaveNothing => 0,
+        ReadyState::HaveMetadata => 1,
+        ReadyState::HaveCurrentData => 2,
+        ReadyState::HaveFutureData => 3,
+        ReadyState::HaveEnoughData => 4,
+    }
+}
+
+/// Build `M`.
+pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
+    let m = Object::new(ctx.clone())?;
+    macro_rules! def {
+        ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
+            let $sh = s.clone();
+            m.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| -> $ret { $body })?)?;
+        }};
+    }
+
+    def!("canPlayType", |sh, mime: String| -> String {
+        let _ = &sh;
+        sh.services.media.can_play_type(&mime).as_str().to_owned()
+    });
+    def!("isTypeSupported", |sh, mime: String| -> bool {
+        sh.services.media.is_type_supported(&mime)
+    });
+    def!("activated", |sh| -> bool { sh.sticky_activation.get() });
+
+    // Progressive resource: `create(element | null, url, video, omitCredentials)`.
+    def!("create", |sh,
+                    ctx: Ctx<'js>,
+                    raw: Option<u32>,
+                    url: String,
+                    video: bool,
+                    omit: bool|
+     -> Result<Nullable<u32>> {
+        let element = match raw {
+            Some(raw) => Some(sh.with_doc(|d| node(&ctx, d, raw))?),
+            None => None,
+        };
+        let Some(url) = sh.with_doc(|d| d.resolve_url(&url)) else {
+            return Ok(Nullable(None));
+        };
+        let mut request = Request::get(url, Destination::Other);
+        request.referrer = Some(sh.doc_url());
+        request.top_level = request.referrer.clone();
+        request.cache = CacheMode::NoStore;
+        if omit {
+            request.credentials = Credentials::Omit;
+        }
+        let source = PlayerSource::Url {
+            request,
+            fetcher: sh.services.fetcher.clone(),
+        };
+        match sh.services.media.create_player(source, video) {
+            Ok(player) => Ok(Nullable(Some(add_player(&sh, player, element)))),
+            Err(_) => Ok(Nullable(None)),
+        }
+    });
+    // MSE: bytes arrive through `append`.
+    def!("createMse", |sh,
+                       ctx: Ctx<'js>,
+                       video: bool|
+     -> Result<Nullable<u32>> {
+        let _ = &ctx;
+        match sh
+            .services
+            .media
+            .create_player(PlayerSource::MediaSource, video)
+        {
+            Ok(player) => Ok(Nullable(Some(add_player(&sh, player, None)))),
+            Err(_) => Ok(Nullable(None)),
+        }
+    });
+
+    def!("attachElement", |sh, id: u32, el: u32| -> Result<()> {
+        let element = sh.with_doc(|d| {
+            if (el as usize) < d.len() {
+                Some(NodeId::from_index(el as usize))
+            } else {
+                None
+            }
+        });
+        let Some(element) = element else {
+            return Ok(());
+        };
+        let (surface, old) = {
+            let mut media = sh.media.borrow_mut();
+            let Some(slot) = media.players.get_mut(&id) else {
+                return Ok(());
+            };
+            (slot.surface.clone(), slot.element.replace(element))
+        };
+        let mut host = sh.host.borrow_mut();
+        if let Some(old) = old.filter(|&o| o != element) {
+            host.media_surface_changed(old, None);
+        }
+        host.media_surface_changed(element, Some(surface));
+        Ok(())
+    });
+    def!("detachElement", |sh, id: u32| -> Result<()> {
+        let old = {
+            let mut media = sh.media.borrow_mut();
+            media.players.get_mut(&id).and_then(|s| s.element.take())
+        };
+        if let Some(old) = old {
+            sh.host.borrow_mut().media_surface_changed(old, None);
+        }
+        Ok(())
+    });
+    def!("drop", |sh, id: u32| -> Result<()> {
+        let slot = sh.media.borrow_mut().players.remove(&id);
+        if let Some(slot) = slot
+            && let Some(el) = slot.element
+        {
+            sh.host.borrow_mut().media_surface_changed(el, None);
+        }
+        Ok(())
+    });
+
+    def!("play", |sh, id: u32| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.play();
+        }
+        Ok(())
+    });
+    def!("pause", |sh, id: u32| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.pause();
+        }
+        Ok(())
+    });
+    def!("seek", |sh, id: u32, seconds: f64| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.seek(seconds.max(0.0));
+        }
+        Ok(())
+    });
+    def!("volume", |sh,
+                    id: u32,
+                    volume: f64,
+                    muted: bool|
+     -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_volume(volume.clamp(0.0, 1.0), muted);
+        }
+        Ok(())
+    });
+    def!("rate", |sh, id: u32, rate: f64| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_rate(rate);
+        }
+        Ok(())
+    });
+    def!("time", |sh, id: u32| -> f64 {
+        sh.media
+            .borrow()
+            .players
+            .get(&id)
+            .map_or(0.0, |s| s.player.current_time())
+    });
+    def!("state", |sh,
+                   ctx: Ctx<'js>,
+                   id: u32|
+     -> Result<Array<'js>> {
+        let a = Array::new(ctx.clone())?;
+        match sh.media.borrow().players.get(&id) {
+            Some(slot) => {
+                let st = slot.player.state();
+                a.set(0, st.current_time)?;
+                a.set(1, st.video_size.map_or(0.0, |(w, _)| f64::from(w)))?;
+                a.set(2, st.video_size.map_or(0.0, |(_, h)| f64::from(h)))?;
+                a.set(3, st.has_audio)?;
+                a.set(4, st.frames_decoded)?;
+                a.set(5, st.frames_dropped)?;
+                a.set(6, st.frames_presented)?;
+            }
+            None => {
+                a.set(0, 0.0)?;
+                a.set(3, false)?;
+            }
+        }
+        Ok(a)
+    });
+    def!("buffered", |sh, id: u32| -> Vec<f64> {
+        sh.media
+            .borrow()
+            .players
+            .get(&id)
+            .map_or_else(Vec::new, |s| flat(&s.player.state().buffered))
+    });
+
+    // --- MSE ------------------------------------------------------------------
+    def!("addSb", |sh, id: u32, mime: String| -> Nullable<u32> {
+        let sb = sh
+            .media
+            .borrow_mut()
+            .players
+            .get_mut(&id)
+            .and_then(|s| s.player.add_source_buffer(&mime));
+        Nullable(sb)
+    });
+    def!("append", |sh,
+                    ctx: Ctx<'js>,
+                    id: u32,
+                    sb: u32,
+                    value: Value<'js>|
+     -> Result<Object<'js>> {
+        let bytes = js_bytes(value).ok_or_else(|| {
+            rquickjs::Exception::throw_type(&ctx, "appendBuffer requires a BufferSource")
+        })?;
+        let result = {
+            let mut media = sh.media.borrow_mut();
+            let Some(slot) = media.players.get_mut(&id) else {
+                return empty_append(&ctx);
+            };
+            slot.player.append(sb, &bytes)
+        };
+        let out = Object::new(ctx)?;
+        match result {
+            Ok(r) => {
+                out.set("init", r.init_segment)?;
+                out.set("buffered", flat(&r.buffered))?;
+            }
+            Err(AppendError::QuotaExceeded) => {
+                out.set("error", 1)?;
+            }
+            Err(AppendError::Decode(message)) => {
+                out.set("error", 2)?;
+                out.set("message", message)?;
+            }
+        }
+        Ok(out)
+    });
+    def!("remove", |sh,
+                    id: u32,
+                    sb: u32,
+                    start: f64,
+                    end: f64|
+     -> Vec<f64> {
+        let ranges = sh
+            .media
+            .borrow_mut()
+            .players
+            .get_mut(&id)
+            .map_or_else(Vec::new, |s| s.player.remove(sb, start, end));
+        flat(&ranges)
+    });
+    def!("abortSb", |sh, id: u32, sb: u32| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.reset_parser(sb);
+        }
+        Ok(())
+    });
+    def!("tsOffset", |sh,
+                      id: u32,
+                      sb: u32,
+                      offset: f64|
+     -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_timestamp_offset(sb, offset);
+        }
+        Ok(())
+    });
+    def!("window", |sh,
+                    id: u32,
+                    sb: u32,
+                    start: f64,
+                    end: f64|
+     -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_append_window(sb, start, end);
+        }
+        Ok(())
+    });
+    def!("changeType", |sh, id: u32, sb: u32, mime: String| -> bool {
+        sh.media
+            .borrow_mut()
+            .players
+            .get_mut(&id)
+            .is_some_and(|s| s.player.change_type(sb, &mime))
+    });
+    def!("sbBuffered", |sh, id: u32, sb: u32| -> Vec<f64> {
+        sh.media
+            .borrow()
+            .players
+            .get(&id)
+            .map_or_else(Vec::new, |s| flat(&s.player.buffered(sb)))
+    });
+    def!("duration", |sh, id: u32, seconds: f64| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_duration(seconds);
+        }
+        Ok(())
+    });
+    def!("eos", |sh, id: u32| -> Result<()> {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.end_of_stream();
+        }
+        Ok(())
+    });
+
+    Ok(m)
+}
+
+fn empty_append<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let out = Object::new(ctx.clone())?;
+    out.set("init", false)?;
+    out.set("buffered", Vec::<f64>::new())?;
+    Ok(out)
+}
+
+/// Drain every player's events, in player creation order.
+pub(crate) fn take_player_events(shared: &Shared) -> Vec<(u32, Vec<PlayerEvent>)> {
+    let mut media = shared.media.borrow_mut();
+    let mut ids: Vec<u32> = media.players.keys().copied().collect();
+    ids.sort_unstable();
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(slot) = media.players.get_mut(&id) {
+            let events = slot.player.take_events();
+            if !events.is_empty() {
+                out.push((id, events));
+            }
+        }
+    }
+    out
+}
+
+/// Encode events as `[[tag, args…], …]` for `I.mediaEvents`.
+pub(crate) fn events_to_js<'js>(ctx: &Ctx<'js>, events: &[PlayerEvent]) -> Result<Array<'js>> {
+    let all = Array::new(ctx.clone())?;
+    for (i, event) in events.iter().enumerate() {
+        let e = Array::new(ctx.clone())?;
+        match event {
+            PlayerEvent::ReadyState(r) => {
+                e.set(0, "ready")?;
+                e.set(1, ready_index(*r))?;
+            }
+            PlayerEvent::Duration(d) => {
+                e.set(0, "duration")?;
+                e.set(1, *d)?;
+            }
+            PlayerEvent::VideoSize(w, h) => {
+                e.set(0, "size")?;
+                e.set(1, *w)?;
+                e.set(2, *h)?;
+            }
+            PlayerEvent::Progress => e.set(0, "progress")?,
+            PlayerEvent::Loaded => e.set(0, "loaded")?,
+            PlayerEvent::Seeked => e.set(0, "seeked")?,
+            PlayerEvent::Ended => e.set(0, "ended")?,
+            PlayerEvent::Error(code, message) => {
+                e.set(0, "error")?;
+                e.set(1, error_index(*code))?;
+                e.set(2, message.as_str())?;
+            }
+        }
+        all.set(i, e)?;
+    }
+    Ok(all)
+}
+
+fn error_index(code: MediaErrorCode) -> u8 {
+    match code {
+        MediaErrorCode::Aborted => 1,
+        MediaErrorCode::Network => 2,
+        MediaErrorCode::Decode => 3,
+        MediaErrorCode::SrcNotSupported => 4,
+    }
+}
+
+pub(crate) fn audible_now(shared: &Shared) -> bool {
+    shared
+        .media
+        .borrow()
+        .players
+        .values()
+        .any(|s| s.player.audible())
+}
+
+/// Record `audible`; returns `Some(new)` when it flipped.
+pub(crate) fn audible_changed(shared: &Shared, audible: bool) -> Option<bool> {
+    let mut media = shared.media.borrow_mut();
+    let previous = std::mem::replace(&mut media.audible, audible);
+    (previous != audible).then_some(audible)
+}

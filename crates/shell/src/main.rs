@@ -1,54 +1,124 @@
 //! `lumen` — the browser binary: builds the shared services and starts the shell.
 //!
-//! Usage: `lumen [--size=WxH] [url…]`.
+//! Usage: `lumen [--size=WxH] [--disable-javascript] [url…]`.
 
+// Release builds are a GUI app (no console window on double-click); debug
+// builds keep the console for stderr logging.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::Path;
 use std::sync::Arc;
 
 use lumen_common::EngineServices;
+use lumen_common::prefs::EnginePrefs;
 use lumen_shell::history::GlobalHistory;
+use lumen_shell::settings::Settings;
+
+/// Turns JavaScript off for every tab (no `ScriptEngine` is created).
+const DISABLE_JS: &str = "--disable-javascript";
 
 fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let settings = Settings::load(Settings::default_path().as_deref());
+    let mut prefs = settings.engine_prefs();
+    // `--disable-javascript` is authoritative: no script engine at all, so
+    // the setting cannot turn JavaScript on. Otherwise lumen-page reads
+    // `prefs.javascript` per navigation (the setting applies live).
+    let script_available = !args.iter().any(|a| a == DISABLE_JS);
+    prefs.javascript &= script_available;
+    args.retain(|a| a != DISABLE_JS);
+    let prefs = Arc::new(EnginePrefs::new(prefs));
     let painter = Arc::new(lumen_paint::Painter::new());
     // The concrete fetcher is kept so cookie imports can be persisted.
-    let fetcher = Arc::new(lumen_net::NetFetcher::with_cookie_file(
-        lumen_net::NetFetcher::default_cookie_file().unwrap_or_else(|| {
-            std::env::temp_dir().join("lumen-cookies.tsv")
-        }),
-    ));
+    let fetcher = Arc::new(
+        lumen_net::NetFetcher::with_cookie_file(
+            lumen_net::NetFetcher::default_cookie_file()
+                .unwrap_or_else(|| std::env::temp_dir().join("lumen-cookies.tsv")),
+        )
+        .with_prefs(prefs.clone()),
+    );
     let fetcher_dyn: Arc<dyn lumen_common::net::Fetcher> = fetcher.clone();
     let pages = Arc::new(lumen_shell::internal::Pages::new(
         fetcher_dyn,
-        lumen_shell::internal::Bookmarks::load(
-            lumen_shell::internal::Bookmarks::default_path(),
-        ),
+        lumen_shell::internal::Bookmarks::load(lumen_shell::internal::Bookmarks::default_path()),
     ));
-    let history = Arc::new(std::sync::Mutex::new(
-        GlobalHistory::default_path().map_or_else(GlobalHistory::in_memory, GlobalHistory::open),
-    ));
-    let visited = Arc::new(lumen_shell::history::Visited(history.clone()));
+    if !script_available {
+        pages.set_script_unavailable();
+    }
+    let history =
+        GlobalHistory::default_path().map_or_else(GlobalHistory::in_memory, GlobalHistory::open);
+    // Service worker registrations persist per profile (scope and script URL;
+    // their caches live for the process). The wrapped fetcher lets an active
+    // worker handle navigations and subresources of the scopes it controls.
+    let sw_file = std::env::var_os("APPDATA")
+        .map(|d| Path::new(&d).join("Lumen").join("service-workers.tsv"));
+    // Compiled bytecode of large scripts (a cache: the local profile).
+    let code_cache =
+        std::env::var_os("LOCALAPPDATA").map(|d| Path::new(&d).join("Lumen").join("CodeCache"));
+    // Site storage (localStorage, IndexedDB, CacheStorage) lives with the
+    // local profile data, like Chrome's `User Data` directory.
+    let site_storage =
+        std::env::var_os("LOCALAPPDATA").map(|d| Path::new(&d).join("Lumen").join("Storage"));
+    // Site permission decisions (`permissions.tsv`, next to the cookies);
+    // `about:settings` lists and resets them.
+    let permissions = lumen_common::permissions::PermissionStore::default_path().map_or_else(
+        lumen_common::permissions::PermissionStore::in_memory,
+        lumen_common::permissions::PermissionStore::load,
+    );
+    pages.set_permissions(permissions.clone());
+    let script_engine: Option<Arc<lumen_script::ScriptEngine>> = script_available.then(|| {
+        Arc::new(
+            lumen_script::ScriptEngine::new()
+                .with_service_worker_file(sw_file)
+                .with_code_cache_dir(code_cache)
+                .with_storage_dir(site_storage)
+                .with_permissions(permissions)
+                .with_devices(Arc::new(lumen_shell::permissions::SystemDevices)),
+        )
+    });
+    let script: Option<Arc<dyn lumen_common::script::ScriptService>> =
+        script_engine.clone().map(|e| e as _);
+    let engine_fetcher: Arc<dyn lumen_common::net::Fetcher> = match &script_engine {
+        Some(engine) => Arc::new(lumen_script::ServiceWorkerFetcher::new(
+            pages.clone(),
+            engine.service_workers(),
+        )),
+        None => pages.clone(),
+    };
+    let media = Arc::new(lumen_media::MediaEngine::new());
     let services = EngineServices {
-        fetcher: pages.clone(),
+        fetcher: engine_fetcher,
         html: Arc::new(lumen_html::Html5everParser::new()),
         style: Arc::new(lumen_css::CssEngine::new()),
-        text: Arc::new(lumen_text::CosmicTextSystem::new()),
+        text: Arc::new(lumen_text::LumenTextSystem::new()),
         layout: Arc::new(lumen_layout::TaffyLayout::new()),
         display: painter.clone(),
         images: Arc::new(lumen_paint::ImageCodec::new()),
-        script: None,
-        visited: Arc::clone(&visited) as Arc<dyn lumen_common::dom::VisitedLinks>,
+        script,
+        media: media.clone(),
+        canvas: Arc::new(lumen_paint::PaintCanvas::new()),
+        visited: history.visited(),
+        prefs,
     };
     let spawner = Arc::new(lumen_page::PageSpawner::new(services.clone()));
     let deps = lumen_shell::ShellDeps {
-        visited: history,
+        settings,
+        history,
         fetcher,
         pages,
         services,
+        media,
         spawner,
+        script: script_engine.clone(),
         rasterizer: painter,
-        chrome_rasterizer: Arc::new(lumen_paint::Painter::new()),
     };
-    let start_urls = std::env::args().skip(1).collect();
-    if let Err(e) = lumen_shell::run(deps, start_urls) {
+    let start_urls = args;
+    let result = lumen_shell::run(deps, start_urls);
+    // Clean shutdown (quit, last window closed): write pending site storage.
+    if let Some(engine) = &script_engine {
+        engine.flush_storage();
+    }
+    if let Err(e) = result {
         eprintln!("lumen: {e}");
         std::process::exit(1);
     }

@@ -1,0 +1,2074 @@
+//! [`JsContext`]: one QuickJS runtime + context bound to one document.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
+
+use lumen_common::dom::NodeId;
+use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
+use lumen_common::net::{EventSourceEvent, WebSocketCommand, WebSocketEvent};
+use lumen_common::script::{
+    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, ResourceTiming,
+    ScriptContext, ScriptHost,
+};
+use lumen_common::{EngineServices, Url};
+use rquickjs::allocator::RustAllocator;
+use rquickjs::context::EvalOptions;
+use rquickjs::function::{Constructor, IntoArgs, This};
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::module::Declared;
+use rquickjs::{
+    Array, ArrayBuffer, Coerced, Context, Ctx, FromJs, Function, Module, Object, Persistent,
+    Runtime, Value,
+};
+
+use crate::ScriptLimits;
+use crate::natives::{
+    self, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
+};
+use crate::shared::{MAX_PARALLEL_FETCHES, MEDIA_POLL, NET_POLL, ReadyState, Shared, StreamEvent};
+use crate::worker::FromWorker;
+
+/// The DOM/window prelude (see `prelude.js`).
+const PRELUDE: &str = include_str!("prelude.js");
+/// The prelude without comments and indentation, built once per process.
+static PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| natives::minify(PRELUDE));
+/// Compiled `<input pattern>` regexps kept per context (LRU).
+const PATTERN_CACHE: usize = 16;
+
+/// A compiled `pattern` (`None`: invalid) for [`ScriptContext::pattern_matches`].
+type CompiledPattern = (Box<str>, Option<Persistent<Object<'static>>>);
+
+/// Enter `context`: through `Context::with` at the outermost level, nested
+/// (script of this runtime is running and holds its lock: a frame started
+/// synchronously by `appendChild`) directly on the raw context. See
+/// [`crate::shared::RealmRegistry::depth`].
+#[allow(unsafe_code)]
+fn enter<R>(shared: &Shared, context: &Context, f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
+    struct Entry<'a>(&'a crate::shared::RealmRegistry);
+    impl Drop for Entry<'_> {
+        fn drop(&mut self) {
+            self.0.depth.set(self.0.depth.get() - 1);
+            self.0.entries.borrow_mut().pop();
+        }
+    }
+    let realms = &*shared.realms;
+    let nested = realms.nested();
+    realms.depth.set(realms.depth.get() + 1);
+    realms.entries.borrow_mut().push(shared.doc_id);
+    let _entry = Entry(realms);
+    if nested {
+        // SAFETY: the outer entry on this thread's stack holds the runtime
+        // lock; the `Ctx` does not outlive this call.
+        f(unsafe { Ctx::from_raw(context.as_raw()) })
+    } else {
+        context.with(f)
+    }
+}
+
+/// What creating and linking a child realm needs of its parent realm (see
+/// [`ChildFactory`]).
+pub(crate) struct Linker {
+    // Field order: JS values before the runtime.
+    internals: Persistent<Object<'static>>,
+    shared: Rc<Shared>,
+    context: Context,
+    runtime: Runtime,
+}
+
+/// [`ChildRealms`] of one realm. Holds it weakly (the page keeps the
+/// factory in the parent's document state, which the realm's natives
+/// reference) and works while the parent is running script.
+struct ChildFactory(std::rc::Weak<Linker>);
+
+impl ChildRealms for ChildFactory {
+    fn create(
+        &self,
+        element: NodeId,
+        origin: &str,
+        name: &str,
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: &EngineServices,
+    ) -> Option<Box<dyn ScriptContext>> {
+        let parent = self.0.upgrade()?;
+        let p = &parent.shared;
+        let child = JsContext::build(
+            host,
+            services.clone(),
+            p.limits,
+            Some(&parent),
+            p.hub.clone(),
+            p.shared_workers.clone(),
+            p.sw.clone(),
+            p.perms.clone(),
+        );
+        let c = &child.shared;
+        let globals =
+            |shared, context| enter(shared, context, |ctx| Persistent::save(&ctx, ctx.globals()));
+        p.frames
+            .borrow_mut()
+            .insert(element, globals(c, &child.context));
+        p.frame_docs.borrow_mut().insert(c.doc_id, element);
+        *c.parent_window.borrow_mut() = Some(globals(p, &parent.context));
+        c.parent_doc.set(Some(p.doc_id));
+        *c.parent_origin.borrow_mut() = Some(origin.to_owned());
+        c.is_frame.set(true);
+        *c.window_name.borrow_mut() = name.to_owned();
+        enter(p, &parent.context, |ctx| {
+            let Ok(i) = parent.internals.clone().restore(&ctx) else {
+                return;
+            };
+            *c.frame_element.borrow_mut() = Some((element, Persistent::save(&ctx, i.clone())));
+            // Stand-in documents the parent's script used before (the `wc`
+            // chunk replays their script events and expandos).
+            let Ok(Some(f)) = i.get::<_, Option<Function>>("frameRealmStarted") else {
+                return;
+            };
+            if let Err(rquickjs::Error::Exception) = f.call::<_, ()>((element.index() as u32,))
+                && let Ok(report) = i.get::<_, Function>("report")
+            {
+                let _ = report.call::<_, ()>((ctx.catch(),));
+            }
+        });
+        Some(Box::new(child))
+    }
+}
+
+pub(crate) struct JsContext {
+    // Field order matters: JS values must be released before the runtime.
+    /// What [`ChildFactory`] needs of this realm (it holds it weakly).
+    linker: Option<Rc<Linker>>,
+    internals: Option<Persistent<Object<'static>>>,
+    /// ≤ [`PATTERN_CACHE`] entries, most recently used last (a few hundred
+    /// bytes of regexp bytecode each).
+    patterns: RefCell<Vec<CompiledPattern>>,
+    shared: Rc<Shared>,
+    timeout_reported: Cell<bool>,
+    /// Seconds the current entry may run (the message uses it).
+    entry_secs: Cell<u64>,
+    context: Context,
+    runtime: Runtime,
+}
+
+impl JsContext {
+    pub(crate) fn new(
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: EngineServices,
+        limits: ScriptLimits,
+        hub: Arc<crate::hub::Hub>,
+        shared_workers: Arc<Mutex<crate::worker::SharedWorkers>>,
+        sw: Arc<crate::sw::ServiceWorkers>,
+        perms: Arc<crate::permissions::Perms>,
+    ) -> JsContext {
+        JsContext::build(host, services, limits, None, hub, shared_workers, sw, perms)
+    }
+
+    /// `parent`: a realm for a same-origin child frame of that realm, a new
+    /// QuickJS context in its runtime, so objects (window, document
+    /// wrappers, functions) cross between parent and child directly.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(unsafe_code)]
+    fn build(
+        host: Rc<RefCell<dyn ScriptHost>>,
+        services: EngineServices,
+        limits: ScriptLimits,
+        parent: Option<&Linker>,
+        hub: Arc<crate::hub::Hub>,
+        shared_workers: Arc<Mutex<crate::worker::SharedWorkers>>,
+        sw: Arc<crate::sw::ServiceWorkers>,
+        perms: Arc<crate::permissions::Perms>,
+    ) -> JsContext {
+        let has_shared_runtime = parent.is_some();
+        sw.set_services(&services);
+        let runtime = match parent {
+            Some(parent) => parent.runtime.clone(),
+            None => {
+                // QuickJS allocates through Rust's global allocator: one heap
+                // with the rest of the engine, so memory freed by either side
+                // (parse and compile peaks, style/layout rebuilds) is reused
+                // by the other instead of sitting in a second heap (≈ −1.8 MB
+                // private on Wikipedia).
+                crate::intl::install_time_zone_hook();
+                let runtime = Runtime::new_with_alloc(RustAllocator)
+                    .expect("cannot allocate a QuickJS runtime");
+                runtime.set_memory_limit(limits.memory_limit);
+                runtime.set_gc_threshold(limits.gc_threshold);
+                runtime.set_max_stack_size(limits.max_stack);
+                runtime
+            }
+        };
+        let mut shared = Shared::new(host, services, limits, hub, shared_workers, sw, perms);
+        // A child realm shares the runtime-wide interrupt handler, so it
+        // shares the deadline cells it reads.
+        if let Some(parent) = parent {
+            let p = &parent.shared;
+            shared.deadline = p.deadline.clone();
+            shared.interrupted = p.interrupted.clone();
+            shared.realms = p.realms.clone();
+            shared.doc_id = shared.realms.register(shared.host.clone());
+        }
+        *shared.waker.borrow_mut() = shared.host.borrow().waker();
+        let shared = Rc::new(shared);
+        if !has_shared_runtime {
+            let deadline = shared.deadline.clone();
+            let interrupted = shared.interrupted.clone();
+            runtime.set_interrupt_handler(Some(Box::new(move || match deadline.get() {
+                Some(d) if Instant::now() >= d => {
+                    interrupted.set(true);
+                    true
+                }
+                _ => false,
+            })));
+        }
+        if !has_shared_runtime {
+            let realms = shared.realms.clone();
+            runtime.set_host_promise_rejection_tracker(Some(Box::new(
+                move |ctx, promise, reason, handled| {
+                    let Some(shared) = realms.shared_for(ctx.as_raw().as_ptr() as usize) else {
+                        return;
+                    };
+                    let mut list = shared.rejections.borrow_mut();
+                    if handled {
+                        list.retain(|(p, _)| {
+                            p.clone().restore(&ctx).is_ok_and(|v: Value| v != promise)
+                        });
+                    } else if list.len() < 64 {
+                        list.push((
+                            Persistent::save(&ctx, promise),
+                            Persistent::save(&ctx, reason),
+                        ));
+                    }
+                },
+            )));
+        }
+        if !has_shared_runtime {
+            runtime.set_loader(
+                ModuleResolver {
+                    realms: shared.realms.clone(),
+                },
+                ModuleLoader {
+                    realms: shared.realms.clone(),
+                },
+            );
+        }
+        let context = match parent {
+            // Script of the parent's runtime is running (a frame started by
+            // `appendChild`): the runtime lock is held, which
+            // `Context::full` would take again.
+            // SAFETY: `JS_NewContext` makes a context of the parent's live
+            // runtime (the parent context keeps it alive) on this thread;
+            // `Context::from_raw` takes over its one reference.
+            Some(parent) if shared.realms.nested() => unsafe {
+                let rt = rquickjs::qjs::JS_GetRuntime(parent.context.as_raw().as_ptr());
+                let raw = std::ptr::NonNull::new(rquickjs::qjs::JS_NewContext(rt))
+                    .expect("cannot allocate a QuickJS context");
+                Context::from_raw(raw, runtime.clone())
+            },
+            _ => Context::full(&runtime).expect("cannot allocate a QuickJS context"),
+        };
+        shared
+            .realms
+            .register_context(context.as_raw().as_ptr() as usize, Rc::downgrade(&shared));
+        let internals = enter(&shared, &context, |ctx| {
+            let built = (|| {
+                let n = natives::install(&ctx, &shared)?;
+                ctx.globals().set("__lumenNatives", n)?;
+                let mut opts = EvalOptions::default();
+                opts.filename = Some("lumen:prelude".to_owned());
+                let i: Object = ctx.eval_with_options(PRELUDE_MIN.as_str(), opts)?;
+                Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
+            })();
+            match built {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    let msg = match e {
+                        rquickjs::Error::Exception => describe(&ctx.catch()),
+                        other => other.to_string(),
+                    };
+                    shared.console(
+                        ConsoleLevel::Error,
+                        &format!("JavaScript unavailable: prelude failed: {msg}"),
+                        None,
+                    );
+                    None
+                }
+            }
+        });
+        let linker = internals.as_ref().map(|i| {
+            Rc::new(Linker {
+                internals: i.clone(),
+                shared: shared.clone(),
+                context: context.clone(),
+                runtime: runtime.clone(),
+            })
+        });
+        JsContext {
+            linker,
+            internals,
+            patterns: RefCell::new(Vec::new()),
+            shared,
+            timeout_reported: Cell::new(false),
+            entry_secs: Cell::new(5),
+            context,
+            runtime,
+        }
+    }
+
+    /// Run `f` as one entry with the ordinary budget (events, timers).
+    fn run<R>(&self, f: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> R) -> Option<R> {
+        self.run_with(self.shared.limits.entry_timeout, f)
+    }
+
+    /// Run `f` as one entry: arm the deadline, run, drain microtasks, report
+    /// unhandled rejections, demote wrappers of detached nodes. Nested in
+    /// running script (a frame started synchronously by its parent's
+    /// `appendChild`/`document.write`), the outer entry's deadline applies
+    /// and microtasks wait for its checkpoint, as in browsers.
+    fn run_with<R>(
+        &self,
+        timeout: std::time::Duration,
+        f: impl for<'js> FnOnce(&Ctx<'js>, &Object<'js>) -> R,
+    ) -> Option<R> {
+        let internals = self.internals.as_ref()?;
+        let s = &self.shared;
+        let nested = s.realms.nested();
+        if !nested {
+            self.entry_secs.set(timeout.as_secs());
+            s.deadline.set(Some(Instant::now() + timeout));
+            s.interrupted.set(false);
+            self.timeout_reported.set(false);
+        }
+        let out = enter(s, &self.context, |ctx| {
+            let i = internals.clone().restore(&ctx).ok()?;
+            // The page may have changed the tree since the last entry:
+            // live collections must not reuse their cached lists.
+            self.call::<_, ()>(&ctx, &i, "mark", ());
+            let r = f(&ctx, &i);
+            if !nested {
+                self.settle(&ctx, &i);
+            }
+            Some(r)
+        });
+        if !nested {
+            s.deadline.set(None);
+            s.interrupted.set(false);
+        }
+        out
+    }
+
+    /// Call internal function `name`; uncaught errors are reported.
+    fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
+        &self,
+        ctx: &Ctx<'js>,
+        i: &Object<'js>,
+        name: &str,
+        args: A,
+    ) -> Option<R> {
+        match i.get::<_, Function>(name).and_then(|f| f.call(args)) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                self.report_error(ctx, i, e);
+                None
+            }
+        }
+    }
+
+    fn report_error<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, e: rquickjs::Error) {
+        match e {
+            rquickjs::Error::Exception => {
+                let v = ctx.catch();
+                self.report_value(ctx, i, v);
+            }
+            other => self
+                .shared
+                .console(ConsoleLevel::Error, &format!("Uncaught {other}"), None),
+        }
+    }
+
+    fn report_value<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, v: Value<'js>) {
+        let s = &self.shared;
+        if s.interrupted.get() {
+            if !self.timeout_reported.replace(true) {
+                let secs = self.entry_secs.get() as f64;
+                // Where it was interrupted: the looping script's frames.
+                let stack = v
+                    .as_object()
+                    .and_then(|o| o.get::<_, String>("stack").ok())
+                    .map(|st| {
+                        let lines: Vec<&str> = st.lines().take(6).collect();
+                        format!("\n{}", lines.join("\n"))
+                    })
+                    .unwrap_or_default();
+                s.console(
+                    ConsoleLevel::Error,
+                    &format!("Script ran longer than {secs} s and was aborted{stack}"),
+                    None,
+                );
+            }
+            return;
+        }
+        let reported = i
+            .get::<_, Function>("report")
+            .and_then(|f| f.call::<_, ()>((v.clone(),)));
+        if reported.is_err() {
+            let _ = ctx.catch();
+            s.console(
+                ConsoleLevel::Error,
+                &format!("Uncaught {}", describe(&v)),
+                None,
+            );
+        }
+    }
+
+    /// Run all pending jobs (promise reactions, finalizers), reporting errors.
+    fn drain<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        loop {
+            match ctx.drain_jobs() {
+                Ok(()) => break,
+                Err(job) => match job.into_value(ctx) {
+                    Ok(v) => self.report_value(ctx, i, v),
+                    Err(_) => {
+                        let _ = ctx.catch();
+                    }
+                },
+            }
+        }
+    }
+
+    fn settle<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        self.drain(ctx, i);
+        if s.interrupted.get() {
+            // Give the epilogue (error events, sweeping) a fresh budget.
+            s.interrupted.set(false);
+            s.deadline
+                .set(Some(Instant::now() + s.limits.entry_timeout));
+        }
+        for _ in 0..8 {
+            let list = std::mem::take(&mut *s.rejections.borrow_mut());
+            if list.is_empty() {
+                break;
+            }
+            for (p, r) in list {
+                if let (Ok(p), Ok(r)) = (p.restore(ctx), r.restore(ctx)) {
+                    self.call::<_, ()>(ctx, i, "reportRejection", (p, r));
+                }
+            }
+            self.drain(ctx, i);
+        }
+        self.call::<_, ()>(ctx, i, "sweep", ());
+        self.drain(ctx, i);
+        *s.last_url.borrow_mut() = s.doc_url();
+        // Script texts loaded for `toString` live for one entry (`fnsource.rs`).
+        s.stripped.borrow_mut().release();
+    }
+
+    /// Evaluate a classic script; `strip` (the text's
+    /// [`crate::fnsource::digest`]) drops the source text of its functions
+    /// (see [`eval_stripped`]).
+    fn eval_classic(&self, source: &str, file: String, strip: Option<u64>) {
+        crate::profile::reset();
+        let started = std::time::Instant::now();
+        let label = format!("script {}", file.chars().take(90).collect::<String>());
+        self.eval_classic_inner(source, file, strip);
+        crate::profile::report(&label, started.elapsed());
+    }
+
+    fn eval_classic_inner(&self, source: &str, file: String, strip: Option<u64>) {
+        self.run_with(self.shared.limits.script_timeout, |ctx, i| {
+            // Elements parsed so far become `window` named properties.
+            self.call::<_, ()>(ctx, i, "syncNamedElements", ());
+            let result = if let Some(digest) = strip {
+                eval_stripped(ctx, source, &file, digest).map(drop)
+            } else {
+                let t0 = std::time::Instant::now();
+                // Compiled on a helper thread (inline parser scripts).
+                let precompiled = (source.len() >= crate::precompile::MIN_SOURCE
+                    && crate::precompile::any())
+                .then(|| {
+                    let digest = crate::fnsource::digest(source);
+                    crate::precompile::take(crate::precompile::key(
+                        &file,
+                        source.len(),
+                        digest,
+                        false,
+                    ))
+                })
+                .flatten();
+                let obj = precompiled.and_then(|bytes| {
+                    let read = read_bytecode(ctx, &bytes);
+                    if read.is_err() {
+                        let _ = ctx.catch();
+                    }
+                    read.ok()
+                });
+                let kind = if obj.is_some() { "precompiled" } else { "eval" };
+                let r = match obj {
+                    // As `JS_Eval` runs the source it compiled.
+                    Some(obj) => run_bytecode(ctx, obj).map(drop),
+                    None => {
+                        let mut opts = EvalOptions::default();
+                        opts.strict = false;
+                        opts.filename = Some(file.clone());
+                        ctx.eval_with_options::<Value, _>(source, opts).map(drop)
+                    }
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if *crate::profile::TRACE && ms >= 30.0 {
+                    eprintln!(
+                        "lumen-engine: script {} KiB {kind} {ms:.0} ms {}",
+                        source.len() / 1024,
+                        file.chars().take(100).collect::<String>()
+                    );
+                }
+                r
+            };
+            if let Err(e) = result {
+                self.report_error(ctx, i, e);
+            }
+        });
+    }
+
+    /// Deliver finished buffered requests and streaming response heads.
+    fn deliver_network<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        loop {
+            let Ok(done) = s.net.borrow().rx.try_recv() else {
+                break;
+            };
+            let mut start = Vec::new();
+            let mut streams = Vec::new();
+            {
+                let mut net = s.net.borrow_mut();
+                net.outstanding = net.outstanding.saturating_sub(1);
+                if done.from_thread {
+                    net.threads = net.threads.saturating_sub(1);
+                    while net.threads < MAX_PARALLEL_FETCHES
+                        && let Some(job) = net.queue.pop_front()
+                    {
+                        net.threads += 1;
+                        start.push(job);
+                    }
+                    while net.threads < MAX_PARALLEL_FETCHES
+                        && let Some(job) = net.stream_queue.pop_front()
+                    {
+                        net.threads += 1;
+                        streams.push(job);
+                    }
+                }
+            }
+            for (id, plan) in start {
+                spawn_fetch(s, id, plan);
+            }
+            for (id, plan, tx) in streams {
+                spawn_stream(s, id, plan, tx);
+            }
+            if done.finished {
+                self.drain(ctx, i);
+                if s.interrupted.get() {
+                    break;
+                }
+                continue;
+            }
+            if s.net.borrow_mut().cancelled.remove(&done.id) {
+                continue;
+            }
+            if let Err(e) = &done.result {
+                s.console(ConsoleLevel::Error, e, None);
+            }
+            let started = Instant::now();
+            match net_result(ctx, s, done.result) {
+                Ok(obj) => {
+                    self.call::<_, ()>(ctx, i, "netDone", (done.id, obj));
+                }
+                Err(e) => self.report_error(ctx, i, e),
+            }
+            self.drain(ctx, i);
+            crate::profile::callback("fetch", started.elapsed());
+            if s.interrupted.get() {
+                break;
+            }
+        }
+        // Streaming heads (and planning/head errors) as soon as they arrive.
+        loop {
+            let ids: Vec<u32> = s.net.borrow().streams.keys().copied().collect();
+            if ids.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for id in ids {
+                let action = {
+                    let mut net = s.net.borrow_mut();
+                    let Some(conn) = net.streams.get_mut(&id) else {
+                        continue;
+                    };
+                    if let Some(message) = conn.error.take() {
+                        Some(Err(message))
+                    } else if conn.head_delivered {
+                        None
+                    } else {
+                        let event = conn.pending.take().or_else(|| conn.rx.try_recv().ok());
+                        match event {
+                            Some(StreamEvent::Head(head)) => {
+                                conn.head_delivered = true;
+                                Some(Ok(head))
+                            }
+                            Some(StreamEvent::Fail(message)) => Some(Err(message)),
+                            Some(other) => {
+                                conn.pending = Some(other);
+                                None
+                            }
+                            None => None,
+                        }
+                    }
+                };
+                match action {
+                    Some(Ok(head)) => {
+                        progressed = true;
+                        match stream_head_result(ctx, &head) {
+                            Ok(obj) => {
+                                self.call::<_, ()>(ctx, i, "netHead", (id, obj));
+                            }
+                            Err(e) => self.report_error(ctx, i, e),
+                        }
+                    }
+                    Some(Err(message)) => {
+                        progressed = true;
+                        {
+                            let mut net = s.net.borrow_mut();
+                            if net.streams.remove(&id).is_some() {
+                                net.outstanding = net.outstanding.saturating_sub(1);
+                            }
+                        }
+                        s.console(ConsoleLevel::Error, &message, None);
+                        self.call::<_, ()>(ctx, i, "netFail", (id, message));
+                        self.drain(ctx, i);
+                    }
+                    None => {}
+                }
+            }
+            if !progressed || s.interrupted.get() {
+                break;
+            }
+        }
+    }
+
+    /// Deliver player events to the media state machine, then tell the shell
+    /// when the tab starts or stops being audible.
+    fn deliver_media<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        for (id, events) in crate::media::take_player_events(s) {
+            let Ok(array) = crate::media::events_to_js(ctx, &events) else {
+                continue;
+            };
+            self.call::<_, ()>(ctx, i, "mediaEvents", (id, array));
+            self.drain(ctx, i);
+            if s.interrupted.get() {
+                return;
+            }
+        }
+        let audible = crate::media::audible_now(s);
+        if let Some(audible) = crate::media::audible_changed(s, audible) {
+            s.host
+                .borrow_mut()
+                .emit(lumen_common::msg::EngineEvent::AudioPlaying(audible));
+        }
+    }
+
+    /// Deliver cross-realm MessagePort/BroadcastChannel events.
+    fn deliver_hub<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        while let Some(event) = s.next_hub_event() {
+            match event {
+                crate::hub::HubEvent::PortMessage { port, wire } => {
+                    self.call::<_, ()>(ctx, i, "portMessage", (port, wire));
+                }
+                crate::hub::HubEvent::PortClosed { port } => {
+                    self.call::<_, ()>(ctx, i, "portClosed", (port,));
+                }
+                crate::hub::HubEvent::Broadcast { sub, wire, origin } => {
+                    self.call::<_, ()>(ctx, i, "broadcastMessage", (sub, wire, origin));
+                }
+                crate::hub::HubEvent::Storage { key, old, new, url } => {
+                    // `StorageEvent` and `localStorage` live in the `win` chunk.
+                    self.call::<_, ()>(ctx, i, "loadChunk", ("win",));
+                    self.call::<_, ()>(ctx, i, "storageEvent", (key, old, new, url));
+                }
+                // Only realms that loaded the `perm` chunk subscribe.
+                crate::hub::HubEvent::Permission { dismissed } => {
+                    // Prompt ids start at 1; 0 = nothing dismissed.
+                    let dismissed = dismissed.map_or(0.0, |d| d as f64);
+                    self.call::<_, ()>(ctx, i, "permChanged", (dismissed,));
+                }
+                crate::hub::HubEvent::NotificationEvent { id, click } => {
+                    self.call::<_, ()>(ctx, i, "notificationEvent", (id as f64, click));
+                }
+                crate::hub::HubEvent::Platform { request, answer } => {
+                    if let Ok(value) = crate::permissions::answer_to_js(ctx, s, answer) {
+                        self.call::<_, ()>(ctx, i, "platformAnswer", (request, value));
+                    }
+                }
+            }
+            self.drain(ctx, i);
+            if s.interrupted.get() {
+                break;
+            }
+        }
+    }
+
+    /// Deliver events produced by this document's worker threads. Each event
+    /// is dispatched as a task of the page's event loop; an uncaught
+    /// exception in a listener is reported and does not stop the others.
+    fn deliver_workers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        loop {
+            let Some((id, event)) = s.workers.borrow_mut().next_event() else {
+                break;
+            };
+            match event {
+                FromWorker::Message(wire) => {
+                    self.call::<_, ()>(ctx, i, "workerMessage", (id, wire));
+                }
+                FromWorker::Error {
+                    message,
+                    filename,
+                    line,
+                    col,
+                    wire,
+                } => {
+                    self.call::<_, ()>(
+                        ctx,
+                        i,
+                        "workerError",
+                        (id, message, filename, line, col, wire),
+                    );
+                }
+                FromWorker::Console(level, text) => {
+                    let level = crate::natives::console_level(level);
+                    s.console(level, &text, None);
+                }
+                FromWorker::Closed => {
+                    self.call::<_, ()>(ctx, i, "workerClosed", (id,));
+                }
+                _ => {}
+            }
+            self.drain(ctx, i);
+            if s.interrupted.get() {
+                break;
+            }
+        }
+    }
+
+    /// Deliver WebSocket/EventSource events produced by their threads. Each
+    /// event is dispatched as a task of the page's event loop, like a
+    /// finished fetch; a closed socket is dropped from the table first.
+    /// Deliver service worker messages and `controllerchange`s queued for
+    /// this document's client endpoint.
+    fn deliver_service_worker<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        let rows = match s.sw_client.borrow().as_ref() {
+            Some(client) => client.take(),
+            None => return,
+        };
+        if rows.is_empty() {
+            return;
+        }
+        self.call::<_, ()>(ctx, i, "swDeliver", (rows,));
+    }
+
+    fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        loop {
+            let mut progressed = false;
+            let ids: Vec<u32> = s.sockets.borrow().ws.keys().copied().collect();
+            for id in ids {
+                let event = {
+                    let sockets = s.sockets.borrow();
+                    sockets.ws.get(&id).and_then(|c| c.events.try_recv().ok())
+                };
+                let Some(event) = event else {
+                    continue;
+                };
+                progressed = true;
+                match event {
+                    WebSocketEvent::Open {
+                        protocol,
+                        extensions,
+                    } => {
+                        self.call::<_, ()>(ctx, i, "wsOpen", (id, protocol, extensions));
+                    }
+                    WebSocketEvent::Text(text) => {
+                        self.call::<_, ()>(ctx, i, "wsText", (id, text));
+                    }
+                    WebSocketEvent::Binary(bytes) => {
+                        if let Ok(buffer) = ArrayBuffer::new(ctx.clone(), bytes) {
+                            self.call::<_, ()>(ctx, i, "wsBinary", (id, buffer));
+                        }
+                    }
+                    WebSocketEvent::Error(message) => {
+                        self.call::<_, ()>(ctx, i, "wsError", (id, message));
+                    }
+                    WebSocketEvent::Close {
+                        code,
+                        reason,
+                        was_clean,
+                    } => {
+                        s.sockets.borrow_mut().ws.remove(&id);
+                        self.call::<_, ()>(ctx, i, "wsClose", (id, code, reason, was_clean));
+                    }
+                }
+                self.drain(ctx, i);
+                if s.interrupted.get() {
+                    return;
+                }
+            }
+            let ids: Vec<u32> = s.sockets.borrow().sources.keys().copied().collect();
+            for id in ids {
+                let event = {
+                    let sockets = s.sockets.borrow();
+                    sockets
+                        .sources
+                        .get(&id)
+                        .and_then(|c| c.events.try_recv().ok())
+                };
+                let Some(event) = event else {
+                    continue;
+                };
+                progressed = true;
+                match event {
+                    EventSourceEvent::Open => {
+                        self.call::<_, ()>(ctx, i, "esOpen", (id,));
+                    }
+                    EventSourceEvent::Message {
+                        event,
+                        data,
+                        last_event_id,
+                    } => {
+                        self.call::<_, ()>(ctx, i, "esMessage", (id, event, data, last_event_id));
+                    }
+                    EventSourceEvent::Error(message) => {
+                        self.call::<_, ()>(ctx, i, "esError", (id, message));
+                    }
+                    EventSourceEvent::Fatal(message) => {
+                        s.sockets.borrow_mut().sources.remove(&id);
+                        self.call::<_, ()>(ctx, i, "esFatal", (id, message));
+                    }
+                }
+                self.drain(ctx, i);
+                if s.interrupted.get() {
+                    return;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    /// Run due timers (only those that existed when the batch started).
+    fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant) {
+        let s = &self.shared;
+        let limit = s.timers.borrow().seq();
+        let visible = s.timers_unthrottled();
+        let mut ran = false;
+        let started = Instant::now();
+        loop {
+            // Due timers left after the budget run next turn, after input
+            // and a rendering update (Chrome runs one task per loop turn).
+            if s.interrupted.get() || started.elapsed() >= TIMER_BUDGET {
+                break;
+            }
+            let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, visible) else {
+                break;
+            };
+            ran = true;
+            {
+                let mut t = s.timers.borrow_mut();
+                t.current_nesting = timer.nesting;
+                t.running = Some((timer.id, false));
+            }
+            let started = Instant::now();
+            self.call::<_, ()>(ctx, i, "runTimer", (timer.id,));
+            crate::profile::callback("timer", started.elapsed());
+            let cleared = {
+                let mut t = s.timers.borrow_mut();
+                t.current_nesting = 0;
+                t.running.take().is_some_and(|(_, cleared)| cleared)
+            };
+            if timer.interval.is_some() && !cleared {
+                s.timers.borrow_mut().rearm(now, timer);
+            }
+            self.drain(ctx, i);
+        }
+        if ran && !visible {
+            s.timers.borrow_mut().last_hidden_batch = Some(now);
+        }
+    }
+}
+
+impl Drop for JsContext {
+    fn drop(&mut self) {
+        self.shared.leave_hub();
+        // Frame links hold `Persistent`s into other contexts of this
+        // runtime: release them while both sides are still alive.
+        self.shared.frames.borrow_mut().clear();
+        self.shared.parent_window.borrow_mut().take();
+        self.shared.frame_element.borrow_mut().take();
+        // ICU formatter objects cached for this document (system `icu.dll`).
+        crate::intl::clear_cache();
+        // WebAssembly state holds strong JS references (imported functions,
+        // externrefs, cached wrappers): release them while the context is
+        // alive, otherwise the persistent↔native-closure cycles keep
+        // QuickJS's GC object list non-empty when the runtime is freed.
+        if let Some(internals) = self.internals.as_ref() {
+            enter(&self.shared, &self.context, |ctx| {
+                if let Ok(i) = internals.clone().restore(&ctx)
+                    && let Ok(release) = i.get::<_, Function>("__lumenWasmRelease")
+                {
+                    let _ = release.call::<_, ()>(());
+                }
+            });
+        }
+        // Workers die with their document. Dropping the senders would end
+        // their loops too; the flag also interrupts a running script.
+        for (_, worker) in self.shared.workers.borrow_mut().map.drain() {
+            worker
+                .terminate
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = worker.tx.send(crate::worker::ToWorker::Terminate);
+        }
+        // Sockets close with the document: a polite `away` close, then the
+        // senders die so their threads stop (EventSource threads see the
+        // dropped command channel between body reads).
+        {
+            let mut sockets = self.shared.sockets.borrow_mut();
+            for (_, conn) in sockets.ws.drain() {
+                let _ = conn.command.send(WebSocketCommand::Close {
+                    code: 1001,
+                    reason: String::new(),
+                });
+            }
+            sockets.sources.clear();
+        }
+        // Canvas surfaces script created (element canvases belong to the page).
+        for handle in self.shared.canvas_handles.borrow_mut().drain() {
+            self.shared.services.canvas.release(handle);
+        }
+        // Release every JS value held on the Rust side while the runtime lives.
+        self.shared.rejections.borrow_mut().clear();
+        self.patterns.borrow_mut().clear();
+        self.internals = None;
+    }
+}
+
+/// External classic scripts at least this long are evaluated by
+/// [`eval_stripped`]: library bundles, where the per-function source copies
+/// cost the most (≈ 3.7 MB on Wikipedia) and `toString` of their own
+/// functions matters the least.
+pub(crate) const STRIP_SOURCE_MIN: usize = 16 << 10;
+
+/// Compile `source` as a sloppy-mode global script, round-trip the compiled
+/// function through QuickJS's bytecode writer with
+/// `JS_WRITE_OBJ_STRIP_SOURCE`, and run the result. QuickJS-NG otherwise
+/// keeps a private copy of the source text of every function — nested
+/// functions included, so bundles wrapped in a few closures are stored
+/// several times over. Line/column debug info is kept (errors still report
+/// file lines, and `fnsource.rs` finds a function's text from them for
+/// `Function.prototype.toString`). The bytecode usually comes ready from a
+/// compile thread (`precompile.rs`, started when the script was fetched) or
+/// from the disk code cache; `digest` is the text's
+/// [`crate::fnsource::digest`].
+///
+/// `unsafe` (`PLAN.md` §2.1): rquickjs has no safe API for compiling a
+/// classic script without running it, nor for reading bytecode back.
+#[allow(unsafe_code)]
+fn eval_stripped<'js>(
+    ctx: &Ctx<'js>,
+    source: &str,
+    file: &str,
+    digest: u64,
+) -> rquickjs::Result<Value<'js>> {
+    use rquickjs::qjs;
+    let t0 = std::time::Instant::now();
+    let precompiled = crate::precompile::any()
+        .then(|| crate::precompile::take(crate::precompile::key(file, source.len(), digest, true)))
+        .flatten();
+    // Large scripts: compiled bytecode from an earlier load (code_cache.rs).
+    let key = crate::code_cache::key(file, source.len(), digest);
+    let (kind, bytes) = match precompiled {
+        Some(bytes) => ("precompiled", Some(bytes)),
+        None => match key.and_then(crate::code_cache::load) {
+            Some(bytes) => ("cache hit", Some(bytes)),
+            None => ("compile", None),
+        },
+    };
+    let mut compiled = t0;
+    let loaded_bytes = bytes.and_then(|bytes| {
+        let read = read_bytecode(ctx, &bytes);
+        if read.is_err() {
+            // A stale entry: drop the error and compile instead.
+            let _ = ctx.catch();
+        }
+        read.ok()
+    });
+    let (kind, obj) = match loaded_bytes {
+        Some(obj) => {
+            if kind == "cache hit"
+                && let Some(key) = key
+            {
+                crate::code_cache::touch(key);
+            }
+            (kind, obj)
+        }
+        None => {
+            let file = std::ffi::CString::new(file.replace('\0', "")).unwrap_or_default();
+            let raw = ctx.as_raw().as_ptr();
+            // SAFETY: `raw` is the live context `ctx` borrows (we are inside
+            // `Context::with`, so the runtime lock is held). `input` is
+            // NUL-terminated as `JS_Eval` requires and outlives the call.
+            // `fun` is consumed exactly once by `JS_FreeValue`; the buffer
+            // from `JS_WriteObject` is freed with the context's allocator
+            // (`js_free`) after `read_bytecode` copied it. On an exception
+            // each function leaves it pending in the context for
+            // `ctx.catch()` and returns `JS_EXCEPTION`/NULL, which owns
+            // nothing.
+            let obj = unsafe {
+                let mut input = Vec::with_capacity(source.len() + 1);
+                input.extend_from_slice(source.as_bytes());
+                input.push(0);
+                let fun = qjs::JS_Eval(
+                    raw,
+                    input.as_ptr().cast(),
+                    source.len() as _,
+                    file.as_ptr(),
+                    (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32,
+                );
+                compiled = std::time::Instant::now();
+                drop(input);
+                if qjs::JS_IsException(fun) {
+                    return Err(rquickjs::Error::Exception);
+                }
+                let mut size = 0;
+                let buf = qjs::JS_WriteObject(
+                    raw,
+                    &mut size,
+                    fun,
+                    (qjs::JS_WRITE_OBJ_BYTECODE | qjs::JS_WRITE_OBJ_STRIP_SOURCE) as i32,
+                );
+                qjs::JS_FreeValue(raw, fun);
+                if buf.is_null() {
+                    return Err(rquickjs::Error::Exception);
+                }
+                let bytes = std::slice::from_raw_parts(buf, size as usize);
+                if let Some(key) = key {
+                    crate::code_cache::store(key, bytes);
+                }
+                let obj = read_bytecode(ctx, bytes);
+                qjs::js_free(raw, buf.cast());
+                obj?
+            };
+            ("compile", obj)
+        }
+    };
+    let loaded = std::time::Instant::now();
+    let ret = run_bytecode(ctx, obj);
+    if *crate::profile::TRACE {
+        let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
+        let done = std::time::Instant::now();
+        if ms(t0, done) >= 30.0 {
+            eprintln!(
+                "lumen-engine: script {} KiB {kind} {:.0} ms, load {:.0} ms, run {:.0} ms {}",
+                source.len() / 1024,
+                ms(t0, compiled),
+                ms(compiled, loaded),
+                ms(loaded, done),
+                file.chars().take(100).collect::<String>()
+            );
+        }
+    }
+    ret
+}
+
+/// A compiled global script (`JS_WriteObject` bytecode) read into `ctx`,
+/// owned by the caller (consumed by [`run_bytecode`]); on failure the
+/// exception is pending in `ctx`.
+#[allow(unsafe_code)]
+fn read_bytecode(ctx: &Ctx<'_>, bytes: &[u8]) -> rquickjs::Result<rquickjs::qjs::JSValue> {
+    use rquickjs::qjs;
+    // SAFETY: `ctx` is live and its runtime lock held (inside
+    // `Context::with`). `bytes` is bytecode QuickJS wrote: in this runtime,
+    // on a compile thread of this process (`precompile.rs`), or a disk cache
+    // entry this same executable wrote (the key covers the build) whose
+    // checksum matched, so it is well formed; QuickJS still bounds-checks it
+    // and fails with an exception otherwise. `JS_ReadObject` copies what it
+    // needs from `bytes`.
+    unsafe {
+        let obj = qjs::JS_ReadObject(
+            ctx.as_raw().as_ptr(),
+            bytes.as_ptr(),
+            bytes.len() as _,
+            qjs::JS_READ_OBJ_BYTECODE as i32,
+        );
+        if qjs::JS_IsException(obj) {
+            Err(rquickjs::Error::Exception)
+        } else {
+            Ok(obj)
+        }
+    }
+}
+
+/// Run a global script read by [`read_bytecode`] (consumes `obj`).
+#[allow(unsafe_code)]
+fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::Result<Value<'js>> {
+    use rquickjs::qjs;
+    // SAFETY: `obj` is a live function object owned here and consumed by
+    // `JS_EvalFunction`; `ret` is an owned value (or the exception marker)
+    // whose ownership passes to `Value::from_raw`.
+    unsafe {
+        let ret = qjs::JS_EvalFunction(ctx.as_raw().as_ptr(), obj);
+        if qjs::JS_IsException(ret) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Ok(Value::from_raw(ctx.clone(), ret))
+    }
+}
+
+/// Due timers run per loop turn at most this long (one long callback still
+/// runs to completion); the rest wait for the next turn.
+const TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Best-effort text of a thrown value.
+fn describe(v: &Value<'_>) -> String {
+    if let Some(e) = v.as_exception() {
+        return e.message().unwrap_or_else(|| "error".to_owned());
+    }
+    Coerced::<String>::from_js(v.ctx(), v.clone()).map_or_else(|_| "exception".to_owned(), |c| c.0)
+}
+
+fn mouse_button(b: MouseButton) -> u8 {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+    }
+}
+
+/// DOM `key`, `code`, legacy `keyCode` of a key event.
+pub(crate) fn key_info(k: &KeyEvent) -> (String, String, u32) {
+    match k.key {
+        Key::Character(c) => {
+            let code = match c {
+                'a'..='z' | 'A'..='Z' => format!("Key{}", c.to_ascii_uppercase()),
+                '0'..='9' => format!("Digit{c}"),
+                ' ' => "Space".into(),
+                '-' | '_' => "Minus".into(),
+                '=' | '+' => "Equal".into(),
+                '[' | '{' => "BracketLeft".into(),
+                ']' | '}' => "BracketRight".into(),
+                '\\' | '|' => "Backslash".into(),
+                ';' | ':' => "Semicolon".into(),
+                '\'' | '"' => "Quote".into(),
+                ',' | '<' => "Comma".into(),
+                '.' | '>' => "Period".into(),
+                '/' | '?' => "Slash".into(),
+                '`' | '~' => "Backquote".into(),
+                '!' => "Digit1".into(),
+                '@' => "Digit2".into(),
+                '#' => "Digit3".into(),
+                '$' => "Digit4".into(),
+                '%' => "Digit5".into(),
+                '^' => "Digit6".into(),
+                '&' => "Digit7".into(),
+                '*' => "Digit8".into(),
+                '(' => "Digit9".into(),
+                ')' => "Digit0".into(),
+                _ => String::new(),
+            };
+            let key_code = match c {
+                'a'..='z' | 'A'..='Z' => c.to_ascii_uppercase() as u32,
+                '0'..='9' | ' ' => c as u32,
+                ';' | ':' => 186,
+                '=' | '+' => 187,
+                ',' | '<' => 188,
+                '-' | '_' => 189,
+                '.' | '>' => 190,
+                '/' | '?' => 191,
+                '`' | '~' => 192,
+                '[' | '{' => 219,
+                '\\' | '|' => 220,
+                ']' | '}' => 221,
+                '\'' | '"' => 222,
+                '!' => 49,
+                '@' => 50,
+                '#' => 51,
+                '$' => 52,
+                '%' => 53,
+                '^' => 54,
+                '&' => 55,
+                '*' => 56,
+                '(' => 57,
+                ')' => 48,
+                _ => 0,
+            };
+            (c.to_string(), code, key_code)
+        }
+        Key::Named(n) => {
+            let (key, code, kc): (String, &str, u32) = match n {
+                NamedKey::Enter => ("Enter".into(), "Enter", 13),
+                NamedKey::Tab => ("Tab".into(), "Tab", 9),
+                NamedKey::Backspace => ("Backspace".into(), "Backspace", 8),
+                NamedKey::Delete => ("Delete".into(), "Delete", 46),
+                NamedKey::Escape => ("Escape".into(), "Escape", 27),
+                NamedKey::ArrowLeft => ("ArrowLeft".into(), "ArrowLeft", 37),
+                NamedKey::ArrowUp => ("ArrowUp".into(), "ArrowUp", 38),
+                NamedKey::ArrowRight => ("ArrowRight".into(), "ArrowRight", 39),
+                NamedKey::ArrowDown => ("ArrowDown".into(), "ArrowDown", 40),
+                NamedKey::Home => ("Home".into(), "Home", 36),
+                NamedKey::End => ("End".into(), "End", 35),
+                NamedKey::PageUp => ("PageUp".into(), "PageUp", 33),
+                NamedKey::PageDown => ("PageDown".into(), "PageDown", 34),
+                NamedKey::Insert => ("Insert".into(), "Insert", 45),
+                NamedKey::Shift => ("Shift".into(), "ShiftLeft", 16),
+                NamedKey::Control => ("Control".into(), "ControlLeft", 17),
+                NamedKey::Alt => ("Alt".into(), "AltLeft", 18),
+                NamedKey::Meta => ("Meta".into(), "MetaLeft", 91),
+                NamedKey::CapsLock => ("CapsLock".into(), "CapsLock", 20),
+                NamedKey::ContextMenu => ("ContextMenu".into(), "ContextMenu", 93),
+                NamedKey::Process => ("Process".into(), "", 229),
+                NamedKey::F(n) => (format!("F{n}"), "", 111 + u32::from(n)),
+            };
+            // `F1`… name their code; a `Process` key's physical key is
+            // not known here.
+            let code = if code.is_empty() && n != NamedKey::Process {
+                key.clone()
+            } else {
+                code.to_owned()
+            };
+            (key, code, kc)
+        }
+    }
+}
+
+/// The payload object for `I.dispatchTrusted` (and its kind tag).
+fn detail_object<'js>(
+    ctx: &Ctx<'js>,
+    s: &Shared,
+    event: &DomEvent,
+) -> rquickjs::Result<(&'static str, Object<'js>)> {
+    let d = Object::new(ctx.clone())?;
+    let related = |n: Option<NodeId>| n.map(|n| n.index() as u32);
+    let kind = match event.detail {
+        EventDetail::None => {
+            if event.event_type == "hashchange" {
+                d.set("oldURL", s.last_url.borrow().as_str())?;
+                d.set("newURL", s.doc_url().as_str())?;
+            }
+            "plain"
+        }
+        EventDetail::Mouse(m) | EventDetail::Drag { mouse: m, .. } => {
+            d.set("x", m.pos.x as f64)?;
+            d.set("y", m.pos.y as f64)?;
+            d.set("button", mouse_button(m.button))?;
+            d.set("buttons", m.buttons)?;
+            d.set("shift", m.modifiers.shift)?;
+            d.set("ctrl", m.modifiers.ctrl)?;
+            d.set("alt", m.modifiers.alt)?;
+            d.set("meta", m.modifiers.meta)?;
+            d.set("related", related(m.related))?;
+            d.set("detail", m.click_count)?;
+            if let EventDetail::Drag {
+                dropped, file_drag, ..
+            } = event.detail
+            {
+                d.set("dropped", dropped)?;
+                d.set("fileDrag", file_drag)?;
+                "drag"
+            } else {
+                "mouse"
+            }
+        }
+        EventDetail::Key(k) => {
+            let (key, code, key_code) = key_info(&k);
+            let press = event.event_type == "keypress";
+            let char_code = match k.key {
+                Key::Character(c) if press => c as u32,
+                Key::Named(NamedKey::Enter) if press => 13,
+                _ => 0,
+            };
+            d.set("key", key)?;
+            d.set("code", code)?;
+            d.set("keyCode", if press { char_code } else { key_code })?;
+            d.set("charCode", char_code)?;
+            d.set("repeat", k.repeat)?;
+            d.set("shift", k.modifiers.shift)?;
+            d.set("ctrl", k.modifiers.ctrl)?;
+            d.set("alt", k.modifiers.alt)?;
+            d.set("meta", k.modifiers.meta)?;
+            d.set("composing", s.host.borrow().composing())?;
+            "key"
+        }
+        EventDetail::Focus { related: r } => {
+            d.set("related", related(r))?;
+            "focus"
+        }
+        EventDetail::Input { kind, data } => {
+            let data = match kind {
+                InputKind::InsertFromPaste => s.host.borrow().clipboard_text(),
+                InputKind::InsertCompositionText => s.host.borrow().event_text(),
+                InputKind::InsertText if data.is_none() => s.host.borrow().event_text(),
+                _ => data.map(String::from),
+            };
+            d.set("data", data)?;
+            d.set("inputType", kind.as_str())?;
+            d.set("composing", kind == InputKind::InsertCompositionText)?;
+            "input"
+        }
+        EventDetail::Composition => {
+            d.set("data", s.host.borrow().event_text().unwrap_or_default())?;
+            "composition"
+        }
+        EventDetail::Submit { submitter } => {
+            d.set("submitter", related(submitter))?;
+            "submit"
+        }
+        EventDetail::Clipboard => "clipboard",
+        EventDetail::Wheel { mouse: m, dx, dy } => {
+            d.set("x", m.pos.x as f64)?;
+            d.set("y", m.pos.y as f64)?;
+            d.set("button", 0)?;
+            d.set("buttons", m.buttons)?;
+            d.set("shift", m.modifiers.shift)?;
+            d.set("ctrl", m.modifiers.ctrl)?;
+            d.set("alt", m.modifiers.alt)?;
+            d.set("meta", m.modifiers.meta)?;
+            d.set("related", None::<u32>)?;
+            d.set("detail", 0)?;
+            d.set("dx", dx as f64)?;
+            d.set("dy", dy as f64)?;
+            "wheel"
+        }
+    };
+    Ok((kind, d))
+}
+
+impl ScriptContext for JsContext {
+    fn eval_to_string(&mut self, source: &str) -> Result<String, String> {
+        self.run_with(self.shared.limits.entry_timeout, |ctx, i| {
+            let mut opts = EvalOptions::default();
+            opts.strict = false;
+            match ctx.eval_with_options::<Value, _>(source, opts) {
+                Ok(v) => {
+                    let json = match ctx.globals().get::<_, Object>("JSON") {
+                        Ok(o) => o,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    let stringify = match json.get::<_, Function>("stringify") {
+                        Ok(f) => f,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    match stringify.call::<_, Option<String>>((v,)) {
+                        Ok(s) => Ok(s.unwrap_or_else(|| "undefined".to_owned())),
+                        Err(e) => {
+                            self.report_error(ctx, i, e);
+                            Err("Result is not JSON-serializable".to_owned())
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = if matches!(e, rquickjs::Error::Exception) {
+                        let v = ctx.catch();
+                        let m = v
+                            .as_object()
+                            .and_then(|o| o.get::<_, String>("message").ok())
+                            .unwrap_or_else(|| describe(&v));
+                        self.report_value(ctx, i, v);
+                        m
+                    } else {
+                        e.to_string()
+                    };
+                    Err(msg)
+                }
+            }
+        })
+        .unwrap_or_else(|| Err("JavaScript context is unavailable".to_owned()))
+    }
+
+    fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
+        let s = self.shared.clone();
+        s.current_script.set(element);
+        let buffering = element.is_some() && s.ready_state.get() == ReadyState::Loading;
+        *s.write_buffer.borrow_mut() = buffering.then(String::new);
+        let strip = source.len() >= STRIP_SOURCE_MIN
+            && element
+                .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
+        // HTML "muted errors": an external classic script from another
+        // origin fetched without CORS (no `crossorigin` attribute).
+        let muted = element.is_some_and(|el| {
+            s.with_doc(|d| {
+                d.element(el)
+                    .is_some_and(|e| e.has_attr("src") && !e.has_attr("crossorigin"))
+                    && url.origin() != d.url.origin()
+            })
+        });
+        if muted {
+            s.muted_scripts.borrow_mut().insert(url.as_str().to_owned());
+        }
+        // Before running: the script may stringify its own functions.
+        let strip = strip.then(|| s.stripped.borrow_mut().add(url.as_str(), source));
+        self.eval_classic(source, url.as_str().to_owned(), strip);
+        s.current_script.set(None);
+        let written = s.write_buffer.borrow_mut().take();
+        if let (Some(script), Some(markup)) = (element, written)
+            && !markup.is_empty()
+        {
+            natives::flush_document_write(&s, script, &markup);
+        }
+    }
+
+    fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
+        let s = self.shared.clone();
+        let external = element
+            .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
+        let name = if external {
+            if !s.modules.borrow_mut().insert(url.as_str().to_owned()) {
+                return;
+            }
+            url.as_str().to_owned()
+        } else {
+            let n = s.module_seq.get() + 1;
+            s.module_seq.set(n);
+            let mut inline = url.clone();
+            inline.set_fragment(Some(&format!("lumen-inline-{n}")));
+            inline.into()
+        };
+        let meta_url = url.as_str().to_owned();
+        // Its imports start fetching in parallel before the loader asks.
+        s.module_prefetch
+            .prefetch_imports(&module_fetch_context(&s), &meta_url, source);
+        self.run_with(self.shared.limits.script_timeout, |ctx, i| {
+            let run = || -> rquickjs::Result<()> {
+                let m = Module::declare(ctx.clone(), name, source)?;
+                let meta = m.meta()?;
+                meta.set("url", meta_url.clone())?;
+                let base = meta_url;
+                meta.set(
+                    "resolve",
+                    Function::new(ctx.clone(), move |spec: String| -> String {
+                        Url::parse(&base)
+                            .ok()
+                            .and_then(|b| b.join(&spec).ok())
+                            .map_or(spec.clone(), |u| u.as_str().to_owned())
+                    })?,
+                )?;
+                let (_, promise) = m.eval()?;
+                i.get::<_, Function>("watch")?.call::<_, ()>((promise,))
+            };
+            if let Err(e) = run() {
+                self.report_error(ctx, i, e);
+            }
+        });
+    }
+
+    fn run_javascript_url(&mut self, url: &Url) {
+        let code = url.as_str().get("javascript:".len()..).unwrap_or("");
+        let code = percent_decode(code);
+        let file = self.shared.doc_url().as_str().to_owned();
+        self.eval_classic(&code, file, None);
+    }
+
+    fn dispatch_event(&mut self, target: EventTarget, event: &DomEvent) -> bool {
+        let s = self.shared.clone();
+        let target_id: i64 = match target {
+            EventTarget::Window => -1,
+            EventTarget::Node(n) => {
+                if n.index() >= s.with_doc(|d| d.len()) {
+                    return false;
+                }
+                n.index() as i64
+            }
+        };
+        match (target, event.event_type) {
+            (EventTarget::Node(NodeId::ROOT), "readystatechange") => {
+                s.ready_state.set(match s.ready_state.get() {
+                    ReadyState::Loading => ReadyState::Interactive,
+                    _ => ReadyState::Complete,
+                })
+            }
+            (EventTarget::Node(NodeId::ROOT), "DOMContentLoaded") => {
+                s.mark_nav_timing(0);
+                s.ready_state
+                    .set(s.ready_state.get().max(ReadyState::Interactive));
+                // The whole document is parsed: inline handlers may name
+                // elements after the last script.
+                self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
+            }
+            (EventTarget::Window, "load") => {
+                s.mark_nav_timing(2);
+                s.ready_state.set(ReadyState::Complete)
+            }
+            _ => {}
+        }
+        if matches!(
+            event.event_type,
+            "click" | "keydown" | "mouseup" | "pointerup"
+        ) {
+            s.sticky_activation.set(true);
+        }
+        s.user_activation
+            .set(matches!(event.event_type, "click" | "keydown"));
+        s.clipboard_event
+            .set(matches!(event.event_type, "copy" | "cut"));
+        let prevented = self.run(|ctx, i| {
+            let (kind, d) = match detail_object(ctx, &s, event) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.report_error(ctx, i, e);
+                    return false;
+                }
+            };
+            self.call::<_, bool>(
+                ctx,
+                i,
+                "dispatchTrusted",
+                (
+                    target_id,
+                    event.event_type,
+                    event.bubbles,
+                    event.cancelable,
+                    kind,
+                    d,
+                ),
+            )
+            .unwrap_or(false)
+        });
+        s.user_activation.set(false);
+        s.clipboard_event.set(false);
+        match (target, event.event_type) {
+            (EventTarget::Node(NodeId::ROOT), "DOMContentLoaded") => s.mark_nav_timing(1),
+            (EventTarget::Window, "load") => s.mark_nav_timing(3),
+            _ => {}
+        }
+        prevented.unwrap_or(false)
+    }
+
+    fn run_pending(&mut self, now: Instant) {
+        crate::profile::reset();
+        let started = Instant::now();
+        let s = self.shared.clone();
+        s.clock.set(Some(now));
+        s.last_pending.set(Some(now));
+        self.run(|ctx, i| {
+            self.deliver_network(ctx, i);
+            self.deliver_media(ctx, i);
+            self.deliver_hub(ctx, i);
+            self.deliver_workers(ctx, i);
+            if crate::audio::pending(&s) {
+                self.call::<_, ()>(ctx, i, "audioDeliver", ());
+                self.drain(ctx, i);
+            }
+            self.deliver_service_worker(ctx, i);
+            self.deliver_sockets(ctx, i);
+            self.run_timers(ctx, i, now);
+        });
+        s.clock.set(None);
+        crate::profile::report("timers/network", started.elapsed());
+    }
+
+    fn next_wakeup(&self) -> Option<Instant> {
+        let s = &self.shared;
+        let timer = s.timers.borrow().next_due(s.timers_unthrottled());
+        // Polls are due an interval after the last `run_pending` (relative
+        // to `Instant::now()` they would never come due: a page with a
+        // loading `<video>` and no timers never delivered its events).
+        let after = |interval| {
+            s.last_pending
+                .get()
+                .map_or_else(Instant::now, |t| t + interval)
+        };
+        let media = s.media.borrow().any_active().then(|| after(MEDIA_POLL));
+        // Worker, fetch and socket helper threads wake this loop through
+        // `Shared::wake`. A host without a waker (tests, embedders) gets
+        // polled instead while any of them is live.
+        let helpers = s.waker.borrow().is_none() && {
+            let net = s.net.borrow();
+            let sockets = s.sockets.borrow();
+            net.in_flight()
+                || !net.streams.is_empty()
+                || !s.workers.borrow().map.is_empty()
+                || crate::audio::live(s)
+                || s.sw_client.borrow().as_ref().is_some_and(|c| c.pending())
+                || !sockets.ws.is_empty()
+                || !sockets.sources.is_empty()
+        };
+        let poll = helpers.then(|| after(NET_POLL));
+        [timer, media, poll].into_iter().flatten().min()
+    }
+
+    fn wants_animation_frame(&self) -> bool {
+        self.shared.raf_wanted.get() && self.shared.visible.get()
+    }
+
+    fn layout_changed(&mut self) {
+        if self.shared.observers_active.get() {
+            self.shared.raf_wanted.set(true);
+        }
+    }
+
+    fn resource_timing(&mut self, timing: &ResourceTiming) {
+        let id = self.shared.record_perf_resource(timing);
+        if !self.shared.perf_win_loaded.get() {
+            return;
+        }
+        let row = self
+            .shared
+            .perf_resources
+            .borrow()
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| {
+                (
+                    r.id,
+                    r.url.to_string(),
+                    r.initiator.to_string(),
+                    r.start,
+                    r.duration,
+                    r.transfer_size as f64,
+                    r.encoded_body_size as f64,
+                    r.decoded_body_size as f64,
+                )
+            });
+        let Some((id, url, initiator, start, duration, transfer, encoded, decoded)) = row else {
+            return;
+        };
+        self.run(|ctx, i| {
+            let build = || -> rquickjs::Result<Array<'_>> {
+                let a = Array::new(ctx.clone())?;
+                a.set(0, id as f64)?;
+                a.set(1, url.as_str())?;
+                a.set(2, initiator.as_str())?;
+                a.set(3, start)?;
+                a.set(4, duration)?;
+                a.set(5, transfer)?;
+                a.set(6, encoded)?;
+                a.set(7, decoded)?;
+                Ok(a)
+            };
+            match build() {
+                Ok(a) => {
+                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (a,));
+                }
+                Err(e) => self.report_error(ctx, i, e),
+            }
+        });
+    }
+
+    fn paint_timing(&mut self, first_paint: bool, first_contentful: bool) {
+        // Called from `Engine::render` while the page's host is mutably
+        // borrowed (the document state is being painted): only record the
+        // timestamps. The `performance` implementation reads them lazily.
+        let now = self.shared.time_origin.elapsed().as_secs_f64() * 1000.0;
+        let mut t = self.shared.perf_paint.get();
+        if first_paint && t[0] < 0.0 {
+            t[0] = now;
+        }
+        if first_contentful && t[1] < 0.0 {
+            t[1] = now;
+        }
+        self.shared.perf_paint.set(t);
+    }
+
+    fn motion(&mut self, starts: &[lumen_common::style::MotionStart]) {
+        self.run(|ctx, i| {
+            let build = || -> rquickjs::Result<rquickjs::Array<'_>> {
+                let rows = rquickjs::Array::new(ctx.clone())?;
+                for (k, m) in starts.iter().enumerate() {
+                    let row = rquickjs::Array::new(ctx.clone())?;
+                    row.set(0, m.node.index() as u32)?;
+                    row.set(1, &*m.name)?;
+                    row.set(2, m.transition)?;
+                    row.set(3, m.delay)?;
+                    row.set(4, m.duration)?;
+                    row.set(5, m.iterations)?;
+                    rows.set(k, row)?;
+                }
+                Ok(rows)
+            };
+            match build() {
+                Ok(rows) => {
+                    self.call::<_, ()>(ctx, i, "motion", (rows,));
+                }
+                Err(e) => self.report_error(ctx, i, e),
+            }
+        });
+    }
+
+    fn edit_command(&mut self, command: &str, data: Option<&str>) -> bool {
+        let mut applied = false;
+        self.run(|ctx, i| {
+            applied = self
+                .call::<_, bool>(ctx, i, "edit", (command, data))
+                .unwrap_or(false);
+        });
+        applied
+    }
+
+    fn edit_composition(&mut self, text: &str, cursor: u32) -> bool {
+        let mut applied = false;
+        self.run(|ctx, i| {
+            applied = self
+                .call::<_, bool>(ctx, i, "edit", ("insertCompositionText", text, cursor))
+                .unwrap_or(false);
+        });
+        applied
+    }
+
+    fn print(&mut self) -> bool {
+        let mut ran = false;
+        self.run(|ctx, i| {
+            ran = self.call::<_, ()>(ctx, i, "print", ()).is_some();
+        });
+        ran
+    }
+
+    fn set_user_selection(&mut self, selection: Option<(NodeId, u32, NodeId, u32)>) {
+        let (a, ao, f, fo) = selection.map_or((-1.0, 0, -1.0, 0), |(a, ao, f, fo)| {
+            (a.index() as f64, ao, f.index() as f64, fo)
+        });
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "userSelection", (a, ao, f, fo));
+        });
+    }
+
+    fn run_animation_frame(&mut self, timestamp_ms: f64) {
+        crate::profile::reset();
+        let started = Instant::now();
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "runFrame", (timestamp_ms,));
+        });
+        crate::profile::report("animation frame", started.elapsed());
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        if self.shared.visible.replace(visible) == visible {
+            return;
+        }
+        if visible {
+            self.shared.timers.borrow_mut().last_hidden_batch = None;
+        }
+        self.dispatch_event(
+            EventTarget::Node(NodeId::ROOT),
+            &DomEvent::simple("visibilitychange", true, false),
+        );
+    }
+
+    fn collect_garbage(&mut self) {
+        // Not inside running script (a frame loading synchronously): the
+        // collector takes the runtime lock.
+        if self.shared.realms.nested() {
+            return;
+        }
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "collect", ());
+        });
+        self.runtime.run_gc();
+        // Finalization callbacks queued by the collection recycle detached
+        // subtrees; run them now.
+        self.run(|_, _| ());
+        self.runtime.run_gc();
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let own = usize::try_from(self.runtime.memory_usage().malloc_size).unwrap_or(0);
+        own + self.shared.workers.borrow().heap_bytes()
+    }
+
+    fn register_import_map(&mut self, json: &str, base: &Url) {
+        let errors = self.shared.import_map.borrow_mut().register(json, base);
+        for e in errors {
+            self.shared.console(ConsoleLevel::Error, &e, None);
+        }
+    }
+
+    fn media_inserted(&mut self, element: NodeId) {
+        let raw = element.index() as u32;
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "mediaInserted", (raw,));
+        });
+    }
+
+    fn media_control(&mut self, element: NodeId, action: MediaControl) {
+        let (kind, value) = match action {
+            MediaControl::TogglePlay => (0u8, 0.0),
+            MediaControl::ToggleMute => (1u8, 0.0),
+            MediaControl::Seek(fraction) => (2u8, fraction.clamp(0.0, 1.0)),
+        };
+        let raw = element.index() as u32;
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "mediaControl", (raw, kind, value));
+        });
+    }
+
+    fn deliver_message(
+        &mut self,
+        json: &str,
+        origin: &str,
+        from_parent: bool,
+        frame: Option<NodeId>,
+    ) {
+        let raw = frame.map_or(0, |f| f.index() as u32 + 1);
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "deliverMessage", (json, origin, from_parent, raw));
+        });
+    }
+
+    fn deliver_sibling_message(&mut self, json: &str, origin: &str, name: &str) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "deliverMessage", (json, origin, true, 0, name));
+        });
+    }
+
+    fn document_complete(&mut self) {
+        self.shared.ready_state.set(ReadyState::Complete);
+    }
+
+    fn child_realms(&mut self) -> Option<Rc<dyn ChildRealms>> {
+        let linker = self.linker.as_ref()?;
+        Some(Rc::new(ChildFactory(Rc::downgrade(linker))))
+    }
+
+    fn set_frame_info(&mut self, origin: &str, same_origin: bool) {
+        self.shared.is_frame.set(true);
+        *self.shared.parent_origin.borrow_mut() = Some(origin.to_owned());
+        let _ = same_origin;
+    }
+
+    fn set_window_name(&mut self, name: &str) {
+        *self.shared.window_name.borrow_mut() = name.to_owned();
+    }
+
+    fn blank_frame_markup(&mut self, element: NodeId) -> Option<String> {
+        self.run(|ctx, i| {
+            // Defined by the `wc` chunk, which also makes the stand-in
+            // documents: not loaded means script never saw one.
+            let f = i.get::<_, Option<Function>>("blankFrameMarkup").ok()??;
+            match f.call::<_, Option<String>>((element.index() as u32,)) {
+                Ok(markup) => markup,
+                Err(e) => {
+                    self.report_error(ctx, i, e);
+                    None
+                }
+            }
+        })?
+    }
+
+    fn set_opener(&mut self, origin: Option<&str>) {
+        *self.shared.opener.borrow_mut() = origin.map(str::to_owned);
+    }
+
+    fn deliver_window_message(&mut self, json: &str, origin: &str, from: Option<u32>) {
+        // `-1`: the opener; otherwise the popup handle.
+        let from = from.map_or(-1, i64::from);
+        self.run(|ctx, i| {
+            self.call::<_, ()>(
+                ctx,
+                i,
+                "deliverMessage",
+                (json, origin, false, 0, rquickjs::Undefined, from),
+            );
+        });
+    }
+
+    fn popup_closed(&mut self, handle: u32) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "popupClosed", (handle,));
+        });
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn pattern_matches(&mut self, pattern: &str, value: &str) -> Option<bool> {
+        let internals = self.internals.as_ref()?;
+        let s = &self.shared;
+        // Not a full entry (no page code runs): only the deadline, which
+        // also bounds a backtracking regexp.
+        s.deadline
+            .set(Some(Instant::now() + s.limits.entry_timeout));
+        s.interrupted.set(false);
+        let out = enter(s, &self.context, |ctx| {
+            let i = internals.clone().restore(&ctx).ok()?;
+            let re = {
+                let mut cache = self.patterns.borrow_mut();
+                match cache.iter().position(|(p, _)| &**p == pattern) {
+                    Some(pos) => {
+                        let entry = cache.remove(pos);
+                        let re = entry.1.clone();
+                        cache.push(entry);
+                        re
+                    }
+                    None => {
+                        let re = compile_pattern(&ctx, &i, pattern);
+                        if cache.len() >= PATTERN_CACHE {
+                            cache.remove(0);
+                        }
+                        cache.push((pattern.into(), re.clone()));
+                        re
+                    }
+                }
+            }?;
+            let re = re.restore(&ctx).ok()?;
+            // The prelude's saved `RegExp.prototype.exec`: page script
+            // cannot replace what validation uses.
+            let exec: Function = i.get("reExec").ok()?;
+            match exec.call::<_, Value>((This(re), value)) {
+                Ok(m) => Some(!m.is_null()),
+                Err(_) => {
+                    let _ = ctx.catch();
+                    None
+                }
+            }
+        });
+        s.deadline.set(None);
+        s.interrupted.set(false);
+        out
+    }
+}
+
+/// `new RegExp('^(?:pattern)$', 'v')` with the prelude's saved `RegExp`
+/// (`None` for an invalid pattern).
+fn compile_pattern<'js>(
+    ctx: &Ctx<'js>,
+    i: &Object<'js>,
+    pattern: &str,
+) -> Option<Persistent<Object<'static>>> {
+    let ctor: Constructor = i.get("RE").ok()?;
+    match ctor.construct::<_, Object>((format!("^(?:{pattern})$"), "v")) {
+        Ok(re) => Some(Persistent::save(ctx, re)),
+        Err(_) => {
+            let _ = ctx.catch();
+            None
+        }
+    }
+}
+
+/// Module specifier resolution: absolute URLs and `/`, `./`, `../` paths
+/// relative to the importer (no bare specifiers: no import maps).
+struct ModuleResolver {
+    realms: Rc<crate::shared::RealmRegistry>,
+}
+
+impl Resolver for ModuleResolver {
+    fn resolve<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let Some(shared) = self.realms.shared_for(ctx.as_raw().as_ptr() as usize) else {
+            return Err(rquickjs::Error::new_resolving_message(
+                base,
+                name,
+                "Unknown realm",
+            ));
+        };
+        let base_url = Url::parse(base)
+            .ok()
+            .filter(|u| u.scheme() != "lumen")
+            .unwrap_or_else(|| shared.with_doc(|d| d.base_url()));
+        if let Some(url) = shared.import_map.borrow().resolve(name, &base_url) {
+            return Ok(url.into());
+        }
+        let msg = format!(
+            "Failed to resolve module specifier \"{name}\". Relative references must start with either \"/\", \"./\", or \"../\" (or be mapped by an import map)."
+        );
+        // Static imports report the failure through the module's
+        // evaluation; a caught `import()` rejection stays silent.
+        Err(rquickjs::Error::new_resolving_message(base, name, msg))
+    }
+}
+
+/// Module loading through the fetcher (blocking; the entry deadline is
+/// paused meanwhile).
+struct ModuleLoader {
+    realms: Rc<crate::shared::RealmRegistry>,
+}
+
+fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
+    let (doc_url, base) = (s.client_url(), s.with_doc(|d| d.base_url()));
+    crate::modprefetch::FetchContext {
+        doc_url,
+        base,
+        fetcher: s.services.fetcher.clone(),
+    }
+}
+
+/// The module script `name`: prefetched, or fetched now; its static imports
+/// start fetching in the background.
+fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
+    let cx = module_fetch_context(s);
+    let source = s.paused(|| {
+        s.module_prefetch
+            .take(name)
+            .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name))
+    })?;
+    s.module_prefetch.prefetch_imports(&cx, name, &source);
+    Ok(source)
+}
+
+impl Loader for ModuleLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        let json = attributes
+            .and_then(|a| a.get_type().ok().flatten())
+            .is_some_and(|t| t == "json");
+        let Some(shared) = self.realms.shared_for(ctx.as_raw().as_ptr() as usize) else {
+            return Err(rquickjs::Error::new_loading_message(name, "Unknown realm"));
+        };
+        let source = fetch_module(&shared, name).map_err(|e| {
+            shared.console(
+                ConsoleLevel::Error,
+                &format!("Failed to load module script '{name}': {e}"),
+                None,
+            );
+            rquickjs::Error::new_loading_message(name, e)
+        })?;
+        let source = if json {
+            format!("export default ({source}\n);")
+        } else {
+            source
+        };
+        let t0 = Instant::now();
+        let len = source.len();
+        let m = Module::declare(ctx.clone(), name, source)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if *crate::profile::TRACE && ms >= 10.0 {
+            eprintln!(
+                "lumen-engine: module {} KiB compile {ms:.0} ms {}",
+                len / 1024,
+                name.chars().take(100).collect::<String>()
+            );
+        }
+        let meta = m.meta()?;
+        meta.set("url", name)?;
+        let base = name.to_owned();
+        meta.set(
+            "resolve",
+            Function::new(ctx.clone(), move |spec: String| -> String {
+                Url::parse(&base)
+                    .ok()
+                    .and_then(|b| b.join(&spec).ok())
+                    .map_or(spec.clone(), |u| u.as_str().to_owned())
+            })?,
+        )?;
+        Ok(m)
+    }
+}

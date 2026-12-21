@@ -1,29 +1,487 @@
 //! Decoded image contract. Decoder implemented by `lumen-paint` (`ImageCodec`).
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::Result;
 
-/// A decoded bitmap: RGBA8, **premultiplied** alpha, row-major, no padding
-/// (`pixels.len() == width * height * 4`).
-#[derive(Clone, PartialEq, Eq)]
+/// Largest amount of memory one animated raster image may hold for playback:
+/// its frame pixels plus the composite buffers. A decoder that would need
+/// more drops the animation and shows one still frame instead (GIF: the
+/// settled frame, as a page that stops animating would).
+pub const MAX_ANIMATION_BYTES: usize = 16 * 1024 * 1024;
+
+/// A decoded image. Raster images carry their bitmap: RGBA8,
+/// **premultiplied** alpha, row-major, no padding (`pixels.len() == width *
+/// height * 4`). Vector images (SVG) carry an empty `pixels` and a
+/// [`VectorImage`] that the rasterizer renders at the size it is drawn, so
+/// a large SVG shown as a 10 px icon never costs more than the icon.
+#[derive(Clone)]
 pub struct DecodedImage {
+    /// Intrinsic size in CSS px (the bitmap size for raster images).
     pub width: u32,
     pub height: u32,
+    /// The bitmap; empty when `vector` is set.
     pub pixels: Vec<u8>,
+    pub vector: Option<Arc<dyn VectorImage>>,
+    /// `width`/`height` are a natural size; false for an SVG with only a
+    /// `viewBox` (its size there is just a ratio: an `<img>` showing it
+    /// fills the available width, as in browsers).
+    pub natural_size: bool,
+    /// Frames of an animated raster image (GIF, animated WebP). `pixels`
+    /// holds the first frame so a still consumer keeps working; painters
+    /// draw [`AnimatedImage::frame_pixels_at`] instead.
+    pub animation: Option<Arc<AnimatedImage>>,
 }
 
 impl DecodedImage {
-    /// Bytes of pixel memory held (for memory accounting).
+    /// A raster image (`pixels.len() == width * height * 4`).
+    pub fn raster(width: u32, height: u32, pixels: Vec<u8>) -> DecodedImage {
+        DecodedImage {
+            width,
+            height,
+            pixels,
+            vector: None,
+            natural_size: true,
+            animation: None,
+        }
+    }
+
+    /// The frame this image shows at `now` when it animates (otherwise the
+    /// caller draws `pixels`). The animation clock starts at the first call.
+    pub fn frame_at(&self, now: Instant) -> Option<Arc<Vec<u8>>> {
+        self.animation.as_ref().map(|a| a.frame_pixels_at(now))
+    }
+
+    /// Bytes held (for memory accounting): the bitmap, the animation's
+    /// frames, or the vector source's estimate.
     pub fn byte_size(&self) -> usize {
         self.pixels.len()
+            + self.animation.as_ref().map_or(0, |a| a.byte_size())
+            + self.vector.as_ref().map_or(0, |v| v.byte_size())
     }
 }
 
+impl PartialEq for DecodedImage {
+    fn eq(&self, other: &DecodedImage) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.pixels == other.pixels
+            && match (&self.vector, &other.vector) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+                _ => false,
+            }
+            && match (&self.animation, &other.animation) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for DecodedImage {}
+
 impl fmt::Debug for DecodedImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DecodedImage({}x{})", self.width, self.height)
+        let kind = if self.vector.is_some() { "vector " } else { "" };
+        let anim = if self.animation.is_some() {
+            " animated"
+        } else {
+            ""
+        };
+        write!(
+            f,
+            "DecodedImage({kind}{}x{}{anim})",
+            self.width, self.height
+        )
+    }
+}
+
+/// How the area of one animation frame is cleared before the next frame is
+/// painted (GIF disposal methods).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameDisposal {
+    /// Leave the frame's pixels in place.
+    Keep,
+    /// Clear the frame's area to transparent.
+    Background,
+    /// Restore the canvas to how it was before this frame was painted.
+    Previous,
+}
+
+/// One frame of an animated raster image.
+#[derive(Clone)]
+pub struct AnimationFrame {
+    /// Placement on the logical screen (0, 0 for a whole-canvas frame).
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied RGBA8, `width * height * 4`; transparent pixels let the
+    /// canvas below show through. A [`Self::replacement`] frame instead
+    /// holds the whole `AnimatedImage` bitmap already composited.
+    pub pixels: Vec<u8>,
+    /// How long the frame stays visible. Zero delays are rejected by
+    /// [`AnimatedImage::new`].
+    pub delay: Duration,
+    pub dispose: FrameDisposal,
+    /// `true` when `pixels` replaces the whole canvas (animated WebP
+    /// decoders composite their own frames); `false` paints the frame rect
+    /// over the canvas (GIF).
+    pub replacement: bool,
+}
+
+impl AnimationFrame {
+    /// A transparent-through frame painted over the canvas.
+    pub fn new(
+        left: u32,
+        top: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        delay: Duration,
+        dispose: FrameDisposal,
+    ) -> AnimationFrame {
+        AnimationFrame {
+            left,
+            top,
+            width,
+            height,
+            pixels,
+            delay,
+            dispose,
+            replacement: false,
+        }
+    }
+
+    /// A frame whose pixels are the whole, already composited canvas.
+    pub fn replacement(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        delay: Duration,
+    ) -> AnimationFrame {
+        AnimationFrame {
+            left: 0,
+            top: 0,
+            width,
+            height,
+            pixels,
+            delay,
+            dispose: FrameDisposal::Keep,
+            replacement: true,
+        }
+    }
+}
+
+/// Playback state of an animated raster image: the frames, their delays,
+/// disposal and loop count. Frames are composited lazily into one canvas
+/// (kept between frames), so memory stays bounded by the frame storage plus
+/// two canvases (see [`MAX_ANIMATION_BYTES`]). The clock starts lazily at
+/// the first time query, so an image that is decoded but never shown does
+/// not run.
+pub struct AnimatedImage {
+    width: u32,
+    height: u32,
+    frames: Vec<AnimationFrame>,
+    /// Times to play through; 0 = forever.
+    plays: u32,
+    /// Start time of each frame within one play, in milliseconds.
+    starts: Vec<u64>,
+    total_ms: u64,
+    start: Mutex<Option<Instant>>,
+    composite: Mutex<Composite>,
+}
+
+/// The composited canvas and the frame built from it.
+struct Composite {
+    /// Index of the frame currently on the canvas (`None` = blank canvas).
+    /// The disposal of this frame has not been applied yet.
+    index: Option<usize>,
+    /// Shared with `frame` while that frame is displayed; copy-on-write
+    /// advances it, so at most two canvases are held.
+    canvas: Arc<Vec<u8>>,
+    /// Canvas before the frame with [`FrameDisposal::Previous`].
+    saved: Option<Arc<Vec<u8>>>,
+    /// The last frame returned from [`AnimatedImage::frame_pixels_at`].
+    frame: Option<(usize, Arc<Vec<u8>>)>,
+}
+
+impl AnimatedImage {
+    /// An animation over `frames` (in order) played `plays` times (`0` =
+    /// forever). `None` for no frames, an empty frame, a zero delay, a frame
+    /// outside the canvas, or an animation that would exceed
+    /// [`MAX_ANIMATION_BYTES`].
+    pub fn new(
+        width: u32,
+        height: u32,
+        frames: Vec<AnimationFrame>,
+        plays: u32,
+    ) -> Option<AnimatedImage> {
+        if width == 0 || height == 0 || frames.is_empty() {
+            return None;
+        }
+        let mut starts = Vec::with_capacity(frames.len());
+        let mut total_ms: u64 = 0;
+        let mut bytes = 0usize;
+        for frame in &frames {
+            let delay = frame.delay.as_millis() as u64;
+            if delay == 0 || frame.width == 0 || frame.height == 0 {
+                return None;
+            }
+            let needed = frame.width as usize * frame.height as usize * 4;
+            let full = width as usize * height as usize * 4;
+            if frame.replacement {
+                if frame.pixels.len() < full {
+                    return None;
+                }
+            } else if frame.pixels.len() < needed
+                || frame.left.saturating_add(frame.width) > width
+                || frame.top.saturating_add(frame.height) > height
+            {
+                return None;
+            }
+            starts.push(total_ms);
+            total_ms = total_ms.saturating_add(delay);
+            bytes = bytes.saturating_add(frame.pixels.len() + 64);
+        }
+        let canvas = width as usize * height as usize * 4;
+        if bytes.saturating_add(canvas.saturating_mul(2)) > MAX_ANIMATION_BYTES {
+            return None;
+        }
+        Some(AnimatedImage {
+            width,
+            height,
+            frames,
+            plays,
+            starts,
+            total_ms,
+            start: Mutex::new(None),
+            composite: Mutex::new(Composite {
+                index: None,
+                canvas: Arc::new(vec![0; canvas]),
+                saved: None,
+                frame: None,
+            }),
+        })
+    }
+
+    /// Number of frames in one play.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Index of the frame shown at `now` (the last frame once a finite
+    /// animation has finished). Starts the animation clock on first use.
+    pub fn frame_index_at(&self, now: Instant) -> usize {
+        let elapsed = self.elapsed_ms(now);
+        self.index_at(elapsed).0
+    }
+
+    /// The pixels of the frame shown at `now`: premultiplied RGBA8,
+    /// `AnimatedImage` width × height. Cheap while the frame does not change
+    /// (the composited bitmap is shared), one composite step per new frame.
+    pub fn frame_pixels_at(&self, now: Instant) -> Arc<Vec<u8>> {
+        let index = self.frame_index_at(now);
+        let mut composite = self.composite.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((shown, pixels)) = &composite.frame
+            && *shown == index
+        {
+            return Arc::clone(pixels);
+        }
+        self.composite_to(&mut composite, index);
+        composite
+            .frame
+            .as_ref()
+            .expect("composited frame is cached")
+            .1
+            .clone()
+    }
+
+    /// When the shown frame next changes, or `None` once a finite animation
+    /// has finished (its last frame stays). Repaint scheduling uses this.
+    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+        let elapsed = self.elapsed_ms(now);
+        if self.plays != 0 && elapsed >= self.total_ms.saturating_mul(u64::from(self.plays)) {
+            return None;
+        }
+        let (index, play) = self.index_at(elapsed);
+        let (next_play, next_offset) = if index + 1 < self.frames.len() {
+            (play, self.starts[index + 1])
+        } else {
+            (play + 1, 0)
+        };
+        if self.plays != 0 && next_play >= u64::from(self.plays) {
+            return None;
+        }
+        let ms = next_play
+            .saturating_mul(self.total_ms)
+            .saturating_add(next_offset);
+        self.start(now).checked_add(Duration::from_millis(ms))
+    }
+
+    /// Bytes held: the frame pixels plus the two composite canvases.
+    pub fn byte_size(&self) -> usize {
+        let canvas = self.width as usize * self.height as usize * 4;
+        let frames: usize = self.frames.iter().map(|f| f.pixels.len() + 64).sum();
+        frames.saturating_add(canvas.saturating_mul(2))
+    }
+
+    /// The animation clock, started at the first query so an image is never
+    /// mid-animation when it first becomes visible.
+    fn start(&self, now: Instant) -> Instant {
+        let mut start = self.start.lock().unwrap_or_else(|e| e.into_inner());
+        *start.get_or_insert(now)
+    }
+
+    fn elapsed_ms(&self, now: Instant) -> u64 {
+        let ms = now.saturating_duration_since(self.start(now)).as_millis();
+        ms.min(u128::from(u64::MAX)) as u64
+    }
+
+    /// `(frame index, play index)` for `elapsed` ms; the last frame once a
+    /// finite animation has finished.
+    fn index_at(&self, elapsed: u64) -> (usize, u64) {
+        if self.plays != 0 {
+            let total = self.total_ms.saturating_mul(u64::from(self.plays));
+            if elapsed >= total {
+                return (
+                    self.frames.len() - 1,
+                    u64::from(self.plays).saturating_sub(1),
+                );
+            }
+        }
+        let play = elapsed / self.total_ms;
+        let offset = elapsed % self.total_ms;
+        let index = self
+            .starts
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1);
+        (index.min(self.frames.len() - 1), play)
+    }
+
+    /// Advance the canvas to `target`, applying the previous frame's
+    /// disposal first; restart from a blank canvas backwards.
+    fn composite_to(&self, composite: &mut Composite, target: usize) {
+        if composite.canvas.len() != self.width as usize * self.height as usize * 4 {
+            *composite = Composite {
+                index: None,
+                canvas: Arc::new(vec![0; self.width as usize * self.height as usize * 4]),
+                saved: None,
+                frame: None,
+            };
+        }
+        if composite.index.is_none_or(|index| index > target) {
+            composite.canvas = Arc::new(vec![0; composite.canvas.len()]);
+            composite.saved = None;
+            composite.index = None;
+            composite.frame = None;
+        }
+        if composite.index.is_none() {
+            self.paint_frame(composite, 0);
+            composite.index = Some(0);
+        }
+        while let Some(index) = composite.index.filter(|index| *index < target) {
+            self.dispose_frame(composite, index);
+            self.paint_frame(composite, index + 1);
+            composite.index = Some(index + 1);
+        }
+        composite.frame = Some((target, Arc::clone(&composite.canvas)));
+    }
+
+    fn paint_frame(&self, composite: &mut Composite, index: usize) {
+        composite.frame = None;
+        let frame = &self.frames[index];
+        if frame.dispose == FrameDisposal::Previous && composite.saved.is_none() {
+            composite.saved = Some(Arc::clone(&composite.canvas));
+        }
+        let canvas = Arc::make_mut(&mut composite.canvas);
+        if frame.replacement {
+            let len = canvas.len().min(frame.pixels.len());
+            canvas[..len].copy_from_slice(&frame.pixels[..len]);
+            return;
+        }
+        let copy_w = frame.width.min(self.width.saturating_sub(frame.left)) as usize;
+        let copy_h = frame.height.min(self.height.saturating_sub(frame.top)) as usize;
+        for row in 0..copy_h {
+            let src = &frame.pixels[row * frame.width as usize * 4..][..copy_w * 4];
+            let at =
+                ((frame.top + row as u32) as usize * self.width as usize + frame.left as usize) * 4;
+            let dst = &mut canvas[at..at + copy_w * 4];
+            for (dst, src) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                match src[3] {
+                    // Fully transparent or opaque (the GIF case) need no
+                    // per-channel math.
+                    0 => {}
+                    255 => dst.copy_from_slice(src),
+                    alpha => {
+                        let inv = 255 - u32::from(alpha);
+                        for (d, s) in dst[..3].iter_mut().zip(&src[..3]) {
+                            *d = (u32::from(*s) + u32::from(*d) * inv / 255) as u8;
+                        }
+                        dst[3] = (u32::from(alpha) + u32::from(dst[3]) * inv / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispose_frame(&self, composite: &mut Composite, index: usize) {
+        composite.frame = None;
+        match self.frames[index].dispose {
+            FrameDisposal::Keep => {}
+            FrameDisposal::Background => {
+                let frame = &self.frames[index];
+                let w = frame.width.min(self.width.saturating_sub(frame.left)) as usize * 4;
+                let canvas = Arc::make_mut(&mut composite.canvas);
+                for row in 0..frame.height.min(self.height.saturating_sub(frame.top)) {
+                    let at = ((frame.top + row) as usize * self.width as usize
+                        + frame.left as usize)
+                        * 4;
+                    canvas[at..at + w].fill(0);
+                }
+            }
+            FrameDisposal::Previous => {
+                let len = composite.canvas.len();
+                composite.canvas = match composite.saved.take() {
+                    Some(saved) if saved.len() == len => saved,
+                    _ => Arc::new(vec![0; len]),
+                };
+            }
+        }
+    }
+}
+
+/// A resolution-independent image, rendered on demand by the rasterizer
+/// (which caches renders within a fixed byte budget).
+pub trait VectorImage: Send + Sync {
+    /// The image drawn into a `width × height` pixel viewport (both ≥ 1):
+    /// premultiplied RGBA8, `width * height * 4` bytes; `None` if it cannot
+    /// be rendered at that size. SVGs with a `viewBox` map it into the
+    /// viewport per `preserveAspectRatio` (centered `meet` by default, so a
+    /// viewport of another aspect ratio letterboxes instead of
+    /// distorting); without one the image is scaled to the viewport.
+    fn render(&self, width: u32, height: u32) -> Option<Vec<u8>>;
+
+    /// Approximate bytes held by the parsed image.
+    fn byte_size(&self) -> usize;
+
+    /// Largest render in pixels (the rasterizer scales a larger drawn size
+    /// down to it); `None`: the rasterizer's SVG limit.
+    fn pixel_limit(&self) -> Option<u64> {
+        None
+    }
+
+    /// The `id`s of the topmost painted element under `(x, y)` when drawn
+    /// into a `width × height` viewport (same mapping as [`Self::render`]),
+    /// innermost first: the shape's own, then its ancestor groups' (`<g>`,
+    /// `<use>`), empty strings for unnamed ones. Empty when nothing is
+    /// painted there (SVG `pointer-events: visiblePainted`).
+    fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Vec<String> {
+        let _ = (width, height, x, y);
+        Vec::new()
     }
 }
 
@@ -33,8 +491,14 @@ pub type ImageRef = Arc<DecodedImage>;
 
 /// Image decoding contract.
 pub trait ImageDecoder: Send + Sync {
-    /// Decode PNG/JPEG/GIF (first frame)/WebP, sniffing the format from the
-    /// bytes (`content_type` is only a hint). Images above the pixel limit
-    /// (PLAN.md: 32 Mpx) → [`crate::Error::TooLarge`]; garbage → [`crate::Error::Decode`].
+    /// Decode PNG/JPEG/GIF/WebP/ICO (largest entry)/SVG, sniffing the format
+    /// from the bytes (`content_type` is only a hint, except that
+    /// `image/svg+xml` selects SVG). Animated GIF and WebP decode to an
+    /// [`AnimatedImage`] when their frames fit [`MAX_ANIMATION_BYTES`];
+    /// otherwise `pixels` holds the settled still frame. SVG is parsed once
+    /// into a [`VectorImage`] with its intrinsic size (`width`/`height`, else
+    /// the `viewBox`); it is rasterized only when painted. Raster images
+    /// above the pixel limit (PLAN.md: 32 Mpx) → [`crate::Error::TooLarge`];
+    /// garbage → [`crate::Error::Decode`].
     fn decode(&self, bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage>;
 }

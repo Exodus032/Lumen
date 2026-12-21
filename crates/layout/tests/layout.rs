@@ -4,17 +4,18 @@
 
 use std::sync::Arc;
 
-use lumen_common::dom::{Document, ElementData, NodeId};
+use lumen_common::Url;
+use lumen_common::dom::{Document, ElementData, ElementState, NodeId};
 use lumen_common::fakes::{DocBuilder, FixedWidthText, simple_styles};
 use lumen_common::geom::{Point, Size};
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::{
-    Fragment, FragmentKind, ImageMap, LayoutEngine, LayoutInput, LayoutTree,
+    CssImageMap, Fragment, FragmentKind, ImageMap, LayoutEngine, LayoutInput, LayoutTree,
 };
 use lumen_common::style::{
-    BoxSizing, ComputedStyle, Display, FlexDirection, Float, LengthPercentage,
-    LengthPercentageAuto, LineHeight, ListStylePosition, Position, StyleMap, TextAlign,
-    VerticalAlign, WhiteSpace,
+    BoxSizing, ComputedStyle, Content, ContentItem, Display, FlexDirection, Float,
+    LengthPercentage, LengthPercentageAuto, LineHeight, ListStylePosition, Overflow, PointerEvents,
+    Position, PseudoElement, StyleMap, TextAlign, TextOverflow, VerticalAlign, WhiteSpace,
 };
 use lumen_layout::TaffyLayout;
 
@@ -52,12 +53,23 @@ fn styles(
 }
 
 fn run(doc: &Document, styles: &StyleMap, images: &ImageMap) -> LayoutTree {
+    run_with_videos(doc, styles, images, lumen_common::media::empty_video_map())
+}
+
+fn run_with_videos(
+    doc: &Document,
+    styles: &StyleMap,
+    images: &ImageMap,
+    videos: &lumen_common::media::VideoMap,
+) -> LayoutTree {
     TaffyLayout::new().layout(&LayoutInput {
         document: doc,
         styles,
         viewport: VIEWPORT,
         text: &FixedWidthText,
         images,
+        css_images: None,
+        videos,
     })
 }
 
@@ -176,6 +188,48 @@ fn padding_border_and_box_sizing() {
 }
 
 #[test]
+fn thin_borders_survive_snapping_at_fractional_positions() {
+    // At 125 % zoom the style snaps `1px` borders to 0.8 CSS px (one device
+    // px). Wherever the box lands, every side keeps a 1 px border (the
+    // new-tab search field lost its right/top/bottom border edges).
+    let offsets = [0.0, 0.2, 0.4, 0.5, 0.6, 0.8];
+    let doc = doc_of(|mut b| {
+        for i in 0..offsets.len() {
+            b = b.open("div", &[("id", &format!("d{i}"))]).close();
+        }
+        b
+    });
+    let st = styles(&doc, |id, _, s| {
+        if let Some(i) = id.strip_prefix('d').and_then(|i| i.parse::<usize>().ok()) {
+            let f = offsets[i];
+            s.margin.left = px(10.0 + f);
+            s.margin.top = px(f);
+            s.width = px(100.0 + f);
+            s.height = px(20.4 + f);
+            s.padding = lumen_common::geom::Edges::all(LengthPercentage::Px(0.0));
+            s.border_width = lumen_common::geom::Edges::all(0.8);
+        }
+    });
+    let tree = layout(&doc, &st);
+    for i in 0..offsets.len() {
+        let f = frag(&tree, &doc, &format!("d{i}"));
+        let b = f.border;
+        assert_eq!(
+            (b.left, b.top, b.right, b.bottom),
+            (1.0, 1.0, 1.0, 1.0),
+            "d{i}: {f:?}"
+        );
+        let p = f.padding;
+        assert_eq!(
+            (p.left, p.top, p.right, p.bottom),
+            (0.0, 0.0, 0.0, 0.0),
+            "d{i}"
+        );
+        assert_eq!(f.rect.x, f.rect.x.round(), "d{i}: whole-px edges");
+    }
+}
+
+#[test]
 fn percentage_widths_and_auto_margin_centering() {
     let doc = doc_of(|b| {
         b.open("div", &[("id", "half")])
@@ -228,7 +282,8 @@ fn long_sentence_wraps_at_width() {
         assert_near(f.rect.x, 0.0);
         assert_near(f.rect.y, 20.0 * i as f32);
         assert_near(f.rect.height, 20.0);
-        assert_near(text_of(f).baseline, 20.0 * i as f32 + 14.8);
+        // Baselines snap to whole px (14.8 → 15).
+        assert_near(text_of(f).baseline, 20.0 * i as f32 + 15.0);
     }
     // Hanging trailing space is excluded.
     assert_near(t[0].1.rect.width, 72.0);
@@ -237,6 +292,71 @@ fn long_sentence_wraps_at_width() {
     assert_near(g[5].x, 40.0);
     assert_eq!(g[5].glyph_id, u16::from(b'd'));
     assert_near(frag(&tree, &doc, "p").rect.height, 80.0);
+}
+
+/// `text-wrap: balance` keeps the line count but evens the lines out
+/// (notion.com's two-line hero heading).
+#[test]
+fn balanced_text_evens_out_its_lines() {
+    let doc = doc_of(|b| {
+        b.open("p", &[("id", "p")])
+            .text("aaaa bbbb cccc dd")
+            .close()
+            .open("p", &[("id", "q")])
+            .text("aaaa bbbb cccc dd")
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| {
+        if id == "p" || id == "q" {
+            // 15 characters.
+            s.width = px(120.0);
+        }
+        if id == "q" {
+            s.text_wrap_style = lumen_common::style::TextWrapStyle::Balance;
+        }
+    });
+    let tree = layout(&doc, &st);
+    let lines: Vec<String> = texts(&tree, &doc).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(lines, ["aaaa bbbb cccc", "dd", "aaaa bbbb", "cccc dd"]);
+}
+
+#[test]
+fn overflow_wrap_breaks_only_words_that_overflow() {
+    let doc = doc_of(|b| {
+        b.open("p", &[("id", "p")])
+            .text("aaaa bbbb cccc dddd eeeeeeeeeeeeeeee ff")
+            .close()
+            .open("p", &[("id", "q")])
+            .text("aaaa bbbb cccc")
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "p" => {
+            s.width = px(100.0);
+            s.overflow_wrap = lumen_common::style::OverflowWrap::BreakWord;
+        }
+        "q" => {
+            s.width = px(100.0);
+            s.word_break = lumen_common::style::WordBreak::BreakAll;
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let t = texts(&tree, &doc);
+    let lines: Vec<&str> = t.iter().map(|(s, _)| s.as_str()).collect();
+    // The long word moves to its own line first, then breaks where the line
+    // is full; `break-all` fills every line.
+    assert_eq!(
+        lines,
+        [
+            "aaaa bbbb",
+            "cccc dddd",
+            "eeeeeeeeeeee",
+            "eeee ff",
+            "aaaa bbbb cc",
+            "cc"
+        ]
+    );
 }
 
 #[test]
@@ -315,18 +435,19 @@ fn nested_inline_styles_share_baseline() {
     let xs: Vec<f32> = t.iter().map(|(_, f)| f.rect.x).collect();
     assert_eq!(xs, [0.0, 24.0, 40.0, 48.0]);
     assert_near(t[3].1.rect.width, 32.0);
-    // 32px text with line-height 20px: half-leading -6 → 19.6 above the baseline.
+    // 32px text with line-height 20px: half-leading -6 → 19.6 above the
+    // baseline, snapped to 20.
     for (_, f) in &t {
-        assert_near(text_of(f).baseline, 19.6);
+        assert_near(text_of(f).baseline, 20.0);
         assert_near(f.rect.y, 0.0);
     }
-    assert_near(frag(&tree, &doc, "p").rect.height, 24.8);
+    assert_near(frag(&tree, &doc, "p").rect.height, 25.0);
     // Inline boxes produce Box fragments that parent their text.
     let b = frag(&tree, &doc, "b");
     assert!(matches!(b.kind, FragmentKind::Box));
     assert_near(b.rect.x, 24.0);
     assert_near(b.rect.width, 16.0);
-    assert_near(b.rect.y, 19.6 - 12.8);
+    assert_near(b.rect.y, (19.6f32 - 12.8).round());
     assert_near(b.rect.height, 16.0);
     assert_eq!(b.children.len(), 1);
 }
@@ -352,8 +473,11 @@ fn vertical_align_super_and_sub() {
     let tree = layout(&doc, &st);
     let t = texts(&tree, &doc);
     let base = text_of(t[0].1).baseline;
-    assert_near(text_of(t[1].1).baseline, base - 16.0 / 3.0);
-    assert_near(text_of(t[2].1).baseline, base + 16.0 / 5.0);
+    // The superscript raises the line: root baseline 14.8 + 16/3 = 20.13;
+    // snapped: base 20, sup 20.13 - 5.33 → 15, sub 20.13 + 3.2 → 23.
+    assert_near(base, 20.0);
+    assert_near(text_of(t[1].1).baseline, 15.0);
+    assert_near(text_of(t[2].1).baseline, 23.0);
 }
 
 #[test]
@@ -418,11 +542,7 @@ fn br_forces_line_break() {
 }
 
 fn image(w: u32, h: u32) -> Arc<DecodedImage> {
-    Arc::new(DecodedImage {
-        width: w,
-        height: h,
-        pixels: vec![0; (w * h * 4) as usize],
-    })
+    Arc::new(DecodedImage::raster(w, h, vec![0; (w * h * 4) as usize]))
 }
 
 #[test]
@@ -445,10 +565,16 @@ fn img_sizing_from_image_map_and_attributes() {
     for id in ["natural", "attr-w", "css"] {
         images.insert(el(&doc, id), image(100, 50));
     }
-    let st = styles(&doc, |id, _, s| {
-        if id == "css" {
-            s.width = px(50.0);
+    // `width`/`height` attributes reach layout as the cascade's
+    // presentational hints.
+    let st = styles(&doc, |id, _, s| match id {
+        "css" => s.width = px(50.0),
+        "attr-w" => s.width = px(200.0),
+        "attrs" => {
+            s.width = px(30.0);
+            s.height = px(40.0);
         }
+        _ => {}
     });
     let tree = run(&doc, &st, &images);
     let n = frag(&tree, &doc, "natural");
@@ -473,6 +599,353 @@ fn img_sizing_from_image_map_and_attributes() {
     assert_near(a.rect.max_y(), 100.0);
 }
 
+/// Quirks mode: a line with an image but no text has no strut, so a spacer
+/// GIF row is exactly as tall as the image; standards mode keeps the strut.
+#[test]
+fn quirks_mode_image_only_lines_have_no_strut() {
+    for quirks in [true, false] {
+        let mut doc = doc_of(|b| {
+            b.open("div", &[("id", "d")])
+                .open("img", &[("id", "spacer")])
+                .close()
+                .close()
+                .open("div", &[("id", "t")])
+                .open("span", &[("id", "small")])
+                .text("x")
+                .close()
+                .close()
+        });
+        if quirks {
+            doc.quirks_mode = lumen_common::dom::QuirksMode::Quirks;
+        }
+        let mut images = ImageMap::new();
+        images.insert(el(&doc, "spacer"), image(1, 5));
+        let st = styles(&doc, |id, _, s| {
+            if id == "small" {
+                s.font_size = 8.0;
+                s.line_height = LineHeight::Px(8.0);
+            }
+        });
+        let tree = run(&doc, &st, &images);
+        let h = frag(&tree, &doc, "d").rect.height;
+        // Text only inside a smaller span: the root's 16px strut is skipped.
+        let t = frag(&tree, &doc, "t").rect.height;
+        let span = frag(&tree, &doc, "small").rect.height;
+        if quirks {
+            assert_near(h, 5.0);
+            assert_near(t, span);
+        } else {
+            assert!(h > 10.0, "standards mode keeps the strut: {h}");
+            assert!(
+                t > span + 4.0,
+                "standards mode keeps the strut: {t} vs {span}"
+            );
+        }
+    }
+}
+
+/// A `<button>` taller than its content centers the content vertically;
+/// a `<div>` keeps it at the top.
+#[test]
+fn button_content_is_centered_vertically() {
+    for tag in ["button", "div"] {
+        let doc = doc_of(|b| b.open(tag, &[("id", "b")]).text("Menu").close());
+        let st = styles(&doc, |id, _, s| {
+            if id == "b" {
+                s.height = px(60.0);
+                s.display = lumen_common::style::Display::Block;
+            }
+        });
+        let tree = layout(&doc, &st);
+        let (_, text) = &texts(&tree, &doc)[0];
+        let top = frag(&tree, &doc, "b").rect.y;
+        // 20px lines: 20px free above in a 60px button.
+        let expected = if tag == "button" { 20.0 } else { 0.0 };
+        assert_near(text.rect.y - top, expected);
+    }
+}
+
+/// A fit-content flex-wrap row whose items wrap onto several lines, with a
+/// border-box `max-width` and padding (npmjs.com's package page): it fills
+/// the space up to its max-width, not that minus its padding.
+#[test]
+fn wrapping_flex_row_fills_up_to_its_max_width() {
+    let words = "lorem ipsum dolor sit amet ".repeat(12);
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "main")])
+            .open("div", &[("id", "w")])
+            .open("div", &[("id", "a")])
+            .text(&words)
+            .close()
+            .open("div", &[("id", "b")])
+            .text(&words)
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "main" => {
+            s.display = Display::Flex;
+            s.flex_direction = FlexDirection::Column;
+        }
+        "w" => {
+            s.display = Display::Flex;
+            s.flex_wrap = lumen_common::style::FlexWrap::Wrap;
+            s.box_sizing = BoxSizing::BorderBox;
+            s.max_width = px(600.0);
+            s.margin.left = LengthPercentageAuto::Auto;
+            s.margin.right = LengthPercentageAuto::Auto;
+            s.padding.left = LengthPercentage::Px(16.0);
+            s.padding.right = LengthPercentage::Px(16.0);
+        }
+        // Wider together than the max-width: two lines.
+        "a" => s.width = px(400.0),
+        "b" => s.width = px(300.0),
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let w = frag(&tree, &doc, "w").rect;
+    assert_near(w.width, 600.0);
+    assert_near(w.x, 100.0);
+    // Percentage items (2/3 + 1/3) share a line once the container's
+    // fit-content width is known, also when the column parent measures its
+    // height: no taller than its content.
+    let st = styles(&doc, |id, _, s| match id {
+        "main" => {
+            s.display = Display::Flex;
+            s.flex_direction = FlexDirection::Column;
+        }
+        "w" => {
+            s.display = Display::Flex;
+            s.flex_wrap = lumen_common::style::FlexWrap::Wrap;
+            s.max_width = px(600.0);
+            s.margin.left = LengthPercentageAuto::Auto;
+            s.margin.right = LengthPercentageAuto::Auto;
+        }
+        "a" => s.width = LengthPercentageAuto::Percent(2.0 / 3.0),
+        "b" => s.width = LengthPercentageAuto::Percent(1.0 / 3.0),
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let (a, b, w) = (
+        frag(&tree, &doc, "a").rect,
+        frag(&tree, &doc, "b").rect,
+        frag(&tree, &doc, "w").rect,
+    );
+    assert_near(a.y, b.y);
+    assert_near(w.height, a.height.max(b.height));
+    // The same inside a column flex item that is itself measured by a
+    // column flex container (npmjs.com: `div.flex-column > main.flex-column`).
+    let nested = doc_of(|b| {
+        b.open("div", &[("id", "outer")])
+            .open("div", &[("id", "main")])
+            .open("div", &[("id", "w")])
+            .open("div", &[("id", "a")])
+            .text(&words)
+            .close()
+            .open("div", &[("id", "b")])
+            .text(&words)
+            .close()
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&nested, |id, _, s| match id {
+        "outer" => {
+            s.display = Display::Flex;
+            s.flex_direction = FlexDirection::Column;
+            s.height = px(100.0);
+        }
+        "main" => {
+            s.display = Display::Flex;
+            s.flex_direction = FlexDirection::Column;
+            s.flex_grow = 1.0;
+            s.flex_shrink = 0.0;
+        }
+        "w" => {
+            s.display = Display::Flex;
+            s.flex_wrap = lumen_common::style::FlexWrap::Wrap;
+            s.max_width = px(600.0);
+            s.margin.left = LengthPercentageAuto::Auto;
+            s.margin.right = LengthPercentageAuto::Auto;
+        }
+        "a" => s.width = LengthPercentageAuto::Percent(2.0 / 3.0),
+        "b" => s.width = LengthPercentageAuto::Percent(1.0 / 3.0),
+        _ => {}
+    });
+    let tree = layout(&nested, &st);
+    let (main, w) = (
+        frag(&tree, &nested, "main").rect,
+        frag(&tree, &nested, "w").rect,
+    );
+    assert_near(main.height, w.height);
+    assert_near(
+        w.height,
+        frag(&tree, &nested, "a")
+            .rect
+            .height
+            .max(frag(&tree, &nested, "b").rect.height),
+    );
+}
+
+/// A query container (`container-type: inline-size`) contributes no
+/// content width when shrink-wrapped (inline-size containment): a float
+/// around a 500 px child stays as wide as its padding; without containment
+/// it is 500 px wide.
+/// The root box is block-level whatever its display: a flex or grid
+/// `<html>` fills the viewport width, and its stretched `<body>` too, even
+/// with a wider unbreakable child (learn.microsoft.com's column flex root).
+#[test]
+fn flex_and_grid_roots_fill_the_viewport_width() {
+    for (display, column) in [
+        (Display::Flex, true),
+        (Display::Flex, false),
+        (Display::Grid, false),
+    ] {
+        let mut doc = DocBuilder::new("https://example.com/")
+            .open("html", &[("id", "root")])
+            .open("body", &[("id", "body")])
+            .open("div", &[("id", "wide")])
+            .close()
+            .close()
+            .close()
+            .finish();
+        doc.url = lumen_common::Url::parse("https://example.com/").unwrap();
+        let st = styles(&doc, |id, _, s| match id {
+            "root" => {
+                s.display = display;
+                if column {
+                    s.flex_direction = lumen_common::style::FlexDirection::Column;
+                }
+            }
+            "body" if !column && display == Display::Flex => {
+                s.flex_grow = 1.0;
+                s.min_width = px(0.0);
+            }
+            "wide" => {
+                s.width = px(1500.0);
+                s.height = px(10.0);
+            }
+            _ => {}
+        });
+        let tree = layout(&doc, &st);
+        assert_near(frag(&tree, &doc, "root").rect.width, VIEWPORT.width);
+        // An implicit `auto` grid column grows to its item's min-content.
+        if display == Display::Flex {
+            assert_near(frag(&tree, &doc, "body").rect.width, VIEWPORT.width);
+        }
+    }
+}
+
+#[test]
+fn inline_size_container_has_no_intrinsic_width() {
+    for contain in [false, true] {
+        let doc = doc_of(|b| {
+            b.open("div", &[("id", "f")])
+                .open("div", &[("id", "wide")])
+                .close()
+                .close()
+        });
+        let st = styles(&doc, |id, _, s| match id {
+            "f" => {
+                s.float = Float::Left;
+                s.padding.left = LengthPercentage::Px(5.0);
+                if contain {
+                    s.container_type = lumen_common::style::ContainerType::InlineSize;
+                }
+            }
+            "wide" => {
+                s.width = px(500.0);
+                s.height = px(10.0);
+            }
+            _ => {}
+        });
+        let tree = layout(&doc, &st);
+        let w = frag(&tree, &doc, "f").rect.width;
+        assert_near(w, if contain { 5.0 } else { 505.0 });
+    }
+    // In flow, a query container still fills its containing block, in a
+    // block, a flex column and a grid.
+    for display in [Display::Block, Display::Flex, Display::Grid] {
+        let doc = doc_of(|b| {
+            b.open("div", &[("id", "p")])
+                .open("div", &[("id", "c")])
+                .open("div", &[("id", "wide")])
+                .close()
+                .close()
+                .close()
+        });
+        let st = styles(&doc, |id, _, s| match id {
+            "p" => {
+                s.display = display;
+                s.flex_direction = lumen_common::style::FlexDirection::Column;
+            }
+            "c" => s.container_type = lumen_common::style::ContainerType::InlineSize,
+            "wide" => {
+                s.width = px(100.0);
+                s.height = px(10.0);
+            }
+            _ => {}
+        });
+        let tree = layout(&doc, &st);
+        assert_near(frag(&tree, &doc, "c").rect.width, VIEWPORT.width);
+    }
+}
+
+/// A block-level `<button>` with `width: auto` shrink-wraps its label and
+/// `margin: auto` centres it (Photopea's pills); a `<div>` fills the line.
+#[test]
+fn block_buttons_shrink_wrap() {
+    for tag in ["button", "div"] {
+        let doc = doc_of(|b| b.open(tag, &[("id", "b")]).text("Start").close());
+        let st = styles(&doc, |id, _, s| {
+            if id == "b" {
+                s.display = lumen_common::style::Display::Block;
+                s.margin.left = LengthPercentageAuto::Auto;
+                s.margin.right = LengthPercentageAuto::Auto;
+            }
+        });
+        let tree = layout(&doc, &st);
+        let r = frag(&tree, &doc, "b").rect;
+        if tag == "button" {
+            assert!(r.width > 10.0 && r.width < 200.0, "{}", r.width);
+            assert_near(r.x + r.width / 2.0, VIEWPORT.width / 2.0);
+        } else {
+            assert_near(r.width, VIEWPORT.width);
+        }
+    }
+}
+
+/// An `<img>` showing an SVG with only a viewBox fills the available width
+/// at the SVG's ratio (archive.org's icon row).
+#[test]
+fn ratio_only_svg_images_fill_the_available_width() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "cell")])
+            .open("img", &[("id", "icon")])
+            .close()
+            .close()
+    });
+    let mut images = ImageMap::new();
+    images.insert(
+        el(&doc, "icon"),
+        Arc::new(DecodedImage {
+            natural_size: false,
+            ..DecodedImage::raster(300, 150, vec![0; 300 * 150 * 4])
+        }),
+    );
+    let st = styles(&doc, |id, _, s| {
+        if id == "cell" {
+            s.width = px(41.0);
+        }
+    });
+    let tree = run(&doc, &st, &images);
+    let r = frag(&tree, &doc, "icon").rect;
+    assert_near(r.width, 41.0);
+    // 20.5 px, snapped to whole pixels.
+    assert!((r.height - 20.5).abs() <= 0.5, "{}", r.height);
+}
+
 #[test]
 fn inline_image_sits_on_text_baseline() {
     let doc = doc_of(|b| {
@@ -492,7 +965,7 @@ fn inline_image_sits_on_text_baseline() {
     assert_near(img.rect.y, 0.0);
     assert_near(text_of(t[0].1).baseline, 50.0);
     assert_near(t[1].1.rect.x, 56.0);
-    assert_near(frag(&tree, &doc, "p").rect.height, 55.2);
+    assert_near(frag(&tree, &doc, "p").rect.height, 55.0);
 }
 
 #[test]
@@ -521,7 +994,8 @@ fn inline_block_is_atomic() {
     // Baseline of the inline-block's text aligns with the line's baseline.
     let base = text_of(t[0].1).baseline;
     assert_near(text_of(t[1].1).baseline, base);
-    assert_near(ib.rect.y, base - 14.8 - 4.0);
+    // Unsnapped: baseline 18.8 = 4 + 14.8 below the line top; edges snap independently.
+    assert_near(ib.rect.y, 0.0);
     assert_near(t[2].1.rect.x, 40.0);
 }
 
@@ -680,6 +1154,64 @@ fn absolute_inside_inline_content_uses_static_position() {
     assert_near(t[2].1.rect.x, 32.0);
 }
 
+/// An out-of-flow box that was block-level (not blockified from inline)
+/// starts a block of its own inside inline content: the container's start
+/// edge, below the line its preceding content is on (Chrome).
+#[test]
+fn block_level_absolute_inside_inline_content_starts_a_new_line() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .text("abcd")
+            .open("div", &[("id", "abs")])
+            .close()
+            .text("ef")
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => s.position = Position::Relative,
+        "abs" => {
+            s.position = Position::Absolute;
+            s.display = Display::Block;
+            s.block_origin = true;
+            s.width = px(10.0);
+            s.height = px(10.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let abs = frag(&tree, &doc, "abs");
+    let line = texts(&tree, &doc)[0].1.rect;
+    assert_near(abs.rect.x, 0.0);
+    assert_near(abs.rect.y, line.y + line.height);
+}
+
+/// `text-box-trim` removes the space above the first line's over edge and
+/// below the last line's under edge from the content box; the lines move
+/// up into the trimmed space.
+#[test]
+fn text_box_trim_cuts_to_the_cap_and_alphabetic_edges() {
+    use lumen_common::style::{TextBoxTrim, TextEdgeOver, TextEdgeUnder};
+    let doc = doc_of(|b| b.open("div", &[("id", "d")]).text("Hi").close());
+    let plain = layout(&doc, &styles(&doc, |_, _, _| {}));
+    let st = styles(&doc, |id, _, s| {
+        if id == "d" {
+            s.text_box_trim = TextBoxTrim::TrimBoth;
+            s.text_box_edge = Some((TextEdgeOver::Cap, TextEdgeUnder::Alphabetic));
+        }
+    });
+    let trimmed = layout(&doc, &st);
+    let (before, after) = (frag(&plain, &doc, "d").rect, frag(&trimmed, &doc, "d").rect);
+    // FixedWidthText 16px: one line trimmed from cap height (11.2) down
+    // to the baseline is the content height (fragments snap to whole px).
+    assert!((after.height - 11.2).abs() <= 0.5, "{after:?}");
+    assert!(after.height < before.height);
+    let (line, moved) = (
+        texts(&plain, &doc)[0].1.rect,
+        texts(&trimmed, &doc)[0].1.rect,
+    );
+    assert!(moved.y < line.y, "{moved:?} vs {line:?}");
+}
+
 #[test]
 fn display_none_subtree_produces_no_fragments() {
     let doc = doc_of(|b| {
@@ -736,8 +1268,63 @@ fn hit_test_finds_text_node() {
         tree.hit_test(Point::new(700.0, 10.0)),
         doc.node(link).parent()
     );
-    // Below all content: nothing (boxes are only as tall as their content).
-    assert_eq!(tree.hit_test(Point::new(4.0, 500.0)), None);
+    // Below all content: the root element, which covers the viewport.
+    assert_eq!(
+        tree.hit_test(Point::new(4.0, 500.0)),
+        doc.document_element()
+    );
+}
+
+/// An overlay with `pointer-events: none` (Google's search-box decoration)
+/// lets clicks reach what is painted below it; a descendant that sets
+/// `auto` again is still hit.
+#[test]
+fn hit_test_skips_pointer_events_none() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "under")])
+            .text("under")
+            .close()
+            .open("div", &[("id", "over")])
+            .open("div", &[("id", "again")])
+            .close()
+            .close()
+    });
+    for none in [false, true] {
+        let st = styles(&doc, |id, _, s| match id {
+            "over" => {
+                s.position = Position::Absolute;
+                s.inset.top = px(0.0);
+                s.inset.left = px(0.0);
+                s.width = px(400.0);
+                s.height = px(40.0);
+                if none {
+                    s.pointer_events = PointerEvents::None;
+                }
+            }
+            "again" => {
+                s.margin.left = px(200.0);
+                s.width = px(50.0);
+                s.height = px(40.0);
+                s.pointer_events = PointerEvents::Auto;
+            }
+            _ => {}
+        });
+        let tree = layout(&doc, &st);
+        let under = el(&doc, "under");
+        let hit = tree.hit_test(Point::new(4.0, 10.0));
+        if none {
+            assert!(
+                hit == Some(under) || hit == doc.children(under).next(),
+                "{hit:?}"
+            );
+        } else {
+            assert_eq!(hit, Some(el(&doc, "over")));
+        }
+        assert_eq!(
+            tree.hit_test(Point::new(210.0, 10.0)),
+            Some(el(&doc, "again"))
+        );
+    }
 }
 
 #[test]
@@ -877,7 +1464,7 @@ fn block_inside_inline_splits_the_inline() {
 }
 
 #[test]
-fn table_rows_become_flex_rows() {
+fn table_auto_layout_distributes_by_max_content() {
     let doc = doc_of(|b| {
         b.open("table", &[("id", "t")])
             .open("tr", &[])
@@ -903,10 +1490,11 @@ fn table_rows_become_flex_rows() {
     });
     let tree = layout(&doc, &st);
     let (c1, c2) = (frag(&tree, &doc, "c1"), frag(&tree, &doc, "c2"));
-    // Content widths 16 and 32, leftover 152 shared equally.
-    assert_near(c1.rect.width, 92.0);
-    assert_near(c2.rect.x, 92.0);
-    assert_near(c2.rect.width, 108.0);
+    // Max-content widths 16 and 32; the 152px left over grow them
+    // proportionally: 66.67 and 133.33 (snapped to 67 / 133).
+    assert_near(c1.rect.width, 67.0);
+    assert_near(c2.rect.x, 67.0);
+    assert_near(c2.rect.width, 133.0);
     assert_near(c1.rect.y, c2.rect.y);
 }
 
@@ -1037,6 +1625,309 @@ fn overflow_hidden_contains_floats() {
     assert_near(frag(&tree, &doc, "after").rect.y, 100.0);
 }
 
+/// A flex item with `min-width: fit-content` does not shrink below its
+/// max-content width (Microsoft's cookie banner kept its buttons in a row).
+#[test]
+fn min_width_fit_content_flex_item_keeps_its_content_width() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "row")])
+            .open("div", &[("id", "txt")])
+            .text("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll")
+            .close()
+            .open("div", &[("id", "btns")])
+            .open("span", &[("id", "b1")])
+            .close()
+            .open("span", &[("id", "b2")])
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "row" => {
+            s.display = Display::Flex;
+            s.width = px(300.0);
+        }
+        "btns" => s.min_width = lumen_common::style::LengthPercentageAuto::FitContent,
+        "b1" | "b2" => {
+            s.display = Display::InlineBlock;
+            s.width = px(80.0);
+            s.height = px(10.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_near(frag(&tree, &doc, "btns").rect.width, 160.0);
+    assert_near(
+        frag(&tree, &doc, "b2").rect.y,
+        frag(&tree, &doc, "b1").rect.y,
+    );
+}
+
+/// Two consecutive `clear: both` blocks: the second starts below the first
+/// (python.org's navigation and the slideshow after it).
+#[test]
+fn consecutive_cleared_blocks_stack() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .open("div", &[("id", "fl")])
+            .close()
+            .open("div", &[("id", "fr")])
+            .close()
+            .open("div", &[("id", "a")])
+            .open("span", &[("id", "item")])
+            .close()
+            .close()
+            .open("div", &[("id", "b")])
+            .open("div", &[("id", "inner")])
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => s.width = px(600.0),
+        "inner" => {
+            s.float = Float::Left;
+            s.width = px(50.0);
+            s.height = px(30.0);
+        }
+        "fl" | "fr" => {
+            s.float = if id == "fl" {
+                Float::Left
+            } else {
+                Float::Right
+            };
+            s.width = px(100.0);
+            s.height = px(if id == "fl" { 90.0 } else { 100.0 });
+        }
+        "a" => {
+            s.clear = lumen_common::style::Clear::Both;
+            s.margin.bottom = lumen_common::style::LengthPercentageAuto::Px(1.0);
+        }
+        "item" => {
+            s.display = Display::InlineBlock;
+            s.width = px(90.0);
+            s.height = px(55.0);
+        }
+        "b" => {
+            s.clear = lumen_common::style::Clear::Both;
+            s.position = lumen_common::style::Position::Relative;
+            s.height = px(20.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let a = frag(&tree, &doc, "a").rect;
+    assert_near(a.y, 100.0);
+    assert_near(frag(&tree, &doc, "b").rect.y, a.y + a.height + 1.0);
+}
+
+/// A tall inline-block's line avoids every float beside its whole height,
+/// not only those at the line top (OneTrust banners: a floated title, then
+/// a wider floated text with `clear`, then an inline-block column).
+#[test]
+fn tall_line_avoids_floats_below_its_top() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .open("div", &[("id", "title")])
+            .close()
+            .open("div", &[("id", "text")])
+            .close()
+            .open("div", &[("id", "col")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => s.width = px(600.0),
+        "title" => {
+            s.float = Float::Left;
+            s.width = px(100.0);
+            s.height = px(20.0);
+        }
+        "text" => {
+            s.float = Float::Left;
+            s.clear = lumen_common::style::Clear::Both;
+            s.width = px(150.0);
+            s.height = px(100.0);
+        }
+        "col" => {
+            s.display = Display::InlineBlock;
+            s.width = px(200.0);
+            s.height = px(80.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let col = frag(&tree, &doc, "col").rect;
+    assert_near(col.y, 0.0);
+    assert_near(col.x, 150.0);
+}
+
+/// An inline-block too wide for the space beside a float moves below it
+/// (Netflix's OneTrust banner buttons).
+#[test]
+fn wide_atomic_inline_moves_below_a_float() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .open("div", &[("id", "f")])
+            .close()
+            .open("span", &[("id", "pad")])
+            .open("span", &[("id", "ib")])
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => s.width = px(400.0),
+        "f" => {
+            s.float = Float::Left;
+            s.width = px(300.0);
+            s.height = px(50.0);
+        }
+        "pad" => s.padding.left = LengthPercentage::Px(20.0),
+        "ib" => {
+            s.display = Display::InlineBlock;
+            s.width = px(300.0);
+            s.height = px(40.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let ib = frag(&tree, &doc, "ib").rect;
+    assert_near(ib.y, 50.0);
+    // The span's padding moves down with the inline-block it opens.
+    assert_near(ib.x, 20.0);
+}
+
+/// The space after an atomic inline wider than its line hangs on that line
+/// instead of making an empty line before the next atomic (Steam's stacked
+/// cookie buttons).
+#[test]
+fn space_after_an_overflowing_atomic_inline_hangs() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .open("span", &[("id", "a")])
+            .close()
+            .text(" ")
+            .open("span", &[("id", "b")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => s.width = px(100.0),
+        "a" | "b" => {
+            s.display = Display::InlineBlock;
+            s.width = px(120.0);
+            s.height = px(40.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let (a, b) = (frag(&tree, &doc, "a").rect, frag(&tree, &doc, "b").rect);
+    assert_near(b.y - a.y, frag(&tree, &doc, "box").rect.height / 2.0);
+    assert!(b.y - a.y < 50.0, "{} → {}", a.y, b.y);
+}
+
+/// An atomic inline's percentage height resolves against the nearest
+/// non-anonymous block, also when an out-of-flow sibling made its line an
+/// anonymous box (w3schools' consent iframe).
+#[test]
+fn atomic_percentage_height_skips_the_anonymous_line_box() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .open("div", &[("id", "abs")])
+            .close()
+            .open("span", &[("id", "ib")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => {
+            s.width = px(400.0);
+            s.height = px(200.0);
+        }
+        "abs" => s.position = Position::Absolute,
+        "ib" => {
+            s.display = Display::InlineBlock;
+            s.width = px(10.0);
+            s.height = LengthPercentageAuto::Percent(0.5);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_near(frag(&tree, &doc, "ib").rect.height, 100.0);
+}
+
+/// A scroll container sized by its content counts a line pushed below a
+/// float (Netflix's fixed OneTrust banner, `overflow-y: auto`).
+#[test]
+fn scroll_container_height_includes_a_line_below_a_float() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .open("div", &[("id", "f")])
+            .close()
+            .open("span", &[("id", "ib")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "box" => {
+            s.width = px(400.0);
+            s.position = Position::Fixed;
+            s.max_height = LengthPercentageAuto::Percent(0.9);
+        }
+        "f" => {
+            s.float = Float::Left;
+            s.width = px(300.0);
+            s.height = px(50.0);
+        }
+        "ib" => {
+            s.display = Display::InlineBlock;
+            s.width = px(300.0);
+            s.height = px(40.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let b = frag(&tree, &doc, "box").rect;
+    assert_near(frag(&tree, &doc, "ib").rect.y, 50.0);
+    assert!(b.height >= 90.0, "box height {}", b.height);
+}
+
+/// `display: flow-root` contains floats and stops a child's margin from
+/// collapsing through it.
+#[test]
+fn flow_root_is_a_block_formatting_context() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "root")])
+            .open("div", &[("id", "fl")])
+            .close()
+            .close()
+            .open("div", &[("id", "outer")])
+            .open("div", &[("id", "kid")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "root" | "outer" => s.flow_root = true,
+        "fl" => {
+            s.float = Float::Left;
+            s.width = px(30.0);
+            s.height = px(50.0);
+        }
+        "kid" => {
+            s.margin.top = lumen_common::style::LengthPercentageAuto::Px(20.0);
+            s.height = px(10.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_near(frag(&tree, &doc, "root").rect.height, 50.0);
+    let outer = frag(&tree, &doc, "outer").rect;
+    assert_near(outer.y, 50.0);
+    assert_near(outer.height, 30.0);
+    assert_near(frag(&tree, &doc, "kid").rect.y, 70.0);
+}
+
 #[test]
 fn grid_columns() {
     let doc = doc_of(|b| {
@@ -1071,6 +1962,104 @@ fn grid_columns() {
     assert_eq!((g1.rect.x, g1.rect.width), (0.0, 100.0));
     assert_eq!((g2.rect.x, g2.rect.width), (110.0, 190.0));
     assert_eq!((g3.rect.x, g3.rect.y), (0.0, 20.0));
+}
+
+#[test]
+fn grid_auto_flow_column_fills_implicit_columns() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "g")])
+            .open("div", &[("id", "g1")])
+            .close()
+            .open("div", &[("id", "g2")])
+            .close()
+            .open("div", &[("id", "g3")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "g" => {
+            s.display = Display::Grid;
+            s.width = px(300.0);
+            s.grid_auto_flow = lumen_common::style::GridAutoFlow::Column;
+            s.grid_auto_columns = vec![lumen_common::style::TrackSize::Px(50.0)];
+        }
+        "g1" | "g2" | "g3" => s.height = px(20.0),
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    for (id, x) in [("g1", 0.0), ("g2", 50.0), ("g3", 100.0)] {
+        let f = frag(&tree, &doc, id);
+        assert_eq!((f.rect.x, f.rect.y, f.rect.width), (x, 0.0, 50.0), "{id}");
+    }
+}
+
+/// A `container-type: size` grid item still stretches to its row; in a
+/// block parent its auto height stays 0.
+#[test]
+fn size_containers_stretch_in_grid_areas() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "g")])
+            .open("div", &[("id", "side")])
+            .close()
+            .open("div", &[("id", "main")])
+            .close()
+            .close()
+            .open("div", &[("id", "flow")])
+            .open("div", &[("id", "kid")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "g" => {
+            s.display = Display::Grid;
+            s.height = px(300.0);
+            s.grid_template_columns = vec![
+                lumen_common::style::TrackSize::Px(100.0),
+                lumen_common::style::TrackSize::Fr(1.0),
+            ];
+        }
+        "side" => s.height = px(300.0),
+        "main" | "flow" => s.container_type = lumen_common::style::ContainerType::Size,
+        "kid" => s.height = px(40.0),
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_eq!(frag(&tree, &doc, "main").rect.height, 300.0);
+    assert_eq!(frag(&tree, &doc, "flow").rect.height, 0.0);
+}
+
+#[test]
+fn justify_items_aligns_grid_items_but_not_block_children() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "g")])
+            .open("div", &[("id", "gi")])
+            .close()
+            .close()
+            .open("div", &[("id", "b")])
+            .open("div", &[("id", "bi")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "g" => {
+            s.display = Display::Grid;
+            s.width = px(200.0);
+            s.justify_items = lumen_common::style::ItemAlignment::Center;
+        }
+        "b" => {
+            s.width = px(200.0);
+            s.justify_items = lumen_common::style::ItemAlignment::Center;
+        }
+        "gi" => s.width = px(50.0),
+        "bi" => {
+            s.width = px(50.0);
+            s.justify_self = Some(lumen_common::style::ItemAlignment::End);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_eq!(frag(&tree, &doc, "gi").rect.x, 75.0);
+    assert_eq!(frag(&tree, &doc, "bi").rect.x, 0.0);
 }
 
 #[test]
@@ -1176,4 +2165,1352 @@ fn bench_5000_paragraphs() {
     assert!(tree.fragments.len() > 10_000);
     eprintln!("5000 paragraphs: {elapsed:?}");
     assert!(elapsed.as_millis() < 300, "layout took {elapsed:?}");
+}
+
+/// The returned tree holds no growth slack: the fragment arena and every
+/// text fragment's glyphs are allocated at their exact size (text pieces
+/// of one run on one line are merged into one fragment).
+#[test]
+fn fragments_and_glyphs_are_exactly_sized() {
+    let mut b = DocBuilder::new("https://example.com/")
+        .open("html", &[])
+        .open("body", &[]);
+    for i in 0..300 {
+        b = b
+            .open("p", &[])
+            .text(&format!("Paragraph {i}: some words that wrap "))
+            .open("a", &[])
+            .text("a link")
+            .close()
+            .text(" and more words after the link to fill a few lines of text.")
+            .close();
+    }
+    let doc = b.close().close().finish();
+    let st = styles(&doc, |_, _, _| {});
+    let tree = layout(&doc, &st);
+    assert!(tree.fragments.len() > 1000);
+    assert_eq!(tree.fragments.capacity(), tree.fragments.len());
+    let mut texts = 0;
+    for f in &tree.fragments {
+        if let FragmentKind::Text(t) = &f.kind {
+            texts += 1;
+            assert_eq!(t.glyphs.capacity(), t.glyphs.len());
+        }
+    }
+    assert!(texts > 600);
+}
+
+#[test]
+fn viewport_fixed_content_is_hit_where_it_is_painted() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "tall")])
+            .close()
+            .open("div", &[("id", "fix")])
+            .text("Fixed")
+            .close()
+    });
+    let styles = styles(&doc, |id, _, s| match id {
+        "fix" => {
+            s.position = Position::Fixed;
+            s.inset.left = px(10.0);
+            s.inset.top = px(10.0);
+            s.width = px(100.0);
+            s.height = px(50.0);
+        }
+        "tall" => {
+            s.height = LengthPercentageAuto::Px(2000.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &styles);
+    let fixed = el(&doc, "fix");
+    let flags = tree.viewport_fixed().expect("viewport-fixed content");
+    let i = tree
+        .fragments
+        .iter()
+        .position(|f| f.node == Some(fixed))
+        .unwrap();
+    assert!(flags[i], "the fixed element is flagged");
+    // Pointer input is in document coordinates: at scroll 300 the fixed box
+    // is still at the viewport's top-left.
+    // Hit testing returns the deepest node (the text run); check it is
+    // inside the fixed element.
+    let inside = |node: NodeId, ancestor: NodeId| {
+        node == ancestor || doc.ancestors(node).any(|n| n == ancestor)
+    };
+    let hit = tree
+        .hit_test_at(Point::new(20.0, 310.0), Point::new(0.0, 300.0))
+        .expect("hit at the viewport");
+    assert!(inside(hit, fixed), "{hit:?} not in #fix");
+    // Scrolling content is hit where it scrolled to.
+    let tall = el(&doc, "tall");
+    let hit = tree
+        .hit_test_at(Point::new(700.0, 310.0), Point::new(0.0, 300.0))
+        .expect("hit in the tall box");
+    assert!(inside(hit, tall), "{hit:?} not in #tall");
+    let hit = tree
+        .hit_test(Point::new(20.0, 20.0))
+        .expect("hit at scroll 0");
+    assert!(inside(hit, fixed), "{hit:?} not in #fix");
+}
+
+#[test]
+fn text_overflow_ellipsis_truncates_a_nowrap_line() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .text("abcdefghijklmnop")
+            .close()
+    });
+    let styles = styles(&doc, |id, _, s| {
+        if id == "box" {
+            s.display = Display::Block;
+            s.width = px(48.0);
+            s.white_space = WhiteSpace::Nowrap;
+            s.overflow_x = Overflow::Hidden;
+            s.text_overflow = TextOverflow::Ellipsis;
+        }
+    });
+    let tree = layout(&doc, &styles);
+    let boxf = frag(&tree, &doc, "box");
+    let mut stack: Vec<_> = boxf.children.clone();
+    let mut glyphs: Vec<(f32, u16)> = Vec::new();
+    while let Some(id) = stack.pop() {
+        let f = tree.get(id);
+        stack.extend(f.children.iter().copied());
+        if let FragmentKind::Text(t) = &f.kind {
+            glyphs.extend(t.glyphs.iter().map(|g| (g.x, g.glyph_id)));
+        }
+    }
+    assert!(
+        glyphs
+            .iter()
+            .any(|&(_, id)| id == ('…' as u32 & 0xffff) as u16),
+        "the line ends with an ellipsis glyph: {glyphs:?}"
+    );
+    assert!(
+        glyphs.iter().all(|&(x, _)| x < boxf.rect.max_x()),
+        "every glyph stays inside the clipping edge: {glyphs:?}"
+    );
+    assert!(
+        glyphs.len() < 16,
+        "the text was truncated, not painted in full: {glyphs:?}"
+    );
+}
+
+/// `(x, glyph id)` of every glyph under `#id`'s fragment.
+fn glyphs_under(tree: &LayoutTree, doc: &Document, id: &str) -> Vec<(f32, u16)> {
+    let mut stack: Vec<_> = frag(tree, doc, id).children.clone();
+    let mut glyphs = Vec::new();
+    while let Some(id) = stack.pop() {
+        let f = tree.get(id);
+        stack.extend(f.children.iter().copied());
+        if let FragmentKind::Text(t) = &f.kind {
+            glyphs.extend(t.glyphs.iter().map(|g| (g.x, g.glyph_id)));
+        }
+    }
+    glyphs
+}
+
+const ELLIPSIS_GLYPH: u16 = ('…' as u32 & 0xffff) as u16;
+
+#[test]
+fn text_overflow_ellipsis_only_when_the_line_overflows() {
+    // The box sits right of x=0: fitting text gets no ellipsis.
+    let doc = doc_of(|b| b.open("div", &[("id", "box")]).text("abc").close());
+    let st = styles(&doc, |id, _, s| {
+        if id == "box" {
+            s.margin.left = LengthPercentageAuto::Px(200.0);
+            s.width = px(48.0);
+            s.white_space = WhiteSpace::Nowrap;
+            s.overflow_x = Overflow::Hidden;
+            s.text_overflow = TextOverflow::Ellipsis;
+        }
+    });
+    let tree = layout(&doc, &st);
+    let glyphs = glyphs_under(&tree, &doc, "box");
+    assert_eq!(glyphs.len(), 3, "{glyphs:?}");
+    assert!(glyphs.iter().all(|&(_, g)| g != ELLIPSIS_GLYPH));
+
+    // A trailing space hangs: text that fits exactly is not cut (Reddit's
+    // " Join " button in a shrink-to-fit box).
+    let doc = doc_of(|b| b.open("div", &[("id", "box")]).text(" abc ").close());
+    let st = styles(&doc, |id, _, s| {
+        if id == "box" {
+            s.width = px(24.0);
+            s.white_space = WhiteSpace::Nowrap;
+            s.overflow_x = Overflow::Hidden;
+            s.text_overflow = TextOverflow::Ellipsis;
+        }
+    });
+    let tree = layout(&doc, &st);
+    let glyphs = glyphs_under(&tree, &doc, "box");
+    assert!(
+        glyphs.iter().all(|&(_, g)| g != ELLIPSIS_GLYPH),
+        "{glyphs:?}"
+    );
+}
+
+#[test]
+fn webkit_line_clamp_cuts_lines_and_ends_in_an_ellipsis() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "c")])
+            .text("aaaa bbbb cccc dddd eeee")
+            .close()
+            .open("div", &[("id", "short")])
+            .text("aaaa")
+            .close()
+    });
+    let styles = styles(&doc, |id, _, s| {
+        if id == "c" || id == "short" {
+            // `display: -webkit-box; -webkit-box-orient: vertical`.
+            s.display = Display::Flex;
+            s.box_orient_vertical = true;
+            s.line_clamp = 2;
+            s.width = px(48.0);
+            s.overflow_y = Overflow::Hidden;
+        }
+    });
+    let tree = layout(&doc, &styles);
+    // Two 20px lines, not five.
+    assert_near(frag(&tree, &doc, "c").rect.height, 40.0);
+    let glyphs = glyphs_under(&tree, &doc, "c");
+    assert!(
+        glyphs.iter().any(|&(_, g)| g == ELLIPSIS_GLYPH),
+        "{glyphs:?}"
+    );
+    assert!(
+        glyphs.iter().all(|&(_, g)| g != u16::from(b'c')),
+        "{glyphs:?}"
+    );
+    // Content within the clamp: no ellipsis.
+    let short = glyphs_under(&tree, &doc, "short");
+    assert!(short.iter().all(|&(_, g)| g != ELLIPSIS_GLYPH), "{short:?}");
+}
+
+#[test]
+fn slotted_boxes_nest_through_reprojected_slots() {
+    use lumen_common::dom::{
+        Attribute, ElementState, Namespace, NodeData, ShadowRootData, ShadowRootMode,
+    };
+    fn el(doc: &mut Document, name: &str, attrs: &[(&str, &str)]) -> NodeId {
+        doc.create_node(NodeData::Element(ElementData {
+            name: name.to_owned(),
+            namespace: Namespace::Html,
+            attrs: attrs.iter().map(|&(n, v)| Attribute::new(n, v)).collect(),
+            state: ElementState::NONE,
+        }))
+    }
+    let mut doc = Document::new(lumen_common::Url::parse("https://example.com/").unwrap());
+    let html = el(&mut doc, "html", &[]);
+    doc.append_child(NodeId::ROOT, html);
+    let body = el(&mut doc, "body", &[]);
+    doc.append_child(html, body);
+    let outer = el(&mut doc, "div", &[("id", "outer")]);
+    doc.append_child(body, outer);
+    let mid = el(&mut doc, "div", &[("id", "mid"), ("slot", "a")]);
+    doc.append_child(outer, mid);
+    let leaf = el(&mut doc, "span", &[("id", "leaf"), ("slot", "b")]);
+    doc.append_child(mid, leaf);
+    let leaf_text = doc.create_text("leaf");
+    doc.append_child(leaf, leaf_text);
+    let root1 = doc
+        .attach_shadow(
+            outer,
+            ShadowRootData {
+                mode: ShadowRootMode::Open,
+                delegates_focus: false,
+            },
+        )
+        .unwrap();
+    let wrap = el(&mut doc, "div", &[]);
+    doc.append_child(root1, wrap);
+    let slot1 = el(&mut doc, "slot", &[("name", "a")]);
+    doc.append_child(wrap, slot1);
+    let root2 = doc
+        .attach_shadow(
+            mid,
+            ShadowRootData {
+                mode: ShadowRootMode::Open,
+                delegates_focus: false,
+            },
+        )
+        .unwrap();
+    let box2 = el(&mut doc, "div", &[]);
+    doc.append_child(root2, box2);
+    let slot2 = el(&mut doc, "slot", &[("name", "b")]);
+    doc.append_child(box2, slot2);
+
+    let mut st = styles(&doc, |_, _, s| s.display = Display::Block);
+    for n in [wrap, box2] {
+        let s = st
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ComputedStyle::default()));
+        st.set(
+            n,
+            Arc::new(ComputedStyle {
+                display: Display::Block,
+                padding: lumen_common::geom::Edges::all(LengthPercentage::Px(12.0)),
+                line_height: LineHeight::Px(20.0),
+                ..(*s).clone()
+            }),
+        );
+    }
+    for n in [slot1, slot2] {
+        let s = st
+            .get(n)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ComputedStyle::default()));
+        st.set(
+            n,
+            Arc::new(ComputedStyle {
+                display: Display::Contents,
+                ..(*s).clone()
+            }),
+        );
+    }
+    let tree = layout(&doc, &st);
+    let mid_frag = tree.first_fragment_for(mid).expect("mid box");
+    let text_frag = tree
+        .fragments
+        .iter()
+        .find(|f| f.node == Some(leaf_text))
+        .expect("leaf text");
+    assert!(
+        text_frag.rect.x >= mid_frag.rect.x + 10.0,
+        "the twice-slotted leaf is placed inside its host's shadow box: {:?} vs {:?}",
+        text_frag.rect,
+        mid_frag.rect
+    );
+}
+
+#[test]
+fn container_sizes_are_measured() {
+    let doc = doc_of(|b| b.open("div", &[("id", "c")]).text("hello").close());
+    let styles = styles(&doc, |id, _, s| {
+        if id == "c" {
+            s.display = Display::Block;
+            s.width = px(300.0);
+            s.container_type = lumen_common::style::ContainerType::InlineSize;
+        }
+    });
+    let tree = layout(&doc, &styles);
+    let size = tree
+        .container_sizes
+        .get(&el(&doc, "c"))
+        .copied()
+        .expect("container size");
+    assert!((size.width - 300.0).abs() < 0.5, "{size:?}");
+}
+
+#[test]
+fn posterless_video_paints_nothing() {
+    let doc = doc_of(|b| {
+        b.open("video", &[("id", "v"), ("width", "320"), ("height", "180")])
+            .close()
+    });
+    let styles = styles(&doc, |_, _, _| {});
+    let tree = layout(&doc, &styles);
+    let f = frag(&tree, &doc, "v");
+    assert!(
+        matches!(f.kind, FragmentKind::Box),
+        "a video with no poster and no decoded frame is a plain box, not an image"
+    );
+    assert!(
+        f.style.background_color.is_transparent(),
+        "the box is transparent, so it paints nothing (Chrome before the first frame)"
+    );
+    assert!(
+        !tree
+            .fragments
+            .iter()
+            .any(|f| matches!(f.kind, FragmentKind::Image(_))),
+        "no image fragment is produced without a poster"
+    );
+}
+
+// --- media (video/audio) sizing -------------------------------------------
+
+#[test]
+fn video_with_surface_uses_its_video_size() {
+    let doc = doc_of(|b| b.open("video", &[("id", "v")]).close());
+    let styles = styles(&doc, |_, _, _| {});
+    let mut videos = lumen_common::media::VideoMap::new();
+    let surface = lumen_common::fakes::StillSurface::new(None, Some((640, 360))).shared();
+    videos.insert(el(&doc, "v"), surface.clone());
+    let tree = run_with_videos(&doc, &styles, &ImageMap::new(), &videos);
+    let f = frag(&tree, &doc, "v");
+    let FragmentKind::Video(v) = &f.kind else {
+        panic!("expected a video fragment, got {:?}", f.kind);
+    };
+    assert_eq!(f.rect.size(), Size::new(640.0, 360.0));
+    assert_eq!(v.surface, surface);
+    assert!(v.poster.is_none());
+    assert!(!v.controls);
+}
+
+#[test]
+fn video_width_attribute_keeps_the_aspect_ratio() {
+    let doc = doc_of(|b| b.open("video", &[("id", "v"), ("width", "320")]).close());
+    // The attribute's presentational hint.
+    let styles = styles(&doc, |id, _, s| {
+        if id == "v" {
+            s.width = px(320.0);
+        }
+    });
+    let mut videos = lumen_common::media::VideoMap::new();
+    videos.insert(
+        el(&doc, "v"),
+        lumen_common::fakes::StillSurface::new(None, Some((640, 360))).shared(),
+    );
+    let tree = run_with_videos(&doc, &styles, &ImageMap::new(), &videos);
+    let f = frag(&tree, &doc, "v");
+    assert!(matches!(f.kind, FragmentKind::Video(_)));
+    assert_eq!(f.rect.size(), Size::new(320.0, 180.0));
+}
+
+#[test]
+fn video_surface_without_size_uses_the_poster() {
+    let doc = doc_of(|b| b.open("video", &[("id", "v"), ("poster", "p.png")]).close());
+    let styles = styles(&doc, |_, _, _| {});
+    let mut images = ImageMap::new();
+    let poster = Arc::new(DecodedImage::raster(200, 100, vec![255; 200 * 100 * 4]));
+    images.insert(el(&doc, "v"), poster.clone());
+    let mut videos = lumen_common::media::VideoMap::new();
+    videos.insert(
+        el(&doc, "v"),
+        lumen_common::fakes::StillSurface::new(None, None).shared(),
+    );
+    let tree = run_with_videos(&doc, &styles, &images, &videos);
+    let f = frag(&tree, &doc, "v");
+    let FragmentKind::Video(v) = &f.kind else {
+        panic!("expected a video fragment, got {:?}", f.kind);
+    };
+    assert_eq!(f.rect.size(), Size::new(200.0, 100.0));
+    assert!(v.poster.is_some());
+}
+
+#[test]
+fn video_without_surface_or_poster_is_300x150() {
+    let doc = doc_of(|b| b.open("video", &[("id", "v")]).close());
+    let styles = styles(&doc, |_, _, _| {});
+    let tree = layout(&doc, &styles);
+    let f = frag(&tree, &doc, "v");
+    assert!(matches!(f.kind, FragmentKind::Box));
+    assert_eq!(f.rect.size(), Size::new(300.0, 150.0));
+}
+
+#[test]
+fn audio_with_controls_is_300x54_and_without_is_hidden() {
+    let doc = doc_of(|b| {
+        b.open("audio", &[("id", "a"), ("controls", "")])
+            .close()
+            .open("audio", &[("id", "b")])
+            .close()
+    });
+    // The UA stylesheet hides `audio:not([controls])`.
+    let styles = styles(&doc, |_, el, s| {
+        if el.name == "audio" && el.attr("controls").is_none() {
+            s.display = Display::None;
+        }
+    });
+    let mut videos = lumen_common::media::VideoMap::new();
+    videos.insert(
+        el(&doc, "a"),
+        lumen_common::fakes::StillSurface::new(None, None).shared(),
+    );
+    videos.insert(
+        el(&doc, "b"),
+        lumen_common::fakes::StillSurface::new(None, None).shared(),
+    );
+    let tree = run_with_videos(&doc, &styles, &ImageMap::new(), &videos);
+    let f = frag(&tree, &doc, "a");
+    let FragmentKind::Video(v) = &f.kind else {
+        panic!("expected a video fragment, got {:?}", f.kind);
+    };
+    assert_eq!(f.rect.size(), Size::new(300.0, 54.0));
+    assert!(v.controls);
+    assert!(tree.first_fragment_for(el(&doc, "b")).is_none());
+}
+
+#[test]
+fn content_url_makes_element_and_pseudo_replaced_boxes() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "box")])
+            .text("dropped")
+            .close()
+            .open("p", &[("id", "p")])
+            .text("x")
+            .close()
+    });
+    let url = Url::parse("https://example.com/i.png").unwrap();
+    let item = ContentItem::Image(Arc::new(url.clone()));
+    let st = styles(&doc, |id, _, s| {
+        if id == "box" {
+            s.content = Content::Items(Arc::from([item.clone()]));
+        }
+    });
+    // `::before { content: url(i.png) }` on the paragraph.
+    let p = el(&doc, "p");
+    let mut before = st.get(p).unwrap().as_ref().clone();
+    before.content = Content::Items(Arc::from([item]));
+    before.display = Display::Inline;
+    let mut st = st;
+    st.set_pseudo(p, PseudoElement::Before, Arc::new(before));
+    let mut css = CssImageMap::new();
+    css.insert(
+        url,
+        Arc::new(DecodedImage::raster(13, 10, vec![0; 13 * 10 * 4])),
+    );
+    let tree = TaffyLayout::new().layout(&LayoutInput {
+        document: &doc,
+        styles: &st,
+        viewport: VIEWPORT,
+        text: &FixedWidthText,
+        images: &ImageMap::new(),
+        css_images: Some(&css),
+        videos: lumen_common::media::empty_video_map(),
+    });
+    // The element is a 13×10 replaced box; its text child generates nothing.
+    let r = frag(&tree, &doc, "box").rect;
+    assert_near(r.width, 13.0);
+    assert_near(r.height, 10.0);
+    assert!(texts(&tree, &doc).iter().all(|(t, _)| t != "dropped"));
+    // The inline `::before` is a replaced inline box of the same size.
+    let before = tree
+        .fragments
+        .iter()
+        .find(|f| matches!(f.kind, FragmentKind::Image(_)) && f.node == Some(p))
+        .expect("generated replaced box");
+    assert_near(before.rect.width, 13.0);
+    assert_near(before.rect.height, 10.0);
+}
+
+/// `hit_test_at` returns the element painted last, not the last in pre-order:
+/// a higher z-index wins even when it comes earlier in the DOM.
+#[test]
+fn hit_test_follows_z_index() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "hi")])
+            .close()
+            .open("div", &[("id", "lo")])
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "hi" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(100.0);
+            s.z_index = Some(2);
+        }
+        "lo" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(100.0);
+            s.z_index = Some(1);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(el(&doc, "hi")));
+}
+
+/// Negative z-index stacking contexts paint under in-flow content even when
+/// they come later in tree order.
+#[test]
+fn hit_test_negative_z_index_is_below_in_flow_content() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "flow")])
+            .close()
+            .open("div", &[("id", "neg")])
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "flow" => {
+            s.width = px(200.0);
+            s.height = px(100.0);
+        }
+        "neg" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(100.0);
+            s.z_index = Some(-1);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let flow = el(&doc, "flow");
+    let hit = tree.hit_test(Point::new(50.0, 50.0));
+    assert!(
+        hit == Some(flow) || hit.is_some_and(|n| doc.ancestors(n).any(|a| a == flow)),
+        "{hit:?} is not #flow"
+    );
+}
+
+/// A z-index 9999 child inside a z-index 1 context cannot paint over a
+/// sibling context with z-index 2: stacking contexts are atomic.
+#[test]
+fn hit_test_nested_stacking_contexts_stay_ordered() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "a")])
+            .open("div", &[("id", "deep")])
+            .close()
+            .close()
+            .open("div", &[("id", "b")])
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "a" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(200.0);
+            s.z_index = Some(1);
+        }
+        "deep" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(200.0);
+            s.z_index = Some(9999);
+        }
+        "b" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(200.0);
+            s.z_index = Some(2);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(el(&doc, "b")));
+}
+
+/// `overflow: hidden` clips hit testing to the ancestor's padding box: a
+/// descendant sticking out of it does not catch clicks there.
+#[test]
+fn hit_test_respects_overflow_clipping() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "under")])
+            .close()
+            .open("div", &[("id", "clip")])
+            .open("div", &[("id", "spill")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "under" => {
+            s.width = px(300.0);
+            s.height = px(100.0);
+        }
+        "clip" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(100.0);
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Hidden;
+        }
+        "spill" => {
+            s.width = px(200.0);
+            s.height = px(200.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    // Inside the clipping box the descendant is hit.
+    assert_eq!(
+        tree.hit_test(Point::new(50.0, 50.0)),
+        Some(el(&doc, "spill"))
+    );
+    // Outside the clipping box it is clipped away; the content below shows.
+    let under = el(&doc, "under");
+    let hit = tree.hit_test(Point::new(150.0, 50.0)).expect("hit under");
+    assert!(
+        hit == under || doc.ancestors(hit).any(|a| a == under),
+        "{hit:?} is not #under"
+    );
+}
+
+/// A `position: fixed` descendant is not clipped by a non-transformed
+/// `overflow: hidden` ancestor: its containing block is the viewport.
+#[test]
+fn hit_test_fixed_escapes_overflow_clip() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "clip")])
+            .open("div", &[("id", "fix")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "clip" => {
+            s.width = px(100.0);
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Hidden;
+        }
+        "fix" => {
+            s.position = Position::Fixed;
+            s.inset.left = px(300.0);
+            s.inset.top = px(0.0);
+            s.width = px(100.0);
+            s.height = px(50.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert_eq!(
+        tree.hit_test(Point::new(350.0, 20.0)),
+        Some(el(&doc, "fix"))
+    );
+}
+
+/// Transformed boxes are hit where they are painted (the axis-aligned map
+/// layout records in `LayoutTree::transforms`).
+#[test]
+fn hit_test_uses_transformed_geometry() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "under")])
+            .close()
+            .open("div", &[("id", "scaled")])
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "under" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(500.0);
+            s.inset.left = px(0.0);
+            s.width = px(400.0);
+            s.height = px(200.0);
+        }
+        "scaled" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(500.0);
+            s.inset.left = px(0.0);
+            s.width = px(100.0);
+            s.height = px(100.0);
+            s.transform = Some(lumen_common::style::Transform {
+                scale_x: 2.0,
+                scale_y: 2.0,
+                translate_x: LengthPercentage::Px(0.0),
+                translate_y: LengthPercentage::Px(0.0),
+            });
+            s.transform_origin = lumen_common::style::TransformOrigin {
+                x: LengthPercentage::Percent(0.0),
+                y: LengthPercentage::Percent(0.0),
+            };
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    assert!(!tree.transforms.is_empty(), "transform resolved");
+    assert_eq!(
+        tree.hit_test(Point::new(150.0, 550.0)),
+        Some(el(&doc, "scaled"))
+    );
+    let under = el(&doc, "under");
+    let hit = tree.hit_test(Point::new(250.0, 550.0));
+    assert!(
+        hit == Some(under) || hit.is_some_and(|n| doc.ancestors(n).any(|a| a == under)),
+        "{hit:?} is not #under"
+    );
+}
+
+/// Inner scroll offsets move the content for hit testing exactly like paint:
+/// the scrolled-away sibling no longer catches the click.
+#[test]
+fn hit_test_follows_inner_scroll_offsets() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "s")])
+            .open("div", &[("id", "a")])
+            .close()
+            .open("div", &[("id", "b")])
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "s" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(200.0);
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Hidden;
+        }
+        "a" => {
+            s.width = px(200.0);
+            s.height = px(100.0);
+        }
+        "b" => {
+            s.width = px(200.0);
+            s.height = px(100.0);
+        }
+        _ => {}
+    });
+    let mut tree = layout(&doc, &st);
+    // Unscrolled, the first row is under the point.
+    assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(el(&doc, "a")));
+    // Scrolled by one row, the point maps to the second row's content.
+    let s = el(&doc, "s");
+    tree.scroll = std::sync::Arc::new(lumen_common::layout::ScrollState {
+        offsets: [(s, Point::new(0.0, 100.0))].into_iter().collect(),
+        ..Default::default()
+    });
+    assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(el(&doc, "b")));
+}
+
+/// Inner scroll offsets move content inside a `position: fixed` subtree
+/// (dialogs, popup menus): `getBoundingClientRect` and hit testing follow.
+#[test]
+fn inner_scroll_offsets_apply_inside_fixed_dialogs() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "dlg")])
+            .open("div", &[("id", "sc")])
+            .open("div", &[("id", "row")])
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "dlg" => {
+            s.position = Position::Fixed;
+            s.inset.top = px(0.0);
+            s.inset.left = px(0.0);
+            s.width = px(300.0);
+            s.height = px(200.0);
+        }
+        "sc" => {
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Auto;
+        }
+        "row" => s.height = px(350.0),
+        _ => {}
+    });
+    let mut tree = layout(&doc, &st);
+    let row = el(&doc, "row");
+    let before = tree.visual_rect(row).expect("rect").y;
+    let sc = el(&doc, "sc");
+    tree.scroll = std::sync::Arc::new(lumen_common::layout::ScrollState {
+        offsets: [(sc, Point::new(0.0, 40.0))].into_iter().collect(),
+        ..Default::default()
+    });
+    let after = tree.visual_rect(row).expect("rect").y;
+    assert_near(before - after, 40.0);
+}
+
+#[test]
+fn scroll_container_overflow_includes_margins_and_excludes_fixed() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "sc")])
+            .open("p", &[("id", "inner")])
+            .text("body")
+            .close()
+            .open("div", &[("id", "fixed")])
+            .text("fixed")
+            .close()
+            .close()
+    });
+    let styles2 = styles(&doc, |id, _, s| match id {
+        "sc" => {
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Auto;
+        }
+        "inner" => {
+            s.height = px(400.0);
+            s.margin.bottom = px(20.0);
+            s.margin.top = px(0.0);
+        }
+        "fixed" => {
+            s.position = Position::Fixed;
+            s.height = px(5000.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &styles2);
+    let sc = el(&doc, "sc");
+    let overflow = *tree
+        .scroll_overflow
+        .get(&sc)
+        .expect("overflow-hidden/auto box is a scroll container");
+    // Own 100 px box, child 400 px + 20 px margin; the fixed child (5000 px
+    // at the viewport) is not part of the scrollable area.
+    assert_near(overflow.width, 800.0);
+    assert_near(overflow.max_y(), 420.0);
+    let (scroll, client) = tree.scroll_extent(sc).expect("extent");
+    assert_near(client.height, 100.0);
+    assert_near(scroll.height, 420.0);
+    let range = tree.scroll_range(sc).expect("range");
+    assert_near(range.x, 0.0);
+    assert_near(range.y, 320.0);
+    assert!(!tree.scroll_overflow.contains_key(&el(&doc, "inner")));
+}
+
+/// An absolutely positioned box whose containing block is outside a scroll
+/// container (it is static) is not part of that container's scrollable
+/// overflow; it is part of its containing block's.
+#[test]
+fn absolute_box_overflows_its_containing_block_not_a_static_scroller() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "menu")])
+            .open("div", &[("id", "sc")])
+            .open("div", &[("id", "item")])
+            .close()
+            .open("div", &[("id", "footer")])
+            .close()
+            .close()
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| match id {
+        "menu" => {
+            s.position = Position::Relative;
+            s.height = px(140.0);
+            s.overflow_y = Overflow::Auto;
+        }
+        "sc" => {
+            s.height = px(100.0);
+            s.overflow_y = Overflow::Auto;
+        }
+        "item" => s.height = px(100.0),
+        "footer" => {
+            s.position = Position::Absolute;
+            s.inset.top = px(100.0);
+            s.height = px(60.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &st);
+    let (scroll, client) = tree.scroll_extent(el(&doc, "sc")).expect("extent");
+    assert_near(scroll.height, client.height);
+    let menu = tree.scroll_overflow[&el(&doc, "menu")];
+    assert_near(menu.max_y(), 160.0);
+}
+
+/// The body's `overflow` propagates to the viewport when the root's is
+/// `visible` (CSS Overflow 3 §3.3): the body box is then no scroll container
+/// (YouTube's `body { overflow-y: scroll }` with a zero-height body must not
+/// clip intersection observers or swallow wheel scrolling); with a
+/// non-visible root the body keeps its own overflow.
+#[test]
+fn body_overflow_propagates_to_the_viewport() {
+    let doc = doc_of(|b| b.open("div", &[("id", "content")]).text("x").close());
+    let body = doc
+        .descendants(doc.root())
+        .find(|&n| doc.element(n).is_some_and(|e| e.name == "body"))
+        .expect("body");
+    let propagated = styles(&doc, |_, el, s| {
+        if el.name == "body" {
+            s.overflow_y = Overflow::Scroll;
+        }
+    });
+    assert!(
+        !layout(&doc, &propagated)
+            .scroll_overflow
+            .contains_key(&body)
+    );
+    let own = styles(&doc, |_, el, s| match el.name.as_str() {
+        "html" => s.overflow_y = Overflow::Hidden,
+        "body" => s.overflow_y = Overflow::Scroll,
+        _ => {}
+    });
+    assert!(layout(&doc, &own).scroll_overflow.contains_key(&body));
+}
+
+/// Min/max sizes transfer through `aspect-ratio` only into an axis whose
+/// preferred size is auto (Chrome): `width: 300px; min-height: 500px` stays
+/// 300 px wide and a `width: 100%` box keeps its width under `max-height`
+/// (netlify.com's hero), while an auto width still follows the transfer.
+#[test]
+fn aspect_ratio_limits_do_not_override_a_definite_size() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "fixed")])
+            .close()
+            .open("div", &[("id", "full")])
+            .close()
+            .open("div", &[("id", "auto")])
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| {
+        if !id.is_empty() {
+            s.aspect_ratio = Some(16.0 / 9.0);
+        }
+        match id {
+            "fixed" => {
+                s.width = px(300.0);
+                s.min_height = px(500.0);
+            }
+            "full" => {
+                s.width = LengthPercentageAuto::Percent(1.0);
+                s.max_height = px(100.0);
+            }
+            "auto" => s.max_height = px(100.0),
+            _ => {}
+        }
+    });
+    let tree = layout(&doc, &st);
+    let size = |id| {
+        let r = frag(&tree, &doc, id).rect;
+        (r.width.round(), r.height.round())
+    };
+    assert_eq!(size("fixed"), (300.0, 500.0));
+    assert_eq!(size("full"), (VIEWPORT.width, 100.0));
+    assert_eq!(size("auto"), (178.0, 100.0));
+}
+
+/// The root's overflow is the viewport's (overlay scrollbars): `scroll`
+/// reserves no gutter, so the body and a fixed 100%-wide box keep the
+/// viewport width (Sky's consent overlay), and the root box is no scroll
+/// container that would clip a `height: 100%` root's overflowing content.
+#[test]
+fn root_overflow_applies_to_the_viewport_not_the_root_box() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "fixed")])
+            .close()
+            .open("div", &[("id", "flow")])
+            .close()
+    });
+    let st = styles(&doc, |id, el, s| {
+        if el.name == "html" {
+            s.overflow_y = Overflow::Scroll;
+            s.height = px(100.0);
+        }
+        if id == "flow" {
+            s.height = px(500.0);
+        }
+        if id == "fixed" {
+            s.position = Position::Fixed;
+            s.width = LengthPercentageAuto::Percent(1.0);
+        }
+    });
+    let tree = layout(&doc, &st);
+    assert_near(frag(&tree, &doc, "fixed").rect.width, VIEWPORT.width);
+    assert_near(frag(&tree, &doc, "flow").rect.width, VIEWPORT.width);
+    let html = doc.document_element().expect("html");
+    assert!(!tree.scroll_overflow.contains_key(&html));
+}
+
+/// A scroll container that is itself `position: fixed` (dialogs, popup menus)
+/// sees its descendants' overflow; only the fixed subtree's contribution to
+/// non-fixed ancestors is dropped.
+#[test]
+fn fixed_scroll_container_sees_its_descendants_overflow() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "sc")])
+            .open("p", &[("id", "inner")])
+            .text("deep")
+            .close()
+            .close()
+    });
+    let styles2 = styles(&doc, |id, _, s| match id {
+        "sc" => {
+            s.position = Position::Fixed;
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Auto;
+        }
+        "inner" => {
+            s.height = px(400.0);
+            s.margin.bottom = px(20.0);
+            s.margin.top = px(0.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &styles2);
+    let sc = el(&doc, "sc");
+    let (scroll, client) = tree.scroll_extent(sc).expect("fixed container extent");
+    assert_near(client.height, 100.0);
+    assert_near(scroll.height, 420.0);
+}
+
+/// A scroll container's extent covers boxes below static wrappers, not just
+/// its direct children (YouTube's consent dialog: `#content` > `.body` >
+/// `.eom-buttons`; the rows must enlarge `scrollHeight`).
+#[test]
+fn scroll_container_overflow_reaches_through_static_wrappers() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "sc")])
+            .open("div", &[("id", "wrap")])
+            .open("p", &[("id", "inner")])
+            .text("deep")
+            .close()
+            .close()
+            .close()
+    });
+    let styles2 = styles(&doc, |id, _, s| match id {
+        "sc" => {
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Hidden;
+            s.overflow_y = Overflow::Auto;
+        }
+        "wrap" => s.height = px(0.0),
+        "inner" => {
+            s.height = px(400.0);
+            s.margin.bottom = px(20.0);
+            s.margin.top = px(0.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &styles2);
+    let sc = el(&doc, "sc");
+    let (scroll, client) = tree.scroll_extent(sc).expect("extent");
+    assert_near(client.height, 100.0);
+    assert_near(scroll.height, 420.0);
+    let range = tree.scroll_range(sc).expect("range");
+    assert_near(range.y, 320.0);
+}
+
+#[test]
+fn overflow_scroll_reserves_a_classic_gutter() {
+    let doc = doc_of(|b| b.open("div", &[("id", "sc")]).text("x").close());
+    let styles = styles(&doc, |id, _, s| {
+        if id == "sc" {
+            s.width = px(200.0);
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Scroll;
+            s.overflow_y = Overflow::Scroll;
+        }
+    });
+    let tree = layout(&doc, &styles);
+    let sc = el(&doc, "sc");
+    let f = frag(&tree, &doc, "sc");
+    assert_near(f.rect.width, 200.0);
+    // `scroll` reserves gutters on both axes (Chrome on Windows).
+    let (_, client) = tree.scroll_extent(sc).expect("extent");
+    assert_near(client.width, 200.0 - 15.0);
+    assert_near(client.height, 100.0 - 15.0);
+    // `scrollbar-width: none` reserves nothing.
+    let hidden = self::styles(&doc, |id, _, s| {
+        if id == "sc" {
+            s.width = px(200.0);
+            s.height = px(100.0);
+            s.overflow_x = Overflow::Scroll;
+            s.overflow_y = Overflow::Scroll;
+            s.scrollbar_width = lumen_common::style::ScrollbarWidth::None;
+        }
+    });
+    let tree = layout(&doc, &hidden);
+    let (_, client) = tree.scroll_extent(el(&doc, "sc")).expect("extent");
+    assert_near(client.width, 200.0);
+    assert_near(client.height, 100.0);
+}
+
+/// `position: sticky` pins a box to its scrollport (document viewport or the
+/// nearest scroll container), bounded by its containing block, and the
+/// resulting geometry shows up in `scroll_shifts`/`visual_rect`.
+#[test]
+fn sticky_boxes_follow_the_scrollport_within_their_containing_block() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "panel")])
+            .open("div", &[("id", "stick")])
+            .text("pinned")
+            .close()
+            .close()
+    });
+    let styles1 = styles(&doc, |id, _, s| match id {
+        "panel" => {
+            s.height = px(600.0);
+            s.margin.top = px(100.0);
+        }
+        "stick" => {
+            s.position = Position::Sticky;
+            s.height = px(20.0);
+            s.inset.top = px(10.0);
+        }
+        _ => {}
+    });
+    let mut tree = layout(&doc, &styles1);
+    let panel = frag(&tree, &doc, "panel").rect;
+    let sticky_rect = frag(&tree, &doc, "stick").rect;
+    // Laid out at its static position: `top` is no relative offset
+    // (unsplash.com's category bar sat 52 px too low).
+    assert_near(sticky_rect.y, panel.y);
+    let scroll = std::sync::Arc::make_mut(&mut tree.scroll);
+    scroll.document = Point::new(0.0, 200.0);
+    scroll.viewport = Size::new(800.0, 600.0);
+
+    let shifts = tree.scroll_shifts().expect("sticky shifts");
+    let index = tree
+        .fragments
+        .iter()
+        .position(|f| f.node == Some(el(&doc, "stick")))
+        .unwrap();
+    // `top: 10` in a viewport scrolled down 200: the box stays 10 px below
+    // the viewport top (painted y 210).
+    let painted = tree.visual_rect(el(&doc, "stick")).unwrap();
+    assert_near(painted.y, 210.0);
+    assert_near(shifts[index].y, 210.0 - sticky_rect.y);
+
+    // Beyond its containing block's bottom it stops (600 - 20 tall box).
+    std::sync::Arc::make_mut(&mut tree.scroll).document = Point::new(0.0, 2000.0);
+    let shifts = tree.scroll_shifts().expect("sticky shifts");
+    let limit = (panel.max_y() - sticky_rect.max_y()).max(0.0);
+    assert_near(shifts[index].y, limit);
+
+    // Inside a scroll container the offset and the sticky displacement
+    // cancel while the box stays pinned to the container's top.
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "sc")])
+            .open("div", &[("id", "stick")])
+            .text("pinned")
+            .close()
+            .close()
+    });
+    let styles2 = styles(&doc, |id, _, s| match id {
+        "sc" => {
+            s.height = px(100.0);
+            s.overflow_y = Overflow::Auto;
+            s.overflow_x = Overflow::Hidden;
+        }
+        "stick" => {
+            s.position = Position::Sticky;
+            s.height = px(20.0);
+            s.inset.top = px(0.0);
+        }
+        _ => {}
+    });
+
+    let mut tree = layout(&doc, &styles2);
+    let sc = el(&doc, "sc");
+    std::sync::Arc::make_mut(&mut tree.scroll)
+        .offsets
+        .insert(sc, Point::new(0.0, 30.0));
+    let shifts = tree.scroll_shifts().expect("sticky shifts");
+    let index = tree
+        .fragments
+        .iter()
+        .position(|f| f.node == Some(el(&doc, "stick")))
+        .unwrap();
+    assert_near(shifts[index].y, 0.0);
+}
+
+/// A scroll container inside a viewport-fixed subtree still measures its own
+/// overflowing content (a fixed dialog with a scrolling body).
+#[test]
+fn fixed_dialog_scroller_measures_its_content() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "dlg")])
+            .open("div", &[("id", "content")])
+            .open("div", &[("id", "body")])
+            .text("tall")
+            .close()
+            .close()
+            .close()
+    });
+    let styles = styles(&doc, |id, _, s| match id {
+        "dlg" => {
+            s.position = Position::Fixed;
+            s.height = px(300.0);
+            s.width = px(400.0);
+        }
+        "content" => {
+            s.overflow_y = Overflow::Auto;
+            s.height = px(300.0);
+        }
+        "body" => {
+            s.height = px(500.0);
+        }
+        _ => {}
+    });
+    let tree = layout(&doc, &styles);
+    let content = el(&doc, "content");
+    let (scroll, client) = tree.scroll_extent(content).expect("fixed dialog scroller");
+    assert_near(client.height, 300.0);
+    assert!(scroll.height > client.height, "content overflows");
+    assert_near(scroll.height, 500.0);
+}
+
+/// A modal dialog's `::backdrop` is a viewport-sized top-layer box right
+/// below the dialog: the dialog's own content stays hit-testable, points
+/// outside it hit the dialog (the rest of the document is inert), and the
+/// dialog's client rect is its own box, not the backdrop's.
+#[test]
+fn modal_dialog_backdrop_blocks_the_document() {
+    let mut doc = doc_of(|b| {
+        b.open("button", &[("id", "under")])
+            .text("under")
+            .close()
+            .open("dialog", &[("id", "dlg"), ("open", "")])
+            .open("button", &[("id", "inner")])
+            .text("inner")
+            .close()
+            .close()
+    });
+    let dlg = el(&doc, "dlg");
+    doc.set_element_state(dlg, ElementState::MODAL, true);
+    let mut st = styles(&doc, |id, _, s| {
+        if id == "dlg" {
+            s.position = Position::Fixed;
+            s.inset.top = px(200.0);
+            s.inset.left = px(200.0);
+            s.width = px(200.0);
+            s.height = px(100.0);
+        }
+    });
+    let backdrop = ComputedStyle {
+        position: Position::Fixed,
+        ..ComputedStyle::default()
+    };
+    st.set_pseudo(dlg, PseudoElement::Backdrop, std::sync::Arc::new(backdrop));
+    let tree = layout(&doc, &st);
+    assert_eq!(tree.backdrops.len(), 1, "{:?}", tree.top_layer);
+    let inner = el(&doc, "inner");
+    let hit = |x, y| tree.hit_test_at(Point::new(x, y), Point::ZERO);
+    let inner_hit = hit(205.0, 205.0).map(|n| {
+        doc.flat_parent(n)
+            .filter(|_| doc.element(n).is_none())
+            .unwrap_or(n)
+    });
+    assert_eq!(inner_hit, Some(inner));
+    assert_eq!(
+        hit(10.0, 10.0),
+        Some(dlg),
+        "outside the dialog: the backdrop"
+    );
+    let rect = tree.visual_rects(dlg)[0];
+    assert_near(rect.x, 200.0);
+    assert_near(rect.width, 200.0);
+}
+
+/// Script geometry of viewport-fixed boxes: their document rect is the
+/// viewport position plus the document scroll, so the client rect
+/// (`rect - scroll`) stays put while the page scrolls (dropdown libraries
+/// position popups from it); in-flow boxes are unaffected.
+#[test]
+fn document_rects_of_fixed_boxes_follow_the_scroll() {
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "fixed")])
+            .text("menu")
+            .close()
+            .open("div", &[("id", "flow")])
+            .text("text")
+            .close()
+    });
+    let st = styles(&doc, |id, _, s| {
+        if id == "fixed" {
+            s.position = Position::Fixed;
+            s.inset.top = px(50.0);
+            s.inset.left = px(10.0);
+            s.width = px(100.0);
+            s.height = px(40.0);
+        }
+    });
+    let tree = layout(&doc, &st);
+    let scroll = Point::new(0.0, 300.0);
+    let fixed = tree.document_rects(el(&doc, "fixed"), scroll)[0];
+    assert_near(fixed.y - scroll.y, 50.0);
+    let flow = el(&doc, "flow");
+    assert_eq!(tree.document_rects(flow, scroll), tree.visual_rects(flow));
 }

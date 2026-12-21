@@ -1,0 +1,86 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Web Audio test</title>
+<style>
+  body { font: 15px sans-serif; margin: 0; }
+  button { position: absolute; left: 10px; top: 10px; width: 220px; height: 100px; font-size: 20px; }
+  #log { position: absolute; left: 250px; top: 10px; white-space: pre-wrap; }
+</style>
+<button id="start">Start beep</button>
+<pre id="log"></pre>
+<script>
+const results = window.results = {};
+let ctx = null, analyser = null, osc = null;
+const log = (k, v) => { results[k] = v; document.getElementById('log').textContent = JSON.stringify(results, null, 1); };
+function peak() {
+  if (!analyser) return 0;
+  const t = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(t);
+  let p = 0;
+  for (const s of t) p = Math.max(p, Math.abs(s));
+  return p;
+}
+async function startBeep() {
+  ctx = new AudioContext();
+  window.audioCtx = ctx;
+  results.requestedRate = ctx.sampleRate;
+  log('state0', ctx.state);
+  await ctx.resume();
+  log('state1', ctx.state);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.connect(ctx.destination);
+  osc = ctx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.value = 440;
+  const gain = ctx.createGain();
+  gain.gain.value = 0.25;
+  osc.connect(gain);
+  gain.connect(analyser);
+  osc.start();
+  setTimeout(() => {
+    results.peak = peak();
+    results.time = ctx.currentTime;
+    log('peak', results.peak);
+    log('time', results.time);
+    osc.stop();
+  }, 700);
+  setTimeout(() => { results.stoppedState = ctx.state; log('afterStop', ctx.state); }, 1100);
+}
+document.getElementById('start').onclick = () => startBeep();
+async function decode(url, key) {
+  if (!ctx) { log('needContext', true); return; }
+  const r = await fetch(url);
+  const ab = await r.arrayBuffer();
+  const b = await ctx.decodeAudioData(ab);
+  results[key] = { duration: b.duration, channels: b.numberOfChannels, length: b.length, rate: b.sampleRate };
+  log(key, results[key]);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.connect(ctx.destination);
+  const src = ctx.createBufferSource();
+  src.buffer = b;
+  src.connect(analyser);
+  src.onended = () => { results[key + 'Ended'] = ctx.currentTime; log(key + 'Ended', ctx.currentTime); };
+  src.start();
+  setTimeout(() => { results[key + 'Peak'] = peak(); log(key + 'Peak', results[key + 'Peak']); }, 500);
+}
+window.testWav = () => decode('out/beep.wav', 'wav');
+window.testMp3 = () => decode('out/beep.mp3', 'mp3');
+window.testOffline = async () => {
+  const off = new OfflineAudioContext(2, 4800, 48000);
+  const o = off.createOscillator();
+  o.frequency.value = 1000;
+  const g = off.createGain();
+  g.gain.value = 0.5;
+  o.connect(g);
+  g.connect(off.destination);
+  o.start(0);
+  const rendered = await off.startRendering();
+  const d = rendered.getChannelData(0);
+  let max = 0;
+  for (const s of d) max = Math.max(max, Math.abs(s));
+  results.offline = { length: rendered.length, channels: rendered.numberOfChannels, max, first: d[1], state: off.state };
+  log('offline', results.offline);
+};
+</script>

@@ -1,0 +1,501 @@
+//! MSE segment parser: an incremental (bytes may be split arbitrarily) ISO
+//! BMFF box parser that turns `moof`+`mdat` pairs into coded samples.
+//!
+//! The parser keeps only the bytes of the currently incomplete box; completed
+//! `moof`/`mdat` boxes are consumed immediately. Sample data is copied into
+//! [`ParsedSample`]s, which the player moves into its track buffers.
+
+use std::collections::HashMap;
+
+use super::boxes::{self, Reader};
+use super::moov::{self, Codec, Kind, Trex};
+
+/// Codec configuration of one fragment track (from the init segment).
+#[derive(Clone, Debug)]
+pub struct FragTrack {
+    pub id: u32,
+    pub kind: Kind,
+    pub timescale: u32,
+    pub codec: Option<Codec>,
+    pub width: u32,
+    pub height: u32,
+    pub trex: Trex,
+    /// First edit's `media_time` (ticks presentation starts at).
+    pub edit_start: i64,
+}
+
+/// Tracks announced by an initialization segment (`moov`).
+#[derive(Clone, Debug, Default)]
+pub struct Init {
+    pub tracks: Vec<FragTrack>,
+}
+
+/// One coded frame with presentation times already offset into the
+/// `MediaSource` timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedSample {
+    pub track_id: u32,
+    pub dts: f64,
+    pub pts: f64,
+    pub dur: f64,
+    pub keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+/// The result of feeding bytes to [`SegmentParser::append`].
+#[derive(Clone, Debug, Default)]
+pub struct Append {
+    pub init: Option<Init>,
+    pub samples: Vec<ParsedSample>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DataOffset {
+    /// Relative to the start of the enclosing `moof` box.
+    MoofRel(i64),
+    /// Absolute byte offset in the appended byte stream.
+    Absolute(u64),
+    /// Right after the previous sequential sample in the `mdat`.
+    Sequential,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSample {
+    track_id: u32,
+    dts: u64,
+    cts: i64,
+    dur: u32,
+    keyframe: bool,
+    size: u32,
+    offset: DataOffset,
+}
+
+/// Incremental parser state (one per `SourceBuffer`).
+#[derive(Default)]
+pub struct SegmentParser {
+    pending: Vec<u8>,
+    /// Absolute byte offset of `pending[0]` in the appended byte stream.
+    stream_pos: u64,
+    init: Option<Init>,
+    pending_samples: Vec<PendingSample>,
+    /// Absolute start of the `moof` that produced `pending_samples`.
+    pending_moof_start: u64,
+    next_dts: HashMap<u32, u64>,
+    /// Added to every sample timestamp (seconds).
+    pub timestamp_offset: f64,
+    /// `[start, end)` in presentation seconds; samples outside are dropped.
+    pub window: Option<(f64, f64)>,
+}
+
+impl SegmentParser {
+    pub fn new() -> SegmentParser {
+        SegmentParser::default()
+    }
+
+    pub fn init(&self) -> Option<&Init> {
+        self.init.as_ref()
+    }
+
+    /// Number of buffered bytes of an incomplete box (diagnostics/tests).
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// `SourceBuffer.abort()`: discard the partial box and any unparsed
+    /// `moof` data, keep the initialization segment.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.pending_samples.clear();
+        self.stream_pos = 0;
+        self.next_dts.clear();
+    }
+
+    /// Drop the initialization segment (`SourceBuffer.changeType`).
+    pub fn clear_init(&mut self) {
+        self.init = None;
+    }
+
+    /// Feed bytes; returns the init segment (if this append completed one) and
+    /// every sample whose data was completed.
+    pub fn append(&mut self, bytes: &[u8]) -> Result<Append, String> {
+        if bytes.is_empty() {
+            return Ok(Append::default());
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = Append::default();
+
+        loop {
+            if self.pending.len() < 8 {
+                break;
+            }
+            let header = boxes::read_header(&self.pending, 0)
+                .ok_or_else(|| "invalid box header in segment".to_owned())?;
+            if header.size > boxes::MAX_BOX {
+                return Err("segment box too large".to_owned());
+            }
+            let size = header.size as usize;
+            if self.pending.len() < size {
+                break;
+            }
+            let start_abs = self.stream_pos;
+            match &header.kind {
+                b"moov" => {
+                    let movie = moov::parse_moov_payload(&self.pending[header.header..size])?;
+                    let tracks: Vec<FragTrack> = movie
+                        .tracks
+                        .iter()
+                        .map(|t| FragTrack {
+                            id: t.id,
+                            kind: t.kind,
+                            timescale: t.timescale.max(1),
+                            codec: t.codec.clone(),
+                            width: t.width,
+                            height: t.height,
+                            trex: t.trex,
+                            edit_start: t.edit_start,
+                        })
+                        .collect();
+                    let init = Init { tracks };
+                    self.init = Some(init.clone());
+                    out.init = Some(init);
+                }
+                b"moof" => {
+                    let init = self
+                        .init
+                        .as_ref()
+                        .ok_or_else(|| "moof without init segment".to_owned())?;
+                    let mut samples = Vec::new();
+                    parse_moof(
+                        &self.pending[..size],
+                        init,
+                        &mut self.next_dts,
+                        &mut samples,
+                    )?;
+                    self.pending_moof_start = start_abs;
+                    self.pending_samples = samples;
+                }
+                b"mdat" => {
+                    let payload_abs = start_abs + header.header as u64;
+                    let payload = &self.pending[header.header..size];
+                    if let Some(init) = self.init.as_ref() {
+                        resolve_mdat(
+                            payload,
+                            payload_abs,
+                            self.pending_moof_start,
+                            &mut self.pending_samples,
+                            init,
+                            self.timestamp_offset,
+                            self.window,
+                            &mut out.samples,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+            self.pending.drain(..size);
+            self.stream_pos += size as u64;
+        }
+        Ok(out)
+    }
+}
+
+fn parse_moof(
+    moof: &[u8],
+    init: &Init,
+    next_dts: &mut HashMap<u32, u64>,
+    out: &mut Vec<PendingSample>,
+) -> Result<(), String> {
+    let header = boxes::read_header(moof, 0).ok_or("moof truncated")?;
+    let payload = &moof[header.header..];
+    for (traf_header, traf) in boxes::children(payload, 0, payload.len()) {
+        if &traf_header.kind != b"traf" {
+            continue;
+        }
+        let mut track_id = 0u32;
+        let mut defaults = Trex::default();
+        let mut have_defaults = false;
+        let mut base_data_offset: Option<u64> = None;
+        let mut default_base_is_moof = false;
+        let mut base_dts: Option<u64> = None;
+        let mut truns: Vec<&[u8]> = Vec::new();
+
+        for (h, body) in boxes::children(traf, 0, traf.len()) {
+            match &h.kind {
+                b"tfhd" => {
+                    let mut r = Reader::new(body);
+                    let flags = r.u32().ok_or("tfhd truncated")? & 0x00ff_ffff;
+                    track_id = r.u32().ok_or("tfhd truncated")?;
+                    let trex = init
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == track_id)
+                        .map(|t| t.trex)
+                        .unwrap_or_default();
+                    defaults = trex;
+                    if flags & 0x000001 != 0 {
+                        base_data_offset = Some(r.u64().ok_or("tfhd truncated")?);
+                    }
+                    if flags & 0x000002 != 0 {
+                        let _desc = r.u32().ok_or("tfhd truncated")?;
+                    }
+                    if flags & 0x000008 != 0 {
+                        defaults.duration = r.u32().ok_or("tfhd truncated")?;
+                    }
+                    if flags & 0x000010 != 0 {
+                        defaults.size = r.u32().ok_or("tfhd truncated")?;
+                    }
+                    if flags & 0x000020 != 0 {
+                        defaults.flags = r.u32().ok_or("tfhd truncated")?;
+                    }
+                    default_base_is_moof = flags & 0x020000 != 0;
+                    have_defaults = true;
+                }
+                b"tfdt" => {
+                    let mut r = Reader::new(body);
+                    let version = r.u8().ok_or("tfdt truncated")?;
+                    r.skip(3).ok_or("tfdt truncated")?;
+                    base_dts = Some(if version == 1 {
+                        r.u64().ok_or("tfdt truncated")?
+                    } else {
+                        r.u32().ok_or("tfdt truncated")? as u64
+                    });
+                }
+                b"trun" => truns.push(body),
+                _ => {}
+            }
+        }
+        if !have_defaults || track_id == 0 {
+            return Err("traf without tfhd".to_owned());
+        }
+        let mut dts = base_dts
+            .or_else(|| next_dts.get(&track_id).copied())
+            .unwrap_or(0);
+        let mut running: i64 = 0;
+
+        for body in truns {
+            let mut r = Reader::new(body);
+            let version = r.u8().ok_or("trun truncated")?;
+            let flags = r.u24().ok_or("trun truncated")?;
+            let count = r.u32().ok_or("trun truncated")?;
+            let mut data_offset: Option<i32> = None;
+            if flags & 0x000001 != 0 {
+                data_offset = Some(r.i32().ok_or("trun truncated")?);
+            }
+            let mut first_flags: Option<u32> = None;
+            if flags & 0x000004 != 0 {
+                first_flags = Some(r.u32().ok_or("trun truncated")?);
+            }
+            if let Some(off) = data_offset {
+                running = off as i64;
+            }
+            for i in 0..count {
+                let dur = if flags & 0x000100 != 0 {
+                    r.u32().ok_or("trun truncated")?
+                } else {
+                    defaults.duration
+                };
+                let size = if flags & 0x000200 != 0 {
+                    r.u32().ok_or("trun truncated")?
+                } else {
+                    defaults.size
+                };
+                let sample_flags = if flags & 0x000400 != 0 {
+                    r.u32().ok_or("trun truncated")?
+                } else if i == 0 {
+                    first_flags.unwrap_or(defaults.flags)
+                } else {
+                    defaults.flags
+                };
+                let cts = if flags & 0x000800 != 0 {
+                    if version == 1 {
+                        r.i32().ok_or("trun truncated")? as i64
+                    } else {
+                        r.u32().ok_or("trun truncated")? as i64
+                    }
+                } else {
+                    0
+                };
+                if size == 0 {
+                    return Err("trun sample with size 0".to_owned());
+                }
+                let offset = match (data_offset, base_data_offset) {
+                    (Some(_), Some(base)) if !default_base_is_moof => {
+                        DataOffset::Absolute(base + running as u64)
+                    }
+                    (Some(_), _) => DataOffset::MoofRel(running),
+                    (None, Some(base)) => DataOffset::Absolute(base + running as u64),
+                    (None, None) => DataOffset::Sequential,
+                };
+                let keyframe = sample_flags & 0x0001_0000 == 0;
+                out.push(PendingSample {
+                    track_id,
+                    dts,
+                    cts,
+                    dur,
+                    keyframe,
+                    size,
+                    offset,
+                });
+                dts += dur as u64;
+                running += size as i64;
+            }
+        }
+        next_dts.insert(track_id, dts);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_mdat(
+    payload: &[u8],
+    payload_abs: u64,
+    moof_start: u64,
+    pending: &mut Vec<PendingSample>,
+    init: &Init,
+    timestamp_offset: f64,
+    window: Option<(f64, f64)>,
+    out: &mut Vec<ParsedSample>,
+) -> Result<(), String> {
+    let mut sequential = 0u64;
+    for sample in pending.drain(..) {
+        let abs = match sample.offset {
+            DataOffset::MoofRel(rel) => {
+                let abs = moof_start as i64 + rel;
+                if abs < 0 {
+                    return Err("negative sample offset".to_owned());
+                }
+                abs as u64
+            }
+            DataOffset::Absolute(abs) => abs,
+            DataOffset::Sequential => {
+                let abs = payload_abs + sequential;
+                sequential += sample.size as u64;
+                abs
+            }
+        };
+        if abs < payload_abs {
+            return Err("sample data before mdat".to_owned());
+        }
+        let start = (abs - payload_abs) as usize;
+        let end = start
+            .checked_add(sample.size as usize)
+            .ok_or("sample size overflow")?;
+        let data = payload
+            .get(start..end)
+            .ok_or_else(|| "sample data outside mdat".to_owned())?
+            .to_vec();
+
+        let Some(track) = init.tracks.iter().find(|t| t.id == sample.track_id) else {
+            continue;
+        };
+        let ts = track.timescale.max(1) as f64;
+        // The init segment's edit list shifts presentation back by its
+        // `media_time` (B-frame delay), like Chrome's MP4 parser.
+        let edit = track.edit_start;
+        let mut dts = (sample.dts as i64 - edit) as f64 / ts + timestamp_offset;
+        let mut pts = (sample.dts as i64 + sample.cts - edit) as f64 / ts + timestamp_offset;
+        let dur = sample.dur as f64 / ts;
+        if let Some((start, end)) = window {
+            if pts + dur <= start || pts >= end {
+                continue;
+            }
+            if pts < start {
+                pts = start;
+                dts = dts.max(start);
+            }
+        }
+        out.push(ParsedSample {
+            track_id: sample.track_id,
+            dts,
+            pts,
+            dur,
+            keyframe: sample.keyframe,
+            data,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))).expect("fixture")
+    }
+
+    #[test]
+    fn fragmented_video_parses_in_any_slice_size() {
+        let bytes = fixture("tiny-frag-v.mp4");
+        let one = {
+            let mut parser = SegmentParser::new();
+            parser.append(&bytes).expect("one-shot append")
+        };
+        let mut whole = SegmentParser::new();
+        let mut sliced = Append::default();
+        for chunk in bytes.chunks(7) {
+            let part = whole.append(chunk).expect("sliced append");
+            sliced.samples.extend(part.samples);
+            if part.init.is_some() {
+                sliced.init = part.init;
+            }
+        }
+        assert_eq!(one.samples.len(), sliced.samples.len());
+        assert_eq!(one.samples, sliced.samples);
+        assert!(one.init.is_some());
+        let init = one.init.unwrap();
+        let track = init
+            .tracks
+            .iter()
+            .find(|t| t.kind == Kind::Video)
+            .expect("video track");
+        assert_eq!((track.width, track.height), (160, 90));
+        assert!(matches!(track.codec, Some(Codec::Avc { .. })));
+        assert!(!one.samples.is_empty());
+        assert!(one.samples.iter().any(|s| s.keyframe));
+        // 2 s at ~30 fps, within the fragment rounding.
+        assert!(one.samples.len() >= 50, "{} samples", one.samples.len());
+    }
+
+    #[test]
+    fn timestamp_offset_and_append_window_apply() {
+        let bytes = fixture("tiny-frag-v.mp4");
+        let base = {
+            let mut parser = SegmentParser::new();
+            parser.append(&bytes).expect("append")
+        };
+        let shifted = {
+            let mut parser = SegmentParser::new();
+            parser.timestamp_offset = 5.0;
+            parser.append(&bytes).expect("append")
+        };
+        let a = &base.samples[0];
+        let b = &shifted.samples[0];
+        assert!((b.pts - (a.pts + 5.0)).abs() < 1e-9);
+        assert!((b.dts - (a.dts + 5.0)).abs() < 1e-9);
+
+        let windowed = {
+            let mut parser = SegmentParser::new();
+            parser.timestamp_offset = 5.0;
+            parser.window = Some((5.2, 5.6));
+            parser.append(&bytes).expect("append")
+        };
+        assert!(!windowed.samples.is_empty());
+        for sample in &windowed.samples {
+            assert!(sample.pts >= 5.2 - 1e-9, "{}", sample.pts);
+            assert!(sample.pts < 5.6 + 1e-9, "{}", sample.pts);
+        }
+        assert!(windowed.samples.len() < base.samples.len());
+    }
+
+    #[test]
+    fn audio_fragments_parse() {
+        let bytes = fixture("tiny-frag-a.mp4");
+        let mut parser = SegmentParser::new();
+        let out = parser.append(&bytes).expect("append");
+        let init = out.init.expect("init");
+        assert!(init.tracks.iter().any(|t| t.kind == Kind::Audio));
+        assert!(out.samples.len() > 50, "{}", out.samples.len());
+        assert!(out.samples.iter().all(|s| !s.data.is_empty()));
+    }
+}

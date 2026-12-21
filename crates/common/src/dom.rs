@@ -25,8 +25,38 @@
 //!
 //! Producer: `lumen-html` ([`HtmlParser`]). Mutators: page (UI state), script
 //! (DOM APIs). Consumers: css, layout, page, script.
+//!
+//! **Form controls (phase 3).** Values, dirtiness, selection and scroll of
+//! touched controls live in a sparse side table ([`Document::control`],
+//! [`ControlState`]); checkedness, disabledness, validity etc. are
+//! [`ElementState`] flags. Semantics are the page engine's (see
+//! [`crate::forms`]).
+//!
+//! **Shadow DOM (site compat, 2026-12-09).** A shadow root is a
+//! [`NodeData::ShadowRoot`] node whose parent link is its host but which is
+//! **not** in the host's child list (the host maps to it in a sparse side
+//! table, [`Document::shadow_root`]). Consequences: [`Document::children`]
+//! and [`Document::descendants`] never enter a shadow tree (document-level
+//! queries, `textContent` and serialization stay light-DOM only), while
+//! [`Document::ancestors`], [`Document::is_connected`] and change recording
+//! cross the boundary (a node inside a connected host's shadow tree is
+//! connected, and its mutations are recorded). Rendering walks the *flat
+//! tree* instead: [`Document::flat_children`] (a host's children are its
+//! shadow root's children; a `<slot>` in a shadow tree yields its assigned
+//! nodes, or its own children as fallback) and [`Document::flat_parent`]
+//! (an assigned light child's parent is its slot, a shadow root's child's
+//! parent is the host; unassigned light children of hosts and fallback
+//! content of filled slots are not rendered: `None`). Slot assignment is
+//! "named" only (light child `slot` attribute = `<slot name>`; text and
+//! unnamed elements go to the first unnamed slot) and computed on demand
+//! from the tree, so there is no assignment state to keep in sync.
+//! [`Document::has_shadow_roots`] is false on pages without shadow DOM, and
+//! every flat-tree helper then equals its light-tree counterpart.
+
+use std::collections::HashMap;
 
 use crate::Url;
+use crate::forms::ControlState;
 
 /// Index of a node in its [`Document`] arena. Only meaningful for the
 /// document that created it.
@@ -67,19 +97,24 @@ pub struct Attribute {
 
 impl Attribute {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Attribute {
-        Attribute { name: name.into(), value: value.into() }
+        Attribute {
+            name: name.into(),
+            value: value.into(),
+        }
     }
 }
 
-/// Dynamic element state matched by the user-action and location
-/// pseudo-classes. One byte per element.
+/// Dynamic element state matched by the user-action, location and (phase 3)
+/// form pseudo-classes. Two bytes per element (fits the padding of
+/// [`ElementData`], so elements did not grow).
 ///
 /// Set by the page engine (pointer, keyboard, fragment navigation, visited
-/// lookup) and by script (`focus()`/`blur()`), read by the style engine.
-/// Change it only through [`Document::set_element_state`] or the designation
-/// methods ([`Document::set_hover`] …) so the change is recorded.
+/// lookup, form semantics — PLAN.md §9) and by script (`focus()`/`blur()`,
+/// a checkbox's `indeterminate` IDL attribute), read by the style engine and
+/// layout. Change it only through [`Document::set_element_state`] or the
+/// designation methods ([`Document::set_hover`] …) so the change is recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct ElementState(u8);
+pub struct ElementState(u32);
 
 impl ElementState {
     pub const NONE: ElementState = ElementState(0);
@@ -97,8 +132,52 @@ impl ElementState {
     pub const VISITED: ElementState = ElementState(1 << 5);
     /// `:target` — the element named by the URL fragment.
     pub const TARGET: ElementState = ElementState(1 << 6);
+    /// `:checked` — checkedness of a checkbox/radio, selectedness of an
+    /// `<option>` (phase 3; the page keeps it in sync with the DOM).
+    pub const CHECKED: ElementState = ElementState(1 << 7);
+    /// `:indeterminate` — checkbox with `indeterminate` set by script, radio
+    /// whose group has no checked button, `<progress>` without `value`.
+    pub const INDETERMINATE: ElementState = ElementState(1 << 8);
+    /// `:disabled` — a disableable element (`button input select textarea
+    /// optgroup option fieldset`) that is actually disabled (own attribute,
+    /// ancestor `<fieldset disabled>` outside its first `<legend>`, parent
+    /// `<optgroup disabled>`). `:enabled` = disableable and not `DISABLED`.
+    pub const DISABLED: ElementState = ElementState(1 << 9);
+    /// `:read-write` — a mutable text control (text-entry `<input>` or
+    /// `<textarea>` neither `readonly` nor disabled). `:read-only` = not set.
+    pub const READ_WRITE: ElementState = ElementState(1 << 10);
+    /// `:placeholder-shown` — a text control with a `placeholder` showing
+    /// it (empty value).
+    pub const PLACEHOLDER_SHOWN: ElementState = ElementState(1 << 11);
+    /// `:default` — the form's default button, a checkbox/radio with the
+    /// `checked` attribute, an `<option>` with `selected`.
+    pub const DEFAULT: ElementState = ElementState(1 << 12);
+    /// `:valid` — a candidate for constraint validation that satisfies its
+    /// constraints; a `<form>`/`<fieldset>` without invalid descendants.
+    pub const VALID: ElementState = ElementState(1 << 13);
+    /// `:invalid` — a candidate that fails a constraint; a `<form>`/
+    /// `<fieldset>` with an invalid listed element.
+    pub const INVALID: ElementState = ElementState(1 << 14);
+    /// A custom element that has been upgraded (`:defined` = this flag or a
+    /// name without `-`); set by script when the upgrade succeeds.
+    pub const DEFINED: ElementState = ElementState(1 << 15);
+    /// `:popover-open` — a `[popover]` element shown by `showPopover()` /
+    /// a `popovertarget` button; set by script.
+    pub const POPOVER_OPEN: ElementState = ElementState(1 << 16);
+    /// `:fullscreen` — the element made fullscreen by `requestFullscreen()`.
+    pub const FULLSCREEN: ElementState = ElementState(1 << 17);
+    /// `:modal` — a `<dialog>` opened with `showModal()` (in the top layer,
+    /// the rest of the document inert); set by script.
+    pub const MODAL: ElementState = ElementState(1 << 18);
+    /// `:autofill` — a text control filled by the browser's autofill (a
+    /// chosen autocomplete entry or saved credential) and not edited
+    /// since; set by the page engine.
+    pub const AUTOFILL: ElementState = ElementState(1 << 19);
 
-    pub const fn bits(self) -> u8 {
+    /// Number of flag bits (per-bit tables are this long).
+    pub const COUNT: usize = 20;
+
+    pub const fn bits(self) -> u32 {
         self.0
     }
 
@@ -152,7 +231,12 @@ pub struct ElementData {
 impl ElementData {
     /// An HTML-namespace element.
     pub fn new(name: impl Into<String>, attrs: Vec<Attribute>) -> ElementData {
-        ElementData { name: name.into(), namespace: Namespace::Html, attrs, state: ElementState::NONE }
+        ElementData {
+            name: name.into(),
+            namespace: Namespace::Html,
+            attrs,
+            state: ElementState::NONE,
+        }
     }
 
     /// True if this is the HTML element `name` (e.g. `is("a")`).
@@ -161,7 +245,10 @@ impl ElementData {
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.iter().find(|a| a.name == name).map(|a| a.value.as_str())
+        self.attrs
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.value.as_str())
     }
 
     pub fn has_attr(&self, name: &str) -> bool {
@@ -174,7 +261,10 @@ impl ElementData {
         let value = value.into();
         match self.attrs.iter_mut().find(|a| a.name == name) {
             Some(a) => a.value = value,
-            None => self.attrs.push(Attribute { name: name.to_owned(), value }),
+            None => self.attrs.push(Attribute {
+                name: name.to_owned(),
+                value,
+            }),
         }
     }
 
@@ -198,7 +288,9 @@ impl ElementData {
 pub enum NodeData {
     /// The document node (only at [`NodeId::ROOT`]).
     Document,
-    Doctype { name: String },
+    Doctype {
+        name: String,
+    },
     Element(ElementData),
     /// Character data, exactly as in the source after entity decoding
     /// (whitespace is **not** collapsed; that's layout's job).
@@ -206,6 +298,25 @@ pub enum NodeData {
     /// Comments. Parsers may drop them to save RAM (nothing can observe them).
     /// Recycled arena slots also hold an empty, detached comment.
     Comment(String),
+    /// A shadow root (created only by [`Document::attach_shadow`]); its
+    /// parent link is the host, but it is not one of the host's children.
+    ShadowRoot(ShadowRootData),
+}
+
+/// `ShadowRoot.mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShadowRootMode {
+    Open,
+    Closed,
+}
+
+/// Payload of a [`NodeData::ShadowRoot`] node (the `attachShadow` init).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShadowRootData {
+    pub mode: ShadowRootMode,
+    /// `delegatesFocus`: focusing the host focuses its first focusable
+    /// shadow descendant (script's job).
+    pub delegates_focus: bool,
 }
 
 /// A node with its tree links. Links are private: mutate the tree only via
@@ -218,6 +329,10 @@ pub struct Node {
     prev_sibling: Option<NodeId>,
     next_sibling: Option<NodeId>,
     pub data: NodeData,
+    /// The slot was [`Document::recycle`]d and waits for reuse. Linking it
+    /// into a tree again (a stale id) revives it, so `create_node` never
+    /// overwrites a node that is part of a tree.
+    recycled: bool,
 }
 
 impl Node {
@@ -229,6 +344,7 @@ impl Node {
             prev_sibling: None,
             next_sibling: None,
             data,
+            recycled: false,
         }
     }
 
@@ -289,21 +405,59 @@ pub enum QuirksMode {
 
 /// One recorded mutation (see [`Document::set_change_tracking`]). Entries are
 /// coarse on purpose: consumers re-derive what they need from the current
-/// tree (the log never holds removed subtrees or old values).
+/// tree (the log never holds removed subtrees, and old values only of
+/// `class`/`id`). Mutations of disconnected nodes (detached subtrees,
+/// fragments still being built) are not recorded except
+/// [`DomChange::Recycled`]; inserting such a subtree records one `Children`
+/// entry on the connected parent, which covers the whole subtree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomChange {
     /// Children of `parent` were inserted, removed or reordered (includes
     /// text merged by [`Document::append_text`] into a new node).
     Children { parent: NodeId },
-    /// Attribute `name` of `element` was set or removed.
-    Attribute { element: NodeId, name: Box<str> },
+    /// `node` (with its whole subtree) was just inserted into a connected
+    /// parent by [`Document::append_child`] or [`Document::insert_before`];
+    /// always recorded right after that parent's `Children` entry. Lets
+    /// consumers restyle/relayout only the inserted subtree instead of
+    /// every child of `parent`.
+    Inserted { node: NodeId },
+    /// Attribute `name` of `element` was set or removed. For `class` and
+    /// `id`, `old` is the value before this mutation (`None`: absent), so
+    /// the style engine can tell which class names changed; `None` for
+    /// every other attribute.
+    Attribute {
+        element: NodeId,
+        name: Box<str>,
+        old: Option<Box<str>>,
+    },
     /// The data of text node `node` changed.
     Text { node: NodeId },
     /// State flags of `element` toggled; `changed` holds the flipped flags.
-    State { element: NodeId, changed: ElementState },
+    State {
+        element: NodeId,
+        changed: ElementState,
+    },
     /// `node`'s slot was recycled: drop every side table entry keyed by it
     /// (styles, images, script wrappers). Recorded for each recycled node.
     Recycled { node: NodeId },
+}
+
+/// Before changing attribute `name` of `e`: for an HTML `<input>`'s `type`,
+/// whether its current type has value mode ([`Document::input_type_changed`]
+/// runs after the change).
+fn input_type_change(e: &ElementData, name: &str) -> Option<bool> {
+    (name == "type" && e.namespace == Namespace::Html && e.name == "input")
+        .then(|| crate::forms::InputType::parse(e.attr("type")).has_value_mode())
+}
+
+/// What [`DomChange::Attribute`] records as `old` for attribute `name` of
+/// `e` (before the mutation).
+fn tracked_old_value(tracking: bool, e: &ElementData, name: &str) -> Option<Box<str>> {
+    if tracking && matches!(name, "class" | "id") {
+        e.attr(name).map(Into::into)
+    } else {
+        None
+    }
 }
 
 /// Most entries a [`ChangeLog`] keeps before collapsing to
@@ -333,15 +487,35 @@ pub struct Document {
     /// The document's URL (final URL after redirects; script may change
     /// path/query/fragment via `history.pushState`).
     pub url: Url,
+    /// The creator's base URL for `about:blank`/`about:srcdoc` frame
+    /// documents: relative URLs resolve against it, not `about:`.
+    pub fallback_base: Option<Url>,
     pub quirks_mode: QuirksMode,
+    /// Web fonts registered for this document with
+    /// `TextSystem::register_web_font`; the page sets a fresh
+    /// `FontScope::new_unique()` when it creates the document. Computed
+    /// styles carry it to font descriptors.
+    pub font_scope: crate::text::FontScope,
+    /// The last user input that moved focus was a pointer press (not a
+    /// key): script focus then shows no `:focus-visible` ring.
+    pub pointer_focus: bool,
     /// `Some` while change tracking is on.
     changes: Option<ChangeLog>,
-    /// Recycled slots, reused by `create_node`.
+    /// Recycled slots, reused by `create_node` (only after
+    /// [`Self::release_recycled`], so the ids stay unique until consumers
+    /// have processed their [`DomChange::Recycled`] entries).
     free: Vec<NodeId>,
+    /// Recycled slots not yet reusable (see [`Self::release_recycled`]).
+    recycled: Vec<NodeId>,
     hovered: Option<NodeId>,
     active: Option<NodeId>,
     focused: Option<NodeId>,
     target: Option<NodeId>,
+    /// Sparse form-control state (phase 3); empty (no allocation) on pages
+    /// whose controls were never touched.
+    controls: HashMap<NodeId, ControlState>,
+    /// Host → its shadow root; empty (no allocation) without shadow DOM.
+    shadow_roots: HashMap<NodeId, NodeId>,
 }
 
 impl Document {
@@ -350,13 +524,19 @@ impl Document {
         Document {
             nodes: vec![Node::new(NodeData::Document)],
             url,
+            fallback_base: None,
             quirks_mode: QuirksMode::NoQuirks,
+            font_scope: crate::text::FontScope::NONE,
+            pointer_focus: false,
             changes: None,
             free: Vec::new(),
+            recycled: Vec::new(),
             hovered: None,
             active: None,
             focused: None,
             target: None,
+            controls: HashMap::new(),
+            shadow_roots: HashMap::new(),
         }
     }
 
@@ -427,6 +607,14 @@ impl Document {
         self.changes.as_ref().is_some_and(|log| !log.is_empty())
     }
 
+    /// The mutations recorded since the last [`Self::take_changes`], without
+    /// draining them (`None` while tracking is off). Lets the page bring
+    /// derived state (form-control flags, PLAN.md §9) up to date in the
+    /// middle of a script task, before the rendering update drains the log.
+    pub fn pending_changes(&self) -> Option<&ChangeLog> {
+        self.changes.as_ref()
+    }
+
     /// Drain the recorded mutations (empty when tracking is off). Tracking
     /// stays on.
     pub fn take_changes(&mut self) -> ChangeLog {
@@ -437,6 +625,20 @@ impl Document {
     }
 
     fn record(&mut self, change: DomChange) {
+        if self.changes.is_none() {
+            return;
+        }
+        let subject = match &change {
+            DomChange::Children { parent } => Some(*parent),
+            DomChange::Attribute { element, .. } | DomChange::State { element, .. } => {
+                Some(*element)
+            }
+            DomChange::Text { node } | DomChange::Inserted { node } => Some(*node),
+            DomChange::Recycled { .. } => None,
+        };
+        if subject.is_some_and(|id| !self.is_connected(id)) {
+            return;
+        }
         let Some(log) = &mut self.changes else { return };
         if log.overflowed {
             return;
@@ -451,11 +653,45 @@ impl Document {
 
     // --- tree mutation ---------------------------------------------------------
 
+    /// Clone `src_id`'s subtree from another document into this one (the
+    /// cross-document adoption/import primitive): a new detached subtree,
+    /// returned with the old→new id map in pre-order (parent first, then
+    /// children in order; wrappers are re-keyed with it by script).
+    pub fn clone_foreign(&mut self, src: &Document, src_id: NodeId) -> Vec<(NodeId, NodeId)> {
+        let mut map = Vec::new();
+        self.clone_foreign_node(src, src_id, &mut map);
+        map
+    }
+
+    fn clone_foreign_node(
+        &mut self,
+        src: &Document,
+        src_id: NodeId,
+        map: &mut Vec<(NodeId, NodeId)>,
+    ) -> NodeId {
+        let data = src.node(src_id).data.clone();
+        if matches!(data, NodeData::Document) {
+            return NodeId::ROOT;
+        }
+        let new = self.create_node(data);
+        map.push((src_id, new));
+        for child in src.children(src_id) {
+            let c = self.clone_foreign_node(src, child, map);
+            if c != NodeId::ROOT {
+                self.append_child(new, c);
+            }
+        }
+        new
+    }
+
     /// Create an unattached node (reusing a recycled slot when available).
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
-        if let Some(id) = self.free.pop() {
-            self.nodes[id.index()] = Node::new(data);
-            return id;
+        while let Some(id) = self.free.pop() {
+            // A revived slot (linked again through a stale id) is in use.
+            if self.nodes[id.index()].recycled {
+                self.nodes[id.index()] = Node::new(data);
+                return id;
+            }
         }
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node::new(data));
@@ -475,6 +711,8 @@ impl Document {
     /// Append `child` as last child of `parent`, detaching it first if needed.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
         assert_ne!(parent, child, "cannot append a node to itself");
+        self.revive(parent);
+        self.revive(child);
         self.detach(child);
         let last = self.nodes[parent.index()].last_child;
         {
@@ -489,13 +727,20 @@ impl Document {
         }
         self.nodes[parent.index()].last_child = Some(child);
         self.record(DomChange::Children { parent });
+        self.record(DomChange::Inserted { node: child });
     }
 
     /// Insert `child` into `parent` right before `reference` (which must be a
     /// child of `parent`), detaching `child` first if needed.
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: NodeId) {
-        assert_eq!(self.nodes[reference.index()].parent, Some(parent), "reference is not a child of parent");
+        assert_eq!(
+            self.nodes[reference.index()].parent,
+            Some(parent),
+            "reference is not a child of parent"
+        );
         assert_ne!(child, reference, "cannot insert a node before itself");
+        self.revive(parent);
+        self.revive(child);
         self.detach(child);
         let prev = self.nodes[reference.index()].prev_sibling;
         {
@@ -510,6 +755,7 @@ impl Document {
             None => self.nodes[parent.index()].first_child = Some(child),
         }
         self.record(DomChange::Children { parent });
+        self.record(DomChange::Inserted { node: child });
     }
 
     /// Unlink `node` from its parent (no-op if already detached). The node and
@@ -517,7 +763,10 @@ impl Document {
     /// inside the subtree are cleared first (with their ancestor flags), so
     /// connected ancestors never keep stale `:hover`/`:focus-within`.
     pub fn detach(&mut self, node: NodeId) {
-        if self.nodes[node.index()].parent.is_none() {
+        // A shadow root's parent link is its host, but it is no child of it.
+        if self.nodes[node.index()].parent.is_none()
+            || matches!(self.nodes[node.index()].data, NodeData::ShadowRoot(_))
+        {
             return;
         }
         let inside = |doc: &Document, d: Option<NodeId>| {
@@ -587,43 +836,160 @@ impl Document {
 
     /// Set or replace attribute `name` of element `id` (no-op for non-elements).
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: impl Into<String>) {
+        let tracking = self.changes.is_some();
+        let value = value.into();
         if let Some(e) = self.nodes[id.index()].as_element_mut() {
+            let old = tracked_old_value(tracking, e, name);
+            let was_value_mode = input_type_change(e, name);
             e.set_attr(name, value);
-            self.record(DomChange::Attribute { element: id, name: name.into() });
+            self.record(DomChange::Attribute {
+                element: id,
+                name: name.into(),
+                old,
+            });
+            if let Some(was) = was_value_mode {
+                self.input_type_changed(id, was);
+            }
+        }
+    }
+
+    /// HTML `type` attribute change steps: leaving value mode for a mode
+    /// that reflects the `value` attribute moves the current value into
+    /// the attribute (`input.value = '0'; input.type = 'radio'` keeps "0",
+    /// as Wikipedia's menus expect); entering value mode starts from the
+    /// attribute.
+    fn input_type_changed(&mut self, id: NodeId, was_value_mode: bool) {
+        let Some(e) = self.element(id) else { return };
+        let mode = crate::forms::InputType::parse(e.attr("type")).has_value_mode();
+        if was_value_mode == mode {
+            return;
+        }
+        let Some(state) = self.controls.get_mut(&id) else {
+            return;
+        };
+        let value = state.value.take();
+        state.dirty_value = false;
+        if was_value_mode && let Some(v) = value.filter(|v| !v.is_empty()) {
+            self.set_attribute(id, "value", v);
         }
     }
 
     /// Remove attribute `name` of element `id`; returns whether it existed.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> bool {
-        let Some(e) = self.nodes[id.index()].as_element_mut() else { return false };
+        let tracking = self.changes.is_some();
+        let Some(e) = self.nodes[id.index()].as_element_mut() else {
+            return false;
+        };
+        let old = tracked_old_value(tracking, e, name);
+        let was_value_mode = input_type_change(e, name);
         let before = e.attrs.len();
         e.attrs.retain(|a| a.name != name);
         let removed = e.attrs.len() != before;
         if removed {
-            self.record(DomChange::Attribute { element: id, name: name.into() });
+            self.record(DomChange::Attribute {
+                element: id,
+                name: name.into(),
+                old,
+            });
+            if let Some(was) = was_value_mode {
+                self.input_type_changed(id, was);
+            }
         }
         removed
     }
 
-    /// Put the detached subtree rooted at `id` on the free list so its slots
-    /// are reused by [`Self::create_node`]. The caller (script, once a node
+    /// Put the detached subtree rooted at `id` on the pending list so its
+    /// slots are reused by [`Self::create_node`] once
+    /// [`Self::release_recycled`] is called. Shadow trees of hosts inside the
+    /// subtree are recycled with it. The caller (script, once a node
     /// is detached and no wrapper references it) guarantees nothing else
     /// holds these ids; side tables learn about it via
     /// [`DomChange::Recycled`]. Panics if `id` is attached or the root.
     pub fn recycle(&mut self, id: NodeId) {
         assert_ne!(id, NodeId::ROOT, "cannot recycle the document node");
-        assert!(self.nodes[id.index()].parent.is_none(), "recycle: node is still attached");
-        let subtree: Vec<NodeId> = std::iter::once(id).chain(self.descendants(id)).collect();
+        assert!(
+            self.nodes[id.index()].parent.is_none(),
+            "recycle: node is still attached"
+        );
+        let mut subtree: Vec<NodeId> = Vec::new();
+        let mut trees = vec![id];
+        while let Some(tree) = trees.pop() {
+            let start = subtree.len();
+            subtree.push(tree);
+            subtree.extend(self.descendants(tree));
+            if !self.shadow_roots.is_empty() {
+                trees.extend(
+                    subtree[start..]
+                        .iter()
+                        .filter_map(|n| self.shadow_roots.remove(n)),
+                );
+            }
+        }
         for n in subtree {
-            for slot in [&mut self.hovered, &mut self.active, &mut self.focused, &mut self.target] {
+            for slot in [
+                &mut self.hovered,
+                &mut self.active,
+                &mut self.focused,
+                &mut self.target,
+            ] {
                 if *slot == Some(n) {
                     *slot = None;
                 }
             }
-            self.nodes[n.index()] = Node::new(NodeData::Comment(String::new()));
-            self.free.push(n);
+            self.controls.remove(&n);
+            self.nodes[n.index()] = Node {
+                recycled: true,
+                ..Node::new(NodeData::Comment(String::new()))
+            };
+            self.recycled.push(n);
             self.record(DomChange::Recycled { node: n });
         }
+    }
+
+    /// `id` is being linked into a tree: if it was recycled (a caller kept
+    /// a stale id), it is a live node again and its slot is not reused.
+    fn revive(&mut self, id: NodeId) {
+        self.nodes[id.index()].recycled = false;
+    }
+
+    /// Whether `id`'s slot was recycled and not reused or revived since.
+    pub fn is_recycled(&self, id: NodeId) -> bool {
+        self.nodes[id.index()].recycled
+    }
+
+    /// Make slots [`Self::recycle`]d since the last call reusable. A consumer
+    /// that processes the change log (the page) calls this once it has
+    /// handled every [`DomChange::Recycled`] entry: until then the ids are
+    /// not reused, so side tables keyed by node id never see a new node
+    /// under the id of a recycled one.
+    pub fn release_recycled(&mut self) {
+        self.free.append(&mut self.recycled);
+    }
+
+    // --- form-control state (phase 3, PLAN.md §9) ------------------------------
+
+    /// The form-control state of `id`, if any was created (see
+    /// [`crate::forms`]): `None` means "untouched — defaults from the DOM".
+    pub fn control(&self, id: NodeId) -> Option<&ControlState> {
+        self.controls.get(&id)
+    }
+
+    /// The form-control state of `id`, created empty on first use. **Not
+    /// recorded** in the change log: only the page engine (and the parser
+    /// sink for `parser_form`) mutates it and schedules its own relayout.
+    pub fn control_mut(&mut self, id: NodeId) -> &mut ControlState {
+        self.controls.entry(id).or_default()
+    }
+
+    /// Drop `id`'s form-control state (form reset, element no longer a
+    /// control). Recycled nodes lose it automatically.
+    pub fn remove_control(&mut self, id: NodeId) -> Option<ControlState> {
+        self.controls.remove(&id)
+    }
+
+    /// All nodes with form-control state, in no particular order.
+    pub fn controls(&self) -> impl Iterator<Item = (NodeId, &ControlState)> {
+        self.controls.iter().map(|(&id, state)| (id, state))
     }
 
     // --- element state -------------------------------------------------------
@@ -635,12 +1001,21 @@ impl Document {
 
     /// Set (`on`) or clear `flags` on element `id`; records only real changes.
     pub fn set_element_state(&mut self, id: NodeId, flags: ElementState, on: bool) {
-        let Some(e) = self.nodes[id.index()].as_element_mut() else { return };
-        let new = if on { e.state.union(flags) } else { e.state.difference(flags) };
+        let Some(e) = self.nodes[id.index()].as_element_mut() else {
+            return;
+        };
+        let new = if on {
+            e.state.union(flags)
+        } else {
+            e.state.difference(flags)
+        };
         let changed = e.state.symmetric_difference(new);
         if !changed.is_empty() {
             e.state = new;
-            self.record(DomChange::State { element: id, changed });
+            self.record(DomChange::State {
+                element: id,
+                changed,
+            });
         }
     }
 
@@ -703,15 +1078,28 @@ impl Document {
     /// The element a designation of `node` lands on (itself or, for text,
     /// its parent element).
     fn designatable(&self, node: NodeId) -> Option<NodeId> {
-        std::iter::once(node).chain(self.ancestors(node)).find(|&n| self.node(n).is_element())
+        std::iter::once(node)
+            .chain(self.ancestors(node))
+            .find(|&n| self.node(n).is_element())
     }
 
     /// Clear `self_flag` from `old` and `chain_flag` from `old`'s inclusive
     /// ancestors that are not inclusive ancestors of `new`, then set them for `new`.
-    fn move_designation(&mut self, old: Option<NodeId>, new: Option<NodeId>, self_flag: ElementState, chain_flag: ElementState) {
+    fn move_designation(
+        &mut self,
+        old: Option<NodeId>,
+        new: Option<NodeId>,
+        self_flag: ElementState,
+        chain_flag: ElementState,
+    ) {
         let chain = |doc: &Document, n: Option<NodeId>| -> Vec<NodeId> {
-            n.map(|n| std::iter::once(n).chain(doc.ancestors(n)).filter(|&a| doc.node(a).is_element()).collect())
-                .unwrap_or_default()
+            n.map(|n| {
+                std::iter::once(n)
+                    .chain(doc.ancestors(n))
+                    .filter(|&a| doc.node(a).is_element())
+                    .collect()
+            })
+            .unwrap_or_default()
         };
         let new_chain = chain(self, new);
         if let Some(o) = old
@@ -738,32 +1126,45 @@ impl Document {
 
     /// Direct children of `id`, in order.
     pub fn children(&self, id: NodeId) -> Children<'_> {
-        Children { doc: self, next: self.node(id).first_child }
+        Children {
+            doc: self,
+            next: self.node(id).first_child,
+        }
     }
 
     /// All descendants of `id` in tree (pre-)order, **excluding** `id`.
     pub fn descendants(&self, id: NodeId) -> Descendants<'_> {
-        Descendants { doc: self, root: id, next: self.node(id).first_child }
+        Descendants {
+            doc: self,
+            root: id,
+            next: self.node(id).first_child,
+        }
     }
 
     /// Ancestors of `id`, nearest first, **excluding** `id`.
     pub fn ancestors(&self, id: NodeId) -> Ancestors<'_> {
-        Ancestors { doc: self, next: self.node(id).parent }
+        Ancestors {
+            doc: self,
+            next: self.node(id).parent,
+        }
     }
 
     /// Descendant elements of the document with HTML local name `name`, in tree order.
     pub fn elements_by_tag<'a>(&'a self, name: &'a str) -> impl Iterator<Item = NodeId> + 'a {
-        self.descendants(NodeId::ROOT).filter(move |&id| self.element(id).is_some_and(|e| e.is(name)))
+        self.descendants(NodeId::ROOT)
+            .filter(move |&id| self.element(id).is_some_and(|e| e.is(name)))
     }
 
     /// The first connected element with `id` attribute `value`, in tree order.
     pub fn element_by_id(&self, value: &str) -> Option<NodeId> {
-        self.descendants(NodeId::ROOT).find(|&id| self.element(id).is_some_and(|e| e.id() == Some(value)))
+        self.descendants(NodeId::ROOT)
+            .find(|&id| self.element(id).is_some_and(|e| e.id() == Some(value)))
     }
 
     /// The root element (`<html>`), i.e. the first element child of the document.
     pub fn document_element(&self) -> Option<NodeId> {
-        self.children(NodeId::ROOT).find(|&id| self.node(id).is_element())
+        self.children(NodeId::ROOT)
+            .find(|&id| self.node(id).is_element())
     }
 
     /// The first `<head>` element.
@@ -794,29 +1195,327 @@ impl Document {
     /// when absent or empty.
     pub fn title(&self) -> Option<String> {
         let t = self.elements_by_tag("title").next()?;
-        let collapsed = self.text_content(t).split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = self
+            .text_content(t)
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         (!collapsed.is_empty()).then_some(collapsed)
     }
 
     /// Base URL for resolving relative URLs: the first `<base href>` resolved
-    /// against the document URL, else the document URL.
+    /// against the fallback base URL, else the fallback base URL (the
+    /// creator's for `about:` frame documents, otherwise the document URL).
     pub fn base_url(&self) -> Url {
+        let fallback = self.fallback_base.as_ref().unwrap_or(&self.url);
         self.elements_by_tag("base")
             .find_map(|id| self.element(id)?.attr("href"))
-            .and_then(|href| self.url.join(href.trim()).ok())
-            .unwrap_or_else(|| self.url.clone())
+            .and_then(|href| fallback.join(href.trim()).ok())
+            .unwrap_or_else(|| fallback.clone())
     }
 
     /// Resolve an attribute value such as `href`/`src` against [`Self::base_url`].
     pub fn resolve_url(&self, href: &str) -> Option<Url> {
         self.base_url().join(href.trim()).ok()
     }
+
+    // --- shadow DOM (site compat; see the module docs) --------------------------
+
+    /// Attach a new, empty shadow root to element `host` (`attachShadow`).
+    /// `None` if `host` is not an element or already has one (script checks
+    /// the valid-host-name rules first). Records `Children { parent: host }`:
+    /// the host's rendered (flat) children changed.
+    pub fn attach_shadow(&mut self, host: NodeId, data: ShadowRootData) -> Option<NodeId> {
+        if !self.node(host).is_element() || self.shadow_roots.contains_key(&host) {
+            return None;
+        }
+        let root = self.create_node(NodeData::ShadowRoot(data));
+        self.nodes[root.index()].parent = Some(host);
+        self.shadow_roots.insert(host, root);
+        self.record(DomChange::Children { parent: host });
+        Some(root)
+    }
+
+    /// Whether any element has a shadow root (else every flat-tree helper
+    /// equals its light-tree counterpart; consumers may skip flat logic).
+    pub fn has_shadow_roots(&self) -> bool {
+        !self.shadow_roots.is_empty()
+    }
+
+    /// The shadow root of `host` (open or closed).
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        if self.shadow_roots.is_empty() {
+            return None;
+        }
+        self.shadow_roots.get(&host).copied()
+    }
+
+    /// Every `(host, shadow root)` pair, in no particular order (includes
+    /// disconnected hosts; filter with [`Self::is_connected`]).
+    pub fn shadow_roots(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.shadow_roots.iter().map(|(&h, &r)| (h, r))
+    }
+
+    /// The payload of shadow root `id` (`None` for other nodes).
+    pub fn shadow_root_data(&self, id: NodeId) -> Option<&ShadowRootData> {
+        match &self.node(id).data {
+            NodeData::ShadowRoot(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    pub fn is_shadow_root(&self, id: NodeId) -> bool {
+        matches!(self.node(id).data, NodeData::ShadowRoot(_))
+    }
+
+    /// The host of shadow root `root` (`None` for other nodes).
+    pub fn shadow_host(&self, root: NodeId) -> Option<NodeId> {
+        self.is_shadow_root(root)
+            .then(|| self.node(root).parent)
+            .flatten()
+    }
+
+    /// The shadow root whose tree contains `id` (inclusive), if any.
+    pub fn containing_shadow_root(&self, id: NodeId) -> Option<NodeId> {
+        if self.shadow_roots.is_empty() {
+            return None;
+        }
+        std::iter::once(id)
+            .chain(self.ancestors(id))
+            .find(|&n| self.is_shadow_root(n))
+    }
+
+    /// The root of `id`'s tree (`getRootNode()`): its containing shadow
+    /// root, else the topmost inclusive ancestor ([`NodeId::ROOT`] for
+    /// connected light-DOM nodes).
+    pub fn root_node(&self, id: NodeId) -> NodeId {
+        let mut n = id;
+        loop {
+            if self.is_shadow_root(n) {
+                return n;
+            }
+            match self.node(n).parent {
+                Some(p) => n = p,
+                None => return n,
+            }
+        }
+    }
+
+    /// The slot name a slottable matches: an element's `slot` attribute
+    /// (or `""`), `""` for text; `None` for other nodes.
+    fn slottable_name(&self, id: NodeId) -> Option<&str> {
+        match &self.node(id).data {
+            NodeData::Element(e) => Some(e.attr("slot").unwrap_or("")),
+            NodeData::Text(_) => Some(""),
+            _ => None,
+        }
+    }
+
+    /// The host whose shadow tree contains `<slot>` element `slot`, and the
+    /// slot's name; `None` for anything else (light-DOM `<slot>`s are plain
+    /// elements).
+    fn slot_host(&self, slot: NodeId) -> Option<(NodeId, &str)> {
+        let e = self.element(slot).filter(|e| e.is("slot"))?;
+        let root = self.containing_shadow_root(slot)?;
+        Some((self.node(root).parent?, e.attr("name").unwrap_or("")))
+    }
+
+    /// The first `<slot>` named `name` (`""` = unnamed) in tree order in
+    /// shadow tree `root` (nested shadow trees are separate trees).
+    pub fn find_slot(&self, root: NodeId, name: &str) -> Option<NodeId> {
+        self.descendants(root).find(|&n| {
+            self.element(n)
+                .is_some_and(|e| e.is("slot") && e.attr("name").unwrap_or("") == name)
+        })
+    }
+
+    /// The slot a child of a shadow host is assigned to (`assignedSlot`,
+    /// mode not checked); `None` when unassigned or not a host's child.
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let root = self.shadow_root(self.node(node).parent?)?;
+        self.find_slot(root, self.slottable_name(node)?)
+    }
+
+    /// The nodes assigned to `slot` (`assignedNodes()`), in tree order;
+    /// empty unless `slot` is the first `<slot>` of its name in a shadow tree.
+    pub fn assigned_nodes(&self, slot: NodeId) -> AssignedNodes<'_> {
+        let empty = AssignedNodes {
+            doc: self,
+            children: None,
+            name: "",
+        };
+        if self.shadow_roots.is_empty() {
+            return empty;
+        }
+        let Some((host, name)) = self.slot_host(slot) else {
+            return empty;
+        };
+        let root = self.shadow_roots[&host];
+        if self.find_slot(root, name) != Some(slot) {
+            return empty;
+        }
+        AssignedNodes {
+            doc: self,
+            children: Some(self.children(host)),
+            name,
+        }
+    }
+
+    /// Children of `id` in the flat tree (what rendering walks): a host's
+    /// shadow root's children, a filled slot's assigned nodes, else the
+    /// DOM children (an empty slot's fallback content included).
+    pub fn flat_children(&self, id: NodeId) -> FlatChildren<'_> {
+        if !self.shadow_roots.is_empty() {
+            if let Some(&root) = self.shadow_roots.get(&id) {
+                return FlatChildren::Children(self.children(root));
+            }
+            let assigned = self.assigned_nodes(id);
+            if assigned.clone().next().is_some() {
+                return FlatChildren::Assigned(assigned);
+            }
+        }
+        FlatChildren::Children(self.children(id))
+    }
+
+    /// Parent of `id` in the flat tree: a shadow root's child → the host;
+    /// a host's child → its assigned slot (`None` if unassigned); a filled
+    /// slot's own children → `None`; a shadow root → `None`; else the parent.
+    pub fn flat_parent(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.node(id).parent?;
+        if self.shadow_roots.is_empty() {
+            return Some(parent);
+        }
+        if self.is_shadow_root(id) {
+            return None;
+        }
+        if self.is_shadow_root(parent) {
+            return self.node(parent).parent;
+        }
+        if self.shadow_roots.contains_key(&parent) {
+            return self.assigned_slot(id);
+        }
+        if self.assigned_nodes(parent).next().is_some() {
+            return None;
+        }
+        Some(parent)
+    }
+
+    /// Flat-tree descendants of `id` in pre-order, **excluding** `id`.
+    pub fn flat_descendants(&self, id: NodeId) -> FlatDescendants<'_> {
+        FlatDescendants {
+            doc: self,
+            stack: vec![self.flat_children(id)],
+        }
+    }
+
+    /// Descendants of `id` in shadow-including tree order (a host's shadow
+    /// root and its tree come right after the host, before its light
+    /// children), **excluding** `id`. Shadow roots themselves are yielded.
+    pub fn shadow_including_descendants(&self, id: NodeId) -> ShadowIncludingDescendants<'_> {
+        ShadowIncludingDescendants {
+            doc: self,
+            stack: vec![self.descendants(id)],
+            pending: self.shadow_root(id),
+        }
+    }
 }
 
 /// Iterator returned by [`Document::children`].
+#[derive(Clone)]
 pub struct Children<'a> {
     doc: &'a Document,
     next: Option<NodeId>,
+}
+
+/// Iterator returned by [`Document::shadow_including_descendants`].
+pub struct ShadowIncludingDescendants<'a> {
+    doc: &'a Document,
+    stack: Vec<Descendants<'a>>,
+    /// A shadow root to yield (and descend into) before continuing.
+    pending: Option<NodeId>,
+}
+
+impl Iterator for ShadowIncludingDescendants<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<NodeId> {
+        if let Some(root) = self.pending.take() {
+            self.stack.push(self.doc.descendants(root));
+            return Some(root);
+        }
+        loop {
+            match self.stack.last_mut()?.next() {
+                Some(n) => {
+                    self.pending = self.doc.shadow_root(n);
+                    return Some(n);
+                }
+                None => {
+                    self.stack.pop();
+                }
+            }
+        }
+    }
+}
+
+/// Iterator returned by [`Document::assigned_nodes`].
+#[derive(Clone)]
+pub struct AssignedNodes<'a> {
+    doc: &'a Document,
+    /// The host's children; `None` = nothing assigned.
+    children: Option<Children<'a>>,
+    name: &'a str,
+}
+
+impl Iterator for AssignedNodes<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<NodeId> {
+        let (doc, name) = (self.doc, self.name);
+        self.children
+            .as_mut()?
+            .find(|&c| doc.slottable_name(c) == Some(name))
+    }
+}
+
+/// Iterator returned by [`Document::flat_children`].
+#[derive(Clone)]
+pub enum FlatChildren<'a> {
+    /// DOM children (of the node itself, or of a host's shadow root).
+    Children(Children<'a>),
+    /// A filled slot's assigned nodes.
+    Assigned(AssignedNodes<'a>),
+}
+
+impl Iterator for FlatChildren<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<NodeId> {
+        match self {
+            FlatChildren::Children(c) => c.next(),
+            FlatChildren::Assigned(a) => a.next(),
+        }
+    }
+}
+
+/// Iterator returned by [`Document::flat_descendants`].
+pub struct FlatDescendants<'a> {
+    doc: &'a Document,
+    stack: Vec<FlatChildren<'a>>,
+}
+
+impl Iterator for FlatDescendants<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<NodeId> {
+        loop {
+            let top = self.stack.last_mut()?;
+            match top.next() {
+                Some(n) => {
+                    self.stack.push(self.doc.flat_children(n));
+                    return Some(n);
+                }
+                None => {
+                    self.stack.pop();
+                }
+            }
+        }
+    }
 }
 
 impl Iterator for Children<'_> {
@@ -889,15 +1588,22 @@ pub trait HtmlParser: Send + Sync {
     /// as markup (JavaScript disabled). Scripts never run during parsing
     /// (PLAN.md §8: scripts run after the parse, in document order).
     /// Never fails: malformed input yields a best-effort tree per the HTML spec.
-    fn parse(&self, bytes: &[u8], charset_hint: Option<&str>, url: &Url, scripting: bool) -> Document;
+    fn parse(
+        &self,
+        bytes: &[u8],
+        charset_hint: Option<&str>,
+        url: &Url,
+        scripting: bool,
+    ) -> Document;
 
     /// HTML fragment parsing algorithm (`innerHTML`, `insertAdjacentHTML`,
     /// `document.write` approximation) with `context` as the context element
     /// and scripting enabled. Creates the nodes **unattached** in `doc`
-    /// (change tracking records nothing until the caller inserts them) and
-    /// returns the fragment's top-level nodes in order. `<script>` elements
-    /// created this way are marked by the caller as already started (they
-    /// never execute, per spec).
+    /// (change tracking records nothing for them until the caller inserts
+    /// them, apart from `Recycled` for helper slots) and returns the
+    /// fragment's top-level nodes in order. `<script>` elements created this
+    /// way are marked by the caller as already started (they never execute,
+    /// per spec).
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId>;
 
     /// HTML fragment serialization (`innerHTML`/`outerHTML` getters): the
@@ -947,14 +1653,33 @@ mod tests {
         assert_eq!(
             log.changes,
             [
-                DomChange::Attribute { element: a, name: "class".into() },
+                DomChange::Attribute {
+                    element: a,
+                    name: "class".into(),
+                    old: None,
+                },
                 DomChange::Text { node: t },
                 DomChange::Children { parent: body },
                 DomChange::Children { parent: body },
+                DomChange::Inserted { node: c },
             ]
         );
         assert!(!d.has_changes());
         assert_eq!(d.element_by_id("b"), Some(b));
+        // Old values: `class` and `id` only.
+        d.set_attribute(a, "class", "y");
+        d.remove_attribute(a, "id");
+        d.set_attribute(a, "title", "t");
+        let olds: Vec<_> = d
+            .take_changes()
+            .changes
+            .into_iter()
+            .map(|c| match c {
+                DomChange::Attribute { old, .. } => old,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(olds, [Some("x".into()), Some("a".into()), None]);
         for _ in 0..=MAX_TRACKED_CHANGES {
             d.set_attribute(b, "x", "y");
         }
@@ -974,13 +1699,23 @@ mod tests {
         d.take_changes();
         d.set_hover(Some(c));
         assert!(!d.element_state(a).contains(ElementState::HOVER));
-        assert!(d.element_state(body).contains(ElementState::HOVER), "shared ancestor keeps it");
+        assert!(
+            d.element_state(body).contains(ElementState::HOVER),
+            "shared ancestor keeps it"
+        );
         let log = d.take_changes();
-        assert!(!log.changes.iter().any(|ch| matches!(ch, DomChange::State { element, .. } if *element == body)));
+        assert!(
+            !log.changes
+                .iter()
+                .any(|ch| matches!(ch, DomChange::State { element, .. } if *element == body))
+        );
 
         d.set_focus(Some(b));
         d.set_element_state(b, ElementState::FOCUS_VISIBLE, true);
-        assert!(d.element_state(b).contains(ElementState::FOCUS | ElementState::FOCUS_WITHIN));
+        assert!(
+            d.element_state(b)
+                .contains(ElementState::FOCUS | ElementState::FOCUS_WITHIN)
+        );
         assert!(d.element_state(a).contains(ElementState::FOCUS_WITHIN));
         assert!(!d.element_state(a).contains(ElementState::FOCUS));
         d.set_focus(None);
@@ -995,17 +1730,194 @@ mod tests {
         d.set_hover(Some(b));
         let len = d.len();
         d.detach(a);
-        assert_eq!(d.hovered(), None, "detaching the hovered subtree clears hover");
+        assert_eq!(
+            d.hovered(),
+            None,
+            "detaching the hovered subtree clears hover"
+        );
         assert!(!d.element_state(body).contains(ElementState::HOVER));
         d.take_changes();
         d.recycle(a);
         let log = d.take_changes();
         assert_eq!(
             log.changes,
-            [DomChange::Recycled { node: a }, DomChange::Recycled { node: b }, DomChange::Recycled { node: t }]
+            [
+                DomChange::Recycled { node: a },
+                DomChange::Recycled { node: b },
+                DomChange::Recycled { node: t }
+            ]
         );
+        // The ids stay unique until the log's consumer releases them.
+        assert_eq!(d.len(), len, "recycled slots wait for the consumer");
+        d.release_recycled();
         let fresh: Vec<NodeId> = (0..4).map(|_| d.create_text("x")).collect();
-        assert_eq!(d.len(), len + 1, "three recycled slots reused before growing");
+        assert_eq!(
+            d.len(),
+            len + 1,
+            "three recycled slots reused before growing"
+        );
         assert!(fresh.contains(&a) && fresh.contains(&b) && fresh.contains(&t));
+    }
+
+    #[test]
+    fn recycled_ids_stay_unique_until_released() {
+        let (mut d, [_, a, ..]) = doc();
+        d.detach(a);
+        d.recycle(a);
+        // A consumer that has the `Recycled { node: a }` entry still needs
+        // `a` to name the recycled node: creation must not reuse it yet.
+        let fresh = d.create_text("x");
+        assert_ne!(fresh, a, "id reused before the change log was drained");
+        d.release_recycled();
+        let fresh: Vec<_> = (0..4).map(|_| d.create_text("y")).collect();
+        assert!(fresh.contains(&a), "released slot reused");
+    }
+
+    /// `input.value = '0'; input.type = 'radio'`: the value moves into the
+    /// `value` attribute (value mode → default/on); back to a text type it
+    /// starts from that attribute.
+    #[test]
+    fn input_type_change_moves_the_value_into_the_attribute() {
+        let mut d = Document::new(crate::Url::parse("https://example.com/").unwrap());
+        let i = d.create_element("input", vec![]);
+        d.control_mut(i).value = Some("0".into());
+        d.control_mut(i).dirty_value = true;
+        d.set_attribute(i, "type", "radio");
+        assert_eq!(d.element(i).unwrap().attr("value"), Some("0"));
+        assert_eq!(d.control(i).unwrap().value, None);
+        d.set_attribute(i, "type", "text");
+        assert_eq!(d.control(i).unwrap().value, None, "reads the attribute");
+        assert!(!d.control(i).unwrap().dirty_value);
+        // An empty value leaves the attribute alone.
+        let j = d.create_element("input", vec![]);
+        d.control_mut(j).value = Some(String::new());
+        d.set_attribute(j, "type", "checkbox");
+        assert_eq!(d.element(j).unwrap().attr("value"), None);
+    }
+
+    /// A stale id (a recycled node linked into the tree again) revives the
+    /// slot: creating nodes later must not overwrite it, or its tree
+    /// neighbours would point at an unrelated node (CNN: `<body>` vanished
+    /// from `querySelectorAll('*')`).
+    #[test]
+    fn relinked_recycled_slots_are_not_reused() {
+        let (mut d, [body, a, ..]) = doc();
+        d.detach(a);
+        d.recycle(a);
+        d.release_recycled();
+        assert!(d.is_recycled(a));
+        d.append_child(body, a);
+        assert!(!d.is_recycled(a));
+        let fresh: Vec<_> = (0..4).map(|_| d.create_text("z")).collect();
+        assert!(!fresh.contains(&a));
+        assert_eq!(d.children(body).last(), Some(a));
+        assert_eq!(d.node(a).parent(), Some(body));
+    }
+
+    #[test]
+    fn control_state_is_sparse_and_dies_with_its_node() {
+        let (mut d, [body, a, ..]) = doc();
+        assert!(d.control(a).is_none() && d.controls().next().is_none());
+        d.control_mut(a).dirty_value = true;
+        assert!(d.control(a).is_some_and(|c| c.dirty_value));
+        d.detach(a);
+        assert!(d.control(a).is_some(), "detached controls keep their state");
+        d.recycle(a);
+        assert!(d.control(a).is_none(), "recycling drops it");
+        assert!(d.control(body).is_none());
+        assert_eq!(
+            std::mem::size_of::<ElementData>(),
+            56,
+            "form flags fit the padding"
+        );
+    }
+
+    #[test]
+    fn shadow_trees_are_outside_the_light_tree_but_in_the_flat_tree() {
+        let (mut d, [body, a, b, c, _t]) = doc();
+        assert!(!d.has_shadow_roots());
+        assert_eq!(d.flat_children(a).collect::<Vec<_>>(), [b]);
+        d.set_change_tracking(true);
+        let open = ShadowRootData {
+            mode: ShadowRootMode::Open,
+            delegates_focus: false,
+        };
+        // Host `a` with light children: `b` (unnamed) and `n` (slot=x).
+        let n = d.create_element("i", vec![Attribute::new("slot", "x")]);
+        d.append_child(a, n);
+        let root = d.attach_shadow(a, open).unwrap();
+        assert!(
+            d.attach_shadow(a, open).is_none(),
+            "one shadow root per host"
+        );
+        assert!(d.attach_shadow(_t, open).is_none());
+        assert!(
+            d.take_changes()
+                .changes
+                .contains(&DomChange::Children { parent: a })
+        );
+        // Shadow tree: <em><slot name=x></slot></em><slot>fallback</slot>
+        let em = d.create_element("em", vec![]);
+        let sx = d.create_element("slot", vec![Attribute::new("name", "x")]);
+        let sd = d.create_element("slot", vec![]);
+        d.append_child(root, em);
+        d.append_child(em, sx);
+        d.append_child(root, sd);
+        let fallback = d.append_text(sd, "fallback");
+        assert!(
+            d.has_changes(),
+            "mutations inside a connected shadow tree are recorded"
+        );
+        assert!(d.is_connected(sx));
+        assert_eq!(d.shadow_root(a), Some(root));
+        assert_eq!(d.shadow_host(root), Some(a));
+        assert_eq!(d.root_node(sx), root);
+        assert_eq!(d.root_node(b), NodeId::ROOT);
+        assert_eq!(d.containing_shadow_root(em), Some(root));
+        assert_eq!(d.containing_shadow_root(b), None);
+        // Light-tree traversal never enters the shadow tree.
+        assert_eq!(d.children(a).collect::<Vec<_>>(), [b, n]);
+        assert!(!d.descendants(body).any(|x| x == em));
+        // Flat tree.
+        assert_eq!(d.flat_children(a).collect::<Vec<_>>(), [em, sd]);
+        assert_eq!(d.flat_children(sx).collect::<Vec<_>>(), [n]);
+        assert_eq!(d.flat_children(sd).collect::<Vec<_>>(), [b]);
+        assert_eq!(d.flat_parent(em), Some(a));
+        assert_eq!(d.flat_parent(n), Some(sx));
+        assert_eq!(d.flat_parent(b), Some(sd));
+        assert_eq!(
+            d.flat_parent(fallback),
+            None,
+            "filled slot: fallback hidden"
+        );
+        assert_eq!(d.flat_parent(root), None);
+        assert_eq!(d.assigned_slot(n), Some(sx));
+        assert_eq!(
+            d.flat_descendants(body).collect::<Vec<_>>(),
+            [a, em, sx, n, sd, b, d.children(b).next().unwrap(), c]
+        );
+        let bt = d.children(b).next().unwrap();
+        assert_eq!(
+            d.shadow_including_descendants(body).collect::<Vec<_>>(),
+            [a, root, em, sx, sd, fallback, b, bt, n, c]
+        );
+        // Unassigned: renaming the light child's slot drops it.
+        d.set_attribute(n, "slot", "nope");
+        assert_eq!(d.flat_parent(n), None);
+        assert_eq!(d.flat_children(sx).count(), 0);
+        // Moving `b` out leaves the default slot empty: fallback shows.
+        d.append_child(body, b);
+        assert_eq!(d.flat_children(sd).collect::<Vec<_>>(), [fallback]);
+        assert_eq!(d.flat_parent(fallback), Some(sd));
+        // A shadow root cannot be detached; recycling the host frees it.
+        d.detach(root);
+        assert_eq!(d.shadow_root(a), Some(root));
+        d.detach(a);
+        d.recycle(a);
+        assert!(!d.has_shadow_roots());
+        let changes = d.take_changes().changes;
+        for x in [root, em, sx, sd, fallback] {
+            assert!(changes.contains(&DomChange::Recycled { node: x }));
+        }
     }
 }

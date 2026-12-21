@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>webm</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; }
+  video { display: block; width: 480px; height: 270px; background: #000; margin: 8px 0; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<h1>WebM (VP9 + Opus)</h1>
+<p id="caps"></p>
+<div class="row">
+  <div>
+    <h2>progressive</h2>
+    <video id="p" src="out/webm-vp9-opus.webm"
+           controls muted autoplay playsinline></video>
+  </div>
+  <div>
+    <h2>MediaSource</h2>
+    <video id="m" controls muted autoplay playsinline></video>
+  </div>
+</div>
+<pre id="log"></pre>
+<script>
+'use strict';
+const logEl = document.getElementById('log');
+const log = [];
+function logLine(line) {
+  log.push(line);
+  if (log.length > 400) log.shift();
+  logEl.textContent = log.join('\n');
+  console.log(line);
+  document.title = line;
+}
+const P = document.getElementById('p');
+const M = document.getElementById('m');
+for (const [name, V] of [['p', P], ['m', M]]) {
+  for (const type of ['loadstart', 'durationchange', 'loadedmetadata', 'loadeddata',
+    'canplay', 'playing', 'timeupdate', 'seeking', 'seeked', 'waiting', 'ended', 'error', 'resize']) {
+    V.addEventListener(type, () => logLine(name + ':' + type + ' t=' + V.currentTime.toFixed(2) +
+      ' rs=' + V.readyState + (type === 'error' && V.error ? ' err=' + V.error.code : '')));
+  }
+}
+
+const caps = [
+  'video/webm; codecs="vp9"',
+  'video/webm; codecs="vp8"',
+  'audio/webm; codecs="opus"',
+  'audio/webm; codecs="vorbis"',
+  'video/webm',
+];
+document.getElementById('caps').textContent = caps.map(t =>
+  t + ' -> canPlayType=' + JSON.stringify(P.canPlayType(t)) +
+  ' isTypeSupported=' + MediaSource.isTypeSupported(t)).join('\n');
+
+window.testState = { p: P, m: M, log };
+
+// MSE: fetch the same file, split it at the first Cluster element, and
+// append the initialization segment and media segments separately.
+async function buffer(sb) {
+  return new Promise((resolve, reject) => {
+    sb.addEventListener('updateend', resolve, { once: true });
+    sb.addEventListener('error', () => reject(new Error('append error')), { once: true });
+  });
+}
+async function append(sb, bytes) {
+  sb.appendBuffer(bytes);
+  await buffer(sb);
+}
+function firstClusterOffset(bytes) {
+  const id = [0x1f, 0x43, 0xb6, 0x75];
+  outer: for (let i = 0; i + 4 <= bytes.length; i++) {
+    for (let j = 0; j < 4; j++) if (bytes[i + j] !== id[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
+async function runMse() {
+  if (!MediaSource.isTypeSupported('video/webm; codecs="vp9"')) {
+    logLine('mse: unsupported');
+    return;
+  }
+  const response = await fetch(P.currentSrc || P.src);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const split = firstClusterOffset(bytes);
+  logLine('mse: ' + bytes.byteLength + ' bytes, cluster at ' + split);
+  if (split <= 0) throw new Error('no cluster');
+  const init = bytes.subarray(0, split);
+  const media = bytes.subarray(split);
+  const ms = new MediaSource();
+  ms.addEventListener('sourceopen', async () => {
+    try {
+      const videoSb = ms.addSourceBuffer('video/webm; codecs="vp9"');
+      let audioSb = null;
+      if (MediaSource.isTypeSupported('audio/webm; codecs="opus"')) {
+        audioSb = ms.addSourceBuffer('audio/webm; codecs="opus"');
+      }
+      logLine('mse: sourcebuffers ' + ms.sourceBuffers.length);
+      await append(videoSb, init);
+      if (audioSb) await append(audioSb, init);
+      for (let offset = 0; offset < media.length; offset += 8192) {
+        const slice = media.subarray(offset, Math.min(media.length, offset + 8192));
+        await append(videoSb, slice);
+        if (audioSb) await append(audioSb, slice);
+      }
+      let end = 0;
+      const buffered = videoSb.buffered;
+      for (let i = 0; i < buffered.length; i++) end = Math.max(end, buffered.end(i));
+      ms.duration = end;
+      ms.endOfStream();
+      logLine('mse: appended ' + media.length + ' media bytes, duration ' + end.toFixed(2));
+    } catch (e) {
+      logLine('mse failed: ' + e.name + ': ' + e.message);
+    }
+  });
+  M.src = URL.createObjectURL(ms);
+}
+runMse().catch(e => logLine('mse failed: ' + e.name + ': ' + e.message));
+</script>
+</body>
+</html>

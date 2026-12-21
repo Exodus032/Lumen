@@ -9,8 +9,14 @@ area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, 
 input[type="hidden" i] { display: none !important; }
 dialog:not([open]) { display: none; }
 [popover]:not(:popover-open) { display: none; }
+/* Scripting on: <noscript> holds raw text and is not rendered. */
+@media (scripting: enabled) {
+  noscript { display: none !important; }
+}
 audio:not([controls]) { display: none; }
 select option, select optgroup { display: none; }
+/* Shadow DOM: slots only pass their assigned nodes through. */
+slot { display: contents; }
 
 /* Flow content */
 html, address, blockquote, body, center, dialog, div, figure, figcaption, footer, form, header, hr, legend,
@@ -19,6 +25,7 @@ dl, dt, dd, ol, ul, menu, dir, fieldset, details, summary, optgroup, frameset, f
   display: block;
 }
 
+:root { color: CanvasText; }
 body { margin: 8px; }
 blockquote, figure, listing, p, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em; }
 blockquote, figure { margin-left: 40px; margin-right: 40px; }
@@ -27,7 +34,22 @@ listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; }
 center { text-align: -webkit-center; }
 dialog {
   position: absolute; left: 0; right: 0; margin: auto; border: solid; padding: 1em;
+  width: fit-content; height: fit-content;
   background-color: Canvas; color: CanvasText;
+}
+/* Open dialogs and popovers are painted in the top layer (above every
+   stacking context); Chrome centers them with inset 0 + auto margins. */
+dialog:modal {
+  position: fixed; inset-block: 0; overflow: auto;
+  max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em);
+}
+::backdrop { position: fixed; inset: 0; }
+dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
+:fullscreen::backdrop { background: black; }
+[popover] {
+  position: fixed; inset: 0; margin: auto; width: fit-content; height: fit-content;
+  border: solid; padding: 0.25em; overflow: auto;
+  color: CanvasText; background-color: Canvas;
 }
 
 /* Headings */
@@ -51,9 +73,11 @@ ol { list-style-type: decimal; }
 :is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: square; }
 details > summary:first-of-type { display: list-item; list-style: disclosure-closed inside; }
 details[open] > summary:first-of-type { list-style-type: disclosure-open; }
+/* A closed <details> shows only its summary. */
+details:not([open]) > :not(summary:first-of-type) { display: none !important; }
 
 /* Tables */
-table { display: table; box-sizing: border-box; text-indent: 0; }
+table { display: table; box-sizing: border-box; text-indent: 0; border-collapse: separate; border-spacing: 2px; }
 caption { display: table-caption; text-align: center; }
 colgroup { display: table-column-group; }
 col { display: table-column; }
@@ -82,9 +106,22 @@ nobr { white-space: nowrap; }
 rt { font-size: 50%; }
 
 /* Links */
-:link { color: #0000EE; }
-:visited { color: #551A8B; }
+:link { color: LinkText; }
+:visited { color: VisitedText; }
+:link:active, :visited:active { color: ActiveText; }
 :link, :visited { text-decoration: underline; cursor: pointer; }
+
+/* Bidirectional text (`direction` comes from the `dir` hint) */
+address, blockquote, center, div, figure, figcaption, footer, form, header, hr, legend, listing, main, p,
+plaintext, pre, search, summary, xmp, article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section, table,
+caption, colgroup, col, thead, tbody, tfoot, tr, td, th, dir, dd, dl, dt, menu, ol, ul, li, bdi, output,
+[dir=ltr i], [dir=rtl i], [dir=auto i] { unicode-bidi: isolate; }
+bdo, bdo[dir] { unicode-bidi: isolate-override; }
+textarea[dir=auto i], pre[dir=auto i] { unicode-bidi: plaintext; }
+
+/* Quotes */
+q::before { content: open-quote; }
+q::after { content: close-quote; }
 
 /* Rules and embedded content */
 hr {
@@ -92,25 +129,103 @@ hr {
   margin-top: 0.5em; margin-bottom: 0.5em; margin-left: auto; margin-right: auto; overflow: hidden;
 }
 iframe { border: 2px inset; }
+video { object-fit: contain; }
 fieldset {
   margin-left: 2px; margin-right: 2px; border: groove 2px ThreeDFace;
   padding: 0.35em 0.75em 0.625em;
 }
 legend { padding-left: 2px; padding-right: 2px; }
 
-/* Form controls */
+/* Form controls (PLAN.md §9.2 "Rendering"): light controls use Field/FieldText with #767676
+   borders, dark ones #3B3B3B/#FFFFFF (the system colors follow the used color scheme).
+   Borders and paddings are Chrome's (computed values and layout match); while author styles
+   leave border and background alone (`native_frame`), paint draws Chrome's native look over
+   the reserved border: a 1 px ring with 2 px corners. */
 input, select, textarea, button {
   display: inline-block; font-family: sans-serif; font-size: 13.333px; font-weight: normal; font-style: normal;
   letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0;
-  text-align: start; color: FieldText;
+  text-align: start; color: FieldText; appearance: auto;
 }
-input, textarea { border: 2px inset #767676; padding: 1px 2px; background-color: Field; cursor: text; }
-textarea { white-space: pre-wrap; }
-select { border: 1px solid #767676; padding: 1px 0; background-color: Field; }
+input {
+  border: 2px inset light-dark(#767676, #858585); padding: 1px 2px;
+  background-color: Field; cursor: text;
+}
+textarea {
+  border: 1px solid light-dark(#767676, #858585); padding: 2px;
+  background-color: Field; cursor: text; white-space: pre-wrap; font-family: monospace;
+}
+select {
+  border: 1px solid light-dark(#767676, #858585); padding: 0;
+  background-color: Field; cursor: default; box-sizing: border-box;
+}
 button, input[type="button" i], input[type="submit" i], input[type="reset" i] {
-  border: 2px outset ButtonBorder; padding: 1px 6px; background-color: ButtonFace; color: ButtonText;
-  text-align: center; cursor: default;
+  border: 2px outset ButtonBorder; padding: 1px 6px;
+  background-color: ButtonFace; color: ButtonText; text-align: center; cursor: default;
+  box-sizing: border-box;
 }
+/* Chrome's `:-internal-autofill-selected` look for browser-filled fields. */
+input:autofill, textarea:autofill, select:autofill {
+  background-image: none !important;
+  background-color: light-dark(#E8F0FE, rgba(70, 90, 126, 0.4)) !important;
+  color: FieldText !important;
+}
+/* File inputs have no frame of their own: layout draws the "Choose File" button inside. */
+input[type="file" i] {
+  border: none; padding: 0; background-color: transparent; color: inherit; text-align: start;
+  cursor: default;
+}
+input[type="image" i] { border: none; padding: 0; background-color: transparent; cursor: default; }
+/* Date/time inputs: Chrome's monospace segmented editor (layout builds the fields and the
+   picker indicator). The indicator's UA background marks Chrome's native icon: author rules
+   replacing `background-image` hide it, as in Chrome. */
+input:is([type="date" i], [type="datetime-local" i], [type="month" i], [type="week" i], [type="time" i]) {
+  font-family: monospace; padding: 0 0 0 1px; cursor: default;
+}
+input::-webkit-calendar-picker-indicator { background-image: url("about:lumen-picker-indicator"); }
+/* Color inputs: Chrome's 50×27 swatch button. */
+input[type="color" i] {
+  width: 50px; height: 27px; border: 1px solid light-dark(#767676, #858585); padding: 1px 2px;
+  box-sizing: border-box; background-color: ButtonFace; cursor: default;
+}
+/* Checkbox/radio/range: no CSS frame, paint draws the native parts (appearance: auto). */
 input[type="checkbox" i], input[type="radio" i] {
-  margin: 3px 3px 3px 4px; padding: 0; border: none; width: 13px; height: 13px; cursor: default;
+  margin: 3px 3px 3px 4px; padding: 0; border: none; background-color: transparent;
+  width: 13px; height: 13px; cursor: default;
+}
+input[type="radio" i] { margin: 3px 3px 0 5px; }
+input[type="range" i] {
+  margin: 2px; padding: 0; border: none; background-color: transparent; cursor: default;
+}
+/* Focus: a 2 px accent ring around the border box (layout unchanged). Checkboxes, radios and
+   ranges get theirs from paint. */
+input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible {
+  outline: 2px solid light-dark(#0075FF, #99C8FF); outline-offset: 0;
+}
+input:is([type="checkbox" i], [type="radio" i], [type="range" i]):focus-visible { outline: none; }
+input:disabled, textarea:disabled, select:disabled, button:disabled, optgroup:disabled, option:disabled {
+  color: GrayText;
+}
+input:disabled, textarea:disabled, select:disabled, button:disabled {
+  border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(133, 133, 133, 0.3)); cursor: default;
+}
+input:disabled, textarea:disabled, select:disabled { background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(59, 59, 59, 0.3)); }
+input::placeholder, textarea::placeholder { color: light-dark(#757575, #A9A9A9); }
+/* Option rows: hidden in drop-down selects, block rows in list boxes. */
+select:is([multiple], [size]):not([size="0"], [size="1"]) :is(option, optgroup),
+select[multiple]:is([size="0"], [size="1"]) :is(option, optgroup) { display: block; }
+select :is(option, optgroup) { white-space: nowrap; }
+select optgroup { font-weight: bold; }
+select optgroup option { padding-left: 20px; font-weight: normal; }
+option { padding: 0 2px 1px; min-height: 1.2em; }
+/* Fullscreen (the top layer's only member): the element covers the viewport. */
+:fullscreen, :-webkit-full-screen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: auto !important;
+  height: auto !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  z-index: 2147483647 !important;
+  background-color: black !important;
 }

@@ -4,22 +4,27 @@
 //! These are test aids, not production code; they are kept tiny on purpose.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::dom::{Attribute, Document, ElementData, NodeId, VisitedLinks};
-use crate::image::{DecodedImage, ImageDecoder};
+use crate::image::{DecodedImage, ImageDecoder, ImageRef};
+use crate::media::{
+    CanPlay, ControlsState, MediaPlayer, MediaService, PlayerSource, VideoSurface, VideoSurfaceRef,
+};
 use crate::msg::{EngineEvent, EventSink, TabId};
 use crate::net::{Fetcher, Request, Response};
 use crate::style::{ComputedStyle, Direction, Display, FontWeight, StyleMap};
 use crate::text::{
-    BreakOpportunity, FontDescriptor, FontKey, FontMetrics, GlyphFormat, GlyphImage, GlyphKey, ShapedGlyph,
-    ShapedText, TextSystem,
+    BreakOpportunity, FontDescriptor, FontKey, FontMetrics, GlyphFormat, GlyphImage, GlyphKey,
+    ShapedGlyph, ShapedText, TextSystem,
 };
 use crate::{Error, Result, Url};
 
 /// Monospace fake: every `char` advances `0.5 × size`, ascent `0.8 × size`,
-/// descent `0.2 × size`. Glyph id = low 16 bits of the code point, font
+/// descent `0.2 × size`, line gap `0.2 × size` (so `line-height: normal`
+/// is `1.2 × size`). Glyph id = low 16 bits of the code point, font
 /// `FontKey(0)`. Break opportunities after every run of ASCII whitespace and
 /// mandatory after `'\n'`. `Direction::Rtl` only reverses the glyph order
 /// (visual order). Rasterizes every non-space glyph as a solid
@@ -39,21 +44,30 @@ impl TextSystem for FixedWidthText {
         FontMetrics {
             ascent: 0.8 * s,
             descent: 0.2 * s,
-            line_gap: 0.0,
+            line_gap: 0.2 * s,
             x_height: 0.5 * s,
+            cap_height: 0.7 * s,
             underline_offset: 0.1 * s,
             underline_thickness: (s / 16.0).max(1.0),
         }
     }
 
-    fn shape_with_direction(&self, text: &str, font: &FontDescriptor, direction: Direction) -> ShapedText {
+    fn shape_with_direction(
+        &self,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+    ) -> ShapedText {
         let adv = Self::advance(font.size);
         let mut glyphs = Vec::with_capacity(text.len());
         let mut breaks = Vec::new();
         let mut prev_ws = false;
         for (i, ch) in text.char_indices() {
             if prev_ws && !ch.is_ascii_whitespace() {
-                breaks.push(BreakOpportunity { offset: i, mandatory: false });
+                breaks.push(BreakOpportunity {
+                    offset: i,
+                    mandatory: false,
+                });
             }
             glyphs.push(ShapedGlyph {
                 font: FontKey(0),
@@ -64,7 +78,10 @@ impl TextSystem for FixedWidthText {
                 y_offset: 0.0,
             });
             if ch == '\n' {
-                breaks.push(BreakOpportunity { offset: i + 1, mandatory: true });
+                breaks.push(BreakOpportunity {
+                    offset: i + 1,
+                    mandatory: true,
+                });
                 prev_ws = false;
             } else {
                 prev_ws = ch.is_ascii_whitespace();
@@ -74,7 +91,12 @@ impl TextSystem for FixedWidthText {
         if direction == Direction::Rtl {
             glyphs.reverse();
         }
-        ShapedText { width: adv * glyphs.len() as f32, glyphs, metrics: self.font_metrics(font), breaks }
+        ShapedText {
+            width: adv * glyphs.len() as f32,
+            glyphs,
+            metrics: self.font_metrics(font),
+            breaks,
+        }
     }
 
     fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>> {
@@ -97,11 +119,14 @@ impl TextSystem for FixedWidthText {
 }
 
 /// Fetcher serving canned responses keyed by the full URL string; unknown
-/// URLs → `Error::Network("not found")`. Records every request URL.
+/// URLs → `Error::Network("not found")`. Records every request (method,
+/// headers and body included, for form-submission tests).
 #[derive(Debug, Default)]
 pub struct MapFetcher {
     responses: HashMap<String, Response>,
-    log: Mutex<Vec<Url>>,
+    log: Mutex<Vec<Request>>,
+    /// `blob:` URLs registered by the script under test.
+    blobs: Mutex<HashMap<String, (String, Vec<u8>)>>,
 }
 
 impl MapFetcher {
@@ -133,17 +158,53 @@ impl MapFetcher {
 
     /// URLs requested so far, in order.
     pub fn requests(&self) -> Vec<Url> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.url.clone())
+            .collect()
+    }
+
+    /// Full requests so far, in order.
+    pub fn request_log(&self) -> Vec<Request> {
         self.log.lock().unwrap().clone()
     }
 }
 
 impl Fetcher for MapFetcher {
     fn fetch(&self, request: &Request) -> Result<Response> {
-        self.log.lock().unwrap().push(request.url.clone());
+        self.log.lock().unwrap().push(request.clone());
+        if request.url.scheme() == "blob" {
+            let blobs = self.blobs.lock().unwrap();
+            let (content_type, body) = blobs
+                .get(request.url.as_str())
+                .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))?;
+            return Ok(Response {
+                url: request.url.clone(),
+                status: 200,
+                headers: vec![
+                    ("Content-Type".to_owned(), content_type.clone()),
+                    ("Content-Length".to_owned(), body.len().to_string()),
+                ],
+                body: body.clone(),
+            });
+        }
         self.responses
             .get(request.url.as_str())
             .cloned()
             .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))
+    }
+
+    fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
+        self.blobs
+            .lock()
+            .unwrap()
+            .insert(url.as_str().to_owned(), (content_type.to_owned(), bytes));
+    }
+
+    fn revoke_blob(&self, url: &Url) {
+        self.blobs.lock().unwrap().remove(url.as_str());
     }
 }
 
@@ -153,6 +214,97 @@ pub struct NoVisitedLinks;
 
 impl VisitedLinks for NoVisitedLinks {
     fn is_visited(&self, _url: &Url) -> bool {
+        false
+    }
+}
+
+/// Canvas service without bitmaps: every surface creation fails (script
+/// sees a 0×0 canvas). Tests that need real pixels use `lumen-paint`'s
+/// `PaintCanvas`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoCanvas;
+
+impl crate::canvas::CanvasService for NoCanvas {
+    fn create(&self, _width: u32, _height: u32, _alpha: bool) -> Option<u32> {
+        None
+    }
+
+    fn reset(&self, _handle: u32, _width: u32, _height: u32, _alpha: bool) {}
+
+    fn release(&self, _handle: u32) {}
+
+    fn copy(&self, _handle: u32) -> Option<u32> {
+        None
+    }
+
+    fn bitmap_from_pixels(
+        &self,
+        _width: u32,
+        _height: u32,
+        _pixels: Vec<u8>,
+        _premultiplied: bool,
+    ) -> Option<u32> {
+        None
+    }
+
+    fn dispatch(
+        &self,
+        _handle: u32,
+        _ops: &[u8],
+        _strings: &[String],
+        _text: &dyn TextSystem,
+        _image: &mut dyn FnMut(u32) -> Option<crate::canvas::CanvasImage>,
+    ) -> bool {
+        false
+    }
+
+    fn snapshot(&self, _handle: u32) -> Option<crate::canvas::CanvasImage> {
+        None
+    }
+
+    fn image_data(&self, _handle: u32) -> Option<crate::canvas::CanvasImage> {
+        None
+    }
+
+    fn put_image_data(
+        &self,
+        _handle: u32,
+        _x: i32,
+        _y: i32,
+        _width: u32,
+        _height: u32,
+        _pixels: &[u8],
+    ) {
+    }
+
+    fn png(&self, _handle: u32) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn revision(&self, _handle: u32) -> u64 {
+        0
+    }
+
+    fn size(&self, _handle: u32) -> Option<(u32, u32)> {
+        None
+    }
+
+    fn byte_size(&self, _handle: u32) -> usize {
+        0
+    }
+
+    fn measure_text(
+        &self,
+        _font: &str,
+        _text: &str,
+        _direction: u8,
+        _align: u8,
+        _text_system: &dyn TextSystem,
+    ) -> [f32; 8] {
+        [0.0; 8]
+    }
+
+    fn hit_test(&self, _path: &[u8], _spec: &crate::canvas::HitTest) -> bool {
         false
     }
 }
@@ -181,7 +333,7 @@ impl ImageDecoder for SolidImageDecoder {
             return Err(Error::Decode("empty image".to_owned()));
         }
         let pixels = [128u8, 128, 128, 255].repeat((self.width * self.height) as usize);
-        Ok(DecodedImage { width: self.width, height: self.height, pixels })
+        Ok(DecodedImage::raster(self.width, self.height, pixels))
     }
 }
 
@@ -205,7 +357,10 @@ pub struct DocBuilder {
 impl DocBuilder {
     pub fn new(url: &str) -> DocBuilder {
         let doc = Document::new(Url::parse(url).expect("DocBuilder: invalid URL"));
-        DocBuilder { stack: vec![doc.root()], doc }
+        DocBuilder {
+            stack: vec![doc.root()],
+            doc,
+        }
     }
 
     /// Open an HTML element as a child of the current one and descend into it.
@@ -241,17 +396,87 @@ impl DocBuilder {
     }
 }
 
+/// [`MediaService`] that supports nothing: `canPlayType` → `""`, MSE
+/// `isTypeSupported` → `false`, `create_player` → `Error::Decode`. Used by
+/// tests (and hosts) without media support.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoMedia;
+
+impl MediaService for NoMedia {
+    fn can_play_type(&self, _mime: &str) -> CanPlay {
+        CanPlay::No
+    }
+
+    fn is_type_supported(&self, _mime: &str) -> bool {
+        false
+    }
+
+    fn create_player(&self, _source: PlayerSource, _video: bool) -> Result<Box<dyn MediaPlayer>> {
+        Err(Error::Decode("media unsupported".to_owned()))
+    }
+}
+
+/// A [`VideoSurface`] that always shows the same frame (or the poster) and
+/// controls state: layout, paint and shell tests use it instead of decoding.
+#[derive(Debug, Default)]
+pub struct StillSurface {
+    pub frame: Option<ImageRef>,
+    pub size: Option<(u32, u32)>,
+    pub serial: AtomicU64,
+    pub state: ControlsState,
+}
+
+impl StillSurface {
+    /// A surface showing `frame` at `size` with default (paused) controls.
+    pub fn new(frame: Option<ImageRef>, size: Option<(u32, u32)>) -> StillSurface {
+        StillSurface {
+            frame,
+            size,
+            ..StillSurface::default()
+        }
+    }
+
+    /// Wrap in the shared reference layout and paint consume.
+    pub fn shared(self) -> VideoSurfaceRef {
+        VideoSurfaceRef(Arc::new(self))
+    }
+}
+
+impl VideoSurface for StillSurface {
+    fn current_frame(&self) -> Option<ImageRef> {
+        self.frame.clone()
+    }
+
+    fn serial(&self) -> u64 {
+        self.serial.load(Ordering::Relaxed)
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        self.size
+    }
+
+    fn controls(&self) -> ControlsState {
+        self.state
+    }
+}
+
 /// A crude "UA stylesheet" for tests that need a `StyleMap` without the css
 /// package: inherits per [`ComputedStyle::inherit_from`], sets `display` from
 /// the tag (`head/script/style/title/meta/link` → none, common block tags →
 /// block, `li` → list-item, `b/strong` → bold, else inline), then lets `tweak`
 /// adjust each element's style.
-pub fn simple_styles(doc: &Document, mut tweak: impl FnMut(NodeId, &ElementData, &mut ComputedStyle)) -> StyleMap {
+pub fn simple_styles(
+    doc: &Document,
+    mut tweak: impl FnMut(NodeId, &ElementData, &mut ComputedStyle),
+) -> StyleMap {
     let mut map = StyleMap::new(doc.len());
     for id in doc.descendants(doc.root()) {
         let Some(el) = doc.element(id) else { continue };
         let parent_style = doc.ancestors(id).find_map(|a| map.get(a).cloned());
-        if parent_style.as_ref().is_some_and(|p| p.display == Display::None) {
+        if parent_style
+            .as_ref()
+            .is_some_and(|p| p.display == Display::None)
+        {
             continue;
         }
         let mut s = match &parent_style {
@@ -260,13 +485,16 @@ pub fn simple_styles(doc: &Document, mut tweak: impl FnMut(NodeId, &ElementData,
         };
         s.display = match el.name.as_str() {
             "head" | "script" | "style" | "title" | "meta" | "link" | "template" => Display::None,
-            "html" | "body" | "div" | "p" | "section" | "article" | "header" | "footer" | "nav" | "main"
-            | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "pre" | "blockquote" | "form"
-            | "hr" | "figure" | "aside" => Display::Block,
+            "html" | "body" | "div" | "p" | "section" | "article" | "header" | "footer" | "nav"
+            | "main" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "pre"
+            | "blockquote" | "form" | "hr" | "figure" | "aside" => Display::Block,
             "li" => Display::ListItem,
             _ => Display::Inline,
         };
-        if matches!(el.name.as_str(), "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th") {
+        if matches!(
+            el.name.as_str(),
+            "b" | "strong" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th"
+        ) {
             s.font_weight = FontWeight::BOLD;
         }
         tweak(id, el, &mut s);
@@ -297,11 +525,17 @@ mod tests {
             .close()
             .finish();
         assert_eq!(doc.title().as_deref(), Some("Hi there"));
-        assert_eq!(doc.resolve_url("c.html").unwrap().as_str(), "https://example.com/b/c.html");
+        assert_eq!(
+            doc.resolve_url("c.html").unwrap().as_str(),
+            "https://example.com/b/c.html"
+        );
         let body = doc.body().unwrap();
         assert_eq!(doc.children(body).count(), 1, "adjacent text merges");
         assert_eq!(doc.text_content(body), "xy");
-        let names: Vec<_> = doc.descendants(doc.root()).filter_map(|id| doc.element(id).map(|e| e.name.clone())).collect();
+        let names: Vec<_> = doc
+            .descendants(doc.root())
+            .filter_map(|id| doc.element(id).map(|e| e.name.clone()))
+            .collect();
         assert_eq!(names, ["html", "head", "title", "base", "body"]);
     }
 
@@ -330,7 +564,16 @@ mod tests {
         assert_eq!(shaped.width, 8.0 * 8.0);
         assert_eq!(
             shaped.breaks,
-            [BreakOpportunity { offset: 3, mandatory: false }, BreakOpportunity { offset: 6, mandatory: true }]
+            [
+                BreakOpportunity {
+                    offset: 3,
+                    mandatory: false
+                },
+                BreakOpportunity {
+                    offset: 6,
+                    mandatory: true
+                }
+            ]
         );
         assert_eq!(shaped.width_of(0..2), 16.0);
     }

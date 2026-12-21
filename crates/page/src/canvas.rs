@@ -1,0 +1,232 @@
+//! A document's canvas surfaces: the element→handle map, the painting
+//! snapshot (a canvas is a replaced element showing the latest bitmap), and
+//! the bridge to the process-wide [`CanvasService`](lumen_common::canvas::CanvasService).
+//!
+//! Script records a context's drawing into the service directly; the page
+//! only notices a changed surface through [`CanvasService::revision`] during
+//! the rendering update, snapshots it into [`DocState::images`] (so layout
+//! and paint treat it exactly like an `<img>`) and marks the frame dirty.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use lumen_common::canvas::CanvasImage;
+use lumen_common::dom::NodeId;
+use lumen_common::image::DecodedImage;
+use lumen_common::layout::FragmentKind;
+
+use crate::images;
+use crate::state::DocState;
+
+/// One canvas element's surface. `revision` is the service revision the last
+/// snapshot was taken at (`u64::MAX` = snapshot pending).
+pub(crate) struct CanvasEntry {
+    pub handle: u32,
+    pub alpha: bool,
+    pub revision: u64,
+}
+
+impl DocState {
+    /// The canvas element's surface, created at its bitmap size on first use.
+    pub(crate) fn canvas_element(
+        &mut self,
+        element: NodeId,
+        width: u32,
+        height: u32,
+        alpha: bool,
+    ) -> Option<u32> {
+        if let Some(entry) = self.canvases.get(&element) {
+            if entry.alpha == alpha {
+                return Some(entry.handle);
+            }
+            // A `drawImage`/`createPattern` use created the default
+            // (opaque-capable) surface before `getContext({alpha: false})`;
+            // the context's option wins and replaces the bitmap.
+            let old = entry.handle;
+            self.services.canvas.release(old);
+            let handle = self.services.canvas.create(width, height, alpha)?;
+            self.canvases.insert(
+                element,
+                CanvasEntry {
+                    handle,
+                    alpha,
+                    revision: u64::MAX,
+                },
+            );
+            self.paint_dirty = true;
+            return Some(handle);
+        }
+        let handle = self.services.canvas.create(width, height, alpha)?;
+        self.canvases.insert(
+            element,
+            CanvasEntry {
+                handle,
+                alpha,
+                revision: u64::MAX,
+            },
+        );
+        self.paint_dirty = true;
+        Some(handle)
+    }
+
+    /// Width/height attributes changed: reset (clear) the bitmap and return
+    /// the new handle (`None` for an empty/over-budget bitmap).
+    pub(crate) fn canvas_reset(&mut self, element: NodeId, width: u32, height: u32) -> Option<u32> {
+        let alpha = self.canvases.get(&element).is_none_or(|e| e.alpha);
+        if let Some(entry) = self.canvases.remove(&element) {
+            self.services.canvas.release(entry.handle);
+        }
+        match self.services.canvas.create(width, height, alpha) {
+            Some(handle) => {
+                self.canvases.insert(
+                    element,
+                    CanvasEntry {
+                        handle,
+                        alpha,
+                        revision: u64::MAX,
+                    },
+                );
+                self.paint_dirty = true;
+                Some(handle)
+            }
+            None => {
+                self.images.remove(&element);
+                self.clear_canvas_fragments(element);
+                self.paint_dirty = true;
+                None
+            }
+        }
+    }
+
+    /// Refresh the painting snapshots of every canvas whose surface changed
+    /// since the last rendering update.
+    pub(crate) fn sync_canvases(&mut self) {
+        if self.canvases.is_empty() {
+            return;
+        }
+        let mut changed: Vec<NodeId> = Vec::new();
+        for (&node, entry) in &mut self.canvases {
+            let revision = self.services.canvas.revision(entry.handle);
+            if revision != entry.revision {
+                entry.revision = revision;
+                changed.push(node);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let mut dirty = false;
+        for node in changed {
+            let handle = self.canvases.get(&node).map(|e| e.handle);
+            let shown = handle.is_some()
+                && self.doc.is_connected(node)
+                && self
+                    .styles
+                    .get(node)
+                    .is_some_and(|style| style.is_displayed());
+            let image = shown
+                .then(|| {
+                    handle
+                        .and_then(|h| self.services.canvas.snapshot(h))
+                        .map(|img| {
+                            Arc::new(DecodedImage::raster(img.width, img.height, img.pixels))
+                        })
+                })
+                .flatten();
+            match image {
+                Some(image) => {
+                    self.images.insert(node, Arc::clone(&image));
+                    self.update_canvas_fragments(node, Some(&image));
+                    dirty = true;
+                }
+                None => {
+                    if self.images.remove(&node).is_some() {
+                        self.clear_canvas_fragments(node);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        if dirty {
+            self.paint_dirty = true;
+            self.patch_roots = None;
+        }
+    }
+
+    /// Replace the image of the canvas's fragments in the current layout
+    /// tree (a canvas animating does not relayout the page).
+    fn update_canvas_fragments(&mut self, node: NodeId, image: Option<&Arc<DecodedImage>>) {
+        for fragment in &mut self.layout.fragments {
+            if fragment.node == Some(node)
+                && let FragmentKind::Image(_) = fragment.kind
+            {
+                match image {
+                    Some(image) => fragment.kind = FragmentKind::Image(Arc::clone(image)),
+                    None => fragment.kind = FragmentKind::Box,
+                }
+            }
+        }
+    }
+
+    fn clear_canvas_fragments(&mut self, node: NodeId) {
+        for fragment in &mut self.layout.fragments {
+            if fragment.node == Some(node) && matches!(fragment.kind, FragmentKind::Image(_)) {
+                fragment.kind = FragmentKind::Box;
+            }
+        }
+    }
+
+    /// Pixels of an `<img>`/`<video>` element for `drawImage`, patterns and
+    /// `createImageBitmap` (premultiplied RGBA8). Falls back to recently
+    /// preloaded pixels of a detached `new Image()`.
+    pub(crate) fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+        let el = self.doc.element(element)?;
+        if !images::is_image_element(el) {
+            return None;
+        }
+        let detached = self.detached_images_image(element);
+        let image = match self.images.get(&element).cloned().or(detached) {
+            Some(image) => image,
+            None => {
+                let url = images::element_source(
+                    &self.doc,
+                    element,
+                    &self.media,
+                    self.services.style.as_ref(),
+                )?;
+                self.preloaded
+                    .iter()
+                    .rev()
+                    .find(|(u, _)| *u == url)
+                    .map(|(_, image)| image.clone())?
+            }
+        };
+        let (width, height) = (image.width, image.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let pixels = match &image.vector {
+            Some(vector) => vector.render(width, height)?,
+            None => match image.animation.as_ref() {
+                Some(animation) => (*animation.frame_pixels_at(std::time::Instant::now())).clone(),
+                None => image.pixels.clone(),
+            },
+        };
+        Some(CanvasImage {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// Bytes held by this document's canvas bitmaps.
+    pub(crate) fn canvas_bytes(&self) -> u64 {
+        self.canvases
+            .values()
+            .map(|entry| self.services.canvas.byte_size(entry.handle) as u64)
+            .sum()
+    }
+}
+
+/// Re-export so `state.rs` can name the map type succinctly.
+pub(crate) type CanvasMap = HashMap<NodeId, CanvasEntry>;

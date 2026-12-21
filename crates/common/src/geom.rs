@@ -28,7 +28,10 @@ pub struct Size {
 }
 
 impl Size {
-    pub const ZERO: Size = Size { width: 0.0, height: 0.0 };
+    pub const ZERO: Size = Size {
+        width: 0.0,
+        height: 0.0,
+    };
 
     pub const fn new(width: f32, height: f32) -> Size {
         Size { width, height }
@@ -49,10 +52,20 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub const ZERO: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+    pub const ZERO: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
 
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Rect {
-        Rect { x, y, width, height }
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     pub fn from_origin_size(origin: Point, size: Size) -> Rect {
@@ -133,6 +146,134 @@ impl Rect {
     }
 }
 
+/// An axis-aligned affine map with non-negative scales:
+/// `(x, y) ↦ (x · scale_x + offset_x, y · scale_y + offset_y)`. The resolved
+/// form of a CSS `transform` (translations and scales only, see
+/// [`crate::style::Transform`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisTransform {
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+impl AxisTransform {
+    pub const IDENTITY: AxisTransform = AxisTransform {
+        scale_x: 1.0,
+        scale_y: 1.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+    };
+
+    pub fn is_identity(&self) -> bool {
+        *self == AxisTransform::IDENTITY
+    }
+
+    pub fn apply(&self, p: Point) -> Point {
+        Point::new(
+            p.x * self.scale_x + self.offset_x,
+            p.y * self.scale_y + self.offset_y,
+        )
+    }
+
+    /// The image of `r` (scales are non-negative, so it stays a rect).
+    pub fn apply_rect(&self, r: &Rect) -> Rect {
+        let o = self.apply(r.origin());
+        Rect::new(o.x, o.y, r.width * self.scale_x, r.height * self.scale_y)
+    }
+
+    /// The point mapping to `p`; `None` when a scale is zero (the
+    /// transformed box is flat and covers nothing).
+    pub fn invert(&self, p: Point) -> Option<Point> {
+        (self.scale_x != 0.0 && self.scale_y != 0.0).then(|| {
+            Point::new(
+                (p.x - self.offset_x) / self.scale_x,
+                (p.y - self.offset_y) / self.scale_y,
+            )
+        })
+    }
+
+    /// `outer` applied after `self`: `p ↦ outer(self(p))`.
+    pub fn then_outer(&self, outer: &AxisTransform) -> AxisTransform {
+        AxisTransform {
+            scale_x: self.scale_x * outer.scale_x,
+            scale_y: self.scale_y * outer.scale_y,
+            offset_x: self.offset_x * outer.scale_x + outer.offset_x,
+            offset_y: self.offset_y * outer.scale_y + outer.offset_y,
+        }
+    }
+}
+
+/// A 2D affine map `(x, y) ↦ (a·x + c·y + e, b·x + d·y + f)` with the
+/// coefficients in CSS `matrix(a, b, c, d, e, f)` order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine(pub [f32; 6]);
+
+impl Affine {
+    pub const IDENTITY: Affine = Affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    pub fn translate(x: f32, y: f32) -> Affine {
+        Affine([1.0, 0.0, 0.0, 1.0, x, y])
+    }
+
+    pub fn of_axis(t: &AxisTransform) -> Affine {
+        Affine([t.scale_x, 0.0, 0.0, t.scale_y, t.offset_x, t.offset_y])
+    }
+
+    pub fn apply(&self, p: Point) -> Point {
+        let [a, b, c, d, e, f] = self.0;
+        Point::new(a * p.x + c * p.y + e, b * p.x + d * p.y + f)
+    }
+
+    /// `self` after `inner`: `p ↦ self(inner(p))`.
+    pub fn after(&self, inner: &Affine) -> Affine {
+        let [a, b, c, d, e, f] = self.0;
+        let [a2, b2, c2, d2, e2, f2] = inner.0;
+        Affine([
+            a * a2 + c * b2,
+            b * a2 + d * b2,
+            a * c2 + c * d2,
+            b * c2 + d * d2,
+            a * e2 + c * f2 + e,
+            b * e2 + d * f2 + f,
+        ])
+    }
+
+    /// The inverse map; `None` when singular.
+    pub fn invert(&self) -> Option<Affine> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if det.abs() < 1e-12 || !det.is_finite() {
+            return None;
+        }
+        let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
+        Some(Affine([
+            ia,
+            ib,
+            ic,
+            id,
+            -(ia * e + ic * f),
+            -(ib * e + id * f),
+        ]))
+    }
+
+    /// The bounding box of the image of `r`.
+    pub fn apply_bounds(&self, r: &Rect) -> Rect {
+        let pts = [
+            self.apply(r.origin()),
+            self.apply(Point::new(r.max_x(), r.y)),
+            self.apply(Point::new(r.x, r.max_y())),
+            self.apply(Point::new(r.max_x(), r.max_y())),
+        ];
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for p in pts {
+            (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
+        }
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
 /// Per-side values in CSS order (top, right, bottom, left).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Edges<T> {
@@ -144,15 +285,30 @@ pub struct Edges<T> {
 
 impl<T: Copy> Edges<T> {
     pub const fn all(v: T) -> Edges<T> {
-        Edges { top: v, right: v, bottom: v, left: v }
+        Edges {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
     }
 
     pub const fn new(top: T, right: T, bottom: T, left: T) -> Edges<T> {
-        Edges { top, right, bottom, left }
+        Edges {
+            top,
+            right,
+            bottom,
+            left,
+        }
     }
 
     pub fn map<U>(&self, mut f: impl FnMut(T) -> U) -> Edges<U> {
-        Edges { top: f(self.top), right: f(self.right), bottom: f(self.bottom), left: f(self.left) }
+        Edges {
+            top: f(self.top),
+            right: f(self.right),
+            bottom: f(self.bottom),
+            left: f(self.left),
+        }
     }
 }
 
@@ -160,7 +316,12 @@ impl<T: Copy> Edges<T> {
 pub type EdgeSizes = Edges<f32>;
 
 impl Edges<f32> {
-    pub const ZERO: EdgeSizes = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 };
+    pub const ZERO: EdgeSizes = Edges {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
 
     pub fn horizontal(&self) -> f32 {
         self.left + self.right

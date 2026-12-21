@@ -4,15 +4,16 @@
 use std::sync::Arc;
 
 use lumen_common::Url;
-use lumen_common::dom::{Document, NodeId};
+use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::fakes::DocBuilder;
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
-    BorderStyle, Color, ColorScheme, ComputedStyle, CornerRadius, Cursor, Display, Float,
-    FontFamily, FontStyle, FontWeight, GridLine, LengthPercentage, LengthPercentageAuto,
-    LineHeight, ListStyleType, MediaContext, Overflow, Position, StyleEngine, StyleInput, StyleMap,
-    Stylesheet, TextAlign, TextDecorationLine, TrackSize, VerticalAlign, WhiteSpace,
+    BorderStyle, CalcLength, Color, ColorScheme, ComputedStyle, CornerRadius, Cursor, Display,
+    Float, FontFamily, FontStyle, FontWeight, GridLine, LengthPercentage, LengthPercentageAuto,
+    LineHeight, ListStyleType, MediaContext, Overflow, PointerEvents, Position, StyleEngine,
+    StyleInput, StyleMap, Stylesheet, TextAlign, TextDecorationLine, TrackSize, Transform,
+    TransformOrigin, VerticalAlign, WhiteSpace,
 };
 use lumen_css::CssEngine;
 
@@ -25,6 +26,8 @@ fn media(width: f32) -> MediaContext {
         viewport: Size::new(width, 600.0),
         device_pixel_ratio: 1.0,
         color_scheme: ColorScheme::Light,
+        scripting: false,
+        print: false,
     }
 }
 
@@ -37,6 +40,8 @@ fn compute(
     engine.compute_styles(&StyleInput {
         document: doc,
         author_sheets: sheets,
+        scoped_sheets: &[],
+        container_sizes: &NO_SIZES,
         media,
         text: &FixedWidthText,
     })
@@ -268,17 +273,37 @@ fn selector_matching_table() {
         (".main #d1 > .first", "p1", true),
         ("ul li:nth-child(3)", "li3", true),
         ("ul > li.odd:last-of-type", "li4", false),
+        (":popover-open", "cb", true),
+        (":popover-open", "dis", false),
     ];
     assert!(cases.len() >= 40);
     let engine = CssEngine::new();
     let base = Url::parse("https://example.com/").unwrap();
-    let doc = selector_doc();
+    let mut doc = selector_doc();
+    // Form states come from flags set by the page (PLAN.md §9.2).
+    let cb = find(&doc, "cb");
+    doc.set_element_state(cb, ElementState::CHECKED, true);
+    doc.set_element_state(cb, ElementState::POPOVER_OPEN, true);
+    let dis = find(&doc, "dis");
+    doc.set_element_state(dis, ElementState::DISABLED, true);
     for &(sel, id, expected) in cases {
         let sheet = engine.parse_stylesheet(&format!("{sel} {{ z-index: 7 }}"), &base, &[]);
         let map = compute(&engine, &doc, &[sheet], &media(800.0));
         let got = map.get(find(&doc, id)).unwrap().z_index == Some(7);
         assert_eq!(got, expected, "selector `{sel}` on #{id}");
     }
+}
+
+#[test]
+fn fullscreen_pseudo_classes_follow_the_element_state() {
+    use lumen_common::style::StyleEngine;
+    let engine = CssEngine::new();
+    let mut doc = selector_doc();
+    let cb = find(&doc, "cb");
+    assert!(!engine.matches(&doc, cb, ":fullscreen").unwrap());
+    doc.set_element_state(cb, ElementState::FULLSCREEN, true);
+    assert!(engine.matches(&doc, cb, ":fullscreen").unwrap());
+    assert!(engine.matches(&doc, cb, ":-webkit-full-screen").unwrap());
 }
 
 #[test]
@@ -294,9 +319,261 @@ fn quirks_mode_class_matching_is_case_insensitive() {
     assert_eq!(map.get(find(&doc, "x")).unwrap().z_index, Some(1));
 }
 
+/// Atomic CSS (`.dir.atm_x`, a class on every element plus a rare one) and
+/// descendant selectors keep matching exactly the elements they should
+/// (the rule index buckets by the rarest class and rejects selectors whose
+/// ancestor classes are missing), also in quirks mode.
+#[test]
+fn atomic_class_and_descendant_rules_match() {
+    let mut doc = page(|b| {
+        b.open("div", &[("id", "outer"), ("class", "dir Outer")])
+            .open("section", &[("id", "mid"), ("class", "dir")])
+            .open("p", &[("id", "x"), ("class", "dir atm_a")])
+            .close()
+            .open("p", &[("id", "w"), ("class", "w")])
+            .close()
+            .close()
+            .close()
+            .open("p", &[("id", "y"), ("class", "dir atm_a")])
+            .close()
+    });
+    let css = ".dir.atm_a { z-index: 1 } .dir.atm_b { z-index: 2 } \
+               .dir.mid { z-index: 3 } .Outer .atm_a { order: 4 } \
+               .outer .atm_a { opacity: 0.5 } section > .atm_a { order: 5 } \
+               .Outer > .atm_a { opacity: 0.25 } \
+               section > .atm_a ~ .w { z-index: 7 } .Outer .atm_a + .w { order: 9 } \
+               .nope > .atm_a ~ .w { opacity: 0.1 }";
+    let s = style(doc.clone(), &[css]);
+    for id in ["x", "y"] {
+        assert_eq!(s.get(id).z_index, Some(1), "{id}");
+    }
+    assert_eq!(s.get("x").order, 4);
+    assert_eq!(s.get("y").order, 0);
+    assert_eq!(s.get("x").opacity, 1.0);
+    assert_eq!(s.get("y").opacity, 1.0);
+    // Ancestors past a sibling combinator (`.p > .a ~ .b`).
+    assert_eq!(s.get("w").z_index, Some(7));
+    assert_eq!(s.get("w").order, 9);
+    assert_eq!(s.get("w").opacity, 1.0);
+    doc.quirks_mode = lumen_common::dom::QuirksMode::Quirks;
+    let s = style(doc, &[css]);
+    assert_eq!(s.get("x").opacity, 0.5);
+    assert_eq!(s.get("y").opacity, 1.0);
+}
+
+/// `stroke-width` from classes: lengths and unitless numbers, inherited.
+#[test]
+fn stroke_width_cascades_and_inherits() {
+    let doc = page(|b| {
+        b.open("div", &[("id", "g"), ("class", "g")])
+            .open("span", &[("id", "child")])
+            .close()
+            .open("span", &[("id", "own"), ("class", "n")])
+            .close()
+            .close()
+            .open("p", &[("id", "none")])
+            .close()
+    });
+    let s = style(
+        doc,
+        &[".g { stroke-width: 0.094px } .n { stroke-width: 2 }"],
+    );
+    assert_eq!(s.get("g").stroke_width, Some(0.094));
+    assert_eq!(s.get("child").stroke_width, Some(0.094));
+    assert_eq!(s.get("own").stroke_width, Some(2.0));
+    assert_eq!(s.get("none").stroke_width, None);
+}
+
+/// `contain`, the specified `color-scheme` and template line names are
+/// kept for `getComputedStyle`; `color-scheme` inherits, `contain` does not.
+#[test]
+fn contain_color_scheme_and_line_names_are_kept() {
+    use lumen_common::style::{ColorSchemeSpec as S, Contain as C};
+    let s = one(
+        "div",
+        &[],
+        "#parent { color-scheme: dark light only; contain: layout paint;
+                   display: grid; grid-template-columns: [a] 10px [b c] 1fr;
+                   grid-template-rows: repeat(2, [r] 5px) }
+         #x { contain: strict }",
+    );
+    let p = s.get("parent");
+    assert_eq!(p.contain, C(C::LAYOUT | C::PAINT));
+    assert_eq!(
+        p.color_scheme_spec,
+        S(S::LIGHT | S::DARK | S::ONLY | S::DARK_FIRST)
+    );
+    let names = p.grid_template_line_names.as_deref().expect("line names");
+    let cols: Vec<(&str, i16)> = names.columns.iter().map(|(n, l)| (&**n, *l)).collect();
+    assert_eq!(cols, [("a", 1), ("b", 2), ("c", 2)]);
+    let rows: Vec<(&str, i16)> = names.rows.iter().map(|(n, l)| (&**n, *l)).collect();
+    assert_eq!(rows, [("r", 1), ("r", 2)]);
+    let x = s.get("x");
+    assert_eq!(x.contain, C(C::STRICT));
+    assert_eq!(x.color_scheme_spec, p.color_scheme_spec);
+    assert_eq!(x.grid_template_line_names, None);
+}
+
+/// `border-image` and its longhands compute; `border` resets them.
+#[test]
+fn border_image_shorthand_and_longhands() {
+    use lumen_common::style::{BorderImageLength as B, BorderImageSource, LengthPercentage as LP};
+    let doc = page(|b| {
+        ["short", "long", "reset", "plain"]
+            .into_iter()
+            .fold(b, |b, id| {
+                b.open("div", &[("id", id), ("class", id)]).close()
+            })
+    });
+    let s = style(
+        doc,
+        &[
+            ".short { border-image: linear-gradient(red, blue) 0 128 0 0 fill / 2 / 3px stretch } \
+           .long { border-image-source: url(frame.png); border-image-slice: 30%; \
+                   border-image-width: auto 10px; border-image-outset: 1 } \
+           .reset { border-image: url(a.png) 10; border: 1px solid }",
+        ],
+    );
+    let short = s.get("short").border_image.clone().expect("short");
+    assert!(matches!(short.source, Some(BorderImageSource::Gradient(_))));
+    assert_eq!(
+        short.slice,
+        [
+            B::Number(0.0),
+            B::Number(128.0),
+            B::Number(0.0),
+            B::Number(0.0)
+        ]
+    );
+    assert!(short.fill);
+    assert_eq!(short.width, [B::Number(2.0); 4]);
+    assert_eq!(short.outset, [B::Length(LP::Px(3.0)); 4]);
+    let long = s.get("long").border_image.clone().expect("long");
+    match &long.source {
+        Some(BorderImageSource::Url(u)) => {
+            assert_eq!(u.as_str(), "https://example.com/css/frame.png")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(long.slice, [B::Length(LP::Percent(0.3)); 4]);
+    assert_eq!(
+        long.width,
+        [
+            B::Auto,
+            B::Length(LP::Px(10.0)),
+            B::Auto,
+            B::Length(LP::Px(10.0))
+        ]
+    );
+    assert_eq!(long.outset, [B::Number(1.0); 4]);
+    assert!(
+        s.get("reset")
+            .border_image
+            .as_ref()
+            .is_none_or(|b| b.source.is_none())
+    );
+    assert!(s.get("plain").border_image.is_none());
+}
+
+/// `scrollbar-width`, and the hiding forms of `::-webkit-scrollbar`
+/// (`display: none`, a zero width or height) as the same thing; other
+/// scrollbar styling leaves the scrollbars alone and styles nothing else.
+#[test]
+fn hidden_webkit_scrollbars_mean_scrollbar_width_none() {
+    use lumen_common::style::ScrollbarWidth;
+    let doc = page(|b| {
+        ["sw", "wk", "zero", "styled", "plain"]
+            .into_iter()
+            .fold(b, |b, id| {
+                b.open("div", &[("id", id), ("class", id)]).close()
+            })
+    });
+    let s = style(
+        doc,
+        &[".sw { scrollbar-width: none } \
+           .wk::-webkit-scrollbar { display: none } \
+           .zero::-webkit-scrollbar { width: 0; background: transparent } \
+           .styled::-webkit-scrollbar { width: 8px; display: block } \
+           .styled::-webkit-scrollbar-thumb { display: none }"],
+    );
+    assert_eq!(s.get("sw").scrollbar_width, ScrollbarWidth::None);
+    assert_eq!(s.get("wk").scrollbar_width, ScrollbarWidth::None);
+    assert_eq!(s.get("zero").scrollbar_width, ScrollbarWidth::None);
+    assert_eq!(s.get("styled").scrollbar_width, ScrollbarWidth::Auto);
+    assert_eq!(s.get("styled").display, s.get("plain").display);
+    assert_eq!(s.get("plain").scrollbar_width, ScrollbarWidth::Auto);
+}
+
+/// `visible` beside a scrolling axis computes to `auto`, as in Chrome;
+/// `clip` stays (`overflow-x: scroll; overflow-y: clip` is "scroll clip").
+#[test]
+fn visible_overflow_beside_a_scrolling_axis_computes_to_auto() {
+    use lumen_common::style::Overflow;
+    let doc = page(|b| {
+        ["x", "y", "clip", "both"].into_iter().fold(b, |b, id| {
+            b.open("div", &[("id", id), ("class", id)]).close()
+        })
+    });
+    let s = style(
+        doc,
+        &[".x { overflow-x: hidden } .y { overflow-y: scroll } \
+           .clip { overflow-x: scroll; overflow-y: clip } .both { overflow: visible clip }"],
+    );
+    let pair = |id| (s.get(id).overflow_x, s.get(id).overflow_y);
+    assert_eq!(pair("x"), (Overflow::Hidden, Overflow::Auto));
+    assert_eq!(pair("y"), (Overflow::Auto, Overflow::Scroll));
+    assert_eq!(pair("clip"), (Overflow::Scroll, Overflow::Clip));
+    assert_eq!(pair("both"), (Overflow::Visible, Overflow::Clip));
+}
+
 // ---------------------------------------------------------------------------
 // Cascade
 // ---------------------------------------------------------------------------
+
+/// Elements inside `display: none` have no style in the map, but the engine
+/// computes one on demand (`getComputedStyle`), inheriting through the
+/// unstyled ancestors, without touching the map.
+#[test]
+fn undisplayed_elements_get_styles_on_demand() {
+    let engine = CssEngine::new();
+    let doc = page(|b| {
+        b.open("div", &[("id", "hidden")])
+            .open("section", &[("id", "mid")])
+            .open("p", &[("id", "leaf")])
+            .text("t")
+            .close()
+            .close()
+            .close()
+    });
+    let css = "#hidden { display: none; color: rgb(255, 0, 0) } #mid { font-size: 20px } \
+               p { color: blue; margin-top: 2em }";
+    let mut s = style_with(&engine, doc, &[css], 800.0);
+    let (mid, leaf) = (s.node("mid"), s.node("leaf"));
+    assert!(s.map.get(mid).is_none() && s.map.get(leaf).is_none());
+    let base = Url::parse("https://example.com/css/site.css").unwrap();
+    let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+    let m = media(800.0);
+    let input = StyleInput {
+        document: &s.doc,
+        author_sheets: &sheets,
+        scoped_sheets: &[],
+        container_sizes: &NO_SIZES,
+        media: &m,
+        text: &FixedWidthText,
+    };
+    let leaf_style = engine
+        .undisplayed_style(&input, &mut s.map, leaf)
+        .expect("leaf style");
+    assert_eq!(leaf_style.color, BLUE);
+    assert_eq!(leaf_style.font_size, 20.0);
+    assert_eq!(leaf_style.margin.top, px(40.0));
+    assert_eq!(leaf_style.display, Display::Block);
+    let mid_style = engine
+        .undisplayed_style(&input, &mut s.map, mid)
+        .expect("mid style");
+    assert_eq!(mid_style.color, RED);
+    assert!(s.map.get(leaf).is_none(), "the map is left as it was");
+}
 
 #[test]
 fn specificity_order_and_important() {
@@ -444,6 +721,27 @@ fn whole_rule_dropped_on_invalid_selector() {
 // Inheritance and units
 // ---------------------------------------------------------------------------
 
+/// `pointer-events` parses `none`, maps the SVG keywords to `auto`,
+/// inherits, and ignores unknown values.
+#[test]
+fn pointer_events_parse_and_inherit() {
+    let s = one("span", &[], "#parent { pointer-events: none }");
+    assert_eq!(s.get("parent").pointer_events, PointerEvents::None);
+    assert_eq!(s.get("x").pointer_events, PointerEvents::None, "inherited");
+    let s = one(
+        "span",
+        &[],
+        "#parent { pointer-events: none } #x { pointer-events: visiblePainted }",
+    );
+    assert_eq!(s.get("x").pointer_events, PointerEvents::Auto);
+    let s = one(
+        "span",
+        &[],
+        "#x { pointer-events: none; pointer-events: bogus }",
+    );
+    assert_eq!(s.get("x").pointer_events, PointerEvents::None);
+}
+
 #[test]
 fn inheritance_and_em_chains() {
     let doc = page(|b| {
@@ -561,6 +859,33 @@ fn root_rem_all_and_vendor_prefixes() {
     assert_eq!(y.border_radius, [CornerRadius::px(3.0); 4]);
 }
 
+/// Typed arithmetic: a length divided by a length is a number (fluid type
+/// scales: anthropic.com's headings fell back to the inherited 16px).
+#[test]
+fn calc_length_over_length_is_a_number() {
+    // 800 px viewport: 20 + 2 × 410 / 1530 (lengths multiply before the
+    // length divisor, and through `var()`).
+    let fluid = 20.0 + 2.0 * 410.0 / 1530.0;
+    for css in [
+        "div { font-size: clamp(20px, 20px + 2px * (100vw - 390px) / (1920px - 390px), 22px) }",
+        "div { --lo: 20px; --hi: 22px; font-size: clamp(var(--lo), var(--lo) + (var(--hi) - var(--lo)) * (100vw - 390px) / (1920px - 390px), var(--hi)) }",
+    ] {
+        let size = one("div", &[], css).get("x").font_size;
+        assert!((size - fluid).abs() < 0.01, "{css}: {size}");
+    }
+    let s = one(
+        "div",
+        &[],
+        "div { font-size: calc(10px * (100vw / 400px)); width: calc(100px * (50px / 25px)) }",
+    );
+    assert_eq!(s.get("x").font_size, 20.0);
+    assert_eq!(s.get("x").width, px(200.0));
+    for invalid in ["calc(2 / 4px)", "calc(2px * 3px)", "calc(1px / 2px / 3px)"] {
+        let s = one("div", &[], &format!("div {{ width: {invalid} }}"));
+        assert_eq!(s.get("x").width, LengthPercentageAuto::Auto, "{invalid}");
+    }
+}
+
 #[test]
 fn calc_values() {
     let s = one(
@@ -576,13 +901,18 @@ fn calc_values() {
     assert_eq!(x.padding.left, LengthPercentage::Px(24.0));
     assert_eq!(
         x.margin.left,
-        LengthPercentageAuto::Percent(0.9),
-        "mixed px/% approximated via viewport width"
+        LengthPercentageAuto::Calc(CalcLength::linear(-80.0, 1.0)),
+        "mixed px/% kept as CalcLength"
     );
     assert_eq!(
         x.max_width,
-        px(300.0),
-        "min() compares with % estimated against the viewport"
+        LengthPercentageAuto::Calc(CalcLength {
+            px: 0.0,
+            percent: 0.5,
+            min_px: f32::NEG_INFINITY,
+            max_px: 300.0
+        }),
+        "min(%, px) → upper clamp"
     );
     assert_eq!(x.min_width, px(30.0));
     assert_eq!(x.line_height, LineHeight::Number(1.5));
@@ -731,7 +1061,7 @@ fn ua_defaults() {
     assert_eq!(&*s.get("pre").font_family, &[FontFamily::Monospace]);
     assert_eq!(s.get("table").display, Display::Table);
     assert_eq!(s.get("th").display, Display::TableCell);
-    assert_eq!(s.get("th").text_align, TextAlign::Center);
+    assert_eq!(s.get("th").text_align, TextAlign::WebkitCenter);
     assert_eq!(s.get("th").font_weight, FontWeight::BOLD);
     assert_eq!(s.get("p").display, Display::None, "[hidden]");
     assert_eq!(s.get("em").font_style, FontStyle::Italic);
@@ -914,6 +1244,8 @@ fn import_urls_are_reported() {
             "https://example.com/print.css"
         ]
     );
+    let media: Vec<Option<String>> = sheet.imports().into_iter().map(|i| i.media).collect();
+    assert_eq!(media, [None, Some("print".to_owned())]);
     assert_eq!(sheet.origin(), lumen_common::style::StyleOrigin::Author);
 }
 
@@ -963,9 +1295,13 @@ fn box_shorthands() {
         "width zeroed where style is none"
     );
     assert_eq!(x.border_radius[0], CornerRadius::px(3.0));
-    assert!(
-        x.border_radius[1].x.resolve(0.0) > 1000.0,
-        "50% without a known size → clamped-by-painter radius"
+    assert_eq!(
+        x.border_radius[1],
+        CornerRadius {
+            x: LengthPercentage::Percent(0.5),
+            y: LengthPercentage::Percent(0.5)
+        },
+        "percentages are kept for the painter"
     );
 }
 
@@ -1004,7 +1340,13 @@ fn border_shorthands() {
         &[("style", "width: 40px; height: 40px; border-radius: 50%")],
         "",
     );
-    assert_eq!(s.get("x").border_radius, [CornerRadius::px(20.0); 4]);
+    assert_eq!(
+        s.get("x").border_radius,
+        [CornerRadius {
+            x: LengthPercentage::Percent(0.5),
+            y: LengthPercentage::Percent(0.5)
+        }; 4]
+    );
 }
 
 #[test]
@@ -1278,7 +1620,7 @@ fn presentational_hints() {
     assert_eq!(t.border_style.top, BorderStyle::Outset);
     assert_eq!(t.border_width.top, 1.0);
     let td = s.get("td");
-    assert_eq!(td.text_align, TextAlign::Right);
+    assert_eq!(td.text_align, TextAlign::WebkitRight);
     assert_eq!(td.vertical_align, VerticalAlign::Top);
     assert_eq!(td.white_space, WhiteSpace::Nowrap);
     assert_eq!(td.padding.left, LengthPercentage::Px(4.0));
@@ -1462,4 +1804,715 @@ fn bench_5000_elements_2000_rules() {
     if !cfg!(debug_assertions) {
         assert!(compute.as_millis() < 100, "compute took {compute:?}");
     }
+}
+
+/// Wikipedia's (Vector 2022 / Codex) icon pattern: a colored box masked by
+/// an SVG, with the `mask-*` geometry behind `@supports (mask-image)`.
+#[test]
+fn mask_image_and_layer_geometry() {
+    use lumen_common::style::{LayerGeometry, LayerSize, MaskImage};
+    let css = "\
+        .icon { -webkit-mask-image: url(data:image/png;base64,AAAA); mask-image: url(data:image/png;base64,AAAA);\
+                width: 20px; height: 20px; background-color: #202122 }\
+        @supports not ((-webkit-mask-image: none) or (mask-image: none)) { .icon { background-color: red } }\
+        @supports (-webkit-mask-image: none) or (mask-image: none) {\
+          .icon { -webkit-mask-position: center; mask-position: center; mask-repeat: no-repeat;\
+                  --fs: 1rem; mask-size: calc(max(calc(var(--fs) + 4px), 10px)) } }\
+        .icon.search { -webkit-mask-image: url(\"data:image/svg+xml;utf8,<svg xmlns=\\\"http://www.w3.org/2000/svg\\\"/>\") }";
+    let s = one("span", &[("class", "icon search")], css);
+    let x = s.get("x");
+    assert_eq!(x.background_color, Color::rgb(0x20, 0x21, 0x22));
+    let url = x.mask_image.url().expect("mask url");
+    assert_eq!(url.scheme(), "data");
+    assert!(url.as_str().starts_with("data:image/svg+xml;utf8,"));
+    assert_eq!(
+        *x.mask_geometry(),
+        LayerGeometry {
+            // One value: the height is `auto` (keeps the aspect ratio).
+            size: LayerSize::Explicit(px(20.0), LengthPercentageAuto::Auto),
+            position_x: LengthPercentage::Percent(0.5),
+            position_y: LengthPercentage::Percent(0.5),
+            repeat_x: false,
+            repeat_y: false,
+        }
+    );
+    // Not inherited; the initial value keeps the geometry unallocated.
+    let parent = s.get("parent");
+    assert_eq!(parent.mask_image, MaskImage::None);
+    assert!(parent.mask_geometry.is_none() && parent.background_geometry.is_none());
+
+    // Shorthands, edge offsets, `none`, unsupported images.
+    let s = one(
+        "span",
+        &[],
+        "span { mask: url(m.svg) right 4px bottom / contain repeat-x luminance; \
+                background: url(b.png) no-repeat right 3px top 25% / 10px auto #fff }",
+    );
+    let x = s.get("x");
+    assert_eq!(
+        x.mask_image.url().map(Url::as_str),
+        Some("https://example.com/css/m.svg")
+    );
+    assert_eq!(
+        *x.mask_geometry(),
+        LayerGeometry {
+            size: LayerSize::Contain,
+            position_x: LengthPercentage::Calc(CalcLength::linear(-4.0, 1.0)),
+            position_y: LengthPercentage::Percent(1.0),
+            repeat_x: true,
+            repeat_y: false,
+        }
+    );
+    assert_eq!(x.background_color, Color::WHITE);
+    assert_eq!(
+        x.background_image.as_ref().map(Url::as_str),
+        Some("https://example.com/css/b.png")
+    );
+    assert_eq!(
+        *x.background_geometry(),
+        LayerGeometry {
+            size: LayerSize::Explicit(px(10.0), LengthPercentageAuto::Auto),
+            position_x: LengthPercentage::Calc(CalcLength::linear(-3.0, 1.0)),
+            position_y: LengthPercentage::Percent(0.25),
+            repeat_x: false,
+            repeat_y: false,
+        }
+    );
+    for (value, expected) in [
+        ("none", MaskImage::None),
+        ("conic-gradient(black, transparent)", MaskImage::Unsupported),
+        ("url(#clip)", MaskImage::Unsupported),
+    ] {
+        let s = one("span", &[], &format!("span {{ mask-image: {value} }}"));
+        assert_eq!(s.get("x").mask_image, expected, "{value}");
+    }
+    let s = one(
+        "span",
+        &[],
+        "span { mask-image: linear-gradient(black, transparent) }",
+    );
+    assert!(
+        matches!(&s.get("x").mask_image, MaskImage::Gradient(g) if g.stops.len() == 2),
+        "{:?}",
+        s.get("x").mask_image
+    );
+    let s = one(
+        "span",
+        &[],
+        "span { -webkit-mask-image: image-set(\"a.svg\" 1x, \"b.svg\" 2x); background-position: 10px 50% }",
+    );
+    let x = s.get("x");
+    assert_eq!(
+        x.mask_image.url().map(Url::as_str),
+        Some("https://example.com/css/a.svg")
+    );
+    assert_eq!(
+        x.background_geometry().position_x,
+        LengthPercentage::Px(10.0)
+    );
+    assert_eq!(
+        x.background_geometry().position_y,
+        LengthPercentage::Percent(0.5)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Transforms (axis-aligned subset)
+// ---------------------------------------------------------------------------
+
+fn transform_of(css: &str) -> Option<Transform> {
+    one("div", &[], &format!("#x {{ font-size: 10px; {css} }}"))
+        .get("x")
+        .transform
+}
+
+fn tf(sx: f32, sy: f32, tx: LengthPercentage, ty: LengthPercentage) -> Option<Transform> {
+    Some(Transform {
+        scale_x: sx,
+        scale_y: sy,
+        translate_x: tx,
+        translate_y: ty,
+    })
+}
+
+#[test]
+fn transform_functions_compose_into_scale_and_translation() {
+    use LengthPercentage::{Percent, Px};
+    assert_eq!(transform_of(""), None);
+    assert_eq!(transform_of("transform: none"), None);
+    assert_eq!(
+        transform_of("transform: translateY(-100%)"),
+        tf(1.0, 1.0, Px(0.0), Percent(-1.0))
+    );
+    assert_eq!(
+        transform_of("transform: translate(3px, 2em)"),
+        tf(1.0, 1.0, Px(3.0), Px(20.0))
+    );
+    assert_eq!(
+        transform_of("transform: translate(50%)"),
+        tf(1.0, 1.0, Percent(0.5), Px(0.0))
+    );
+    assert_eq!(
+        transform_of("transform: translateX(calc(50% + 4px))"),
+        tf(
+            1.0,
+            1.0,
+            LengthPercentage::Calc(CalcLength::linear(4.0, 0.5)),
+            Px(0.0)
+        )
+    );
+    assert_eq!(
+        transform_of("transform: scale(2)"),
+        tf(2.0, 2.0, Px(0.0), Px(0.0))
+    );
+    assert_eq!(
+        transform_of("transform: scale(150%, 0.5) scaleX(2) scaleY(4)"),
+        tf(3.0, 2.0, Px(0.0), Px(0.0))
+    );
+    // Later translations are scaled by the scales before them.
+    assert_eq!(
+        transform_of("transform: translateX(10px) scale(2) translate(5px, 10%)"),
+        tf(2.0, 2.0, Px(20.0), Percent(0.2))
+    );
+    assert_eq!(
+        transform_of("transform: TranslateX(1px)"),
+        tf(1.0, 1.0, Px(1.0), Px(0.0))
+    );
+    // Not inherited.
+    let s = one("div", &[], "#parent { transform: scale(2) }");
+    assert_eq!(s.get("x").transform, None);
+    assert!(s.get("parent").transform.is_some());
+}
+
+#[test]
+fn transform_functions_beyond_scale_and_translate() {
+    use LengthPercentage::Px;
+    // Rotations, skews and perspective draw as identity (the element still
+    // gets a transform: stacking context, containing block); 3D and matrix
+    // functions keep their 2D translation and axis scale.
+    for (css, want) in [
+        ("rotate(45deg)", tf(1.0, 1.0, Px(0.0), Px(0.0))),
+        (
+            "translateX(10px) rotate(1turn)",
+            tf(1.0, 1.0, Px(10.0), Px(0.0)),
+        ),
+        ("skew(10deg, 5deg)", tf(1.0, 1.0, Px(0.0), Px(0.0))),
+        (
+            "matrix(1, 0, 0, 1, 10, 10)",
+            tf(1.0, 1.0, Px(10.0), Px(10.0)),
+        ),
+        ("matrix(2, 0, 0, 3, 0, 0)", tf(2.0, 3.0, Px(0.0), Px(0.0))),
+        (
+            "matrix(0.7, 0.7, -0.7, 0.7, 5, 6)",
+            tf(1.0, 1.0, Px(5.0), Px(6.0)),
+        ),
+        (
+            "matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,7,8,9,1)",
+            tf(1.0, 1.0, Px(7.0), Px(8.0)),
+        ),
+        ("translate3d(1px, 2px, 3px)", tf(1.0, 1.0, Px(1.0), Px(2.0))),
+        ("translate3d(0,455.5px,0)", tf(1.0, 1.0, Px(0.0), Px(455.5))),
+        ("translateZ(4px)", tf(1.0, 1.0, Px(0.0), Px(0.0))),
+        ("scale3d(1, 2, 3)", tf(1.0, 2.0, Px(0.0), Px(0.0))),
+        ("rotateX(10deg) scale(2)", tf(2.0, 2.0, Px(0.0), Px(0.0))),
+        ("perspective(100px)", tf(1.0, 1.0, Px(0.0), Px(0.0))),
+    ] {
+        let s = one("div", &[], &format!("#x {{ transform: {css} }}"));
+        assert_eq!(s.get("x").transform, want, "{css}");
+    }
+    // Negative scales (mirroring) are not supported.
+    for css in ["scaleX(-1)", "scale(2, -1)"] {
+        let s = one(
+            "div",
+            &[],
+            &format!("#x {{ transform: scale(3) }} #x {{ transform: {css} }}"),
+        );
+        assert_eq!(s.get("x").transform, None, "{css}");
+    }
+    // Invalid syntax drops the declaration: the earlier one stays.
+    for css in [
+        "translate(10px, 20px, 30px)",
+        "translateX(red)",
+        "scale()",
+        "wobble(2)",
+        "translateX(1px) 5px",
+        "none scale(2)",
+    ] {
+        let s = one(
+            "div",
+            &[],
+            &format!("#x {{ transform: scale(3) }} #x {{ transform: {css} }}"),
+        );
+        assert_eq!(s.get("x").transform.map(|t| t.scale_x), Some(3.0), "{css}");
+    }
+}
+
+#[test]
+fn transform_origin_keywords_and_lengths() {
+    use LengthPercentage::{Percent, Px};
+    let origin = |css: &str| {
+        let o = one(
+            "div",
+            &[],
+            &format!("#x {{ font-size: 10px; transform-origin: {css} }}"),
+        )
+        .get("x")
+        .transform_origin;
+        (o.x, o.y)
+    };
+    let initial = one("div", &[], "").get("x").transform_origin;
+    assert_eq!(initial, TransformOrigin::CENTER);
+    assert_eq!(origin("left"), (Percent(0.0), Percent(0.5)));
+    assert_eq!(origin("bottom"), (Percent(0.5), Percent(1.0)));
+    assert_eq!(origin("top left"), (Percent(0.0), Percent(0.0)));
+    assert_eq!(origin("right center"), (Percent(1.0), Percent(0.5)));
+    assert_eq!(origin("center top"), (Percent(0.5), Percent(0.0)));
+    assert_eq!(origin("0 0"), (Px(0.0), Px(0.0)));
+    assert_eq!(origin("10px 2em"), (Px(10.0), Px(20.0)));
+    assert_eq!(origin("25% bottom 4px"), (Percent(0.25), Percent(1.0)));
+    // Invalid: keeps the initial value.
+    for bad in ["top 10px", "10px left", "left right", "top bottom", "red"] {
+        assert_eq!(
+            one("div", &[], &format!("#x {{ transform-origin: {bad} }}"))
+                .get("x")
+                .transform_origin,
+            TransformOrigin::CENTER,
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn noscript_is_hidden_only_when_scripting() {
+    let engine = CssEngine::new();
+    let doc = || {
+        page(|b| {
+            b.open("noscript", &[("id", "ns")])
+                .text("<p>enable JS</p>")
+                .close()
+        })
+    };
+    for scripting in [false, true] {
+        let doc = doc();
+        let map = compute(
+            &engine,
+            &doc,
+            &[],
+            &MediaContext {
+                scripting,
+                ..media(800.0)
+            },
+        );
+        let display = map.get(find(&doc, "ns")).map(|s| s.display);
+        if scripting {
+            assert!(matches!(display, None | Some(Display::None)), "{display:?}");
+        } else {
+            assert_ne!(display, Some(Display::None));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// box-shadow / intrinsic sizes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn box_shadow_computes_each_layer() {
+    let s = one(
+        "div",
+        &[],
+        "div { color: red; box-shadow: 0 2px 4px #000, inset 1px 1px currentColor; }",
+    );
+    let sh = &s.get("x").box_shadow;
+    assert_eq!(sh.len(), 2);
+    assert_eq!(
+        (sh[0].offset_x, sh[0].offset_y, sh[0].blur, sh[0].spread),
+        (0.0, 2.0, 4.0, 0.0)
+    );
+    assert!(!sh[0].inset);
+    assert_eq!(sh[0].color, Color::BLACK);
+    assert!(sh[1].inset);
+    assert_eq!((sh[1].offset_x, sh[1].offset_y), (1.0, 1.0));
+    assert_eq!(sh[1].color, RED, "currentColor resolves against `color`");
+
+    let none = one("div", &[], "div { box-shadow: none }");
+    assert!(none.get("x").box_shadow.is_empty());
+
+    let invalid = one("div", &[], "div { box-shadow: 0 0 -1px red }");
+    assert!(
+        invalid.get("x").box_shadow.is_empty(),
+        "a negative blur radius makes the declaration invalid"
+    );
+    let one_length = one("div", &[], "div { box-shadow: 1px red }");
+    assert!(one_length.get("x").box_shadow.is_empty());
+}
+
+#[test]
+fn intrinsic_sizes_compute() {
+    let s = one(
+        "div",
+        &[],
+        "div { width: fit-content; height: max-content; min-width: min-content }",
+    );
+    let style = s.get("x");
+    assert_eq!(style.width, LengthPercentageAuto::FitContent);
+    assert_eq!(style.height, LengthPercentageAuto::MaxContent);
+    assert_eq!(style.min_width, LengthPercentageAuto::MinContent);
+}
+
+static NO_SIZES: std::sync::LazyLock<
+    std::collections::HashMap<lumen_common::dom::NodeId, lumen_common::style::ContainerSize>,
+> = std::sync::LazyLock::new(std::collections::HashMap::new);
+
+#[test]
+fn multicol_properties() {
+    let s = one(
+        "div",
+        &[],
+        "div { columns: 3 200px; column-gap: 12px; column-rule: 2px dashed blue; \
+         column-fill: auto; column-span: all; break-inside: avoid }",
+    );
+    let c = s.get("x");
+    assert_eq!(c.column_count, 3);
+    assert_eq!(c.column_width, LengthPercentageAuto::Px(200.0));
+    assert_eq!(c.column_gap, LengthPercentage::Px(12.0));
+    assert!(!c.column_gap_normal);
+    assert_eq!(c.column_rule_width, 2.0);
+    assert_eq!(c.column_rule_style, BorderStyle::Dashed);
+    assert_eq!(c.column_rule_color, BLUE);
+    assert!(c.column_fill_auto);
+    assert!(c.column_span_all);
+    assert!(c.break_inside_avoid);
+
+    // Longhands, `normal` gap and the initial values of the reset shorthands.
+    let s = one(
+        "div",
+        &[],
+        "div { column-count: 2; column-width: auto; column-gap: normal; \
+         column-rule: none; column-span: none; break-inside: auto; column-fill: balance }",
+    );
+    let c = s.get("x");
+    assert_eq!(c.column_count, 2);
+    assert_eq!(c.column_width, LengthPercentageAuto::Auto);
+    assert_eq!(c.column_gap, LengthPercentage::ZERO);
+    assert!(c.column_gap_normal);
+    assert_eq!(c.column_rule_width, 3.0);
+    assert_eq!(c.column_rule_style, BorderStyle::None);
+    assert!(!c.column_fill_auto);
+    assert!(!c.column_span_all);
+    assert!(!c.break_inside_avoid);
+
+    // `columns: 3` leaves the width `auto`; the unitless count is not a width.
+    let s = one("div", &[], "div { columns: 3 }");
+    let c = s.get("x");
+    assert_eq!(c.column_count, 3);
+    assert_eq!(c.column_width, LengthPercentageAuto::Auto);
+    assert!(c.column_gap_normal);
+
+    // `-webkit-` aliases (Guardian/Wikipedia footer link lists).
+    let s = one(
+        "div",
+        &[],
+        "div { -webkit-column-count: 2; -webkit-column-gap: 8px; -webkit-columns: 4 }",
+    );
+    let c = s.get("x");
+    assert_eq!(c.column_count, 4, "the later `columns` shorthand wins");
+    assert_eq!(c.column_gap, LengthPercentage::Px(8.0));
+    assert!(!c.column_gap_normal);
+}
+
+#[test]
+fn line_height_units() {
+    // `FixedWidthText` normal line height is ascent (.8) + descent (.2) +
+    // line gap (.2) = 1.2em.
+    let s = one(
+        "div",
+        &[],
+        "div { font-size: 20px; width: 10lh; height: 2lh; margin-top: calc(1lh + 5px) }",
+    );
+    let d = s.get("x");
+    assert_eq!(d.width, px(240.0), "lh = the element's normal line height");
+    assert_eq!(d.height, px(48.0));
+    assert_eq!(d.margin.top, px(29.0));
+
+    // A declared line-height is what `lh` refers to.
+    let s = one(
+        "div",
+        &[],
+        "div { font-size: 20px; line-height: 2; width: 10lh }",
+    );
+    assert_eq!(s.get("x").width, px(400.0));
+    let s = one(
+        "div",
+        &[],
+        "div { font-size: 20px; line-height: 30px; width: 10lh }",
+    );
+    assert_eq!(s.get("x").width, px(300.0));
+    let s = one(
+        "div",
+        &[],
+        "div { font-size: 20px; line-height: 150%; width: 10lh }",
+    );
+    assert_eq!(s.get("x").width, px(300.0), "percent of font-size");
+
+    // `lh` also in `font-size` refers to the parent's line height.
+    let s = one(
+        "div",
+        &[],
+        "#parent { font-size: 10px; line-height: 3 } div { font-size: 2lh }",
+    );
+    assert_eq!(s.get("x").font_size, 60.0);
+
+    // `rlh` uses the root element's used line height, whatever the element's
+    // own font size.
+    let doc = page(|b| {
+        b.open("div", &[("id", "x")])
+            .open("span", &[("id", "y")])
+            .close()
+            .close()
+    });
+    let s = style(
+        doc,
+        &["html { font-size: 20px; line-height: 1.5 } span { font-size: 5px; width: 10rlh }"],
+    );
+    assert_eq!(s.get("y").width, px(300.0));
+    // Without a declared root line-height: the root's normal one.
+    let doc = page(|b| b.open("div", &[("id", "x")]).close());
+    let s = style(doc, &["html { font-size: 20px } #x { width: 10rlh }"]);
+    assert_eq!(s.get("x").width, px(240.0));
+}
+
+#[test]
+fn modern_color_origins() {
+    use lumen_common::style::{ColorOrigin, ColorSlot, ColorSpace};
+
+    let origin = |css: &str| -> Option<ColorOrigin> {
+        let s = one("div", &[], &format!("div {{ color: {css} }}"));
+        s.get("x").color_origin(ColorSlot::Color)
+    };
+    // `color-mix()` keeps the mixing space.
+    let o = origin("color-mix(in srgb, red 50%, blue)").unwrap();
+    assert_eq!(o.space, ColorSpace::Srgb);
+    assert_eq!(o.channels, [0.5, 0.0, 0.5]);
+    assert_eq!(o.alpha, 1.0);
+    let o = origin("color-mix(in oklch, red 50%, blue)").unwrap();
+    assert_eq!(o.space, ColorSpace::Oklch);
+    assert!((o.channels[1] - 0.285_457).abs() < 1e-3, "{o:?}");
+    // `hsl`/`hwb` mixes serialize as sRGB (Chrome).
+    let o = origin("color-mix(in hsl, red 50%, blue)").unwrap();
+    assert_eq!(o.space, ColorSpace::Srgb);
+    assert_eq!(o.channels, [1.0, 0.0, 1.0]);
+    // Relative colors keep their function's space; `rgb(from …)` is
+    // non-legacy sRGB.
+    let o = origin("oklch(from red l c h)").unwrap();
+    assert_eq!(o.space, ColorSpace::Oklch);
+    assert!((o.channels[0] - 0.627_966).abs() < 1e-3, "{o:?}");
+    let o = origin("rgb(from red r g b)").unwrap();
+    assert_eq!((o.space, o.channels), (ColorSpace::Srgb, [1.0, 0.0, 0.0]));
+    let o = origin("lab(from red l a b)").unwrap();
+    assert_eq!(o.space, ColorSpace::Lab);
+    // `color()` keeps its space.
+    let o = origin("color(display-p3 1 0 0)").unwrap();
+    assert_eq!(
+        (o.space, o.channels),
+        (ColorSpace::DisplayP3, [1.0, 0.0, 0.0])
+    );
+    let o = origin("color(srgb 0.5 0 0.5)").unwrap();
+    assert_eq!((o.space, o.channels), (ColorSpace::Srgb, [0.5, 0.0, 0.5]));
+    // Legacy syntaxes have no origin.
+    assert_eq!(origin("rgb(1, 2, 3)"), None);
+    assert_eq!(origin("hsl(120 50% 50%)"), None);
+    assert_eq!(origin("#123456"), None);
+    // `currentcolor`-based properties inherit the `color` origin.
+    let s = one(
+        "div",
+        &[],
+        "div { color: color-mix(in srgb, red 50%, blue); border: 1px solid currentColor }",
+    );
+    let d = s.get("x");
+    assert_eq!(
+        d.color_origin(ColorSlot::BorderTop),
+        d.color_origin(ColorSlot::Color)
+    );
+    // `background-color` keeps its own space.
+    let s = one(
+        "div",
+        &[],
+        "div { color: red; background-color: color(display-p3 0 1 0) }",
+    );
+    let d = s.get("x");
+    assert_eq!(
+        d.color_origin(ColorSlot::BackgroundColor).map(|o| o.space),
+        Some(ColorSpace::DisplayP3)
+    );
+    // The rendering color stays sRGB.
+    assert_eq!(d.background_color, Color::rgb(0, 255, 0));
+    // `inherit` copies the origin.
+    let s = one(
+        "div",
+        &[],
+        "#parent { color: oklch(0.7 0.1 200) } #x { color: inherit }",
+    );
+    assert_eq!(
+        s.get("parent")
+            .color_origin(ColorSlot::Color)
+            .map(|o| o.space),
+        Some(ColorSpace::Oklch),
+        "parent"
+    );
+    assert_eq!(
+        s.get("x").color_origin(ColorSlot::Color).map(|o| o.space),
+        Some(ColorSpace::Oklch)
+    );
+}
+
+#[test]
+fn grid_shorthand_longhands_and_areas() {
+    let s = one("div", &[], "div { grid-area: 1 / 2 / 3 / 4 }");
+    let d = s.get("x");
+    assert_eq!(d.grid_row_start, GridLine::Line(1));
+    assert_eq!(d.grid_column_start, GridLine::Line(2));
+    assert_eq!(d.grid_row_end, GridLine::Line(3));
+    assert_eq!(d.grid_column_end, GridLine::Line(4));
+
+    let s = one("div", &[], "div { grid-row: 2 / span 3 }");
+    let d = s.get("x");
+    assert_eq!(d.grid_row_start, GridLine::Line(2));
+    assert_eq!(d.grid_row_end, GridLine::Span(3));
+
+    // Named lines are kept for CSSOM even when they cannot be resolved.
+    let s = one("div", &[], "div { grid-area: header }");
+    let d = s.get("x");
+    assert_eq!(d.grid_line_name(0).map(|n| &*n.text), Some("header"));
+    assert!(d.grid_line_name(0).unwrap().lone);
+    assert_eq!(d.grid_line_name(1).map(|n| &*n.text), Some("header"));
+    assert_eq!(d.grid_line_name(2).map(|n| &*n.text), Some("header"));
+    assert_eq!(d.grid_line_name(3).map(|n| &*n.text), Some("header"));
+
+    let s = one("div", &[], "div { grid-row-start: span 2 foo }");
+    let d = s.get("x");
+    assert_eq!(d.grid_line_name(0).map(|n| &*n.text), Some("span 2 foo"));
+    assert_eq!(d.grid_row_start, GridLine::Span(2));
+
+    // `grid-template-areas` keeps its rows.
+    let s = one(
+        "div",
+        &[],
+        "div { grid-template-areas: \"header header\" \"sidebar main\" }",
+    );
+    assert_eq!(
+        &*s.get("x").grid_template_areas,
+        &[
+            std::sync::Arc::from("header header"),
+            std::sync::Arc::from("sidebar main")
+        ][..]
+    );
+    let s = one("div", &[], "div { grid-template-areas: none }");
+    assert!(s.get("x").grid_template_areas.is_empty());
+
+    // Wide keywords clear them.
+    let s = one("div", &[], "div { grid-area: foo; grid-area: initial }");
+    assert_eq!(s.get("x").grid_line_name(0), None);
+}
+
+// ---------------------------------------------------------------------------
+// Printing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn print_media_break_and_color_adjust_properties() {
+    let engine = CssEngine::new();
+    let doc = page(|b| {
+        b.open("div", &[("id", "a")])
+            .open("p", &[("id", "b")])
+            .text("t")
+            .close()
+            .close()
+            .open("h2", &[("id", "c")])
+            .text("t")
+            .close()
+    });
+    let css = "@media print { #a { color: rgb(0, 128, 0) } }
+        #a { -webkit-print-color-adjust: exact; page-break-before: always; break-after: avoid-page }
+        #c { break-before: column; page-break-after: left; page-break-inside: avoid }";
+    let base = Url::parse("https://example.com/").unwrap();
+    let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+    let screen = compute(&engine, &doc, &sheets, &media(800.0));
+    let print = compute(
+        &engine,
+        &doc,
+        &sheets,
+        &MediaContext {
+            print: true,
+            ..media(720.0)
+        },
+    );
+    let (a, b, c) = (find(&doc, "a"), find(&doc, "b"), find(&doc, "c"));
+    assert_eq!(screen.get(a).unwrap().color, Color::BLACK);
+    assert_eq!(print.get(a).unwrap().color, GREEN);
+    let a = print.get(a).unwrap();
+    assert!(a.print_color_adjust_exact);
+    assert!(print.get(b).unwrap().print_color_adjust_exact, "inherited");
+    assert!(!print.get(c).unwrap().print_color_adjust_exact);
+    use lumen_common::style::BreakBetween;
+    assert_eq!(
+        (a.break_before, a.break_after),
+        (BreakBetween::Page, BreakBetween::Avoid)
+    );
+    let c = print.get(c).unwrap();
+    assert_eq!(
+        (c.break_before, c.break_after),
+        (BreakBetween::Auto, BreakBetween::Page)
+    );
+    assert!(c.break_inside_avoid);
+    assert_eq!(
+        print.get(b).unwrap().break_before,
+        BreakBetween::Auto,
+        "not inherited"
+    );
+}
+
+#[test]
+fn page_rules_give_size_and_margins() {
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let printing = MediaContext {
+        print: true,
+        ..media(720.0)
+    };
+    let page_style = |css: &[&str]| {
+        let sheets: Vec<_> = css
+            .iter()
+            .map(|c| engine.parse_stylesheet(c, &base, &[]))
+            .collect();
+        engine.page_style(&sheets, &printing, 800.0)
+    };
+    let s = page_style(&["@page { size: A4 landscape; margin: 1in 10% }"]);
+    let a4 = s.size.unwrap();
+    assert!(
+        (a4.width - 1122.52).abs() < 0.1 && (a4.height - 793.7).abs() < 0.1,
+        "{a4:?}"
+    );
+    assert_eq!(
+        s.margins,
+        Edges::new(Some(96.0), Some(80.0), Some(96.0), Some(80.0))
+    );
+    // Later rules win per descriptor; selectors (`:first`) and other media
+    // are ignored; an orientation alone turns the settings' paper.
+    let s = page_style(&[
+        "@page { margin: 0 } @page :first { margin: 5in } @media screen { @page { size: 3in } }",
+        "@page { size: landscape; margin-left: 2cm } @media print { @page { margin-top: 12pt } }",
+    ]);
+    assert_eq!((s.size, s.landscape), (None, Some(true)));
+    let left = 2.0 * 96.0 / 2.54;
+    assert_eq!(
+        s.margins,
+        Edges::new(Some(16.0), Some(0.0), Some(0.0), Some(left))
+    );
+    let s = page_style(&["@page { size: 5in 4in }"]);
+    assert_eq!(s.size, Some(Size::new(480.0, 384.0)));
+    assert_eq!(
+        page_style(&["@page { size: bogus; margin: auto }"]),
+        Default::default()
+    );
 }

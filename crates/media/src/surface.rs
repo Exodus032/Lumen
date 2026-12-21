@@ -1,0 +1,259 @@
+//! The shared video surface: double-buffered RGBA frames plus the serial the
+//! shell uses to detect changes.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lumen_common::image::{DecodedImage, ImageRef};
+use lumen_common::media::{ControlsState, VideoSurface};
+
+/// Milliseconds since the process started-ish (monotonic enough for the
+/// "was the surface read recently?" heuristic; wall-clock jumps only make
+/// conversion happen anyway).
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// State shared between a player's threads and the page/paint/shell.
+pub struct SharedSurface {
+    frame: Mutex<Option<ImageRef>>,
+    /// Bumped whenever the frame or controls change.
+    serial: AtomicU64,
+    /// `width << 32 | height`, 0 = unknown.
+    size: AtomicU64,
+    controls: Mutex<ControlsState>,
+    /// Last time `current_frame()` was called.
+    last_read_ms: AtomicU64,
+    presented: AtomicBool,
+}
+
+impl Default for SharedSurface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedSurface {
+    pub fn new() -> SharedSurface {
+        SharedSurface {
+            frame: Mutex::new(None),
+            serial: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+            controls: Mutex::new(ControlsState::default()),
+            last_read_ms: AtomicU64::new(0),
+            presented: AtomicBool::new(false),
+        }
+    }
+
+    /// Publish a new frame. `convert` writes RGBA8 into the reused buffer.
+    ///
+    /// The previous image is reused in place when nothing else holds a
+    /// reference to it (the shell released it), so steady playback does not
+    /// allocate per frame.
+    pub fn present_with(&self, width: u32, height: u32, convert: impl FnOnce(&mut Vec<u8>)) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = slot.take();
+        let mut image = match previous {
+            Some(old) if Arc::strong_count(&old) == 1 => {
+                let mut old = old;
+                let decoded = Arc::get_mut(&mut old).expect("sole reference");
+                let needed = width as usize * height as usize * 4;
+                decoded.width = width;
+                decoded.height = height;
+                if decoded.pixels.len() != needed {
+                    decoded.pixels.resize(needed, 0);
+                }
+                old
+            }
+            _ => Arc::new(DecodedImage::raster(
+                width,
+                height,
+                vec![0u8; width as usize * height as usize * 4],
+            )),
+        };
+        {
+            let decoded = Arc::get_mut(&mut image).expect("fresh image");
+            convert(&mut decoded.pixels);
+            debug_assert_eq!(decoded.pixels.len(), width as usize * height as usize * 4);
+        }
+        *slot = Some(image);
+        self.serial.fetch_add(1, Ordering::Release);
+        self.presented.store(true, Ordering::Release);
+    }
+
+    /// Drop the current frame (e.g. after a seek until the first new frame).
+    pub fn clear_frame(&self) {
+        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.take().is_some() {
+            self.serial.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn set_serial(&self) {
+        self.serial.fetch_add(1, Ordering::Release);
+    }
+
+    /// Natural size in CSS px; does not bump the serial.
+    pub fn set_size(&self, width: u32, height: u32) {
+        self.size
+            .store(((width as u64) << 32) | height as u64, Ordering::Release);
+    }
+
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let packed = self.size.load(Ordering::Acquire);
+        if packed == 0 {
+            None
+        } else {
+            Some(((packed >> 32) as u32, packed as u32))
+        }
+    }
+
+    /// Update the controls overlay state; bumps the serial only on change.
+    pub fn set_controls(&self, next: ControlsState) {
+        let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        if *controls != next {
+            *controls = next;
+            self.serial.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Whether the surface was read within `window_ms` (a visible tab does
+    /// this every frame; a hidden one does not, so conversion is skipped).
+    pub fn read_recently(&self, window_ms: u64) -> bool {
+        let last = self.last_read_ms.load(Ordering::Acquire);
+        last != 0 && now_ms().saturating_sub(last) <= window_ms
+    }
+
+    pub fn has_presented(&self) -> bool {
+        self.presented.load(Ordering::Acquire)
+    }
+}
+
+/// Handle implementing the [`VideoSurface`] contract.
+#[derive(Clone)]
+pub struct Surface(pub Arc<SharedSurface>);
+
+impl Surface {
+    pub fn new() -> Surface {
+        Surface(Arc::new(SharedSurface::new()))
+    }
+
+    pub fn shared(&self) -> &Arc<SharedSurface> {
+        &self.0
+    }
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for Surface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Surface")
+            .field("serial", &self.0.serial.load(Ordering::Acquire))
+            .field("size", &self.0.size())
+            .finish()
+    }
+}
+
+impl VideoSurface for Surface {
+    fn current_frame(&self) -> Option<ImageRef> {
+        self.0.last_read_ms.store(now_ms(), Ordering::Release);
+        self.0
+            .frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn serial(&self) -> u64 {
+        self.0.serial.load(Ordering::Acquire)
+    }
+
+    fn video_size(&self) -> Option<(u32, u32)> {
+        self.0.size()
+    }
+
+    fn controls(&self) -> ControlsState {
+        *self.0.controls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_reuse_their_buffer_when_released() {
+        let surface = Surface::new();
+        assert!(surface.current_frame().is_none());
+        let mut ptr = 0usize;
+        surface.0.present_with(2, 2, |pixels| {
+            ptr = pixels.as_ptr() as usize;
+            pixels.fill(7);
+        });
+        let first = surface.current_frame().expect("frame");
+        assert_eq!((first.width, first.height), (2, 2));
+        assert_eq!(first.pixels[0], 7);
+        drop(first);
+        let before = surface.serial();
+        surface.0.present_with(2, 2, |pixels| {
+            assert_eq!(pixels.as_ptr() as usize, ptr, "buffer reused");
+            pixels.fill(9);
+        });
+        assert_eq!(surface.serial(), before + 1);
+        assert_eq!(surface.current_frame().unwrap().pixels[0], 9);
+    }
+
+    #[test]
+    fn a_held_frame_forces_a_new_allocation() {
+        let surface = Surface::new();
+        surface.0.present_with(2, 2, |p| p.fill(1));
+        let held = surface.current_frame().unwrap();
+        surface.0.present_with(2, 2, |p| p.fill(2));
+        assert_eq!(held.pixels[0], 1, "old frame untouched");
+        assert_eq!(surface.current_frame().unwrap().pixels[0], 2);
+    }
+
+    #[test]
+    fn controls_changes_bump_the_serial_once() {
+        let surface = Surface::new();
+        let start = surface.serial();
+        let next = ControlsState {
+            paused: true,
+            muted: false,
+            position: 1.0,
+            duration: 2.0,
+        };
+        surface.0.set_controls(next);
+        let after = surface.serial();
+        assert!(after > start);
+        surface.0.set_controls(next);
+        assert_eq!(surface.serial(), after);
+        surface.0.set_size(640, 360);
+        assert_eq!(surface.video_size(), Some((640, 360)));
+        assert_eq!(surface.serial(), after, "size alone does not redraw");
+    }
+
+    #[test]
+    fn read_recently_tracks_current_frame_reads() {
+        let surface = Surface::new();
+        assert!(!surface.0.read_recently(500));
+        let _ = surface.current_frame();
+        assert!(surface.0.read_recently(500));
+        surface
+            .0
+            .last_read_ms
+            .store(now_ms().saturating_sub(2000), Ordering::Release);
+        assert!(!surface.0.read_recently(500));
+    }
+}

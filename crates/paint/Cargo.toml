@@ -9,8 +9,11 @@ publish.workspace = true
 
 [dependencies]
 lumen-common.workspace = true
+lumen-text.workspace = true
 tiny-skia.workspace = true
+bytemuck.workspace = true
 png.workspace = true
 zune-jpeg.workspace = true
 gif.workspace = true
 image-webp.workspace = true
+resvg.workspace = true

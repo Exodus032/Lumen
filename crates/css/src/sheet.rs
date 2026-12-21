@@ -1,7 +1,10 @@
 //! Stylesheet and declaration-list parsing on top of cssparser's rule
-//! iterators: style rules, `@media`, `@supports`, `@import`, `@layer`.
-//! Rules inside conditional blocks are flattened into one list; each keeps
-//! the chain of `@media` lists it is nested in.
+//! iterators: style rules (with CSS nesting), `@media`, `@supports`,
+//! `@import` (with media/supports conditions), `@layer`. Rules inside
+//! conditional blocks are flattened into one list; each keeps the chain of
+//! `@media` lists it is nested in. Nested style rules become ordinary rules
+//! whose `&` is `:is(<parent selectors>)`; declarations after a nested rule
+//! form a new rule with the parent's selectors (CSS Nesting §3.2).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -11,14 +14,21 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
 };
 use lumen_common::Url;
-use lumen_common::style::{MediaContext, StyleImport, StyleOrigin, Stylesheet};
+use lumen_common::style::{
+    ContainerSize, Display, FontFace, MediaContext, PseudoElement, StyleImport, StyleOrigin,
+    Stylesheet,
+};
 
-use crate::media::{MediaList, parse_media_list, parse_supports};
+use crate::deps::Deps;
+use crate::media::{MediaList, parse_media_list, parse_media_str, parse_supports};
 use crate::properties::{
     ALL_PROPS, Prop, PropName, Unparsed, Value, ValueCtx, Wide, lookup, parse_value_text,
 };
-use crate::selectors::{Selector, parse_selector_list};
-use crate::values::{PResult, fail, lower};
+use crate::selectors::{
+    Selector, exclude_scope_limits, parse_nested_selector_list, parse_scoped_selector_list,
+    parse_selector_list,
+};
+use crate::values::{LenCtx, LenSpec, PResult, fail, len_from_dimension, lower};
 
 /// One longhand declaration.
 #[derive(Clone, Debug)]
@@ -85,6 +95,17 @@ pub(crate) struct StyleRule {
     pub selectors: Box<[Selector]>,
     pub block: Arc<DeclBlock>,
     pub media: Option<Arc<MediaChain>>,
+    /// Full `@layer` path of the rule (`a.b`); `None` = unlayered.
+    pub layer: Option<Arc<str>>,
+    /// `@container` gates the rule must satisfy (all of them, each against
+    /// its own query container).
+    pub container: Vec<Arc<ContainerQuery>>,
+    /// The block declares `content` (only such pseudo-element rules can
+    /// generate `::before`/`::after` boxes).
+    pub has_content: bool,
+    /// The block uses `var()` or named grid lines, i.e. depends on the
+    /// custom properties / grid line names the element inherits.
+    pub uses_aux: bool,
 }
 
 /// A parsed stylesheet (the engine's [`Stylesheet`] implementation).
@@ -92,7 +113,86 @@ pub(crate) struct StyleRule {
 pub(crate) struct Sheet {
     pub origin: StyleOrigin,
     pub rules: Vec<StyleRule>,
-    pub imports: Vec<Url>,
+    pub imports: Vec<StyleImport>,
+    /// Sheet-level conditions (`media` attribute, `@import` media); all
+    /// must match for the sheet to apply.
+    pub media: Vec<MediaList>,
+    /// Invalidation map, built once at parse time.
+    pub deps: Deps,
+    /// `@font-face` rules (also those in conditional blocks).
+    pub font_faces: Vec<FontFace>,
+    /// Every layer declared by `@layer` statements and blocks, in composed
+    /// form and first-appearance order (a declared-empty layer still orders
+    /// the document's layers). Imported sheets are prefixed when merged.
+    pub layer_decls: Vec<Box<str>>,
+    /// `@keyframes` rules (also those in conditional blocks), in order.
+    pub keyframes: Vec<Arc<crate::keyframes::Keyframes>>,
+    /// `@property` registrations, in order.
+    pub properties: Vec<PropertyRule>,
+    /// `@page` rules without a page selector (also in conditional
+    /// blocks), in order.
+    pub pages: Vec<PageRule>,
+}
+
+/// A length in an `@page` rule: px, or a percentage of the page width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PageLen {
+    Px(f32),
+    Percent(f32),
+}
+
+/// `@page { size; margin }` (only these descriptors are modelled).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PageRule {
+    pub media: Option<Arc<MediaChain>>,
+    /// `size: <width> <height>` in px (`auto` and invalid values: `None`).
+    pub size: Option<(f32, f32)>,
+    /// `landscape` / `portrait` in `size` (with or without a page size).
+    pub landscape: Option<bool>,
+    /// `margin-top/right/bottom/left`.
+    pub margins: [Option<PageLen>; 4],
+}
+
+/// A registered custom property (`@property` or `CSS.registerProperty`).
+#[derive(Clone, Debug)]
+pub(crate) struct PropertyRule {
+    pub name: Arc<str>,
+    /// `initial-value` as written (`None`: the guaranteed-invalid value).
+    pub initial: Option<Arc<str>>,
+    pub inherits: bool,
+    pub syntax: RegSyntax,
+}
+
+/// The `syntax` of a registered custom property, as far as it changes the
+/// computed value: typed lengths and numbers compute (`calc(1em / 16)` →
+/// `1px`, so descendants inherit the length, not the expression); every
+/// other syntax keeps its tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegSyntax {
+    Tokens,
+    Length,
+    LengthPercentage,
+    Number,
+    Integer,
+}
+
+impl RegSyntax {
+    fn parse(syntax: &str) -> RegSyntax {
+        match syntax.trim().to_ascii_lowercase().as_str() {
+            "<length>" => RegSyntax::Length,
+            "<length-percentage>" => RegSyntax::LengthPercentage,
+            "<number>" => RegSyntax::Number,
+            "<integer>" => RegSyntax::Integer,
+            _ => RegSyntax::Tokens,
+        }
+    }
+}
+
+impl Sheet {
+    /// Whether the sheet-level media conditions match.
+    pub fn applies(&self, ctx: &MediaContext) -> bool {
+        self.media.iter().all(|m| m.matches(ctx))
+    }
 }
 
 impl Stylesheet for Sheet {
@@ -100,62 +200,171 @@ impl Stylesheet for Sheet {
         self.origin
     }
 
-    /// Import media lists are not recorded yet (P2-Style).
     fn imports(&self) -> Vec<StyleImport> {
-        self.imports
-            .iter()
-            .map(|url| StyleImport {
-                url: url.clone(),
-                media: None,
-            })
-            .collect()
+        self.imports.clone()
     }
 
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn font_faces(&self) -> &[FontFace] {
+        &self.font_faces
+    }
+
+    fn prefixed_layers(&self, prefix: &str) -> Option<Arc<dyn Stylesheet>> {
+        let nest = |l: &str| format!("{prefix}.{l}");
+        let rules: Vec<StyleRule> = self
+            .rules
+            .iter()
+            .map(|r| StyleRule {
+                selectors: r.selectors.clone(),
+                block: r.block.clone(),
+                media: r.media.clone(),
+                layer: Some(Arc::from(match &r.layer {
+                    Some(l) => nest(l),
+                    None => prefix.to_owned(),
+                })),
+                container: r.container.clone(),
+                has_content: r.has_content,
+                uses_aux: r.uses_aux,
+            })
+            .collect();
+        let imports: Vec<StyleImport> = self
+            .imports
+            .iter()
+            .map(|i| StyleImport {
+                url: i.url.clone(),
+                media: i.media.clone(),
+                layer: Some(match &i.layer {
+                    Some(l) => nest(l).into_boxed_str(),
+                    None => prefix.into(),
+                }),
+            })
+            .collect();
+        let layer_decls: Vec<Box<str>> = self
+            .layer_decls
+            .iter()
+            .map(|d| nest(d).into_boxed_str())
+            .collect();
+        let deps = Deps::build(&rules);
+        Some(Arc::new(Sheet {
+            origin: self.origin,
+            rules,
+            imports,
+            media: self.media.clone(),
+            deps,
+            font_faces: self.font_faces.clone(),
+            layer_decls,
+            keyframes: self.keyframes.clone(),
+            properties: self.properties.clone(),
+            pages: self.pages.clone(),
+        }))
+    }
+
+    fn with_media(&self, media: &[&str]) -> Option<Arc<dyn Stylesheet>> {
+        let rules: Vec<StyleRule> = self
+            .rules
+            .iter()
+            .map(|r| StyleRule {
+                selectors: r.selectors.clone(),
+                block: r.block.clone(),
+                media: r.media.clone(),
+                layer: r.layer.clone(),
+                container: r.container.clone(),
+                has_content: r.has_content,
+                uses_aux: r.uses_aux,
+            })
+            .collect();
+        let deps = Deps::build(&rules);
+        Some(Arc::new(Sheet {
+            origin: self.origin,
+            rules,
+            imports: self.imports.clone(),
+            media: media.iter().map(|m| parse_media_str(m)).collect(),
+            deps,
+            font_faces: self.font_faces.clone(),
+            layer_decls: self.layer_decls.clone(),
+            keyframes: self.keyframes.clone(),
+            properties: self.properties.clone(),
+            pages: self.pages.clone(),
+        }))
+    }
 }
 
-/// Parse a stylesheet. Never fails; invalid rules are dropped.
-pub(crate) fn parse_sheet(css: &str, base: &Url, origin: StyleOrigin) -> Sheet {
+/// Parse a stylesheet. Never fails; invalid rules are dropped. `media`:
+/// sheet-level media query lists (all must match). `quirks`: the owning
+/// document is in quirks mode (unitless lengths in declaration blocks are
+/// pixels).
+pub(crate) fn parse_sheet(
+    css: &str,
+    base: &Url,
+    origin: StyleOrigin,
+    media: &[&str],
+    quirks: bool,
+) -> Sheet {
     let mut rules = Vec::new();
     let mut imports = Vec::new();
+    let mut font_faces = Vec::new();
+    let mut keyframes = Vec::new();
+    let mut properties = Vec::new();
+    let mut pages = Vec::new();
+    let mut layer_decls: Vec<Box<str>> = Vec::new();
+    let mut anon = 0u32;
     {
         let mut input = Parser::new(css);
         let mut p = SheetParser {
             base,
             rules: &mut rules,
             imports: &mut imports,
+            font_faces: &mut font_faces,
+            keyframes: &mut keyframes,
+            properties: &mut properties,
+            pages: &mut pages,
             media: None,
+            layer: None,
+            containers: Vec::new(),
+            layer_decls: &mut layer_decls,
+            anon: &mut anon,
             seen_rule: false,
+            quirks,
+            scope: None,
         };
         for _ in StyleSheetParser::new(&mut input, &mut p) {}
     }
     rules.shrink_to_fit();
+    font_faces.shrink_to_fit();
+    layer_decls.shrink_to_fit();
+    let deps = Deps::build(&rules);
     Sheet {
         origin,
         rules,
         imports,
+        media: media.iter().map(|m| parse_media_str(m)).collect(),
+        deps,
+        font_faces,
+        layer_decls,
+        keyframes,
+        properties,
+        pages,
     }
 }
 
-/// Parse a declaration list (e.g. a `style` attribute).
-pub(crate) fn parse_declaration_list(text: &str, base: Option<&Url>) -> DeclBlock {
+/// Parse a declaration list (e.g. a `style` attribute); `quirks`: the
+/// document is in quirks mode (unitless lengths are pixels).
+pub(crate) fn parse_declaration_list(text: &str, base: Option<&Url>, quirks: bool) -> DeclBlock {
     let mut input = Parser::new(text);
-    parse_block(&mut input, base)
-}
-
-fn parse_block(input: &mut Parser<'_>, base: Option<&Url>) -> DeclBlock {
     let mut p = DeclListParser {
         base,
+        quirks,
         block: DeclBlock::default(),
     };
-    for _ in RuleBodyParser::new(input, &mut p) {}
+    for _ in RuleBodyParser::new(&mut input, &mut p) {}
     p.block
 }
 
 /// Scan a declaration value: returns `(text, important, has_substitution)`.
-fn scan_value<'i>(input: &mut Parser<'i>) -> PResult<(&'i str, bool, bool)> {
+pub(crate) fn scan_value<'i>(input: &mut Parser<'i>) -> PResult<(&'i str, bool, bool)> {
     let start = input.position();
     let mut end = start;
     let mut important = false;
@@ -241,7 +450,11 @@ pub(crate) fn parse_declaration(
         let Some(w) = parse_wide_text(text) else {
             return fail();
         };
-        for &p in ALL_PROPS {
+        // `all` excludes `direction` and `unicode-bidi`.
+        for &p in ALL_PROPS
+            .iter()
+            .filter(|p| !matches!(p, Prop::Direction | Prop::UnicodeBidi))
+        {
             block.decls.push(Decl {
                 prop: p,
                 important,
@@ -289,13 +502,56 @@ pub(crate) fn parse_declaration(
     }
     Ok(())
 }
+
 fn parse_wide_text(text: &str) -> Option<Wide> {
     let mut p = Parser::new(text);
     p.try_parse(crate::properties::parse_wide).ok()
 }
 
+/// [`parse_declaration`], retried with the quirks-mode unitless-length
+/// quirk when `quirks`: an invalid value gets bare numbers as pixels for the
+/// properties the quirk covers (Quirks Mode §3.2).
+fn parse_declaration_quirky(
+    name: &str,
+    input: &mut Parser<'_>,
+    base: Option<&Url>,
+    quirks: bool,
+    block: &mut DeclBlock,
+) -> PResult<()> {
+    if !quirks {
+        return parse_declaration(name, input, base, block);
+    }
+    let start = input.state();
+    let (decls, customs) = (block.decls.len(), block.customs.len());
+    if parse_declaration(name, input, base, block).is_ok() {
+        return Ok(());
+    }
+    block.decls.truncate(decls);
+    block.customs.truncate(customs);
+    input.reset(&start);
+    let (text, important, _) = scan_value(input)?;
+    let Some(fixed) = quirky_lengths(name, text) else {
+        return fail();
+    };
+    let decl = if important {
+        format!("{name}: {fixed} !important")
+    } else {
+        format!("{name}: {fixed}")
+    };
+    let parsed = parse_declaration_list(&decl, base, false);
+    if parsed.is_empty() {
+        return fail();
+    }
+    block.decls.extend(parsed.decls);
+    block.customs.extend(parsed.customs);
+    Ok(())
+}
+
+/// Declarations of a `style` attribute (nested rules are not allowed there
+/// and are skipped).
 struct DeclListParser<'a> {
     base: Option<&'a Url>,
+    quirks: bool,
     block: DeclBlock,
 }
 
@@ -309,8 +565,65 @@ impl<'i> DeclarationParser<'i> for DeclListParser<'_> {
         input: &mut Parser<'i>,
         _start: &ParserState,
     ) -> Result<(), ParseError<()>> {
-        parse_declaration(&name, input, self.base, &mut self.block)
+        parse_declaration_quirky(&name, input, self.base, self.quirks, &mut self.block)
     }
+}
+
+/// `text` with its bare numbers as pixels when `name` is one of the
+/// properties the unitless length quirk covers; `None` otherwise.
+pub(crate) fn quirky_lengths(name: &str, text: &str) -> Option<String> {
+    const QUIRKY: &[&str] = &[
+        "background-position",
+        "border-spacing",
+        "border-top-width",
+        "border-right-width",
+        "border-bottom-width",
+        "border-left-width",
+        "border-width",
+        "bottom",
+        "clip",
+        "font-size",
+        "height",
+        "left",
+        "letter-spacing",
+        "margin",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "max-height",
+        "max-width",
+        "min-height",
+        "min-width",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "right",
+        "text-indent",
+        "top",
+        "vertical-align",
+        "width",
+        "word-spacing",
+    ];
+    let name = name.to_ascii_lowercase();
+    if !QUIRKY.contains(&name.as_str()) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut changed = false;
+    for word in text.split_ascii_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if word.parse::<f32>().is_ok_and(|v| v != 0.0) {
+            out.push_str("px");
+            changed = true;
+        }
+    }
+    changed.then_some(out)
 }
 
 impl<'i> AtRuleParser<'i> for DeclListParser<'_> {
@@ -330,7 +643,6 @@ impl<'i> RuleBodyItemParser<'i, (), ()> for DeclListParser<'_> {
         true
     }
 
-    /// Nested rules (CSS nesting) are consumed and dropped.
     fn parse_qualified(&self) -> bool {
         true
     }
@@ -339,30 +651,557 @@ impl<'i> RuleBodyItemParser<'i, (), ()> for DeclListParser<'_> {
 struct SheetParser<'a> {
     base: &'a Url,
     rules: &'a mut Vec<StyleRule>,
-    imports: &'a mut Vec<Url>,
+    imports: &'a mut Vec<StyleImport>,
+    font_faces: &'a mut Vec<FontFace>,
+    keyframes: &'a mut Vec<Arc<crate::keyframes::Keyframes>>,
+    properties: &'a mut Vec<PropertyRule>,
+    pages: &'a mut Vec<PageRule>,
     media: Option<Arc<MediaChain>>,
+    /// Current `@layer` path (outermost blocks included).
+    layer: Option<Arc<str>>,
+    /// Enclosing `@container` conditions for the rules being parsed.
+    containers: Vec<Arc<ContainerQuery>>,
+    /// All declared layers of the sheet, first appearance order.
+    layer_decls: &'a mut Vec<Box<str>>,
+    /// Next anonymous `@layer` number (`#1`, `#2`, …).
+    anon: &'a mut u32,
     /// A style rule or block at-rule was seen (later `@import`s are invalid).
     seen_rule: bool,
+    /// The document is in quirks mode (unitless lengths are pixels).
+    quirks: bool,
+    /// The enclosing `@scope` rule.
+    scope: Option<Arc<ScopeSpec>>,
+}
+
+/// `@scope (<roots>) to (<limits>)`.
+struct ScopeSpec {
+    /// The root list as one `:where(…)` selector (scoping adds no
+    /// specificity).
+    roots: Vec<Selector>,
+    /// Scoping limits (empty: none), relative to the roots.
+    limits: Vec<Selector>,
 }
 
 enum AtPrelude {
     Media(MediaList),
     Supports(bool),
-    Import(Option<Url>),
-    Layer,
+    /// `None` when its `supports()` condition fails.
+    Import(Option<StyleImport>),
+    /// The prelude text of `@layer`: a (dotted) name or the layer list for
+    /// a statement; empty = anonymous block.
+    Layer(Box<str>),
+    Container(ContainerQuery),
+    FontFace,
+    /// `@keyframes <name>`.
+    Keyframes(Box<str>),
+    /// `@property <custom-property-name>`.
+    Property(Arc<str>),
+    /// `@scope (<root>) [to (<limit>)]`.
+    Scope(ScopeSpec),
+    /// `@page` (`false`: with a page selector such as `:first`, ignored).
+    Page(bool),
+}
+
+/// Preludes of the conditional/grouping at-rules shared by top-level and
+/// nested parsing.
+fn parse_group_prelude(name: &str, input: &mut Parser<'_>) -> PResult<AtPrelude> {
+    match name {
+        "media" => Ok(AtPrelude::Media(parse_media_list(input))),
+        "supports" => Ok(AtPrelude::Supports(parse_supports(input))),
+        "layer" => {
+            let start = input.position();
+            while input.next().is_ok() {}
+            Ok(AtPrelude::Layer(input.slice_from(start).trim().into()))
+        }
+        "container" => Ok(AtPrelude::Container(parse_container_prelude(input)?)),
+        _ => fail(),
+    }
+}
+
+/// `@import <url> [layer | layer(…)]? [supports(…)]? <media-query-list>?`.
+fn parse_import(input: &mut Parser<'_>, base: &Url) -> PResult<AtPrelude> {
+    let url = input.expect_url_or_string()?;
+    let url = base.join(url.trim()).ok();
+    let _ = input.try_parse(|i| i.expect_ident_matching("layer"));
+    let import_layer: Option<Box<str>> = input
+        .try_parse(|i| -> PResult<String> {
+            i.expect_function_matching("layer")?;
+            i.parse_nested_block(|i| {
+                let start = i.position();
+                while i.next().is_ok() {}
+                Ok(i.slice_from(start).trim().to_owned())
+            })
+        })
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_boxed_str);
+    let supported = input
+        .try_parse(|i| -> PResult<bool> {
+            i.expect_function_matching("supports")?;
+            i.parse_nested_block(|i| {
+                // `supports(display: grid)` or `supports(<condition>)`.
+                let start = i.position();
+                while i.next().is_ok() {}
+                let text = i.slice_from(start);
+                let cond = if text.trim_start().starts_with('(')
+                    || text.contains(" and ")
+                    || text.contains(" or ")
+                    || text.trim_start().starts_with("not ")
+                {
+                    text.to_owned()
+                } else {
+                    format!("({text})")
+                };
+                Ok(parse_supports(&mut Parser::new(&cond)))
+            })
+        })
+        .unwrap_or(true);
+    let start = input.position();
+    while input.next().is_ok() {}
+    let media = input.slice_from(start).trim();
+    let import = url.filter(|_| supported).map(|url| StyleImport {
+        url,
+        media: (!media.is_empty()).then(|| media.to_owned()),
+        layer: import_layer,
+    });
+    Ok(AtPrelude::Import(import))
+}
+
+/// One `@container` query: an optional container name and a condition.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ContainerQuery {
+    /// The queried container must have this `container-name` (`None` = the
+    /// nearest query container).
+    pub name: Option<Arc<str>>,
+    pub condition: QueryCondition,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum QueryCondition {
+    Feature(QueryFeature),
+    And(Vec<QueryCondition>),
+    Or(Vec<QueryCondition>),
+    Not(Box<QueryCondition>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum QueryFeature {
+    /// A size feature (`width`, `height`, `inline-size`, `block-size`,
+    /// `aspect-ratio`) with 0+ comparisons (empty = boolean "non-zero").
+    Size {
+        axis: SizeAxis,
+        comparisons: Vec<Comparison>,
+    },
+    Orientation(Orientation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SizeAxis {
+    Width,
+    Height,
+    InlineSize,
+    BlockSize,
+    AspectRatio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Orientation {
+    Portrait,
+    Landscape,
+}
+
+/// A comparison already rewritten as `feature <op> value`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Comparison {
+    pub op: CompareOp,
+    pub value: QueryValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompareOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum QueryValue {
+    Len(LenSpec),
+    Num(f32),
+}
+
+impl ContainerQuery {
+    /// Whether the condition holds for a container of `size`. Missing sizes
+    /// (first style pass) are handled by the caller as `false`.
+    pub(crate) fn matches(
+        &self,
+        size: ContainerSize,
+        media: &MediaContext,
+        root_font: f32,
+    ) -> bool {
+        self.condition.matches(size, media, root_font)
+    }
+}
+
+impl QueryCondition {
+    fn matches(&self, size: ContainerSize, media: &MediaContext, root_font: f32) -> bool {
+        match self {
+            QueryCondition::Feature(f) => f.matches(size, media, root_font),
+            QueryCondition::And(list) => list.iter().all(|c| c.matches(size, media, root_font)),
+            QueryCondition::Or(list) => list.iter().any(|c| c.matches(size, media, root_font)),
+            QueryCondition::Not(c) => !c.matches(size, media, root_font),
+        }
+    }
+}
+
+impl QueryFeature {
+    fn matches(&self, size: ContainerSize, media: &MediaContext, root_font: f32) -> bool {
+        match self {
+            QueryFeature::Orientation(o) => {
+                (*o == Orientation::Landscape) == (size.width >= size.height)
+            }
+            QueryFeature::Size { axis, comparisons } => {
+                let v = match axis {
+                    SizeAxis::Width | SizeAxis::InlineSize => size.width,
+                    SizeAxis::Height | SizeAxis::BlockSize => size.height,
+                    SizeAxis::AspectRatio => {
+                        if size.height > 0.0 {
+                            size.width / size.height
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                if comparisons.is_empty() {
+                    return v > 0.0;
+                }
+                comparisons.iter().all(|c| {
+                    let rhs = match &c.value {
+                        QueryValue::Num(n) => *n,
+                        QueryValue::Len(l) => l.px(&query_len_ctx(media, root_font), 0.0),
+                    };
+                    match c.op {
+                        CompareOp::Lt => v < rhs,
+                        CompareOp::Le => v <= rhs,
+                        CompareOp::Gt => v > rhs,
+                        CompareOp::Ge => v >= rhs,
+                        CompareOp::Eq => (v - rhs).abs() < 1e-4,
+                    }
+                })
+            }
+        }
+    }
+}
+
+fn query_len_ctx(media: &MediaContext, root_font: f32) -> LenCtx {
+    LenCtx {
+        em: root_font,
+        rem: root_font,
+        ex: root_font * 0.5,
+        ch: root_font * 0.5,
+        vw: media.viewport.width,
+        vh: media.viewport.height,
+        // Query conditions have no containing query container of their own:
+        // `cq` units fall back to the viewport.
+        cqw: media.viewport.width,
+        cqh: media.viewport.height,
+        lh: root_font * 1.2,
+        rlh: root_font * 1.2,
+    }
+}
+
+/// `@container [<name>]? <condition>`.
+fn parse_container_prelude(input: &mut Parser<'_>) -> PResult<ContainerQuery> {
+    let state = input.state();
+    let name = if let Ok(id) =
+        input.try_parse(|i| Ok::<_, ParseError<()>>(lower(i.expect_ident()?).into_owned()))
+    {
+        if id == "not" {
+            input.reset(&state);
+            None
+        } else {
+            Some(Arc::from(id.as_str()))
+        }
+    } else {
+        None
+    };
+    let condition = parse_query_condition(input)?;
+    Ok(ContainerQuery { name, condition })
+}
+
+fn parse_query_condition(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+    let mut cond = parse_query_in_parens(input)?;
+    loop {
+        if input.try_parse(|i| i.expect_ident_matching("and")).is_ok() {
+            let rhs = parse_query_in_parens(input)?;
+            cond = match cond {
+                QueryCondition::And(mut list) => {
+                    list.push(rhs);
+                    QueryCondition::And(list)
+                }
+                other => QueryCondition::And(vec![other, rhs]),
+            };
+        } else if input.try_parse(|i| i.expect_ident_matching("or")).is_ok() {
+            let rhs = parse_query_in_parens(input)?;
+            cond = match cond {
+                QueryCondition::Or(mut list) => {
+                    list.push(rhs);
+                    QueryCondition::Or(list)
+                }
+                other => QueryCondition::Or(vec![other, rhs]),
+            };
+        } else {
+            return Ok(cond);
+        }
+    }
+}
+
+fn parse_query_in_parens(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+    if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
+        return Ok(QueryCondition::Not(Box::new(parse_query_in_parens(input)?)));
+    }
+    input.expect_parenthesis_block()?;
+    input.parse_nested_block(|i| {
+        if let Ok(cond) = i.try_parse(parse_query_condition) {
+            return Ok(cond);
+        }
+        parse_query_feature(i).map(QueryCondition::Feature)
+    })
+}
+
+enum QToken {
+    Ident(String),
+    Len(LenSpec),
+    Num(f32),
+    Colon,
+    Slash,
+    Cmp(CompareOp),
+    Open,
+    Close,
+}
+
+/// One size feature inside its parentheses (tokens already collected by
+/// [`parse_query_in_parens`]): `width`, `width > 30rem`, `400px < width`,
+/// `400px < width <= 700px`, `orientation: portrait`, `aspect-ratio > 1`.
+fn parse_query_feature(input: &mut Parser<'_>) -> PResult<QueryFeature> {
+    let mut items = Vec::new();
+    while let Ok(tok) = input.next_including_whitespace().cloned() {
+        match tok {
+            Token::WhiteSpace(_) => continue,
+            Token::Ident(id) => items.push(QToken::Ident(lower(&id).into_owned())),
+            Token::Dimension { value, unit, .. } => {
+                let Some(len) = len_from_dimension(value, &unit) else {
+                    return fail();
+                };
+                items.push(QToken::Len(LenSpec::Len(len)));
+            }
+            Token::Number { value, .. } => items.push(QToken::Num(value)),
+            Token::Percentage { .. } => return fail(),
+            Token::Colon => items.push(QToken::Colon),
+            Token::Delim('/') => items.push(QToken::Slash),
+            Token::ParenthesisBlock => items.push(QToken::Open),
+            Token::CloseParenthesis => items.push(QToken::Close),
+            Token::Delim('<') | Token::Delim('>') | Token::Delim('=') => {
+                let mut op = match tok {
+                    Token::Delim('<') => '<',
+                    Token::Delim('>') => '>',
+                    _ => '=',
+                };
+                let _ = &mut op;
+                // `<=` / `>=` are two delimiters.
+                if op != '=' && input.try_parse(|i| i.expect_delim('=')).is_ok() {
+                    op = if op == '<' { 'l' } else { 'g' }; // <=, >=
+                }
+                let op = match op {
+                    '<' => CompareOp::Lt,
+                    'l' => CompareOp::Le,
+                    '>' => CompareOp::Gt,
+                    'g' => CompareOp::Ge,
+                    _ => CompareOp::Eq,
+                };
+                items.push(QToken::Cmp(op));
+            }
+            _ => return fail(),
+        }
+    }
+    // `orientation: portrait|landscape`.
+    if let [QToken::Ident(name), QToken::Colon, QToken::Ident(value)] = items.as_slice() {
+        if name == "orientation" {
+            return Ok(QueryFeature::Orientation(match value.as_str() {
+                "portrait" => Orientation::Portrait,
+                "landscape" => Orientation::Landscape,
+                _ => return fail(),
+            }));
+        }
+        return fail();
+    }
+    // Legacy `(min-width: 400px)` / `(max-height: 30rem)` feature form.
+    if let [QToken::Ident(name), QToken::Colon, ..] = items.as_slice() {
+        let (axis, op) = if let Some(rest) = name.strip_prefix("min-") {
+            (size_axis(rest), CompareOp::Ge)
+        } else if let Some(rest) = name.strip_prefix("max-") {
+            (size_axis(rest), CompareOp::Le)
+        } else {
+            (None, CompareOp::Eq)
+        };
+        if let Some(axis) = axis {
+            let value = query_value(&items, 2, axis)?;
+            return Ok(QueryFeature::Size {
+                axis,
+                comparisons: vec![Comparison { op, value }],
+            });
+        }
+        return fail();
+    }
+    // Find the feature name.
+    let mut axis = None;
+    let mut feature_at = 0usize;
+    for (i, t) in items.iter().enumerate() {
+        if let QToken::Ident(name) = t
+            && let Some(a) = size_axis(name)
+        {
+            axis = Some(a);
+            feature_at = i;
+            break;
+        }
+    }
+    let Some(axis) = axis else {
+        return fail();
+    };
+    let comparisons = feature_comparisons(&items, feature_at, axis)?;
+    Ok(QueryFeature::Size { axis, comparisons })
+}
+
+fn size_axis(name: &str) -> Option<SizeAxis> {
+    Some(match name {
+        "width" => SizeAxis::Width,
+        "height" => SizeAxis::Height,
+        "inline-size" => SizeAxis::InlineSize,
+        "block-size" => SizeAxis::BlockSize,
+        "aspect-ratio" => SizeAxis::AspectRatio,
+        _ => return None,
+    })
+}
+
+fn feature_comparisons(
+    items: &[QToken],
+    feature_at: usize,
+    axis: SizeAxis,
+) -> PResult<Vec<Comparison>> {
+    let mut out = Vec::new();
+    for (i, t) in items.iter().enumerate() {
+        let QToken::Cmp(op) = t else { continue };
+        let (value, invert) = if i > 0 && i - 1 == feature_at {
+            (query_value(items, i + 1, axis)?, false)
+        } else if i + 1 == feature_at {
+            (query_value(items, i + 1 - 2, axis)?, true)
+        } else {
+            continue;
+        };
+        let op = if invert { flip(*op) } else { *op };
+        out.push(Comparison { op, value });
+    }
+    Ok(out)
+}
+
+fn flip(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Lt => CompareOp::Gt,
+        CompareOp::Le => CompareOp::Ge,
+        CompareOp::Gt => CompareOp::Lt,
+        CompareOp::Ge => CompareOp::Le,
+        CompareOp::Eq => CompareOp::Eq,
+    }
+}
+
+/// The constant on one side of a comparison (a length or number, or a ratio
+/// `16 / 9`).
+fn query_value(items: &[QToken], at: usize, axis: SizeAxis) -> PResult<QueryValue> {
+    let Some(item) = items.get(at) else {
+        return fail();
+    };
+    let num = match item {
+        QToken::Num(n) => *n,
+        QToken::Len(l) => {
+            if axis == SizeAxis::AspectRatio {
+                return fail();
+            }
+            return Ok(QueryValue::Len(l.clone()));
+        }
+        _ => return fail(),
+    };
+    // `n / d`
+    let mut value = num;
+    if let Some(QToken::Slash) = items.get(at + 1)
+        && let Some(QToken::Num(d)) = items.get(at + 2)
+        && *d != 0.0
+    {
+        value /= d;
+    }
+    Ok(QueryValue::Num(value))
 }
 
 impl SheetParser<'_> {
-    fn parse_nested_rules(&mut self, input: &mut Parser<'_>, media: Option<Arc<MediaChain>>) {
+    fn parse_nested_rules(
+        &mut self,
+        input: &mut Parser<'_>,
+        media: Option<Arc<MediaChain>>,
+        layer: Option<Arc<str>>,
+        containers: Vec<Arc<ContainerQuery>>,
+    ) {
         let mut nested = SheetParser {
             base: self.base,
             rules: self.rules,
             imports: self.imports,
+            font_faces: self.font_faces,
+            keyframes: self.keyframes,
+            properties: self.properties,
+            pages: self.pages,
             media,
+            layer,
+            containers,
+            layer_decls: self.layer_decls,
+            anon: self.anon,
             seen_rule: true,
+            quirks: self.quirks,
+            scope: self.scope.clone(),
         };
         for _ in StyleSheetParser::new(input, &mut nested) {}
     }
+
+    /// The composed name of the next anonymous layer (`#1`, `#2`, …).
+    fn layer_decl_anon(&mut self) -> Arc<str> {
+        *self.anon += 1;
+        let name = format!("#{}", *self.anon);
+        let full = compose_layer(self.layer.as_deref(), &name);
+        declare_layer(self.layer_decls, full.clone());
+        full.into()
+    }
+}
+
+/// Compose a layer name with the enclosing layer path (`a` inside `x` =
+/// `x.a`).
+fn compose_layer(current: Option<&str>, name: &str) -> String {
+    match current {
+        Some(c) if !c.is_empty() => format!("{c}.{name}"),
+        _ => name.to_owned(),
+    }
+}
+
+/// Record a declared layer (first appearance only).
+fn declare_layer(decls: &mut Vec<Box<str>>, name: String) {
+    if !decls.iter().any(|d| &**d == name.as_str()) {
+        decls.push(name.into_boxed_str());
+    }
+}
+
+fn chain(list: MediaList, parent: &Option<Arc<MediaChain>>) -> Option<Arc<MediaChain>> {
+    Some(Arc::new(MediaChain {
+        list,
+        parent: parent.clone(),
+    }))
 }
 
 impl<'i> AtRuleParser<'i> for SheetParser<'_> {
@@ -376,31 +1215,53 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         input: &mut Parser<'i>,
     ) -> Result<AtPrelude, ParseError<()>> {
         match &*lower(&name) {
-            "media" => Ok(AtPrelude::Media(parse_media_list(input))),
-            "supports" => Ok(AtPrelude::Supports(parse_supports(input))),
-            "import" if !self.seen_rule => {
-                let url = input.expect_url_or_string()?;
-                let url = self.base.join(url.trim()).ok();
-                // Layer, supports() and media conditions are not modelled.
-                while input.next().is_ok() {}
-                Ok(AtPrelude::Import(url))
+            "import" if !self.seen_rule => parse_import(input, self.base),
+            "font-face" => Ok(AtPrelude::FontFace),
+            "keyframes" | "-webkit-keyframes" => {
+                crate::keyframes::parse_name(input).map(AtPrelude::Keyframes)
             }
-            "layer" => {
-                while input.next().is_ok() {}
-                Ok(AtPrelude::Layer)
+            "container" => parse_container_prelude(input).map(AtPrelude::Container),
+            "property" => {
+                let name = input.expect_ident()?.clone();
+                if !name.starts_with("--") {
+                    return fail();
+                }
+                Ok(AtPrelude::Property(Arc::from(&*name)))
             }
-            _ => fail(),
+            "scope" => parse_scope_prelude(input).map(AtPrelude::Scope),
+            "page" => {
+                let plain = input.is_exhausted();
+                while input.next().is_ok() {}
+                Ok(AtPrelude::Page(plain))
+            }
+            n => parse_group_prelude(n, input),
         }
     }
 
     fn rule_without_block(&mut self, prelude: AtPrelude, _start: &ParserState) -> Result<(), ()> {
         match prelude {
-            AtPrelude::Import(url) => {
-                self.imports.extend(url);
+            AtPrelude::Import(import) => {
+                self.imports.extend(import);
                 Ok(())
             }
-            AtPrelude::Layer => Ok(()),
-            AtPrelude::Media(_) | AtPrelude::Supports(_) => Err(()),
+            AtPrelude::Layer(list) => {
+                if list.trim().is_empty() {
+                    return Err(());
+                }
+                for name in list.split(',') {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let full = compose_layer(self.layer.as_deref(), name);
+                    declare_layer(self.layer_decls, full);
+                }
+                Ok(())
+            }
+            AtPrelude::Media(_) | AtPrelude::Supports(_) | AtPrelude::FontFace => Err(()),
+            AtPrelude::Keyframes(_) => Err(()),
+            AtPrelude::Container(_) | AtPrelude::Property(_) | AtPrelude::Scope(_) => Err(()),
+            AtPrelude::Page(_) => Err(()),
         }
     }
 
@@ -413,21 +1274,276 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         self.seen_rule = true;
         match prelude {
             AtPrelude::Media(list) => {
-                let chain = Arc::new(MediaChain {
-                    list,
-                    parent: self.media.clone(),
-                });
-                self.parse_nested_rules(input, Some(chain));
+                let media = chain(list, &self.media);
+                let layer = self.layer.clone();
+                let containers = self.containers.clone();
+                self.parse_nested_rules(input, media, layer, containers);
             }
-            AtPrelude::Supports(true) | AtPrelude::Layer => {
+            AtPrelude::Layer(name) => {
+                let full: Arc<str> = if name.trim().is_empty() {
+                    self.layer_decl_anon()
+                } else {
+                    let full = compose_layer(self.layer.as_deref(), name.trim());
+                    declare_layer(self.layer_decls, full.clone());
+                    full.into()
+                };
                 let media = self.media.clone();
-                self.parse_nested_rules(input, media);
+                let containers = self.containers.clone();
+                self.parse_nested_rules(input, media, Some(full), containers);
+            }
+            AtPrelude::Supports(true) => {
+                let media = self.media.clone();
+                let layer = self.layer.clone();
+                let containers = self.containers.clone();
+                self.parse_nested_rules(input, media, layer, containers);
+            }
+            AtPrelude::Container(query) => {
+                let mut containers = self.containers.clone();
+                containers.push(Arc::new(query));
+                let media = self.media.clone();
+                let layer = self.layer.clone();
+                self.parse_nested_rules(input, media, layer, containers);
             }
             AtPrelude::Supports(false) => while input.next().is_ok() {},
             AtPrelude::Import(_) => return fail(),
+            AtPrelude::Keyframes(name) => {
+                let frames = crate::keyframes::parse_body(input, self.base);
+                self.keyframes.push(Arc::new(crate::keyframes::Keyframes {
+                    name,
+                    media: self.media.clone(),
+                    frames,
+                }));
+            }
+            AtPrelude::FontFace => {
+                self.font_faces
+                    .extend(crate::fontface::parse_font_face(input, self.base));
+            }
+            AtPrelude::Property(name) => {
+                if let Some(rule) = parse_property_body(name, input) {
+                    self.properties.push(rule);
+                }
+            }
+            AtPrelude::Page(plain) => {
+                let rule = parse_page_body(input, self.media.clone());
+                if plain {
+                    self.pages.push(rule);
+                }
+            }
+            AtPrelude::Scope(spec) => {
+                // A group rule whose style rules are relative to the roots
+                // (as nested rules are to their parent); nested `@layer`,
+                // `@media`, … blocks keep the scope.
+                let outer = self.scope.replace(Arc::new(spec));
+                let (media, layer) = (self.media.clone(), self.layer.clone());
+                let containers = self.containers.clone();
+                self.parse_nested_rules(input, media, layer, containers);
+                self.scope = outer;
+            }
         }
         Ok(())
     }
+}
+
+/// `@scope (<selector-list>) [to (<selector-list>)]`: the root list as
+/// `:where(…)` (scoping adds no specificity); limits may use `:scope`.
+/// The prelude-less form (rooted at the owner `<style>`'s parent) is not
+/// supported.
+fn parse_scope_prelude(input: &mut Parser<'_>) -> PResult<ScopeSpec> {
+    let block = |input: &mut Parser<'_>| -> PResult<String> {
+        input.expect_parenthesis_block()?;
+        input.parse_nested_block(|i| {
+            let start = i.position();
+            while i.next().is_ok() {}
+            Ok(i.slice_from(start).trim().to_owned())
+        })
+    };
+    let text = block(input)?;
+    if text.is_empty() {
+        return fail();
+    }
+    let roots = parse_selector_list(&mut Parser::new(&format!(":where({text})")))?;
+    let limits = match input.try_parse(|i| i.expect_ident_matching("to")) {
+        Ok(()) => {
+            let text = block(input)?;
+            parse_scoped_selector_list(&mut Parser::new(&text), &roots)?
+        }
+        Err(_) => Vec::new(),
+    };
+    input.expect_exhausted()?;
+    Ok(ScopeSpec { roots, limits })
+}
+
+/// The descriptors of `@property`: `syntax`, `inherits` (required) and
+/// `initial-value` (required unless the syntax is `*`).
+fn parse_property_body(name: Arc<str>, input: &mut Parser<'_>) -> Option<PropertyRule> {
+    let (mut syntax, mut inherits, mut initial) = (None::<String>, None::<bool>, None::<Arc<str>>);
+    while !input.is_exhausted() {
+        let item = input.parse_until_after(cssparser::Delimiter::Semicolon, |i| {
+            let desc = i.expect_ident()?.to_ascii_lowercase();
+            i.expect_colon()?;
+            let start = i.position();
+            while i.next().is_ok() {}
+            Ok::<_, ParseError<()>>((desc, i.slice_from(start).trim().to_owned()))
+        });
+        let Ok((desc, value)) = item else { continue };
+        match desc.as_str() {
+            "syntax" => syntax = Some(value.trim_matches(['"', '\'']).trim().to_owned()),
+            "inherits" => inherits = Some(value.eq_ignore_ascii_case("true")),
+            "initial-value" => initial = Some(Arc::from(value)),
+            _ => {}
+        }
+    }
+    let (syntax, inherits) = (syntax?, inherits?);
+    if syntax != "*" && initial.is_none() {
+        return None;
+    }
+    Some(PropertyRule {
+        name,
+        initial,
+        inherits,
+        syntax: RegSyntax::parse(&syntax),
+    })
+}
+
+/// Named page sizes of CSS Paged Media (`size`), portrait, in mm.
+const PAGE_SIZES: [(&str, f32, f32); 10] = [
+    ("a5", 148.0, 210.0),
+    ("a4", 210.0, 297.0),
+    ("a3", 297.0, 420.0),
+    ("b5", 176.0, 250.0),
+    ("b4", 250.0, 353.0),
+    ("jis-b5", 182.0, 257.0),
+    ("jis-b4", 257.0, 364.0),
+    ("letter", 215.9, 279.4),
+    ("legal", 215.9, 355.6),
+    ("ledger", 279.4, 431.8),
+];
+
+/// An absolute length, `em`/`rem` (16 px: no element context in a page
+/// box) or a percentage (`percent`) of an `@page` descriptor value.
+fn page_len(token: &Token<'_>, percent: bool) -> Option<PageLen> {
+    match *token {
+        Token::Dimension {
+            value, ref unit, ..
+        } => {
+            let len = len_from_dimension(value, unit)?;
+            match len.unit {
+                crate::values::Unit::Px => Some(PageLen::Px(len.v)),
+                crate::values::Unit::Em | crate::values::Unit::Rem => {
+                    Some(PageLen::Px(len.v * 16.0))
+                }
+                _ => None,
+            }
+        }
+        Token::Percentage { unit_value, .. } if percent => {
+            Some(PageLen::Percent(unit_value * 100.0))
+        }
+        Token::Number { value: 0.0, .. } => Some(PageLen::Px(0.0)),
+        _ => None,
+    }
+}
+
+/// The body of an `@page` rule: `size` and the margin descriptors (later
+/// declarations win; margin boxes and other descriptors are skipped).
+fn parse_page_body(input: &mut Parser<'_>, media: Option<Arc<MediaChain>>) -> PageRule {
+    let mut rule = PageRule {
+        media,
+        ..PageRule::default()
+    };
+    while !input.is_exhausted() {
+        let item = input.parse_until_after(cssparser::Delimiter::Semicolon, |i| {
+            let desc = i.expect_ident()?.to_ascii_lowercase();
+            i.expect_colon()?;
+            let mut tokens = Vec::new();
+            while let Ok(t) = i.next() {
+                if !matches!(t, Token::Delim('!')) {
+                    tokens.push(t.clone());
+                } else {
+                    break;
+                }
+            }
+            Ok::<_, ParseError<()>>((desc, tokens))
+        });
+        let Ok((desc, tokens)) = item else { continue };
+        match desc.as_str() {
+            "size" => page_size(&tokens, &mut rule),
+            "margin" => {
+                let lens: Option<Vec<PageLen>> = tokens.iter().map(|t| page_len(t, true)).collect();
+                if let Some(l) = lens.filter(|l| (1..=4).contains(&l.len())) {
+                    let at = |k: usize| l[k.min(l.len() - 1)];
+                    let (top, right) = (at(0), at(1));
+                    let bottom = if l.len() >= 3 { l[2] } else { top };
+                    let left = if l.len() == 4 { l[3] } else { right };
+                    rule.margins = [Some(top), Some(right), Some(bottom), Some(left)];
+                }
+            }
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+                let side = ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+                    .iter()
+                    .position(|s| *s == desc)
+                    .unwrap_or(0);
+                if let [t] = tokens.as_slice()
+                    && let Some(len) = page_len(t, true)
+                {
+                    rule.margins[side] = Some(len);
+                }
+            }
+            _ => {}
+        }
+    }
+    rule
+}
+
+/// `size: auto | <length>{1,2} | [<page-size> || landscape | portrait]`.
+fn page_size(tokens: &[Token<'_>], rule: &mut PageRule) {
+    let px = |t: &Token<'_>| match page_len(t, false) {
+        Some(PageLen::Px(v)) if v > 0.0 => Some(v),
+        _ => None,
+    };
+    let lens: Vec<f32> = tokens.iter().filter_map(px).collect();
+    let idents: Vec<String> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Ident(s) => Some(s.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if lens.len() + idents.len() != tokens.len() || tokens.is_empty() {
+        return;
+    }
+    if !lens.is_empty() {
+        if idents.is_empty() && lens.len() <= 2 {
+            rule.size = Some((lens[0], *lens.get(1).unwrap_or(&lens[0])));
+            rule.landscape = None;
+        }
+        return;
+    }
+    let (mut size, mut landscape) = (None, None);
+    for id in &idents {
+        match id.as_str() {
+            "auto" if idents.len() == 1 => {
+                rule.size = None;
+                rule.landscape = None;
+                return;
+            }
+            "landscape" if landscape.is_none() => landscape = Some(true),
+            "portrait" if landscape.is_none() => landscape = Some(false),
+            name => match PAGE_SIZES.iter().find(|(n, ..)| *n == name) {
+                Some(&(_, w, h)) if size.is_none() => {
+                    size = Some((w * 96.0 / 25.4, h * 96.0 / 25.4));
+                }
+                _ => return,
+            },
+        }
+    }
+    rule.size = size.map(|(w, h)| {
+        if landscape == Some(true) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    });
+    rule.landscape = if size.is_some() { None } else { landscape };
 }
 
 impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
@@ -436,7 +1552,16 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
     type Error = ();
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>, ParseError<()>> {
-        parse_selector_list(input)
+        let Some(scope) = &self.scope else {
+            return parse_selector_list(input);
+        };
+        let mut list = parse_nested_selector_list(input, &scope.roots, Some(&scope.roots))?;
+        if !scope.limits.is_empty() {
+            for s in &mut list {
+                exclude_scope_limits(s, &scope.roots, &scope.limits);
+            }
+        }
+        Ok(list)
     }
 
     fn parse_block(
@@ -446,21 +1571,249 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         input: &mut Parser<'i>,
     ) -> Result<(), ParseError<()>> {
         self.seen_rule = true;
-        let mut block = parse_block(input, Some(self.base));
-        let selectors: Box<[Selector]> = selectors
-            .into_iter()
+        parse_style_body(
+            input,
+            self.base,
+            self.rules,
+            &selectors,
+            self.media.clone(),
+            self.layer.clone(),
+            self.containers.clone(),
+            self.quirks,
+        );
+        Ok(())
+    }
+}
+
+/// Parse the body of a style rule with selectors `selectors`: declarations
+/// plus nested style rules and conditional at-rules. The parameters are the
+/// parser's whole nesting context; bundling them would add a struct that only
+/// this recursive chain uses.
+#[allow(clippy::too_many_arguments)]
+fn parse_style_body(
+    input: &mut Parser<'_>,
+    base: &Url,
+    rules: &mut Vec<StyleRule>,
+    selectors: &[Selector],
+    media: Option<Arc<MediaChain>>,
+    layer: Option<Arc<str>>,
+    containers: Vec<Arc<ContainerQuery>>,
+    quirks: bool,
+) {
+    let mut p = NestedParser {
+        base,
+        rules,
+        selectors,
+        media,
+        layer,
+        containers,
+        block: DeclBlock::default(),
+        quirks,
+    };
+    for _ in RuleBodyParser::new(input, &mut p) {}
+    p.flush();
+}
+
+/// A `::-webkit-scrollbar` block that hides the scrollbar.
+fn hides_scrollbar(block: &DeclBlock) -> bool {
+    block.decls.iter().any(|d| match (&d.prop, &d.value) {
+        (Prop::Display, Value::Display(Display::None, _)) => true,
+        (Prop::Width | Prop::Height, Value::Length(l)) => *l == LenSpec::ZERO,
+        _ => false,
+    })
+}
+
+/// Body parser of a style rule (CSS nesting).
+struct NestedParser<'a, 'r> {
+    base: &'a Url,
+    rules: &'r mut Vec<StyleRule>,
+    /// The rule's own selectors (what `&` refers to in nested rules).
+    selectors: &'a [Selector],
+    media: Option<Arc<MediaChain>>,
+    /// The enclosing `@layer` path.
+    layer: Option<Arc<str>>,
+    /// Enclosing `@container` gates.
+    containers: Vec<Arc<ContainerQuery>>,
+    /// Declarations since the last nested rule.
+    block: DeclBlock,
+    /// The document is in quirks mode (unitless lengths are pixels).
+    quirks: bool,
+}
+
+impl NestedParser<'_, '_> {
+    /// Emit the pending declarations as a rule with the parent selectors.
+    fn flush(&mut self) {
+        let mut block = std::mem::take(&mut self.block);
+        let (bars, selectors): (Vec<Selector>, Vec<Selector>) = self
+            .selectors
+            .iter()
             .filter(|s| !s.never_matches())
-            .collect();
-        if !block.is_empty() && !selectors.is_empty() {
-            block.decls.shrink_to_fit();
-            block.customs.shrink_to_fit();
+            .cloned()
+            .partition(|s| s.pseudo == Some(PseudoElement::Scrollbar));
+        // `X::-webkit-scrollbar { display: none }` (or a zero width or
+        // height) hides X's scrollbars: `X { scrollbar-width: none }`.
+        // Other scrollbar styling is not supported.
+        if !bars.is_empty() && hides_scrollbar(&block) {
+            let mut hide = DeclBlock::default();
+            hide.push(
+                Prop::ScrollbarWidth,
+                Value::ScrollbarWidth(lumen_common::style::ScrollbarWidth::None),
+            );
             self.rules.push(StyleRule {
-                selectors,
-                block: Arc::new(block),
+                selectors: bars
+                    .into_iter()
+                    .map(|mut s| {
+                        s.pseudo = None;
+                        s
+                    })
+                    .collect(),
+                block: Arc::new(hide),
                 media: self.media.clone(),
+                layer: self.layer.clone(),
+                container: self.containers.clone(),
+                has_content: false,
+                uses_aux: false,
             });
         }
+        let selectors: Box<[Selector]> = selectors.into();
+        if block.is_empty() || selectors.is_empty() {
+            return;
+        }
+        block.decls.shrink_to_fit();
+        block.customs.shrink_to_fit();
+        let has_content = block.decls.iter().any(|d| d.prop == Prop::Content);
+        let uses_aux = block.decls.iter().any(|d| {
+            matches!(
+                d.value,
+                Value::Unparsed(_) | Value::GridLine(crate::grid::GridLineSpec::Named { .. })
+            )
+        });
+        self.rules.push(StyleRule {
+            selectors,
+            block: Arc::new(block),
+            media: self.media.clone(),
+            layer: self.layer.clone(),
+            container: self.containers.clone(),
+            has_content,
+            uses_aux,
+        });
+    }
+}
+
+impl<'i> DeclarationParser<'i> for NestedParser<'_, '_> {
+    type Declaration = ();
+    type Error = ();
+
+    fn parse_value(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i>,
+        _start: &ParserState,
+    ) -> Result<(), ParseError<()>> {
+        parse_declaration_quirky(&name, input, Some(self.base), self.quirks, &mut self.block)
+    }
+}
+
+impl<'i> AtRuleParser<'i> for NestedParser<'_, '_> {
+    type Prelude = AtPrelude;
+    type AtRule = ();
+    type Error = ();
+
+    fn parse_prelude(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i>,
+    ) -> Result<AtPrelude, ParseError<()>> {
+        parse_group_prelude(&lower(&name), input)
+    }
+
+    fn parse_block(
+        &mut self,
+        prelude: AtPrelude,
+        _start: &ParserState,
+        input: &mut Parser<'i>,
+    ) -> Result<(), ParseError<()>> {
+        let media = match prelude {
+            AtPrelude::Media(list) => chain(list, &self.media),
+            AtPrelude::Supports(true) => self.media.clone(),
+            // `@layer` is not allowed inside a style rule.
+            AtPrelude::Layer(_) => {
+                while input.next().is_ok() {}
+                return Ok(());
+            }
+            AtPrelude::Supports(false)
+            | AtPrelude::Import(_)
+            | AtPrelude::FontFace
+            | AtPrelude::Keyframes(_)
+            | AtPrelude::Property(_)
+            | AtPrelude::Scope(_)
+            | AtPrelude::Page(_) => {
+                while input.next().is_ok() {}
+                return Ok(());
+            }
+            // Nested `@container` inside a style rule is invalid.
+            AtPrelude::Container(_) => {
+                while input.next().is_ok() {}
+                return Ok(());
+            }
+        };
+        self.flush();
+        let layer = self.layer.clone();
+        let containers = self.containers.clone();
+        parse_style_body(
+            input,
+            self.base,
+            self.rules,
+            self.selectors,
+            media,
+            layer,
+            containers,
+            self.quirks,
+        );
         Ok(())
+    }
+}
+
+impl<'i> QualifiedRuleParser<'i> for NestedParser<'_, '_> {
+    type Prelude = Vec<Selector>;
+    type QualifiedRule = ();
+    type Error = ();
+
+    fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Vec<Selector>, ParseError<()>> {
+        parse_nested_selector_list(input, self.selectors, None)
+    }
+
+    fn parse_block(
+        &mut self,
+        selectors: Vec<Selector>,
+        _start: &ParserState,
+        input: &mut Parser<'i>,
+    ) -> Result<(), ParseError<()>> {
+        self.flush();
+        let media = self.media.clone();
+        let layer = self.layer.clone();
+        let containers = self.containers.clone();
+        parse_style_body(
+            input,
+            self.base,
+            self.rules,
+            &selectors,
+            media,
+            layer,
+            containers,
+            self.quirks,
+        );
+        Ok(())
+    }
+}
+
+impl<'i> RuleBodyItemParser<'i, (), ()> for NestedParser<'_, '_> {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+
+    fn parse_qualified(&self) -> bool {
+        true
     }
 }
 
@@ -473,18 +1826,20 @@ mod tests {
             css,
             &Url::parse("https://example.com/css/main.css").unwrap(),
             StyleOrigin::Author,
+            &[],
+            false,
         )
     }
 
     #[test]
     fn rules_and_error_recovery() {
         let s = sheet(
-            "a { color: red; bogus: 1; width: 10px } ;;; b { } c::before { color: red } d, e::after { color: blue }",
+            "a { color: red; bogus: 1; width: 10px } ;;; b { } c::-moz-selection { color: red } d, e::-webkit-x { color: blue }",
         );
         assert_eq!(
             s.rules.len(),
             2,
-            "empty and pseudo-element-only rules dropped"
+            "empty and unsupported-pseudo-element-only rules dropped"
         );
         assert_eq!(s.rules[0].block.decls.len(), 2);
         assert_eq!(s.rules[1].selectors.len(), 1);
@@ -492,25 +1847,87 @@ mod tests {
         assert!(s.rules[0].block.decls.iter().all(|d| d.important));
         let s = sheet("a { color: red; } @unknown foo { a { color: blue } } b { color: green }");
         assert_eq!(s.rules.len(), 2);
-        let s = sheet("a{color:red;&:hover{color:blue}width:1px}");
-        assert_eq!(
-            s.rules[0].block.decls.len(),
-            2,
-            "nested rule skipped, later decl kept"
+    }
+
+    #[test]
+    fn nesting() {
+        let s = sheet(
+            "a{color:red;&:hover{color:blue}width:1px; .b{color:green} @media (min-width: 1px) { color: black; > i { color: white } }}",
         );
+        // a{color} / a:hover / a{width} / a .b / @media a{color} / @media a > i
+        assert_eq!(s.rules.len(), 6);
+        assert_eq!(s.rules[0].block.decls.len(), 1);
+        assert_eq!(s.rules[1].selectors[0].compounds.len(), 1);
+        assert_eq!(s.rules[2].block.decls[0].prop, Prop::Width);
+        assert_eq!(s.rules[3].selectors[0].compounds.len(), 2);
+        assert!(s.rules[4].media.is_some() && s.rules[5].media.is_some());
+        assert!(s.rules[0].media.is_none());
+    }
+
+    #[test]
+    fn nested_at_rule_inside_part_rule_keeps_later_rules() {
+        let s = sheet("::part(x){color:red;@media (min-width:1px){color:blue}} .a{color:green}");
+        assert_eq!(s.rules.len(), 3, "part rule, nested @media rule, .a");
+    }
+
+    #[test]
+    fn x_sheet_counts() {
+        let css = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/sites/repro/x.css"
+        ))
+        .unwrap();
+        let s = sheet(&css);
+        let jf = s
+            .rules
+            .iter()
+            .filter(|r| {
+                format!("{:?}", r.selectors)
+                    .to_lowercase()
+                    .contains("jf-element")
+            })
+            .count();
+        let border: Vec<String> = s
+            .rules
+            .iter()
+            .filter(|r| {
+                format!("{:?}", r.selectors)
+                    .to_lowercase()
+                    .contains("border")
+            })
+            .map(|r| format!("{:?}", r.selectors).chars().take(120).collect())
+            .collect();
+        println!(
+            "XCOUNT rules={} jf={} border={}",
+            s.rules.len(),
+            jf,
+            border.len()
+        );
+        for b in border.iter().take(8) {
+            println!("XB {b}");
+        }
     }
 
     #[test]
     fn imports_and_conditionals() {
         let s = sheet(
-            "@charset \"utf-8\"; @layer a, b; @import url(a.css); @import 'b.css' screen; a{color:red} @import 'late.css';",
+            "@charset \"utf-8\"; @layer a, b; @import url(a.css); @import 'b.css' screen and (min-width: 40em); \
+             @import 'c.css' layer(x) supports(display: grid) print; @import 'd.css' supports(display: bogus); a{color:red} @import 'late.css';",
         );
-        let urls: Vec<_> = s.imports.iter().map(Url::as_str).collect();
+        let got: Vec<(&str, Option<&str>)> = s
+            .imports
+            .iter()
+            .map(|i| (i.url.as_str(), i.media.as_deref()))
+            .collect();
         assert_eq!(
-            urls,
+            got,
             [
-                "https://example.com/css/a.css",
-                "https://example.com/css/b.css"
+                ("https://example.com/css/a.css", None),
+                (
+                    "https://example.com/css/b.css",
+                    Some("screen and (min-width: 40em)")
+                ),
+                ("https://example.com/css/c.css", Some("print")),
             ]
         );
         let s = sheet(
@@ -525,6 +1942,7 @@ mod tests {
         let b = parse_declaration_list(
             "--Main-Color: #f00 ; color: var(--Main-Color); margin: var(--m) 0; --e:;",
             None,
+            false,
         );
         assert_eq!(b.customs.len(), 2);
         assert_eq!(&*b.customs[0].name, "--Main-Color");
@@ -535,5 +1953,149 @@ mod tests {
                 .iter()
                 .all(|d| matches!(d.value, Value::Unparsed(_)))
         );
+    }
+
+    #[test]
+    fn layer_paths_and_declaration_order() {
+        let s = sheet(
+            "@layer base, comp; @layer comp { a { color: red } } \
+             @layer { b { color: blue } } \
+             @layer outer { @layer inner { c { color: green } } } \
+             d { color: black }",
+        );
+        let layers: Vec<_> = s.rules.iter().map(|r| r.layer.as_deref()).collect();
+        assert_eq!(
+            layers,
+            [Some("comp"), Some("#1"), Some("outer.inner"), None]
+        );
+        let decls: Vec<&str> = s.layer_decls.iter().map(|d| &**d).collect();
+        assert_eq!(decls, ["base", "comp", "#1", "outer", "outer.inner"]);
+    }
+
+    #[test]
+    fn container_queries_parse_and_match() {
+        let media = MediaContext {
+            viewport: lumen_common::geom::Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: lumen_common::style::ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let s = sheet(
+            "@container card (width > 30rem) and (orientation: landscape) { a { color: red } } \
+             @container (400px <= width <= 700px) { b { color: blue } } \
+             @container not (width < 100px) { c { color: green } }",
+        );
+        assert_eq!(s.rules.len(), 3);
+        assert_eq!(s.rules[0].container.len(), 1);
+        assert_eq!(s.rules[0].container[0].name.as_deref(), Some("card"));
+        let q = &s.rules[0].container[0];
+        assert!(q.matches(
+            ContainerSize {
+                width: 600.0,
+                height: 400.0
+            },
+            &media,
+            16.0
+        ));
+        assert!(!q.matches(
+            ContainerSize {
+                width: 400.0,
+                height: 500.0
+            },
+            &media,
+            16.0
+        ));
+        let q = &s.rules[1].container[0];
+        assert!(q.matches(
+            ContainerSize {
+                width: 500.0,
+                height: 100.0
+            },
+            &media,
+            16.0
+        ));
+        assert!(!q.matches(
+            ContainerSize {
+                width: 800.0,
+                height: 100.0
+            },
+            &media,
+            16.0
+        ));
+        let q = &s.rules[2].container[0];
+        assert!(q.matches(
+            ContainerSize {
+                width: 150.0,
+                height: 10.0
+            },
+            &media,
+            16.0
+        ));
+        assert!(!q.matches(
+            ContainerSize {
+                width: 50.0,
+                height: 10.0
+            },
+            &media,
+            16.0
+        ));
+    }
+
+    #[test]
+    fn legacy_min_max_size_features() {
+        let media = MediaContext {
+            viewport: lumen_common::geom::Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: lumen_common::style::ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let s = sheet("@container (min-width: 100px) and (max-height: 50px) { a { color: red } }");
+        let q = &s.rules[0].container[0];
+        assert!(q.matches(
+            ContainerSize {
+                width: 150.0,
+                height: 40.0
+            },
+            &media,
+            16.0
+        ));
+        assert!(!q.matches(
+            ContainerSize {
+                width: 90.0,
+                height: 40.0
+            },
+            &media,
+            16.0
+        ));
+        assert!(!q.matches(
+            ContainerSize {
+                width: 150.0,
+                height: 60.0
+            },
+            &media,
+            16.0
+        ));
+    }
+
+    #[test]
+    fn import_layer_is_recorded_and_prefixed() {
+        let s = sheet("@import 'a.css' layer(foo.bar); @layer m { a { color: red } }");
+        assert_eq!(s.imports[0].layer.as_deref(), Some("foo.bar"));
+        let prefixed = s.prefixed_layers("x").unwrap();
+        let p = prefixed.as_any().downcast_ref::<Sheet>().unwrap();
+        // A rule already in `m` nests as `x.m`; unlayered import entries
+        // become `x`.
+        assert_eq!(p.rules[0].layer.as_deref(), Some("x.m"));
+        assert_eq!(
+            p.layer_decls.iter().map(|d| &**d).collect::<Vec<_>>(),
+            ["x.m"]
+        );
+        let s = sheet("@import 'b.css'; a { color: red }");
+        let p = s.prefixed_layers("x").unwrap();
+        let p = p.as_any().downcast_ref::<Sheet>().unwrap();
+        assert_eq!(p.imports[0].layer.as_deref(), Some("x"));
+        assert_eq!(p.rules[0].layer.as_deref(), Some("x"));
     }
 }

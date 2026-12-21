@@ -1,83 +1,454 @@
-//! The tab engine: command loop, cancellation, frame emission, crash handling.
+//! The tab engine: the event loop (`recv_timeout` on the earliest deadline),
+//! cancellation, frame emission, script context lifetime and crash handling.
 
 use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use lumen_common::display::DisplayList;
-use lumen_common::dom::Document;
-use lumen_common::geom::Size;
+use lumen_common::display::{DisplayItem, DisplayList};
+use lumen_common::dom::{Document, NodeId};
+use lumen_common::geom::{Point, Size};
 use lumen_common::layout::{ImageMap, LayoutInput, LayoutTree};
-use lumen_common::msg::{EngineCommand, EngineEvent, EventSink, Frame, InputEvent, TabId};
-use lumen_common::style::{ColorScheme, MediaContext, StyleInput, StyleMap, Stylesheet};
+use lumen_common::msg::{
+    DialogReply, Disposition, EngineCommand, EngineEvent, EventSink, Frame, InputEvent,
+    PrintSettings, TabId, TabMemory,
+};
+use lumen_common::script::{
+    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo,
+};
+use lumen_common::style::{ColorScheme, MediaContext, StyleMap};
 use lumen_common::{EngineServices, Error, Url};
 
 use crate::docs;
-use crate::input::Hover;
+use crate::input::Pointer;
+use crate::scripts::{FragmentMarks, MarkingParser};
+use crate::state::{DocState, Task};
 
 /// Most subresource fetches running at once per tab (PLAN.md §1.3).
 pub(crate) const MAX_PARALLEL: usize = 6;
 
-/// How often the tab thread checks its command channel while helper threads fetch.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The frame shows text, an image or an embedded frame: the first such frame
+/// is `first-contentful-paint` (backgrounds alone are only first paint).
+fn has_paint_content(list: &DisplayList) -> bool {
+    list.items.iter().any(|item| match item {
+        DisplayItem::Glyphs { glyphs, .. } => !glyphs.is_empty(),
+        DisplayItem::TextShadow { run, .. } => !run.glyphs.is_empty(),
+        DisplayItem::Image { .. }
+        | DisplayItem::Video { .. }
+        | DisplayItem::TiledImage { .. }
+        | DisplayItem::Frame { .. }
+        | DisplayItem::Icon { .. } => true,
+        _ => false,
+    })
+}
+
+/// How often the tab thread checks its command channel and its fetch helpers
+/// while fetches are in flight.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Shortest interval between two frames and between two animation frames
+/// (≤ 60 Hz).
+pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Viewport used until the shell's first `Resize`.
 const DEFAULT_VIEWPORT: Size = Size::new(1024.0, 768.0);
+
+/// Most queued tasks (inserted scripts, `load`/`error` events) run per loop
+/// turn, so commands and frames are not starved by a task storm.
+const TASKS_PER_TURN: usize = 64;
+/// Commands handled back to back before the next loop turn (input queued
+/// during a long task is handled together, not one event per turn).
+const COMMANDS_PER_TURN: usize = 32;
+const COMMAND_BUDGET: Duration = Duration::from_millis(16);
+/// Page tasks run per turn at most this long (a single long task still
+/// runs to completion).
+const TASK_BUDGET: Duration = Duration::from_millis(50);
+
+/// User input makes page script allocate in bursts (typeahead requests and
+/// their JSON, rebuilt menus); QuickJS only collects cycles once the heap
+/// grows by half. This long after the first input of a burst the engine
+/// collects (again every this long while input continues).
+const INPUT_GC_DELAY: Duration = Duration::from_secs(1);
+
+/// The input-burst collection waits at least this long after the latest
+/// input, so it runs between keystrokes rather than delaying one.
+const INPUT_GC_PAUSE: Duration = Duration::from_millis(150);
+
+/// Input bursts stop scheduling collections once one took longer than this
+/// (it would stall the page for that long after every interaction).
+const INPUT_GC_MAX_COST: Duration = Duration::from_millis(60);
+
+/// After `LoadFinished` the page's deferred modules keep allocating for a
+/// while (Wikipedia: ULS, popups, banners); one collection this long after
+/// the load frees their garbage before QuickJS's own threshold (1.5 × the
+/// heap) would.
+pub(crate) const POST_LOAD_GC_DELAY: Duration = Duration::from_secs(2);
+
+/// A scheduled collection waits until no input arrived for this long.
+const GC_INPUT_QUIET: Duration = Duration::from_millis(500);
+/// The window `load` event waits for child frames' loads, but at most this
+/// long after the document's own images (a stalled ad frame must not keep
+/// the tab loading forever).
+pub(crate) const FRAME_LOAD_WAIT: Duration = Duration::from_secs(10);
+
+/// Consecutive `DisplayListBuilder::patch` refusals after which a document
+/// stops offering it lists to patch.
+const PATCH_MISS_LIMIT: u32 = 8;
 
 /// Marker: the current load was abandoned (Stop, new Navigate, Shutdown,
 /// or the shell dropped the command sender).
 #[derive(Debug)]
 pub(crate) struct Cancelled;
 
-/// A rendered document and everything needed to restyle, relayout, repaint
-/// and hit test it. This is all a tab retains between commands.
-pub(crate) struct Page {
-    /// Committed URL, including the fragment.
-    pub url: Url,
-    pub doc: Document,
-    /// Author sheets in cascade order (imports before their importer).
-    pub sheets: Vec<Arc<dyn Stylesheet>>,
-    pub styles: StyleMap,
-    pub layout: LayoutTree,
-    pub images: ImageMap,
-    /// Media the styles and layout were computed for.
-    pub media: MediaContext,
-    /// Generated error page (never a target of same-document navigation).
-    pub error_page: bool,
+/// The shell side of the event channel.
+#[derive(Clone)]
+pub(crate) struct Outbox {
+    sink: Arc<dyn EventSink>,
+    tab: TabId,
+}
+
+impl Outbox {
+    pub fn emit(&self, event: EngineEvent) {
+        self.sink.send(self.tab, event);
+    }
+
+    pub(crate) fn tab_id(&self) -> TabId {
+        self.tab
+    }
+}
+
+/// The command channel plus commands received but not processed yet. Shared
+/// (`Rc`) by the engine and the document state, whose blocking `dialog()`
+/// reads the channel too.
+pub(crate) struct Commands {
+    rx: Receiver<EngineCommand>,
+    backlog: RefCell<VecDeque<EngineCommand>>,
+    disconnected: Cell<bool>,
+    /// Set by the [`command_channel`] forwarder once the owner dropped its
+    /// sender (the forwarder then sends one `Wake`). `None`: the owner's
+    /// sender is the channel itself (same-thread frames).
+    gone: Option<Arc<AtomicBool>>,
+}
+
+/// The engine's end of its command channel: commands from the owner (shell
+/// or parent frame), plus a sender for `Wake` that helper threads use.
+pub(crate) struct CommandPort {
+    pub rx: Receiver<EngineCommand>,
+    pub wake: Sender<EngineCommand>,
+    pub gone: Option<Arc<AtomicBool>>,
+}
+
+/// A command channel the engine's own wakers cannot keep alive. The returned
+/// `Sender` goes to the owner; a small forwarder thread relays its commands
+/// into the engine's channel, so wakers (script, fetch, worker threads) hold
+/// senders of that inner channel only. When the owner drops its sender the
+/// forwarder flags `gone` and sends one `Wake`, and the engine ends as if
+/// the channel had disconnected (the owner may drop a tab without
+/// `Shutdown`).
+pub(crate) fn command_channel(name: &str) -> (Sender<EngineCommand>, CommandPort) {
+    let (owner_tx, owner_rx) = mpsc::channel::<EngineCommand>();
+    let (wake, rx) = mpsc::channel::<EngineCommand>();
+    let gone = Arc::new(AtomicBool::new(false));
+    let relay = wake.clone();
+    let flag = Arc::clone(&gone);
+    std::thread::Builder::new()
+        .name(format!("{name}-cmd"))
+        .stack_size(FORWARDER_STACK_SIZE)
+        .spawn(move || {
+            for cmd in owner_rx {
+                if relay.send(cmd).is_err() {
+                    // The engine ended first.
+                    return;
+                }
+            }
+            flag.store(true, Ordering::Release);
+            let _ = relay.send(EngineCommand::Wake);
+        })
+        .expect("failed to spawn command forwarder thread");
+    let port = CommandPort {
+        rx,
+        wake,
+        gone: Some(gone),
+    };
+    (owner_tx, port)
+}
+
+/// Stack of a [`command_channel`] forwarder: it only moves commands.
+const FORWARDER_STACK_SIZE: usize = 64 * 1024;
+
+impl Commands {
+    fn is_cancel(cmd: &EngineCommand) -> bool {
+        matches!(
+            cmd,
+            EngineCommand::Stop | EngineCommand::Shutdown | EngineCommand::Navigate { .. }
+        )
+    }
+
+    /// A command that abandons the current load (or dialog) is waiting.
+    pub fn cancel_pending(&self) -> bool {
+        self.disconnected.get() || self.backlog.borrow().iter().any(Self::is_cancel)
+    }
+
+    pub fn shutting_down(&self) -> bool {
+        self.disconnected.get() || self.backlog.borrow().contains(&EngineCommand::Shutdown)
+    }
+
+    fn push(&self, cmd: EngineCommand) {
+        self.backlog.borrow_mut().push_back(cmd);
+    }
+
+    fn pop(&self) -> Option<EngineCommand> {
+        self.backlog.borrow_mut().pop_front()
+    }
+
+    /// `cmd` as received; when it is a `Resize`, absorb the resizes queued
+    /// behind it. A window drag delivers `WM_SIZE`s faster than a full
+    /// restyle + layout + display list completes, so only the latest size is
+    /// worth relaying out; the first non-resize command behind them stays
+    /// queued, in order.
+    fn latest_resize(&self, cmd: EngineCommand) -> EngineCommand {
+        if !matches!(cmd, EngineCommand::Resize { .. }) {
+            return cmd;
+        }
+        let mut latest = cmd;
+        loop {
+            let next = match self.pop() {
+                Some(cmd) => Some(cmd),
+                None => match self.rx.try_recv() {
+                    Ok(cmd) => self.accept(cmd),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => {
+                        self.disconnected.set(true);
+                        None
+                    }
+                },
+            };
+            match next {
+                None => break,
+                Some(cmd @ EngineCommand::Resize { .. }) => latest = cmd,
+                Some(other) => {
+                    self.backlog.borrow_mut().push_front(other);
+                    break;
+                }
+            }
+        }
+        latest
+    }
+
+    /// `cmd` as received, or `None` after marking the channel disconnected
+    /// when it is the forwarder's "owner dropped its sender" wake-up.
+    fn accept(&self, cmd: EngineCommand) -> Option<EngineCommand> {
+        if cmd == EngineCommand::Wake
+            && self
+                .gone
+                .as_ref()
+                .is_some_and(|g| g.load(Ordering::Acquire))
+        {
+            self.disconnected.set(true);
+            return None;
+        }
+        Some(cmd)
+    }
+
+    /// Block until the shell answers the pending dialog. Every other command
+    /// is queued; `Stop`/`Navigate`/`Shutdown` (or a dropped sender) dismiss
+    /// the dialog as cancelled and are processed after the script returns.
+    pub fn wait_dialog_reply(&self) -> DialogReply {
+        loop {
+            match self.rx.recv().map(|cmd| self.accept(cmd)) {
+                Ok(Some(EngineCommand::DialogReply(reply))) => return reply,
+                Ok(Some(cmd)) => {
+                    let cancel = Self::is_cancel(&cmd);
+                    self.push(cmd);
+                    if cancel {
+                        return DialogReply::default();
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    self.disconnected.set(true);
+                    return DialogReply::default();
+                }
+            }
+        }
+    }
+
+    /// Block until a command `take` accepts (its value); every other
+    /// command is queued. `None` when `Stop`/`Navigate`/`Shutdown` (or a
+    /// dropped sender) arrives first.
+    fn wait_for<T>(&self, take: impl Fn(&EngineCommand) -> Option<T>) -> Option<T> {
+        loop {
+            match self.rx.recv().map(|cmd| self.accept(cmd)) {
+                Ok(Some(cmd)) => {
+                    if let Some(value) = take(&cmd) {
+                        return Some(value);
+                    }
+                    let cancel = Self::is_cancel(&cmd);
+                    self.push(cmd);
+                    if cancel {
+                        return None;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    self.disconnected.set(true);
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// `window.print()` asked the shell (`PrintRequest`): its settings, or
+    /// `None` when it refused (`PrintDone`) or the document goes away.
+    pub fn wait_print_settings(&self) -> Option<PrintSettings> {
+        self.wait_for(|cmd| match cmd {
+            EngineCommand::Print(settings) => Some(Some(*settings)),
+            EngineCommand::PrintDone => Some(None),
+            _ => None,
+        })
+        .flatten()
+    }
+
+    /// Block until the shell's print dialog for the job closed.
+    pub fn wait_print_done(&self) {
+        let _ = self.wait_for(|cmd| (*cmd == EngineCommand::PrintDone).then_some(()));
+    }
+}
+
+/// A live document: its state (shared with script) and its lazily created
+/// script context.
+pub(crate) struct PageDoc {
+    /// Declared first so it is dropped first: it holds a clone of `state`.
+    /// Shared (`Rc`) so a same-origin child frame realm on the same thread
+    /// can be created in this runtime and linked to this window.
+    pub script: Option<Rc<RefCell<Box<dyn ScriptContext>>>>,
+    pub state: Rc<RefCell<DocState>>,
+    /// Shared with the HTML parser wrapper handed to the script context.
+    pub marks: Arc<Mutex<FragmentMarks>>,
 }
 
 pub(crate) enum Content {
     /// Nothing to show (fresh tab, or committed but not rendered yet).
     Blank,
-    Page(Box<Page>),
+    Page(Box<PageDoc>),
     /// The pipeline panicked; holds the panic message for the crash page.
     Crashed(String),
 }
 
 pub(crate) struct Engine {
     pub services: EngineServices,
-    tab: TabId,
-    sink: Arc<dyn EventSink>,
-    rx: Receiver<EngineCommand>,
-    /// Commands received while a load was running, to process afterwards.
-    backlog: VecDeque<EngineCommand>,
-    /// The shell dropped its sender: end the thread without `Exited`.
-    disconnected: bool,
+    pub out: Outbox,
+    pub cmds: Rc<Commands>,
+    /// Sends `Wake` to this engine's own command channel (script/fetch/page
+    /// frame helper threads call it after queueing an event).
+    pub(crate) wake: Sender<EngineCommand>,
+    /// A `Wake` arrived since the last turn.
+    wake_pending: bool,
+    /// The script waker's `Wake` is in the channel and not yet handled:
+    /// further completions send none (a page retrying a failing request
+    /// hundreds of times a second must not bury input behind wakes).
+    script_wake_queued: Arc<AtomicBool>,
     pub viewport: Size,
     pub scale: f32,
     pub visible: bool,
+    /// The page area has keyboard focus (`SetFocus`).
+    pub focused: bool,
+    /// Shell scroll offset (`ScrollPosition`).
+    pub scroll: Point,
+    pub color_scheme: ColorScheme,
     /// Generation of the last emitted frame.
-    generation: u64,
+    pub(crate) generation: u64,
+    pub(crate) last_frame: Option<Instant>,
+    /// Item count of the last page display list: the next one's capacity.
+    last_list_len: usize,
+    /// The last emitted display list (shared with the shell's frame), the
+    /// base for `DisplayListBuilder::patch`; dropped while hidden.
+    pub(crate) last_list: Option<Arc<DisplayList>>,
+    /// Scrollable size of the last emitted frame.
+    pub(crate) last_doc_size: Size,
+    /// `patch` refusals in a row for the current document.
+    patch_misses: u32,
+    /// When to collect the script heap after user input (`INPUT_GC_DELAY`)
+    /// or a finished load (`POST_LOAD_GC_DELAY`).
+    pub(crate) gc_at: Option<Instant>,
+    /// The latest input event: a scheduled collection waits for a pause.
+    last_input: Option<Instant>,
+    /// How long the last scheduled collection took: input bursts only
+    /// schedule one while collections are cheap (a YouTube-sized heap takes
+    /// seconds per full collection; QuickJS's own threshold still runs).
+    gc_cost: Duration,
+    pub last_raf: Option<Instant>,
+    /// A `scroll` event is owed at the next animation frame.
+    pub scroll_pending: bool,
+    /// `performance.now()` origin of the current document.
+    pub time_origin: Instant,
+    /// Finished subresource fetches, handed to the script context as
+    /// `PerformanceResourceTiming` entries.
+    pub(crate) resource_timings: Arc<Mutex<Vec<ResourceTiming>>>,
     pub content: Content,
     /// The shell does not have a frame of the current content.
     pub frame_dirty: bool,
+    /// A frame was painted for this document / it had content (Performance
+    /// paint timing; each recorded once).
+    pub(crate) painted: bool,
+    pub(crate) painted_contentful: bool,
     /// URL of the load in flight (final URL once committed).
     pub loading: Option<Url>,
-    pub hover: Hover,
+    /// The load in flight has rendered and waits for its images (step 8).
+    pub awaiting_images: bool,
+    /// Until when the finished load still waits for child frames.
+    pub(crate) frames_deadline: Option<Instant>,
+    /// Where the load's first frame scrolled to (fragment target).
+    pub load_scrolled: Option<Point>,
+    pub pointer: Pointer,
+    /// The last `keydown` was canceled: its `Text` is not inserted.
+    pub text_suppressed: bool,
+    /// Child frames of the current document.
+    pub(crate) frames: Vec<crate::frames::FrameSlot>,
+    /// The iframe element that last received a click (keyboard target).
+    pub(crate) focus_frame: Option<NodeId>,
+    /// The iframe element under the pointer (frame `MouseLeave` routing).
+    pub(crate) hover_frame: Option<NodeId>,
+    /// The iframe element whose engine asked for files (the shell's answer
+    /// goes there).
+    pub(crate) chooser_frame: Option<NodeId>,
+    /// Top-level document URL for a frame engine (frame fetches partition
+    /// cookies third-party relative to it), set when this engine is a frame.
+    pub(crate) frame_top: Option<Url>,
+    /// Referrer URL for a frame engine's document request.
+    pub(crate) frame_referrer: Option<Url>,
+    /// Scripting forced by the parent's `sandbox` rules for a frame engine.
+    pub(crate) frame_scripting: Option<bool>,
+    /// Markup for the frame's initial `about:srcdoc` navigation (consumed by
+    /// the pipeline instead of a fetch).
+    pub(crate) frame_srcdoc: Option<String>,
+    /// This frame engine's parent link for `postMessage`/frame scripting.
+    pub(crate) frame_parent: Option<crate::frames::FrameParent>,
+    /// The `<iframe name>` this frame engine started with (`window.name`).
+    pub(crate) frame_name: Option<String>,
+    /// Origin of the document that opened this tab with `window.open`
+    /// (`window.opener`), for every document the tab shows.
+    pub(crate) opener: Option<String>,
+    /// Messages from the parent realm (cross-origin child engines).
+    pub(crate) frame_inbox: Option<Receiver<crate::frames::FrameMessage>>,
+    /// Creates the script realm for a same-origin child frame in this
+    /// engine's QuickJS runtime (set on local child engines by the parent).
+    pub(crate) context_factory: Option<crate::frames::ContextFactory>,
+}
+
+impl Drop for Engine {
+    /// Child realms (same-runtime contexts) and isolated frame engines must
+    /// go before this engine's own script context: they hold `Persistent`
+    /// references into it.
+    fn drop(&mut self) {
+        self.frames.clear();
+        self.focus_frame = None;
+        self.hover_frame = None;
+    }
 }
 
 impl Engine {
@@ -85,64 +456,350 @@ impl Engine {
         services: EngineServices,
         tab: TabId,
         sink: Arc<dyn EventSink>,
-        rx: Receiver<EngineCommand>,
+        port: CommandPort,
     ) -> Engine {
         Engine {
             services,
-            tab,
-            sink,
-            rx,
-            backlog: VecDeque::new(),
-            disconnected: false,
+            out: Outbox { sink, tab },
+            wake: port.wake,
+            wake_pending: false,
+            script_wake_queued: Arc::new(AtomicBool::new(false)),
+            cmds: Rc::new(Commands {
+                rx: port.rx,
+                backlog: RefCell::new(VecDeque::new()),
+                disconnected: Cell::new(false),
+                gone: port.gone,
+            }),
             viewport: DEFAULT_VIEWPORT,
             scale: 1.0,
             visible: true,
+            focused: true,
+            scroll: Point::ZERO,
+            color_scheme: ColorScheme::Light,
             generation: 0,
+            last_frame: None,
+            last_list_len: 0,
+            patch_misses: 0,
+            last_list: None,
+            last_doc_size: Size::ZERO,
+            gc_at: None,
+            last_input: None,
+            gc_cost: Duration::ZERO,
+            last_raf: None,
+            scroll_pending: false,
+            time_origin: Instant::now(),
+            resource_timings: Arc::new(Mutex::new(Vec::new())),
             content: Content::Blank,
             frame_dirty: false,
+            painted: false,
+            painted_contentful: false,
             loading: None,
-            hover: Hover::default(),
+            awaiting_images: false,
+            frames_deadline: None,
+            load_scrolled: None,
+            pointer: Pointer::default(),
+            text_suppressed: false,
+            frames: Vec::new(),
+            focus_frame: None,
+            hover_frame: None,
+            chooser_frame: None,
+            frame_top: None,
+            frame_referrer: None,
+            frame_scripting: None,
+            frame_srcdoc: None,
+            frame_parent: None,
+            frame_name: None,
+            opener: None,
+            frame_inbox: None,
+            context_factory: None,
         }
     }
 
-    /// The command loop; returns when the tab is shut down or abandoned.
+    /// The event loop; returns when the tab is shut down or abandoned. Each
+    /// turn: the commands that have arrived (input first: a click queued
+    /// behind a long script task must not wait another turn per event),
+    /// then due fetch completions, tasks, timers, animation frame and the
+    /// rendering update.
     pub fn run(mut self) {
         loop {
-            let cmd = match self.backlog.pop_front() {
-                Some(cmd) => cmd,
-                None => match self.rx.recv() {
+            let first = match self.cmds.pop() {
+                Some(cmd) => Some(cmd),
+                None => match self.wait() {
                     Ok(cmd) => cmd,
-                    Err(_) => return,
+                    Err(()) => return,
                 },
             };
-            if cmd == EngineCommand::Shutdown {
-                // Free the tab's memory before telling the shell we are gone.
-                self.content = Content::Blank;
-                self.emit(EngineEvent::Exited);
+            let started = Instant::now();
+            let mut handled = 0;
+            let mut pending = first;
+            while let Some(mut cmd) = pending.take() {
+                if cmd == EngineCommand::Shutdown {
+                    // Free the tab's memory (whole JS heap included) before
+                    // telling the shell we are gone.
+                    self.drop_frames();
+                    self.content = Content::Blank;
+                    self.emit(EngineEvent::Exited);
+                    return;
+                }
+                cmd = self.cmds.latest_resize(cmd);
+                let mut following = self.ready_command();
+                // Only the latest pointer position matters.
+                while matches!(cmd, EngineCommand::Input(InputEvent::MouseMove { .. }))
+                    && matches!(
+                        following,
+                        Some(EngineCommand::Input(InputEvent::MouseMove { .. }))
+                    )
+                {
+                    cmd = following.take().expect("matched above");
+                    following = self.ready_command();
+                }
+                let mut trace = TurnTrace::start();
+                let name = trace.on().then(|| command_name(&cmd));
+                self.guarded(|e| e.handle(cmd));
+                if let Some(name) = name {
+                    trace.mark(name);
+                    trace.report("command");
+                }
+                if self.cmds.disconnected.get() {
+                    return;
+                }
+                handled += 1;
+                if handled >= COMMANDS_PER_TURN || started.elapsed() >= COMMAND_BUDGET {
+                    // The rest after this turn (the loop pops the backlog
+                    // first).
+                    if let Some(next) = following {
+                        self.cmds.backlog.borrow_mut().push_front(next);
+                    }
+                    break;
+                }
+                pending = following;
+            }
+            if self.cmds.disconnected.get() {
                 return;
             }
-            self.handle_guarded(cmd);
-            if self.disconnected {
+            self.guarded(Engine::turn);
+            if self.cmds.disconnected.get() {
                 return;
             }
         }
+    }
+
+    /// Wait for the next command until the earliest deadline. `Ok(None)` =
+    /// the deadline passed; `Err` = the shell dropped its sender.
+    fn wait(&mut self) -> Result<Option<EngineCommand>, ()> {
+        let received = match self.deadline() {
+            None => self
+                .cmds
+                .rx
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => self
+                .cmds
+                .rx
+                .recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        match received {
+            Ok(cmd) => match self.cmds.accept(cmd) {
+                Some(cmd) => Ok(Some(cmd)),
+                None => Err(()),
+            },
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.cmds.disconnected.set(true);
+                Err(())
+            }
+        }
+    }
+
+    /// The earliest moment the loop has work without a command: script
+    /// timers, animation frames (visible only), a pending rendering update
+    /// (≤ 1 frame per 16 ms), fetch completions (polled every 10 ms) and
+    /// queued tasks.
+    fn deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
+        let frame_at = self.last_frame.map_or(now, |t| t + FRAME_INTERVAL);
+        let raf_at = self.last_raf.map_or(now, |t| t + FRAME_INTERVAL);
+        match &self.content {
+            Content::Blank => {}
+            Content::Crashed(_) => {
+                if self.visible && self.frame_dirty {
+                    at(frame_at);
+                }
+            }
+            Content::Page(page) => {
+                let st = page.state.borrow();
+                if !st.tasks.is_empty() {
+                    at(now);
+                }
+                if st.loader.busy() {
+                    at(now + POLL_INTERVAL);
+                }
+                if self.visible
+                    && (self.frame_dirty
+                        || st.needs_update()
+                        || self.services.style.motion_active(&st.styles))
+                {
+                    at(frame_at);
+                }
+                if let Some(t) = st.refresh.as_ref().and_then(|r| r.at) {
+                    at(t);
+                }
+                if let Some(t) = self.frames_deadline {
+                    at(t);
+                }
+                if self.visible
+                    && (self.scroll_pending
+                        || !st.scroll_events.is_empty()
+                        || !st.scroll_ended.is_empty()
+                        || (st.selection_drag.is_some() && self.pointer_outside_page()))
+                {
+                    at(raf_at);
+                }
+                drop(st);
+                if let Some(script) = &page.script {
+                    let ctx = script.borrow();
+                    if let Some(t) = self.gc_at {
+                        at(t);
+                    }
+                    if let Some(t) = ctx.next_wakeup() {
+                        at(t);
+                    }
+                    if self.visible && ctx.wants_animation_frame() {
+                        at(raf_at);
+                    }
+                }
+            }
+        }
+        if self
+            .frames
+            .iter()
+            .any(|slot| slot.runtime.as_ref().is_some_and(|r| r.local.is_some()))
+        {
+            // Local child engines have no thread of their own: drive them
+            // at the animation-frame rate while visible.
+            at(frame_at);
+        }
+        next
     }
 
     pub fn emit(&self, event: EngineEvent) {
-        self.sink.send(self.tab, event);
+        self.out.emit(event);
     }
 
+    /// The engine's media facts; `scripting` is `false` here — a built
+    /// document keeps its own (`DocState::set_media`), set by the pipeline.
     pub fn media(&self) -> MediaContext {
         MediaContext {
             viewport: self.viewport,
             device_pixel_ratio: self.scale,
-            color_scheme: ColorScheme::Light,
+            color_scheme: self.color_scheme,
+            scripting: false,
+            print: false,
         }
     }
 
-    /// Run one command under `catch_unwind`; a panic becomes the crash page.
-    fn handle_guarded(&mut self, cmd: EngineCommand) {
-        let result = panic::catch_unwind(AssertUnwindSafe(|| self.handle(cmd)));
+    pub fn viewport_info(&self) -> ViewportInfo {
+        ViewportInfo {
+            size: self.viewport,
+            scroll: self.scroll,
+            device_pixel_ratio: self.scale,
+            visible: self.visible,
+            focused: self.focused,
+            preferred_color_scheme: self.color_scheme,
+            print: false,
+        }
+    }
+
+    /// Copy viewport facts and media into the document state (script reads
+    /// them through `ScriptHost::viewport`; styles follow the media lazily).
+    pub fn push_viewport(&self) {
+        if let Content::Page(page) = &self.content {
+            let mut st = page.state.borrow_mut();
+            st.viewport = self.viewport_info();
+            st.set_media(self.media());
+            // `position: sticky` boxes are positioned against the document
+            // scrollport.
+            let scroll = Arc::make_mut(&mut st.layout.scroll);
+            scroll.document = self.scroll;
+            scroll.viewport = self.viewport;
+            st.geometry_changed();
+        }
+    }
+
+    /// The current document's state, if any.
+    pub fn state(&self) -> Option<Rc<RefCell<DocState>>> {
+        match &self.content {
+            Content::Page(page) => Some(page.state.clone()),
+            Content::Blank | Content::Crashed(_) => None,
+        }
+    }
+
+    /// The current script context handle (shared with same-origin child
+    /// realms created in this runtime).
+    pub(crate) fn script_rc(&self) -> Option<Rc<RefCell<Box<dyn ScriptContext>>>> {
+        match &self.content {
+            Content::Page(page) => page.script.clone(),
+            Content::Blank | Content::Crashed(_) => None,
+        }
+    }
+
+    /// The next command already queued (backlog first), without waiting.
+    fn ready_command(&self) -> Option<EngineCommand> {
+        self.cmds.pop().or_else(|| match self.cmds.rx.try_recv() {
+            Ok(cmd) => self.cmds.accept(cmd),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.cmds.disconnected.set(true);
+                None
+            }
+        })
+    }
+
+    /// One non-blocking iteration of the loop (used for same-origin frames,
+    /// whose engine runs on the parent's thread). `false` when shut down.
+    pub(crate) fn step(&mut self) -> bool {
+        let queued = self.cmds.pop().or_else(|| match self.cmds.rx.try_recv() {
+            Ok(cmd) => self.cmds.accept(cmd),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.cmds.disconnected.set(true);
+                None
+            }
+        });
+        if let Some(cmd) = queued {
+            if cmd == EngineCommand::Shutdown {
+                return false;
+            }
+            let cmd = self.cmds.latest_resize(cmd);
+            self.guarded(|e| e.handle(cmd));
+        }
+        if self.cmds.disconnected.get() {
+            return false;
+        }
+        self.guarded(Engine::turn);
+        !self.cmds.disconnected.get()
+    }
+
+    /// Install a freshly styled document (dropping the previous one and its
+    /// script context).
+    pub fn install(&mut self, state: DocState, marks: Arc<Mutex<FragmentMarks>>) {
+        self.last_list = None;
+        self.gc_at = None;
+        self.gc_cost = Duration::ZERO;
+        self.patch_misses = 0;
+        self.content = Content::Page(Box::new(PageDoc {
+            script: None,
+            state: Rc::new(RefCell::new(state)),
+            marks,
+        }));
+        self.push_viewport();
+    }
+
+    /// Run `f` under `catch_unwind`; a panic becomes the crash page.
+    fn guarded(&mut self, f: impl FnOnce(&mut Engine)) {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| f(self)));
         if let Err(payload) = result {
             self.crash(panic_message(payload.as_ref()));
         }
@@ -150,19 +807,127 @@ impl Engine {
 
     fn handle(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::Navigate { url, kind } => self.navigate(url, kind),
-            // Loads only run inside `navigate`; a Stop seen here is a no-op.
-            EngineCommand::Stop | EngineCommand::Shutdown => {}
+            EngineCommand::Navigate { url, kind, post } => self.navigate(url, kind, post),
+            EngineCommand::Stop => {
+                // Stop also cancels a pending `<meta http-equiv=refresh>`.
+                if let Some(state) = self.state() {
+                    state.borrow_mut().refresh = None;
+                }
+                self.abort_load()
+            }
+            // Handled by `run`.
+            EngineCommand::Shutdown => {}
             EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
             EngineCommand::SetVisible(visible) => self.set_visible(visible),
-            EngineCommand::Input(event) => self.input(event),
-            // Script, focus and color-scheme plumbing arrives with P2-Page.
-            EngineCommand::ScrollPosition(_)
-            | EngineCommand::SetFocus(_)
-            | EngineCommand::SetColorScheme(_)
-            | EngineCommand::DialogReply(_) => {}
+            EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
+            EngineCommand::Input(event) => {
+                self.last_input = Some(Instant::now());
+                if !matches!(event, InputEvent::MouseMove { .. })
+                    && self.gc_cost < INPUT_GC_MAX_COST
+                {
+                    // First input of a burst: collect a second later; never
+                    // right after an input (the collection takes 15–40 ms
+                    // on a Wikipedia-sized heap), but in the next pause.
+                    let now = Instant::now();
+                    let at = self.gc_at.unwrap_or(now + INPUT_GC_DELAY);
+                    self.gc_at = Some(at.max(now + INPUT_GC_PAUSE));
+                }
+                self.input(event)
+            }
+            EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
+            EngineCommand::SetFocus(focused) => self.set_page_focus(focused),
+            EngineCommand::SetColorScheme(scheme) => {
+                self.color_scheme = scheme;
+                self.push_viewport();
+            }
+            // No dialog is pending (replies are consumed inside `dialog()`).
+            EngineCommand::DialogReply(_) => {}
+            EngineCommand::Wake => {
+                // Cleared before this turn polls completions: one arriving
+                // later sends a fresh `Wake`.
+                self.script_wake_queued.store(false, Ordering::Release);
+                self.wake_pending = true;
+            }
+            EngineCommand::Paste(text) => self.paste(text),
+            EngineCommand::FilesChosen(files) => self.files_chosen(files),
+            EngineCommand::FileDrag { phase, pos, files } => self.file_drag(phase, pos, files),
+            EngineCommand::Find {
+                query,
+                forward,
+                next,
+            } => self.find(query, forward, next),
+            EngineCommand::StopFind => self.stop_find(),
+            EngineCommand::Print(settings) => self.print(Some(settings)),
+            // No print job is waiting (it is consumed inside the job).
+            EngineCommand::PrintDone => {}
+            EngineCommand::SelectPopupReply(index) => self.popup_reply(index),
+            EngineCommand::PickerReply { value, close } => self.picker_reply(value, close),
+            EngineCommand::Autofill(cmd) => {
+                if !self.autofill_frame(&cmd) {
+                    self.autofill_command(cmd);
+                }
+            }
+            EngineCommand::ReportMemory => self.report_memory(),
+            EngineCommand::Eval { source } => {
+                // `@frame N <js>`: evaluate in the N-th child frame (test
+                // automation; the frame's `EvalResult` is forwarded).
+                if let Some((n, js)) = source
+                    .strip_prefix("@frame ")
+                    .and_then(|rest| rest.split_once(' '))
+                    .and_then(|(n, js)| Some((n.parse::<usize>().ok()?, js)))
+                {
+                    match self.frames.get(n).and_then(|f| f.runtime.as_ref()) {
+                        Some(rt) => {
+                            let _ = rt.commands.send(EngineCommand::Eval {
+                                source: js.to_owned(),
+                            });
+                        }
+                        None => self.emit(EngineEvent::EvalResult(Err(format!("no frame {n}")))),
+                    }
+                    return;
+                }
+                // `with_script` creates the realm on demand, so evaluating on
+                // a page whose scripts have not run yet works (test
+                // automation only).
+                let result = self
+                    .with_script(|script| script.eval_to_string(&source))
+                    .unwrap_or_else(|| {
+                        if matches!(self.content, Content::Page(_)) {
+                            Err("JavaScript is disabled".to_owned())
+                        } else {
+                            Err("No document".to_owned())
+                        }
+                    });
+                self.emit(EngineEvent::EvalResult(result));
+            }
+            EngineCommand::SetOpener(origin) => self.set_opener(origin),
+            EngineCommand::WindowMessage { json, origin, from } => {
+                if let Content::Page(page) = &self.content
+                    && let Some(script) = &page.script
+                {
+                    script
+                        .borrow_mut()
+                        .deliver_window_message(&json, &origin, from);
+                }
+            }
+            EngineCommand::PopupClosed(handle) => {
+                if let Content::Page(page) = &self.content
+                    && let Some(script) = &page.script
+                {
+                    script.borrow_mut().popup_closed(handle);
+                }
+            }
         }
-        self.sync();
+    }
+
+    /// `window.opener` of this tab's documents (script-opened tab).
+    fn set_opener(&mut self, origin: Option<String>) {
+        self.opener = origin.clone();
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script.borrow_mut().set_opener(origin.as_deref());
+        }
     }
 
     fn set_viewport(&mut self, viewport: Size, scale: f32) {
@@ -171,84 +936,661 @@ impl Engine {
         } else {
             1.0
         };
-        if viewport != self.viewport || scale != self.scale {
-            self.viewport = viewport;
-            self.scale = scale;
-            // Pages notice the media change in `sync`; the crash page just repaints.
-            self.frame_dirty = true;
+        if viewport == self.viewport && scale == self.scale {
+            return;
         }
+        let resized = viewport != self.viewport;
+        self.viewport = viewport;
+        self.scale = scale;
+        // Pages restyle for the new media in `render`; the crash page repaints.
+        self.frame_dirty = true;
+        self.push_viewport();
+        if resized {
+            self.dispatch(
+                EventTarget::Window,
+                DomEvent::simple("resize", false, false),
+            );
+        }
+        self.pdf_resized();
+    }
+
+    /// The `<iframe name>` of this frame's element changed: `window.name`
+    /// follows it (a browsing-context rename does not reload the frame).
+    fn set_script_window_name(&mut self, name: String) {
+        self.frame_name = Some(name.clone());
+        self.with_script(|ctx| ctx.set_window_name(&name));
     }
 
     fn set_visible(&mut self, visible: bool) {
+        if visible == self.visible {
+            return;
+        }
         self.visible = visible;
+        // The shell drops the hidden tab's display list; rebuild on show.
+        self.frame_dirty = true;
         if !visible {
-            // The shell drops the hidden tab's display list; rebuild on show.
-            self.frame_dirty = true;
+            self.last_list = None;
+        }
+        self.push_viewport();
+        if let Content::Page(page) = &mut self.content
+            && let Some(script) = page.script.as_ref()
+        {
+            let mut ctx = script.borrow_mut();
+            ctx.set_visible(visible);
+            if !visible {
+                ctx.collect_garbage();
+            }
+        }
+        if visible {
+            // A tab being shown presents its frame without throttling.
+            self.render(true);
+        }
+        self.pdf_visibility(visible);
+        for slot in &self.frames {
+            if let Some(rt) = &slot.runtime {
+                let _ = rt.commands.send(EngineCommand::SetVisible(visible));
+            }
         }
     }
 
-    /// Bring the shell up to date: restyle/relayout after media changes and
-    /// emit one frame if the visible shell lacks the current one. Hidden tabs
-    /// defer all of this until they are shown again.
-    pub fn sync(&mut self) {
-        if !self.visible {
+    fn set_scroll(&mut self, pos: Point) {
+        self.move_document_scroll(pos);
+    }
+
+    /// Move the document scroll offset to `pos` (queues the window `scroll`
+    /// event); `false` when it was already there.
+    pub(crate) fn move_document_scroll(&mut self, pos: Point) -> bool {
+        if pos == self.scroll {
+            return false;
+        }
+        self.scroll = pos;
+        self.push_viewport();
+        self.scroll_pending = matches!(self.content, Content::Page(_));
+        // Sticky boxes move against the document scrollport, fixed boxes
+        // anchored to scrolling content with it: their displacement is
+        // part of the display list, which the shell otherwise only
+        // translates.
+        if let Content::Page(page) = &self.content {
+            let mut st = page.state.borrow_mut();
+            if st.layout.has_sticky() || !st.layout.anchored.is_empty() {
+                st.paint_dirty = true;
+                drop(st);
+                self.frame_dirty = true;
+            }
+        }
+        self.pdf_scrolled();
+        true
+    }
+
+    fn set_page_focus(&mut self, focused: bool) {
+        if focused == self.focused {
             return;
         }
-        let media = self.media();
-        let frame = match &mut self.content {
-            Content::Blank => None,
-            Content::Page(page) => {
-                if page.media != media {
-                    page.styles = self.services.style.compute_styles(&StyleInput {
-                        document: &page.doc,
-                        author_sheets: &page.sheets,
-                        media: &media,
-                        text: self.services.text.as_ref(),
-                    });
-                    page.media = media;
-                    page.layout = layout_page(
-                        &self.services,
-                        &page.doc,
-                        &page.styles,
-                        &page.images,
-                        media.viewport,
-                    );
-                    self.frame_dirty = true;
-                }
-                self.frame_dirty.then(|| {
-                    (
-                        self.services.display.build(&page.layout),
-                        page.layout.document_size,
-                    )
-                })
+        self.focused = focused;
+        self.push_viewport();
+        for slot in &self.frames {
+            if let Some(rt) = &slot.runtime {
+                let _ = rt.commands.send(EngineCommand::SetFocus(focused));
             }
-            Content::Crashed(message) => self.frame_dirty.then(|| {
-                (
-                    crash_list(&self.services, self.viewport, message),
-                    self.viewport,
-                )
-            }),
+        }
+        let event = if focused { "focus" } else { "blur" };
+        self.dispatch(EventTarget::Window, DomEvent::simple(event, false, false));
+    }
+
+    // --- script --------------------------------------------------------------
+
+    /// Create the document's script context if JavaScript is enabled and the
+    /// document is not an engine page. Returns whether a context exists.
+    pub fn ensure_context(&mut self) -> bool {
+        let Some(service) = self.services.script.clone() else {
+            return false;
         };
-        if let Some((list, size)) = frame {
-            self.send_frame(list, size);
+        let visible = self.visible;
+        let creating = matches!(&self.content, Content::Page(page) if page.script.is_none());
+        let start_env = creating.then(|| crate::frames::StartEnv::of(self));
+        let Content::Page(page) = &mut self.content else {
+            return false;
+        };
+        if page.script.is_some() {
+            return true;
+        }
+        if !page.state.borrow().scripting {
+            return false;
+        }
+        let host: Rc<RefCell<dyn ScriptHost>> = page.state.clone();
+        let services = EngineServices {
+            html: Arc::new(MarkingParser {
+                inner: self.services.html.clone(),
+                marks: page.marks.clone(),
+            }),
+            ..self.services.clone()
+        };
+        {
+            let tx = self.wake.clone();
+            let queued = Arc::clone(&self.script_wake_queued);
+            let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if !queued.swap(true, Ordering::AcqRel) {
+                    let _ = tx.send(EngineCommand::Wake);
+                }
+            });
+            page.state.borrow_mut().waker = Some(waker);
+        }
+        let mut ctx = match &self.context_factory {
+            Some(factory) => match factory(host, &services) {
+                Some(ctx) => ctx,
+                None => return false,
+            },
+            None => service.create_context(host, &services),
+        };
+        if let Some(parent) = &self.frame_parent {
+            ctx.set_frame_info(&parent.origin, false);
+        }
+        if let Some(name) = &self.frame_name {
+            ctx.set_window_name(name);
+        }
+        if let Some(origin) = &self.opener {
+            ctx.set_opener(Some(origin));
+        }
+        if !visible {
+            ctx.set_visible(false);
+        }
+        if page.state.borrow().completely_loaded {
+            ctx.document_complete();
+        }
+        if let (Some(realms), Some(env)) = (ctx.child_realms(), start_env) {
+            page.state.borrow_mut().child_realms = Some(Rc::clone(&realms));
+            crate::frames::install_frame_starter(env, &page.state, realms);
+        }
+        // Debugging aid: `LUMEN_INJECT=<file.js>` runs before any page
+        // script of a top-level document (like a document-start user script);
+        // `LUMEN_INJECT_FRAMES=1` also injects into child frames.
+        let inject =
+            self.frame_parent.is_none() || std::env::var_os("LUMEN_INJECT_FRAMES").is_some();
+        if inject
+            && let Some(path) = std::env::var_os("LUMEN_INJECT")
+            && let Ok(source) = std::fs::read_to_string(path)
+        {
+            let url = page.state.borrow().doc.url.clone();
+            ctx.run_classic(&source, &url, None);
+        }
+        page.script = Some(Rc::new(RefCell::new(ctx)));
+        self.deliver_resource_timings();
+        true
+    }
+
+    /// Run `f` on the script context (created lazily); `None` without JS.
+    pub fn with_script<R>(&mut self, f: impl FnOnce(&mut dyn ScriptContext) -> R) -> Option<R> {
+        if !self.ensure_context() {
+            return None;
+        }
+        let Content::Page(page) = &mut self.content else {
+            return None;
+        };
+        page.script
+            .as_ref()
+            .map(|script| f(script.borrow_mut().as_mut()))
+    }
+
+    /// Hand finished subresource fetches to the script context as
+    /// `PerformanceResourceTiming` entries. Rows stay buffered until the
+    /// document has a context (stylesheets/scripts load before it exists).
+    fn deliver_resource_timings(&mut self) {
+        let Content::Page(page) = &self.content else {
+            return;
+        };
+        if page.script.is_none() {
+            return;
+        }
+        let rows = match self.resource_timings.lock() {
+            Ok(mut timings) => std::mem::take(&mut *timings),
+            Err(_) => return,
+        };
+        if rows.is_empty() {
+            return;
+        }
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            let mut ctx = script.borrow_mut();
+            for row in &rows {
+                ctx.resource_timing(row);
+            }
+        }
+    }
+
+    /// Dispatch a trusted event. Without a context one is created only when
+    /// an inline `on<type>` handler could see the event (PLAN.md §8.2
+    /// "Roles"). Returns whether `preventDefault()` was called.
+    pub fn dispatch(&mut self, target: EventTarget, event: DomEvent) -> bool {
+        if self.services.script.is_none() {
+            return false;
+        }
+        let Content::Page(page) = &self.content else {
+            return false;
+        };
+        if page.script.is_none() && !page.state.borrow().has_inline_handler(target, &event) {
+            return false;
+        }
+        self.with_script(|ctx| ctx.dispatch_event(target, &event))
+            .unwrap_or(false)
+    }
+
+    /// Run with "transient user activation" (popups allowed).
+    pub fn with_activation<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> R {
+        let state = self.state();
+        if let Some(state) = &state {
+            state.borrow_mut().user_activation = true;
+        }
+        let result = f(self);
+        if let Some(state) = &state {
+            state.borrow_mut().user_activation = false;
+        }
+        result
+    }
+
+    // --- the loop turn ------------------------------------------------------------
+
+    /// Everything due without a command: fetch completions, tasks, timers,
+    /// the animation frame and the rendering update.
+    fn turn(&mut self) {
+        let mut trace = TurnTrace::start();
+        self.poll_frame_inbox();
+        self.poll_frames();
+        trace.mark("frames");
+        if let Some(state) = self.state() {
+            state.borrow_mut().poll_loader();
+            self.pdf_poll();
+            self.deliver_resource_timings();
+            trace.mark("loader");
+            self.run_tasks();
+            trace.mark("tasks");
+            let now = Instant::now();
+            let woke = std::mem::take(&mut self.wake_pending);
+            if let Content::Page(page) = &mut self.content
+                && let Some(script) = page.script.as_ref()
+            {
+                let mut ctx = script.borrow_mut();
+                if woke || ctx.next_wakeup().is_some_and(|t| t <= now) {
+                    ctx.run_pending(now);
+                }
+            }
+            trace.mark("script");
+            // A collection (hundreds of ms on app-sized heaps) never runs
+            // while the user is moving, scrolling or typing.
+            if let (Some(at), Some(input)) = (self.gc_at, self.last_input)
+                && at <= now
+                && now < input + GC_INPUT_QUIET
+            {
+                self.gc_at = Some(input + GC_INPUT_QUIET);
+            }
+            if self.gc_at.is_some_and(|t| t <= now) {
+                self.gc_at = None;
+                if let Content::Page(page) = &mut self.content
+                    && let Some(script) = page.script.as_ref()
+                {
+                    let start = Instant::now();
+                    script.borrow_mut().collect_garbage();
+                    self.gc_cost = start.elapsed();
+                }
+            }
+            trace.mark("gc");
+            self.animation_frame(now);
+            trace.mark("raf");
+            self.reconcile_focus_events();
+            self.declarative_refresh(now);
+        }
+        self.render(false);
+        trace.mark("render");
+        self.sync_frames();
+        self.maybe_finish_load();
+        trace.mark("finish");
+        trace.report("turn");
+    }
+
+    /// A due declarative refresh navigates, replacing the session-history
+    /// entry (the shell answers with `Navigate`; the new document cancels
+    /// any further refresh of this one).
+    fn declarative_refresh(&mut self, now: Instant) {
+        let Some(state) = self.state() else { return };
+        let Some(url) = state.borrow_mut().due_refresh(now) else {
+            return;
+        };
+        self.emit(EngineEvent::OpenUrl {
+            url,
+            disposition: Disposition::CurrentTabReplace,
+            post: None,
+        });
+    }
+
+    /// Run queued tasks: inserted scripts and `load`/`error` events.
+    pub fn run_tasks(&mut self) {
+        let started = Instant::now();
+        for _ in 0..TASKS_PER_TURN {
+            // The rest next turn, after input and a rendering update.
+            if started.elapsed() >= TASK_BUDGET {
+                return;
+            }
+            let Some(state) = self.state() else { return };
+            let task = state.borrow_mut().tasks.pop_front();
+            match task {
+                None => return,
+                Some(Task::Event(target, event)) => {
+                    self.dispatch(target, event);
+                }
+                Some(Task::Script(script)) => {
+                    let node = Some(script.node);
+                    let base = state.borrow().doc.base_url();
+                    self.with_script(|ctx| {
+                        crate::scripts::run_script(
+                            ctx,
+                            script.kind,
+                            &script.source,
+                            &script.url,
+                            node,
+                            &base,
+                        );
+                    });
+                    if script.external {
+                        self.dispatch(
+                            EventTarget::Node(script.node),
+                            DomEvent::simple("load", false, false),
+                        );
+                    }
+                }
+                Some(Task::JavascriptUrl(url)) => self.run_javascript_url(&url),
+                Some(Task::MediaInserted(node)) => {
+                    self.with_script(|ctx| ctx.media_inserted(node));
+                }
+            }
+        }
+    }
+
+    /// Coalesced `scroll` events (document and elements),
+    /// `scrollend` and `requestAnimationFrame` callbacks, at most every 16 ms
+    /// and only while visible.
+    fn animation_frame(&mut self, now: Instant) {
+        if !self.visible || self.last_raf.is_some_and(|t| now < t + FRAME_INTERVAL) {
+            return;
+        }
+        let (state, script) = match &self.content {
+            Content::Page(page) => (page.state.clone(), page.script.clone()),
+            Content::Blank | Content::Crashed(_) => return,
+        };
+        let wants = script
+            .as_ref()
+            .is_some_and(|c| c.borrow().wants_animation_frame());
+        let (pending, ended) = {
+            let mut st = state.borrow_mut();
+            (
+                std::mem::take(&mut st.scroll_events),
+                std::mem::take(&mut st.scroll_ended),
+            )
+        };
+        let autoscroll = self.selection_autoscroll_wanted();
+        if !wants
+            && !self.scroll_pending
+            && pending.is_empty()
+            && ended.is_empty()
+            && autoscroll.is_none()
+        {
+            return;
+        }
+        self.last_raf = Some(now);
+        if let Some(dy) = autoscroll {
+            self.selection_autoscroll(dy);
+        }
+        // Content moved under a still pointer: hover follows (boundary
+        // events, no `mousemove`), as Chrome's fake mouse move does.
+        if self.scroll_pending || !pending.is_empty() {
+            self.hover_after_scroll();
+        }
+        // `scrollend` follows the last frame an element scrolled in.
+        for node in ended.iter().filter(|n| !pending.contains(n)) {
+            self.dispatch(
+                EventTarget::Node(*node),
+                DomEvent::simple("scrollend", false, false),
+            );
+        }
+        if std::mem::take(&mut self.scroll_pending) {
+            self.dispatch(
+                EventTarget::Node(NodeId::ROOT),
+                DomEvent::simple("scroll", true, false),
+            );
+        }
+        if !pending.is_empty() {
+            for node in pending.iter().copied() {
+                if state.borrow().doc.is_connected(node) {
+                    self.dispatch(
+                        EventTarget::Node(node),
+                        DomEvent::simple("scroll", false, false),
+                    );
+                }
+            }
+            // Elements that scrolled this frame owe `scrollend` next frame;
+            // handlers that scrolled again keep their event queued.
+            let mut st = state.borrow_mut();
+            st.scroll_ended = pending
+                .iter()
+                .copied()
+                .filter(|&n| st.doc.is_connected(n))
+                .collect();
+        }
+        if wants {
+            let timestamp = now.duration_since(self.time_origin).as_secs_f64() * 1000.0;
+            if let Some(script) = script {
+                script.borrow_mut().run_animation_frame(timestamp);
+            }
+        }
+    }
+
+    /// The rendering update: apply DOM changes and media to styles (and their
+    /// side effects), then — when visible and something changed — lay out
+    /// and emit one frame. Unless `force`d, frames are at least 16 ms apart
+    /// (the loop comes back at the deadline). Hidden tabs only restyle;
+    /// layout waits until shown or queried.
+    pub fn render(&mut self, force: bool) {
+        // A viewport change while the previous frame is younger than the
+        // frame interval waits for the deadline (the queued sizes were
+        // coalesced): restyling for every intermediate size of a drag would
+        // starve the loop for frames nobody sees.
+        if !force
+            && self.visible
+            && self.frame_dirty
+            && self
+                .last_frame
+                .is_some_and(|t| t.elapsed() < FRAME_INTERVAL)
+        {
+            return;
+        }
+        let state = match &self.content {
+            Content::Blank => return,
+            Content::Crashed(message) => {
+                if self.visible && self.frame_dirty {
+                    let list =
+                        docs::crash_list(self.services.text.as_ref(), self.viewport, message);
+                    self.send_frame(list, self.viewport);
+                }
+                return;
+            }
+            Content::Page(page) => page.state.clone(),
+        };
+        {
+            let mut st = state.borrow_mut();
+            st.set_media(self.media());
+            st.update_style();
+        }
+        // Pattern constraints need the script context (never created for them).
+        if self.refresh_patterns() {
+            state.borrow_mut().update_style();
+        }
+        let started = std::mem::take(&mut state.borrow_mut().motion);
+        if !started.is_empty()
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script.borrow_mut().motion(&started);
+        }
+        self.focus_fixup();
+        let mut st = state.borrow_mut();
+        st.sync_text_input();
+        if !self.visible
+            || !(self.frame_dirty
+                || st.needs_update()
+                || self.services.style.motion_active(&st.styles))
+        {
+            return;
+        }
+        if !force
+            && self
+                .last_frame
+                .is_some_and(|t| t.elapsed() < FRAME_INTERVAL)
+        {
+            return;
+        }
+        st.flush_layout();
+        let key = (st.layout_epoch, st.highlight_epoch);
+        if st.highlights_key != Some(key) {
+            let spans = st.highlight_spans();
+            st.layout.highlights = spans;
+            st.highlights_key = Some(key);
+        }
+        st.layout.css_images = Arc::clone(&st.css_images);
+        st.layout.transparent_canvas = self.frame_parent.is_some();
+        let roots = st.patch_roots.replace(Vec::new());
+        let list = match self.patched_list(&st.layout, roots) {
+            Some(list) => list,
+            // Room for the previous list's items plus a little growth, so
+            // small updates (typing) never regrow the list while the shell
+            // still holds the previous frame's.
+            None => match self.last_list_len {
+                0 => self.services.display.build(&st.layout),
+                n => self
+                    .services
+                    .display
+                    .build_with_capacity(&st.layout, n + n / 64 + 8),
+            },
+        };
+        let first_paint = !self.painted;
+        let first_contentful = !self.painted_contentful && has_paint_content(&list);
+        if first_paint || first_contentful {
+            self.painted = true;
+            self.painted_contentful |= first_contentful;
+            if let Content::Page(page) = &self.content
+                && let Some(script) = &page.script
+            {
+                script
+                    .borrow_mut()
+                    .paint_timing(first_paint, first_contentful);
+            }
+        }
+        self.last_list_len = list.items.len();
+        let size = st.layout.document_size;
+        st.paint_dirty = false;
+        drop(st);
+        self.send_frame(list, size);
+        // The caret follows the frame that shows the new text.
+        state.borrow_mut().sync_text_input();
+        // Geometry changed: resize/intersection observers re-check.
+        if std::mem::take(&mut state.borrow_mut().layout_ran)
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script.borrow_mut().layout_changed();
+        }
+    }
+
+    /// The previous list brought up to date by `DisplayListBuilder::patch`
+    /// when only incremental relayouts (`roots`) happened since it was
+    /// built; `None` = build afresh. After [`PATCH_MISS_LIMIT`] refusals in a
+    /// row the document stops trying (each try copies the whole list).
+    fn patched_list(
+        &mut self,
+        tree: &LayoutTree,
+        roots: Option<Vec<NodeId>>,
+    ) -> Option<DisplayList> {
+        let roots = roots.filter(|r| !r.is_empty())?;
+        if self.frame_dirty || self.patch_misses >= PATCH_MISS_LIMIT {
+            return None;
+        }
+        let previous = self.last_list.as_ref()?;
+        // The shell still shows `previous`: patch a copy.
+        let mut list = DisplayList::clone(previous);
+        if self.services.display.patch(tree, &mut list, &roots) {
+            self.patch_misses = 0;
+            Some(list)
+        } else {
+            self.patch_misses += 1;
+            None
         }
     }
 
     fn send_frame(&mut self, list: DisplayList, document_size: Size) {
         self.generation += 1;
         self.frame_dirty = false;
+        self.last_frame = Some(Instant::now());
+        self.last_doc_size = document_size;
+        let display_list = Arc::new(list);
+        self.last_list = Some(Arc::clone(&display_list));
         let frame = Frame {
-            display_list: Arc::new(list),
+            display_list,
             document_size,
             generation: self.generation,
         };
         self.emit(EngineEvent::FrameReady(frame));
     }
 
+    /// This engine's footprint (document, script heap, display list and
+    /// child frames, recursively).
+    pub(crate) fn memory_estimate(&self) -> TabMemory {
+        let mut memory = match &self.content {
+            Content::Page(page) => {
+                let mut m = crate::memory::document_memory(&page.state.borrow());
+                m.script = page
+                    .script
+                    .as_ref()
+                    .map_or(0, |c| c.borrow().heap_bytes() as u64);
+                m
+            }
+            Content::Blank | Content::Crashed(_) => TabMemory::default(),
+        };
+        memory.display = self
+            .last_list
+            .as_deref()
+            .map_or(0, crate::memory::display_bytes);
+        for slot in &self.frames {
+            let child = match slot.runtime.as_ref() {
+                Some(rt) => match &rt.local {
+                    Some(local) => local.memory_estimate(),
+                    None => slot.memory,
+                },
+                None => TabMemory::default(),
+            };
+            crate::frames::add_memory(&mut memory, &child);
+        }
+        memory
+    }
+
+    /// Answer `ReportMemory` with the current document's footprint.
+    fn report_memory(&mut self) {
+        for slot in &self.frames {
+            if let Some(rt) = &slot.runtime
+                && rt.local.is_none()
+            {
+                let _ = rt.commands.send(EngineCommand::ReportMemory);
+            }
+        }
+        let memory = self.memory_estimate();
+        self.emit(EngineEvent::Memory(memory));
+    }
+
     /// The pipeline panicked: report it and show the crash page.
     fn crash(&mut self, message: String) {
+        // Drops the script context and the document (whole JS heap).
         self.content = Content::Crashed(message.clone());
-        self.hover = Hover::default();
+        self.pointer = Pointer::default();
+        self.awaiting_images = false;
+        self.frames_deadline = None;
+        self.scroll_pending = false;
         self.frame_dirty = true;
         if let Some(url) = self.loading.take()
             && !self.shutting_down()
@@ -258,7 +1600,7 @@ impl Engine {
                 error: Error::Other(format!("This tab crashed: {message}")),
             });
         }
-        let result = panic::catch_unwind(AssertUnwindSafe(|| self.sync()));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| self.render(true)));
         if result.is_err() {
             // Even the crash page could not be built (e.g. the text system
             // panics): send a frame without text.
@@ -270,53 +1612,55 @@ impl Engine {
 
     // --- cancellation -----------------------------------------------------
 
-    /// A command arrived while a load is running.
+    /// A command arrived while a load is running: state changes apply now,
+    /// everything else is processed once the load settles.
     fn absorb(&mut self, cmd: EngineCommand) {
         match cmd {
             EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
             EngineCommand::SetVisible(visible) => self.set_visible(visible),
+            EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
+            EngineCommand::SetOpener(origin) => self.set_opener(origin),
+            EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
+            EngineCommand::SetColorScheme(scheme) => {
+                self.color_scheme = scheme;
+                self.push_viewport();
+            }
             EngineCommand::Input(InputEvent::MouseMove { pos }) => {
                 // Only the latest pointer position matters.
+                let mut backlog = self.cmds.backlog.borrow_mut();
                 if let Some(EngineCommand::Input(InputEvent::MouseMove { pos: last })) =
-                    self.backlog.back_mut()
+                    backlog.back_mut()
                 {
                     *last = pos;
                 } else {
-                    self.backlog
-                        .push_back(EngineCommand::Input(InputEvent::MouseMove { pos }));
+                    backlog.push_back(EngineCommand::Input(InputEvent::MouseMove { pos }));
                 }
             }
-            other => self.backlog.push_back(other),
+            other => self.cmds.push(other),
         }
     }
 
     pub fn shutting_down(&self) -> bool {
-        self.disconnected || self.backlog.contains(&EngineCommand::Shutdown)
-    }
-
-    fn cancel_requested(&self) -> bool {
-        self.disconnected
-            || self.backlog.iter().any(|c| {
-                matches!(
-                    c,
-                    EngineCommand::Stop | EngineCommand::Shutdown | EngineCommand::Navigate { .. }
-                )
-            })
+        self.cmds.shutting_down()
     }
 
     /// Absorb pending commands; `Err` if the load must be abandoned.
     pub fn checkpoint(&mut self) -> Result<(), Cancelled> {
         loop {
-            match self.rx.try_recv() {
-                Ok(cmd) => self.absorb(cmd),
+            match self.cmds.rx.try_recv() {
+                Ok(cmd) => {
+                    if let Some(cmd) = self.cmds.accept(cmd) {
+                        self.absorb(cmd);
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.disconnected = true;
+                    self.cmds.disconnected.set(true);
                     break;
                 }
             }
         }
-        if self.cancel_requested() {
+        if self.cmds.cancel_pending() {
             Err(Cancelled)
         } else {
             Ok(())
@@ -357,16 +1701,18 @@ impl Engine {
                 });
             }
             while finished.load(Ordering::Acquire) < workers {
-                match self.rx.recv_timeout(POLL_INTERVAL) {
+                match self.cmds.rx.recv_timeout(POLL_INTERVAL) {
                     Ok(cmd) => {
-                        self.absorb(cmd);
-                        if self.cancel_requested() {
+                        if let Some(cmd) = self.cmds.accept(cmd) {
+                            self.absorb(cmd);
+                        }
+                        if self.cmds.cancel_pending() {
                             cancel.store(true, Ordering::Relaxed);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        self.disconnected = true;
+                        self.cmds.disconnected.set(true);
                         cancel.store(true, Ordering::Relaxed);
                         // Nothing more can arrive; let the scope join the workers.
                         break;
@@ -397,6 +1743,8 @@ pub(crate) fn layout_page(
     doc: &Document,
     styles: &StyleMap,
     images: &ImageMap,
+    css_images: &lumen_common::layout::CssImageMap,
+    videos: &lumen_common::media::VideoMap,
     viewport: Size,
 ) -> LayoutTree {
     services.layout.layout(&LayoutInput {
@@ -405,11 +1753,9 @@ pub(crate) fn layout_page(
         viewport,
         text: services.text.as_ref(),
         images,
+        css_images: Some(css_images),
+        videos,
     })
-}
-
-fn crash_list(services: &EngineServices, viewport: Size, message: &str) -> DisplayList {
-    docs::crash_list(services.text.as_ref(), viewport, message)
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -419,5 +1765,158 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
         s.clone()
     } else {
         "unknown panic".to_owned()
+    }
+}
+
+/// `LUMEN_TRACE_ENGINE=1`: one stderr line per engine command or loop turn
+/// that blocks the engine longer than [`SLOW_TURN`], with where the time
+/// went (headless lag profiling: input waits behind these).
+pub(crate) static TRACE_ENGINE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("LUMEN_TRACE_ENGINE").is_some());
+
+/// A turn this long delays input visibly (more than three frames);
+/// `LUMEN_TRACE_ENGINE=<ms>` sets another threshold.
+static SLOW_TURN: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    let ms = std::env::var("LUMEN_TRACE_ENGINE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+    Duration::from_millis(ms)
+});
+
+struct TurnTrace {
+    start: Option<Instant>,
+    last: Instant,
+    parts: Vec<(&'static str, Duration)>,
+}
+
+impl TurnTrace {
+    fn start() -> TurnTrace {
+        let now = Instant::now();
+        TurnTrace {
+            start: (*TRACE_ENGINE).then_some(now),
+            last: now,
+            parts: Vec::new(),
+        }
+    }
+
+    fn on(&self) -> bool {
+        self.start.is_some()
+    }
+
+    fn mark(&mut self, what: &'static str) {
+        if self.start.is_some() {
+            let now = Instant::now();
+            self.parts.push((what, now - self.last));
+            self.last = now;
+        }
+    }
+
+    fn report(&self, kind: &str) {
+        let Some(start) = self.start else { return };
+        let total = self.last - start;
+        if total < *SLOW_TURN {
+            return;
+        }
+        let parts: Vec<String> = self
+            .parts
+            .iter()
+            .filter(|(_, d)| *d >= Duration::from_millis(2))
+            .map(|(w, d)| format!("{w} {:.0}", d.as_secs_f64() * 1000.0))
+            .collect();
+        eprintln!(
+            "lumen-engine: slow {kind} {:.0} ms ({}) [{}]",
+            total.as_secs_f64() * 1000.0,
+            parts.join(", "),
+            std::thread::current().name().unwrap_or("?")
+        );
+    }
+}
+
+/// A short name for an engine command (trace output).
+fn command_name(cmd: &EngineCommand) -> &'static str {
+    match cmd {
+        EngineCommand::Navigate { .. } => "navigate",
+        EngineCommand::Input(InputEvent::MouseMove { .. }) => "mousemove",
+        EngineCommand::Input(InputEvent::MouseDown { .. }) => "mousedown",
+        EngineCommand::Input(InputEvent::MouseUp { .. }) => "mouseup",
+        EngineCommand::Input(InputEvent::Wheel { .. }) => "wheel",
+        EngineCommand::Input(InputEvent::KeyDown(_)) => "keydown",
+        EngineCommand::Input(_) => "input",
+        EngineCommand::Resize { .. } => "resize",
+        EngineCommand::ScrollPosition(_) => "scroll",
+        EngineCommand::Eval { .. } => "eval",
+        EngineCommand::Wake => "wake",
+        _ => "command",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commands() -> (Sender<EngineCommand>, Commands) {
+        let (tx, rx) = mpsc::channel();
+        (
+            tx,
+            Commands {
+                rx,
+                backlog: RefCell::new(VecDeque::new()),
+                disconnected: Cell::new(false),
+                gone: None,
+            },
+        )
+    }
+
+    fn resize(w: f32, h: f32) -> EngineCommand {
+        EngineCommand::Resize {
+            viewport: Size::new(w, h),
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn queued_resizes_coalesce_to_the_latest_size() {
+        let (tx, cmds) = commands();
+        tx.send(resize(800.0, 600.0)).unwrap();
+        tx.send(resize(1000.0, 700.0)).unwrap();
+        let input = EngineCommand::Input(InputEvent::MouseMove {
+            pos: Point::new(1.0, 2.0),
+        });
+        tx.send(input.clone()).unwrap();
+        tx.send(resize(1200.0, 800.0)).unwrap();
+
+        // A resize being handled absorbs the queued ones behind it but stops
+        // at the first other command, which stays queued in order.
+        match cmds.latest_resize(resize(700.0, 500.0)) {
+            EngineCommand::Resize { viewport, .. } => {
+                assert_eq!(viewport, Size::new(1000.0, 700.0));
+            }
+            other => panic!("expected the latest resize, got {other:?}"),
+        }
+        assert_eq!(cmds.pop(), Some(input));
+        // The resize sent after the input stays in the channel, behind it.
+        assert_eq!(cmds.pop(), None);
+        assert!(matches!(
+            cmds.rx.try_recv(),
+            Ok(EngineCommand::Resize { .. })
+        ));
+    }
+
+    #[test]
+    fn other_commands_are_not_drained() {
+        let (tx, cmds) = commands();
+        tx.send(resize(800.0, 600.0)).unwrap();
+        let input = EngineCommand::Input(InputEvent::MouseMove {
+            pos: Point::new(3.0, 4.0),
+        });
+        let cmd = cmds.latest_resize(input.clone());
+        assert_eq!(cmd, input);
+        // It was not taken from the channel.
+        assert_eq!(cmds.pop(), None);
+        assert!(matches!(
+            cmds.rx.try_recv(),
+            Ok(EngineCommand::Resize { .. })
+        ));
     }
 }

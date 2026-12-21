@@ -1,15 +1,27 @@
-//! Image decoding: format sniffing, the four MVP codecs, the pixel limit and
-//! conversion to premultiplied RGBA8.
+//! Image decoding: format sniffing, the four raster codecs plus ICO and
+//! SVG, the pixel limits and conversion to premultiplied RGBA8.
+
+mod ico;
 
 use std::io::Cursor;
 use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
 
-use lumen_common::image::DecodedImage;
+use lumen_common::image::{
+    AnimatedImage, AnimationFrame, DecodedImage, FrameDisposal, MAX_ANIMATION_BYTES, VectorImage,
+};
 use lumen_common::{Error, Result};
 
 /// Largest accepted image, in pixels (32 Mpx = 32 × 2²⁰; 128 MiB of RGBA).
 /// Checked against the header dimensions **before** pixel memory is allocated.
 pub const MAX_IMAGE_PIXELS: u64 = 32 * 1024 * 1024;
+
+/// Largest SVG rasterization, in pixels (4 Mpx; 16 MiB of RGBA). An SVG
+/// drawn larger is rendered scaled down to fit and stretched (see
+/// [`fit_vector_size`]), so a huge `width`/`height` can neither exhaust
+/// memory nor stall a frame.
+pub const MAX_SVG_PIXELS: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
@@ -17,6 +29,7 @@ enum Format {
     Jpeg,
     Gif,
     WebP,
+    Ico,
 }
 
 fn sniff(bytes: &[u8]) -> Option<Format> {
@@ -28,24 +41,422 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
         Some(Format::Gif)
     } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         Some(Format::WebP)
+    } else if ico::is_ico(bytes) {
+        Some(Format::Ico)
     } else {
         None
     }
 }
 
-/// Decode `bytes` (format sniffed from magic bytes; `content_type` only
-/// improves the error message) into premultiplied RGBA8.
+/// Whether `bytes` look like an SVG document: declared `image/svg+xml`, or
+/// (after a BOM and whitespace) starting like XML with an `<svg` element
+/// early on.
+fn is_svg(bytes: &[u8], content_type: Option<&str>) -> bool {
+    let declared = content_type.is_some_and(|ct| {
+        ct.split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("image/svg+xml"))
+    });
+    if declared {
+        return true;
+    }
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let start = text
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(text.len());
+    let text = &text[start..];
+    if !(text.starts_with(b"<svg") || text.starts_with(b"<?xml") || text.starts_with(b"<!")) {
+        return false;
+    }
+    let head = &text[..text.len().min(4096)];
+    head.windows(4).any(|w| w == b"<svg")
+}
+
+/// Decode `bytes` (raster formats sniffed from magic bytes, SVG by
+/// [`is_svg`]; `content_type` otherwise only improves the error message)
+/// into premultiplied RGBA8.
 pub(crate) fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<DecodedImage> {
     match sniff(bytes) {
         Some(Format::Png) => decode_png(bytes),
         Some(Format::Jpeg) => decode_jpeg(bytes),
         Some(Format::Gif) => decode_gif(bytes),
         Some(Format::WebP) => decode_webp(bytes),
+        Some(Format::Ico) => ico::decode_ico(bytes),
+        None if is_svg(bytes, content_type) => decode_svg(bytes),
         None => Err(Error::Decode(match content_type {
             Some(ct) => format!("unrecognized image data (declared as {ct})"),
             None => "unrecognized image data".to_owned(),
         })),
     }
+}
+
+/// Parse an SVG once into a [`VectorImage`] with its intrinsic size; the
+/// rasterizer renders it at the size it is drawn. Embedded (`data:`)
+/// raster images are decoded by resvg; external references are never
+/// fetched.
+fn decode_svg(bytes: &[u8]) -> Result<DecodedImage> {
+    use resvg::usvg;
+    let text = std::str::from_utf8(bytes).map_err(|e| decode_err("SVG", e))?;
+    let xml = usvg::roxmltree::Document::parse_with_options(
+        text,
+        usvg::roxmltree::ParsingOptions {
+            allow_dtd: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| decode_err("SVG", e))?;
+    let fit = ViewBoxFit::parse(xml.root_element());
+    // A root `width`/`height` in absolute units gives a natural size; a
+    // missing or percentage one leaves just the viewBox ratio.
+    let natural_size = ["width", "height"].iter().any(|a| {
+        xml.root_element()
+            .attribute(*a)
+            .is_some_and(|v| !v.trim().is_empty() && !v.trim_end().ends_with('%'))
+    }) || fit.is_none();
+    // Like `Tree::from_data_nested`: `<image>` never loads external files.
+    let mut options = usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        font_family: "Arial".to_owned(),
+        ..usvg::Options::default()
+    };
+    // lumen-text's system-font scan (same fontdb version): one per process.
+    options.fontdb = lumen_text::system_fonts();
+    let tree = usvg::Tree::from_xmltree(&xml, &options).map_err(|e| decode_err("SVG", e))?;
+    drop(xml);
+    let size = tree.size();
+    let dim = |v: f32| v.round().clamp(1.0, u32::MAX as f32) as u32;
+    Ok(DecodedImage {
+        width: dim(size.width()),
+        height: dim(size.height()),
+        pixels: Vec::new(),
+        natural_size,
+        animation: None,
+        vector: Some(Arc::new(Svg {
+            tree,
+            fit,
+            source_len: bytes.len(),
+        })),
+    })
+}
+
+/// The root `viewBox` with its `preserveAspectRatio`: how the content maps
+/// into whatever viewport the image is drawn at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewBoxFit {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    /// Alignment fractions `(x, y)` (`xMin` = 0, `xMid` = 0.5, `xMax` = 1);
+    /// `None` = `none` (stretch).
+    align: Option<(f32, f32)>,
+    /// `slice` (cover) instead of `meet` (contain).
+    slice: bool,
+}
+
+impl ViewBoxFit {
+    fn parse(root: resvg::usvg::roxmltree::Node<'_, '_>) -> Option<ViewBoxFit> {
+        let mut nums = root
+            .attribute("viewBox")?
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<f32>().ok());
+        let mut next = || nums.next().flatten().filter(|v| v.is_finite());
+        let (x, y, w, h) = (next()?, next()?, next()?, next()?);
+        if !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let mut align = Some((0.5, 0.5));
+        let mut slice = false;
+        for word in root
+            .attribute("preserveAspectRatio")
+            .unwrap_or("")
+            .split_ascii_whitespace()
+        {
+            let frac = |s: &str| match s {
+                "Min" => Some(0.0),
+                "Mid" => Some(0.5),
+                "Max" => Some(1.0),
+                _ => None,
+            };
+            match word {
+                "none" => align = None,
+                "slice" => slice = true,
+                w if w.len() == 8 && w.starts_with('x') && w.as_bytes()[4] == b'Y' => {
+                    if let (Some(ax), Some(ay)) = (frac(&w[1..4]), frac(&w[5..8])) {
+                        align = Some((ax, ay));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(ViewBoxFit {
+            x,
+            y,
+            w,
+            h,
+            align,
+            slice,
+        })
+    }
+
+    /// The viewBox → viewport transform for a `width × height` viewport.
+    fn transform(&self, width: f32, height: f32) -> tiny_skia::Transform {
+        let (sx, sy) = (width / self.w, height / self.h);
+        let Some((ax, ay)) = self.align else {
+            return tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, -self.x * sx, -self.y * sy);
+        };
+        let s = if self.slice { sx.max(sy) } else { sx.min(sy) };
+        let tx = (width - self.w * s) * ax - self.x * s;
+        let ty = (height - self.h * s) * ay - self.y * s;
+        tiny_skia::Transform::from_row(s, 0.0, 0.0, s, tx, ty)
+    }
+}
+
+/// A parsed SVG document.
+struct Svg {
+    tree: resvg::usvg::Tree,
+    /// The root's viewBox mapping, if it has one.
+    fit: Option<ViewBoxFit>,
+    /// Size of the source text, a proxy for the parsed tree's memory.
+    source_len: usize,
+}
+
+impl VectorImage for Svg {
+    /// The SVG drawn into a `width × height` viewport: with a `viewBox`,
+    /// the content is mapped per `preserveAspectRatio` (like an inline
+    /// `<svg>` or an SVG `<img>` resized by CSS in Chromium, never
+    /// distorted unless `none`); without one, the image is scaled.
+    fn render(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+        if u64::from(width) * u64::from(height) > MAX_SVG_PIXELS {
+            return None;
+        }
+        let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+        let transform = self.viewport_transform(width as f32, height as f32);
+        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
+        Some(pixmap.take())
+    }
+
+    fn byte_size(&self) -> usize {
+        self.source_len
+    }
+
+    fn hit_test(&self, width: f32, height: f32, x: f32, y: f32) -> Vec<String> {
+        let Some(inverse) = self.viewport_transform(width, height).invert() else {
+            return Vec::new();
+        };
+        let mut p = tiny_skia::Point::from_xy(x, y);
+        inverse.map_points(std::slice::from_mut(&mut p));
+        let mut chain = Vec::new();
+        let mut hit = None;
+        svg_hit_group(self.tree.root(), p, &mut chain, &mut hit);
+        hit.unwrap_or_default()
+    }
+}
+
+impl Svg {
+    /// Tree coordinates → a `w × h` viewport: with a `viewBox`, the
+    /// content is mapped per `preserveAspectRatio`; without one, scaled.
+    fn viewport_transform(&self, w: f32, h: f32) -> tiny_skia::Transform {
+        let size = self.tree.size();
+        let stretch = tiny_skia::Transform::from_scale(w / size.width(), h / size.height());
+        self.fit
+            .and_then(|fit| {
+                // usvg already applied the mapping into the intrinsic size;
+                // undo it and map into this viewport instead.
+                let intrinsic = fit.transform(size.width(), size.height()).invert()?;
+                Some(fit.transform(w, h).pre_concat(intrinsic))
+            })
+            .unwrap_or(stretch)
+    }
+}
+
+/// Hit test `group`'s children at tree point `p` in paint order (a later
+/// hit is painted above an earlier one): `out` ends up with the topmost
+/// hit's id chain, innermost first. `chain` holds the ancestor group ids.
+fn svg_hit_group<'a>(
+    group: &'a resvg::usvg::Group,
+    p: tiny_skia::Point,
+    chain: &mut Vec<&'a str>,
+    out: &mut Option<Vec<String>>,
+) {
+    use resvg::usvg::Node;
+    chain.push(group.id());
+    let rect_hit = |r: tiny_skia::Rect| {
+        p.x >= r.left() && p.x <= r.right() && p.y >= r.top() && p.y <= r.bottom()
+    };
+    for child in group.children() {
+        let own = match child {
+            Node::Group(g) => {
+                svg_hit_group(g, p, chain, out);
+                continue;
+            }
+            Node::Path(path) => svg_path_hit(path, p).then(|| path.id()),
+            Node::Image(image) => {
+                (image.is_visible() && rect_hit(image.abs_bounding_box())).then(|| image.id())
+            }
+            Node::Text(text) => rect_hit(text.abs_bounding_box()).then(|| text.id()),
+        };
+        if let Some(id) = own {
+            let mut ids = vec![id.to_owned()];
+            ids.extend(chain.iter().rev().map(|s| (*s).to_owned()));
+            *out = Some(ids);
+        }
+    }
+    chain.pop();
+}
+
+/// Whether the painted fill or stroke of `path` covers tree point `p`.
+fn svg_path_hit(path: &resvg::usvg::Path, p: tiny_skia::Point) -> bool {
+    if !path.is_visible() {
+        return false;
+    }
+    let Some(inverse) = path.abs_transform().invert() else {
+        return false;
+    };
+    let mut local = p;
+    inverse.map_points(std::slice::from_mut(&mut local));
+    let polylines = flatten(path.data());
+    // Each subpath's edges; filling closes every subpath, stroking only
+    // the explicitly closed ones.
+    let edges = |line: &Vec<tiny_skia::Point>, closed: bool| {
+        let closing = (closed && line.len() > 1).then(|| [line[line.len() - 1], line[0]]);
+        line.windows(2)
+            .map(|w| (w[0], w[1]))
+            .chain(closing.map(|[a, b]| (a, b)))
+            .collect::<Vec<_>>()
+    };
+    if let Some(fill) = path.fill() {
+        let mut winding = 0i32;
+        for (line, _) in &polylines {
+            for (a, b) in edges(line, true) {
+                winding += crossing(a, b, local);
+            }
+        }
+        let inside = match fill.rule() {
+            resvg::usvg::FillRule::NonZero => winding != 0,
+            resvg::usvg::FillRule::EvenOdd => winding % 2 != 0,
+        };
+        if inside {
+            return true;
+        }
+    }
+    if let Some(stroke) = path.stroke() {
+        let half = stroke.width().get() / 2.0;
+        return polylines.iter().any(|(line, closed)| {
+            edges(line, *closed)
+                .into_iter()
+                .any(|(a, b)| segment_distance(a, b, local) <= half)
+        });
+    }
+    false
+}
+
+/// `path`'s subpaths as polylines (curves subdivided), each with whether
+/// it was explicitly closed.
+fn flatten(path: &tiny_skia::Path) -> Vec<(Vec<tiny_skia::Point>, bool)> {
+    use tiny_skia::PathSegment;
+    const STEPS: usize = 12;
+    type Line = (Vec<tiny_skia::Point>, bool);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut current: Vec<tiny_skia::Point> = Vec::new();
+    let end = |current: &mut Vec<tiny_skia::Point>, lines: &mut Vec<Line>, closed: bool| {
+        if current.len() > 1 {
+            lines.push((std::mem::take(current), closed));
+        } else {
+            current.clear();
+        }
+    };
+    for seg in path.segments() {
+        let last = current.last().copied().unwrap_or_default();
+        match seg {
+            PathSegment::MoveTo(p) => {
+                end(&mut current, &mut lines, false);
+                current.push(p);
+            }
+            PathSegment::LineTo(p) => current.push(p),
+            PathSegment::QuadTo(c, p) => {
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    current.push(tiny_skia::Point::from_xy(
+                        u * u * last.x + 2.0 * u * t * c.x + t * t * p.x,
+                        u * u * last.y + 2.0 * u * t * c.y + t * t * p.y,
+                    ));
+                }
+            }
+            PathSegment::CubicTo(c1, c2, p) => {
+                for i in 1..=STEPS {
+                    let t = i as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    current.push(tiny_skia::Point::from_xy(
+                        a * last.x + b * c1.x + c * c2.x + d * p.x,
+                        a * last.y + b * c1.y + c * c2.y + d * p.y,
+                    ));
+                }
+            }
+            PathSegment::Close => {
+                // The next segment continues from the subpath's start.
+                let start = current.first().copied();
+                end(&mut current, &mut lines, true);
+                current.extend(start);
+            }
+        }
+    }
+    end(&mut current, &mut lines, false);
+    lines
+}
+
+/// Nonzero-winding contribution of edge `a → b` for a ray from `p`
+/// towards +x.
+fn crossing(a: tiny_skia::Point, b: tiny_skia::Point, p: tiny_skia::Point) -> i32 {
+    let side = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
+    if a.y <= p.y {
+        if b.y > p.y && side > 0.0 {
+            return 1;
+        }
+    } else if b.y <= p.y && side < 0.0 {
+        return -1;
+    }
+    0
+}
+
+fn segment_distance(a: tiny_skia::Point, b: tiny_skia::Point, p: tiny_skia::Point) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (cx, cy) = (a.x + t * dx - p.x, a.y + t * dy - p.y);
+    (cx * cx + cy * cy).sqrt()
+}
+
+/// Pixel size at which to render a vector image drawn over `width × height`
+/// device px: rounded, at least 1×1, scaled down uniformly to fit `limit`
+/// pixels ([`MAX_SVG_PIXELS`] unless the image sets its own). `None` for
+/// empty or non-finite sizes.
+pub(crate) fn fit_vector_size(width: f32, height: f32, limit: u64) -> Option<(u32, u32)> {
+    if !(width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let fit = (limit as f32 / (width * height)).sqrt().min(1.0);
+    let dim = |v: f32| {
+        let scaled = if fit < 1.0 {
+            (v * fit).floor()
+        } else {
+            v.round()
+        };
+        scaled.clamp(1.0, 65_535.0) as u32
+    };
+    let (w, h) = (dim(width), dim(height));
+    (u64::from(w) * u64::from(h) <= limit).then_some((w, h))
 }
 
 /// Validate header dimensions against [`MAX_IMAGE_PIXELS`].
@@ -95,11 +506,7 @@ fn into_premultiplied_rgba(
         }
     }
     premultiply(&mut buf);
-    Ok(DecodedImage {
-        width,
-        height,
-        pixels: buf,
-    })
+    Ok(DecodedImage::raster(width, height, buf))
 }
 
 fn premultiply(rgba: &mut [u8]) {
@@ -172,6 +579,16 @@ fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage> {
 }
 
 fn decode_gif(bytes: &[u8]) -> Result<DecodedImage> {
+    if let Some(image) = decode_gif_animation(bytes)? {
+        return Ok(image);
+    }
+    decode_gif_settled(bytes)
+}
+
+/// Every GIF frame when the animation fits [`MAX_ANIMATION_BYTES`]; `None`
+/// leaves the caller with the settled still frame. A one-frame GIF decodes to
+/// a still image.
+fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     options.set_memory_limit(gif::MemoryLimit::Bytes(
@@ -186,12 +603,11 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage> {
         .next_frame_info()
         .map_err(|e| decode_err("GIF", e))?
         .ok_or_else(|| Error::Decode("GIF: no frames".to_owned()))?;
-    let (left, top) = (u32::from(frame.left), u32::from(frame.top));
-    let (frame_w, frame_h) = (u32::from(frame.width), u32::from(frame.height));
-    check_dimensions(frame_w, frame_h)?;
+    let first = FrameGeom::of(frame);
+    check_dimensions(first.w, first.h)?;
     // A zero logical screen means "use the frame's extent".
     let (width, height) = if screen_w == 0 || screen_h == 0 {
-        (left + frame_w, top + frame_h)
+        (first.left + first.w, first.top + first.h)
     } else {
         (screen_w, screen_h)
     };
@@ -201,24 +617,215 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage> {
     decoder
         .read_into_buffer(&mut frame_buf)
         .map_err(|e| decode_err("GIF", e))?;
-    if frame_buf.len() < frame_w as usize * frame_h as usize * 4 {
+    let first_len = first.w as usize * first.h as usize * 4;
+    if frame_buf.len() < first_len {
         return Err(Error::Decode("GIF: short frame".to_owned()));
     }
-
-    let pixels = if left == 0 && top == 0 && frame_w == width && frame_h == height {
-        frame_buf
-    } else {
-        // Place the first frame on a transparent canvas of the logical screen.
-        let mut canvas = vec![0; width as usize * height as usize * 4];
-        let copy_w = frame_w.min(width.saturating_sub(left)) as usize * 4;
-        for row in 0..frame_h.min(height.saturating_sub(top)) {
-            let src = row as usize * frame_w as usize * 4;
-            let dst = ((top + row) as usize * width as usize + left as usize) * 4;
-            canvas[dst..dst + copy_w].copy_from_slice(&frame_buf[src..src + copy_w]);
-        }
-        canvas
+    frame_buf.truncate(first_len);
+    let mut first_canvas = vec![0; width as usize * height as usize * 4];
+    first.draw(&mut first_canvas, width, height, &frame_buf, false);
+    premultiply(&mut first_canvas);
+    premultiply(&mut frame_buf);
+    let mut frames = vec![AnimationFrame::new(
+        first.left,
+        first.top,
+        first.w,
+        first.h,
+        frame_buf,
+        first.delay,
+        first.dispose,
+    )];
+    let plays = match decoder.repeat() {
+        gif::Repeat::Infinite => 0,
+        // A GIF loop count is the number of extra plays after the first.
+        gif::Repeat::Finite(repeats) => u32::from(repeats) + 1,
     };
-    into_premultiplied_rgba(pixels, 4, width, height)
+    let canvas = width as usize * height as usize * 4;
+    let mut used = frames[0].pixels.len() + 64;
+    loop {
+        let frame = match decoder.next_frame_info() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            // A broken frame after a good prefix is not fatal for a still
+            // image; settle instead of starting playback half-way.
+            Err(_) => return Ok(None),
+        };
+        let geom = FrameGeom::of(frame);
+        let needed = geom.w as usize * geom.h as usize * 4;
+        if used + needed + 64 + 2 * canvas > MAX_ANIMATION_BYTES {
+            return Ok(None);
+        }
+        let mut buf = vec![0; decoder.buffer_size()];
+        if decoder.read_into_buffer(&mut buf).is_err() || buf.len() < needed {
+            return Ok(None);
+        }
+        buf.truncate(needed);
+        premultiply(&mut buf);
+        used += needed + 64;
+        frames.push(AnimationFrame::new(
+            geom.left,
+            geom.top,
+            geom.w,
+            geom.h,
+            buf,
+            geom.delay,
+            geom.dispose,
+        ));
+    }
+    let first_pixels = first_canvas;
+    if frames.len() < 2 {
+        frames.clear();
+    }
+    let animation = if frames.is_empty() {
+        None
+    } else {
+        let Some(animation) = AnimatedImage::new(width, height, frames, plays) else {
+            return Ok(None);
+        };
+        Some(Arc::new(animation))
+    };
+    Ok(Some(DecodedImage {
+        width,
+        height,
+        pixels: first_pixels,
+        vector: None,
+        natural_size: true,
+        animation,
+    }))
+}
+
+/// The settled still: a finite (or once-played) animation composites to its
+/// final frame, an endless one keeps its first frame. Used when playback does
+/// not fit the memory budget, exactly as before animations were played.
+fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.set_memory_limit(gif::MemoryLimit::Bytes(
+        NonZeroU64::new(MAX_IMAGE_PIXELS * 4).expect("non-zero limit"),
+    ));
+    let mut decoder = options.read_info(bytes).map_err(|e| decode_err("GIF", e))?;
+    let (screen_w, screen_h) = (u32::from(decoder.width()), u32::from(decoder.height()));
+    if u64::from(screen_w) * u64::from(screen_h) > MAX_IMAGE_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let frame = decoder
+        .next_frame_info()
+        .map_err(|e| decode_err("GIF", e))?
+        .ok_or_else(|| Error::Decode("GIF: no frames".to_owned()))?;
+    let first = FrameGeom::of(frame);
+    check_dimensions(first.w, first.h)?;
+    let (width, height) = if screen_w == 0 || screen_h == 0 {
+        (first.left + first.w, first.top + first.h)
+    } else {
+        (screen_w, screen_h)
+    };
+    check_dimensions(width, height)?;
+
+    let mut frame_buf = vec![0; decoder.buffer_size()];
+    decoder
+        .read_into_buffer(&mut frame_buf)
+        .map_err(|e| decode_err("GIF", e))?;
+    if frame_buf.len() < first.w as usize * first.h as usize * 4 {
+        return Err(Error::Decode("GIF: short frame".to_owned()));
+    }
+    let mut canvas = vec![0; width as usize * height as usize * 4];
+    first.draw(&mut canvas, width, height, &frame_buf, false);
+    if matches!(decoder.repeat(), gif::Repeat::Finite(_)) {
+        let mut budget = MAX_IMAGE_PIXELS * 4;
+        let mut last = first;
+        let mut snapshot: Option<Vec<u8>> = None;
+        while let Ok(Some(frame)) = decoder.next_frame_info() {
+            let geom = FrameGeom::of(frame);
+            let cost = u64::from(geom.w) * u64::from(geom.h);
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            let mut buf = vec![0; decoder.buffer_size()];
+            if decoder.read_into_buffer(&mut buf).is_err()
+                || buf.len() < geom.w as usize * geom.h as usize * 4
+            {
+                break;
+            }
+            match last.dispose {
+                FrameDisposal::Background => last.clear(&mut canvas, width, height),
+                FrameDisposal::Previous => {
+                    if let Some(saved) = snapshot.take() {
+                        canvas = saved;
+                    }
+                }
+                FrameDisposal::Keep => {}
+            }
+            snapshot = (geom.dispose == FrameDisposal::Previous).then(|| canvas.clone());
+            geom.draw(&mut canvas, width, height, &buf, true);
+            last = geom;
+        }
+    }
+    into_premultiplied_rgba(canvas, 4, width, height)
+}
+
+/// Placement, delay and disposal of one GIF frame.
+#[derive(Clone, Copy)]
+struct FrameGeom {
+    left: u32,
+    top: u32,
+    w: u32,
+    h: u32,
+    delay: Duration,
+    dispose: FrameDisposal,
+}
+
+impl FrameGeom {
+    fn of(f: &gif::Frame<'_>) -> FrameGeom {
+        // GIF delays are centiseconds; browsers clamp 0 and 10 ms delays to
+        // 100 ms so a "fast" GIF does not turn into a spin.
+        let delay = if f.delay <= 1 {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(u64::from(f.delay) * 10)
+        };
+        FrameGeom {
+            left: u32::from(f.left),
+            top: u32::from(f.top),
+            w: u32::from(f.width),
+            h: u32::from(f.height),
+            delay,
+            dispose: match f.dispose {
+                gif::DisposalMethod::Background => FrameDisposal::Background,
+                gif::DisposalMethod::Previous => FrameDisposal::Previous,
+                _ => FrameDisposal::Keep,
+            },
+        }
+    }
+
+    /// Draw the frame's RGBA rows onto the canvas (clipped to it);
+    /// `over`: transparent pixels keep what is below.
+    fn draw(&self, canvas: &mut [u8], width: u32, height: u32, buf: &[u8], over: bool) {
+        let copy_w = self.w.min(width.saturating_sub(self.left)) as usize;
+        for row in 0..self.h.min(height.saturating_sub(self.top)) {
+            let src = &buf[row as usize * self.w as usize * 4..][..copy_w * 4];
+            let dst_at = ((self.top + row) as usize * width as usize + self.left as usize) * 4;
+            let dst = &mut canvas[dst_at..dst_at + copy_w * 4];
+            if over {
+                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    if s[3] != 0 {
+                        d.copy_from_slice(s);
+                    }
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+
+    /// Disposal to background: the frame's area becomes transparent.
+    fn clear(&self, canvas: &mut [u8], width: u32, height: u32) {
+        let w = self.w.min(width.saturating_sub(self.left)) as usize * 4;
+        for row in 0..self.h.min(height.saturating_sub(self.top)) {
+            let at = ((self.top + row) as usize * width as usize + self.left as usize) * 4;
+            canvas[at..at + w].fill(0);
+        }
+    }
 }
 
 fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
@@ -229,11 +836,91 @@ fn decode_webp(bytes: &[u8]) -> Result<DecodedImage> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(map)?;
     let (width, height) = decoder.dimensions();
     check_dimensions(width, height)?;
+    if decoder.is_animated() && decoder.num_frames() > 1 {
+        if let Some(image) = decode_webp_animation(&mut decoder, width, height).map_err(map)? {
+            return Ok(image);
+        }
+        decoder.reset_animation();
+    }
     let size = decoder.output_buffer_size().ok_or(Error::TooLarge)?;
     let channels = if decoder.has_alpha() { 4 } else { 3 };
     let mut buf = vec![0; size];
     decoder.read_image(&mut buf).map_err(map)?;
     into_premultiplied_rgba(buf, channels, width, height)
+}
+
+/// Animated WebP playback: the decoder composites each frame into the full
+/// canvas, so frames are stored whole (within [`MAX_ANIMATION_BYTES`]);
+/// `None` falls back to the still first frame.
+fn decode_webp_animation(
+    decoder: &mut image_webp::WebPDecoder<Cursor<&[u8]>>,
+    width: u32,
+    height: u32,
+) -> std::result::Result<Option<DecodedImage>, image_webp::DecodingError> {
+    let size = decoder
+        .output_buffer_size()
+        .ok_or(image_webp::DecodingError::ImageTooLarge)?;
+    let channels = if decoder.has_alpha() { 4 } else { 3 };
+    let plays = match decoder.loop_count() {
+        image_webp::LoopCount::Forever => 0,
+        image_webp::LoopCount::Times(times) => u32::from(times.get()),
+    };
+    let canvas = width as usize * height as usize * 4;
+    let mut frames = Vec::new();
+    let mut used = 0usize;
+    for _ in 0..decoder.num_frames() {
+        let mut buf = vec![0; size];
+        let millis = decoder.read_frame(&mut buf)?;
+        // Browsers show a <= 10 ms frame for 100 ms.
+        let millis = if millis <= 10 { 100 } else { millis };
+        let pixels = premultiplied_rgba(&buf, channels);
+        used += pixels.len() + 64;
+        if used + 2 * canvas > MAX_ANIMATION_BYTES {
+            return Ok(None);
+        }
+        frames.push(AnimationFrame::replacement(
+            width,
+            height,
+            pixels,
+            Duration::from_millis(u64::from(millis)),
+        ));
+    }
+    if frames.len() < 2 {
+        return Ok(None);
+    }
+    let first_pixels = frames[0].pixels.clone();
+    let Some(animation) = AnimatedImage::new(width, height, frames, plays) else {
+        return Ok(None);
+    };
+    Ok(Some(DecodedImage {
+        width,
+        height,
+        pixels: first_pixels,
+        vector: None,
+        natural_size: true,
+        animation: Some(Arc::new(animation)),
+    }))
+}
+
+/// Premultiplied RGBA8 from a WebP frame of `channels` (3 = opaque RGB,
+/// 4 = straight-alpha RGBA).
+fn premultiplied_rgba(buf: &[u8], channels: usize) -> Vec<u8> {
+    let count = buf.len() / channels.max(1);
+    let mut out = Vec::with_capacity(count * 4);
+    for px in buf.chunks_exact(channels.max(1)) {
+        let (r, g, b, a) = match channels {
+            3 => (px[0], px[1], px[2], 255),
+            _ => (px[0], px[1], px[2], px[3]),
+        };
+        let alpha = u16::from(a);
+        out.extend_from_slice(&[
+            ((u16::from(r) * alpha + 127) / 255) as u8,
+            ((u16::from(g) * alpha + 127) / 255) as u8,
+            ((u16::from(b) * alpha + 127) / 255) as u8,
+            a,
+        ]);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -271,5 +958,48 @@ mod tests {
         assert_eq!(check_dimensions(8192, 4096), Ok(()));
         assert_eq!(check_dimensions(8192, 4097), Err(Error::TooLarge));
         assert!(matches!(check_dimensions(0, 5), Err(Error::Decode(_))));
+    }
+}
+
+#[cfg(test)]
+mod svg_tests {
+    use super::*;
+
+    fn alpha_at(px: &[u8], width: u32, x: u32, y: u32) -> u8 {
+        px[((y * width + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn viewbox_maps_into_the_drawn_viewport_without_distortion() {
+        let svg = |par: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 10 10" {par}><rect width="10" height="10" fill="red"/></svg>"#
+            )
+        };
+        let img = decode(svg("").as_bytes(), None).unwrap();
+        assert_eq!((img.width, img.height), (40, 20));
+        let v = img.vector.as_ref().unwrap();
+        // Default `xMidYMid meet`: a centered 20×20 square.
+        let px = v.render(40, 20).unwrap();
+        assert_eq!(alpha_at(&px, 40, 5, 10), 0);
+        assert_eq!(alpha_at(&px, 40, 20, 10), 255);
+        assert_eq!(alpha_at(&px, 40, 35, 10), 0);
+        // Drawn at 20×40 (CSS size): a centered 20×20 square, not stretched.
+        let px = v.render(20, 40).unwrap();
+        assert_eq!(alpha_at(&px, 20, 10, 5), 0);
+        assert_eq!(alpha_at(&px, 20, 10, 20), 255);
+        // `none` stretches the viewBox over the whole viewport.
+        let img = decode(svg(r#"preserveAspectRatio="none""#).as_bytes(), None).unwrap();
+        let px = img.vector.as_ref().unwrap().render(40, 20).unwrap();
+        assert_eq!(alpha_at(&px, 40, 2, 10), 255);
+        // `xMinYMin`: the square hugs the left edge.
+        let img = decode(
+            svg(r#"preserveAspectRatio="xMinYMin meet""#).as_bytes(),
+            None,
+        )
+        .unwrap();
+        let px = img.vector.as_ref().unwrap().render(40, 20).unwrap();
+        assert_eq!(alpha_at(&px, 40, 2, 10), 255);
+        assert_eq!(alpha_at(&px, 40, 25, 10), 0);
     }
 }

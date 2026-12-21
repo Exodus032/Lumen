@@ -1,6 +1,13 @@
 //! Per-tab session history (the back/forward list).
 
+use std::sync::Arc;
+
+use lumen_common::msg::PostData;
 use lumen_common::{Point, Url};
+
+/// Largest POST body an entry keeps for a confirmed resubmission (PLAN.md
+/// §9.4); entries of larger submissions reload with GET.
+pub const MAX_KEPT_POST: usize = 64 * 1024;
 
 /// Entries kept per tab; the oldest are dropped beyond this (like Chrome).
 pub const MAX_ENTRIES: usize = 50;
@@ -12,6 +19,10 @@ pub struct Entry {
     pub title: String,
     /// Scroll offset to restore when returning to this entry.
     pub scroll: Point,
+    /// Body of the POST that produced this entry's document, when it is at
+    /// most [`MAX_KEPT_POST`] bytes (shared with the navigation message).
+    /// Reload/back/forward onto it re-posts only after the user confirms.
+    pub post: Option<Arc<PostData>>,
 }
 
 impl Entry {
@@ -20,7 +31,13 @@ impl Entry {
             url,
             title: String::new(),
             scroll: Point::ZERO,
+            post: None,
         }
+    }
+
+    /// Keep `post` when it is small enough ([`MAX_KEPT_POST`]), else none.
+    pub fn set_post(&mut self, post: Option<&Arc<PostData>>) {
+        self.post = post.filter(|p| p.body.len() <= MAX_KEPT_POST).cloned();
     }
 }
 
@@ -59,17 +76,79 @@ impl SessionHistory {
 
     /// New navigation: drops the forward entries and appends `url` (a
     /// navigation to the current URL replaces the current entry instead).
-    pub fn push(&mut self, url: Url) {
+    /// Whether an entry was appended.
+    pub fn push(&mut self, url: Url) -> bool {
         self.entries.truncate(self.index + 1);
         if self.current().url == url {
             self.current_mut().scroll = Point::ZERO;
-            return;
+            return false;
         }
-        self.entries.push(Entry::new(url));
+        self.append(Entry::new(url));
+        true
+    }
+
+    /// Drop the current (last) entry and go back to the previous one: a
+    /// navigation that just appended it became a download. `false` (nothing
+    /// changed) when it is the only entry or forward entries exist.
+    pub fn pop(&mut self) -> bool {
+        if self.index == 0 || self.index + 1 != self.entries.len() {
+            return false;
+        }
+        self.entries.pop();
+        self.index -= 1;
+        true
+    }
+
+    /// A form submission with `method=post`: always appends (re-submitting to
+    /// the current URL is a new step), drops the forward entries. The caller
+    /// attaches the body with [`Entry::set_post`] when it loads it.
+    pub fn push_post(&mut self, url: Url) {
+        self.entries.truncate(self.index + 1);
+        self.append(Entry::new(url));
+    }
+
+    /// `history.pushState`: always appends (even for the current URL), keeps
+    /// the document's title, drops the forward entries. Never carries a body.
+    pub fn push_state(&mut self, url: Url, title: &str) {
+        self.entries.truncate(self.index + 1);
+        self.append(Entry {
+            title: title.to_owned(),
+            ..Entry::new(url)
+        });
+    }
+
+    fn append(&mut self, entry: Entry) {
+        self.entries.push(entry);
         if self.entries.len() > MAX_ENTRIES {
             self.entries.remove(0);
         }
         self.index = self.entries.len() - 1;
+    }
+
+    /// `location.replace()`: the current entry becomes a fresh one for `url`;
+    /// back/forward entries stay.
+    pub fn replace_current(&mut self, url: Url) {
+        *self.current_mut() = Entry::new(url);
+    }
+
+    /// `history.go(delta)`: move by `delta` entries, returning the new current
+    /// entry; `None` (and no move) when out of range or `delta == 0`.
+    pub fn go(&mut self, delta: i32) -> Option<&Entry> {
+        let target = self.index as i64 + i64::from(delta);
+        if delta == 0 || target < 0 || target >= self.entries.len() as i64 {
+            return None;
+        }
+        self.index = target as usize;
+        Some(self.current())
+    }
+
+    /// The entry `history.go(delta)` would move to, without moving.
+    pub fn peek(&self, delta: i32) -> Option<&Entry> {
+        let target = self.index as i64 + i64::from(delta);
+        if delta == 0 || target < 0 || target >= self.entries.len() as i64 {
+            return None;
+        }
+        self.entries.get(target as usize)
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -78,21 +157,6 @@ impl SessionHistory {
 
     pub fn can_go_forward(&self) -> bool {
         self.index + 1 < self.entries.len()
-    }
-
-    /// Move to the previous entry, returning it.
-    pub fn back(&mut self) -> Option<&Entry> {
-        self.can_go_back().then(|| {
-            self.index -= 1;
-            self.current()
-        })
-    }
-
-    pub fn forward(&mut self) -> Option<&Entry> {
-        self.can_go_forward().then(|| {
-            self.index += 1;
-            self.current()
-        })
     }
 }
 
@@ -119,17 +183,17 @@ mod tests {
         h.current_mut().scroll = Point::new(0.0, 300.0);
         h.push(u("c"));
         assert_eq!(urls(&h), ["a", "b", "c"]);
-        assert_eq!(h.back().unwrap().url, u("b"));
+        assert_eq!(h.go(-1).unwrap().url, u("b"));
         assert_eq!(h.current().scroll, Point::new(0.0, 300.0));
-        assert_eq!(h.back().unwrap().url, u("a"));
-        assert!(h.back().is_none());
-        assert_eq!(h.forward().unwrap().url, u("b"));
+        assert_eq!(h.go(-1).unwrap().url, u("a"));
+        assert!(h.go(-1).is_none());
+        assert_eq!(h.go(1).unwrap().url, u("b"));
         assert!(h.can_go_forward());
         // New navigation from the middle drops the forward branch.
         h.push(u("d"));
         assert_eq!(urls(&h), ["a", "b", "d"]);
         assert!(!h.can_go_forward());
-        assert!(h.forward().is_none());
+        assert!(h.go(1).is_none());
         assert_eq!(h.index(), 2);
         // Same URL replaces.
         h.push(u("d"));
@@ -145,5 +209,53 @@ mod tests {
         assert_eq!(h.entries().len(), MAX_ENTRIES);
         assert_eq!(h.index(), MAX_ENTRIES - 1);
         assert_eq!(h.current().url, u(&format!("p{}", MAX_ENTRIES + 9)));
+    }
+
+    #[test]
+    fn push_state_replace_and_go() {
+        let mut h = SessionHistory::new(u("a"));
+        h.current_mut().title = "A".into();
+        h.push_state(u("a"), "A");
+        assert_eq!(urls(&h), ["a", "a"], "pushState of the same URL appends");
+        assert_eq!(h.current().title, "A");
+        h.push(u("b"));
+        h.current_mut().scroll = Point::new(0.0, 50.0);
+        h.replace_current(u("c"));
+        assert_eq!(urls(&h), ["a", "a", "c"]);
+        assert_eq!(h.current().scroll, Point::ZERO);
+        assert!(h.go(1).is_none() && h.go(-3).is_none() && h.go(0).is_none());
+        assert_eq!(h.index(), 2, "out-of-range go does not move");
+        assert_eq!(h.go(-2).unwrap().url, u("a"));
+        assert_eq!(h.go(2).unwrap().url, u("c"));
+        // pushState from the middle drops the forward branch.
+        h.go(-1);
+        h.push_state(u("d"), "");
+        assert_eq!(urls(&h), ["a", "a", "d"]);
+    }
+
+    fn post(len: usize) -> Arc<PostData> {
+        Arc::new(PostData {
+            content_type: "application/x-www-form-urlencoded".into(),
+            body: vec![b'a'; len],
+            referrer: None,
+        })
+    }
+
+    #[test]
+    fn post_entries_append_and_keep_small_bodies() {
+        let mut h = SessionHistory::new(u("a"));
+        h.push_post(u("a"));
+        assert_eq!(urls(&h), ["a", "a"], "a POST to the current URL appends");
+        let small = post(MAX_KEPT_POST);
+        h.current_mut().set_post(Some(&small));
+        assert!(Arc::ptr_eq(h.current().post.as_ref().unwrap(), &small));
+        h.push_post(u("b"));
+        h.current_mut().set_post(Some(&post(MAX_KEPT_POST + 1)));
+        assert_eq!(h.current().post, None, "bodies over 64 KiB are not kept");
+        assert_eq!(h.peek(-1).unwrap().post.as_ref(), Some(&small));
+        assert_eq!(h.index(), 2, "peek does not move");
+        assert!(h.peek(1).is_none() && h.peek(0).is_none());
+        h.push_state(u("c"), "");
+        assert_eq!(h.current().post, None);
     }
 }

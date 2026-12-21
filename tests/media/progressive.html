@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>progressive</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; }
+  video { display: block; width: 480px; height: 270px; background: #000; margin: 8px 0; }
+  button { margin: 0 6px 6px 0; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>Progressive MP4</h1>
+<video id="a" src="out/progressive.mp4" controls muted autoplay playsinline></video>
+<video id="b" src="out/moov-end.mp4" controls playsinline></video>
+<p>
+  <button data-act="play">play a</button>
+  <button data-act="pause">pause a</button>
+  <button data-act="seek">seek a to 5 s</button>
+  <button data-act="unmute">unmute a</button>
+  <button data-act="rate">rate a 1.5×</button>
+  <button data-act="load">load a</button>
+</p>
+<pre id="log"></pre>
+<script>
+'use strict';
+const logEl = document.getElementById('log');
+const log = [];
+const videos = [document.getElementById('a'), document.getElementById('b')];
+const names = ['a', 'b'];
+const types = ['loadstart', 'emptied', 'durationchange', 'loadedmetadata', 'loadeddata',
+  'canplay', 'canplaythrough', 'progress', 'suspend', 'play', 'playing', 'pause',
+  'timeupdate', 'seeking', 'seeked', 'waiting', 'ended', 'error', 'resize', 'volumechange'];
+function fmtRanges(r) {
+  const parts = [];
+  for (let i = 0; i < r.length; i++) parts.push(r.start(i).toFixed(2) + '-' + r.end(i).toFixed(2));
+  return '[' + parts.join(',') + ']';
+}
+function note(v, name, type) {
+  const line = name + ':' + type + ' t=' + v.currentTime.toFixed(3) +
+    ' rs=' + v.readyState + ' ns=' + v.networkState +
+    ' buf=' + fmtRanges(v.buffered) +
+    (type === 'error' && v.error ? ' err=' + v.error.code + ':' + v.error.message : '');
+  log.push(line);
+  if (log.length > 400) log.shift();
+  logEl.textContent = log.join('\n');
+  console.log(line);
+  document.title = name + ':' + type;
+}
+videos.forEach((v, i) => {
+  for (const type of types) v.addEventListener(type, () => note(v, names[i], type));
+});
+document.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+  const a = videos[0];
+  switch (b.dataset.act) {
+    case 'play': a.play().catch(e => console.log('play rejected: ' + e.name)); break;
+    case 'pause': a.pause(); break;
+    case 'seek': a.currentTime = 5; break;
+    case 'unmute': a.muted = false; a.volume = 0.5; break;
+    case 'rate': a.playbackRate = 1.5; break;
+    case 'load': a.load(); break;
+  }
+}));
+window.log = log;
+</script>
+</body>
+</html>

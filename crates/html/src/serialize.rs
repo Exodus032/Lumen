@@ -1,0 +1,131 @@
+//! HTML fragment serialization algorithm (`innerHTML`/`outerHTML` getters).
+//!
+//! Iterative (explicit stack), so arbitrarily deep trees cannot overflow
+//! the thread stack. `<template>` contents are the template's children in
+//! this DOM, so they serialize like any other children.
+
+use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
+
+/// HTML elements serialized without children or an end tag.
+const VOID: &[&str] = &[
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
+];
+
+/// HTML elements whose text children are written verbatim (`noscript`
+/// because the documents scripts run in have scripting enabled).
+const RAW_TEXT: &[&str] = &[
+    "style",
+    "script",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "plaintext",
+    "noscript",
+];
+
+enum Step {
+    Node(NodeId),
+    Close(NodeId),
+}
+
+/// Serialize the children of `node`, preceded by `node` itself (and followed
+/// by its end tag) when `include_node` is true.
+pub(crate) fn serialize(doc: &Document, node: NodeId, include_node: bool) -> String {
+    let mut out = String::new();
+    let mut stack = Vec::new();
+    if include_node {
+        stack.push(Step::Node(node));
+    } else if !doc.element(node).is_some_and(is_void) {
+        push_children(doc, node, &mut stack);
+    }
+    while let Some(step) = stack.pop() {
+        let id = match step {
+            Step::Close(id) => {
+                if let Some(elem) = doc.element(id) {
+                    out.push_str("</");
+                    out.push_str(&elem.name);
+                    out.push('>');
+                }
+                continue;
+            }
+            Step::Node(id) => id,
+        };
+        match &doc.node(id).data {
+            NodeData::Element(elem) => {
+                out.push('<');
+                out.push_str(&elem.name);
+                for attr in &elem.attrs {
+                    out.push(' ');
+                    out.push_str(&attr.name);
+                    out.push_str("=\"");
+                    escape(&attr.value, true, &mut out);
+                    out.push('"');
+                }
+                out.push('>');
+                if !is_void(elem) {
+                    stack.push(Step::Close(id));
+                    push_children(doc, id, &mut stack);
+                }
+            }
+            NodeData::Text(text) => {
+                let raw = doc
+                    .node(id)
+                    .parent()
+                    .and_then(|p| doc.element(p))
+                    .is_some_and(|p| {
+                        p.namespace == Namespace::Html && RAW_TEXT.contains(&&*p.name)
+                    });
+                if raw {
+                    out.push_str(text);
+                } else {
+                    escape(text, false, &mut out);
+                }
+            }
+            NodeData::Comment(text) => {
+                out.push_str("<!--");
+                out.push_str(text);
+                out.push_str("-->");
+            }
+            NodeData::Doctype { name } => {
+                out.push_str("<!DOCTYPE ");
+                out.push_str(name);
+                out.push('>');
+            }
+            NodeData::Document | NodeData::ShadowRoot(_) => push_children(doc, id, &mut stack),
+        }
+    }
+    out
+}
+
+fn is_void(elem: &ElementData) -> bool {
+    elem.namespace == Namespace::Html && VOID.contains(&&*elem.name)
+}
+
+/// Push the children of `id` so that the first one is popped first.
+fn push_children(doc: &Document, id: NodeId, stack: &mut Vec<Step>) {
+    let start = stack.len();
+    stack.extend(doc.children(id).map(Step::Node));
+    stack[start..].reverse();
+}
+
+/// "Escaping a string": `&`, NBSP, and `<`/`>` always; `"` in attribute
+/// mode.
+fn escape(text: &str, attribute: bool, out: &mut String) {
+    let mut rest = text;
+    while let Some(i) = rest.find(['&', '\u{a0}', '<', '>', '"']) {
+        out.push_str(&rest[..i]);
+        let c = rest[i..].chars().next().unwrap_or('&');
+        match c {
+            '&' => out.push_str("&amp;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+        rest = &rest[i + c.len_utf8()..];
+    }
+    out.push_str(rest);
+}

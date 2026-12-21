@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mse</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; }
+  video { display: block; width: 480px; height: 270px; background: #000; margin: 8px 0; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>MediaSource (fMP4)</h1>
+<video id="v" controls autoplay muted playsinline></video>
+<p id="mode"></p>
+<pre id="log"></pre>
+<script>
+'use strict';
+const params = new URLSearchParams(location.search);
+const mode = params.has('dash') ? 'dash' : params.has('evict') ? 'evict' : 'default';
+document.getElementById('mode').textContent = 'mode: ' + mode;
+const logEl = document.getElementById('log');
+const log = [];
+function logLine(line) {
+  log.push(line);
+  if (log.length > 500) log.shift();
+  logEl.textContent = log.join('\n');
+  console.log(line);
+  document.title = line;
+}
+const V = document.getElementById('v');
+const videoMime = 'video/mp4; codecs="avc1.64001f"';
+const audioMime = 'audio/mp4; codecs="mp4a.40.2"';
+['loadstart', 'durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'play',
+ 'playing', 'pause', 'seeking', 'seeked', 'waiting', 'ended', 'error', 'resize']
+  .forEach(t => V.addEventListener(t, () => logLine('element:' + t + ' t=' + V.currentTime.toFixed(2) + ' rs=' + V.readyState)));
+
+const ms = new MediaSource();
+ms.addEventListener('sourceopen', () => {
+  logLine('sourceopen');
+  run().catch(e => logLine('failed: ' + e.name + ': ' + e.message));
+});
+ms.addEventListener('sourceended', () => logLine('sourceended'));
+V.src = URL.createObjectURL(ms);
+
+function buffer(sb) {
+  return new Promise((resolve, reject) => {
+    sb.addEventListener('updateend', resolve, { once: true });
+    sb.addEventListener('error', () => reject(new Error('append error')), { once: true });
+  });
+}
+function started(sb) {
+  return new Promise(resolve => sb.addEventListener('updatestart', resolve, { once: true }));
+}
+async function append(sb, bytes) {
+  const starting = started(sb);
+  sb.appendBuffer(bytes);
+  logLine('append ' + bytes.byteLength + ' updating=' + sb.updating);
+  await starting;
+  await buffer(sb);
+}
+async function fetchBytes(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(url + ': HTTP ' + response.status);
+  return new Uint8Array(await response.arrayBuffer());
+}
+async function appendChunks(sb, bytes, slice) {
+  for (let offset = 0; offset < bytes.byteLength; offset += slice) {
+    await append(sb, bytes.subarray(offset, Math.min(bytes.byteLength, offset + slice)));
+  }
+}
+async function run() {
+  if (mode === 'dash') return runDash();
+  if (mode === 'evict') return runEvict();
+  const videoSb = ms.addSourceBuffer(videoMime);
+  const audioSb = ms.addSourceBuffer(audioMime);
+  logLine('sourcebuffers ' + ms.sourceBuffers.length);
+  const [video, audio] = await Promise.all([
+    fetchBytes('out/video-frag.mp4'),
+    fetchBytes('out/audio-frag.mp4'),
+  ]);
+  logLine('fetched video=' + video.byteLength + ' audio=' + audio.byteLength);
+  await appendChunks(videoSb, video, 256 * 1024);
+  await appendChunks(audioSb, audio, 256 * 1024);
+  ms.endOfStream();
+  logLine('endOfStream duration=' + V.duration + ' buffered=' + ranges(videoSb.buffered));
+  V.currentTime = 15;
+  logLine('seek 15');
+}
+async function runDash() {
+  const videoSb = ms.addSourceBuffer(videoMime);
+  const audioSb = ms.addSourceBuffer(audioMime);
+  const videoInit = await fetchBytes('out/dash/init-0.m4s');
+  const audioInit = await fetchBytes('out/dash/init-1.m4s');
+  await append(videoSb, videoInit);
+  await append(audioSb, audioInit);
+  for (let n = 1; n < 100; n++) {
+    let video;
+    try { video = await fetchBytes('out/dash/chunk-0-' + String(n).padStart(5, '0') + '.m4s'); } catch (_) { break; }
+    const audio = await fetchBytes('out/dash/chunk-1-' + String(n).padStart(5, '0') + '.m4s');
+    await append(videoSb, video);
+    await append(audioSb, audio);
+    logLine('segment ' + n);
+  }
+  ms.endOfStream();
+  logLine('dash endOfStream buffered=' + ranges(videoSb.buffered));
+  V.currentTime = 15;
+}
+async function runEvict() {
+  const sb = ms.addSourceBuffer(videoMime);
+  const bytes = await fetchBytes('out/video-frag.mp4');
+  let offset = 0;
+  for (let i = 0; i < 100; i++) {
+    sb.timestampOffset = offset;
+    try {
+      await append(sb, bytes);
+      offset += 0.5;
+    } catch (e) {
+      logLine('append failed: ' + e.name);
+      if (e.name !== 'QuotaExceededError') throw e;
+      break;
+    }
+  }
+  const end = Math.max(0, V.currentTime + 10);
+  if (V.buffered.length) {
+    const t = V.buffered.end(V.buffered.length - 1);
+    if (t > 10) {
+      sb.remove(0, t - 10);
+      logLine('remove 0-' + (t - 10).toFixed(2));
+    }
+  }
+  logLine('evict done duration=' + V.duration + ' buffered=' + ranges(sb.buffered));
+  logLine('evict end=' + end);
+}
+function ranges(r) {
+  const parts = [];
+  for (let i = 0; i < r.length; i++) parts.push(r.start(i).toFixed(2) + '-' + r.end(i).toFixed(2));
+  return '[' + parts.join(',') + ']';
+}
+window.ms = ms;
+</script>
+</body>
+</html>

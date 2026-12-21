@@ -10,3 +10,7 @@ publish.workspace = true
 [dependencies]
 lumen-common.workspace = true
 cssparser.workspace = true
+svgtypes.workspace = true
+
+[dev-dependencies]
+lumen-html.workspace = true

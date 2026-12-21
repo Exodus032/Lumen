@@ -10,3 +10,19 @@ publish.workspace = true
 [dependencies]
 lumen-common.workspace = true
 ureq.workspace = true
+tungstenite.workspace = true
+# Parsing `Set-Cookie` (lifetime attributes) for the persistent cookie file;
+# the same crate ureq's jar already uses.
+cookie = "0.18.3"
+# HTTP/3: QUIC handshake and packet/header keys through the rustls 0.23 that
+# ureq already links (ring provider), webpki roots shared with the
+# HTTP/1.1 path, and the decompressors already in the workspace.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+webpki-roots = "1.0.12"
+flate2.workspace = true
+brotli-decompressor.workspace = true
+ruzstd.workspace = true
+
+[dev-dependencies]
+# ML-KEM hybrid group test needs raw X25519 (already in the lock via rustls).
+ring = "0.17"

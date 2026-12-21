@@ -1,42 +1,5 @@
-//! MIME helpers: file-extension mapping and a minimal content sniffer used only
-//! when no `Content-Type` is known.
-
-/// MIME type for a file extension (ASCII case-insensitive), if known.
-pub(crate) fn mime_from_extension(ext: &str) -> Option<&'static str> {
-    let ext = ext.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "html" | "htm" | "shtml" => "text/html",
-        "xhtml" | "xht" => "application/xhtml+xml",
-        "css" => "text/css",
-        "js" | "mjs" | "cjs" => "text/javascript",
-        "json" => "application/json",
-        "xml" | "xsl" => "application/xml",
-        "txt" | "text" | "log" | "md" | "rs" | "toml" | "ini" | "cfg" | "conf" => "text/plain",
-        "csv" => "text/csv",
-        "svg" | "svgz" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "bmp" => "image/bmp",
-        "ico" | "cur" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "wasm" => "application/wasm",
-        "pdf" => "application/pdf",
-        "zip" => "application/zip",
-        "gz" => "application/gzip",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        "ogg" => "audio/ogg",
-        "wav" => "audio/wav",
-        _ => return None,
-    })
-}
+//! A minimal content sniffer used only when no `Content-Type` (or file
+//! extension, `lumen_common::net::mime_from_extension`) is known.
 
 /// Sniff a MIME type from the first bytes of a body: image magic numbers,
 /// then HTML (WHATWG "text/html" signatures after leading whitespace), then
@@ -128,12 +91,5 @@ mod tests {
         assert_eq!(sniff(b"hello world"), "text/plain");
         assert_eq!(sniff(b""), "text/plain");
         assert_eq!(sniff(b"\x00\x01\x02binary"), "application/octet-stream");
-    }
-
-    #[test]
-    fn maps_extensions() {
-        assert_eq!(mime_from_extension("HTML"), Some("text/html"));
-        assert_eq!(mime_from_extension("png"), Some("image/png"));
-        assert_eq!(mime_from_extension("weird"), None);
     }
 }
