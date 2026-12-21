@@ -1871,44 +1871,6 @@ mod tests {
     }
 
     #[test]
-    fn x_sheet_counts() {
-        let css = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/sites/repro/x.css"
-        ))
-        .unwrap();
-        let s = sheet(&css);
-        let jf = s
-            .rules
-            .iter()
-            .filter(|r| {
-                format!("{:?}", r.selectors)
-                    .to_lowercase()
-                    .contains("jf-element")
-            })
-            .count();
-        let border: Vec<String> = s
-            .rules
-            .iter()
-            .filter(|r| {
-                format!("{:?}", r.selectors)
-                    .to_lowercase()
-                    .contains("border")
-            })
-            .map(|r| format!("{:?}", r.selectors).chars().take(120).collect())
-            .collect();
-        println!(
-            "XCOUNT rules={} jf={} border={}",
-            s.rules.len(),
-            jf,
-            border.len()
-        );
-        for b in border.iter().take(8) {
-            println!("XB {b}");
-        }
-    }
-
-    #[test]
     fn imports_and_conditionals() {
         let s = sheet(
             "@charset \"utf-8\"; @layer a, b; @import url(a.css); @import 'b.css' screen and (min-width: 40em); \
