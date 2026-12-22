@@ -11,12 +11,12 @@ use std::sync::Arc;
 
 use crate::Url;
 use crate::dom::{Document, NodeId};
-use crate::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
+use crate::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use crate::image::ImageRef;
 use crate::media::{VideoMap, VideoSurfaceRef};
 use crate::style::{
-    BlendMode, ComputedStyle, ContainerSize, Display, Float, Overflow, PointerEvents, Position,
-    StyleMap, Visibility,
+    BlendMode, ComputedStyle, Contain, ContainerSize, Display, Float, Overflow, PointerEvents,
+    Position, StyleMap, Visibility, transform_affine,
 };
 use crate::text::{FontKey, FontMetrics, TextSystem};
 
@@ -435,6 +435,28 @@ impl LayoutTree {
         id
     }
 
+    /// Fill [`Self::transforms`] from the fragments' styles: the
+    /// non-identity transforms of transformable fragments (boxes, controls,
+    /// replaced elements — not text, not non-replaced inline boxes),
+    /// resolved against their snapped border boxes.
+    pub fn resolve_transforms(&mut self) {
+        self.transforms.clear();
+        for (i, f) in self.fragments.iter().enumerate() {
+            let Some(t) = f.style.transform.as_ref() else {
+                continue;
+            };
+            let inline_box =
+                matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
+            if f.node.is_none() || matches!(f.kind, FragmentKind::Text(_)) || inline_box {
+                continue;
+            }
+            let own = t.resolve(f.style.transform_origin, &f.rect);
+            if !own.is_identity() {
+                self.transforms.push((FragmentId(i as u32), own));
+            }
+        }
+    }
+
     /// The transform mapping each fragment's layout geometry to where it is
     /// painted (index = fragment): its own [`Self::transforms`] entry, then
     /// its ancestors' outwards. `None` when nothing is transformed.
@@ -499,6 +521,45 @@ impl LayoutTree {
                 acc.as_ref().map_or(rect, |a| a[i].apply_rect(&rect))
             })
             .collect()
+    }
+
+    /// Fragment `i`'s border box moved by the scroll offsets around it, but
+    /// not transformed.
+    pub fn shifted_rect_in(&self, i: usize, geometry: &GeometryTables) -> Rect {
+        let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
+        shift_rect(
+            &self.fragments[i].rect,
+            shifts.as_ref().and_then(|s| s.get(i)),
+        )
+    }
+
+    /// Fragment `i`'s border box as painted.
+    pub fn painted_rect_in(&self, i: usize, geometry: &GeometryTables) -> Rect {
+        let rect = self.shifted_rect_in(i, geometry);
+        geometry
+            .transforms
+            .get_or_init(|| self.accumulated_transforms())
+            .as_ref()
+            .map_or(rect, |a| a[i].apply_rect(&rect))
+    }
+
+    /// Whether fragment `i` is fixed to the viewport.
+    pub fn viewport_fixed_in(&self, i: usize, geometry: &GeometryTables) -> bool {
+        geometry
+            .fixed
+            .get_or_init(|| self.viewport_fixed())
+            .as_ref()
+            .is_some_and(|v| v.get(i).copied().unwrap_or(false))
+    }
+
+    /// One past the last fragment of `i`'s subtree (fragments are in
+    /// pre-order).
+    pub fn subtree_end(&self, i: usize) -> usize {
+        let mut last = i;
+        while let Some(&c) = self.fragments[last].children.last() {
+            last = c.index();
+        }
+        last + 1
     }
 
     /// [`Self::visual_rects`] in the coordinates script sees (document px
@@ -747,6 +808,7 @@ impl LayoutTree {
         if f.node.is_none()
             || f.style.visibility != Visibility::Visible
             || f.style.pointer_events != PointerEvents::Auto
+            || f.style.inert
         {
             return None;
         }
@@ -1042,6 +1104,21 @@ impl LayoutTree {
         Some((scroll, client))
     }
 
+    /// `scrollWidth`/`scrollHeight` of `node` when it is no scroll
+    /// container: its padding box grown over what sticks out of it.
+    pub fn overflow_size(&self, node: NodeId, geometry: &GeometryTables) -> Option<Size> {
+        let i = self
+            .fragments
+            .iter()
+            .position(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::Box))?;
+        let areas = geometry.overflow.get_or_init(|| {
+            let fixed = geometry.fixed.get_or_init(|| self.viewport_fixed());
+            overflow_areas(&self.fragments, fixed.as_deref(), self.root)
+        });
+        let (area, padding) = (areas.get(i)?, self.fragments[i].padding_box());
+        Some(Size::new(area.max_x() - padding.x, area.max_y() - padding.y))
+    }
+
     /// The scroll range of inner scroll-container `node`: the largest
     /// `(scrollLeft, scrollTop)`.
     pub fn scroll_range(&self, node: NodeId) -> Option<Point> {
@@ -1273,13 +1350,20 @@ impl LayoutTree {
                 let pf = &self.fragments[p as usize];
                 if !matches!(pf.kind, FragmentKind::Text(_)) {
                     cb = pf.padding_box();
+                    // Directly in a scroll container: all it scrolls over.
+                    if self.is_scroll_container(p as usize)
+                        && let Some(content) = pf.node.and_then(|n| self.scroll_overflow.get(&n))
+                    {
+                        cb.width = cb.width.max(content.max_x() - cb.x);
+                        cb.height = cb.height.max(content.max_y() - cb.y);
+                    }
                     break;
                 }
                 p = parent[p as usize];
             }
             // Scrollport in layout coordinates: the nearest scroll
-            // container's client box (plus its own offset), else the
-            // document viewport.
+            // container's client box inside its padding (plus its own
+            // offset), else the document viewport.
             let mut port = Rect::new(
                 0.0,
                 0.0,
@@ -1291,7 +1375,13 @@ impl LayoutTree {
             while q != u32::MAX {
                 if self.is_scroll_container(q as usize) {
                     if let Some(r) = self.scroll_client_rect(q as usize) {
-                        port = r;
+                        let pad = &self.fragments[q as usize].padding;
+                        port = Rect::new(
+                            r.x + pad.left,
+                            r.y + pad.top,
+                            r.width - pad.left - pad.right,
+                            r.height - pad.top - pad.bottom,
+                        );
                         if let Some(node) = self.fragments[q as usize].node {
                             port_offset = self.scroll.offset(node);
                         }
@@ -1746,6 +1836,126 @@ fn polygon_contains(points: &[Point], p: Point) -> bool {
     inside
 }
 
+/// The **scrollable overflow area** of every fragment (CSS Overflow 3 §2.2),
+/// in absolute document px: its padding box grown over the boxes that belong
+/// to it, as transformed and clipped on the way up. Inside a scroll
+/// container the in-flow content also keeps the end padding. The root's is
+/// the document's; viewport-fixed subtrees add nothing to the boxes around
+/// them. `fixed`: [`LayoutTree::viewport_fixed`].
+pub fn overflow_areas(
+    frags: &[Fragment],
+    fixed: Option<&[bool]>,
+    root: Option<FragmentId>,
+) -> Vec<Rect> {
+    let n = frags.len();
+    let mut parent = vec![usize::MAX; n];
+    for (i, f) in frags.iter().enumerate() {
+        for c in f.children.iter().filter(|c| c.index() > i && c.index() < n) {
+            parent[c.index()] = i;
+        }
+    }
+    let root = root.map(FragmentId::index);
+    // The body's overflow is the viewport's unless the root has its own.
+    let propagates = root
+        .and_then(|r| frags.get(r))
+        .is_some_and(|f| f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible);
+    let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
+    let transform_of = |f: &Fragment| {
+        let inline = matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
+        if inline || matches!(f.kind, FragmentKind::Text(_)) {
+            return None;
+        }
+        match (&f.style.transform_matrix, f.style.transform) {
+            (Some(ops), _) => Some(transform_affine(ops, f.style.transform_origin, &f.rect)),
+            (None, Some(t)) => Some(Affine::of_axis(&t.resolve(f.style.transform_origin, &f.rect))),
+            (None, None) => None,
+        }
+    };
+    let grow = |slot: &mut Option<Rect>, r: Rect| {
+        *slot = Some(slot.map_or(r, |s| s.union(&r)));
+    };
+    // What belongs to each fragment, and which of it is its in-flow content;
+    // in pre-order children come later, so a reverse walk sees them first.
+    let mut below: Vec<Option<Rect>> = vec![None; n];
+    let mut inflow: Vec<Option<Rect>> = vec![None; n];
+    let mut areas = vec![Rect::ZERO; n];
+    for (i, f) in frags.iter().enumerate().rev() {
+        let s = &f.style;
+        let is_box = matches!(f.kind, FragmentKind::Box);
+        let viewport = Some(i) == root || (propagates && root == Some(parent[i]));
+        let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
+        let paint = s.contain.0 & (Contain::PAINT | Contain::STRICT | Contain::CONTENT) != 0;
+        let all = container || (is_box && paint) || matches!(f.kind, FragmentKind::Control(..));
+        let clip_x = all || (is_box && !viewport && s.overflow_x == Overflow::Clip);
+        let clip_y = all || (is_box && !viewport && s.overflow_y == Overflow::Clip);
+
+        let mut area = if is_box { f.padding_box() } else { f.rect };
+        if let Some(inner) = below[i] {
+            area = area.union(&inner);
+        }
+        if container && let Some(inner) = inflow[i] {
+            area = area.union(&Rect::new(
+                inner.x,
+                inner.y,
+                inner.width + f.padding.right,
+                inner.height + f.padding.bottom,
+            ));
+        }
+        areas[i] = area;
+
+        let margin_box = f.rect.inflate(&f.margin);
+        let mut out = margin_box;
+        if !clip_x {
+            let x = out.x.min(area.x);
+            out.width = out.max_x().max(area.max_x()) - x;
+            out.x = x;
+        }
+        if !clip_y {
+            let y = out.y.min(area.y);
+            out.height = out.max_y().max(area.max_y()) - y;
+            out.y = y;
+        }
+        let transform = transform_of(f);
+        if let Some(m) = &transform {
+            out = m.apply_bounds(&out);
+        }
+        let Some(direct) = Some(parent[i]).filter(|&p| p != usize::MAX) else {
+            continue;
+        };
+        let out_of_flow =
+            !matches!(f.kind, FragmentKind::Text(_)) && matches!(s.position, Position::Absolute | Position::Fixed);
+        // An absolutely positioned box's overflow belongs to its containing
+        // block: scroll containers between it and that block do not get it
+        // (Wikipedia's suggestion footer, positioned against the menu, made
+        // the list inside scroll).
+        let mut to = direct;
+        if out_of_flow && s.position == Position::Absolute {
+            loop {
+                let a = &frags[to].style;
+                if a.position != Position::Static
+                    || a.transform.is_some()
+                    || a.transform_matrix.is_some()
+                    || parent[to] == usize::MAX
+                {
+                    break;
+                }
+                to = parent[to];
+            }
+        }
+        // Inside a viewport-fixed box (a dialog, a popup menu) everything
+        // counts as usual.
+        if is_fixed(i) && !is_fixed(to) {
+            continue;
+        }
+        grow(&mut below[to], out);
+        if !out_of_flow && s.float == Float::None && transform.is_none() {
+            grow(&mut inflow[to], margin_box);
+        }
+    }
+    areas
+}
+
 /// Per-fragment geometry derived from a [`LayoutTree`] and its scroll state
 /// ([`LayoutTree::accumulated_transforms`], [`LayoutTree::scroll_shifts`],
 /// [`LayoutTree::viewport_fixed`]), each computed on first use. Valid until
@@ -1757,6 +1967,7 @@ pub struct GeometryTables {
     transforms: std::cell::OnceCell<Option<Vec<AxisTransform>>>,
     shifts: std::cell::OnceCell<Option<Vec<Point>>>,
     fixed: std::cell::OnceCell<Option<Vec<bool>>>,
+    overflow: std::cell::OnceCell<Vec<Rect>>,
 }
 
 /// `rect` moved by a paint translation ([`LayoutTree::scroll_shifts`]).
@@ -1823,8 +2034,8 @@ pub trait LayoutEngine: Send + Sync {
     /// Recompute [`LayoutTree::scroll_overflow`] after an incremental
     /// relayout patched fragments in place (the page calls this between
     /// patching and clamping scroll offsets). The default leaves it as is.
-    fn refresh_scroll_overflow(&self, tree: &mut LayoutTree) {
-        let _ = tree;
+    fn refresh_scroll_overflow(&self, tree: &mut LayoutTree, viewport: Size) {
+        let _ = (tree, viewport);
     }
 
     /// Incremental relayout after changes confined to the descendants of

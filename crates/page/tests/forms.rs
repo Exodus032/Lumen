@@ -533,12 +533,13 @@ fn typing_relayouts_only_the_edited_field() {
 }
 
 #[test]
-fn layout_affecting_changes_fall_back_to_full_layout() {
+fn layout_affecting_changes_relayout_the_parent() {
     let doc = page(|b| {
         b.open("input", &[("id", "t"), ("placeholder", "Search")])
             .close()
     });
     let t = id(&doc, "t");
+    let parent = doc.node(t).parent().unwrap();
     let h = plain(doc);
     h.layout
         .incremental
@@ -550,14 +551,17 @@ fn layout_affecting_changes_fall_back_to_full_layout() {
     *h.style.state_damage.lock().unwrap() = lumen_common::style::StyleDamage::Relayout;
     let (full, partial) = (layouts(&h), partials(&h).len());
     type_text(&h, "a");
-    let call = settle(&h);
-    assert_eq!(layouts(&h), full + 1);
-    assert_eq!(partials(&h).len(), partial);
-    assert_eq!(value_of(&call, t).as_deref(), Some("a"));
+    settle(&h);
+    assert_eq!(layouts(&h), full);
+    assert_eq!(
+        h.layout.subtrees.lock().unwrap().last(),
+        Some(&vec![parent])
+    );
+    let partial = partial.max(partials(&h).len());
     // More typing changes no flag: incremental again.
     type_text(&h, "b");
     settle(&h);
-    assert_eq!(layouts(&h), full + 1);
+    assert_eq!(layouts(&h), full);
     assert_eq!(partials(&h).len(), partial + 1);
     // Layout refuses the patch: a full layout instead.
     h.layout
@@ -565,7 +569,7 @@ fn layout_affecting_changes_fall_back_to_full_layout() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     type_text(&h, "c");
     let call = settle(&h);
-    assert_eq!(layouts(&h), full + 2);
+    assert_eq!(layouts(&h), full + 1);
     assert_eq!(value_of(&call, t).as_deref(), Some("abc"));
     h.shutdown();
 }
@@ -825,6 +829,7 @@ fn get_submission_replaces_the_query() {
             url: url_of("https://example.com/search?q=a+b&x=%C3%A9"),
             disposition: Disposition::CurrentTab,
             post: None,
+            initiator: lumen_common::net::Initiator::of(&url_of(HOME)),
         }
     );
     h.shutdown();
@@ -883,6 +888,7 @@ fn navigate_with_post_fetches_a_post() {
             body: b"q=1".to_vec(),
             referrer: Some(url_of("https://example.com/form")),
         })),
+        initiator: lumen_common::net::Initiator::of(&url_of("https://example.com/form")),
     });
     h.until_loaded();
     let request = fetcher.request_log().into_iter().next().unwrap();
@@ -894,11 +900,8 @@ fn navigate_with_post_fetches_a_post() {
         "Content-Type".into(),
         "application/x-www-form-urlencoded".into()
     )));
-    assert!(
-        request
-            .headers
-            .contains(&("Origin".into(), "https://example.com".into()))
-    );
+    let walk = lumen_common::fetch::Walk::new(&request).unwrap();
+    assert_eq!(walk.origin_header().as_deref(), Some("https://example.com"));
     h.shutdown();
 }
 
@@ -948,6 +951,7 @@ fn submitter_overrides_action_method_and_target() {
         url,
         disposition,
         post: Some(post),
+        ..
     }) = events.last()
     else {
         panic!("POST OpenUrl")
@@ -1260,6 +1264,7 @@ fn os_file_drops_reach_file_inputs_and_drop_zones() {
             url: lumen_common::Url::from_file_path(&a.path).unwrap(),
             disposition: Disposition::CurrentTab,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         })
     );
     h.shutdown();

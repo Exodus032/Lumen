@@ -98,6 +98,7 @@ fn navigate(tx: &Sender<EngineCommand>, fragment: &str) {
         url: Url::parse(&format!("data:text/html,{encoded}{fragment}")).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
 }

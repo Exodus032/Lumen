@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use lumen_common::net::LUMEN_USER_AGENT;
-use lumen_common::net::{CacheMode, Destination, Fetcher, Method, Request};
+use lumen_common::net::{CacheMode, Client, Destination, Fetcher, Method, Request};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::{Error, Url};
 use lumen_net::{ACCEPT_LANGUAGE, BODY_LIMIT, NetFetcher};
@@ -146,7 +146,7 @@ fn reply(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
 }
 
 fn get(url: Url) -> Request {
-    Request::get(url, Destination::Document)
+    Request::from_browser(url, Destination::Document)
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -646,7 +646,7 @@ fn imported_cookies_are_sent_and_persisted() {
     let _ = std::fs::remove_file(&path);
 
     let fetcher = NetFetcher::with_cookie_file(path.clone());
-    let host = server.base.trim_start_matches("http://").to_owned();
+    let host = "127.0.0.1".to_owned();
     let expires = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -662,6 +662,7 @@ fn imported_cookies_are_sent_and_persisted() {
             expires: Some(expires),
             secure: false,
             http_only: true,
+            same_site: lumen_common::net::SameSite::Unspecified,
         },
         // Session cookie: sent, but not written to disk.
         CookieIn {
@@ -673,6 +674,7 @@ fn imported_cookies_are_sent_and_persisted() {
             expires: None,
             secure: false,
             http_only: false,
+            same_site: lumen_common::net::SameSite::Unspecified,
         },
     ]);
     assert_eq!(n, 2);
@@ -735,7 +737,10 @@ fn web_cookies_with_an_expiry_survive_a_restart() {
     let fetcher = NetFetcher::with_cookie_file(path.clone());
     fetcher.fetch(&get(server.url("/set"))).unwrap();
     fetcher.fetch(&get(server.url("/session"))).unwrap();
-    fetcher.set_document_cookie(&server.url("/"), "pref=dark; Path=/; Max-Age=3600");
+    fetcher.set_document_cookie(
+        &Client::top(server.url("/")),
+        "pref=dark; Path=/; Max-Age=3600",
+    );
     fetcher.save_cookies();
 
     let saved = std::fs::read_to_string(&path).unwrap();
@@ -770,29 +775,6 @@ fn web_cookies_with_an_expiry_survive_a_restart() {
 }
 
 #[test]
-fn imported_domain_cookie_is_intercepted_by_a_sibling_host() {
-    use lumen_net::CookieIn;
-    // localhost reaches 127.0.0.1, so a Domain=localhost cookie must travel.
-    let server = Server::start(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
-    let fetcher = NetFetcher::new();
-    let n = fetcher.import_cookies(&[CookieIn {
-        domain: "localhost".into(),
-        domain_suffixed: true,
-        path: "/".into(),
-        name: "shared".into(),
-        value: "v".into(),
-        expires: None,
-        secure: false,
-        http_only: false,
-    }]);
-    assert_eq!(n, 1);
-    let url = server.url("/").as_str().replace("127.0.0.1", "localhost");
-    let req = Request::get(Url::parse(&url).unwrap(), Destination::Document);
-    fetcher.fetch(&req).unwrap();
-    assert_eq!(server.last("/").header("cookie"), Some("shared=v"));
-}
-
-#[test]
 fn expired_imported_cookie_is_not_persisted() {
     use lumen_net::CookieIn;
     let dir = std::env::temp_dir().join(format!("lumen-cookies-exp-{}", std::process::id()));
@@ -808,6 +790,7 @@ fn expired_imported_cookie_is_not_persisted() {
         expires: Some(1),
         secure: true,
         http_only: false,
+        same_site: lumen_common::net::SameSite::Unspecified,
     }]);
     fetcher.save_cookies();
     // Expiry passed: the jar drops it, and so does the file.
@@ -834,6 +817,7 @@ fn document_cookie_hides_httponly_and_respects_scope() {
             expires: Some(now + 600),
             secure: false,
             http_only: false,
+            same_site: lumen_common::net::SameSite::Unspecified,
         },
         CookieIn {
             domain: "example.test".into(),
@@ -844,6 +828,7 @@ fn document_cookie_hides_httponly_and_respects_scope() {
             expires: Some(now + 600),
             secure: false,
             http_only: true,
+            same_site: lumen_common::net::SameSite::Unspecified,
         },
         CookieIn {
             domain: "example.test".into(),
@@ -854,6 +839,7 @@ fn document_cookie_hides_httponly_and_respects_scope() {
             expires: Some(1),
             secure: false,
             http_only: false,
+            same_site: lumen_common::net::SameSite::Unspecified,
         },
         CookieIn {
             domain: "example.test".into(),
@@ -864,20 +850,21 @@ fn document_cookie_hides_httponly_and_respects_scope() {
             expires: None,
             secure: true,
             http_only: false,
+            same_site: lumen_common::net::SameSite::Unspecified,
         },
     ]);
 
     let url = |s: &str| Url::parse(s).unwrap();
     assert_eq!(
-        fetcher.document_cookies(&url("http://example.test/app/page")),
+        fetcher.document_cookies(&Client::top(url("http://example.test/app/page"))),
         "scoped=1"
     );
     assert_eq!(
-        fetcher.document_cookies(&url("https://example.test/app")),
+        fetcher.document_cookies(&Client::top(url("https://example.test/app"))),
         "scoped=1; tls=4"
     );
     assert_eq!(
-        fetcher.document_cookies(&url("http://example.test/other")),
+        fetcher.document_cookies(&Client::top(url("http://example.test/other"))),
         ""
     );
 }
@@ -887,15 +874,21 @@ fn script_written_cookie_reaches_the_jar() {
     let fetcher = NetFetcher::new();
     let url = Url::parse("https://example.test/deep/page").unwrap();
     // No Path attribute: the document's directory becomes the default path.
-    fetcher.set_document_cookie(&url, "theme=dark");
-    assert_eq!(fetcher.document_cookies(&url), "theme=dark");
+    fetcher.set_document_cookie(&Client::top(url.clone()), "theme=dark");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(url.clone())),
+        "theme=dark"
+    );
     let other = Url::parse("https://example.test/elsewhere").unwrap();
-    assert_eq!(fetcher.document_cookies(&other), "");
+    assert_eq!(fetcher.document_cookies(&Client::top(other.clone())), "");
     // A set with the same name replaces in place, and Max-Age makes it expire.
-    fetcher.set_document_cookie(&url, "theme=light");
-    assert_eq!(fetcher.document_cookies(&url), "theme=light");
-    fetcher.set_document_cookie(&url, "theme=gone; Max-Age=0");
-    assert_eq!(fetcher.document_cookies(&url), "");
+    fetcher.set_document_cookie(&Client::top(url.clone()), "theme=light");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(url.clone())),
+        "theme=light"
+    );
+    fetcher.set_document_cookie(&Client::top(url.clone()), "theme=gone; Max-Age=0");
+    assert_eq!(fetcher.document_cookies(&Client::top(url.clone())), "");
 }
 
 #[test]
@@ -913,14 +906,20 @@ fn server_cookies_reach_document_cookie_unless_httponly() {
     let fetcher = NetFetcher::new();
     fetcher.fetch(&get(server.url("/login"))).unwrap();
     let page = server.url("/page");
-    assert_eq!(fetcher.document_cookies(&page), "visible=1");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(page.clone())),
+        "visible=1"
+    );
 
     // Script cannot overwrite (or create) an HttpOnly cookie.
-    fetcher.set_document_cookie(&page, "secret=forged; Path=/");
-    fetcher.set_document_cookie(&page, "other=3; Path=/; HttpOnly");
+    fetcher.set_document_cookie(&Client::top(page.clone()), "secret=forged; Path=/");
+    fetcher.set_document_cookie(&Client::top(page.clone()), "other=3; Path=/; HttpOnly");
     // A script cookie is sent on the next request.
-    fetcher.set_document_cookie(&page, "script=4; Path=/");
-    assert_eq!(fetcher.document_cookies(&page), "script=4; visible=1");
+    fetcher.set_document_cookie(&Client::top(page.clone()), "script=4; Path=/");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(page.clone())),
+        "visible=1; script=4"
+    );
     fetcher.fetch(&get(server.url("/next"))).unwrap();
     let sent = server.last("/next").header("cookie").unwrap().to_owned();
     let mut pairs: Vec<&str> = sent.split("; ").collect();
@@ -943,7 +942,7 @@ fn credentials_omit_sends_and_stores_no_cookies() {
         _ => reply(200, &[("Content-Type", "text/plain")], b"ok"),
     });
     let fetcher = NetFetcher::new();
-    fetcher.set_document_cookie(&server.url("/"), "ambient=1; Path=/");
+    fetcher.set_document_cookie(&Client::top(server.url("/")), "ambient=1; Path=/");
     let omit = |path: &str| Request {
         credentials: Credentials::Omit,
         ..get(server.url(path))
@@ -954,7 +953,10 @@ fn credentials_omit_sends_and_stores_no_cookies() {
     fetcher.fetch(&omit("/set")).unwrap();
     fetcher.fetch(&omit("/omit")).unwrap();
     assert_eq!(server.last("/omit").header("cookie"), None);
-    assert_eq!(fetcher.document_cookies(&server.url("/")), "ambient=1");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(server.url("/"))),
+        "ambient=1"
+    );
 
     // The same requests with credentials carry the jar.
     fetcher.fetch(&get(server.url("/with"))).unwrap();
@@ -1047,7 +1049,10 @@ fn redirect_hop_cookies_keep_their_attributes() {
     assert_eq!(home.method, "GET");
     assert_eq!(home.header("content-type"), None);
     assert!(home.header("cookie").is_some_and(|c| c.contains("sid=1")));
-    assert_eq!(fetcher.document_cookies(&server.url("/")), "ui=2");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(server.url("/"))),
+        "ui=2"
+    );
 }
 
 #[test]
@@ -1178,7 +1183,7 @@ fn cookie_server() -> Server {
         "/set" => reply(
             200,
             &[
-                ("Set-Cookie", "first=1; Path=/"),
+                ("Set-Cookie", "first=1; Path=/; SameSite=None; Secure"),
                 ("Content-Type", "text/plain"),
             ],
             b"ok",
@@ -1186,7 +1191,7 @@ fn cookie_server() -> Server {
         "/set-tracker" => reply(
             200,
             &[
-                ("Set-Cookie", "tracker=1; Path=/"),
+                ("Set-Cookie", "tracker=1; Path=/; SameSite=None; Secure"),
                 ("Content-Type", "text/plain"),
             ],
             b"ok",
@@ -1207,9 +1212,9 @@ fn third_party_cookies_are_blocked_per_request() {
         block_third_party_cookies: true,
         ..Default::default()
     });
-    let with_top = |path: &str, top: &str| Request {
-        top_level: Some(Url::parse(top).unwrap()),
-        ..Request::get(server.url(path), Destination::Image)
+    let with_top = |path: &str, top: &str| {
+        let page = Client::top(Url::parse(top).unwrap());
+        Request::from_client(server.url(path), Destination::Image, &page)
     };
     // Same site (127.0.0.1, any port): cookies are stored and sent.
     let first_party = server.url("/page").to_string();
@@ -1229,7 +1234,10 @@ fn third_party_cookies_are_blocked_per_request() {
     assert_eq!(server.last("/check").header("cookie"), None);
     fetcher.fetch(&with_top("/set-tracker", third)).unwrap();
     assert_eq!(server.last("/set-tracker").header("cookie"), None);
-    assert_eq!(fetcher.document_cookies(&server.url("/")), "first=1");
+    assert_eq!(
+        fetcher.document_cookies(&Client::top(server.url("/"))),
+        "first=1"
+    );
     // About pages have no site: their network requests are third-party.
     fetcher.fetch(&with_top("/check", "about:blank")).unwrap();
     assert_eq!(server.last("/check").header("cookie"), None);
@@ -1237,7 +1245,10 @@ fn third_party_cookies_are_blocked_per_request() {
     // A first-party request redirected to another site loses its cookies
     // on that hop (localhost and 127.0.0.1 are different sites).
     let localhost = server.url("/").as_str().replace("127.0.0.1", "localhost");
-    fetcher.set_document_cookie(&Url::parse(&localhost).unwrap(), "local=1; Path=/");
+    fetcher.set_document_cookie(
+        &Client::top(Url::parse(&localhost).unwrap()),
+        "local=1; Path=/",
+    );
     let hop = Request {
         url: Url::parse(&format!("{localhost}hop")).unwrap(),
         headers: vec![("X-Next".into(), server.url("/after-hop").to_string())],
@@ -1253,7 +1264,7 @@ fn third_party_cookies_are_blocked_per_request() {
     assert_eq!(server.last("/check").header("cookie"), Some("first=1"));
     fetcher.fetch(&with_top("/set-tracker", third)).unwrap();
     let mut stored: Vec<String> = fetcher
-        .document_cookies(&server.url("/"))
+        .document_cookies(&Client::top(server.url("/")))
         .split("; ")
         .map(str::to_owned)
         .collect();
@@ -1365,7 +1376,7 @@ fn clear_cache_and_cookies() {
 
     // Cookies: server-set, script-set and imported (persisted) ones.
     fetcher.fetch(&get(server.url("/set"))).unwrap();
-    fetcher.set_document_cookie(&server.url("/"), "script=1; Path=/");
+    fetcher.set_document_cookie(&Client::top(server.url("/")), "script=1; Path=/");
     let imported = fetcher.import_cookies(&[CookieIn {
         domain: "127.0.0.1".into(),
         domain_suffixed: false,
@@ -1381,6 +1392,7 @@ fn clear_cache_and_cookies() {
         ),
         secure: false,
         http_only: false,
+        same_site: lumen_common::net::SameSite::Unspecified,
     }]);
     assert_eq!(imported, 1);
     fetcher.save_cookies();
@@ -1396,13 +1408,79 @@ fn clear_cache_and_cookies() {
     assert_eq!(pairs, ["kept=v", "live=1", "script=1"], "{sent}");
 
     fetcher.clear_cookies();
-    assert_eq!(fetcher.document_cookies(&server.url("/")), "");
+    assert_eq!(fetcher.document_cookies(&Client::top(server.url("/"))), "");
     // (A path not cached yet: the responses here are cacheable.)
     fetcher.fetch(&get(server.url("/after-clear"))).unwrap();
     assert_eq!(server.last("/after-clear").header("cookie"), None);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     // Nothing comes back from the file either.
     let reopened = NetFetcher::with_cookie_file(path.clone());
-    assert_eq!(reopened.document_cookies(&server.url("/")), "");
+    assert_eq!(reopened.document_cookies(&Client::top(server.url("/"))), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A page's cookie cannot become other cookies when the file it is saved in
+/// is read again, and such a file does not install any.
+#[test]
+fn cookies_do_not_forge_lines_of_the_cookie_file() {
+    let dir = std::env::temp_dir().join(format!("lumen-cookie-lines-{}", std::process::id()));
+    let path = dir.join("cookies.tsv");
+    let _ = std::fs::remove_dir_all(&dir);
+    let evil = Client::top(Url::parse("https://evil.test/").unwrap());
+    let bank = Client::top(Url::parse("https://bank.test/").unwrap());
+    let line = "bank.test\t/\tsession\tEVIL\t4102444800\t1\t0\tnone";
+    {
+        let fetcher = NetFetcher::with_cookie_file(path.clone());
+        for set in [
+            format!("a=x\n{line}; Max-Age=99999"),
+            format!("a=x\r{line}; Max-Age=99999"),
+            format!("a\n{line}\n=x; Max-Age=99999"),
+            format!("a=x; Path=/\n{line}; Max-Age=99999"),
+            format!("a=x; Max-Age=99999; Other=\n{line}"),
+            "a=x\ty; Max-Age=99999".to_owned(),
+        ] {
+            fetcher.set_document_cookie(&evil, &set);
+            assert_eq!(fetcher.document_cookies(&evil), "", "{set:?}");
+        }
+        fetcher.set_document_cookie(&evil, "\tb\t=\t1\t; Max-Age=99999");
+        let mut imported = lumen_net::CookieIn {
+            domain: "evil.test".to_owned(),
+            domain_suffixed: false,
+            path: "/".to_owned(),
+            name: "c".to_owned(),
+            value: format!("x\n{line}"),
+            expires: Some(4_102_444_800),
+            secure: false,
+            http_only: false,
+            same_site: Default::default(),
+        };
+        assert_eq!(fetcher.import_cookies(&[imported.clone()]), 0);
+        imported.value = "2".to_owned();
+        for domain in ["", "evil.test/x", "EVIL.test", "a b.test", "evil.test\t"] {
+            let cookie = lumen_net::CookieIn {
+                domain: domain.to_owned(),
+                ..imported.clone()
+            };
+            assert_eq!(fetcher.import_cookies(&[cookie]), 0, "{domain:?}");
+        }
+        assert_eq!(fetcher.import_cookies(&[imported]), 1);
+        fetcher.save_cookies();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    // Lines that no version wrote: extra or missing columns, bad flags.
+    std::fs::write(
+        &path,
+        format!(
+            "{text}{line}\textra\nbank.test\t/\ts1\tx\t4102444800\n\
+             bank.test\t/\ts2\tx\tnever\t0\t0\t\nbank.test\t/\ts3\tx\t4102444800\tyes\t0\t\n\
+             bank.test\tq\ts4\tx\t4102444800\t0\t0\t\n.test\t/\ts5\tx\t4102444800\t0\t0\t\n\
+             bank.test\t/\told\t1\t4102444800\t0\t0\n"
+        ),
+    )
+    .unwrap();
+    let again = NetFetcher::with_cookie_file(path);
+    assert_eq!(again.document_cookies(&evil), "b=1; c=2");
+    assert_eq!(again.document_cookies(&bank), "old=1");
     let _ = std::fs::remove_dir_all(&dir);
 }

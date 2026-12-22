@@ -153,6 +153,12 @@ impl ScriptParser {
                                 }
                             }
                             self.merge(doc, parsed, child, id, path, created);
+                            if let Some(content) = parsed.existing_template_content(child) {
+                                let live = doc.template_content(id);
+                                path.push(CONTENT);
+                                self.merge(doc, parsed, content, live, path, created);
+                                path.pop();
+                            }
                         }
                         _ => {}
                     }
@@ -166,7 +172,8 @@ impl ScriptParser {
                     let by_src: HashMap<NodeId, NodeId> = map.iter().copied().collect();
                     self.record(parsed, child, path, &by_src);
                     doc.append_child(live, root);
-                    created.extend(map.iter().map(|&(_, new)| new));
+                    // (Scripts and sheets in template contents are inert.)
+                    created.extend(map.iter().map(|&(_, new)| new).filter(|&n| doc.is_connected(n)));
                 }
             }
             path.pop();
@@ -184,14 +191,21 @@ impl ScriptParser {
         if let Some(&live) = by_src.get(&src) {
             self.nodes.insert(path.clone(), live);
         }
-        let children: Vec<NodeId> = parsed.children(src).collect();
-        for (i, child) in children.into_iter().enumerate() {
+        for (i, child) in parsed.children(src).enumerate() {
             path.push(i as u32);
             self.record(parsed, child, path, by_src);
             path.pop();
         }
+        if let Some(content) = parsed.existing_template_content(src) {
+            path.push(CONTENT);
+            self.record(parsed, content, path, by_src);
+            path.pop();
+        }
     }
 }
+
+/// The path step into a template's content (no child has this index).
+const CONTENT: u32 = u32::MAX;
 
 /// Whether live node `id` can stand for parsed node `src` (the slot may have
 /// been recycled after script removed the node).

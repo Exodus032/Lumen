@@ -335,6 +335,7 @@ fn main() {
             url: Url::parse(u).unwrap(),
             kind: LoadKind::Normal,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         })
         .unwrap();
         tx

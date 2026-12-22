@@ -6,8 +6,8 @@
 //! entries larger than [`MAX_ENTRY`] (a quarter of the budget) are never
 //! stored so one big image cannot flush every other entry. Eviction is LRU.
 //!
-//! Only `200` responses to `GET` are stored, keyed by their final URL without
-//! fragment. Freshness follows RFC 9111 for a private cache: `no-store` and
+//! Only `200` responses to `GET` are stored, keyed by `NetFetcher::cache_key`
+//! of their final URL. Freshness follows RFC 9111 for a private cache: `no-store` and
 //! `no-cache` (also `Pragma: no-cache`) prevent storage (we never revalidate),
 //! `Vary: *` prevents storage, `max-age` wins over `Expires`, and responses with
 //! only `Last-Modified` get the usual 10 % heuristic (capped at one day).
@@ -16,7 +16,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lumen_common::Url;
 use lumen_common::net::Response;
 
 /// Total byte budget of the cache.
@@ -56,11 +55,6 @@ impl std::fmt::Debug for MemoryCache {
     }
 }
 
-/// Cache key: the URL without its fragment.
-pub(crate) fn cache_key(url: &Url) -> &str {
-    crate::without_fragment(url)
-}
-
 impl MemoryCache {
     /// Bytes currently charged against [`CACHE_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
@@ -97,8 +91,13 @@ impl MemoryCache {
 
     /// Store `response` if it is cacheable and fits; otherwise make sure no
     /// older copy for the same URL survives.
-    pub(crate) fn store(&mut self, response: &Response, now: Instant, now_wall: SystemTime) {
-        let key = cache_key(&response.url).to_owned();
+    pub(crate) fn store(
+        &mut self,
+        key: String,
+        response: &Response,
+        now: Instant,
+        now_wall: SystemTime,
+    ) {
         self.remove(&key);
         if response.status != 200 {
             return;
@@ -271,6 +270,13 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumen_common::Url;
+    use lumen_common::net::Tainting;
+
+    /// Store `response` under its URL.
+    fn store(cache: &mut MemoryCache, response: &Response, now: Instant, wall: SystemTime) {
+        cache.store(response.url.as_str().to_owned(), response, now, wall);
+    }
 
     fn resp(url: &str, headers: &[(&str, &str)], body: usize) -> Response {
         Response {
@@ -281,6 +287,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             body: vec![b'x'; body],
+            tainting: Tainting::Basic,
         }
     }
 
@@ -356,12 +363,17 @@ mod tests {
         let cc = [("Cache-Control", "max-age=600")];
         let chunk = MAX_ENTRY - 4096;
         for i in 0..4 {
-            cache.store(&resp(&format!("http://a/{i}"), &cc, chunk), now, wall);
+            store(
+                &mut cache,
+                &resp(&format!("http://a/{i}"), &cc, chunk),
+                now,
+                wall,
+            );
         }
         assert_eq!(cache.len(), 4);
         // Touch /0 so /1 becomes least recently used.
         assert!(cache.get("http://a/0", now).is_some());
-        cache.store(&resp("http://a/4", &cc, chunk), now, wall);
+        store(&mut cache, &resp("http://a/4", &cc, chunk), now, wall);
         assert!(cache.bytes() <= CACHE_BUDGET);
         assert!(cache.get("http://a/1", now).is_none());
         assert!(cache.get("http://a/0", now).is_some());
@@ -369,7 +381,12 @@ mod tests {
 
         // Too large for a single entry: not stored, and evicts nothing.
         let before = cache.len();
-        cache.store(&resp("http://a/big", &cc, MAX_ENTRY + 1), now, wall);
+        store(
+            &mut cache,
+            &resp("http://a/big", &cc, MAX_ENTRY + 1),
+            now,
+            wall,
+        );
         assert_eq!(cache.len(), before);
         assert!(cache.get("http://a/big", now).is_none());
     }
@@ -378,7 +395,8 @@ mod tests {
     fn stale_entries_expire() {
         let mut cache = MemoryCache::default();
         let now = Instant::now();
-        cache.store(
+        store(
+            &mut cache,
             &resp("http://a/x", &[("Cache-Control", "max-age=5")], 10),
             now,
             SystemTime::now(),
@@ -402,12 +420,14 @@ mod tests {
         let mut cache = MemoryCache::default();
         let now = Instant::now();
         let wall = SystemTime::now();
-        cache.store(
+        store(
+            &mut cache,
             &resp("http://a/x", &[("Cache-Control", "max-age=60")], 10),
             now,
             wall,
         );
-        cache.store(
+        store(
+            &mut cache,
             &resp("http://a/x", &[("Cache-Control", "no-store")], 10),
             now,
             wall,
@@ -415,7 +435,7 @@ mod tests {
         assert!(cache.get("http://a/x", now).is_none());
         let mut r = resp("http://a/y", &[("Cache-Control", "max-age=60")], 10);
         r.status = 404;
-        cache.store(&r, now, wall);
+        store(&mut cache, &r, now, wall);
         assert!(cache.get("http://a/y", now).is_none());
     }
 }

@@ -93,8 +93,10 @@ pub(crate) fn sheet_decls(
     for scope in scopes {
         for id in doc.descendants(scope) {
             let Some(el) = doc.element(id) else { continue };
-            let is_style = el.is("style");
-            if !(is_style || el.is("link")) || in_template(doc, id) {
+            // (An SVG `<style>` styles the whole document too.)
+            let is_style = el.is("style")
+                || (el.namespace == lumen_common::dom::Namespace::Svg && el.name == "style");
+            if !(is_style || el.is("link")) {
                 continue;
             }
             // A `<link media="print">` still loads and fires `load` (Chrome):
@@ -266,11 +268,6 @@ pub(crate) fn preload_link(doc: &Document, el: &ElementData) -> bool {
     }) && el
         .attr("href")
         .is_some_and(|h| doc.resolve_url(h).is_some())
-}
-
-pub(crate) fn in_template(doc: &Document, id: NodeId) -> bool {
-    doc.ancestors(id)
-        .any(|a| doc.element(a).is_some_and(|el| el.is("template")))
 }
 
 /// True when a media query list can only match media other than the screen

@@ -18,6 +18,7 @@ use lumen_common::dom::{Document, NodeId};
 use lumen_common::forms::{InputType, SelectedFile};
 use lumen_common::geom::Point;
 use lumen_common::msg::{Disposition, EngineEvent, FileDragPhase, Modifiers, MouseButton};
+use lumen_common::net::Initiator;
 use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
 
 use crate::engine::Engine;
@@ -243,6 +244,8 @@ impl Engine {
                 url,
                 disposition: Disposition::CurrentTab,
                 post: None,
+                // The user dropped it on the page.
+                initiator: Initiator::Browser,
             });
         }
     }

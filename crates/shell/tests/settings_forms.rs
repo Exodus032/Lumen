@@ -20,7 +20,8 @@ fn pages() -> Pages {
 }
 
 fn settings_html(pages: &Pages) -> String {
-    let request = NetRequest::get(Url::parse("about:settings").unwrap(), Destination::Document);
+    let request =
+        NetRequest::from_browser(Url::parse("about:settings").unwrap(), Destination::Document);
     String::from_utf8(pages.fetch(&request).unwrap().body).unwrap()
 }
 
@@ -291,7 +292,7 @@ fn page_has_no_script_and_escapes_user_strings() {
             ..TabMemory::default()
         }),
     }]);
-    let request = NetRequest::get(notice, Destination::Document);
+    let request = NetRequest::from_browser(notice, Destination::Document);
     let html = String::from_utf8(pages.fetch(&request).unwrap().body)
         .unwrap()
         .to_ascii_lowercase();

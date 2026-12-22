@@ -3,21 +3,21 @@
 
 use lumen_common::geom::Rect;
 use lumen_common::style::{
-    BorderStyle, BoxShadow, ClipPath, Color, ColorOrigin, ColorSlot, ColorSpace, ComputedStyle,
-    Content, ContentDistribution, ContentItem, CornerRadius, CounterChange, Direction, Display,
+    BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, ClipPath, Color,
+    ColorOrigin, ColorSlot, ColorSpace, ComputedStyle, Content, ContentDistribution, ContentItem,
+    CornerRadius, CounterChange, DecorationThickness, Direction, Display,
     FilterOp, FontFamily, GridAutoFlow, GridLine, ItemAlignment, LayerGeometry, LayerSize,
-    LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius, StepPosition,
+    LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius,
     SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign, transform_affine,
 };
 
 pub(crate) use crate::css_defaults::COMPUTED;
 
 pub(crate) fn num(v: f32) -> String {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+    if v.fract() == 0.0 && v.abs() < 1e6 {
         format!("{}", v as i64)
     } else {
-        let s = format!("{v:.3}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        g6(f64::from(v))
     }
 }
 
@@ -35,7 +35,10 @@ fn text_box_edge(
 ) -> String {
     match e {
         None => "auto".into(),
-        Some((over, lumen_common::style::TextEdgeUnder::Text)) => kebab(over),
+        Some((
+            lumen_common::style::TextEdgeOver::Text,
+            lumen_common::style::TextEdgeUnder::Text,
+        )) => "text".into(),
         Some((over, under)) => format!("{} {}", kebab(over), kebab(under)),
     }
 }
@@ -90,6 +93,17 @@ fn g6(v: f64) -> String {
     format!("{mantissa}e{e:+03}")
 }
 
+/// An 8-bit alpha: two decimals when they name it, else three (CSSOM).
+fn alpha(a: u8) -> String {
+    let v = f32::from(a) / 255.0;
+    let two = (v * 100.0).round() / 100.0;
+    if (two * 255.0).round() == f32::from(a) {
+        num(two)
+    } else {
+        num((v * 1000.0).round() / 1000.0)
+    }
+}
+
 pub(crate) fn color(c: Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
@@ -99,7 +113,7 @@ pub(crate) fn color(c: Color) -> String {
             c.r,
             c.g,
             c.b,
-            num((c.a as f32 / 255.0 * 1000.0).round() / 1000.0)
+            alpha(c.a)
         )
     }
 }
@@ -188,14 +202,24 @@ fn lp(v: LengthPercentage) -> String {
         LengthPercentage::Px(p) => px(p),
         LengthPercentage::Percent(p) => format!("{}%", num(p * 100.0)),
         LengthPercentage::Calc(c) => {
-            let mut s = format!("calc({}% + {})", num(c.percent * 100.0), px(c.px));
-            if c.min_px.is_finite() {
-                s = format!("max({}, {s})", px(c.min_px));
+            let percent = format!("{}%", num(c.percent * 100.0));
+            let clamped = c.min_px.is_finite() || c.max_px.is_finite();
+            let sum = if c.px == 0.0 && clamped {
+                percent
+            } else {
+                let sum = if c.px < 0.0 {
+                    format!("{percent} - {}", px(-c.px))
+                } else {
+                    format!("{percent} + {}", px(c.px))
+                };
+                if clamped { sum } else { format!("calc({sum})") }
+            };
+            match (c.min_px.is_finite(), c.max_px.is_finite()) {
+                (true, true) => format!("clamp({}, {sum}, {})", px(c.min_px), px(c.max_px)),
+                (true, false) => format!("max({}, {sum})", px(c.min_px)),
+                (false, true) => format!("min({}, {sum})", px(c.max_px)),
+                (false, false) => sum,
             }
-            if c.max_px.is_finite() {
-                s = format!("min({}, {s})", px(c.max_px));
-            }
-            s
         }
     }
 }
@@ -228,8 +252,15 @@ fn kebab(debug: impl std::fmt::Debug) -> String {
     out
 }
 
-fn display(d: Display) -> String {
-    match d {
+fn display(s: &ComputedStyle) -> String {
+    match (s.display, s.flow_root, s.inline_list_item) {
+        (Display::Inline, _, true) => return "inline list-item".into(),
+        (Display::InlineBlock, _, true) => return "inline flow-root list-item".into(),
+        (Display::ListItem, true, _) => return "flow-root list-item".into(),
+        (Display::Block, true, _) => return "flow-root".into(),
+        _ => {}
+    }
+    match s.display {
         Display::TableRowGroup => "table-row-group".into(),
         Display::TableColumn => "table-column".into(),
         d => kebab(d),
@@ -249,11 +280,19 @@ fn radius(r: CornerRadius) -> String {
 }
 
 fn distribution(d: ContentDistribution) -> String {
-    kebab(d)
+    match d {
+        ContentDistribution::FlexStart => "flow-start".into(),
+        ContentDistribution::FlexEnd => "flow-end".into(),
+        d => kebab(d),
+    }
 }
 
 fn alignment(a: ItemAlignment) -> String {
-    kebab(a)
+    match a {
+        ItemAlignment::FlexStart => "flow-start".into(),
+        ItemAlignment::FlexEnd => "flow-end".into(),
+        a => kebab(a),
+    }
 }
 
 /// The anchor positioning properties (`anchor-name`, `position-anchor`,
@@ -526,6 +565,36 @@ fn family(f: &FontFamily) -> String {
     }
 }
 
+/// The property a legacy name stands for.
+pub(crate) fn canonical(prop: &str) -> &str {
+    match prop {
+        // The logical axes of horizontal text.
+        "overflow-block" => "overflow-y",
+        "overflow-inline" => "overflow-x",
+        "overscroll-behavior-block" => "overscroll-behavior-y",
+        "overscroll-behavior-inline" => "overscroll-behavior-x",
+        "-webkit-box-decoration-break" => "box-decoration-break",
+        "-webkit-writing-mode" => "writing-mode",
+        "word-wrap" => "overflow-wrap",
+        "grid-gap" => "gap",
+        "grid-row-gap" => "row-gap",
+        "grid-column-gap" => "column-gap",
+        "page-break-before" => "break-before",
+        "page-break-after" => "break-after",
+        "page-break-inside" => "break-inside",
+        _ => match prop.strip_prefix("-webkit-") {
+            // Prefixed names Chrome computes are properties of their own.
+            Some(p) if !COMPUTED.iter().any(|(n, _)| *n == prop) && !p.starts_with("text-stroke") => {
+                match p {
+                    "mask-composite" | "line-clamp" | "text-decoration" => prop,
+                    p => p,
+                }
+            }
+            _ => prop,
+        },
+    }
+}
+
 /// Resolved value of `prop` for an element with style `s` and (if rendered)
 /// first border box `rect`. `None` for unknown properties.
 pub(crate) fn value(s: &ComputedStyle, prop: &str, rect: Option<Rect>) -> Option<String> {
@@ -567,9 +636,26 @@ pub(crate) fn value_of(
         };
         px((border_box - p0 - p1 - b0 - b1).max(0.0))
     };
+    let legacy_break = prop.starts_with("page-break-");
+    let prop = canonical(prop);
+    if let Some(text) = s.property_text(prop) {
+        return Some(match prop {
+            "perspective-origin" => perspective_origin(text, rect),
+            "stroke-dasharray" | "stroke-dashoffset" => with_px(text),
+            "writing-mode" => match &**text {
+                "tb" | "tb-rl" => "vertical-rl".into(),
+                "lr" | "lr-tb" | "rl" | "rl-tb" => "horizontal-tb".into(),
+                t => t.to_owned(),
+            },
+            _ => text.to_string(),
+        });
+    }
+    if legacy_break && value(s, prop, rect).as_deref() == Some("page") {
+        return Some("always".into());
+    }
     let inline_unrendered = (s.display == Display::Inline && !replaced) || rect.is_none();
     Some(match prop {
-        "display" => display(s.display),
+        "display" => display(s),
         "position" => kebab(s.position),
         "float" => kebab(s.float),
         "clear" => kebab(s.clear),
@@ -663,20 +749,89 @@ pub(crate) fn value_of(
         ]
         .map(lp)
         .join(" "),
-        // `medium` (3px) stays the computed width under `none` (Chrome).
-        "outline-width" if s.outline_width == 0.0 && s.outline_style == BorderStyle::None => {
-            "3px".into()
-        }
         "outline-width" => px(s.outline_width),
         "outline-style" => border_style(s.outline_style),
         "outline-color" => color_prop(s, ColorSlot::OutlineColor, s.outline_color),
         "outline-offset" => px(s.outline_offset),
         "outline" => format!(
             "{} {} {}",
-            color_prop(s, ColorSlot::OutlineColor, s.outline_color),
-            border_style(s.outline_style),
-            value(s, "outline-width", rect)?
+            value(s, "outline-width", rect)?,
+            value(s, "outline-style", rect)?,
+            color_prop(s, ColorSlot::OutlineColor, s.outline_color)
         ),
+        "border-block-start" | "border-block-end" | "border-inline-start"
+        | "border-inline-end" => format!(
+            "{} {} {}",
+            value(s, &format!("{prop}-width"), rect)?,
+            value(s, &format!("{prop}-style"), rect)?,
+            value(s, &format!("{prop}-color"), rect)?
+        ),
+        "border-block" | "border-inline" => {
+            let start = value(s, &format!("{prop}-start"), rect)?;
+            if value(s, &format!("{prop}-end"), rect)? == start {
+                start
+            } else {
+                String::new()
+            }
+        }
+        "column-rule" => {
+            let style = value(s, "column-rule-style", rect)?;
+            let mut out = value(s, "column-rule-width", rect)?;
+            if style != "none" {
+                out.push(' ');
+                out.push_str(&style);
+            }
+            format!("{out} {}", value(s, "column-rule-color", rect)?)
+        }
+        "margin-block" | "margin-inline" | "padding-block" | "padding-inline"
+        | "scroll-margin-block" | "scroll-margin-inline" | "scroll-padding-block"
+        | "scroll-padding-inline" | "contain-intrinsic-size" => {
+            let (a, b) = if prop == "contain-intrinsic-size" {
+                ("contain-intrinsic-width".into(), "contain-intrinsic-height".into())
+            } else {
+                (format!("{prop}-start"), format!("{prop}-end"))
+            };
+            let (a, b) = (value(s, &a, rect)?, value(s, &b, rect)?);
+            if a == b { a } else { format!("{a} {b}") }
+        }
+        "scroll-margin" | "scroll-padding" => {
+            let side = |n: &str| value(s, &format!("{prop}-{n}"), rect);
+            collapse4([side("top")?, side("right")?, side("bottom")?, side("left")?])
+        }
+        "-webkit-text-stroke" => format!(
+            "{} {}",
+            value(s, "-webkit-text-stroke-width", rect)?,
+            value(s, "-webkit-text-stroke-color", rect)?
+        ),
+        "text-emphasis" => {
+            let style = value(s, "text-emphasis-style", rect)?;
+            if style == "none" || s.property_text("text-emphasis-color").is_none() {
+                style
+            } else {
+                format!("{style} {}", value(s, "text-emphasis-color", rect)?)
+            }
+        }
+        "font-variant" => {
+            let parts: Vec<String> = [
+                "ligatures",
+                "caps",
+                "numeric",
+                "east-asian",
+                "alternates",
+                "position",
+                "emoji",
+            ]
+            .iter()
+            .filter_map(|n| s.property_text(&format!("font-variant-{n}")))
+            .filter(|t| &***t != "normal")
+            .map(|t| t.to_string())
+            .collect();
+            if parts.is_empty() {
+                "normal".into()
+            } else {
+                parts.join(" ")
+            }
+        }
         // Shorthands Chrome resolves from equal sides (`""` otherwise).
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             let side = |name: &str| -> Option<String> {
@@ -709,9 +864,28 @@ pub(crate) fn value_of(
             if style != "normal" {
                 parts.push(style);
             }
+            let caps = value(s, "font-variant-caps", rect)?;
+            if caps == "small-caps" {
+                parts.push(caps);
+            }
             let weight = value(s, "font-weight", rect)?;
             if weight != "400" {
                 parts.push(weight);
+            }
+            // The shorthand can hold the named widths only.
+            let stretch = match &*value(s, "font-stretch", rect)? {
+                "50%" => "ultra-condensed",
+                "62.5%" => "extra-condensed",
+                "75%" => "condensed",
+                "87.5%" => "semi-condensed",
+                "112.5%" => "semi-expanded",
+                "125%" => "expanded",
+                "150%" => "extra-expanded",
+                "200%" => "ultra-expanded",
+                _ => "",
+            };
+            if !stretch.is_empty() {
+                parts.push(stretch.into());
             }
             let mut size = value(s, "font-size", rect)?;
             let lh = value(s, "line-height", rect)?;
@@ -873,34 +1047,61 @@ pub(crate) fn value_of(
         "border-bottom-right-radius" => radius(s.border_radius[2]),
         "border-bottom-left-radius" => radius(s.border_radius[3]),
         "border-radius" => {
-            let corners = s.border_radius.map(radius);
-            let h: Vec<String> = corners
-                .iter()
-                .map(|c| c.split(' ').next().unwrap_or_default().to_owned())
-                .collect();
-            let v: Vec<String> = corners
-                .iter()
-                .zip(&h)
-                .map(|(c, h)| c.split(' ').nth(1).unwrap_or(h).to_owned())
-                .collect();
-            let hs = collapse4([h[0].clone(), h[1].clone(), h[2].clone(), h[3].clone()]);
-            let vs = collapse4([v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()]);
+            let hs = collapse4(s.border_radius.map(|r| lp(r.x)));
+            let vs = collapse4(s.border_radius.map(|r| lp(r.y)));
             if hs == vs { hs } else { format!("{hs} / {vs}") }
         }
-        "border-width" => [
-            s.border_width.top,
-            s.border_width.right,
-            s.border_width.bottom,
-            s.border_width.left,
-        ]
-        .map(px)
-        .join(" "),
-        "border-collapse" => kebab(s.border_collapse),
-        "border-spacing" => format!(
-            "{} {}",
-            px(s.border_spacing.width),
-            px(s.border_spacing.height)
+        "border-width" => collapse4(
+            [
+                s.border_width.top,
+                s.border_width.right,
+                s.border_width.bottom,
+                s.border_width.left,
+            ]
+            .map(px),
         ),
+        "border-image-source" => match s.border_image.as_deref().and_then(|b| b.source.as_ref()) {
+            Some(BorderImageSource::Url(u)) => format!("url(\"{u}\")"),
+            Some(BorderImageSource::Gradient(g)) => gradient(g),
+            None => "none".into(),
+        },
+        "border-image-slice" | "border-image-width" | "border-image-outset" => {
+            let b = s.border_image.as_deref().unwrap_or(&BorderImage::INITIAL);
+            let edges = match prop {
+                "border-image-slice" => b.slice,
+                "border-image-width" => b.width,
+                _ => b.outset,
+            };
+            let text = collapse4(edges.map(|e| match e {
+                BorderImageLength::Auto => "auto".into(),
+                BorderImageLength::Number(n) => num(n),
+                BorderImageLength::Length(l) => lp(l),
+            }));
+            if b.fill && prop == "border-image-slice" {
+                format!("{text} fill")
+            } else {
+                text
+            }
+        }
+        "border-image" => {
+            let source = value(s, "border-image-source", rect)?;
+            if source == "none" {
+                source
+            } else {
+                format!(
+                    "{source} {} / {} / {} {}",
+                    value(s, "border-image-slice", rect)?,
+                    value(s, "border-image-width", rect)?,
+                    value(s, "border-image-outset", rect)?,
+                    value(s, "border-image-repeat", rect)?
+                )
+            }
+        }
+        "border-collapse" => kebab(s.border_collapse),
+        "border-spacing" => {
+            let (h, v) = (px(s.border_spacing.width), px(s.border_spacing.height));
+            if h == v { h } else { format!("{h} {v}") }
+        }
         "caption-side" => kebab(s.caption_side),
         "table-layout" => kebab(s.table_layout),
         "background-color" => color_prop(s, ColorSlot::BackgroundColor, s.background_color),
@@ -932,7 +1133,24 @@ pub(crate) fn value_of(
         }
         "word-spacing" => px(s.word_spacing),
         "text-align" => s.text_align.as_css().to_owned(),
-        "text-decoration-line" | "text-decoration" => {
+        "text-decoration" => {
+            // Defaults are left out; a line alone or nothing but defaults
+            // still names the line.
+            let line = value(s, "text-decoration-line", rect)?;
+            let mut parts = vec![
+                value(s, "text-decoration-thickness", rect)?,
+                value(s, "text-decoration-style", rect)?,
+            ];
+            parts.retain(|p| p != "auto" && p != "solid");
+            if s.text_decoration_color != s.color {
+                parts.push(value(s, "text-decoration-color", rect)?);
+            }
+            if line != "none" || parts.is_empty() {
+                parts.insert(0, line);
+            }
+            parts.join(" ")
+        }
+        "text-decoration-line" => {
             let d = s.text_decoration_line;
             let mut parts = Vec::new();
             if d.underline {
@@ -944,28 +1162,68 @@ pub(crate) fn value_of(
             if d.line_through {
                 parts.push("line-through");
             }
-            let line = if parts.is_empty() {
-                "none".to_owned()
+            if parts.is_empty() {
+                "none".into()
             } else {
                 parts.join(" ")
-            };
-            if prop == "text-decoration" && s.text_decoration_color == s.color {
-                // Default style and `currentColor`: just the line (Chrome).
-                line
-            } else if prop == "text-decoration" {
-                format!(
-                    "{line} {}",
-                    color_prop(s, ColorSlot::TextDecorationColor, s.text_decoration_color)
-                )
-            } else {
-                line
             }
         }
         "text-decoration-color" => {
             color_prop(s, ColorSlot::TextDecorationColor, s.text_decoration_color)
         }
+        "text-decoration-style" => kebab(s.text_decoration_style),
+        "text-decoration-thickness" => match s.text_decoration_thickness {
+            DecorationThickness::Auto => "auto".into(),
+            DecorationThickness::FromFont => "from-font".into(),
+            DecorationThickness::Length(l) => lp(l),
+        },
+        "text-decoration-skip-ink" => {
+            if s.text_decoration_ink { "none" } else { "auto" }.into()
+        }
+        "text-underline-offset" => s.text_underline_offset.map_or("auto".into(), lp),
+        "text-underline-position" => kebab(s.text_underline_position),
+        // The initial `currentcolor` is stored as black.
+        "column-rule-color"
+            if s.column_rule_style == BorderStyle::None && s.column_rule_color == Color::BLACK =>
+        {
+            color(s.color)
+        }
+        "column-rule-color" => {
+            color_prop(s, ColorSlot::ColumnRuleColor, s.column_rule_color)
+        }
+        "print-color-adjust" => {
+            if s.print_color_adjust_exact { "exact" } else { "economy" }.into()
+        }
+        "break-before" => kebab(s.break_before),
+        "break-after" => kebab(s.break_after),
+        "-webkit-text-decorations-in-effect" => {
+            let mut parts = Vec::new();
+            let has = |f: fn(&lumen_common::style::AppliedDecoration) -> bool| {
+                s.decorations.iter().flat_map(|d| d.iter()).any(f)
+            };
+            if has(|d| d.line.underline) {
+                parts.push("underline");
+            }
+            if has(|d| d.line.overline) {
+                parts.push("overline");
+            }
+            if has(|d| d.line.line_through) {
+                parts.push("line-through");
+            }
+            if parts.is_empty() {
+                "none".into()
+            } else {
+                parts.join(" ")
+            }
+        }
         "text-transform" => kebab(s.text_transform),
         "text-indent" => lp(s.text_indent),
+        "white-space-collapse" => match kebab(s.white_space.with_wrap(true)).as_str() {
+            "pre-wrap" => "preserve".into(),
+            "pre-line" => "preserve-breaks".into(),
+            "break-spaces" => "break-spaces".into(),
+            _ => "collapse".into(),
+        },
         "white-space" => match s.white_space {
             lumen_common::style::WhiteSpace::Nowrap => "nowrap".into(),
             w => kebab(w),
@@ -1082,8 +1340,6 @@ pub(crate) fn value_of(
         "column-rule-width" => px(s.column_rule_width),
         "column-rule-style" => kebab(s.column_rule_style),
         // Without a rule the (initial `currentColor`) color is `color`.
-        "column-rule-color" if s.column_rule_style == BorderStyle::None => color(s.color),
-        "column-rule-color" => color_prop(s, ColorSlot::ColumnRuleColor, s.column_rule_color),
         "break-inside" => if s.break_inside_avoid {
             "avoid"
         } else {
@@ -1104,18 +1360,61 @@ pub(crate) fn value_of(
         "grid-template-columns" => with_line_names(&tracks(&s.grid_template_columns), s, true),
         "grid-template-rows" => with_line_names(&tracks(&s.grid_template_rows), s, false),
         "grid-template" if s.grid_template_areas.is_empty() => {
-            let rows = with_line_names(&tracks(&s.grid_template_rows), s, false);
-            let cols = with_line_names(&tracks(&s.grid_template_columns), s, true);
+            let rows = value(s, "grid-template-rows", rect)?;
+            let cols = value(s, "grid-template-columns", rect)?;
             if rows == "none" && cols == "none" {
                 "none".into()
             } else {
                 format!("{rows} / {cols}")
             }
         }
+        "grid-template" => {
+            // Rows paired with their area strings, when they pair up.
+            let rows = value(s, "grid-template-rows", rect)?;
+            let cols = value(s, "grid-template-columns", rect)?;
+            let areas: Vec<String> = s
+                .grid_template_areas
+                .iter()
+                .map(|r| format!("\"{r}\""))
+                .collect();
+            let list = split_tracks(&rows);
+            let sizes = list.iter().filter(|t| !t.starts_with('[')).count();
+            if rows.contains("repeat(") || cols.contains("repeat(") || sizes != areas.len() {
+                return Some(String::new());
+            }
+            let mut out: Vec<String> = Vec::new();
+            let mut names = areas.iter();
+            for t in list {
+                if t.starts_with('[') {
+                    out.push(t.to_owned());
+                    continue;
+                }
+                out.extend(names.next().cloned());
+                if t != "auto" {
+                    out.push(t.to_owned());
+                }
+            }
+            if cols != "none" {
+                out.push(format!("/ {cols}"));
+            }
+            out.join(" ")
+        }
+        "grid" => [
+            "grid-template-rows",
+            "grid-template-columns",
+            "grid-template-areas",
+            "grid-auto-flow",
+            "grid-auto-rows",
+            "grid-auto-columns",
+        ]
+        .iter()
+        .map(|p| value(s, p, rect))
+        .collect::<Option<Vec<_>>>()?
+        .join(" / "),
         "grid-auto-flow" => match s.grid_auto_flow {
             GridAutoFlow::Row => "row",
             GridAutoFlow::Column => "column",
-            GridAutoFlow::RowDense => "row dense",
+            GridAutoFlow::RowDense => "dense",
             GridAutoFlow::ColumnDense => "column dense",
         }
         .into(),
@@ -1161,12 +1460,12 @@ pub(crate) fn value_of(
         "background-position" => layers_of(s, |g| {
             format!(
                 "{} {}",
-                position(g, g.position_x),
-                position(g, g.position_y)
+                lp(g.position_x),
+                lp(g.position_y)
             )
         }),
-        "background-position-x" => layers_of(s, |g| position(g, g.position_x)),
-        "background-position-y" => layers_of(s, |g| position(g, g.position_y)),
+        "background-position-x" => layers_of(s, |g| lp(g.position_x)),
+        "background-position-y" => layers_of(s, |g| lp(g.position_y)),
         "background-size" => layers_of(s, layer_size),
         "background-repeat" => layers_of(s, layer_repeat),
         "background-clip" => per_layer(s, &kebab(s.background_clip)),
@@ -1191,16 +1490,40 @@ pub(crate) fn value_of(
             MaskImage::Url(u) => format!("url(\"{u}\")"),
             MaskImage::Gradient(g) => gradient(g),
         },
+        "mask" => {
+            let get = |p: &str| value(s, p, rect);
+            let mut out = get("mask-image")?;
+            let (pos, size) = (get("mask-position")?, get("mask-size")?);
+            if size != "auto" {
+                out.push_str(&format!(" {pos} / {size}"));
+            } else if pos != "0% 0%" {
+                out.push_str(&format!(" {pos}"));
+            }
+            let (origin, clip) = (get("mask-origin")?, get("mask-clip")?);
+            for (v, default) in [
+                (get("mask-repeat")?, "repeat"),
+                (origin.clone(), "border-box"),
+                (clip.clone(), &*origin),
+                (get("mask-composite")?, "add"),
+                (get("mask-mode")?, "match-source"),
+            ] {
+                if v != default {
+                    out.push(' ');
+                    out.push_str(&v);
+                }
+            }
+            out
+        }
         "mask-position" => {
             let g = s.mask_geometry();
             format!(
                 "{} {}",
-                position(g, g.position_x),
-                position(g, g.position_y)
+                lp(g.position_x),
+                lp(g.position_y)
             )
         }
-        "-webkit-mask-position-x" => position(s.mask_geometry(), s.mask_geometry().position_x),
-        "-webkit-mask-position-y" => position(s.mask_geometry(), s.mask_geometry().position_y),
+        "-webkit-mask-position-x" => lp(s.mask_geometry().position_x),
+        "-webkit-mask-position-y" => lp(s.mask_geometry().position_y),
         "mask-size" => layer_size(s.mask_geometry()),
         "mask-repeat" => layer_repeat(s.mask_geometry()),
         "box-shadow" => shadows(&s.box_shadow, true),
@@ -1374,7 +1697,7 @@ fn layers_of(s: &ComputedStyle, f: impl Fn(&LayerGeometry) -> String) -> String 
         .chain(s.background_layers.iter().map(|l| &l.geometry))
         .collect();
     if urls.is_empty() && s.background_gradients.is_empty() {
-        return f(&LayerGeometry::INITIAL);
+        return f(s.background_geometry());
     }
     let mut parts = Vec::with_capacity(urls.len() + s.background_gradients.len());
     let mut gradients = s.background_gradients.iter().peekable();
@@ -1401,21 +1724,14 @@ fn repeat_list(value: &str, n: usize) -> String {
     vec![value; n.max(1)].join(", ")
 }
 
-/// One coordinate of a layer position; the initial `0% 0%` (stored as
-/// zero px) keeps Chrome's percentage form.
-fn position(g: &LayerGeometry, v: LengthPercentage) -> String {
-    if *g == LayerGeometry::INITIAL {
-        "0%".into()
-    } else {
-        lp(v)
-    }
-}
 
 fn layer_size(g: &LayerGeometry) -> String {
     match g.size {
         LayerSize::Cover => "cover".into(),
         LayerSize::Contain => "contain".into(),
-        LayerSize::Explicit(w, LengthPercentageAuto::Auto) => lpa(w, "auto"),
+        LayerSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto) => {
+            "auto".into()
+        }
         LayerSize::Explicit(w, h) => format!("{} {}", lpa(w, "auto"), lpa(h, "auto")),
     }
 }
@@ -1506,6 +1822,11 @@ fn clip_path(c: &ClipPath) -> String {
                 format!("inset({edges} round {})", collapse4(radii.map(lp)))
             }
         }
+        ClipPath::Circle {
+            r: ShapeRadius::ClosestSide,
+            x,
+            y,
+        } => format!("circle(at {} {})", lp(*x), lp(*y)),
         ClipPath::Circle { r, x, y } => {
             format!("circle({} at {} {})", shape_radius(r), lp(*x), lp(*y))
         }
@@ -1636,35 +1957,46 @@ fn origin(x: LengthPercentage, y: LengthPercentage, rect: Option<Rect>) -> Strin
     }
 }
 
+/// The specified `perspective-origin` `text` against the border box.
+fn perspective_origin(text: &str, rect: Option<Rect>) -> String {
+    let parts: Vec<&str> = text.split(' ').collect();
+    let axis = |part: &str, size: f32| -> Option<String> {
+        let fraction = match part {
+            "left" | "top" => 0.0,
+            "center" => 0.5,
+            "right" | "bottom" => 1.0,
+            p => match p.strip_suffix('%') {
+                Some(n) => n.parse::<f32>().ok()? / 100.0,
+                None => return Some(p.to_owned()),
+            },
+        };
+        Some(px(fraction * size))
+    };
+    if let (Some(r), [x, y]) = (rect, &parts[..])
+        && let (Some(x), Some(y)) = (axis(x, r.width), axis(y, r.height))
+    {
+        return format!("{x} {y}");
+    }
+    text.to_owned()
+}
+
+/// SVG lengths given as bare numbers, in px.
+fn with_px(text: &str) -> String {
+    text.split(", ")
+        .map(|v| match v.parse::<f64>() {
+            Ok(_) => format!("{v}px"),
+            Err(_) => v.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn seconds(v: f32) -> String {
     format!("{}s", num(v))
 }
 
 fn timing(t: TimingFunction) -> String {
-    let pos = |p: StepPosition| match p {
-        StepPosition::JumpStart => "start",
-        StepPosition::JumpEnd => "end",
-        StepPosition::JumpNone => "jump-none",
-        StepPosition::JumpBoth => "jump-both",
-    };
-    match t {
-        TimingFunction::Ease => "ease".into(),
-        TimingFunction::Linear => "linear".into(),
-        TimingFunction::EaseIn => "ease-in".into(),
-        TimingFunction::EaseOut => "ease-out".into(),
-        TimingFunction::EaseInOut => "ease-in-out".into(),
-        TimingFunction::StepStart => "steps(1, start)".into(),
-        TimingFunction::StepEnd => "steps(1)".into(),
-        TimingFunction::CubicBezier(a, b, c, d) => format!(
-            "cubic-bezier({}, {}, {}, {})",
-            num(a),
-            num(b),
-            num(c),
-            num(d)
-        ),
-        TimingFunction::Steps(n, StepPosition::JumpEnd) => format!("steps({n})"),
-        TimingFunction::Steps(n, p) => format!("steps({n}, {})", pos(p)),
-    }
+    t.css_text()
 }
 
 /// One entry per running `animation-name` (Chrome's default without any).
@@ -1749,9 +2081,27 @@ fn gradient(g: &lumen_common::style::Gradient) -> String {
                 LinearDirection::Angle(a) => head.push(format!("{}deg", num(a))),
                 LinearDirection::Corner { right, bottom } => head.push(format!(
                     "to {} {}",
-                    if bottom { "bottom" } else { "top" },
-                    if right { "right" } else { "left" }
+                    if right { "right" } else { "left" },
+                    if bottom { "bottom" } else { "top" }
                 )),
+            }
+        }
+        GradientKind::Conic {
+            from,
+            position_x,
+            position_y,
+        } => {
+            out.push_str("conic-gradient(");
+            let mut parts = Vec::new();
+            if from != 0.0 {
+                parts.push(format!("from {}deg", num(from)));
+            }
+            let center = LengthPercentage::Percent(0.5);
+            if position_x != center || position_y != center {
+                parts.push(format!("at {} {}", lp(position_x), lp(position_y)));
+            }
+            if !parts.is_empty() {
+                head.push(parts.join(" "));
             }
         }
         GradientKind::Radial {
@@ -1784,10 +2134,28 @@ fn gradient(g: &lumen_common::style::Gradient) -> String {
             }
         }
     }
-    head.extend(g.stops.iter().map(|stop| match stop.position {
-        Some(p) => format!("{} {}", color(stop.color), lp(p)),
-        None => color(stop.color),
-    }));
+    if let Some(i) = &g.interpolation {
+        match head.first_mut() {
+            Some(h) => *h = format!("{h} {}", i.text),
+            None => head.push(i.text.to_string()),
+        }
+    }
+    let conic = matches!(g.kind, GradientKind::Conic { .. });
+    let at = |p: LengthPercentage| match p {
+        LengthPercentage::Px(deg) if conic => format!("{}deg", num(deg)),
+        p => lp(p),
+    };
+    let steps = g.interpolation.as_ref().map_or(1, |i| usize::from(i.steps));
+    let mut hints = g.hints.iter().peekable();
+    for (i, stop) in g.stops.iter().step_by(steps).enumerate() {
+        head.push(match stop.position {
+            Some(p) => format!("{} {}", color(stop.color), at(p)),
+            None => color(stop.color),
+        });
+        if let Some((_, p)) = hints.next_if(|h| h.0 == i) {
+            head.push(at(*p));
+        }
+    }
     out.push_str(&head.join(", "));
     out.push(')');
     out
@@ -1798,28 +2166,43 @@ fn content(c: &Content) -> String {
     match c {
         Content::Normal => "normal".into(),
         Content::None => "none".into(),
-        Content::Items(items) => items
-            .iter()
-            .map(|i| match i {
-                ContentItem::Text(t) => quote(t),
-                ContentItem::Image(url) => format!("url({})", quote(url.as_str())),
-                ContentItem::Counter { name, style } => {
-                    format!("counter({name}, {})", kebab(style))
+        Content::Items(items) => {
+            // Neighbouring strings are one.
+            let mut parts: Vec<String> = Vec::with_capacity(items.len());
+            let mut text: Option<String> = None;
+            for i in items.iter() {
+                if let ContentItem::Text(t) = i {
+                    text.get_or_insert_default().push_str(t);
+                    continue;
                 }
-                ContentItem::Counters {
-                    name,
-                    separator,
-                    style,
-                } => {
-                    format!("counters({name}, {}, {})", quote(separator), kebab(style))
-                }
-                ContentItem::OpenQuote => "open-quote".into(),
-                ContentItem::CloseQuote => "close-quote".into(),
-                ContentItem::NoOpenQuote => "no-open-quote".into(),
-                ContentItem::NoCloseQuote => "no-close-quote".into(),
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+                parts.extend(text.take().map(|t| quote(&t)));
+                let named = |s: &lumen_common::style::ListStyleType| {
+                    if *s == lumen_common::style::ListStyleType::Decimal {
+                        String::new()
+                    } else {
+                        format!(", {}", s.as_css())
+                    }
+                };
+                parts.push(match i {
+                    ContentItem::Text(_) => continue,
+                    ContentItem::Image(url) => format!("url({})", quote(url.as_str())),
+                    ContentItem::Counter { name, style } => {
+                        format!("counter({name}{})", named(style))
+                    }
+                    ContentItem::Counters {
+                        name,
+                        separator,
+                        style,
+                    } => format!("counters({name}, {}{})", quote(separator), named(style)),
+                    ContentItem::OpenQuote => "open-quote".into(),
+                    ContentItem::CloseQuote => "close-quote".into(),
+                    ContentItem::NoOpenQuote => "no-open-quote".into(),
+                    ContentItem::NoCloseQuote => "no-close-quote".into(),
+                });
+            }
+            parts.extend(text.map(|t| quote(&t)));
+            parts.join(" ")
+        }
     }
 }
 
@@ -1836,7 +2219,7 @@ mod tests {
         s.color = Color::rgba(255, 0, 0, 128);
         s.width = LengthPercentageAuto::Percent(0.5);
         assert_eq!(value(&s, "display", None).unwrap(), "block");
-        assert_eq!(value(&s, "color", None).unwrap(), "rgba(255, 0, 0, 0.502)");
+        assert_eq!(value(&s, "color", None).unwrap(), "rgba(255, 0, 0, 0.5)");
         assert_eq!(value(&s, "width", None).unwrap(), "50%");
         let r = Rect::new(0.0, 0.0, 120.0, 30.0);
         assert_eq!(value(&s, "width", Some(r)).unwrap(), "120px");
@@ -1866,7 +2249,7 @@ mod tests {
         );
         assert_eq!(value(&s, "font", None).unwrap(), "16px \"Times New Roman\"");
         assert_eq!(value(&s, "border", None).unwrap(), "0px none rgb(0, 0, 0)");
-        assert_eq!(value(&s, "outline", None).unwrap(), "rgb(0, 0, 0) none 3px");
+        assert_eq!(value(&s, "outline", None).unwrap(), "3px none rgb(0, 0, 0)");
         assert_eq!(value(&s, "border-radius", None).unwrap(), "0px");
         assert_eq!(value(&s, "list-style", None).unwrap(), "outside none disc");
         assert_eq!(value(&s, "transition", None).unwrap(), "all");

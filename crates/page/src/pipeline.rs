@@ -1,6 +1,6 @@
 //! Navigation: fetch → document → stylesheets → style → scripts → frame →
-//! images → `load` → `LoadFinished`; same-document navigation (fragments
-//! and URLs the document pushed), error pages and `javascript:` URLs.
+//! images → `load` → `LoadFinished`; error pages and `javascript:` URLs.
+//! Same-document navigations are in `session`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -9,21 +9,32 @@ use std::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
 use lumen_common::dom::{Document, ElementState, NodeId};
+use lumen_common::fetch::check_local;
 use lumen_common::geom::Point;
 use lumen_common::layout::ImageMap;
-use lumen_common::msg::{DownloadRequest, EngineEvent, LoadKind, PostData};
-use lumen_common::net::{CacheMode, Destination, Method, Request, Response};
+use lumen_common::msg::{
+    ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
+};
+use lumen_common::net::{
+    CacheMode, Client, Destination, Initiator, Method, Request, Response, Tainting,
+    is_internal_page,
+};
 use lumen_common::script::{DomEvent, EventTarget};
+use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
+use lumen_common::site;
 use lumen_common::style::{MediaContext, StyleInput, Stylesheet};
 use lumen_common::text::FontScope;
-use lumen_common::{Error, Url};
+use lumen_common::{Error, Origin, Url};
 
 use crate::css::{self, SheetDecl};
 use crate::docs;
 use crate::engine::{Cancelled, Engine};
 use crate::forms;
+use crate::frames::FrameMessage;
+use crate::framing;
 use crate::loader::FetchCx;
 use crate::scripts::{self, FragmentMarks};
+use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource};
 
 /// A freshly built document before styling.
@@ -41,32 +52,61 @@ struct Built {
     pdf: Option<Box<crate::pdf::PdfView>>,
 }
 
-/// How a `Navigate` relates to the current document.
-enum SameDocument {
-    /// A URL the document committed or pushed: `popstate`, no scroll.
-    Traverse,
-    /// Only the fragment differs: scroll to the target, `hashchange`.
-    Fragment,
-}
-
 impl Engine {
-    pub(crate) fn navigate(&mut self, url: Url, kind: LoadKind, post: Option<Arc<PostData>>) {
+    pub(crate) fn navigate(
+        &mut self,
+        url: Url,
+        kind: LoadKind,
+        post: Option<Arc<PostData>>,
+        initiator: Initiator,
+    ) {
+        let entry = self.next_entry.take().unwrap_or_default();
         if url.scheme() == "javascript" {
-            self.run_javascript_url(&url);
+            match initiator {
+                // Typed by the user: for the page they are looking at.
+                Initiator::Browser if self.frame_parent.is_none() => self.run_javascript_url(&url),
+                _ => self.script_url_from(&url, &initiator),
+            }
+            return;
+        }
+        // Refused before it starts: the current document stays.
+        if let Err(error) = check_local(&initiator, &url, self.destination()) {
+            self.console_error(error.to_string());
+            self.emit(EngineEvent::LoadFailed {
+                url,
+                error: Error::Cancelled,
+            });
             return;
         }
         // A POST is never a same-document navigation.
-        if kind == LoadKind::Normal && post.is_none() {
-            match self.same_document(&url) {
-                Some(SameDocument::Traverse) => return self.traverse(url),
-                Some(SameDocument::Fragment) => return self.navigate_fragment(url),
-                None => {}
-            }
+        let same_document = post.is_none()
+            && match kind {
+                LoadKind::Normal => self.navigate_fragment(&url, &entry),
+                LoadKind::Traverse => self.traverse(&url, &entry),
+                LoadKind::Reload | LoadKind::ScriptReload => false,
+            };
+        if same_document {
+            return;
+        }
+        if self.context_factory.is_some()
+            && let Some(parent) = &self.frame_parent
+            && !shares_parent_realm(&url, &initiator, &parent.container.parent.origin)
+        {
+            // This engine runs in the parent's realm: the document loads in
+            // an engine of its own.
+            parent.send(FrameMessage::Leave {
+                url,
+                kind,
+                post,
+                initiator,
+                entry,
+            });
+            return;
         }
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });
         self.loading = Some(url.clone());
-        if self.load(url, kind, post).is_err() {
+        if self.load(url, kind, post, initiator, entry).is_err() {
             self.abort_load();
         }
     }
@@ -96,63 +136,60 @@ impl Engine {
         self.with_activation(|engine| engine.with_script(|ctx| ctx.run_javascript_url(url)));
     }
 
-    fn same_document(&self, url: &Url) -> Option<SameDocument> {
-        let state = self.state()?;
-        let st = state.borrow();
-        if st.error_page {
-            return None;
-        }
-        if *url != st.doc.url && st.history.contains(url) {
-            return Some(SameDocument::Traverse);
-        }
-        (url.fragment().is_some() && without_fragment(&st.doc.url) == without_fragment(url))
-            .then_some(SameDocument::Fragment)
-    }
-
-    /// Back/forward to a URL this document pushed or started with.
-    fn traverse(&mut self, url: Url) {
-        let Some(state) = self.state() else { return };
-        let old = {
-            let mut st = state.borrow_mut();
-            let old = std::mem::replace(&mut st.doc.url, url.clone());
-            let target = fragment_element(&st.doc);
-            st.doc.set_target(target);
-            old
-        };
-        self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
-        self.dispatch(
-            EventTarget::Window,
-            DomEvent::simple("popstate", false, false),
-        );
-        if old.fragment() != url.fragment() && without_fragment(&old) == without_fragment(&url) {
-            self.dispatch(
-                EventTarget::Window,
-                DomEvent::simple("hashchange", false, false),
-            );
+    /// Another window (`initiator`) navigates this one to a `javascript:`
+    /// URL. It runs only if the document showing now has the initiator's
+    /// origin; nothing else of the navigation remains.
+    pub(crate) fn script_url_from(&mut self, url: &Url, initiator: &Initiator) {
+        let same_origin = matches!(initiator, Initiator::Origin(origin) if self
+            .state()
+            .is_some_and(|s| s.borrow().doc.origin() == *origin));
+        if url.scheme() == "javascript" && same_origin {
+            self.with_script(|ctx| ctx.run_javascript_url(url));
         }
     }
 
-    /// Same-document fragment navigation: no fetch, commit, `:target`,
-    /// scroll, `hashchange`.
-    fn navigate_fragment(&mut self, url: Url) {
-        let Some(state) = self.state() else { return };
-        let (old, point) = {
-            let mut st = state.borrow_mut();
-            let old = std::mem::replace(&mut st.doc.url, url.clone());
-            st.remember_url(url.clone());
-            let target = fragment_element(&st.doc);
-            st.doc.set_target(target);
-            (old, fragment_point(&mut st, true))
+    /// The restrictions of the documents loaded here.
+    fn document_sandbox(&self) -> Sandbox {
+        self.frame_parent
+            .as_ref()
+            .map_or(self.sandbox, |p| p.container.sandbox)
+    }
+
+    /// Who the document loaded from `url` is; `policy`: its
+    /// `Permissions-Policy` header.
+    fn document_security(
+        &self,
+        url: &Url,
+        initiator: &Initiator,
+        policy: Option<&str>,
+    ) -> DocSecurity {
+        let container = self.frame_parent.as_ref().map(|p| &p.container);
+        let sandbox = self.document_sandbox();
+        let origin = if sandbox.contains(Sandbox::ORIGIN) {
+            Origin::new_opaque()
+        } else if url.scheme() == "about" && !is_internal_page(url) {
+            // `about:blank` belongs to whoever navigated here, `srcdoc` to
+            // the document the frame is in.
+            match (initiator, container) {
+                (_, Some(c)) if url.path() == "srcdoc" => c.parent.origin.clone(),
+                (Initiator::Origin(origin), _) => origin.clone(),
+                // A blank frame of a local file.
+                (Initiator::LocalFile, Some(c)) if !c.parent.origin.is_tuple() => {
+                    c.parent.origin.clone()
+                }
+                _ => Origin::new_opaque(),
+            }
+        } else {
+            url.origin()
         };
-        self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
-        if let Some(point) = point {
-            self.emit(EngineEvent::ScrollTo(point));
-        }
-        if old.fragment() != url.fragment() {
-            self.dispatch(
-                EventTarget::Window,
-                DomEvent::simple("hashchange", false, false),
-            );
+        let policy = match container {
+            Some(c) => c.policy(&origin, url, policy),
+            None => PermissionsPolicy::top_level(&origin, policy),
+        };
+        DocSecurity {
+            origin,
+            sandbox,
+            policy,
         }
     }
 
@@ -164,10 +201,27 @@ impl Engine {
         url: Url,
         kind: LoadKind,
         post: Option<Arc<PostData>>,
+        initiator: Initiator,
+        mut entry: SessionEntry,
     ) -> Result<(), Cancelled> {
+        if kind == LoadKind::Normal {
+            // A new entry's.
+            entry.state = None;
+            entry.manual_scroll = false;
+        }
+        // Existing entries come back where the user left them (or where
+        // the page puts them, `scrollRestoration = "manual"`), not at the
+        // URL's fragment.
+        let restored = match kind {
+            LoadKind::Normal => false,
+            LoadKind::Reload | LoadKind::ScriptReload => !entry.manual_scroll,
+            LoadKind::Traverse => true,
+        };
+        // Documents of a reload come from the server; `cache` is for the
+        // subresources.
         let cache = match kind {
-            LoadKind::Normal => CacheMode::Default,
             LoadKind::Reload => CacheMode::Reload,
+            LoadKind::Normal | LoadKind::ScriptReload | LoadKind::Traverse => CacheMode::Default,
         };
         // `view-source:<url>` fetches `<url>` and shows its source.
         let view_source = (url.scheme() == "view-source")
@@ -175,26 +229,32 @@ impl Engine {
             .flatten()
             .filter(|inner| matches!(inner.scheme(), "http" | "https" | "file" | "data"));
         if url.scheme() == "view-source" && view_source.is_none() {
-            self.fail(url, Error::Network("Invalid view-source URL".to_owned()));
+            self.fail(url, Error::Network("Invalid view-source URL".to_owned()), initiator);
             return Ok(());
         }
         let fetch_url = view_source.clone().unwrap_or_else(|| url.clone());
-        let mut request = Request::get(without_fragment(&fetch_url), Destination::Document);
-        request.cache = cache;
-        // A top-level navigation is first-party to the site it loads; a
-        // frame document request keeps the top-level URL and the parent as
-        // its referrer (cookie partitioning, third-party preferences).
-        request.top_level = Some(
-            self.frame_top
-                .clone()
-                .unwrap_or_else(|| request.url.clone()),
-        );
+        let mut request = Request::get(without_fragment(&fetch_url), self.destination());
+        request.initiator = initiator.clone();
+        request.cache = if kind.is_reload() {
+            CacheMode::Reload
+        } else {
+            CacheMode::Default
+        };
+        // A top-level navigation is first-party to the site it loads (no
+        // `top_level`); a frame document request keeps the top-level URL
+        // and the parent as its referrer.
+        request.top_level = self.frame_top.clone();
+        request.cross_site_ancestor = self.cross_site_ancestor();
+        let container = self.frame_parent.as_ref().map(|p| &p.container);
+        request.sandboxed = container
+            .map_or(self.sandbox, |c| c.sandbox)
+            .contains(Sandbox::ORIGIN);
         if let Some(referrer) = &self.frame_referrer {
             request.referrer = Some(referrer.clone());
         }
         if let Some(post) = &post {
             // Form submission (PLAN.md §9.2): never cached, Content-Type
-            // and Referer/Origin of the submitting document.
+            // and Referer of the submitting document.
             request.method = Method::Post;
             request.body = Some(post.body.clone());
             request.cache = CacheMode::NoStore;
@@ -202,9 +262,6 @@ impl Engine {
                 .headers
                 .push(("Content-Type".to_owned(), post.content_type.clone()));
             if let Some(referrer) = &post.referrer {
-                request
-                    .headers
-                    .push(("Origin".to_owned(), referrer.origin().ascii_serialization()));
                 request.referrer = Some(referrer.clone());
             }
         }
@@ -222,6 +279,7 @@ impl Engine {
                     "text/html; charset=utf-8".to_owned(),
                 )],
                 body: body.into_bytes(),
+                tainting: Tainting::Basic,
             })
         } else {
             self.parallel(1, |_| fetcher.fetch(&request))?
@@ -231,10 +289,16 @@ impl Engine {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.fail(url, error);
+                self.fail(url, error, initiator);
                 return Ok(());
             }
         };
+        // Clickjacking protection, before anything of the response is used.
+        if let Err(why) = framing::check(&response.headers, &response.url, &self.frame_ancestors) {
+            self.console_error(why.clone());
+            self.fail(url, Error::Blocked(why), initiator);
+            return Ok(());
+        }
         let response = match &view_source {
             // The source as a generated document (no scripts, colored HTML).
             Some(_) => {
@@ -251,6 +315,7 @@ impl Engine {
                         "text/html; charset=utf-8".to_owned(),
                     )],
                     body: crate::view_source::render(url.as_str(), &text, html).into_bytes(),
+                    tainting: Tainting::Basic,
                 }
             }
             None => response,
@@ -261,7 +326,7 @@ impl Engine {
         let pdf = match self.open_pdf(&mut response) {
             Some(Ok(opened)) => Some(opened),
             Some(Err(error)) => {
-                self.fail(url, error);
+                self.fail(url, error, initiator);
                 return Ok(());
             }
             None => None,
@@ -276,12 +341,16 @@ impl Engine {
             self.loading = None;
             self.awaiting_images = false;
             self.frames_deadline = None;
-            self.emit(EngineEvent::Download(DownloadRequest {
-                url: response.url.clone(),
-                filename,
-                mime: response.mime_type(),
-                body: Some(Arc::new(response.body)),
-            }));
+            if self.download_allowed(self.document_sandbox()) {
+                self.emit(EngineEvent::Download(DownloadRequest {
+                    url: response.url.clone(),
+                    filename,
+                    mime: response.mime_type(),
+                    body: Some(Arc::new(response.body)),
+                    client: None,
+                    gesture: false,
+                }));
+            }
             self.emit(EngineEvent::LoadFailed {
                 url,
                 error: Error::Cancelled,
@@ -294,7 +363,9 @@ impl Engine {
         if final_url.fragment().is_none() {
             final_url.set_fragment(url.fragment());
         }
-        self.commit(&final_url);
+        let policy = response.header("permissions-policy").map(str::to_owned);
+        let security = self.document_security(&final_url, &initiator, policy.as_deref());
+        self.commit(&final_url, &security.origin);
         self.checkpoint()?;
 
         // JavaScript is decided once per navigation; the document keeps it
@@ -304,10 +375,16 @@ impl Engine {
         // Step 1. The response body is consumed (and freed) here.
         let charset = response.charset().map(str::to_owned);
         let refresh_header = response.header("refresh").map(str::to_owned);
+        let csp = response
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+            .map(|(_, v)| v.clone())
+            .collect();
         let built = match self.build_document(response, &final_url, scripting, pdf) {
             Ok(built) => built,
             Err(error) => {
-                self.fail(final_url, error);
+                self.fail(final_url, error, initiator);
                 return Ok(());
             }
         };
@@ -319,6 +396,13 @@ impl Engine {
             script_lines,
             pdf,
         } = built;
+        // A frame's document without a response of its own has the policies of
+        // the one it is in (which its script may not reach: sandboxed).
+        doc.csp = match &self.frame_parent {
+            Some(parent) if final_url.scheme() == "about" => parent.container.csp.clone(),
+            _ => csp,
+        };
+        doc.security = Some(Box::new(security));
         let title = title.or_else(|| doc.title());
         if let Some(title) = &title {
             self.emit(EngineEvent::TitleChanged(title.clone()));
@@ -331,7 +415,7 @@ impl Engine {
         } else {
             UTF_8
         };
-        let mut cx = self.fetch_cx(&doc.url, cache);
+        let mut cx = self.fetch_cx(&doc, cache);
         cx.quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         self.mark_visited(&mut doc);
         // Form flags (`:checked`, `:disabled`, `:invalid`, …) before the first style.
@@ -371,6 +455,8 @@ impl Engine {
             st.forms.pattern_misses = pattern_misses;
             st.scan_refresh(refresh_header.as_deref());
             st.pdf = pdf;
+            st.scroll_restored = restored && !entry.manual_scroll;
+            st.entry = entry;
         }
 
         // Steps 3–6, first frame, step 7.
@@ -383,8 +469,12 @@ impl Engine {
         self.autofill_login_check();
         self.frame_dirty = true;
         self.render(true);
+        self.load_fragment = !restored;
+        if self.load_fragment {
+            self.focus_fragment();
+        }
         self.load_scrolled = self.scroll_to_fragment(None);
-        self.pdf_installed(&final_url);
+        self.pdf_installed();
         self.run_async_scripts(async_scripts)?;
         if let Some(state) = self.state() {
             state.borrow_mut().queue_parser_link_events();
@@ -446,10 +536,29 @@ impl Engine {
         self.print_deferred();
     }
 
+    /// Tell the parent document who the frame's document is.
+    fn report_origin(&self, url: &Url, origin: &Origin) {
+        if let Some(parent) = &self.frame_parent {
+            parent.send(FrameMessage::Committed {
+                url: url.clone(),
+                origin: origin.clone(),
+            });
+        }
+    }
+
     /// The response arrived: report the final URL and drop the old page
     /// (with its script context and JS heap).
-    fn commit(&mut self, url: &Url) {
+    fn commit(&mut self, url: &Url, origin: &Origin) {
+        self.autofill_navigated(url);
+        self.report_origin(url, origin);
         self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
+        let own = url.origin();
+        if self.frame_parent.is_none()
+            && (own.is_tuple() || origin.is_tuple())
+            && *origin != own
+        {
+            self.emit(EngineEvent::DocumentOrigin(origin.clone()));
+        }
         self.loading = Some(url.clone());
         self.drop_frames();
         // The document goes away with its open select popup.
@@ -478,8 +587,8 @@ impl Engine {
     }
 
     /// `LoadFailed`, then an error page (and its title) in place of the
-    /// document.
-    fn fail(&mut self, url: Url, error: Error) {
+    /// document. Its "Try again" link repeats the request of `initiator`.
+    fn fail(&mut self, url: Url, error: Error, initiator: Initiator) {
         self.loading = None;
         self.awaiting_images = false;
         self.frames_deadline = None;
@@ -488,7 +597,15 @@ impl Engine {
             error: error.clone(),
         });
         self.reset_pointer();
-        let doc = docs::error_document(&url, &error);
+        let mut doc = docs::error_document(&url, &error);
+        // Nobody's: the page that asked for `url` learns nothing from it.
+        let origin = Origin::new_opaque();
+        self.report_origin(&url, &origin);
+        doc.security = Some(Box::new(DocSecurity {
+            policy: PermissionsPolicy::top_level(&origin, None),
+            sandbox: Sandbox::NONE,
+            origin,
+        }));
         let title = doc.title();
         if let Some(title) = &title {
             self.emit(EngineEvent::TitleChanged(title.clone()));
@@ -504,7 +621,8 @@ impl Engine {
             text: self.services.text.as_ref(),
         });
         let marks = Arc::new(Mutex::new(FragmentMarks::default()));
-        let cx = self.fetch_cx(&url, CacheMode::Default);
+        let mut cx = self.fetch_cx(&doc, CacheMode::Default);
+        cx.client.initiator = initiator;
         let parts = self.doc_parts(cx, marks.clone(), UTF_8, true, false, title);
         self.install(
             DocState::new(doc, Vec::new(), styles, media, ImageMap::new(), parts),
@@ -525,18 +643,72 @@ impl Engine {
         self.services.script.is_some()
             && self.services.prefs.get().javascript
             && !is_internal_page(url)
+            && url.scheme() != "view-source"
+            && !self.sandbox.contains(Sandbox::SCRIPTS)
     }
 
-    fn fetch_cx(&self, referrer: &Url, cache: CacheMode) -> FetchCx {
+    fn destination(&self) -> Destination {
+        if self.frame_top.is_some() {
+            Destination::Frame
+        } else {
+            Destination::Document
+        }
+    }
+
+    fn console_error(&self, text: String) {
+        self.emit(EngineEvent::Console(ConsoleMessage {
+            level: ConsoleLevel::Error,
+            text,
+            source: None,
+        }));
+    }
+
+    /// Some document this frame is in is cross-site to the top-level one.
+    fn cross_site_ancestor(&self) -> bool {
+        let Some((top, inner)) = self.frame_ancestors.split_last() else {
+            return false;
+        };
+        inner.iter().any(|origin| !site::same_site(top, origin))
+    }
+
+    /// What the document makes its requests as. An `about:` document with
+    /// its creator's origin acts at the creator's URL.
+    fn client(&self, doc: &Document) -> Client {
+        let security = crate::frames::doc_security(doc);
+        let origin = security.origin;
+        let mut url = without_fragment(&doc.url);
+        if url.scheme() == "about" && !is_internal_page(&url) {
+            let of_parent = self
+                .frame_parent
+                .as_ref()
+                .is_some_and(|p| p.container.parent.origin == origin);
+            if let Some(parent) = self.frame_referrer.as_ref().filter(|_| of_parent) {
+                url = without_fragment(parent);
+            } else if let Ok(creator) = Url::parse(&origin.ascii_serialization()) {
+                url = creator;
+            }
+        }
+        let initiator = if is_internal_page(&url) {
+            Initiator::Browser
+        } else if url.scheme() == "file" && !security.sandbox.contains(Sandbox::ORIGIN) {
+            Initiator::LocalFile
+        } else {
+            Initiator::Origin(origin)
+        };
+        Client {
+            initiator,
+            top_level: self.frame_top.clone().unwrap_or_else(|| url.clone()),
+            cross_site_ancestor: self.cross_site_ancestor(),
+            url,
+        }
+    }
+
+    fn fetch_cx(&self, doc: &Document, cache: CacheMode) -> FetchCx {
         FetchCx {
             fetcher: self.services.fetcher.clone(),
             decoder: self.services.images.clone(),
             style: self.services.style.clone(),
-            referrer: without_fragment(referrer),
-            top_level: self
-                .frame_top
-                .clone()
-                .unwrap_or_else(|| without_fragment(referrer)),
+            client: self.client(doc),
             cache,
             quirks: false,
             timings: self.resource_timings.clone(),
@@ -631,10 +803,8 @@ impl Engine {
 
     /// Wakes this engine (a PDF page render finished).
     fn pdf_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let tx = self.wake.clone();
-        Arc::new(move || {
-            let _ = tx.send(lumen_common::msg::EngineCommand::Wake);
-        })
+        let wake = self.wake.clone();
+        Arc::new(move || wake.wake())
     }
 
     /// Turn a response into a document according to its MIME type (the
@@ -782,13 +952,17 @@ impl Engine {
     }
 
     /// After a load: scroll to the committed URL's fragment target, unless
-    /// it is where we already scrolled (`previous`).
+    /// it is where we already scrolled (`previous`) or the load restores a
+    /// session-history entry.
     fn scroll_to_fragment(&mut self, previous: Option<Point>) -> Option<Point> {
+        if !self.load_fragment {
+            return None;
+        }
         let state = self.state()?;
         let target = {
             let mut st = state.borrow_mut();
-            st.doc.url.fragment()?;
-            fragment_point(&mut st, false)
+            fragment_element(&st.doc)?;
+            st.url_fragment_point()
         };
         if let Some(point) = target
             && target != previous
@@ -799,58 +973,20 @@ impl Engine {
     }
 }
 
-/// The element named by the document URL's fragment (`id`, then `<a name>`).
-fn fragment_element(doc: &Document) -> Option<NodeId> {
-    let raw = doc.url.fragment()?;
-    let decoded = percent_decode(raw);
-    [decoded.as_str(), raw]
-        .into_iter()
-        .filter(|n| !n.is_empty())
-        .find_map(|name| {
-            doc.element_by_id(name).or_else(|| {
-                doc.elements_by_tag("a")
-                    .find(|&id| doc.element(id).and_then(|el| el.attr("name")) == Some(name))
-            })
-        })
-}
-
-/// Scroll position for the fragment of the document URL: the first box of
-/// its target element. With `allow_top`, an empty fragment or `#top` means
-/// the document start.
-fn fragment_point(st: &mut DocState, allow_top: bool) -> Option<Point> {
-    let decoded = percent_decode(st.doc.url.fragment()?);
-    if let Some(node) = fragment_element(&st.doc) {
-        st.update_style();
-        st.flush_layout();
-        let rect = st.layout.visual_rect(node)?;
-        let x = if rect.max_x() > st.media.viewport.width {
-            rect.x
-        } else {
-            0.0
-        };
-        return Some(Point::new(x, rect.y));
-    }
-    (allow_top && (decoded.is_empty() || decoded.eq_ignore_ascii_case("top")))
-        .then_some(Point::ZERO)
-}
-
-/// `about:settings`, `about:bookmarks` and `about:newtab` (any query): the
-/// shell's privileged pages, rendered without a script context.
-/// Engine-generated pages run no script (the browser's own pages and
-/// `view-source:` listings).
-fn is_internal_page(url: &Url) -> bool {
-    url.scheme() == "view-source"
-        || (url.scheme() == "about"
-            && matches!(
-                url.path(),
-                "settings" | "bookmarks" | "newtab" | "history" | "downloads"
-            ))
-}
-
-fn without_fragment(url: &Url) -> Url {
-    let mut url = url.clone();
-    url.set_fragment(None);
-    url
+/// Whether a frame's document at `url`, navigated to by `initiator`, may
+/// live in the realm of its parent document (of origin `parent`): only the
+/// documents without an address, and only with the parent's origin.
+fn shares_parent_realm(url: &Url, initiator: &Initiator, parent: &Origin) -> bool {
+    url.scheme() == "about"
+        && match url.path() {
+            "srcdoc" => true,
+            "blank" => match initiator {
+                Initiator::Origin(origin) => origin == parent,
+                Initiator::LocalFile => !parent.is_tuple(),
+                Initiator::Browser => false,
+            },
+            _ => false,
+        }
 }
 
 /// The document's encoding (fallback for its scripts and stylesheets):
@@ -879,11 +1015,6 @@ fn document_encoding(charset: Option<&str>, doc: &Document) -> &'static Encoding
         })
         .map(Encoding::output_encoding)
         .unwrap_or(UTF_8)
-}
-
-/// `%XX` decoding (invalid escapes kept literally), then lossy UTF-8.
-fn percent_decode(s: &str) -> String {
-    String::from_utf8_lossy(&lumen_common::net::percent_decode(s.as_bytes())).into_owned()
 }
 
 /// Text body → `String` (UTF-8 BOM stripped, invalid sequences replaced).
@@ -925,14 +1056,6 @@ mod tests {
     use lumen_common::fakes::DocBuilder;
 
     use super::*;
-
-    #[test]
-    fn percent_decoding() {
-        assert_eq!(percent_decode("caf%C3%A9"), "café");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("a%2"), "a%2");
-        assert_eq!(percent_decode("%zz"), "%zz");
-    }
 
     #[test]
     fn textual_types() {

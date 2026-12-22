@@ -1293,17 +1293,27 @@ const CASE_INSENSITIVE_ATTRS: &[&str] = &[
 ];
 
 /// Whether ASCII-whitespace-separated `list` contains `token` (a substring
-/// search instead of splitting the list for every class selector tested).
+/// splitting the list for every class selector tested).
 fn has_token(list: &str, token: &str) -> bool {
-    let bytes = list.as_bytes();
-    !token.is_empty()
-        && !token.bytes().any(|b| b.is_ascii_whitespace())
-        && list.match_indices(token).any(|(i, _)| {
-            (i == 0 || bytes[i - 1].is_ascii_whitespace())
-                && bytes
-                    .get(i + token.len())
-                    .is_none_or(u8::is_ascii_whitespace)
-        })
+    let (list, token) = (list.as_bytes(), token.as_bytes());
+    if token.is_empty() {
+        return false;
+    }
+    // Compares at word starts only: building a substring searcher costs more
+    // than the short lists it would search.
+    let mut word = 0;
+    while list.len() - word >= token.len() {
+        let end = word + token.len();
+        if list[word..end] == *token && list.get(end).is_none_or(u8::is_ascii_whitespace) {
+            // An (escaped) space in the selector matches no class.
+            return !token.iter().any(u8::is_ascii_whitespace);
+        }
+        match list[word..].iter().position(u8::is_ascii_whitespace) {
+            Some(space) => word += space + 1,
+            None => break,
+        }
+    }
+    false
 }
 
 fn match_attr(el: &ElementData, a: &AttrSel) -> bool {
@@ -1441,6 +1451,20 @@ mod tests {
         assert_eq!(spec("a::before"), (0, 0, 2));
         assert_eq!(spec("a:hover"), (0, 1, 1));
         assert_eq!(spec("div:has(> #a, .b)"), (1, 0, 1));
+    }
+
+    #[test]
+    fn class_tokens_are_whole_words() {
+        let list = " foo-bar foo\tbaz\nfoobar  é ";
+        for yes in ["foo-bar", "foo", "baz", "foobar", "é"] {
+            assert!(has_token(list, yes), "{yes}");
+        }
+        for no in [
+            "", "bar", "fo", "oo", "az", "foobarx", "foo-", "foo\tbaz", " foo", "é ",
+        ] {
+            assert!(!has_token(list, no), "{no:?}");
+        }
+        assert!(has_token("a", "a") && !has_token("", "a") && !has_token("a", "a b"));
     }
 
     #[test]

@@ -154,6 +154,8 @@ fn network_error_emits_load_failed_then_error_page() {
         url: url_of("https://missing.test/x"),
         disposition: Disposition::CurrentTab,
         post: None,
+        // As the navigation that failed.
+        initiator: lumen_common::net::Initiator::Browser,
     }));
 }
 
@@ -211,6 +213,11 @@ fn fragment_navigation_does_not_refetch() {
     let home = home_doc();
     let fetcher = Arc::new(home_fetcher());
     let h = Harness::new(fetcher.clone(), vec![home.doc.clone()]);
+    // Low enough for the section to reach the top.
+    h.send(EngineCommand::Resize {
+        viewport: Size::new(800.0, 20.0),
+        scale: 1.0,
+    });
     h.navigate(HOME);
     h.until_loaded();
     let fetches = fetcher.requests().len();
@@ -307,6 +314,7 @@ fn reload_bypasses_cache_and_refetches() {
         url: url_of("https://example.com/#sec"),
         kind: LoadKind::Reload,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     });
     let events = h.until_loaded();
     assert_eq!(names(&events)[0], "LoadStarted");
@@ -390,6 +398,7 @@ fn link_hover_and_clicks() {
         url: next.clone(),
         disposition,
         post: None,
+        initiator: lumen_common::net::Initiator::of(&url_of(HOME)),
     };
     events.extend(h.shutdown());
     assert_eq!(
@@ -402,10 +411,14 @@ fn link_hover_and_clicks() {
             open(Disposition::NewBackgroundTab),
             open(Disposition::NewForegroundTab),
             // The right click: the shell's context menu for the link.
-            EngineEvent::ContextMenu(ContextMenuRequest {
+            EngineEvent::ContextMenu(Box::new(ContextMenuRequest {
                 link: Some(next.clone()),
-                ..ContextMenuRequest::default()
-            }),
+                image: None,
+                selection: None,
+                editable: false,
+                initiator: lumen_common::net::Initiator::of(&url_of(HOME)),
+                sandbox: lumen_common::security::Sandbox::NONE,
+            })),
             // Released over plain text.
             EngineEvent::LinkHovered(None),
             EngineEvent::CursorChanged(Cursor::Text),
@@ -857,6 +870,7 @@ fn refresh_header_reload_waits_the_minimum_and_stop_cancels() {
             ("Refresh".to_owned(), "0".to_owned()),
         ],
         body: b"<html>".to_vec(),
+        tainting: lumen_common::net::Tainting::Basic,
     };
     let fetcher = MapFetcher::new().with_response(page, response);
     let h = Harness::new(
@@ -907,6 +921,7 @@ fn attachments_and_unknown_types_download() {
                         ),
                     ],
                     body: b"a,b\n1,2\n".to_vec(),
+                    tainting: lumen_common::net::Tainting::Basic,
                 },
             )
             .with("https://example.com/clip.mp4", "video/mp4", "MP4"),

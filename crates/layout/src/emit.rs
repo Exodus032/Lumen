@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
-use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
+use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::layout::{
     Backdrop, Fragment, FragmentId, FragmentKind, GridTracks, LayoutTree, PositionedGlyph,
-    TextControlGeometry, TextFragment, VideoFragment,
+    TextControlGeometry, TextFragment, VideoFragment, overflow_areas,
 };
 use lumen_common::style::{
     BorderStyle, ComputedStyle, ContainerSize, ContainerType, CornerRadius, Direction, Display,
-    ListStyleType, Overflow, Position,
+    ListStyleType, Overflow,
 };
 use lumen_common::text::FontMetrics;
 use taffy::NodeId;
@@ -70,16 +70,16 @@ pub(crate) fn absolute_positions(
         let origin = pos[usize::from(id)];
         let node = tree.node(id);
         let shift = content_shift(tree, id);
-        for &c in node.children.iter().chain(node.hoisted.iter()) {
-            let child = tree.node(c);
-            let hoisted = node.hoisted.contains(&c);
-            if is_out_of_flow(&child.taffy) && !hoisted {
-                continue;
-            }
-            let loc = child.layout.location;
+        // (Out-of-flow children only as hoisted ones: a box visited twice
+        // visits what is in it twice, and so on down.)
+        let children = node.children.iter().copied();
+        let in_flow = children.filter(|&c| !is_out_of_flow(&tree.node(c).taffy));
+        let hoisted = node.hoisted.iter().map(|&c| (c, 0.0));
+        for (c, shift) in in_flow.map(|c| (c, shift)).chain(hoisted) {
+            let loc = tree.node(c).layout.location;
             pos[usize::from(c)] = taffy::Point {
                 x: origin.x + loc.x,
-                y: origin.y + loc.y + if hoisted { 0.0 } else { shift },
+                y: origin.y + loc.y + shift,
             };
             stack.push(c);
         }
@@ -893,7 +893,7 @@ impl<'a> Emitter<'a> {
         };
         let node = self.tree.node(id);
         let m = marker.shaped.metrics;
-        let half = (marker.line_height - (m.ascent + m.descent)) / 2.0;
+        let half = ((marker.line_height - (m.ascent + m.descent)) / 2.0).floor();
         let origin = self.pos[usize::from(id)];
         let baseline = match &node.kind {
             BoxKind::Inline(ic) => ic
@@ -1465,10 +1465,10 @@ impl<'a> Emitter<'a> {
             snap(f);
         }
         out.root = root;
-        out.document_size = document_size(&out.fragments, viewport);
         let fixed = out.viewport_fixed();
-        out.scroll_overflow = scroll_overflow(&out.fragments, fixed.as_deref(), root);
-        out.transforms = resolve_transforms(&out.fragments);
+        (out.document_size, out.scroll_overflow) =
+            scroll_overflow(&out.fragments, fixed.as_deref(), root, viewport);
+        out.resolve_transforms();
         out.container_sizes = container_sizes(&out.fragments);
         out
     }
@@ -1496,138 +1496,32 @@ pub(crate) fn container_sizes(frags: &[Fragment]) -> HashMap<DomId, ContainerSiz
         .collect()
 }
 
-/// The scrollable size: the viewport grown to cover all (snapped)
-/// fragments except control content (clipped to its control).
-pub(crate) fn document_size(frags: &[Fragment], viewport: Size) -> Size {
-    let (mut w, mut h) = (viewport.width, viewport.height);
-    let mut i = 0;
-    while i < frags.len() {
-        let f = &frags[i];
-        w = w.max(f.rect.max_x());
-        h = h.max(f.rect.max_y());
-        i = if matches!(f.kind, FragmentKind::Control(..)) {
-            subtree_end(frags, i)
-        } else {
-            i + 1
-        };
-    }
-    Size::new(w, h)
-}
-
-/// Scrollable overflow rects of every inner scroll container (CSS Overflow
-/// 3): the padding box grown to cover the **margin boxes** of all descendant
-/// fragments that belong to it. Positioned descendants are included when
-/// layout placed them against a containing block inside the container (the
-/// fragment tree nests them there); viewport-fixed subtrees are not, and a
-/// scroll container clips what is below it (only its own margin box reaches
-/// its parent's area) — `overflow: clip` boxes propagate nothing either.
+/// The document's scrollable size (at least the viewport) and the
+/// scrollable overflow rect of every inner scroll container
+/// ([`overflow_areas`]).
 pub(crate) fn scroll_overflow(
     frags: &[Fragment],
     fixed: Option<&[bool]>,
     root: Option<FragmentId>,
-) -> HashMap<DomId, Rect> {
-    let n = frags.len();
-    let mut out = HashMap::new();
-    if n == 0 {
-        return out;
-    }
-    let mut parent = vec![u32::MAX; n];
-    for (i, f) in frags.iter().enumerate() {
-        for c in &f.children {
-            if c.index() > i && c.index() < n {
-                parent[c.index()] = i as u32;
-            }
-        }
-    }
-    // Union of the descendants' margin boxes, accumulated from children
-    // (fragments are in pre-order, so a reverse walk sees children first).
-    let mut acc = vec![Rect::ZERO; n];
-    let mut has = vec![false; n];
-    let scrollable =
-        |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
-    let clips = |o: Overflow| o == Overflow::Clip;
-    for i in (0..n).rev() {
-        let f = &frags[i];
-        let is_fixed = fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
-        let is_box = matches!(f.kind, FragmentKind::Box);
-        let container = is_box
-            && f.node.is_some()
-            && root != Some(FragmentId(i as u32))
-            && (scrollable(f.style.overflow_x) || scrollable(f.style.overflow_y));
-        let clipped = is_box && (clips(f.style.overflow_x) || clips(f.style.overflow_y));
-        let own = f.rect.inflate(&f.margin);
-        let inner = if has[i] { Some(acc[i]) } else { None };
-        acc[i] = Rect::ZERO;
-        has[i] = false;
-        let contribution = if container {
-            // The descendants' boxes reach every ancestor's area (not just
-            // the direct children: a nested wrapper must not hide what is
-            // below it from the scroll extent).
-            if let Some(node) = f.node {
-                let area = inner.map_or_else(|| f.padding_box(), |i| i.union(&f.padding_box()));
-                out.insert(node, area);
-            }
-            own
-        } else if clipped {
-            own
-        } else if let Some(inner) = inner {
-            own.union(&inner)
-        } else {
-            own
-        };
-        let mut p = parent[i];
-        // An absolutely positioned box's overflow belongs to its containing
-        // block: scroll containers between it and that block do not get it
-        // (Wikipedia's suggestion footer, positioned against the menu, made
-        // the list inside scroll).
-        if is_box && f.style.position == Position::Absolute {
-            while p != u32::MAX {
-                let a = &frags[p as usize].style;
-                if a.position != Position::Static || a.transform.is_some() {
-                    break;
-                }
-                p = parent[p as usize];
-            }
-        }
-        // A viewport-fixed subtree contributes nothing to its (non-fixed)
-        // ancestors, but inside it boxes accumulate normally: a scroll
-        // container that is itself fixed (a dialog, a popup menu) must see
-        // its descendants' overflow.
-        let parent_fixed = fixed
-            .and_then(|v| v.get(p as usize))
-            .copied()
-            .unwrap_or(false);
-        if p != u32::MAX && (!is_fixed || parent_fixed) {
-            let p = p as usize;
-            acc[p] = if has[p] {
-                acc[p].union(&contribution)
-            } else {
-                contribution
-            };
-            has[p] = true;
-        }
-    }
-    out
-}
-
-/// The non-identity transforms of transformable fragments (boxes,
-/// controls, replaced elements — not text, not non-replaced inline boxes),
-/// resolved against their snapped border boxes.
-pub(crate) fn resolve_transforms(fragments: &[Fragment]) -> Vec<(FragmentId, AxisTransform)> {
-    fragments
+    viewport: Size,
+) -> (Size, HashMap<DomId, Rect>) {
+    let areas = overflow_areas(frags, fixed, root);
+    let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+    let containers = frags
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| {
-            let t = f.style.transform.as_ref()?;
-            let inline_box =
-                matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
-            if f.node.is_none() || matches!(f.kind, FragmentKind::Text(_)) || inline_box {
-                return None;
-            }
-            let r = t.resolve(f.style.transform_origin, &f.rect);
-            (!r.is_identity()).then_some((FragmentId(i as u32), r))
+        .filter(|&(i, f)| {
+            matches!(f.kind, FragmentKind::Box)
+                && root != Some(FragmentId(i as u32))
+                && (scrolls(f.style.overflow_x) || scrolls(f.style.overflow_y))
         })
-        .collect()
+        .filter_map(|(i, f)| Some((f.node?, areas[i])))
+        .collect();
+    let document = root.map_or(viewport, |r| {
+        let a = areas[r.index()];
+        Size::new(viewport.width.max(a.max_x()), viewport.height.max(a.max_y()))
+    });
+    (document, containers)
 }
 
 /// Round a fragment's edges (and its border/padding edges) to whole CSS px

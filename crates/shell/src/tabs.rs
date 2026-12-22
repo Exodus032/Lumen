@@ -17,12 +17,16 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use lumen_common::fetch::check_local;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, Disposition, EngineCommand, EngineEvent, EventSink,
     Frame, InputEvent, KeyEvent, LoadKind, PostData, TabId, TabMemory, TabSpawner, TextInputState,
 };
+use lumen_common::net::{Destination, Initiator, is_internal_page};
+use lumen_common::script::PostedMessage;
+use lumen_common::security::Sandbox;
 use lumen_common::style::{ColorScheme, Cursor};
-use lumen_common::{Error, Point, Size, Url};
+use lumen_common::{Error, Origin, Point, Size, Url};
 
 use crate::bubble::Bubble;
 use crate::clipboard::Clipboard;
@@ -34,6 +38,7 @@ use crate::keys::{self, Scroll};
 use crate::omnibox::NEW_TAB_URL;
 use crate::popup::Popup;
 use crate::session::SessionHistory;
+use crate::settings::{SavedSession, SavedTab};
 
 /// Delivers an engine event tagged with the tab and the engine *epoch* (one
 /// per spawn), so events from a discarded engine can be told apart from its
@@ -78,6 +83,16 @@ enum Resend {
     Traverse(i32),
 }
 
+/// The navigation in flight: sent to the engine, not committed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    None,
+    /// The user's or the browser's own (typed, bookmark, back, reload).
+    User,
+    /// The page's (link, `location`, the opener).
+    Page,
+}
+
 /// One tab. While live it owns an engine command channel; the rest is the
 /// snapshot that survives discarding.
 #[derive(Debug)]
@@ -104,6 +119,9 @@ pub struct Tab {
     sent_viewport: Option<(Size, f32)>,
     /// URL of the last `Navigate` sent.
     nav_target: Option<Url>,
+    /// The document the engine shows ([`Entry::document`]); 0: none, or an
+    /// error page.
+    document: u64,
     /// Events belong to the navigation to `nav_target`: false from sending
     /// `Navigate` until its `LoadStarted` (or, for a same-document fragment
     /// navigation, its `NavigationCommitted`), so late events of a superseded
@@ -128,19 +146,32 @@ pub struct Tab {
     /// A document was committed in this tab (a tab opened only for a
     /// download has none and closes itself).
     committed: bool,
+    /// URL of the document the live engine shows, whatever the tab is
+    /// navigating to; `None` before the first one.
+    committed_url: Option<Url>,
+    /// That document's origin: who the tab is for messages, dialogs and
+    /// windows it opens (opaque without a document and for error pages).
+    origin: Origin,
+    pending: Pending,
+    /// Restrictions of the sandboxed frame that opened the tab.
+    sandbox: Sandbox,
     /// The current session entry was appended by the navigation in flight
     /// (dropped again when that navigation becomes a download).
     pending_entry: bool,
+    /// The page started a download by itself since the user last interacted
+    /// with it.
+    auto_download: bool,
     /// `dialog` is the shell's "Resend form data?" confirm for this.
     resend: Option<Resend>,
     /// Body for the first load of a tab opened by a POST submission that
     /// could not load yet (background tab without a free engine slot).
     deferred_post: Option<Arc<PostData>>,
-    /// The current document is one of the shell's own `about:` pages
-    /// (committed with an `about:` URL), so its `OpenUrl`s may reach
-    /// privileged handlers (settings, imports; PLAN.md §10.5). Decided at
-    /// commit: `pushState` cannot change it, and a document's events are
-    /// ordered before the next document's commit.
+    /// The current document is one of the browser's own pages
+    /// ([`is_internal_page`]; not `about:blank`, which belongs to whoever
+    /// opened it), so its `OpenUrl`s may reach privileged handlers
+    /// (settings, imports; PLAN.md §10.5). Decided at commit: `pushState`
+    /// cannot change it, and a document's events are ordered before the
+    /// next document's commit.
     internal: bool,
     /// Last `EngineEvent::Memory` of the current engine (phase 4).
     memory: Option<TabMemory>,
@@ -176,6 +207,7 @@ impl Tab {
             hidden_since: Some(now),
             sent_viewport: None,
             nav_target: None,
+            document: 0,
             accepting: true,
             pending_visit: None,
             dialog: None,
@@ -186,6 +218,11 @@ impl Tab {
             bubble: None,
             find: FindBar::default(),
             committed: false,
+            committed_url: None,
+            origin: Origin::new_opaque(),
+            pending: Pending::None,
+            sandbox: Sandbox::NONE,
+            auto_download: false,
             pending_entry: false,
             resend: None,
             deferred_post: None,
@@ -207,8 +244,32 @@ impl Tab {
         self.pdf_viewer
     }
 
+    /// The URL the tab shows (omnibox, bookmarks, zoom): of its document,
+    /// or where the user is taking it. A page navigating the tab does not
+    /// get to show the target's address over its own content: until the
+    /// target commits, the page's stays.
     pub fn url(&self) -> &Url {
-        &self.session.current().url
+        match &self.committed_url {
+            Some(url) if self.pending != Pending::User => url,
+            _ => &self.session.current().url,
+        }
+    }
+
+    /// What opens this tab again at the next start.
+    pub fn saved(&self) -> SavedTab {
+        SavedTab {
+            url: self.url().clone(),
+            initiator: self.session.current().initiator.clone(),
+            sandbox: self.sandbox,
+        }
+    }
+
+    /// The engine is gone, and with it the document's identity.
+    fn forget_document(&mut self) {
+        self.committed_url = None;
+        self.origin = Origin::new_opaque();
+        self.pending = Pending::None;
+        self.internal = false;
     }
 
     #[cfg(test)]
@@ -333,6 +394,7 @@ const MAX_CLOSED: usize = 10;
 /// A closed tab: its back/forward history and where it was in the strip.
 struct ClosedTab {
     session: SessionHistory,
+    sandbox: Sandbox,
     index: usize,
 }
 
@@ -443,10 +505,28 @@ impl TabManager {
         position: Option<usize>,
         now: Instant,
     ) -> usize {
-        self.open_tab_with(url, mode, position, now, None)
+        let sandbox = Sandbox::NONE;
+        self.open_tab_with(url, mode, position, now, None, Initiator::Browser, sandbox)
     }
 
-    /// [`TabManager::open_tab`] for a navigation that may be a POST.
+    /// Open the tabs of `session` (not empty) in this empty window. Only the
+    /// active one loads while the cap on live engines is one.
+    pub fn open_session(&mut self, session: SavedSession, now: Instant) {
+        let SavedSession { mut tabs, active } = session;
+        let mut open = |tab: SavedTab, mode, position| {
+            let (initiator, sandbox) = (tab.initiator, tab.sandbox);
+            self.open_tab_with(tab.url, mode, position, now, None, initiator, sandbox);
+        };
+        open(tabs.remove(active), OpenMode::Foreground, None);
+        for (i, tab) in tabs.into_iter().enumerate() {
+            let position = if i < active { i } else { i + 1 };
+            open(tab, OpenMode::Background, Some(position));
+        }
+    }
+
+    /// [`TabManager::open_tab`] for a navigation that may be a POST, from a
+    /// page, and into a sandboxed tab.
+    #[allow(clippy::too_many_arguments)]
     fn open_tab_with(
         &mut self,
         url: Url,
@@ -454,9 +534,20 @@ impl TabManager {
         position: Option<usize>,
         now: Instant,
         post: Option<Arc<PostData>>,
+        initiator: Initiator,
+        sandbox: Sandbox,
     ) -> usize {
         let id = self.alloc_id();
+        // (A `javascript:` URL needs a document to run in: a new tab has
+        // none.)
+        let url = if url.scheme() == "javascript" {
+            Url::parse("about:blank").expect("static URL")
+        } else {
+            url
+        };
         let mut tab = Tab::new(id, url, now);
+        tab.session.current_mut().initiator = initiator;
+        tab.sandbox = sandbox;
         tab.deferred_post = post;
         self.insert_tab(tab, mode, position, now)
     }
@@ -471,8 +562,27 @@ impl TabManager {
         let id = self.alloc_id();
         let mut tab = Tab::new(id, closed.session.current().url.clone(), now);
         tab.session = closed.session;
+        tab.sandbox = closed.sandbox;
         self.insert_tab(tab, OpenMode::Foreground, Some(closed.index), now);
         true
+    }
+
+    /// Open a link of the active tab's page, or of a frame in it, in a new
+    /// background tab: for the document of `initiator`, with the
+    /// restrictions `sandbox`.
+    pub fn open_link(&mut self, url: Url, initiator: Initiator, sandbox: Sandbox, now: Instant) {
+        let Some(t) = self.active() else { return };
+        if !refused(t.id, &initiator, &url) {
+            self.open_tab_with(
+                url,
+                OpenMode::Background,
+                None,
+                now,
+                None,
+                initiator,
+                sandbox,
+            );
+        }
     }
 
     /// Insert `tab` at `position` (default: end) and return its index.
@@ -601,9 +711,13 @@ impl TabManager {
         if !self.tabs[idx].is_live() {
             // A tab opened by a POST that never loaded posts now; a
             // respawned discarded tab reloads its entry with GET.
-            let restore = self.tabs[idx].session.current().scroll;
+            let entry = self.tabs[idx].session.current();
+            let (kind, restore) = match entry.document {
+                0 => (LoadKind::Normal, None),
+                _ => (LoadKind::Traverse, entry.restore()),
+            };
             let post = self.tabs[idx].deferred_post.take();
-            self.load_current(idx, LoadKind::Normal, Some(restore), post);
+            self.load_current(idx, kind, restore, post);
         }
     }
 
@@ -681,15 +795,16 @@ impl TabManager {
             None => t.send(EngineCommand::DialogReply(reply)),
             Some(_) if !reply.accepted => {}
             Some(Resend::Reload(kind)) => {
-                let restore = t.scroll;
-                let post = t.session.current().post.clone();
-                self.load_current(idx, kind, Some(restore), post);
+                t.session.current_mut().scroll = t.scroll;
+                let entry = t.session.current();
+                let (restore, post) = (entry.restore(), entry.post.clone());
+                self.load_current(idx, kind, restore, post);
             }
             Some(Resend::Traverse(delta)) => {
                 t.session.current_mut().scroll = t.scroll;
                 if let Some(e) = t.session.go(delta) {
-                    let (restore, post) = (e.scroll, e.post.clone());
-                    self.load_current(idx, LoadKind::Normal, Some(restore), post);
+                    let (restore, post) = (e.restore(), e.post.clone());
+                    self.load_current(idx, LoadKind::Traverse, restore, post);
                 }
             }
         }
@@ -844,6 +959,7 @@ impl TabManager {
             }
             self.closed.push(ClosedTab {
                 session: tab.session,
+                sandbox: tab.sandbox,
                 index: idx,
             });
         }
@@ -885,29 +1001,57 @@ impl TabManager {
 
     /// `window.open` from tab `at`: a foreground tab after it whose engine
     /// gets `window.opener` before it loads.
-    fn open_popup_tab(&mut self, url: Url, at: usize, handle: u32, now: Instant) {
+    fn open_popup_tab(
+        &mut self,
+        url: Url,
+        at: usize,
+        handle: u32,
+        initiator: Initiator,
+        now: Instant,
+    ) {
         let opener = self.tabs[at].id;
-        let origin = self.tabs[at].url().origin().ascii_serialization();
+        let origin = self.tabs[at].origin.ascii_serialization();
+        let sandbox = self.tabs[at].sandbox;
         let id = self.alloc_id();
         let idx = (at + 1).min(self.tabs.len());
         if idx <= self.active {
             self.active += 1;
         }
+        // `open("javascript:…")` runs in the popup's `about:blank`, which
+        // has the opener's origin.
+        let (url, script) = if url.scheme() == "javascript" {
+            let blank = Url::parse("about:blank").expect("static URL");
+            (blank, Some(script_url(url, initiator.clone())))
+        } else {
+            (url, None)
+        };
         let mut tab = Tab::new(id, url, now);
+        tab.session.current_mut().initiator = initiator;
         tab.opener = Some((opener, handle));
         tab.opener_origin = Some(origin);
+        tab.sandbox = sandbox;
         self.tabs.insert(idx, tab);
         if let Some(o) = self.tabs.iter_mut().find(|t| t.id == opener) {
             o.popups.push((handle, id));
         }
         self.activate(idx, now);
+        if let Some(script) = script {
+            self.tabs[idx].send(script);
+        }
     }
 
-    /// Route a `postMessage` between a tab and its opener/popup when the
-    /// target origin matches the receiver's.
-    fn route_window_message(&mut self, idx: usize, to: Option<u32>, json: String, target: String) {
+    /// Route a `postMessage` between a tab and its opener/popup. The
+    /// receiving engine compares the target origin with the document it
+    /// shows on delivery.
+    fn route_window_message(
+        &mut self,
+        idx: usize,
+        to: Option<u32>,
+        message: PostedMessage,
+        target: String,
+    ) {
         let t = &self.tabs[idx];
-        let sender = t.url().origin().ascii_serialization();
+        let sender = t.origin.ascii_serialization();
         let dest = match to {
             None => t.opener.map(|(o, h)| (o, Some(h))),
             Some(h) => t
@@ -925,13 +1069,12 @@ impl TabManager {
         } else {
             target
         };
-        if target == "*" || target == d.url().origin().ascii_serialization() {
-            d.send(EngineCommand::WindowMessage {
-                json,
-                origin: sender,
-                from,
-            });
-        }
+        d.send(EngineCommand::WindowMessage {
+            message,
+            origin: sender,
+            from,
+            target,
+        });
     }
 
     /// The index of popup `handle` of tab `idx`.
@@ -947,12 +1090,37 @@ impl TabManager {
     /// Navigate the active tab to `url` (new session-history entry).
     pub fn navigate(&mut self, url: Url) {
         if !self.tabs.is_empty() {
-            self.navigate_tab(self.active, url, None);
+            self.tabs[self.active].auto_download = false;
+            self.navigate_tab(self.active, url, None, Initiator::Browser);
         }
     }
 
-    fn navigate_tab(&mut self, idx: usize, url: Url, post: Option<Arc<PostData>>) {
+    /// Whether `tab`'s page may start a download now: when the user asked
+    /// for it, or once until the user interacts with the page again (Chrome
+    /// asks before more).
+    pub fn may_download(&mut self, tab: TabId, epoch: u64, gesture: bool) -> bool {
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == tab && t.epoch == epoch)
+            .is_some_and(|t| gesture || !std::mem::replace(&mut t.auto_download, true))
+    }
+
+    fn navigate_tab(
+        &mut self,
+        idx: usize,
+        url: Url,
+        post: Option<Arc<PostData>>,
+        initiator: Initiator,
+    ) {
         let t = &mut self.tabs[idx];
+        if url.scheme() == "javascript" {
+            // Not a navigation: the engine runs it in the document it
+            // shows, if that has the initiator's origin. It must not enter
+            // the session history, from where Back would run it elsewhere.
+            t.send(script_url(url, initiator));
+            return;
+        }
+        let pending = Pending::by(&initiator);
         t.session.current_mut().scroll = t.scroll;
         let appended = if post.is_some() {
             t.session.push_post(url);
@@ -960,14 +1128,26 @@ impl TabManager {
         } else {
             t.session.push(url)
         };
+        t.session.current_mut().initiator = initiator;
         self.load_current(idx, LoadKind::Normal, None, post);
         self.tabs[idx].pending_entry = appended;
+        self.tabs[idx].pending = pending;
     }
 
     /// `location.replace()`: load `url` in place of the current entry.
-    fn navigate_tab_replace(&mut self, idx: usize, url: Url, post: Option<Arc<PostData>>) {
-        self.tabs[idx].session.replace_current(url);
+    fn navigate_tab_replace(
+        &mut self,
+        idx: usize,
+        url: Url,
+        post: Option<Arc<PostData>>,
+        initiator: Initiator,
+    ) {
+        let pending = Pending::by(&initiator);
+        let session = &mut self.tabs[idx].session;
+        session.replace_current(url);
+        session.current_mut().initiator = initiator;
         self.load_current(idx, LoadKind::Normal, None, post);
+        self.tabs[idx].pending = pending;
     }
 
     /// Reload every tab satisfying `pred` (they show data that just
@@ -978,8 +1158,10 @@ impl TabManager {
             if !pred(&self.tabs[idx]) {
                 continue;
             }
-            let restore = self.tabs[idx].scroll;
-            self.load_current(idx, LoadKind::Reload, Some(restore), None);
+            let t = &mut self.tabs[idx];
+            t.session.current_mut().scroll = t.scroll;
+            let restore = t.session.current().restore();
+            self.load_current(idx, LoadKind::Reload, restore, None);
             reloaded = true;
         }
         reloaded
@@ -994,24 +1176,26 @@ impl TabManager {
     }
 
     /// Move tab `idx` by `delta` session-history entries (`history.go`);
-    /// `0` reloads, out of range does nothing. Onto (or reloading) an entry
-    /// with a kept POST body asks "Resend form data?" first.
+    /// `0` reloads, out of range does nothing. Loading an entry with a kept
+    /// POST body asks "Resend form data?" first.
     fn traverse(&mut self, idx: usize, delta: i32) {
         let Some(t) = self.tabs.get_mut(idx) else {
             return;
         };
         if delta == 0 {
-            self.reload_tab(idx, LoadKind::Normal);
+            self.reload_tab(idx, LoadKind::ScriptReload);
             return;
         }
         match t.session.peek(delta) {
             None => {}
-            Some(e) if e.post.is_some() => self.ask_resend(idx, Resend::Traverse(delta)),
+            Some(e) if e.post.is_some() && e.document != t.document => {
+                self.ask_resend(idx, Resend::Traverse(delta));
+            }
             Some(_) => {
                 t.session.current_mut().scroll = t.scroll;
                 if let Some(e) = t.session.go(delta) {
-                    let restore = e.scroll;
-                    self.load_current(idx, LoadKind::Normal, Some(restore), None);
+                    let restore = e.restore();
+                    self.load_current(idx, LoadKind::Traverse, restore, None);
                 }
             }
         }
@@ -1031,8 +1215,8 @@ impl TabManager {
         if t.session.current().post.is_some() && t.is_live() {
             self.ask_resend(idx, Resend::Reload(kind));
         } else {
-            let restore = t.scroll;
-            self.load_current(idx, kind, Some(restore), None);
+            let restore = t.session.current().restore();
+            self.load_current(idx, kind, restore, None);
         }
     }
 
@@ -1062,8 +1246,22 @@ impl TabManager {
         let t = &mut self.tabs[idx];
         t.pending_entry = false;
         let entry = t.session.current_mut();
-        entry.set_post(post.as_ref());
+        // Within the document, its POST body stays with the entry.
+        if kind != LoadKind::Traverse || post.is_some() || entry.document != t.document {
+            entry.set_post(post.as_ref());
+        }
+        if kind == LoadKind::Normal {
+            entry.renew_document();
+        }
         let url = entry.url.clone();
+        // `location.reload()` is the page's own navigation (a `data:` page
+        // has no origin to make it with, `about:blank` its creator's).
+        if kind == LoadKind::ScriptReload
+            && !matches!(entry.url.scheme(), "data" | "blob" | "about")
+        {
+            entry.initiator = Initiator::of(&entry.url);
+        }
+        let initiator = entry.initiator.clone();
         if url.scheme() == "about"
             && url.path() == "history"
             && let Some(sink) = &self.history_sink
@@ -1074,6 +1272,7 @@ impl TabManager {
             t.title = entry.title.clone();
         }
         t.nav_target = Some(url.clone());
+        t.pending = Pending::User;
         t.accepting = false;
         t.loading = true;
         t.pending_scroll = restore;
@@ -1083,7 +1282,13 @@ impl TabManager {
         t.resend = None;
         t.popup = None; // the page drops its open list on navigation
         t.bubble = None;
-        t.send(EngineCommand::Navigate { url, kind, post });
+        t.send(EngineCommand::SetSessionEntry(t.session.message()));
+        t.send(EngineCommand::Navigate {
+            url,
+            kind,
+            post,
+            initiator,
+        });
     }
 
     fn ensure_live(&mut self, idx: usize) {
@@ -1101,6 +1306,8 @@ impl TabManager {
             deliver: self.deliver.clone(),
         });
         t.engine = Some(self.spawner.spawn(t.id, sink));
+        t.document = 0;
+        t.forget_document();
         t.frame = None;
         t.dialog = None;
         t.resend = None;
@@ -1111,6 +1318,9 @@ impl TabManager {
         t.bubble = None;
         t.sent_viewport = Some((viewport, scale));
         t.send(EngineCommand::Resize { viewport, scale });
+        if t.sandbox != Sandbox::NONE {
+            t.send(EngineCommand::SetSandbox(t.sandbox));
+        }
         if let Some(origin) = t.opener_origin.clone() {
             t.send(EngineCommand::SetOpener(Some(origin)));
         }
@@ -1141,6 +1351,7 @@ impl TabManager {
         t.sent_viewport = None;
         t.hovered_link = None;
         t.nav_target = None;
+        t.forget_document();
         t.text_input = None;
         t.popup = None;
         t.bubble = None;
@@ -1235,6 +1446,7 @@ impl TabManager {
                 InputEvent::KeyDown(_) | InputEvent::Text(_) | InputEvent::MouseDown { .. }
             ) {
                 t.bubble = None;
+                t.auto_download = false;
             }
             t.send(EngineCommand::Input(event));
         }
@@ -1327,16 +1539,14 @@ impl TabManager {
             && !t.accepting
             && same_document(Some(url), t.nav_target.as_ref())
         {
-            // Same-document fragment navigation: commit (+ ScrollTo) only,
-            // no LoadStarted/LoadFinished and no new frame. Back/forward
-            // restore the entry's scroll (a following ScrollTo overrides).
+            // Same-document navigation: commit (+ ScrollTo, also when
+            // back/forward restore the entry's offset) only, no
+            // LoadStarted/LoadFinished and no new frame.
             fragment = true;
             t.accepting = true;
             t.loading = false;
             t.awaiting_first_frame = false;
-            if let Some(p) = t.pending_scroll.take() {
-                t.scroll = t.clamp(p, viewport);
-            }
+            t.pending_scroll = None;
         }
         if !t.accepting
             && matches!(
@@ -1348,6 +1558,7 @@ impl TabManager {
                     | EngineEvent::LoadFailed { .. }
                     | EngineEvent::ScrollTo(_)
                     | EngineEvent::HistoryUpdate { .. }
+                    | EngineEvent::ScrollRestoration(_)
                     | EngineEvent::HistoryTraverse(_)
                     | EngineEvent::KeyUnhandled(_)
                     | EngineEvent::Dialog(_)
@@ -1366,12 +1577,16 @@ impl TabManager {
                 self.flush_visit(idx);
                 let t = &mut self.tabs[idx];
                 t.committed = true;
+                t.committed_url = Some(url.clone());
+                t.pending = Pending::None;
                 t.pending_entry = false;
                 let entry = t.session.current_mut();
                 if fragment {
                     entry.url = url.clone();
                     entry.title = t.title.clone();
+                    entry.document = t.document;
                 } else {
+                    t.document = entry.document;
                     if entry.url != url {
                         // Redirected: a POST that ends elsewhere was turned
                         // into a GET (303) or must not be re-posted unasked.
@@ -1383,7 +1598,8 @@ impl TabManager {
                     // reload or history entry must not keep an old one.
                     entry.title.clear();
                     t.title.clear();
-                    t.internal = url.scheme() == "about";
+                    t.origin = url.origin();
+                    t.internal = is_internal_page(&url);
                     t.memory = None; // measured the previous document
                     t.audible = false; // the previous document's sound stopped
                     t.sent_scroll = None; // a new document starts unscrolled
@@ -1394,6 +1610,10 @@ impl TabManager {
                 }
                 t.pending_visit = Some(url);
                 true
+            }
+            EngineEvent::DocumentOrigin(origin) => {
+                t.origin = origin;
+                false
             }
             EngineEvent::PdfViewer => {
                 t.pdf_viewer = true;
@@ -1445,15 +1665,25 @@ impl TabManager {
                 error: Error::Cancelled,
                 ..
             } => {
-                // Stopped by the user: no error page, keep the last frame.
+                // Stopped by the user: no error page, keep the last frame,
+                // which is still the previous entry's.
                 let id = t.id;
                 t.loading = false;
                 t.pending_scroll = None;
+                t.pending = Pending::None;
+                if std::mem::take(&mut t.pending_entry) {
+                    t.session.pop();
+                }
                 self.flush_visit(idx);
                 log_load("failed", id);
                 true
             }
-            EngineEvent::LoadFailed { .. } => {
+            EngineEvent::LoadFailed { url, .. } => {
+                // An error page: shown for `url`, but nobody's document.
+                t.forget_document();
+                t.committed_url = Some(url);
+                t.pending_entry = false;
+                t.document = 0;
                 t.loading = false;
                 t.pending_scroll = None;
                 t.pending_visit = None; // don't pollute autocomplete with typos
@@ -1472,25 +1702,63 @@ impl TabManager {
                 url,
                 disposition,
                 post,
+                initiator,
             } => {
-                match disposition {
-                    Disposition::CurrentTab => self.navigate_tab(idx, url, post),
-                    Disposition::CurrentTabReplace => self.navigate_tab_replace(idx, url, post),
-                    Disposition::NewBackgroundTab => {
-                        self.open_tab_with(url, OpenMode::Background, Some(idx + 1), now, post);
-                    }
-                    Disposition::NewForegroundTab => {
-                        self.open_tab_with(url, OpenMode::Foreground, Some(idx + 1), now, post);
-                    }
+                // (Pages run their own `javascript:` URLs themselves.)
+                if url.scheme() == "javascript" || refused(tab, &initiator, &url) {
+                    return false;
                 }
+                let mode = match disposition {
+                    Disposition::CurrentTab => {
+                        self.navigate_tab(idx, url, post, initiator);
+                        return true;
+                    }
+                    Disposition::CurrentTabReplace => {
+                        self.navigate_tab_replace(idx, url, post, initiator);
+                        return true;
+                    }
+                    Disposition::NewBackgroundTab => OpenMode::Background,
+                    Disposition::NewForegroundTab => OpenMode::Foreground,
+                };
+                let sandbox = t.sandbox;
+                self.open_tab_with(url, mode, Some(idx + 1), now, post, initiator, sandbox);
                 true
             }
-            EngineEvent::OpenPopup { url, handle } => {
-                self.open_popup_tab(url, idx, handle, now);
+            EngineEvent::OpenSandboxed {
+                url,
+                disposition,
+                post,
+                initiator,
+                sandbox,
+            } => {
+                if url.scheme() == "javascript" || refused(tab, &initiator, &url) {
+                    return false;
+                }
+                let mode = match disposition {
+                    Disposition::NewBackgroundTab => OpenMode::Background,
+                    _ => OpenMode::Foreground,
+                };
+                let sandbox = sandbox | t.sandbox;
+                self.open_tab_with(url, mode, Some(idx + 1), now, post, initiator, sandbox);
                 true
             }
-            EngineEvent::WindowMessage { to, json, target } => {
-                self.route_window_message(idx, to, json, target);
+            EngineEvent::OpenPopup {
+                url,
+                handle,
+                initiator,
+            } => {
+                if refused(tab, &initiator, &url) {
+                    return false;
+                }
+                self.open_popup_tab(url, idx, handle, initiator, now);
+                true
+            }
+            EngineEvent::WindowMessage {
+                to,
+                message,
+                target,
+            } => {
+                self.route_window_message(idx, to, message, target);
                 false
             }
             EngineEvent::CloseWindow(None) => {
@@ -1508,9 +1776,15 @@ impl TabManager {
                 }
                 None => false,
             },
-            EngineEvent::NavigatePopup { handle, url } => {
-                if let Some(p) = self.popup_index(idx, handle) {
-                    self.navigate_tab(p, url, None);
+            EngineEvent::NavigatePopup {
+                handle,
+                url,
+                initiator,
+            } => {
+                if let Some(p) = self.popup_index(idx, handle)
+                    && !refused(tab, &initiator, &url)
+                {
+                    self.navigate_tab(p, url, None, initiator);
                 }
                 false
             }
@@ -1526,6 +1800,7 @@ impl TabManager {
             EngineEvent::Exited => {
                 // Unrequested exit: the next activation respawns it.
                 t.engine = None;
+                t.forget_document();
                 t.loading = false;
                 t.frame = None;
                 t.dialog = None;
@@ -1535,24 +1810,39 @@ impl TabManager {
                 t.bubble = None;
                 visible
             }
-            EngineEvent::HistoryUpdate { url, replace } => {
-                // pushState/replaceState: same document, new URL, no load.
-                // Neither carries a body: replaceState on a POST result is
-                // how pages avoid the resubmission prompt on reload.
+            EngineEvent::HistoryUpdate {
+                url,
+                replace,
+                state,
+            } => {
+                // pushState/replaceState/fragment: same document, new URL,
+                // no load. None carries a body: replaceState on a POST
+                // result is how pages avoid the resubmission prompt on
+                // reload.
+                t.committed_url = Some(url.clone());
                 t.session.current_mut().scroll = t.scroll;
                 if replace {
                     let entry = t.session.current_mut();
                     entry.url = url;
                     entry.post = None;
+                    entry.state = state;
                 } else {
-                    t.session.push_state(url.clone(), &t.title);
+                    t.session.push_state(url.clone(), &t.title, state);
                     self.flush_visit(idx);
                     self.tabs[idx].pending_visit = Some(url);
                 }
                 visible
             }
+            EngineEvent::ScrollRestoration(manual) => {
+                t.session.current_mut().manual_scroll = manual;
+                false
+            }
             EngineEvent::HistoryTraverse(delta) => {
                 self.traverse(idx, delta);
+                let t = &mut self.tabs[idx];
+                if t.pending == Pending::User {
+                    t.pending = Pending::Page;
+                }
                 true
             }
             EngineEvent::KeyUnhandled(key) => {
@@ -1564,9 +1854,9 @@ impl TabManager {
             }
             EngineEvent::Dialog(request) => {
                 // "example.com says"; file:/data:/about: pages: "This page says".
-                let origin = match t.url().host_str() {
-                    Some(host) if !host.is_empty() => host.to_owned(),
-                    _ => "This page".to_owned(),
+                let origin = match &t.origin {
+                    Origin::Tuple(_, host, _) => host.to_string(),
+                    Origin::Opaque(_) => "This page".to_owned(),
                 };
                 // A page dialog takes over from a pending "Resend form data?"
                 // (the user can reload again).
@@ -1674,6 +1964,21 @@ fn log_load(outcome: &str, tab: TabId) {
     }
 }
 
+/// Whether the page of `tab` asked for a URL it may not open (local files,
+/// the browser's own pages); reported like a console message of the page.
+fn refused(tab: TabId, initiator: &Initiator, url: &Url) -> bool {
+    let Err(error) = check_local(initiator, url, Destination::Document) else {
+        return false;
+    };
+    let message = ConsoleMessage {
+        level: ConsoleLevel::Error,
+        text: error.to_string(),
+        source: None,
+    };
+    eprintln!("{}", console_line(tab, &message));
+    true
+}
+
 /// One stderr line for a console message: `[tab N] level: text (url:line)`.
 pub fn console_line(tab: TabId, m: &ConsoleMessage) -> String {
     let level = match m.level {
@@ -1686,6 +1991,26 @@ pub fn console_line(tab: TabId, m: &ConsoleMessage) -> String {
     match &m.source {
         Some((url, line)) => format!("[tab {}] {level}: {} ({url}:{line})", tab.0, m.text),
         None => format!("[tab {}] {level}: {}", tab.0, m.text),
+    }
+}
+
+impl Pending {
+    fn by(initiator: &Initiator) -> Pending {
+        match initiator {
+            Initiator::Browser => Pending::User,
+            Initiator::LocalFile | Initiator::Origin(_) => Pending::Page,
+        }
+    }
+}
+
+/// The command that runs a `javascript:` URL in a tab's current document
+/// (its engine checks the initiator's origin against it).
+fn script_url(url: Url, initiator: Initiator) -> EngineCommand {
+    EngineCommand::Navigate {
+        url,
+        kind: LoadKind::Normal,
+        post: None,
+        initiator,
     }
 }
 
@@ -1704,7 +2029,9 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
 
     use lumen_common::display::DisplayList;
-    use lumen_common::msg::{DialogKind, DialogRequest, Key, Modifiers, MouseButton, NamedKey};
+    use lumen_common::msg::{
+        DialogKind, DialogRequest, Key, Modifiers, MouseButton, NamedKey, SessionEntry,
+    };
 
     use crate::dialog::DialogInput;
     use lumen_common::style::Color;
@@ -1738,6 +2065,14 @@ mod tests {
                 for cmd in rx {
                     log.lock().unwrap().push((tab, cmd.clone()));
                     match cmd {
+                        // Runs in the document, not a navigation.
+                        EngineCommand::Navigate { url, .. } if url.scheme() == "javascript" => {}
+                        // A server that never answers.
+                        EngineCommand::Navigate { url, .. }
+                            if url.host_str() == Some("slow.test") =>
+                        {
+                            sink.send(tab, EngineEvent::LoadStarted { url });
+                        }
                         EngineCommand::Navigate { url, .. } => {
                             sink.send(tab, EngineEvent::LoadStarted { url: url.clone() });
                             sink.send(tab, EngineEvent::NavigationCommitted { url: url.clone() });
@@ -1770,6 +2105,7 @@ mod tests {
                                     url,
                                     disposition,
                                     post: None,
+                                    initiator: lumen_common::net::Initiator::Browser,
                                 },
                             );
                         }
@@ -1951,6 +2287,7 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://auth.test/login"),
                 handle: 7,
+                initiator: lumen_common::net::Initiator::Browser,
             },
             h.now,
         );
@@ -1969,28 +2306,30 @@ mod tests {
                 popup_epoch,
                 EngineEvent::WindowMessage {
                     to: None,
-                    json: json.to_owned(),
+                    message: json.into(),
                     target: target.to_owned(),
                 },
                 h.now,
             );
         };
-        post(&mut h, "https://evil.test", "\"leak\"");
-        post(&mut h, "https://app.test", "\"token\"");
-        assert!(h.saw(
-            opener,
-            &EngineCommand::WindowMessage {
-                json: "\"token\"".to_owned(),
-                origin: "https://auth.test".to_owned(),
-                from: Some(7),
-            }
-        ));
-        assert!(
-            !h.commands(opener).iter().any(
-                |c| matches!(c, EngineCommand::WindowMessage { json, .. } if json.contains("leak"))
-            ),
-            "a mismatched target origin is dropped"
-        );
+        // The receiving engine drops what is not for its document's origin.
+        for (target, sent) in [
+            ("https://app.test", "https://app.test"),
+            ("https://evil.test", "https://evil.test"),
+            ("*", "*"),
+            ("/", "https://auth.test"),
+        ] {
+            post(&mut h, target, "\"token\"");
+            assert!(h.saw(
+                opener,
+                &EngineCommand::WindowMessage {
+                    message: "\"token\"".into(),
+                    origin: "https://auth.test".to_owned(),
+                    from: Some(7),
+                    target: sent.to_owned(),
+                }
+            ));
+        }
         h.mgr
             .handle_event(popup, popup_epoch, EngineEvent::CloseWindow(None), h.now);
         assert_eq!(h.hosts(), ["app.test"]);
@@ -2000,6 +2339,454 @@ mod tests {
         h.mgr
             .handle_event(opener, epoch, EngineEvent::CloseWindow(None), h.now);
         assert_eq!(h.hosts(), ["app.test"]);
+    }
+
+    fn site(url: &str) -> Initiator {
+        Initiator::of(&u(url))
+    }
+
+    /// An event of the page in tab `idx`.
+    fn page_event(h: &mut Harness, idx: usize, event: EngineEvent) -> bool {
+        let (tab, epoch) = (h.mgr.tabs()[idx].id(), h.mgr.tabs()[idx].epoch);
+        h.mgr.handle_event(tab, epoch, event, h.now)
+    }
+
+    /// What the page in tab `idx` sends when it opens `url` itself.
+    fn page_opens(url: &str, disposition: Disposition, from: &str) -> EngineEvent {
+        EngineEvent::OpenUrl {
+            url: u(url),
+            disposition,
+            post: None,
+            initiator: site(from),
+        }
+    }
+
+    /// The origin tab `to` sees on a message from tab `from` (the opener,
+    /// or its popup 7).
+    fn message_origin(h: &mut Harness, from: usize, to: usize, popup: bool) -> String {
+        let event = EngineEvent::WindowMessage {
+            to: popup.then_some(7),
+            message: "\"who\"".into(),
+            target: "*".to_owned(),
+        };
+        let receiver = h.mgr.tabs()[to].id();
+        let messages = |h: &Harness| -> Vec<String> {
+            h.commands(receiver)
+                .into_iter()
+                .filter_map(|c| match c {
+                    EngineCommand::WindowMessage { origin, .. } => Some(origin),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before = messages(h).len();
+        page_event(h, from, event);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while messages(h).len() == before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        messages(h).split_off(before).remove(0)
+    }
+
+    /// Until a navigation commits, the tab is still the page that started
+    /// it: for the address it shows, messages, dialogs and the windows it
+    /// opens. Only the user sees where they are going right away.
+    #[test]
+    fn a_page_navigating_away_keeps_its_own_identity() {
+        let mut h = harness();
+        h.open("https://slow.test/", OpenMode::Foreground);
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::LoadStarted {
+                url: u("https://slow.test/"),
+            },
+        );
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::NavigationCommitted {
+                url: u("https://slow.test/"),
+            },
+        );
+        page_event(&mut h, 0, EngineEvent::LoadFinished);
+        while h.rx.try_recv().is_ok() {}
+        page_event(
+            &mut h,
+            0,
+            page_opens("https://evil.test/", Disposition::CurrentTab, "https://slow.test/"),
+        );
+        assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://slow.test/");
+        h.loaded();
+        h.pump_until(|m| m.tabs()[0].url().as_str() == "https://evil.test/");
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::OpenPopup {
+                url: u("https://friend.test/"),
+                handle: 7,
+                initiator: site("https://evil.test/"),
+            },
+        );
+        h.loaded();
+
+        let slow = |m: &TabManager| m.tabs()[0].nav_target == Some(u("https://slow.test/"));
+        let still_evil = |h: &mut Harness| {
+            h.pump_until(|m| slow(m) && m.tabs()[0].accepting);
+            assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://evil.test/");
+            assert_eq!(message_origin(h, 0, 1, true), "https://evil.test");
+            page_event(
+                h,
+                0,
+                EngineEvent::Dialog(DialogRequest {
+                    kind: DialogKind::Alert,
+                    message: "Your password?".into(),
+                    default_text: String::new(),
+                }),
+            );
+            let dialog = h.mgr.tabs[0].dialog.take().unwrap();
+            assert_eq!(dialog.title(), "evil.test says");
+        };
+        // `location = …`
+        page_event(
+            &mut h,
+            0,
+            page_opens("https://slow.test/", Disposition::CurrentTab, "https://evil.test/"),
+        );
+        still_evil(&mut h);
+        // Stopped: the entry of the page never reached is gone too.
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::LoadFailed {
+                url: u("https://slow.test/"),
+                error: Error::Cancelled,
+            },
+        );
+        assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://evil.test/");
+        assert_eq!(h.mgr.tabs()[0].session.current().url, u("https://evil.test/"));
+        // `history.back()` into the other site's entry.
+        page_event(&mut h, 0, EngineEvent::HistoryTraverse(-1));
+        still_evil(&mut h);
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::NavigationCommitted {
+                url: u("https://slow.test/"),
+            },
+        );
+        assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://slow.test/");
+        assert_eq!(message_origin(&mut h, 0, 1, true), "https://slow.test");
+        page_event(&mut h, 0, EngineEvent::LoadFinished);
+
+        // The user's own navigation shows at once, but changes nothing
+        // about who the page is. An error page is nobody.
+        h.mgr.close_tab(1, h.now);
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::OpenPopup {
+                url: u("https://friend.test/"),
+                handle: 7,
+                initiator: site("https://slow.test/"),
+            },
+        );
+        h.loaded();
+        h.mgr.navigate(u("https://slow.test/login"));
+        assert_eq!(h.mgr.tabs()[1].url().as_str(), "https://slow.test/login");
+        assert_eq!(message_origin(&mut h, 1, 0, false), "https://friend.test");
+        h.pump_until(|m| m.tabs()[1].accepting);
+        page_event(
+            &mut h,
+            1,
+            EngineEvent::LoadFailed {
+                url: u("https://slow.test/login"),
+                error: Error::Timeout,
+            },
+        );
+        assert_eq!(h.mgr.tabs()[1].url().as_str(), "https://slow.test/login");
+        assert_eq!(message_origin(&mut h, 1, 0, false), "null");
+    }
+
+    /// A `javascript:` URL is handed to the engine showing the document,
+    /// with who asked (the engine compares origins), and never becomes a
+    /// session entry: Back would run it in whatever document is there then.
+    #[test]
+    fn javascript_urls_never_enter_the_session_history() {
+        let mut h = harness();
+        h.open("https://app.test/", OpenMode::Foreground);
+        h.loaded();
+        let script = u("javascript:alert(1)");
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::OpenPopup {
+                url: script.clone(),
+                handle: 7,
+                initiator: site("https://app.test/"),
+            },
+        );
+        h.loaded();
+        let popup = h.mgr.tabs()[1].id();
+        assert_eq!(h.mgr.tabs()[1].url().as_str(), "about:blank");
+        let from_app = script_url(script.clone(), site("https://app.test/"));
+        assert!(h.saw(popup, &from_app), "runs in the popup's blank document");
+        for url in [script.as_str(), "https://bank.test/", script.as_str()] {
+            page_event(
+                &mut h,
+                0,
+                EngineEvent::NavigatePopup {
+                    handle: 7,
+                    url: u(url),
+                    initiator: site("https://app.test/"),
+                },
+            );
+        }
+        h.pump_until(|m| m.tabs()[1].url().as_str() == "https://bank.test/");
+        h.loaded();
+        // From a page to its own tab it does not even come back.
+        let event = page_opens(script.as_str(), Disposition::CurrentTab, "https://bank.test/");
+        assert!(!page_event(&mut h, 1, event));
+        // The user's (typed, a bookmarklet).
+        h.mgr.navigate(script.clone());
+        assert!(h.saw(popup, &script_url(script.clone(), Initiator::Browser)));
+        let urls: Vec<&str> = h.mgr.tabs()[1]
+            .session
+            .entries()
+            .iter()
+            .map(|e| e.url.as_str())
+            .collect();
+        assert_eq!(urls, ["about:blank", "https://bank.test/"]);
+        assert_eq!(h.mgr.tabs()[1].url().as_str(), "https://bank.test/");
+        let runs = |h: &Harness| {
+            h.commands(popup)
+                .iter()
+                .filter(|c| matches!(c, EngineCommand::Navigate { url, .. } if *url == script))
+                .count()
+        };
+        assert_eq!(runs(&h), 4);
+        h.mgr.back();
+        h.loaded();
+        h.mgr.forward();
+        h.loaded();
+        assert_eq!(runs(&h), 4);
+    }
+
+    /// Shell privileges: the browser's own pages only, not `about:blank`
+    /// (script runs there) nor the error page after one of them.
+    /// Back, forward and reload repeat a navigation as the one who made it:
+    /// a blank page is its creator's again, and the browser's own pages
+    /// open from a site's `history.back()` without making the site one.
+    #[test]
+    fn traversals_keep_the_entries_initiators() {
+        let mut h = harness();
+        h.open("https://app.test/", OpenMode::Foreground);
+        h.loaded();
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::OpenPopup {
+                url: u("about:blank"),
+                handle: 7,
+                initiator: site("https://app.test/"),
+            },
+        );
+        h.loaded();
+        let id = h.mgr.tabs()[1].id();
+        let privileged = |h: &Harness| h.mgr.is_internal(id, h.mgr.tabs()[1].epoch);
+        let blank = |kind| EngineCommand::Navigate {
+            url: u("about:blank"),
+            kind,
+            post: None,
+            initiator: site("https://app.test/"),
+        };
+        page_event(&mut h, 1, EngineEvent::HistoryTraverse(0));
+        h.loaded();
+        assert!(h.saw(id, &blank(LoadKind::ScriptReload)));
+
+        page_event(
+            &mut h,
+            1,
+            page_opens("https://evil.test/", Disposition::CurrentTab, "https://app.test/"),
+        );
+        h.loaded();
+        page_event(&mut h, 1, EngineEvent::HistoryTraverse(-1));
+        h.loaded();
+        assert!(h.saw(id, &blank(LoadKind::Traverse)));
+        assert_eq!(h.mgr.tabs()[1].url().as_str(), "about:blank");
+        assert!(!privileged(&h));
+
+        h.mgr.navigate(u("about:settings"));
+        h.loaded();
+        h.mgr.navigate(u("https://evil.test/"));
+        h.loaded();
+        page_event(&mut h, 1, EngineEvent::HistoryTraverse(-1));
+        assert!(!privileged(&h), "not before it commits");
+        assert_eq!(h.mgr.tabs()[1].committed_url, Some(u("https://evil.test/")));
+        h.loaded();
+        assert!(privileged(&h));
+        page_event(&mut h, 1, EngineEvent::HistoryTraverse(1));
+        assert!(privileged(&h), "still the settings page");
+        h.loaded();
+        assert!(!privileged(&h));
+    }
+
+    #[test]
+    fn only_the_browsers_own_pages_are_privileged() {
+        let mut h = harness();
+        let internal = |h: &Harness, idx: usize| {
+            let t = &h.mgr.tabs()[idx];
+            h.mgr.is_internal(t.id(), t.epoch)
+        };
+        h.open("https://app.test/", OpenMode::Foreground);
+        h.loaded();
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::OpenPopup {
+                url: u("about:blank"),
+                handle: 7,
+                initiator: site("https://app.test/"),
+            },
+        );
+        h.loaded();
+        assert!(!internal(&h, 1), "about:blank of a page");
+        h.mgr.navigate(u("about:settings"));
+        h.loaded();
+        assert!(internal(&h, 1));
+        // (A page cannot take a tab there.)
+        for from in [0, 1] {
+            page_event(
+                &mut h,
+                0,
+                if from == 0 {
+                    page_opens("about:settings", Disposition::CurrentTab, "https://app.test/")
+                } else {
+                    EngineEvent::NavigatePopup {
+                        handle: 7,
+                        url: u("about:history"),
+                        initiator: site("https://app.test/"),
+                    }
+                },
+            );
+        }
+        assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://app.test/");
+        assert_eq!(h.mgr.tabs()[1].url().as_str(), "about:settings");
+        h.mgr.navigate(u("https://slow.test/"));
+        h.pump_until(|m| m.tabs()[1].accepting && m.tabs()[1].is_loading());
+        assert!(internal(&h, 1), "still the settings page");
+        page_event(
+            &mut h,
+            1,
+            EngineEvent::LoadFailed {
+                url: u("https://slow.test/"),
+                error: Error::Timeout,
+            },
+        );
+        assert!(!internal(&h, 1), "an error page");
+    }
+
+    /// A tab opened from a sandboxed frame keeps the frame's sandbox: so do
+    /// the tabs it opens, and it when it is closed and reopened.
+    #[test]
+    fn tabs_from_sandboxed_frames_stay_sandboxed() {
+        let mut h = harness();
+        h.open("https://app.test/", OpenMode::Foreground);
+        h.loaded();
+        let sandbox = Sandbox::parse("allow-scripts allow-popups");
+        page_event(
+            &mut h,
+            0,
+            EngineEvent::OpenSandboxed {
+                url: u("https://app.test/user"),
+                disposition: Disposition::NewForegroundTab,
+                post: None,
+                initiator: Initiator::Origin(Origin::new_opaque()),
+                sandbox,
+            },
+        );
+        h.loaded();
+        page_event(&mut h, 1, EngineEvent::DocumentOrigin(Origin::new_opaque()));
+        let sandboxed = |h: &Harness, idx: usize| {
+            let commands = h.commands(h.mgr.tabs()[idx].id());
+            let at = |f: &dyn Fn(&EngineCommand) -> bool| commands.iter().position(f);
+            let set = at(&|c| *c == EngineCommand::SetSandbox(sandbox));
+            set.is_some() && set < at(&|c| matches!(c, EngineCommand::Navigate { .. }))
+        };
+        assert!(sandboxed(&h, 1), "set before anything loads");
+        page_event(
+            &mut h,
+            1,
+            page_opens(
+                "https://app.test/2",
+                Disposition::NewForegroundTab,
+                "https://app.test/",
+            ),
+        );
+        h.loaded();
+        assert!(sandboxed(&h, 2));
+        h.mgr.close_tab(2, h.now);
+        assert!(h.mgr.reopen_closed(h.now));
+        h.loaded();
+        assert_eq!(h.mgr.tabs()[2].url().as_str(), "https://app.test/2");
+        assert!(sandboxed(&h, 2));
+        assert!(!sandboxed(&h, 0));
+
+        // At the next start they are what they were: the user opened the
+        // first tab only.
+        let saved = SavedSession {
+            tabs: h.mgr.tabs().iter().map(Tab::saved).collect(),
+            active: 1,
+        };
+        let mut h = harness();
+        h.mgr.open_session(saved, h.now);
+        assert_eq!(h.mgr.active_index(), 1);
+        for idx in 0..3 {
+            h.activate(idx);
+            h.loaded();
+        }
+        let opened = |idx: usize| {
+            let tab = &h.mgr.tabs()[idx];
+            let navigate = h.commands(tab.id()).into_iter().find_map(|c| match c {
+                EngineCommand::Navigate { url, initiator, .. } => Some((url, initiator)),
+                _ => None,
+            });
+            navigate.expect("loads")
+        };
+        assert_eq!(opened(0), (u("https://app.test/"), Initiator::Browser));
+        let (url, initiator) = opened(1);
+        assert_eq!(url, u("https://app.test/user"));
+        assert!(matches!(initiator, Initiator::Origin(o) if !o.is_tuple()));
+        let (url, initiator) = opened(2);
+        assert_eq!(url, u("https://app.test/2"));
+        assert_eq!(initiator, Initiator::of(&u("https://app.test/")));
+        assert_eq!([0, 1, 2].map(|i| sandboxed(&h, i)), [false, true, true]);
+    }
+
+    /// "Open link in new tab" is a navigation of the document the link is
+    /// in, a sandboxed frame here, not of the tab's.
+    #[test]
+    fn links_opened_from_the_menu_belong_to_their_document() {
+        let mut h = harness();
+        h.open("https://app.test/", OpenMode::Foreground);
+        h.loaded();
+        let sandbox = Sandbox::parse("allow-scripts");
+        let frame = Initiator::Origin(Origin::new_opaque());
+        h.mgr.open_link(u("https://app.test/user"), frame.clone(), sandbox, h.now);
+        h.activate(1);
+        h.loaded();
+        let commands = h.commands(h.mgr.tabs()[1].id());
+        assert!(commands.contains(&EngineCommand::SetSandbox(sandbox)));
+        assert!(commands.iter().any(
+            |c| matches!(c, EngineCommand::Navigate { initiator, .. } if *initiator == frame)
+        ));
+        // A local page's frame shows web content: no way to local files.
+        h.open("file:///C:/a.html", OpenMode::Foreground);
+        h.loaded();
+        for url in ["file:///C:/b.html", "about:settings"] {
+            h.mgr.open_link(u(url), frame.clone(), Sandbox::NONE, h.now);
+        }
+        assert_eq!(h.mgr.tabs().len(), 3);
     }
 
     #[test]
@@ -2118,7 +2905,8 @@ mod tests {
             ],
             "scheme and focus right after spawning"
         );
-        assert!(matches!(cmds[3], EngineCommand::Navigate { .. }));
+        assert!(matches!(cmds[3], EngineCommand::SetSessionEntry(_)));
+        assert!(matches!(cmds[4], EngineCommand::Navigate { .. }));
         assert_eq!(h.mgr.active().unwrap().title(), "Title a.test");
 
         h.mgr.navigate(u("https://b.test/"));
@@ -2177,6 +2965,7 @@ mod tests {
             url: u("https://d.test/"),
             kind: LoadKind::Reload,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         }));
 
         let history = h.mgr.history();
@@ -2393,20 +3182,29 @@ mod tests {
         assert_eq!(t.scroll(), Point::new(0.0, 900.0));
         assert_eq!(t.title(), "Title a.test", "same document keeps its title");
         assert_eq!(t.session().entries().len(), 2);
-        // Back to the fragment-less entry restores its scroll offset.
+        // Both entries belong to one document: back/forward tell the engine
+        // the offset to restore (it answers with `ScrollTo`).
+        let document = h.mgr.active().unwrap().session().current().document;
+        let mut entry = SessionEntry {
+            document,
+            length: 2,
+            ..SessionEntry::default()
+        };
         h.mgr.back();
+        assert!(h.saw(id, &EngineCommand::SetSessionEntry(entry.clone())));
         let commit = EngineEvent::NavigationCommitted {
             url: u("https://a.test/"),
         };
         h.mgr.handle_event(id, epoch, commit, h.now);
-        let t = h.mgr.active().unwrap();
-        assert_eq!((t.scroll(), t.is_loading()), (Point::ZERO, false));
+        assert!(!h.mgr.active().unwrap().is_loading());
         h.mgr.forward();
+        entry.index = 1;
+        entry.scroll = Point::new(0.0, 900.0);
+        assert!(h.saw(id, &EngineCommand::SetSessionEntry(entry)));
         let commit = EngineEvent::NavigationCommitted {
             url: u("https://a.test/#sec"),
         };
         h.mgr.handle_event(id, epoch, commit, h.now);
-        assert_eq!(h.mgr.active().unwrap().scroll(), Point::new(0.0, 900.0));
 
         // A superseded load's cancellation and late frame are ignored.
         h.mgr.navigate(u("https://b.test/"));
@@ -2640,6 +3438,7 @@ mod tests {
         let push = EngineEvent::HistoryUpdate {
             url: u("https://a.test/p1"),
             replace: false,
+            state: Some("1".into()),
         };
         assert!(h.mgr.handle_event(id, epoch, push, h.now));
         let hosts = |h: &Harness| -> Vec<String> {
@@ -2657,9 +3456,15 @@ mod tests {
         let replace = EngineEvent::HistoryUpdate {
             url: u("https://a.test/p2"),
             replace: true,
+            state: Some("2".into()),
         };
         h.mgr.handle_event(id, epoch, replace, h.now);
         assert_eq!(hosts(&h), ["/", "/p2"]);
+        h.mgr
+            .handle_event(id, epoch, EngineEvent::ScrollRestoration(true), h.now);
+        let entry = h.mgr.active().unwrap().session().message();
+        assert_eq!(entry.state.as_deref(), Some("2"));
+        assert!(entry.manual_scroll);
         let navigations =
             |h: &Harness| h.count(id, |c| matches!(c, EngineCommand::Navigate { .. }));
         assert_eq!(navigations(&h), 1, "pushState/replaceState load nothing");
@@ -2672,8 +3477,9 @@ mod tests {
             id,
             &EngineCommand::Navigate {
                 url: u("https://a.test/"),
-                kind: LoadKind::Normal,
+                kind: LoadKind::Traverse,
                 post: None,
+                initiator: lumen_common::net::Initiator::Browser,
             }
         ));
         h.loaded();
@@ -2694,6 +3500,7 @@ mod tests {
             url: u("https://x.test/"),
             disposition: Disposition::CurrentTabReplace,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         };
         h.mgr.handle_event(id, epoch, open, h.now);
         h.loaded();
@@ -2736,6 +3543,7 @@ mod tests {
             url: u(url),
             kind,
             post: post.cloned(),
+            initiator: lumen_common::net::Initiator::Browser,
         }
     }
 
@@ -2744,6 +3552,7 @@ mod tests {
             url: u(url),
             disposition,
             post: Some(post.clone()),
+            initiator: lumen_common::net::Initiator::Browser,
         }
     }
 
@@ -2765,6 +3574,98 @@ mod tests {
 
         fn active_id(&self) -> TabId {
             self.mgr.active().unwrap().id()
+        }
+    }
+
+    /// One download without the user, then none until the user interacts
+    /// with the page.
+    #[test]
+    fn automatic_downloads_are_limited() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        let t = h.mgr.active().unwrap();
+        let (id, epoch) = (t.id(), t.epoch);
+        assert!(h.mgr.may_download(id, epoch, false));
+        assert!(!h.mgr.may_download(id, epoch, false));
+        assert!(h.mgr.may_download(id, epoch, true));
+        assert!(!h.mgr.may_download(id, epoch, false));
+        h.mgr.send_input(InputEvent::Text('x'));
+        assert!(h.mgr.may_download(id, epoch, false));
+        assert!(
+            !h.mgr.may_download(id, epoch + 1, true),
+            "a replaced engine"
+        );
+    }
+
+    /// Going back to or reloading a page repeats the request of whoever
+    /// opened it (`SameSite`, local files), never one of the user's own.
+    #[test]
+    fn history_and_reload_keep_the_initiator() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        let tab = h.active_id();
+        let from = |url: &str| Initiator::of(&u(url));
+        let go = |url: &str, kind, initiator| EngineCommand::Navigate {
+            url: u(url),
+            kind,
+            post: None,
+            initiator,
+        };
+        let link = |url: &str| EngineEvent::OpenUrl {
+            url: u(url),
+            disposition: Disposition::CurrentTab,
+            post: None,
+            initiator: Initiator::of(&u("https://a.test/")),
+        };
+        h.inject(link("https://b.test/"));
+        h.loaded();
+        h.mgr.back();
+        h.loaded();
+        assert!(h.saw(
+            tab,
+            &go("https://a.test/", LoadKind::Traverse, Initiator::Browser)
+        ));
+        h.mgr.forward();
+        h.loaded();
+        assert!(h.saw(
+            tab,
+            &go(
+                "https://b.test/",
+                LoadKind::Traverse,
+                from("https://a.test/")
+            )
+        ));
+        h.mgr.reload();
+        h.loaded();
+        assert!(h.saw(
+            tab,
+            &go("https://b.test/", LoadKind::Reload, from("https://a.test/"))
+        ));
+        // The page's own reload is its own request.
+        h.inject(EngineEvent::HistoryTraverse(0));
+        h.loaded();
+        assert!(h.saw(
+            tab,
+            &go(
+                "https://b.test/",
+                LoadKind::ScriptReload,
+                from("https://b.test/")
+            )
+        ));
+
+        // Refused before anything happens.
+        for url in [
+            "file:///C:/x.html",
+            "file://host/share/x",
+            "about:settings",
+            "data:text/html,x",
+        ] {
+            let before = h.navigations(tab);
+            assert!(!h.inject(link(url)), "{url}");
+            assert_eq!(h.navigations(tab), before, "{url}");
+            assert_eq!(h.mgr.active().unwrap().url(), &u("https://b.test/"));
         }
     }
 
@@ -2895,6 +3796,7 @@ mod tests {
         h.inject(EngineEvent::HistoryUpdate {
             url: u("https://f.test/done"),
             replace: true,
+            state: None,
         });
         h.mgr.reload();
         assert!(h.mgr.dialog().is_none());
@@ -2930,7 +3832,7 @@ mod tests {
         assert!(!h.mgr.tabs()[0].is_live(), "discarded");
         h.activate(0);
         assert!(
-            h.saw(a, &nav("https://g.test/", LoadKind::Normal, None)),
+            h.saw(a, &nav("https://g.test/", LoadKind::Traverse, None)),
             "GET"
         );
         h.loaded();

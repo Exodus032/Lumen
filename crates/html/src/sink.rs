@@ -1,9 +1,11 @@
 //! html5ever [`TreeSink`] building a [`lumen_common::dom::Document`] arena.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QualName, QuirksMode, TreeSink};
+use html5ever::interface::{ElementFlags, NodeOrText, QualName, QuirksMode, TreeSink};
 use html5ever::tendril::StrTendril;
 use html5ever::{LocalName, Namespace, ns};
 use lumen_common::Url;
@@ -16,76 +18,62 @@ use lumen_common::dom::{self, Attribute, Document, ElementData, ElementState, No
 /// [`Handle::Dropped`] and is ignored by every tree mutation. With scripting
 /// on, comments are kept: frameworks find their markers in them (React
 /// hydration boundaries, Lit's `<?lit$…$>` part markers, Vue/Angular anchors).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Handle {
-    Node(NodeId),
+    /// A node, with what the tree builder asks about it if it is an element.
+    /// (In the handle: the tree builder reads the names of its whole stack.)
+    Node(NodeId, Option<Rc<Element>>),
     Dropped,
 }
 
-/// Element name as html5ever atoms, owned so no `RefCell` borrow escapes the
-/// sink (cloning static atoms is a plain copy).
+/// Parser-time facts of an element.
 #[derive(Debug)]
-pub(crate) struct OwnedName {
-    ns: Namespace,
-    local: LocalName,
-}
-
-impl ElemName for OwnedName {
-    fn ns(&self) -> &Namespace {
-        &self.ns
-    }
-
-    fn local_name(&self) -> &LocalName {
-        &self.local
-    }
-}
-
-/// Parser-time element info, indexed by arena index. Freed with the sink.
-struct ElemInfo {
-    ns: Namespace,
-    local: LocalName,
+pub(crate) struct Element {
+    name: QualName,
+    /// Open elements when it was inserted, itself included; 0 for one this
+    /// sink did not make.
+    depth: Cell<u32>,
     /// MathML `annotation-xml` HTML integration point (see `ElementFlags`).
     integration_point: bool,
 }
+
+/// Open elements around the deepest element the parser makes. Past it, an
+/// element or comment becomes the sibling of the element it belongs in, as in
+/// Blink (`kMaximumHTMLParserDOMTreeDepth`).
+const MAX_DEPTH: u32 = 512;
 
 /// The tree sink. Interior mutability because html5ever drives `&self`
 /// methods; the finished [`Document`] is moved out by [`TreeSink::finish`].
 pub(crate) struct DomSink {
     doc: RefCell<Document>,
-    /// Atom names for elements created by this sink, indexed by arena index
-    /// minus `names_base`, so `elem_name` needs no string-to-atom lookups.
-    /// `None` for non-element nodes. Elements outside the table (a fragment
-    /// parse's context element, recycled arena slots) are named from the
-    /// arena instead.
-    names: RefCell<Vec<Option<ElemInfo>>>,
-    names_base: usize,
     /// What the tree builder sees as the document node: [`NodeId::ROOT`]
     /// for a full parse, an unattached placeholder for a fragment parse.
     document: NodeId,
     /// Fragment parse: the caller's document keeps its quirks mode.
     fragment: bool,
+    /// The name of what is no element; the tree builder asks for none.
+    no_name: QualName,
     /// Comments become nodes (scripting on); otherwise they are dropped.
     keep_comments: bool,
     /// Parser form associations `(control, form)` from
     /// [`TreeSink::associate_with_form`]; resolved in [`TreeSink::finish`].
     form_links: RefCell<Vec<(NodeId, NodeId)>>,
-    /// Declarative shadow roots: `(template, shadow root)`. The template is
+    /// Declarative shadow roots by template. The template is
     /// never inserted; `get_template_contents` routes its children into the
     /// root instead.
-    declarative_roots: RefCell<Vec<(NodeId, NodeId)>>,
+    declarative_roots: RefCell<HashMap<NodeId, NodeId>>,
 }
 
 impl DomSink {
     pub(crate) fn new(url: &Url, keep_comments: bool) -> DomSink {
         DomSink {
             doc: RefCell::new(Document::new(url.clone())),
-            names: RefCell::new(Vec::new()),
-            names_base: 0,
             document: NodeId::ROOT,
             fragment: false,
+            no_name: QualName::new(None, ns!(), LocalName::from("")),
             keep_comments,
             form_links: RefCell::new(Vec::new()),
-            declarative_roots: RefCell::new(Vec::new()),
+            declarative_roots: RefCell::default(),
         }
     }
 
@@ -95,14 +83,13 @@ impl DomSink {
     pub(crate) fn for_fragment(mut doc: Document) -> DomSink {
         let document = doc.create_node(NodeData::Comment(String::new()));
         DomSink {
-            names_base: doc.len(),
             doc: RefCell::new(doc),
-            names: RefCell::new(Vec::new()),
             document,
             fragment: true,
+            no_name: QualName::new(None, ns!(), LocalName::from("")),
             keep_comments: true,
             form_links: RefCell::new(Vec::new()),
-            declarative_roots: RefCell::new(Vec::new()),
+            declarative_roots: RefCell::default(),
         }
     }
 
@@ -112,7 +99,7 @@ impl DomSink {
 
     fn append_node_or_text(doc: &mut Document, parent: NodeId, child: NodeOrText<Handle>) {
         match child {
-            NodeOrText::AppendNode(Handle::Node(id)) => doc.append_child(parent, id),
+            NodeOrText::AppendNode(Handle::Node(id, _)) => doc.append_child(parent, id),
             NodeOrText::AppendNode(Handle::Dropped) => {}
             NodeOrText::AppendText(text) => {
                 doc.append_text(parent, &text);
@@ -120,19 +107,34 @@ impl DomSink {
         }
     }
 
-    /// Run `f` on the parser-time info of `id`, if it is in the table.
-    fn with_info<R>(&self, id: NodeId, f: impl FnOnce(&ElemInfo) -> R) -> Option<R> {
-        let names = self.names.borrow();
-        let index = id.index().checked_sub(self.names_base)?;
-        names.get(index)?.as_ref().map(f)
+    /// The handle of an element this sink did not make.
+    pub(crate) fn existing(&self, id: NodeId) -> Handle {
+        let doc = self.doc.borrow();
+        let element = doc.element(id).map(|e| {
+            // The flag `create_element` gets (HTML §13.2.6.2).
+            let integration_point = e.namespace == dom::Namespace::MathMl
+                && e.name == "annotation-xml"
+                && e.attr("encoding").is_some_and(|v| {
+                    v.eq_ignore_ascii_case("text/html")
+                        || v.eq_ignore_ascii_case("application/xhtml+xml")
+                });
+            Rc::new(Element {
+                name: QualName::new(
+                    None,
+                    html5ever_namespace(e.namespace),
+                    LocalName::from(e.name.as_str()),
+                ),
+                depth: Cell::new(0),
+                integration_point,
+            })
+        });
+        Handle::Node(id, element)
     }
 }
 
-fn empty_name() -> OwnedName {
-    OwnedName {
-        ns: ns!(),
-        local: LocalName::from(""),
-    }
+/// See [`Element::depth`]; also 0 for the document.
+fn depth(element: &Option<Rc<Element>>) -> u32 {
+    element.as_ref().map_or(0, |e| e.depth.get())
 }
 
 fn html5ever_namespace(ns: dom::Namespace) -> Namespace {
@@ -140,6 +142,7 @@ fn html5ever_namespace(ns: dom::Namespace) -> Namespace {
         dom::Namespace::Html => ns!(html),
         dom::Namespace::Svg => ns!(svg),
         dom::Namespace::MathMl => ns!(mathml),
+        dom::Namespace::Other(_) => ns!(),
     }
 }
 
@@ -167,7 +170,7 @@ fn convert_attr(attr: html5ever::Attribute) -> Attribute {
 impl TreeSink for DomSink {
     type Handle = Handle;
     type Output = Document;
-    type ElemName<'a> = OwnedName;
+    type ElemName<'a> = &'a QualName;
 
     /// Full parses record `parser_form` only for controls whose form is not
     /// an ancestor (misnested tables); ordinary forms create no state.
@@ -186,25 +189,13 @@ impl TreeSink for DomSink {
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> Handle {
-        Handle::Node(self.document)
+        Handle::Node(self.document, None)
     }
 
-    fn elem_name<'a>(&'a self, target: &'a Handle) -> OwnedName {
-        let Handle::Node(id) = *target else {
-            return empty_name();
-        };
-        if let Some(name) = self.with_info(id, |info| OwnedName {
-            ns: info.ns.clone(),
-            local: info.local.clone(),
-        }) {
-            return name;
-        }
-        match self.doc.borrow().element(id) {
-            Some(elem) => OwnedName {
-                ns: html5ever_namespace(elem.namespace),
-                local: LocalName::from(elem.name.as_str()),
-            },
-            None => empty_name(),
+    fn elem_name<'a>(&'a self, target: &'a Handle) -> &'a QualName {
+        match target {
+            Handle::Node(_, Some(e)) => &e.name,
+            _ => &self.no_name,
         }
     }
 
@@ -221,30 +212,20 @@ impl TreeSink for DomSink {
             state: ElementState::NONE,
         };
         let id = self.doc.borrow_mut().create_node(NodeData::Element(data));
-        // A recycled slot below `names_base` is named from the arena.
-        if let Some(index) = id.index().checked_sub(self.names_base) {
-            let mut names = self.names.borrow_mut();
-            if names.len() <= index {
-                names.resize_with(index + 1, || None);
-            }
-            names[index] = Some(ElemInfo {
-                ns: name.ns,
-                local: name.local,
-                integration_point: flags.mathml_annotation_xml_integration_point,
-            });
-        }
-        Handle::Node(id)
+        let element = Element {
+            name,
+            depth: Cell::new(0),
+            integration_point: flags.mathml_annotation_xml_integration_point,
+        };
+        Handle::Node(id, Some(Rc::new(element)))
     }
 
     fn create_comment(&self, text: StrTendril) -> Handle {
         if !self.keep_comments {
             return Handle::Dropped;
         }
-        Handle::Node(
-            self.doc
-                .borrow_mut()
-                .create_node(NodeData::Comment(String::from(&*text))),
-        )
+        let comment = NodeData::Comment(String::from(&*text));
+        Handle::Node(self.doc.borrow_mut().create_node(comment), None)
     }
 
     fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> Handle {
@@ -252,9 +233,23 @@ impl TreeSink for DomSink {
     }
 
     fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
-        if let Handle::Node(parent) = *parent {
-            DomSink::append_node_or_text(&mut self.doc.borrow_mut(), parent, child);
+        let Handle::Node(mut parent, ref around) = *parent else {
+            return;
+        };
+        if let NodeOrText::AppendNode(Handle::Node(_, element)) = &child {
+            let mut depth = depth(around);
+            // (Blink counts an element itself, and a comment not.)
+            if let Some(e) = element {
+                depth += 1;
+                e.depth.set(depth);
+            }
+            if depth > MAX_DEPTH + 1
+                && let Some(outer) = self.doc.borrow().node(parent).parent()
+            {
+                parent = outer;
+            }
         }
+        DomSink::append_node_or_text(&mut self.doc.borrow_mut(), parent, child);
     }
 
     fn append_based_on_parent_node(
@@ -264,7 +259,7 @@ impl TreeSink for DomSink {
         child: NodeOrText<Handle>,
     ) {
         let has_parent = match *element {
-            Handle::Node(id) => self.doc.borrow().node(id).parent().is_some(),
+            Handle::Node(id, _) => self.doc.borrow().node(id).parent().is_some(),
             Handle::Dropped => false,
         };
         if has_parent {
@@ -287,25 +282,41 @@ impl TreeSink for DomSink {
         doc.append_child(NodeId::ROOT, id);
     }
 
-    /// Template contents become children of the template element itself
-    /// (templates are `display: none`; there is no script to clone them) —
-    /// except a declarative shadow template, whose contents become the
-    /// shadow root's children.
+    /// The template's content fragment ([`Document::template_content`]); a
+    /// declarative shadow template's contents become the shadow root's
+    /// children.
     fn get_template_contents(&self, target: &Handle) -> Handle {
-        if let Handle::Node(id) = *target
-            && let Some(&(_, root)) = self
-                .declarative_roots
-                .borrow()
-                .iter()
-                .find(|(template, _)| *template == id)
+        let Handle::Node(id, ref element) = *target else {
+            return Handle::Dropped;
+        };
+        // Contents are as deep as what is in their template. Past the limit
+        // they stay beside it: nothing else bounds nested templates.
+        let mut inside = depth(element);
+        let mut doc = self.doc.borrow_mut();
+        let contents = if let Some(&root) = self.declarative_roots.borrow().get(&id) {
+            root
+        } else if inside > MAX_DEPTH
+            && let Some(parent) = doc.node(id).parent()
         {
-            return Handle::Node(root);
-        }
-        *target
+            inside = MAX_DEPTH;
+            parent
+        } else {
+            doc.template_content(id)
+        };
+        let contents_element = Element {
+            name: self.no_name.clone(),
+            depth: Cell::new(inside),
+            integration_point: false,
+        };
+        Handle::Node(contents, Some(Rc::new(contents_element)))
     }
 
     fn same_node(&self, x: &Handle, y: &Handle) -> bool {
-        x == y
+        match (x, y) {
+            (Handle::Node(x, _), Handle::Node(y, _)) => x == y,
+            (Handle::Dropped, Handle::Dropped) => true,
+            _ => false,
+        }
     }
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
@@ -320,7 +331,7 @@ impl TreeSink for DomSink {
     }
 
     fn append_before_sibling(&self, sibling: &Handle, new_node: NodeOrText<Handle>) {
-        let Handle::Node(sibling) = *sibling else {
+        let Handle::Node(sibling, ref beside) = *sibling else {
             return;
         };
         let mut doc = self.doc.borrow_mut();
@@ -328,7 +339,12 @@ impl TreeSink for DomSink {
             return;
         };
         match new_node {
-            NodeOrText::AppendNode(Handle::Node(id)) => doc.insert_before(parent, id, sibling),
+            NodeOrText::AppendNode(Handle::Node(id, element)) => {
+                if let Some(e) = element {
+                    e.depth.set(depth(beside));
+                }
+                doc.insert_before(parent, id, sibling);
+            }
             NodeOrText::AppendNode(Handle::Dropped) => {}
             NodeOrText::AppendText(text) => {
                 // Merge into a preceding text node, as `append` does.
@@ -345,51 +361,38 @@ impl TreeSink for DomSink {
     }
 
     fn add_attrs_if_missing(&self, target: &Handle, attrs: Vec<html5ever::Attribute>) {
-        let Handle::Node(id) = *target else { return };
+        let Handle::Node(id, _) = *target else { return };
         let mut doc = self.doc.borrow_mut();
         let Some(elem) = doc.node_mut(id).as_element_mut() else {
             return;
         };
-        for attr in attrs {
-            let attr = convert_attr(attr);
-            if !elem.has_attr(&attr.name) {
-                elem.attrs.push(attr);
-            }
-        }
+        let known: HashSet<&str> = elem.attrs.iter().map(|a| a.name.as_str()).collect();
+        let missing: Vec<Attribute> = attrs
+            .into_iter()
+            .map(convert_attr)
+            .filter(|a| !known.contains(a.name.as_str()))
+            .collect();
+        elem.attrs.extend(missing);
     }
 
     fn remove_from_parent(&self, target: &Handle) {
-        if let Handle::Node(id) = *target {
+        if let Handle::Node(id, _) = *target {
             self.doc.borrow_mut().detach(id);
         }
     }
 
     fn reparent_children(&self, node: &Handle, new_parent: &Handle) {
-        let (Handle::Node(node), Handle::Node(new_parent)) = (*node, *new_parent) else {
+        let (Handle::Node(node, _), Handle::Node(new_parent, _)) = (node, new_parent) else {
             return;
         };
         let mut doc = self.doc.borrow_mut();
-        while let Some(child) = doc.node(node).first_child() {
-            doc.append_child(new_parent, child);
+        while let Some(child) = doc.node(*node).first_child() {
+            doc.append_child(*new_parent, child);
         }
     }
 
     fn is_mathml_annotation_xml_integration_point(&self, handle: &Handle) -> bool {
-        let Handle::Node(id) = *handle else {
-            return false;
-        };
-        if let Some(point) = self.with_info(id, |i| i.integration_point) {
-            return point;
-        }
-        // Not created by this sink: re-derive the flag (HTML §13.2.6.2).
-        self.doc.borrow().element(id).is_some_and(|e| {
-            e.namespace == dom::Namespace::MathMl
-                && e.name == "annotation-xml"
-                && e.attr("encoding").is_some_and(|v| {
-                    v.eq_ignore_ascii_case("text/html")
-                        || v.eq_ignore_ascii_case("application/xhtml+xml")
-                })
-        })
+        matches!(handle, Handle::Node(_, Some(e)) if e.integration_point)
     }
 
     /// Fragment parses record nothing: their controls find the form by
@@ -403,8 +406,8 @@ impl TreeSink for DomSink {
         if self.fragment {
             return;
         }
-        if let (Handle::Node(control), Handle::Node(form)) = (*target, *form) {
-            self.form_links.borrow_mut().push((control, form));
+        if let (Handle::Node(control, _), Handle::Node(form, _)) = (target, form) {
+            self.form_links.borrow_mut().push((*control, *form));
         }
     }
 
@@ -425,9 +428,15 @@ impl TreeSink for DomSink {
         template: &Handle,
         attrs: &[html5ever::Attribute],
     ) -> bool {
-        let (Handle::Node(host), Handle::Node(template)) = (*location, *template) else {
+        let (&Handle::Node(host, ref around), &Handle::Node(template, ref element)) =
+            (location, template)
+        else {
             return false;
         };
+        // (Deeper, a template keeps its contents, see `get_template_contents`.)
+        if depth(around) > MAX_DEPTH {
+            return false;
+        }
         let attr = |name: &str| attrs.iter().find(|a| &*a.name.local == name);
         let mode = match attr("shadowrootmode").map(|a| &*a.value) {
             Some("open") => dom::ShadowRootMode::Open,
@@ -458,7 +467,10 @@ impl TreeSink for DomSink {
         let Some(root) = root else {
             return false;
         };
-        self.declarative_roots.borrow_mut().push((template, root));
+        if let Some(e) = element {
+            e.depth.set(depth(around) + 1);
+        }
+        self.declarative_roots.borrow_mut().insert(template, root);
         true
     }
 }

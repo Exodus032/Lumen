@@ -3,12 +3,19 @@
 //!
 //! [`VideoDecoder`] and [`AudioDecoder`] dispatch over the container's codec
 //! family so the player's decode threads stay codec-agnostic: H.264/VP8/VP9
-//! video and AAC/Opus audio.
+//! video; AAC, Opus, FLAC, Vorbis and PCM audio.
 
 #[cfg(windows)]
 pub use crate::sys::{AacDecoder, H264Decoder, OpusDecoder, VpxDecoder, VpxKind};
 
 use lumen_common::Error;
+
+use crate::audio::flac::FlacDecoder;
+#[cfg(windows)]
+use crate::audio::opus::{Layout, MultistreamDecoder};
+use crate::audio::vorbis::VorbisDecoder;
+use crate::audio::wav::PcmFormat;
+use crate::mp4::Codec;
 
 /// Start Media Foundation once for the MIME probes (idempotent; production
 /// starts it in `MediaEngine` and never shuts it down).
@@ -87,54 +94,149 @@ impl VideoDecoder {
     }
 }
 
-/// One audio decoder for the track's codec family.
-#[cfg(windows)]
+/// One audio decoder for the track's codec family. Except for AAC, the PCM
+/// of a packet is complete before the next one is fed.
+#[allow(clippy::large_enum_variant)] // one per audio thread, never moved around
 pub enum AudioDecoder {
+    #[cfg(windows)]
     Aac(AacDecoder),
+    #[cfg(windows)]
     Opus(OpusDecoder),
+    /// More than two channels. The PCM of the last packet waits in the
+    /// second field.
+    #[cfg(windows)]
+    OpusSurround(MultistreamDecoder, Option<Vec<f32>>),
+    /// As with surround Opus.
+    Vorbis(VorbisDecoder, Option<Vec<f32>>),
+    /// As with surround Opus.
+    Flac(FlacDecoder, Option<Vec<f32>>),
+    Pcm {
+        format: PcmFormat,
+        rate: u32,
+        channels: u16,
+        ready: Option<Vec<f32>>,
+    },
 }
 
-#[cfg(windows)]
 impl AudioDecoder {
-    pub fn push(&mut self, data: &[u8], pts: f64) -> Result<(), Error> {
-        match self {
-            AudioDecoder::Aac(decoder) => decoder.push(data, pts),
-            AudioDecoder::Opus(decoder) => decoder.push(data, pts),
+    pub fn new(codec: &Codec) -> Result<AudioDecoder, Error> {
+        #[cfg(windows)]
+        ensure_media_foundation();
+        match codec {
+            #[cfg(windows)]
+            Codec::Aac {
+                asc,
+                rate,
+                channels,
+            } => AacDecoder::new(asc, *rate, *channels).map(AudioDecoder::Aac),
+            #[cfg(windows)]
+            Codec::Opus {
+                codec_private,
+                rate,
+                channels,
+            } => match Layout::parse(codec_private) {
+                Some(layout) => MultistreamDecoder::new(layout, codec_private)
+                    .map(|decoder| AudioDecoder::OpusSurround(decoder, None)),
+                None => {
+                    OpusDecoder::new(codec_private, *rate, *channels).map(AudioDecoder::Opus)
+                }
+            },
+            Codec::Flac {
+                rate,
+                channels,
+                bits,
+            } => Ok(AudioDecoder::Flac(
+                FlacDecoder::new(*rate, *channels, *bits),
+                None,
+            )),
+            Codec::Vorbis { codec_private, .. } => {
+                VorbisDecoder::new(codec_private).map(|decoder| AudioDecoder::Vorbis(decoder, None))
+            }
+            Codec::Pcm {
+                format,
+                rate,
+                channels,
+            } => Ok(AudioDecoder::Pcm {
+                format: *format,
+                rate: *rate,
+                channels: *channels,
+                ready: None,
+            }),
+            _ => Err(Error::Decode("no decoder for this audio codec".to_owned())),
         }
+    }
+
+    pub fn push(&mut self, data: &[u8], pts: f64) -> Result<(), Error> {
+        let _ = pts;
+        match self {
+            #[cfg(windows)]
+            AudioDecoder::Aac(decoder) => decoder.push(data, pts)?,
+            #[cfg(windows)]
+            AudioDecoder::Opus(decoder) => decoder.push(data, pts)?,
+            #[cfg(windows)]
+            AudioDecoder::OpusSurround(decoder, ready) => {
+                *ready = None;
+                *ready = Some(decoder.decode(data)?);
+            }
+            AudioDecoder::Vorbis(decoder, ready) => *ready = Some(decoder.decode(data)),
+            AudioDecoder::Flac(decoder, ready) => {
+                *ready = None;
+                *ready = Some(decoder.decode(data)?);
+            }
+            AudioDecoder::Pcm { format, ready, .. } => *ready = Some(format.decode(data)),
+        }
+        Ok(())
     }
 
     pub fn pull(&mut self) -> Result<Option<Vec<f32>>, Error> {
         match self {
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.pull(),
+            #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.pull(),
+            #[cfg(windows)]
+            AudioDecoder::OpusSurround(_, ready) => Ok(ready.take()),
+            AudioDecoder::Vorbis(_, ready)
+            | AudioDecoder::Flac(_, ready)
+            | AudioDecoder::Pcm { ready, .. } => Ok(ready.take()),
         }
     }
 
     pub fn sample_rate(&self) -> u32 {
         match self {
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.sample_rate(),
+            #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.sample_rate(),
+            #[cfg(windows)]
+            AudioDecoder::OpusSurround(decoder, _) => decoder.sample_rate(),
+            AudioDecoder::Vorbis(decoder, _) => decoder.sample_rate(),
+            AudioDecoder::Flac(decoder, _) => decoder.sample_rate(),
+            AudioDecoder::Pcm { rate, .. } => *rate,
         }
     }
 
     pub fn channels(&self) -> u16 {
         match self {
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.channels(),
+            #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.channels(),
+            #[cfg(windows)]
+            AudioDecoder::OpusSurround(decoder, _) => decoder.channels(),
+            AudioDecoder::Vorbis(decoder, _) => decoder.channels(),
+            AudioDecoder::Flac(decoder, _) => decoder.channels(),
+            AudioDecoder::Pcm { channels, .. } => *channels,
         }
     }
 
     pub fn signal_eos(&mut self) -> Result<(), Error> {
         match self {
+            #[cfg(windows)]
             AudioDecoder::Aac(decoder) => decoder.signal_eos(),
+            #[cfg(windows)]
             AudioDecoder::Opus(decoder) => decoder.signal_eos(),
-        }
-    }
-
-    pub fn flush(&mut self) {
-        match self {
-            AudioDecoder::Aac(decoder) => decoder.flush(),
-            AudioDecoder::Opus(decoder) => decoder.flush(),
+            _ => Ok(()),
         }
     }
 }

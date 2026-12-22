@@ -3,8 +3,9 @@
 //! name and the decision.
 
 use lumen_common::Url;
-use lumen_common::msg::DownloadRequest;
+use lumen_common::msg::{ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent};
 use lumen_common::net::Response;
+use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 
 /// MIME types a navigation displays as a document (HTML, text, images,
 /// media); everything else is saved.
@@ -58,6 +59,22 @@ pub(crate) fn disposition_filename(value: &str) -> Option<String> {
     plain.filter(|n| !n.is_empty())
 }
 
+impl crate::engine::Engine {
+    /// Whether a document restricted by `sandbox` may download; says so on
+    /// the console when not.
+    pub(crate) fn download_allowed(&mut self, sandbox: Sandbox) -> bool {
+        let allowed = !sandbox.contains(Sandbox::DOWNLOADS);
+        if !allowed {
+            self.emit(EngineEvent::Console(ConsoleMessage {
+                level: ConsoleLevel::Error,
+                text: DOWNLOAD_SANDBOXED.to_owned(),
+                source: None,
+            }));
+        }
+        allowed
+    }
+}
+
 /// The URL's last path segment (percent-decoded), else its host, else
 /// `download`.
 pub(crate) fn url_filename(url: &Url) -> String {
@@ -82,6 +99,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             body: Vec::new(),
+            tainting: Default::default(),
         }
     }
 

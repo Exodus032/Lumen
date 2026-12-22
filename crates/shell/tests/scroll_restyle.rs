@@ -64,6 +64,7 @@ fn inner_scroll_offsets_survive_a_full_restyle() {
         url: Url::parse(&format!("data:text/html,{encoded}")).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let title = |prefix: &str| {
@@ -123,6 +124,7 @@ fn document_scroll_repaints_sticky_boxes() {
         url: Url::parse(&format!("data:text/html,{}", page.replace(' ', "%20"))).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     // The header's top in the latest frame.
@@ -193,6 +195,7 @@ fn scrolling_under_a_still_pointer_moves_the_hover() {
         url: Url::parse(&format!("data:text/html,{}", page.replace(' ', "%20"))).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let title = |prefix: &str| {
@@ -257,6 +260,7 @@ fn page_down_steps_by_the_scroll_containers_height() {
         url: Url::parse(&format!("data:text/html,{}", page.replace(' ', "%20"))).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let title = |prefix: &str| {

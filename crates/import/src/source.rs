@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use lumen_common::net::SameSite;
 use lumen_common::{Error, Result};
 
 use crate::json::{self, Json};
@@ -43,14 +44,46 @@ pub struct Profile {
 
 /// The browsers the importer knows about, in preferred order.
 pub const BROWSERS: [Browser; 8] = [
-    Browser { id: "chrome", name: "Google Chrome", family: Family::Chromium },
-    Browser { id: "edge", name: "Microsoft Edge", family: Family::Chromium },
-    Browser { id: "brave", name: "Brave", family: Family::Chromium },
-    Browser { id: "vivaldi", name: "Vivaldi", family: Family::Chromium },
-    Browser { id: "opera", name: "Opera", family: Family::Chromium },
-    Browser { id: "chromium", name: "Chromium", family: Family::Chromium },
-    Browser { id: "firefox", name: "Firefox", family: Family::Firefox },
-    Browser { id: "librewolf", name: "LibreWolf", family: Family::Firefox },
+    Browser {
+        id: "chrome",
+        name: "Google Chrome",
+        family: Family::Chromium,
+    },
+    Browser {
+        id: "edge",
+        name: "Microsoft Edge",
+        family: Family::Chromium,
+    },
+    Browser {
+        id: "brave",
+        name: "Brave",
+        family: Family::Chromium,
+    },
+    Browser {
+        id: "vivaldi",
+        name: "Vivaldi",
+        family: Family::Chromium,
+    },
+    Browser {
+        id: "opera",
+        name: "Opera",
+        family: Family::Chromium,
+    },
+    Browser {
+        id: "chromium",
+        name: "Chromium",
+        family: Family::Chromium,
+    },
+    Browser {
+        id: "firefox",
+        name: "Firefox",
+        family: Family::Firefox,
+    },
+    Browser {
+        id: "librewolf",
+        name: "LibreWolf",
+        family: Family::Firefox,
+    },
 ];
 
 impl Browser {
@@ -276,6 +309,7 @@ pub struct Cookie {
     pub expires: Option<u64>,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: SameSite,
 }
 
 /// What a profile import produced.
@@ -284,22 +318,27 @@ pub struct Extracted {
     pub bookmarks: Vec<Bookmark>,
     pub visits: Vec<Visit>,
     pub cookies: Vec<Cookie>,
-    /// Human-readable notes (skipped counts, locked files).
+    /// Human-readable notes (skipped counts, missing files).
     pub notes: Vec<String>,
+    /// The kinds that failed, with the reason; the others are complete.
+    pub errors: Vec<(Kind, Error)>,
 }
 
 /// Import `kinds` from `profile`.
-pub fn extract(profile: &Profile, kinds: &[Kind]) -> Result<Extracted> {
+pub fn extract(profile: &Profile, kinds: &[Kind]) -> Extracted {
     let mut out = Extracted::default();
-    for kind in kinds {
-        match (kind, profile.browser.family) {
-            (Kind::Bookmarks, _) => extract_bookmarks(profile, &mut out)?,
-            (Kind::History, _) => extract_history(profile, &mut out)?,
-            (Kind::Cookies, Family::Chromium) => extract_chromium_cookies(profile, &mut out)?,
-            (Kind::Cookies, Family::Firefox) => extract_firefox_cookies(profile, &mut out)?,
+    for &kind in kinds {
+        let result = match (kind, profile.browser.family) {
+            (Kind::Bookmarks, _) => extract_bookmarks(profile, &mut out),
+            (Kind::History, _) => extract_history(profile, &mut out),
+            (Kind::Cookies, Family::Chromium) => extract_chromium_cookies(profile, &mut out),
+            (Kind::Cookies, Family::Firefox) => extract_firefox_cookies(profile, &mut out),
+        };
+        if let Err(e) = result {
+            out.errors.push((kind, e));
         }
     }
-    Ok(out)
+    out
 }
 
 fn extract_bookmarks(profile: &Profile, out: &mut Extracted) -> Result<()> {
@@ -330,17 +369,35 @@ fn extract_bookmarks(profile: &Profile, out: &mut Extracted) -> Result<()> {
             // Places are collected first (only bookmarked ones), then the
             // folder chain of each bookmark resolves from a map.
             let mut folders = std::collections::HashMap::new();
-            db.scan("moz_bookmarks", &["id", "parent", "title", "type", "guid"], |row| {
-                let Some(id) = row[0].as_i64() else { return true };
-                if row[3].as_i64() == Some(2) {
-                    folders.insert(id, (row[1].as_i64().unwrap_or(0), row[2].as_str().unwrap_or("").to_owned()));
-                }
-                true
-            })?;
+            db.scan(
+                "moz_bookmarks",
+                &["id", "parent", "title", "type", "guid"],
+                |row| {
+                    let Some(id) = row[0].as_i64() else {
+                        return true;
+                    };
+                    if row[3].as_i64() == Some(2) {
+                        folders.insert(
+                            id,
+                            (
+                                row[1].as_i64().unwrap_or(0),
+                                row[2].as_str().unwrap_or("").to_owned(),
+                            ),
+                        );
+                    }
+                    true
+                },
+            )?;
             let mut titles = std::collections::HashMap::new();
             db.scan("moz_bookmarks", &["fk", "title", "parent"], |row| {
                 if let Some(fk) = row[0].as_i64() {
-                    titles.insert(fk, (row[1].as_str().unwrap_or("").to_owned(), row[2].as_i64().unwrap_or(0)));
+                    titles.insert(
+                        fk,
+                        (
+                            row[1].as_str().unwrap_or("").to_owned(),
+                            row[2].as_i64().unwrap_or(0),
+                        ),
+                    );
                 }
                 true
             })?;
@@ -368,7 +425,11 @@ fn extract_bookmarks(profile: &Profile, out: &mut Extracted) -> Result<()> {
                 folder.reverse();
                 out.bookmarks.push(Bookmark {
                     folder,
-                    title: if title.is_empty() { url.to_owned() } else { title.clone() },
+                    title: if title.is_empty() {
+                        url.to_owned()
+                    } else {
+                        title.clone()
+                    },
                     url: url.to_owned(),
                 });
                 true
@@ -398,7 +459,11 @@ fn walk_chromium(node: &Json, folder: Vec<String>, out: &mut Extracted) {
                 {
                     out.bookmarks.push(Bookmark {
                         folder: folder.clone(),
-                        title: if title.is_empty() { url.to_owned() } else { title.to_owned() },
+                        title: if title.is_empty() {
+                            url.to_owned()
+                        } else {
+                            title.to_owned()
+                        },
                         url: url.to_owned(),
                     });
                 }
@@ -423,49 +488,61 @@ fn extract_history(profile: &Profile, out: &mut Extracted) -> Result<()> {
     match profile.browser.family {
         Family::Chromium => {
             let mut db = open_db(&profile.dir, "History")?;
-            db.scan("urls", &["url", "title", "visit_count", "last_visit_time"], |row| {
-                let (Some(url), visits, last) = (row[0].as_str(), row[2].as_i64(), row[3].as_i64())
-                else {
-                    return true;
-                };
-                if !http_url(url) {
-                    return true;
-                }
-                out.visits.push(Visit {
-                    url: url.to_owned(),
-                    title: row[1].as_str().unwrap_or("").to_owned(),
-                    visits: visits.unwrap_or(1).clamp(1, u32::MAX as i64) as u32,
-                    last_visit: chromium_time(last.unwrap_or(0)),
-                });
-                true
-            })?;
+            db.scan(
+                "urls",
+                &["url", "title", "visit_count", "last_visit_time"],
+                |row| {
+                    let (Some(url), visits, last) =
+                        (row[0].as_str(), row[2].as_i64(), row[3].as_i64())
+                    else {
+                        return true;
+                    };
+                    if !http_url(url) {
+                        return true;
+                    }
+                    out.visits.push(Visit {
+                        url: url.to_owned(),
+                        title: row[1].as_str().unwrap_or("").to_owned(),
+                        visits: visits.unwrap_or(1).clamp(1, u32::MAX as i64) as u32,
+                        last_visit: chromium_time(last.unwrap_or(0)),
+                    });
+                    true
+                },
+            )?;
             Ok(())
         }
         Family::Firefox => {
             let mut db = open_db(&profile.dir, "places.sqlite")?;
-            db.scan("moz_places", &["url", "title", "visit_count", "last_visit_date"], |row| {
-                let (Some(url), visits, last) = (row[0].as_str(), row[2].as_i64(), row[3].as_i64())
-                else {
-                    return true;
-                };
-                if !http_url(url) {
-                    return true;
-                }
-                out.visits.push(Visit {
-                    url: url.to_owned(),
-                    title: row[1].as_str().unwrap_or("").to_owned(),
-                    visits: visits.unwrap_or(1).clamp(1, u32::MAX as i64) as u32,
-                    last_visit: firefox_time(last.unwrap_or(0)),
-                });
-                true
-            })?;
+            db.scan(
+                "moz_places",
+                &["url", "title", "visit_count", "last_visit_date"],
+                |row| {
+                    let (Some(url), visits, last) =
+                        (row[0].as_str(), row[2].as_i64(), row[3].as_i64())
+                    else {
+                        return true;
+                    };
+                    if !http_url(url) {
+                        return true;
+                    }
+                    out.visits.push(Visit {
+                        url: url.to_owned(),
+                        title: row[1].as_str().unwrap_or("").to_owned(),
+                        visits: visits.unwrap_or(1).clamp(1, u32::MAX as i64) as u32,
+                        last_visit: firefox_time(last.unwrap_or(0)),
+                    });
+                    true
+                },
+            )?;
             Ok(())
         }
     }
 }
 
 fn chromium_time(us: i64) -> u64 {
-    u64::try_from(us).map_or(0, |us| us / 1_000_000).saturating_sub(CHROMIUM_EPOCH_OFFSET)
+    u64::try_from(us)
+        .map_or(0, |us| us / 1_000_000)
+        .saturating_sub(CHROMIUM_EPOCH_OFFSET)
 }
 
 fn firefox_time(us: i64) -> u64 {
@@ -480,7 +557,11 @@ fn firefox_cookie_time(ms: i64) -> u64 {
 
 fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()> {
     let path = profile.dir.join("Network/Cookies");
-    let path = if path.exists() { path } else { profile.dir.join("Cookies") };
+    let path = if path.exists() {
+        path
+    } else {
+        profile.dir.join("Cookies")
+    };
     if !path.exists() {
         out.notes.push("no cookie file".into());
         return Ok(());
@@ -496,7 +577,17 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
     let mut skipped = 0usize;
     db.scan(
         "cookies",
-        &["host_key", "path", "name", "value", "encrypted_value", "expires_utc", "is_secure", "is_httponly"],
+        &[
+            "host_key",
+            "path",
+            "name",
+            "value",
+            "encrypted_value",
+            "expires_utc",
+            "is_secure",
+            "is_httponly",
+            "samesite",
+        ],
         |row| {
             let (Some(host), Some(name)) = (row[0].as_str(), row[2].as_str()) else {
                 return true;
@@ -516,12 +607,10 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
                 path: row[1].as_str().unwrap_or("/").to_owned(),
                 name: name.to_owned(),
                 value,
-                expires: row[5]
-                    .as_i64()
-                    .filter(|t| *t > 0)
-                    .map(chromium_time),
+                expires: row[5].as_i64().filter(|t| *t > 0).map(chromium_time),
                 secure: row[6].as_i64() == Some(1),
                 http_only: row[7].as_i64() == Some(1),
+                same_site: same_site(row[8].as_i64()),
             });
             true
         },
@@ -534,11 +623,31 @@ fn extract_chromium_cookies(profile: &Profile, out: &mut Extracted) -> Result<()
     Ok(())
 }
 
+/// `cookies.samesite` and `moz_cookies.sameSite` use the same numbers;
+/// anything else (Chromium -1, Firefox 256) is no attribute.
+fn same_site(value: Option<i64>) -> SameSite {
+    match value {
+        Some(0) => SameSite::None,
+        Some(1) => SameSite::Lax,
+        Some(2) => SameSite::Strict,
+        _ => SameSite::Unspecified,
+    }
+}
+
 fn extract_firefox_cookies(profile: &Profile, out: &mut Extracted) -> Result<()> {
     let mut db = open_db(&profile.dir, "cookies.sqlite")?;
     db.scan(
         "moz_cookies",
-        &["host", "path", "name", "value", "expiry", "isSecure", "isHttpOnly"],
+        &[
+            "host",
+            "path",
+            "name",
+            "value",
+            "expiry",
+            "isSecure",
+            "isHttpOnly",
+            "sameSite",
+        ],
         |row| {
             let (Some(host), Some(name)) = (row[0].as_str(), row[2].as_str()) else {
                 return true;
@@ -551,6 +660,7 @@ fn extract_firefox_cookies(profile: &Profile, out: &mut Extracted) -> Result<()>
                 expires: row[4].as_i64().filter(|e| *e > 0).map(firefox_cookie_time),
                 secure: row[5].as_i64() == Some(1),
                 http_only: row[6].as_i64() == Some(1),
+                same_site: same_site(row[7].as_i64()),
             });
             true
         },

@@ -20,18 +20,19 @@
 //!   headers, cookie policy, redirect loop, decompression, body limit and
 //!   streaming. `LUMEN_HTTP2=0` disables HTTP/2.
 //! * `http`/`https` through **one** shared [`ureq::Agent`]: rustls, connection
-//!   pool, cookie jar, transparent gzip/brotli decoding, at most
-//!   [`MAX_REDIRECTS`] redirects (only to `http`/`https` URLs: a redirect to
-//!   any other scheme, e.g. `about:settings` or `file:`, fails the request),
-//!   30 s connect/response/per-read timeouts and a [`BODY_LIMIT`] of 32 MiB
-//!   on the decoded body (→ [`Error::TooLarge`]).
-//!   Non-2xx statuses are returned as `Ok(Response)`.
-//!   `Credentials::Omit` requests go through a second, lazily created agent
-//!   whose jar is never shared and is emptied after every request, so they
-//!   carry no ambient cookies and their `Set-Cookie` never reaches the jar.
-//!   With `Prefs::block_third_party_cookies`, every hop whose URL is
-//!   third-party to [`Request::top_level`] (another site, see `site.rs` for
-//!   the PSL-free approximation) is sent the same way.
+//!   pool, transparent gzip/brotli decoding, 30 s connect/response/per-read
+//!   timeouts and a [`BODY_LIMIT`] of 32 MiB on the decoded body (→
+//!   [`Error::TooLarge`]). Non-2xx statuses are returned as `Ok(Response)`.
+//! * Redirects (at most [`MAX_REDIRECTS`], only to `http`/`https` URLs) are
+//!   followed by one loop for all protocols, [`NetFetcher::follow`]. It
+//!   applies the rules of [`lumen_common::fetch`] to every hop: CORS checks
+//!   and preflights once the request leaves the initiator's origin,
+//!   credentials, `Origin`, response tainting. Hops without credentials go
+//!   through a second, lazily created agent, so they share no connection
+//!   with the others.
+//! * One cookie jar (`cookie.rs`) with Chrome's `SameSite` rules, decided
+//!   per hop. With `Prefs::block_third_party_cookies`, a hop whose URL is
+//!   third-party to [`Request::top_level`] carries and stores none.
 //! * `document.cookie` reads/writes the shared jar (`HttpOnly` excluded).
 //! * `data:` (percent-encoded and base64), `file:` (MIME from the extension,
 //!   directories as an HTML listing), `about:blank` and `about:newtab`.
@@ -54,7 +55,6 @@ mod hpack;
 mod huffman;
 mod local;
 mod quic;
-mod site;
 mod sniff;
 mod socket;
 mod tcp;
@@ -64,21 +64,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+pub use lumen_common::fetch::MAX_REDIRECTS;
+use lumen_common::fetch::{Walk, method_name};
 use lumen_common::net::{
-    CHROME_UA_BRANDS, CacheMode, Credentials, Destination, EventSourceConn, EventSourceRequest,
-    FetchStream, Fetcher, Method, Request, Response, ResponseHead, WebSocketConn, WebSocketRequest,
-    user_agent_for, uses_chrome_ua,
+    CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
+    FetchStream, Fetcher, Method, Mode, Request, Response, ResponseHead, SameSite, Tainting,
+    WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
 };
 use lumen_common::prefs::{EnginePrefs, Prefs};
-use lumen_common::{Error, Result, Url};
+use lumen_common::{Error, Result, Url, site};
 
 use crate::cache::MemoryCache;
 pub use crate::cookie::CookieIn;
+use crate::cookie::Jar;
 
 /// Maximum (decoded) body size of any response: 32 MiB.
 pub const BODY_LIMIT: usize = 32 * 1024 * 1024;
-/// Maximum number of redirects followed before failing.
-pub const MAX_REDIRECTS: u32 = 10;
 /// Connect, response-header and per-read timeout.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Total budget for one HTTP/3 attempt (handshake + response) before falling
@@ -95,20 +96,18 @@ static LOG_REQUESTS: LazyLock<bool> =
 /// script reports.
 pub const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
-/// Process-wide fetcher: one ureq agent (connection pool, cookie jar) and one
-/// bounded in-memory HTTP cache (8 MiB), shared by all tabs.
+/// Process-wide fetcher: one connection pool, one cookie jar and one bounded
+/// in-memory HTTP cache (8 MiB), shared by all tabs.
 pub struct NetFetcher {
     agent: ureq::Agent,
-    /// Cookie-less agent for `Credentials::Omit`, created on first use.
+    /// Connections of requests without credentials, created on first use.
     anonymous: OnceLock<ureq::Agent>,
     /// TLS over TCP for both agents and the HTTP/2 connection pool.
     tcp: Arc<tcp::Tcp>,
     cache: Mutex<MemoryCache>,
     /// `%APPDATA%\Lumen\cookies.tsv` when persistence is enabled.
     cookie_file: Option<PathBuf>,
-    /// Cookies written by `save_cookies`: imported ones plus every
-    /// persistent (`Max-Age`/`Expires`) cookie pages and script set.
-    persisted: Mutex<Vec<CookieIn>>,
+    jar: Arc<Mutex<Jar>>,
     /// User preferences (DNT/GPC headers, third-party cookies; phase 4).
     prefs: Arc<EnginePrefs>,
     /// `blob:` URLs created by script (`URL.createObjectURL`), by URL.
@@ -146,7 +145,7 @@ impl NetFetcher {
             tcp,
             cache: Mutex::default(),
             cookie_file: None,
-            persisted: Mutex::default(),
+            jar: Arc::default(),
             prefs: Arc::default(),
             blobs: Mutex::default(),
             alt_svc: Mutex::default(),
@@ -174,11 +173,7 @@ impl NetFetcher {
     /// Delete every cookie, imported ones included, and rewrite the cookie
     /// file ("Clear browsing data": cookies).
     pub fn clear_cookies(&self) {
-        self.agent.cookie_jar_lock().clear();
-        self.persisted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.jar().clear();
         self.save_cookies();
     }
 
@@ -207,69 +202,19 @@ impl NetFetcher {
         std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("cookies.tsv"))
     }
 
-    /// Import cookies (e.g. from another browser) into the jar and remember
-    /// them for [`NetFetcher::save_cookies`]. Returns how many were accepted
-    /// (already expired ones are not).
-    pub fn import_cookies(&self, cookies: &[CookieIn]) -> usize {
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut jar = self.agent.cookie_jar_lock();
-        let mut accepted = 0;
-        for cookie in cookies {
-            if cookie.expires.is_some_and(|e| e <= now) {
-                continue;
-            }
-            let Some(uri) = cookie
-                .base_uri()
-                .and_then(|u| u.as_str().parse::<ureq::http::Uri>().ok())
-            else {
-                continue;
-            };
-            let mut set_cookie = format!("{}={}", cookie.name, cookie.value);
-            for extra in cookie.set_cookie_attributes() {
-                set_cookie.push_str(&extra);
-            }
-            if let Ok(parsed) = ureq::Cookie::parse(set_cookie, &uri)
-                && jar.insert(parsed, &uri).is_ok()
-            {
-                accepted += 1;
-            }
-        }
-        drop(jar);
-        if accepted > 0
-            && let Ok(mut kept) = self.persisted.lock()
-        {
-            for cookie in cookies {
-                if let Some(i) = kept.iter().position(|k: &CookieIn| {
-                    k.domain == cookie.domain && k.path == cookie.path && k.name == cookie.name
-                }) {
-                    kept[i] = cookie.clone();
-                } else {
-                    kept.push(cookie.clone());
-                }
-            }
-        }
-        accepted
+    fn jar(&self) -> MutexGuard<'_, Jar> {
+        self.jar.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Store every `Set-Cookie` value of a response to `url` in the shared
-    /// jar and remember the persistent ones for [`Self::save_cookies`].
-    fn store_response_cookies<'a>(&self, url: &Url, values: impl Iterator<Item = &'a str>) {
-        let values: Vec<&str> = values.collect();
-        if values.is_empty() {
-            return;
-        }
-        cookie::store_set_cookies(&self.agent, url, values.iter().copied());
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let Ok(mut kept) = self.persisted.lock() else {
-            return;
-        };
-        for value in values {
-            cookie::remember_set_cookie(&mut kept, value, url, now);
-        }
+    /// Import cookies (e.g. from another browser) into the jar. Returns how
+    /// many were accepted (expired ones and those of public suffixes are
+    /// not).
+    pub fn import_cookies(&self, cookies: &[CookieIn]) -> usize {
+        let mut jar = self.jar();
+        cookies
+            .iter()
+            .filter(|cookie| jar.insert((*cookie).clone()))
+            .count()
     }
 
     /// Rewrite the cookie file with every unexpired persistent cookie.
@@ -277,27 +222,26 @@ impl NetFetcher {
         let Some(path) = &self.cookie_file else {
             return;
         };
-        let Ok(kept) = self.persisted.lock() else {
-            return;
-        };
-        let now = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
         let mut text = String::new();
-        for c in kept.iter().filter(|c| c.expires.is_some_and(|e| e > now)) {
-            let expires = c.expires.map_or_else(|| "0".to_owned(), |e| e.to_string());
+        for c in self.jar().persistent() {
+            let same_site = match c.same_site {
+                SameSite::Unspecified => "",
+                SameSite::None => "none",
+                SameSite::Lax => "lax",
+                SameSite::Strict => "strict",
+            };
             text.push_str(&format!(
-                "{}{}\t{}\t{}\t{}\t{expires}\t{}\t{}\n",
+                "{}{}\t{}\t{}\t{}\t{}\t{}\t{}\t{same_site}\n",
                 if c.domain_suffixed { "." } else { "" },
                 c.domain,
                 c.path,
                 c.name,
                 c.value,
+                c.expires.unwrap_or(0),
                 u8::from(c.secure),
                 u8::from(c.http_only),
             ));
         }
-        drop(kept);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -307,30 +251,45 @@ impl NetFetcher {
         }
     }
 
-    /// Load cookies from a file written by [`NetFetcher::save_cookies`].
+    /// Load cookies from a file written by [`NetFetcher::save_cookies`];
+    /// lines it would not write are skipped.
     pub fn load_cookies(&self, reader: impl BufRead) {
         let mut cookies = Vec::new();
         for line in reader.lines().map_while(std::result::Result::ok) {
-            let mut cols = line.split('\t');
-            let (Some(domain), Some(path), Some(name), Some(value), Some(expires)) = (
-                cols.next(),
-                cols.next(),
-                cols.next(),
-                cols.next(),
-                cols.next(),
-            ) else {
+            let cols: Vec<&str> = line.split('\t').collect();
+            // Files of older versions have no `SameSite` column.
+            let (Ok([domain, path, name, value, expires, secure, http_only]), same_site) =
+                (<[&str; 7]>::try_from(&cols[..cols.len().min(7)]), &cols[cols.len().min(7)..])
+            else {
                 continue;
             };
-            let expires = expires.parse::<u64>().unwrap_or(0);
+            let flag = |s: &str| match s {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            };
+            let same_site = match same_site {
+                [] | [""] => SameSite::Unspecified,
+                ["none"] => SameSite::None,
+                ["lax"] => SameSite::Lax,
+                ["strict"] => SameSite::Strict,
+                _ => continue,
+            };
+            let (Ok(expires), Some(secure), Some(http_only)) =
+                (expires.parse::<u64>(), flag(secure), flag(http_only))
+            else {
+                continue;
+            };
             cookies.push(CookieIn {
                 domain_suffixed: domain.starts_with('.'),
-                domain: domain.trim_start_matches('.').to_owned(),
+                domain: domain.strip_prefix('.').unwrap_or(domain).to_owned(),
                 path: path.to_owned(),
                 name: name.to_owned(),
                 value: value.to_owned(),
                 expires: (expires > 0).then_some(expires),
-                secure: cols.next() == Some("1"),
-                http_only: cols.next() == Some("1"),
+                secure,
+                http_only,
+                same_site,
             });
         }
         self.import_cookies(&cookies);
@@ -343,152 +302,146 @@ impl NetFetcher {
         self.anonymous.get_or_init(|| new_agent(&self.tcp, true))
     }
 
-    fn fetch_http(&self, request: &Request) -> Result<Response> {
-        let key = without_fragment(&request.url);
-        match request.method {
-            Method::Get if request.cache == CacheMode::Default => {
-                if let Some(mut hit) = self.cache().get(key, Instant::now()) {
-                    hit.url.set_fragment(request.url.fragment());
-                    return Ok(hit);
-                }
-            }
-            Method::Post | Method::Put | Method::Delete | Method::Patch => self.cache().remove(key),
-            Method::Get | Method::Head | Method::Options => {}
+    /// The cache entry `request` uses at the current hop of `walk`: like
+    /// Chrome's, entries are partitioned by the top-level site and by
+    /// whether the request had credentials, so a page cannot get at a body
+    /// another site's cookies produced.
+    fn cache_key(request: &Request, walk: &Walk<'_>) -> String {
+        let top = request.top_level.as_ref().unwrap_or(&walk.url);
+        let host = top.host_str().unwrap_or_default();
+        format!(
+            "{}{} {}://{} {}",
+            if walk.with_credentials() { "+" } else { "-" },
+            if request.cross_site_ancestor { "x" } else { "" },
+            top.scheme(),
+            site::registrable_domain(host).unwrap_or(host),
+            without_fragment(&walk.url),
+        )
+    }
+
+    /// A fresh cached response this request may see.
+    fn cached(&self, request: &Request, walk: &Walk<'_>, key: &str) -> Option<Response> {
+        if request.method != Method::Get || request.cache != CacheMode::Default {
+            return None;
         }
+        let mut hit = self.cache().get(key, Instant::now())?;
+        // Cached for a request without CORS: ask the server again.
+        walk.check_response(&hit.headers).ok()?;
+        hit.url.set_fragment(request.url.fragment());
+        hit.tainting = walk.tainting;
+        Some(hit)
+    }
 
-        let response = self.load_http(request)?;
-
-        match request.method {
-            Method::Get if request.cache != CacheMode::NoStore => {
-                self.cache()
-                    .store(&response, Instant::now(), SystemTime::now());
-            }
-            Method::Post | Method::Put | Method::Delete | Method::Patch => {
-                self.cache().remove(without_fragment(&response.url))
-            }
-            _ => {}
+    fn fetch_http(&self, request: &Request, walk: Walk<'_>) -> Result<Response> {
+        let key = Self::cache_key(request, &walk);
+        if let Some(hit) = self.cached(request, &walk, &key) {
+            return Ok(hit);
+        }
+        let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
+        if unsafe_method {
+            self.cache().remove(&key);
+        }
+        let (walk, hop) = self.follow(request, walk, true)?;
+        let key = Self::cache_key(request, &walk);
+        let response = read_response(request, walk, hop)?;
+        if unsafe_method {
+            self.cache().remove(&key);
+        } else if request.method == Method::Get
+            && request.cache != CacheMode::NoStore
+            && response.tainting != Tainting::OpaqueRedirect
+        {
+            self.cache()
+                .store(key, &response, Instant::now(), SystemTime::now());
         }
         Ok(response)
     }
 
-    /// One network round trip plus redirects (followed here, not by ureq, so
-    /// every hop's `Set-Cookie` is stored with all its attributes), fully
-    /// buffering the final body. Cookies are decided per hop: none for
-    /// `Credentials::Omit` or, when blocking is on, a hop third-party to
-    /// `request.top_level`.
-    fn load_http(&self, request: &Request) -> Result<Response> {
-        // HTTP/3 first when the origin advertised an alternative service;
-        // any QUIC failure falls through to the HTTP/1.1 path below.
-        if let Some(response) = self.try_h3(request) {
-            return Ok(response);
-        }
+    /// Send `request` and follow its redirects to the final response: the
+    /// one redirect loop of all protocols. `buffered`: the caller waits for
+    /// the whole body anyway, so HTTP/3 (which delivers it at once) may
+    /// answer.
+    fn follow<'a>(
+        &self,
+        request: &Request,
+        mut walk: Walk<'a>,
+        buffered: bool,
+    ) -> Result<(Walk<'a>, Hop)> {
         let prefs = self.prefs.get();
-        let omit = matches!(request.credentials, Credentials::Omit);
-        let mut url = request.url.clone();
-        let mut method = request.method;
-        let mut body = request.body.as_deref();
-        let mut redirects = 0;
-        let mut res = loop {
-            let with_cookies = !omit
-                && !(prefs.block_third_party_cookies
-                    && request
-                        .top_level
-                        .as_ref()
-                        .is_some_and(|top| site::is_third_party(&url, top)));
-            let res = self.send(with_cookies, prefs, request, &url, method, body)?;
-            self.learn_alt_svc(
-                &url,
-                res.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-            );
-            let status = res.status;
-            let location = res.header("location");
-            let Some(location) = location.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
-            else {
-                break res;
-            };
-            if redirects == MAX_REDIRECTS {
-                return Err(Error::Network(format!(
-                    "too many redirects (max {MAX_REDIRECTS})"
-                )));
+        loop {
+            if let Some(names) = walk.preflight() {
+                let hop = self.send(
+                    &Exchange {
+                        url: &walk.url,
+                        method: Method::Options,
+                        body: None,
+                        headers: request_headers(prefs, request, &walk, Some(&names)),
+                        destination: request.destination,
+                        anonymous: true,
+                    },
+                    buffered,
+                )?;
+                walk.check_preflight(&names, hop.status, &hop.headers)?;
             }
-            redirects += 1;
-            let mut next = url.join(location)?;
-            // §10.5: web content must not reach `about:`/`file:` (or any
-            // other local scheme) through a server redirect.
-            if !matches!(next.scheme(), "http" | "https") {
-                return Err(Error::Network(format!(
-                    "redirect to a {}: URL refused",
-                    next.scheme()
-                )));
-            }
-            if next.fragment().is_none() {
-                next.set_fragment(request.url.fragment());
-            }
-            // Fetch §4.4 HTTP-redirect fetch, step 12.
-            if (status == 303 && method != Method::Head)
-                || (matches!(status, 301 | 302) && method == Method::Post)
-            {
-                method = Method::Get;
-                body = None;
-            }
-            url = next;
-        };
-        let status = res.status;
-
-        let body = if request.method == Method::Head {
-            Vec::new()
-        } else {
-            let declared = res.declared_length();
-            if declared.is_some_and(|len| len > BODY_LIMIT as u64) {
-                return Err(Error::TooLarge);
-            }
-            let capacity = declared.map_or(0, |len| len as usize);
-            let mut body = Vec::with_capacity(capacity);
-            let h2 = res.is_h2();
-            if let Err(e) = res.reader().read_to_end(&mut body) {
-                // A truncated compressed body (often an empty one labelled
-                // gzip) keeps what was decoded, as in Chrome.
-                match read_error(h2, e) {
-                    Error::Decode(msg) if msg.ends_with("unexpected end of file") => {}
-                    err => return Err(err),
+            let third_party = prefs.block_third_party_cookies
+                && request
+                    .top_level
+                    .as_ref()
+                    .is_some_and(|top| site::is_third_party(&walk.url, top));
+            let with_cookies = walk.with_credentials() && !third_party;
+            let context = walk.site_context();
+            let mut headers = request_headers(prefs, request, &walk, None);
+            if with_cookies {
+                let cookies = self.jar().header(&walk.url, context, true);
+                if !cookies.is_empty() {
+                    headers.push(("cookie".to_owned(), cookies));
                 }
             }
-            body.shrink_to_fit();
-            body
-        };
-        let mut headers = res.headers;
-
-        if request.method != Method::Head
-            && !matches!(status, 204 | 304)
-            && !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        {
-            headers.push(("content-type".to_owned(), sniff::sniff(&body).to_owned()));
+            let hop = self.send(
+                &Exchange {
+                    url: &walk.url,
+                    method: walk.method,
+                    body: walk.body,
+                    headers,
+                    destination: request.destination,
+                    anonymous: !with_cookies,
+                },
+                buffered,
+            )?;
+            if with_cookies {
+                let mut set = hop
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                    .peekable();
+                if set.peek().is_some() {
+                    let mut jar = self.jar();
+                    for (_, value) in set {
+                        jar.set(value, &walk.url, context);
+                    }
+                }
+            }
+            self.learn_alt_svc(
+                &walk.url,
+                hop.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            );
+            walk.check_response(&hop.headers)?;
+            if !walk.redirect(hop.status, hop.header("location"))? {
+                return Ok((walk, hop));
+            }
         }
-        Ok(Response {
-            url,
-            status,
-            headers,
-            body,
-        })
     }
 
-    /// Send one HTTP request (no redirect following) for `request` at `url`:
+    /// One HTTP exchange (no redirect following): over HTTP/3 when the
+    /// origin advertised it (`buffered` only; any QUIC failure falls through),
     /// over the origin's HTTP/2 connection when its server speaks `h2`,
     /// otherwise over HTTP/1.1.
-    fn send(
-        &self,
-        with_cookies: bool,
-        prefs: Prefs,
-        request: &Request,
-        url: &Url,
-        method: Method,
-        body: Option<&[u8]>,
-    ) -> Result<Hop> {
-        let key = match (url.host_str(), url.port_or_known_default()) {
+    fn send(&self, x: &Exchange<'_>, buffered: bool) -> Result<Hop> {
+        if buffered && let Some(hop) = self.try_h3(x) {
+            return Ok(hop);
+        }
+        let key = match (x.url.host_str(), x.url.port_or_known_default()) {
             (Some(host), Some(port))
-                if url.scheme() == "https"
+                if x.url.scheme() == "https"
                     && self.tcp.http2_enabled()
                     && self.agent.config().proxy().is_none() =>
             {
@@ -498,21 +451,21 @@ impl NetFetcher {
                         .trim_end_matches(']')
                         .to_owned(),
                     port,
-                    anonymous: !with_cookies,
+                    anonymous: x.anonymous,
                 })
             }
             _ => None,
         };
         if let Some(key) = &key
-            && let Some(hop) = self.send_h2(key, prefs, request, url, method, body)?
+            && let Some(hop) = self.send_h2(key, x)?
         {
             return Ok(hop);
         }
-        match self.send_h1(with_cookies, prefs, request, url, method, body) {
+        match self.send_h1(x) {
             // ureq's new connection came back `h2` and joined the pool.
             Err(ureq::Error::Other(e)) if e.is::<tcp::UseHttp2>() => {
                 let hop = match &key {
-                    Some(key) => self.send_h2(key, prefs, request, url, method, body)?,
+                    Some(key) => self.send_h2(key, x)?,
                     None => None,
                 };
                 hop.ok_or_else(|| Error::Network("HTTP/2 connection unavailable".into()))
@@ -523,38 +476,19 @@ impl NetFetcher {
     }
 
     /// One HTTP/2 exchange; `Ok(None)` when the origin speaks HTTP/1.1.
-    /// Cookies are used unless `key` is the anonymous partition. Requests
-    /// the server did not process (GOAWAY, `REFUSED_STREAM`, a reused
-    /// connection that died) are retried on a new connection.
-    fn send_h2(
-        &self,
-        key: &tcp::PoolKey,
-        prefs: Prefs,
-        request: &Request,
-        url: &Url,
-        method: Method,
-        body: Option<&[u8]>,
-    ) -> Result<Option<Hop>> {
-        let with_cookies = !key.anonymous;
-        let body_dropped = body.is_none() && request.body.is_some();
-        let cross_origin = url.origin() != request.url.origin();
-        let mut headers = request_headers(prefs, request, url, body_dropped, cross_origin);
+    /// Requests the server did not process (GOAWAY, `REFUSED_STREAM`, a
+    /// reused connection that died) are retried on a new connection.
+    fn send_h2(&self, key: &tcp::PoolKey, x: &Exchange<'_>) -> Result<Option<Hop>> {
+        let url = x.url;
+        let mut headers = x.headers.clone();
         headers.retain(|(name, value)| match name.as_str() {
             "host" | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
             | "upgrade" => false,
             "te" => value.eq_ignore_ascii_case("trailers"),
             _ => true,
         });
-        // The extra headers the HTTP/1.1 agent appends, in its order.
-        let has = |headers: &[(String, String)], name: &str| headers.iter().any(|(k, _)| k == name);
-        if with_cookies && !has(&headers, "cookie") {
-            let cookies = cookie::jar_cookies(&self.agent, url, true);
-            if !cookies.is_empty() {
-                headers.push(("cookie".to_owned(), cookies));
-            }
-        }
-        if let Some(body) = body
-            && !has(&headers, "content-length")
+        if let Some(body) = x.body
+            && !headers.iter().any(|(k, _)| k == "content-length")
         {
             // Chrome sends it first.
             headers.insert(0, ("content-length".to_owned(), body.len().to_string()));
@@ -573,8 +507,8 @@ impl NetFetcher {
         }
         // Chrome's RFC 9218 priority header (it sends one on HTTP/2).
         if uses_chrome_ua(url) {
-            let priority = match request.destination {
-                Destination::Document => "u=0, i",
+            let priority = match x.destination {
+                Destination::Document | Destination::Frame => "u=0, i",
                 Destination::Style | Destination::Font => "u=0",
                 Destination::Script => "u=1",
                 Destination::Image => "i",
@@ -591,13 +525,16 @@ impl NetFetcher {
             None => url.path().to_owned(),
         };
         let h2_request = h2::Request {
-            method: method_name(method),
+            method: method_name(x.method),
             authority: &authority,
             path: &path,
             headers: &headers,
-            body,
-            priority: match request.destination {
-                Destination::Document | Destination::Style | Destination::Font => 0,
+            body: x.body,
+            priority: match x.destination {
+                Destination::Document
+                | Destination::Frame
+                | Destination::Style
+                | Destination::Font => 0,
                 Destination::Script | Destination::Other => 1,
                 Destination::Image => 3,
             },
@@ -631,19 +568,9 @@ impl NetFetcher {
         if *LOG_REQUESTS {
             eprintln!("net h2 <- {} {}", response.status, without_fragment(url));
         }
-        if with_cookies {
-            self.store_response_cookies(
-                url,
-                response
-                    .headers
-                    .iter()
-                    .filter(|(k, _)| k == "set-cookie")
-                    .map(|(_, v)| v.as_str()),
-            );
-        }
         let status = response.status;
         let mut headers = response.headers;
-        let reader = h2_body(method, status, &mut headers, response.body);
+        let reader = h2_body(x.method, status, &mut headers, response.body);
         Ok(Some(Hop {
             status,
             headers,
@@ -651,26 +578,15 @@ impl NetFetcher {
         }))
     }
 
-    /// One HTTP/1.1 exchange through ureq. `with_cookies` uses the shared jar
-    /// and (re-)stores every `Set-Cookie` from its header (ureq's own storage
-    /// drops `HttpOnly`/`Secure`); otherwise the anonymous agent is used and
-    /// whatever its jar picked up is discarded.
-    fn send_h1(
-        &self,
-        with_cookies: bool,
-        prefs: Prefs,
-        request: &Request,
-        url: &Url,
-        method: Method,
-        body: Option<&[u8]>,
-    ) -> std::result::Result<Hop, ureq::Error> {
-        let agent = if with_cookies {
-            &self.agent
-        } else {
+    /// One HTTP/1.1 exchange through ureq.
+    fn send_h1(&self, x: &Exchange<'_>) -> std::result::Result<Hop, ureq::Error> {
+        let agent = if x.anonymous {
             self.anonymous()
+        } else {
+            &self.agent
         };
-        let uri = without_fragment(url);
-        let http_method = match method {
+        let uri = without_fragment(x.url);
+        let http_method = match x.method {
             Method::Get => ureq::http::Method::GET,
             Method::Head => ureq::http::Method::HEAD,
             Method::Post => ureq::http::Method::POST,
@@ -683,14 +599,10 @@ impl NetFetcher {
             eprintln!("net {http_method} {uri}");
         }
         let mut builder = ureq::http::Request::builder().method(http_method).uri(uri);
-        // A redirect that turned the request into a GET drops the body and
-        // its headers; a cross-origin one drops `Authorization`.
-        let body_dropped = body.is_none() && request.body.is_some();
-        let cross_origin = url.origin() != request.url.origin();
-        for (name, value) in request_headers(prefs, request, url, body_dropped, cross_origin) {
+        for (name, value) in &x.headers {
             builder = builder.header(name, value);
         }
-        let result = match body {
+        let result = match x.body {
             Some(body) => agent.run(builder.body(body)?),
             None => agent.run(builder.body(())?),
         };
@@ -699,17 +611,6 @@ impl NetFetcher {
                 Ok(res) => eprintln!("net <- {} {uri}", res.status().as_u16()),
                 Err(e) => eprintln!("net !! {e} {uri}"),
             }
-        }
-        if !with_cookies {
-            agent.cookie_jar_lock().clear();
-        } else if let Ok(res) = &result {
-            self.store_response_cookies(
-                url,
-                res.headers()
-                    .get_all("set-cookie")
-                    .into_iter()
-                    .filter_map(|v| v.to_str().ok()),
-            );
         }
         let res = result?;
         let mut headers: Vec<(String, String)> = res
@@ -725,7 +626,7 @@ impl NetFetcher {
         let status = res.status().as_u16();
         // ureq decodes gzip and br itself (and drops the header); the other
         // codings Lumen advertises are decoded by `Hop::reader`.
-        let coding = (method != Method::Head && !matches!(status, 204 | 304))
+        let coding = (x.method != Method::Head && !matches!(status, 204 | 304))
             .then(|| {
                 headers
                     .iter()
@@ -747,19 +648,63 @@ impl NetFetcher {
     }
 }
 
-fn method_name(method: Method) -> &'static str {
-    match method {
-        Method::Get => "GET",
-        Method::Head => "HEAD",
-        Method::Post => "POST",
-        Method::Put => "PUT",
-        Method::Delete => "DELETE",
-        Method::Patch => "PATCH",
-        Method::Options => "OPTIONS",
-    }
+/// One HTTP request as it goes on the wire.
+struct Exchange<'a> {
+    url: &'a Url,
+    method: Method,
+    body: Option<&'a [u8]>,
+    /// All of them, cookies included.
+    headers: Vec<(String, String)>,
+    destination: Destination,
+    /// Without credentials: on connections of its own.
+    anonymous: bool,
 }
 
-/// One response hop from either TCP protocol: status, headers (minus
+/// Read the body of the final hop.
+fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Response> {
+    let status = res.status;
+
+    let body = if request.method == Method::Head {
+        Vec::new()
+    } else {
+        let declared = res.declared_length();
+        if declared.is_some_and(|len| len > BODY_LIMIT as u64) {
+            return Err(Error::TooLarge);
+        }
+        let capacity = declared.map_or(0, |len| len as usize);
+        let mut body = Vec::with_capacity(capacity);
+        let h2 = res.is_h2();
+        if let Err(e) = res.reader().read_to_end(&mut body) {
+            // A truncated compressed body (often an empty one labelled
+            // gzip) keeps what was decoded, as in Chrome.
+            match read_error(h2, e) {
+                Error::Decode(msg) if msg.ends_with("unexpected end of file") => {}
+                err => return Err(err),
+            }
+        }
+        body.shrink_to_fit();
+        body
+    };
+    let mut headers = res.headers;
+
+    if request.method != Method::Head
+        && !matches!(status, 204 | 304)
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("content-type".to_owned(), sniff::sniff(&body).to_owned()));
+    }
+    Ok(Response {
+        url: walk.url,
+        status,
+        headers,
+        body,
+        tainting: walk.tainting,
+    })
+}
+
+/// One response hop from any protocol: status, headers (minus
 /// `Content-Encoding`/`Content-Length` when the body is decoded) and the
 /// body still to be read.
 struct Hop {
@@ -774,6 +719,8 @@ enum HopBody {
     /// zstd): decoded here.
     H1Coded(ureq::Body, &'static str),
     H2(H2Reader<'static>),
+    /// An HTTP/3 body, complete and decoded.
+    H3(std::io::Cursor<Vec<u8>>),
 }
 
 impl Hop {
@@ -807,6 +754,7 @@ impl Hop {
                 })
             }
             HopBody::H2(reader) => Box::new(reader),
+            HopBody::H3(body) => Box::new(body),
         }
     }
 }
@@ -938,6 +886,7 @@ fn stream_buffered(response: Response, out: &mut dyn FetchStream) -> Result<()> 
         url: response.url,
         status: response.status,
         headers: response.headers,
+        tainting: response.tainting,
     };
     if !out.head(head) {
         return Ok(());
@@ -963,65 +912,24 @@ impl NetFetcher {
                 ("content-length".to_owned(), bytes.len().to_string()),
             ],
             body: bytes.clone(),
+            tainting: Tainting::Basic,
         })
     }
 
     /// Streaming variant of [`Self::fetch_http`]: headers first, then the
     /// decoded body in chunks as ureq reads it (no cache store; a cache hit
     /// is replayed in chunks).
-    fn fetch_http_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
-        let key = without_fragment(&request.url);
-        if request.method == Method::Get
-            && request.cache == CacheMode::Default
-            && let Some(mut hit) = self.cache().get(key, Instant::now())
-        {
-            hit.url.set_fragment(request.url.fragment());
+    fn fetch_http_stream(
+        &self,
+        request: &Request,
+        walk: Walk<'_>,
+        out: &mut dyn FetchStream,
+    ) -> Result<()> {
+        let key = Self::cache_key(request, &walk);
+        if let Some(hit) = self.cached(request, &walk, &key) {
             return stream_buffered(hit, out);
         }
-        let prefs = self.prefs.get();
-        let omit = matches!(request.credentials, Credentials::Omit);
-        let mut url = request.url.clone();
-        let mut method = request.method;
-        let mut body = request.body.as_deref();
-        let mut redirects = 0;
-        let mut res = loop {
-            let with_cookies = !omit
-                && !(prefs.block_third_party_cookies
-                    && request
-                        .top_level
-                        .as_ref()
-                        .is_some_and(|top| site::is_third_party(&url, top)));
-            let res = self.send(with_cookies, prefs, request, &url, method, body)?;
-            let status = res.status;
-            let location = res.header("location");
-            let Some(location) = location.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
-            else {
-                break res;
-            };
-            if redirects == MAX_REDIRECTS {
-                return Err(Error::Network(format!(
-                    "too many redirects (max {MAX_REDIRECTS})"
-                )));
-            }
-            redirects += 1;
-            let mut next = url.join(location)?;
-            if !matches!(next.scheme(), "http" | "https") {
-                return Err(Error::Network(format!(
-                    "redirect to a {}: URL refused",
-                    next.scheme()
-                )));
-            }
-            if next.fragment().is_none() {
-                next.set_fragment(request.url.fragment());
-            }
-            if (status == 303 && method != Method::Head)
-                || (matches!(status, 301 | 302) && method == Method::Post)
-            {
-                method = Method::Get;
-                body = None;
-            }
-            url = next;
-        };
+        let (walk, mut res) = self.follow(request, walk, false)?;
         let status = res.status;
         let declared = res.declared_length();
         let mut headers = std::mem::take(&mut res.headers);
@@ -1038,9 +946,10 @@ impl NetFetcher {
             ));
         }
         let head = ResponseHead {
-            url: url.clone(),
+            url: walk.url,
             status,
             headers,
+            tainting: walk.tainting,
         };
         if !out.head(head) {
             return Ok(());
@@ -1069,27 +978,24 @@ impl NetFetcher {
 
 impl Fetcher for NetFetcher {
     fn fetch(&self, request: &Request) -> Result<Response> {
-        match request.url.scheme() {
+        let walk = Walk::new(request)?;
+        let tainting = walk.tainting;
+        let mut response = match request.url.scheme() {
+            "http" | "https" => return self.fetch_http(request, walk),
             "blob" => self.fetch_blob(request),
-            "http" | "https" => self.fetch_http(request),
             "data" => local::fetch_data(request),
             "file" => local::fetch_file(request),
             "about" => local::fetch_about(request),
             other => Err(Error::UnsupportedScheme(other.to_owned())),
-        }
+        }?;
+        response.tainting = tainting;
+        Ok(response)
     }
 
     fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
         match request.url.scheme() {
-            "http" | "https" => self.fetch_http_stream(request, out),
-            "blob" => {
-                let response = self.fetch_blob(request)?;
-                stream_buffered(response, out)
-            }
-            _ => {
-                let response = self.fetch(request)?;
-                stream_buffered(response, out)
-            }
+            "http" | "https" => self.fetch_http_stream(request, Walk::new(request)?, out),
+            _ => stream_buffered(self.fetch(request)?, out),
         }
     }
 
@@ -1110,7 +1016,7 @@ impl Fetcher for NetFetcher {
     fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
         Ok(socket::websocket(
             request,
-            self.agent.clone(),
+            Arc::clone(&self.jar),
             self.prefs.clone(),
         ))
     }
@@ -1119,51 +1025,36 @@ impl Fetcher for NetFetcher {
         Ok(socket::event_source(self, request))
     }
 
-    /// The non-`HttpOnly` cookies of the shared jar that a request to `url`
+    /// The non-`HttpOnly` cookies a request from `client` to its own URL
     /// would carry, longest path first, as `name=value; name=value`.
-    fn document_cookies(&self, url: &Url) -> String {
-        cookie::jar_cookies(&self.agent, url, false)
+    fn document_cookies(&self, client: &Client) -> String {
+        if blocks_cookies(self.prefs.get(), client, &client.url) {
+            return String::new();
+        }
+        let context = client.site_context(&client.url);
+        self.jar().header(&client.url, context, false)
     }
 
     /// Store one script-written cookie (`document.cookie = "a=b; Path=/"`)
-    /// in the shared jar as if it came in a `Set-Cookie` from `url`
+    /// as if it came in a `Set-Cookie` from the document's URL
     /// (`Max-Age`/`Expires` honoured; an expired one deletes). Refused when
     /// it is `HttpOnly` or would replace an `HttpOnly` cookie.
-    fn set_document_cookie(&self, url: &Url, cookie: &str) {
-        if !matches!(url.scheme(), "http" | "https") {
-            return;
-        }
-        let (Some(host), Ok(uri)) = (
-            url.host_str(),
-            without_fragment(url).parse::<ureq::http::Uri>(),
-        ) else {
-            return;
-        };
-        let attrs = cookie::Attributes::parse(cookie);
-        if attrs.http_only {
-            return;
-        }
-        let Ok(parsed) = ureq::Cookie::parse(cookie.to_owned(), &uri) else {
-            return;
-        };
-        let domain = attrs
-            .domain
-            .map_or_else(|| host.to_owned(), str::to_ascii_lowercase);
-        let path = attrs
-            .path
-            .unwrap_or_else(|| cookie::default_path(url.path()));
-        let mut jar = self.agent.cookie_jar_lock();
-        if let Some(old) = jar.get(&domain, path, parsed.name())
-            && cookie::Attributes::parse(&old.to_string()).http_only
+    fn set_document_cookie(&self, client: &Client, cookie: &str) {
+        let url = &client.url;
+        if !matches!(url.scheme(), "http" | "https")
+            || blocks_cookies(self.prefs.get(), client, url)
         {
             return;
         }
-        let inserted = jar.insert(parsed, &uri).is_ok();
-        drop(jar);
-        if inserted {
-            self.store_response_cookies(url, std::iter::once(cookie));
-        }
+        self.jar()
+            .set_from_script(cookie, url, client.site_context(url));
     }
+}
+
+/// Third-party cookies are blocked and requests from `client` to `url` are
+/// third-party.
+pub(crate) fn blocks_cookies(prefs: Prefs, client: &Client, url: &Url) -> bool {
+    prefs.block_third_party_cookies && site::is_third_party(url, &client.top_level)
 }
 
 /// A ureq agent with the fetcher's configuration (own pool and jar; TLS
@@ -1171,7 +1062,7 @@ impl Fetcher for NetFetcher {
 fn new_agent(tcp: &Arc<tcp::Tcp>, anonymous: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        // Redirects are followed by `load_http` (cookie storage per hop).
+        // Redirects are followed by `NetFetcher::follow`.
         .max_redirects(0)
         .timeout_resolve(Some(TIMEOUT))
         .timeout_connect(Some(TIMEOUT))
@@ -1205,8 +1096,8 @@ const CHROME_DOCUMENT_ACCEPT: &str = "text/html,application/xhtml+xml,applicatio
 /// in image requests (Lumen cannot decode them, and CDNs negotiate on it).
 fn accept_for(destination: Destination, chrome: bool) -> &'static str {
     match destination {
-        Destination::Document if chrome => CHROME_DOCUMENT_ACCEPT,
-        Destination::Document => {
+        Destination::Document | Destination::Frame if chrome => CHROME_DOCUMENT_ACCEPT,
+        Destination::Document | Destination::Frame => {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
         }
         Destination::Style => "text/css,*/*;q=0.1",
@@ -1228,25 +1119,6 @@ fn accept_encoding(url: &Url) -> &'static str {
         "gzip, deflate, br, zstd"
     } else {
         "gzip, deflate"
-    }
-}
-
-/// `Sec-Fetch-Site` for a request: the relation between the request's URL and
-/// the document that caused it (`none` for a browser-initiated top-level
-/// navigation, which has no referrer). Same-site is the schemeful site
-/// (`site.rs`' registrable-domain approximation).
-fn sec_fetch_site(request: &Request, url: &Url, top_level_navigation: bool) -> &'static str {
-    let initiator = match (&request.referrer, &request.top_level) {
-        (Some(referrer), _) => referrer,
-        (None, Some(top)) if !top_level_navigation => top,
-        _ => return "none",
-    };
-    if initiator.origin() == url.origin() {
-        "same-origin"
-    } else if initiator.scheme() == url.scheme() && !site::is_third_party(url, initiator) {
-        "same-site"
-    } else {
-        "cross-site"
     }
 }
 
@@ -1302,30 +1174,35 @@ fn referer_value(referrer: &Url, target: &Url) -> Option<String> {
 fn request_headers(
     prefs: Prefs,
     request: &Request,
-    url: &Url,
-    body_dropped: bool,
-    cross_origin: bool,
+    walk: &Walk<'_>,
+    preflight: Option<&[String]>,
 ) -> Vec<(String, String)> {
-    // A redirect that drops the body drops its content headers; a
-    // cross-origin one drops `authorization`.
-    let mut own: Vec<(String, String)> = request
-        .headers
-        .iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-        .filter(|(name, _)| {
-            !(body_dropped && name.starts_with("content-")
-                || cross_origin && name == "authorization")
-        })
-        .collect();
+    let url = &walk.url;
+    let mut own: Vec<(String, String)> = match preflight {
+        None => request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .filter(|(name, _)| walk.carries(name))
+            .collect(),
+        Some(names) => {
+            let mut own = vec![(
+                "access-control-request-method".to_owned(),
+                method_name(walk.method).to_owned(),
+            )];
+            if !names.is_empty() {
+                own.push(("access-control-request-headers".to_owned(), names.join(",")));
+            }
+            own
+        }
+    };
     // Per hop: a redirect to or from a site intervention host switches it.
     // A Chrome-shaped UA without Chrome's client hints and Fetch Metadata is
     // itself a bot signal (Google's anti-abuse checks look at both).
     let chrome = uses_chrome_ua(url);
     let destination = request.destination;
-    let navigation = destination == Destination::Document;
-    let top_level_navigation =
-        navigation && request.top_level.as_ref().is_none_or(|t| *t == request.url);
-    let preflight = request.method == Method::Options;
+    let navigation = destination.is_navigation();
+    let top_level_navigation = destination == Destination::Document;
 
     let accept = take_header(&mut own, "accept")
         .unwrap_or_else(|| accept_for(destination, chrome).to_owned());
@@ -1339,31 +1216,22 @@ fn request_headers(
             .as_ref()
             .and_then(|r| referer_value(r, url))
     });
-    // Fonts are CORS requests and every method other than GET/HEAD sends
-    // `Origin`: Chrome includes it even same-origin.
-    let mut origin = take_header(&mut own, "origin");
-    if origin.is_none()
-        && (destination == Destination::Font
-            || !navigation && !matches!(request.method, Method::Get | Method::Head))
-    {
-        origin = request
-            .referrer
-            .as_ref()
-            .map(|r| r.origin())
-            .filter(|o| o.is_tuple())
-            .map(|o| o.ascii_serialization());
-    }
-    let site = sec_fetch_site(request, url, top_level_navigation);
-    let (mode, dest) = match destination {
-        Destination::Document if top_level_navigation => ("navigate", "document"),
-        Destination::Document => ("navigate", "iframe"),
-        Destination::Style => ("no-cors", "style"),
-        Destination::Image => ("no-cors", "image"),
-        Destination::Script => ("no-cors", "script"),
-        Destination::Font => ("cors", "font"),
-        // `fetch()`/XHR (made by a document) are CORS requests.
-        Destination::Other if request.referrer.is_some() => ("cors", "empty"),
-        Destination::Other => ("no-cors", "empty"),
+    let origin = walk.origin_header();
+    let site = walk.site.as_str();
+    let mode = match request.mode {
+        Mode::Navigate => "navigate",
+        Mode::SameOrigin => "same-origin",
+        Mode::NoCors => "no-cors",
+        Mode::Cors => "cors",
+    };
+    let dest = match destination {
+        Destination::Document => "document",
+        Destination::Frame => "iframe",
+        Destination::Style => "style",
+        Destination::Image => "image",
+        Destination::Script => "script",
+        Destination::Font => "font",
+        Destination::Other => "empty",
     };
 
     let mut headers: Vec<(String, String)> = Vec::with_capacity(own.len() + 16);
@@ -1374,7 +1242,7 @@ fn request_headers(
         (prefs.global_privacy_control, "sec-gpc"),
     ];
     let user_agent = user_agent_for(url);
-    if preflight {
+    if preflight.is_some() {
         push("accept", &accept);
         for (name, value) in &own {
             push(name, value);
@@ -1530,22 +1398,21 @@ impl NetFetcher {
         }
     }
 
-    /// Fetch `request` over HTTP/3 when its origin advertised an `h3`
-    /// alternative service. Returns `None` when the request is not eligible
-    /// or the QUIC attempt failed (the caller then uses HTTP/1.1); a failure
-    /// also clears the alternative service so the next request does not pay
-    /// the timeout again.
-    fn try_h3(&self, request: &Request) -> Option<Response> {
-        if !matches!(request.method, Method::Get | Method::Head) || request.url.scheme() != "https"
-        {
+    /// One exchange over HTTP/3 when the origin advertised an `h3`
+    /// alternative service. `None` when it is not eligible or the QUIC
+    /// attempt failed (the caller then uses TCP); a failure also clears the
+    /// alternative service so the next request does not pay the timeout
+    /// again.
+    fn try_h3(&self, x: &Exchange<'_>) -> Option<Hop> {
+        if !matches!(x.method, Method::Get | Method::Head) || x.url.scheme() != "https" {
             return None;
         }
-        self.alt_svc().get(&request.url, Instant::now())?;
+        let alt = self.alt_svc().get(x.url, Instant::now())?;
         let started = Instant::now();
-        match self.load_h3(request) {
-            Ok(response) => {
-                log_http3(&request.url, "h3", started.elapsed());
-                Some(response)
+        match h3_exchange(x, &alt) {
+            Ok(hop) => {
+                log_http3(x.url, "h3", started.elapsed());
+                Some(hop)
             }
             Err(error) => {
                 let now = Instant::now();
@@ -1554,13 +1421,12 @@ impl NetFetcher {
                     // blocked, so stop paying the timeout for every origin.
                     self.alt_svc().fail_all(now + Duration::from_secs(60));
                 }
-                self.alt_svc()
-                    .fail(&request.url, now + Duration::from_secs(300));
+                self.alt_svc().fail(x.url, now + Duration::from_secs(300));
                 if let Some(path) = &self.alt_svc_file {
                     self.alt_svc().save(path, now);
                 }
                 log_http3(
-                    &request.url,
+                    x.url,
                     &format!("h3 failed ({error}); falling back to http/1.1"),
                     started.elapsed(),
                 );
@@ -1568,151 +1434,56 @@ impl NetFetcher {
             }
         }
     }
+}
 
-    /// HTTP/3 version of [`Self::load_http`]: the same redirect loop, cookie
-    /// policy per hop, body limit and content sniffing, with every hop sent
-    /// over QUIC. Only `GET`/`HEAD` reach this path.
-    fn load_h3(&self, request: &Request) -> Result<Response> {
-        let prefs = self.prefs.get();
-        let omit = matches!(request.credentials, Credentials::Omit);
-        let mut url = request.url.clone();
-        let mut redirects = 0;
-        loop {
-            let with_cookies = !omit
-                && !(prefs.block_third_party_cookies
-                    && request
-                        .top_level
-                        .as_ref()
-                        .is_some_and(|top| site::is_third_party(&url, top)));
-            let alt = self
-                .alt_svc()
-                .get(&url, Instant::now())
-                .ok_or_else(|| Error::Network("no HTTP/3 alternative service".into()))?;
-            let response = self.h3_exchange(request, &url, with_cookies, prefs, &alt)?;
-            self.learn_alt_svc(
-                &url,
-                response
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str())),
-            );
-            let status = response.status;
-            let location = response
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                .map(|(_, v)| v.clone());
-            let Some(location) = location
-                .as_deref()
-                .filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308))
-            else {
-                return Ok(response);
-            };
-            if redirects == MAX_REDIRECTS {
-                return Err(Error::Network(format!(
-                    "too many redirects (max {MAX_REDIRECTS})"
-                )));
-            }
-            redirects += 1;
-            let mut next = url.join(location)?;
-            if !matches!(next.scheme(), "http" | "https") {
-                return Err(Error::Network(format!(
-                    "redirect to a {}: URL refused",
-                    next.scheme()
-                )));
-            }
-            if next.fragment().is_none() {
-                next.set_fragment(request.url.fragment());
-            }
-            url = next;
-        }
+/// One HTTP/3 request/response, body included.
+fn h3_exchange(x: &Exchange<'_>, alt: &alt_svc::AltSvc) -> Result<Hop> {
+    let url = x.url;
+    let origin_host = url
+        .host_str()
+        .ok_or_else(|| Error::Network("URL has no host".into()))?
+        .to_owned();
+    let origin_port = url.port_or_known_default().unwrap_or(443);
+    let authority = if origin_port == 443 {
+        origin_host.clone()
+    } else {
+        format!("{origin_host}:{origin_port}")
+    };
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let mut headers = x.headers.clone();
+    headers.retain(|(name, _)| !matches!(name.as_str(), "host" | "connection"));
+    let method = method_name(x.method);
+    let target = format!("{authority}{path}");
+    if *LOG_REQUESTS {
+        eprintln!("net h3 {method} {target}");
     }
-
-    /// One HTTP/3 request/response on `url` (no redirects).
-    fn h3_exchange(
-        &self,
-        request: &Request,
-        url: &Url,
-        with_cookies: bool,
-        prefs: Prefs,
-        alt: &alt_svc::AltSvc,
-    ) -> Result<Response> {
-        let origin_host = url
-            .host_str()
-            .ok_or_else(|| Error::Network("URL has no host".into()))?
-            .to_owned();
-        let origin_port = url.port_or_known_default().unwrap_or(443);
-        let authority = if origin_port == 443 {
-            origin_host.clone()
-        } else {
-            format!("{origin_host}:{origin_port}")
-        };
-        let path = match url.query() {
-            Some(query) => format!("{}?{query}", url.path()),
-            None => url.path().to_owned(),
-        };
-        let cross_origin = url.origin() != request.url.origin();
-        let mut headers = request_headers(prefs, request, url, false, cross_origin);
-        headers.retain(|(name, _)| {
-            !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("connection")
-        });
-        if with_cookies && !headers.iter().any(|(name, _)| name == "cookie") {
-            let cookies = cookie::jar_cookies(&self.agent, url, true);
-            if !cookies.is_empty() {
-                headers.push(("cookie".to_owned(), cookies));
-            }
-        }
-        let method = if request.method == Method::Head {
-            "HEAD"
-        } else {
-            "GET"
-        };
-        let target = format!("{authority}{path}");
-        if *LOG_REQUESTS {
-            eprintln!("net h3 {method} {target}");
-        }
-        let response = quic::fetch(quic::H3Request {
-            connect_host: alt.connect_host(url).to_owned(),
-            sni: origin_host,
-            port: alt.port,
-            authority,
-            method: method.to_owned(),
-            path,
-            headers,
-            deadline: Instant::now() + H3_TIMEOUT,
-        })?;
-        if *LOG_REQUESTS {
-            eprintln!("net h3 <- {} {target}", response.status);
-        }
-        if with_cookies {
-            self.store_response_cookies(
-                url,
-                response
-                    .headers
-                    .iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                    .map(|(_, v)| v.as_str()),
-            );
-        }
-        let status = response.status;
-        let mut headers = response.headers;
-        let mut body = response.body;
-        if request.method != Method::Head && !matches!(status, 204 | 304) {
-            body = decompress(&mut headers, body)?;
-            if !headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            {
-                headers.push(("content-type".to_owned(), sniff::sniff(&body).to_owned()));
-            }
-        }
-        Ok(Response {
-            url: url.clone(),
-            status,
-            headers,
-            body,
-        })
+    let response = quic::fetch(quic::H3Request {
+        connect_host: alt.connect_host(url).to_owned(),
+        sni: origin_host,
+        port: alt.port,
+        authority,
+        method: method.to_owned(),
+        path,
+        headers,
+        deadline: Instant::now() + H3_TIMEOUT,
+    })?;
+    if *LOG_REQUESTS {
+        eprintln!("net h3 <- {} {target}", response.status);
     }
+    let status = response.status;
+    let mut headers = response.headers;
+    let mut body = response.body;
+    if x.method != Method::Head && !matches!(status, 204 | 304) {
+        body = decompress(&mut headers, body)?;
+    }
+    Ok(Hop {
+        status,
+        headers,
+        body: HopBody::H3(std::io::Cursor::new(body)),
+    })
 }
 
 #[cfg(test)]
@@ -1750,10 +1521,14 @@ mod tests {
 
     /// Header lines of a request as `name: value`.
     fn lines(request: &Request, at: &Url) -> Vec<String> {
-        request_headers(Prefs::default(), request, at, false, false)
-            .into_iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .collect()
+        {
+            let walk = Walk::new(request).unwrap();
+            assert_eq!(walk.url, *at);
+            request_headers(Prefs::default(), request, &walk, None)
+        }
+        .into_iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect()
     }
 
     /// Chrome-UA hosts get Chrome's header sets and orders (captured from
@@ -1764,8 +1539,8 @@ mod tests {
         let ua = format!("user-agent: {}", lumen_common::net::CHROME_USER_AGENT);
         let brands = format!("sec-ch-ua: {CHROME_UA_BRANDS}");
         let target = url("https://www.google.com/search?q=x");
-        let mut request = Request::get(target.clone(), Destination::Document);
-        request.top_level = Some(target.clone());
+        let request = Request::from_browser(target.clone(), Destination::Document);
+        let page = Client::top(target.clone());
         // A typed top-level navigation.
         assert_eq!(
             lines(&request, &target),
@@ -1789,9 +1564,7 @@ mod tests {
         // A frame: no `sec-fetch-user`, destination `iframe`, its parent
         // as referrer.
         let frame = url("https://accounts.google.com/frame");
-        let mut iframe = Request::get(frame.clone(), Destination::Document);
-        iframe.referrer = Some(target.clone());
-        iframe.top_level = Some(target.clone());
+        let iframe = Request::from_client(frame.clone(), Destination::Frame, &page);
         let got = lines(&iframe, &frame);
         assert_eq!(
             got[6..],
@@ -1807,9 +1580,7 @@ mod tests {
 
         // A subresource: Chrome's renderer order, `no-cors`.
         let css = url("https://www.google.com/x.css");
-        let mut style = Request::get(css.clone(), Destination::Style);
-        style.referrer = Some(target.clone());
-        style.top_level = Some(target.clone());
+        let style = Request::from_client(css.clone(), Destination::Style, &page);
         assert_eq!(
             lines(&style, &css),
             [
@@ -1830,10 +1601,9 @@ mod tests {
         // `fetch()` POST: the page's headers after `sec-ch-ua`, `origin`
         // after `accept`, CORS mode, empty destination.
         let api = url("https://www.google.com/api");
-        let mut post = Request::get(api.clone(), Destination::Other);
+        let mut post = Request::from_client(api.clone(), Destination::Other, &page);
         post.method = Method::Post;
-        post.referrer = Some(target.clone());
-        post.top_level = Some(target.clone());
+        post.mode = Mode::Cors;
         post.headers = vec![("Content-Type".into(), "text/plain;charset=UTF-8".into())];
         let got = lines(&post, &api);
         assert_eq!(
@@ -1854,14 +1624,9 @@ mod tests {
 
         // Fonts are CORS requests with `Origin` first, even same-origin.
         let font = url("https://www.google.com/f.woff2");
-        let mut woff = Request::get(font.clone(), Destination::Font);
-        woff.referrer = Some(target.clone());
+        let woff = Request::from_client(font.clone(), Destination::Font, &page);
         let got = lines(&woff, &font);
         assert_eq!(got[0], "origin: https://www.google.com");
-        // A page-supplied `Origin` (cross-origin font) is sent once, first.
-        woff.headers = vec![("Origin".into(), "https://www.google.com".into())];
-        let with_page_origin = lines(&woff, &font);
-        assert_eq!(with_page_origin, got);
         assert_eq!(
             got[6..9],
             [
@@ -1873,8 +1638,13 @@ mod tests {
 
         // Other hosts keep Lumen's UA and send no client hints.
         let other = url("https://example.com/");
-        let request = Request::get(other.clone(), Destination::Document);
-        let headers = request_headers(Prefs::default(), &request, &other, false, false);
+        let request = Request::from_browser(other.clone(), Destination::Document);
+        let headers = request_headers(
+            Prefs::default(),
+            &request,
+            &Walk::new(&request).unwrap(),
+            None,
+        );
         let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
         assert!(!names.contains(&"sec-ch-ua"));
         assert!(!names.iter().any(|n| n.starts_with("sec-fetch-")));

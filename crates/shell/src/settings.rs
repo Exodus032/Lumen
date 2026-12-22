@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lumen_common::Url;
+use lumen_common::net::Initiator;
 use lumen_common::prefs::Prefs;
+use lumen_common::security::{Sandbox, parse_origin};
 
 use crate::theme::ThemeId;
 
@@ -650,12 +652,63 @@ pub fn is_stale_form(url: &Url, current: u64) -> bool {
     section && revision != Some(current)
 }
 
+/// A tab to open again at the next start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedTab {
+    pub url: Url,
+    /// Who opened the page: loading it again is still their request, never
+    /// the user's.
+    pub initiator: Initiator,
+    /// The restrictions of a tab a sandboxed frame opened.
+    pub sandbox: Sandbox,
+}
+
+impl SavedTab {
+    /// A page the user chose.
+    pub fn of_user(url: Url) -> SavedTab {
+        SavedTab {
+            url,
+            initiator: Initiator::Browser,
+            sandbox: Sandbox::NONE,
+        }
+    }
+
+    fn to_line(&self) -> String {
+        let initiator = match &self.initiator {
+            Initiator::Browser => "user".to_owned(),
+            Initiator::LocalFile => "file".to_owned(),
+            Initiator::Origin(origin) => origin.ascii_serialization(),
+        };
+        let sandbox = self.sandbox.bits();
+        format!("tab\t{}\t{initiator}\t{sandbox}\n", self.url)
+    }
+
+    /// The fields after `tab`. (Lines without an initiator are from before
+    /// it was saved.)
+    fn parse(fields: &str) -> Option<SavedTab> {
+        let mut fields = fields.split('\t');
+        let url = Url::parse(fields.next()?).ok()?;
+        let initiator = match fields.next() {
+            None | Some("user") => Initiator::Browser,
+            Some("file") => Initiator::LocalFile,
+            Some(origin) => Initiator::Origin(parse_origin(origin)),
+        };
+        let bits = fields.next().map_or(Ok(0), str::parse).ok()?;
+        Some(SavedTab {
+            url,
+            initiator,
+            sandbox: Sandbox::from_bits(bits),
+        })
+    }
+}
+
 /// The tabs open at exit (`%APPDATA%\Lumen\session.tsv`): `version\t1`,
-/// `active\t<index>`, then one `tab\t<url>` line per tab in strip order.
+/// `active\t<index>`, then one `tab\t<url>\t<initiator>\t<sandbox>` line per
+/// tab in strip order. The initiator is `user`, `file` or an origin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSession {
-    pub urls: Vec<String>,
-    /// Index into `urls` of the tab that was visible.
+    pub tabs: Vec<SavedTab>,
+    /// Index into `tabs` of the tab that was visible.
     pub active: usize,
 }
 
@@ -668,7 +721,7 @@ impl SavedSession {
         std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Lumen").join("session.tsv"))
     }
 
-    /// Read `path`; empty when missing or unreadable. Invalid URLs are
+    /// Read `path`; empty when missing or unreadable. Invalid tabs are
     /// skipped, `active` is clamped to the tabs read.
     pub fn load(path: &Path) -> SavedSession {
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -679,26 +732,20 @@ impl SavedSession {
             let (key, value) = line.split_once('\t').unwrap_or((line, ""));
             match key {
                 "active" => session.active = value.trim().parse().unwrap_or(0),
-                "tab"
-                    if session.urls.len() < SavedSession::MAX_TABS && Url::parse(value).is_ok() =>
-                {
-                    session.urls.push(value.to_owned());
+                "tab" if session.tabs.len() < SavedSession::MAX_TABS => {
+                    session.tabs.extend(SavedTab::parse(value));
                 }
                 _ => {}
             }
         }
-        session.active = session.active.min(session.urls.len().saturating_sub(1));
+        session.active = session.active.min(session.tabs.len().saturating_sub(1));
         session
     }
 
     /// Write atomically.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut text = format!("version\t{VERSION}\nactive\t{}\n", self.active);
-        for url in &self.urls {
-            text.push_str("tab\t");
-            text.push_str(&url.replace(['\t', '\r', '\n'], ""));
-            text.push('\n');
-        }
+        text.extend(self.tabs.iter().map(SavedTab::to_line));
         write_atomic(path, &text)
     }
 }
@@ -1118,11 +1165,21 @@ mod tests {
     #[test]
     fn session_round_trip() {
         let path = temp_path("session").with_file_name("session.tsv");
+        let u = |s: &str| Url::parse(s).unwrap();
         let session = SavedSession {
-            urls: vec![
-                "https://a.test/".into(),
-                "about:settings".into(),
-                "https://b.test/x?y=1#z".into(),
+            tabs: vec![
+                SavedTab::of_user(u("https://a.test/")),
+                SavedTab::of_user(u("about:settings")),
+                SavedTab {
+                    url: u("https://b.test/x?y=1#z"),
+                    initiator: Initiator::of(&u("https://evil.test:8443/")),
+                    sandbox: Sandbox::parse("allow-scripts allow-popups"),
+                },
+                SavedTab {
+                    url: u("file:///C:/b.html"),
+                    initiator: Initiator::LocalFile,
+                    sandbox: Sandbox::NONE,
+                },
             ],
             active: 2,
         };
@@ -1131,16 +1188,20 @@ mod tests {
         // Bad lines skipped, active clamped.
         std::fs::write(
             &path,
-            "version\t1\nactive\t9\ntab\tnot a url\ntab\thttps://c.test/\n",
+            "version\t1\nactive\t9\ntab\tnot a url\ntab\thttps://b.test/\tuser\tx\ntab\thttps://c.test/\n",
         )
         .unwrap();
         assert_eq!(
             SavedSession::load(&path),
             SavedSession {
-                urls: vec!["https://c.test/".into()],
+                tabs: vec![SavedTab::of_user(u("https://c.test/"))],
                 active: 0
             }
         );
+        // An opaque origin stays nobody's.
+        std::fs::write(&path, "tab\thttps://c.test/\tnull\t0\n").unwrap();
+        let tabs = SavedSession::load(&path).tabs;
+        assert!(matches!(&tabs[0].initiator, Initiator::Origin(o) if !o.is_tuple()));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
         assert_eq!(SavedSession::load(&path), SavedSession::default());
     }

@@ -43,7 +43,12 @@ fn with_db(tag: &str, script: &str) -> Option<PathBuf> {
 
 fn strings(rows: &[Vec<Value>]) -> Vec<String> {
     rows.iter()
-        .map(|r| r.iter().map(|v| v.as_str().unwrap_or("<null>").to_owned()).collect::<Vec<_>>().join("|"))
+        .map(|r| {
+            r.iter()
+                .map(|v| v.as_str().unwrap_or("<null>").to_owned())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
         .collect()
 }
 
@@ -51,7 +56,9 @@ fn strings(rows: &[Vec<Value>]) -> Vec<String> {
 fn scans_multiple_pages_in_order() {
     // 1,000 rows force interior pages and overflow onto later pages.
     let script = "c.execute('create table t(a, b)')\nc.executemany('insert into t values(?,?)', ((i, 'v%d' % i) for i in range(1000)))";
-    let Some(path) = with_db("pages", script) else { return };
+    let Some(path) = with_db("pages", script) else {
+        return;
+    };
     let mut db = Db::open(&path).unwrap();
     let mut rows = Vec::new();
     db.scan("t", &["a", "b"], |row| {
@@ -68,7 +75,9 @@ fn scans_multiple_pages_in_order() {
 #[test]
 fn column_order_follows_names() {
     let script = "c.execute('create table t(z, a, m)')\nc.execute(\"insert into t values('last','first','mid')\")";
-    let Some(path) = with_db("cols", script) else { return };
+    let Some(path) = with_db("cols", script) else {
+        return;
+    };
     let mut db = Db::open(&path).unwrap();
     let mut rows = Vec::new();
     db.scan("t", &["a", "m", "z"], |row| {
@@ -88,36 +97,29 @@ fn missing_table_is_not_an_error() {
     db.scan("absent", &["a"], |_| true).unwrap();
 }
 
-#[test]
-fn wal_frames_win_over_the_main_file() {
-    let py = match python() {
-        Some(p) => p,
-        None => return,
-    };
-    let dir = std::env::temp_dir().join(format!("lumen-import-test-{}-wal", std::process::id()));
+/// Run `script` on a fresh WAL database that holds a committed table `t(a)`
+/// with the row `x`, then return the rows the reader sees in `t`.
+fn rows_with_open_wal(tag: &str, script: &str) -> Option<Vec<String>> {
+    let py = python()?;
+    let dir = std::env::temp_dir().join(format!("lumen-import-test-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal.db");
     let wal = dir.join("wal.db-wal");
     for p in [&path, &wal, &dir.join("wal.db-shm")] {
         let _ = std::fs::remove_file(p);
     }
-    // Leave the connection open so the WAL is not checkpointed.
+    // `os._exit` skips closing the connection, which would checkpoint and
+    // delete the WAL.
     let script = format!(
-        "import sqlite3, time\nc=sqlite3.connect(r'{}')\nc.execute('pragma journal_mode=wal')\nc.execute('create table t(a)')\nc.execute(\"insert into t values('x')\")\nc.commit()\nprint(time.sleep(0))\n",
+        "import os, sqlite3\nc=sqlite3.connect(r'{}')\nc.execute('pragma journal_mode=wal')\nc.execute('create table t(a)')\nc.execute(\"insert into t values('x')\")\nc.commit()\n{script}\nos._exit(0)\n",
         path.display()
     );
-    let mut child = std::process::Command::new(py)
+    let status = std::process::Command::new(py)
         .args(["-c", &script])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
+        .status()
         .unwrap();
-    // Wait for the header write, then stop the process (WAL survives it).
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    let _ = child.kill();
-    let _ = child.wait();
-    if !wal.exists() {
-        return; // checkpointed by the writer; the main file already has the row
-    }
+    assert!(status.success());
+    assert!(wal.metadata().unwrap().len() > 0, "nothing in the WAL");
     let mut db = Db::open(&path).unwrap();
     let mut rows = Vec::new();
     db.scan("t", &["a"], |row| {
@@ -125,7 +127,76 @@ fn wal_frames_win_over_the_main_file() {
         true
     })
     .unwrap();
-    assert_eq!(strings(&rows), ["x"]);
+    Some(strings(&rows))
+}
+
+#[test]
+fn tables_and_rows_only_in_the_wal_are_read() {
+    let Some(rows) = rows_with_open_wal("wal", "") else {
+        return;
+    };
+    assert_eq!(rows, ["x"]);
+}
+
+#[test]
+fn uncommitted_wal_frames_are_ignored() {
+    // A tiny page cache makes SQLite spill the open transaction to the WAL.
+    let script = "n=os.path.getsize(c.execute('pragma database_list').fetchone()[2]+'-wal')\nc.execute('pragma cache_size=2')\nc.executemany('insert into t values(?)', [('y'*500,) for _ in range(400)])\nassert os.path.getsize(c.execute('pragma database_list').fetchone()[2]+'-wal') > n";
+    let Some(rows) = rows_with_open_wal("spill", script) else {
+        return;
+    };
+    assert_eq!(rows, ["x"]);
+}
+
+#[test]
+fn schema_larger_than_a_page_is_read() {
+    let script = "for i in range(80): c.execute(f'create table t{i}(a, some_long_column_name_{i}, another_long_column_name_{i})')\nc.execute(\"insert into t79(a) values('last')\")";
+    let Some(path) = with_db("schema", script) else {
+        return;
+    };
+    let mut db = Db::open(&path).unwrap();
+    assert_eq!(db.table_names().len(), 80);
+    let mut rows = Vec::new();
+    db.scan("t79", &["a"], |row| {
+        rows.push(row.to_vec());
+        true
+    })
+    .unwrap();
+    assert_eq!(strings(&rows), ["last"]);
+}
+
+/// A running browser locks single files: the rest of its data still imports.
+#[cfg(windows)]
+#[test]
+fn a_locked_file_fails_only_its_own_kind() {
+    use lumen_import::source::{Browser, Kind, Profile, extract};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = std::env::temp_dir().join(format!("lumen-import-test-{}-locked", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("Bookmarks"),
+        r#"{"roots":{"other":{"type":"folder","name":"Other","children":[{"type":"url","name":"A","url":"https://a.example/"}]}}}"#,
+    )
+    .unwrap();
+    let _held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .share_mode(0)
+        .open(dir.join("History"))
+        .unwrap();
+    let profile = Profile {
+        browser: Browser::by_id("chrome").unwrap(),
+        label: "Test".into(),
+        dir,
+    };
+    // The locked kind comes first and does not stop the next one.
+    let x = extract(&profile, &[Kind::History, Kind::Bookmarks]);
+    assert_eq!(x.bookmarks.len(), 1);
+    assert_eq!(x.bookmarks[0].url, "https://a.example/");
+    let [(Kind::History, e)] = &x.errors[..] else { panic!("{:?}", x.errors) };
+    assert!(e.to_string().ends_with(lumen_import::sqlite::IN_USE), "{e}");
 }
 
 #[test]
@@ -140,7 +211,9 @@ fn rejects_non_sqlite_file() {
 #[test]
 fn blobs_survive_intact() {
     let script = "c.execute('create table t(a, b)')\nc.execute('insert into t values(?, ?)', ('k', bytes(range(256))))";
-    let Some(path) = with_db("blobs", script) else { return };
+    let Some(path) = with_db("blobs", script) else {
+        return;
+    };
     let mut db = Db::open(&path).unwrap();
     let mut rows = Vec::new();
     db.scan("t", &["a", "b"], |row| {
@@ -150,4 +223,137 @@ fn blobs_survive_intact() {
     .unwrap();
     let blob = rows[0][1].as_bytes().unwrap();
     assert_eq!(blob, (0..=255u8).collect::<Vec<_>>());
+}
+
+/// A database of `pages` (from page 2 on; 512 bytes each unless `size` says
+/// otherwise) whose table `t(a)` has its root on page 2.
+fn hostile_db(tag: &str, size: usize, pages: &[Vec<u8>]) -> Db {
+    let mut first = vec![0; size];
+    first[..16].copy_from_slice(b"SQLite format 3\0");
+    first[16..18].copy_from_slice(&(if size == 65536 { 1 } else { size as u16 }).to_be_bytes());
+    // The schema's row: rowid 1, (type, name, tbl_name, rootpage, sql).
+    let sql = b"create table t(a)";
+    let mut row = vec![6, 13 + 2 * 5, 15, 15, 1, 13 + 2 * sql.len() as u8];
+    row.extend_from_slice(b"tablett\x02");
+    row.extend_from_slice(sql);
+    leaf(&mut first, 100, &[(row.len() as u64, row)]);
+    let dir = std::env::temp_dir().join(format!("lumen-import-test-{}-{tag}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hostile.db");
+    let mut file = first;
+    for page in pages {
+        file.extend_from_slice(page);
+        file.resize(file.len().next_multiple_of(size), 0);
+    }
+    std::fs::write(&path, file).unwrap();
+    Db::open(&path).unwrap()
+}
+
+fn sqlite_varint(value: u64) -> Vec<u8> {
+    let mut out = vec![(value & 0x7f) as u8];
+    let mut rest = value >> 7;
+    while rest != 0 {
+        out.insert(0, (rest & 0x7f) as u8 | 0x80);
+        rest >>= 7;
+    }
+    out
+}
+
+/// Make `page` a table leaf (header at `base`) of cells `(stated payload
+/// length, local bytes)`.
+fn leaf(page: &mut [u8], base: usize, cells: &[(u64, Vec<u8>)]) {
+    page[base] = 0x0d;
+    page[base + 3..base + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+    let mut end = page.len();
+    for (i, (len, bytes)) in cells.iter().enumerate() {
+        let cell = [sqlite_varint(*len), vec![1], bytes.clone()].concat();
+        end -= cell.len();
+        page[end..end + cell.len()].copy_from_slice(&cell);
+        let at = base + 8 + 2 * i;
+        page[at..at + 2].copy_from_slice(&(end as u16).to_be_bytes());
+    }
+}
+
+/// Scan `t`: the rows read, and whether it ended in an error. Each hostile
+/// file took all memory or went on forever.
+fn scan(mut db: Db) -> (usize, bool) {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rows = 0;
+        let r = db.scan("t", &["a"], |_| {
+            rows += 1;
+            true
+        });
+        done.send((rows, r.is_err()))
+    });
+    let limit = std::time::Duration::from_secs(120);
+    result.recv_timeout(limit).expect("the scan hangs")
+}
+
+#[test]
+fn a_tree_that_contains_itself_is_an_error() {
+    // An interior page whose cells and right pointer are all itself.
+    let mut page = vec![0; 65536];
+    page[0] = 0x05;
+    let cells = 32_000u16;
+    page[3..5].copy_from_slice(&cells.to_be_bytes());
+    page[8..12].copy_from_slice(&2u32.to_be_bytes());
+    for i in 0..usize::from(cells) {
+        page[12 + 2 * i..14 + 2 * i].copy_from_slice(&8u16.to_be_bytes());
+    }
+    assert_eq!(scan(hostile_db("self", 65536, &[page])), (0, true));
+}
+
+#[test]
+fn overflow_chains_end() {
+    // A payload of 2^40 bytes on a page that is its own successor.
+    let local = |next: u32| {
+        let mut bytes = vec![0; 512];
+        bytes[..2].copy_from_slice(&[2, 12]);
+        let (max_local, min_local) = (512 - 35, (512 - 12) * 32 / 255 - 23);
+        let k = min_local + ((1usize << 40) - min_local) % (512 - 4);
+        let len = if k <= max_local { k } else { min_local };
+        bytes.truncate(len);
+        bytes.extend_from_slice(&next.to_be_bytes());
+        (1u64 << 40, bytes)
+    };
+    let chain = |next: u32| {
+        let mut page = vec![0; 512];
+        page[..4].copy_from_slice(&next.to_be_bytes());
+        page
+    };
+    let mut root = vec![0; 512];
+    leaf(&mut root, 0, &[local(3)]);
+    assert_eq!(scan(hostile_db("chain", 512, &[root, chain(3)])), (0, true));
+
+    // Records cannot share a chain, which would be read for each of them.
+    let mut root = vec![0; 512];
+    leaf(&mut root, 0, &[local(3), local(3)]);
+    let (rows, failed) = scan(hostile_db("shared", 512, &[root, chain(0)]));
+    assert_eq!((rows, failed), (1, true));
+}
+
+#[test]
+fn cells_cannot_share_their_bytes() {
+    let mut page = vec![0; 65536];
+    let row = [vec![3, 0xfd, 0], vec![7; 50_000]].concat();
+    leaf(&mut page, 0, &[(row.len() as u64, row)]);
+    // As many pointers to that cell as fit in front of it.
+    let cells = 7_000u16;
+    page[3..5].copy_from_slice(&cells.to_be_bytes());
+    for i in 1..usize::from(cells) {
+        page.copy_within(8..10, 8 + 2 * i);
+    }
+    assert_eq!(scan(hostile_db("cells", 65536, &[page])), (1, true));
+}
+
+#[test]
+fn columns_are_limited() {
+    let mut page = vec![0; 65536];
+    // Every byte of the header after its length is a NULL.
+    let header = 60_000u64;
+    let mut row = sqlite_varint(header);
+    row.resize(header as usize, 0);
+    leaf(&mut page, 0, &[(header, row)]);
+    assert_eq!(scan(hostile_db("columns", 65536, &[page])), (0, true));
 }

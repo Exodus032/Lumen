@@ -48,6 +48,7 @@ fn render(url: &str) -> Option<lumen_common::msg::Frame> {
         url: Url::parse(url).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let mut last = None;
@@ -161,6 +162,7 @@ fn settings_page_memory() {
             url: Url::parse(url).unwrap(),
             kind: LoadKind::Normal,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         })
         .unwrap();
     };
@@ -203,7 +205,7 @@ fn settings_page_memory() {
 #[test]
 fn dump_settings() {
     let pages = Pages::new(Arc::new(lumen_net::NetFetcher::new()), Bookmarks::default());
-    let request = lumen_common::net::Request::get(
+    let request = lumen_common::net::Request::from_browser(
         Url::parse("about:settings").unwrap(),
         lumen_common::net::Destination::Document,
     );
@@ -212,7 +214,7 @@ fn dump_settings() {
 }
 
 fn fetch_body(pages: &Pages, path: &str) -> String {
-    let request = lumen_common::net::Request::get(
+    let request = lumen_common::net::Request::from_browser(
         Url::parse(&format!("about:{path}")).unwrap(),
         lumen_common::net::Destination::Document,
     );

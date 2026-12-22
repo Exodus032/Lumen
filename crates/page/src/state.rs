@@ -8,25 +8,30 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use encoding_rs::Encoding;
-use lumen_common::display::FrameContentRef;
+use lumen_common::display::{FrameContentRef, Repaint};
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementState, MAX_TRACKED_CHANGES, Namespace, NodeId,
 };
 use lumen_common::forms::{InputType, TextSelection, Validity};
-use lumen_common::geom::{Point, Rect, Size};
+use lumen_common::geom::{EdgeSizes, Point, Rect, Size};
 use lumen_common::layout::{
     CssImageMap, FragmentHit, FragmentKind, GeometryTables, ImageMap, LayoutInput, LayoutTree,
 };
 use lumen_common::media::{VideoMap, VideoSurfaceRef};
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, DialogRequest, Disposition, EngineEvent,
+    SessionEntry,
 };
+use lumen_common::net::Client;
 use lumen_common::script::{
-    DomEvent, ElementScroll, EventTarget, ImageState, ScriptHost, ScrollAlignment, ViewportInfo,
+    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
+    ViewportInfo,
 };
+use lumen_common::security::Sandbox;
 use lumen_common::style::{
-    Color, ComputedStyle, ContainerSize, Display, FontFace, MediaContext, Overflow, PseudoElement,
-    ScopedSheets, StyleDamage, StyleInput, StyleMap, Stylesheet,
+    Color, ComputedStyle, ContainerSize, Display, FontFace, FontStyle, FontWeight, MediaContext,
+    Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage, StyleInput,
+    StyleMap, Stylesheet,
 };
 use lumen_common::text::FontScope;
 use lumen_common::{EngineServices, Url};
@@ -36,14 +41,11 @@ use crate::engine::{Commands, Outbox, layout_page};
 use crate::fields::FormUi;
 use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
-use crate::images;
+use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, Loader, Payload, Target, Work};
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
 
-/// Most URLs remembered as "this document's" (committed, pushed, or reached
-/// by fragment navigation) for same-document traversal.
-const MAX_HISTORY: usize = 64;
 /// Layout/style passes for `@container` feedback (CSS Containment §4: the
 /// first pass assumes false, then layout-measured sizes are fed back; a
 /// second pass converges for size-contained containers).
@@ -110,6 +112,8 @@ pub(crate) struct ReadyScript {
     pub kind: scripts::ScriptKind,
     pub url: Url,
     pub source: String,
+    /// Its errors are not for the page.
+    pub muted: bool,
     pub external: bool,
 }
 
@@ -117,11 +121,17 @@ pub(crate) struct ReadyScript {
 pub(crate) enum Task {
     Event(EventTarget, DomEvent),
     Script(ReadyScript),
-    /// A `javascript:` form action.
-    JavascriptUrl(Url),
+    /// A `javascript:` URL this document navigates itself to (form action,
+    /// `location`); `activation`: during a user gesture.
+    JavascriptUrl {
+        url: Url,
+        activation: bool,
+    },
     /// A `<video>`/`<audio>` (or a `<source>` child's parent) became
     /// connected: script runs resource selection.
     MediaInserted(NodeId),
+    /// `hashchange` from the first URL to the second.
+    HashChange(Box<(Url, Url)>),
 }
 
 /// Byte budget of [`DocState::preloaded`] (decoded RGBA): ≈ 70 thumbnails
@@ -131,7 +141,7 @@ const PRELOAD_KEEP_BYTES: usize = 1 << 20;
 /// A disconnected `<img>`'s chosen source and its outcome (`None` while the
 /// fetch runs, then whether it decoded).
 struct DetachedImage {
-    url: Option<Url>,
+    source: Option<ImageSource>,
     loaded: Option<bool>,
     /// The decoded source once loaded (`drawImage`, `naturalWidth`).
     image: Option<lumen_common::image::ImageRef>,
@@ -154,9 +164,9 @@ pub(crate) struct DocParts {
 
 /// Most pending animation/transition starts kept for script.
 const MOTION_LIMIT: usize = 4096;
-/// Minimum spacing of motion ticks driven by [`DocState::update_style`]:
-/// below a frame (frames tick every time) but bounds script read loops.
-const MOTION_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
+/// More repainted nodes than this between two frames: build the display
+/// list afresh.
+const MAX_REPAINTS: usize = 128;
 
 /// One document and everything derived from it. Lives in an
 /// `Rc<RefCell<…>>` shared with the script context (PLAN.md §8.2 "Roles").
@@ -198,6 +208,8 @@ pub(crate) struct DocState {
     svg_restyled: bool,
     /// `@font-face` rules fetched or being fetched ([`face_key`]).
     fonts_requested: HashSet<u64>,
+    /// The faces registered for this document.
+    fonts_loaded: Vec<FontFace>,
     /// Look for newly used `@font-face` rules at the next style update.
     fonts_scan: bool,
     /// Some used face was skipped because no character of the document is
@@ -208,7 +220,7 @@ pub(crate) struct DocState {
     pub layout: LayoutTree,
     /// Derived geometry of `layout` for script queries; reset whenever its
     /// fragments or scroll state change ([`Self::geometry_changed`]).
-    geometry: GeometryTables,
+    pub(crate) geometry: GeometryTables,
     pub images: ImageMap,
     /// Media surfaces of this document's `<video>`/`<audio>` elements
     /// (attached and detached by script, fed to layout).
@@ -234,7 +246,7 @@ pub(crate) struct DocState {
     /// Styles changed since CSS image URLs were last collected.
     css_scan: bool,
     /// The source URL chosen for each `<img>` (loaded or loading).
-    image_srcs: HashMap<NodeId, Url>,
+    image_srcs: HashMap<NodeId, ImageSource>,
     /// `<img>` elements whose source must be (re)selected.
     image_checks: Vec<NodeId>,
     /// Disconnected `<img>`s whose source script set (`new Image()`
@@ -247,7 +259,7 @@ pub(crate) struct DocState {
     /// Decoded images of recent disconnected-`<img>` preloads, newest last,
     /// ≤ [`PRELOAD_KEEP_BYTES`]: a CSS image of the same URL (the usual
     /// reason to preload) takes it instead of fetching and decoding again.
-    pub(crate) preloaded: Vec<(Url, lumen_common::image::ImageRef)>,
+    pub(crate) preloaded: Vec<(ImageSource, lumen_common::image::ImageRef)>,
     /// Layout is out of date. Write through [`Self::invalidate_layout`],
     /// [`Self::invalidate_subtree`] and [`Self::invalidate_control`].
     pub layout_dirty: bool,
@@ -281,10 +293,8 @@ pub(crate) struct DocState {
     /// Animations/transitions started by style updates since the engine
     /// last handed them to script.
     pub motion: Vec<lumen_common::style::MotionStart>,
-    /// When running CSS animations/transitions last advanced: they tick at
-    /// most once per frame interval, not on every script layout read (a
-    /// read/write loop would clone and re-cascade the styles each time).
-    motion_ticked: Option<std::time::Instant>,
+    /// The running CSS animations/transitions and which of them need frames.
+    pub(crate) motion_plan: crate::motion::MotionPlan,
     /// `<link rel=preload|modulepreload|prefetch>`s that got their `load`.
     link_events: HashSet<NodeId>,
     /// The parser's stylesheet `<link>`s (fetched before scripts ran) and
@@ -292,10 +302,13 @@ pub(crate) struct DocState {
     /// parser's scripts.
     parser_links: Vec<(NodeId, bool)>,
     /// Since the last emitted display list, layout changed only inside these
-    /// roots (incremental relayouts), so `DisplayListBuilder::patch` may
-    /// update that list; `None`: anything else changed (full layout,
-    /// repaint-only restyle, CSS image) — build afresh.
+    /// roots (incremental relayouts) and painting only at
+    /// [`Self::repainted`], so `DisplayListBuilder::patch` may update that
+    /// list; `None`: anything else changed (full layout, CSS image, scroll
+    /// offsets) — build afresh.
     pub patch_roots: Option<Vec<NodeId>>,
+    /// Nodes whose fragments paint differently since then.
+    pub repainted: Vec<Repaint>,
     restyle_all: bool,
     /// [`Self::used_container_sizes`] changed since the last style update.
     containers_changed: bool,
@@ -316,8 +329,12 @@ pub(crate) struct DocState {
     /// only when their `href` changes).
     links: HashSet<NodeId>,
     pub tasks: VecDeque<Task>,
-    /// URLs this document committed, pushed or fragment-navigated to.
-    pub history: Vec<Url>,
+    /// The current session-history entry (`history.state` & co.).
+    pub entry: SessionEntry,
+    /// A traversal or the load restored a scroll offset in this document.
+    pub scroll_restored: bool,
+    /// The URLs of the `hashchange` being dispatched.
+    pub hash_change: Option<(Url, Url)>,
     pub viewport: ViewportInfo,
     /// Inside a trusted `click`/`keydown` dispatch: popups allowed.
     pub user_activation: bool,
@@ -375,6 +392,9 @@ pub(crate) struct DocState {
     pub(crate) frame_starter: Option<Rc<dyn Fn(NodeId) -> bool>>,
     /// Frames script started that the engine has not listed yet.
     pub(crate) started_frames: Vec<crate::frames::StartedFrame>,
+    /// The document's frame elements, as of the tree version they were
+    /// read at.
+    pub(crate) frame_specs: crate::frames::FrameSpecs,
 }
 
 impl DocState {
@@ -476,7 +496,6 @@ impl DocState {
             .map(|s| (s.element, !s.sheets.is_empty()))
             .collect();
         parser_links.sort();
-        let history = vec![doc.url.clone()];
         let mut state = DocState {
             error_page: parts.error_page,
             encoding: parts.encoding,
@@ -492,6 +511,7 @@ impl DocState {
             svg_cache: HashMap::new(),
             svg_restyled: false,
             fonts_requested: HashSet::new(),
+            fonts_loaded: Vec::new(),
             fonts_scan: true,
             fonts_skipped: false,
             sources,
@@ -525,10 +545,11 @@ impl DocState {
             scroll_ended: Vec::new(),
             scroll_focus: None,
             motion: Vec::new(),
-            motion_ticked: None,
+            motion_plan: Default::default(),
             link_events: HashSet::new(),
             parser_links,
             patch_roots: None,
+            repainted: Vec::new(),
             restyle_all: false,
             containers_changed: false,
             sheets_dirty: false,
@@ -540,7 +561,9 @@ impl DocState {
             started: HashSet::new(),
             links,
             tasks: VecDeque::new(),
-            history,
+            entry: SessionEntry::default(),
+            scroll_restored: false,
+            hash_change: None,
             viewport: parts.viewport,
             user_activation: false,
             forms: FormUi::default(),
@@ -569,6 +592,7 @@ impl DocState {
             child_realms: None,
             frame_starter: None,
             started_frames: Vec::new(),
+            frame_specs: Default::default(),
             doc,
         };
         state
@@ -618,18 +642,6 @@ impl DocState {
                         .parent()
                         .is_some_and(|p| doc.element(p).is_some_and(|e| e.is("picture")))
             }));
-    }
-
-    /// Remember a URL as belonging to this document (bounded; the URL the
-    /// document started with is kept).
-    pub fn remember_url(&mut self, url: Url) {
-        if self.history.contains(&url) {
-            return;
-        }
-        if self.history.len() >= MAX_HISTORY {
-            self.history.remove(1);
-        }
-        self.history.push(url);
     }
 
     // --- rendering update (style half) --------------------------------------
@@ -682,10 +694,6 @@ impl DocState {
         let sheets_changed = std::mem::take(&mut self.sheets_changed);
         let containers_changed = std::mem::take(&mut self.containers_changed);
         self.fonts_scan |= sheets_changed;
-        // Whether this call recomputed styles already (then running motion
-        // was interpolated at `now` by the cascade, so no separate tick is
-        // needed unless an animation just started).
-        let mut restyled = false;
         if std::mem::take(&mut self.restyle_all) {
             self.pending = ChangeLog::default();
             // Free the old tree and styles first (the layout holds style
@@ -708,10 +716,13 @@ impl DocState {
                 text: self.services.text.as_ref(),
             };
             self.styles = self.services.style.compute_styles(&input);
+            self.check_restyled_svgs();
             self.invalidate_layout();
             self.css_scan = true;
+            self.svg_restyled = true;
+            self.fonts_scan = true;
+            self.motion_plan.stale = true;
             self.queue_unloaded_images();
-            restyled = true;
         } else if sheets_changed || containers_changed || !self.pending.is_empty() {
             let input = StyleInput {
                 document: &self.doc,
@@ -722,80 +733,180 @@ impl DocState {
                 text: self.services.text.as_ref(),
             };
             let log = std::mem::take(&mut self.pending);
-            // Repaint-only damage reuses the layout tree (also when only
-            // text controls or subtrees are relaid out); keep the old styles
-            // to retarget its fragments or find the changed subtrees.
-            let old = (!self.needs_full_layout()).then(|| self.styles.clone());
             let style = &self.services.style;
+            self.styles.record_changes();
             let damage = if sheets_changed {
                 style.restyle_sheets(&input, &mut self.styles, &log)
             } else {
                 style.restyle(&input, &mut self.styles, &log)
             };
-            self.apply_style_damage(damage, old);
-            restyled = true;
+            self.apply_style_damage(damage);
         }
         let now = std::time::Instant::now();
-        if restyled {
-            self.motion_ticked = Some(now);
-        }
         let started = self.styles.take_motion();
-        let started_any = !started.is_empty();
+        // New ones show their first value at once.
+        let mut nodes: Vec<NodeId> = started.iter().map(|m| m.node).collect();
         // Bounded: a page that never runs script must not accumulate.
-        if started_any && self.motion.len() < MOTION_LIMIT {
+        if self.motion.len() < MOTION_LIMIT {
             self.motion.extend(started);
         }
-        // Running CSS animations and transitions advance once per frame.
-        // (A restyle without new starts already interpolated at `now`.)
-        let tick_due = self
-            .motion_ticked
-            .is_none_or(|t| now.duration_since(t) >= MOTION_TICK_INTERVAL);
-        if (started_any || (frame && !restyled && tick_due))
-            && self.services.style.motion_active(&self.styles)
-        {
-            self.motion_ticked = Some(now);
-            let input = StyleInput {
-                document: &self.doc,
-                author_sheets: &self.sheets,
-                scoped_sheets: &self.scoped_sheets,
-                container_sizes: &self.used_container_sizes,
-                media: &self.media,
-                text: self.services.text.as_ref(),
-            };
-            let old = (!self.needs_full_layout()).then(|| self.styles.clone());
-            let damage = self.services.style.tick_motion(&input, &mut self.styles);
-            self.apply_style_damage(damage, old);
-        }
-        if self.css_scan {
-            // Styles changed: colors/display of inline SVGs, used fonts.
-            self.svg_restyled = true;
-            self.fonts_scan = true;
+        self.motion_plan.stale |= !nodes.is_empty();
+        // Running CSS animations and transitions advance once per frame; the
+        // ones nobody sees when script asks for a value (at most as often: a
+        // read/write loop must not re-cascade each time).
+        if !frame && self.motion_plan.behind(now, self.viewport.visible) {
+            // What shows keeps the values of the last frame.
+            nodes.extend(self.motion_plan.hidden());
+            nodes.extend(self.motion_plan.settle(now));
+            nodes.sort_unstable();
+            nodes.dedup();
+            let only = self.viewport.visible.then_some(&nodes[..]);
+            self.tick_motion(only);
+            self.motion_plan.ticked(now, false);
+        } else {
+            if !frame {
+                nodes.extend(self.motion_plan.settle(now));
+            } else if self.viewport.visible {
+                nodes.extend(self.motion_plan.due(now));
+            }
+            if !nodes.is_empty() {
+                nodes.sort_unstable();
+                nodes.dedup();
+                self.tick_motion(Some(&nodes));
+                if frame {
+                    self.motion_plan.ticked(now, true);
+                }
+            }
         }
     }
 
-    /// Apply a restyle's damage: refresh fragments and repaint for
-    /// paint-only changes, relayout the changed subtrees otherwise.
-    fn apply_style_damage(&mut self, damage: StyleDamage, old: Option<StyleMap>) {
-        match damage {
-            StyleDamage::None => {}
-            StyleDamage::Repaint => {
-                if let Some(old) = old {
-                    refresh_fragment_styles(&mut self.layout, &self.doc, &old, &self.styles);
-                }
-                self.geometry_changed();
-                self.paint_dirty = true;
-                self.patch_roots = None;
+    /// Advance the animations of `nodes` (ascending; `None`: all).
+    fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
+        let input = StyleInput {
+            document: &self.doc,
+            author_sheets: &self.sheets,
+            scoped_sheets: &self.scoped_sheets,
+            container_sizes: &self.used_container_sizes,
+            media: &self.media,
+            text: self.services.text.as_ref(),
+        };
+        self.styles.record_changes();
+        let damage = self
+            .services
+            .style
+            .tick_motion(&input, &mut self.styles, nodes);
+        self.apply_style_damage(damage);
+    }
+
+    /// Apply a restyle's damage, change by change: refresh fragments and
+    /// repaint for paint-only changes, move transformed boxes, relayout the
+    /// changed subtrees otherwise.
+    fn apply_style_damage(&mut self, damage: StyleDamage) {
+        let Some(changes) = self.styles.take_changes() else {
+            // A style engine that does not say what changed.
+            if damage != StyleDamage::None {
+                self.invalidate_layout();
                 self.css_scan = true;
-            }
-            StyleDamage::Relayout => {
-                match old.and_then(|old| style_roots(&self.doc, &old, &self.styles)) {
-                    Some(roots) => roots.into_iter().for_each(|r| self.invalidate_subtree(r)),
-                    None => self.invalidate_layout(),
-                }
-                self.css_scan = true;
+                self.check_restyled_svgs();
+                self.svg_restyled = true;
+                self.fonts_scan = true;
+                self.motion_plan.stale = true;
                 self.queue_unloaded_images();
             }
+            return;
+        };
+        if changes.is_empty() {
+            return;
         }
+        self.note_style_scans(&changes);
+        if damage == StyleDamage::Relayout {
+            self.queue_unloaded_images();
+        }
+        if self.needs_full_layout() {
+            return;
+        }
+        self.refresh_fragments(&changes);
+        if changes.iter().any(|c| c.damage == StyleDamage::Transform) {
+            self.layout.resolve_transforms();
+            // Transformed boxes count towards the overflow around them.
+            self.services
+                .layout
+                .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
+            self.clamp_scroll();
+            self.geometry_changed();
+            // Intersection observers see boxes where they are painted.
+            self.layout_ran = true;
+        }
+        if damage == StyleDamage::Relayout {
+            match style_roots(&self.doc, &changes, &self.styles) {
+                Some(roots) => roots.into_iter().for_each(|r| self.invalidate_subtree(r)),
+                None => self.invalidate_layout(),
+            }
+        }
+    }
+
+    /// Which document-wide scans the changed styles call for.
+    fn note_style_scans(&mut self, changes: &[StyleChange]) {
+        for c in changes {
+            let old = c.old.as_deref();
+            let new = match c.pseudo {
+                None => self.styles.get(c.node),
+                Some(which) => self.styles.pseudo(c.node, which),
+            }
+            .map(|s| &**s);
+            self.fonts_scan |= new.is_some_and(|n| {
+                old.is_none_or(|o| {
+                    o.font_weight != n.font_weight
+                        || o.font_style != n.font_style
+                        || (!Arc::ptr_eq(&o.font_family, &n.font_family)
+                            && o.font_family != n.font_family)
+                })
+            });
+            self.css_scan |= css_images_differ(old, new);
+            if c.pseudo.is_none() && !self.svgs.is_empty() {
+                self.svg_restyled |= self.svgs.contains_key(&c.node);
+                // An image whose content is styled differently (`a:hover path
+                // { fill }`) is serialized again.
+                if c.damage != StyleDamage::None {
+                    let svgs = &self.svgs;
+                    self.svg_checks
+                        .extend(self.doc.ancestors(c.node).find(|a| svgs.contains_key(a)));
+                }
+            }
+            // Visibility and opacity decide whether an animation shows.
+            self.motion_plan.stale |= match (old, new) {
+                (Some(o), Some(n)) => {
+                    o.visibility != n.visibility || (o.opacity <= 0.0) != (n.opacity <= 0.0)
+                }
+                _ => true,
+            };
+        }
+    }
+
+    /// Refresh the fragments of styles that changed without moving their
+    /// boxes and note what paints differently.
+    fn refresh_fragments(&mut self, changes: &[StyleChange]) {
+        let (painted, everywhere) =
+            refresh_fragments(&mut self.layout, &self.doc, changes, &self.styles);
+        if everywhere {
+            self.repaint_all();
+        }
+        self.paint_dirty |= !painted.is_empty();
+        for p in painted {
+            if !self.repainted.contains(&p) {
+                if self.repainted.len() == MAX_REPAINTS {
+                    self.repaint_all();
+                    break;
+                }
+                self.repainted.push(p);
+            }
+        }
+    }
+
+    /// Something changed that patching the display list does not cover.
+    pub(crate) fn repaint_all(&mut self) {
+        self.paint_dirty = true;
+        self.patch_roots = None;
     }
 
     /// Bring layout up to date (after [`Self::update_style`]): incrementally
@@ -934,7 +1045,7 @@ impl DocState {
             // rects the page clamps inner offsets against.
             self.services
                 .layout
-                .refresh_scroll_overflow(&mut self.layout);
+                .refresh_scroll_overflow(&mut self.layout, self.media.viewport);
             if let Some(roots) = &mut self.patch_roots {
                 roots.extend(subtrees);
                 roots.extend(controls);
@@ -977,6 +1088,7 @@ impl DocState {
     /// geometry is recomputed on the next query.
     pub(crate) fn geometry_changed(&mut self) {
         self.geometry = GeometryTables::default();
+        self.motion_plan.stale = true;
     }
 
     /// Clamp the inner scroll offsets to the fresh layout's ranges and forget
@@ -1299,6 +1411,7 @@ impl DocState {
             return;
         };
         if el.namespace != Namespace::Html {
+            self.sheets_dirty |= el.name == "style";
             return;
         }
         match el.name.as_str() {
@@ -1319,6 +1432,7 @@ impl DocState {
             if svg::is_outermost_svg(&self.doc, node) {
                 self.svg_checks.push(node);
             }
+            self.sheets_dirty |= el.name == "style" && !self.has_source(node);
             return;
         }
         if el.namespace != Namespace::Html {
@@ -1397,7 +1511,7 @@ impl DocState {
             return;
         }
         match (el.name.as_str(), name) {
-            ("img", "src" | "srcset" | "sizes") | ("video", "poster") => {
+            ("img", "src" | "srcset" | "sizes" | "crossorigin") | ("video", "poster") => {
                 self.image_checks.push(element)
             }
             ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
@@ -1489,7 +1603,9 @@ impl DocState {
             Task::Event(EventTarget::Node(n), _) => *n != node,
             Task::Script(script) => script.node != node,
             Task::MediaInserted(n) => *n != node,
-            Task::Event(EventTarget::Window, _) | Task::JavascriptUrl(_) => true,
+            Task::Event(EventTarget::Window, _)
+            | Task::JavascriptUrl { .. }
+            | Task::HashChange(_) => true,
         });
     }
 
@@ -1527,7 +1643,6 @@ impl DocState {
             || self.error_page
             || self.started.contains(&node)
             || !self.doc.is_connected(node)
-            || css::in_template(&self.doc, node)
         {
             return;
         }
@@ -1538,7 +1653,7 @@ impl DocState {
             return;
         };
         let src = el.attr("src").map(str::to_owned);
-        let charset = el.attr("charset").map(str::to_owned);
+        let fetch = scripts::ScriptFetch::of(el, kind);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -1570,7 +1685,7 @@ impl DocState {
                     },
                     Work::Script {
                         url,
-                        charset,
+                        fetch,
                         fallback: self.encoding,
                         classic: kind == scripts::ScriptKind::Classic,
                     },
@@ -1585,6 +1700,7 @@ impl DocState {
                 kind,
                 url: self.doc.url.clone(),
                 source: self.doc.text_content(node),
+                muted: false,
                 external: false,
             })),
         }
@@ -1724,11 +1840,11 @@ impl DocState {
     pub fn poll_loader(&mut self) {
         for (target, payload) in self.loader.drain() {
             match (target, payload) {
-                (Target::Image(url), Payload::Image(image)) => {
+                (Target::Image(source), Payload::Image(image)) => {
                     let mut nodes: Vec<NodeId> = self
                         .image_srcs
                         .iter()
-                        .filter(|(_, u)| **u == url)
+                        .filter(|(_, s)| **s == source)
                         .map(|(n, _)| *n)
                         .collect();
                     nodes.sort();
@@ -1767,16 +1883,16 @@ impl DocState {
                     let mut detached: Vec<NodeId> = self
                         .detached_images
                         .iter_mut()
-                        .filter(|(_, d)| d.loaded.is_none() && d.url.as_ref() == Some(&url))
+                        .filter(|(_, d)| d.loaded.is_none() && d.source.as_ref() == Some(&source))
                         .filter_map(|(n, d)| {
                             d.loaded = Some(loaded);
                             d.image.clone_from(&image);
-                            (srcs.get(n) != Some(&url)).then_some(*n)
+                            (srcs.get(n) != Some(&source)).then_some(*n)
                         })
                         .collect();
                     detached.sort();
                     if let Some(image) = image.filter(|_| !detached.is_empty()) {
-                        self.keep_preloaded(url, image);
+                        self.keep_preloaded(source, image);
                     }
                     for node in detached {
                         self.tasks.push_back(Task::Event(
@@ -1805,7 +1921,8 @@ impl DocState {
                             node,
                             kind,
                             url,
-                            source,
+                            source: source.text,
+                            muted: source.muted,
                             external: true,
                         }),
                         None => Task::Event(
@@ -1918,21 +2035,21 @@ impl DocState {
             }
             let wanted =
                 images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
-            let Some(url) = wanted else {
+            let Some(source) = wanted else {
                 if self.image_srcs.remove(&img).is_some() && self.images.remove(&img).is_some() {
                     self.invalidate_layout();
                 }
                 continue;
             };
-            if self.image_srcs.get(&img) == Some(&url) {
+            if self.image_srcs.get(&img) == Some(&source) {
                 continue;
             }
-            self.image_srcs.insert(img, url.clone());
+            self.image_srcs.insert(img, source.clone());
             self.failed_images.remove(&img);
             let shared = self
                 .image_srcs
                 .iter()
-                .find(|(n, u)| **n != img && **u == url && self.images.contains_key(n))
+                .find(|(n, s)| **n != img && **s == source && self.images.contains_key(n))
                 .and_then(|(n, _)| self.images.get(n).cloned());
             if let Some(image) = shared {
                 self.images.insert(img, image);
@@ -1943,9 +2060,9 @@ impl DocState {
                         DomEvent::simple("load", false, false),
                     ));
                 }
-            } else if !self.loader.is_loading_image(&url) {
+            } else if !self.loader.is_loading_image(&source) {
                 self.loader
-                    .push(Target::Image(url.clone()), Work::Image(url));
+                    .push(Target::Image(source.clone()), Work::Image(source));
             }
         }
     }
@@ -1960,12 +2077,12 @@ impl DocState {
 
     /// Remember a preload's pixels for a CSS image that may ask for them
     /// next, dropping the oldest beyond [`PRELOAD_KEEP_BYTES`].
-    fn keep_preloaded(&mut self, url: Url, image: lumen_common::image::ImageRef) {
+    fn keep_preloaded(&mut self, source: ImageSource, image: lumen_common::image::ImageRef) {
         if image.byte_size() > PRELOAD_KEEP_BYTES {
             return;
         }
-        self.preloaded.retain(|(u, _)| *u != url);
-        self.preloaded.push((url, image));
+        self.preloaded.retain(|(s, _)| *s != source);
+        self.preloaded.push((source, image));
         let mut total: usize = self.preloaded.iter().map(|(_, i)| i.byte_size()).sum();
         while total > PRELOAD_KEEP_BYTES {
             total -= self.preloaded.remove(0).1.byte_size();
@@ -1980,20 +2097,21 @@ impl DocState {
     /// usable source fires `error`, a source already fetched for this
     /// element fires its outcome again, one still loading fires on arrival.
     fn check_detached_image(&mut self, img: NodeId) {
-        let url = images::choose_source(&self.doc, img, &self.media, self.services.style.as_ref());
+        let source =
+            images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
         let known = self
             .detached_images
             .get(&img)
-            .filter(|d| d.url == url)
+            .filter(|d| d.source == source)
             .map(|d| d.loaded);
-        let fire = match (&url, known) {
+        let fire = match (&source, known) {
             // Arrives with the fetch already running for it.
             (Some(_), Some(None)) => return,
             (Some(_), Some(Some(loaded))) => Some(loaded),
-            (Some(url), None) => {
-                if !self.loader.is_loading_image(url) {
+            (Some(source), None) => {
+                if !self.loader.is_loading_image(source) {
                     self.loader
-                        .push(Target::Image(url.clone()), Work::Image(url.clone()));
+                        .push(Target::Image(source.clone()), Work::Image(source.clone()));
                 }
                 None
             }
@@ -2008,12 +2126,12 @@ impl DocState {
         let image = self
             .detached_images
             .get(&img)
-            .filter(|d| d.url == url)
+            .filter(|d| d.source == source)
             .and_then(|d| d.image.clone());
         self.detached_images.insert(
             img,
             DetachedImage {
-                url,
+                source,
                 loaded: fire,
                 image,
             },
@@ -2039,7 +2157,12 @@ impl DocState {
                 continue;
             };
             let displayed = style.is_displayed();
-            let pseudos = PSEUDOS.iter().filter_map(|&which| styles.pseudo(id, which));
+            let pseudos = styles
+                .has_pseudo(id)
+                .then_some(PSEUDOS)
+                .into_iter()
+                .flatten()
+                .filter_map(|which| styles.pseudo(id, which));
             for s in std::iter::once(style).chain(pseudos) {
                 // `content: url()` boxes size from the image (a background
                 // image never changes layout).
@@ -2052,9 +2175,10 @@ impl DocState {
                         self.css_requested.insert(url.clone());
                         // Just preloaded by a disconnected `<img>` (Wikipedia's
                         // thumbnails): no second fetch and decode.
-                        match self.preloaded.iter().position(|(u, _)| u == url) {
+                        match self.preloaded.iter().position(|(s, _)| s.url == *url) {
                             Some(i) => {
-                                let (url, image) = self.preloaded.swap_remove(i);
+                                let (ImageSource { url, .. }, image) =
+                                    self.preloaded.swap_remove(i);
                                 if content_urls.contains(&url) {
                                     self.layout_dirty = true;
                                 }
@@ -2062,9 +2186,10 @@ impl DocState {
                                 self.patch_roots = None;
                                 self.paint_dirty = true;
                             }
-                            None => self
-                                .loader
-                                .push(Target::CssImage(url.clone()), Work::Image(url.clone())),
+                            None => self.loader.push(
+                                Target::CssImage(url.clone()),
+                                Work::Image(ImageSource::no_cors(url.clone())),
+                            ),
                         }
                     }
                 }
@@ -2078,6 +2203,18 @@ impl DocState {
     }
 
     // --- inline SVG ----------------------------------------------------------
+
+    /// After every style was computed afresh: each image's content may be
+    /// styled differently.
+    fn check_restyled_svgs(&mut self) {
+        self.svg_checks.extend(self.svgs.keys().copied());
+    }
+
+    /// The images that draw content of other `<svg>`s (`<use>`).
+    pub(crate) fn svgs_using_others(&self) -> Vec<NodeId> {
+        let svgs = self.svgs.iter().filter(|(_, e)| e.external_refs);
+        svgs.map(|(&id, _)| id).collect()
+    }
 
     /// Serialize and decode the outermost `<svg>`s whose subtree changed and,
     /// after a restyle, those whose display or `color` changed; the image
@@ -2190,8 +2327,11 @@ impl DocState {
             self.fonts_skipped = false;
             return;
         }
-        let used = self.styles.used_font_families();
-        candidates.retain(|(_, face)| used.contains(&face.family.to_lowercase()));
+        // Only what font matching selects for some element: a page declaring
+        // nine weights and using two loads two.
+        let used = self.styles.used_fonts();
+        let declared: Vec<&FontFace> = self.sheets.iter().flat_map(|s| s.font_faces()).collect();
+        candidates.retain(|(_, face)| font_matters(face, &declared, &used));
         let covered = faces_covering(&self.doc, &candidates);
         self.fonts_skipped = covered.iter().any(|c| !c);
         let jobs: Vec<(u64, FontFace)> = candidates
@@ -2219,7 +2359,12 @@ impl DocState {
                 .is_ok()
         });
         if registered {
-            self.web_font_registered();
+            // Text changes only where the new face is the best match.
+            let loaded: Vec<&FontFace> = self.fonts_loaded.iter().collect();
+            if font_matters(&face, &loaded, &self.styles.used_fonts()) {
+                self.web_font_registered();
+            }
+            self.fonts_loaded.push(face);
             return;
         }
         if let Some(next) = face.sources.get(source + 1) {
@@ -2277,7 +2422,7 @@ impl DocState {
 
     /// A connected `<meta>` (parsed or inserted by script).
     fn meta_inserted(&mut self, meta: NodeId) {
-        if self.refresh_declared || self.error_page || css::in_template(&self.doc, meta) {
+        if self.refresh_declared || self.error_page {
             return;
         }
         let Some(el) = self.doc.element(meta) else {
@@ -2348,10 +2493,36 @@ impl DocState {
     }
 }
 
+/// The `scroll-margin` or `scroll-padding` (`kind`) of a box, percentages
+/// of the scrollport `port`.
+fn scroll_sides(s: &ComputedStyle, kind: &str, port: Size) -> EdgeSizes {
+    let side = |physical: &str, logical: &str, whole: f32| {
+        [physical, logical]
+            .iter()
+            .find_map(|side| {
+                let v = s.property_text(&format!("scroll-{kind}-{side}"))?;
+                match v.strip_suffix('%') {
+                    Some(p) => p.parse::<f32>().ok().map(|p| p / 100.0 * whole),
+                    None => v.strip_suffix("px")?.parse().ok(),
+                }
+            })
+            .unwrap_or(0.0)
+    };
+    if s.texts.is_none() {
+        return EdgeSizes::default();
+    }
+    EdgeSizes {
+        top: side("top", "block-start", port.height),
+        right: side("right", "inline-end", port.width),
+        bottom: side("bottom", "block-end", port.height),
+        left: side("left", "inline-start", port.width),
+    }
+}
+
 /// Where `pos`/`len` (an element in a scroll container's content
 /// coordinates) should scroll to so the element is visible in a `view` px
-/// client area (CSSOM View `scrollIntoView` alignment, clamped to the
-/// container's range).
+/// client area (CSSOM View `scrollIntoView` alignment as Chrome computes
+/// it, clamped to the container's range).
 fn align_scroll(
     pos: f32,
     len: f32,
@@ -2364,15 +2535,21 @@ fn align_scroll(
         ScrollAlignment::Start => pos,
         ScrollAlignment::Center => pos - (view - len) / 2.0,
         ScrollAlignment::End => pos + len - view,
+        // Between "start edge at the start" and "end edge at the end"
+        // (whichever comes first) nothing needs to move.
         ScrollAlignment::Nearest => {
+            let (start, end) = (pos, pos + len - view);
+            current.clamp(start.min(end), start.max(end))
+        }
+        ScrollAlignment::CenterIfNeeded => {
             let shown = pos - current;
-            if shown < 0.0 {
-                pos
-            } else if shown + len > view {
-                pos + len - view
+            let hidden = shown + len.max(1.0) <= 0.0 || shown >= view;
+            let align = if hidden {
+                ScrollAlignment::Center
             } else {
-                current
-            }
+                ScrollAlignment::Nearest
+            };
+            return align_scroll(pos, len, view, current, max, align);
         }
     };
     target.clamp(0.0, max.max(0.0))
@@ -2411,7 +2588,9 @@ impl DocState {
         let ignored = self
             .styles
             .get(target)
-            .is_some_and(|s| s.pointer_events != lumen_common::style::PointerEvents::Auto);
+            .is_some_and(|s| {
+                s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
+            });
         (!ignored).then_some(target)
     }
 
@@ -2466,7 +2645,7 @@ impl DocState {
             .offsets
             .insert(element, to);
         self.geometry_changed();
-        self.paint_dirty = true;
+        self.repaint_all();
         if !self.scroll_events.contains(&element) {
             self.scroll_events.push(element);
         }
@@ -2563,9 +2742,61 @@ impl DocState {
         (dx, dy)
     }
 
-    /// `scrollIntoView` of `element`: scrolls every scroll-container ancestor
-    /// (nearest first), then returns the document viewport target the engine
-    /// must emit as `ScrollTo` (`None`: not rendered).
+    /// The scroll containers that move `element` (innermost first): those
+    /// on its containing-block chain, so an absolutely positioned box skips
+    /// the ones below its containing block, and a box fixed to the viewport
+    /// only has the ones inside the fixed box. The flag: the document
+    /// scrolls it too.
+    fn containing_scrollers(&self, element: NodeId) -> Option<(Vec<NodeId>, bool)> {
+        let fragments = &self.layout.fragments;
+        let own = fragments.iter().position(|f| f.node == Some(element))?;
+        let mut parent = vec![usize::MAX; fragments.len()];
+        for (i, f) in fragments.iter().enumerate() {
+            for c in f.children.iter().filter(|c| c.index() > i) {
+                if let Some(p) = parent.get_mut(c.index()) {
+                    *p = i;
+                }
+            }
+        }
+        // Top-layer boxes are laid out against the viewport.
+        for root in &self.layout.top_layer {
+            if let Some(p) = parent.get_mut(root.index()) {
+                *p = usize::MAX;
+            }
+        }
+        let mut scrollers = Vec::new();
+        // The position whose containing block is being looked for.
+        let mut position = Position::Static;
+        let mut i = own;
+        loop {
+            let f = &fragments[i];
+            let is_box = !matches!(f.kind, FragmentKind::Text(_));
+            let transformed = is_box && f.style.transform.is_some();
+            let contains = i != own
+                && match position {
+                    Position::Fixed => transformed,
+                    Position::Absolute => {
+                        transformed || (is_box && f.style.position != Position::Static)
+                    }
+                    _ => true,
+                };
+            if contains && let Some(node) = self.layout.scroll_container(i) {
+                scrollers.push(node);
+            }
+            if (contains || i == own) && is_box {
+                position = f.style.position;
+            }
+            if parent[i] == usize::MAX {
+                return Some((scrollers, position != Position::Fixed));
+            }
+            i = parent[i];
+        }
+    }
+
+    /// `scrollIntoView` of `element`: scrolls the scroll containers that
+    /// move it (nearest first), then returns the document viewport target
+    /// the engine must emit as `ScrollTo` (`None`: not rendered, or fixed
+    /// to the viewport).
     pub fn scroll_into_view_all(
         &mut self,
         element: NodeId,
@@ -2574,64 +2805,84 @@ impl DocState {
     ) -> Option<Point> {
         self.update_style_query();
         self.flush_layout();
-        let raw = self.raw_rect(element)?;
-        let chain: Vec<NodeId> = crate::input::event_path(&self.doc, element)
-            .skip(1)
-            .filter(|&n| self.doc.node(n).is_element())
-            .collect();
-        for el in chain {
-            let Some((scroll, client)) = self.layout.scroll_extent(el) else {
+        // As painted: every inner scroll moves it for the next one.
+        let margin = self
+            .styles
+            .get(element)
+            .map(|s| scroll_sides(s, "margin", Size::ZERO))
+            .unwrap_or_default();
+        let painted = |st: &DocState| {
+            let rects = st.layout.visual_rects(element);
+            rects
+                .into_iter()
+                .reduce(|a, b| a.union(&b))
+                .map(|r| r.inflate(&margin))
+        };
+        let (scrollers, document) = self.containing_scrollers(element)?;
+        for el in scrollers {
+            let (Some((_, client)), Some(range), Some(port), Some(rect)) = (
+                self.layout.scroll_extent(el),
+                self.layout.scroll_range(el),
+                self.layout.visual_rect(el),
+                painted(self),
+            ) else {
                 continue;
             };
-            let Some(range) = self.layout.scroll_range(el) else {
-                continue;
-            };
-            let Some(i) = self
-                .layout
-                .fragments
-                .iter()
-                .position(|f| f.node == Some(el) && matches!(f.kind, FragmentKind::Box))
-            else {
-                continue;
-            };
-            let padding = self.layout.fragments[i].padding_box();
-            let _ = scroll;
+            let border = self.layout.first_fragment_for(el).map_or(Point::ZERO, |f| {
+                let padding = f.padding_box();
+                Point::new(padding.x - f.rect.x, padding.y - f.rect.y)
+            });
             let offset = self.layout.scroll.offset(el);
+            let pad = self
+                .styles
+                .get(el)
+                .map(|s| scroll_sides(s, "padding", client))
+                .unwrap_or_default();
             let x = align_scroll(
-                raw.x - padding.x,
-                raw.width,
-                client.width,
+                rect.x - port.x - border.x + offset.x - pad.left,
+                rect.width,
+                client.width - pad.left - pad.right,
                 offset.x,
                 range.x,
                 inline,
             );
             let y = align_scroll(
-                raw.y - padding.y,
-                raw.height,
-                client.height,
+                rect.y - port.y - border.y + offset.y - pad.top,
+                rect.height,
+                client.height - pad.top - pad.bottom,
                 offset.y,
                 range.y,
                 block,
             );
             self.set_scroll_offset(el, Point::new(x, y));
         }
-        // The document viewport scrolls last, against the scrolled position.
-        let rect = self.layout.visual_rect(element)?;
+        if !document {
+            return None;
+        }
+        // The document viewport scrolls last.
+        let rect = painted(self)?;
         let view = self.viewport.size;
         let scroll = self.viewport.scroll;
         let max = self.layout.document_size;
+        // The root element's `scroll-padding` is the viewport's.
+        let pad = self
+            .doc
+            .document_element()
+            .and_then(|r| self.styles.get(r))
+            .map(|s| scroll_sides(s, "padding", view))
+            .unwrap_or_default();
         let x = align_scroll(
-            rect.x,
+            rect.x - pad.left,
             rect.width,
-            view.width,
+            view.width - pad.left - pad.right,
             scroll.x,
             (max.width - view.width).max(0.0),
             inline,
         );
         let y = align_scroll(
-            rect.y,
+            rect.y - pad.top,
             rect.height,
-            view.height,
+            view.height - pad.top - pad.bottom,
             scroll.y,
             (max.height - view.height).max(0.0),
             block,
@@ -2653,6 +2904,10 @@ impl DocState {
 impl ScriptHost for DocState {
     fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.waker.clone()
+    }
+
+    fn tab(&self) -> Option<lumen_common::msg::TabId> {
+        Some(self.out.tab_id())
     }
 
     /// Prompts go to the shell (frames forward theirs).
@@ -2697,7 +2952,6 @@ impl ScriptHost for DocState {
                 || self.started.contains(&node)
                 || !self.doc.is_connected(node)
                 || self.doc.children(node).next().is_none()
-                || css::in_template(&self.doc, node)
             {
                 continue;
             }
@@ -2728,7 +2982,7 @@ impl ScriptHost for DocState {
             return (image.width, image.height, ImageState::Loaded);
         }
         if let Some(d) = self.detached_images.get(&element) {
-            return match (&d.url, d.loaded, &d.image) {
+            return match (&d.source, d.loaded, &d.image) {
                 (None, _, _) => (0, 0, ImageState::Empty),
                 (Some(_), None, _) => (0, 0, ImageState::Loading),
                 (Some(_), Some(true), Some(image)) => {
@@ -2756,6 +3010,10 @@ impl ScriptHost for DocState {
 
     fn image_pixels(&mut self, element: NodeId) -> Option<lumen_common::canvas::CanvasImage> {
         DocState::image_pixels(self, element)
+    }
+
+    fn image_info(&mut self, element: NodeId) -> Option<(u32, u32, bool)> {
+        DocState::image_info(self, element)
     }
 
     fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
@@ -2828,6 +3086,78 @@ impl ScriptHost for DocState {
         self.layout.first_fragment_for(node).map(|f| f.rect)
     }
 
+    fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
+        self.update_style_query();
+        self.flush_layout();
+        let found = self
+            .layout
+            .fragments
+            .iter()
+            .position(|f| f.node == Some(node));
+        let is_inline = found.is_none_or(|i| {
+            let f = &self.layout.fragments[i];
+            f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
+        });
+        // An inline element is all its boxes, block-level children included.
+        let boxes = if is_inline {
+            self.layout_rects(node)
+        } else {
+            Vec::new()
+        };
+        let all = boxes.iter().copied().reduce(|a, b| a.union(&b));
+        let Some(first) = found else {
+            let all = all?;
+            let rect = Rect::new(boxes[0].x, boxes[0].y, all.width, all.height);
+            return Some((rect, rect));
+        };
+        let f = &self.layout.fragments[first];
+        let mut rect = f.rect;
+        if let Some(all) = all {
+            (rect.width, rect.height) = (all.width, all.height);
+        }
+        let mut padding = f.padding_box();
+        if self.layout.has_sticky()
+            && let Some(shifts) = self.layout.sticky_shifts()
+        {
+            let mut parent = vec![usize::MAX; shifts.len()];
+            for (i, f) in self.layout.fragments.iter().enumerate() {
+                for c in &f.children {
+                    if let Some(p) = parent.get_mut(c.index()) {
+                        *p = i;
+                    }
+                }
+            }
+            let mut i = first;
+            while let Some(shift) = shifts.get(i) {
+                for r in [&mut rect, &mut padding] {
+                    r.x += shift.x;
+                    r.y += shift.y;
+                }
+                i = parent[i];
+            }
+        }
+        Some((rect, padding))
+    }
+
+    fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout.overflow_size(node, &self.geometry)
+    }
+
+    fn focus_target(&mut self, node: NodeId, kind: bool) -> Option<NodeId> {
+        self.update_style_query();
+        crate::input::focus_target(&self.doc, &self.styles, node, kind)
+    }
+
+    fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {
+        self.update_style_query();
+        self.flush_layout();
+        let svg = svg::outermost_svg_of(&self.doc, node).filter(|&s| s != node)?;
+        let size = unscaled_svg_size(&self.doc, &self.layout, svg);
+        svg::own_transform(&self.doc, &self.styles, node, size)
+    }
+
     fn layout_insets(&mut self, node: NodeId) -> Option<lumen_common::geom::Edges<Option<f32>>> {
         self.update_style_query();
         self.flush_layout();
@@ -2845,6 +3175,7 @@ impl ScriptHost for DocState {
         {
             return false;
         }
+        self.fonts_loaded.push(face);
         self.web_font_registered();
         true
     }
@@ -2922,6 +3253,13 @@ impl ScriptHost for DocState {
         self.hit_node(point, self.viewport.scroll)
     }
 
+    fn caret_at(&mut self, point: Point) -> Option<(NodeId, u32)> {
+        self.update_style_query();
+        self.flush_layout();
+        let at = DocState::caret_at(self, point, self.viewport.scroll)?;
+        self.doc.text(at.node).is_some().then_some((at.node, at.offset))
+    }
+
     fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {
         self.scroll_info(element)
     }
@@ -2937,6 +3275,30 @@ impl ScriptHost for DocState {
         inline: ScrollAlignment,
     ) -> Option<Point> {
         self.scroll_into_view_all(element, block, inline)
+    }
+
+    fn session_entry(&self) -> SessionEntry {
+        self.entry.clone()
+    }
+
+    fn set_session_entry(&mut self, entry: SessionEntry) {
+        self.entry = entry;
+    }
+
+    fn navigate_fragment(&mut self, url: &Url, replace: bool) -> bool {
+        self.commit_fragment(url, replace)
+    }
+
+    fn fragment_target(&self) -> Option<NodeId> {
+        crate::session::fragment_element(&self.doc)
+    }
+
+    fn fragment_point(&mut self) -> Option<Point> {
+        self.url_fragment_point()
+    }
+
+    fn hash_change(&self) -> Option<(Url, Url)> {
+        self.hash_change.clone()
     }
 
     fn focus_scroll_container(&mut self, element: NodeId) {
@@ -2958,13 +3320,41 @@ impl ScriptHost for DocState {
         self.layout.document_size
     }
 
+    fn client(&self) -> Client {
+        let mut client = self.loader.cx().client.clone();
+        // `pushState` and fragments change the URL within the document
+        // (one at an `about:` URL keeps its creator's).
+        if self.doc.url.scheme() != "about" {
+            client.url = crate::session::without_fragment(&self.doc.url);
+        }
+        client
+    }
+
     fn viewport(&self) -> ViewportInfo {
         self.viewport
     }
 
     fn emit(&mut self, event: EngineEvent) {
         match &event {
-            EngineEvent::HistoryUpdate { url, .. } => self.remember_url(url.clone()),
+            // A `javascript:` URL runs in the document that asked, never in
+            // whichever one the tab or frame shows once the message is back.
+            EngineEvent::OpenUrl {
+                url,
+                disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
+                ..
+            } if url.scheme() == "javascript" => {
+                let url = url.clone();
+                self.queue_script_url(url);
+                return;
+            }
+            // Script sees its own scroll at once (fixed and sticky boxes,
+            // `scrollIntoView`, hit tests); the shell confirms it later with
+            // `ScrollPosition`, which queues the event and the repaint.
+            EngineEvent::ScrollTo(p) => {
+                self.viewport.scroll = *p;
+                std::sync::Arc::make_mut(&mut self.layout.scroll).document = *p;
+                self.geometry_changed();
+            }
             // A script navigation replaces the document: no refresh after it.
             EngineEvent::OpenUrl {
                 disposition: Disposition::CurrentTab | Disposition::CurrentTabReplace,
@@ -3018,10 +3408,6 @@ impl ScriptHost for DocState {
 
     fn control_value(&mut self, element: NodeId) -> Option<String> {
         self.sync_forms_pending();
-        // Credentials filled on load stay hidden until the user interacts.
-        if self.forms.autofill.is_gated(element) {
-            return Some(String::new());
-        }
         forms::value(&self.doc, element)
     }
 
@@ -3175,6 +3561,12 @@ impl ScriptHost for DocState {
 
     fn frame_list(&mut self) -> Vec<lumen_common::script::FrameInfo> {
         let mut out = self.frame_bridge.list();
+        let own = self.doc.origin();
+        let sandbox = self
+            .doc
+            .security
+            .as_ref()
+            .map_or(Sandbox::NONE, |s| s.sandbox);
         // Frames whose runtime the engine has not created yet still have a
         // WindowProxy (`contentWindow` right after appendChild); synthesize
         // their entry from the element.
@@ -3210,13 +3602,20 @@ impl ScriptHost for DocState {
                     .doc
                     .resolve_url(&src)
                     .unwrap_or_else(|| self.doc.url.clone());
-                (url.clone(), url.origin() == self.doc.url.origin())
+                (url.clone(), url.origin() == own)
             };
+            let opaque = sandbox.contains(Sandbox::ORIGIN)
+                || el
+                    .attr("sandbox")
+                    .is_some_and(|s| Sandbox::parse(s).contains(Sandbox::ORIGIN));
+            let same_origin = same_origin && !opaque;
             out.push(lumen_common::script::FrameInfo {
                 element: id,
                 name: el.attr("name").unwrap_or("").to_owned(),
-                origin: if same_origin {
-                    self.doc.url.origin().ascii_serialization()
+                origin: if opaque {
+                    "null".to_owned()
+                } else if same_origin {
+                    own.ascii_serialization()
                 } else {
                     url.origin().ascii_serialization()
                 },
@@ -3228,29 +3627,40 @@ impl ScriptHost for DocState {
         out
     }
 
-    fn frame_post_message(&mut self, element: NodeId, json: &str, target_origin: &str) -> bool {
-        let sender = self.doc.url.origin().ascii_serialization();
+    fn frame_post_message(
+        &mut self,
+        element: NodeId,
+        message: PostedMessage,
+        target_origin: &str,
+    ) -> bool {
         self.frame_bridge
-            .post_to_child(element, json, target_origin, &sender)
+            .post_to_child(element, message, target_origin, &self.doc.origin())
     }
 
     fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
         let Some(url) = self.doc.resolve_url(url) else {
             return false;
         };
-        self.frame_bridge.navigate_child(element, url)
+        self.frame_bridge
+            .navigate_child(element, url, self.client().initiator)
     }
 
-    fn post_to_parent(&mut self, json: &str, target_origin: &str) -> bool {
-        let origin = self.doc.url.origin().ascii_serialization();
+    fn parent_navigate(&mut self, url: &str) -> bool {
+        let Some(url) = self.doc.resolve_url(url) else {
+            return false;
+        };
         self.frame_bridge
-            .post_to_parent(json, target_origin, &origin)
+            .navigate_parent(url, self.client().initiator)
     }
 
-    fn post_to_sibling(&mut self, key: &str, json: &str, target_origin: &str) -> bool {
-        let origin = self.doc.url.origin().ascii_serialization();
+    fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {
         self.frame_bridge
-            .post_to_sibling(key, json, target_origin, &origin)
+            .post_to_parent(message, target_origin, &self.doc.origin())
+    }
+
+    fn post_to_sibling(&mut self, key: &str, message: PostedMessage, target_origin: &str) -> bool {
+        self.frame_bridge
+            .post_to_sibling(key, message, target_origin, &self.doc.origin())
     }
 
     fn frame_starter(&self) -> Option<Rc<dyn Fn(NodeId) -> bool>> {
@@ -3353,6 +3763,30 @@ fn face_key(face: &FontFace) -> u64 {
     hasher.finish()
 }
 
+/// Whether font matching prefers `face` for some request of its family over
+/// (or as much as) every one of `others`, so that it draws text.
+fn font_matters(
+    face: &FontFace,
+    others: &[&FontFace],
+    used: &HashMap<String, Vec<(FontStyle, FontWeight)>>,
+) -> bool {
+    let family = face.family.to_lowercase();
+    let Some(requests) = used.get(&family) else {
+        return false;
+    };
+    requests.iter().any(|&(style, weight)| {
+        let Some(own) = face.rank(style, weight) else {
+            return true;
+        };
+        // A face whose weights are not known yet decides nothing.
+        !others
+            .iter()
+            .filter(|f| f.family.to_lowercase() == family)
+            .filter_map(|f| f.rank(style, weight))
+            .any(|rank| rank < own)
+    })
+}
+
 /// For each face, whether its `unicode-range` covers some character of the
 /// document's text (light DOM and shadow trees). One pass over the text,
 /// only when some face has a range.
@@ -3412,40 +3846,65 @@ fn merge_log(into: &mut ChangeLog, log: ChangeLog) {
     }
 }
 
-/// After a repaint-only restyle: point fragments at the new styles. Every
-/// style `Arc` that was replaced (elements, and pseudo-elements) is mapped
-/// to its successor; text fragments share their parent's `Arc`, so they
-/// follow too. Anonymous boxes keep their (inherited, unpainted) style.
-fn refresh_fragment_styles(
+/// Point fragments at the successors of styles that changed without
+/// moving their boxes, and note what paints differently. Text fragments
+/// share their parent's `Arc`, so they follow too. Anonymous boxes keep
+/// their (inherited, unpainted) style. Returns the nodes that paint
+/// differently, and whether something else must be painted afresh too.
+fn refresh_fragments(
     layout: &mut LayoutTree,
     doc: &Document,
-    old: &StyleMap,
-    new: &StyleMap,
-) {
-    // Keyed by `(old style pointer, element)`: many elements share one
-    // computed style `Arc` (identical list items), and a repaint restyle
-    // changes only some of them (`:hover`). Remapping by the pointer alone
-    // would give every sibling the changed element's style.
-    let mut remap: HashMap<(usize, NodeId), Arc<ComputedStyle>> = HashMap::new();
-    let pseudo = old.has_pseudo_styles() || new.has_pseudo_styles();
-    for id in doc.ids() {
-        if let (Some(o), Some(n)) = (old.get(id), new.get(id))
-            && !Arc::ptr_eq(o, n)
+    changes: &[StyleChange],
+    styles: &StyleMap,
+) -> (Vec<Repaint>, bool) {
+    // Keyed by `(element, old style pointer)`: many elements share one
+    // computed style `Arc` (identical list items), and a restyle changes
+    // only some of them (`:hover`).
+    /// The new style and, if it paints differently: whether the stacking
+    /// changed, and whether only the own box and text do.
+    type Successor = (Arc<ComputedStyle>, Option<(bool, bool)>);
+    let mut remap: HashMap<(NodeId, usize), Successor> = HashMap::new();
+    let mut everywhere = false;
+    // One bit per node index: has an entry.
+    let mut owners = vec![0u64; doc.len() / 64 + 1];
+    for c in changes {
+        let new = match c.pseudo {
+            None => styles.get(c.node),
+            Some(which) => styles.pseudo(c.node, which),
+        };
+        let (Some(old), Some(new)) = (&c.old, new) else {
+            continue;
+        };
+        if c.damage == StyleDamage::Relayout {
+            continue;
+        }
+        if c.damage != StyleDamage::None
+            && (old.mix_blend_mode != new.mix_blend_mode
+                || !matches!(
+                    c.pseudo,
+                    None | Some(
+                        PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+                    )
+                ))
         {
-            remap.insert((Arc::as_ptr(o) as usize, id), n.clone());
+            // Blending isolates an ancestor's painting; the other
+            // pseudo-elements style parts without fragments of their own.
+            everywhere = true;
         }
-        if pseudo {
-            for which in PSEUDOS {
-                if let (Some(o), Some(n)) = (old.pseudo(id, which), new.pseudo(id, which))
-                    && !Arc::ptr_eq(o, n)
-                {
-                    remap.insert((Arc::as_ptr(o) as usize, id), n.clone());
-                }
-            }
-        }
+        let restacked = stacks(old) != stacks(new);
+        let own = paints_itself_only(old, new);
+        remap.insert(
+            (c.node, Arc::as_ptr(old) as usize),
+            (
+                new.clone(),
+                (c.damage != StyleDamage::None).then_some((restacked, own)),
+            ),
+        );
+        owners[c.node.index() / 64] |= 1 << (c.node.index() % 64);
     }
+    let mut painted: Vec<Repaint> = Vec::new();
     if remap.is_empty() {
-        return;
+        return (painted, everywhere);
     }
     for fragment in &mut layout.fragments {
         // A fragment's style is its element's; a text fragment's is its
@@ -3461,43 +3920,92 @@ fn refresh_fragment_styles(
         }) else {
             continue;
         };
-        if let Some(style) = remap.get(&(Arc::as_ptr(&fragment.style) as usize, id)) {
-            fragment.style = style.clone();
+        if owners[id.index() / 64] >> (id.index() % 64) & 1 == 0 {
+            continue;
         }
+        if let Some((style, paint)) = remap.get(&(id, Arc::as_ptr(&fragment.style) as usize)) {
+            fragment.style = style.clone();
+            if let Some((restacked, own)) = *paint {
+                let text = matches!(fragment.kind, FragmentKind::Text(_));
+                painted.push(Repaint {
+                    node,
+                    restacked: restacked && !text,
+                    own,
+                });
+            }
+        }
+    }
+    (painted, everywhere)
+}
+
+/// The styles differ only in the colors, shadows and outline the element's
+/// own boxes and text paint with.
+fn paints_itself_only(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    let mut t = new.clone();
+    t.color = old.color;
+    t.text_fill_color = old.text_fill_color;
+    t.background_color = old.background_color;
+    t.border_color = old.border_color;
+    t.outline_color = old.outline_color;
+    t.outline_style = old.outline_style;
+    t.outline_width = old.outline_width;
+    t.outline_offset = old.outline_offset;
+    t.text_decoration_color = old.text_decoration_color;
+    t.box_shadow.clone_from(&old.box_shadow);
+    t.text_shadow.clone_from(&old.text_shadow);
+    t.decorations.clone_from(&old.decorations);
+    t.caret_color = old.caret_color;
+    t.texts.clone_from(&old.texts);
+    t == *old
+}
+
+/// The style makes its box a stacking context (apart from properties that
+/// layout depends on).
+fn stacks(s: &ComputedStyle) -> bool {
+    s.opacity < 1.0
+        || !s.mask_image.is_none()
+        || s.transform.is_some()
+        || !s.filter.is_empty()
+        || s.clip_path.is_some()
+        || s.isolate
+}
+
+/// Whether a style change needs [`DocState::check_css_images`].
+fn css_images_differ(old: Option<&ComputedStyle>, new: Option<&ComputedStyle>) -> bool {
+    let any = |s: Option<&ComputedStyle>| s.is_some_and(|s| s.css_image_urls().next().is_some());
+    match (old, new) {
+        (Some(o), Some(n)) => {
+            !o.css_image_urls().eq(n.css_image_urls())
+                || o.content_image() != n.content_image()
+                || (o.is_displayed() != n.is_displayed() && any(new))
+        }
+        _ => any(old) || any(new),
     }
 }
 
-/// After a relayout restyle: the `relayout_subtrees` roots covering every
-/// connected element whose computed style changed (its parent: the
-/// element's own box may change) or whose pseudo-element styles changed
-/// (the element). `None` when the document element changed, nothing
-/// visible changed (the damage came from elsewhere) or the change is too
-/// scattered to be worth it.
-fn style_roots(doc: &Document, old: &StyleMap, new: &StyleMap) -> Option<Vec<NodeId>> {
-    let same = |a: Option<&Arc<ComputedStyle>>, b: Option<&Arc<ComputedStyle>>| match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-        (a, b) => a.is_none() && b.is_none(),
-    };
-    let pseudo = old.has_pseudo_styles() || new.has_pseudo_styles();
+/// After a restyle: the `relayout_subtrees` roots covering every connected
+/// element whose computed style changed in a way layout depends on (its
+/// parent: the element's own box may change) or whose pseudo-element styles
+/// did (the element). `None` when the document element changed or the change
+/// is too scattered to be worth it. Removed nodes are not looked at: the
+/// removal itself invalidated their parent.
+fn style_roots(doc: &Document, changes: &[StyleChange], new: &StyleMap) -> Option<Vec<NodeId>> {
     let mut changed: HashSet<NodeId> = HashSet::new();
-    for id in doc.ids() {
-        if doc.element(id).is_none() {
+    for c in changes {
+        let id = c.node;
+        if c.damage != StyleDamage::Relayout || doc.element(id).is_none() {
             continue;
         }
-        let own = !same(old.get(id), new.get(id));
-        let generated = pseudo
-            && PSEUDOS
-                .into_iter()
-                .chain([PseudoElement::Placeholder, PseudoElement::Selection])
-                .any(|which| !same(old.pseudo(id, which), new.pseudo(id, which)));
-        if !(own || generated) || !doc.is_connected(id) {
+        let own = c.pseudo.is_none();
+        if !doc.is_connected(id) {
             continue;
         }
         // No box before or after (a new `<script>`, content of a hidden
         // container): nothing to lay out. Form controls read their
         // undisplayed options.
         let boxless = |s: Option<&Arc<ComputedStyle>>| s.is_none_or(|s| s.display == Display::None);
-        if boxless(old.get(id))
+        let before = if own { c.old.as_ref() } else { new.get(id) };
+        if boxless(before)
             && boxless(new.get(id))
             && !std::iter::once(id).chain(doc.ancestors(id)).any(|a| {
                 doc.element(a).is_some_and(|e| {
@@ -3526,7 +4034,7 @@ fn style_roots(doc: &Document, old: &StyleMap, new: &StyleMap) -> Option<Vec<Nod
         .filter(|&r| !doc.ancestors(r).any(|a| changed.contains(&a)))
         .collect();
     roots.sort();
-    (!roots.is_empty() && roots.len() <= MAX_DIRTY_SUBTREES).then_some(roots)
+    (roots.len() <= MAX_DIRTY_SUBTREES).then_some(roots)
 }
 
 #[cfg(test)]
@@ -3547,6 +4055,50 @@ mod tests {
             margin: EdgeSizes::ZERO,
             children: Vec::new(),
         }
+    }
+
+    /// Only the faces CSS font matching picks for the weights and styles in
+    /// use are fetched, and only they change the layout when they arrive.
+    #[test]
+    fn only_matching_font_faces_matter() {
+        let face = |family: &str, weight: Option<u16>, style| FontFace {
+            family: family.into(),
+            sources: Vec::new().into(),
+            weight: weight.map(|w| (FontWeight(w), FontWeight(w))),
+            style,
+            unicode_range: Vec::new().into(),
+            display: Default::default(),
+        };
+        let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
+        let faces: Vec<FontFace> = [300, 400, 700, 800]
+            .into_iter()
+            .map(|w| face("Reith", Some(w), normal))
+            .chain([face("Reith", Some(400), italic)])
+            .collect();
+        let all: Vec<&FontFace> = faces.iter().collect();
+        let used = |requests: &[(FontStyle, u16)]| {
+            HashMap::from([(
+                "reith".to_owned(),
+                requests.iter().map(|&(s, w)| (s, FontWeight(w))).collect(),
+            )])
+        };
+        let picked = |requests: &[(FontStyle, u16)]| -> Vec<usize> {
+            let used = used(requests);
+            (0..faces.len())
+                .filter(|&i| font_matters(&faces[i], &all, &used))
+                .collect()
+        };
+        assert_eq!(picked(&[(normal, 400)]), [1]);
+        assert_eq!(picked(&[(normal, 500), (normal, 600)]), [1, 2]);
+        assert_eq!(picked(&[(normal, 900), (italic, 700)]), [3, 4]);
+        // Nothing better has arrived yet: it stands in.
+        let used = used(&[(normal, 400)]);
+        assert!(font_matters(&faces[0], &[], &used));
+        assert!(font_matters(&faces[0], &all[2..3], &used));
+        assert!(!font_matters(&faces[0], &all[1..3], &used));
+        // Weights unknown until loaded; another family.
+        assert!(font_matters(&face("reith", None, normal), &all, &used));
+        assert!(!font_matters(&face("Other", Some(400), normal), &[], &used));
     }
 
     /// A repaint restyle changes one element of a group that shares one
@@ -3582,8 +4134,15 @@ mod tests {
             old.set_pseudo(a, PseudoElement::Marker, pshared.clone());
         }
         let mut new = old.clone();
-        new.set(a2, hovered.clone());
-        new.set_pseudo(a2, PseudoElement::Marker, pnew.clone());
+        new.record_changes();
+        new.replace(a2, hovered.clone(), StyleDamage::Repaint);
+        new.replace_pseudo(
+            a2,
+            PseudoElement::Marker,
+            pnew.clone(),
+            StyleDamage::Repaint,
+        );
+        let changes = new.take_changes().expect("recorded");
 
         let mut layout = LayoutTree::default();
         for a in [a1, a2, a3] {
@@ -3593,7 +4152,10 @@ mod tests {
                 .push(frag(doc.children(a).next().unwrap(), &shared));
             layout.fragments.push(frag(a, &pshared));
         }
-        refresh_fragment_styles(&mut layout, &doc, &old, &new);
+        let (painted, everywhere) = refresh_fragments(&mut layout, &doc, &changes, &new);
+        let text = doc.children(a2).next();
+        assert!(!everywhere);
+        assert!(painted.iter().all(|p| p.node == a2 || Some(p.node) == text));
 
         let style = |node: NodeId, pat: &Arc<ComputedStyle>| {
             layout

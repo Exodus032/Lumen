@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use lumen_common::msg::ConsoleLevel;
 use rquickjs::{Array, Ctx, Result, Value};
 
 use super::Store;
@@ -14,6 +15,7 @@ use super::state::{
 };
 use super::tex::{self, Image, Texels, e};
 use super::vm::{Base, Dim, Sampler, Stage};
+use crate::hub::HubEvent;
 use crate::natives::js_bytes;
 use crate::shared::Shared;
 
@@ -238,8 +240,23 @@ pub fn create(
         preserve: flags & 32 != 0,
         webgl2: flags & 64 != 0,
     };
-    let context = GlContext::new(raw, surface, width, height, &opts);
+    let (hub, realm) = (sh.hub.clone(), sh.hub_realm());
     let mut store = sh.gl.borrow_mut();
+    let tab = store
+        .tab
+        .get_or_insert_with(|| match sh.host.borrow().tab() {
+            Some(id) => sh.hub.gl_tabs.get(id),
+            None => Arc::default(),
+        });
+    let (share, evicted) = tab.join(move || hub.send_to(realm, HubEvent::WebGlEvicted));
+    if evicted {
+        sh.console(
+            ConsoleLevel::Warn,
+            "WARNING: Too many active WebGL contexts. Oldest context will be lost.",
+            None,
+        );
+    }
+    let context = GlContext::new(share, raw, surface, width, height, &opts);
     Ok(Some(store.insert(context)))
 }
 
@@ -309,9 +326,14 @@ pub fn buffer_data(
     let Some(id) = target_buffer(&mut ctx, target) else {
         return false;
     };
+    let mut room = ctx.room();
     let bytes = match data {
         Some(v) => match js_bytes(v) {
-            Some(b) => b,
+            Some(b) if room.claim(b.len() as u64) => b,
+            Some(_) => {
+                ctx.set_error(g::OUT_OF_MEMORY);
+                return false;
+            }
             None => {
                 ctx.set_error(g::INVALID_VALUE);
                 return false;
@@ -320,6 +342,10 @@ pub fn buffer_data(
         None => {
             if !(0.0..=2_147_483_647.0).contains(&size) {
                 ctx.set_error(g::INVALID_VALUE);
+                return false;
+            }
+            if !room.claim(size as u64) {
+                ctx.set_error(g::OUT_OF_MEMORY);
                 return false;
             }
             vec![0; size as usize]
@@ -474,6 +500,7 @@ pub fn tex_data(
         premultiply: want_premul && !src_premul && format_has_alpha(src_format),
         unpremultiply: src_premul && !want_premul,
     };
+    let mut room = ctx.room();
     let Some(texture) = ctx.textures.get_mut(&id) else {
         return false;
     };
@@ -496,7 +523,8 @@ pub fn tex_data(
         };
         let img = Arc::make_mut(slot);
         let zz = if is_3d { z } else { layer };
-        if x + w > img.w || y + h > img.h || zz + d > img.d {
+        let inside = |at: u32, n: u32, size: u32| u64::from(at) + u64::from(n) <= u64::from(size);
+        if !(inside(x, w, img.w) && inside(y, h, img.h) && inside(zz, d, img.d)) {
             ctx.set_error(g::INVALID_VALUE);
             return false;
         }
@@ -560,7 +588,7 @@ pub fn tex_data(
             {
                 (**existing).clone()
             }
-            _ => match Image::new(fmt, w, h, depth) {
+            _ => match Image::new_within(&mut room, fmt, w, h, depth) {
                 Some(img) => img,
                 None => {
                     ctx.set_error(g::OUT_OF_MEMORY);
@@ -727,9 +755,13 @@ pub fn read_pixels(sh: &Shared, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
         return None;
     }
     let pack = ctx.state.pack;
-    let bytes = tex::pack(w as u32, h as u32, format, ty, &pack, |col, row| {
+    let packed = tex::pack(w as u32, h as u32, format, ty, &pack, |col, row| {
         src.get(x + col as i32, y + row as i32).unwrap_or([0.0; 4])
-    })?;
+    });
+    let Some(bytes) = packed else {
+        ctx.set_error(g::OUT_OF_MEMORY);
+        return None;
+    };
     if pbo_offset >= 0.0 {
         let pbo = ctx.state.pixel_pack_buffer;
         let ok = ctx.buffers.get_mut(&pbo).is_some_and(|b| {
@@ -750,6 +782,24 @@ pub fn read_pixels(sh: &Shared, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
         return None;
     }
     Some(bytes)
+}
+
+/// A JS number as an `int` or `uint` slot (modulo 2³², like `ToInt32`).
+fn int_slot(v: f64) -> f32 {
+    if v.is_finite() {
+        f32::from_bits(v.trunc().rem_euclid(4_294_967_296.0) as u32)
+    } else {
+        0.0
+    }
+}
+
+/// The number in a slot of scalar type `ty`.
+fn slot_number(slot: f32, ty: Base) -> f64 {
+    match ty {
+        Base::Float | Base::Bool => f64::from(slot),
+        Base::UInt => f64::from(slot.to_bits()),
+        _ => f64::from(slot.to_bits() as i32),
+    }
 }
 
 /// Uniform kinds: 1–4 float, 5–8 int, 9–12 uint vectors; 13 mat2, 14
@@ -808,7 +858,17 @@ pub fn uniform(
     } else {
         slots
     };
-    let boolean = info.base.is_bool();
+    // A setter of the declared type; `bool` takes any, samplers `1i`.
+    let scalar = info.base.scalar();
+    let fits = match k {
+        5..=8 => scalar == Base::Int || info.base.is_sampler(),
+        9..=12 => scalar == Base::UInt,
+        _ => scalar == Base::Float,
+    };
+    if !fits && scalar != Base::Bool {
+        ctx.set_error(g::INVALID_OPERATION);
+        return false;
+    }
     for e in 0..count / slots {
         for i in 0..slots {
             let src = if transpose && cols > 1 {
@@ -817,11 +877,11 @@ pub fn uniform(
             } else {
                 e * slots + i
             };
-            let v = values.get(src).copied().unwrap_or(0.0) as f32;
-            program.uniform_values[at + e * slots + i] = if boolean {
-                f32::from(u8::from(v != 0.0))
-            } else {
-                v
+            let v = values.get(src).copied().unwrap_or(0.0);
+            program.uniform_values[at + e * slots + i] = match scalar {
+                Base::Bool => f32::from(u8::from(v != 0.0)),
+                Base::Float => v as f32,
+                _ => int_slot(v),
             };
         }
     }
@@ -928,6 +988,7 @@ pub fn call<'js>(
         }
         op::DELETE => {
             delete_object(ctx, nu(0), nu(1));
+            ctx.metered = true;
             undef(js)
         }
         op::IS_OBJECT => {
@@ -998,6 +1059,8 @@ pub fn call<'js>(
         op::GENERATE_MIPMAP => {
             let target = nu(0);
             let id = ctx.bound_texture(target);
+            let mut room = ctx.room();
+            let mut too_large = false;
             let ok = ctx.textures.get_mut(&id).is_some_and(|t| {
                 let base = t.base_level as usize;
                 let Some(img) = t.level(t.base_level) else {
@@ -1016,10 +1079,17 @@ pub fn call<'js>(
                     .take(base + 1)
                     .map(|l| l.clone().unwrap_or_else(|| img.clone()))
                     .collect();
+                if !room.claim(img.bytes() / 3) {
+                    too_large = true;
+                    return true;
+                }
                 tex::generate_mipmaps(&mut levels, base, target == g::TEXTURE_3D, max_levels);
                 t.levels = levels.into_iter().map(Some).collect();
                 true
             });
+            if too_large {
+                ctx.set_error(g::OUT_OF_MEMORY);
+            }
             if !ok {
                 ctx.set_error(g::INVALID_OPERATION);
             }
@@ -1322,7 +1392,11 @@ pub fn call<'js>(
                 ctx.set_error(g::INVALID_VALUE);
                 return Ok(undef(js));
             }
+            let mut room = ctx.room();
             match ctx.renderbuffers.get_mut(&id) {
+                Some(_) if !room.claim(u64::from(w) * u64::from(h) * fmt.texel_bytes()) => {
+                    ctx.set_error(g::OUT_OF_MEMORY);
+                }
                 Some(rb) => {
                     rb.width = w;
                     rb.height = h;
@@ -1565,8 +1639,11 @@ pub fn call<'js>(
         op::VERTEX_ATTRIB => {
             let index = nu(0) as usize;
             if index < ATTRIB_SLOTS {
-                ctx.state.attrib_values[index] =
-                    [n(2) as f32, n(3) as f32, n(4) as f32, n(5) as f32];
+                let v = [n(2), n(3), n(4), n(5)];
+                ctx.state.attrib_values[index] = match nu(1) {
+                    0 => v.map(|v| v as f32),
+                    _ => v.map(int_slot),
+                };
                 ctx.state.attrib_value_types[index] = nu(1) as u8;
             } else {
                 ctx.set_error(g::INVALID_VALUE);
@@ -1715,12 +1792,8 @@ pub fn call<'js>(
                     let n = u.base.slots();
                     let mut out = vec![f64::from(gl_type_of(u.base))];
                     for i in 0..n {
-                        out.push(f64::from(
-                            p.uniform_values
-                                .get(at as usize + i)
-                                .copied()
-                                .unwrap_or(0.0),
-                        ));
+                        let slot = p.uniform_values.get(at as usize + i);
+                        out.push(slot_number(slot.copied().unwrap_or(0.0), u.base.scalar()));
                     }
                     array(js, &out)?
                 }
@@ -1745,7 +1818,12 @@ pub fn call<'js>(
                 0x88FD if webgl2 => boolean(js, ptr.is_some_and(|p| p.integer)),
                 0x88FE if webgl2 => num(js, f64::from(vao.divisors[index])),
                 0x8626 => {
-                    let v = ctx.state.attrib_values[index].map(f64::from);
+                    let ty = match ctx.state.attrib_value_types[index] {
+                        0 => Base::Float,
+                        1 => Base::Int,
+                        _ => Base::UInt,
+                    };
+                    let v = ctx.state.attrib_values[index].map(|v| slot_number(v, ty));
                     array(
                         js,
                         &[
@@ -2212,16 +2290,21 @@ pub fn call<'js>(
         op::BEGIN_TRANSFORM_FEEDBACK => {
             let mode = nu(0);
             let program = ctx.state.program;
-            let ok_program = ctx
-                .programs
-                .get(&program)
-                .is_some_and(|p| !p.tf_varyings.is_empty());
+            let targets = ctx.programs.get(&program).map_or(0, |p| {
+                if p.tf_mode == g::SEPARATE_ATTRIBS {
+                    p.tf_items.len()
+                } else {
+                    p.tf_items.len().min(1)
+                }
+            });
+            let ok_program = targets > 0;
             let tf = ctx.state.transform_feedback;
             match ctx.transform_feedbacks.get_mut(&tf) {
                 Some(t)
                     if !t.active
                         && ok_program
-                        && matches!(mode, g::POINTS | g::LINES | g::TRIANGLES) =>
+                        && matches!(mode, g::POINTS | g::LINES | g::TRIANGLES)
+                        && t.bindings[..targets].iter().all(|b| b.buffer != 0) =>
                 {
                     t.active = true;
                     t.paused = false;
@@ -2267,12 +2350,14 @@ pub fn call<'js>(
                 ctx.set_error(g::INVALID_VALUE);
                 return Ok(null(js));
             };
-            let (size, ty) = if name == "gl_Position" {
-                (1, 0x8B52)
-            } else {
-                p.vs.as_ref()
-                    .and_then(|vs| vs.varyings.iter().find(|v| &v.name == name))
-                    .map_or((1, 0), |v| (v.ty.array.max(1), gl_type_of(v.ty.base)))
+            let (size, ty) = match name.as_str() {
+                "gl_Position" => (1, 0x8B52),
+                "gl_PointSize" => (1, 0x1406),
+                _ => {
+                    p.vs.as_ref()
+                        .and_then(|vs| vs.varyings.iter().find(|v| &v.name == name))
+                        .map_or((1, 0), |v| (v.ty.array.max(1), gl_type_of(v.ty.base)))
+                }
             };
             let a = Array::new(js.clone())?;
             a.set(0, name.clone())?;
@@ -2562,6 +2647,7 @@ fn tex_storage(
         return;
     }
     let id = ctx.bound_texture(target);
+    let mut room = ctx.room();
     let Some(t) = ctx
         .textures
         .get_mut(&id)
@@ -2573,7 +2659,7 @@ fn tex_storage(
     let mut images = Vec::with_capacity(levels as usize);
     let (mut lw, mut lh, mut ld) = (w, h, depth);
     for _ in 0..levels {
-        let Some(mut img) = Image::new(fmt, lw, lh, ld) else {
+        let Some(mut img) = Image::new_within(&mut room, fmt, lw, lh, ld) else {
             ctx.set_error(g::OUT_OF_MEMORY);
             return;
         };
@@ -2612,6 +2698,7 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
         .then(|| target - g::TEXTURE_CUBE_MAP_POSITIVE_X);
     let layer = face.unwrap_or(zo);
     let id = ctx.bound_texture(target);
+    let mut room = ctx.room();
     let Some(t) = ctx.textures.get_mut(&id) else {
         ctx.set_error(g::INVALID_OPERATION);
         return;
@@ -2639,7 +2726,7 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
             (Some(_), Some(img)) if img.w == w as u32 && img.h == h as u32 && img.format == fmt => {
                 (**img).clone()
             }
-            _ => match Image::new(fmt, w as u32, h as u32, depth) {
+            _ => match Image::new_within(&mut room, fmt, w as u32, h as u32, depth) {
                 Some(img) => img,
                 None => {
                     ctx.set_error(g::OUT_OF_MEMORY);
@@ -2922,8 +3009,6 @@ fn load_uniform_blocks(ctx: &mut GlContext, program_id: u32) -> bool {
                 };
                 let bits = [raw[0], raw[1], raw[2], raw[3]];
                 let v = match leaf.scalar {
-                    Base::Int => i32::from_le_bytes(bits) as f32,
-                    Base::UInt => u32::from_le_bytes(bits) as f32,
                     Base::Bool => f32::from(u8::from(u32::from_le_bytes(bits) != 0)),
                     _ => f32::from_le_bytes(bits),
                 };
@@ -2947,8 +3032,7 @@ fn collect_samplers(ctx: &GlContext, program: &Program) -> Vec<Option<SamplerSpe
             let unit = program
                 .uniform_values
                 .get((u.offset + i) as usize)
-                .copied()
-                .unwrap_or(0.0) as usize;
+                .map_or(0, |v| v.to_bits() as usize);
             if unit >= TEXTURE_UNITS {
                 continue;
             }
@@ -2982,19 +3066,16 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
         .transform_feedbacks
         .get(&tf_id)
         .is_some_and(|t| t.active && !t.paused);
-    let tf_spec = tf_active.then(|| {
-        let p = &ctx.programs[&program_id];
-        let vs = p.vs.as_ref().expect("linked");
-        TfSpec {
-            items: p
-                .tf_varyings
-                .iter()
-                .map(|name| match vs.varyings.iter().find(|v| &v.name == name) {
-                    Some(v) => (Some(v.off), v.ty.slots() as u32),
-                    None => (None, 4),
-                })
-                .collect(),
-        }
+    if ctx.programs[&program_id].lanes().is_err() {
+        ctx.set_error(g::INVALID_OPERATION);
+        return;
+    }
+    if tf_active && !feedback_fits(ctx, program_id, &call) {
+        ctx.set_error(g::INVALID_OPERATION);
+        return;
+    }
+    let tf_spec = tf_active.then(|| TfSpec {
+        items: ctx.programs[&program_id].tf_items.clone(),
     });
     let Some(mut dt) = take_draw_targets(ctx) else {
         return;
@@ -3032,6 +3113,10 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
     drop(samplers);
     drop(specs);
     put_draw_targets(ctx, dt);
+    if result.out_of_memory {
+        ctx.set_error(g::OUT_OF_MEMORY);
+        return;
+    }
     for (target, id) in ctx.active_queries.clone() {
         if let Some(q) = ctx.queries.get_mut(&id) {
             match target {
@@ -3045,72 +3130,87 @@ fn draw(ctx: &mut GlContext, call: DrawCall) {
     }
 }
 
-fn write_transform_feedback(ctx: &mut GlContext, program_id: u32, result: &raster::DrawResult) {
-    let Some(p) = ctx.programs.get(&program_id) else {
-        return;
-    };
-    let vs = p.vs.clone().expect("linked");
-    let items: Vec<u32> = p
-        .tf_varyings
+/// Bytes a vertex takes in each transform feedback buffer.
+fn feedback_strides(p: &Program) -> Vec<usize> {
+    let sizes = p.tf_items.iter().map(|i| 4 * i.slots() as usize);
+    if p.tf_mode == g::SEPARATE_ATTRIBS {
+        sizes.collect()
+    } else {
+        vec![sizes.sum()]
+    }
+}
+
+/// Whether `call` may run while transform feedback captures: a
+/// non-indexed draw of the announced primitives whose results fit into the
+/// bound buffers.
+fn feedback_fits(ctx: &GlContext, program_id: u32, call: &DrawCall) -> bool {
+    let tf = &ctx.transform_feedbacks[&ctx.state.transform_feedback];
+    if call.elements.is_some() || call.mode != tf.primitive_mode {
+        return false;
+    }
+    let count = call.count.max(0) as u64;
+    let vertices = u64::from(call.instances)
+        * match call.mode {
+            g::TRIANGLES => count / 3 * 3,
+            g::LINES => count / 2 * 2,
+            _ => count,
+        };
+    feedback_strides(&ctx.programs[&program_id])
         .iter()
-        .map(|name| {
-            vs.varyings
-                .iter()
-                .find(|v| &v.name == name)
-                .map_or(4, |v| v.ty.slots() as u32)
+        .enumerate()
+        .all(|(i, stride)| {
+            let binding = &tf.bindings[i];
+            let end = ctx
+                .buffers
+                .get(&binding.buffer)
+                .map_or(0, |b| b.data.len() as u64);
+            let mut room = end.saturating_sub(binding.offset);
+            if binding.size > 0 {
+                room = room.min(binding.size);
+            }
+            tf.written[i] + vertices * *stride as u64 <= room
         })
-        .collect();
-    let separate = p.tf_mode == g::SEPARATE_ATTRIBS;
-    let per_vertex: usize = items.iter().map(|n| *n as usize).sum();
+}
+
+fn write_transform_feedback(ctx: &mut GlContext, program_id: u32, result: &raster::DrawResult) {
+    let strides = feedback_strides(&ctx.programs[&program_id]);
+    let per_vertex = strides.iter().sum::<usize>() / 4;
     let tf_id = ctx.state.transform_feedback;
     let GlContext {
         transform_feedbacks,
         buffers,
+        active_queries,
+        queries,
         ..
     } = ctx;
     let Some(tf) = transform_feedbacks.get_mut(&tf_id) else {
         return;
     };
-    let vertices = result.captured.len() / per_vertex.max(1);
-    let mut primitives = 0u64;
-    for v in 0..vertices {
-        let row = &result.captured[v * per_vertex..(v + 1) * per_vertex];
-        let mut at = 0usize;
-        for (k, n) in items.iter().enumerate() {
-            let values = &row[at..at + *n as usize];
-            at += *n as usize;
-            let bi = if separate { k } else { 0 };
-            let binding = tf.bindings[bi];
-            let Some(buffer) = buffers.get_mut(&binding.buffer) else {
-                continue;
-            };
-            for value in values {
-                let pos = binding.offset as usize + tf.written[bi] as usize;
-                let limit = if binding.size > 0 {
-                    binding.offset as usize + binding.size as usize
-                } else {
-                    buffer.data.len()
-                };
-                if pos + 4 <= limit.min(buffer.data.len()) {
-                    buffer.data[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
-                    tf.written[bi] += 4;
-                }
+    let mut from = 0;
+    for (i, stride) in strides.iter().enumerate() {
+        let binding = &tf.bindings[i];
+        let Some(buffer) = buffers.get_mut(&binding.buffer) else {
+            continue;
+        };
+        let at = binding.offset as usize + tf.written[i] as usize;
+        let rows = result.captured.chunks_exact(per_vertex);
+        for (out, row) in buffer.data[at..].chunks_exact_mut(*stride).zip(rows) {
+            for (out, v) in out.chunks_exact_mut(4).zip(&row[from..]) {
+                out.copy_from_slice(&v.to_le_bytes());
             }
         }
-        primitives += 1;
+        tf.written[i] += (result.captured.len() / per_vertex * stride) as u64;
+        from += stride / 4;
     }
-    let per_prim = match tf.primitive_mode {
+    let per_primitive = match tf.primitive_mode {
         g::TRIANGLES => 3,
         g::LINES => 2,
         _ => 1,
     };
-    if let Some(id) = ctx
-        .active_queries
-        .get(&g::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN)
-        .copied()
-        && let Some(q) = ctx.queries.get_mut(&id)
+    if let Some(id) = active_queries.get(&g::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN)
+        && let Some(q) = queries.get_mut(id)
     {
-        q.result += primitives / per_prim;
+        q.result += (result.captured.len() / per_vertex / per_primitive) as u64;
     }
 }
 
@@ -3231,7 +3331,10 @@ fn clear_buffer(ctx: &mut GlContext, buffer: u32, drawbuffer: i32, kind: u32, v:
                 ctx.set_error(g::INVALID_VALUE);
             } else {
                 let mut colors = vec![None; dt.colors.len().max(i + 1)];
-                colors[i] = Some(v.map(|x| x as f32));
+                colors[i] = Some(match kind {
+                    1 | 2 => v.map(int_slot),
+                    _ => v.map(|x| x as f32),
+                });
                 fill_targets(ctx, &mut dt, &colors, None, None);
             }
         }

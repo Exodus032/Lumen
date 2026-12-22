@@ -1,8 +1,7 @@
 //# chunk canvas
 'use strict';
 {
-const [I, N] = globalThis.__lumenChunk;
-delete globalThis.__lumenChunk;
+const { I, N } = this;
 I.loadChunk('dom');
 const G = globalThis;
 const { ID, KEY, domErr, defineProps, getters, nid } = I;
@@ -604,9 +603,14 @@ function sourceInfo(img) {
   }
   // Tag names avoid touching the media chunk's globals just to test a source.
   if (img.tagName === 'IMG') return { kind: 0, id: img[ID], w: img.naturalWidth || 0, h: img.naturalHeight || 0, node: img };
-  if (img.tagName === 'VIDEO') return { kind: 0, id: img[ID], w: img.videoWidth || 0, h: img.videoHeight || 0, node: img };
+  if (img.tagName === 'VIDEO') {
+    // The frame's bitmap may be smaller than the video's natural size.
+    const f = C.elementInfo(img[ID]), w = f ? img.videoWidth || 0 : 0, h = f ? img.videoHeight || 0 : 0;
+    return { kind: 0, id: img[ID], w, h, node: img, scaleX: f && w ? f[0] / w : 1, scaleY: f && h ? f[1] / h : 1 };
+  }
   return null;
 }
+const securityError = (method, iface, why) => domErr('SecurityError', "Failed to execute '" + method + "' on '" + iface + "': " + why);
 
 // --- style / op encoding -----------------------------------------------------
 const COMPS = ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in',
@@ -892,14 +896,17 @@ class OffscreenCanvas {
     const copy = s.handle ? C.copy(s.handle) : 0;
     if (!copy) throw domErr('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The image could not be created.");
     resetOffscreen(this, s.w, s.h);
+    // The canvas itself stays tainted, as in Chrome.
+    if (!C.clean(copy)) C.taint(s.handle);
     return makeBitmap(copy, s.w, s.h);
   }
   convertToBlob(opts) {
     const s = this[KEY];
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       if (s.neutralized) { resolve(new Blob([], { type: 'image/png' })); return; }
       flushAll();
       const bytes = s.handle ? C.png(s.handle) : null;
+      if (bytes === false) { reject(securityError('convertToBlob', 'OffscreenCanvas', 'A tainted OffscreenCanvas may not be exported.')); return; }
       resolve(new Blob(bytes ? [bytes] : [], { type: 'image/png' }));
     });
   }
@@ -971,24 +978,20 @@ function makeImageBitmapFrom(source, options) {
       deliver(C.copy(s.handle));
     } else if (source instanceof ImageData) {
       const s = source[KEY];
-      deliver(C.bitmapFromPixels(s.width, s.height, new Uint8Array(s.data), false));
+      deliver(C.bitmapFromPixels(s.width, s.height, new Uint8Array(s.data)));
     } else if (typeof Blob !== 'undefined' && source instanceof Blob) {
       source.arrayBuffer().then(buf => deliver(C.decode(buf)), () => reject(domErr('InvalidStateError', 'The source image could not be decoded.')));
     } else if (source && source.tagName === 'IMG') {
-      whenLoaded(source).then(() => {
-        const px = C.elementPixels(source[ID]);
-        if (!px) { reject(domErr('InvalidStateError', 'The source image could not be decoded.')); return; }
-        deliver(C.bitmapFromPixels(px.width, px.height, px.data, true));
-      }, reject);
+      whenLoaded(source).then(() => deliver(C.bitmapFromElement(source[ID])), reject);
     } else if (source && source.tagName === 'VIDEO') {
-      reject(domErr('InvalidStateError', 'The source image could not be decoded.'));
+      deliver(C.bitmapFromElement(source[ID]));
     } else {
       reject(new TypeError("Failed to execute 'createImageBitmap': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData or OffscreenCanvas)'."));
     }
   });
 }
 function whenLoaded(img) {
-  if (C.elementPixels(img[ID])) return Promise.resolve();
+  if (C.elementInfo(img[ID])) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const done = ok => {
       img.removeEventListener('load', onLoad);
@@ -1056,8 +1059,11 @@ defineProps(P, {
     flushAll();
     const info = sourceInfo(image);
     if (!info || !info.id) return null;
+    let clean;
+    if (info.kind === 1) clean = C.clean(info.id);
+    else { const e = C.elementInfo(info.id); clean = !e || !!e[2]; }
     const p = Object.create(CanvasPattern.prototype);
-    Object.defineProperty(p, KEY, { value: { kind: info.kind === 1 ? 'surface' : 'node', id: info.id, repeat: code, m: null }, configurable: true });
+    Object.defineProperty(p, KEY, { value: { kind: info.kind === 1 ? 'surface' : 'node', id: info.id, repeat: code, m: null, clean }, configurable: true });
     return p;
   },
   clearRect(x, y, w, h) { opClearRect(this[KEY], num(x), num(y), num(w), num(h)); },
@@ -1101,11 +1107,12 @@ defineProps(P, {
   getImageData(x, y, w, h) {
     const k = this[KEY];
     const sx = toLong(x), sy = toLong(y), sw = toLong(w), sh = toLong(h);
+    flushAll();
+    const img = k.handle ? C.imageData(k.handle) : null;
+    if (img === false) throw securityError('getImageData', k.canvas instanceof OffscreenCanvas ? 'OffscreenCanvasRenderingContext2D' : 'CanvasRenderingContext2D', 'The canvas has been tainted by cross-origin data.');
     if (!sw || !sh) throw domErr('IndexSizeError', "Failed to execute 'getImageData': The source width is 0.");
     if (sw < 0 || sh < 0) throw domErr('IndexSizeError', "Failed to execute 'getImageData': The source width is negative.");
     const out = new Uint8ClampedArray(sw * sh * 4);
-    flushAll();
-    const img = k.handle ? C.imageData(k.handle) : null;
     if (img) {
       const data = new Uint8Array(img.data);
       const cw = img.width, ch = img.height;
@@ -1209,6 +1216,8 @@ function recordDrawImage(k, args) {
   const info = sourceInfo(args[0]);
   if (!info) throw new TypeError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData or OffscreenCanvas)'.");
   if (!(info.w > 0) || !(info.h > 0)) return;
+  // (Arguments that are not finite draw nothing.)
+  for (let i = 1; i < args.length; i++) if (!isFinite(+args[i])) return;
   let sx = 0, sy = 0, sw = info.w, sh = info.h, dx, dy, dw, dh;
   if (args.length === 3) { dx = num(args[1]); dy = num(args[2]); dw = sw; dh = sh; }
   else if (args.length === 5) { dx = num(args[1]); dy = num(args[2]); dw = num(args[3]); dh = num(args[4]); }
@@ -1223,6 +1232,7 @@ function recordDrawImage(k, args) {
   if (!dw || !dh) return;
   flushAll();
   if (!k.handle || !info.id) return;
+  if (info.scaleX !== undefined) { sx *= info.scaleX; sw *= info.scaleX; sy *= info.scaleY; sh *= info.scaleY; }
   const w = k.w;
   w.u8(9); writeM(w, k);
   w.u8(info.kind); w.u32(info.id);
@@ -1236,13 +1246,13 @@ getters(P, {
   canvas() { return this[KEY].canvas; },
   fillStyle: [function () { const k = this[KEY]; return k.fillO || k.fill; }, function (v) {
     const k = this[KEY];
-    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { k.fillO = v; return; }
+    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { k.fillO = v; if (v[KEY].clean === false) C.taint(k.handle); return; }
     const c = parseColor(v);
     if (c) { k.fillO = null; k.fillC = c; k.fill = cssColor(c); }
   }],
   strokeStyle: [function () { const k = this[KEY]; return k.strokeO || k.stroke; }, function (v) {
     const k = this[KEY];
-    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { k.strokeO = v; return; }
+    if (v instanceof CanvasGradient || v instanceof CanvasPattern) { k.strokeO = v; if (v[KEY].clean === false) C.taint(k.handle); return; }
     const c = parseColor(v);
     if (c) { k.strokeO = null; k.strokeC = c; k.stroke = cssColor(c); }
   }],
@@ -1350,33 +1360,48 @@ I.canvasTransferControl = function (el) {
   });
   return o;
 };
-// Structured-clone wire for a transferred `OffscreenCanvas`: the state (and
-// the native handle) crosses realms; `I.ocTransfer` neuters the sender and
+// Structured-clone wire for a transferred `OffscreenCanvas`: the state
+// crosses realms, the surface under `ticket` (`messaging.js`); `I.ocTransfer` neuters the sender and
 // `I.ocFromTransfer` binds the receiver (the canvas store is process-wide).
 const ocState = v => v instanceof OffscreenCanvas ? v[KEY] : null;
 I.ocState = ocState;
-I.ocTransfer = function (v) {
+I.ocTransfer = function (v, ticket) {
   const s = ocState(v);
-  if (!s || s.neutralized) return null;
-  const info = { handle: s.handle || 0, w: s.w, h: s.h, alpha: !!s.alpha, owned: !!s.owned };
-  if (s.owned && s.handle) C.disown(s.handle);
+  if (s.handle && !C.send(s.handle, ticket)) throw new TypeError('Illegal invocation');
   s.owned = false;
   s.neutralized = true;
   s.ctx = null;
   s.handle = 0;
   s.element = null;
-  return info;
 };
-I.ocFromTransfer = function (handle, w, h, alpha, owned) {
+I.ocFromTransfer = function (ticket, w, h, alpha) {
   const o = Object.create(OffscreenCanvas.prototype);
-  const s = { w, h, handle: handle || 0, alpha: !!alpha, ctx: null, owned: !!owned && !!handle, element: null, neutralized: false };
-  if (s.owned) C.adopt(handle);
+  const got = C.receive(ticket);
+  const s = { w, h, handle: got ? got[0] : 0, alpha: !!alpha, ctx: null, owned: !!got && !!got[1], element: null, neutralized: false };
   Object.defineProperty(o, KEY, { value: s, configurable: true });
   return o;
 };
-I.canvasToDataURL = function (el, type, quality) {
-  const t = type === undefined || type === null || type === '' ? 'image/png' : String(type).toLowerCase();
-  if (t !== 'image/png') return 'data:,';
+// The same for bitmaps, moved or copied.
+// The `messaging` chunk moves and copies only those that are origin-clean.
+I.ImageData = ImageData;
+I.ImageBitmap = ImageBitmap;
+I.bitmapClean = b => C.clean(b[KEY].handle);
+I.bitmapTransfer = (b, ticket) => {
+  const s = b[KEY];
+  C.send(s.handle, ticket);
+  s.closed = true;
+  s.width = s.height = 0;
+};
+I.bitmapCopy = (b, ticket) => { C.send(C.copy(b[KEY].handle) || 0, ticket); };
+I.bitmapFrom = (ticket, width, height) => {
+  const got = C.receive(ticket);
+  if (!got) throw new Error('invalid clone data');
+  return makeBitmap(got[0], width, height);
+};
+const isPng = type => type === undefined || type === null || type === '' || String(type).toLowerCase() === 'image/png';
+// The canvas element's PNG bytes, `null` when it has no bitmap (or another
+// `type` is asked for: PNG is the only encoder).
+function elementPng(el, method, type) {
   const k = STATES.get(el);
   let handle, temp = false;
   if (k) { flushAll(); handle = ensureElement(k); }
@@ -1391,22 +1416,20 @@ I.canvasToDataURL = function (el, type, quality) {
     handle = C.create(w >>> 0, h >>> 0, true) || 0;
     temp = true;
   }
-  const bytes = handle ? C.png(handle) : null;
+  const bytes = !handle ? null : isPng(type) ? C.png(handle) : C.clean(handle) && null;
   if (temp && handle) C.release(handle);
-  if (!bytes) return 'data:,';
-  return 'data:image/png;base64,' + N.btoa(latin1(new Uint8Array(bytes)));
+  if (bytes === false) throw securityError(method, 'HTMLCanvasElement', 'Tainted canvases may not be exported.');
+  return bytes;
+}
+I.canvasToDataURL = function (el, type, quality) {
+  const bytes = elementPng(el, 'toDataURL', type);
+  return bytes ? 'data:image/png;base64,' + N.btoa(latin1(new Uint8Array(bytes))) : 'data:,';
 };
 I.canvasToBlob = function (el, callback, type, quality) {
   if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
-  setTimeout(() => {
-    const url = I.canvasToDataURL(el, type, quality);
-    if (url === 'data:,') { callback(null); return; }
-    const base64 = url.slice(url.indexOf(',') + 1);
-    const binary = N.atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    callback(new Blob([bytes], { type: 'image/png' }));
-  }, 0);
+  const bytes = elementPng(el, 'toBlob', type);
+  const blob = bytes ? new Blob([bytes], { type: 'image/png' }) : null;
+  setTimeout(() => callback(blob), 0);
 };
 function latin1(u8) {
   let s = '';
@@ -1434,6 +1457,7 @@ function createImageBitmap(source, options) { return makeImageBitmapFrom(source,
 
 I.canvasHas2D = el => STATES.has(el);
 I.canvasSourceInfo = sourceInfo;
+I.canvasFlush = flushAll;
 
 I.loadChunk('util');
 I.fixLengths(CanvasRenderingContext2D.prototype, 'createImageData:1 drawImage:3 isPointInPath:2 isPointInStroke:2 fillText:3 strokeText:3 roundRect:4 arc:5 ellipse:7 putImageData:3');

@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 
 use lumen_common::Result;
 use lumen_common::display::{
-    DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer,
+    DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer, Repaint,
 };
 use lumen_common::dom::NodeId;
 use lumen_common::image::{DecodedImage, ImageDecoder};
@@ -81,10 +81,16 @@ impl DisplayListBuilder for Painter {
 
     /// Re-paints only the subtrees the incremental relayout replaced, using
     /// what this thread remembers of the last list it built or patched (see
-    /// `builder/patch.rs`); declines (`false`) whenever the result could
-    /// differ from [`DisplayListBuilder::build`].
-    fn patch(&self, tree: &LayoutTree, list: &mut DisplayList, roots: &[NodeId]) -> bool {
-        builder::patch(tree, list, roots)
+    /// `builder/patch.rs`); declines whenever the result could differ from
+    /// [`DisplayListBuilder::build`].
+    fn patch(
+        &self,
+        tree: &LayoutTree,
+        list: &DisplayList,
+        roots: &[NodeId],
+        repainted: &[Repaint],
+    ) -> Option<DisplayList> {
+        builder::patch(tree, list, roots, repainted)
     }
 }
 

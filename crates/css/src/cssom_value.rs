@@ -599,12 +599,28 @@ fn fn_name(name: &str) -> &str {
 /// Function-specific normal forms of canonical arguments.
 fn fn_post(name: &str, prop: &str, inner: String) -> String {
     match name {
-        "linear-gradient" | "repeating-linear-gradient" => {
-            let args = split_top(&inner, ',');
-            if args.len() > 2 && matches!(args[0], "to bottom" | "180deg") {
-                return args[1..].join(", ");
+        "linear-gradient"
+        | "repeating-linear-gradient"
+        | "radial-gradient"
+        | "repeating-radial-gradient"
+        | "conic-gradient"
+        | "repeating-conic-gradient" => gradient_args(&inner),
+        "color-mix" => color_mix_args(&inner),
+        // Scale factors are numbers; these filters end at 1.
+        "scale" | "scalex" | "scaley" | "scalez" | "scale3d" => {
+            let factor = |a: &str| match a.strip_suffix('%').map(str::parse::<f64>) {
+                Some(Ok(v)) => num(v / 100.0),
+                _ => a.to_owned(),
+            };
+            per_layer(&inner, factor)
+        }
+        "grayscale" | "invert" | "opacity" | "sepia" => {
+            let (n, unit) = inner.strip_suffix('%').map_or((&*inner, ""), |n| (n, "%"));
+            let top = if unit.is_empty() { 1.0 } else { 100.0 };
+            match n.parse::<f64>() {
+                Ok(v) if v > top => format!("{top}{unit}"),
+                _ => inner,
             }
-            inner
         }
         "image-set" | "-webkit-image-set" => split_top(&inner, ',')
             .iter()
@@ -636,7 +652,11 @@ fn fn_post(name: &str, prop: &str, inner: String) -> String {
         "circle" | "ellipse" => match inner.split_once(" at ") {
             Some((shape, at)) => {
                 let pos = position(at).map_or_else(|| at.to_owned(), |(x, y)| format!("{x} {y}"));
-                format!("{shape} at {pos}")
+                if name == "circle" && shape == "closest-side" {
+                    format!("at {pos}")
+                } else {
+                    format!("{shape} at {pos}")
+                }
             }
             None if inner.starts_with("at ") => {
                 let at = &inner[3..];
@@ -647,6 +667,140 @@ fn fn_post(name: &str, prop: &str, inner: String) -> String {
         },
         _ => inner,
     }
+}
+
+/// Canonical gradient arguments: defaults dropped, positions and sides
+/// horizontal first, a stop with two positions written as two stops.
+fn gradient_args(inner: &str) -> String {
+    let args = split_top(inner, ',');
+    let mut out: Vec<String> = Vec::with_capacity(args.len() + 1);
+    let mut stops = args.as_slice();
+    if let Some((first, rest)) = args.split_first() {
+        let word = first.split(' ').next().unwrap_or("");
+        let config = is_numeric(word)
+            || word.starts_with("closest-")
+            || word.starts_with("farthest-")
+            || matches!(word, "to" | "from" | "at" | "in" | "circle" | "ellipse");
+        if config && !rest.is_empty() {
+            stops = rest;
+            let config = gradient_config(first);
+            if !config.is_empty() {
+                out.push(config);
+            }
+        }
+    }
+    for stop in stops {
+        match split_top(stop, ' ')[..] {
+            [color, a, b] if is_numeric(a) && is_numeric(b) => {
+                out.push(format!("{color} {a}"));
+                out.push(format!("{color} {b}"));
+            }
+            _ => out.push((*stop).to_owned()),
+        }
+    }
+    out.join(", ")
+}
+
+/// The part of a gradient before its stops, without its default values.
+fn gradient_config(s: &str) -> String {
+    let words = split_top(s, ' ');
+    let end = |from: usize, stop: &[&str]| {
+        (from..words.len())
+            .find(|&i| stop.contains(&words[i]))
+            .unwrap_or(words.len())
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            "to" => {
+                let e = end(i + 1, &["in"]);
+                let mut sides = words[i + 1..e].to_vec();
+                sides.sort_by_key(|w| V_KEYWORDS.contains(w));
+                if sides != ["bottom"] {
+                    out.push(format!("to {}", sides.join(" ")));
+                }
+                i = e;
+            }
+            "at" => {
+                let e = end(i + 1, &["in"]);
+                // Zero is a length here, also inside a conic gradient.
+                let at: Vec<&str> = words[i + 1..e]
+                    .iter()
+                    .map(|w| if *w == "0deg" { "0px" } else { w })
+                    .collect();
+                let at = at.join(" ");
+                let (x, y) = position(&at).unwrap_or((at, String::new()));
+                let centered = |v: &str| matches!(v, "center" | "50%");
+                if !(centered(&x) && centered(&y)) {
+                    out.push(format!("at {x} {y}").trim_end().to_owned());
+                }
+                i = e;
+            }
+            "from" => {
+                let angle = words.get(i + 1).copied().unwrap_or("");
+                if angle != "0deg" {
+                    out.push(format!("from {angle}"));
+                }
+                i += 2;
+            }
+            "in" => {
+                out.push(words[i..].join(" "));
+                break;
+            }
+            "ellipse" | "farthest-corner" | "180deg" => i += 1,
+            "circle" => {
+                out.insert(0, "circle".into());
+                i += 1;
+            }
+            w => {
+                out.push(w.to_owned());
+                i += 1;
+            }
+        }
+    }
+    out.join(" ")
+}
+
+/// Canonical `color-mix()` arguments: the default space (oklab) left out,
+/// even shares too, a single share completed to 100%.
+fn color_mix_args(inner: &str) -> String {
+    let args = split_top(inner, ',');
+    let [space, a, b] = args[..] else {
+        return inner.to_owned();
+    };
+    // The color and its percentage, on either side of it.
+    let share = |s: &str| -> Option<(String, Option<f64>)> {
+        let parts = split_top(s, ' ');
+        let pct = |p: &str| p.strip_suffix('%')?.parse::<f64>().ok();
+        match parts[..] {
+            [c] => Some((c.to_owned(), None)),
+            [c, p] | [p, c] if pct(p).is_some() => Some((c.to_owned(), pct(p))),
+            _ => None,
+        }
+    };
+    let mut out: Vec<String> = Vec::with_capacity(3);
+    if space != "in oklab" {
+        out.push(space.to_owned());
+    }
+    match (share(a), share(b)) {
+        (Some((ca, pa)), Some((cb, pb))) => {
+            let (pa, pb) = match (pa, pb) {
+                (None, None) => (50.0, 50.0),
+                (Some(p), None) => (p, 100.0 - p),
+                (None, Some(p)) => (100.0 - p, p),
+                (Some(p), Some(q)) => (p, q),
+            };
+            if pa == 50.0 && pb == 50.0 {
+                out.extend([ca, cb]);
+            } else {
+                out.push(format!("{ca} {}%", num(pa)));
+                out.push(format!("{cb} {}%", num(pb)));
+            }
+        }
+        _ => out.extend([a.to_owned(), b.to_owned()]),
+    }
+    out.join(", ")
 }
 
 /// A leading quoted string of `s` and what follows it.
@@ -713,7 +867,7 @@ fn alpha_text(a: f64) -> String {
     }
 }
 
-fn rgb_text(r: f64, g: f64, b: f64, a: f64) -> String {
+pub(crate) fn rgb_text(r: f64, g: f64, b: f64, a: f64) -> String {
     let c = |v: f64| v.clamp(0.0, 255.0).round() as u8;
     if a >= 1.0 {
         format!("rgb({}, {}, {})", c(r), c(g), c(b))
@@ -943,6 +1097,9 @@ fn parse_value<'i>(p: &mut Parser<'i>) -> PResult<Node> {
         Token::Ident(s) => match &*s.to_ascii_lowercase() {
             "pi" => Node::V(std::f64::consts::PI, String::new()),
             "e" => Node::V(std::f64::consts::E, String::new()),
+            "infinity" => Node::V(f64::INFINITY, String::new()),
+            "-infinity" => Node::V(f64::NEG_INFINITY, String::new()),
+            "nan" => Node::V(f64::NAN, String::new()),
             other => Node::Raw(other.to_owned()),
         },
         Token::Function(name) => {
@@ -1262,6 +1419,7 @@ fn is_negative(n: &Node) -> bool {
 
 fn ser(n: &Node) -> String {
     match n {
+        Node::V(v, u) if !v.is_finite() && !u.is_empty() => format!("{} * 1{u}", num(*v)),
         Node::V(v, u) => format!("{}{u}", num(*v)),
         Node::Sum(terms) => {
             let mut sorted: Vec<&Node> = terms.iter().collect();
@@ -1333,19 +1491,23 @@ pub(crate) fn position(s: &str) -> Option<(String, String)> {
         } else {
             (c[0].into(), "center".into())
         }),
-        2 => Some(if is_v(c[0]) || is_h(c[1]) {
-            (c[1].into(), c[0].into())
-        } else {
-            (c[0].into(), c[1].into())
-        }),
+        // Only keywords may come vertical first (`top 10px` is invalid).
+        2 if is_v(c[0]) || is_h(c[1]) => {
+            (is_kw(c[0]) && is_kw(c[1])).then(|| (c[1].into(), c[0].into()))
+        }
+        2 => Some((c[0].into(), c[1].into())),
         3 => {
             let (a, b) = if is_kw(c[1]) {
                 (c[0].to_owned(), format!("{} {}", c[1], c[2]))
             } else {
                 (format!("{} {}", c[0], c[1]), c[2].to_owned())
             };
-            let first = a.split(' ').next().unwrap_or("");
-            Some(if is_v(first) { (b, a) } else { (a, b) })
+            let first = |s: &str, is: &dyn Fn(&str) -> bool| s.split(' ').next().is_some_and(is);
+            Some(if first(&a, &is_v) || first(&b, &is_h) {
+                (b, a)
+            } else {
+                (a, b)
+            })
         }
         4 => {
             let (a, b) = (format!("{} {}", c[0], c[1]), format!("{} {}", c[2], c[3]));
@@ -1497,7 +1659,7 @@ fn post(prop: &str, s: String) -> String {
             | "list-item flow"
             | "flow list-item"
             | "block flow list-item" => "list-item".into(),
-            _ => s,
+            _ => display_words(&s),
         },
         "opacity"
         | "fill-opacity"
@@ -1530,6 +1692,84 @@ fn post(prop: &str, s: String) -> String {
         }
         "background-size" | "mask-size" | "-webkit-mask-size" => per_layer(&s, size_layer),
         "background-repeat" | "mask-repeat" | "-webkit-mask-repeat" => per_layer(&s, repeat_layer),
+        "align-content" | "align-items" | "align-self" | "justify-items" | "justify-self"
+            if s == "first baseline" =>
+        {
+            "baseline".into()
+        }
+        // Percentages are numbers; a z rotation is a plain angle.
+        "scale" => s
+            .split(' ')
+            .map(|c| match c.strip_suffix('%').map(str::parse::<f64>) {
+                Some(Ok(v)) => num(v / 100.0),
+                _ => c.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        "rotate" => {
+            let c: Vec<&str> = s.split(' ').collect();
+            match c.as_slice() {
+                ["z", a] | [a, "z"] => (*a).to_owned(),
+                [a, axis @ ("x" | "y")] => format!("{axis} {a}"),
+                [x, y, z, a] | [a, x, y, z]
+                    if a.ends_with(|c: char| c.is_ascii_alphabetic())
+                        && [x, y, z].iter().all(|v| v.trim_end_matches("deg").parse::<f64>().is_ok()) =>
+                {
+                    // A bare 0 among the axis numbers was read as an angle.
+                    let n = |v: &str| v.trim_end_matches("deg").to_owned();
+                    match (n(x).as_str(), n(y).as_str(), n(z).as_str()) {
+                        ("0", "0", "1") => (*a).to_owned(),
+                        ("1", "0", "0") => format!("x {a}"),
+                        ("0", "1", "0") => format!("y {a}"),
+                        (x, y, z) => format!("{x} {y} {z} {a}"),
+                    }
+                }
+                _ => s,
+            }
+        }
+        "text-decoration-line" => {
+            let order = ["underline", "overline", "line-through", "blink"];
+            let found: Vec<&str> = order
+                .into_iter()
+                .filter(|o| s.split(' ').any(|w| w == *o))
+                .collect();
+            if found.is_empty() { s } else { found.join(" ") }
+        }
+        "text-box-edge" if s == "text text" => "text".into(),
+        "text-box" if s != "normal" => {
+            let (mut trim, mut edge) = ("trim-both", Vec::new());
+            for w in s.split(' ') {
+                if w == "none" || w.starts_with("trim-") {
+                    trim = w;
+                } else if w != "auto" {
+                    edge.push(w);
+                }
+            }
+            if edge == ["text", "text"] {
+                edge.pop();
+            }
+            let edge = edge.join(" ");
+            match (trim, edge.is_empty()) {
+                ("none", true) => "normal".into(),
+                (trim, true) => trim.into(),
+                ("trim-both", false) => edge,
+                (trim, false) => format!("{trim} {edge}"),
+            }
+        }
+        _ if prop.starts_with("border-") && prop.ends_with("-radius") => {
+            match split_top(&s, ' ')[..] {
+                [a, b] if a == b => a.to_owned(),
+                _ => s,
+            }
+        }
+        "contain" => {
+            let order = ["size", "inline-size", "layout", "style", "paint"];
+            let found: Vec<&str> = order
+                .into_iter()
+                .filter(|o| s.split(' ').any(|w| w == *o))
+                .collect();
+            if found.is_empty() { s } else { found.join(" ") }
+        }
         "box-shadow" | "text-shadow" => shadow(&s),
         "font-family" => split_top(&s, ',')
             .into_iter()
@@ -1618,6 +1858,37 @@ fn post(prop: &str, s: String) -> String {
         }),
         "stroke-dasharray" if !s.contains(',') => s.split(' ').collect::<Vec<_>>().join(", "),
         _ => s,
+    }
+}
+
+/// Multi-keyword `display` values in canonical order, defaults dropped.
+fn display_words(s: &str) -> String {
+    let has = |w: &str| s.split(' ').any(|x| x == w);
+    let inside = ["flow-root", "flex", "grid", "table", "ruby", "math"]
+        .into_iter()
+        .find(|w| has(w));
+    if !s.contains(' ') {
+        return s.to_owned();
+    }
+    if has("list-item") {
+        let mut out = String::new();
+        if has("inline") {
+            out.push_str("inline ");
+        }
+        if has("flow-root") {
+            out.push_str("flow-root ");
+        }
+        out.push_str("list-item");
+        return out;
+    }
+    match (inside, has("inline")) {
+        (None, true) => "inline".into(),
+        (None, false) => "block".into(),
+        (Some("flow-root"), true) => "inline-block".into(),
+        (Some(i @ ("ruby" | "math")), true) => i.to_owned(),
+        (Some(i @ ("ruby" | "math")), false) => format!("block {i}"),
+        (Some(i), true) => format!("inline-{i}"),
+        (Some(i), false) => i.to_owned(),
     }
 }
 

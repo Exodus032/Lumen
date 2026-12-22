@@ -22,17 +22,21 @@
 //! * **Re-entrancy.** A wasm→JS import call runs the JS function with the
 //!   current `Caller` recorded in [`Host`]; an exported wasm function called
 //!   from that JS goes back through the same store (`wasm_abi::caller_mut`).
-//!   All raw-pointer use stays in that module.
+//!   All raw-pointer use stays in that module. No other JS runs while a
+//!   native uses the store: values are converted before and after
+//!   ([`with_store`] refuses to be entered twice).
 //! * Imports and exports convert `i32`/`f32`/`f64` as Numbers, `i64` as
 //!   BigInt, `funcref` as JS functions and `externref` as any JS value (an
 //!   index into a realm-local registry stored in a wasmi `ExternRef`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use rquickjs::function::Rest;
+use rquickjs::object::Property;
 use rquickjs::{
     Array, ArrayBuffer, BigInt, Coerced, Ctx, Exception, FromJs, Function, IntoJs, Object, Result,
     Value,
@@ -49,9 +53,13 @@ use crate::wasm_abi;
 
 /// 64 KiB wasm pages.
 const PAGE: usize = 64 << 10;
-/// Linear-memory cap per realm (512 MiB). Larger `initial` sizes are
-/// refused and growth returns `-1`.
+/// Pages of a 32-bit memory.
+const MAX_PAGES: u32 = 65_536;
+/// Cap of linear memories and tables per realm (512 MiB). Larger `initial`
+/// sizes are refused and growth returns `-1`.
 const MAX_MEMORY_BYTES: usize = 512 << 20;
+/// Elements of a table (Chrome's limit), eight bytes each.
+const MAX_TABLE_ELEMENTS: usize = 10_000_000;
 
 /// A JS-facing function handle.
 struct FuncSlot {
@@ -77,6 +85,19 @@ struct MemorySlot {
     aliases: Vec<rquickjs::Persistent<Value<'static>>>,
 }
 
+impl MemorySlot {
+    /// Before JavaScript runs again after the bytes moved or were freed.
+    fn detach_aliases(&mut self, ctx: &Ctx<'_>) {
+        for alias in self.aliases.drain(..) {
+            if let Ok(value) = alias.restore(ctx)
+                && let Some(mut buffer) = ArrayBuffer::from_value(value)
+            {
+                buffer.detach();
+            }
+        }
+    }
+}
+
 struct TableSlot {
     table: Table,
     element: RefType,
@@ -96,6 +117,9 @@ pub(crate) struct WasmRt {
     memories: Vec<MemorySlot>,
     tables: Vec<TableSlot>,
     globals: Vec<GlobalSlot>,
+    /// Slots by handle: wasmi's handles only implement `Debug`, which names
+    /// the kind and the entity.
+    ids: HashMap<String, u32>,
     /// JS values passed to wasm as `externref`, by index (strong: tables and
     /// globals may keep them alive, and there is no per-element hook).
     externs: Rc<RefCell<Vec<Option<rquickjs::Persistent<Value<'static>>>>>>,
@@ -119,8 +143,8 @@ pub(crate) struct Host {
     errors: Rc<RefCell<Vec<Option<rquickjs::Persistent<Value<'static>>>>>>,
     active: Rc<Cell<*mut ()>>,
     state: Rc<RefCell<Option<Weak<RefCell<WasmRt>>>>>,
-    /// Linear-memory accounting (a wasm memory never shrinks, so overcounting
-    /// freed instances is safe).
+    /// Memories and tables (they never shrink, so overcounting freed
+    /// instances is safe).
     mem_bytes: usize,
 }
 
@@ -143,28 +167,36 @@ impl fmt::Display for JsThrown {
 
 impl HostError for JsThrown {}
 
+impl Host {
+    fn allocate(&mut self, bytes: usize) -> bool {
+        let total = self.mem_bytes.saturating_add(bytes);
+        let ok = total <= MAX_MEMORY_BYTES;
+        if ok {
+            self.mem_bytes = total;
+        }
+        ok
+    }
+}
+
 impl ResourceLimiter for Host {
     fn memory_growing(
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> std::result::Result<bool, LimiterError> {
-        let delta = desired.saturating_sub(current);
-        if self.mem_bytes.saturating_add(delta) > MAX_MEMORY_BYTES {
-            return Ok(false);
-        }
-        self.mem_bytes += delta;
-        Ok(true)
+        let refused = maximum.is_some_and(|max| desired > max);
+        Ok(!refused && self.allocate(desired.saturating_sub(current)))
     }
 
     fn table_growing(
         &mut self,
-        _current: usize,
-        _desired: usize,
-        _maximum: Option<usize>,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
     ) -> std::result::Result<bool, LimiterError> {
-        Ok(true)
+        let limit = maximum.map_or(MAX_TABLE_ELEMENTS, |max| max.min(MAX_TABLE_ELEMENTS));
+        Ok(desired <= limit && self.allocate(desired.saturating_sub(current) * 8))
     }
 
     fn instances(&self) -> usize {
@@ -202,26 +234,26 @@ impl<'a, 'c> StoreSel<'a, 'c> {
 
 /// Run `f` with the realm's store, or with the active host `Caller` when
 /// called from a JS import (re-entrancy). The `WasmRt` borrow is released
-/// before `f` runs, so `f` may borrow it and JS may call back in.
-fn with_store<R>(state: &Rc<RefCell<WasmRt>>, f: impl FnOnce(&mut StoreSel<'_, '_>) -> R) -> R {
-    let active = state.borrow().active.get();
+/// before `f` runs, so `f` may borrow it and an import's JS may call back
+/// in; other JS (a setter, `valueOf`) gets an error while `f` runs.
+fn with_store<R>(
+    ctx: &Ctx<'_>,
+    state: &Rc<RefCell<WasmRt>>,
+    f: impl FnOnce(&mut StoreSel<'_, '_>) -> R,
+) -> Result<R> {
+    let active = state.borrow().active.replace(std::ptr::null_mut());
     if !active.is_null() {
         // Set by the host trampoline around the JS call; alive here.
         let caller = wasm_abi::caller_mut(active);
-        let mut sel = StoreSel::Caller(caller);
-        return f(&mut sel);
+        let r = f(&mut StoreSel::Caller(caller));
+        state.borrow().active.set(active);
+        return Ok(r);
     }
-    let mut store = state
-        .borrow_mut()
-        .store
-        .take()
-        .expect("wasm store borrowed recursively outside a host call");
-    let r = {
-        let mut sel = StoreSel::Owned(&mut store);
-        f(&mut sel)
-    };
+    let store = state.borrow_mut().store.take();
+    let mut store = store.ok_or_else(|| type_error(ctx, "WebAssembly is in use"))?;
+    let r = f(&mut StoreSel::Owned(&mut store));
     state.borrow_mut().store = Some(store);
-    r
+    Ok(r)
 }
 
 /// Creates the realm's natives (`N.wasm()`) for a document realm.
@@ -265,6 +297,7 @@ pub(crate) fn install_with_deadline<'js>(
         memories: Vec::new(),
         tables: Vec::new(),
         globals: Vec::new(),
+        ids: HashMap::new(),
         externs,
         callbacks,
         errors,
@@ -274,7 +307,7 @@ pub(crate) fn install_with_deadline<'js>(
     }));
     *weak_slot.borrow_mut() = Some(Rc::downgrade(&state));
 
-    let w = Object::new(ctx.clone())?;
+    let w = crate::natives::private_object(ctx)?;
 
     {
         let state = state.clone();
@@ -369,19 +402,14 @@ pub(crate) fn install_with_deadline<'js>(
                             "shared WebAssembly.Memory is not supported",
                         ));
                     }
-                    if maximum.is_some_and(|max| max < initial) {
-                        return Err(named_error(
-                            &ctx,
-                            "RangeError",
-                            "WebAssembly.Memory: maximum is smaller than initial",
-                        ));
+                    check_limits(&ctx, "Memory", initial, maximum, MAX_PAGES)?;
+                    if let Some(max) = maximum.filter(|&max| max > MAX_PAGES) {
+                        return Err(above_bound(&ctx, "Memory", "maximum", max, MAX_PAGES));
                     }
                     let ty = MemoryType::new(initial, maximum);
-                    let memory = with_store(&state, |sel| -> Result<Memory> {
-                        let mut cx = sel.ctx();
-                        Memory::new(&mut cx, ty).map_err(|_| {
-                            named_error(&ctx, "RangeError", "WebAssembly.Memory: allocation failed")
-                        })
+                    let memory = with_store(&ctx, &state, |sel| Memory::new(sel.ctx(), ty))?;
+                    let memory = memory.map_err(|_| {
+                        named_error(&ctx, "RangeError", "WebAssembly.Memory: allocation failed")
                     })?;
                     Ok(register_memory(&state, memory))
                 },
@@ -431,19 +459,14 @@ pub(crate) fn install_with_deadline<'js>(
                     let element = ref_type(&ctx, &desc)?;
                     let initial: u32 = desc.get("initial")?;
                     let maximum: Option<u32> = desc.get("maximum")?;
-                    if maximum.is_some_and(|max| max < initial) {
-                        return Err(named_error(
-                            &ctx,
-                            "RangeError",
-                            "WebAssembly.Table: maximum is smaller than initial",
-                        ));
-                    }
+                    let bound = MAX_TABLE_ELEMENTS as u32;
+                    check_limits(&ctx, "Table", initial, maximum, bound)?;
                     let ty = TableType::new(element, initial, maximum);
-                    let table = with_store(&state, |sel| -> Result<Table> {
-                        let mut cx = sel.ctx();
-                        Table::new(&mut cx, ty, Ref::null(element)).map_err(|_| {
-                            named_error(&ctx, "RangeError", "WebAssembly.Table: allocation failed")
-                        })
+                    let table = with_store(&ctx, &state, |sel| {
+                        Table::new(sel.ctx(), ty, Ref::null(element))
+                    })?;
+                    let table = table.map_err(|_| {
+                        named_error(&ctx, "RangeError", "WebAssembly.Table: allocation failed")
                     })?;
                     Ok(register_table(&state, table, element))
                 },
@@ -454,9 +477,9 @@ pub(crate) fn install_with_deadline<'js>(
         let state = state.clone();
         w.set(
             "tableLength",
-            Function::new(ctx.clone(), move |_ctx: Ctx<'js>, id: u32| -> Result<f64> {
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> Result<f64> {
                 let table = table_of(&state, id)?;
-                Ok(with_store(&state, |sel| table.size(sel.ctx())) as f64)
+                Ok(with_store(&ctx, &state, |sel| table.size(sel.ctx()))? as f64)
             })?,
         )?;
     }
@@ -468,13 +491,14 @@ pub(crate) fn install_with_deadline<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: u32, index: f64| -> Result<Value<'js>> {
                     let table = table_of(&state, id)?;
-                    with_store(&state, |sel| -> Result<Value<'js>> {
+                    let index = to_index(&ctx, index)?;
+                    with_store(&ctx, &state, |sel| -> Result<Value<'js>> {
                         let mut cx = sel.ctx();
-                        let Some(value) = table.get(&cx, to_index(&ctx, index)?) else {
+                        let Some(value) = table.get(&cx, index) else {
                             return Ok(Value::new_null(ctx.clone()));
                         };
                         ref_to_js(&ctx, &state, &mut cx, value)
-                    })
+                    })?
                 },
             )?,
         )?;
@@ -495,17 +519,19 @@ pub(crate) fn install_with_deadline<'js>(
                         (slot.table, slot.element)
                     };
                     let index = to_index(&ctx, index)?;
-                    with_store(&state, |sel| -> Result<()> {
+                    let value = js_to_ref(&ctx, &state, value, slot.1)?;
+                    let set = with_store(&ctx, &state, |sel| {
                         let mut cx = sel.ctx();
-                        let value = js_to_ref(&ctx, &state, &mut cx, value, slot.1)?;
-                        slot.0.set(&mut cx, index, value).map_err(|e| match e {
-                            TableError::SetOutOfBounds => named_error(
-                                &ctx,
-                                "RangeError",
-                                "WebAssembly.Table.set: index out of bounds",
-                            ),
-                            _ => type_error(&ctx, "WebAssembly.Table.set: invalid element"),
-                        })
+                        let value = value.into_ref(&mut cx);
+                        slot.0.set(&mut cx, index, value)
+                    })?;
+                    set.map_err(|e| match e {
+                        TableError::SetOutOfBounds => named_error(
+                            &ctx,
+                            "RangeError",
+                            "WebAssembly.Table.set: index out of bounds",
+                        ),
+                        _ => type_error(&ctx, "WebAssembly.Table.set: invalid element"),
                     })
                 },
             )?,
@@ -527,15 +553,14 @@ pub(crate) fn install_with_deadline<'js>(
                         (slot.table, slot.element)
                     };
                     let delta = to_index(&ctx, delta)?;
-                    with_store(&state, |sel| -> Result<f64> {
+                    let init = js_to_ref(&ctx, &state, value, slot.1)?;
+                    let grown = with_store(&ctx, &state, |sel| {
                         let mut cx = sel.ctx();
-                        let init = js_to_ref(&ctx, &state, &mut cx, value, slot.1)?;
-                        slot.0
-                            .grow(&mut cx, delta, init)
-                            .map(|old| old as f64)
-                            .map_err(|_| {
-                                named_error(&ctx, "RangeError", "WebAssembly.Table.grow: failed")
-                            })
+                        let init = init.into_ref(&mut cx);
+                        slot.0.grow(&mut cx, delta, init)
+                    })?;
+                    grown.map(|old| old as f64).map_err(|_| {
+                        named_error(&ctx, "RangeError", "WebAssembly.Table.grow: failed")
                     })
                 },
             )?,
@@ -556,14 +581,12 @@ pub(crate) fn install_with_deadline<'js>(
                         Mutability::Const
                     };
                     let val_type = value_type(&ctx, &ty)?;
-                    let value = with_store(&state, |sel| -> Result<Val> {
+                    let value = js_to_val(&ctx, &state, initial, val_type)?;
+                    let global = with_store(&ctx, &state, |sel| {
                         let mut cx = sel.ctx();
-                        js_to_val(&ctx, &state, &mut cx, initial, val_type)
-                    })?;
-                    let global = with_store(&state, |sel| -> Global {
-                        let mut cx = sel.ctx();
+                        let value = value.into_val(&mut cx);
                         Global::new(&mut cx, value, mutability)
-                    });
+                    })?;
                     Ok(register_global(&state, global))
                 },
             )?,
@@ -577,10 +600,10 @@ pub(crate) fn install_with_deadline<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: u32| -> Result<Value<'js>> {
                     let global = global_of(&state, id)?;
-                    with_store(&state, |sel| {
+                    with_store(&ctx, &state, |sel| {
                         let cx = sel.ctx();
                         val_to_js(&ctx, &state, &cx, &global.get(&cx))
-                    })
+                    })?
                 },
             )?,
         )?;
@@ -593,17 +616,17 @@ pub(crate) fn install_with_deadline<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, id: u32, value: Value<'js>| -> Result<()> {
                     let global = global_of(&state, id)?;
-                    with_store(&state, |sel| -> Result<()> {
+                    let ty = with_store(&ctx, &state, |sel| global.ty(sel.ctx()))?;
+                    if ty.mutability() == Mutability::Const {
+                        return Err(type_error(&ctx, "WebAssembly.Global is immutable"));
+                    }
+                    let value = js_to_val(&ctx, &state, value, ty.content())?;
+                    let set = with_store(&ctx, &state, |sel| {
                         let mut cx = sel.ctx();
-                        if global.ty(&cx).mutability() == Mutability::Const {
-                            return Err(type_error(&ctx, "WebAssembly.Global is immutable"));
-                        }
-                        let content = global.ty(&cx).content();
-                        let value = js_to_val(&ctx, &state, &mut cx, value, content)?;
-                        global
-                            .set(&mut cx, value)
-                            .map_err(|_| type_error(&ctx, "WebAssembly.Global.set: type mismatch"))
-                    })
+                        let value = value.into_val(&mut cx);
+                        global.set(&mut cx, value)
+                    })?;
+                    set.map_err(|_| type_error(&ctx, "WebAssembly.Global.set: type mismatch"))
                 },
             )?,
         )?;
@@ -612,17 +635,23 @@ pub(crate) fn install_with_deadline<'js>(
         let state = state.clone();
         w.set(
             "release",
-            Function::new(ctx.clone(), move || {
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
                 // Drop every strong JS reference the realm's state holds so
                 // QuickJS can free the context (persistent↔native-closure
                 // cycles would otherwise keep its GC object list non-empty).
                 let mut st = state.borrow_mut();
+                // Other realms of the runtime may hold views of the memories,
+                // which end with the store.
+                for slot in &mut st.memories {
+                    slot.detach_aliases(&ctx);
+                }
                 st.store = None;
                 st.modules.clear();
                 st.funcs.clear();
                 st.memories.clear();
                 st.tables.clear();
                 st.globals.clear();
+                st.ids.clear();
                 st.callbacks.borrow_mut().clear();
                 st.externs.borrow_mut().clear();
                 st.errors.borrow_mut().clear();
@@ -676,57 +705,49 @@ fn global_of(state: &Rc<RefCell<WasmRt>>, id: u32) -> Result<Global> {
         .ok_or(rquickjs::Error::Unknown)
 }
 
-/// wasmi handles only implement `Debug`; equal handles print equal.
-fn same_handle<T: fmt::Debug>(a: &T, b: &T) -> bool {
-    format!("{a:?}") == format!("{b:?}")
+/// The slot of `handle`, made by `push` the first time: an extern that a
+/// module re-exports, or exports twice, must stay the same JS object.
+fn register<H: fmt::Debug>(
+    state: &Rc<RefCell<WasmRt>>,
+    handle: H,
+    push: impl FnOnce(&mut WasmRt, H) -> usize,
+) -> u32 {
+    let mut st = state.borrow_mut();
+    let key = format!("{handle:?}");
+    if let Some(&id) = st.ids.get(&key) {
+        return id;
+    }
+    let id = push(&mut st, handle) as u32 - 1;
+    st.ids.insert(key, id);
+    id
 }
 
 fn register_memory(state: &Rc<RefCell<WasmRt>>, memory: Memory) -> u32 {
-    let mut st = state.borrow_mut();
-    // An imported extern that a module re-exports must stay the same JS
-    // object, so reuse the handle id of the existing slot.
-    if let Some(index) = st
-        .memories
-        .iter()
-        .position(|slot| same_handle(&slot.memory, &memory))
-    {
-        return index as u32;
-    }
-    st.memories.push(MemorySlot {
-        memory,
-        // Sentinel: the first sync records the real pointer and size.
-        ptr: std::ptr::null_mut(),
-        bytes: usize::MAX,
-        generation: 0,
-        aliases: Vec::new(),
-    });
-    (st.memories.len() - 1) as u32
+    register(state, memory, |st, memory| {
+        st.memories.push(MemorySlot {
+            memory,
+            // Sentinel: the first sync records the real pointer and size.
+            ptr: std::ptr::null_mut(),
+            bytes: usize::MAX,
+            generation: 0,
+            aliases: Vec::new(),
+        });
+        st.memories.len()
+    })
 }
 
 fn register_table(state: &Rc<RefCell<WasmRt>>, table: Table, element: RefType) -> u32 {
-    let mut st = state.borrow_mut();
-    if let Some(index) = st
-        .tables
-        .iter()
-        .position(|slot| same_handle(&slot.table, &table))
-    {
-        return index as u32;
-    }
-    st.tables.push(TableSlot { table, element });
-    (st.tables.len() - 1) as u32
+    register(state, table, |st, table| {
+        st.tables.push(TableSlot { table, element });
+        st.tables.len()
+    })
 }
 
 fn register_global(state: &Rc<RefCell<WasmRt>>, global: Global) -> u32 {
-    let mut st = state.borrow_mut();
-    if let Some(index) = st
-        .globals
-        .iter()
-        .position(|slot| same_handle(&slot.global, &global))
-    {
-        return index as u32;
-    }
-    st.globals.push(GlobalSlot { global });
-    (st.globals.len() - 1) as u32
+    register(state, global, |st, global| {
+        st.globals.push(GlobalSlot { global });
+        st.globals.len()
+    })
 }
 
 fn memory_of(state: &Rc<RefCell<WasmRt>>, id: u32) -> Result<Memory> {
@@ -760,24 +781,23 @@ fn sync_memories<'js>(
         slot.bytes = bytes;
         slot.ptr = ptr;
         slot.generation = slot.generation.wrapping_add(1);
-        for alias in slot.aliases.drain(..) {
-            if let Ok(value) = alias.restore(ctx)
-                && let Some(mut buffer) = ArrayBuffer::from_value(value)
-            {
-                buffer.detach();
-            }
-        }
+        slot.detach_aliases(ctx);
     }
 }
 
-fn register_func(state: &Rc<RefCell<WasmRt>>, func: Func, ty: FuncType) -> u32 {
-    let mut st = state.borrow_mut();
-    st.funcs.push(FuncSlot {
-        func,
-        ty,
-        wrapper: None,
-    });
-    (st.funcs.len() - 1) as u32
+fn register_func(
+    state: &Rc<RefCell<WasmRt>>,
+    store: &impl AsContext<Data = Host>,
+    func: Func,
+) -> u32 {
+    register(state, func, |st, func| {
+        st.funcs.push(FuncSlot {
+            func,
+            ty: func.ty(store),
+            wrapper: None,
+        });
+        st.funcs.len()
+    })
 }
 
 /// A JS function for a wasm `Func`, cached so identity is preserved.
@@ -798,7 +818,8 @@ fn make_func<'js>(ctx: &Ctx<'js>, state: &Rc<RefCell<WasmRt>>, id: u32) -> Resul
             invoke_func(&ctx, &st, id, &args.0)
         },
     )?;
-    let _ = func.set("__lumenWasmFunc", id);
+    // (Defined, not set: a setter on a prototype would run here.)
+    func.prop("__lumenWasmFunc", Property::from(id).configurable())?;
     state.borrow_mut().funcs[id as usize].wrapper =
         Some(rquickjs::Persistent::save(ctx, func.clone()));
     Ok(func)
@@ -947,12 +968,8 @@ fn instantiate<'js>(
                     .get(handle as usize)
                     .map(|slot| slot.global)
                     .ok_or_else(|| link_error(ctx, "invalid imported WebAssembly.Global"))?;
-                let same_type = {
-                    let st = state.borrow();
-                    let store = st.store.as_ref().expect("wasm store");
-                    global.ty(store).content() == ty.content()
-                };
-                if !same_type {
+                let imported = with_store(ctx, state, |sel| global.ty(sel.ctx()))?;
+                if imported.content() != ty.content() {
                     return Err(link_error(
                         ctx,
                         "imported WebAssembly.Global has the wrong type",
@@ -964,46 +981,44 @@ fn instantiate<'js>(
             }
         }
     }
-    with_store(state, |sel| -> Result<Object<'js>> {
+    let instantiated = with_store(ctx, state, |sel| {
+        let owned = sel.owned();
         let mut cx = sel.ctx();
-        let instance = linker
-            .instantiate_and_start(&mut cx, &module)
-            .map_err(|e| instantiate_error(ctx, state, e))?;
-        // The start function may have grown the module's memory.
+        if owned {
+            // For the start function.
+            set_fuel(state, &mut cx);
+        }
+        let instance = linker.instantiate_and_start(&mut cx, &module);
+        // The start function may have grown a memory, also when it trapped.
         sync_memories(ctx, state, &cx);
-        let desc = Object::new(ctx.clone())?;
-        for export in instance.exports(&cx) {
-            let name = export.name();
-            let item = Object::new(ctx.clone())?;
-            match export.into_extern() {
-                Extern::Func(func) => {
-                    let ty = func.ty(&cx);
-                    let id = register_func(state, func, ty);
-                    item.set("kind", "func")?;
-                    item.set("id", id)?;
-                    item.set("fn", make_func(ctx, state, id)?)?;
-                }
-                Extern::Memory(memory) => {
-                    let id = register_memory(state, memory);
-                    item.set("kind", "memory")?;
-                    item.set("id", id)?;
-                }
+        let instance = instance?;
+        let exports = instance.exports(&cx).map(|export| {
+            let name = export.name().to_owned();
+            let (kind, id) = match export.into_extern() {
+                Extern::Func(func) => ("func", register_func(state, &cx, func)),
+                Extern::Memory(memory) => ("memory", register_memory(state, memory)),
                 Extern::Table(table) => {
                     let element = table.ty(&cx).element();
-                    let id = register_table(state, table, element);
-                    item.set("kind", "table")?;
-                    item.set("id", id)?;
+                    ("table", register_table(state, table, element))
                 }
-                Extern::Global(global) => {
-                    let id = register_global(state, global);
-                    item.set("kind", "global")?;
-                    item.set("id", id)?;
-                }
-            }
-            desc.set(name, item)?;
+                Extern::Global(global) => ("global", register_global(state, global)),
+            };
+            (name, kind, id)
+        });
+        Ok(exports.collect::<Vec<_>>())
+    })?;
+    let exports = instantiated.map_err(|e| instantiate_error(ctx, state, e))?;
+    let desc = Object::new(ctx.clone())?;
+    for (name, kind, id) in exports {
+        let item = Object::new(ctx.clone())?;
+        item.set("kind", kind)?;
+        item.set("id", id)?;
+        if kind == "func" {
+            item.set("fn", make_func(ctx, state, id)?)?;
         }
-        Ok(desc)
-    })
+        desc.set(name, item)?;
+    }
+    Ok(desc)
 }
 
 // --- calling functions -------------------------------------------------------
@@ -1032,16 +1047,18 @@ fn invoke_func<'js>(
             ),
         ));
     }
-    with_store(state, |sel| -> Result<Value<'js>> {
+    let params = args
+        .iter()
+        .zip(ty.params())
+        .map(|(value, param)| js_to_val(ctx, state, value.clone(), *param))
+        .collect::<Result<Vec<_>>>()?;
+    let called = with_store(ctx, state, |sel| {
         if sel.owned() {
             let mut cx = sel.ctx();
             set_fuel(state, &mut cx);
         }
         let mut cx = sel.ctx();
-        let mut params = Vec::with_capacity(ty.params().len());
-        for (value, param) in args.iter().cloned().zip(ty.params()) {
-            params.push(js_to_val(ctx, state, &mut cx, value, *param)?);
-        }
+        let params: Vec<Val> = params.into_iter().map(|p| p.into_val(&mut cx)).collect();
         let mut results: Vec<Val> = ty
             .results()
             .iter()
@@ -1051,19 +1068,24 @@ fn invoke_func<'js>(
         // The call may have grown linear memory from inside wasm; detach the
         // old aliases before returning to JavaScript.
         sync_memories(ctx, state, &cx);
-        outcome.map_err(|e| call_error(ctx, state, e))?;
-        match results.len() {
-            0 => Ok(Value::new_undefined(ctx.clone())),
-            1 => val_to_js(ctx, state, &cx, &results[0]),
-            _ => {
-                let out = Array::new(ctx.clone())?;
-                for (i, value) in results.iter().enumerate() {
-                    out.set(i, val_to_js(ctx, state, &cx, value)?)?;
-                }
-                Ok(out.into_value())
+        outcome?;
+        let results = results
+            .iter()
+            .map(|value| val_to_js(ctx, state, &cx, value));
+        Ok(results.collect::<Result<Vec<_>>>())
+    })?;
+    let mut results = called.map_err(|e| call_error(ctx, state, e))??;
+    match results.len() {
+        0 => Ok(Value::new_undefined(ctx.clone())),
+        1 => Ok(results.remove(0)),
+        _ => {
+            let out = Array::new(ctx.clone())?;
+            for (i, value) in results.into_iter().enumerate() {
+                out.set(i, value)?;
             }
+            Ok(out.into_value())
         }
-    })
+    }
 }
 
 /// Refills wasmi's fuel from the remaining script-entry budget.
@@ -1128,22 +1150,19 @@ fn host_call(
     let prev = active.get();
     // SAFETY: the pointer is only read while this frame and its `caller` live.
     active.set(&mut caller as *mut Caller<'_, Host> as *mut ());
-    let result: Result<Value<'static>> = func.call_arg(call_args);
+    let result = func.call_arg(call_args).and_then(|value: Value<'static>| {
+        // (Converting runs JS too: `valueOf`.)
+        let convert = |ty: &ValType| js_to_val(&ctx, &state, value.clone(), *ty);
+        ty.results().iter().map(convert).collect::<Result<Vec<_>>>()
+    });
     active.set(prev);
 
-    match result {
-        Ok(value) => {
-            let mut cx = caller.as_context_mut();
-            for (slot, ty) in results.iter_mut().zip(ty.results()) {
-                match js_to_val(&ctx, &state, &mut cx, value.clone(), *ty) {
-                    Ok(v) => *slot = v,
-                    Err(e) => return Err(host_js_error(&ctx, &errors, e)),
-                }
-            }
-            Ok(())
-        }
-        Err(e) => Err(host_js_error(&ctx, &errors, e)),
+    let values = result.map_err(|e| host_js_error(&ctx, &errors, e))?;
+    let mut cx = caller.as_context_mut();
+    for (slot, value) in results.iter_mut().zip(values) {
+        *slot = value.into_val(&mut cx);
     }
+    Ok(())
 }
 
 fn host_js_error(
@@ -1164,44 +1183,74 @@ fn host_js_error(
 
 // --- JS ↔ wasm values --------------------------------------------------------
 
+/// A JS value converted for wasm, which may have run JS. Reference values
+/// need the store, which must not be in use meanwhile.
+enum Converted {
+    Number(Val),
+    Func(Nullable<Func>),
+    /// Index into `WasmRt::externs`.
+    Extern(Option<u32>),
+}
+
+impl Converted {
+    fn into_val(self, store: &mut StoreContextMut<'_, Host>) -> Val {
+        match self {
+            Converted::Number(v) => v,
+            Converted::Func(f) => Val::FuncRef(f),
+            Converted::Extern(None) => Val::ExternRef(Nullable::Null),
+            Converted::Extern(Some(i)) => {
+                Val::ExternRef(Nullable::Val(ExternRef::new(&mut *store, i)))
+            }
+        }
+    }
+
+    /// The same for a table element (never a number).
+    fn into_ref(self, store: &mut StoreContextMut<'_, Host>) -> Ref {
+        match self.into_val(store) {
+            Val::ExternRef(r) => Ref::Extern(r),
+            Val::FuncRef(r) => Ref::Func(r),
+            _ => Ref::null(RefType::Func),
+        }
+    }
+}
+
 fn js_to_val<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<WasmRt>>,
-    store: &mut StoreContextMut<'_, Host>,
     value: Value<'js>,
     ty: ValType,
-) -> Result<Val> {
-    Ok(match ty {
+) -> Result<Converted> {
+    Ok(Converted::Number(match ty {
         ValType::I32 => Val::I32(Coerced::<i32>::from_js(ctx, value)?.0),
         ValType::I64 => Val::I64(bigint_to_i64(ctx, state, value)?),
         ValType::F32 => Val::F32((Coerced::<f64>::from_js(ctx, value)?.0 as f32).into()),
         ValType::F64 => Val::F64((Coerced::<f64>::from_js(ctx, value)?.0).into()),
         ValType::FuncRef => {
-            if value.is_null() || value.is_undefined() {
-                Val::FuncRef(Nullable::Null)
-            } else {
-                let id = func_id_of(ctx, &value)?;
-                let func = state
-                    .borrow()
-                    .funcs
-                    .get(id as usize)
-                    .map(|slot| slot.func)
-                    .ok_or_else(|| type_error(ctx, "invalid function reference"))?;
-                Val::FuncRef(Nullable::Val(func))
-            }
+            return Ok(Converted::Func(
+                if value.is_null() || value.is_undefined() {
+                    Nullable::Null
+                } else {
+                    let id = func_id_of(ctx, &value)?;
+                    let func = state
+                        .borrow()
+                        .funcs
+                        .get(id as usize)
+                        .map(|slot| slot.func)
+                        .ok_or_else(|| type_error(ctx, "invalid function reference"))?;
+                    Nullable::Val(func)
+                },
+            ));
         }
         ValType::ExternRef => {
-            if value.is_null() || value.is_undefined() {
-                Val::ExternRef(Nullable::Null)
-            } else {
-                let index = intern_extern(ctx, state, value);
-                Val::ExternRef(Nullable::Val(ExternRef::new(&mut *store, index)))
-            }
+            let null = value.is_null() || value.is_undefined();
+            return Ok(Converted::Extern(
+                (!null).then(|| intern_extern(ctx, state, value)),
+            ));
         }
         ValType::V128 => {
             return Err(type_error(ctx, "v128 values are not supported"));
         }
-    })
+    }))
 }
 
 fn val_to_js<'js>(
@@ -1218,7 +1267,7 @@ fn val_to_js<'js>(
         Val::FuncRef(r) => match r {
             Nullable::Null => Value::new_null(ctx.clone()),
             Nullable::Val(func) => {
-                let id = func_id(state, &store, *func, ctx)?;
+                let id = register_func(state, &store, *func);
                 make_func(ctx, state, id)?.into_value()
             }
         },
@@ -1246,7 +1295,7 @@ fn ref_to_js<'js>(
     match value {
         Ref::Func(Nullable::Null) | Ref::Extern(Nullable::Null) => Ok(Value::new_null(ctx.clone())),
         Ref::Func(Nullable::Val(func)) => {
-            let id = func_id(state, &*store, func, ctx)?;
+            let id = register_func(state, &*store, func);
             Ok(make_func(ctx, state, id)?.into_value())
         }
         Ref::Extern(Nullable::Val(r)) => {
@@ -1263,32 +1312,14 @@ fn ref_to_js<'js>(
 fn js_to_ref<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<WasmRt>>,
-    store: &mut StoreContextMut<'_, Host>,
     value: Value<'js>,
     element: RefType,
-) -> Result<Ref> {
-    if value.is_null() || value.is_undefined() {
-        return Ok(Ref::null(element));
-    }
-    match element {
-        RefType::Func => {
-            let id = func_id_of(ctx, &value)?;
-            let func = state
-                .borrow()
-                .funcs
-                .get(id as usize)
-                .map(|slot| slot.func)
-                .ok_or_else(|| type_error(ctx, "invalid function reference"))?;
-            Ok(Ref::Func(Nullable::Val(func)))
-        }
-        RefType::Extern => {
-            let index = intern_extern(ctx, state, value);
-            Ok(Ref::Extern(Nullable::Val(ExternRef::new(
-                &mut *store,
-                index,
-            ))))
-        }
-    }
+) -> Result<Converted> {
+    let ty = match element {
+        RefType::Func => ValType::FuncRef,
+        RefType::Extern => ValType::ExternRef,
+    };
+    js_to_val(ctx, state, value, ty)
 }
 
 /// JS function → wasm function id (functions returned by this API carry
@@ -1300,31 +1331,6 @@ fn func_id_of(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<u32> {
     object
         .get::<_, Option<u32>>("__lumenWasmFunc")?
         .ok_or_else(|| type_error(ctx, "invalid WebAssembly function reference"))
-}
-
-/// Finds (or registers) the JS handle of a wasm `Func`.
-fn func_id(
-    state: &Rc<RefCell<WasmRt>>,
-    store: &impl AsContext<Data = Host>,
-    func: Func,
-    _ctx: &Ctx<'_>,
-) -> Result<u32> {
-    let key = format!("{func:?}");
-    let mut st = state.borrow_mut();
-    if let Some(index) = st
-        .funcs
-        .iter()
-        .position(|slot| format!("{:?}", slot.func) == key)
-    {
-        return Ok(index as u32);
-    }
-    let ty = func.ty(store);
-    st.funcs.push(FuncSlot {
-        func,
-        ty,
-        wrapper: None,
-    });
-    Ok((st.funcs.len() - 1) as u32)
 }
 
 fn intern_extern<'js>(_ctx: &Ctx<'js>, state: &Rc<RefCell<WasmRt>>, value: Value<'js>) -> u32 {
@@ -1370,7 +1376,7 @@ fn bigint_to_i64<'js>(
 /// growth; `Memory.prototype.buffer` compares it to its cached buffer.
 fn memory_generation<'js>(ctx: &Ctx<'js>, state: &Rc<RefCell<WasmRt>>, id: u32) -> Result<f64> {
     let _ = memory_of(state, id).map_err(|_| type_error(ctx, "invalid WebAssembly.Memory"))?;
-    with_store(state, |sel| sync_memories(ctx, state, sel.ctx()));
+    with_store(ctx, state, |sel| sync_memories(ctx, state, sel.ctx()))?;
     Ok(state.borrow().memories[id as usize].generation as f64)
 }
 
@@ -1380,11 +1386,11 @@ fn memory_buffer<'js>(
     id: u32,
 ) -> Result<ArrayBuffer<'js>> {
     let memory = memory_of(state, id).map_err(|_| type_error(ctx, "invalid WebAssembly.Memory"))?;
-    let (ptr, len) = with_store(state, |sel| {
+    let (ptr, len) = with_store(ctx, state, |sel| {
         sync_memories(ctx, state, sel.ctx());
         let cx = sel.ctx();
         (memory.data_ptr(&cx), memory.data_size(&cx))
-    });
+    })?;
     // The buffer keeps `state` (and the wasmi memory) alive; `sync_memories`
     // detaches it before any JavaScript can run after the bytes move.
     let buffer = wasm_abi::alias_buffer(ctx, ptr, len, state.clone())?;
@@ -1417,7 +1423,7 @@ fn memory_grow<'js>(
             "WebAssembly.Memory.grow: invalid delta",
         ));
     }
-    let grown = with_store(state, |sel| {
+    let grown = with_store(ctx, state, |sel| {
         let mut cx = sel.ctx();
         let current = memory.size(&cx);
         let maximum = memory.ty(&cx).maximum().unwrap_or(u64::MAX);
@@ -1427,12 +1433,12 @@ fn memory_grow<'js>(
             return Err(());
         }
         memory.grow(&mut cx, delta).map_err(|_| ())
-    });
+    })?;
     match grown {
         Ok(old_pages) => {
             // Detach every alias *before* JavaScript can touch it again; the
             // next `buffer` read creates one over the new allocation.
-            with_store(state, |sel| sync_memories(ctx, state, sel.ctx()));
+            with_store(ctx, state, |sel| sync_memories(ctx, state, sel.ctx()))?;
             Ok(old_pages as f64)
         }
         Err(()) => Ok(-1.0),
@@ -1468,6 +1474,35 @@ fn ref_type(ctx: &Ctx<'_>, desc: &Object<'_>) -> Result<RefType> {
             &format!("invalid WebAssembly.Table element type '{other}'"),
         )),
     }
+}
+
+/// The limits of a new memory or table (`kind`).
+fn check_limits(
+    ctx: &Ctx<'_>,
+    kind: &str,
+    initial: u32,
+    maximum: Option<u32>,
+    bound: u32,
+) -> Result<()> {
+    if initial > bound {
+        return Err(above_bound(ctx, kind, "initial", initial, bound));
+    }
+    match maximum {
+        Some(max) if max < initial => {
+            let message = format!(
+                "WebAssembly.{kind}(): Property 'maximum': value {max} is below the lower bound {initial}"
+            );
+            Err(Exception::throw_range(ctx, &message))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn above_bound(ctx: &Ctx<'_>, kind: &str, what: &str, value: u32, bound: u32) -> rquickjs::Error {
+    let message = format!(
+        "WebAssembly.{kind}(): Property '{what}': value {value} is above the upper bound {bound}"
+    );
+    Exception::throw_range(ctx, &message)
 }
 
 fn to_index(ctx: &Ctx<'_>, value: f64) -> Result<u64> {

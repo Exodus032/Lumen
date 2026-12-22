@@ -61,18 +61,17 @@ pub fn import(browser: &str, profile: &str, kinds: &[Kind]) -> Report {
     }
     for p in profiles.iter().filter(|p| profile.is_empty() || p.label == profile) {
         let source = format!("{} › {}", p.browser.name, p.label);
-        match source::extract(p, kinds) {
-            Ok(mut extracted) => {
-                report.sources.push(source);
-                report.notes.append(&mut extracted.notes);
-                report.bookmarks.append(&mut extracted.bookmarks);
-                report.visits.append(&mut extracted.visits);
-                report.cookies.append(&mut extracted.cookies);
-            }
-            Err(e) => report
-                .errors
-                .push(format!("{} › {}: {e}", p.browser.name, p.label)),
+        let mut extracted = source::extract(p, kinds);
+        for (kind, e) in &extracted.errors {
+            report.errors.push(format!("{source}: {}: {e}", kind.label()));
         }
+        if extracted.errors.len() < kinds.len() {
+            report.sources.push(source);
+        }
+        report.notes.append(&mut extracted.notes);
+        report.bookmarks.append(&mut extracted.bookmarks);
+        report.visits.append(&mut extracted.visits);
+        report.cookies.append(&mut extracted.cookies);
     }
     report
 }

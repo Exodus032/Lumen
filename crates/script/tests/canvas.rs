@@ -6,6 +6,8 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use lumen_common::canvas::{CanvasImage, CanvasService};
+use lumen_common::dom::NodeId;
 use support::*;
 
 #[test]
@@ -322,34 +324,29 @@ fn offscreen_canvas_transfers_to_a_worker() {
             .expect("element surface")
             .0
     };
+    // The worker resizes first, draws after and wakes the page last.
     let drawn = f.pump_until(Duration::from_secs(5), |f| {
-        f.canvas
-            .model
-            .lock()
-            .unwrap()
+        let model = f.canvas.model.lock().unwrap();
+        let resized = model
             .surfaces
             .get(&handle)
-            .is_some_and(|s| (s.width, s.height) == (48, 24))
+            .is_some_and(|s| (s.width, s.height) == (48, 24));
+        resized
+            && model.dispatches.iter().any(|(h, _, _)| *h == handle)
+            && f.host.borrow().wake_count() > 0
     });
-    assert!(
-        drawn,
-        "worker resize reached the element surface: {:?} logs {:?} errors {:?}",
-        f.canvas.model.lock().unwrap().surfaces.get(&handle).map(|s| (s.width, s.height)),
-        f.host.borrow().logs(),
-        f.errors()
-    );
     {
         let model = f.canvas.model.lock().unwrap();
         assert!(
-            model.dispatches.iter().any(|(h, _, _)| *h == handle),
-            "worker drawing reached the element surface: {:?}",
-            model.dispatches
+            drawn,
+            "worker resize, drawing and wake reached the page: size {:?} dispatches {:?} wakes {} logs {:?} errors {:?}",
+            model.surfaces.get(&handle).map(|s| (s.width, s.height)),
+            model.dispatches,
+            f.host.borrow().wake_count(),
+            f.host.borrow().logs(),
+            f.errors()
         );
     }
-    assert!(
-        f.host.borrow().wake_count() > 0,
-        "worker canvas draws wake the page for repainting"
-    );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -447,4 +444,221 @@ fn worker_constructs_its_own_offscreen_canvas() {
     });
     assert!(done, "no message: errors {:?}", f.errors());
     assert_eq!(f.host.borrow().logs().last().unwrap(), "got 255,0,0,255");
+}
+
+/// Every way to read back a canvas that holds cross-origin pixels throws
+/// (or rejects) with Chrome's `SecurityError`; new dimensions make the
+/// canvas readable again.
+#[test]
+fn tainted_canvases_cannot_be_read() {
+    let mut f = fixture_canvas();
+    f.run(
+        "globalThis.el = document.createElement('canvas'); el.width = 8; el.height = 4; \
+         globalThis.c = el.getContext('2d'); \
+         globalThis.off = new OffscreenCanvas(4, 4); globalThis.oc = off.getContext('2d'); \
+         globalThis.why = f => { try { f(); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } }; \
+         globalThis.out = [];",
+    );
+    for s in f.canvas.model.lock().unwrap().surfaces.values_mut() {
+        s.tainted = true;
+    }
+    let tainted = "The canvas has been tainted by cross-origin data.";
+    assert_eq!(
+        f.eval("why(() => c.getImageData(0, 0, 1, 1))"),
+        format!("SecurityError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': {tainted}")
+    );
+    assert_eq!(
+        f.eval("why(() => c.getImageData(0, 0, 0, 1))"),
+        format!("SecurityError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': {tainted}")
+    );
+    assert_eq!(
+        f.eval("why(() => oc.getImageData(0, 0, 1, 1))"),
+        format!("SecurityError: Failed to execute 'getImageData' on 'OffscreenCanvasRenderingContext2D': {tainted}")
+    );
+    for (call, method) in [
+        ("el.toDataURL()", "toDataURL"),
+        ("el.toDataURL('image/jpeg')", "toDataURL"),
+        ("el.toBlob(() => out.push('blob'))", "toBlob"),
+    ] {
+        assert_eq!(
+            f.eval(&format!("why(() => {call})")),
+            format!("SecurityError: Failed to execute '{method}' on 'HTMLCanvasElement': Tainted canvases may not be exported.")
+        );
+    }
+    f.run(
+        "off.convertToBlob().catch(e => out.push(e.name + ': ' + e.message)); \
+         createImageBitmap(el).then(b => { \
+           for (const f of [() => structuredClone(b), () => new MessageChannel().port1.postMessage(b, [b])]) out.push(why(f)); \
+         });",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("out.join('\\n')"),
+        "SecurityError: Failed to execute 'convertToBlob' on 'OffscreenCanvas': A tainted OffscreenCanvas may not be exported.\n\
+         DataCloneError: Failed to execute 'structuredClone' on 'Window': Non-origin-clean ImageBitmap cannot be cloned.\n\
+         DataCloneError: Failed to execute 'postMessage' on 'MessagePort': Non-origin-clean ImageBitmap cannot be transferred."
+    );
+    assert_eq!(f.eval("why(() => c.putImageData(new ImageData(1, 1), 0, 0))"), "ok");
+    assert_eq!(f.eval("(el.width = 8, why(() => c.getImageData(0, 0, 1, 1)))"), "ok");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Bitmaps, patterns and WebGL textures made from an `<img>` follow its
+/// origin-clean flag.
+#[test]
+fn unclean_images_taint_what_is_made_from_them() {
+    let mut f = fixture_canvas();
+    f.run(
+        "globalThis.imgs = [document.createElement('img'), document.createElement('img')]; \
+         globalThis.why = f => { try { f(); return 'ok'; } catch (e) { return e.name + ': ' + e.message; } }; \
+         globalThis.out = [];",
+    );
+    for (i, origin_clean) in [true, false].into_iter().enumerate() {
+        let id = f
+            .eval(&format!(
+                "imgs[{i}][Object.getOwnPropertySymbols(imgs[{i}]).find(s => String(s) === 'Symbol(lumen.id)')]"
+            ))
+            .parse()
+            .unwrap();
+        f.host.borrow_mut().images.insert(
+            NodeId::from_index(id),
+            CanvasImage {
+                width: 1,
+                height: 1,
+                pixels: vec![1, 2, 3, 255],
+                origin_clean,
+            },
+        );
+    }
+    f.run(
+        "for (const img of imgs) { \
+           createImageBitmap(img).then(b => out.push('bitmap ' + why(() => structuredClone(b)))); \
+           const c = new OffscreenCanvas(2, 2).getContext('2d'); \
+           const p = c.createPattern(img, 'repeat'); \
+           out.push('pattern ' + why(() => c.getImageData(0, 0, 1, 1)).slice(0, 13)); \
+           c.strokeStyle = p; \
+           out.push('style ' + why(() => c.getImageData(0, 0, 1, 1)).slice(0, 13)); \
+           const gl = document.createElement('canvas').getContext('webgl'); \
+           gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); \
+           out.push('texture ' + why(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img))); \
+         }",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("out.sort().join('\\n')"),
+        "bitmap DataCloneError: Failed to execute 'structuredClone' on 'Window': Non-origin-clean ImageBitmap cannot be cloned.\n\
+         bitmap ok\npattern ok\npattern ok\nstyle SecurityError\nstyle ok\n\
+         texture SecurityError: Failed to execute 'texImage2D' on 'WebGLRenderingContext': \
+         The image element contains cross-origin data, and may not be loaded.\n\
+         texture ok"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Surface handles are process-wide numbers kept in page-reachable state:
+/// one another document owns is refused wherever script can put it.
+#[test]
+fn handles_of_other_documents_are_refused() {
+    let mut f = fixture_canvas();
+    let foreign = f
+        .canvas
+        .bitmap_from_pixels(1, 1, vec![42, 42, 42, 255], false)
+        .unwrap();
+    f.run(&format!(
+        "const c = new OffscreenCanvas(1, 1).getContext('2d'); \
+         const steal = o => {{ const k = Object.getOwnPropertySymbols(o).find(s => o[s] && o[s].handle !== undefined); \
+           o[k].handle = {foreign}; return o; }}; \
+         globalThis.why = f => {{ try {{ return f(); }} catch (e) {{ return e.name; }} }}; \
+         globalThis.out = []; \
+         steal(c); \
+         out.push(why(() => c.getImageData(0, 0, 1, 1).data[0])); \
+         createImageBitmap(new ImageData(1, 1)).then(b => {{ \
+           steal(b); \
+           out.push(why(() => typeof structuredClone(b))); \
+           const {{ port1, port2 }} = new MessageChannel(); \
+           port2.onmessage = e => out.push('got ' + e.data); \
+           port2.onmessageerror = () => out.push('refused'); \
+           port1.postMessage(b, [b]); \
+           b.close(); \
+           const o = steal(new OffscreenCanvas(1, 1)); \
+           out.push(why(() => port1.postMessage(o, [o]))); \
+         }});"
+    ));
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("out.join()"),
+        "0,Error,TypeError,refused"
+    );
+    assert!(
+        f.canvas.size(foreign).is_some(),
+        "the other document's surface is still there"
+    );
+}
+
+/// Clean `ImageBitmap`s are cloned and transferred, also to a worker, which
+/// then owns the surface.
+#[test]
+fn clean_bitmaps_cross_realms() {
+    let mut f = fixture_waking();
+    f.run(
+        "const src = URL.createObjectURL(new Blob([\"onmessage = e => { \
+           const c = new OffscreenCanvas(3, 2).getContext('2d'); c.drawImage(e.data, 0, 0); \
+           postMessage([e.data instanceof ImageBitmap, e.data.width, e.data.height].join()); };\"])); \
+         const w = new Worker(src); \
+         w.onmessage = e => console.log('got ' + e.data); \
+         createImageBitmap(new ImageData(3, 2)).then(b => { \
+           const copy = structuredClone(b); \
+           const moved = structuredClone(copy, { transfer: [copy] }); \
+           console.log([copy.width, moved.width, moved.height, b.width].join()); \
+           w.postMessage(b, [b]); \
+           console.log(b.width); \
+         });",
+    );
+    f.pump_until(Duration::from_secs(5), |f| {
+        f.host.borrow().logs().len() >= 3
+    });
+    assert_eq!(f.host.borrow().logs(), ["0,3,2,3", "0", "got true,3,2"]);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// The other ways to another realm: a tainted `OffscreenCanvas` stays tainted
+/// in the worker that receives it, whose bitmap of it cannot come back, and
+/// neither broadcasts nor transferred streams carry an unclean bitmap.
+#[test]
+fn taint_survives_every_message_path() {
+    let mut f = fixture_waking();
+    f.run(
+        "globalThis.o = new OffscreenCanvas(1, 1); o.getContext('2d'); \
+         globalThis.p = new OffscreenCanvas(1, 1); p.getContext('2d');",
+    );
+    for s in f.canvas.model.lock().unwrap().surfaces.values_mut() {
+        s.tainted = true;
+    }
+    f.run(
+        "const w = new Worker(URL.createObjectURL(new Blob([\"onmessage = e => { \
+           const why = f => { try { f(); return 'ok'; } catch (x) { return x.name; } }; \
+           const c = e.data.getContext('2d'); \
+           const read = why(() => c.getImageData(0, 0, 1, 1)); \
+           const b = e.data.transferToImageBitmap(); \
+           postMessage([read, why(() => postMessage(b)), why(() => postMessage(b, [b])), why(() => structuredClone(b))].join()); };\"]))); \
+         w.onmessage = e => console.log('worker ' + e.data); \
+         w.postMessage(o, [o]); \
+         const b = p.transferToImageBitmap(); \
+         try { new BroadcastChannel('x').postMessage(b); } catch (e) { console.log('broadcast ' + e.name); } \
+         const s = new ReadableStream({ start(c) { c.enqueue(b); } }); \
+         structuredClone(s, { transfer: [s] }).getReader().read().then(() => console.log('stream ok'), e => console.log('stream ' + e.name));",
+    );
+    f.pump_until(Duration::from_secs(5), |f| f.host.borrow().logs().len() >= 3);
+    let mut logs = f.host.borrow().logs();
+    logs.sort();
+    assert_eq!(
+        logs,
+        [
+            "broadcast DataCloneError",
+            "stream DataCloneError",
+            "worker SecurityError,DataCloneError,DataCloneError,DataCloneError"
+        ]
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
 }

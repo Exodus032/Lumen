@@ -21,7 +21,7 @@ use super::com::ComGuard;
 
 /// Sample rate of the default render endpoint's shared-mode mix format
 /// (`None` when there is no output device, e.g. on a build server).
-pub fn device_sample_rate() -> Option<u32> {
+pub fn device_format() -> Option<(u32, u16)> {
     let _com = ComGuard::new();
     // SAFETY: COM factory call with a static CLSID.
     let enumerator: IMMDeviceEnumerator =
@@ -36,10 +36,10 @@ pub fn device_sample_rate() -> Option<u32> {
         None
     } else {
         // SAFETY: `format` points at a WAVEFORMATEX for as long as we hold it.
-        let rate = unsafe { (*format).nSamplesPerSec };
+        let (rate, channels) = unsafe { ((*format).nSamplesPerSec, (*format).nChannels) };
         // SAFETY: matching CoTaskMemFree for GetMixFormat.
         unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(format as *const core::ffi::c_void)) };
-        (rate >= 8000).then_some(rate)
+        (rate >= 8000).then_some((rate, channels))
     }
 }
 
@@ -85,6 +85,7 @@ pub struct AudioOut {
     factor: f64,
     buffer_frames: u32,
     written: u64,
+    running: bool,
     _com: ComGuard,
 }
 
@@ -105,6 +106,7 @@ impl AudioOut {
             factor: 1.0,
             buffer_frames: opened.buffer_frames,
             written: 0,
+            running: true,
             _com: com,
         })
     }
@@ -113,6 +115,28 @@ impl AudioOut {
         // SAFETY: valid client.
         let padding = unsafe { self.client.GetCurrentPadding()? };
         Ok(self.buffer_frames.saturating_sub(padding))
+    }
+
+    /// Pause or continue the stream; it keeps its unplayed frames.
+    pub fn set_running(&mut self, running: bool) {
+        if self.running == running {
+            return;
+        }
+        // SAFETY: valid client. A lost endpoint shows in the next write.
+        let _ = unsafe {
+            if running {
+                self.client.Start()
+            } else {
+                self.client.Stop()
+            }
+        };
+        self.running = running;
+    }
+
+    /// Whether everything written has been played.
+    pub fn drained(&self) -> bool {
+        self.available()
+            .is_ok_and(|available| available == self.buffer_frames)
     }
 
     /// Write interleaved f32; returns the number of frames consumed.
@@ -259,7 +283,18 @@ fn wave_format(rate: u32, channels: u16) -> WAVEFORMATEXTENSIBLE {
         Samples: windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE_0 {
             wValidBitsPerSample: 32,
         },
-        dwChannelMask: if channels == 2 { 3 } else { 0 },
+        // The usual speaker positions, so that the mixer can fold surround
+        // sound down.
+        dwChannelMask: match channels {
+            2 => 0x3,
+            3 => 0x7,
+            4 => 0x33,
+            5 => 0x37,
+            6 => 0x3F,
+            7 => 0x70F,
+            8 => 0x63F,
+            _ => 0,
+        },
         SubFormat: MFAudioFormat_Float,
     }
 }

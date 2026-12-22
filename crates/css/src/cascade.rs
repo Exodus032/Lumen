@@ -32,18 +32,19 @@ use lumen_common::dom::{
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
-    BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, CalcLength,
-    ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
-    ContainerType, Content, ContentItem, CornerRadius, Display, FilterOp, Float, FontStyle,
-    FontWeight, Gradient, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart,
+    AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
+    CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
+    ContainerType, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
+    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
+    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart, MotionTarget,
     Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet, SvgPaint, TextDecorationLine, TimingFunction, TrackSize, Transform,
+    StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform,
     TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
 };
+use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
 
-use crate::motion::{MOp, Motion, MotionProp, MotionValue};
+use crate::motion::{Effect, MOp, Motion, MotionProp, MotionValue, transform_reach};
 
 use crate::deps::{D_SELF, D_SUBTREE, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
@@ -58,7 +59,7 @@ use crate::properties::{
 };
 use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
 use crate::sheet::{
-    CustomDecl, CustomValue, DeclBlock, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
@@ -408,9 +409,10 @@ pub(crate) enum Mode<'c> {
     /// Apply DOM changes and a changed sheet set (same media and quirks
     /// mode, else everything is recomputed).
     Sheets(&'c ChangeLog),
-    /// Advance running animations/transitions and recompute only the
-    /// elements they affect.
-    Tick,
+    /// Advance the running animations/transitions of some elements
+    /// (ascending; `None`: all) and recompute only the elements they
+    /// affect.
+    Tick(Option<&'c [NodeId]>),
     /// Compute the style of an element inside a `display: none` subtree
     /// (unstyled by the other modes) into the cell, leaving `styles` and the
     /// engine's cache as they are.
@@ -428,13 +430,13 @@ pub(crate) fn run(
 ) -> StyleDamage {
     let doc = input.document;
     let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
-    let tick = matches!(mode, Mode::Tick);
+    let tick = matches!(mode, Mode::Tick(_));
     let probe = match mode {
         Mode::Probe(id, out) => Some((id, out)),
         _ => None,
     };
     let changes = match mode {
-        Mode::Compute | Mode::Tick | Mode::Probe(..) => None,
+        Mode::Compute | Mode::Tick(_) | Mode::Probe(..) => None,
         Mode::Restyle(ch) | Mode::Sheets(ch) => Some(ch),
     };
     let incremental = changes.is_some() || tick || probe.is_some();
@@ -526,7 +528,11 @@ pub(crate) fn run(
         (None, Some(mut old)) if tick => {
             // Advance the clock; only the elements whose motion changed
             // need recomputing.
-            let dirty = old.motion.tick(std::time::Instant::now(), doc, styles);
+            let only = match mode {
+                Mode::Tick(only) => only,
+                _ => None,
+            };
+            let dirty = old.motion.tick(motion_now(), doc, styles, only);
             if dirty.is_empty() {
                 *styles.engine_data() = Some(old);
                 return StyleDamage::None;
@@ -582,7 +588,10 @@ pub(crate) fn run(
         aux_deps.clear();
     }
     let mut motion = motion;
-    motion.now = std::time::Instant::now();
+    motion.now = motion_now();
+    if force_all || matches!(mode, Mode::Sheets(_)) {
+        motion.forget_effects();
+    }
     let motion = RefCell::new(motion);
     // All rules: the document's (UA, user, author), then each shadow-tree
     // group's, at `offsets[g]`.
@@ -1007,8 +1016,16 @@ fn mark_sheet_diff(
     any
 }
 
+/// Elements around the deepest one that gets a style. What is further down is
+/// not displayed: layout and painting recurse over the boxes, and a stack
+/// overflow ends the whole process. The HTML parser stops at 513; only
+/// script builds deeper trees (which crash Chrome's tab).
+const MAX_DEPTH: u32 = 1024;
+
 struct Frame {
     id: NodeId,
+    /// Flat-tree elements around it.
+    depth: u32,
     /// The flat-tree parent element (what `id` inherits from).
     parent: Option<NodeId>,
     /// The shadow root whose tree `id` is in (`None`: the document tree).
@@ -1032,18 +1049,20 @@ fn element_children(doc: &Document, id: NodeId, out: &mut Vec<NodeId>) {
 }
 
 /// Drop the styles (and aux fingerprints) of nodes no longer styled:
-/// removed, recycled, or under a `display: none` ancestor. Returns whether
-/// any were dropped.
+/// removed, recycled, under a `display: none` ancestor or too deep. Returns
+/// whether any were dropped.
 fn sweep(doc: &Document, styles: &mut StyleMap, store: &mut HashMap<NodeId, (u64, Aux)>) -> bool {
     let mut reach = vec![false; doc.len()];
-    let mut stack: Vec<NodeId> = doc.children(doc.root()).collect();
-    while let Some(id) = stack.pop() {
+    let mut stack: Vec<(NodeId, u32)> = doc.children(doc.root()).map(|c| (c, 0)).collect();
+    let mut children = Vec::new();
+    while let Some((id, depth)) = stack.pop() {
         if !doc.node(id).is_element() {
             continue;
         }
         reach[id.index()] = true;
-        if styles.get(id).is_some_and(|s| s.display != Display::None) {
-            element_children(doc, id, &mut stack);
+        if depth < MAX_DEPTH && styles.get(id).is_some_and(|s| s.display != Display::None) {
+            element_children(doc, id, &mut children);
+            stack.extend(children.drain(..).map(|c| (c, depth + 1)));
         }
     }
     let mut dropped = false;
@@ -1112,7 +1131,8 @@ impl<'a> Traversal<'a> {
             chain.push(p);
             top = parent_element(doc, p);
         }
-        let top = top?;
+        // (Below a displayed one: deeper than `MAX_DEPTH`.)
+        let top = top.filter(|&t| styles.get(t).is_some_and(|s| s.display == Display::None))?;
         let mut visited = false;
         let mut a = Some(top);
         while let Some(x) = a {
@@ -1185,6 +1205,7 @@ impl<'a> Traversal<'a> {
             .children(doc.root())
             .map(|id| Frame {
                 id,
+                depth: 0,
                 parent: None,
                 tree: None,
                 parent_changed: false,
@@ -1269,9 +1290,10 @@ impl<'a> Traversal<'a> {
                     Some(o) if Arc::ptr_eq(&o, &new) || *o == *new => o,
                     Some(o) => {
                         motion_starts(id, Some(&o), &new, styles, &mut motion.borrow_mut());
-                        self.bump(classify(&o, &new));
+                        let damage = classify(&o, &new);
+                        self.bump(damage);
                         self.hidden |= new.display == Display::None && o.display != Display::None;
-                        styles.set(id, new.clone());
+                        styles.replace(id, new.clone(), damage);
                         // A change to non-inherited properties alone
                         // (opacity/transform/`top`/colors) is not visible to
                         // the children: they inherit nothing new.
@@ -1296,7 +1318,7 @@ impl<'a> Traversal<'a> {
             } else {
                 old.expect("checked above")
             };
-            if style.display != Display::None {
+            if style.display != Display::None && f.depth < MAX_DEPTH {
                 children.clear();
                 element_children(doc, id, &mut children);
                 if !children.is_empty() {
@@ -1316,6 +1338,7 @@ impl<'a> Traversal<'a> {
                     };
                     Frame {
                         id: c,
+                        depth: f.depth + 1,
                         parent: Some(id),
                         tree,
                         parent_changed: changed,
@@ -1409,19 +1432,17 @@ impl<'a> Traversal<'a> {
         if same {
             return;
         }
-        if self.incremental {
-            let d = if old.len() != new.len() || old.iter().zip(&new).any(|((a, _), (b, _))| a != b)
-            {
-                StyleDamage::Relayout
-            } else {
-                old.iter()
-                    .zip(&new)
-                    .map(|((_, a), (_, b))| classify(a, b))
-                    .max()
-                    .unwrap_or(StyleDamage::None)
-            };
-            self.bump(d);
+        if old.len() == new.len() && old.iter().zip(&new).all(|((a, _), (b, _))| a == b) {
+            for ((k, o), (_, s)) in old.into_iter().zip(new) {
+                if !Arc::ptr_eq(&o, &s) {
+                    let damage = classify(&o, &s);
+                    self.bump(damage);
+                    styles.replace_pseudo(id, k, s, damage);
+                }
+            }
+            return;
         }
+        self.bump(StyleDamage::Relayout);
         if !old.is_empty() {
             styles.remove_pseudo(id);
         }
@@ -1448,12 +1469,23 @@ fn inherited_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         if p.inherited()
             || matches!(
                 p,
-                Prop::Display | Prop::TextDecorationLine | Prop::TextDecorationColor
+                Prop::Display
+                    | Prop::TextDecorationLine
+                    | Prop::TextDecorationColor
+                    | Prop::TextDecorationStyle
+                    | Prop::TextDecorationThickness
             )
         {
             continue;
         }
         copy_prop(p, &mut t, old);
+    }
+    if t.texts != old.texts {
+        let inherited = |s: &ComputedStyle| ComputedStyle::inherit_from(s).texts;
+        if inherited(&t) != inherited(old) {
+            return true;
+        }
+        t.texts.clone_from(&old.texts);
     }
     t != *old
 }
@@ -1554,6 +1586,7 @@ fn nth<'x>(list: Option<&'x [Box<str>]>, i: usize, default: &'x str) -> &'x str 
 fn motion_prop_for(prop: Prop) -> Option<MotionProp> {
     Some(match prop {
         Prop::Opacity => MotionProp::Opacity,
+        Prop::Visibility => MotionProp::Visibility,
         Prop::Transform => MotionProp::Transform,
         Prop::Color => MotionProp::Color,
         Prop::BackgroundColor => MotionProp::BackgroundColor,
@@ -1586,6 +1619,7 @@ fn motion_prop_for(prop: Prop) -> Option<MotionProp> {
 fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<MotionValue> {
     Some(match prop {
         MotionProp::Opacity => MotionValue::Opacity(style.opacity),
+        MotionProp::Visibility => MotionValue::Visibility(style.visibility),
         MotionProp::Transform => MotionValue::Transform(transform_ops_from_style(style)),
         MotionProp::Color => MotionValue::Color(style.color),
         MotionProp::BackgroundColor => MotionValue::Color(style.background_color),
@@ -1712,12 +1746,12 @@ fn lp_scale(l: LengthPercentage, k: f32) -> LengthPercentage {
     }
 }
 
-/// Whether any CSS animation/transition runs in this document's styles.
-pub(crate) fn motion_active(styles: &StyleMap) -> bool {
+/// The elements with running CSS animations/transitions.
+pub(crate) fn motion_targets(styles: &StyleMap) -> Vec<MotionTarget> {
     styles
         .engine_data_ref()
         .and_then(|d| d.downcast_ref::<DocCache>())
-        .is_some_and(|c| c.motion.active())
+        .map_or_else(Vec::new, |c| c.motion.targets())
 }
 
 /// Animatable longhands whose change starts a transition, with their
@@ -1797,7 +1831,15 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     t.cursor = old.cursor;
     t.pointer_events = old.pointer_events;
     t.user_select = old.user_select;
+    t.text_decoration_line = old.text_decoration_line;
     t.text_decoration_color = old.text_decoration_color;
+    t.text_decoration_style = old.text_decoration_style;
+    t.text_decoration_thickness = old.text_decoration_thickness;
+    t.text_underline_offset = old.text_underline_offset;
+    t.text_underline_position = old.text_underline_position;
+    t.text_decoration_ink = old.text_decoration_ink;
+    t.decorations.clone_from(&old.decorations);
+    t.texts.clone_from(&old.texts);
     t.color_scheme = old.color_scheme;
     t.accent_color = old.accent_color;
     t.caret_color = old.caret_color;
@@ -1810,7 +1852,6 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     t.clip = old.clip;
     t.mix_blend_mode = old.mix_blend_mode;
     t.transform_flipped = old.transform_flipped;
-    t.transform_matrix.clone_from(&old.transform_matrix);
     t.backface_hidden = old.backface_hidden;
     t.isolate = old.isolate;
     t.animations.clone_from(&old.animations);
@@ -1821,10 +1862,19 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     t.outline_offset = old.outline_offset;
     t.native_frame = old.native_frame;
     if t == *old {
-        StyleDamage::Repaint
-    } else {
-        StyleDamage::Relayout
+        return StyleDamage::Repaint;
     }
+    // Another transform value moves painted boxes; `none` or not decides
+    // about containing blocks, which layout places boxes against.
+    if t.transform.is_some() == old.transform.is_some() {
+        t.transform = old.transform;
+        t.transform_matrix.clone_from(&old.transform_matrix);
+        t.transform_origin = old.transform_origin;
+        if t == *old {
+            return StyleDamage::Transform;
+        }
+    }
+    StyleDamage::Relayout
 }
 
 struct Ctx<'a> {
@@ -2197,7 +2247,7 @@ impl<'a> Ctx<'a> {
         }
         let hints = presentational_hints(self.doc, id, el, self.base);
         let cq = self.cq_ref(styles, id);
-        let key = hints.is_none().then(|| ShareKey {
+        let key = (hints.is_none() && !el.has_attr("inert")).then(|| ShareKey {
             parent: parent.map_or(0, ptr),
             parent_customs: ptr(&paux.customs),
             parent_grid: paux.grid.as_ref().map_or(0, ptr),
@@ -2260,6 +2310,20 @@ impl<'a> Ctx<'a> {
             style.background_color = v.background_color;
             style.border_color = v.border_color;
             style.text_decoration_color = v.text_decoration_color;
+            // `:visited` rules only recolor the lines.
+            if let (Some(d), Some(vd)) = (&mut style.decorations, &v.decorations)
+                && d.len() == vd.len()
+                && d.iter().zip(vd.iter()).any(|(a, b)| a.color != b.color)
+            {
+                *d = d
+                    .iter()
+                    .zip(vd.iter())
+                    .map(|(a, b)| AppliedDecoration {
+                        color: b.color,
+                        ..*a
+                    })
+                    .collect();
+            }
         }
         let style = Arc::new(style);
         let customs = if customs.is_empty() && paux.customs.is_empty() {
@@ -2328,7 +2392,9 @@ impl<'a> Ctx<'a> {
                 PseudoElement::Before | PseudoElement::After => {
                     buf.iter().any(|&(r, _)| rules[r as usize].rule.has_content)
                 }
-                PseudoElement::Marker => style.display == Display::ListItem,
+                PseudoElement::Marker => {
+                    style.display == Display::ListItem || style.inline_list_item
+                }
                 PseudoElement::FirstLine | PseudoElement::FirstLetter => matches!(
                     style.display,
                     Display::Block
@@ -2791,6 +2857,15 @@ pub(crate) fn substitute(
     Some(out)
 }
 
+/// Environment variables every page has; on a desktop screen without
+/// cutouts or an on-screen keyboard they are all `0px`.
+fn is_zero_env(name: &str) -> bool {
+    ["safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"]
+        .iter()
+        .filter_map(|p| name.strip_prefix(p))
+        .any(|side| matches!(side, "top" | "right" | "bottom" | "left" | "width" | "height"))
+}
+
 fn subst_into(
     input: &mut Parser<'_>,
     out: &mut String,
@@ -2809,6 +2884,8 @@ fn subst_into(
                     let refname = i.expect_ident()?.clone();
                     let value = if is_var && refname.starts_with("--") {
                         lookup(&refname)
+                    } else if !is_var && is_zero_env(&refname) {
+                        Some(Arc::from("0px"))
                     } else {
                         None
                     };
@@ -2860,12 +2937,8 @@ struct Flags {
     border_color_current: [bool; 4],
     /// `outline-color` still `currentColor`.
     outline_color_current: bool,
-    /// Own `text-decoration-line`.
-    own_deco: Option<TextDecorationLine>,
-    /// Own `text-decoration-color`.
-    deco_color: Option<Color>,
-    /// Color space of the own `text-decoration-color`.
-    deco_origin: Option<lumen_common::style::ColorOrigin>,
+    /// `text-decoration-color` still `currentColor`.
+    deco_color_current: bool,
     /// Specified track lists and areas (for line names).
     rows: Option<Arc<TrackList>>,
     cols: Option<Arc<TrackList>>,
@@ -3045,6 +3118,7 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::Display => {
             dst.display = src.display;
             dst.flow_root = src.flow_root;
+            dst.inline_list_item = src.inline_list_item;
         }
         P::Position => dst.position = src.position,
         P::Float => dst.float = src.float,
@@ -3168,7 +3242,10 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         }
         P::Color => dst.color = src.color,
         P::FontFamily => dst.font_family = src.font_family.clone(),
-        P::FontSize => dst.font_size = src.font_size,
+        P::FontSize => {
+            dst.font_size = src.font_size;
+            dst.font_size_fixed = src.font_size_fixed;
+        }
         P::FontWeight => dst.font_weight = src.font_weight,
         P::FontStyle => dst.font_style = src.font_style,
         P::LineHeight => dst.line_height = src.line_height,
@@ -3180,6 +3257,13 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::TextBoxEdge => dst.text_box_edge = src.text_box_edge,
         P::TextDecorationLine => dst.text_decoration_line = src.text_decoration_line,
         P::TextDecorationColor => dst.text_decoration_color = src.text_decoration_color,
+        P::TextDecorationStyle => dst.text_decoration_style = src.text_decoration_style,
+        P::TextDecorationThickness => {
+            dst.text_decoration_thickness = src.text_decoration_thickness;
+        }
+        P::TextDecorationSkipInk => dst.text_decoration_ink = src.text_decoration_ink,
+        P::TextUnderlineOffset => dst.text_underline_offset = src.text_underline_offset,
+        P::TextUnderlinePosition => dst.text_underline_position = src.text_underline_position,
         P::TextTransform => dst.text_transform = src.text_transform,
         P::TextIndent => dst.text_indent = src.text_indent,
         P::WhiteSpace => dst.white_space = src.white_space,
@@ -3191,6 +3275,9 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::OutlineOffset => dst.outline_offset = src.outline_offset,
         P::BoxOrient => dst.box_orient_vertical = src.box_orient_vertical,
         P::OverflowWrap => dst.overflow_wrap = src.overflow_wrap,
+        P::WhiteSpaceCollapse => {
+            dst.white_space = dst.white_space.with_collapse(src.white_space.with_wrap(true));
+        }
         P::TextWrapMode => dst.white_space = dst.white_space.with_wrap(src.white_space.wraps()),
         P::VerticalAlign => dst.vertical_align = src.vertical_align,
         P::ListStyleType => dst.list_style_type = src.list_style_type,
@@ -3501,6 +3588,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     ) -> Self {
         let mut s = ComputedStyle::inherit_from(parent);
         s.border_width = Edges::all(3.0);
+        s.inert |= el.has_attr("inert");
         if is_root {
             // Inherited from here by every element (web fonts).
             s.font_scope = ctx.doc.font_scope;
@@ -3518,9 +3606,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             f: Flags {
                 border_color_current: [true; 4],
                 outline_color_current: true,
-                own_deco: None,
-                deco_color: None,
-                deco_origin: None,
+                deco_color_current: true,
                 rows: None,
                 cols: None,
                 areas: None,
@@ -3627,7 +3713,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .collect();
             (!runs.is_empty()).then(|| runs.into())
         });
-        let transitions = list(Prop::TransitionProperty).and_then(|props| {
+        // Without `transition-property` every property transitions.
+        let every = [Box::from("all")];
+        let props = list(Prop::TransitionProperty)
+            .or_else(|| list(Prop::TransitionDuration).map(|_| &every[..]));
+        let transitions = props.and_then(|props| {
             let (durs, delays, timings) = (
                 list(Prop::TransitionDuration),
                 list(Prop::TransitionDelay),
@@ -3642,7 +3732,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                     delay: at(delays, i, 0.0),
                     timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
                 })
-                .filter(|t| t.duration > 0.0 && &*t.property != "none")
+                // (`0s` with a delay holds the change back.)
+                .filter(|t| t.duration.max(0.0) + t.delay > 0.0 && &*t.property != "none")
                 .collect();
             (!items.is_empty()).then(|| items.into())
         });
@@ -3676,6 +3767,12 @@ impl<'b, 'a> Builder<'b, 'a> {
             .into_iter()
             .chain(ALL_PROPS.iter().copied().filter(|p| !FIRST.contains(p)));
         for prop in order {
+            if prop == Prop::LineHeight {
+                self.generic_font_size(matches!(
+                    winners[Prop::FontSize as usize],
+                    Some((Value::Number(_), _))
+                ));
+            }
             let Some((value, origin)) = winners[prop as usize] else {
                 continue;
             };
@@ -3709,6 +3806,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 v => self.apply(prop, v),
             }
         }
+        self.motion_texts(&winners);
+        self.apply_others(matched);
         // Chrome's `LayoutTheme::IsControlStyled`: an author border,
         // border radius or background turns the native look off.
         self.s.native_frame = self.s.appearance == Appearance::Auto
@@ -3716,6 +3815,205 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .iter()
                 .any(|&p| matches!(winners[p as usize], Some((_, origin)) if origin > 0));
         self.apply_motion();
+    }
+
+    /// The generic `monospace` alone has a default size of 13 px, other
+    /// families 16 px: a size that goes back to the default follows the
+    /// family (Chrome's `CheckForGenericFamilyChange`). `keyword`: the
+    /// element's own size is a keyword.
+    fn generic_font_size(&mut self, keyword: bool) {
+        let mono = |s: &ComputedStyle| matches!(&*s.font_family, [FontFamily::Monospace]);
+        let (own, inherited) = (mono(&self.s), !keyword && mono(self.parent));
+        if own != inherited && !self.s.font_size_fixed {
+            self.s.font_size *= if own { 13.0 / 16.0 } else { 16.0 / 13.0 };
+        }
+    }
+
+    /// The specified `transition-*`/`animation-*` lists, where the computed
+    /// items leave something out (items without a duration, animations
+    /// without `@keyframes`).
+    fn motion_texts(&mut self, w: &Winners<'_>) {
+        let list = |p: Prop| match w[p as usize] {
+            Some((Value::Anim(l), _)) => Some(&**l),
+            _ => None,
+        };
+        let len = |p: Prop| list(p).map_or(0, <[_]>::len);
+        let items = self.s.transitions.as_ref().map_or(0, |t| t.len());
+        let runs = self.s.animations.as_ref().map_or(0, |a| a.len());
+        let groups: [(&[Prop], usize, usize); 2] = [
+            (
+                &crate::keyframes::TRANSITION_LONGHANDS,
+                items,
+                len(Prop::TransitionProperty).max(1),
+            ),
+            (
+                &crate::keyframes::ANIMATION_LONGHANDS,
+                runs,
+                len(Prop::AnimationName).max(1),
+            ),
+        ];
+        for (props, modelled, specified) in groups {
+            if modelled == specified {
+                continue;
+            }
+            for &p in props {
+                let Some(l) = list(p) else { continue };
+                let text = l
+                    .iter()
+                    .map(|v| crate::keyframes::item_text(p, v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.s
+                    .set_property_text(p.name(), false, Some(text.into()));
+            }
+        }
+    }
+
+    /// The computed texts of the unmodelled properties.
+    fn apply_others(&mut self, matched: &[Matched<'_>]) {
+        if matched.iter().all(|m| m.block.others.is_empty()) {
+            return;
+        }
+        // Shorthand resets matter only to properties something else set.
+        let mut mentioned: Vec<u8> = matched
+            .iter()
+            .flat_map(|m| &m.block.others)
+            .filter_map(|d| match d.target {
+                OtherTarget::One(i) => Some(i),
+                OtherTarget::ResetBy(_) => None,
+            })
+            .collect();
+        if let Some(texts) = self.s.texts.as_deref() {
+            mentioned.extend(texts.iter().filter_map(|t| crate::other::find(t.name)));
+        }
+        mentioned.sort_unstable();
+        mentioned.dedup();
+        for i in mentioned {
+            let sets = |d: &&OtherDecl| match d.target {
+                OtherTarget::One(k) => k == i,
+                OtherTarget::ResetBy("all") => true,
+                OtherTarget::ResetBy(s) => crate::other::reset_by(s).contains(&i),
+            };
+            // As `cascade`: important declarations by reversed origin, then
+            // the normal ones.
+            let winner = (0..3)
+                .find_map(|origin| {
+                    important_order(matched, origin).into_iter().rev().find_map(|m| {
+                        let mut list = m.block.others.iter().rev().filter(|d| d.important);
+                        list.find(sets)
+                    })
+                })
+                .or_else(|| {
+                    matched.iter().rev().find_map(|m| {
+                        let mut list = m.block.others.iter().rev().filter(|d| !d.important);
+                        list.find(sets)
+                    })
+                });
+            if let Some(d) = winner {
+                self.apply_other(i, &d.value);
+            }
+        }
+    }
+
+    fn apply_other(&mut self, i: u8, value: &OtherValue) {
+        let def = &crate::other::OTHERS[usize::from(i)];
+        let text = match value {
+            OtherValue::Wide(w) => {
+                let inherit = *w == Wide::Inherit || (*w != Wide::Initial && def.inherited);
+                inherit
+                    .then(|| self.parent.property_text(def.name).cloned())
+                    .flatten()
+            }
+            OtherValue::Text(text, base) => Some(self.other_text(def.name, text, base.as_deref())),
+            OtherValue::Unparsed(u, name) => {
+                let customs = self.customs;
+                substitute(&u.text, &mut |n| customs.get(n).cloned())
+                    .and_then(|t| crate::sheet::other_values(name, t.trim()))
+                    .and_then(|l| l.into_iter().find(|(n, _)| *n == def.name))
+                    .map(|(_, t)| self.other_text(def.name, &t, u.base.as_ref()))
+                    .or_else(|| {
+                        def.inherited
+                            .then(|| self.parent.property_text(def.name).cloned())
+                            .flatten()
+                    })
+            }
+        };
+        self.s.set_property_text(def.name, def.inherited, text);
+    }
+
+    /// The computed form of the canonical specified `text` of `name`.
+    fn other_text(&self, name: &str, text: &str, base: Option<&Url>) -> Arc<str> {
+        use crate::cssom_value::num;
+        match name {
+            "font-stretch" => {
+                let pct = match text {
+                    "ultra-condensed" => "50%",
+                    "extra-condensed" => "62.5%",
+                    "condensed" => "75%",
+                    "semi-condensed" => "87.5%",
+                    "normal" => "100%",
+                    "semi-expanded" => "112.5%",
+                    "expanded" => "125%",
+                    "extra-expanded" => "150%",
+                    "ultra-expanded" => "200%",
+                    t => t,
+                };
+                return pct.into();
+            }
+            "zoom" => {
+                return match text.strip_suffix('%').map(str::parse::<f64>) {
+                    Some(Ok(v)) => num(v / 100.0).into(),
+                    _ if text == "normal" => "1".into(),
+                    _ => text.into(),
+                };
+            }
+            // Keywords scale with the font (Blink's `StyleBuilderConverter`).
+            "-webkit-text-stroke-width" => {
+                let widths = match text {
+                    "thin" => 1.0,
+                    "medium" => 3.0,
+                    "thick" => 5.0,
+                    _ => 0.0,
+                };
+                if widths > 0.0 {
+                    let px = widths * f64::from(self.s.font_size) / 48.0;
+                    return format!("{}px", num(px)).into();
+                }
+            }
+            _ => {}
+        }
+        let px = |part: &str| {
+            if part.parse::<f64>().is_ok() || part.ends_with('%') {
+                return None;
+            }
+            let l = self.lin(&crate::other::length_of(part)?)?;
+            Some(if l.pct == 0.0 {
+                format!("{}px", num(f64::from(l.resolve(0.0))))
+            } else {
+                let (sign, px) = if l.px < 0.0 { ('-', -l.px) } else { ('+', l.px) };
+                format!(
+                    "calc({}% {sign} {}px)",
+                    num(f64::from(l.pct * 100.0)),
+                    num(f64::from(px))
+                )
+            })
+        };
+        let colored = name.ends_with("color");
+        let color = |part: &str| {
+            if !colored {
+                return None;
+            }
+            let mut i = cssparser::Parser::new(part);
+            let c = crate::values::parse_color(&mut i).ok()?;
+            let c = c.resolve(self.s.color, self.s.color_scheme);
+            Some(crate::cssom_value::rgb_text(
+                f64::from(c.r),
+                f64::from(c.g),
+                f64::from(c.b),
+                f64::from(c.a) / 255.0,
+            ))
+        };
+        crate::other::computed(text, &px, &color, &ValueCtx { base }).into()
     }
 
     /// Apply running animations and transitions (the interpolation origin
@@ -3751,6 +4049,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
             }
         }
+        let mut effects: Vec<(Arc<str>, Effect)> = Vec::new();
         if let Some(list) = motion.anims.get(&self.id) {
             for anim in list {
                 let declared = self
@@ -3761,6 +4060,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 if !declared {
                     continue;
                 }
+                if anim.effect.is_none() {
+                    effects.push((anim.name.clone(), self.animation_effect(&anim.name)));
+                }
                 let Some(progress) = anim.progress(now) else {
                     continue;
                 };
@@ -3768,9 +4070,41 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         }
         drop(motion);
+        for (name, effect) in effects {
+            cell.borrow_mut().set_effect(self.id, &name, effect);
+        }
         for (prop, from, to) in retargets {
             cell.borrow_mut().restart_trans(self.id, prop, from, to);
         }
+    }
+
+    /// What the keyframes of animation `name` can do to the element.
+    fn animation_effect(&self, name: &str) -> Effect {
+        let mut effect = Effect::default();
+        let Some(kf) = self.ctx.keyframes.get(name) else {
+            return effect;
+        };
+        // Offsets without a `transform` use the underlying one.
+        let mut lists = vec![transform_ops_from_style(&self.s)];
+        let mut transforms = false;
+        for d in kf.frames.iter().flat_map(|(_, block)| &block.decls) {
+            let Some(prop) = motion_prop_for(d.prop) else {
+                continue;
+            };
+            effect.layout |= prop.affects_layout();
+            if prop == MotionProp::Transform {
+                transforms = true;
+                if let Some(MotionValue::Transform(ops)) =
+                    self.motion_keyframe_value(d.prop, prop, &d.value)
+                {
+                    lists.push(ops);
+                }
+            }
+        }
+        // Keyframes ease between their own values: never beyond them.
+        effect.transform =
+            transforms.then(|| transform_reach(lists.iter().map(Vec::as_slice), 0.0));
+        effect
     }
 
     /// Interpolate the keyframes of animation `name` at `progress` and set
@@ -3902,6 +4236,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn set_motion_value(&mut self, prop: MotionProp, value: MotionValue) {
         match (prop, value) {
             (MotionProp::Opacity, MotionValue::Opacity(v)) => self.s.opacity = v,
+            (MotionProp::Visibility, MotionValue::Visibility(v)) => self.s.visibility = v,
             (MotionProp::Color, MotionValue::Color(c)) => {
                 self.s.color = c;
                 self.s.set_color_origin(ColorSlot::Color, None);
@@ -4055,6 +4390,11 @@ impl<'b, 'a> Builder<'b, 'a> {
             initial_style()
         };
         copy_prop(prop, &mut self.s, src);
+        if self.s.texts.is_some() || src.texts.is_some() {
+            let text = src.property_text(prop.name()).cloned();
+            self.s
+                .set_property_text(prop.name(), prop.inherited(), text);
+        }
         if matches!(
             prop,
             Prop::BackgroundPositionX
@@ -4076,16 +4416,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.f.border_color_current[side(prop)] = !inherit;
             }
             Prop::OutlineColor => self.f.outline_color_current = !inherit,
-            Prop::TextDecorationLine => {
-                self.f.own_deco = (w == Wide::Inherit).then_some(self.parent.text_decoration_line);
-            }
-            Prop::TextDecorationColor => {
-                self.f.deco_color =
-                    (w == Wide::Inherit).then_some(self.parent.text_decoration_color);
-                self.f.deco_origin = (w == Wide::Inherit)
-                    .then(|| self.parent.color_origin(ColorSlot::TextDecorationColor))
-                    .flatten();
-            }
+            Prop::TextDecorationColor => self.f.deco_color_current = !inherit,
             Prop::GridTemplateRows => self.f.rows = None,
             Prop::GridTemplateColumns => self.f.cols = None,
             Prop::GridTemplateAreas => self.f.areas = None,
@@ -4298,9 +4629,12 @@ impl<'b, 'a> Builder<'b, 'a> {
                     .iter()
                     .map(|p| match p {
                         ContentPart::Text(t) => ContentItem::Text(t.clone()),
-                        ContentPart::Attr(a) => {
+                        ContentPart::Attr(a, fallback) => {
                             self.used_attr.set(true);
-                            ContentItem::Text(Arc::from(self.el.attr(a).unwrap_or("")))
+                            ContentItem::Text(match self.el.attr(a) {
+                                Some(v) => Arc::from(v),
+                                None => fallback.clone(),
+                            })
                         }
                         ContentPart::Counter { name, style } => ContentItem::Counter {
                             name: name.clone(),
@@ -4329,12 +4663,32 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn apply(&mut self, prop: Prop, v: &Value) {
         use Prop as P;
         use Value as V;
+        if let V::WithText(value, text) = v {
+            self.apply(prop, value);
+            self.s
+                .set_property_text(prop.name(), prop.inherited(), Some(text.clone()));
+            return;
+        }
+        if self.s.texts.is_some() {
+            self.s
+                .set_property_text(prop.name(), prop.inherited(), None);
+        }
         let i = side(prop);
         let scheme = self.s.color_scheme;
         match (prop, v) {
             (P::Display, V::Display(d, flow_root)) => {
                 self.s.display = *d;
                 self.s.flow_root = *flow_root;
+                self.s.inline_list_item = false;
+            }
+            (P::Display, V::InlineListItem(root)) => {
+                self.s.display = if *root {
+                    Display::InlineBlock
+                } else {
+                    Display::Inline
+                };
+                self.s.flow_root = false;
+                self.s.inline_list_item = true;
             }
             (P::Position, V::Position(p)) => self.s.position = *p,
             (P::Float, V::Float(f)) => self.s.float = *f,
@@ -4404,7 +4758,17 @@ impl<'b, 'a> Builder<'b, 'a> {
                 });
                 self.f.transform_parts[3] = t.clone();
             }
-            (P::Translate, V::Transform(t)) => self.f.transform_parts[0] = t.clone(),
+            (P::Translate, V::Transform(t)) => {
+                self.f.transform_parts[0] = t.clone();
+                if let Some([TransformFn::Translate(x, y)]) = t.as_deref() {
+                    let text = match (self.lp(x), self.lp(y)) {
+                        (x, LengthPercentage::Px(0.0)) => lp_text(x),
+                        (x, y) => format!("{} {}", lp_text(x), lp_text(y)),
+                    };
+                    self.s
+                        .set_property_text("translate", false, Some(text.into()));
+                }
+            }
             (P::Rotate, V::Transform(t)) => self.f.transform_parts[1] = t.clone(),
             (P::Scale, V::Transform(t)) => self.f.transform_parts[2] = t.clone(),
             (P::TransformOrigin, V::Origin(x, y)) => {
@@ -4659,6 +5023,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                     },
                 };
                 self.s.font_size = l.px(&lctx, pf).max(0.0);
+                self.s.font_size_fixed = self.parent.font_size_fixed || !l.is_font_relative();
+            }
+            (P::FontSize, V::Number(px)) => {
+                self.s.font_size = *px;
+                self.s.font_size_fixed = false;
             }
             (P::FontWeight, V::FontWeight(w)) => {
                 let p = self.parent.font_weight.0;
@@ -4686,15 +5055,44 @@ impl<'b, 'a> Builder<'b, 'a> {
                     LineHeightSpec::Len(len) => LineHeight::Px(self.px(len, fs).max(0.0)),
                 };
             }
-            (P::LetterSpacing, V::Length(l)) => self.s.letter_spacing = self.px(l, 0.0),
-            (P::WordSpacing, V::Length(l)) => self.s.word_spacing = self.px(l, 0.0),
+            (P::LetterSpacing, V::Length(l)) => {
+                self.s.letter_spacing = self.px(l, self.s.font_size);
+            }
+            (P::WordSpacing, V::Length(l)) => self.s.word_spacing = self.px(l, self.s.font_size),
             (P::TextAlign, V::TextAlign(t)) => self.s.text_align = *t,
-            (P::TextDecorationLine, V::TextDecoration(d)) => self.f.own_deco = Some(*d),
+            // Centered unless an ancestor says otherwise.
+            (P::TextAlign, V::Flag(_)) => {
+                self.s.text_align = match self.parent.text_align {
+                    TextAlign::Start => TextAlign::Center,
+                    inherited => inherited,
+                };
+            }
+            (P::TextDecorationLine, V::TextDecoration(d)) => self.s.text_decoration_line = *d,
+            (P::TextDecorationColor, V::Color(ColorSpec::CurrentColor)) => {
+                self.f.deco_color_current = true;
+            }
             (P::TextDecorationColor, V::Color(c)) => {
                 let (color, origin) =
                     c.resolve_full(self.s.color, self.s.color_origin(ColorSlot::Color), scheme);
-                self.f.deco_color = Some(color);
-                self.f.deco_origin = origin;
+                self.s.text_decoration_color = color;
+                self.s
+                    .set_color_origin(ColorSlot::TextDecorationColor, origin);
+                self.f.deco_color_current = false;
+            }
+            (P::TextDecorationStyle, V::DecorationStyle(x)) => self.s.text_decoration_style = *x,
+            (P::TextDecorationThickness, V::Thickness(t)) => {
+                self.s.text_decoration_thickness = match t {
+                    None => DecorationThickness::FromFont,
+                    Some(LenSpec::Auto) => DecorationThickness::Auto,
+                    Some(l) => DecorationThickness::Length(self.lp(l)),
+                };
+            }
+            (P::TextDecorationSkipInk, V::Flag(none)) => self.s.text_decoration_ink = *none,
+            (P::TextUnderlineOffset, V::Length(l)) => {
+                self.s.text_underline_offset = (*l != LenSpec::Auto).then(|| self.lp(l));
+            }
+            (P::TextUnderlinePosition, V::UnderlinePosition(p)) => {
+                self.s.text_underline_position = *p;
             }
             (P::TextTransform, V::TextTransform(t)) => self.s.text_transform = *t,
             (P::TextIndent, V::Length(l)) => self.s.text_indent = self.lp(l),
@@ -4718,6 +5116,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             (P::BoxOrient, V::BoxOrient(v)) => self.s.box_orient_vertical = *v,
             (P::OverflowWrap, V::OverflowWrap(w)) => self.s.overflow_wrap = *w,
+            (P::WhiteSpaceCollapse, V::Collapse(c)) => {
+                self.s.white_space = self.s.white_space.with_collapse(*c);
+            }
             (P::TextWrapMode, V::WrapMode(w)) => {
                 self.s.white_space = self.s.white_space.with_wrap(*w)
             }
@@ -4905,6 +5306,11 @@ impl<'b, 'a> Builder<'b, 'a> {
         let pos = |p: &layers::PosSpec| layers::computed_position(p.from_end, self.lp(&p.len));
         let kind = match &g.kind {
             KindSpec::Linear(d) => GradientKind::Linear(*d),
+            KindSpec::Conic { from, x, y } => GradientKind::Conic {
+                from: *from,
+                position_x: pos(x),
+                position_y: pos(y),
+            },
             KindSpec::Radial { shape, size, x, y } => GradientKind::Radial {
                 shape: *shape,
                 size: match size {
@@ -4915,7 +5321,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 position_y: pos(y),
             },
         };
-        let stops = g
+        let mut stops: Vec<ColorStop> = g
             .stops
             .iter()
             .map(|s| ColorStop {
@@ -4923,10 +5329,37 @@ impl<'b, 'a> Builder<'b, 'a> {
                 position: s.position.as_ref().map(|p| self.lp(p)),
             })
             .collect();
+        let mut hints: Vec<(usize, LengthPercentage)> =
+            g.hints.iter().map(|(i, p)| (*i, self.lp(p))).collect();
+        let interpolation = g.interpolation.map(|space| {
+            // Mix in `space` at evenly spread automatic stops; the painter
+            // interpolates between them in sRGB.
+            const STEPS: usize = 16;
+            let mut out = Vec::with_capacity((stops.len() - 1) * STEPS + 1);
+            for w in stops.windows(2) {
+                out.push(w[0]);
+                out.extend((1..STEPS).map(|k| ColorStop {
+                    color: space.mix(w[0].color, w[1].color, k as f32 / STEPS as f32),
+                    position: None,
+                }));
+            }
+            out.extend(stops.last().copied());
+            // A hint pins the even mix of its pair.
+            for (i, at) in hints.drain(..) {
+                out[i * STEPS + STEPS / 2].position = Some(at);
+            }
+            stops = out;
+            GradientInterpolation {
+                text: space.text().into(),
+                steps: STEPS as u8,
+            }
+        });
         Gradient {
             kind,
             stops,
             repeating: g.repeating,
+            hints,
+            interpolation,
         }
     }
 
@@ -5102,7 +5535,20 @@ impl<'b, 'a> Builder<'b, 'a> {
             );
         s.block_origin = s.is_out_of_flow() && !s.display.is_inline_level();
         if self.is_root || s.is_out_of_flow() || parent_is_container {
-            s.display = blockify(s.display);
+            let display = blockify(s.display);
+            if s.inline_list_item {
+                s.flow_root = s.display == Display::InlineBlock;
+                s.display = Display::ListItem;
+                s.inline_list_item = false;
+            } else if display != s.display {
+                if s.texts.is_some() {
+                    let legacy_box =
+                        s.property_text("display").map(|t| &**t) == Some("-webkit-inline-box");
+                    let text = legacy_box.then(|| Arc::from("-webkit-box"));
+                    s.set_property_text("display", false, text);
+                }
+                s.display = display;
+            }
         }
         // Chrome: a form control with an appearance (`<button>`, `<input>`,
         // `<select>`, `<textarea>`, …) is atomic: `inline` computes to
@@ -5120,39 +5566,33 @@ impl<'b, 'a> Builder<'b, 'a> {
         );
         let propagate = !self.is_root && !atomic && !s.is_out_of_flow();
         let color_origin = s.color_origin(ColorSlot::Color);
-        let (mut lines, mut deco_color, mut deco_origin) = if propagate {
-            (
-                parent.text_decoration_line,
-                parent.text_decoration_color,
-                parent.color_origin(ColorSlot::TextDecorationColor),
-            )
-        } else {
-            (TextDecorationLine::NONE, s.color, color_origin)
-        };
+        if self.f.deco_color_current {
+            s.text_decoration_color = s.color;
+            s.set_color_origin(ColorSlot::TextDecorationColor, color_origin);
+        }
+        if !propagate {
+            s.decorations = None;
+        }
         // A `display: contents` element has no box to decorate: its own
         // lines reach neither its text nor its children (Chrome).
-        if let Some(own) = self.f.own_deco
-            && !own.is_none()
-            && s.display != Display::Contents
-        {
-            lines.underline |= own.underline;
-            lines.overline |= own.overline;
-            lines.line_through |= own.line_through;
-            if let Some(c) = self.f.deco_color {
-                deco_color = c;
-                deco_origin = self.f.deco_origin;
-            } else {
-                deco_color = s.color;
-                deco_origin = color_origin;
-            }
+        if !s.text_decoration_line.is_none() && s.display != Display::Contents {
+            let own = AppliedDecoration {
+                line: s.text_decoration_line,
+                style: s.text_decoration_style,
+                // The lines of `currentcolor` match the glyphs' fill.
+                color: match s.text_fill_color {
+                    Some(fill) if self.f.deco_color_current => fill,
+                    _ => s.text_decoration_color,
+                },
+                thickness: s.text_decoration_thickness,
+                underline_offset: s.text_underline_offset,
+                underline_position: s.text_underline_position,
+                skip_ink: !s.text_decoration_ink,
+                font_size: s.font_size,
+            };
+            let outer = s.decorations.as_deref().unwrap_or_default();
+            s.decorations = Some(outer.iter().copied().chain([own]).collect());
         }
-        if lines.is_none() {
-            deco_color = s.color;
-            deco_origin = color_origin;
-        }
-        s.text_decoration_line = lines;
-        s.text_decoration_color = deco_color;
-        s.set_color_origin(ColorSlot::TextDecorationColor, deco_origin);
 
         // Borders: `currentColor` initial, widths zeroed without a style,
         // snapped to device pixels like browsers do.
@@ -5176,9 +5616,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.outline_color = s.color;
             s.set_color_origin(ColorSlot::OutlineColor, color_origin);
         }
-        if s.outline_style == BorderStyle::None {
-            s.outline_width = 0.0;
-        } else if s.outline_width > 0.0 {
+        if s.outline_width > 0.0 {
             s.outline_width = ((s.outline_width * dpr).floor() / dpr).max(1.0 / dpr);
         }
 
@@ -5188,6 +5626,23 @@ impl<'b, 'a> Builder<'b, 'a> {
             self.f.areas.as_deref(),
         );
         (self.s, grid)
+    }
+}
+
+/// `<length-percentage>` as computed text.
+fn lp_text(v: LengthPercentage) -> String {
+    use crate::cssom_value::num;
+    match v {
+        LengthPercentage::Px(v) => format!("{}px", num(f64::from(v))),
+        LengthPercentage::Percent(p) => format!("{}%", num(f64::from(p * 100.0))),
+        LengthPercentage::Calc(c) => {
+            let (sign, px) = if c.px < 0.0 { ('-', -c.px) } else { ('+', c.px) };
+            format!(
+                "calc({}% {sign} {}px)",
+                num(f64::from(c.percent * 100.0)),
+                num(f64::from(px))
+            )
+        }
     }
 }
 
@@ -5207,10 +5662,24 @@ fn blockify(d: Display) -> Display {
     }
 }
 
+/// The clock of CSS animations and transitions.
+#[cfg(not(test))]
+fn motion_now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+/// The test clock: real until a test sets it, then only [`tests::advance`]
+/// moves it.
+#[cfg(test)]
+fn motion_now() -> std::time::Instant {
+    MOTION_NOW.get().unwrap_or_else(std::time::Instant::now)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Elements styled (including aux recomputations) on this thread.
     static STYLED: Cell<usize> = const { Cell::new(0) };
+    static MOTION_NOW: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -6013,8 +6482,16 @@ mod tests {
         }
     }
 
+    /// Freezes this thread's motion clock on first use and moves it `ms`
+    /// milliseconds on.
+    fn advance(ms: u64) {
+        let now = MOTION_NOW.get().unwrap_or_else(std::time::Instant::now);
+        MOTION_NOW.set(Some(now + std::time::Duration::from_millis(ms)));
+    }
+
     #[test]
     fn finite_animation_interpolates_then_settles() {
+        advance(0);
         let (engine, doc, sheets, x) = motion_fixture(
             "@keyframes fade { from { opacity: 0 } to { opacity: 1 } } \
              #x { animation: fade .4s linear both }",
@@ -6028,23 +6505,24 @@ mod tests {
         };
         let input = motion_input(&doc, &sheets, &media);
         let mut map = engine.compute_styles(&input);
-        assert!(engine.motion_active(&map), "the animation just started");
+        assert!(!engine.motion_targets(&map).is_empty(), "the animation just started");
         // The first tick puts it at progress ~0 (fill `both` holds 0).
-        engine.tick_motion(&input, &mut map);
+        engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
-        assert!(start < 0.05, "starts transparent: {start}");
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        engine.tick_motion(&input, &mut map);
+        assert_eq!(start, 0.0, "starts transparent");
+        advance(100);
+        engine.tick_motion(&input, &mut map, None);
         let mid = map.get(x).unwrap().opacity;
-        assert!(mid > 0.1 && mid < 0.9, "interpolated: {mid}");
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        engine.tick_motion(&input, &mut map);
+        assert!((mid - 0.25).abs() < 1e-5, "interpolated: {mid}");
+        advance(300);
+        engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0, "final keyframe");
-        assert!(!engine.motion_active(&map), "finished: idle again");
+        assert!(engine.motion_targets(&map).is_empty(), "finished: idle again");
     }
 
     #[test]
     fn infinite_rotation_advances_without_ending() {
+        advance(0);
         let (engine, doc, sheets, x) = motion_fixture(
             "@keyframes spin { to { transform: rotate(360deg) } } \
              #x { animation: spin 2s linear infinite }",
@@ -6058,8 +6536,8 @@ mod tests {
         };
         let input = motion_input(&doc, &sheets, &media);
         let mut map = engine.compute_styles(&input);
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        engine.tick_motion(&input, &mut map);
+        advance(250);
+        engine.tick_motion(&input, &mut map, None);
         let matrix = map
             .get(x)
             .unwrap()
@@ -6069,17 +6547,20 @@ mod tests {
         let TransformOp::Linear(m) = matrix[0] else {
             panic!("{matrix:?}");
         };
-        // A quarter turn after ~250 ms of a 2 s animation: the matrix must
-        // not be the identity.
+        // An eighth of a turn after 250 ms of a 2 s animation.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
         assert!(
-            (m[0] - 1.0).abs() > 1e-3 || m[1].abs() > 1e-3,
+            (m[0] - half).abs() < 1e-4 && (m[1] - half).abs() < 1e-4,
             "turned: {m:?}"
         );
-        assert!(engine.motion_active(&map), "infinite never finishes");
+        advance(100_000);
+        engine.tick_motion(&input, &mut map, None);
+        assert!(!engine.motion_targets(&map).is_empty(), "infinite never finishes");
     }
 
     #[test]
     fn transition_interpolates_from_the_old_value() {
+        advance(0);
         let (engine, doc, sheets, x) = motion_fixture(
             "#x { opacity: 0; background-color: #08f; color: #001; \
              transition: opacity .4s linear, background-color .4s linear, color .4s linear } \
@@ -6099,30 +6580,25 @@ mod tests {
         let changes = doc.take_changes();
         let input = motion_input(&doc, &sheets, &media);
         engine.restyle(&input, &mut map, &changes);
-        assert!(engine.motion_active(&map), "the transition started");
-        engine.tick_motion(&input, &mut map);
+        assert!(!engine.motion_targets(&map).is_empty(), "the transition started");
+        engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
-        assert!(start < 0.05, "holds the old value: {start}");
+        assert_eq!(start, 0.0, "holds the old value");
         for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
-            engine.tick_motion(&input, &mut map);
+            advance(16);
+            engine.tick_motion(&input, &mut map, None);
         }
         {
             let s = map.get(x).unwrap();
             let mid = s.opacity;
-            assert!(mid > 0.05 && mid < 0.95, "interpolated: {mid}");
-            let bg = s.background_color;
-            assert!(
-                bg.r > 20 && bg.r < 240 && bg.b > 20,
-                "background interpolates: {bg:?}"
-            );
-            let fg = s.color;
-            assert!(fg.r < 240 && fg.b > 10, "color interpolates: {fg:?}");
+            assert!((mid - 0.4).abs() < 1e-5, "interpolated: {mid}");
+            assert_eq!(s.background_color, Color::rgb(102, 102, 153));
+            assert_eq!(s.color, Color::rgb(102, 102, 112));
         }
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        engine.tick_motion(&input, &mut map);
+        advance(240);
+        engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0);
         assert_eq!(map.get(x).unwrap().background_color, Color::rgb(255, 51, 0));
-        assert!(!engine.motion_active(&map));
+        assert!(engine.motion_targets(&map).is_empty());
     }
 }

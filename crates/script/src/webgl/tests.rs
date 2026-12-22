@@ -1,16 +1,69 @@
-//! Direct unit tests of the GLSL ES compiler and the shader VM (the JS-level
-//! end-to-end tests live in `tests/webgl.rs`).
+//! Direct unit tests of the GLSL ES compiler and compiled shaders (the
+//! JS-level end-to-end tests live in `tests/webgl.rs`).
 
+use super::exec::{LaneProgram, Machine};
 use super::glsl;
+use super::lanes::{ALL, N};
+use super::lower::{Input, Wiring};
 use super::tex::{self, Image, Texels};
-use super::vm::{Base, Dim, FragInputs, Sampler, SamplerKind, Stage, Vm};
+use super::vm::{Base, Compiled, Dim, Sampler, SamplerKind, Stage};
 
 fn compile(src: &str, stage: Stage) -> super::vm::Compiled {
     glsl::compile(src, stage).unwrap_or_else(|e| panic!("compile failed: {e}\n{src}"))
 }
 
-fn identity_map(n: u32) -> Vec<u32> {
-    (0..n).collect()
+fn lane_program(compiled: &Compiled) -> LaneProgram {
+    let identity: Vec<u32> = (0..compiled.uniform_slots.max(16)).collect();
+    let wiring = Wiring {
+        uniforms: &identity,
+        attribs: &identity,
+        varyings: vec![true; compiled.varying_slots as usize],
+    };
+    LaneProgram::compile(compiled, &wiring).unwrap()
+}
+
+/// Output 0 of a fragment shader whose lanes all see the same.
+fn shade_with(compiled: &Compiled, uniforms: &[f32], samplers: &[Option<Sampler<'_>>]) -> [f32; 4] {
+    let program = lane_program(compiled);
+    let values = program.uniform_values(uniforms, [1.0; 2], 0);
+    let mut machine = Machine::new(&program, uniforms, &values, samplers, true);
+    assert_eq!(machine.run(ALL), ALL);
+    let (location, regs) = program.colors[0];
+    assert_eq!(location, 0);
+    regs.map(|r| {
+        let lanes = machine.reg(r);
+        let same = |l: usize| lanes.get(l).to_bits() == lanes.get(0).to_bits();
+        assert!((1..N).all(same));
+        lanes.get(0)
+    })
+}
+
+fn shade(compiled: &Compiled) -> [f32; 4] {
+    shade_with(compiled, &vec![0.0; compiled.uniform_slots as usize], &[])
+}
+
+/// Position, point size and varyings of a vertex with the attribute value
+/// `attrib` at location 0.
+fn vertex(compiled: &Compiled, uniforms: &[f32], attrib: [f32; 4]) -> ([f32; 4], f32, Vec<f32>) {
+    let program = lane_program(compiled);
+    let values = program.uniform_values(uniforms, [1.0; 2], 0);
+    let mut machine = Machine::new(&program, uniforms, &values, &[], false);
+    for (input, reg) in &program.inputs {
+        if let Input::Attrib(0, component) = input {
+            machine.regs[*reg as usize].set(0, attrib[usize::from(*component)]);
+        }
+    }
+    assert_eq!(machine.run(1), 1);
+    let (position, size) = program.position.unwrap();
+    let mut varyings = vec![0.0; compiled.varying_slots as usize];
+    for (slot, reg) in &program.varyings {
+        varyings[*slot as usize] = machine.reg(*reg).get(0);
+    }
+    (
+        position.map(|r| machine.reg(r).get(0)),
+        machine.reg(size).get(0),
+        varyings,
+    )
 }
 
 #[test]
@@ -84,16 +137,7 @@ fn fragment_shader_runs_functions_loops_and_builtins() {
            gl_FragColor = vec4(v, clamp(v * 2.0, 0.0, 1.0), smoothstep(0.0, 1.0, v), 1.0); }",
         Stage::Fragment,
     );
-    let uniforms: Vec<f32> = vec![0.0; compiled.uniform_slots as usize];
-    let map = identity_map(compiled.uniform_slots);
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    vm.frag = FragInputs {
-        coord: [1.0, 2.0, 0.5, 1.0],
-        ..FragInputs::default()
-    };
-    let out = vm.run();
-    assert!(!out.discarded);
-    let color = vm.frag_color(0).unwrap();
+    let color = shade(&compiled);
     assert!((color[0] - 0.4).abs() < 1e-5, "{color:?}");
     assert!((color[1] - 0.8).abs() < 1e-5, "{color:?}");
     assert!((color[2] - 0.352).abs() < 1e-3, "{color:?}");
@@ -113,13 +157,7 @@ fn plain_globals_are_per_invocation_storage() {
            gl_FragColor = vec4(center.x, center.y, hits[1], hits[0]); }",
         Stage::Fragment,
     );
-    let uniforms = vec![0.125f32; compiled.uniform_slots as usize];
-    let map = identity_map(compiled.uniform_slots);
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    for _ in 0..2 {
-        vm.run();
-        assert_eq!(vm.frag_color(0).unwrap(), [0.25, 0.5, 0.25, 0.0]);
-    }
+    assert_eq!(shade_with(&compiled, &[0.125], &[]), [0.25, 0.5, 0.25, 0.0]);
 }
 
 #[test]
@@ -138,22 +176,9 @@ fn vertex_shader_transforms_attributes_with_a_matrix_uniform() {
     uniforms[12] = 5.0;
     uniforms[13] = 6.0;
     uniforms[14] = 7.0;
-    let map = identity_map(compiled.uniform_slots);
-    let attrib_map = vec![0u32];
-    let mut vm = Vm::new(
-        &compiled,
-        &uniforms,
-        &map,
-        &compiled.consts,
-        &attrib_map,
-        &[],
-    );
-    let mut attribs = vec![[0.0f32; 4]; 16];
-    attribs[0] = [1.0, 2.0, 3.0, 1.0];
-    vm.attribs = attribs;
-    let out = vm.run();
-    assert_eq!(out.position, [6.0, 8.0, 10.0, 1.0]);
-    assert_eq!(out.point_size, 4.0);
+    let (position, size, _) = vertex(&compiled, &uniforms, [1.0, 2.0, 3.0, 1.0]);
+    assert_eq!(position, [6.0, 8.0, 10.0, 1.0]);
+    assert_eq!(size, 4.0);
 }
 
 #[test]
@@ -170,11 +195,7 @@ fn structs_construct_and_fields_assign() {
            gl_FragColor = vec4(r.direct + r.indirect, 1.0); }",
         Stage::Fragment,
     );
-    let uniforms: Vec<f32> = vec![0.0; compiled.uniform_slots as usize];
-    let map = identity_map(compiled.uniform_slots);
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    vm.run();
-    assert_eq!(vm.frag_color(0).unwrap(), [1.0, 0.5, 0.0, 1.0]);
+    assert_eq!(shade(&compiled), [1.0, 0.5, 0.0, 1.0]);
 }
 
 #[test]
@@ -186,11 +207,7 @@ fn compound_swizzle_assignment_writes_through() {
            gl_FragColor = c; }",
         Stage::Fragment,
     );
-    let uniforms: Vec<f32> = Vec::new();
-    let map = Vec::new();
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    vm.run();
-    let color = vm.frag_color(0).unwrap();
+    let color = shade(&compiled);
     assert!((color[0] - 0.3).abs() < 1e-5, "{color:?}");
     assert!((color[1] - 0.4).abs() < 1e-5, "{color:?}");
     assert!((color[2] - 0.2).abs() < 1e-5, "{color:?}");
@@ -204,8 +221,6 @@ fn texture_sampling_reads_the_bound_level() {
          void main() { gl_FragColor = texture2D(t, vec2(0.25, 0.75)); }",
         Stage::Fragment,
     );
-    let uniforms = vec![0.0f32];
-    let map = identity_map(1);
     let pixels = vec![
         255, 0, 0, 255, 0, 255, 0, 255, // row 0
         0, 0, 255, 255, 255, 255, 0, 255, // row 1
@@ -220,12 +235,14 @@ fn texture_sampling_reads_the_bound_level() {
         wrap: [tex::e::CLAMP_TO_EDGE; 3],
         min_lod: -1000.0,
         max_lod: 1000.0,
+        max_anisotropy: 1.0,
         compare: None,
     };
     let samplers = vec![Some(sampler), None, None, None];
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &samplers);
-    vm.run();
-    assert_eq!(vm.frag_color(0).unwrap(), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(
+        shade_with(&compiled, &[0.0], &samplers),
+        [0.0, 0.0, 1.0, 1.0]
+    );
 }
 
 #[test]
@@ -305,11 +322,7 @@ fn glsl300_integers_switch_arrays_and_matrix_functions() {
          }",
         Stage::Fragment,
     );
-    let uniforms: Vec<f32> = Vec::new();
-    let map = Vec::new();
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    vm.run();
-    let c = vm.frag_color(0).unwrap();
+    let c = shade(&compiled);
     // u = ((7 << 3) | 1) ^ 15 = 57 ^ 15 = 54.
     assert_eq!(c[0], 54.0);
     // -7 / 2 = -3 (truncation), -7 % 3 = -1.
@@ -328,18 +341,24 @@ fn quads_give_screen_space_derivatives() {
         Stage::Fragment,
     );
     assert!(compiled.derivatives);
-    let uniforms: Vec<f32> = Vec::new();
-    let map = Vec::new();
-    let make = || Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    let mut lanes = [make(), make(), make(), make()];
-    // v = (0.5 * x, 0.25 * window y); lanes 2 and 3 are one row lower.
-    for (l, lane) in lanes.iter_mut().enumerate() {
-        let (x, row) = ((l & 1) as f32, (l >> 1) as f32);
-        lane.varyings_in = vec![0.5 * x, 0.25 * (10.0 - row)];
+    let program = lane_program(&compiled);
+    let values = program.uniform_values(&[], [1.0; 2], 0);
+    let mut machine = Machine::new(&program, &[], &values, &[], true);
+    // v = (0.5 * x, 0.25 * window y); lanes 2 and 3 are one row higher.
+    for (input, reg) in &program.inputs {
+        for l in 0..N {
+            let (x, y) = ((l & 1) as f32, (l >> 1 & 1) as f32);
+            let v = match input {
+                Input::Varying(0) => 0.5 * x,
+                _ => 0.25 * (10.0 + y),
+            };
+            machine.regs[*reg as usize].set(l, v);
+        }
     }
-    super::vm::run_quad(&mut lanes);
-    for lane in &lanes {
-        assert_eq!(lane.frag_color(0).unwrap(), [0.5, 0.25, 1.5, 0.0]);
+    machine.run(ALL);
+    for l in 0..N {
+        let color = program.colors[0].1.map(|r| machine.reg(r).get(l));
+        assert_eq!(color, [0.5, 0.25, 1.5, 0.0]);
     }
 }
 
@@ -359,11 +378,7 @@ fn out_and_inout_parameters_write_back() {
            o = vec4(acc.diffuse.x + acc.spec.y, acc.diffuse.z, f + w.y + m + w.x, 1.0); }",
         Stage::Fragment,
     );
-    let uniforms: Vec<f32> = Vec::new();
-    let map = Vec::new();
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    vm.run();
-    let c = vm.frag_color(0).unwrap();
+    let c = shade(&compiled);
     assert!((c[0] - 2.2).abs() < 1e-5, "{c:?}");
     assert!((c[1] - 0.6).abs() < 1e-5, "{c:?}");
     assert!((c[2] - (0.75 + 2.0 + 0.5 + 1.0)).abs() < 1e-5, "{c:?}");
@@ -380,11 +395,7 @@ fn preprocessor_logical_operators_with_defined() {
          void main() { gl_FragColor = vec4(a, b, 0.0, 1.0); }",
         Stage::Fragment,
     );
-    let uniforms: Vec<f32> = Vec::new();
-    let map = Vec::new();
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &[], &[]);
-    vm.run();
-    assert_eq!(vm.frag_color(0).unwrap(), [1.0, 1.0, 0.0, 1.0]);
+    assert_eq!(shade(&compiled), [1.0, 1.0, 0.0, 1.0]);
 }
 
 /// A vertex shader reads back its own outputs (three.js Sky computes
@@ -397,12 +408,7 @@ fn vertex_shader_reads_back_its_outputs() {
            vUv.x = 0.25; vUv.y = vUv.x + 0.5; gl_Position = p; }",
         Stage::Vertex,
     );
-    let uniforms: Vec<f32> = Vec::new();
-    let map = Vec::new();
-    let attribs = identity_map(1);
-    let mut vm = Vm::new(&compiled, &uniforms, &map, &compiled.consts, &attribs, &[]);
-    vm.run();
-    let v = &vm.varyings_out;
+    let (_, _, v) = vertex(&compiled, &[], [0.0; 4]);
     let at = |name: &str| {
         compiled
             .varyings
@@ -413,4 +419,210 @@ fn vertex_shader_reads_back_its_outputs() {
     };
     assert!((v[at("vE")] - 6.0).abs() < 1e-5, "{v:?}");
     assert_eq!(&v[at("vUv")..at("vUv") + 2], &[0.25, 0.75]);
+}
+
+/// 32-bit integers are exact: hashes, shifts into the sign bit, unsigned
+/// comparison and bit casts.
+#[test]
+fn integers_keep_all_32_bits() {
+    let bits = |body: &str| {
+        let compiled = compile(
+            &format!(
+                "#version 300 es\nprecision highp float; precision highp int; out uvec4 o;\n\
+                 const uint PRIME = 16777619u; const int BIG = 0x7fffffff;\n\
+                 uint pcg(uint v) {{ uint s = v * 747796405u + 2891336453u; \
+                   uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }}\n\
+                 void main() {{ {body} }}"
+            ),
+            Stage::Fragment,
+        );
+        shade(&compiled).map(f32::to_bits)
+    };
+    let pcg = |v: u32| {
+        let s = v.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
+        (w >> 22) ^ w
+    };
+    assert_eq!(
+        bits("o = uvec4(pcg(0u), pcg(12345u), pcg(pcg(7u)), PRIME * PRIME);"),
+        [
+            pcg(0),
+            pcg(12345),
+            pcg(pcg(7)),
+            16_777_619u32.wrapping_mul(16_777_619)
+        ]
+    );
+    assert_eq!(
+        bits(
+            "int m = BIG; m++; o = uvec4(uint(m), uint(-m), uint(m >> 31), \
+             (uint(m) > 5u && m < 5 && bool(m)) ? 1u : 0u);"
+        ),
+        [0x8000_0000, 0x8000_0000, u32::MAX, 1]
+    );
+    assert_eq!(
+        bits(
+            "float x = 3.1415927; int i = floatBitsToInt(x); uint u = floatBitsToUint(-x); \
+             i = 0x5f3759df - (i >> 1); \
+             o = uvec4(uint(i), u, floatBitsToUint(uintBitsToFloat(0x7fc01234u)), 4294967295u / 3u);"
+        ),
+        [
+            0x5f37_59df - (0x4049_0fdb >> 1),
+            0xC049_0FDB,
+            0x7fc0_1234,
+            0x5555_5555
+        ]
+    );
+    assert_eq!(
+        bits(
+            "o = uvec4(packHalf2x16(vec2(1.0, -2.0)), packUnorm2x16(vec2(1.0, 0.5)), \
+               packSnorm2x16(vec2(-1.0, 0.5)), 0u); \
+             o.w = uint(unpackHalf2x16(o.x).y * -8.0 + unpackUnorm2x16(o.y).x \
+               - unpackSnorm2x16(o.z).x * 2.0);"
+        ),
+        [0xC000_3C00, 0x8000_FFFF, 0x4000_8001, 16 + 1 + 2]
+    );
+}
+
+// --- limits: small sources must not exhaust memory or the stack --------------
+
+/// Compile on a stack of the size tabs have.
+fn compile_error(src: String) -> String {
+    let compile = move || glsl::compile(&src, Stage::Fragment).err();
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(compile)
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("the shader compiles")
+}
+
+fn assert_compiles(src: String) {
+    let compile = move || {
+        let compiled = compile(&src, Stage::Fragment);
+        lane_program(&compiled);
+    };
+    let thread = std::thread::Builder::new().stack_size(16 << 20);
+    thread.spawn(compile).unwrap().join().unwrap();
+}
+
+const ES3: &str = "#version 300 es\nprecision highp float; out vec4 o;\n";
+
+#[test]
+fn huge_arrays_are_compile_errors() {
+    for declaration in [
+        "const float a[2000000000] = float[2000000000](1.0);",
+        "float a[2000000000];",
+        "uniform mat4 a[4000];",
+        "struct S { vec4 v[4096]; float w; };",
+        "void f(float a[70000]) {}",
+        "vec4 a[4096]; vec4 b[4096];",
+    ] {
+        let err = compile_error(format!(
+            "{ES3}{declaration} void main() {{ o = vec4(1.0); }}"
+        ));
+        assert!(err.contains("large"), "{declaration}: {err}");
+    }
+    let err = compile_error(format!("{ES3}void main() {{ vec4 a[1000000]; o = a[0]; }}"));
+    assert!(err.contains("large"), "{err}");
+    let err = compile_error(format!(
+        "{ES3}void f(float a[]) {{}} void main() {{ o = vec4(1.0); }}"
+    ));
+    assert!(err.contains("size"), "{err}");
+    assert_compiles(format!(
+        "{ES3}uniform vec4 a[1024]; uniform int i; void main() {{ o = a[i]; }}"
+    ));
+}
+
+#[test]
+fn doubling_macros_are_compile_errors() {
+    let mut src = format!("{ES3}#define M0 1.0\n#define F0(x) x\n");
+    for i in 1..32 {
+        src += &format!(
+            "#define M{i} M{0} + M{0}\n#define F{i}(x) F{0}(x) + F{0}(x)\n",
+            i - 1
+        );
+    }
+    for value in ["M31", "F31(2.0)"] {
+        let err = compile_error(format!("{src}void main() {{ o = vec4({value}); }}"));
+        assert!(err.contains("macro"), "{err}");
+    }
+    let err = compile_error(format!("{src}#if M31 > 3\n#endif\nvoid main() {{}}"));
+    assert!(err.contains("preprocessor"), "{err}");
+    let err = compile_error(format!("{ES3}#define A A\n#if A\n#endif\nvoid main() {{}}"));
+    assert!(err.contains("preprocessor"), "{err}");
+    assert_compiles(format!("{src}void main() {{ o = vec4(M5 + F4(0.5)); }}"));
+}
+
+#[test]
+fn deep_nesting_is_a_compile_error() {
+    let deep = |open: &str, middle: &str, close: &str, n: usize| {
+        format!("{}{middle}{}", open.repeat(n), close.repeat(n))
+    };
+    let cases = |n: usize| {
+        [
+            format!("o = vec4({});", deep("(", "1.0", ")", n)),
+            format!("o = vec4({});", deep("- ", "1.0", "", n)),
+            format!("o = vec4({}1.0);", "1.0 + ".repeat(n)),
+            format!("o = vec4({});", deep("abs(", "1.0", ")", n)),
+            deep("{", "o = vec4(1.0);", "}", n),
+            deep("if (o.x > 0.0) ", "o = vec4(1.0);", "", n),
+            format!("#if {}\n#endif\no = vec4(1.0);", deep("(", "1", ")", n)),
+            format!("#if {}1\n#endif\no = vec4(1.0);", "!".repeat(n)),
+        ]
+    };
+    for body in cases(100_000) {
+        let err = compile_error(format!("{ES3}void main() {{\n{body} }}"));
+        assert!(err.contains("nested") || err.contains("complex"), "{err}");
+    }
+    for body in cases(120) {
+        assert_compiles(format!("{ES3}void main() {{\n{body} }}"));
+    }
+}
+
+#[test]
+fn deep_calls_and_structs_are_compile_errors() {
+    let mut calls = String::from("float f0(float x) { return x * 1.5; }\n");
+    for i in 1..5000 {
+        calls += &format!("float f{i}(float x) {{ return f{}(x); }}\n", i - 1);
+    }
+    let err = compile_error(format!(
+        "{ES3}{calls}void main() {{ o = vec4(f4999(1.0)); }}"
+    ));
+    assert!(err.contains("function"), "{err}");
+    let mut doubling = String::from("float f0(float x) { return x * 1.5; }\n");
+    for i in 1..60 {
+        doubling += &format!(
+            "float f{i}(float x) {{ return f{0}(x) + f{0}(-x); }}\n",
+            i - 1
+        );
+    }
+    let err = compile_error(format!(
+        "{ES3}{doubling}void main() {{ o = vec4(f59(1.0)); }}"
+    ));
+    assert!(err.contains("complex"), "{err}");
+    let mut structs = String::from("struct S0 { float x; };\n");
+    for i in 1..10 {
+        structs += &format!("struct S{i} {{ S{} a[2]; }};\n", i - 1);
+    }
+    let err = compile_error(format!("{ES3}{structs}void main() {{ o = vec4(1.0); }}"));
+    assert!(err.contains("nested"), "{err}");
+}
+
+/// Shaders that only blow up once every call and branch is expanded.
+#[test]
+fn oversized_lane_programs_are_link_errors() {
+    let body = "if (uv.x > a[i]) a[i] = uv.y; else a[i + 1] = uv.x; ".repeat(400);
+    let src = format!(
+        "{ES3}in vec2 uv; uniform int i; float a[8192]; void main() {{ {body} o = vec4(a[3]); }}"
+    );
+    let compiled = compile(&src, Stage::Fragment);
+    let identity: Vec<u32> = (0..16).collect();
+    let wiring = Wiring {
+        uniforms: &identity,
+        attribs: &[],
+        varyings: vec![true; 2],
+    };
+    let err = LaneProgram::compile(&compiled, &wiring).err();
+    assert!(err.is_some_and(|e| e.contains("complex")));
 }

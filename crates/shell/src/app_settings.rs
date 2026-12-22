@@ -16,13 +16,16 @@ use std::time::Instant;
 
 use lumen_common::Url;
 use lumen_common::msg::{Disposition, EngineEvent, TabId};
+use lumen_common::net::Initiator;
 
 use super::App;
 use crate::downloads::Downloads;
 use crate::history::GlobalHistory;
 use crate::internal::{MemoryRow, SETTINGS_URL};
-use crate::settings::{ClearData, Request, SavedSession, Settings, Startup, is_stale_form};
-use crate::tabs::{OpenMode, Tab, TabManager};
+use crate::settings::{
+    ClearData, Request, SavedSession, SavedTab, Settings, Startup, is_stale_form,
+};
+use crate::tabs::{Tab, TabManager};
 
 /// Shown on a settings page whose form was rejected as outdated.
 const STALE_NOTICE: &str = "Not saved: the settings were changed in another tab. \
@@ -98,6 +101,7 @@ fn rerender_settings(
         url,
         disposition: Disposition::CurrentTabReplace,
         post: None,
+        initiator: Initiator::Browser,
     };
     redraw | tabs.handle_event(submitter, epoch, replace, Instant::now())
 }
@@ -351,45 +355,28 @@ impl App {
     /// Open the startup tabs when the command line names none
     /// (`Settings::startup`); `false` = nothing opened (one new tab).
     pub(super) fn open_startup_tabs(&mut self, now: Instant) -> bool {
-        let (urls, active): (Vec<Url>, usize) = match self.settings.startup {
+        let session = match self.settings.startup {
             Startup::NewTab => return false,
-            Startup::Pages => (
-                self.settings
-                    .startup_pages
-                    .iter()
-                    .filter_map(|u| Url::parse(u).ok())
-                    .collect(),
-                0,
-            ),
-            Startup::Continue => {
-                let session = SavedSession::default_path()
-                    .map(|p| SavedSession::load(&p))
-                    .unwrap_or_default();
-                (
-                    session
-                        .urls
-                        .iter()
-                        .filter_map(|u| Url::parse(u).ok())
-                        .collect(),
-                    session.active,
-                )
+            Startup::Pages => {
+                let pages = self.settings.startup_pages.iter();
+                let urls = pages.filter_map(|u| Url::parse(u).ok());
+                SavedSession {
+                    tabs: urls.map(SavedTab::of_user).collect(),
+                    active: 0,
+                }
             }
+            Startup::Continue => SavedSession::default_path()
+                .map(|p| SavedSession::load(&p))
+                .unwrap_or_default(),
         };
-        if urls.is_empty() {
+        if session.tabs.is_empty() {
             return false;
         }
-        let active = active.min(urls.len() - 1);
         // Only the active tab loads now: with the live-engine cap at one,
         // background tabs stay unloaded snapshots until activated.
         let (max_live, timeout) = self.settings.discard_policy();
         self.tabs.set_discard_policy(1, timeout);
-        self.tabs
-            .open_tab(urls[active].clone(), OpenMode::Foreground, None, now);
-        for (i, url) in urls.into_iter().enumerate() {
-            if i != active {
-                self.tabs.open_tab(url, OpenMode::Background, Some(i), now);
-            }
-        }
+        self.tabs.open_session(session, now);
         self.tabs.set_discard_policy(max_live, timeout);
         true
     }
@@ -401,12 +388,7 @@ impl App {
             return;
         };
         let session = SavedSession {
-            urls: self
-                .tabs
-                .tabs()
-                .iter()
-                .map(|t| t.url().to_string())
-                .collect(),
+            tabs: self.tabs.tabs().iter().map(Tab::saved).collect(),
             active: self.tabs.active_index(),
         };
         if let Err(e) = session.save(&path) {
@@ -426,9 +408,10 @@ mod tests {
     use super::*;
     use crate::clipboard::Clipboard;
     use crate::history::GlobalHistory;
-    use crate::tabs::{Deliver, TabManager};
+    use crate::tabs::{Deliver, OpenMode, TabManager};
     use crate::theme::ThemeId;
     use lumen_common::msg::TabMemory;
+    use lumen_common::net::Client;
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
@@ -452,7 +435,8 @@ mod tests {
                         EngineCommand::Navigate { url, .. } => {
                             sink.send(tab, EngineEvent::LoadStarted { url: url.clone() });
                             let rendered = pages.as_ref().map(|p| {
-                                let request = NetRequest::get(url.clone(), Destination::Document);
+                                let request =
+                                    NetRequest::from_browser(url.clone(), Destination::Document);
                                 note(&String::from_utf8_lossy(&p.fetch(&request).unwrap().body))
                             });
                             sink.send(tab, EngineEvent::NavigationCommitted { url });
@@ -735,9 +719,12 @@ mod tests {
         let cookie_file = dir.join("cookies.tsv");
         let fetcher = lumen_net::NetFetcher::with_cookie_file(cookie_file.clone());
         let site = u("https://shop.test/");
-        fetcher.set_document_cookie(&site, "cart=3; Max-Age=3600");
+        fetcher.set_document_cookie(&Client::top(site.clone()), "cart=3; Max-Age=3600");
         fetcher.save_cookies();
-        assert_eq!(fetcher.document_cookies(&site), "cart=3");
+        assert_eq!(
+            fetcher.document_cookies(&Client::top(site.clone())),
+            "cart=3"
+        );
         let mut history = GlobalHistory::in_memory();
         history.add_visit(&site, "Shop");
         let mut downloads = Downloads::default();
@@ -746,6 +733,8 @@ mod tests {
             filename: "a.zip".into(),
             mime: None,
             body: None,
+            client: None,
+            gesture: true,
         };
         let job = downloads.start(&req, &dir);
         downloads.update(&DownloadEvent::Complete {
@@ -759,7 +748,10 @@ mod tests {
             ..ClearData::default()
         };
         clear_browsing_data(only_cache, &mut history, &fetcher, None, &mut downloads);
-        assert_eq!(fetcher.document_cookies(&site), "cart=3");
+        assert_eq!(
+            fetcher.document_cookies(&Client::top(site.clone())),
+            "cart=3"
+        );
         assert_eq!(history.entries().len(), 1);
         assert_eq!(downloads.items().len(), 1);
 
@@ -772,7 +764,7 @@ mod tests {
             ..ClearData::default()
         };
         clear_browsing_data(all, &mut history, &fetcher, None, &mut downloads);
-        assert_eq!(fetcher.document_cookies(&site), "");
+        assert_eq!(fetcher.document_cookies(&Client::top(site.clone())), "");
         assert!(history.entries().is_empty());
         assert!(history.visited().is_empty(), ":visited reset too");
         assert!(downloads.items().is_empty());

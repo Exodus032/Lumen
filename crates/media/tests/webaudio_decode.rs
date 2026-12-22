@@ -81,3 +81,65 @@ fn garbage_ogg_is_an_error() {
     bytes.extend_from_slice(&[0u8; 64]);
     assert!(decode(&bytes, 48_000.0).is_err());
 }
+
+/// Frequency of the `index`-th tenth of a second.
+fn pitch(samples: &[f32], rate: usize, index: usize) -> f64 {
+    let part = &samples[index * rate / 10..(index + 1) * rate / 10];
+    let crossings = part.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+    crossings as f64 * 10.0
+}
+
+#[cfg(windows)]
+#[test]
+fn ogg_flac_is_lossless() {
+    // Media Foundation's decoder hung on this file.
+    let out = decode(&fixture("stereo-16000.oga"), 16_000.0).expect("flac");
+    assert_eq!((out.channels.len(), out.frames()), (2, 16_000));
+    for (channel, amplitude, frequency) in [(0, 0.4, 400.0), (1, 0.2, 500.0)] {
+        for (i, &sample) in out.channels[channel].iter().enumerate() {
+            let t = i as f64 / 16_000.0;
+            let expected = amplitude * (std::f64::consts::TAU * frequency * t).sin();
+            assert!((sample as f64 - expected).abs() < 1e-4, "{channel}/{i}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn native_flac_decodes() {
+    let file = fixture("steps-16000.flac");
+    let tagged = [&b"ID3\x04\0\0\0\0\0\x02\0\0"[..], &file].concat();
+    for file in [file, tagged] {
+        let out = decode(&file, 16_000.0).expect("flac");
+        assert_eq!((out.channels.len(), out.frames()), (1, 48_000));
+        assert!((pitch(&out.channels[0], 16_000, 15) - 600.0).abs() <= 10.0);
+    }
+}
+
+/// Every stream of a chained file decodes, at the requested rate.
+#[cfg(windows)]
+#[test]
+fn chained_ogg_decodes_every_stream() {
+    let file = [fixture("steps-22050.ogg"), fixture("steps.opus")].concat();
+    let out = decode(&file, 48_000.0).expect("chain");
+    assert_eq!(out.channels.len(), 1);
+    assert!((out.frames() as i64 - 288_000).abs() <= 2, "{}", out.frames());
+    for (index, frequency) in [(5, 400.0), (15, 600.0), (25, 800.0), (35, 400.0), (55, 800.0)] {
+        let measured = pitch(&out.channels[0], 48_000, index);
+        assert!((measured - frequency).abs() <= 20.0, "{index}: {measured}");
+    }
+}
+
+/// 5.1 comes out as front left/right, centre, LFE, back left/right.
+#[cfg(windows)]
+#[test]
+fn surround_channels_are_in_wave_order() {
+    for name in ["surround.ogg", "surround.opus"] {
+        let out = decode(&fixture(name), 48_000.0).expect(name);
+        assert_eq!((out.channels.len(), out.frames()), (6, 24_000), "{name}");
+        for (channel, frequency) in [300.0, 400.0, 500.0, 50.0, 700.0, 800.0].iter().enumerate() {
+            let measured = tone(&out.channels[channel], 48_000.0).1;
+            assert!((measured - frequency).abs() < 15.0, "{name} {channel}: {measured}");
+        }
+    }
+}

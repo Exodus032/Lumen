@@ -14,7 +14,7 @@ use lumen_common::dom::NodeId;
 use lumen_common::media::{
     AppendError, MediaErrorCode, MediaPlayer, PlayerEvent, PlayerSource, ReadyState,
 };
-use lumen_common::net::{CacheMode, Credentials, Destination, Request};
+use lumen_common::net::{CacheMode, Credentials, Destination, Mode, Request};
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 
 use crate::natives::{Nullable, js_bytes, node};
@@ -65,7 +65,7 @@ fn ready_index(r: ReadyState) -> u8 {
 
 /// Build `M`.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let m = Object::new(ctx.clone())?;
+    let m = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -81,14 +81,19 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.services.media.is_type_supported(&mime)
     });
     def!("activated", |sh| -> bool { sh.sticky_activation.get() });
+    // Collect cycles now: finished elements hold players.
+    def!("collect", |sh, ctx: Ctx<'js>| -> () {
+        let _ = &sh;
+        ctx.run_gc();
+    });
 
-    // Progressive resource: `create(element | null, url, video, omitCredentials)`.
+    // Progressive resource: `create(element | null, url, video, crossOrigin | null)`.
     def!("create", |sh,
                     ctx: Ctx<'js>,
                     raw: Option<u32>,
                     url: String,
                     video: bool,
-                    omit: bool|
+                    cross_origin: Option<String>|
      -> Result<Nullable<u32>> {
         let element = match raw {
             Some(raw) => Some(sh.with_doc(|d| node(&ctx, d, raw))?),
@@ -97,13 +102,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let Some(url) = sh.with_doc(|d| d.resolve_url(&url)) else {
             return Ok(Nullable(None));
         };
-        let mut request = Request::get(url, Destination::Other);
-        request.referrer = Some(sh.doc_url());
-        request.top_level = request.referrer.clone();
+        let mut request = Request::from_client(url, Destination::Other, &sh.client());
         request.cache = CacheMode::NoStore;
-        if omit {
-            request.credentials = Credentials::Omit;
-        }
+        (request.mode, request.credentials) = match cross_origin.as_deref() {
+            None => (Mode::NoCors, Credentials::Include),
+            Some("use-credentials") => (Mode::Cors, Credentials::Include),
+            Some(_) => (Mode::Cors, Credentials::SameOrigin),
+        };
         let source = PlayerSource::Url {
             request,
             fetcher: sh.services.fetcher.clone(),

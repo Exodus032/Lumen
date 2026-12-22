@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use lumen_common::net::{Method, Request, Response, mime_from_extension};
+use lumen_common::net::{Method, Request, Response, Tainting, mime_from_extension};
 use lumen_common::{Error, Result, Url};
 
 use crate::sniff::sniff;
@@ -27,6 +27,7 @@ fn synthetic(url: &Url, content_type: &str, body: Vec<u8>) -> Response {
         status: 200,
         headers,
         body,
+        tainting: Tainting::Basic,
     }
 }
 

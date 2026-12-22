@@ -24,11 +24,13 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 
-use lumen_common::dom::{ChangeLog, Document, DomChange, ElementData, ElementState, NodeId};
+use lumen_common::dom::{
+    ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
+};
 use lumen_common::style::PseudoElement;
 
 use crate::grid::{GridLineSpec, TrackList};
-use crate::hints::{HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
+use crate::hints::{HINT_ATTRS, SVG_HINT_ATTRS, TABLE_CELL_HINT_ATTRS};
 use crate::index::{PreHashed, key};
 use crate::properties::Value;
 use crate::selectors::{AttrSel, Combinator, MatchCtx, Selector, Simple, attr_value_matches};
@@ -1408,7 +1410,10 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                 head |= el.is("meta") || el.is("base");
                 let name = name.to_ascii_lowercase();
                 let mut hit = m.attr_hit(&name, el, old.as_deref());
-                if name == "style" || HINT_ATTRS.contains(&name.as_str()) {
+                if name == "style"
+                    || HINT_ATTRS.contains(&name.as_str())
+                    || (el.namespace == Namespace::Svg && SVG_HINT_ATTRS.contains(&name.as_str()))
+                {
                     hit.pos |= pos::SELF;
                 }
                 if el.is("table") && TABLE_CELL_HINT_ATTRS.contains(&name.as_str()) {

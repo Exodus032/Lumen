@@ -1,0 +1,192 @@
+//! `focus()`, Tab, `scrollIntoView()` and `scrollIntoViewIfNeeded()` through
+//! the real pipeline: which scroll containers move and where they end up.
+//! The expected offsets are Chrome's for the same page and viewport.
+
+mod support;
+
+use support::Page;
+
+/// A fixed dialog with a scroller, a scroller whose content escapes it, a
+/// fixed box inside a transformed one, nested scrollers, a sticky header.
+const PAGE: &str = r#"<!doctype html><style>
+body{margin:0;height:4000px;position:relative}
+button{position:absolute;left:10px;width:80px;height:30px;padding:0}
+#fx{position:fixed;left:200px;top:50px;width:300px;height:300px}
+#sc{position:absolute;inset:20px;overflow:auto}#sc>div{height:1200px;position:relative}
+#st{position:sticky;top:0;height:50px}
+#ns{position:absolute;left:600px;top:100px}#nsi{overflow:auto;width:200px;height:100px}#nsi>div{height:900px}
+#tr{position:absolute;left:900px;top:2500px;width:200px;height:100px;transform:translateX(5px)}#tr button{position:fixed;top:20px}
+#o1{position:absolute;left:600px;top:1500px;width:200px;height:200px;overflow:auto}#o1>div{height:1000px;position:relative}
+#o2{position:absolute;top:600px;width:150px;height:150px;overflow:auto}#o2>div{height:700px;position:relative}
+#tall{position:absolute;top:2000px;left:400px;height:900px;width:100px}
+</style>
+<div id=st><button id=sb style="top:10px"></button></div>
+<button id=far style="top:2000px"></button><button id=part style="top:710px"></button><button id=near style="top:300px"></button>
+<div id=fx><button id=fb style="top:0"></button><div id=sc><div><button id=s2 style="top:900px"></button></div></div><button id=below style="top:900px"></button></div>
+<div id=ns><div id=nsi><div><button id=esc style="top:1600px"></button></div></div></div>
+<div id=tr><button id=tb></button></div>
+<div id=o1><div><div id=o2><div><button id=deep style="top:500px"></button></div></div></div></div>
+<div id=tall tabindex=0></div>
+<script>
+const $ = i => document.getElementById(i);
+const at = (id, y, f) => {
+  document.activeElement.blur();
+  scrollTo(0, y);
+  for (const i of ['sc', 'nsi', 'o1', 'o2']) $(i).scrollTop = 0;
+  f($(id));
+  return [scrollY, ...['sc', 'nsi', 'o1', 'o2'].map(i => $(i).scrollTop)].map(Math.round).join();
+};
+</script>"#;
+
+#[test]
+fn only_containing_scrollers_move() {
+    let page = Page::open(PAGE);
+    // (element, document offset before, call, offsets after: document,
+    // dialog scroller, escaped scroller, outer and inner nested scroller)
+    let cases = [
+        // Hidden: centered. Partly visible: the nearest edge.
+        ("far", 0, "focus()", "1653,0,0,0,0"),
+        ("far", 0, "focus({preventScroll: true})", "0,0,0,0,0"),
+        ("near", 0, "focus()", "0,0,0,0,0"),
+        ("part", 0, "focus()", "16,0,0,0,0"),
+        ("near", 312, "focus()", "300,0,0,0,0"),
+        // Stuck where it is visible.
+        ("sb", 1000, "focus()", "1000,0,0,0,0"),
+        ("sb", 1000, "scrollIntoView()", "1010,0,0,0,0"),
+        // In a fixed box only the scrollers inside it move.
+        ("fb", 1000, "focus()", "1000,0,0,0,0"),
+        ("s2", 1000, "focus()", "1000,785,0,0,0"),
+        ("below", 1000, "focus()", "1000,0,0,0,0"),
+        ("s2", 1000, "scrollIntoView()", "1000,900,0,0,0"),
+        (
+            "s2",
+            1000,
+            "scrollIntoView({block: 'nearest'})",
+            "1000,670,0,0,0",
+        ),
+        ("fb", 1000, "scrollIntoView()", "1000,0,0,0,0"),
+        // Not a scroller below the containing block.
+        ("esc", 0, "focus()", "1353,0,0,0,0"),
+        ("esc", 0, "scrollIntoView()", "1700,0,0,0,0"),
+        // `fixed` inside a transformed box scrolls with it.
+        ("tb", 0, "focus()", "2173,0,0,0,0"),
+        ("tb", 0, "scrollIntoView()", "2520,0,0,0,0"),
+        // Every scroller aligns what the inner ones left visible.
+        ("deep", 0, "focus()", "1238,0,0,575,440"),
+        ("deep", 0, "scrollIntoView()", "1500,0,0,600,500"),
+        ("deep", 0, "scrollIntoView(false)", "976,0,0,550,380"),
+        ("far", 0, "scrollIntoViewIfNeeded()", "1653,0,0,0,0"),
+        ("near", 0, "scrollIntoViewIfNeeded()", "0,0,0,0,0"),
+        ("far", 0, "scrollIntoViewIfNeeded(false)", "1306,0,0,0,0"),
+        // Taller than the viewport.
+        ("tall", 0, "focus()", "2088,0,0,0,0"),
+        ("tall", 1400, "focus()", "2000,0,0,0,0"),
+        ("tall", 2100, "focus()", "2100,0,0,0,0"),
+        ("tall", 2500, "focus()", "2176,0,0,0,0"),
+        (
+            "tall",
+            3200,
+            "scrollIntoView({block: 'nearest'})",
+            "2176,0,0,0,0",
+        ),
+    ];
+    for (id, y, call, want) in cases {
+        let got = page.eval(&format!("at('{id}', {y}, e => e.{call})"));
+        assert_eq!(got, want, "{id}.{call} from {y}");
+    }
+    page.close();
+}
+
+/// Script sees its own scroll in the same task, also where boxes hold still.
+#[test]
+fn rects_follow_a_script_scroll_at_once() {
+    let page = Page::open(PAGE);
+    let tops = "scrollTo(0, 1500); \
+                ['fx', 'st', 'near'].map(i => $(i).getBoundingClientRect().top).join() + ' ' + \
+                document.elementFromPoint(20, 20).id";
+    assert_eq!(page.eval(tops), "50,0,-1200 sb");
+    page.close();
+}
+
+#[test]
+fn tab_in_a_fixed_dialog_leaves_the_page_where_it_is() {
+    let page = Page::open(
+        "<!doctype html><body style=margin:0><div style=height:3000px></div>\
+         <div style=position:fixed;top:100px;left:100px;width:300px;height:200px>\
+         <button id=b1>1</button><button id=b2>2</button></div>\
+         <div style=height:3000px><button id=after>3</button></div>",
+    );
+    page.eval("scrollTo(0, 900); document.getElementById('b1').focus()");
+    assert_eq!(page.tab(false), "900 b2");
+    assert_eq!(page.tab(true), "900 b1");
+    page.tab(false);
+    let after = page.tab(false);
+    assert!(
+        after.ends_with(" after") && !after.starts_with("900 "),
+        "{after}"
+    );
+    page.close();
+}
+
+/// What script can focus: rendered, visible elements of a focusable kind
+/// that are not inert, a host's delegate; the expectations are Chrome's.
+#[test]
+fn focus_needs_a_rendered_visible_element() {
+    let page = Page::open(
+        "<!doctype html><button id=plain>x</button>\
+         <div style=visibility:hidden><button id=hidden>x</button>\
+         <button id=visible style=visibility:visible>x</button></div>\
+         <div style=display:none><button id=none>x</button></div>\
+         <div id=contents style=display:contents tabindex=0>x</div>\
+         <div inert><button id=inert>x</button></div><canvas><button id=canvas>x</button></canvas>\
+         <details><summary id=first>s</summary><summary id=second>s</summary></details>\
+         <div id=word tabindex=x>x</div><div id=one tabindex=1a>x</div>\
+         <div id=plaintext contenteditable=false>x</div><input id=secret type=hidden>\
+         <button id=off disabled tabindex=0>x</button><div id=host></div>",
+    );
+    page.eval(
+        "host.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<p><button>x</button>'; \
+         window.focused = () => [...document.querySelectorAll('[id]')].filter(e => { \
+         document.activeElement.blur(); e.focus(); return document.activeElement === e; }) \
+         .map(e => e.id).join(); 0",
+    );
+    assert_eq!(
+        page.eval("focused()"),
+        "plain,visible,canvas,first,one,host"
+    );
+    // The page behind an inert element takes the click.
+    let hit = "(() => { const r = document.getElementById('inert').getBoundingClientRect(); \
+               return document.elementFromPoint(r.x + 5, r.y + 5).tagName; })()";
+    assert_eq!(page.eval(hit), "BODY");
+    page.eval("document.querySelector('[inert]').inert = false");
+    assert_eq!(page.eval(hit), "BUTTON");
+    page.eval("document.getElementById('inert').focus()");
+    assert_eq!(page.eval("document.activeElement.id"), "inert");
+}
+
+/// `visibility` transitions keep a closing element shown and an opening one
+/// hidden until the first frame (focus traps skip it, as in Chrome).
+#[test]
+fn visibility_transitions_change_at_their_ends() {
+    let page = Page::open(
+        "<!doctype html><style>button{visibility:hidden;transition:visibility 0s .2s}\
+         #b{transition:visibility .2s}.on{visibility:visible!important}</style>\
+         <button id=a class=on>x</button><button id=b>x</button>",
+    );
+    let seen = "getComputedStyle(a).visibility + ' ' + getComputedStyle(b).visibility";
+    page.eval(
+        "window.ends = []; addEventListener('transitionend', e => ends.push(e.target.id)); \
+         window.a = document.getElementById('a'); window.b = document.getElementById('b'); 0",
+    );
+    assert_eq!(page.eval(seen), "visible hidden");
+    page.eval("a.className = ''; b.className = 'on'; b.focus(); 0");
+    assert_eq!(page.eval("document.activeElement.tagName"), "BODY");
+    for _ in 0..200 {
+        if page.eval("ends.length") == "2" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(page.eval("ends.length"), "2");
+    assert_eq!(page.eval(seen), "hidden visible");
+}

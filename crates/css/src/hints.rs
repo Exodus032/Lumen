@@ -16,7 +16,7 @@ use lumen_common::style::{
 use crate::properties::{
     Prop, PropName, Unparsed, VAlignSpec, Value, ValueCtx, lookup, parse_value_text,
 };
-use crate::sheet::DeclBlock;
+use crate::sheet::{DeclBlock, parse_declaration_list};
 use crate::values::{ColorSpec, Len, LenSpec, parse_color_str};
 
 /// HTML "rules for parsing dimension values": `"100"` → px, `"50%"` → %.
@@ -100,18 +100,64 @@ pub(crate) const HINT_ATTRS: &[&str] = &[
     "type",
     "cellspacing",
     "dir",
+    // (No declaration: `ComputedStyle::inert`.)
+    "inert",
+];
+
+/// SVG presentation attributes parsed like declarations.
+pub(crate) const SVG_HINT_ATTRS: &[&str] = &[
+    "clip-rule",
+    "color",
+    "cursor",
+    "display",
+    "dominant-baseline",
+    "fill-opacity",
+    "fill-rule",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "letter-spacing",
+    "opacity",
+    "overflow",
+    "paint-order",
+    "pointer-events",
+    "stop-color",
+    "stop-opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "text-anchor",
+    "visibility",
 ];
 
 /// Table attributes whose hints apply to the table's cells.
 pub(crate) const TABLE_CELL_HINT_ATTRS: &[&str] = &["cellpadding", "border"];
 
-/// SVG presentation attributes Lumen styles: `fill`, `stroke` (and an
-/// `<svg>`'s `width`/`height`). A value
+/// SVG presentation attributes Lumen styles: [`SVG_HINT_ATTRS`], `fill`,
+/// `stroke` (and an `<svg>`'s `width`/`height`). A value
 /// containing `var()` (resolved at computed-value time, as Chrome does for
 /// presentation attributes) is kept unparsed; e.g. GitHub's hero background
 /// uses `fill="var(--brand-color-canvas-subtle)"`.
 fn svg_hints(el: &ElementData) -> Option<DeclBlock> {
-    let mut b = DeclBlock::default();
+    let mut text = String::new();
+    for a in &el.attrs {
+        if SVG_HINT_ATTRS.contains(&a.name.as_str()) && !a.value.contains([';', '!', '{', '}']) {
+            text.push_str(&a.name);
+            text.push(':');
+            text.push_str(&a.value);
+            text.push(';');
+        }
+    }
+    // (Quirks: `font-size="12"` needs no unit.)
+    let mut b = if text.is_empty() {
+        DeclBlock::default()
+    } else {
+        parse_declaration_list(&text, None, true)
+    };
     // An `<svg>`'s `width`/`height` are presentation attributes: author
     // CSS (even `width: auto`) overrides them.
     if el.name == "svg" {

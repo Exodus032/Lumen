@@ -85,7 +85,7 @@ pub(crate) fn display_bytes(list: &DisplayList) -> u64 {
     let mut bytes = list.items.capacity() * size_of::<DisplayItem>();
     for item in &list.items {
         if let DisplayItem::Glyphs { glyphs, .. } = item {
-            bytes += glyphs.capacity() * size_of::<PositionedGlyph>();
+            bytes += glyphs.len() * size_of::<PositionedGlyph>();
         }
     }
     bytes as u64

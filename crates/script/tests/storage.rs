@@ -33,7 +33,9 @@ impl Drop for Profile {
 }
 
 fn wait_log(f: &mut Fixture, prefix: &str) -> String {
-    let found = f.pump_until(Duration::from_secs(5), |f| {
+    // Only a hang should reach the limit: 60 commits take 0.5 s, but five
+    // times that with every core busy.
+    let found = f.pump_until(Duration::from_secs(60), |f| {
         f.host.borrow().logs().iter().any(|l| l.starts_with(prefix))
     });
     assert!(

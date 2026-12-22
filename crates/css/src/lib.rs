@@ -85,6 +85,7 @@ mod keyframes;
 mod layers;
 mod media;
 mod motion;
+mod other;
 mod properties;
 mod selectors;
 mod sheet;
@@ -96,8 +97,8 @@ use std::sync::{Arc, Mutex};
 use cssparser::Parser;
 use lumen_common::dom::{ChangeLog, Document, NodeId};
 use lumen_common::style::{
-    ComputedStyle, CssDecl, FontFace, MediaContext, PageStyle, StyleDamage, StyleEngine,
-    StyleInput, StyleMap, StyleOrigin, Stylesheet,
+    ComputedStyle, CssDecl, FontFace, MediaContext, MotionTarget, PageStyle, StyleDamage,
+    StyleEngine, StyleInput, StyleMap, StyleOrigin, Stylesheet,
 };
 use lumen_common::{Error, Result, Url};
 
@@ -306,13 +307,18 @@ impl StyleEngine for CssEngine {
         out.into_inner()
     }
 
-    fn motion_active(&self, styles: &StyleMap) -> bool {
-        cascade::motion_active(styles)
+    fn motion_targets(&self, styles: &StyleMap) -> Vec<MotionTarget> {
+        cascade::motion_targets(styles)
     }
 
-    fn tick_motion(&self, input: &StyleInput<'_>, styles: &mut StyleMap) -> StyleDamage {
+    fn tick_motion(
+        &self,
+        input: &StyleInput<'_>,
+        styles: &mut StyleMap,
+        nodes: Option<&[NodeId]>,
+    ) -> StyleDamage {
         let sheets = self.sheets(input);
-        cascade::run(&sheets, input, styles, cascade::Mode::Tick)
+        cascade::run(&sheets, input, styles, cascade::Mode::Tick(nodes))
     }
 
     fn select(

@@ -11,19 +11,20 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::display::{DisplayItem, DisplayList};
+use lumen_common::display::{DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::geom::{Point, Size};
 use lumen_common::layout::{ImageMap, LayoutInput, LayoutTree};
 use lumen_common::msg::{
     DialogReply, Disposition, EngineCommand, EngineEvent, EventSink, Frame, InputEvent,
-    PrintSettings, TabId, TabMemory,
+    PrintSettings, SessionEntry, TabId, TabMemory,
 };
 use lumen_common::script::{
     DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo,
 };
+use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::style::{ColorScheme, MediaContext, StyleMap};
-use lumen_common::{EngineServices, Error, Url};
+use lumen_common::{EngineServices, Error, Origin, Url};
 
 use crate::docs;
 use crate::input::Pointer;
@@ -97,10 +98,6 @@ const GC_INPUT_QUIET: Duration = Duration::from_millis(500);
 /// the tab loading forever).
 pub(crate) const FRAME_LOAD_WAIT: Duration = Duration::from_secs(10);
 
-/// Consecutive `DisplayListBuilder::patch` refusals after which a document
-/// stops offering it lists to patch.
-const PATCH_MISS_LIMIT: u32 = 8;
-
 /// Marker: the current load was abandoned (Stop, new Navigate, Shutdown,
 /// or the shell dropped the command sender).
 #[derive(Debug)]
@@ -140,8 +137,32 @@ pub(crate) struct Commands {
 /// or parent frame), plus a sender for `Wake` that helper threads use.
 pub(crate) struct CommandPort {
     pub rx: Receiver<EngineCommand>,
-    pub wake: Sender<EngineCommand>,
+    pub wake: Waker,
     pub gone: Option<Arc<AtomicBool>>,
+}
+
+/// Wakes an engine from any thread. A same-thread frame's engine is driven
+/// by its parent's loop, which is the one asleep: its waker wakes both.
+#[derive(Clone)]
+pub(crate) struct Waker {
+    tx: Sender<EngineCommand>,
+    parent: Option<Arc<Waker>>,
+}
+
+impl Waker {
+    pub(crate) fn new(tx: Sender<EngineCommand>, parent: Option<Waker>) -> Waker {
+        Waker {
+            tx,
+            parent: parent.map(Arc::new),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let _ = self.tx.send(EngineCommand::Wake);
+        if let Some(parent) = &self.parent {
+            parent.wake();
+        }
+    }
 }
 
 /// A command channel the engine's own wakers cannot keep alive. The returned
@@ -173,7 +194,7 @@ pub(crate) fn command_channel(name: &str) -> (Sender<EngineCommand>, CommandPort
         .expect("failed to spawn command forwarder thread");
     let port = CommandPort {
         rx,
-        wake,
+        wake: Waker::new(wake, None),
         gone: Some(gone),
     };
     (owner_tx, port)
@@ -184,10 +205,13 @@ const FORWARDER_STACK_SIZE: usize = 64 * 1024;
 
 impl Commands {
     fn is_cancel(cmd: &EngineCommand) -> bool {
-        matches!(
-            cmd,
-            EngineCommand::Stop | EngineCommand::Shutdown | EngineCommand::Navigate { .. }
-        )
+        match cmd {
+            EngineCommand::Stop | EngineCommand::Shutdown => true,
+            // (A `javascript:` URL replaces nothing: it runs in the
+            // document there is once the load is through.)
+            EngineCommand::Navigate { url, .. } => url.scheme() != "javascript",
+            _ => false,
+        }
     }
 
     /// A command that abandons the current load (or dialog) is waiting.
@@ -205,6 +229,17 @@ impl Commands {
 
     fn pop(&self) -> Option<EngineCommand> {
         self.backlog.borrow_mut().pop_front()
+    }
+
+    /// A command is waiting to be handled.
+    pub(crate) fn queued(&self) -> bool {
+        if self.backlog.borrow().is_empty()
+            && let Ok(cmd) = self.rx.try_recv()
+            && let Some(cmd) = self.accept(cmd)
+        {
+            self.push(cmd);
+        }
+        !self.backlog.borrow().is_empty()
     }
 
     /// `cmd` as received; when it is a `Resize`, absorb the resizes queued
@@ -345,7 +380,7 @@ pub(crate) struct Engine {
     pub cmds: Rc<Commands>,
     /// Sends `Wake` to this engine's own command channel (script/fetch/page
     /// frame helper threads call it after queueing an event).
-    pub(crate) wake: Sender<EngineCommand>,
+    pub(crate) wake: Waker,
     /// A `Wake` arrived since the last turn.
     wake_pending: bool,
     /// The script waker's `Wake` is in the channel and not yet handled:
@@ -370,8 +405,6 @@ pub(crate) struct Engine {
     pub(crate) last_list: Option<Arc<DisplayList>>,
     /// Scrollable size of the last emitted frame.
     pub(crate) last_doc_size: Size,
-    /// `patch` refusals in a row for the current document.
-    patch_misses: u32,
     /// When to collect the script heap after user input (`INPUT_GC_DELAY`)
     /// or a finished load (`POST_LOAD_GC_DELAY`).
     pub(crate) gc_at: Option<Instant>,
@@ -389,6 +422,8 @@ pub(crate) struct Engine {
     /// Finished subresource fetches, handed to the script context as
     /// `PerformanceResourceTiming` entries.
     pub(crate) resource_timings: Arc<Mutex<Vec<ResourceTiming>>>,
+    /// Requests the script realm finished (autofill's script sign-ins).
+    pub(crate) net_done: Arc<std::sync::atomic::AtomicU64>,
     pub content: Content,
     /// The shell does not have a frame of the current content.
     pub frame_dirty: bool,
@@ -404,6 +439,11 @@ pub(crate) struct Engine {
     pub(crate) frames_deadline: Option<Instant>,
     /// Where the load's first frame scrolled to (fragment target).
     pub load_scrolled: Option<Point>,
+    /// The load in flight goes to its URL's fragment (it does not restore a
+    /// session-history entry).
+    pub(crate) load_fragment: bool,
+    /// The session-history entry of the next `Navigate`.
+    pub(crate) next_entry: Option<SessionEntry>,
     pub pointer: Pointer,
     /// The last `keydown` was canceled: its `Text` is not inserted.
     pub text_suppressed: bool,
@@ -421,8 +461,14 @@ pub(crate) struct Engine {
     pub(crate) frame_top: Option<Url>,
     /// Referrer URL for a frame engine's document request.
     pub(crate) frame_referrer: Option<Url>,
+    /// Origins of the documents this frame is in, the parent's first
+    /// (empty: a top-level document).
+    pub(crate) frame_ancestors: Vec<Origin>,
     /// Scripting forced by the parent's `sandbox` rules for a frame engine.
     pub(crate) frame_scripting: Option<bool>,
+    /// Restrictions of a tab opened from a sandboxed frame (a frame
+    /// engine's come with [`Self::frame_parent`]).
+    pub(crate) sandbox: Sandbox,
     /// Markup for the frame's initial `about:srcdoc` navigation (consumed by
     /// the pipeline instead of a fetch).
     pub(crate) frame_srcdoc: Option<String>,
@@ -435,6 +481,11 @@ pub(crate) struct Engine {
     pub(crate) opener: Option<String>,
     /// Messages from the parent realm (cross-origin child engines).
     pub(crate) frame_inbox: Option<Receiver<crate::frames::FrameMessage>>,
+    /// Taken from `frame_inbox` by [`Engine::due`], not yet processed.
+    pub(crate) frame_early: Option<crate::frames::FrameMessage>,
+    /// When a same-thread child frame next needs [`Engine::poll_frames`]
+    /// (as of the end of the last turn).
+    pub(crate) local_due: Option<Instant>,
     /// Creates the script realm for a same-origin child frame in this
     /// engine's QuickJS runtime (set on local child engines by the parent).
     pub(crate) context_factory: Option<crate::frames::ContextFactory>,
@@ -479,7 +530,6 @@ impl Engine {
             generation: 0,
             last_frame: None,
             last_list_len: 0,
-            patch_misses: 0,
             last_list: None,
             last_doc_size: Size::ZERO,
             gc_at: None,
@@ -489,6 +539,7 @@ impl Engine {
             scroll_pending: false,
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
+            net_done: Arc::default(),
             content: Content::Blank,
             frame_dirty: false,
             painted: false,
@@ -497,6 +548,8 @@ impl Engine {
             awaiting_images: false,
             frames_deadline: None,
             load_scrolled: None,
+            load_fragment: true,
+            next_entry: None,
             pointer: Pointer::default(),
             text_suppressed: false,
             frames: Vec::new(),
@@ -505,12 +558,16 @@ impl Engine {
             chooser_frame: None,
             frame_top: None,
             frame_referrer: None,
+            frame_ancestors: Vec::new(),
             frame_scripting: None,
+            sandbox: Sandbox::NONE,
             frame_srcdoc: None,
             frame_parent: None,
             frame_name: None,
             opener: None,
             frame_inbox: None,
+            frame_early: None,
+            local_due: None,
             context_factory: None,
         }
     }
@@ -615,7 +672,7 @@ impl Engine {
     /// timers, animation frames (visible only), a pending rendering update
     /// (≤ 1 frame per 16 ms), fetch completions (polled every 10 ms) and
     /// queued tasks.
-    fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         let mut next: Option<Instant> = None;
         let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
@@ -636,14 +693,18 @@ impl Engine {
                 if st.loader.busy() {
                     at(now + POLL_INTERVAL);
                 }
-                if self.visible
-                    && (self.frame_dirty
-                        || st.needs_update()
-                        || self.services.style.motion_active(&st.styles))
-                {
-                    at(frame_at);
+                if self.visible {
+                    if self.frame_dirty || st.needs_update() {
+                        at(frame_at);
+                    }
+                    if let Some(t) = st.motion_plan.deadline() {
+                        at(t);
+                    }
                 }
                 if let Some(t) = st.refresh.as_ref().and_then(|r| r.at) {
+                    at(t);
+                }
+                if let Some(t) = st.forms.autofill.script_login_expiry() {
                     at(t);
                 }
                 if let Some(t) = self.frames_deadline {
@@ -672,14 +733,9 @@ impl Engine {
                 }
             }
         }
-        if self
-            .frames
-            .iter()
-            .any(|slot| slot.runtime.as_ref().is_some_and(|r| r.local.is_some()))
-        {
-            // Local child engines have no thread of their own: drive them
-            // at the animation-frame rate while visible.
-            at(frame_at);
+        // Local child engines have no thread of their own.
+        if let Some(t) = self.local_due {
+            at(t);
         }
         next
     }
@@ -788,7 +844,6 @@ impl Engine {
         self.last_list = None;
         self.gc_at = None;
         self.gc_cost = Duration::ZERO;
-        self.patch_misses = 0;
         self.content = Content::Page(Box::new(PageDoc {
             script: None,
             state: Rc::new(RefCell::new(state)),
@@ -807,7 +862,13 @@ impl Engine {
 
     fn handle(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::Navigate { url, kind, post } => self.navigate(url, kind, post),
+            EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
+            EngineCommand::Navigate {
+                url,
+                kind,
+                post,
+                initiator,
+            } => self.navigate(url, kind, post, initiator),
             EngineCommand::Stop => {
                 // Stop also cancels a pending `<meta http-equiv=refresh>`.
                 if let Some(state) = self.state() {
@@ -900,14 +961,22 @@ impl Engine {
                     });
                 self.emit(EngineEvent::EvalResult(result));
             }
+            EngineCommand::SetSandbox(sandbox) => self.sandbox = sandbox,
             EngineCommand::SetOpener(origin) => self.set_opener(origin),
-            EngineCommand::WindowMessage { json, origin, from } => {
-                if let Content::Page(page) = &self.content
+            EngineCommand::WindowMessage {
+                message,
+                origin,
+                from,
+                target,
+            } => {
+                let target = (target != "*").then(|| parse_origin(&target));
+                if self.accepts_message(target.as_ref())
+                    && let Content::Page(page) = &self.content
                     && let Some(script) = &page.script
                 {
                     script
                         .borrow_mut()
-                        .deliver_window_message(&json, &origin, from);
+                        .deliver_window_message(message, &origin, from);
                 }
             }
             EngineCommand::PopupClosed(handle) => {
@@ -1013,7 +1082,7 @@ impl Engine {
         if let Content::Page(page) = &self.content {
             let mut st = page.state.borrow_mut();
             if st.layout.has_sticky() || !st.layout.anchored.is_empty() {
-                st.paint_dirty = true;
+                st.repaint_all();
                 drop(st);
                 self.frame_dirty = true;
             }
@@ -1063,14 +1132,18 @@ impl Engine {
                 inner: self.services.html.clone(),
                 marks: page.marks.clone(),
             }),
+            fetcher: Arc::new(crate::autofill::CountingFetcher {
+                inner: self.services.fetcher.clone(),
+                done: Arc::clone(&self.net_done),
+            }),
             ..self.services.clone()
         };
         {
-            let tx = self.wake.clone();
+            let wake = self.wake.clone();
             let queued = Arc::clone(&self.script_wake_queued);
             let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 if !queued.swap(true, Ordering::AcqRel) {
-                    let _ = tx.send(EngineCommand::Wake);
+                    wake.wake();
                 }
             });
             page.state.borrow_mut().waker = Some(waker);
@@ -1083,7 +1156,8 @@ impl Engine {
             None => service.create_context(host, &services),
         };
         if let Some(parent) = &self.frame_parent {
-            ctx.set_frame_info(&parent.origin, false);
+            let origin = parent.container.parent.origin.ascii_serialization();
+            ctx.set_frame_info(&origin, false);
         }
         if let Some(name) = &self.frame_name {
             ctx.set_window_name(name);
@@ -1241,8 +1315,10 @@ impl Engine {
         }
         self.render(false);
         trace.mark("render");
+        self.autofill_script_login_check();
         self.sync_frames();
         self.maybe_finish_load();
+        self.local_due = self.frames_due();
         trace.mark("finish");
         trace.report("turn");
     }
@@ -1255,10 +1331,12 @@ impl Engine {
         let Some(url) = state.borrow_mut().due_refresh(now) else {
             return;
         };
+        let initiator = state.borrow().client().initiator;
         self.emit(EngineEvent::OpenUrl {
             url,
             disposition: Disposition::CurrentTabReplace,
             post: None,
+            initiator,
         });
     }
 
@@ -1281,6 +1359,9 @@ impl Engine {
                     let node = Some(script.node);
                     let base = state.borrow().doc.base_url();
                     self.with_script(|ctx| {
+                        if script.muted {
+                            ctx.mute_script(&script.url);
+                        }
                         crate::scripts::run_script(
                             ctx,
                             script.kind,
@@ -1297,7 +1378,21 @@ impl Engine {
                         );
                     }
                 }
-                Some(Task::JavascriptUrl(url)) => self.run_javascript_url(&url),
+                Some(Task::HashChange(urls)) => {
+                    state.borrow_mut().hash_change = Some(*urls);
+                    self.dispatch(
+                        EventTarget::Window,
+                        DomEvent::simple("hashchange", false, false),
+                    );
+                    state.borrow_mut().hash_change = None;
+                }
+                Some(Task::JavascriptUrl { url, activation }) => {
+                    if activation {
+                        self.run_javascript_url(&url);
+                    } else {
+                        self.with_script(|ctx| ctx.run_javascript_url(&url));
+                    }
+                }
                 Some(Task::MediaInserted(node)) => {
                     self.with_script(|ctx| ctx.media_inserted(node));
                 }
@@ -1433,11 +1528,11 @@ impl Engine {
         self.focus_fixup();
         let mut st = state.borrow_mut();
         st.sync_text_input();
-        if !self.visible
-            || !(self.frame_dirty
-                || st.needs_update()
-                || self.services.style.motion_active(&st.styles))
-        {
+        if !self.visible {
+            return;
+        }
+        st.plan_motion();
+        if !(self.frame_dirty || st.needs_update()) {
             return;
         }
         if !force
@@ -1448,6 +1543,7 @@ impl Engine {
             return;
         }
         st.flush_layout();
+        st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
         if st.highlights_key != Some(key) {
             let spans = st.highlight_spans();
@@ -1456,8 +1552,13 @@ impl Engine {
         }
         st.layout.css_images = Arc::clone(&st.css_images);
         st.layout.transparent_canvas = self.frame_parent.is_some();
-        let roots = st.patch_roots.replace(Vec::new());
-        let list = match self.patched_list(&st.layout, roots) {
+        // The PDF viewer's lists have its highlights added: built afresh.
+        let roots = st
+            .patch_roots
+            .replace(Vec::new())
+            .filter(|_| st.pdf.is_none());
+        let repainted = std::mem::take(&mut st.repainted);
+        let mut list = match self.patched_list(&st.layout, roots, &repainted) {
             Some(list) => list,
             // Room for the previous list's items plus a little growth, so
             // small updates (typing) never regrow the list while the shell
@@ -1470,6 +1571,9 @@ impl Engine {
                     .build_with_capacity(&st.layout, n + n / 64 + 8),
             },
         };
+        if let Some(pdf) = st.pdf.as_deref() {
+            pdf.paint_highlights(&mut list);
+        }
         let first_paint = !self.painted;
         let first_contentful = !self.painted_contentful && has_paint_content(&list);
         if first_paint || first_contentful {
@@ -1500,28 +1604,22 @@ impl Engine {
     }
 
     /// The previous list brought up to date by `DisplayListBuilder::patch`
-    /// when only incremental relayouts (`roots`) happened since it was
-    /// built; `None` = build afresh. After [`PATCH_MISS_LIMIT`] refusals in a
-    /// row the document stops trying (each try copies the whole list).
+    /// when only incremental relayouts (`roots`) and in-place style changes
+    /// (`repainted`) happened since it was built; `None` = build afresh.
     fn patched_list(
-        &mut self,
+        &self,
         tree: &LayoutTree,
         roots: Option<Vec<NodeId>>,
+        repainted: &[Repaint],
     ) -> Option<DisplayList> {
-        let roots = roots.filter(|r| !r.is_empty())?;
-        if self.frame_dirty || self.patch_misses >= PATCH_MISS_LIMIT {
+        let roots = roots?;
+        if self.frame_dirty || (roots.is_empty() && repainted.is_empty()) {
             return None;
         }
         let previous = self.last_list.as_ref()?;
-        // The shell still shows `previous`: patch a copy.
-        let mut list = DisplayList::clone(previous);
-        if self.services.display.patch(tree, &mut list, &roots) {
-            self.patch_misses = 0;
-            Some(list)
-        } else {
-            self.patch_misses += 1;
-            None
-        }
+        self.services
+            .display
+            .patch(tree, previous, &roots, repainted)
     }
 
     fn send_frame(&mut self, list: DisplayList, document_size: Size) {

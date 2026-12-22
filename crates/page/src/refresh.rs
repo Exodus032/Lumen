@@ -67,6 +67,9 @@ pub(crate) fn parse(content: &str, doc_url: &Url, base: &Url) -> Option<Refresh>
             url = base.join(target).ok()?;
         }
     }
+    if url.scheme() == "javascript" {
+        return None;
+    }
     let delay = Duration::from_secs(seconds).min(MAX_DELAY);
     let reload = url.as_str() == doc_url.as_str();
     Some(Refresh {

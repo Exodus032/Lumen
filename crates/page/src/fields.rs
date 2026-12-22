@@ -18,6 +18,7 @@ use lumen_common::msg::{
     ValidationMessage,
 };
 use lumen_common::script::{DomEvent, EventDetail, EventTarget, ScriptHost};
+use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
 
 use crate::editing::{self, History};
@@ -509,10 +510,37 @@ impl DocState {
 
     // --- submission and reset ------------------------------------------------------
 
+    /// This document navigates itself to a `javascript:` URL: it runs here
+    /// as a task.
+    pub(crate) fn queue_script_url(&mut self, url: lumen_common::Url) {
+        self.tasks.push_back(Task::JavascriptUrl {
+            url,
+            activation: self.user_activation,
+        });
+    }
+
+    /// Whether the frame's sandbox forbids submitting `form` (without
+    /// `allow-forms`); the console says so.
+    pub(crate) fn submission_blocked(&mut self, form: NodeId, submitter: Option<NodeId>) -> bool {
+        if !self.doc.is_sandboxed(Sandbox::FORMS) {
+            return false;
+        }
+        let action = forms::action(&self.doc, form, submitter);
+        self.out.emit(EngineEvent::Console(ConsoleMessage {
+            level: ConsoleLevel::Error,
+            text: format!(
+                "Blocked form submission to '{}' because the form's frame is sandboxed and the 'allow-forms' permission is not set.",
+                action.map(String::from).unwrap_or_default()
+            ),
+            source: None,
+        }));
+        true
+    }
+
     /// Submit without events or validation: `OpenUrl` (popup policy of
     /// `ScriptHost::emit` applies), a queued `javascript:` task or a note.
     pub fn submit_now(&mut self, form: NodeId, submitter: Option<NodeId>, coords: (i32, i32)) {
-        if !self.doc.is_connected(form) {
+        if !self.doc.is_connected(form) || self.submission_blocked(form, submitter) {
             return;
         }
         let boundary = forms::new_boundary();
@@ -522,18 +550,21 @@ impl DocState {
                 disposition,
                 post,
             }) => {
-                if let Some(submitted) = crate::autofill::submitted(&self.doc, form) {
+                let gesture = self.forms.autofill.submitted();
+                if let Some(submitted) = crate::autofill::submitted(&self.doc, form, gesture) {
                     self.out.emit(EngineEvent::Autofill(
                         lumen_common::autofill::AutofillEvent::Submitted(submitted),
                     ));
                 }
+                let initiator = self.client().initiator;
                 self.emit(EngineEvent::OpenUrl {
                     url,
                     disposition,
                     post,
+                    initiator,
                 })
             }
-            Some(Plan::JavaScript(url)) => self.tasks.push_back(Task::JavascriptUrl(url)),
+            Some(Plan::JavaScript(url)) => self.queue_script_url(url),
             Some(Plan::Note(text)) => self.out.emit(EngineEvent::Console(ConsoleMessage {
                 level: ConsoleLevel::Info,
                 text,

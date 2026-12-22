@@ -263,7 +263,23 @@ impl StyleEngine for FakeStyle {
             StyleDamage::Relayout
         };
         if damage != StyleDamage::None {
-            *styles = self.compute_styles(input);
+            // Changes one by one, as a real engine records them.
+            let fresh = self.compute_styles(input);
+            for id in input.document.ids() {
+                match fresh.get(id) {
+                    // A state change always shows.
+                    Some(new)
+                        if styles.get(id) != Some(new)
+                            || changes.changes.iter().any(
+                                |c| matches!(c, DomChange::State { element, .. } if *element == id),
+                            ) =>
+                    {
+                        styles.replace(id, new.clone(), damage);
+                    }
+                    None if styles.get(id).is_some() => styles.remove(id),
+                    _ => {}
+                }
+            }
         }
         self.restyles.lock().unwrap().push(RestyleCall {
             changes: changes.clone(),
@@ -606,13 +622,18 @@ impl DisplayListBuilder for FakeDisplay {
         FakeDisplay::list(tree)
     }
 
-    fn patch(&self, tree: &LayoutTree, list: &mut DisplayList, roots: &[NodeId]) -> bool {
+    fn patch(
+        &self,
+        tree: &LayoutTree,
+        _list: &DisplayList,
+        roots: &[NodeId],
+        _repainted: &[lumen_common::display::Repaint],
+    ) -> Option<DisplayList> {
         if !self.patching.load(Ordering::SeqCst) {
-            return false;
+            return None;
         }
         self.patches.lock().unwrap().push(roots.to_vec());
-        *list = FakeDisplay::list(tree);
-        true
+        Some(FakeDisplay::list(tree))
     }
 }
 
@@ -727,6 +748,7 @@ impl Harness {
             url: url_of(url),
             kind: LoadKind::Normal,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         });
     }
 
@@ -805,6 +827,8 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::LinkHovered(_) => "LinkHovered",
             EngineEvent::CursorChanged(_) => "CursorChanged",
             EngineEvent::OpenUrl { .. } => "OpenUrl",
+            EngineEvent::OpenSandboxed { .. } => "OpenSandboxed",
+            EngineEvent::DocumentOrigin(_) => "DocumentOrigin",
             EngineEvent::OpenPopup { .. } => "OpenPopup",
             EngineEvent::WindowMessage { .. } => "WindowMessage",
             EngineEvent::CloseWindow(_) => "CloseWindow",
@@ -812,6 +836,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::ScrollTo(_) => "ScrollTo",
             EngineEvent::Exited => "Exited",
             EngineEvent::HistoryUpdate { .. } => "HistoryUpdate",
+            EngineEvent::ScrollRestoration(_) => "ScrollRestoration",
             EngineEvent::HistoryTraverse(_) => "HistoryTraverse",
             EngineEvent::KeyUnhandled(_) => "KeyUnhandled",
             EngineEvent::Console(_) => "Console",

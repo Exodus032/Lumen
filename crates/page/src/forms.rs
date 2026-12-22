@@ -620,7 +620,9 @@ fn store_value(doc: &mut Document, id: NodeId, value: String) {
     state.selection = TextSelection::caret(editing::to_u32(value.len()));
     state.value = Some(value);
     state.dirty_value = true;
-    state.date_edit = None;
+    if let Some(e) = &mut state.date_edit {
+        e.values.clear();
+    }
 }
 
 /// The `value` IDL setter; `false` = `InvalidStateError` (file input).
@@ -929,7 +931,8 @@ fn is_candidate(doc: &Document, id: NodeId, k: Kind, disabled: bool) -> bool {
     };
     submittable
         && !disabled
-        && !(k.readonly_applies() && has(doc, id, "readonly"))
+        // Chrome: `readonly` bars every input type, not only editable ones.
+        && !(matches!(k, Kind::Input(_) | Kind::Textarea) && has(doc, id, "readonly"))
         && !in_datalist(doc, id)
 }
 
@@ -1138,7 +1141,8 @@ pub(crate) fn message(doc: &Document, id: NodeId, flags: ValidityFlags) -> Strin
         && let Some(el) = el
     {
         if flags.contains(ValidityFlags::BAD_INPUT) {
-            return "Please enter a valid value.".to_owned();
+            return "Please enter a valid value. The field is incomplete or has an invalid date."
+                .to_owned();
         }
         let range = ValidityFlags::RANGE_UNDERFLOW
             .union(ValidityFlags::RANGE_OVERFLOW)
@@ -1721,6 +1725,16 @@ fn submitter_attr<'a>(
         .or_else(|| attr(doc, form, form_attr))
 }
 
+/// Where submitting `form` goes: `None` for an invalid URL.
+pub(crate) fn action(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Option<Url> {
+    let action = submitter_attr(doc, form, submitter, "action", "formaction").unwrap_or("");
+    if action.trim().is_empty() {
+        Some(doc.url.clone())
+    } else {
+        doc.resolve_url(action)
+    }
+}
+
 /// The navigation for submitting `form` (no events, no validation).
 pub(crate) fn plan_submission(
     doc: &Document,
@@ -1731,12 +1745,7 @@ pub(crate) fn plan_submission(
 ) -> Option<Plan> {
     let mut referrer = doc.url.clone();
     referrer.set_fragment(None);
-    let action = submitter_attr(doc, form, submitter, "action", "formaction").unwrap_or("");
-    let mut url = if action.trim().is_empty() {
-        doc.url.clone()
-    } else {
-        doc.resolve_url(action)?
-    };
+    let mut url = action(doc, form, submitter)?;
     let method = submitter_attr(doc, form, submitter, "method", "formmethod")
         .unwrap_or("")
         .trim()

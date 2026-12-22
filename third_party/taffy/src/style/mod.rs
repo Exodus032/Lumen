@@ -109,6 +109,11 @@ pub trait CoreStyle {
     fn is_replaced(&self) -> bool {
         false
     }
+    /// Lumen patch: see [`Style::item_fills_available`].
+    #[inline(always)]
+    fn fills_available(&self) -> bool {
+        false
+    }
     /// Which box do size styles apply to
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -718,6 +723,10 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// Is it a replaced element like an image or video? Implies `is_compressible_replaced`.
     /// <https://html.spec.whatwg.org/multipage/rendering.html#replaced-elements>
     pub item_is_replaced: bool,
+    /// Lumen patch: a replaced element with a natural aspect ratio but no natural size (an `<svg>`
+    /// with just a `viewBox`). Its content size is the space available to it, so as a flex item it
+    /// starts from the container's main size.
+    pub item_fills_available: bool,
     /// Is it a compressible replaced element that is not a replaced element (a form control with
     /// an intrinsic size)? <https://drafts.csswg.org/css-sizing-3/#compressible>
     pub item_is_compressible_replaced: bool,
@@ -878,6 +887,7 @@ impl<S: CheapCloneStr> Style<S> {
         display: Display::DEFAULT,
         item_is_table: false,
         item_is_replaced: false,
+        item_fills_available: false,
         item_is_compressible_replaced: false,
         box_sizing: BoxSizing::BorderBox,
         direction: Direction::Ltr,
@@ -978,6 +988,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
     #[inline(always)]
     fn is_replaced(&self) -> bool {
         self.item_is_replaced
+    }
+    #[inline(always)]
+    fn fills_available(&self) -> bool {
+        self.item_fills_available
     }
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -1082,6 +1096,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn is_replaced(&self) -> bool {
         (*self).is_replaced()
+    }
+    #[inline(always)]
+    fn fills_available(&self) -> bool {
+        (*self).fills_available()
     }
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
@@ -1637,6 +1655,7 @@ mod tests {
             display: Default::default(),
             item_is_table: false,
             item_is_replaced: false,
+            item_fills_available: false,
             item_is_compressible_replaced: false,
             box_sizing: Default::default(),
             #[cfg(feature = "float_layout")]

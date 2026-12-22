@@ -8,7 +8,8 @@
 //! Save flow (Chrome's provisional save): a submission with a credential
 //! the store does not hold yet waits for that tab's navigation to commit
 //! and finish loading; a login form of the same origin reported before the
-//! load ends means the sign-in failed (no offer).
+//! load ends means the sign-in failed (no offer). Sign-ins done by script
+//! without a navigation are judged by the engine and offered at once.
 
 use std::time::Instant;
 
@@ -21,12 +22,13 @@ use winit::window::CursorIcon;
 
 use super::{App, Hit, automation_enabled};
 use crate::autofill::{
-    BubbleAnswer, BubbleHit, BubbleLayout, RowKind, SaveBubble, SaveFlow, SuggestGeometry,
-    SuggestInput, Suggestions, build_rows, now_secs,
+    BubbleAnswer, BubbleHit, BubbleLayout, RowKind, SaveBubble, SaveFlow, SaveOffer,
+    SuggestGeometry, SuggestInput, Suggestions, build_rows, now_secs,
 };
 use crate::automation::Suggestion;
 use crate::chrome;
 use crate::internal::SETTINGS_URL;
+use crate::omnibox::{Edit, Omnibox};
 use crate::tabs::OpenMode;
 
 /// The window's autofill UI state.
@@ -44,6 +46,12 @@ pub(super) struct AutofillUi {
     key_pressed: bool,
     /// Submitted credentials waiting for their navigation.
     saves: SaveFlow,
+    /// The bubble's editable username.
+    username: Omnibox,
+    /// The username field has the keys.
+    username_focused: bool,
+    /// The bubble shows the password in clear.
+    reveal: bool,
 }
 
 impl App {
@@ -108,21 +116,43 @@ impl App {
                             self.autofill.saves.submitted(tab, &form.origin, c, offer);
                         }
                     }
+                    AutofillEvent::ScriptLogin { origin, credential } => {
+                        if !self.incognito {
+                            let offer = self.autofill_stores.passwords.offer(
+                                origin,
+                                &credential.username,
+                                &credential.password,
+                            );
+                            if offer != SaveOffer::Nothing {
+                                self.show_bubble(SaveBubble {
+                                    tab,
+                                    origin: origin.clone(),
+                                    username: credential.username.clone(),
+                                    password: credential.password.clone(),
+                                    update: offer == SaveOffer::Update,
+                                    open: true,
+                                });
+                            }
+                        }
+                    }
                     AutofillEvent::LoginForm { origin } => {
                         // The login form is back after the submission: the
                         // sign-in failed.
                         self.autofill.saves.login_form(tab, origin);
-                        let saved = self.autofill_stores.passwords.for_origin(origin);
-                        if let [one] = saved.as_slice() {
+                        if let Some(one) = self
+                            .autofill_stores
+                            .passwords
+                            .fill_on_load(origin, self.incognito)
+                        {
                             if automation_enabled() {
-                                eprintln!("lumen-autofill: filled {} {}", one.origin, one.username);
+                                eprintln!("lumen-autofill: filled {}", one.origin);
                             }
                             self.send_to(
                                 tab,
                                 EngineCommand::Autofill(AutofillCommand::FillLogin {
-                                    origin: origin.clone(),
-                                    username: one.username.clone(),
-                                    password: one.password.clone(),
+                                    origin: one.origin,
+                                    username: one.username,
+                                    password: one.password,
                                 }),
                             );
                         }
@@ -148,12 +178,7 @@ impl App {
             }
             EngineEvent::LoadFinished => {
                 if let Some(bubble) = self.autofill.saves.load_finished(tab) {
-                    if automation_enabled() {
-                        eprintln!("{}", bubble.marker());
-                    }
-                    self.autofill.bubble = Some(bubble);
-                    self.autofill.bubble_hover = None;
-                    self.request_redraw();
+                    self.show_bubble(bubble);
                 }
                 false
             }
@@ -161,8 +186,77 @@ impl App {
                 self.autofill.saves.failed(tab);
                 false
             }
+            // The tab closed (or was discarded): its offer goes with it.
+            EngineEvent::Exited => {
+                self.autofill.saves.failed(tab);
+                if self.autofill.bubble.as_ref().is_some_and(|b| b.tab == tab) {
+                    self.autofill.bubble = None;
+                    self.autofill.username_focused = false;
+                    self.request_redraw();
+                }
+                false
+            }
             _ => false,
         }
+    }
+
+    /// Once per event batch: a closed tab's credentials are not kept.
+    pub(super) fn sweep_autofill(&mut self) {
+        let tabs = &self.tabs;
+        self.autofill.saves.sweep(|t| tabs.has_tab(t));
+        if self
+            .autofill
+            .bubble
+            .as_ref()
+            .is_some_and(|b| !tabs.has_tab(b.tab))
+        {
+            self.autofill.bubble = None;
+            self.autofill.username_focused = false;
+            self.request_redraw();
+        }
+        if self
+            .autofill
+            .list
+            .as_ref()
+            .is_some_and(|l| !self.tabs.has_tab(l.tab))
+        {
+            self.close_suggestions();
+        }
+    }
+
+    /// The bubble's username field takes the keys.
+    pub(super) fn bubble_field_focused(&self) -> bool {
+        self.autofill.username_focused
+            && !self.omnibox.is_focused()
+            && self.shown_bubble().is_some_and(|b| b.open)
+    }
+
+    /// Committed text (IME, clipboard, automation) for the bubble's
+    /// username field; `true` = taken.
+    pub(super) fn bubble_field_insert(&mut self, text: &str) -> bool {
+        if !self.bubble_field_focused() {
+            return false;
+        }
+        self.autofill.username.insert(text, None);
+        self.request_redraw();
+        true
+    }
+
+    /// Open `bubble` (replacing any other offer) with its username in the
+    /// editable field and the password hidden.
+    fn show_bubble(&mut self, bubble: SaveBubble) {
+        if automation_enabled() {
+            eprintln!("{}", bubble.marker());
+        }
+        let mut field = Omnibox::new();
+        field.focus(&bubble.username);
+        field.end(false);
+        self.autofill.username = field;
+        self.autofill.username_focused = false;
+        self.autofill.reveal = false;
+        self.autofill.bubble = Some(bubble);
+        self.autofill.bubble_hover = None;
+        self.request_redraw();
     }
 
     /// Show, update or hide the list for `query` of `tab`.
@@ -191,7 +285,9 @@ impl App {
         let before = self.autofill.list.as_ref().map(Suggestions::marker);
         match self.autofill.list.as_mut().filter(|_| same) {
             Some(list) => list.update(query, rows),
-            None => self.autofill.list = Some(Suggestions::new(tab, query, rows)),
+            None => {
+                self.autofill.list = Some(Suggestions::new(tab, query, rows, Instant::now()));
+            }
         }
         let list = self.autofill.list.as_ref().expect("just set");
         if automation_enabled() && before.as_ref() != Some(&list.marker()) {
@@ -249,6 +345,7 @@ impl App {
         self.send_to(
             list.tab,
             EngineCommand::Autofill(AutofillCommand::Accept {
+                origin: list.origin,
                 token: list.token,
                 value: r.value.clone(),
                 fill,
@@ -279,6 +376,9 @@ impl App {
     /// A key for the page while the list may be shown; `true` = consumed
     /// (the page does not get it).
     pub(super) fn autofill_key(&mut self, key: &msg::Key, m: Modifiers) -> bool {
+        if self.bubble_field_key(key, m) {
+            return true;
+        }
         let active = self.active_tab();
         let Some(list) = self
             .autofill
@@ -288,7 +388,7 @@ impl App {
         else {
             return false;
         };
-        match list.key(key, m) {
+        match list.key(key, m, Instant::now()) {
             SuggestInput::Pass => false,
             SuggestInput::Changed => {
                 self.request_page_redraw();
@@ -298,6 +398,7 @@ impl App {
                 self.accept_suggestion(row);
                 !pass
             }
+            SuggestInput::TooEarly { pass } => !pass,
             SuggestInput::Hide { pass } => {
                 self.close_suggestions();
                 !pass
@@ -307,6 +408,42 @@ impl App {
                 true
             }
         }
+    }
+
+    /// Keys for the bubble's username field while it has focus: editing,
+    /// Enter saves, Escape collapses the bubble; nothing reaches the page.
+    fn bubble_field_key(&mut self, key: &msg::Key, m: Modifiers) -> bool {
+        if !self.bubble_field_focused() {
+            return false;
+        }
+        match key {
+            msg::Key::Named(msg::NamedKey::Enter) => {
+                self.answer_bubble(BubbleAnswer::Save);
+            }
+            msg::Key::Named(msg::NamedKey::Escape) => {
+                self.answer_bubble(BubbleAnswer::Dismiss);
+            }
+            msg::Key::Named(msg::NamedKey::Tab) => {
+                self.autofill.username_focused = false;
+            }
+            _ => {
+                let text = match key {
+                    msg::Key::Character(c) if !(m.ctrl || m.alt || m.meta) => Some(c.to_string()),
+                    _ => None,
+                };
+                match self
+                    .autofill
+                    .username
+                    .edit_key(*key, m, text.as_deref(), None)
+                {
+                    Edit::Copy(s) => crate::clipboard::copy(&s),
+                    Edit::Paste => self.paste(),
+                    Edit::Handled | Edit::Unhandled => {}
+                }
+            }
+        }
+        self.request_redraw();
+        true
     }
 
     /// Key icon rect in the omnibox (left of the star), while the active
@@ -350,6 +487,9 @@ impl App {
                 chrome::build_password_bubble(
                     bubble,
                     &layout,
+                    &self.autofill.username,
+                    self.autofill.username_focused,
+                    self.autofill.reveal,
                     self.autofill.bubble_hover,
                     &*self.text,
                     &self.theme,
@@ -385,15 +525,16 @@ impl App {
             self.request_redraw();
         }
         let mut taken = key_hover || bubble_hit.is_some();
-        if !taken && let Some(g) = self.suggestions_geometry() {
-            if g.rect.contains(p) {
-                taken = true;
-                let row = Suggestions::row_at(&g, p);
-                if let Some(list) = self.autofill.list.as_mut()
-                    && list.hover(row)
-                {
-                    self.request_page_redraw();
-                }
+        if !taken
+            && let Some(g) = self.suggestions_geometry()
+            && g.rect.contains(p)
+        {
+            taken = true;
+            let row = Suggestions::row_at(&g, p);
+            if let Some(list) = self.autofill.list.as_mut()
+                && list.hover(row)
+            {
+                self.request_page_redraw();
             }
         }
         if !taken {
@@ -407,7 +548,11 @@ impl App {
             self.hover = Hit::None;
             self.request_redraw();
         }
-        self.set_cursor(CursorIcon::Default);
+        self.set_cursor(if bubble_hit == Some(BubbleHit::Username) {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        });
         true
     }
 
@@ -436,7 +581,12 @@ impl App {
                         BubbleHit::Primary => self.answer_bubble(BubbleAnswer::Save),
                         BubbleHit::Secondary => self.answer_bubble(BubbleAnswer::Never),
                         BubbleHit::Close => self.answer_bubble(BubbleAnswer::Dismiss),
-                        BubbleHit::Body => false,
+                        BubbleHit::Reveal => {
+                            self.autofill.reveal = !self.autofill.reveal;
+                            self.request_redraw();
+                            false
+                        }
+                        BubbleHit::Username | BubbleHit::Body => false,
                     };
                 }
                 return true;
@@ -456,13 +606,42 @@ impl App {
             self.autofill.key_pressed = true;
             return true;
         }
-        if let Some(hit) = self.bubble_layout().and_then(|l| l.hit(p)) {
+        if let Some((layout, hit)) = self.bubble_layout().and_then(|l| Some((l, l.hit(p)?))) {
+            // A press in the username field focuses it at the pointer.
+            let field = hit == BubbleHit::Username && left;
+            if field {
+                let area = chrome::bubble_field_area(&layout);
+                let shaped = self
+                    .text
+                    .shape(self.autofill.username.text(), &self.fonts.omnibox);
+                let shift =
+                    chrome::omnibox_shift(&shaped, self.autofill.username.caret(), area.width);
+                let offset = crate::omnibox::offset_at_x(
+                    &shaped,
+                    self.autofill.username.text(),
+                    p.x - area.x + shift,
+                );
+                self.autofill
+                    .username
+                    .move_to(offset, self.modifiers().shift);
+                self.omnibox.blur();
+                self.find_focus = false;
+            }
+            if field != self.autofill.username_focused || field {
+                self.autofill.username_focused = field;
+                self.request_redraw();
+            }
             self.autofill.bubble_pressed = Some(hit);
             return true;
         }
+        self.autofill.username_focused = false;
         if let Some(g) = self.suggestions_geometry() {
             if g.rect.contains(p) {
-                self.autofill.list_pressed = Suggestions::row_at(&g, p);
+                self.autofill.list_pressed = self
+                    .autofill
+                    .list
+                    .as_ref()
+                    .and_then(|l| l.press(&g, p, Instant::now()));
                 return true;
             }
             self.close_suggestions();
@@ -511,16 +690,16 @@ impl App {
         let result = match answer {
             BubbleAnswer::Dismiss => {
                 bubble.open = false;
+                self.autofill.username_focused = false;
+                self.autofill.reveal = false;
                 "dismissed"
             }
             BubbleAnswer::Save => {
-                store.save(
-                    &bubble.origin,
-                    &bubble.username,
-                    &bubble.password,
-                    now_secs(),
-                );
+                // The (possibly edited) username of the bubble's field.
+                let username = self.autofill.username.text().trim();
+                store.save(&bubble.origin, username, &bubble.password, now_secs());
                 self.autofill.bubble = None;
+                self.autofill.username_focused = false;
                 "saved"
             }
             BubbleAnswer::Never => {
@@ -529,6 +708,7 @@ impl App {
                     store.add_never(&bubble.origin);
                 }
                 self.autofill.bubble = None;
+                self.autofill.username_focused = false;
                 "never"
             }
         };
@@ -557,6 +737,38 @@ impl App {
         } else {
             eprintln!("lumen-automation: no such suggestion");
         }
+    }
+
+    /// Automation `password-username <text>`: the user retypes the
+    /// bubble's username.
+    pub(super) fn automation_password_username(&mut self, text: &str) {
+        if !self.shown_bubble().is_some_and(|b| b.open) {
+            eprintln!("lumen-automation: no password bubble");
+            return;
+        }
+        self.autofill.username.focus(text);
+        self.autofill.username.end(false);
+        self.autofill.username_focused = true;
+        self.omnibox.blur();
+        self.request_redraw();
+    }
+
+    /// Automation `password-reveal`: the Show/Hide toggle.
+    pub(super) fn automation_password_reveal(&mut self) {
+        if !self.shown_bubble().is_some_and(|b| b.open) {
+            eprintln!("lumen-automation: no password bubble");
+            return;
+        }
+        self.autofill.reveal = !self.autofill.reveal;
+        eprintln!(
+            "lumen-password-bubble: {}",
+            if self.autofill.reveal {
+                "shown"
+            } else {
+                "hidden"
+            }
+        );
+        self.request_redraw();
     }
 
     /// Automation `password save|never|dismiss`.

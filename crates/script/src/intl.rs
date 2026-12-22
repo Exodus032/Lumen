@@ -47,7 +47,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     }
     #[cfg(not(windows))]
     {
-        let n = Object::new(ctx.clone())?;
+        let n = crate::natives::private_object(ctx)?;
         n.set(
             "backend",
             Function::new(ctx.clone(), || -> String { String::new() })?,
@@ -642,7 +642,7 @@ mod backend {
     }
 
     pub(crate) fn install<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-        let n = Object::new(ctx.clone())?;
+        let n = crate::natives::private_object(ctx)?;
         macro_rules! def {
             ($name:literal, || -> $ret:ty $body:block) => {
                 n.set(

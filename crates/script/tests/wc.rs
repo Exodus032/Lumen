@@ -231,6 +231,52 @@ fn register_property_feeds_the_registration_sheet() {
     );
 }
 
+/// A removed frame takes its WebAssembly memories along: the parent's views
+/// of them are detached, not left on freed bytes.
+#[test]
+fn wasm_memory_of_a_removed_frame_is_detached() {
+    use lumen_common::Url;
+    use lumen_common::script::FrameInfo;
+    let url = "https://example.com/child.html";
+    let parent_doc = lumen_common::fakes::DocBuilder::new(DOC_URL)
+        .open("html", &[])
+        .open("body", &[])
+        .open("iframe", &[("id", "f"), ("src", "child.html")])
+        .close()
+        .close()
+        .finish();
+    let child_doc = lumen_common::fakes::DocBuilder::new(url)
+        .open("html", &[])
+        .close()
+        .finish();
+    let engine = lumen_script::ScriptEngine::new();
+    let mut f = fixture_with(&engine, parent_doc, MapFetcher::new());
+    let iframe = f.host.borrow().doc.element_by_id("f").unwrap();
+    f.host.borrow_mut().frames.push(FrameInfo {
+        element: iframe,
+        name: String::new(),
+        url: Url::parse(url).unwrap(),
+        origin: "https://example.com".to_owned(),
+        same_origin: true,
+        loaded: true,
+    });
+    let host = Rc::new(RefCell::new(TestHost::new(child_doc)));
+    let realms = f.ctx.child_realms().expect("realms");
+    let child = realms
+        .create(iframe, "https://example.com", "", host, &f.services)
+        .expect("same-runtime child realm");
+    assert_eq!(
+        f.eval(
+            "(() => { const W = document.getElementById('f').contentWindow.WebAssembly; \
+             globalThis.view = new Uint8Array(new W.Memory({ initial: 1 }).buffer); \
+             view[9] = 7; return view.length + ' ' + view[9]; })()"
+        ),
+        "65536 7"
+    );
+    drop(child);
+    assert_eq!(f.eval("view.length + ' ' + view[9]"), "0 undefined");
+}
+
 #[test]
 fn same_origin_frame_realms_share_objects_and_adopt_nodes() {
     use lumen_common::Url;

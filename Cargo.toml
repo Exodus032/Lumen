@@ -44,7 +44,7 @@ lumen-import = { path = "crates/import" }
 
 # --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
 url = "2.5.9"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "brotli", "cookies"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "brotli"] }
 html5ever = "0.40.1"
 encoding_rs = "0.8.44"
 cssparser = "0.38.0"
@@ -182,6 +182,9 @@ rquickjs-sys = { path = "third_party/rquickjs-sys" }
 # third_party/rustls/README-patch.md.
 rustls = { path = "third_party/rustls" }
 taffy = { path = "third_party/taffy" }
+# Tags with many attributes in linear time; see
+# third_party/html5ever/README-patch.md.
+html5ever = { path = "third_party/html5ever" }
 
 [profile.dev]
 # Keep our own crates fast to compile but make heavy deps (text shaping,
@@ -221,7 +224,6 @@ rustls-webpki.opt-level = "s"
 ureq.opt-level = "s"
 ureq-proto.opt-level = "s"
 tungstenite.opt-level = "s"
-cookie_store.opt-level = "s"
 time.opt-level = "s"
 winit.opt-level = "s"
 toml_edit.opt-level = "s"

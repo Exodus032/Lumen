@@ -1,5 +1,5 @@
-//! Opus decoder wrapper around Media Foundation's "Microsoft Opus Audio
-//! Decoder MFT" (present on stock Windows 11; WebM's `A_OPUS` track).
+//! Media Foundation's Opus decoder MFT (part of Windows 10 and later). It
+//! takes one packet at a time and returns its PCM.
 
 use std::mem::ManuallyDrop;
 
@@ -18,95 +18,52 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use super::com::ComGuard;
+use crate::audio::wav::PcmFormat;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputFormat {
-    /// 32-bit float, interleaved.
-    Float,
-    /// Signed 16-bit PCM, interleaved.
-    Pcm16,
-}
-
-/// Whether the Opus decoder MFT is installed (used by the MIME checks).
+/// Whether the decoder MFT is installed (used by the MIME checks).
 pub fn available() -> bool {
-    enumerate().map(|count| count > 0).unwrap_or(false)
+    find_decoder().is_ok()
 }
 
-fn enumerate() -> Result<u32, Error> {
+fn find_decoder() -> Result<IMFActivate, Error> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Audio,
         guidSubtype: MFAudioFormat_Opus,
     };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Audio,
-        guidSubtype: MFAudioFormat_Float,
-    };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    // SAFETY: valid out-pointers; the array is one CoTaskMemAlloc block.
+    // SAFETY: valid out-pointers.
     let result = unsafe {
         MFTEnumEx(
             MFT_CATEGORY_AUDIO_DECODER,
             MFT_ENUM_FLAG_ALL,
             Some(&input),
-            Some(&output),
+            None,
             &mut list,
             &mut count,
         )
     };
+    let mut first = None;
     if !list.is_null() {
+        for index in (0..count as usize).rev() {
+            // SAFETY: `list` holds `count` activate pointers, each moved out
+            // once.
+            first = unsafe { std::ptr::read(list.add(index)) };
+        }
         // SAFETY: allocated by MFTEnumEx.
         unsafe { CoTaskMemFree(Some(list.cast())) };
     }
     result.map_err(|e| Error::Decode(format!("Opus decoder enumeration: {e}")))?;
-    Ok(count)
-}
-
-fn find_decoder() -> Result<IMFTransform, Error> {
-    let input = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Audio,
-        guidSubtype: MFAudioFormat_Opus,
-    };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Audio,
-        guidSubtype: MFAudioFormat_Float,
-    };
-    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-    let mut count = 0u32;
-    // SAFETY: valid out-pointers; the activate array is freed right after the
-    // first entry is read.
-    let result = unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_AUDIO_DECODER,
-            MFT_ENUM_FLAG_ALL,
-            Some(&input),
-            Some(&output),
-            &mut list,
-            &mut count,
-        )
-    };
-    let mut activate = None;
-    if result.is_ok() && !list.is_null() && count > 0 {
-        // SAFETY: `list` holds `count` valid activate pointers.
-        activate = unsafe { std::ptr::read(list) };
-    }
-    if !list.is_null() {
-        // SAFETY: allocated by MFTEnumEx.
-        unsafe { CoTaskMemFree(Some(list.cast())) };
-    }
-    let activate = activate.ok_or_else(|| {
+    first.ok_or_else(|| {
         Error::Decode("no Opus decoder MFT is installed on this system".to_owned())
-    })?;
-    // SAFETY: activate object on this MTA thread.
-    unsafe { activate.ActivateObject::<IMFTransform>() }
-        .map_err(|e| Error::Decode(format!("Opus decoder MFT: {e}")))
+    })
 }
 
 /// One Opus decoder. Create it on the thread using it.
 pub struct OpusDecoder {
     transform: IMFTransform,
     info: MFT_OUTPUT_STREAM_INFO,
-    format: OutputFormat,
+    format: PcmFormat,
     sample_rate: u32,
     channels: u16,
     pending: Option<IMFSample>,
@@ -116,38 +73,32 @@ pub struct OpusDecoder {
 }
 
 impl OpusDecoder {
-    /// `codec_private` is the WebM `CodecPrivate` (an OpusHead packet).
-    pub fn new(codec_private: &[u8], rate: u32, channels: u16) -> Result<OpusDecoder, Error> {
+    /// `head` is the OpusHead packet (WebM's `CodecPrivate`).
+    pub fn new(head: &[u8], rate: u32, channels: u16) -> Result<OpusDecoder, Error> {
         let com = ComGuard::new();
         let rate = rate.max(8000);
         let channels = channels.max(1) as u32;
-        let transform = find_decoder()?;
+        let activate = find_decoder()?;
+        // SAFETY: activate object on this MTA thread.
+        let transform: IMFTransform = unsafe { activate.ActivateObject() }
+            .map_err(|e| Error::Decode(format!("Opus decoder MFT: {e}")))?;
 
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
-        // SAFETY: attribute writes on a valid media type.
-        unsafe {
-            input
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                .map_err(|e| Error::Decode(format!("Opus input type: {e}")))?;
-            input
-                .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Opus)
-                .map_err(|e| Error::Decode(format!("Opus input type: {e}")))?;
-            input
-                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)
-                .map_err(|e| Error::Decode(format!("Opus channels: {e}")))?;
-            input
-                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)
-                .map_err(|e| Error::Decode(format!("Opus rate: {e}")))?;
-            if codec_private.starts_with(b"OpusHead") {
-                input
-                    .SetBlob(&MF_MT_USER_DATA, codec_private)
-                    .map_err(|e| Error::Decode(format!("Opus user data: {e}")))?;
+        let configure = || -> windows::core::Result<()> {
+            // SAFETY: attribute writes on a valid media type.
+            unsafe {
+                input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+                input.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Opus)?;
+                input.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
+                input.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
+                if head.starts_with(b"OpusHead") {
+                    input.SetBlob(&MF_MT_USER_DATA, head)?;
+                }
+                transform.SetInputType(0, &input, 0)
             }
-            transform
-                .SetInputType(0, &input, 0)
-                .map_err(|e| Error::Decode(format!("Opus SetInputType: {e}")))?;
-        }
+        };
+        configure().map_err(|e| Error::Decode(format!("Opus input type: {e}")))?;
 
         let (format, rate, channels, info) = select_output(&transform, rate, channels as u16)?;
         let mut decoder = OpusDecoder {
@@ -179,17 +130,17 @@ impl OpusDecoder {
             unsafe {
                 self.transform
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                    .map_err(|e| Error::Decode(format!("Opus begin streaming: {e}")))?;
+                    .map_err(|e| Error::Decode(format!("audio decoder begin streaming: {e}")))?;
                 self.transform
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                    .map_err(|e| Error::Decode(format!("Opus start of stream: {e}")))?;
+                    .map_err(|e| Error::Decode(format!("audio decoder start of stream: {e}")))?;
             }
             self.started = true;
         }
         Ok(())
     }
 
-    /// Feed one raw Opus packet.
+    /// Feed one packet.
     pub fn push(&mut self, data: &[u8], pts: f64) -> Result<(), Error> {
         self.begin_streaming()?;
         self.drained = false;
@@ -208,7 +159,7 @@ impl OpusDecoder {
                 self.pending = Some(sample);
                 Ok(())
             }
-            Err(e) => Err(Error::Decode(format!("Opus ProcessInput: {e}"))),
+            Err(e) => Err(Error::Decode(format!("audio decoder ProcessInput: {e}"))),
         }
     }
 
@@ -223,9 +174,20 @@ impl OpusDecoder {
         }
     }
 
-    /// Pull one buffer of interleaved f32 samples.
+    /// Pull one buffer of interleaved f32 samples; `None` asks for input.
     pub fn pull(&mut self) -> Result<Option<Vec<f32>>, Error> {
         self.retry_pending();
+        for _ in 0..4 {
+            match self.process_output()? {
+                Output::Pcm(pcm) => return Ok(Some(pcm)),
+                Output::NeedInput => return Ok(None),
+                Output::NewFormat => {}
+            }
+        }
+        Err(Error::Decode("audio decoder output type".to_owned()))
+    }
+
+    fn process_output(&mut self) -> Result<Output, Error> {
         let provides = self.info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
         let ours = if provides {
             None
@@ -255,7 +217,7 @@ impl OpusDecoder {
         let _events = unsafe { ManuallyDrop::take(&mut outputs[0].pEvents) };
         match result {
             Ok(()) => {}
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(Output::NeedInput),
             Err(e)
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
@@ -266,14 +228,14 @@ impl OpusDecoder {
                 self.sample_rate = rate;
                 self.channels = channels;
                 self.info = info;
-                return Ok(None);
+                return Ok(Output::NewFormat);
             }
-            Err(e) => return Err(Error::Decode(format!("Opus ProcessOutput: {e}"))),
+            Err(e) => return Err(Error::Decode(format!("audio decoder ProcessOutput: {e}"))),
         }
-        let Some(sample) = produced else {
-            return Ok(None);
-        };
-        self.read_pcm(&sample).map(Some)
+        match produced {
+            Some(sample) => self.read_pcm(&sample).map(Output::Pcm),
+            None => Ok(Output::NeedInput),
+        }
     }
 
     fn read_pcm(&self, sample: &IMFSample) -> Result<Vec<f32>, Error> {
@@ -293,16 +255,7 @@ impl OpusDecoder {
         let len = current as usize;
         // SAFETY: `current` valid bytes at `ptr`.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let pcm = match self.format {
-            OutputFormat::Float => bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect(),
-            OutputFormat::Pcm16 => bytes
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-                .collect(),
-        };
+        let pcm = self.format.decode(bytes);
         // SAFETY: matches the successful lock.
         let _ = unsafe { buffer.Unlock() };
         Ok(pcm)
@@ -320,9 +273,9 @@ impl OpusDecoder {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)
         }
-        .map_err(|e| Error::Decode(format!("Opus end of stream: {e}")))?;
+        .map_err(|e| Error::Decode(format!("audio decoder end of stream: {e}")))?;
         unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
-            .map_err(|e| Error::Decode(format!("Opus drain: {e}")))?;
+            .map_err(|e| Error::Decode(format!("audio decoder drain: {e}")))?;
         Ok(())
     }
 
@@ -335,12 +288,19 @@ impl OpusDecoder {
     }
 }
 
-/// Prefer float output; fall back to 16-bit PCM.
+enum Output {
+    Pcm(Vec<f32>),
+    NeedInput,
+    /// The decoder found another rate or channel count in the stream.
+    NewFormat,
+}
+
+/// Prefer float output; fall back to integer PCM.
 fn select_output(
     transform: &IMFTransform,
     rate: u32,
     channels: u16,
-) -> Result<(OutputFormat, u32, u16, MFT_OUTPUT_STREAM_INFO), Error> {
+) -> Result<(PcmFormat, u32, u16, MFT_OUTPUT_STREAM_INFO), Error> {
     let mut chosen = None;
     for index in 0..8u32 {
         let Ok(candidate) = (unsafe { transform.GetOutputAvailableType(0, index) }) else {
@@ -349,30 +309,32 @@ fn select_output(
         let Ok(subtype) = (unsafe { candidate.GetGUID(&MF_MT_SUBTYPE) }) else {
             continue;
         };
+        let bits = unsafe { candidate.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) }.unwrap_or(0);
         if subtype == MFAudioFormat_Float {
-            chosen = Some((candidate, OutputFormat::Float));
+            chosen = Some((candidate, PcmFormat::F32));
             break;
         }
         if subtype == MFAudioFormat_PCM && chosen.is_none() {
-            chosen = Some((candidate, OutputFormat::Pcm16));
+            let format = match bits {
+                16 => PcmFormat::S16,
+                24 => PcmFormat::S24,
+                32 => PcmFormat::S32,
+                _ => continue,
+            };
+            chosen = Some((candidate, format));
         }
     }
     let (output, format) = chosen
-        .ok_or_else(|| Error::Decode("Opus decoder offers no float/PCM output type".to_owned()))?;
+        .ok_or_else(|| Error::Decode("audio decoder offers no float/PCM output".to_owned()))?;
     // SAFETY: setting an advertised output type.
     unsafe { transform.SetOutputType(0, &output, 0) }
-        .map_err(|e| Error::Decode(format!("Opus SetOutputType: {e}")))?;
+        .map_err(|e| Error::Decode(format!("audio decoder SetOutputType: {e}")))?;
     let out_rate = unsafe { output.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }
         .unwrap_or(rate)
         .max(8000);
     let out_channels = unsafe { output.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }
         .unwrap_or(channels as u32)
         .clamp(1, 8) as u16;
-    let bits = unsafe { output.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) }.ok();
-    let format = match (format, bits) {
-        (OutputFormat::Pcm16, _) | (_, Some(16)) => OutputFormat::Pcm16,
-        _ => OutputFormat::Float,
-    };
     // SAFETY: valid transform.
     let info = unsafe { transform.GetOutputStreamInfo(0) }
         .map_err(|e| Error::Decode(format!("GetOutputStreamInfo: {e}")))?;
@@ -381,7 +343,7 @@ fn select_output(
 
 fn make_sample(data: &[u8], pts: i64) -> Result<IMFSample, Error> {
     if data.is_empty() {
-        return Err(Error::Decode("empty Opus packet".to_owned()));
+        return Err(Error::Decode("empty audio packet".to_owned()));
     }
     // SAFETY: buffer/sample creation on this thread.
     let buffer = unsafe { MFCreateMemoryBuffer(data.len() as u32) }
@@ -392,7 +354,7 @@ fn make_sample(data: &[u8], pts: i64) -> Result<IMFSample, Error> {
         .map_err(|e| Error::Decode(format!("audio buffer lock: {e}")))?;
     if ptr.is_null() || max < data.len() as u32 {
         let _ = unsafe { buffer.Unlock() };
-        return Err(Error::Decode("Opus input buffer too small".to_owned()));
+        return Err(Error::Decode("audio decoder input buffer too small".to_owned()));
     }
     // SAFETY: `max` writable bytes.
     unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };

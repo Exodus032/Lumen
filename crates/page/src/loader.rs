@@ -15,12 +15,15 @@ use encoding_rs::Encoding;
 use lumen_common::Url;
 use lumen_common::dom::NodeId;
 use lumen_common::image::{ImageDecoder, ImageRef};
-use lumen_common::net::{CacheMode, Credentials, Destination, Fetcher, Request, Response};
+use lumen_common::net::{
+    CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
+};
 use lumen_common::script::{ResourceTiming, ScriptService};
 use lumen_common::style::{FontFace, StyleEngine, Stylesheet};
 
 use crate::css;
 use crate::engine::MAX_PARALLEL;
+use crate::images::{CrossOrigin, ImageSource};
 use crate::scripts;
 
 /// Stack reserved for a fetch helper (stylesheet parsing recurses);
@@ -33,10 +36,8 @@ pub(crate) struct FetchCx {
     pub fetcher: Arc<dyn Fetcher>,
     pub decoder: Arc<dyn ImageDecoder>,
     pub style: Arc<dyn StyleEngine>,
-    pub referrer: Url,
-    /// Top-level browsing context URL (third-party cookie partitioning);
-    /// differs from `referrer` inside an iframe.
-    pub top_level: Url,
+    /// The document the requests are made for.
+    pub client: Client,
     pub cache: CacheMode,
     /// The document is in quirks mode: sheets it owns accept unitless
     /// lengths in declaration blocks (Quirks Mode §3.2). Set once the
@@ -52,7 +53,7 @@ pub(crate) struct FetchCx {
 /// `PerformanceResourceTiming.initiatorType` for a fetch destination.
 fn initiator(destination: Destination) -> &'static str {
     match destination {
-        Destination::Document => "other",
+        Destination::Document | Destination::Frame => "other",
         Destination::Style => "link",
         Destination::Image => "img",
         Destination::Script => "script",
@@ -92,9 +93,10 @@ impl FetchCx {
 
     /// GET `url` for `destination`; `None` on transport errors and non-2xx.
     pub fn get(&self, url: &Url, destination: Destination) -> Option<Response> {
-        let mut request = Request::get(url.clone(), destination);
-        request.referrer = Some(self.referrer.clone());
-        request.top_level = Some(self.top_level.clone());
+        self.send(Request::from_client(url.clone(), destination, &self.client))
+    }
+
+    pub fn send(&self, mut request: Request) -> Option<Response> {
         request.cache = self.cache;
         let started = Instant::now();
         let response = self
@@ -104,55 +106,45 @@ impl FetchCx {
             .filter(Response::is_success);
         let ended = Instant::now();
         if let Some(response) = &response {
-            self.record(url, destination, started, ended, response.body.len());
+            self.record(
+                &request.url,
+                request.destination,
+                started,
+                ended,
+                response.body.len(),
+            );
         }
         response
     }
 
-    /// `@font-face` source: a CORS request (`Origin` on cross-origin ones,
-    /// no cookies there, `Access-Control-Allow-Origin` must allow the
-    /// document's origin, as browsers require for fonts). The raw bytes: the
-    /// text system sniffs and decodes them.
+    /// `@font-face` source: a CORS request (the fetcher's rules for
+    /// [`Destination::Font`]). The raw bytes: the text system sniffs and
+    /// decodes them.
     pub fn font(&self, url: &Url) -> Option<Vec<u8>> {
-        let origin = self.referrer.origin();
-        let cross_origin = url.origin() != origin && url.scheme() != "data";
-        let mut request = Request::get(url.clone(), Destination::Font);
-        request.referrer = Some(self.referrer.clone());
-        request.top_level = Some(self.top_level.clone());
-        request.cache = self.cache;
-        if cross_origin {
-            request.credentials = Credentials::Omit;
-            request
-                .headers
-                .push(("Origin".to_owned(), origin.ascii_serialization()));
-        }
-        let started = Instant::now();
-        let response = self
-            .fetcher
-            .fetch(&request)
-            .ok()
-            .filter(Response::is_success);
-        let ended = Instant::now();
-        let response = response?;
-        self.record(url, Destination::Font, started, ended, response.body.len());
-        if cross_origin {
-            let allowed = response
-                .header("access-control-allow-origin")
-                .map(str::trim)
-                .is_some_and(|a| a == "*" || a == origin.ascii_serialization());
-            if !allowed {
-                return None;
-            }
-        }
-        Some(response.body)
+        self.get(url, Destination::Font).map(|r| r.body)
     }
 
-    pub fn image(&self, url: &Url) -> Option<ImageRef> {
-        let response = self.get(url, Destination::Image)?;
-        let image = self
+    /// The decoded image. A cross-origin one is origin-clean only when it was
+    /// requested with CORS (which fails altogether if the server does not
+    /// allow it). As in Chrome, neither is an SVG with a `<foreignObject>`,
+    /// unless it is a `data:` URL.
+    pub fn image(&self, source: &ImageSource) -> Option<ImageRef> {
+        let mut request =
+            Request::from_client(source.url.clone(), Destination::Image, &self.client);
+        (request.mode, request.credentials) = match source.cross_origin {
+            CrossOrigin::None => (Mode::NoCors, Credentials::Include),
+            CrossOrigin::Anonymous => (Mode::Cors, Credentials::SameOrigin),
+            CrossOrigin::UseCredentials => (Mode::Cors, Credentials::Include),
+        };
+        let response = self.send(request)?;
+        let mut image = self
             .decoder
             .decode(&response.body, response.content_type())
             .ok()?;
+        let foreign_object = image.vector.is_some()
+            && response.url.scheme() != "data"
+            && response.body.windows(13).any(|w| w == b"foreignObject");
+        image.origin_clean = response.tainting != Tainting::Opaque && !foreign_object;
         Some(Arc::new(image))
     }
 }
@@ -160,7 +152,7 @@ impl FetchCx {
 /// What a finished job is for.
 pub(crate) enum Target {
     /// Every `<img>` whose chosen source is this URL.
-    Image(Url),
+    Image(ImageSource),
     /// A `background-image`/`mask-image` URL (does not delay `load`).
     CssImage(Url),
     Script {
@@ -182,11 +174,11 @@ pub(crate) enum Target {
 
 /// What a job does on its helper thread.
 pub(crate) enum Work {
-    Image(Url),
+    Image(ImageSource),
     Font(Url),
     Script {
         url: Url,
-        charset: Option<String>,
+        fetch: scripts::ScriptFetch,
         fallback: &'static Encoding,
         /// A classic script: compiled here before the tab thread gets it.
         classic: bool,
@@ -207,7 +199,7 @@ pub(crate) enum Work {
 
 pub(crate) enum Payload {
     Image(Option<ImageRef>),
-    Script(Option<String>),
+    Script(Option<scripts::ScriptSource>),
     Sheets(Vec<Arc<dyn Stylesheet>>),
     Font(Option<Vec<u8>>),
 }
@@ -224,19 +216,19 @@ impl Work {
 
     fn run(self, cx: &FetchCx) -> Payload {
         match self {
-            Work::Image(url) => Payload::Image(cx.image(&url)),
+            Work::Image(source) => Payload::Image(cx.image(&source)),
             Work::Font(url) => Payload::Font(cx.font(&url)),
             Work::Script {
                 url,
-                charset,
+                fetch,
                 fallback,
                 classic,
             } => {
-                let source = scripts::fetch_script(cx, &url, charset.as_deref(), fallback);
+                let source = scripts::fetch_script(cx, &url, &fetch, fallback);
                 if classic && let (Some(source), Some(script)) = (&source, &cx.script) {
                     // Script-inserted scripts run as soon as they arrive:
                     // compile first, so the tab thread only runs them.
-                    script.precompile_classic(source, &url, true, true);
+                    script.precompile_classic(&source.text, &url, true, true);
                 }
                 Payload::Script(source)
             }
@@ -285,8 +277,8 @@ pub(crate) struct Loader {
     running: usize,
     /// Bumped by [`Loader::cancel`]; older results are ignored.
     epoch: u64,
-    /// Image URLs queued or in flight in the current epoch.
-    images: HashSet<Url>,
+    /// Images queued or in flight in the current epoch.
+    images: HashSet<ImageSource>,
     /// `@font-face` fetches queued or in flight in the current epoch.
     fonts: usize,
 }
@@ -312,8 +304,8 @@ impl Loader {
 
     pub fn push(&mut self, target: Target, work: Work) {
         match &target {
-            Target::Image(url) => {
-                self.images.insert(url.clone());
+            Target::Image(source) => {
+                self.images.insert(source.clone());
             }
             Target::Font { .. } => self.fonts += 1,
             _ => {}
@@ -366,8 +358,8 @@ impl Loader {
                 continue;
             }
             match &done.target {
-                Target::Image(url) => {
-                    self.images.remove(url);
+                Target::Image(source) => {
+                    self.images.remove(source);
                 }
                 Target::Font { .. } => self.fonts = self.fonts.saturating_sub(1),
                 _ => {}
@@ -388,8 +380,8 @@ impl Loader {
         self.images.len() + self.fonts
     }
 
-    pub fn is_loading_image(&self, url: &Url) -> bool {
-        self.images.contains(url)
+    pub fn is_loading_image(&self, source: &ImageSource) -> bool {
+        self.images.contains(source)
     }
 
     /// Stop: drop queued jobs and ignore results of running ones.

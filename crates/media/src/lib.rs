@@ -1,14 +1,17 @@
 //! # lumen-media — media playback for Lumen
 //!
 //! Implements the [`lumen_common::media`] contract on Windows with Media
-//! Foundation (H.264 video, AAC audio) and WASAPI. Everything here is safe
+//! Foundation (H.264/VP8/VP9 video, AAC/Opus/FLAC audio), `lewton` (Vorbis)
+//! and WASAPI. Everything here is safe
 //! Rust except the thin wrappers in [`sys`] (MF/WASAPI COM calls), which are
 //! the crate's single `unsafe` island.
 //!
 //! Layout:
 //! - [`mime`]: `canPlayType` / `MediaSource.isTypeSupported`
 //! - [`mp4`]: MP4 + fMP4 demux, including the MSE segment parser
-//! - [`webm`]: WebM/Matroska demux (VP8/VP9 + Opus), progressive and MSE
+//! - [`webm`]: WebM/Matroska demux (VP8/VP9 + Opus/Vorbis), progressive and MSE
+//! - [`audio`]: Ogg (Vorbis, Opus, FLAC), native FLAC and WAV demux, the
+//!   Vorbis decoder
 //! - [`segment`]: MSE segment parser dispatch (MP4/WebM)
 //! - [`source`]: bounded `Range` progressive loading
 //! - [`track_buffer`]: coded-frame buffers, buffering ranges and quota
@@ -23,6 +26,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod audio;
 pub mod convert;
 pub mod decode;
 pub mod mime;

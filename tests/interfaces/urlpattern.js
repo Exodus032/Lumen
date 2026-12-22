@@ -1,0 +1,35 @@
+// URLPattern construction, matching and errors.
+function run(){
+ const F=['protocol','username','password','hostname','port','pathname','search','hash'];
+ const U=(...a)=>{const p=new URLPattern(...a);return F.map(k=>p[k])};
+ const ctor=[['/foo','https://e.com'],['https://e.com/*'],['https://e.com/:id'],['https://*.e.com/a/:b?/c'],['https{s}?://e.com/'],['http{s}?://e.com/'],['https://e.com:8080/x?q=:v#h'],['https://e.com/x\\?q=1'],['https://e.com/x?q=1'],['https://e.com/x#a'],['/books/:id(\\d+)','https://e.com'],['?a=b','https://e.com/p?z#h'],['#h','https://e.com/p?z#q'],['foo','https://e.com/a/b'],['data\\:foo*'],['data:foo*'],['foo://bar/baz'],['https://user:pw@e.com/'],['https://:user::pw@e.com/'],['https://e.com'],['*://*/*'],[':proto://x/y'],['https://(sub.)?e.com/'],['https://{sub.}?e.com/'],['https://[\\:\\:1]/'],['https://[:address]/'],['https://e.com/{a}'],['https://e.com/{a/}*b'],['https://e.com/a+b'],['https://E.COM/é'],['javascript:x'],['https://e.com/(.*)'],['https://e.com/(foo)?'],['https://e.com/:a:b'],['https://e.com/:a{b}c'],['https://e.com/:a.txt'],['https://e.com/a{/:x}?'],['https://e.com/:x+/z'],['https://e.com/:x*/z'],['./x','https://e.com/a/b'],['../x','https://e.com/a/b/c'],['https://e.com:443/'],['https://e.com:80/'],['https://e.com:*/'],['https://xn--fiqs8s.cn/'],['https://中国.cn/'],
+ // errors
+ ['/foo'],[],['https://e.com/:a/:a'],['https://e.com/('],['https://e.com/(a'],['https://e.com/{a'],['https://e.com/a}'],['https://e.com/(?a)'],['https://e.com/((a))'],['https://e.com/(é)'],['https://e.com/:'],['https://e.com/\\'],['https://e.com:abc/'],['https://e com/'],['https://e.com/','bad'],['https://e.com/(a','https://x.com'],['+'],['https://e.com/a?+'],['https://a:b:c'],['https://e.com/([)'],['https://e.com/(^a)'],['https://e.com/{:a{b}}']];
+ for(const a of ctor)t('C '+JSON.stringify(a),()=>U(...a));
+ const init=[{},{pathname:'/a/:b'},{pathname:'a',baseURL:'https://e.com/x/y'},{pathname:'/a',baseURL:'https://u:p@e.com:81/x?q#h'},{baseURL:'https://e.com/x?q#h'},{hostname:'{*.}?e.com'},{hostname:'e.com/x'},{hostname:'[::1]'},{hostname:'EXAMPLE.com'},{hostname:'bad hostname'},{port:'80'},{port:'80',protocol:'http'},{port:'443',protocol:'https'},{port:'99999'},{port:'8a'},{port:''},{protocol:'http{s}?'},{protocol:'https:'},{protocol:'1x'},{search:'?a=*'},{search:'a=:v'},{hash:'#x'},{hash:':h'},{username:'a b'},{password:':p'},{pathname:'/a b'},{pathname:'/é'},{pathname:'/a/../b'},{pathname:'/%7Bx'},{pathname:'x',protocol:'data'},{pathname:'x y',protocol:'data'},{pathname:'a/b',protocol:'https'},{pathname:'(foo|bar)'},{pathname:'/:a-:b'},{pathname:'/{:a-}?b'},{pathname:'/:a(x)+'},{pathname:'/*/*'},{pathname:'/(\\d+)'},{pathname:'/{a}+'},{pathname:'/*?'},{pathname:'/a*'},{pathname:'/{*}?'},{pathname:'/:a(.*)'},{pathname:'/:a([^\\/]+?)'},{pathname:'/{x}:a'},{pathname:'/{x:a}y'},{pathname:'/:a\\:b'},{pathname:5},{pathname:undefined,search:'x'},{protocol:'http',baseURL:'https://e.com/a'},{search:'q',baseURL:'https://e.com/a?z'},{hostname:'x.com',baseURL:'https://e.com/a?z'},{pathname:'/\u{1F600}'},{pathname:'/:\u00e9a'},{hostname:'(a|b).com'},{hostname:'e.com',pathname:'*'},{pathname:'/:x?',search:'*'}];
+ for(const a of init)t('I '+JSON.stringify(a),()=>U(a));
+ t('init + base',()=>U({pathname:'/a'},'https://e.com'));
+ t('opts',()=>U('/a','https://e.com',{ignoreCase:true}));t('opts2',()=>U('https://e.com/a',{ignoreCase:true}));t('opts3',()=>U({pathname:'/A'},{ignoreCase:true}));
+ t('num',()=>U(5));t('null',()=>U(null));t('undef',()=>U(undefined));t('call',()=>URLPattern('x'));
+ const J=r=>r&&{inputs:r.inputs,...Object.fromEntries(F.map(k=>[k,[r[k].input,Object.entries(r[k].groups).map(([a,b])=>[a,b===undefined?'undefined':b])]]))};
+ const S=r=>r&&F.map(k=>r[k].input+'|'+Object.entries(r[k].groups).map(([a,b])=>a+'='+(b===undefined?'undef':b)).join('&')).join(' ; ');
+ const ex=[['https://e.com/:id','https://e.com/5'],['https://e.com/:id','https://e.com/5/6'],['https://e.com/:id','https://e.com/'],['https://e.com/a{/:x}?','https://e.com/a'],['https://e.com/a{/:x}?','https://e.com/a/b'],['https://e.com/*','https://e.com/a/b?q#h'],['https://e.com/:x+','https://e.com/a/b/c'],['https://e.com/:x*/z','https://e.com/z'],['https://e.com/(\\d+)/:y','https://e.com/12/q'],['https://*.e.com/','https://a.b.e.com/'],['https://*.e.com/','https://e.com/'],['http{s}?://e.com/','http://e.com/'],['https://e.com/a','https://e.com/A'],['https://e.com/a?b=:c','https://e.com/a?b=2'],['https://e.com/a#:c','https://e.com/a#2'],['https://e.com/','https://u:p@e.com/'],['https://:u@e.com/','https://me@e.com/'],['https://e.com/é','https://e.com/%C3%A9'],['https://e.com/a b','https://e.com/a%20b'],['https://e.com:*/','https://e.com:81/'],['https://e.com/','not a url'],['*://*/*','ftp://x/y'],['data\\:*','data:abc'],['https://e.com/:a-:b','https://e.com/x-y-z'],['https://e.com/:a(\\w+)-:b','https://e.com/x-y-z'],['https://e.com/:a.:b?','https://e.com/x.y'],['https://e.com/*.png','https://e.com/a/b.png']];
+ for(const [p,u] of ex)t('E '+p+' '+u,()=>S(new URLPattern(p).exec(u))+' '+new URLPattern(p).test(u));
+ t('full',()=>J(new URLPattern('https://e.com/:id').exec('https://e.com/5')));
+ t('groups proto',()=>{const r=new URLPattern({pathname:'/:id'}).exec({pathname:'/5'});return [Object.getPrototypeOf(r.pathname.groups)===Object.prototype,Object.keys(r),r.inputs]});
+ t('exec init',()=>S(new URLPattern({pathname:'/:id'}).exec({pathname:'/5'})));
+ t('exec init base',()=>S(new URLPattern({pathname:'/:id'}).exec({pathname:'5',baseURL:'https://q.com/a'})));
+ t('exec str base',()=>{const r=new URLPattern({pathname:'/:id'}).exec('5','https://q.com/a');return [S(r),r.inputs]});
+ t('exec init+base',()=>new URLPattern({pathname:'/:id'}).exec({pathname:'5'},'https://q.com/a'));
+ t('exec none',()=>S(new URLPattern().exec()));
+ t('exec bad base',()=>new URLPattern().exec('x','bad'));
+ t('exec rel',()=>new URLPattern().exec('/x'));
+ t('exec init bad',()=>new URLPattern().exec({port:'zz'}));
+ t('test none',()=>new URLPattern({pathname:'/a'}).test());
+ t('exec URL obj',()=>S(new URLPattern({pathname:'/a'}).exec(new URL('https://e.com/a'))));
+ t('ignoreCase',()=>[new URLPattern({pathname:'/a'},{ignoreCase:true}).test({pathname:'/A'}),new URLPattern({pathname:'/a'}).test({pathname:'/A'})]);
+ t('hasRegExpGroups',()=>[new URLPattern({pathname:'/a'}).hasRegExpGroups,new URLPattern({pathname:'/(a)'}).hasRegExpGroups,new URLPattern({pathname:'/:a'}).hasRegExpGroups,new URLPattern({pathname:'/*'}).hasRegExpGroups,new URLPattern({pathname:'/(.*)'}).hasRegExpGroups]);
+ t('names',()=>[Object.getOwnPropertyNames(URLPattern.prototype).sort(),Object.getOwnPropertyNames(URLPattern).sort(),URLPattern.length,String(new URLPattern()),URLPattern.prototype.exec.length,URLPattern.prototype.test.length]);
+ if(URLPattern.compareComponent)for(const [a,b] of [['/a','/b'],['/a/*','/a/b'],['/:a','/*'],['/(x)','/:a'],['/a','/a'],['/a/','/a'],['/:a','/:b'],['/{a}?','/{a}*']])t('cmp '+a+' '+b,()=>URLPattern.compareComponent('pathname',{pathname:a},{pathname:b}));
+ if(URLPattern.prototype.generate)t('gen',()=>new URLPattern({pathname:'/a/:b'}).generate('pathname',{b:'x'}));
+}

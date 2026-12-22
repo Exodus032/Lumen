@@ -649,3 +649,127 @@ fn chosen_files_are_files_with_contents() {
     assert_eq!(f.eval("up.files === first"), "true");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `valueAsNumber`/`valueAsDate`/`stepUp`/`stepDown` of the date/time
+/// types (expected values recorded in headless Chromium).
+#[test]
+fn temporal_value_as_number_date_and_steps() {
+    let mut f = fixture();
+    let cases = [
+        ("mk('date', '2026-12-20').valueAsNumber", "1797724800000"),
+        ("mk('month', '2026-12').valueAsNumber", "683"),
+        ("mk('week', '2026-W51').valueAsNumber", "1797206400000"),
+        ("mk('time', '13:45:30.250').valueAsNumber", "49530250"),
+        (
+            "mk('datetime-local', '2026-12-20T13:45').valueAsNumber",
+            "1797774300000",
+        ),
+        (
+            "mk('week', '2026-W53').valueAsDate.toISOString()",
+            "2026-12-28T00:00:00.000Z",
+        ),
+        (
+            "mk('month', '2026-12').valueAsDate.toISOString()",
+            "2026-12-01T00:00:00.000Z",
+        ),
+        (
+            "String(mk('datetime-local', '2026-12-20T13:45').valueAsDate)",
+            "null",
+        ),
+        ("set('date', e => e.stepUp())", "1970-01-02"),
+        ("set('month', e => e.stepUp())", "1970-02"),
+        ("set('week', e => e.stepUp())", "1970-W02"),
+        ("set('time', e => e.stepUp())", "00:01"),
+        (
+            "set('date', e => { e.value = '2026-12-30'; e.stepUp(3); })",
+            "2027-01-02",
+        ),
+        (
+            "set('date', e => { e.setAttribute('step', '1.5'); e.value = '2026-01-10'; e.stepUp(); })",
+            "2026-01-11",
+        ),
+        (
+            "set('date', e => { e.setAttribute('min', '2026-01-01'); e.setAttribute('step', '7'); e.value = '2026-01-10'; e.stepDown(); })",
+            "2026-01-08",
+        ),
+        (
+            "set('week', e => { e.value = '2026-W53'; e.stepUp(); })",
+            "2027-W01",
+        ),
+        (
+            "set('time', e => { e.setAttribute('step', '0.001'); e.value = '10:00'; e.stepUp(); })",
+            "10:00:00.001",
+        ),
+        // Off the grid: the first step snaps to it, the others follow.
+        (
+            "set('month', e => { e.setAttribute('step', '2'); e.value = '2026-12'; e.stepUp(5); })",
+            "2027-09",
+        ),
+        (
+            "set('date', e => { e.setAttribute('value', '2026-02-29'); e.setAttribute('step', '2'); e.value = ''; e.stepUp(); })",
+            "1970-01-03",
+        ),
+        // An empty value steps from 0 into the range.
+        (
+            "set('time', e => { e.setAttribute('min', '09:00'); e.setAttribute('step', '2'); e.stepDown(); })",
+            "09:00:00",
+        ),
+        (
+            "set('date', e => { e.setAttribute('min', '2026-01-01'); e.value = '1969-12-31'; e.stepDown(); })",
+            "1969-12-31",
+        ),
+        (
+            "set('date', e => { e.valueAsNumber = 86399999.9; })",
+            "1970-01-02",
+        ),
+        (
+            "set('datetime-local', e => { e.value = '2026-12-31T23:59'; e.stepUp(); })",
+            "2027-01-01T00:00",
+        ),
+        (
+            "set('date', e => { e.valueAsNumber = 86400000 * 3.5; })",
+            "1970-01-04",
+        ),
+        ("set('month', e => { e.valueAsNumber = 12.7; })", "1971-02"),
+        ("set('week', e => { e.valueAsNumber = 0; })", "1970-W01"),
+        ("set('time', e => { e.valueAsNumber = -1000; })", "23:59:59"),
+        (
+            "set('time', e => { e.valueAsNumber = 3723100; })",
+            "01:02:03.100",
+        ),
+        (
+            "set('datetime-local', e => { e.valueAsNumber = 1797774330100; })",
+            "2026-12-20T13:45:30.1",
+        ),
+        (
+            "set('week', e => { e.valueAsDate = new Date(Date.UTC(2026, 11, 20)); })",
+            "2026-W51",
+        ),
+        (
+            "set('time', e => { e.valueAsDate = new Date(Date.UTC(2026, 11, 20, 23, 5, 7)); })",
+            "23:05:07",
+        ),
+        (
+            "err(() => mk('time', '10:00', 'any').stepUp())",
+            "InvalidStateError",
+        ),
+        ("err(() => mk('color', '').stepUp())", "InvalidStateError"),
+        (
+            "err(() => { mk('datetime-local', '').valueAsDate = new Date(0); })",
+            "InvalidStateError",
+        ),
+        (
+            "err(() => { mk('date', '').valueAsDate = 5; })",
+            "TypeError",
+        ),
+    ];
+    f.run(
+        "var mk = (t, v, step) => { const e = document.createElement('input'); e.type = t; if (step) e.setAttribute('step', step); e.value = v; return e; };
+         var set = (t, fn) => { const e = document.createElement('input'); e.type = t; fn(e); return e.value; };
+         var err = fn => { try { fn(); return 'ok'; } catch (e) { return e.name; } };",
+    );
+    for (js, want) in cases {
+        assert_eq!(f.eval(js), want, "{js}");
+    }
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}

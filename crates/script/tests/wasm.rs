@@ -446,3 +446,202 @@ fn module_introspection() {
         "{logs:?}"
     );
 }
+
+/// Evaluate each expression with `i`, an instance whose `g` calls the import
+/// `f` (which returns `ret` or calls `deep`), and compare with what follows.
+fn check_hostile(cases: &'static [(&str, &str)]) {
+    let bytes = wasm_js(
+        r#"(module (import "e" "f" (func $f (param i32) (result i32)))
+             (func (export "g") (param i32) (result i32) local.get 0 call $f)
+             (func (export "id") (param i32) (result i32) local.get 0)
+             (func (export "two") (result i32 i32) i32.const 1 i32.const 2)
+             (func (export "grow") (param i32) (result i32) (table.grow (ref.null extern) (local.get 0)))
+             (table 1 externref)
+             (func $r (export "r") (param i32) (result i32)
+               (if (result i32) (local.get 0)
+                 (then (call $r (i32.sub (local.get 0) (i32.const 1)))) (else (i32.const 7)))))"#,
+    );
+    // (The engine's stack limit is made for the page's thread.)
+    let checks = move || {
+        let mut f = fixture();
+        f.run(&format!(
+            "let ret = 2, deep = null;
+             const i = new WebAssembly.Instance(new WebAssembly.Module({bytes}), {{ e: {{ f: x => deep ? deep(x) : ret }} }});
+             const attempt = f => {{ try {{ return String(f()); }} catch (e) {{ return e.name + ': ' + e.message; }} }};"
+        ));
+        for (js, want) in cases {
+            assert_eq!(f.eval(&format!("attempt(() => {js})")), *want, "{js}");
+        }
+        assert!(f.errors().is_empty(), "{:?}", f.errors());
+    };
+    let thread = std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(checks);
+    assert!(thread.expect("thread").join().is_ok());
+}
+
+/// Converting a value runs the page's code, which may call back in: this
+/// ended the whole process.
+#[test]
+fn conversions_may_reenter() {
+    check_hostile(&[
+        (
+            "i.exports.id({ valueOf() { return i.exports.id(5); } })",
+            "5",
+        ),
+        (
+            "(ret = { valueOf() { return i.exports.id(6); } }, i.exports.g(1))",
+            "6",
+        ),
+        (
+            "(ret = { valueOf() { throw new Error('no'); } }, i.exports.g(1))",
+            "Error: no",
+        ),
+        (
+            "new WebAssembly.Global({ value: 'i32' }, { valueOf() { return i.exports.id(7); } }).value",
+            "7",
+        ),
+        (
+            "(g => (g.value = { valueOf() { return i.exports.id(8); } }, g.value))(new WebAssembly.Global({ value: 'f64', mutable: true }, 0))",
+            "8",
+        ),
+        (
+            "(t => { t.set(0, new Proxy(i.exports.id, { get(o, k) { i.exports.id(1); return Reflect.get(o, k); } })); return t.get(0) === i.exports.id; })(new WebAssembly.Table({ element: 'anyfunc', initial: 1 }))",
+            "true",
+        ),
+        // Setters on prototypes see nothing of the results.
+        (
+            "{ let n = 0; const set = () => { n++; i.exports.id(1); }; Object.defineProperty(Function.prototype, '__lumenWasmFunc', { set, configurable: true }); Object.defineProperty(Array.prototype, 0, { set, configurable: true }); try { return [i.exports.two().length, n > 1]; } finally { delete Function.prototype.__lumenWasmFunc; delete Array.prototype[0]; } }",
+            "2,false",
+        ),
+    ]);
+}
+
+/// The messages are Chromium's, but for the last three.
+#[test]
+fn sizes_and_depths_are_limited() {
+    check_hostile(&[
+        (
+            "new WebAssembly.Memory({ initial: 70000 })",
+            "RangeError: WebAssembly.Memory(): Property 'initial': value 70000 is above the upper bound 65536",
+        ),
+        (
+            "new WebAssembly.Memory({ initial: 1, maximum: 70000 })",
+            "RangeError: WebAssembly.Memory(): Property 'maximum': value 70000 is above the upper bound 65536",
+        ),
+        (
+            "new WebAssembly.Memory({ initial: 2, maximum: 1 })",
+            "RangeError: WebAssembly.Memory(): Property 'maximum': value 1 is below the lower bound 2",
+        ),
+        (
+            "new WebAssembly.Table({ element: 'anyfunc', initial: 4294967295 })",
+            "RangeError: WebAssembly.Table(): Property 'initial': value 4294967295 is above the upper bound 10000000",
+        ),
+        (
+            "new WebAssembly.Table({ element: 'anyfunc', initial: 1, maximum: 4294967295 }).length",
+            "1",
+        ),
+        // Tables grow within the memory limit, also from inside.
+        ("i.exports.grow(10000000)", "-1"),
+        (
+            "(all => { try { for (;;) all.push(new WebAssembly.Table({ element: 'externref', initial: 1e7 })); } catch (e) { return [e.name, all.length]; } })([])",
+            "RangeError,6",
+        ),
+        (
+            "(deep = n => (n ? i.exports.g(n - 1) : 3), i.exports.g(100000))",
+            "RangeError: Maximum call stack size exceeded",
+        ),
+        (
+            "(deep = null, i.exports.r(1000000))",
+            "RuntimeError: call stack exhausted",
+        ),
+        ("(ret = 2, i.exports.g(1))", "2"),
+    ]);
+}
+
+/// A transferred buffer kept pointing at the memory after it had grown and
+/// moved (the messages are Chromium's).
+#[test]
+fn memory_buffers_cannot_be_transferred() {
+    check_hostile(&[
+        (
+            "(globalThis.m = new WebAssembly.Memory({ initial: 1 }), m.buffer.transfer())",
+            "TypeError: ArrayBuffer is not detachable and could not be cloned.",
+        ),
+        (
+            "m.buffer.transfer(0)",
+            "TypeError: ArrayBuffer is not detachable and could not be cloned.",
+        ),
+        (
+            "m.buffer.transferToFixedLength()",
+            "TypeError: ArrayBuffer is not detachable and could not be cloned.",
+        ),
+        (
+            "structuredClone(m.buffer, { transfer: [m.buffer] })",
+            "TypeError: Failed to execute 'structuredClone' on 'Window': ArrayBuffer at index 0 is not detachable and could not be transferred.",
+        ),
+        ("structuredClone(m.buffer).transfer(8).byteLength", "8"),
+        (
+            "[m.buffer.byteLength, m.grow(1), m.buffer.byteLength]",
+            "65536,1,131072",
+        ),
+    ]);
+}
+
+/// The start function moves the memory's bytes and traps: the page's view of
+/// the old ones must be detached although instantiation fails.
+#[test]
+fn a_failing_start_function_detaches_grown_memory() {
+    let bytes = wasm_js(
+        r#"(module (import "e" "m" (memory 1))
+             (func $s (drop (memory.grow (i32.const 200))) unreachable)
+             (start $s))"#,
+    );
+    let mut f = fixture();
+    f.run(&format!(
+        "const m = new WebAssembly.Memory({{ initial: 1 }}), old = new Uint8Array(m.buffer);
+         let error = 'none';
+         try {{ new WebAssembly.Instance(new WebAssembly.Module({bytes}), {{ e: {{ m }} }}); }} catch (e) {{ error = e.name; }}
+         console.log(['start', error, old.length, m.buffer.byteLength].join(' '));"
+    ));
+    let logs = f.host.borrow().logs();
+    assert_eq!(logs, ["start RuntimeError 0 13172736"], "{:?}", f.errors());
+}
+
+/// The exports of a module are looked up by handle: 60,000 took many minutes.
+#[test]
+fn many_exports_instantiate_in_linear_time() {
+    let globals: String = (0..60_000)
+        .map(|i| format!("(global (export \"g{i}\") i32 (i32.const {i}))"))
+        .collect();
+    let bytes = wat::parse_str(format!("(module {globals})")).expect("valid WAT");
+    let base64 = {
+        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let digit = |c: &[u8], i: usize| {
+            let bits = c.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - c.len()));
+            if i <= c.len() {
+                DIGITS[(bits >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            }
+        };
+        bytes
+            .chunks(3)
+            .flat_map(|c| (0..4).map(move |i| digit(c, i)))
+            .collect::<String>()
+    };
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || {
+            let mut f = fixture();
+            f.run(&format!(
+                "globalThis.e = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob('{base64}'), c => c.charCodeAt(0)))).exports;"
+            ));
+            done.send(f.eval("[Object.keys(e).length, e.g59999.value]"))
+        })
+        .expect("thread");
+    let limit = std::time::Duration::from_secs(120);
+    let got = result.recv_timeout(limit).expect("failed or hangs");
+    assert_eq!(got, "60000,59999");
+}

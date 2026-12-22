@@ -101,7 +101,8 @@ pub(crate) struct Memo {
     /// Some generated content used a quote: quote depth carries across
     /// every box, so no box is relaid out on its own.
     pub quotes: bool,
-    /// Some box uses anchor positioning: anchors and the boxes placed
+    /// Some box is trimmed by an ancestor's `text-box-trim`, or
+    /// uses anchor positioning: anchors and the boxes placed
     /// against them can be anywhere, so nothing (not even a layout
     /// boundary) is relaid out on its own.
     pub anchors: bool,

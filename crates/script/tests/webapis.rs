@@ -934,7 +934,7 @@ fn web_audio_graph_runs_silently() {
            const osc = ctx.createOscillator(); osc.type = 'square'; osc.frequency.value = 220;
            console.log([ctx.state, ctx.sampleRate, osc.connect(gain) === gain, gain.connect(ctx.destination) === ctx.destination,
              gain.gain.value, osc.type, ctx instanceof BaseAudioContext, typeof webkitAudioContext].join());
-           osc.onended = () => console.log('ended ' + (ctx.currentTime > 0));
+           osc.onended = () => { console.log('ended ' + (ctx.currentTime > 0)); ctx.suspend().then(() => console.log('state ' + ctx.state)); };
            osc.start(); osc.stop(ctx.currentTime + 0.01);
            const an = ctx.createAnalyser(); const bins = new Uint8Array(an.frequencyBinCount); an.getByteFrequencyData(bins);
            console.log(an.fftSize + ' ' + bins.length + ' ' + bins[0]);
@@ -944,7 +944,6 @@ fn web_audio_graph_runs_silently() {
            [...'data'].forEach((c, i) => wav[36 + i] = c.charCodeAt(0)); dv.setUint32(40, 9600, true);
            ctx.decodeAudioData(wav.buffer).then(b => console.log('decoded ' + b.duration + ' ' + b.numberOfChannels));
            new OfflineAudioContext(2, 4800, 48000).startRendering().then(b => console.log('offline ' + b.length + ' ' + b.getChannelData(1)[7]));
-           ctx.suspend().then(() => console.log('state ' + ctx.state));
         "#,
     );
     f.pump_until(Duration::from_secs(5), |f| {
@@ -952,7 +951,7 @@ fn web_audio_graph_runs_silently() {
     });
     let logs = f.host.borrow().logs();
     for want in [
-        "running,48000,true,true,0.25,square,true,function",
+        "running,48000,true,true,1,square,true,function",
         "2048 1024 0",
         "decoded 0.1 1",
         "offline 4800 0",
@@ -1512,5 +1511,22 @@ fn download_links_clicked_by_script() {
             "save https://example.com/files/report.pdf as report.pdf",
             "open https://other.example/x.zip",
         ]
+    );
+}
+
+/// `crossOrigin` is an enumerated, nullable attribute: null without it,
+/// `anonymous` for unknown values, and assigning null removes it.
+#[test]
+fn cross_origin_reflects_its_states() {
+    let mut f = fixture();
+    assert_eq!(
+        f.eval(
+            "['img', 'video', 'script', 'link'].map(t => { \
+               const e = document.createElement(t), out = [e.crossOrigin]; \
+               for (const v of ['', 'USE-credentials', 'x', null]) { \
+                 e.crossOrigin = v; out.push(e.crossOrigin, e.getAttribute('crossorigin')); } \
+               return JSON.stringify(out); }).filter((v, i, a) => a.indexOf(v) === i).join()"
+        ),
+        r#"[null,"anonymous","","use-credentials","USE-credentials","anonymous","x",null,null]"#
     );
 }

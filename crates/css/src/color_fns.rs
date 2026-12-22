@@ -602,25 +602,72 @@ pub(crate) enum HueMethod {
     Decreasing,
 }
 
+/// `in <space> [<method> hue]?`: how a gradient or `color-mix()` mixes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Interpolation {
+    space: Space,
+    method: HueMethod,
+}
+
+impl Interpolation {
+    pub(crate) fn parse(input: &mut Parser<'_>) -> PResult<Interpolation> {
+        input.expect_ident_matching("in")?;
+        let name = input.expect_ident()?.to_ascii_lowercase();
+        let space = Space::of(&name).filter(|_| name != "rgb" && name != "rgba" && name != "hsla");
+        let Some(space) = space else { return fail() };
+        let method = input
+            .try_parse(|i| {
+                let m = match &*i.expect_ident()?.to_ascii_lowercase() {
+                    "shorter" => HueMethod::Shorter,
+                    "longer" => HueMethod::Longer,
+                    "increasing" => HueMethod::Increasing,
+                    "decreasing" => HueMethod::Decreasing,
+                    _ => return fail(),
+                };
+                i.expect_ident_matching("hue")?;
+                Ok(m)
+            })
+            .unwrap_or(HueMethod::Shorter);
+        Ok(Interpolation { space, method })
+    }
+
+    /// Plain sRGB: what gradients of legacy colors use anyway.
+    pub(crate) fn is_default(self) -> bool {
+        self.space == Space::Srgb
+    }
+
+    /// Canonical text.
+    pub(crate) fn text(self) -> String {
+        let space = match self.space {
+            Space::Srgb => "srgb",
+            Space::SrgbLinear => "srgb-linear",
+            Space::DisplayP3 => "display-p3",
+            Space::Hsl => "hsl",
+            Space::Hwb => "hwb",
+            Space::Lab => "lab",
+            Space::Lch => "lch",
+            Space::Oklab => "oklab",
+            Space::Oklch => "oklch",
+            Space::XyzD65 => "xyz-d65",
+            Space::XyzD50 => "xyz-d50",
+        };
+        match self.method {
+            HueMethod::Shorter => format!("in {space}"),
+            HueMethod::Longer => format!("in {space} longer hue"),
+            HueMethod::Increasing => format!("in {space} increasing hue"),
+            HueMethod::Decreasing => format!("in {space} decreasing hue"),
+        }
+    }
+
+    /// The color at `t` (0..=1) between `a` and `b`.
+    pub(crate) fn mix(self, a: Color, b: Color, t: f32) -> Color {
+        mix_colors(self.space, self.method, a, b, 1.0 - t, t).0
+    }
+}
+
 /// `color-mix(in <space> [<hue> hue]?, <color> <p>?, <color> <p>?)`.
 pub(crate) fn color_mix(input: &mut Parser<'_>) -> PResult<ColorSpec> {
-    input.expect_ident_matching("in")?;
-    let name = input.expect_ident()?.to_ascii_lowercase();
-    let space = Space::of(&name).filter(|_| name != "rgb" && name != "rgba" && name != "hsla");
-    let Some(space) = space else { return fail() };
-    let method = input
-        .try_parse(|i| {
-            let m = match &*i.expect_ident()?.to_ascii_lowercase() {
-                "shorter" => HueMethod::Shorter,
-                "longer" => HueMethod::Longer,
-                "increasing" => HueMethod::Increasing,
-                "decreasing" => HueMethod::Decreasing,
-                _ => return fail(),
-            };
-            i.expect_ident_matching("hue")?;
-            Ok(m)
-        })
-        .unwrap_or(HueMethod::Shorter);
+    let Interpolation { space, method } = Interpolation::parse(input)?;
     input.expect_comma()?;
     let (c1, p1) = mix_item(input)?;
     input.expect_comma()?;

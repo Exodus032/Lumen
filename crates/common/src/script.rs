@@ -72,7 +72,9 @@ use crate::dom::{Document, NodeId};
 use crate::forms::{TextSelection, Validity};
 use crate::geom::{Point, Rect, Size};
 use crate::media::VideoSurfaceRef;
-use crate::msg::{DialogReply, DialogRequest, EngineEvent, KeyEvent, Modifiers, MouseButton};
+use crate::msg::{
+    DialogReply, DialogRequest, EngineEvent, KeyEvent, Modifiers, MouseButton, SessionEntry, TabId,
+};
 use crate::style::{ColorScheme, ComputedStyle, PseudoElement};
 use crate::{EngineServices, Url};
 
@@ -163,6 +165,9 @@ pub enum ScrollAlignment {
     Center,
     End,
     Nearest,
+    /// `scrollIntoViewIfNeeded()` and focus moves: nothing when visible,
+    /// the nearest edge when partly visible, else centered.
+    CenterIfNeeded,
 }
 
 /// Inner-scroll geometry of a scroll-container element.
@@ -185,6 +190,47 @@ pub enum MediaControl {
     ToggleMute,
     /// Fraction of the seekable duration, `0.0..=1.0`.
     Seek(f64),
+}
+
+/// A `postMessage` to another window: its data as the script engine wrote
+/// it, and what it transfers. The engine takes back whatever the message
+/// carries when the last copy goes away undelivered.
+#[derive(Clone, Default)]
+pub struct PostedMessage {
+    json: String,
+    /// (Only dropped: see above.)
+    _cargo: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl PostedMessage {
+    pub fn new(json: String, cargo: Option<Arc<dyn Any + Send + Sync>>) -> PostedMessage {
+        PostedMessage {
+            json,
+            _cargo: cargo,
+        }
+    }
+
+    pub fn json(&self) -> &str {
+        &self.json
+    }
+}
+
+impl From<&str> for PostedMessage {
+    fn from(json: &str) -> PostedMessage {
+        PostedMessage::new(json.to_owned(), None)
+    }
+}
+
+impl PartialEq for PostedMessage {
+    fn eq(&self, other: &PostedMessage) -> bool {
+        self.json == other.json
+    }
+}
+
+impl std::fmt::Debug for PostedMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PostedMessage").field(&self.json).finish()
+    }
 }
 
 /// The page engine's side of the script contract (one per document).
@@ -226,6 +272,39 @@ pub trait ScriptHost {
     /// transforms), for the resolved values of `width`/`height` and the
     /// origin properties; `None` when not rendered.
     fn layout_box(&mut self, node: NodeId) -> Option<crate::geom::Rect> {
+        let _ = node;
+        None
+    }
+
+    /// The border and padding boxes of `node` in layout geometry: before
+    /// transforms and scrolling, with sticky displacements (`offsetTop` &
+    /// co.). Of an inline element's boxes, the first one's corner and the
+    /// size of them all; `None` when not rendered.
+    fn offset_box(&mut self, node: NodeId) -> Option<(crate::geom::Rect, crate::geom::Rect)> {
+        let rects = self.layout_rects(node);
+        let all = rects.iter().copied().reduce(|a, b| a.union(&b))?;
+        let rect = crate::geom::Rect::new(rects[0].x, rects[0].y, all.width, all.height);
+        Some((rect, rect))
+    }
+
+    /// What `node.focus()` focuses (`kind`: `node` is of a focusable kind):
+    /// nothing when it is not rendered, hidden or inert, a shadow host's
+    /// delegate. Hosts without styles focus every such element.
+    fn focus_target(&mut self, node: NodeId, kind: bool) -> Option<NodeId> {
+        kind.then_some(node)
+    }
+
+    /// `scrollWidth`/`scrollHeight` of a box that is no scroll container:
+    /// its padding box grown over what sticks out; `None` when `node` has
+    /// no such box.
+    fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
+        let _ = node;
+        None
+    }
+
+    /// The CSS `transform` of the SVG element `node` (inside an image) as a
+    /// map of its parent's user space; `None` without one.
+    fn svg_transform(&mut self, node: NodeId) -> Option<crate::geom::Affine> {
         let _ = node;
         None
     }
@@ -317,6 +396,14 @@ pub trait ScriptHost {
         None
     }
 
+    /// The text position nearest to `point` (document px) in the box hit
+    /// there: a text node and a UTF-16 offset; for `caretPositionFromPoint`.
+    /// `None` when the box has no text.
+    fn caret_at(&mut self, point: Point) -> Option<(NodeId, u32)> {
+        let _ = point;
+        None
+    }
+
     /// Inner-scroll state of scroll-container `element` (`None` when it is
     /// not one): offsets, `scrollWidth`/`scrollHeight`,
     /// `clientWidth`/`clientHeight` without scrollbars.
@@ -346,6 +433,44 @@ pub trait ScriptHost {
         None
     }
 
+    /// The session-history entry of this document (`history.state`,
+    /// `length`, `scrollRestoration`).
+    fn session_entry(&self) -> SessionEntry {
+        SessionEntry::default()
+    }
+
+    /// Script changed the current entry (`pushState`, `replaceState`,
+    /// `scrollRestoration`); the caller emits the matching event.
+    fn set_session_entry(&mut self, entry: SessionEntry) {
+        let _ = entry;
+    }
+
+    /// Script navigates to `url`: when that only changes the fragment,
+    /// commit it here (URL, `:target`, session entry, `HistoryUpdate`, the
+    /// queued `hashchange`) and return `true`; the realm then fires
+    /// `popstate`, moves focus and scrolls. `false`: a navigation the shell
+    /// decides (the default, for hosts without fragment support).
+    fn navigate_fragment(&mut self, url: &Url, replace: bool) -> bool {
+        let _ = (url, replace);
+        false
+    }
+
+    /// The element the document URL's fragment names.
+    fn fragment_target(&self) -> Option<NodeId> {
+        None
+    }
+
+    /// Where the document scrolls for its URL's fragment (`#top` and `#`:
+    /// the start); `None` when the fragment names nothing.
+    fn fragment_point(&mut self) -> Option<Point> {
+        None
+    }
+
+    /// `oldURL` and `newURL` of the `hashchange` being dispatched.
+    fn hash_change(&self) -> Option<(Url, Url)> {
+        None
+    }
+
     /// Move keyboard/scroll focus to the innermost scroll container around
     /// `element` (pointer press, so arrow/Page keys scroll it).
     fn focus_scroll_container(&mut self, element: NodeId) {
@@ -370,6 +495,12 @@ pub trait ScriptHost {
 
     fn document_size(&mut self) -> Size;
 
+    /// What this document's requests and navigations are made as. Default:
+    /// a top-level document.
+    fn client(&self) -> crate::net::Client {
+        crate::net::Client::top(self.document().url.clone())
+    }
+
     fn viewport(&self) -> ViewportInfo;
 
     /// Whether an [`crate::msg::EngineEvent::PermissionPrompt`] reaches
@@ -378,6 +509,11 @@ pub trait ScriptHost {
     /// a dismissed prompt.
     fn can_prompt(&self) -> bool {
         false
+    }
+
+    /// The tab the document is in, as a page or a frame.
+    fn tab(&self) -> Option<TabId> {
+        None
     }
 
     /// A thread-safe closure that wakes the tab thread's event loop (an
@@ -390,7 +526,8 @@ pub trait ScriptHost {
 
     /// Forward a script-originated event to the shell. Script emits only
     /// `Console`, `OpenUrl`, `ScrollTo`, `HistoryUpdate` (after it has set
-    /// `document.url` itself), `HistoryTraverse`, `AudioPlaying` and (during
+    /// `document.url` itself), `ScrollRestoration`, `HistoryTraverse`,
+    /// `AudioPlaying` and (during
     /// user activation, `navigator.clipboard.writeText`) `SetClipboard`;
     /// title changes are detected by the page from the document.
     fn emit(&mut self, event: EngineEvent);
@@ -442,12 +579,19 @@ pub trait ScriptHost {
         None
     }
 
-    /// Decoded pixels of an `<img>`/`<video>` poster (`drawImage`,
-    /// `createPattern`, `createImageBitmap`): premultiplied RGBA8, `None`
-    /// while not loaded. Default: no pixels (test hosts).
+    /// Decoded pixels of an `<img>` or the current frame of a `<video>`
+    /// (`drawImage`, `createPattern`, `createImageBitmap`): premultiplied
+    /// RGBA8, `None` while not loaded. Default: no pixels (test hosts).
     fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
         let _ = element;
         None
+    }
+
+    /// Width, height and origin-clean flag of what [`Self::image_pixels`]
+    /// would return, without copying the pixels.
+    fn image_info(&mut self, element: NodeId) -> Option<(u32, u32, bool)> {
+        self.image_pixels(element)
+            .map(|i| (i.width, i.height, i.origin_clean))
     }
 
     /// Media element `element` gained its surface (`Some`: attach; also sent
@@ -668,10 +812,23 @@ pub trait ScriptHost {
         Vec::new()
     }
 
-    /// `iframe.contentWindow.postMessage`: queue `json` for the child frame
+    /// `iframe.contentWindow.postMessage`: queue `message` for the child frame
     /// if its origin matches `target_origin` (`"*"` always matches).
-    fn frame_post_message(&mut self, element: NodeId, json: &str, target_origin: &str) -> bool {
-        let _ = (element, json, target_origin);
+    fn frame_post_message(
+        &mut self,
+        element: NodeId,
+        message: PostedMessage,
+        target_origin: &str,
+    ) -> bool {
+        let _ = (element, message, target_origin);
+        false
+    }
+
+    /// `parent.location = "javascript:…"` from a frame whose parent realm is
+    /// not reachable: it runs there if the parent document has this one's
+    /// origin.
+    fn parent_navigate(&mut self, url: &str) -> bool {
+        let _ = url;
         false
     }
 
@@ -681,17 +838,17 @@ pub trait ScriptHost {
         false
     }
 
-    /// `window.parent.postMessage` from a frame: queue `json` for the parent
+    /// `window.parent.postMessage` from a frame: queue `message` for the parent
     /// window when its origin matches.
-    fn post_to_parent(&mut self, json: &str, target_origin: &str) -> bool {
-        let _ = (json, target_origin);
+    fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {
+        let _ = (message, target_origin);
         false
     }
 
     /// `window.parent.frames[key].postMessage` from a frame to a sibling
     /// frame (`key`: its index or name in the parent's frame list).
-    fn post_to_sibling(&mut self, key: &str, json: &str, target_origin: &str) -> bool {
-        let _ = (key, json, target_origin);
+    fn post_to_sibling(&mut self, key: &str, message: PostedMessage, target_origin: &str) -> bool {
+        let _ = (key, message, target_origin);
         false
     }
 
@@ -720,6 +877,12 @@ pub trait ChildRealms {
         host: Rc<RefCell<dyn ScriptHost>>,
         services: &EngineServices,
     ) -> Option<Box<dyn ScriptContext>>;
+
+    /// The frame `element` now shows a document outside this runtime: the
+    /// parent's script no longer finds the realm made for it.
+    fn remove(&self, element: NodeId) {
+        let _ = element;
+    }
 }
 
 /// Load state of an image element ([`ScriptHost::image_state`]).
@@ -797,9 +960,14 @@ impl InputKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EventDetail {
     /// Plain `Event` (`load`, `DOMContentLoaded`, `resize`, `scroll`,
-    /// `hashchange`, `visibilitychange`, `change`, `select`, `reset`,
-    /// `invalid`, …).
+    /// `hashchange` with [`ScriptHost::hash_change`], `visibilitychange`,
+    /// `change`, `select`, `reset`, `invalid`, …).
     None,
+    /// `popstate`: `state` is `history.state` for a traversal, `null` for a
+    /// fragment navigation.
+    PopState {
+        traversal: bool,
+    },
     Mouse(MouseDetail),
     /// `keydown`/`keyup`/`keypress`.
     Key(KeyEvent),
@@ -882,6 +1050,10 @@ pub trait ScriptContext {
     /// URL); `element` is the `<script>` element (`document.currentScript`),
     /// `None` for synthetic scripts.
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>);
+
+    /// The errors of the scripts run as `url` from now on tell the page
+    /// nothing (HTML "muted errors": the response was opaque).
+    fn mute_script(&mut self, url: &Url);
 
     /// Evaluate `source` in the main realm and return the JSON string of its
     /// completion value (test automation, `LUMEN_AUTOMATION=1`). Errors are
@@ -1024,17 +1196,16 @@ pub trait ScriptContext {
         let _ = (element, action);
     }
 
-    /// Deliver a cross-realm `message` event (`json` is the cloned data;
-    /// `frame` is the sending iframe in this realm when it came from a
+    /// Deliver a cross-realm `message` event (`frame` is the sending iframe in this realm when it came from a
     /// child). The default drops it.
     fn deliver_message(
         &mut self,
-        json: &str,
+        message: PostedMessage,
         origin: &str,
         from_parent: bool,
         frame: Option<NodeId>,
     ) {
-        let _ = (json, origin, from_parent, frame);
+        let _ = (message, origin, from_parent, frame);
     }
 
     /// `window.opener` exists (the tab was opened by `window.open` from a
@@ -1045,8 +1216,8 @@ pub trait ScriptContext {
 
     /// A `message` from another window: the opener (`from: None`) or this
     /// document's popup `from: Some(handle)`.
-    fn deliver_window_message(&mut self, json: &str, origin: &str, from: Option<u32>) {
-        let _ = (json, origin, from);
+    fn deliver_window_message(&mut self, message: PostedMessage, origin: &str, from: Option<u32>) {
+        let _ = (message, origin, from);
     }
 
     /// This document's popup `handle` was closed (`popup.closed`).
@@ -1057,9 +1228,9 @@ pub trait ScriptContext {
     /// Deliver a `message` event relayed from the sibling frame `name`
     /// (`parent.frames[…].postMessage` between frames of one parent); its
     /// `source` is that sibling's window.
-    fn deliver_sibling_message(&mut self, json: &str, origin: &str, name: &str) {
+    fn deliver_sibling_message(&mut self, message: PostedMessage, origin: &str, name: &str) {
         let _ = name;
-        self.deliver_message(json, origin, true, None);
+        self.deliver_message(message, origin, true, None);
     }
 
     /// A factory for realms of same-origin child frames **in this runtime**

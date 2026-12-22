@@ -2,9 +2,10 @@
 
 Vendored from the crates.io package (upstream commit `65683b3`, rquickjs
 `0.15.0`) and wired through `[patch.crates-io]` in the root `Cargo.toml`.
-Only `quickjs/quickjs.c` differs, plus a `rerun-if-changed` for it in
-`build.rs` (the build script otherwise reruns only on environment changes,
-so edits to the C source were not rebuilt).
+Only `quickjs/quickjs.c` differs, plus two lines in `build.rs`: a
+`rerun-if-changed` for it (the build script otherwise reruns only on
+environment changes, so edits to the C source were not rebuilt) and
+`-mno-red-zone` on Windows (see "Interpreter speed").
 
 ## Async module evaluation: hanging `import()` of an async cycle
 
@@ -111,6 +112,18 @@ are joined without a trailing newline. `Error.prepareStackTrace` gets the
 same visible frames. `LUMEN_JS_PLATFORM_FRAMES=1` keeps the hidden frames
 for debugging. Pinned by `crates/script/tests/script.rs::error_stacks_have_v8_frames`.
 
+## Muted errors
+
+`JS_MuteScript(ctx, file)` mutes the errors of a script (HTML's "muted
+errors"): `build_backtrace()` marks an error object made while its code runs
+(or by its syntax) before anything of the page sees it, and leaves out
+`Error.prepareStackTrace`, which V8 runs only when the stack is read.
+The heading of such an error's stack (`lumen_muted_error_head`) reads plain
+properties only: `toString`, getters and proxies of the page would receive the
+error. `JS_IsMutedError(value)` reads the mark and `JS_GetMutedErrorStack`
+that stack for the console. Pinned by
+`crates/shell/tests/origin_policy.rs::errors_of_other_origins_scripts_are_muted`.
+
 ## Adaptive `Array.prototype.sort`
 
 `js_array_sort()` sorted with `rqsort` (an introsort), which costs about
@@ -137,6 +150,15 @@ over a getter per global) read as `undefined` instead of throwing a
 first and a miss throws as before. Pinned by
 `crates/script/tests/script.rs::undeclared_globals_throw_reference_errors`.
 
+## `var` of a lazily defined global
+
+`JS_DefineGlobalVar()` looked for an own property of the global object
+only: `var IntersectionObserver = typeof IntersectionObserver ===
+"function" ? … : fake` (Carbon Ads) shadowed the lazily defined global with
+`undefined`, and the page then used the fake. Fix: when the prototype chain
+has the name, read it (which defines a lazy global on the window) and look
+again. Pinned by `crates/script/tests/script.rs::var_keeps_lazy_globals`.
+
 ## `DOMException` in every realm
 
 `JS_AddIntrinsicAToB()` installed `DOMException` only while its class was
@@ -147,3 +169,74 @@ global, so frame scripts (IMDb's jwplayer in an ad frame) threw
 this context has no `DOMException` prototype yet (the class itself is
 still registered once). Pinned by
 `crates/shell/tests/blank_frames.rs::blank_frames_have_dom_exception`.
+
+## Code objects and checked strings in `eval` (`JS_SetEvalHook`)
+
+`eval(x)` returned every non-string unchanged. With Trusted Types an
+`eval(trustedScript)` runs the script's text, in the caller's scope when the
+call is a direct eval, and a document whose CSP says
+`require-trusted-types-for 'script'` checks every string (`eval("…")` and
+the source the Function constructors assemble). Neither can be done by
+wrapping `window.eval`, which would make each direct eval an indirect one.
+Fix: an optional hook per context, set with `JS_SetEvalHook()` and asked by
+`JS_EvalObject()` for objects, and for strings only when the context asked
+for it; it returns the source to evaluate, the argument itself, or an
+exception. Without a hook nothing changes. The context is the realm of the
+eval that was called. Lumen sets it when a realm first uses Trusted Types
+(`crates/script/src/trusted.rs`). Pinned by
+`crates/script/tests/trusted_types.rs`.
+
+## Interpreter speed
+
+Profiles of heavy sites (BBC, YouTube, IMDb) spend their script time in the
+interpreter loop, property creation and calls. Changes, each marked
+`Lumen patch` in `quickjs.c`:
+
+- `ENABLE_DUMPS` is opt-in. Upstream enables it in every build with
+  assertions: a flag test before each bytecode instruction and a list link
+  (16 bytes) in each string. The assertions stay.
+- `JS_CallInternal()` uses the System V calling convention
+  (`JS_CALL_ABI`): the Windows one passes its three 16-byte `JSValue`s by
+  pointer to copies. The function is static and its address is not taken, so
+  no Rust or C caller outside the file sees it. GCC would use a red zone in
+  such functions, which Windows does not have, hence `-mno-red-zone`.
+- Reference drops, strict equality and calls of native functions run inline
+  in the loop (`js_free_value_inline()`, `js_strict_eq_fast()`,
+  `js_call_bytecode()`); only the last reference, character comparisons and
+  bytecode callees leave it.
+- Shape transitions "shape + (atom, flags) -> shape" are cached
+  (`js_shape_transition_add()`, 256 entries per runtime, allocated on first
+  use). Objects built the same way no longer compare all earlier properties
+  for each one added, nor create and destroy the intermediate shapes. The
+  table owns its shapes and is dropped at the start of each collection, so it
+  keeps nothing alive past one.
+- `OP_define_field` adds a new property of an ordinary extensible object
+  directly; everything else (exotic, frozen, existing key) goes through
+  `JS_DefinePropertyValue()` as before.
+- Ordinary functions start from a ready shape (`function_shape`,
+  `constructor_shape`) instead of defining `length`, `name` and `prototype`
+  one by one.
+- Lookups of names on arrays (`array.push`) go on to the prototype without
+  the exotic slow path.
+- The allocator keeps the last arena of a size class instead of unmapping
+  and mapping it again for each object of a loop.
+
+Pinned by `crates/script/tests/engine_semantics.rs`, whose expected output
+is V8's.
+
+## `continue` in `for (let ...)` loops
+
+`continue` jumped to the increment without closing the iteration's scope, so
+closures created before it saw the next iteration's variables:
+`for (let i = 0; i < 2; i++) { fns.push(() => i); if (i == 0) continue; }`
+gave `1, 1`. Fix: it jumps to the end of the body (`label_iter_end`), where
+the scope is closed. Pinned by `engine_semantics.rs`
+(`continue_gets_a_new_binding`).
+
+## Pinned array buffers
+
+`JS_PinArrayBuffer()` marks a buffer script cannot transfer
+(`JS_IsPinnedArrayBuffer()` tells): `ArrayBuffer.prototype.transfer()` and its
+variants throw. They moved the data pointer to a new object, so the memory of
+a WebAssembly instance stayed reachable after it had grown and moved. Pinned
+by `crates/script/tests/wasm.rs` (`memory_buffers_cannot_be_transferred`).

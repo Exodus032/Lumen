@@ -251,8 +251,9 @@ fn notification_icon(
     req: &NotificationRequest,
 ) -> Option<std::path::PathBuf> {
     let url = lumen_common::Url::parse(&req.icon).ok()?;
+    let page = lumen_common::net::Client::top(lumen_common::Url::parse(&req.origin).ok()?);
     let response = fetcher
-        .fetch(&Request::get(url, Destination::Image))
+        .fetch(&Request::from_client(url, Destination::Image, &page))
         .ok()
         .filter(|r| r.status == 200 && !r.body.is_empty())?;
     let ext = match response.header("content-type").unwrap_or("") {

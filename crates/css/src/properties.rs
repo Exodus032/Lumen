@@ -17,8 +17,9 @@ use lumen_common::style::{
     Direction, Display, FilterOp, FlexDirection, FlexWrap, Float, FontFamily, FontStyle,
     GridAutoFlow, ItemAlignment, ListStylePosition, ListStyleType, ObjectFit, Overflow,
     OverflowWrap, PointerEvents, Position, ScrollbarWidth, TableLayout, TextAlign, TextBoxTrim,
-    TextDecorationLine, TextEdgeOver, TextEdgeUnder, TextOverflow, TextTransform, TextWrapStyle,
-    UnicodeBidi, UserSelect, Visibility, WhiteSpace, WordBreak,
+    TextDecorationLine, TextDecorationStyle, TextEdgeOver, TextEdgeUnder, TextOverflow,
+    TextTransform, TextWrapStyle, UnderlinePosition, UnicodeBidi, UserSelect, Visibility,
+    WhiteSpace, WordBreak,
 };
 use lumen_common::style::{
     AreaKeyword, AreaKeywordKind, AreaTrack, PositionAnchor, PositionArea, TryOption, TryOrder,
@@ -43,6 +44,11 @@ macro_rules! props {
         impl Prop {
             fn from_name(name: &str) -> Option<Prop> {
                 match name { $($name => Some(Prop::$v),)* _ => None }
+            }
+
+            /// The canonical property name.
+            pub fn name(self) -> &'static str {
+                match self { $(Prop::$v => $name),* }
             }
 
             /// Inherited per [`lumen_common::style::ComputedStyle::inherit_from`].
@@ -152,6 +158,11 @@ props! {
     TextAlign = "text-align", true;
     TextDecorationLine = "text-decoration-line", false;
     TextDecorationColor = "text-decoration-color", false;
+    TextDecorationStyle = "text-decoration-style", false;
+    TextDecorationThickness = "text-decoration-thickness", false;
+    TextDecorationSkipInk = "text-decoration-skip-ink", true;
+    TextUnderlineOffset = "text-underline-offset", true;
+    TextUnderlinePosition = "text-underline-position", true;
     TextTransform = "text-transform", true;
     TextIndent = "text-indent", true;
     WhiteSpace = "white-space", true;
@@ -220,7 +231,8 @@ props! {
     StrokeWidth = "stroke-width", true;
     WordBreak = "word-break", true;
     OverflowWrap = "overflow-wrap", true;
-    // Rewrites the wrap half of `white-space`: must follow `WhiteSpace`.
+    // Rewrite one half of `white-space`: must follow `WhiteSpace`.
+    WhiteSpaceCollapse = "white-space-collapse", true;
     TextWrapMode = "text-wrap-mode", true;
     TextWrapStyle = "text-wrap-style", true;
     TextBoxTrim = "text-box-trim", false;
@@ -297,6 +309,7 @@ pub(crate) enum Shorthand {
     GridArea,
     GridColumn,
     GridRow,
+    Grid,
     GridTemplate,
     Container,
     Animation,
@@ -414,7 +427,8 @@ impl Shorthand {
             "grid-area" => S::GridArea,
             "grid-column" => S::GridColumn,
             "grid-row" => S::GridRow,
-            "grid-template" | "grid" => S::GridTemplate,
+            "grid" => S::Grid,
+            "grid-template" => S::GridTemplate,
             "container" => S::Container,
             "animation" | "-webkit-animation" => S::Animation,
             "transition" | "-webkit-transition" => S::Transition,
@@ -509,7 +523,12 @@ impl Shorthand {
             S::ListStyle => &[P::ListStyleType, P::ListStylePosition],
             S::Overflow => &[P::OverflowX, P::OverflowY],
             S::OverscrollBehavior => &[P::OverscrollBehaviorX, P::OverscrollBehaviorY],
-            S::TextDecoration => &[P::TextDecorationLine, P::TextDecorationColor],
+            S::TextDecoration => &[
+                P::TextDecorationLine,
+                P::TextDecorationThickness,
+                P::TextDecorationStyle,
+                P::TextDecorationColor,
+            ],
             S::GridArea => &[
                 P::GridRowStart,
                 P::GridColumnStart,
@@ -518,6 +537,14 @@ impl Shorthand {
             ],
             S::GridColumn => &[P::GridColumnStart, P::GridColumnEnd],
             S::GridRow => &[P::GridRowStart, P::GridRowEnd],
+            S::Grid => &[
+                P::GridTemplateRows,
+                P::GridTemplateColumns,
+                P::GridTemplateAreas,
+                P::GridAutoFlow,
+                P::GridAutoRows,
+                P::GridAutoColumns,
+            ],
             S::GridTemplate => &[
                 P::GridTemplateRows,
                 P::GridTemplateColumns,
@@ -581,6 +608,10 @@ pub(crate) fn lookup(name: &str) -> Option<PropName> {
         "border-start-end-radius" => P::BorderTopRightRadius,
         "border-end-end-radius" => P::BorderBottomRightRadius,
         "border-end-start-radius" => P::BorderBottomLeftRadius,
+        "overflow-block" => P::OverflowY,
+        "overflow-inline" => P::OverflowX,
+        "overscroll-behavior-block" => P::OverscrollBehaviorY,
+        "overscroll-behavior-inline" => P::OverscrollBehaviorX,
         "grid-row-gap" => P::RowGap,
         "grid-column-gap" => P::ColumnGap,
         "-webkit-column-count" => P::ColumnCount,
@@ -594,17 +625,15 @@ pub(crate) fn lookup(name: &str) -> Option<PropName> {
         "-webkit-column-break-inside" | "page-break-inside" => P::BreakInside,
         "page-break-before" => P::BreakBefore,
         "page-break-after" => P::BreakAfter,
-        "-webkit-print-color-adjust" | "color-adjust" => P::PrintColorAdjust,
+        "-webkit-print-color-adjust" => P::PrintColorAdjust,
         "-webkit-box-sizing" => P::BoxSizing,
-        "-webkit-appearance" | "-moz-appearance" => P::Appearance,
-        "-webkit-user-select" | "-moz-user-select" => P::UserSelect,
+        "-webkit-appearance" => P::Appearance,
+        "-webkit-user-select" => P::UserSelect,
         "-webkit-background-size" => P::BackgroundSize,
         "-webkit-background-clip" => P::BackgroundClip,
         "word-wrap" => P::OverflowWrap,
         "-webkit-filter" => P::Filter,
-        "-webkit-backdrop-filter" => P::BackdropFilter,
         "-webkit-clip-path" => P::ClipPath,
-        "line-clamp" => P::LineClamp,
         "-webkit-mask-image" => P::MaskImage,
         "-webkit-mask-position-x" => P::MaskPositionX,
         "-webkit-mask-position-y" => P::MaskPositionY,
@@ -697,8 +726,8 @@ pub(crate) struct SchemeSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ContentPart {
     Text(Arc<str>),
-    /// `attr(name)`, resolved against the originating element.
-    Attr(Box<str>),
+    /// `attr(name, fallback)`, resolved against the originating element.
+    Attr(Box<str>, Arc<str>),
     Counter {
         name: Arc<str>,
         style: ListStyleType,
@@ -734,7 +763,7 @@ impl ContentSpec {
             _ => &[],
         };
         items.iter().filter_map(|p| match p {
-            ContentPart::Attr(a) => Some(&**a),
+            ContentPart::Attr(a, _) => Some(&**a),
             _ => None,
         })
     }
@@ -747,6 +776,11 @@ pub(crate) enum Value {
     Unparsed(Arc<Unparsed>),
     /// The display and whether it was `flow-root`.
     Display(Display, bool),
+    /// `display: inline list-item`; `true` with `flow-root`.
+    InlineListItem(bool),
+    /// A value whose computed text says more than the modelled value (kept
+    /// for `getComputedStyle()`).
+    WithText(Box<Value>, Arc<str>),
     Position(Position),
     Float(Float),
     Clear(Clear),
@@ -794,6 +828,13 @@ pub(crate) enum Value {
     LineHeight(LineHeightSpec),
     TextAlign(TextAlign),
     TextDecoration(TextDecorationLine),
+    DecorationStyle(TextDecorationStyle),
+    /// `text-decoration-thickness` ([`LenSpec::Auto`] = `auto`); `None` =
+    /// `from-font`.
+    Thickness(Option<LenSpec>),
+    UnderlinePosition(UnderlinePosition),
+    /// `white-space-collapse`, as the wrapping `white-space` value.
+    Collapse(WhiteSpace),
     TextTransform(TextTransform),
     WhiteSpace(WhiteSpace),
     VerticalAlign(VAlignSpec),
@@ -878,6 +919,13 @@ pub(crate) enum Value {
     /// An `animation-*` longhand: one normalized item per comma-separated
     /// animation (see `keyframes.rs`).
     Anim(Arc<[Box<str>]>),
+}
+
+impl Value {
+    /// A baseline position of `align-content`.
+    fn is_baseline(&self) -> bool {
+        matches!(self, Value::WithText(_, t) if t.ends_with("baseline"))
+    }
 }
 
 /// One specified `box-shadow` layer (lengths still font/`calc()` relative).
@@ -1112,7 +1160,7 @@ fn border_image_shorthand(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult
     let mut slice = None;
     let mut width = None;
     let mut outset = None;
-    let mut repeat = false;
+    let mut repeat = None;
     while !input.is_exhausted() {
         if source.is_none()
             && let Ok(s) = input.try_parse(|i| layers::background_image(i, ctx))
@@ -1134,18 +1182,10 @@ fn border_image_shorthand(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult
             }
             continue;
         }
-        if !repeat
-            && input
-                .try_parse(|i| {
-                    two(i, |i| {
-                        kw(i, |s| {
-                            matches!(s, "stretch" | "repeat" | "round" | "space").then_some(())
-                        })
-                    })
-                })
-                .is_ok()
+        if repeat.is_none()
+            && let Ok(r) = input.try_parse(|i| parse_longhand(P::BorderImageRepeat, i, ctx))
         {
-            repeat = true;
+            repeat = Some(r);
             continue;
         }
         return fail();
@@ -1168,7 +1208,7 @@ fn border_image_shorthand(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult
         ),
         (P::BorderImageWidth, edges(width, P::BorderImageWidth)),
         (P::BorderImageOutset, edges(outset, P::BorderImageOutset)),
-        (P::BorderImageRepeat, Value::Flag(false)),
+        (P::BorderImageRepeat, repeat.unwrap_or(Value::Flag(false))),
     ])
 }
 
@@ -1246,8 +1286,35 @@ fn shape_center(input: &mut Parser<'_>) -> PResult<(layers::PosSpec, layers::Pos
     Ok((center(), center()))
 }
 
+/// `round <radii>` of a rectangle shape (all zero without it).
+fn round_radii(i: &mut Parser<'_>) -> PResult<[LenSpec; 4]> {
+    if !try_kw(i, "round") {
+        return Ok([LenSpec::ZERO, LenSpec::ZERO, LenSpec::ZERO, LenSpec::ZERO]);
+    }
+    let radii = four(i, |i| parse_length(i, LP_NONNEG))?;
+    // Elliptical radii after `/`: the circular part is used.
+    if i.try_parse(|i| i.expect_delim('/')).is_ok() {
+        four(i, |i| parse_length(i, LP_NONNEG))?;
+    }
+    Ok(radii)
+}
+
 fn basic_shape(input: &mut Parser<'_>) -> PResult<ClipPathSpec> {
     let name = lower(&input.expect_function()?.clone()).to_string();
+    // A right or bottom edge given from the opposite side, as an inset.
+    let from_far = |parts: &[&LenSpec]| {
+        let term = |l: &LenSpec| match l {
+            LenSpec::Calc(c) => (**c).clone(),
+            LenSpec::Len(l) => Calc::Len(*l),
+            _ => Calc::Len(Len::ZERO),
+        };
+        let minus = |a: Calc, l: &LenSpec| {
+            let b = Calc::Mul(Box::new(term(l)), Box::new(Calc::Num(-1.0)));
+            Calc::Add(Box::new(a), Box::new(b))
+        };
+        let full = Calc::Len(Len::pct(1.0));
+        LenSpec::Calc(Arc::new(parts.iter().fold(full, |a, l| minus(a, l))))
+    };
     input.parse_nested_block(|i| -> PResult<ClipPathSpec> {
         Ok(match &*name {
             "inset" => {
@@ -1266,28 +1333,28 @@ fn basic_shape(input: &mut Parser<'_>) -> PResult<ClipPathSpec> {
                     3 => [v[0].clone(), v[1].clone(), v[2].clone(), v[1].clone()],
                     _ => [v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()],
                 };
-                let mut radii = [LenSpec::ZERO, LenSpec::ZERO, LenSpec::ZERO, LenSpec::ZERO];
-                if try_kw(i, "round") {
-                    let mut r = Vec::new();
-                    while r.len() < 4
-                        && let Ok(l) = i.try_parse(|i| parse_length(i, LP_NONNEG))
-                    {
-                        r.push(l);
+                let radii = round_radii(i)?;
+                ClipPathSpec::Inset { insets, radii }
+            }
+            // `rect(<top> <right> <bottom> <left>)`: edges measured from the
+            // top left corner, `auto` the box's own.
+            "rect" => {
+                let mut edge = |far: bool| -> PResult<LenSpec> {
+                    if try_kw(i, "auto") {
+                        return Ok(LenSpec::Len(Len::pct(0.0)));
                     }
-                    if r.is_empty() {
-                        return fail();
-                    }
-                    radii = match r.len() {
-                        1 => [r[0].clone(), r[0].clone(), r[0].clone(), r[0].clone()],
-                        2 => [r[0].clone(), r[1].clone(), r[0].clone(), r[1].clone()],
-                        3 => [r[0].clone(), r[1].clone(), r[2].clone(), r[1].clone()],
-                        _ => [r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone()],
-                    };
-                    // Elliptical radii after `/`: the circular part is used.
-                    if i.try_parse(|i| i.expect_delim('/')).is_ok() {
-                        while i.try_parse(|i| parse_length(i, LP_NONNEG)).is_ok() {}
-                    }
-                }
+                    let l = parse_length(i, LP)?;
+                    Ok(if far { from_far(&[&l]) } else { l })
+                };
+                let insets = [edge(false)?, edge(true)?, edge(true)?, edge(false)?];
+                let radii = round_radii(i)?;
+                ClipPathSpec::Inset { insets, radii }
+            }
+            "xywh" => {
+                let (x, y) = (parse_length(i, LP)?, parse_length(i, LP)?);
+                let (w, h) = (parse_length(i, LP_NONNEG)?, parse_length(i, LP_NONNEG)?);
+                let insets = [y.clone(), from_far(&[&x, &w]), from_far(&[&y, &h]), x];
+                let radii = round_radii(i)?;
                 ClipPathSpec::Inset { insets, radii }
             }
             "circle" => {
@@ -1345,14 +1412,20 @@ pub(crate) enum FilterSpec {
     DropShadow(ShadowSpec),
 }
 
-/// `none | <filter-function>+`. `url()` references (SVG filters) are not
-/// supported: the whole value is then invalid, like an unknown function.
+/// `none | [ <filter-function> | <url> ]+`. A `url()` (SVG filter) is valid
+/// but not rendered: the other functions still apply, as in Chrome when the
+/// reference does not resolve.
 fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
     if try_kw(input, "none") {
         return Ok(Arc::from([]));
     }
     let mut out = Vec::new();
+    let mut urls = false;
     while !input.is_exhausted() {
+        if input.try_parse(|i| i.expect_url()).is_ok() {
+            urls = true;
+            continue;
+        }
         let name = lower(&input.expect_function()?.clone()).to_string();
         let f = input.parse_nested_block(|i| -> PResult<FilterSpec> {
             // `<number> | <percentage>`, defaulting to `default` when empty.
@@ -1386,7 +1459,7 @@ fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
                     parse_length(i, L_NONNEG)?
                 }),
                 "drop-shadow" => {
-                    let s = shadow(i)?;
+                    let s = shadow(i, 3)?;
                     if s.inset {
                         return fail();
                     }
@@ -1397,7 +1470,7 @@ fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
         })?;
         out.push(f);
     }
-    if out.is_empty() {
+    if out.is_empty() && !urls {
         return fail();
     }
     Ok(out.into())
@@ -1409,13 +1482,16 @@ impl From<FilterOp> for FilterSpec {
     }
 }
 
-/// `none | [<color>? && <length>{2,3}]#` (no `inset`; a spread is ignored).
+/// `none | [<color>? && <length>{2,3}]#` (no `inset`, no spread).
 fn text_shadow(input: &mut Parser<'_>) -> PResult<Arc<[ShadowSpec]>> {
-    let list = box_shadow(input)?;
-    if list.iter().any(|s| s.inset) {
-        return fail();
+    if try_kw(input, "none") {
+        return Ok(Arc::from([]));
     }
-    Ok(list)
+    let list = input.parse_comma_separated(|i| {
+        let s = shadow(i, 3)?;
+        if s.inset { fail() } else { Ok(s) }
+    })?;
+    Ok(list.into())
 }
 
 /// The whole `<shadow>#` list (`none` = empty).
@@ -1423,12 +1499,12 @@ fn box_shadow(input: &mut Parser<'_>) -> PResult<Arc<[ShadowSpec]>> {
     if try_kw(input, "none") {
         return Ok(Arc::from([]));
     }
-    let list = input.parse_comma_separated(shadow)?;
+    let list = input.parse_comma_separated(|i| shadow(i, 4))?;
     Ok(list.into())
 }
 
-/// `inset? && <length>{2,4} && <color>?` in any order.
-fn shadow(input: &mut Parser<'_>) -> PResult<ShadowSpec> {
+/// `inset? && <length>{2,max} && <color>?` in any order.
+fn shadow(input: &mut Parser<'_>, max: usize) -> PResult<ShadowSpec> {
     let mut inset = false;
     let mut lengths: Vec<LenSpec> = Vec::new();
     let mut color = None;
@@ -1447,7 +1523,7 @@ fn shadow(input: &mut Parser<'_>) -> PResult<ShadowSpec> {
             color = Some(c);
             continue;
         }
-        if lengths.len() < 4
+        if lengths.len() < max
             && let Ok(l) = input.try_parse(|i| parse_length(i, L))
         {
             lengths.push(l);
@@ -1491,14 +1567,14 @@ fn container_names(input: &mut Parser<'_>) -> PResult<Arc<[Arc<str>]>> {
         return Ok(Arc::from([]));
     }
     let mut names: Vec<Arc<str>> = Vec::new();
-    while let Ok(id) = input.try_parse(ident_lower) {
+    while let Ok(id) = input.try_parse(|i| i.expect_ident_cloned()) {
         if matches!(
-            id.as_str(),
+            id.to_ascii_lowercase().as_str(),
             "none" | "and" | "or" | "not" | "default" | "style"
         ) {
             return fail();
         }
-        names.push(Arc::from(id.as_str()));
+        names.push(Arc::from(&*id));
     }
     if names.is_empty() {
         return fail();
@@ -1558,7 +1634,7 @@ fn text_overflow_kw(input: &mut Parser<'_>) -> PResult<TextOverflow> {
     }
     kw(input, |s| match s {
         "clip" => Some(TextOverflow::Clip),
-        "ellipsis" | "fade" => Some(TextOverflow::Ellipsis),
+        "ellipsis" => Some(TextOverflow::Ellipsis),
         _ => None,
     })
 }
@@ -1596,40 +1672,87 @@ impl ValueCtx<'_> {
 // Keyword tables
 // ---------------------------------------------------------------------------
 
-fn display_kw(words: &[String]) -> Option<Display> {
+/// `display`: `<display-outside> || <display-inside>` with an optional
+/// `list-item`, the internal and legacy keywords. `ruby` and `math` lay out
+/// as `flow`.
+fn display(input: &mut Parser<'_>) -> PResult<Value> {
     use Display as D;
-    let w: Vec<&str> = words.iter().map(String::as_str).collect();
-    Some(match w.as_slice() {
-        ["none"] => D::None,
-        ["contents"] => D::Contents,
-        ["block"]
-        | ["flow-root"]
-        | ["block", "flow"]
-        | ["block", "flow-root"]
-        | ["flow"]
-        | ["run-in"] => D::Block,
-        ["inline"] | ["inline", "flow"] | ["ruby"] | ["ruby-text"] | ["ruby-base"] => D::Inline,
-        ["inline-block"] | ["inline", "flow-root"] => D::InlineBlock,
-        ["list-item"] | ["list-item", "block"] | ["block", "list-item"] | ["list-item", "flow"] => {
-            D::ListItem
+    let text = |d: D, t: &'static str| {
+        Ok(Value::WithText(
+            Box::new(Value::Display(d, false)),
+            Arc::from(t),
+        ))
+    };
+    let plain = |d: D| Ok(Value::Display(d, false));
+    let first = ident_lower(input)?;
+    if input.is_exhausted() {
+        match first.as_str() {
+            "none" => return plain(D::None),
+            "contents" => return plain(D::Contents),
+            "inline-block" => return plain(D::InlineBlock),
+            "-webkit-flex" => return plain(D::Flex),
+            "-webkit-box" => return text(D::Flex, "-webkit-box"),
+            "inline-flex" | "-webkit-inline-flex" => return plain(D::InlineFlex),
+            "-webkit-inline-box" => return text(D::InlineFlex, "-webkit-inline-box"),
+            "inline-grid" => return plain(D::InlineGrid),
+            "inline-table" => return plain(D::InlineTable),
+            "table-row-group" => return plain(D::TableRowGroup),
+            "table-header-group" => return text(D::TableRowGroup, "table-header-group"),
+            "table-footer-group" => return text(D::TableRowGroup, "table-footer-group"),
+            "table-row" => return plain(D::TableRow),
+            "table-cell" => return plain(D::TableCell),
+            "table-caption" => return plain(D::TableCaption),
+            "table-column" => return plain(D::TableColumn),
+            "table-column-group" => return text(D::TableColumn, "table-column-group"),
+            "ruby-text" => return text(D::Inline, "ruby-text"),
+            _ => {}
         }
-        ["flex"] | ["block", "flex"] | ["-webkit-box"] | ["-webkit-flex"] | ["-ms-flexbox"] => {
-            D::Flex
+    }
+    let (mut inline, mut inside, mut list_item) = (None, None, false);
+    let mut word = Some(first);
+    while let Some(w) = word.take() {
+        match w.as_str() {
+            "block" | "inline" if inline.is_none() => inline = Some(w == "inline"),
+            "list-item" if !list_item => list_item = true,
+            "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby" | "math"
+                if inside.is_none() =>
+            {
+                inside = Some(w);
+            }
+            _ => return fail(),
         }
-        ["inline-flex"] | ["inline", "flex"] | ["-webkit-inline-box"] | ["-webkit-inline-flex"] => {
-            D::InlineFlex
+        word = input.try_parse(ident_lower).ok();
+    }
+    let inside = inside.as_deref();
+    let root = inside == Some("flow-root");
+    if list_item {
+        if !matches!(inside, None | Some("flow" | "flow-root")) {
+            return fail();
         }
-        ["grid"] | ["block", "grid"] | ["-ms-grid"] => D::Grid,
-        ["inline-grid"] | ["inline", "grid"] => D::InlineGrid,
-        ["table"] | ["block", "table"] => D::Table,
-        ["inline-table"] | ["inline", "table"] => D::InlineTable,
-        ["table-row-group"] | ["table-header-group"] | ["table-footer-group"] => D::TableRowGroup,
-        ["table-row"] => D::TableRow,
-        ["table-cell"] => D::TableCell,
-        ["table-caption"] => D::TableCaption,
-        ["table-column"] | ["table-column-group"] => D::TableColumn,
-        _ => return None,
-    })
+        return Ok(if inline == Some(true) {
+            Value::InlineListItem(root)
+        } else {
+            Value::Display(D::ListItem, root)
+        });
+    }
+    // Ruby is inline-level by default, the rest block-level.
+    let inline = inline.unwrap_or(matches!(inside, Some("ruby" | "math")));
+    match (inside, inline) {
+        (None | Some("flow"), true) => plain(D::Inline),
+        (None | Some("flow"), false) => plain(D::Block),
+        (Some("flow-root"), true) => plain(D::InlineBlock),
+        (Some("flow-root"), false) => Ok(Value::Display(D::Block, true)),
+        (Some("table"), true) => plain(D::InlineTable),
+        (Some("table"), false) => plain(D::Table),
+        (Some("flex"), true) => plain(D::InlineFlex),
+        (Some("flex"), false) => plain(D::Flex),
+        (Some("grid"), true) => plain(D::InlineGrid),
+        (Some("grid"), false) => plain(D::Grid),
+        (Some("ruby"), true) => text(D::Inline, "ruby"),
+        (Some("ruby"), false) => text(D::Block, "block ruby"),
+        (_, true) => plain(D::Inline),
+        (_, false) => plain(D::Block),
+    }
 }
 
 fn border_style_kw(s: &str) -> Option<BorderStyle> {
@@ -1670,26 +1793,26 @@ fn text_box_trim_kw(s: &str) -> Option<TextBoxTrim> {
     })
 }
 
-/// `text-box-edge`: `auto` or an over edge and an optional under edge
-/// (`ideographic*` edges trim like `text`).
+/// `text-box-edge`: `auto | text | [text | cap | ex] [text | alphabetic]`.
 fn text_box_edge(input: &mut Parser<'_>) -> PResult<Option<(TextEdgeOver, TextEdgeUnder)>> {
     let first = ident_lower(input)?;
     if first == "auto" {
         return Ok(None);
     }
     let over = match &*first {
-        "text" | "ideographic" | "ideographic-ink" => TextEdgeOver::Text,
+        "text" => TextEdgeOver::Text,
         "cap" => TextEdgeOver::Cap,
         "ex" => TextEdgeOver::Ex,
         _ => return fail(),
     };
     let under = match input.try_parse(ident_lower) {
         Ok(w) => match &*w {
-            "text" | "ideographic" | "ideographic-ink" => TextEdgeUnder::Text,
+            "text" => TextEdgeUnder::Text,
             "alphabetic" => TextEdgeUnder::Alphabetic,
             _ => return fail(),
         },
-        Err(_) => TextEdgeUnder::Text,
+        Err(_) if over == TextEdgeOver::Text => TextEdgeUnder::Text,
+        Err(_) => return fail(),
     };
     Ok(Some((over, under)))
 }
@@ -1738,8 +1861,8 @@ fn content_kw(s: &str) -> Option<ContentDistribution> {
     use ContentDistribution as C;
     Some(match s {
         "normal" => C::Normal,
-        "start" | "left" | "self-start" | "baseline" => C::Start,
-        "end" | "right" | "self-end" => C::End,
+        "start" | "left" => C::Start,
+        "end" | "right" => C::End,
         "flex-start" => C::FlexStart,
         "flex-end" => C::FlexEnd,
         "center" => C::Center,
@@ -1770,18 +1893,41 @@ fn cursor_kw(s: &str) -> Option<Cursor> {
     use Cursor as C;
     Some(match s {
         "auto" => C::Auto,
-        "default" | "none" | "context-menu" | "alias" | "copy" | "zoom-in" | "zoom-out" => {
-            C::Default
-        }
-        "pointer" | "hand" => C::Pointer,
-        "text" | "vertical-text" => C::Text,
+        "default" => C::Default,
+        "none" => C::None,
+        "context-menu" => C::ContextMenu,
+        "alias" => C::Alias,
+        "copy" => C::Copy,
+        "zoom-in" | "-webkit-zoom-in" => C::ZoomIn,
+        "zoom-out" | "-webkit-zoom-out" => C::ZoomOut,
+        "pointer" => C::Pointer,
+        "text" => C::Text,
+        "vertical-text" => C::VerticalText,
         "wait" => C::Wait,
         "progress" => C::Progress,
-        "move" | "all-scroll" | "grab" | "grabbing" => C::Move,
-        "not-allowed" | "no-drop" => C::NotAllowed,
-        "crosshair" | "cell" => C::Crosshair,
+        "move" => C::Move,
+        "all-scroll" => C::AllScroll,
+        "grab" | "-webkit-grab" => C::Grab,
+        "grabbing" | "-webkit-grabbing" => C::Grabbing,
+        "not-allowed" => C::NotAllowed,
+        "no-drop" => C::NoDrop,
+        "crosshair" => C::Crosshair,
+        "cell" => C::Cell,
         "help" => C::Help,
-        s if s.ends_with("-resize") => C::Default,
+        "col-resize" => C::ColResize,
+        "row-resize" => C::RowResize,
+        "n-resize" => C::NResize,
+        "e-resize" => C::EResize,
+        "s-resize" => C::SResize,
+        "w-resize" => C::WResize,
+        "ne-resize" => C::NeResize,
+        "nw-resize" => C::NwResize,
+        "se-resize" => C::SeResize,
+        "sw-resize" => C::SwResize,
+        "ew-resize" => C::EwResize,
+        "ns-resize" => C::NsResize,
+        "nesw-resize" => C::NeswResize,
+        "nwse-resize" => C::NwseResize,
         _ => return None,
     })
 }
@@ -1812,23 +1958,14 @@ fn lpa(input: &mut Parser<'_>, opts: LenOpts) -> PResult<LenSpec> {
 fn size(input: &mut Parser<'_>, none_kw: bool) -> PResult<LenSpec> {
     if let Ok(id) = input.try_parse(ident_lower) {
         return match id.as_str() {
-            "auto" => Ok(LenSpec::Auto),
+            "auto" if !none_kw => Ok(LenSpec::Auto),
             "min-content" | "-webkit-min-content" => Ok(LenSpec::MinContent),
             "max-content" | "-webkit-max-content" => Ok(LenSpec::MaxContent),
-            "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => Ok(LenSpec::FitContent),
-            "-webkit-fill-available" | "-moz-available" | "stretch" => Ok(LenSpec::Auto),
+            "fit-content" | "-webkit-fit-content" => Ok(LenSpec::FitContent),
+            "-webkit-fill-available" | "stretch" => Ok(LenSpec::Auto),
             "none" if none_kw => Ok(LenSpec::Auto),
             _ => fail(),
         };
-    }
-    if input
-        .try_parse(|i| {
-            i.expect_function_matching("fit-content")?;
-            i.parse_nested_block(|i| parse_length(i, LP_NONNEG).map(|_| LenSpec::FitContent))
-        })
-        .is_ok()
-    {
-        return Ok(LenSpec::FitContent);
     }
     parse_length(input, LP_NONNEG)
 }
@@ -1846,7 +1983,9 @@ fn border_width(input: &mut Parser<'_>) -> PResult<LenSpec> {
     parse_length(input, L_NONNEG)
 }
 
-fn font_size(input: &mut Parser<'_>) -> PResult<LenSpec> {
+/// A keyword size is a `Number`: it depends on the generic family
+/// (`Builder::generic_font_size`).
+fn font_size(input: &mut Parser<'_>) -> PResult<Value> {
     if let Ok(id) = input.try_parse(ident_lower) {
         let px = match id.as_str() {
             "xx-small" => 9.0,
@@ -1857,14 +1996,14 @@ fn font_size(input: &mut Parser<'_>) -> PResult<LenSpec> {
             "x-large" => 24.0,
             "xx-large" => 32.0,
             "xxx-large" => 48.0,
-            "larger" => return Ok(LenSpec::Len(Len::em(1.2))),
-            "smaller" => return Ok(LenSpec::Len(Len::em(1.0 / 1.2))),
-            "math" => return Ok(LenSpec::Len(Len::em(1.0))),
+            "larger" => return Ok(Value::Length(LenSpec::Len(Len::em(1.2)))),
+            "smaller" => return Ok(Value::Length(LenSpec::Len(Len::em(1.0 / 1.2)))),
+            "math" => return Ok(Value::Length(LenSpec::Len(Len::em(1.0)))),
             _ => return fail(),
         };
-        return Ok(LenSpec::Len(Len::px(px)));
+        return Ok(Value::Number(px));
     }
-    parse_length(input, LP_NONNEG)
+    Ok(Value::Length(parse_length(input, LP_NONNEG)?))
 }
 
 fn font_weight(input: &mut Parser<'_>) -> PResult<WeightSpec> {
@@ -1890,14 +2029,11 @@ fn font_style(input: &mut Parser<'_>) -> PResult<FontStyle> {
         "normal" => FontStyle::Normal,
         "italic" => FontStyle::Italic,
         "oblique" => {
-            // Optional angle.
-            let _ = input.try_parse(|i| -> PResult<()> {
-                match i.next()? {
-                    Token::Dimension { .. } => Ok(()),
-                    _ => fail(),
-                }
-            });
-            FontStyle::Oblique
+            match input.try_parse(angle_deg) {
+                Ok(a) if !(-90.0..=90.0).contains(&a) => return fail(),
+                Ok(0.0) => FontStyle::Normal,
+                _ => FontStyle::Oblique,
+            }
         }
         _ => return fail(),
     };
@@ -1957,8 +2093,12 @@ fn text_decoration_line(input: &mut Parser<'_>) -> PResult<TextDecorationLine> {
     if try_kw(input, "none") {
         return Ok(TextDecorationLine::NONE);
     }
+    // Highlighting pseudo-elements only: they draw nothing here.
+    if try_kw(input, "spelling-error") || try_kw(input, "grammar-error") {
+        return Ok(TextDecorationLine::NONE);
+    }
     let mut d = TextDecorationLine::NONE;
-    let mut any = false;
+    let (mut any, mut blink) = (false, false);
     loop {
         let word = input.try_parse(|i| -> PResult<u8> {
             match &*ident_lower(i)? {
@@ -1973,10 +2113,11 @@ fn text_decoration_line(input: &mut Parser<'_>) -> PResult<TextDecorationLine> {
             Ok(0) => &mut d.underline,
             Ok(1) => &mut d.overline,
             Ok(2) => &mut d.line_through,
-            Ok(_) => {
-                any = true;
+            Ok(_) if !blink => {
+                (any, blink) = (true, true);
                 continue;
             }
+            Ok(_) => return fail(),
             Err(_) => break,
         };
         if *flag {
@@ -1988,6 +2129,36 @@ fn text_decoration_line(input: &mut Parser<'_>) -> PResult<TextDecorationLine> {
     if any { Ok(d) } else { fail() }
 }
 
+fn decoration_style_kw(s: &str) -> Option<TextDecorationStyle> {
+    Some(match s {
+        "solid" => TextDecorationStyle::Solid,
+        "double" => TextDecorationStyle::Double,
+        "dotted" => TextDecorationStyle::Dotted,
+        "dashed" => TextDecorationStyle::Dashed,
+        "wavy" => TextDecorationStyle::Wavy,
+        _ => return None,
+    })
+}
+
+/// `auto | from-font | <length-percentage>` (see [`Value::Thickness`]).
+fn decoration_thickness(input: &mut Parser<'_>) -> PResult<Option<LenSpec>> {
+    if try_kw(input, "from-font") {
+        return Ok(None);
+    }
+    lpa(input, LP).map(Some)
+}
+
+/// `white-space-collapse` keywords.
+fn collapse_kw(s: &str) -> Option<WhiteSpace> {
+    Some(match s {
+        "collapse" => WhiteSpace::Normal,
+        "preserve" => WhiteSpace::PreWrap,
+        "preserve-breaks" => WhiteSpace::PreLine,
+        "break-spaces" => WhiteSpace::BreakSpaces,
+        _ => return None,
+    })
+}
+
 fn vertical_align(input: &mut Parser<'_>) -> PResult<VAlignSpec> {
     use lumen_common::style::VerticalAlign as V;
     if let Ok(id) = input.try_parse(ident_lower) {
@@ -1997,7 +2168,7 @@ fn vertical_align(input: &mut Parser<'_>) -> PResult<VAlignSpec> {
             "super" => V::Super,
             "top" => V::Top,
             "text-top" => V::TextTop,
-            "middle" => V::Middle,
+            "middle" | "-webkit-baseline-middle" => V::Middle,
             "bottom" => V::Bottom,
             "text-bottom" => V::TextBottom,
             _ => return fail(),
@@ -2037,9 +2208,16 @@ fn content_part(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Option<Co
     input.parse_nested_block(|i| match name.as_str() {
         "attr" => {
             let a = i.expect_ident()?.to_ascii_lowercase();
-            // Optional type and fallback (`attr(x string, "y")`) are ignored.
+            // The optional type (`attr(x string, "y")`) is ignored.
+            while i.try_parse(|i| i.expect_ident_cloned()).is_ok() {}
+            let mut fallback = Arc::from("");
+            if i.try_parse(|i| i.expect_comma()).is_ok()
+                && let Ok(s) = i.try_parse(|i| i.expect_string_cloned())
+            {
+                fallback = Arc::from(s.as_ref());
+            }
             while i.next().is_ok() {}
-            Ok(Some(ContentPart::Attr(a.into())))
+            Ok(Some(ContentPart::Attr(a.into(), fallback)))
         }
         "counter" => {
             let name: Arc<str> = Arc::from(i.expect_ident()?.as_ref());
@@ -2226,19 +2404,55 @@ fn justify_items(input: &mut Parser<'_>) -> PResult<ItemAlignment> {
 
 /// `[safe|unsafe]? keyword` and `first|last baseline`.
 fn items_value(input: &mut Parser<'_>) -> PResult<ItemAlignment> {
-    let _ = try_kw(input, "safe")
-        || try_kw(input, "unsafe")
-        || try_kw(input, "first")
-        || try_kw(input, "last");
+    if try_kw(input, "first") || try_kw(input, "last") {
+        input.expect_ident_matching("baseline")?;
+        return Ok(ItemAlignment::Baseline);
+    }
+    if try_kw(input, "safe") || try_kw(input, "unsafe") {
+        return match kw(input, items_kw)? {
+            ItemAlignment::Normal | ItemAlignment::Stretch | ItemAlignment::Baseline => fail(),
+            a => Ok(a),
+        };
+    }
     kw(input, items_kw)
 }
 
-fn content_value(input: &mut Parser<'_>) -> PResult<ContentDistribution> {
-    let _ = try_kw(input, "safe")
-        || try_kw(input, "unsafe")
-        || try_kw(input, "first")
-        || try_kw(input, "last");
+/// `align-items` / `align-self`: no `left` / `right`.
+fn block_axis(input: &mut Parser<'_>) -> PResult<()> {
+    let state = input.state();
+    let physical = (0..2).any(|_| {
+        input
+            .try_parse(ident_lower)
+            .is_ok_and(|w| w == "left" || w == "right")
+    });
+    input.reset(&state);
+    if physical { fail() } else { Ok(()) }
+}
+
+fn justify_content(input: &mut Parser<'_>) -> PResult<ContentDistribution> {
+    if try_kw(input, "safe") || try_kw(input, "unsafe") {
+        return kw(input, |s| {
+            matches!(
+                s,
+                "start" | "end" | "left" | "right" | "center" | "flex-start" | "flex-end"
+            )
+            .then(|| content_kw(s))
+            .flatten()
+        });
+    }
     kw(input, content_kw)
+}
+
+fn align_content(input: &mut Parser<'_>) -> PResult<ContentDistribution> {
+    if try_kw(input, "baseline") {
+        return Ok(ContentDistribution::Start);
+    }
+    if try_kw(input, "first") {
+        input.expect_ident_matching("baseline")?;
+        return Ok(ContentDistribution::Start);
+    }
+    block_axis(input)?;
+    justify_content(input)
 }
 
 /// Parse the value of longhand `prop` (the whole input must be consumed by the caller).
@@ -2247,24 +2461,184 @@ pub(crate) fn parse_longhand(
     input: &mut Parser<'_>,
     ctx: &ValueCtx<'_>,
 ) -> PResult<Value> {
+    let start = input.position();
+    let value = parse_model(prop, input, ctx)?;
+    let raw = input.slice_from(start).trim();
+    Ok(match specified_text(prop, raw, ctx) {
+        Some(text) => Value::WithText(Box::new(value), text),
+        None => value,
+    })
+}
+
+/// `outline-style: auto`, which draws as `solid`.
+const OUTLINE_AUTO: &str = "auto";
+
+/// The computed text of a valid `prop` value `raw` where the modelled value
+/// loses part of it, `None` where it does not.
+fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>> {
+    let has = |w: &str| {
+        raw.as_bytes()
+            .windows(w.len())
+            .any(|x| x.eq_ignore_ascii_case(w.as_bytes()))
+    };
+    let one = |w: &[&str]| w.iter().any(|w| raw.trim().eq_ignore_ascii_case(w));
+    let canon = || crate::cssom_value::canon(prop.name(), raw);
+    // Lengths that need the element (`em`, `vw`, …) have no text form here.
+    let fixed = |t: &str| {
+        !t.contains("calc(")
+            && t.split([' ', ',', '(', ')', '/']).all(|w| {
+                let unit = w.trim_start_matches(['+', '-', '.']).trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || c == '.'
+                });
+                unit.len() == w.len() || matches!(unit, "" | "px" | "%" | "deg" | "fr")
+            })
+    };
+    let lossy = match prop {
+        P::Float | P::Clear => has("inline-"),
+        P::PointerEvents => !one(&["auto", "none"]),
+        P::UserSelect => one(&["text", "all"]),
+        P::Appearance => !one(&["auto", "none"]),
+        P::WillChange => !one(&["auto"]),
+        P::TextOverflow => !one(&["clip", "ellipsis"]),
+        P::WordBreak => one(&["auto-phrase"]),
+        P::OutlineStyle => one(&[OUTLINE_AUTO]),
+        P::FlexBasis => one(&["content"]),
+        P::FlexWrap => one(&["balance"]),
+        P::TextTransform => one(&["math-auto"]),
+        P::TextDecorationSkipInk => one(&["all"]),
+        P::TextDecorationLine => has("blink") || has("-error"),
+        P::TextUnderlinePosition => has("left") || has("right"),
+        P::VerticalAlign => has("%") || has("-webkit-"),
+        P::FontStyle => has("oblique "),
+        P::BreakBefore | P::BreakAfter => !one(&["auto", "avoid", "page"]),
+        P::BreakInside => has("avoid-"),
+        // `normal` is also stored as zero.
+        P::RowGap => {
+            let zero = raw.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+            return (zero.parse() == Ok(0.0f32)).then(|| "0px".into());
+        }
+        P::AlignContent | P::JustifyContent => {
+            has("safe") || has("baseline") || one(&["left", "right"])
+        }
+        P::AlignItems | P::AlignSelf | P::JustifyItems | P::JustifySelf => {
+            has("safe")
+                || has("last")
+                || has("self-")
+                || has("legacy ")
+                || one(&["left", "right"])
+        }
+        P::Rotate | P::Scale => !one(&["none"]),
+        P::Fill | P::Stroke => has("url(") || has("context-"),
+        P::StrokeWidth => has("%"),
+        P::Cursor => has("url("),
+        P::MaskImage | P::Filter | P::BackdropFilter => has("url(#") || has("url(\"#"),
+        P::BackgroundRepeat | P::MaskRepeat => has("space") || has("round"),
+        P::BorderImageRepeat => has("space") || has("round") || has("repeat"),
+        P::BackgroundClip => has(","),
+        P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight => {
+            if one(&["stretch", "-webkit-fill-available"]) {
+                return Some("stretch".into());
+            }
+            false
+        }
+        P::GridTemplateColumns | P::GridTemplateRows => {
+            (has("repeat(") || has("subgrid")) && fixed(raw)
+        }
+        P::ClipPath => {
+            // `rect()` and `xywh()` compute to the `inset()` they stand for.
+            if one(&["none"]) || has("rect(") || has("xywh(") {
+                return None;
+            }
+            let t = canon();
+            let positioned = ["left", "right", "top", "bottom", "center"]
+                .iter()
+                .any(|k| t.contains(k));
+            return (fixed(&t) && !positioned || t.starts_with("url(")).then(|| t.into());
+        }
+        P::AspectRatio => {
+            let auto = has("auto");
+            let ratio = raw
+                .split_ascii_whitespace()
+                .filter(|w| !w.eq_ignore_ascii_case("auto"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if ratio.is_empty() || !fixed(&ratio) {
+                return None;
+            }
+            let (w, h) = ratio.split_once('/').unwrap_or((&ratio, "1"));
+            let n = |s: &str| crate::cssom_value::num(s.trim().parse().unwrap_or(0.0));
+            let text = format!("{}{} / {}", if auto { "auto " } else { "" }, n(w), n(h));
+            return Some(text.into());
+        }
+        P::ListStyleType => {
+            if raw.starts_with(['"', '\'']) || has("symbols(") {
+                return Some(canon().into());
+            }
+            let model = list_style_type_kw(&raw.trim().to_ascii_lowercase());
+            let shown = model.map(ListStyleType::as_css);
+            let t = canon();
+            return (shown != Some(t.as_str())).then(|| t.into());
+        }
+        P::FontFamily => {
+            let coarse = has("ui-") || has("-apple-system") || has("blinkmacsystemfont");
+            coarse || one(&["serif"]) || has("math") || has("emoji")
+        }
+        _ => false,
+    };
+    if !lossy {
+        return None;
+    }
+    let text = canon();
+    if !text.contains("url(") {
+        return Some(text.into());
+    }
+    let px = |_: &str| None;
+    Some(crate::other::computed(&text, &px, &px, ctx).into())
+}
+
+/// Whether `text` is one valid `<basic-shape>`.
+pub(crate) fn is_basic_shape(text: &str) -> bool {
+    let mut i = Parser::new(text);
+    basic_shape(&mut i).is_ok() && i.is_exhausted()
+}
+
+/// Longhand values of shorthand `sh` through the declaration-block model
+/// ([`crate::cssom`]), which knows its whole grammar.
+fn expand_block(
+    sh: Shorthand,
+    name: &str,
+    input: &mut Parser<'_>,
+    ctx: &ValueCtx<'_>,
+) -> PResult<Expanded> {
+    let start = input.position();
+    while input.next_including_whitespace().is_ok() {}
+    let text = input.slice_from(start);
+    let Some(values) = crate::cssom::shorthand(name)
+        .and_then(|s| Some(s.longhands.iter().zip(crate::cssom::expand_shorthand(s, text)?)))
+    else {
+        return fail();
+    };
+    let mut out = Vec::with_capacity(sh.longhands().len());
+    for (longhand, value) in values {
+        if let Some(PropName::Long(p)) = lookup(longhand) {
+            let value = value.trim_start_matches(crate::cssom::IMPLICIT);
+            out.extend(parse_value_text(PropName::Long(p), value, ctx)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Value> {
     use Value as V;
     Ok(match prop {
-        P::Display => {
-            let mut words = Vec::new();
-            while let Ok(w) = input.try_parse(ident_lower) {
-                words.push(w);
-            }
-            let d = display_kw(&words).map_or_else(fail, Ok)?;
-            let flow_root = d == Display::Block && words.iter().any(|w| w == "flow-root");
-            V::Display(d, flow_root)
-        }
+        P::Display => display(input)?,
         P::Position => V::Position(kw(input, |s| {
             Some(match s {
                 "static" => Position::Static,
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
-                "sticky" | "-webkit-sticky" => Position::Sticky,
+                "sticky" => Position::Sticky,
                 _ => return None,
             })
         })?),
@@ -2281,7 +2655,7 @@ pub(crate) fn parse_longhand(
                 "none" => Clear::None,
                 "left" | "inline-start" => Clear::Left,
                 "right" | "inline-end" => Clear::Right,
-                "both" | "all" => Clear::Both,
+                "both" => Clear::Both,
                 _ => return None,
             })
         })?),
@@ -2375,12 +2749,7 @@ pub(crate) fn parse_longhand(
         P::OutlineStyle => V::BorderStyle(kw(input, outline_style_kw)?),
         P::OutlineOffset => V::Length(parse_length(input, L)?),
         P::OutlineColor => {
-            // `invert` is drawn as currentColor (Chrome does not invert).
-            if try_kw(input, "invert") {
-                V::Color(ColorSpec::CurrentColor)
-            } else {
-                V::Color(parse_color(input)?)
-            }
+            V::Color(outline_color(input)?)
         }
         P::BorderTopColor
         | P::BorderRightColor
@@ -2426,7 +2795,7 @@ pub(crate) fn parse_longhand(
         }
         P::MaskImage => V::Mask(first_layer(input, |i| layers::mask_image(i, ctx))?),
         P::FontFamily => V::FontFamily(font_family(input)?),
-        P::FontSize => V::Length(font_size(input)?),
+        P::FontSize => font_size(input)?,
         P::FontWeight => V::FontWeight(font_weight(input)?),
         P::FontStyle => V::FontStyle(font_style(input)?),
         P::LineHeight => V::LineHeight(line_height(input)?),
@@ -2434,33 +2803,58 @@ pub(crate) fn parse_longhand(
             if try_kw(input, "normal") {
                 V::Length(LenSpec::ZERO)
             } else {
-                V::Length(parse_length(
-                    input,
-                    LenOpts {
-                        percent: false,
-                        negative: true,
-                    },
-                )?)
+                V::Length(parse_length(input, LP)?)
             }
         }
+        // `<th>` in the UA sheet.
+        P::TextAlign if try_kw(input, "-internal-center") => V::Flag(true),
         P::TextAlign => V::TextAlign(kw(input, |s| {
             Some(match s {
-                "start" | "match-parent" => TextAlign::Start,
+                "start" => TextAlign::Start,
                 "end" => TextAlign::End,
                 "left" => TextAlign::Left,
                 "right" => TextAlign::Right,
                 "center" => TextAlign::Center,
-                "-webkit-left" | "-moz-left" => TextAlign::WebkitLeft,
-                "-webkit-right" | "-moz-right" => TextAlign::WebkitRight,
-                "-webkit-center" | "-moz-center" => TextAlign::WebkitCenter,
-                "justify" | "justify-all" => TextAlign::Justify,
+                "-webkit-left" => TextAlign::WebkitLeft,
+                "-webkit-right" => TextAlign::WebkitRight,
+                "-webkit-center" => TextAlign::WebkitCenter,
+                "justify" => TextAlign::Justify,
                 _ => return None,
             })
         })?),
         P::TextDecorationLine => V::TextDecoration(text_decoration_line(input)?),
+        P::TextDecorationStyle => V::DecorationStyle(kw(input, decoration_style_kw)?),
+        P::TextDecorationThickness => V::Thickness(decoration_thickness(input)?),
+        P::TextDecorationSkipInk => V::Flag(kw(input, |s| match s {
+            "none" => Some(true),
+            "auto" | "all" => Some(false),
+            _ => None,
+        })?),
+        P::TextUnderlineOffset => V::Length(lpa(input, LP)?),
+        P::TextUnderlinePosition => {
+            // `auto | [from-font | under] || [left | right]`.
+            let (mut pos, mut side) = (None, false);
+            if try_kw(input, "auto") {
+                pos = Some(UnderlinePosition::Auto);
+            }
+            while !input.is_exhausted() {
+                match ident_lower(input)?.as_str() {
+                    "from-font" if pos.is_none() => pos = Some(UnderlinePosition::FromFont),
+                    "under" if pos.is_none() => pos = Some(UnderlinePosition::Under),
+                    "left" | "right" if !side && pos != Some(UnderlinePosition::Auto) => {
+                        side = true;
+                    }
+                    _ => return fail(),
+                }
+            }
+            if pos.is_none() && !side {
+                return fail();
+            }
+            V::UnderlinePosition(pos.unwrap_or_default())
+        }
         P::TextTransform => V::TextTransform(kw(input, |s| {
             Some(match s {
-                "none" | "full-width" | "full-size-kana" => TextTransform::None,
+                "none" | "math-auto" => TextTransform::None,
                 "uppercase" => TextTransform::Uppercase,
                 "lowercase" => TextTransform::Lowercase,
                 "capitalize" => TextTransform::Capitalize,
@@ -2468,21 +2862,55 @@ pub(crate) fn parse_longhand(
             })
         })?),
         P::TextIndent => {
-            let l = parse_length(input, LP)?;
-            while try_kw(input, "hanging") || try_kw(input, "each-line") {}
-            V::Length(l)
+            let mut l = None;
+            let (mut hanging, mut each_line) = (false, false);
+            while !input.is_exhausted() {
+                if !hanging && try_kw(input, "hanging") {
+                    hanging = true;
+                } else if !each_line && try_kw(input, "each-line") {
+                    each_line = true;
+                } else if l.is_none() {
+                    l = Some(parse_length(input, LP)?);
+                } else {
+                    return fail();
+                }
+            }
+            V::Length(l.map_or_else(fail, Ok)?)
         }
-        P::WhiteSpace => V::WhiteSpace(kw(input, |s| {
-            Some(match s {
-                "normal" => WhiteSpace::Normal,
-                "pre" => WhiteSpace::Pre,
-                "pre-wrap" => WhiteSpace::PreWrap,
-                "pre-line" => WhiteSpace::PreLine,
-                "nowrap" => WhiteSpace::Nowrap,
-                "break-spaces" => WhiteSpace::BreakSpaces,
-                _ => return None,
-            })
-        })?),
+        P::WhiteSpace => {
+            if let Ok(w) = input.try_parse(|i| {
+                kw(i, |s| {
+                    Some(match s {
+                        "normal" => WhiteSpace::Normal,
+                        "pre" => WhiteSpace::Pre,
+                        "pre-wrap" => WhiteSpace::PreWrap,
+                        "pre-line" => WhiteSpace::PreLine,
+                        _ => return None,
+                    })
+                })
+            }) {
+                V::WhiteSpace(w)
+            } else {
+                // `white-space-collapse || text-wrap-mode`.
+                let (mut collapse, mut wrap) = (None, None);
+                while !input.is_exhausted() {
+                    let w = ident_lower(input)?;
+                    match w.as_str() {
+                        "wrap" | "nowrap" if wrap.is_none() => wrap = Some(w == "wrap"),
+                        _ if collapse.is_none() => {
+                            collapse = Some(collapse_kw(&w).map_or_else(fail, Ok)?);
+                        }
+                        _ => return fail(),
+                    }
+                }
+                if collapse.is_none() && wrap.is_none() {
+                    return fail();
+                }
+                let ws = collapse.unwrap_or(WhiteSpace::Normal);
+                V::WhiteSpace(ws.with_wrap(wrap.unwrap_or(true)))
+            }
+        }
+        P::WhiteSpaceCollapse => V::Collapse(kw(input, collapse_kw)?),
         P::VerticalAlign => V::VerticalAlign(vertical_align(input)?),
         P::WordBreak => V::WordBreak(kw(input, |s| {
             Some(match s {
@@ -2629,7 +3057,7 @@ pub(crate) fn parse_longhand(
         P::UserSelect => match kw(input, |s| {
             Some(match s {
                 "none" => Some(UserSelect::None),
-                "text" | "all" | "contain" => Some(UserSelect::Auto),
+                "text" | "all" => Some(UserSelect::Auto),
                 "auto" => None,
                 _ => return None,
             })
@@ -2649,7 +3077,7 @@ pub(crate) fn parse_longhand(
         P::FlexWrap => V::FlexWrap(kw(input, |s| {
             Some(match s {
                 "nowrap" => FlexWrap::NoWrap,
-                "wrap" => FlexWrap::Wrap,
+                "wrap" | "balance" => FlexWrap::Wrap,
                 "wrap-reverse" => FlexWrap::WrapReverse,
                 _ => return None,
             })
@@ -2663,9 +3091,17 @@ pub(crate) fn parse_longhand(
         }
         P::FlexBasis => V::Length(flex_basis(input)?),
         P::Order => V::Integer(parse_integer(input)?),
-        P::JustifyContent | P::AlignContent => V::Content(content_value(input)?),
-        P::AlignItems => V::Items(items_value(input)?),
-        P::AlignSelf | P::JustifySelf => V::AlignSelf(align_self(input)?),
+        P::JustifyContent => V::Content(justify_content(input)?),
+        P::AlignContent => V::Content(align_content(input)?),
+        P::AlignItems => {
+            block_axis(input)?;
+            V::Items(items_value(input)?)
+        }
+        P::AlignSelf => {
+            block_axis(input)?;
+            V::AlignSelf(align_self(input)?)
+        }
+        P::JustifySelf => V::AlignSelf(align_self(input)?),
         P::JustifyItems => V::Items(justify_items(input)?),
         P::RowGap | P::ColumnGap => {
             if try_kw(input, "normal") {
@@ -2705,19 +3141,17 @@ pub(crate) fn parse_longhand(
         P::ColumnRuleColor => V::Color(parse_color(input)?),
         P::BreakInside => V::Flag(kw(input, |s| match s {
             "auto" => Some(false),
-            "avoid" | "avoid-page" | "avoid-column" | "avoid-region" => Some(true),
+            "avoid" | "avoid-page" | "avoid-column" => Some(true),
             _ => None,
         })?),
-        // `always` is the legacy `page-break-*` keyword (also valid in
-        // `break-*`); column and region breaks do not break pages.
+        // Column breaks do not break pages (`page-break-*: always` arrives
+        // as `page`).
         P::BreakBefore | P::BreakAfter => V::Break(kw(input, |s| {
             use lumen_common::style::BreakBetween;
             match s {
-                "auto" | "column" | "avoid-column" | "region" | "avoid-region" => {
-                    Some(BreakBetween::Auto)
-                }
+                "auto" | "column" | "avoid-column" => Some(BreakBetween::Auto),
                 "avoid" | "avoid-page" => Some(BreakBetween::Avoid),
-                "page" | "always" | "left" | "right" | "recto" | "verso" => {
+                "page" | "left" | "right" | "recto" | "verso" => {
                     Some(BreakBetween::Page)
                 }
                 _ => None,
@@ -2729,7 +3163,15 @@ pub(crate) fn parse_longhand(
             _ => None,
         })?),
         P::GridTemplateColumns | P::GridTemplateRows => {
-            if try_kw(input, "subgrid") || try_kw(input, "masonry") {
+            if try_kw(input, "subgrid") {
+                // `<line-name-list>`: names only (`[a]`, `repeat(2, [a])`).
+                while !input.is_exhausted() {
+                    match input.next()?.clone() {
+                        Token::SquareBracketBlock => {}
+                        Token::Function(f) if f.eq_ignore_ascii_case("repeat") => {}
+                        _ => return fail(),
+                    }
+                }
                 V::Tracks(Arc::default())
             } else {
                 V::Tracks(Arc::new(track_list(input)?))
@@ -2785,10 +3227,14 @@ pub(crate) fn parse_longhand(
         P::ColorScheme => V::ColorScheme(color_scheme(input)?),
         // `none` or any widget keyword (`auto`, `menulist`, `textfield`, …).
         P::Appearance => V::Appearance(kw(input, |s| {
-            Some(if s == "none" {
-                Appearance::None
-            } else {
-                Appearance::Auto
+            Some(match s {
+                "none" => Appearance::None,
+                "auto" | "button" | "checkbox" | "inner-spin-button" | "listbox" | "menulist"
+                | "menulist-button" | "meter" | "progress-bar" | "push-button" | "radio"
+                | "searchfield" | "searchfield-cancel-button" | "slider-horizontal"
+                | "slider-vertical" | "square-button" | "textarea" | "textfield"
+                | "base-select" => Appearance::Auto,
+                _ => return None,
             })
         })?),
         P::ObjectFit => V::ObjectFit(kw(input, |s| {
@@ -2806,10 +3252,7 @@ pub(crate) fn parse_longhand(
             V::ObjectPos(x, y)
         }
         P::TextOverflow => {
-            // One or two values (start/end edge); the end edge is used.
-            let first = text_overflow_kw(input)?;
-            let second = input.try_parse(text_overflow_kw).ok();
-            V::TextOverflow(second.unwrap_or(first))
+            V::TextOverflow(text_overflow_kw(input)?)
         }
         P::Fill | P::Stroke => V::Paint(svg_paint(input)?),
         P::StrokeWidth => match input.try_parse(|i| i.expect_number()) {
@@ -3216,6 +3659,14 @@ fn outline_style_kw(s: &str) -> Option<BorderStyle> {
     }
 }
 
+/// A color, or Chrome's own focus ring color.
+fn outline_color(input: &mut Parser<'_>) -> PResult<ColorSpec> {
+    if try_kw(input, "-webkit-focus-ring-color") {
+        return Ok(ColorSpec::Rgba(Color::rgb(16, 16, 16)));
+    }
+    parse_color(input)
+}
+
 /// `outline`: `<color> || <style> || <width>` (any may be omitted).
 fn outline_shorthand(input: &mut Parser<'_>) -> PResult<Vec<(Prop, Value)>> {
     let mut width = None;
@@ -3229,19 +3680,19 @@ fn outline_shorthand(input: &mut Parser<'_>) -> PResult<Vec<(Prop, Value)>> {
             continue;
         }
         if style.is_none()
-            && let Ok(s) = input.try_parse(|i| kw(i, outline_style_kw))
+            && let Ok(s) = input.try_parse(|i| {
+                if try_kw(i, OUTLINE_AUTO) {
+                    let solid = Box::new(Value::BorderStyle(BorderStyle::Solid));
+                    return Ok(Value::WithText(solid, OUTLINE_AUTO.into()));
+                }
+                kw(i, outline_style_kw).map(Value::BorderStyle)
+            })
         {
             style = Some(s);
             continue;
         }
         if color.is_none()
-            && let Ok(c) = input.try_parse(|i| {
-                if try_kw(i, "invert") {
-                    Ok(ColorSpec::CurrentColor)
-                } else {
-                    parse_color(i)
-                }
-            })
+            && let Ok(c) = input.try_parse(outline_color)
         {
             color = Some(c);
             continue;
@@ -3258,7 +3709,7 @@ fn outline_shorthand(input: &mut Parser<'_>) -> PResult<Vec<(Prop, Value)>> {
         ),
         (
             P::OutlineStyle,
-            Value::BorderStyle(style.unwrap_or(BorderStyle::None)),
+            style.unwrap_or(Value::BorderStyle(BorderStyle::None)),
         ),
         (
             P::OutlineColor,
@@ -3418,24 +3869,26 @@ fn mask(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Expanded> {
 }
 
 fn font(input: &mut Parser<'_>) -> PResult<Expanded> {
-    let system = input.try_parse(|i| -> PResult<()> {
-        match &*ident_lower(i)? {
-            "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar" => {
-                i.expect_exhausted()?
-            }
+    // Chrome on Windows: the menu font for the three fonts Windows defines,
+    // its default font for the others.
+    let system = input.try_parse(|i| -> PResult<(&str, f32)> {
+        let font = match &*ident_lower(i)? {
+            "menu" | "small-caption" | "status-bar" => ("Segoe UI", 12.0),
+            "caption" | "icon" | "message-box" => ("Arial", 16.0),
             _ => return fail(),
-        }
-        Ok(())
+        };
+        i.expect_exhausted()?;
+        Ok(font)
     });
-    if system.is_ok() {
+    if let Ok((family, size)) = system {
         return Ok(vec![
             (P::FontStyle, Value::FontStyle(FontStyle::Normal)),
             (P::FontWeight, Value::FontWeight(WeightSpec::Abs(400))),
-            (P::FontSize, Value::Length(LenSpec::Len(Len::px(13.0)))),
+            (P::FontSize, Value::Length(LenSpec::Len(Len::px(size)))),
             (P::LineHeight, Value::LineHeight(LineHeightSpec::Normal)),
             (
                 P::FontFamily,
-                Value::FontFamily(Arc::from([FontFamily::SystemUi])),
+                Value::FontFamily(Arc::from([FontFamily::Named(family.into())])),
             ),
         ]);
     }
@@ -3450,7 +3903,8 @@ fn font_regular(input: &mut Parser<'_>) -> PResult<Expanded> {
             continue;
         }
         if style.is_none()
-            && let Ok(s) = input.try_parse(font_style)
+            && let Ok(s) =
+                input.try_parse(|i| parse_longhand(P::FontStyle, i, &ValueCtx { base: None }))
         {
             style = Some(s);
             continue;
@@ -3487,19 +3941,20 @@ fn font_regular(input: &mut Parser<'_>) -> PResult<Expanded> {
     } else {
         LineHeightSpec::Normal
     };
-    let family = font_family(input)?;
+    let ctx = ValueCtx { base: None };
+    let family = parse_longhand(P::FontFamily, input, &ctx)?;
     Ok(vec![
         (
             P::FontStyle,
-            Value::FontStyle(style.unwrap_or(FontStyle::Normal)),
+            style.unwrap_or(Value::FontStyle(FontStyle::Normal)),
         ),
         (
             P::FontWeight,
             Value::FontWeight(weight.unwrap_or(WeightSpec::Abs(400))),
         ),
-        (P::FontSize, Value::Length(size)),
+        (P::FontSize, size),
         (P::LineHeight, Value::LineHeight(lh)),
-        (P::FontFamily, Value::FontFamily(family)),
+        (P::FontFamily, family),
     ])
 }
 
@@ -3654,7 +4109,21 @@ pub(crate) fn parse_shorthand(
             sh.longhands(),
             two(input, |i| parse_length(i, LP_NONNEG))?.map(Value::Length),
         ),
-        S::Background => background(input, ctx)?,
+        S::Background => {
+            let start = input.position();
+            let mut out = background(input, ctx)?;
+            let text = input.slice_from(start);
+            // The box keywords (`background: … content-box`, `text`).
+            if (text.contains("-box") || text.contains("text"))
+                && let Some(values) = crate::cssom::shorthand("background")
+                    .and_then(|s| crate::cssom::expand_shorthand(s, text))
+                && let Some(clip) = out.iter_mut().find(|(p, _)| *p == P::BackgroundClip)
+            {
+                let value = values[7].replace(crate::cssom::IMPLICIT, "");
+                clip.1 = parse_longhand(P::BackgroundClip, &mut Parser::new(&value), ctx)?;
+            }
+            out
+        }
         S::Mask => mask(input, ctx)?,
         S::TextWrap => {
             // `text-wrap-mode || text-wrap-style`.
@@ -3773,7 +4242,13 @@ pub(crate) fn parse_shorthand(
         S::Columns => {
             let mut count = None;
             let mut width = None;
+            let mut autos = 0;
             for _ in 0..2 {
+                // `auto` leaves its longhand to the other component.
+                if let Ok(()) = input.try_parse(|i| i.expect_ident_matching("auto")) {
+                    autos += 1;
+                    continue;
+                }
                 if count.is_none()
                     && let Ok(v) = input.try_parse(|i| parse_longhand(P::ColumnCount, i, ctx))
                 {
@@ -3788,7 +4263,7 @@ pub(crate) fn parse_shorthand(
                 }
                 break;
             }
-            if count.is_none() && width.is_none() {
+            if count.is_none() && width.is_none() && autos == 0 {
                 return fail();
             }
             vec![
@@ -3807,29 +4282,20 @@ pub(crate) fn parse_shorthand(
                 (P::ColumnRuleColor, c),
             ]
         }
-        S::PlaceItems => {
-            let a = items_value(input)?;
-            let j = input.try_parse(justify_items).unwrap_or(a);
-            vec![
-                (P::AlignItems, Value::Items(a)),
-                (P::JustifyItems, Value::Items(j)),
-            ]
-        }
-        S::PlaceContent => {
-            let a = content_value(input)?;
-            let j = input.try_parse(content_value).unwrap_or(a);
-            vec![
-                (P::AlignContent, Value::Content(a)),
-                (P::JustifyContent, Value::Content(j)),
-            ]
-        }
-        S::PlaceSelf => {
-            let a = align_self(input)?;
-            let j = input.try_parse(align_self).unwrap_or(a);
-            vec![
-                (P::AlignSelf, Value::AlignSelf(a)),
-                (P::JustifySelf, Value::AlignSelf(j)),
-            ]
+        S::PlaceItems | S::PlaceContent | S::PlaceSelf => {
+            let [align, justify] = *sh.longhands() else {
+                return fail();
+            };
+            let a = parse_longhand(align, input, ctx)?;
+            let j = match input.try_parse(|i| parse_longhand(justify, i, ctx)) {
+                Ok(j) => j,
+                // A baseline position justifies like `start`.
+                Err(_) if sh == S::PlaceContent && a.is_baseline() => {
+                    Value::Content(ContentDistribution::Start)
+                }
+                Err(_) => a.clone(),
+            };
+            vec![(align, a), (justify, j)]
         }
         S::ListStyle => {
             let mut ty = None;
@@ -3857,6 +4323,9 @@ pub(crate) fn parse_shorthand(
                 }
                 break;
             }
+            if nones > 2 {
+                return fail();
+            }
             if nones > 0 && ty.is_none() {
                 ty = Some(Value::ListStyleType(ListStyleType::None));
             }
@@ -3883,56 +4352,42 @@ pub(crate) fn parse_shorthand(
             two(input, overscroll_kw)?.map(Value::OverscrollBehavior),
         ),
         S::TextDecoration => {
-            let mut line = None;
-            let mut color = None;
-            let mut any = false;
-            for _ in 0..4 {
-                if line.is_none()
-                    && let Ok(l) = input.try_parse(text_decoration_line)
-                {
-                    line = Some(l);
-                    any = true;
-                    continue;
-                }
-                if color.is_none()
-                    && let Ok(c) = input.try_parse(parse_color)
-                {
-                    color = Some(c);
-                    any = true;
-                    continue;
-                }
-                // text-decoration-style / -thickness (not represented).
-                if input
-                    .try_parse(|i| -> PResult<()> {
-                        if let Ok(id) = i.try_parse(ident_lower) {
-                            return match id.as_str() {
-                                "solid" | "double" | "dotted" | "dashed" | "wavy" | "auto"
-                                | "from-font" => Ok(()),
-                                _ => fail(),
-                            };
-                        }
-                        parse_length(i, LP).map(|_| ())
-                    })
-                    .is_ok()
-                {
-                    any = true;
-                    continue;
-                }
-                break;
-            }
-            if !any {
-                return fail();
-            }
-            vec![
+            let mut out = vec![
                 (
                     P::TextDecorationLine,
-                    Value::TextDecoration(line.unwrap_or(TextDecorationLine::NONE)),
+                    Value::TextDecoration(TextDecorationLine::NONE),
                 ),
                 (
-                    P::TextDecorationColor,
-                    Value::Color(color.unwrap_or(ColorSpec::CurrentColor)),
+                    P::TextDecorationThickness,
+                    Value::Thickness(Some(LenSpec::Auto)),
                 ),
-            ]
+                (
+                    P::TextDecorationStyle,
+                    Value::DecorationStyle(TextDecorationStyle::Solid),
+                ),
+                (P::TextDecorationColor, Value::Color(ColorSpec::CurrentColor)),
+            ];
+            let mut seen = [false; 4];
+            while !input.is_exhausted() {
+                let found = (0..4).find(|&k| {
+                    !seen[k]
+                        && match input.try_parse(|i| parse_longhand(out[k].0, i, ctx)) {
+                            Ok(v) => {
+                                out[k].1 = v;
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                });
+                match found {
+                    Some(k) => seen[k] = true,
+                    None => return fail(),
+                }
+            }
+            if seen == [false; 4] {
+                return fail();
+            }
+            out
         }
         S::GridArea | S::GridColumn | S::GridRow => {
             let l = grid_lines_shorthand(input, sh.longhands().len())?;
@@ -3942,6 +4397,7 @@ pub(crate) fn parse_shorthand(
                 .zip(l.into_iter().map(Value::GridLine))
                 .collect()
         }
+        S::Grid => expand_block(sh, "grid", input, ctx)?,
         S::GridTemplate => {
             let none = |rows, cols, areas| {
                 vec![
@@ -3950,15 +4406,23 @@ pub(crate) fn parse_shorthand(
                     (P::GridTemplateAreas, Value::Areas(areas)),
                 ]
             };
-            if try_kw(input, "none") {
+            let lone_none = |i: &mut Parser<'_>| -> PResult<()> {
+                i.expect_ident_matching("none")?;
+                Ok(i.expect_exhausted()?)
+            };
+            if input.try_parse(lone_none).is_ok() {
                 none(Arc::default(), Arc::default(), None)
             } else if let Ok((rows, areas, cols)) = input.try_parse(template_with_areas) {
                 none(Arc::new(rows), Arc::new(cols), Some(areas))
             } else {
-                let rows = track_list(input)?;
+                let rows = parse_longhand(P::GridTemplateRows, input, ctx)?;
                 input.expect_delim('/')?;
-                let cols = track_list(input)?;
-                none(Arc::new(rows), Arc::new(cols), None)
+                let cols = parse_longhand(P::GridTemplateColumns, input, ctx)?;
+                vec![
+                    (P::GridTemplateRows, rows),
+                    (P::GridTemplateColumns, cols),
+                    (P::GridTemplateAreas, Value::Areas(None)),
+                ]
             }
         }
         S::Container => container(input)?,
@@ -4312,11 +4776,17 @@ mod tests {
         assert_eq!(one("padding-left", "-1px"), None);
         assert_eq!(
             one("aspect-ratio", "16 / 8"),
-            Some(Value::AspectRatio(Some(2.0)))
+            Some(Value::WithText(
+                Box::new(Value::AspectRatio(Some(2.0))),
+                "16 / 8".into()
+            ))
         );
         assert_eq!(
             one("list-style-type", "lower-greek"),
-            Some(Value::ListStyleType(ListStyleType::Decimal))
+            Some(Value::WithText(
+                Box::new(Value::ListStyleType(ListStyleType::Decimal)),
+                "lower-greek".into()
+            ))
         );
     }
 

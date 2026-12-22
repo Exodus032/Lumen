@@ -48,6 +48,26 @@
 #include "libregexp.h"
 #include "dtoa.h"
 
+/* Lumen patch: small helpers of the interpreter loop, which GCC otherwise
+   leaves out of line because JS_CallInternal() is so large */
+#if defined(__GNUC__) || defined(__clang__)
+#define force_inline inline __attribute__((always_inline))
+#else
+#define force_inline inline
+#endif
+
+/* Lumen patch: JS_CallInternal() takes seven arguments, three of them 16-byte
+   JSValues. The Windows x64 convention passes such structs by pointer to a
+   copy and only four arguments in registers, the System V one splits them over
+   registers. The function is private to this file and its address is not
+   taken, so its convention is nobody else's business. (build.rs disables the
+   red zone, which Windows does not have.) */
+#if defined(_WIN64) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define JS_CALL_ABI __attribute__((sysv_abi))
+#else
+#define JS_CALL_ABI
+#endif
+
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
 #define DIRECT_DISPATCH  0
 #else
@@ -81,9 +101,10 @@
 #define __extension__
 #endif
 
-#ifndef NDEBUG
-#define ENABLE_DUMPS
-#endif
+/* Lumen patch: upstream enables the debug dumps in every build with
+   assertions. They test a flag before each bytecode instruction and add a
+   list link (16 bytes) to each string, so they need an explicit
+   -DENABLE_DUMPS; the assertions stay on. */
 
 //#define FORCE_GC_AT_MALLOC  /* test the GC by forcing it before each object allocation */
 
@@ -365,6 +386,9 @@ struct JSRuntime {
     JSClass *class_array;
 
     struct list_head context_list; /* list of JSContext.link */
+    /* Lumen patch: files whose errors are muted (JS_MuteScript()) */
+    JSAtom *muted_files;
+    int muted_count;
     /* list of JSGCObjectHeader.link. List of allocated GC objects (used
        by the garbage collector) */
     struct list_head gc_obj_list;
@@ -436,6 +460,8 @@ struct JSRuntime {
     int shape_hash_size;
     int shape_hash_count; /* number of hashed shapes */
     JSShape **shape_hash;
+    /* Lumen patch: see js_shape_transition_add(); NULL until needed */
+    struct JSShapeTransition *shape_transitions;
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
@@ -595,6 +621,9 @@ struct JSContext {
     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
     JSShape *regexp_shape;  /* shape for regexp objects */
     JSShape *regexp_result_shape;  /* shape for regexp result objects */
+    /* Lumen patch: shapes of new functions without and with 'prototype' */
+    JSShape *function_shape;
+    JSShape *constructor_shape;
 
     JSValue *class_proto;
     JSValue function_proto;
@@ -635,6 +664,9 @@ struct JSContext {
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
     void *user_opaque;
+    /* Lumen patch: JS_SetEvalHook() */
+    JSValue (*eval_hook)(JSContext *ctx, JSValueConst val);
+    bool eval_hook_strings;
 };
 
 typedef union JSFloat64Union {
@@ -967,6 +999,7 @@ typedef struct JSArrayBuffer {
     uint8_t detached;
     uint8_t immutable;
     uint8_t shared; /* if shared, the array buffer cannot be detached */
+    uint8_t pinned; /* Lumen patch: JS_PinArrayBuffer() */
     uint8_t *data; /* NULL if detached */
     struct list_head array_list;
     void *opaque;
@@ -1165,6 +1198,7 @@ struct JSObject {
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+    uint8_t is_muted : 1; /* Lumen patch: an error of a muted script */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -1304,7 +1338,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
 static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
                                       JSValueConst this_obj,
                                       int argc, JSValueConst *argv, int flags);
-static JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
+static JS_CALL_ABI JSValue JS_CallInternal(JSContext *ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValueConst *argv, int flags);
 static JSValue JS_CallConstructorInternal(JSContext *ctx,
@@ -1895,7 +1929,13 @@ static void js_arena_free(JSRuntime *rt, void *ptr)
             list_add(&ar->free_link,
                      &rt->arena_state.free_arena_list[block_size_idx]);
         ar->n_used_blocks--;
-        if (unlikely(ar->n_used_blocks == 0)) {
+        /* Lumen patch: keep the arena while it is the only one of its size
+           class with free blocks. Code that allocates and frees one block
+           at a time (`{}` in a loop) otherwise maps, threads and unmaps a
+           whole arena per object. */
+        if (unlikely(ar->n_used_blocks == 0) &&
+            (ar->free_link.next != &rt->arena_state.free_arena_list[block_size_idx] ||
+             ar->free_link.prev != &rt->arena_state.free_arena_list[block_size_idx])) {
             list_del(&ar->link);
             list_del(&ar->free_link);
             rt->mf.js_free(rt->malloc_state.opaque, ar);
@@ -2785,6 +2825,9 @@ void JS_FreeRuntime(JSRuntime *rt)
         }
     }
     js_free_rt(rt, rt->class_array);
+    for(i = 0; i < rt->muted_count; i++)
+        JS_FreeAtomRT(rt, rt->muted_files[i]);
+    js_free_rt(rt, rt->muted_files);
 
 #ifdef ENABLE_DUMPS // JS_DUMP_ATOM_LEAKS
     /* only the atoms defined in JS_InitAtoms() should be left */
@@ -3008,12 +3051,25 @@ void JS_SetContextOpaque(JSContext *ctx, void *opaque)
 
 /* set the new value and free the old value after (freeing the value
    can reallocate the object data) */
-static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
+static void js_free_value_rt(JSRuntime *rt, JSValue v);
+
+/* Lumen patch: JS_FreeValueRT() for the interpreter loop; the reference count
+   is almost never the last one, so only that case is a call */
+static force_inline void js_free_value_inline(JSRuntime *rt, JSValue v)
+{
+    if (JS_VALUE_HAS_REF_COUNT(v)) {
+        void *p = JS_VALUE_GET_PTR(v);
+        if (unlikely(--JS_REF_COUNT(p) <= 0))
+            js_free_value_rt(rt, v);
+    }
+}
+
+static force_inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
 {
     JSValue old_val;
     old_val = *pval;
     *pval = new_val;
-    JS_FreeValue(ctx, old_val);
+    js_free_value_inline(ctx->rt, old_val);
 }
 
 void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)
@@ -3115,6 +3171,12 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     if (ctx->regexp_result_shape)
         mark_func(rt, &ctx->regexp_result_shape->header);
+
+    if (ctx->function_shape)
+        mark_func(rt, &ctx->function_shape->header);
+
+    if (ctx->constructor_shape)
+        mark_func(rt, &ctx->constructor_shape->header);
 }
 
 void JS_FreeContext(JSContext *ctx)
@@ -3189,6 +3251,8 @@ void JS_FreeContext(JSContext *ctx)
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_shape);
     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+    js_free_shape_null(ctx->rt, ctx->function_shape);
+    js_free_shape_null(ctx->rt, ctx->constructor_shape);
 
     list_del(&ctx->link);
     remove_gc_object(&ctx->header);
@@ -6322,6 +6386,71 @@ static JSShape *find_hashed_shape_prop(JSRuntime *rt, JSShape *sh,
     return NULL;
 }
 
+/* Lumen patch: cache of shape transitions, "adding property (atom, flags) to
+   'from' gives 'to'". Objects built the same way otherwise pay for every
+   property a comparison of all the earlier ones (find_hashed_shape_prop()),
+   and their intermediate shapes, which no finished object uses, were created
+   and destroyed again for every object. The entries own both shapes: an owned
+   shape is never modified in place (js_shape_prepare_update() and
+   add_property() clone shapes that others use), so 'from' and 'to' keep their
+   meaning. The table is dropped at the start of every garbage collection, so
+   it neither keeps prototypes (and their realms) alive nor hides references
+   from the cycle collector. */
+typedef struct JSShapeTransition {
+    JSShape *from; /* NULL if the entry is empty */
+    JSShape *to;
+    JSAtom atom; /* owned by 'to' */
+    int flags;
+} JSShapeTransition;
+
+#define JS_SHAPE_TRANSITION_BITS 8
+
+static inline JSShapeTransition *js_shape_transition(JSRuntime *rt, JSShape *from,
+                                                     JSAtom atom)
+{
+    uint32_t h = ((uint32_t)((uintptr_t)from >> 3) ^ atom) * 0x9E3779B1u;
+    return &rt->shape_transitions[h >> (32 - JS_SHAPE_TRANSITION_BITS)];
+}
+
+static no_inline void js_shape_transition_add(JSRuntime *rt, JSShape *from,
+                                              JSShape *to, JSAtom atom, int flags)
+{
+    JSShapeTransition *t, old;
+
+    if (!rt->shape_transitions) {
+        rt->shape_transitions = js_mallocz_rt(rt, sizeof(*t) << JS_SHAPE_TRANSITION_BITS);
+        if (!rt->shape_transitions)
+            return; /* only a cache */
+    }
+    t = js_shape_transition(rt, from, atom);
+    old = *t;
+    t->from = js_dup_shape(from);
+    t->to = js_dup_shape(to);
+    t->atom = atom;
+    t->flags = flags;
+    if (old.from) {
+        js_free_shape(rt, old.from);
+        js_free_shape(rt, old.to);
+    }
+}
+
+static void js_shape_transitions_free(JSRuntime *rt)
+{
+    JSShapeTransition *t = rt->shape_transitions;
+    int i;
+
+    if (!t)
+        return;
+    rt->shape_transitions = NULL;
+    for(i = 0; i < 1 << JS_SHAPE_TRANSITION_BITS; i++) {
+        if (t[i].from) {
+            js_free_shape(rt, t[i].from);
+            js_free_shape(rt, t[i].to);
+        }
+    }
+    js_free_rt(rt, t);
+}
+
 static __maybe_unused void JS_DumpShape(JSRuntime *rt, int i, JSShape *sh)
 {
     char atom_buf[ATOM_GET_STR_BUF_SIZE];
@@ -6388,6 +6517,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_uncatchable_error = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
+    p->is_muted = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -7728,6 +7858,8 @@ static void gc_free_cycles(JSRuntime *rt)
 
 void JS_RunGC(JSRuntime *rt)
 {
+    js_shape_transitions_free(rt);
+
     /* decrement the reference of the children of each object. mark =
        1 after this pass. */
     gc_decref(rt);
@@ -8494,6 +8626,74 @@ static bool lumen_frame_hidden(JSContext *ctx, JSStackFrame *sf)
     return !c || caller != 0;
 }
 
+/* Lumen patch: HTML's "muted errors". Errors made while code of `file` runs
+   are marked, before the page can see them. */
+bool JS_MuteScript(JSContext *ctx, const char *file)
+{
+    JSRuntime *rt = ctx->rt;
+    JSAtom *files, atom = JS_NewAtom(ctx, file);
+    int i;
+    if (atom == JS_ATOM_NULL)
+        return false;
+    for (i = 0; i < rt->muted_count; i++) {
+        if (rt->muted_files[i] == atom) {
+            JS_FreeAtom(ctx, atom);
+            return true;
+        }
+    }
+    files = js_realloc(ctx, rt->muted_files, (rt->muted_count + 1) * sizeof(*files));
+    if (!files) {
+        JS_FreeAtom(ctx, atom);
+        return false;
+    }
+    files[rt->muted_count++] = atom;
+    rt->muted_files = files;
+    return true;
+}
+
+bool JS_IsMutedError(JSValueConst v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->is_muted;
+}
+
+/* The stack of a muted error, read without running code of the page. */
+JSValue JS_GetMutedErrorStack(JSContext *ctx, JSValueConst v)
+{
+    if (!JS_IsMutedError(v) || JS_VALUE_GET_OBJ(v)->class_id != JS_CLASS_ERROR)
+        return JS_UNDEFINED;
+    return js_dup(JS_VALUE_GET_OBJ(v)->u.object_data);
+}
+
+static bool lumen_is_muted_file(JSRuntime *rt, JSAtom file)
+{
+    int i;
+    for (i = 0; i < rt->muted_count; i++)
+        if (rt->muted_files[i] == file)
+            return true;
+    return false;
+}
+
+/* Whether the innermost page code is a muted script; `filename`: the file of
+   a syntax error, which is not running yet (or a placeholder: JSON.parse). */
+static bool lumen_in_muted_script(JSContext *ctx, const char *filename)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf;
+    if (likely(rt->muted_count == 0))
+        return false;
+    if (filename) {
+        JSAtom file = JS_NewAtom(ctx, filename);
+        bool muted = lumen_is_muted_file(rt, file);
+        JS_FreeAtom(ctx, file);
+        if (muted)
+            return true;
+    }
+    for (sf = rt->current_stack_frame; sf; sf = sf->prev_frame)
+        if (lumen_frame_kind(ctx, sf) == 0)
+            return lumen_is_muted_file(rt, JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode->filename);
+    return false;
+}
+
 /* The name of a data property `atom` of `p` (not run: no getters/proxies). */
 static JSValue lumen_own_data(JSObject *p, JSAtom atom)
 {
@@ -8614,6 +8814,43 @@ static void lumen_print_frame(JSContext *ctx, DynBuf *dbuf, JSStackFrame *sf, bo
         dbuf_putc(dbuf, ')');
 }
 
+/* Lumen patch: the string `obj` has or inherits as a plain property `prop`,
+   found without running any code of the page; else undefined. */
+static JSValue lumen_plain_string(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    JSObject *p;
+    for (p = JS_VALUE_GET_OBJ(obj); p && !p->is_exotic; p = p->shape->proto) {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, p, prop);
+        if (prs) {
+            JSValue v;
+            if (prs->flags & JS_PROP_GETSET)
+                break;
+            v = JS_GetProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, p), prop);
+            if (JS_IsString(v))
+                return v;
+            JS_FreeValue(ctx, v);
+            break;
+        }
+    }
+    return JS_UNDEFINED;
+}
+
+/* Lumen patch: `name: message` of an error of a muted script. The page may
+   have replaced what Error.prototype.toString uses, and must not see it. */
+static JSValue lumen_muted_error_head(JSContext *ctx, JSValueConst error)
+{
+    JSValue name = lumen_plain_string(ctx, error, JS_ATOM_name);
+    JSValue msg = lumen_plain_string(ctx, error, JS_ATOM_message);
+    if (JS_IsUndefined(name))
+        name = JS_AtomToString(ctx, JS_ATOM_Error);
+    if (JS_IsUndefined(msg))
+        msg = js_empty_string(ctx->rt);
+    if (!JS_IsEmptyString(name) && !JS_IsEmptyString(msg))
+        name = JS_ConcatString3(ctx, "", name, ": ");
+    return JS_ConcatString(ctx, name, msg);
+}
+
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
@@ -8661,7 +8898,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;
     i = 0;
 
-    if (!JS_IsNull(ctx->error_ctor)) {
+    /* Lumen patch: not shown to the page's hook, which V8 only calls when
+       something reads the stack. */
+    if (!has_filter_func && lumen_in_muted_script(ctx, filename)) {
+        if (JS_VALUE_GET_TAG(error_obj) == JS_TAG_OBJECT)
+            JS_VALUE_GET_OBJ(error_obj)->is_muted = 1;
+    } else if (!JS_IsNull(ctx->error_ctor)) {
         prepare = js_dup(ctx->error_prepare_stack);
         has_prepare = JS_IsFunction(ctx, prepare);
     }
@@ -8678,7 +8920,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
            (Error.prototype.toString) when the stack belongs to an error. */
         if (!(backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) && JS_IsError(error_obj)) {
             JSValue saved = JS_GetException(ctx);
-            JSValue head = JS_ToString(ctx, error_obj);
+            JSValue head = JS_VALUE_GET_OBJ(error_obj)->is_muted
+                ? lumen_muted_error_head(ctx, error_obj)
+                : JS_ToString(ctx, error_obj);
             if (JS_IsString(head)) {
                 const char *h = JS_ToCString(ctx, head);
                 if (h) {
@@ -10601,8 +10845,18 @@ static JSProperty *add_property(JSContext *ctx,
     }
     sh = p->shape;
     if (sh->is_hashed) {
+        JSShapeTransition *t = NULL;
+
         /* try to find an existing shape */
-        new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
+        if (likely(ctx->rt->shape_transitions))
+            t = js_shape_transition(ctx->rt, sh, prop);
+        if (t && t->from == sh && t->atom == prop && t->flags == prop_flags) {
+            new_sh = t->to;
+        } else {
+            new_sh = find_hashed_shape_prop(ctx->rt, sh, prop, prop_flags);
+            if (new_sh)
+                js_shape_transition_add(ctx->rt, sh, new_sh, prop, prop_flags);
+        }
         if (new_sh) {
             /* matching shape found: use it */
             /*  the property array may need to be resized */
@@ -12195,6 +12449,22 @@ static int JS_DefineGlobalVar(JSContext *ctx, JSAtom prop, int def_flags)
     prs = find_own_property1(p, prop);
     if (prs)
         return 0;
+    if (!(def_flags & DEFINE_GLOBAL_LEX_VAR)) {
+        /* Lumen: a lazily defined global (a getter below Window.prototype
+           defines it on first use) exists already: `var` keeps it. */
+        int ret = JS_HasProperty(ctx, ctx->global_obj, prop);
+        if (ret < 0)
+            return -1;
+        if (ret) {
+            val = JS_GetProperty(ctx, ctx->global_obj, prop);
+            if (JS_IsException(val))
+                return -1;
+            JS_FreeValue(ctx, val);
+            val = JS_UNDEFINED;
+            if (find_own_property1(p, prop))
+                return 0;
+        }
+    }
     if (!p->extensible)
         return 0;
     pr = add_property(ctx, p, prop, flags);
@@ -18110,6 +18380,37 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
     JSAtom name_atom;
 
     b = JS_VALUE_GET_PTR(bfunc);
+    if (likely(b->func_kind == JS_FUNC_NORMAL)) {
+        /* Lumen patch: ordinary functions start with their final shape
+           instead of defining 'length', 'name' and 'prototype' one by one */
+        JSProperty props[3];
+        JSShape *sh = ctx->function_shape;
+
+        props[0].u.value = js_int32(b->defined_arg_count);
+        name_atom = b->func_name;
+        if (name_atom == JS_ATOM_NULL)
+            name_atom = JS_ATOM_empty_string;
+        props[1].u.value = JS_AtomToString(ctx, name_atom);
+        if (JS_IsException(props[1].u.value)) {
+            JS_FreeValue(ctx, bfunc);
+            return JS_EXCEPTION;
+        }
+        if (b->has_prototype) {
+            /* delayed instantiation, see below */
+            sh = ctx->constructor_shape;
+            props[2].u.init.realm_and_id = (uintptr_t)JS_DupContext(ctx) |
+                JS_AUTOINIT_ID_PROTOTYPE;
+            props[2].u.init.opaque = NULL;
+        }
+        func_obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh),
+                                         JS_CLASS_BYTECODE_FUNCTION, props);
+        if (JS_IsException(func_obj)) {
+            JS_FreeValue(ctx, bfunc);
+            return JS_EXCEPTION;
+        }
+        JS_VALUE_GET_OBJ(func_obj)->is_constructor = b->has_prototype;
+        return js_closure2(ctx, func_obj, b, cur_var_refs, sf);
+    }
     func_obj = JS_NewObjectClass(ctx, func_kind_to_class_id[b->func_kind]);
     if (JS_IsException(func_obj)) {
         JS_FreeValue(ctx, bfunc);
@@ -18305,9 +18606,9 @@ static void close_lexical_var(JSContext *ctx, JSFunctionBytecode *b,
 #define JS_CALL_FLAG_COPY_ARGV   (1 << 1)
 #define JS_CALL_FLAG_GENERATOR   (1 << 2)
 
-static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
-                                  JSValueConst this_obj,
-                                  int argc, JSValueConst *argv, int flags)
+static no_inline JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
+                                            JSValueConst this_obj,
+                                            int argc, JSValueConst *argv, int flags)
 {
     JSRuntime *rt = ctx->rt;
     JSCFunctionType func;
@@ -18497,8 +18798,72 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+/* Lumen patch: 'p' has no property 'atom' among its shape's properties; true
+   if it is an Array and 'atom' cannot name one of its elements either, so the
+   lookup goes on with the prototype (`array.push`) */
+static inline bool is_plain_array_miss(JSObject *p, JSAtom atom)
+{
+    return p->class_id == JS_CLASS_ARRAY && !__JS_AtomIsTaggedInt(atom);
+}
+
+/* Lumen patch: strict equality of the operand types that need no conversion
+   or character comparison; -1 if undecided */
+static force_inline int js_strict_eq_fast(JSValueConst op1, JSValueConst op2)
+{
+    int tag1 = JS_VALUE_GET_TAG(op1);
+    int tag2 = JS_VALUE_GET_TAG(op2);
+
+    if (tag1 == tag2) {
+        switch(tag1) {
+        case JS_TAG_INT:
+        case JS_TAG_BOOL:
+            return JS_VALUE_GET_INT(op1) == JS_VALUE_GET_INT(op2);
+        case JS_TAG_NULL:
+        case JS_TAG_UNDEFINED:
+            return true;
+        case JS_TAG_OBJECT:
+            return JS_VALUE_GET_OBJ(op1) == JS_VALUE_GET_OBJ(op2);
+        case JS_TAG_STRING:
+            {
+                JSString *p1 = JS_VALUE_GET_STRING(op1);
+                JSString *p2 = JS_VALUE_GET_STRING(op2);
+                if (p1 == p2)
+                    return true;
+                /* different atoms have different texts */
+                if (p1->len != p2->len ||
+                    (p1->atom_type == JS_ATOM_TYPE_STRING &&
+                     p2->atom_type == JS_ATOM_TYPE_STRING))
+                    return false;
+            }
+            return -1;
+        default:
+            return -1;
+        }
+    }
+    /* null and undefined equal nothing but themselves */
+    if (tag1 == JS_TAG_UNDEFINED || tag1 == JS_TAG_NULL ||
+        tag2 == JS_TAG_UNDEFINED || tag2 == JS_TAG_NULL)
+        return false;
+    return -1;
+}
+
+/* Lumen patch: a call from bytecode. Native functions skip the set-up of
+   JS_CallInternal(), which would only look up js_call_c_function(). */
+static force_inline JSValue js_call_bytecode(JSContext *ctx, JSValueConst func_obj,
+                                       JSValueConst this_obj,
+                                       int argc, JSValueConst *argv)
+{
+    if (JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(func_obj)->class_id == JS_CLASS_C_FUNCTION)
+        return js_call_c_function(ctx, func_obj, this_obj, argc, argv, 0);
+    return JS_CallInternal(ctx, func_obj, this_obj, JS_UNDEFINED, argc, argv, 0);
+}
+
+/* in the interpreter loop (undefined after it) */
+#define JS_FreeValue(ctx, v) js_free_value_inline(rt, v)
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
-static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValueConst *argv, int flags)
 {
@@ -18999,9 +19364,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
+                ret_val = js_call_bytecode(ctx, call_argv[-1], JS_UNDEFINED,
+                                           call_argc, vc(call_argv));
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call)
@@ -19036,9 +19400,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
-                ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                          JS_UNDEFINED, call_argc,
-                                          vc(call_argv), 0);
+                ret_val = js_call_bytecode(ctx, call_argv[-1], call_argv[-2],
+                                           call_argc, vc(call_argv));
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
                 if (opcode == OP_tail_call_method)
@@ -20030,10 +20393,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             val = js_dup(pr->u.value);
                             break;
                         }
-                        if (unlikely(p->is_exotic)) {
-                            /* XXX: should avoid the slow path for arrays
-                               and typed arrays by ensuring that 'prop' is
-                               not numeric */
+                        if (unlikely(p->is_exotic &&
+                                     !is_plain_array_miss(p, atom))) {
                             obj = JS_MKPTR(JS_TAG_OBJECT, p);
                             goto get_field_slow_path;
                         }
@@ -20078,10 +20439,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             val = js_dup(pr->u.value);
                             break;
                         }
-                        if (unlikely(p->is_exotic)) {
-                            /* XXX: should avoid the slow path for arrays
-                               and typed arrays by ensuring that 'prop' is
-                               not numeric */
+                        if (unlikely(p->is_exotic &&
+                                     !is_plain_array_miss(p, atom))) {
                             obj = JS_MKPTR(JS_TAG_OBJECT, p);
                             goto get_field2_slow_path;
                         }
@@ -20201,6 +20560,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 atom = get_u32(pc);
                 pc += 4;
 
+                /* Lumen patch: new property of an ordinary object (object
+                   literals, class fields) */
+                if (likely(JS_VALUE_GET_TAG(sp[-2]) == JS_TAG_OBJECT)) {
+                    JSObject *p1 = JS_VALUE_GET_OBJ(sp[-2]);
+                    if (likely(!p1->is_exotic && p1->extensible &&
+                               !find_own_property1(p1, atom))) {
+                        JSProperty *pr = add_property(ctx, p1, atom, JS_PROP_C_W_E);
+                        if (unlikely(!pr))
+                            goto exception;
+                        pr->u.value = sp[-1];
+                        sp--;
+                        BREAK;
+                    }
+                }
                 ret = JS_DefinePropertyValue(ctx, sp[-2], atom, sp[-1],
                                              JS_PROP_C_W_E | JS_PROP_THROW);
                 sp--;
@@ -21108,8 +21481,23 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             OP_CMP(OP_gte, >=, js_relational_slow(ctx, sp, opcode));
             OP_CMP(OP_eq, ==, js_eq_slow(ctx, sp, 0));
             OP_CMP(OP_neq, !=, js_eq_slow(ctx, sp, 1));
-            OP_CMP(OP_strict_eq, ==, js_strict_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_strict_neq, !=, js_strict_eq_slow(ctx, sp, 1));
+
+#define OP_STRICT_EQ(opcode, is_neq)                                    \
+            CASE(opcode):                                               \
+                {                                                       \
+                    int res = js_strict_eq_fast(sp[-2], sp[-1]);        \
+                    if (likely(res >= 0)) {                             \
+                        JS_FreeValue(ctx, sp[-2]);                      \
+                        JS_FreeValue(ctx, sp[-1]);                      \
+                        sp[-2] = js_bool(res ^ is_neq);                 \
+                    } else {                                            \
+                        js_strict_eq_slow(ctx, sp, is_neq);             \
+                    }                                                   \
+                    sp--;                                               \
+                }                                                       \
+            BREAK
+            OP_STRICT_EQ(OP_strict_eq, 0);
+            OP_STRICT_EQ(OP_strict_neq, 1);
 
         CASE(OP_in):
             sf->cur_pc = pc;
@@ -21433,6 +21821,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     rt->current_stack_frame = sf->prev_frame;
     return ret_val;
 }
+#undef JS_FreeValue
 
 JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
                 int argc, JSValueConst *argv)
@@ -30110,6 +30499,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_FOR:
         {
             int label_cont, label_break, label_body, label_test;
+            int label_iter_end;
             int pos_cont, pos_body, block_scope_level;
             int for_scope_level;
             BlockEnv break_entry;
@@ -30225,9 +30615,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             label_cont = new_label(s);
             label_body = new_label(s);
             label_break = new_label(s);
+            label_iter_end = new_label(s);
 
             push_break_entry(s->cur_func, &break_entry,
-                             label_name, label_break, label_cont, 0);
+                             label_name, label_break, label_iter_end, 0);
             if (s->cur_func->scopes[for_scope_level].has_using) {
                 break_entry.has_using = true;
                 break_entry.using_scope_level = for_scope_level;
@@ -30249,7 +30640,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
             if (s->token.val == ')') {
                 /* no end expression */
-                break_entry.label_cont = label_cont = label_test;
+                label_cont = label_test;
                 pos_cont = 0; /* avoid warning */
             } else {
                 /* skip the end expression */
@@ -30271,8 +30662,10 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             if (js_parse_statement(s))
                 goto fail;
 
-            /* close the closures before the next iteration */
-            /* XXX: check continue case */
+            /* close the closures before the next iteration. Lumen patch:
+               `continue` comes here too (it went to the increment, so the
+               next iteration changed the variables of this one's closures) */
+            emit_label(s, label_iter_end);
             close_scopes(s, s->cur_func->scope_level, block_scope_level);
 
             if (label_test != label_body && label_cont != label_test) {
@@ -38973,16 +39366,42 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
     JSValue ret;
     const char *str;
     size_t len;
+    bool is_string = JS_IsString(val);
 
-    if (!JS_IsString(val))
-        return js_dup(val);
-    str = JS_ToCStringLen(ctx, &len, val);
+    /* Lumen patch: the hook turns a code object into its source and checks
+       strings where the realm asks for it (JS_SetEvalHook) */
+    if (unlikely(ctx->eval_hook && (is_string ? ctx->eval_hook_strings : JS_IsObject(val)))) {
+        JSValue src = ctx->eval_hook(ctx, val);
+        if (!JS_IsString(src))
+            return src; /* an exception, or `val` itself */
+        str = JS_ToCStringLen(ctx, &len, src);
+        JS_FreeValue(ctx, src);
+    } else {
+        if (!is_string)
+            return js_dup(val);
+        str = JS_ToCStringLen(ctx, &len, val);
+    }
     if (!str)
         return JS_EXCEPTION;
     ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
 
+}
+
+/* Lumen patch: `hook` runs for the argument of this realm's direct and
+   indirect eval: for every object, and with `strings` for every string (also
+   the source the Function constructors assemble). It returns the source to
+   evaluate, the argument unchanged, or an exception. */
+JS_EXTERN void JS_SetEvalHook(JSContext *ctx,
+                              JSValue (*hook)(JSContext *ctx, JSValueConst val),
+                              bool strings);
+void JS_SetEvalHook(JSContext *ctx,
+                    JSValue (*hook)(JSContext *ctx, JSValueConst val),
+                    bool strings)
+{
+    ctx->eval_hook = hook;
+    ctx->eval_hook_strings = strings;
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -59747,6 +60166,18 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
         {.atom=JS_ATOM_Symbol_iterator, .flags=JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE},
         {.atom=JS_ATOM_callee,          .flags=JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE},
     };
+    /* see js_closure() */
+    static const JSShapeProperty function_props[] = {
+        {.atom=JS_ATOM_length,          .flags=JS_PROP_CONFIGURABLE},
+        {.atom=JS_ATOM_name,            .flags=JS_PROP_CONFIGURABLE},
+        {.atom=JS_ATOM_prototype,       .flags=JS_PROP_WRITABLE|JS_PROP_AUTOINIT},
+    };
+    if (js_new_shape_with(ctx, &ctx->function_shape, ctx->function_proto,
+                          2, function_props) ||
+        js_new_shape_with(ctx, &ctx->constructor_shape, ctx->function_proto,
+                          3, function_props)) {
+        return -1;
+    }
     if (js_new_shape_with(ctx, &ctx->array_shape,
                           ctx->class_proto[JS_CLASS_ARRAY],
                           countof(array_props), array_props)) {
@@ -60157,6 +60588,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     init_list_head(&abuf->array_list);
     abuf->detached = false;
     abuf->immutable = false;
+    abuf->pinned = false;
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
     abuf->opaque = opaque;
     abuf->realloc_func = realloc_func;
@@ -60450,6 +60882,24 @@ int JS_SetImmutableArrayBuffer(JSValueConst obj, bool immutable)
     return 0;
 }
 
+/* Lumen patch: script cannot transfer this buffer any more (the memory of a
+   WebAssembly instance: only its owner knows when the bytes move, and it
+   detaches the objects it made). JS_DetachArrayBuffer() still works. */
+JS_EXTERN void JS_PinArrayBuffer(JSValueConst obj);
+void JS_PinArrayBuffer(JSValueConst obj)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+    if (abuf)
+        abuf->pinned = true;
+}
+
+JS_EXTERN bool JS_IsPinnedArrayBuffer(JSValueConst obj);
+bool JS_IsPinnedArrayBuffer(JSValueConst obj)
+{
+    JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
+    return abuf && abuf->pinned;
+}
+
 /* get an ArrayBuffer or SharedArrayBuffer */
 static JSArrayBuffer *js_get_array_buffer(JSContext *ctx, JSValueConst obj)
 {
@@ -60559,6 +61009,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
     if (abuf->detached)
         return JS_ThrowTypeErrorDetachedArrayBuffer(ctx);
+    if (abuf->pinned)
+        return JS_ThrowTypeError(ctx, "ArrayBuffer is not detachable and could not be cloned.");
     pmax_len = NULL;
     if (magic == JS_ARRAY_BUFFER_TRANSFER) {
         if (array_buffer_is_resizable(abuf)) { // carry over maxByteLength

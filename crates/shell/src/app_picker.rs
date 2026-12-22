@@ -23,12 +23,12 @@ pub(super) struct OpenPicker {
     pressed: bool,
 }
 
-/// Today in the local time zone (days since 1970-01-01).
-fn local_today() -> i64 {
+/// The local time (seconds since 1970-01-01T00:00).
+fn local_now() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    (secs + crate::sys::local_utc_offset()).div_euclid(86_400)
+    secs + crate::sys::local_utc_offset()
 }
 
 impl App {
@@ -66,7 +66,7 @@ impl App {
                 {
                     self.send_picker_reply(old.tab, None, true);
                 }
-                let picker = Picker::new(req.clone(), local_today());
+                let picker = Picker::new(req.clone(), local_now());
                 if automation_enabled() {
                     eprintln!("lumen-picker: {}", picker.summary());
                 }
@@ -146,7 +146,9 @@ impl App {
         let Some(open) = self.picker.as_mut() else {
             return false;
         };
-        let input = open.picker.hover(&g, inside.then_some(p).or(open.pressed.then_some(p)));
+        let input = open
+            .picker
+            .hover(&g, inside.then_some(p).or(open.pressed.then_some(p)));
         self.picker_apply(input);
         if inside {
             if self.hover != Hit::None {
@@ -217,7 +219,8 @@ impl App {
     pub(super) fn picker_overlay(&mut self) -> Option<(DisplayList, Rect)> {
         let g = self.picker_geometry()?;
         let open = self.picker.as_ref()?;
-        Some((open.picker.build(&g, &*self.text, self.theme.scheme), g.rect))
+        let scheme = open.picker.request().color_scheme;
+        Some((open.picker.build(&g, &*self.text, scheme), g.rect))
     }
 
     /// Automation `picker-pick <value>`.

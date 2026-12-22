@@ -541,6 +541,12 @@ fn resolve_item_baselines(
     }
 }
 
+/// Lumen patch: under a min-content constraint, browsers also give an item's own `min-width` (any value but `auto`)
+/// precedence over its min-content contribution.
+fn own_minimum(item: &GridItem, axis: AbstractAxis, space: AvailableSpace) -> bool {
+    axis == AbstractAxis::Inline && space == AvailableSpace::MinContent && !item.min_size.get(axis).is_auto()
+}
+
 /// 11.5 Resolve Intrinsic Track Sizes
 #[allow(clippy::too_many_arguments)]
 fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
@@ -628,7 +634,8 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                             // (note that overflow:hidden counts as a scroll container), giving the automatic minimum size of scroll
                             // containers (zero) precedence over the min-content contributions.
                             AvailableSpace::MinContent | AvailableSpace::MaxContent
-                                if !item.overflow.get(axis).is_scroll_container() =>
+                                if !item.overflow.get(axis).is_scroll_container()
+                                    && !own_minimum(item, axis, axis_available_grid_space) =>
                             {
                                 let axis_minimum_size = item_sizer.minimum_contribution(item, axis_tracks);
                                 let axis_min_content_size = item_sizer.min_content_contribution(item, axis_tracks);
@@ -724,7 +731,8 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
             // a scroll container), giving the automatic minimum size of scroll containers (zero) precedence over the min-content contributions.
             let space = match axis_available_grid_space {
                 AvailableSpace::MinContent | AvailableSpace::MaxContent
-                    if !item.overflow.get(axis).is_scroll_container() =>
+                    if !item.overflow.get(axis).is_scroll_container()
+                        && !own_minimum(item, axis, axis_available_grid_space) =>
                 {
                     let axis_minimum_size = item_sizer.minimum_contribution(item, axis_tracks);
                     let axis_min_content_size = item_sizer.min_content_contribution(item, axis_tracks);

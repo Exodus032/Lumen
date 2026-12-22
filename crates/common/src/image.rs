@@ -33,6 +33,10 @@ pub struct DecodedImage {
     /// holds the first frame so a still consumer keeps working; painters
     /// draw [`AnimatedImage::frame_pixels_at`] instead.
     pub animation: Option<Arc<AnimatedImage>>,
+    /// Script may read the pixels: the response was same-origin, allowed by
+    /// CORS or local to the document. Decoders say `true`; whoever fetched
+    /// the bytes knows better.
+    pub origin_clean: bool,
 }
 
 impl DecodedImage {
@@ -45,6 +49,7 @@ impl DecodedImage {
             vector: None,
             natural_size: true,
             animation: None,
+            origin_clean: true,
         }
     }
 
@@ -67,6 +72,7 @@ impl PartialEq for DecodedImage {
     fn eq(&self, other: &DecodedImage) -> bool {
         self.width == other.width
             && self.height == other.height
+            && self.origin_clean == other.origin_clean
             && self.pixels == other.pixels
             && match (&self.vector, &other.vector) {
                 (None, None) => true,

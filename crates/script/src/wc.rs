@@ -16,7 +16,7 @@ use lumen_common::Url;
 use lumen_common::dom::{
     Document, ElementState, Namespace, NodeId, ShadowRootData, ShadowRootMode,
 };
-use lumen_common::net::{Destination, Request};
+use lumen_common::net::{Destination, Mode, Request};
 use rquickjs::{Ctx, Exception, Function, Object, Result};
 
 use crate::natives::{Nullable, ids, node, opt};
@@ -93,22 +93,24 @@ pub(crate) fn retarget(d: &Document, mut a: NodeId, b: NodeId) -> NodeId {
 
 /// `slot.assignedNodes({flatten})`.
 fn assigned(d: &Document, slot: NodeId, flatten: bool, out: &mut Vec<NodeId>) {
-    let start = out.len();
-    for n in d.assigned_nodes(slot) {
-        if flatten && is_shadow_slot(d, n) {
-            assigned(d, n, true, out);
-        } else {
-            out.push(n);
-        }
+    if !flatten {
+        out.extend(d.assigned_nodes(slot));
+        return;
     }
-    if flatten && out.len() == start && is_shadow_slot(d, slot) {
-        for c in d.children(slot) {
-            if is_shadow_slot(d, c) {
-                assigned(d, c, true, out);
-            } else if d.node(c).is_element() || d.node(c).is_text() {
-                out.push(c);
-            }
+    // (Not recursive: slots may be nested as deep as the page likes.)
+    let mut stack = vec![slot];
+    while let Some(n) = stack.pop() {
+        if n != slot && !is_shadow_slot(d, n) {
+            out.push(n);
+            continue;
         }
+        let start = stack.len();
+        stack.extend(d.assigned_nodes(n));
+        if stack.len() == start && is_shadow_slot(d, n) {
+            let shown = |c: &NodeId| d.node(*c).is_element() || d.node(*c).is_text();
+            stack.extend(d.children(n).filter(shown));
+        }
+        stack[start..].reverse();
     }
 }
 
@@ -124,13 +126,10 @@ fn subtree(d: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
 /// The text of same-origin stylesheet `url`, normally from the fetcher's
 /// memory cache (the page fetched it to render).
 fn stylesheet_text(s: &Shared, url: &Url) -> Option<String> {
-    let doc_url = s.doc_url();
-    if url.origin() != doc_url.origin() {
-        return None;
-    }
-    let mut req = Request::get(url.clone(), Destination::Style);
-    req.referrer = Some(doc_url);
-    req.top_level = req.referrer.clone();
+    let req = Request {
+        mode: Mode::SameOrigin,
+        ..Request::from_client(url.clone(), Destination::Style, &s.client())
+    };
     let fetcher = s.services.fetcher.clone();
     let resp = s.paused(|| fetcher.fetch(&req)).ok()?;
     if !resp.is_success() {
@@ -145,7 +144,7 @@ fn stylesheet_text(s: &Shared, url: &Url) -> Option<String> {
 
 /// Build `W`.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let w = Object::new(ctx.clone())?;
+    let w = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();

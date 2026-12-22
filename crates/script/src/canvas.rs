@@ -4,26 +4,132 @@
 //!
 //! Bitmaps live in the process-wide [`CanvasService`]
 //! ([`EngineServices::canvas`]); the page owns the element→handle mapping.
-//! `<img>` pixels for `drawImage`/`createImageBitmap` come from the host
-//! ([`ScriptHost::image_pixels`]); everything else (offscreen surfaces,
+//! `<img>`/`<video>` pixels for `drawImage`/`createImageBitmap` come from the
+//! host ([`ScriptHost::image_pixels`]); everything else (offscreen surfaces,
 //! recording commands, pixels, PNG) is a direct service call.
 //!
 //! The same surface is exposed to worker realms (`W.canvas()`): an
 //! `OffscreenCanvas` transferred there keeps drawing into the page's
 //! placeholder bitmap, and each flush wakes the page so it repaints.
+//!
+//! Script is not trusted with what it passes here: a realm can only name
+//! surfaces in its [`Handles`], and natives that would return pixels of a
+//! tainted surface or an unclean image return `false` instead (the chunk
+//! turns that into the `SecurityError`).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::EngineServices;
-use lumen_common::canvas::{CanvasImage, HitTest};
+use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
 use lumen_common::dom::NodeId;
-use rquickjs::{ArrayBuffer, Ctx, Function, Object, Result, Value};
+use rquickjs::{ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::natives::{Nullable, js_bytes, node};
 use crate::shared::Shared;
+
+/// The surfaces a realm may name.
+#[derive(Default)]
+pub(crate) struct Handles {
+    /// Created by its script (`OffscreenCanvas`, `ImageBitmap`) or received
+    /// with their ownership: released with the realm.
+    owned: HashSet<u32>,
+    /// Owned by a page: this document's `<canvas>` elements, and element
+    /// placeholders transferred to this realm (`None`).
+    lent: HashMap<u32, Option<NodeId>>,
+}
+
+impl Handles {
+    fn contains(&self, handle: u32) -> bool {
+        self.owned.contains(&handle) || self.lent.contains_key(&handle)
+    }
+
+    /// `element`'s surface is now `handle`; its earlier one is gone.
+    fn set_element(&mut self, element: NodeId, handle: Option<u32>) {
+        if handle.is_some_and(|h| self.lent.get(&h) == Some(&Some(element))) {
+            return;
+        }
+        self.lent.retain(|_, e| *e != Some(element));
+        if let Some(handle) = handle {
+            self.lent.insert(handle, Some(element));
+        }
+    }
+
+    /// Hand `handle` to whichever realm shows `ticket`.
+    fn send(&mut self, handle: u32, ticket: String, canvas: &Arc<dyn CanvasService>) -> bool {
+        if !self.contains(handle) {
+            return false;
+        }
+        let owned = self.owned.remove(&handle);
+        let surface = Surface {
+            handle,
+            owned,
+            canvas: canvas.clone(),
+        };
+        in_transit().insert(ticket, surface);
+        true
+    }
+
+    /// Take over the surface sent under `ticket`: its handle and whether this
+    /// realm now owns it, `None` when nobody sent it.
+    fn receive(&mut self, ticket: &str) -> Option<(u32, bool)> {
+        let Surface { handle, owned, .. } = in_transit().remove(ticket)?;
+        if owned {
+            self.owned.insert(handle);
+        } else {
+            self.lent.entry(handle).or_insert(None);
+        }
+        Some((handle, owned))
+    }
+
+    /// The realm is gone: the surfaces to free. (What it sent goes with the
+    /// message: `hub::Parcel`.)
+    pub(crate) fn take_owned(&mut self) -> Vec<u32> {
+        self.lent.clear();
+        self.owned.drain().collect()
+    }
+}
+
+/// A surface between two realms.
+struct Surface {
+    handle: u32,
+    /// Its ownership moves along.
+    owned: bool,
+    canvas: Arc<dyn CanvasService>,
+}
+
+/// Surfaces sent by a realm that may name them and not yet received, by
+/// ticket (`hub::ticket`).
+static IN_TRANSIT: LazyLock<Mutex<HashMap<String, Surface>>> = LazyLock::new(Mutex::default);
+
+fn in_transit() -> MutexGuard<'static, HashMap<String, Surface>> {
+    IN_TRANSIT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Nobody will receive the surface sent under `ticket`.
+pub(crate) fn discard(ticket: &str) {
+    let surface = in_transit().remove(ticket);
+    if let Some(surface) = surface.filter(|s| s.owned) {
+        surface.canvas.release(surface.handle);
+    }
+}
+
+/// Pixels for script, or `false` when it may not read them.
+enum Readable<T> {
+    Yes(T),
+    Tainted,
+}
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for Readable<T> {
+    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        match self {
+            Readable::Yes(v) => v.into_js(ctx),
+            Readable::Tainted => Ok(Value::new_bool(ctx.clone(), false)),
+        }
+    }
+}
 
 fn image_object<'js>(ctx: &Ctx<'js>, image: CanvasImage) -> Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
@@ -34,36 +140,46 @@ fn image_object<'js>(ctx: &Ctx<'js>, image: CanvasImage) -> Result<Object<'js>> 
 }
 
 /// What the generic natives need from the realm they serve: the shared
-/// services, the set of this realm's script-owned handles, `<img>` pixels
-/// (document only) and a repaint notification (worker realms).
+/// services, the surfaces it may name, `<img>` pixels (document only) and a
+/// repaint notification (worker realms).
 #[derive(Clone)]
 struct CanvasBackend {
     services: EngineServices,
-    own: Rc<dyn Fn(Option<u32>) -> Option<u32>>,
-    disown: Rc<dyn Fn(u32) -> bool>,
-    adopt: Rc<dyn Fn(u32)>,
+    handles: Rc<RefCell<Handles>>,
     pixels: Rc<dyn Fn(u32) -> Option<CanvasImage>>,
     paint: Rc<dyn Fn()>,
 }
 
+impl CanvasBackend {
+    /// A new surface belongs to the realm.
+    fn own(&self, handle: Option<u32>) -> Nullable<u32> {
+        if let Some(handle) = handle {
+            self.handles.borrow_mut().owned.insert(handle);
+        }
+        Nullable(handle)
+    }
+
+    fn may_use(&self, handle: u32) -> bool {
+        self.handles.borrow().contains(handle)
+    }
+}
+
+impl CanvasSources for &CanvasBackend {
+    fn element(&mut self, node: u32) -> Option<CanvasImage> {
+        (self.pixels)(node)
+    }
+
+    fn surface(&mut self, handle: u32) -> bool {
+        self.may_use(handle)
+    }
+}
+
 /// Build `C` for a document realm.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let own_s = s.clone();
-    let disown_s = s.clone();
-    let adopt_s = s.clone();
     let pixels_s = s.clone();
     let backend = CanvasBackend {
         services: s.services.clone(),
-        own: Rc::new(move |handle| {
-            if let Some(handle) = handle {
-                own_s.canvas_handles.borrow_mut().insert(handle);
-            }
-            handle
-        }),
-        disown: Rc::new(move |handle| disown_s.canvas_handles.borrow_mut().remove(&handle)),
-        adopt: Rc::new(move |handle| {
-            adopt_s.canvas_handles.borrow_mut().insert(handle);
-        }),
+        handles: s.canvas_handles.clone(),
         pixels: Rc::new(move |raw| {
             pixels_s
                 .host
@@ -80,10 +196,6 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             let $sh = s.clone();
             c.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| -> $ret { $body })?)?;
         }};
-        ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
-            let $sh = s.clone();
-            c.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| $body)?)?;
-        }};
     }
 
     // The canvas element's bitmap (created on first `getContext`, or when a
@@ -96,11 +208,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                      alpha: bool|
      -> Result<Nullable<u32>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        Ok(Nullable(
-            sh.host
-                .borrow_mut()
-                .canvas_element(id, width, height, alpha),
-        ))
+        let handle = sh
+            .host
+            .borrow_mut()
+            .canvas_element(id, width, height, alpha);
+        sh.canvas_handles.borrow_mut().set_element(id, handle);
+        Ok(Nullable(handle))
     });
     // Width/height attributes set (the context state resets): the handle may
     // change when the new size is valid again.
@@ -111,22 +224,63 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                    height: u32|
      -> Result<Nullable<u32>> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        Ok(Nullable(
-            sh.host.borrow_mut().canvas_reset(id, width, height),
-        ))
+        let handle = sh.host.borrow_mut().canvas_reset(id, width, height);
+        sh.canvas_handles.borrow_mut().set_element(id, handle);
+        Ok(Nullable(handle))
     });
-    // Pixels of an `<img>`/`<video>` element (premultiplied), for
-    // `createImageBitmap` and patterns.
+    // Bitmap size and origin-clean flag of what an `<img>`/`<video>` element
+    // draws now: `[width, height, 0 | 1]`.
+    def!("elementInfo", |sh,
+                         ctx: Ctx<'js>,
+                         raw: u32|
+     -> Result<Nullable<Vec<u32>>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let info = sh.host.borrow_mut().image_info(id);
+        Ok(Nullable(info.map(|(w, h, clean)| vec![w, h, clean.into()])))
+    });
+    // Its pixels (premultiplied), for WebGL uploads.
     def!("elementPixels", |sh,
                            ctx: Ctx<'js>,
                            raw: u32|
-     -> Result<Nullable<Object<'js>>> {
+     -> Result<
+        Readable<Nullable<Object<'js>>>,
+    > {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        match sh.host.borrow_mut().image_pixels(id) {
-            Some(image) => Ok(Nullable(Some(image_object(&ctx, image)?))),
-            None => Ok(Nullable(None)),
-        }
+        let image = sh.host.borrow_mut().image_pixels(id);
+        Ok(match image {
+            Some(image) if !image.origin_clean => Readable::Tainted,
+            Some(image) => Readable::Yes(Nullable(Some(image_object(&ctx, image)?))),
+            None => Readable::Yes(Nullable(None)),
+        })
     });
+    // A bitmap of them (`createImageBitmap`), tainted when they are unclean.
+    {
+        let sh = s.clone();
+        c.set(
+            "bitmapFromElement",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, raw: u32| -> Result<Nullable<u32>> {
+                    let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+                    let image = sh.host.borrow_mut().image_pixels(id);
+                    let canvas = &backend.services.canvas;
+                    let handle = image.and_then(|image| {
+                        let handle = canvas.bitmap_from_pixels(
+                            image.width,
+                            image.height,
+                            image.pixels,
+                            true,
+                        )?;
+                        if !image.origin_clean {
+                            canvas.taint(handle);
+                        }
+                        Some(handle)
+                    });
+                    Ok(backend.own(handle))
+                },
+            )?,
+        )?;
+    }
     Ok(c)
 }
 
@@ -134,24 +288,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
 pub(crate) fn install_worker<'js>(
     ctx: &Ctx<'js>,
     services: &EngineServices,
-    handles: Rc<RefCell<HashSet<u32>>>,
+    handles: Rc<RefCell<Handles>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Object<'js>> {
-    let own_h = handles.clone();
-    let disown_h = handles.clone();
-    let adopt_h = handles;
     let backend = CanvasBackend {
         services: services.clone(),
-        own: Rc::new(move |handle| {
-            if let Some(handle) = handle {
-                own_h.borrow_mut().insert(handle);
-            }
-            handle
-        }),
-        disown: Rc::new(move |handle| disown_h.borrow_mut().remove(&handle)),
-        adopt: Rc::new(move |handle| {
-            adopt_h.borrow_mut().insert(handle);
-        }),
+        handles,
         pixels: Rc::new(|_| None),
         paint: Rc::new(move || wake()),
     };
@@ -159,7 +301,7 @@ pub(crate) fn install_worker<'js>(
 }
 
 fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object<'js>> {
-    let c = Object::new(ctx.clone())?;
+    let c = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = backend.clone();
@@ -177,36 +319,49 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                     height: u32,
                     alpha: bool|
      -> Nullable<u32> {
-        let handle = sh.services.canvas.create(width, height, alpha);
-        Nullable((sh.own)(handle))
+        sh.own(sh.services.canvas.create(width, height, alpha))
     });
     def!("copy", |sh, handle: u32| -> Nullable<u32> {
-        let copy = sh.services.canvas.copy(handle);
-        Nullable((sh.own)(copy))
+        if !sh.may_use(handle) {
+            return Nullable(None);
+        }
+        sh.own(sh.services.canvas.copy(handle))
     });
     def!("bitmapFromPixels", |sh,
-                              ctx: Ctx<'js>,
                               width: u32,
                               height: u32,
-                              pixels: Value<'js>,
-                              premultiplied: bool|
+                              pixels: Value<'js>|
      -> Nullable<u32> {
-        let _ = &ctx;
         let Some(bytes) = js_bytes(pixels) else {
             return Nullable(None);
         };
-        let handle = sh
-            .services
-            .canvas
-            .bitmap_from_pixels(width, height, bytes, premultiplied);
-        Nullable((sh.own)(handle))
+        sh.own(
+            sh.services
+                .canvas
+                .bitmap_from_pixels(width, height, bytes, false),
+        )
     });
     def!("release", |sh, handle: u32| {
-        (sh.disown)(handle);
-        sh.services.canvas.release(handle);
+        // Surfaces a page owns are freed by it.
+        if sh.handles.borrow_mut().owned.remove(&handle) {
+            sh.services.canvas.release(handle);
+        }
     });
     def!("size", |sh, handle: u32| -> Option<Vec<u32>> {
+        if !sh.may_use(handle) {
+            return None;
+        }
         sh.services.canvas.size(handle).map(|(w, h)| vec![w, h])
+    });
+    // Drawing tainted pixels taints a surface by itself; Chrome also taints
+    // when an unclean pattern becomes a fill or stroke style.
+    def!("taint", |sh, handle: u32| {
+        if sh.may_use(handle) {
+            sh.services.canvas.taint(handle);
+        }
+    });
+    def!("clean", |sh, handle: u32| -> bool {
+        !sh.may_use(handle) || sh.services.canvas.origin_clean(handle)
     });
     // A transferred element placeholder resized from another realm: reset
     // the surface in place (same handle) and repaint.
@@ -215,19 +370,24 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                          width: u32,
                          height: u32,
                          alpha: bool| {
-        sh.services.canvas.reset(handle, width, height, alpha);
-        (sh.paint)();
+        if sh.may_use(handle) {
+            sh.services.canvas.reset(handle, width, height, alpha);
+            (sh.paint)();
+        }
     });
-    def!("adopt", |sh, handle: u32| {
-        (sh.adopt)(handle);
+    // Transferred canvases and bitmaps: `send` while the message is written
+    // (`false`: not this realm's to give), `receive` while it is read.
+    def!("send", |sh, handle: u32, ticket: String| -> bool {
+        let canvas = &sh.services.canvas;
+        sh.handles.borrow_mut().send(handle, ticket, canvas)
     });
-    def!("disown", |sh, handle: u32| -> bool { (sh.disown)(handle) });
+    def!("receive", |sh, ticket: String| -> Nullable<Vec<u32>> {
+        let got = sh.handles.borrow_mut().receive(&ticket);
+        Nullable(got.map(|(handle, owned)| vec![handle, u32::from(owned)]))
+    });
 
     // Decode an image (PNG/JPEG/GIF/WebP/SVG) into a bitmap (`createImageBitmap(Blob)`).
-    def!("decode", |sh,
-                    ctx: Ctx<'js>,
-                    bytes: Value<'js>|
-     -> Nullable<u32> {
+    def!("decode", |sh, bytes: Value<'js>| -> Nullable<u32> {
         let Some(bytes) = js_bytes(bytes) else {
             return Nullable(None);
         };
@@ -250,8 +410,7 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                 .canvas
                 .bitmap_from_pixels(image.width, image.height, image.pixels, true)
         };
-        let _ = &ctx;
-        Nullable((sh.own)(handle))
+        sh.own(handle)
     });
 
     // --- drawing -------------------------------------------------------------
@@ -260,17 +419,18 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                       ops: Value<'js>,
                       strings: Vec<String>|
      -> bool {
+        if !sh.may_use(handle) {
+            return false;
+        }
         let Some(ops) = js_bytes(ops) else {
             return false;
         };
-        let pixels = sh.pixels.clone();
-        let mut image = move |id: u32| -> Option<CanvasImage> { pixels(id) };
         let drawn = sh.services.canvas.dispatch(
             handle,
             &ops,
             &strings,
             sh.services.text.as_ref(),
-            &mut image,
+            &mut &sh,
         );
         if drawn {
             (sh.paint)();
@@ -278,15 +438,21 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         drawn
     });
 
-    def!("imageData", |sh,
-                       ctx: Ctx<'js>,
-                       handle: u32|
-     -> Result<Nullable<Object<'js>>> {
-        match sh.services.canvas.image_data(handle) {
-            Some(image) => Ok(Nullable(Some(image_object(&ctx, image)?))),
-            None => Ok(Nullable(None)),
+    def!(
+        "imageData",
+        |sh, ctx: Ctx<'js>, handle: u32| -> Result<Readable<Nullable<Object<'js>>>> {
+            if !sh.may_use(handle) {
+                return Ok(Readable::Yes(Nullable(None)));
+            }
+            if !sh.services.canvas.origin_clean(handle) {
+                return Ok(Readable::Tainted);
+            }
+            let image = sh.services.canvas.image_data(handle);
+            Ok(Readable::Yes(Nullable(
+                image.map(|i| image_object(&ctx, i)).transpose()?,
+            )))
         }
-    });
+    );
     def!("putImageData", |sh,
                           handle: u32,
                           x: i32,
@@ -295,6 +461,9 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
                           height: u32,
                           pixels: Value<'js>|
      -> bool {
+        if !sh.may_use(handle) {
+            return false;
+        }
         let Some(bytes) = js_bytes(pixels) else {
             return false;
         };
@@ -307,11 +476,18 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
     def!("png", |sh,
                  ctx: Ctx<'js>,
                  handle: u32|
-     -> Result<Nullable<ArrayBuffer<'js>>> {
-        match sh.services.canvas.png(handle) {
-            Some(bytes) => Ok(Nullable(Some(ArrayBuffer::new(ctx.clone(), bytes)?))),
-            None => Ok(Nullable(None)),
+     -> Result<Readable<Nullable<ArrayBuffer<'js>>>> {
+        if !sh.may_use(handle) {
+            return Ok(Readable::Yes(Nullable(None)));
         }
+        if !sh.services.canvas.origin_clean(handle) {
+            return Ok(Readable::Tainted);
+        }
+        let png = sh.services.canvas.png(handle);
+        Ok(Readable::Yes(Nullable(
+            png.map(|bytes| ArrayBuffer::new(ctx.clone(), bytes))
+                .transpose()?,
+        )))
     });
 
     // --- text / hit testing ---------------------------------------------------

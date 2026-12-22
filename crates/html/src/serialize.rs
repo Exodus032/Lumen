@@ -1,8 +1,7 @@
 //! HTML fragment serialization algorithm (`innerHTML`/`outerHTML` getters).
 //!
 //! Iterative (explicit stack), so arbitrarily deep trees cannot overflow
-//! the thread stack. `<template>` contents are the template's children in
-//! this DOM, so they serialize like any other children.
+//! the thread stack. A `<template>` serializes its content fragment.
 
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
 
@@ -105,6 +104,7 @@ fn is_void(elem: &ElementData) -> bool {
 
 /// Push the children of `id` so that the first one is popped first.
 fn push_children(doc: &Document, id: NodeId, stack: &mut Vec<Step>) {
+    let id = doc.existing_template_content(id).unwrap_or(id);
     let start = stack.len();
     stack.extend(doc.children(id).map(Step::Node));
     stack[start..].reverse();

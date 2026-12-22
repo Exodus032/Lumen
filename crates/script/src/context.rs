@@ -3,39 +3,45 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
-use lumen_common::net::{EventSourceEvent, WebSocketCommand, WebSocketEvent};
 use lumen_common::script::{
-    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, ResourceTiming,
-    ScriptContext, ScriptHost,
+    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, PostedMessage,
+    ResourceTiming, ScriptContext, ScriptHost,
 };
 use lumen_common::{EngineServices, Url};
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
-use rquickjs::function::{Constructor, IntoArgs, This};
+use rquickjs::function::{Constructor, IntoArgs, Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
-    Array, ArrayBuffer, Coerced, Context, Ctx, FromJs, Function, Module, Object, Persistent,
-    Runtime, Value,
+    Array, Coerced, Context, Ctx, FromJs, Function, Module, Object, Persistent, Runtime, Value,
 };
 
 use crate::ScriptLimits;
 use crate::natives::{
     self, net_result, percent_decode, spawn_fetch, spawn_stream, stream_head_result,
 };
-use crate::shared::{MAX_PARALLEL_FETCHES, MEDIA_POLL, NET_POLL, ReadyState, Shared, StreamEvent};
-use crate::worker::FromWorker;
+use crate::shared::{MEDIA_POLL, NET_POLL, ReadyState, Shared};
+use crate::worker::{FromWorker, PageEvent};
 
 /// The DOM/window prelude (see `prelude.js`).
 const PRELUDE: &str = include_str!("prelude.js");
 /// The prelude without comments and indentation, built once per process.
-static PRELUDE_MIN: LazyLock<String> = LazyLock::new(|| natives::minify(PRELUDE));
+static PRELUDE_MIN: LazyLock<String> =
+    LazyLock::new(|| natives::minify(&natives::without_lazy_globals(PRELUDE)));
+/// The chunk defining each lazy global of the window.
+pub(crate) static LAZY_GLOBALS: LazyLock<std::collections::HashMap<&str, &str>> =
+    LazyLock::new(|| natives::lazy_globals(PRELUDE));
 /// Compiled `<input pattern>` regexps kept per context (LRU).
 const PATTERN_CACHE: usize = 16;
+
+/// A collection of a heap shared by same-origin frames serves every realm
+/// for this long (each costs up to hundreds of milliseconds).
+const SHARED_HEAP_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A compiled `pattern` (`None`: invalid) for [`ScriptContext::pattern_matches`].
 type CompiledPattern = (Box<str>, Option<Persistent<Object<'static>>>);
@@ -132,6 +138,14 @@ impl ChildRealms for ChildFactory {
             }
         });
         Some(Box::new(child))
+    }
+
+    fn remove(&self, element: NodeId) {
+        if let Some(parent) = self.0.upgrade() {
+            let p = &parent.shared;
+            p.frames.borrow_mut().remove(&element);
+            p.frame_docs.borrow_mut().retain(|_, e| *e != element);
+        }
     }
 }
 
@@ -273,10 +287,19 @@ impl JsContext {
         let internals = enter(&shared, &context, |ctx| {
             let built = (|| {
                 let n = natives::install(&ctx, &shared)?;
+                n.set("primordials", natives::primordials(&ctx)?)?;
                 ctx.globals().set("__lumenNatives", n)?;
                 let mut opts = EvalOptions::default();
                 opts.filename = Some("lumen:prelude".to_owned());
                 let i: Object = ctx.eval_with_options(PRELUDE_MIN.as_str(), opts)?;
+                let enforced = shared.with_doc(|d| {
+                    let inherit = parent.map(|p| &p.shared.trusted);
+                    shared.trusted.init(d, inherit).required_by.is_some()
+                });
+                if enforced {
+                    i.get::<_, Function>("loadChunk")?
+                        .call::<_, ()>(("trusted",))?;
+                }
                 Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
             })();
             match built {
@@ -378,7 +401,7 @@ impl JsContext {
         match e {
             rquickjs::Error::Exception => {
                 let v = ctx.catch();
-                self.report_value(ctx, i, v);
+                self.report_value(ctx, i, v, false);
             }
             other => self
                 .shared
@@ -386,15 +409,14 @@ impl JsContext {
         }
     }
 
-    fn report_value<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, v: Value<'js>) {
+    fn report_value<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, v: Value<'js>, muted: bool) {
         let s = &self.shared;
         if s.interrupted.get() {
             if !self.timeout_reported.replace(true) {
                 let secs = self.entry_secs.get() as f64;
                 // Where it was interrupted: the looping script's frames.
-                let stack = v
-                    .as_object()
-                    .and_then(|o| o.get::<_, String>("stack").ok())
+                let stack = crate::muted::text(&v, muted)
+                    .or_else(|| v.as_object()?.get::<_, String>("stack").ok())
                     .map(|st| {
                         let lines: Vec<&str> = st.lines().take(6).collect();
                         format!("\n{}", lines.join("\n"))
@@ -410,7 +432,7 @@ impl JsContext {
         }
         let reported = i
             .get::<_, Function>("report")
-            .and_then(|f| f.call::<_, ()>((v.clone(),)));
+            .and_then(|f| f.call::<_, ()>((v.clone(), muted)));
         if reported.is_err() {
             let _ = ctx.catch();
             s.console(
@@ -427,7 +449,7 @@ impl JsContext {
             match ctx.drain_jobs() {
                 Ok(()) => break,
                 Err(job) => match job.into_value(ctx) {
-                    Ok(v) => self.report_value(ctx, i, v),
+                    Ok(v) => self.report_value(ctx, i, v, false),
                     Err(_) => {
                         let _ = ctx.catch();
                     }
@@ -459,7 +481,6 @@ impl JsContext {
         }
         self.call::<_, ()>(ctx, i, "sweep", ());
         self.drain(ctx, i);
-        *s.last_url.borrow_mut() = s.doc_url();
         // Script texts loaded for `toString` live for one entry (`fnsource.rs`).
         s.stripped.borrow_mut().release();
     }
@@ -524,8 +545,15 @@ impl JsContext {
                 }
                 r
             };
-            if let Err(e) = result {
-                self.report_error(ctx, i, e);
+            match result {
+                // A primitive it throws carries no mark.
+                Err(rquickjs::Error::Exception)
+                    if self.shared.muted_scripts.borrow().contains(&file) =>
+                {
+                    self.report_value(ctx, i, ctx.catch(), true);
+                }
+                Err(e) => self.report_error(ctx, i, e),
+                Ok(()) => {}
             }
         });
     }
@@ -537,32 +565,12 @@ impl JsContext {
             let Ok(done) = s.net.borrow().rx.try_recv() else {
                 break;
             };
-            let mut start = Vec::new();
-            let mut streams = Vec::new();
-            {
-                let mut net = s.net.borrow_mut();
-                net.outstanding = net.outstanding.saturating_sub(1);
-                if done.from_thread {
-                    net.threads = net.threads.saturating_sub(1);
-                    while net.threads < MAX_PARALLEL_FETCHES
-                        && let Some(job) = net.queue.pop_front()
-                    {
-                        net.threads += 1;
-                        start.push(job);
-                    }
-                    while net.threads < MAX_PARALLEL_FETCHES
-                        && let Some(job) = net.stream_queue.pop_front()
-                    {
-                        net.threads += 1;
-                        streams.push(job);
-                    }
-                }
+            let started = s.net.borrow_mut().finished(&done);
+            for (id, plan) in started.fetches {
+                spawn_fetch(&**s, id, plan);
             }
-            for (id, plan) in start {
-                spawn_fetch(s, id, plan);
-            }
-            for (id, plan, tx) in streams {
-                spawn_stream(s, id, plan, tx);
+            for (id, plan, tx) in started.streams {
+                spawn_stream(&**s, id, plan, tx);
             }
             if done.finished {
                 self.drain(ctx, i);
@@ -578,7 +586,7 @@ impl JsContext {
                 s.console(ConsoleLevel::Error, e, None);
             }
             let started = Instant::now();
-            match net_result(ctx, s, done.result) {
+            match net_result(ctx, &**s, done.result) {
                 Ok(obj) => {
                     self.call::<_, ()>(ctx, i, "netDone", (done.id, obj));
                 }
@@ -592,63 +600,22 @@ impl JsContext {
         }
         // Streaming heads (and planning/head errors) as soon as they arrive.
         loop {
-            let ids: Vec<u32> = s.net.borrow().streams.keys().copied().collect();
-            if ids.is_empty() {
+            // (Not a `while let`: the borrow must end before the calls.)
+            let Some((id, head)) = s.net.borrow_mut().next_head() else {
                 break;
-            }
-            let mut progressed = false;
-            for id in ids {
-                let action = {
-                    let mut net = s.net.borrow_mut();
-                    let Some(conn) = net.streams.get_mut(&id) else {
-                        continue;
-                    };
-                    if let Some(message) = conn.error.take() {
-                        Some(Err(message))
-                    } else if conn.head_delivered {
-                        None
-                    } else {
-                        let event = conn.pending.take().or_else(|| conn.rx.try_recv().ok());
-                        match event {
-                            Some(StreamEvent::Head(head)) => {
-                                conn.head_delivered = true;
-                                Some(Ok(head))
-                            }
-                            Some(StreamEvent::Fail(message)) => Some(Err(message)),
-                            Some(other) => {
-                                conn.pending = Some(other);
-                                None
-                            }
-                            None => None,
-                        }
-                    }
-                };
-                match action {
-                    Some(Ok(head)) => {
-                        progressed = true;
-                        match stream_head_result(ctx, &head) {
-                            Ok(obj) => {
-                                self.call::<_, ()>(ctx, i, "netHead", (id, obj));
-                            }
-                            Err(e) => self.report_error(ctx, i, e),
-                        }
-                    }
-                    Some(Err(message)) => {
-                        progressed = true;
-                        {
-                            let mut net = s.net.borrow_mut();
-                            if net.streams.remove(&id).is_some() {
-                                net.outstanding = net.outstanding.saturating_sub(1);
-                            }
-                        }
-                        s.console(ConsoleLevel::Error, &message, None);
-                        self.call::<_, ()>(ctx, i, "netFail", (id, message));
-                        self.drain(ctx, i);
-                    }
-                    None => {}
+            };
+            match head.map(|head| stream_head_result(ctx, &head)) {
+                Ok(Ok(obj)) => {
+                    self.call::<_, ()>(ctx, i, "netHead", (id, obj));
+                }
+                Ok(Err(e)) => self.report_error(ctx, i, e),
+                Err(message) => {
+                    s.console(ConsoleLevel::Error, &message, None);
+                    self.call::<_, ()>(ctx, i, "netFail", (id,));
                 }
             }
-            if !progressed || s.interrupted.get() {
+            self.drain(ctx, i);
+            if s.interrupted.get() {
                 break;
             }
         }
@@ -676,93 +643,103 @@ impl JsContext {
         }
     }
 
-    /// Deliver cross-realm MessagePort/BroadcastChannel events.
-    fn deliver_hub<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+    /// Deliver worker, `MessagePort` and `BroadcastChannel` events, each as a
+    /// task of the page's event loop, in the order they were sent. Pages post
+    /// to themselves in a loop (React's scheduler): after [`EVENT_BUDGET`]
+    /// the rest waits for the next turn, after timers, input and rendering.
+    fn deliver_events<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
-        while let Some(event) = s.next_hub_event() {
+        let started = Instant::now();
+        while let Some(event) = s.next_event() {
             match event {
-                crate::hub::HubEvent::PortMessage { port, wire } => {
-                    self.call::<_, ()>(ctx, i, "portMessage", (port, wire));
-                }
-                crate::hub::HubEvent::PortClosed { port } => {
-                    self.call::<_, ()>(ctx, i, "portClosed", (port,));
-                }
-                crate::hub::HubEvent::Broadcast { sub, wire, origin } => {
-                    self.call::<_, ()>(ctx, i, "broadcastMessage", (sub, wire, origin));
-                }
-                crate::hub::HubEvent::Storage { key, old, new, url } => {
-                    // `StorageEvent` and `localStorage` live in the `win` chunk.
-                    self.call::<_, ()>(ctx, i, "loadChunk", ("win",));
-                    self.call::<_, ()>(ctx, i, "storageEvent", (key, old, new, url));
-                }
-                // Only realms that loaded the `perm` chunk subscribe.
-                crate::hub::HubEvent::Permission { dismissed } => {
-                    // Prompt ids start at 1; 0 = nothing dismissed.
-                    let dismissed = dismissed.map_or(0.0, |d| d as f64);
-                    self.call::<_, ()>(ctx, i, "permChanged", (dismissed,));
-                }
-                crate::hub::HubEvent::NotificationEvent { id, click } => {
-                    self.call::<_, ()>(ctx, i, "notificationEvent", (id as f64, click));
-                }
-                crate::hub::HubEvent::Platform { request, answer } => {
-                    if let Ok(value) = crate::permissions::answer_to_js(ctx, s, answer) {
-                        self.call::<_, ()>(ctx, i, "platformAnswer", (request, value));
-                    }
-                }
+                PageEvent::Hub(event) => self.deliver_hub(ctx, i, event),
+                PageEvent::Worker(id, event) => self.deliver_worker(ctx, i, id, event),
             }
             self.drain(ctx, i);
-            if s.interrupted.get() {
+            if s.interrupted.get() || started.elapsed() >= EVENT_BUDGET {
                 break;
+            }
+        }
+        if s.events_waiting() {
+            s.wake();
+        }
+    }
+
+    fn deliver_hub<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, event: crate::hub::HubEvent) {
+        use crate::hub::HubEvent;
+        let s = &self.shared;
+        match event {
+            HubEvent::PortReady { port } => {
+                if let Some(wire) = s.hub.take(s.hub_realm(), port) {
+                    self.call::<_, ()>(ctx, i, "portMessage", (port, wire.text()));
+                }
+            }
+            HubEvent::PortDone { port } => {
+                self.call::<_, ()>(ctx, i, "portDone", (port,));
+            }
+            HubEvent::Broadcast { sub, wire, origin } => {
+                self.call::<_, ()>(ctx, i, "broadcastMessage", (sub, wire, origin));
+            }
+            HubEvent::Storage { key, old, new, url } => {
+                // `StorageEvent` and `localStorage` live in the `win` chunk.
+                self.call::<_, ()>(ctx, i, "loadChunk", ("win",));
+                self.call::<_, ()>(ctx, i, "storageEvent", (key, old, new, url));
+            }
+            // Only realms that loaded the `perm` chunk subscribe.
+            HubEvent::Permission { dismissed } => {
+                // Prompt ids start at 1; 0 = nothing dismissed.
+                let dismissed = dismissed.map_or(0.0, |d| d as f64);
+                self.call::<_, ()>(ctx, i, "permChanged", (dismissed,));
+            }
+            HubEvent::WebGlEvicted => {
+                self.call::<_, ()>(ctx, i, "glEvicted", ());
+            }
+            HubEvent::NotificationEvent { id, click } => {
+                self.call::<_, ()>(ctx, i, "notificationEvent", (id as f64, click));
+            }
+            HubEvent::Platform { request, answer } => {
+                if let Ok(value) = crate::permissions::answer_to_js(ctx, s, answer) {
+                    self.call::<_, ()>(ctx, i, "platformAnswer", (request, value));
+                }
             }
         }
     }
 
-    /// Deliver events produced by this document's worker threads. Each event
-    /// is dispatched as a task of the page's event loop; an uncaught
-    /// exception in a listener is reported and does not stop the others.
-    fn deliver_workers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+    fn deliver_worker<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, id: u32, event: FromWorker) {
         let s = &self.shared;
-        loop {
-            let Some((id, event)) = s.workers.borrow_mut().next_event() else {
-                break;
-            };
-            match event {
-                FromWorker::Message(wire) => {
-                    self.call::<_, ()>(ctx, i, "workerMessage", (id, wire));
-                }
-                FromWorker::Error {
-                    message,
-                    filename,
-                    line,
-                    col,
-                    wire,
-                } => {
-                    self.call::<_, ()>(
-                        ctx,
-                        i,
-                        "workerError",
-                        (id, message, filename, line, col, wire),
-                    );
-                }
-                FromWorker::Console(level, text) => {
-                    let level = crate::natives::console_level(level);
-                    s.console(level, &text, None);
-                }
-                FromWorker::Closed => {
-                    self.call::<_, ()>(ctx, i, "workerClosed", (id,));
-                }
-                _ => {}
+        match event {
+            FromWorker::Message(wire) => {
+                self.call::<_, ()>(ctx, i, "workerMessage", (id, wire.text()));
             }
-            self.drain(ctx, i);
-            if s.interrupted.get() {
-                break;
+            FromWorker::Error {
+                message,
+                filename,
+                line,
+                col,
+                stack,
+            } => {
+                self.call::<_, ()>(
+                    ctx,
+                    i,
+                    "workerError",
+                    (id, message, filename, line, col, stack),
+                );
             }
+            FromWorker::LoadFailed(message) => {
+                s.console(ConsoleLevel::Error, &message, None);
+                self.call::<_, ()>(ctx, i, "workerLoadFailed", (id,));
+            }
+            FromWorker::Console(level, text) => {
+                s.console(crate::natives::console_level(level), &text, None);
+            }
+            FromWorker::Closed => {
+                s.workers.borrow_mut().remove(id);
+                self.call::<_, ()>(ctx, i, "workerClosed", (id,));
+            }
+            _ => {}
         }
     }
 
-    /// Deliver WebSocket/EventSource events produced by their threads. Each
-    /// event is dispatched as a task of the page's event loop, like a
-    /// finished fetch; a closed socket is dropped from the table first.
     /// Deliver service worker messages and `controllerchange`s queued for
     /// this document's client endpoint.
     fn deliver_service_worker<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
@@ -771,96 +748,30 @@ impl JsContext {
             Some(client) => client.take(),
             None => return,
         };
-        if rows.is_empty() {
-            return;
+        for msg in rows {
+            self.call::<_, ()>(ctx, i, "swDeliver", (msg.row(),));
+            self.drain(ctx, i);
         }
-        self.call::<_, ()>(ctx, i, "swDeliver", (rows,));
     }
 
+    /// Deliver WebSocket/EventSource events produced by their threads. Each
+    /// event is dispatched as a task of the page's event loop, like a
+    /// finished fetch.
     fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
         let s = &self.shared;
         loop {
-            let mut progressed = false;
-            let ids: Vec<u32> = s.sockets.borrow().ws.keys().copied().collect();
-            for id in ids {
-                let event = {
-                    let sockets = s.sockets.borrow();
-                    sockets.ws.get(&id).and_then(|c| c.events.try_recv().ok())
-                };
-                let Some(event) = event else {
-                    continue;
-                };
-                progressed = true;
-                match event {
-                    WebSocketEvent::Open {
-                        protocol,
-                        extensions,
-                    } => {
-                        self.call::<_, ()>(ctx, i, "wsOpen", (id, protocol, extensions));
-                    }
-                    WebSocketEvent::Text(text) => {
-                        self.call::<_, ()>(ctx, i, "wsText", (id, text));
-                    }
-                    WebSocketEvent::Binary(bytes) => {
-                        if let Ok(buffer) = ArrayBuffer::new(ctx.clone(), bytes) {
-                            self.call::<_, ()>(ctx, i, "wsBinary", (id, buffer));
-                        }
-                    }
-                    WebSocketEvent::Error(message) => {
-                        self.call::<_, ()>(ctx, i, "wsError", (id, message));
-                    }
-                    WebSocketEvent::Close {
-                        code,
-                        reason,
-                        was_clean,
-                    } => {
-                        s.sockets.borrow_mut().ws.remove(&id);
-                        self.call::<_, ()>(ctx, i, "wsClose", (id, code, reason, was_clean));
-                    }
+            let Some((name, args)) = crate::socket::next_call(ctx, &mut s.sockets.borrow_mut())
+            else {
+                break;
+            };
+            match args {
+                Ok(args) => {
+                    self.call::<_, ()>(ctx, i, name, (Rest(args),));
                 }
-                self.drain(ctx, i);
-                if s.interrupted.get() {
-                    return;
-                }
+                Err(e) => self.report_error(ctx, i, e),
             }
-            let ids: Vec<u32> = s.sockets.borrow().sources.keys().copied().collect();
-            for id in ids {
-                let event = {
-                    let sockets = s.sockets.borrow();
-                    sockets
-                        .sources
-                        .get(&id)
-                        .and_then(|c| c.events.try_recv().ok())
-                };
-                let Some(event) = event else {
-                    continue;
-                };
-                progressed = true;
-                match event {
-                    EventSourceEvent::Open => {
-                        self.call::<_, ()>(ctx, i, "esOpen", (id,));
-                    }
-                    EventSourceEvent::Message {
-                        event,
-                        data,
-                        last_event_id,
-                    } => {
-                        self.call::<_, ()>(ctx, i, "esMessage", (id, event, data, last_event_id));
-                    }
-                    EventSourceEvent::Error(message) => {
-                        self.call::<_, ()>(ctx, i, "esError", (id, message));
-                    }
-                    EventSourceEvent::Fatal(message) => {
-                        s.sockets.borrow_mut().sources.remove(&id);
-                        self.call::<_, ()>(ctx, i, "esFatal", (id, message));
-                    }
-                }
-                self.drain(ctx, i);
-                if s.interrupted.get() {
-                    return;
-                }
-            }
-            if !progressed {
+            self.drain(ctx, i);
+            if s.interrupted.get() {
                 break;
             }
         }
@@ -932,31 +843,17 @@ impl Drop for JsContext {
         }
         // Workers die with their document. Dropping the senders would end
         // their loops too; the flag also interrupts a running script.
-        for (_, worker) in self.shared.workers.borrow_mut().map.drain() {
-            worker
-                .terminate
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let _ = worker.tx.send(crate::worker::ToWorker::Terminate);
-        }
-        // Sockets close with the document: a polite `away` close, then the
-        // senders die so their threads stop (EventSource threads see the
-        // dropped command channel between body reads).
-        {
-            let mut sockets = self.shared.sockets.borrow_mut();
-            for (_, conn) in sockets.ws.drain() {
-                let _ = conn.command.send(WebSocketCommand::Close {
-                    code: 1001,
-                    reason: String::new(),
-                });
-            }
-            sockets.sources.clear();
-        }
+        self.shared.workers.borrow_mut().clear();
+        self.shared.sockets.borrow_mut().close_all();
         // Canvas surfaces script created (element canvases belong to the page).
-        for handle in self.shared.canvas_handles.borrow_mut().drain() {
+        for handle in self.shared.canvas_handles.borrow_mut().take_owned() {
             self.shared.services.canvas.release(handle);
         }
         // Release every JS value held on the Rust side while the runtime lives.
         self.shared.rejections.borrow_mut().clear();
+        self.shared
+            .trusted
+            .clear(self.context.as_raw().as_ptr() as usize);
         self.patterns.borrow_mut().clear();
         self.internals = None;
     }
@@ -1134,12 +1031,18 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
     }
 }
 
+/// Worker, port and channel events run per loop turn at most this long.
+const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// Due timers run per loop turn at most this long (one long callback still
 /// runs to completion); the rest wait for the next turn.
 const TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Best-effort text of a thrown value.
 fn describe(v: &Value<'_>) -> String {
+    if let Some(text) = crate::muted::text(v, false) {
+        return text;
+    }
     if let Some(e) = v.as_exception() {
         return e.message().unwrap_or_else(|| "error".to_owned());
     }
@@ -1262,10 +1165,16 @@ fn detail_object<'js>(
     let related = |n: Option<NodeId>| n.map(|n| n.index() as u32);
     let kind = match event.detail {
         EventDetail::None => {
-            if event.event_type == "hashchange" {
-                d.set("oldURL", s.last_url.borrow().as_str())?;
-                d.set("newURL", s.doc_url().as_str())?;
+            if event.event_type == "hashchange"
+                && let Some((old, new)) = s.host.borrow().hash_change()
+            {
+                d.set("oldURL", old.as_str())?;
+                d.set("newURL", new.as_str())?;
             }
+            "plain"
+        }
+        EventDetail::PopState { traversal } => {
+            d.set("traversal", traversal)?;
             "plain"
         }
         EventDetail::Mouse(m) | EventDetail::Drag { mouse: m, .. } => {
@@ -1384,7 +1293,7 @@ impl ScriptContext for JsContext {
                             .as_object()
                             .and_then(|o| o.get::<_, String>("message").ok())
                             .unwrap_or_else(|| describe(&v));
-                        self.report_value(ctx, i, v);
+                        self.report_value(ctx, i, v, false);
                         m
                     } else {
                         e.to_string()
@@ -1396,6 +1305,15 @@ impl ScriptContext for JsContext {
         .unwrap_or_else(|| Err("JavaScript context is unavailable".to_owned()))
     }
 
+    fn mute_script(&mut self, url: &Url) {
+        self.run(|ctx, _| {
+            if crate::muted::mute(ctx, url.as_str()).is_ok() {
+                let muted = &self.shared.muted_scripts;
+                muted.borrow_mut().insert(url.as_str().to_owned());
+            }
+        });
+    }
+
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
         let s = self.shared.clone();
         s.current_script.set(element);
@@ -1404,18 +1322,6 @@ impl ScriptContext for JsContext {
         let strip = source.len() >= STRIP_SOURCE_MIN
             && element
                 .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
-        // HTML "muted errors": an external classic script from another
-        // origin fetched without CORS (no `crossorigin` attribute).
-        let muted = element.is_some_and(|el| {
-            s.with_doc(|d| {
-                d.element(el)
-                    .is_some_and(|e| e.has_attr("src") && !e.has_attr("crossorigin"))
-                    && url.origin() != d.url.origin()
-            })
-        });
-        if muted {
-            s.muted_scripts.borrow_mut().insert(url.as_str().to_owned());
-        }
         // Before running: the script may stringify its own functions.
         let strip = strip.then(|| s.stripped.borrow_mut().add(url.as_str(), source));
         self.eval_classic(source, url.as_str().to_owned(), strip);
@@ -1474,7 +1380,17 @@ impl ScriptContext for JsContext {
 
     fn run_javascript_url(&mut self, url: &Url) {
         let code = url.as_str().get("javascript:".len()..).unwrap_or("");
-        let code = percent_decode(code);
+        let mut code = percent_decode(code);
+        if self.shared.trusted.enforced() {
+            // The default policy's text, nothing without its approval.
+            let approved = self.run(|ctx, i| {
+                self.call::<_, Option<String>>(ctx, i, "trustedUrl", (code.as_str(),))
+            });
+            let Some(Some(Some(text))) = approved else {
+                return;
+            };
+            code = text;
+        }
         let file = self.shared.doc_url().as_str().to_owned();
         self.eval_classic(&code, file, None);
     }
@@ -1563,8 +1479,7 @@ impl ScriptContext for JsContext {
         self.run(|ctx, i| {
             self.deliver_network(ctx, i);
             self.deliver_media(ctx, i);
-            self.deliver_hub(ctx, i);
-            self.deliver_workers(ctx, i);
+            self.deliver_events(ctx, i);
             if crate::audio::pending(&s) {
                 self.call::<_, ()>(ctx, i, "audioDeliver", ());
                 self.drain(ctx, i);
@@ -1597,7 +1512,8 @@ impl ScriptContext for JsContext {
             let sockets = s.sockets.borrow();
             net.in_flight()
                 || !net.streams.is_empty()
-                || !s.workers.borrow().map.is_empty()
+                || !s.workers.borrow().is_empty()
+                || s.events_waiting()
                 || crate::audio::live(s)
                 || s.sw_client.borrow().as_ref().is_some_and(|c| c.pending())
                 || !sockets.ws.is_empty()
@@ -1773,11 +1689,24 @@ impl ScriptContext for JsContext {
         self.run(|ctx, i| {
             self.call::<_, ()>(ctx, i, "collect", ());
         });
+        // Same-origin frames share one heap, and each asks for a collection
+        // after its load: another realm's recent one did this realm's work.
+        let realm = self.shared.doc_id;
+        let collected = &self.shared.realms.collected;
+        if collected
+            .get()
+            .is_some_and(|(by, at)| by != realm && at.elapsed() < SHARED_HEAP_GC_INTERVAL)
+        {
+            return;
+        }
         self.runtime.run_gc();
         // Finalization callbacks queued by the collection recycle detached
-        // subtrees; run them now.
-        self.run(|_, _| ());
-        self.runtime.run_gc();
+        // subtrees; run them now and collect what they let go.
+        if self.runtime.is_job_pending() {
+            self.run(|_, _| ());
+            self.runtime.run_gc();
+        }
+        collected.set(Some((realm, Instant::now())));
     }
 
     fn heap_bytes(&self) -> usize {
@@ -1813,25 +1742,38 @@ impl ScriptContext for JsContext {
 
     fn deliver_message(
         &mut self,
-        json: &str,
+        message: PostedMessage,
         origin: &str,
         from_parent: bool,
         frame: Option<NodeId>,
     ) {
         let raw = frame.map_or(0, |f| f.index() as u32 + 1);
         self.run(|ctx, i| {
-            self.call::<_, ()>(ctx, i, "deliverMessage", (json, origin, from_parent, raw));
+            self.call::<_, ()>(
+                ctx,
+                i,
+                "deliverMessage",
+                (message.json(), origin, from_parent, raw),
+            );
         });
     }
 
-    fn deliver_sibling_message(&mut self, json: &str, origin: &str, name: &str) {
+    fn deliver_sibling_message(&mut self, message: PostedMessage, origin: &str, name: &str) {
         self.run(|ctx, i| {
-            self.call::<_, ()>(ctx, i, "deliverMessage", (json, origin, true, 0, name));
+            self.call::<_, ()>(
+                ctx,
+                i,
+                "deliverMessage",
+                (message.json(), origin, true, 0, name),
+            );
         });
     }
 
     fn document_complete(&mut self) {
         self.shared.ready_state.set(ReadyState::Complete);
+        // No script ran while the page loaded: its inline handlers may name
+        // elements all the same.
+        self.run(|ctx, i| self.call::<_, ()>(ctx, i, "syncNamedElements", ()));
     }
 
     fn child_realms(&mut self) -> Option<Rc<dyn ChildRealms>> {
@@ -1868,7 +1810,7 @@ impl ScriptContext for JsContext {
         *self.shared.opener.borrow_mut() = origin.map(str::to_owned);
     }
 
-    fn deliver_window_message(&mut self, json: &str, origin: &str, from: Option<u32>) {
+    fn deliver_window_message(&mut self, message: PostedMessage, origin: &str, from: Option<u32>) {
         // `-1`: the opener; otherwise the popup handle.
         let from = from.map_or(-1, i64::from);
         self.run(|ctx, i| {
@@ -1876,7 +1818,7 @@ impl ScriptContext for JsContext {
                 ctx,
                 i,
                 "deliverMessage",
-                (json, origin, false, 0, rquickjs::Undefined, from),
+                (message.json(), origin, false, 0, rquickjs::Undefined, from),
             );
         });
     }
@@ -1999,9 +1941,9 @@ struct ModuleLoader {
 }
 
 fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
-    let (doc_url, base) = (s.client_url(), s.with_doc(|d| d.base_url()));
+    let (client, base) = (s.client(), s.with_doc(|d| d.base_url()));
     crate::modprefetch::FetchContext {
-        doc_url,
+        client,
         base,
         fetcher: s.services.fetcher.clone(),
     }
@@ -2039,7 +1981,8 @@ impl Loader for ModuleLoader {
                 &format!("Failed to load module script '{name}': {e}"),
                 None,
             );
-            rquickjs::Error::new_loading_message(name, e)
+            // The page may not know more (a redirect's target, say).
+            rquickjs::Error::new_loading_message(name, "failed to fetch")
         })?;
         let source = if json {
             format!("export default ({source}\n);")

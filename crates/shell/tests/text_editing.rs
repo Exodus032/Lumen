@@ -55,6 +55,7 @@ fn end_without_movement_keeps_the_vertical_goal() {
         .unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let title = |prefix: &str| {

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use lumen_common::Url;
-use lumen_common::display::{DisplayList, DisplayListBuilder};
+use lumen_common::display::{DisplayList, DisplayListBuilder, Repaint};
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Rect, Size};
 use lumen_common::image::DecodedImage;
@@ -14,8 +14,8 @@ use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
 use lumen_common::style::{
-    BorderStyle, Color, ComputedStyle, CornerRadius, Display, Float, MaskImage, Overflow, Position,
-    Visibility,
+    BlendMode, BorderStyle, Color, ComputedStyle, CornerRadius, Display, FilterOp, Float,
+    MaskImage, Overflow, Position, Visibility,
 };
 use lumen_common::text::{FontKey, FontMetrics};
 use lumen_paint::Painter;
@@ -179,6 +179,12 @@ impl Gen {
         }
         if self.rng.chance(6) {
             s.mask_image = MaskImage::Url(Arc::new(Url::parse(MASK_URL).unwrap()));
+        }
+        if self.rng.chance(6) {
+            s.mix_blend_mode = BlendMode::Multiply;
+        }
+        if self.rng.chance(6) {
+            s.filter = [FilterOp::Blur(2.0)].into();
         }
         s
     }
@@ -446,6 +452,40 @@ fn edit(g: &mut Gen, doc: &mut Spec) -> Option<NodeId> {
     Some(get_mut(b, pick).node)
 }
 
+/// One in-place style change as a paint-only restyle would make it.
+/// (often of the same node as `last`: running animations).
+fn repaint(g: &mut Gen, doc: &mut Spec, last: &mut Option<NodeId>) -> Option<Repaint> {
+    let mut boxes = Vec::new();
+    find(doc, &|_| true, &mut Vec::new(), &mut boxes);
+    let again = last.filter(|_| g.rng.chance(70)).and_then(|n| {
+        let mut same = Vec::new();
+        find(doc, &|s| s.node == n, &mut Vec::new(), &mut same);
+        same.pop()
+    });
+    let path = again.unwrap_or_else(|| boxes[g.rng.below(boxes.len() as u64) as usize].clone());
+    let color = g.color();
+    let s = get_mut(doc, &path);
+    let stacks = |s: &Spec| s.style.opacity < 1.0 || !s.style.filter.is_empty();
+    *last = Some(s.node);
+    let before = stacks(s);
+    let change = g.rng.below(6);
+    match change {
+        0 | 5 => s.style.background_color = color,
+        1 => s.style.color = color,
+        2 => s.style.opacity = 0.5,
+        3 => s.style.opacity = 1.0,
+        _ => match &mut s.transform {
+            Some(t) => t.offset_x += 7.0,
+            None => s.style.visibility = Visibility::Hidden,
+        },
+    }
+    Some(Repaint {
+        node: s.node,
+        restacked: stacks(s) != before,
+        own: matches!(change, 0 | 1 | 5),
+    })
+}
+
 /// A fresh build on another thread, so this thread keeps what it remembers
 /// of the list it built or patched last (as an engine thread would).
 fn fresh_build(painter: &Painter, tree: &LayoutTree) -> DisplayList {
@@ -456,6 +496,7 @@ fn fresh_build(painter: &Painter, tree: &LayoutTree) -> DisplayList {
 fn patched_list_equals_fresh_build() {
     let painter = Painter::new();
     let (mut patched_count, mut declined, mut cases, mut changed) = (0, 0, 0, 0);
+    let mut repaints = 0;
     let seeds: u64 = std::env::var("LUMEN_PATCH_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -467,22 +508,34 @@ fn patched_list_equals_fresh_build() {
         };
         let mut doc = g.document();
         let mut list = painter.build(&flatten(&doc));
+        let mut last = None;
         // A chain of edits, each patched onto the previous result.
-        for step in 0..4 {
-            let mut roots = Vec::new();
-            for _ in 0..1 + g.rng.below(2) {
-                roots.extend(edit(&mut g, &mut doc));
+        for step in 0..8 {
+            let (mut roots, mut repainted) = (Vec::new(), Vec::new());
+            let kind = g.rng.below(3);
+            if kind != 1 {
+                for _ in 0..1 + g.rng.below(2) {
+                    roots.extend(edit(&mut g, &mut doc));
+                }
             }
-            if roots.is_empty() {
+            if kind != 0 {
+                for _ in 0..1 + g.rng.below(3) {
+                    repainted.extend(repaint(&mut g, &mut doc, &mut last));
+                }
+            }
+            if roots.is_empty() && repainted.is_empty() {
                 break;
             }
-            cases += 1;
+            cases += usize::from(repainted.is_empty());
             let tree = flatten(&doc);
             let fresh = fresh_build(&painter, &tree);
-            let mut work = list.clone();
-            if painter.patch(&tree, &mut work, &roots) {
-                patched_count += 1;
-                if work != list {
+            if let Some(work) = painter.patch(&tree, &list, &roots, &repainted) {
+                if repainted.is_empty() {
+                    patched_count += 1;
+                } else {
+                    repaints += 1;
+                }
+                if repainted.is_empty() && work != list {
                     changed += 1;
                 }
                 if work != fresh {
@@ -506,15 +559,18 @@ fn patched_list_equals_fresh_build() {
                 }
                 list = work;
             } else {
-                declined += 1;
-                assert_eq!(work, list, "a declined patch leaves the list untouched");
+                if repainted.is_empty() {
+                    declined += 1;
+                }
                 list = painter.build(&tree);
             }
         }
     }
     println!(
-        "{cases} edits: {patched_count} patched ({changed} changed the list), {declined} declined"
+        "{cases} edits: {patched_count} patched ({changed} changed the list), {declined} declined; \
+         {repaints} repaints patched"
     );
+    assert!(repaints as u64 >= seeds / 4, "too few repaints: {repaints}");
     assert!(
         patched_count * 10 >= cases * 7 && changed * 2 >= patched_count,
         "too few patches: {patched_count} of {cases} ({declined} declined, {changed} changed)"
@@ -534,8 +590,11 @@ fn patchable() -> (Spec, Spec, Vec<NodeId>) {
         let Some(root) = edit(&mut g, &mut edited) else {
             continue;
         };
-        let mut list = painter.build(&flatten(&doc));
-        if painter.patch(&flatten(&edited), &mut list, &[root]) {
+        let list = painter.build(&flatten(&doc));
+        if painter
+            .patch(&flatten(&edited), &list, &[root], &[])
+            .is_some()
+        {
             return (doc, edited, vec![root]);
         }
     }
@@ -556,25 +615,19 @@ fn declines_lists_it_did_not_paint_last() {
     }
     .document();
     let _ = painter.build(&flatten(&other));
-    let mut work = list.clone();
-    assert!(!painter.patch(&new_tree, &mut work, &roots));
-    assert_eq!(work, list);
+    assert!(painter.patch(&new_tree, &list, &roots, &[]).is_none());
 
     // Nothing was built on this thread.
     let list = painter.build(&flatten(&doc));
     let declined = std::thread::scope(|s| {
-        s.spawn(|| {
-            let mut work = list.clone();
-            !painter.patch(&new_tree, &mut work, &roots) && work == list
-        })
-        .join()
-        .unwrap()
+        s.spawn(|| painter.patch(&new_tree, &list, &roots, &[]).is_none())
+            .join()
+            .unwrap()
     });
     assert!(declined);
 
     // A root without a fragment.
-    let mut work = painter.build(&flatten(&doc));
-    let before = work.clone();
-    assert!(!painter.patch(&new_tree, &mut work, &[NodeId::from_index(999_999)]));
-    assert_eq!(work, before);
+    let list = painter.build(&flatten(&doc));
+    let gone = [NodeId::from_index(999_999)];
+    assert!(painter.patch(&new_tree, &list, &gone, &[]).is_none());
 }

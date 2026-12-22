@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::media::MediaPlayer;
-use lumen_common::net::{CacheMode, Credentials, Destination, Fetcher, Method, Request};
+use lumen_common::net::{CacheMode, Credentials, Destination, Fetcher, Request};
 use lumen_media::player::Player;
 use lumen_net::NetFetcher;
 
@@ -26,19 +26,16 @@ fn main() {
         .first()
         .cloned()
         .unwrap_or_else(|| "http://127.0.0.1:8137/out/progressive.mp4".to_owned());
-    let seconds: f64 = args.get(1).and_then(|value| value.parse().ok()).unwrap_or(3.0);
+    let seconds: f64 = args
+        .get(1)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3.0);
     let mute = args.iter().any(|arg| arg == "mute");
     let url = Url::parse(&url).expect("valid URL");
     let request = Request {
-        url,
-        method: Method::Get,
-        headers: Vec::new(),
-        body: None,
-        destination: Destination::Other,
-        referrer: None,
         cache: CacheMode::NoStore,
         credentials: Credentials::Omit,
-        top_level: None,
+        ..Request::from_browser(url, Destination::Other)
     };
     let fetcher: Arc<dyn Fetcher> = Arc::new(NetFetcher::new());
     let waker_hits = Arc::new(AtomicUsize::new(0));

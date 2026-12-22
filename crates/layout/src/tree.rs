@@ -200,6 +200,9 @@ pub(crate) struct BoxTree {
     /// Anchor positioning state; `None` when no box uses anchor
     /// positioning ([`crate::anchor`]).
     pub anchors: Option<Box<crate::anchor::Anchors>>,
+    /// Some `text-box-trim` trims a line inside a descendant block: how
+    /// that block lays out depends on its ancestors.
+    pub trims_across: bool,
 }
 
 /// Register a mixed length so taffy can resolve it exactly through
@@ -339,7 +342,7 @@ fn compute_replaced(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> Layou
 /// Replaced-element sizing of box `id` with content-box size `natural`
 /// (`(0, 0)` = none) and natural aspect ratio `natural_ratio` (images and
 /// SVGs; `None` for form controls). Without a natural size, a ratio sizes
-/// the box from the available width (300 px when that is indefinite).
+/// the box from the available width (none when that is indefinite).
 pub(crate) fn replaced_size(
     tree: &BoxTree,
     id: NodeId,
@@ -442,8 +445,10 @@ pub(crate) fn replaced_size(
             let (mut w, mut h) = natural;
             if w == 0.0 && h == 0.0 {
                 // No natural size: honour a lone aspect ratio against the
-                // available width (a natural ratio alone, e.g. an `<svg>`
-                // with just a `viewBox`, falls back to 300 px wide).
+                // available width. A natural ratio alone (an `<svg>` with
+                // just a `viewBox`) contributes no width of its own (as a
+                // flex item it starts from the container's:
+                // `item_fills_available`).
                 match (
                     style.aspect_ratio,
                     natural_ratio,
@@ -452,10 +457,6 @@ pub(crate) fn replaced_size(
                     (Some(r), _, AvailableSpace::Definite(avail))
                     | (None, Some(r), AvailableSpace::Definite(avail)) => {
                         w = (avail - pb.width).max(0.0);
-                        h = w / r;
-                    }
-                    (None, Some(r), _) => {
-                        w = 300.0;
                         h = w / r;
                     }
                     _ => {}

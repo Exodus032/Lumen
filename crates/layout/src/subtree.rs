@@ -208,6 +208,7 @@ fn touches_counters(doc: &Document, id: DomId, style: &ComputedStyle) -> bool {
         || style.counter_increment.is_some()
         || style.counter_set.is_some()
         || style.display == Display::ListItem
+        || style.inline_list_item
         || doc.element(id).is_some_and(|e| {
             e.namespace == Namespace::Html && matches!(e.name.as_str(), "ol" | "ul" | "menu")
         })
@@ -368,9 +369,16 @@ struct Patch {
     grid_tracks: HashMap<DomId, GridTracks>,
 }
 
-/// At most this many recorded boxes are tried per change before falling
-/// back (each try lays out a larger subtree).
-const MAX_REPLAYS: usize = 3;
+/// The boxes tried for one relayout may hold together at most this part of
+/// the tree's fragments (each try lays out a larger subtree), beyond
+/// [`MIN_REPLAYS`] tries per change: a failed search costs a fraction of
+/// the full layout that follows, and a chain of small wrappers around a
+/// change (an image whose natural width changed) is climbed to the box that
+/// hides it.
+const REPLAY_SHARE: usize = 4;
+
+/// This many recorded boxes are tried per change whatever their size.
+const MIN_REPLAYS: usize = 3;
 
 /// Patch `tree` after changes inside the subtrees of `roots`; `false`
 /// (tree untouched) unless each change lies inside a recorded box whose
@@ -403,10 +411,10 @@ pub(crate) fn relayout_subtrees(
             }
             splice(tree, p);
         }
-        tree.document_size = emit::document_size(&tree.fragments, input.viewport);
-        tree.transforms = emit::resolve_transforms(&tree.fragments);
+        tree.resolve_transforms();
         let fixed = tree.viewport_fixed();
-        tree.scroll_overflow = emit::scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root);
+        (tree.document_size, tree.scroll_overflow) =
+            emit::scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root, input.viewport);
         tree.container_sizes = emit::container_sizes(&tree.fragments);
     }
     if let Some(m) = memo {
@@ -426,6 +434,7 @@ fn plan(
     let doc = input.document;
     let bx = Boundaries::new(input);
     let mut patches: Vec<Patch> = Vec::new();
+    let mut tried = 0;
     for &root in roots {
         if undisplayed(doc, input.styles, root) {
             // No box inside before or after the change.
@@ -457,11 +466,12 @@ fn plan(
             let Some(memo) = memo.filter(|m| m.has(a)) else {
                 continue;
             };
-            if replays == MAX_REPLAYS {
+            let (at, end) = subtree_range(tree, a)?;
+            tried += end - at;
+            if replays >= MIN_REPLAYS && REPLAY_SHARE * tried > tree.fragments.len() {
                 break;
             }
             replays += 1;
-            let (at, end) = subtree_range(tree, a)?;
             // Larger than half the tree: a full layout costs about as much.
             if 2 * (end - at) > tree.fragments.len() {
                 break;

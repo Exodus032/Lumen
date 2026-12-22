@@ -11,6 +11,9 @@
 
 use std::collections::HashMap;
 
+use super::lanes::from_i32;
+use super::lower::{binary_code, conversion, unary_code};
+use super::state::DRAW_BUFFERS;
 use super::vm::{
     Base, BinOp, BlockLeaf, BlockMember, Builtin, BuiltinFn, Compiled, Dim, FragOutput, Func,
     Instr, SamplerRet, Stage, StructDef, TexCall, TexOp, Ty, UnOp, UniformBlock, VarDecl,
@@ -19,6 +22,44 @@ use super::vm::{
 
 /// Array length placeholder of an unsized declaration (`float a[] = …`).
 const UNSIZED: u32 = u32::MAX;
+
+// Limits of one shader: a page must not be able to exhaust the memory or
+// the stack of the process with a small source.
+
+/// Bytes of source text, and of text macros may expand to.
+const MAX_SOURCE: usize = 4 << 20;
+const MAX_EXPANSION: usize = 2 << 20;
+/// Work of one `#if` expression (operators, macros).
+const MAX_CONDITION_STEPS: u32 = 10_000;
+/// Nested statements, parentheses, calls and prefix operators.
+const MAX_NESTING: u32 = 512;
+/// Operators on top of each other in one expression (ANGLE's limit).
+const MAX_EXPRESSION_HEIGHT: u32 = 256;
+/// Structs in structs (the limit of WebGL).
+const MAX_STRUCT_NESTING: u32 = 4;
+/// Slots of one variable (a uniform block of the largest size).
+const MAX_TYPE_SLOTS: usize = 16_384;
+/// Slots of all plain globals, varyings, uniforms and constants, and of
+/// the variables of one function.
+const MAX_GLOBAL_SLOTS: u32 = 16_384;
+const MAX_VARYING_SLOTS: u32 = 4096;
+const MAX_UNIFORM_SLOTS: u32 = 1 << 19;
+const MAX_CONST_SLOTS: usize = 1 << 20;
+const MAX_LOCAL_SLOTS: u32 = 65_536;
+const MAX_FUNCTIONS: usize = 4096;
+/// Instructions of one function.
+const MAX_INSTRUCTIONS: usize = 400_000;
+
+/// Reject types without a size and types larger than any variable may be.
+fn check_size(ty: Ty, name: &str) -> Result<(), String> {
+    if ty.array == UNSIZED {
+        return Err(format!("'{name}' has no array size"));
+    }
+    if ty.slots() > MAX_TYPE_SLOTS {
+        return Err(format!("'{name}' : type is too large"));
+    }
+    Ok(())
+}
 
 // --- preprocessor -----------------------------------------------------------
 
@@ -30,6 +71,9 @@ struct Macro {
 /// Preprocess `source`; returns the expanded text and the language version
 /// (100 or 300 for `#version 300 es`).
 fn preprocess(source: &str) -> Result<(String, u32), String> {
+    if source.len() > MAX_SOURCE {
+        return Err("the shader source is too long".to_string());
+    }
     // Line splicing first, then comments (so a comment cannot hide a splice).
     let spliced = source.replace("\\\r\n", "").replace("\\\n", "");
     let stripped = strip_comments(&spliced);
@@ -65,6 +109,7 @@ fn preprocess(source: &str) -> Result<(String, u32), String> {
     // (parent_active, branch_taken, this_active)
     let mut stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut out = String::with_capacity(stripped.len());
+    let mut budget = MAX_EXPANSION;
     for raw_line in stripped.lines() {
         let line = raw_line.trim_start();
         if let Some(rest) = line.strip_prefix('#') {
@@ -90,7 +135,7 @@ fn preprocess(source: &str) -> Result<(String, u32), String> {
                 "if" => {
                     let parent = active(&stack);
                     let cond = if parent {
-                        eval_pp_expr(arg, &defines) != 0
+                        eval_pp_expr(arg, &defines)? != 0
                     } else {
                         false
                     };
@@ -99,7 +144,7 @@ fn preprocess(source: &str) -> Result<(String, u32), String> {
                 "elif" => {
                     if let Some(top) = stack.last_mut() {
                         let (parent, taken, _) = *top;
-                        let cond = parent && !taken && eval_pp_expr(arg, &defines) != 0;
+                        let cond = parent && !taken && eval_pp_expr(arg, &defines)? != 0;
                         *top = (parent, taken || cond, cond);
                     }
                 }
@@ -120,7 +165,7 @@ fn preprocess(source: &str) -> Result<(String, u32), String> {
             continue;
         }
         if active(&stack) {
-            out.push_str(&expand_macros(raw_line, &defines, 0)?);
+            out.push_str(&expand_macros(raw_line, &defines, 0, &mut budget)?);
         }
         out.push('\n');
     }
@@ -185,11 +230,20 @@ fn active_macro<'a>(defines: &'a HashMap<String, Macro>, name: &str) -> Option<&
     defines.get(name)
 }
 
+/// `text` with its macros expanded; `budget` bytes of expansion remain.
 fn expand_macros(
     text: &str,
     defines: &HashMap<String, Macro>,
     depth: u32,
+    budget: &mut usize,
 ) -> Result<String, String> {
+    let spend = |budget: &mut usize, n: usize| match budget.checked_sub(n + 1) {
+        Some(rest) => {
+            *budget = rest;
+            Ok(())
+        }
+        None => Err("macro expansion is too large".to_string()),
+    };
     if depth > 32 {
         return Ok(text.to_string());
     }
@@ -209,7 +263,8 @@ fn expand_macros(
             if let Some(mac) = active_macro(defines, name) {
                 match &mac.params {
                     None => {
-                        out.push_str(&expand_macros(&mac.body, defines, depth + 1)?);
+                        spend(budget, mac.body.len())?;
+                        out.push_str(&expand_macros(&mac.body, defines, depth + 1, budget)?);
                     }
                     Some(params) => {
                         // Only expand when called with `(`.
@@ -219,6 +274,7 @@ fn expand_macros(
                         }
                         if j < bytes.len() && bytes[j] == b'(' {
                             let (args, end) = parse_macro_args(text, j + 1);
+                            spend(budget, end - j)?;
                             let mut body = String::new();
                             let mut k = 0usize;
                             let bbytes = mac.body.as_bytes();
@@ -234,9 +290,9 @@ fn expand_macros(
                                     }
                                     let word = &mac.body[s..k];
                                     if let Some(pos) = params.iter().position(|p| p == word) {
-                                        body.push_str(
-                                            args.get(pos).map(|a| a.as_str()).unwrap_or(""),
-                                        );
+                                        let arg = args.get(pos).map_or("", String::as_str);
+                                        spend(budget, arg.len())?;
+                                        body.push_str(arg);
                                     } else {
                                         body.push_str(word);
                                     }
@@ -245,7 +301,8 @@ fn expand_macros(
                                     k += 1;
                                 }
                             }
-                            out.push_str(&expand_macros(&body, defines, depth + 1)?);
+                            spend(budget, body.len())?;
+                            out.push_str(&expand_macros(&body, defines, depth + 1, budget)?);
                             i = end;
                             continue;
                         }
@@ -297,20 +354,29 @@ fn parse_macro_args(text: &str, mut i: usize) -> (Vec<String>, usize) {
     (args, i)
 }
 
-fn eval_pp_expr(expr: &str, defines: &HashMap<String, Macro>) -> i64 {
-    let text = expr.trim();
+fn eval_pp_expr(expr: &str, defines: &HashMap<String, Macro>) -> Result<i64, String> {
     let mut p = PpExpr {
-        text: text.as_bytes(),
+        text: expr.trim().as_bytes(),
         pos: 0,
         defines,
+        steps: MAX_CONDITION_STEPS,
+        depth: 0,
     };
-    p.parse_or()
+    let v = p.parse_or();
+    if p.steps == 0 {
+        return Err("preprocessor expression is too complex".to_string());
+    }
+    Ok(v)
 }
 
 struct PpExpr<'a> {
     text: &'a [u8],
     pos: usize,
     defines: &'a HashMap<String, Macro>,
+    /// Operands that may still be read (0: given up).
+    steps: u32,
+    /// Prefix operators, parentheses and macros around the operand.
+    depth: u32,
 }
 
 impl PpExpr<'_> {
@@ -424,9 +490,9 @@ impl PpExpr<'_> {
         let mut v = self.parse_mul();
         loop {
             if self.eat("+") {
-                v += self.parse_mul();
+                v = v.wrapping_add(self.parse_mul());
             } else if self.eat("-") {
-                v -= self.parse_mul();
+                v = v.wrapping_sub(self.parse_mul());
             } else {
                 break;
             }
@@ -437,13 +503,13 @@ impl PpExpr<'_> {
         let mut v = self.parse_unary();
         loop {
             if self.eat("*") {
-                v *= self.parse_unary();
+                v = v.wrapping_mul(self.parse_unary());
             } else if self.eat("/") {
                 let r = self.parse_unary();
-                v = if r != 0 { v / r } else { 0 };
+                v = v.checked_div(r).unwrap_or(0);
             } else if self.eat("%") {
                 let r = self.parse_unary();
-                v = if r != 0 { v % r } else { 0 };
+                v = v.checked_rem(r).unwrap_or(0);
             } else {
                 break;
             }
@@ -451,19 +517,26 @@ impl PpExpr<'_> {
         v
     }
     fn parse_unary(&mut self) -> i64 {
-        if self.eat("!") {
-            return (self.parse_unary() == 0) as i64;
+        if self.steps <= 1 || self.depth >= MAX_NESTING {
+            self.steps = 0;
+            self.pos = self.text.len();
+            return 0;
         }
-        if self.eat("~") {
-            return !self.parse_unary();
-        }
-        if self.eat("-") {
-            return -self.parse_unary();
-        }
-        if self.eat("+") {
-            return self.parse_unary();
-        }
-        self.parse_primary()
+        self.steps -= 1;
+        self.depth += 1;
+        let v = if self.eat("!") {
+            (self.parse_unary() == 0) as i64
+        } else if self.eat("~") {
+            !self.parse_unary()
+        } else if self.eat("-") {
+            self.parse_unary().wrapping_neg()
+        } else if self.eat("+") {
+            self.parse_unary()
+        } else {
+            self.parse_primary()
+        };
+        self.depth -= 1;
+        v
     }
     fn parse_primary(&mut self) -> i64 {
         self.skip();
@@ -505,7 +578,16 @@ impl PpExpr<'_> {
                 if let Ok(v) = mac.body.trim().parse::<i64>() {
                     return v;
                 }
-                return eval_pp_expr(&mac.body, self.defines);
+                let mut inner = PpExpr {
+                    text: mac.body.trim().as_bytes(),
+                    pos: 0,
+                    defines: self.defines,
+                    steps: self.steps,
+                    depth: self.depth,
+                };
+                let v = inner.parse_or();
+                self.steps = inner.steps;
+                return v;
             }
             return 0;
         }
@@ -838,6 +920,13 @@ struct Parser {
     /// Constants known while parsing (array sizes).
     const_syms: HashMap<String, (u32, Ty)>,
     const_values: Vec<f32>,
+    /// Open statements, parentheses, calls, prefix operators and structs.
+    nesting: u32,
+    struct_nesting: u32,
+    /// Struct levels of every struct type.
+    struct_depths: Vec<u32>,
+    /// Operators on top of each other in the expression just parsed.
+    height: u32,
 }
 
 impl Parser {
@@ -849,7 +938,35 @@ impl Parser {
             struct_types: HashMap::new(),
             const_syms: HashMap::new(),
             const_values: Vec::new(),
+            nesting: 0,
+            struct_nesting: 0,
+            struct_depths: Vec::new(),
+            height: 0,
         }
+    }
+
+    /// Run `parse` one level deeper.
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.nesting >= MAX_NESTING {
+            return Err("statements or expressions are nested too deeply".to_string());
+        }
+        self.nesting += 1;
+        let result = parse(self);
+        self.nesting -= 1;
+        result
+    }
+
+    /// The expression just parsed becomes an operand, next to one of height
+    /// `other`.
+    fn combine(&mut self, other: u32) -> Result<(), String> {
+        self.height = self.height.max(other) + 1;
+        if self.height > MAX_EXPRESSION_HEIGHT {
+            return Err("expression is too complex".to_string());
+        }
+        Ok(())
     }
 
     fn peek(&self) -> &Tok {
@@ -911,7 +1028,7 @@ impl Parser {
         }
         val.data
             .first()
-            .map(|v| *v as i32)
+            .map(|v| v.to_bits() as i32)
             .ok_or_else(|| "array size is not constant".to_string())
     }
 
@@ -922,7 +1039,12 @@ impl Parser {
         };
         if let Ok(val) = const_eval(init, &self.const_syms, &self.const_values) {
             let off = self.const_values.len() as u32;
+            let mut val = val;
+            val.convert(ty.base.scalar());
             let mut data = val.data;
+            if ty.array == UNSIZED || off as usize + ty.slots() > MAX_CONST_SLOTS {
+                return;
+            }
             data.resize(ty.slots().max(1), 0.0);
             self.const_values.extend_from_slice(&data);
             self.const_syms.insert(name.to_string(), (off, ty));
@@ -939,6 +1061,7 @@ impl Parser {
             let size = self.parse_expr()?;
             self.expect_sym("]")?;
             ty.array = self.const_int(&size)?.max(1) as u32;
+            check_size(*ty, "array")?;
         }
         Ok(())
     }
@@ -1044,6 +1167,7 @@ impl Parser {
             }
             let name = self.ident()?;
             if self.at_sym("(") {
+                check_size(ty, &name)?;
                 let params = self.parse_params()?;
                 if self.eat_sym(";") {
                     funcs.push(RawFn {
@@ -1157,6 +1281,7 @@ impl Parser {
                 let field = self.ident()?;
                 let mut ty = base_ty;
                 self.array_suffix(&mut ty)?;
+                check_size(ty, &field)?;
                 fields.push((field, ty));
                 if !self.eat_sym(",") {
                     break;
@@ -1179,10 +1304,27 @@ impl Parser {
             _ => format!("__anon{}", self.structs.len()),
         };
         self.expect_sym("{")?;
-        let id = self.structs.len() as u16;
+        if self.struct_nesting >= MAX_STRUCT_NESTING {
+            return Err("structs are nested too deeply".to_string());
+        }
+        self.struct_nesting += 1;
         let fields = self.parse_members()?;
-        let slots: u32 = fields.iter().map(|f| f.1.slots() as u32).sum();
-        let ty = Ty::structure(id, slots.min(u16::MAX as u32) as u16);
+        self.struct_nesting -= 1;
+        let depth = 1 + fields
+            .iter()
+            .filter(|f| f.1.is_struct())
+            .filter_map(|f| self.struct_depths.get(f.1.struct_id as usize))
+            .max()
+            .unwrap_or(&0);
+        if depth > MAX_STRUCT_NESTING {
+            return Err("structs are nested too deeply".to_string());
+        }
+        let slots: usize = fields.iter().map(|f| f.1.slots()).sum();
+        if slots > MAX_TYPE_SLOTS || self.structs.len() >= usize::from(u16::MAX) {
+            return Err(format!("struct '{name}' is too large"));
+        }
+        let ty = Ty::structure(self.structs.len() as u16, slots as u16);
+        self.struct_depths.push(depth);
         self.structs.push(RawStruct {
             name: name.clone(),
             ty,
@@ -1245,6 +1387,7 @@ impl Parser {
                 _ => String::new(),
             };
             self.array_suffix(&mut ty)?;
+            check_size(ty, "parameter")?;
             params.push((name, ty, out));
             if self.eat_sym(",") {
                 continue;
@@ -1256,6 +1399,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<RawStmt, String> {
+        self.nested(Self::parse_stmt_here)
+    }
+
+    fn parse_stmt_here(&mut self) -> Result<RawStmt, String> {
         if self.eat_sym("{") {
             let mut body = Vec::new();
             while !self.at_sym("}") {
@@ -1496,13 +1643,19 @@ impl Parser {
     fn parse_expr(&mut self) -> Result<RawExpr, String> {
         let mut e = self.parse_assign_expr()?;
         while self.eat_sym(",") {
+            let height = self.height;
             let r = self.parse_assign_expr()?;
+            self.combine(height)?;
             e = RawExpr::Comma(Box::new(e), Box::new(r));
         }
         Ok(e)
     }
 
     fn parse_assign_expr(&mut self) -> Result<RawExpr, String> {
+        self.nested(Self::parse_assign_here)
+    }
+
+    fn parse_assign_here(&mut self) -> Result<RawExpr, String> {
         let lhs = self.parse_ternary()?;
         let op = if self.at_sym("=") {
             None
@@ -1530,16 +1683,22 @@ impl Parser {
             return Ok(lhs);
         };
         self.next();
+        let height = self.height;
         let rhs = self.parse_assign_expr()?;
+        self.combine(height)?;
         Ok(RawExpr::Assign(op, Box::new(lhs), Box::new(rhs)))
     }
 
     fn parse_ternary(&mut self) -> Result<RawExpr, String> {
         let cond = self.parse_binary(0)?;
         if self.eat_sym("?") {
+            let height = self.height;
             let a = self.parse_assign_expr()?;
+            self.combine(height)?;
             self.expect_sym(":")?;
+            let height = self.height;
             let b = self.parse_assign_expr()?;
+            self.combine(height)?;
             return Ok(RawExpr::Ternary(Box::new(cond), Box::new(a), Box::new(b)));
         }
         Ok(cond)
@@ -1578,48 +1737,46 @@ impl Parser {
             }
             let Some(op) = matched else { break };
             self.next();
+            let height = self.height;
             let rhs = self.parse_binary(level + 1)?;
+            self.combine(height)?;
             lhs = RawExpr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
 
     fn parse_unary(&mut self) -> Result<RawExpr, String> {
-        if self.eat_sym("+") {
-            return self.parse_unary();
-        }
-        if self.eat_sym("-") {
-            let e = self.parse_unary()?;
-            return Ok(RawExpr::Unary(UnOp::Neg, Box::new(e)));
-        }
-        if self.eat_sym("!") {
-            let e = self.parse_unary()?;
-            return Ok(RawExpr::Unary(UnOp::Not, Box::new(e)));
-        }
-        if self.eat_sym("~") {
-            let e = self.parse_unary()?;
-            return Ok(RawExpr::Unary(UnOp::BitNot, Box::new(e)));
-        }
-        if self.eat_sym("++") {
-            let e = self.parse_unary()?;
-            return Ok(RawExpr::Incr(true, Box::new(e), true));
-        }
-        if self.eat_sym("--") {
-            let e = self.parse_unary()?;
-            return Ok(RawExpr::Incr(false, Box::new(e), true));
-        }
-        self.parse_postfix()
+        type Make = fn(Box<RawExpr>) -> RawExpr;
+        let make: Option<Make> = match self.peek() {
+            Tok::Sym("+") => None,
+            Tok::Sym("-") => Some(|e| RawExpr::Unary(UnOp::Neg, e)),
+            Tok::Sym("!") => Some(|e| RawExpr::Unary(UnOp::Not, e)),
+            Tok::Sym("~") => Some(|e| RawExpr::Unary(UnOp::BitNot, e)),
+            Tok::Sym("++") => Some(|e| RawExpr::Incr(true, e, true)),
+            Tok::Sym("--") => Some(|e| RawExpr::Incr(false, e, true)),
+            _ => return self.parse_postfix(),
+        };
+        self.next();
+        let e = self.nested(Self::parse_unary)?;
+        self.combine(0)?;
+        Ok(match make {
+            Some(make) => make(Box::new(e)),
+            None => e,
+        })
     }
 
     fn parse_postfix(&mut self) -> Result<RawExpr, String> {
         let mut e = self.parse_primary()?;
         loop {
             if self.eat_sym("[") {
+                let height = self.height;
                 let idx = self.parse_expr()?;
+                self.combine(height)?;
                 self.expect_sym("]")?;
                 e = RawExpr::Index(Box::new(e), Box::new(idx));
             } else if self.eat_sym(".") {
                 let field = self.ident()?;
+                self.combine(0)?;
                 if field == "length" && self.at_sym("(") {
                     self.next();
                     self.expect_sym(")")?;
@@ -1628,8 +1785,10 @@ impl Parser {
                     e = RawExpr::Field(Box::new(e), field);
                 }
             } else if self.eat_sym("++") {
+                self.combine(0)?;
                 e = RawExpr::Incr(true, Box::new(e), false);
             } else if self.eat_sym("--") {
+                self.combine(0)?;
                 e = RawExpr::Incr(false, Box::new(e), false);
             } else {
                 break;
@@ -1640,9 +1799,11 @@ impl Parser {
 
     fn parse_call_args(&mut self) -> Result<Vec<RawExpr>, String> {
         let mut args = Vec::new();
+        let mut height = 0;
         if !self.eat_sym(")") {
             loop {
                 args.push(self.parse_assign_expr()?);
+                height = height.max(self.height);
                 if self.eat_sym(",") {
                     continue;
                 }
@@ -1650,10 +1811,13 @@ impl Parser {
                 break;
             }
         }
+        self.height = height;
+        self.combine(0)?;
         Ok(args)
     }
 
     fn parse_primary(&mut self) -> Result<RawExpr, String> {
+        self.height = 0;
         match self.next() {
             Tok::Float(v) => Ok(RawExpr::Float(v)),
             Tok::Int(v) => Ok(RawExpr::Int(v)),
@@ -1697,7 +1861,25 @@ impl Parser {
 
 struct ConstVal {
     ty: Ty,
+    /// Slots as in the shader.
     data: Vec<f32>,
+}
+
+impl ConstVal {
+    /// Turn every component into `scalar`.
+    fn convert(&mut self, scalar: Base) {
+        if self.ty.base.scalar() == scalar {
+            return;
+        }
+        if let Some(code) = conversion(self.ty.base.scalar(), scalar) {
+            for d in &mut self.data {
+                *d = code.eval([*d, 0.0, 0.0, 0.0]);
+            }
+        }
+        if let Some(base) = self.ty.base.with_scalar(scalar) {
+            self.ty.base = base;
+        }
+    }
 }
 
 fn const_eval(
@@ -1711,8 +1893,8 @@ fn const_eval(
     };
     match expr {
         RawExpr::Float(v) => Ok(scalar(Base::Float, *v)),
-        RawExpr::Int(v) => Ok(scalar(Base::Int, *v as f32)),
-        RawExpr::UInt(v) => Ok(scalar(Base::UInt, *v as f32)),
+        RawExpr::Int(v) => Ok(scalar(Base::Int, from_i32(*v))),
+        RawExpr::UInt(v) => Ok(scalar(Base::UInt, f32::from_bits(*v))),
         RawExpr::Bool(v) => Ok(scalar(Base::Bool, if *v { 1.0 } else { 0.0 })),
         RawExpr::Name(name) => {
             let (off, ty) = consts
@@ -1729,76 +1911,50 @@ fn const_eval(
             Ok(ConstVal { ty, data })
         }
         RawExpr::Unary(op, inner) => {
-            let v = const_eval(inner, consts, values)?;
-            let mut data = v.data.clone();
-            for d in &mut data {
-                *d = match op {
-                    UnOp::Neg => -*d,
-                    UnOp::Not => {
-                        if *d == 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                    UnOp::BitNot => (!(*d as i32)) as f32,
-                };
+            let mut v = const_eval(inner, consts, values)?;
+            let code = unary_code(*op, v.ty.base.scalar());
+            for d in &mut v.data {
+                *d = code.eval([*d, 0.0, 0.0, 0.0]);
             }
-            Ok(ConstVal { ty: v.ty, data })
+            Ok(v)
         }
         RawExpr::Binary(op, a, b) => {
-            let a = const_eval(a, consts, values)?;
-            let b = const_eval(b, consts, values)?;
-            if a.ty.base.is_matrix() || b.ty.base.is_matrix() {
+            let mut a = const_eval(a, consts, values)?;
+            let mut b = const_eval(b, consts, values)?;
+            if matches!(
+                op,
+                BinOp::Less
+                    | BinOp::LessEq
+                    | BinOp::Greater
+                    | BinOp::GreaterEq
+                    | BinOp::Equal
+                    | BinOp::NotEqual
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
+            ) || [&a, &b]
+                .iter()
+                .any(|v| v.ty.base.is_matrix() || v.ty.is_array() || v.ty.base.is_bool())
+            {
                 return Err("unsupported constant expression".to_string());
             }
-            let n = a.data.len().max(b.data.len());
-            let integer = a.ty.base.is_integer() && b.ty.base.is_integer();
-            let mut data = vec![0.0f32; n];
-            for (i, slot) in data.iter_mut().enumerate() {
-                let x = if a.data.len() == 1 {
-                    a.data[0]
-                } else {
-                    a.data[i]
-                };
-                let y = if b.data.len() == 1 {
-                    b.data[0]
-                } else {
-                    b.data[i]
-                };
-                *slot = match op {
-                    BinOp::Add => x + y,
-                    BinOp::Sub => x - y,
-                    BinOp::Mul => x * y,
-                    BinOp::Div if integer => {
-                        if y != 0.0 {
-                            (x / y).trunc()
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Div => x / y,
-                    BinOp::Mod if integer => {
-                        if y != 0.0 {
-                            ((x as i64) % (y as i64)) as f32
-                        } else {
-                            0.0
-                        }
-                    }
-                    BinOp::Mod => x - y * (x / y).floor(),
-                    BinOp::Shl => ((x as i64) << ((y as i64) & 31)) as i32 as f32,
-                    BinOp::Shr => ((x as i64) >> ((y as i64) & 31)) as f32,
-                    BinOp::BitAnd => ((x as i64) & (y as i64)) as f32,
-                    BinOp::BitOr => ((x as i64) | (y as i64)) as f32,
-                    BinOp::BitXor => ((x as i64) ^ (y as i64)) as f32,
-                    _ => return Err("unsupported constant expression".to_string()),
-                };
+            if !(a.ty.base.is_integer() && b.ty.base.is_integer()) {
+                a.convert(Base::Float);
+                b.convert(Base::Float);
             }
-            let ty = if a.ty.slots() >= b.ty.slots() {
-                a.ty
-            } else {
-                b.ty
-            };
+            let (short, long) = (
+                a.data.len().min(b.data.len()),
+                a.data.len().max(b.data.len()),
+            );
+            if short != 1 && short != long {
+                return Err("operand sizes do not match".to_string());
+            }
+            let (code, _) = binary_code(*op, a.ty.base.scalar());
+            let at = |v: &ConstVal, i: usize| v.data[if v.data.len() == 1 { 0 } else { i }];
+            let data = (0..long)
+                .map(|i| code.eval([at(&a, i), at(&b, i), 0.0, 0.0]))
+                .collect();
+            let ty = if a.data.len() == long { a.ty } else { b.ty };
             Ok(ConstVal { ty, data })
         }
         RawExpr::Call(name, args) => {
@@ -1808,7 +1964,11 @@ fn const_eval(
             let ty = Ty::new(base);
             let mut data = Vec::new();
             for a in args {
-                let v = const_eval(a, consts, values)?;
+                let mut v = const_eval(a, consts, values)?;
+                if base.is_matrix() && v.ty.base.is_matrix() {
+                    return Err("unsupported constant expression".to_string());
+                }
+                v.convert(base.scalar());
                 data.extend_from_slice(&v.data);
             }
             let n = ty.slots();
@@ -1824,20 +1984,20 @@ fn const_eval(
             } else {
                 data.resize(n, 0.0);
             }
-            if matches!(base.scalar(), Base::Int | Base::UInt) {
-                for d in &mut data {
-                    *d = d.trunc();
-                }
-            }
             Ok(ConstVal { ty, data })
         }
         RawExpr::ArrayCtor(elem, n, args) => {
             let mut data = Vec::new();
             for a in args {
-                let v = const_eval(a, consts, values)?;
+                let mut v = const_eval(a, consts, values)?;
+                v.convert(elem.base.scalar());
                 data.extend_from_slice(&v.data);
             }
             let len = if *n == UNSIZED { args.len() as u32 } else { *n };
+            check_size(elem.with_array(len), "array")?;
+            if args.len() != len as usize {
+                return Err("array constructor argument count mismatch".to_string());
+            }
             data.resize(elem.slots() * len as usize, 0.0);
             Ok(ConstVal {
                 ty: elem.with_array(len),
@@ -1906,6 +2066,8 @@ struct Compiler {
     locals_next: u32,
     instrs: Vec<Instr>,
     loops: Vec<LoopCtx>,
+    /// Condition and step of the current function's `for` loops.
+    steps: Vec<(u32, u32)>,
     fn_ret: Ty,
     /// `out`/`inout` parameters of the current function (frame offset,
     /// type): pushed after the return value at every return.
@@ -1966,6 +2128,7 @@ impl Compiler {
             locals_next: 0,
             instrs: Vec::new(),
             loops: Vec::new(),
+            steps: Vec::new(),
             fn_ret: Ty::new(Base::Void),
             fn_outs: Vec::new(),
         }
@@ -2099,6 +2262,11 @@ impl Compiler {
         for raw in blocks {
             let index = self.uniform_blocks.len() as u32;
             // The block's members as a struct (its slot layout).
+            let total: usize = raw.fields.iter().map(|f| f.1.slots()).sum();
+            if total > MAX_TYPE_SLOTS || self.structs.len() >= usize::from(u16::MAX) {
+                return Err(format!("uniform block '{}' is too large", raw.name));
+            }
+            self.check_storage()?;
             let id = self.structs.len() as u16;
             let mut fields = Vec::with_capacity(raw.fields.len());
             let mut slots = 0u32;
@@ -2106,7 +2274,7 @@ impl Compiler {
                 fields.push((name.clone(), *ty, slots));
                 slots += ty.slots() as u32;
             }
-            let struct_ty = Ty::structure(id, slots.min(u16::MAX as u32) as u16);
+            let struct_ty = Ty::structure(id, slots as u16);
             self.structs.push(StructLayout {
                 name: raw.name.clone(),
                 ty: struct_ty,
@@ -2175,10 +2343,12 @@ impl Compiler {
             .iter()
             .filter(|g| g.qual == Qual::Out && !vertex)
             .count();
+        if ast.funcs.len() > MAX_FUNCTIONS {
+            return Err("too many functions".to_string());
+        }
         for g in &ast.globals {
-            if g.ty.array == UNSIZED {
-                return Err(format!("'{}' has no array size", g.name));
-            }
+            check_size(g.ty, &g.name)?;
+            self.check_storage()?;
             let qual = match (g.qual, vertex) {
                 (Qual::In, true) => Qual::Attribute,
                 (Qual::In, false) | (Qual::Out, true) => Qual::Varying,
@@ -2223,12 +2393,16 @@ impl Compiler {
                             ));
                         }
                     };
+                    if location as usize + g.ty.array.max(1) as usize > DRAW_BUFFERS {
+                        return Err(format!("output '{}' has no draw buffer", g.name));
+                    }
                     self.frag_outputs.push((
                         g.name.clone(),
                         FragOutput {
                             location,
                             off,
                             comps: g.ty.base.components().min(4) as u8,
+                            scalar: g.ty.base.scalar(),
                             count: g.ty.array.max(1),
                         },
                     ));
@@ -2241,7 +2415,8 @@ impl Compiler {
                         .ok_or_else(|| format!("const '{}' has no initializer", g.name))?;
                     let val = const_eval(init, &self.const_syms, &self.consts);
                     match val {
-                        Ok(val) => {
+                        Ok(mut val) => {
+                            val.convert(g.ty.base.scalar());
                             if val.ty.slots() != g.ty.slots() {
                                 return Err(format!(
                                     "const '{}' initializer type mismatch",
@@ -2249,6 +2424,9 @@ impl Compiler {
                                 ));
                             }
                             let off = self.consts.len() as u32;
+                            if self.consts.len() + g.ty.slots() > MAX_CONST_SLOTS {
+                                return Err("constants are too large".to_string());
+                            }
                             let mut data = val.data;
                             data.resize(g.ty.slots(), 0.0);
                             self.consts.extend_from_slice(&data);
@@ -2275,6 +2453,7 @@ impl Compiler {
                 }
             }
         }
+        self.check_storage()?;
         for f in ast.funcs {
             self.funcs.push(FnSig {
                 name: f.name,
@@ -2309,9 +2488,12 @@ impl Compiler {
                     ret: self.funcs[i].ret,
                     instrs: vec![Instr::Return(None)],
                     locals: 0,
+                    steps: Vec::new(),
                 }),
             }
         }
+        // GLSL has no recursion, and lane programs inline every call.
+        super::lower::expanded_sizes(&funcs)?;
         let structs = self
             .structs
             .iter()
@@ -2387,6 +2569,7 @@ impl Compiler {
             ret,
             instrs: std::mem::take(&mut self.instrs),
             locals: self.locals_next,
+            steps: std::mem::take(&mut self.steps),
         })
     }
 
@@ -2396,6 +2579,27 @@ impl Compiler {
         for (off, ty) in self.fn_outs.clone() {
             self.emit(Instr::LoadLocal { off, ty });
         }
+    }
+
+    fn check_storage(&self) -> Result<(), String> {
+        for (used, limit, what) in [
+            (self.uniform_slots, MAX_UNIFORM_SLOTS, "uniforms"),
+            (self.varying_slots, MAX_VARYING_SLOTS, "varyings"),
+            (self.global_slots, MAX_GLOBAL_SLOTS, "global variables"),
+        ] {
+            if used > limit {
+                return Err(format!("the {what} are too large"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the function being compiled is still of a reasonable size.
+    fn check_function(&self) -> Result<(), String> {
+        if self.instrs.len() > MAX_INSTRUCTIONS || self.locals_next > MAX_LOCAL_SLOTS {
+            return Err("function is too complex".to_string());
+        }
+        Ok(())
     }
 
     fn alloc_local(&mut self, ty: Ty) -> u32 {
@@ -2455,6 +2659,7 @@ impl Compiler {
     }
 
     fn compile_stmt(&mut self, stmt: &RawStmt) -> Result<(), String> {
+        self.check_function()?;
         match stmt {
             RawStmt::Empty => Ok(()),
             RawStmt::Block(body) => {
@@ -2473,6 +2678,7 @@ impl Compiler {
                     };
                     ty = self.infer_type(init)?;
                 }
+                check_size(ty, name)?;
                 let ty = &ty;
                 let off = self.declare_local(name, *ty)?;
                 if let Some(init) = init {
@@ -2532,6 +2738,7 @@ impl Compiler {
                 });
                 self.compile_stmt(body)?;
                 let step_at = self.here();
+                self.steps.push((cond_at, step_at));
                 if let Some(step) = step {
                     let t = self.compile_expr(step)?;
                     if t.slots() > 0 {
@@ -2900,6 +3107,7 @@ impl Compiler {
     }
 
     fn compile_expr(&mut self, expr: &RawExpr) -> Result<Ty, String> {
+        self.check_function()?;
         match expr {
             RawExpr::Float(v) => {
                 self.emit(Instr::PushF(*v));
@@ -2910,7 +3118,7 @@ impl Compiler {
                 Ok(Ty::new(Base::Int))
             }
             RawExpr::UInt(v) => {
-                self.emit(Instr::PushF(*v as f32));
+                self.emit(Instr::PushI(*v as i32));
                 Ok(Ty::new(Base::UInt))
             }
             RawExpr::Bool(v) => {
@@ -3285,9 +3493,21 @@ impl Compiler {
         if !copy && total < ty.slots() {
             return Err("not enough components for struct constructor".to_string());
         }
+        let fields: Vec<Ty> = self
+            .structs
+            .get(ty.struct_id as usize)
+            .filter(|s| !copy && s.fields.len() == args.len())
+            .map_or(Vec::new(), |s| s.fields.iter().map(|f| f.1).collect());
         let mut types = Vec::with_capacity(args.len());
-        for arg in args {
-            types.push(self.compile_expr(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let mut t = self.compile_expr(arg)?;
+            if let Some(want) = fields.get(i)
+                && promotable(t, *want)
+            {
+                self.promote(t, *want)?;
+                t = *want;
+            }
+            types.push(t);
         }
         self.emit(Instr::Construct { ty, args: types });
         Ok(ty)
@@ -4103,20 +4323,42 @@ fn resolve_builtin(name: &str, args: &[Ty]) -> Option<(BuiltinFn, Ty, Vec<Ty>)> 
         }
         "floatBitsToInt" | "floatBitsToUint" => {
             let t = a(0).filter(|t| t.base.is_float())?;
-            let (f, scalar) = if name == "floatBitsToInt" {
-                (BuiltinFn::FloatBitsToInt, Base::Int)
+            let scalar = if name == "floatBitsToInt" {
+                Base::Int
             } else {
-                (BuiltinFn::FloatBitsToUint, Base::UInt)
+                Base::UInt
             };
-            Some((f, Ty::new(t.base.with_scalar(scalar)?), vec![t]))
+            Some((
+                BuiltinFn::Bits,
+                Ty::new(t.base.with_scalar(scalar)?),
+                vec![t],
+            ))
         }
         "intBitsToFloat" => {
             let t = a(0).filter(|t| t.base.is_int())?;
-            Some((BuiltinFn::IntBitsToFloat, float_want(t), vec![t]))
+            Some((BuiltinFn::Bits, float_want(t), vec![t]))
         }
         "uintBitsToFloat" => {
             let t = a(0).filter(|t| t.base.is_uint())?;
-            Some((BuiltinFn::UintBitsToFloat, float_want(t), vec![t]))
+            Some((BuiltinFn::Bits, float_want(t), vec![t]))
+        }
+        "packSnorm2x16" | "packUnorm2x16" | "packHalf2x16" => {
+            let t = a(0).filter(|t| t.base == Base::Vec2)?;
+            let f = match name {
+                "packSnorm2x16" => BuiltinFn::PackSnorm2x16,
+                "packUnorm2x16" => BuiltinFn::PackUnorm2x16,
+                _ => BuiltinFn::PackHalf2x16,
+            };
+            Some((f, Ty::new(Base::UInt), vec![t]))
+        }
+        "unpackSnorm2x16" | "unpackUnorm2x16" | "unpackHalf2x16" => {
+            let t = a(0).filter(|t| t.base == Base::UInt)?;
+            let f = match name {
+                "unpackSnorm2x16" => BuiltinFn::UnpackSnorm2x16,
+                "unpackUnorm2x16" => BuiltinFn::UnpackUnorm2x16,
+                _ => BuiltinFn::UnpackHalf2x16,
+            };
+            Some((f, Ty::new(Base::Vec2), vec![t]))
         }
         "atan" => {
             let t = float_gen(0)?;

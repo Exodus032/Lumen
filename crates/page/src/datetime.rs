@@ -18,7 +18,7 @@ use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::forms::InputType;
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, NamedKey, PickerRequest};
-use lumen_common::style::{Display, Position, PseudoElement, StyleMap, Visibility};
+use lumen_common::style::{ColorScheme, Display, Position, PseudoElement, StyleMap, Visibility};
 use lumen_common::text::FontDescriptor;
 
 use crate::engine::Engine;
@@ -32,19 +32,68 @@ const TYPEAHEAD_RESET: Duration = Duration::from_secs(1);
 /// Page-private editor and picker state (in `FormUi`).
 #[derive(Debug, Default)]
 pub(crate) struct DateUi {
-    /// Characters typed into the focused field since it got focus.
+    /// Digits typed into the focused numeric field since it got focus.
     typed: String,
-    typed_at: Option<Instant>,
+    /// Characters typed into the control's symbolic field.
+    names: NameSearch,
     /// The control whose picker is open, with its value when it opened.
     pub picker: Option<(NodeId, String)>,
     /// The focused element when focus was last reconciled.
     focus: Option<NodeId>,
 }
 
+/// Chrome's `TypeAhead` over a symbolic field's names: a prefix, one letter
+/// repeated to cycle through the names starting with it, or a 1-based
+/// number.
+#[derive(Debug, Default)]
+struct NameSearch {
+    typed: String,
+    repeating: Option<char>,
+    at: Option<Instant>,
+}
+
+impl NameSearch {
+    /// The index in `names` that typing `ch` into the field (showing
+    /// `selected`) picks.
+    fn pick(
+        &mut self,
+        ch: char,
+        names: &[&str],
+        selected: Option<usize>,
+        now: Instant,
+    ) -> Option<usize> {
+        if self.at.is_some_and(|t| now - t > TYPEAHEAD_RESET) {
+            *self = NameSearch::default();
+        }
+        self.at = Some(now);
+        self.typed.extend(ch.to_lowercase());
+        // One letter looks past the current name, more start at it.
+        let (prefix, offset) = if self.repeating == Some(ch) {
+            (ch.to_lowercase().collect(), 1)
+        } else if self.typed.chars().count() > 1 {
+            self.repeating = None;
+            (self.typed.clone(), 0)
+        } else {
+            self.repeating = Some(ch);
+            (self.typed.clone(), 1)
+        };
+        let start = selected.unwrap_or(0) + offset;
+        (0..names.len())
+            .map(|i| (start + i) % names.len())
+            .find(|&i| names[i].to_lowercase().starts_with(&prefix))
+            .or_else(|| {
+                // Leading digits count ("3x" is still 3).
+                let digits = self.typed.split(|c: char| !c.is_ascii_digit()).next()?;
+                let n = digits.parse::<usize>().ok()?.checked_sub(1)?;
+                (n < names.len()).then_some(n)
+            })
+    }
+}
+
 impl DateUi {
     fn reset_typing(&mut self) {
         self.typed.clear();
-        self.typed_at = None;
+        self.names = NameSearch::default();
     }
 
     /// A recycled node loses its picker.
@@ -64,7 +113,12 @@ pub(crate) fn editor(doc: &Document, el: NodeId) -> Option<EditorState> {
     Some(datetime::editor_state(
         kind,
         &raw,
-        [e.attr("min"), e.attr("max"), e.attr("step"), e.attr("value")],
+        [
+            e.attr("min"),
+            e.attr("max"),
+            e.attr("step"),
+            e.attr("value"),
+        ],
         stored,
         &datetime::locale(),
     ))
@@ -97,9 +151,24 @@ fn indicator_usable(doc: &Document, styles: &StyleMap, el: NodeId) -> bool {
         && !doc.element_state(el).contains(ElementState::DISABLED)
 }
 
-/// Digits needed for `n`.
-fn digits(n: i32) -> usize {
-    n.max(1).to_string().len()
+/// Field boxes `(field, x0, x1)` and the picker indicator's hit rect.
+type EditorGeometry = (Vec<(usize, f32, f32)>, Option<Rect>);
+
+/// Whether script set the empty value since the user last edited `el`.
+fn emptied(doc: &Document, el: NodeId, ed: &EditorState) -> bool {
+    let edit = doc.control(el).and_then(|c| c.date_edit.as_ref());
+    ed.value.is_none() && edit.is_none_or(|e| e.values.is_empty())
+}
+
+/// Digits a numeric field with maximum `max` takes before the oldest is
+/// dropped: the padded length of its maximum.
+fn max_digits(field: Field, max: i32) -> usize {
+    let padded = match field {
+        Field::Year => 4,
+        Field::Millis => 3,
+        _ => 2,
+    };
+    max.max(1).to_string().len().max(padded)
 }
 
 /// Chrome's `RoundUp`/`RoundDown` onto a field's step grid.
@@ -133,7 +202,10 @@ impl DocState {
         let dk = DateKind::of(t);
         if (dk.is_none() && t != InputType::Color)
             || !self.doc.is_connected(element)
-            || self.doc.element_state(element).contains(ElementState::DISABLED)
+            || self
+                .doc
+                .element_state(element)
+                .contains(ElementState::DISABLED)
             || (dk.is_some() && e.has_attr("readonly"))
         {
             return false;
@@ -154,6 +226,14 @@ impl DocState {
         let Some(anchor) = self.border_box(element) else {
             return false;
         };
+        let color_scheme = self
+            .styles
+            .get(element)
+            .map_or(ColorScheme::Light, |s| s.color_scheme);
+        // On the indicator no field has focus: the first list takes the keys.
+        let focus = editor(&self.doc, element)
+            .filter(|ed| usize::from(ed.edit.focus) < ed.ranges.len())
+            .map_or(0, |ed| ed.edit.focus);
         self.forms.date.picker = Some((element, value.clone()));
         self.out.emit(EngineEvent::Picker(Some(PickerRequest {
             input: t,
@@ -163,6 +243,8 @@ impl DocState {
             max,
             step,
             step_base,
+            color_scheme,
+            focus,
         })));
         true
     }
@@ -177,13 +259,24 @@ impl DocState {
         }
         if self.forms.date.focus != focused {
             self.forms.date.reset_typing();
+            // The next focus starts at the first field again.
+            if let Some(old) = self.forms.date.focus
+                && self.doc.element(old).is_some()
+                && self
+                    .doc
+                    .control(old)
+                    .is_some_and(|c| c.date_edit.as_ref().is_some_and(|e| e.focus != 0))
+                && let Some(edit) = &mut self.doc.control_mut(old).date_edit
+            {
+                edit.focus = 0;
+            }
         }
         self.forms.date.focus = focused;
     }
 
     /// Field boxes `(field, x0, x1)` and the indicator's hit rect of
     /// date/time input `el`, in its layout space (after a layout).
-    fn editor_geometry(&mut self, el: NodeId, ed: &EditorState) -> Option<(Vec<(usize, f32, f32)>, Option<Rect>)> {
+    fn editor_geometry(&mut self, el: NodeId, ed: &EditorState) -> Option<EditorGeometry> {
         self.update_style();
         self.flush_layout();
         let frag = self.layout.first_fragment_for(el)?;
@@ -230,20 +323,20 @@ impl Engine {
         editor(&st.doc, el)
     }
 
-    /// Store the editor's fields; when they change the value, store it
-    /// (dirty) and fire `input` + `change`.
+    /// Store the editor's fields; when changed fields change the value,
+    /// store it (dirty) and fire `input` + `change`.
     fn commit_fields(&mut self, el: NodeId, ed: &EditorState, edit: DateEdit) {
         let Some(state) = self.state() else { return };
         let changed = {
             let mut st = state.borrow_mut();
-            let before = forms::value(&st.doc, el).unwrap_or_default();
-            let after = datetime::compose(ed.kind, &ed.tokens, &edit.values)
-                .map_or_else(String::new, |m| datetime::serialize(ed.kind, &m));
-            let changed = after != before;
+            let after = (edit.values != ed.edit.values)
+                .then(|| datetime::edited_value(ed.kind, &ed.tokens, &edit.values))
+                .filter(|after| *after != forms::value(&st.doc, el).unwrap_or_default());
+            let changed = after.is_some();
             let c = st.doc.control_mut(el);
             c.date_edit = Some(Box::new(edit));
             if changed {
-                c.value = Some(after);
+                c.value = after;
                 c.dirty_value = true;
             }
             st.sync_control(el);
@@ -254,15 +347,62 @@ impl Engine {
         }
     }
 
+    /// The editor's fields once the focused one loses focus: digits typed
+    /// into it count as its value, raised to the field's minimum (Chrome: a
+    /// lone `0` becomes `01`), unless script emptied the control since. Ends
+    /// the typing.
+    fn blurred_fields(&mut self, el: NodeId, ed: &EditorState) -> DateEdit {
+        let mut edit = ed.edit.clone();
+        let Some(state) = self.state() else {
+            return edit;
+        };
+        let mut st = state.borrow_mut();
+        let emptied = emptied(&st.doc, el, ed);
+        let i = usize::from(edit.focus);
+        if let Some(field) = datetime::fields(&ed.tokens).nth(i)
+            && !emptied
+            && let Ok(n) = st.forms.date.typed.parse::<i32>()
+        {
+            let (min, max) = field.limits();
+            edit.values[i] = Some(n.clamp(min, max));
+        }
+        st.forms.date.reset_typing();
+        edit
+    }
+
     /// Move the editor's focus to segment `focus` (a field index, or the
     /// field count for the indicator).
     fn focus_segment(&mut self, el: NodeId, ed: &EditorState, focus: usize) {
-        if let Some(state) = self.state() {
-            state.borrow_mut().forms.date.reset_typing();
-        }
-        let mut edit = ed.edit.clone();
+        let mut edit = self.blurred_fields(el, ed);
         edit.focus = focus as u8;
         self.commit_fields(el, ed, edit);
+    }
+
+    /// Focus is leaving `el`: digits typed into its focused field take
+    /// effect (`input` + `change` before `blur`).
+    pub(crate) fn date_blur(&mut self, el: NodeId) {
+        let typing = self
+            .state()
+            .is_some_and(|s| !s.borrow().forms.date.typed.is_empty());
+        if typing && let Some(ed) = self.date_editor(el) {
+            let edit = self.blurred_fields(el, &ed);
+            self.commit_fields(el, &ed, edit);
+        }
+    }
+
+    /// [`Self::date_blur`] after script moved the focus.
+    pub(crate) fn date_focus_reconciled(&mut self) {
+        let Some(state) = self.state() else { return };
+        let left = {
+            let st = state.borrow();
+            st.forms
+                .date
+                .focus
+                .filter(|&f| st.doc.focused() != Some(f) && st.doc.is_connected(f))
+        };
+        if let Some(el) = left {
+            self.date_blur(el);
+        }
     }
 
     /// Focus arrived by sequential navigation: the first field going
@@ -273,12 +413,10 @@ impl Engine {
             return;
         };
         let count = ed.ranges.len();
-        let usable = self
-            .state()
-            .is_some_and(|s| {
-                let st = s.borrow();
-                indicator_usable(&st.doc, &st.styles, el)
-            });
+        let usable = self.state().is_some_and(|s| {
+            let st = s.borrow();
+            indicator_usable(&st.doc, &st.styles, el)
+        });
         let focus = match (forward, usable) {
             (true, _) => 0,
             (false, true) => count,
@@ -297,12 +435,16 @@ impl Engine {
             _ => false,
         };
         let state = self.state()?;
-        let color = forms::kind(&state.borrow().doc, el) == Some(forms::Kind::Input(InputType::Color));
+        let color =
+            forms::kind(&state.borrow().doc, el) == Some(forms::Kind::Input(InputType::Color));
         if color {
             return match key.key {
                 Key::Character(' ') | Key::Named(NamedKey::Enter) if !m.ctrl && !m.alt => {
                     if key.key == Key::Named(NamedKey::Enter)
-                        && self.dispatch(lumen_common::script::EventTarget::Node(el), key_event("keypress", key))
+                        && self.dispatch(
+                            lumen_common::script::EventTarget::Node(el),
+                            key_event("keypress", key),
+                        )
                     {
                         return Some(true);
                     }
@@ -375,7 +517,10 @@ impl Engine {
                 }
             }
             Key::Named(NamedKey::Enter) => {
-                if self.dispatch(lumen_common::script::EventTarget::Node(el), key_event("keypress", key)) {
+                if self.dispatch(
+                    lumen_common::script::EventTarget::Node(el),
+                    key_event("keypress", key),
+                ) {
                     return Some(true);
                 }
                 self.implicit_submission(el);
@@ -395,14 +540,18 @@ impl Engine {
     }
 
     /// Up/Down on field `i` (Chrome's `StepUp`/`StepDown`): an empty field
-    /// takes the range's first (last) value — the current year for years —
-    /// and values wrap around the field's range.
+    /// takes the range's first (last) value — the current year for years
+    /// without `min` (`max`) — and values wrap around the field's range.
     fn step_field(&mut self, el: NodeId, ed: &EditorState, i: usize, up: bool) {
         let r = ed.ranges[i];
         let field = datetime::fields(&ed.tokens).nth(i);
         let start = match ed.edit.values[i] {
-            Some(v) => v + if up { r.step } else { -r.step },
-            None if field == Some(Field::Year) => datetime::today_utc().year.clamp(r.min, r.max),
+            Some(v) => v + if up { 1 } else { -1 },
+            None if field == Some(Field::Year)
+                && (if up { ed.range.min } else { ed.range.max }).is_none() =>
+            {
+                datetime::today_utc().year.clamp(r.min, r.max)
+            }
             None if up => r.min,
             None => r.max,
         };
@@ -410,8 +559,9 @@ impl Engine {
         if !(r.min..=r.max).contains(&v) {
             v = round(if up { r.min } else { r.max }, r.step, r.base, up);
         }
+        // Digits typed before are done; a name search goes on (Chrome).
         if let Some(state) = self.state() {
-            state.borrow_mut().forms.date.reset_typing();
+            state.borrow_mut().forms.date.typed.clear();
         }
         let mut edit = ed.edit.clone();
         edit.values[i] = Some(v);
@@ -420,7 +570,8 @@ impl Engine {
 
     /// A typed character in a focused date/time input: digits fill numeric
     /// fields (advancing when no further digit fits), letters and digits
-    /// pick names in symbolic fields, a separator moves to the next field.
+    /// pick names in symbolic fields; anything else does nothing (Chrome:
+    /// separators too).
     pub(crate) fn date_char(&mut self, el: NodeId, ch: char) {
         let Some(ed) = self.date_editor(el) else {
             return;
@@ -442,56 +593,28 @@ impl Engine {
         let Some(field) = datetime::fields(&ed.tokens).nth(i) else {
             return;
         };
+        // An emptied control forgets what was typed.
+        let forget = emptied(&state.borrow().doc, el, &ed);
+        if forget {
+            state.borrow_mut().forms.date.reset_typing();
+            self.commit_fields(el, &ed, ed.edit.clone());
+        }
         let loc = datetime::locale();
-        let r = ed.ranges[i];
         if field.is_symbolic() {
-            let now = Instant::now();
-            let typed = {
-                let mut st = state.borrow_mut();
-                let ui = &mut st.forms.date;
-                if ui.typed_at.is_some_and(|t| now - t > TYPEAHEAD_RESET) {
-                    ui.typed.clear();
-                }
-                ui.typed_at = Some(now);
-                ui.typed.extend(ch.to_lowercase());
-                ui.typed.clone()
+            let names: Vec<&str> = match field {
+                Field::AmPm => loc.am_pm.iter().map(String::as_str).collect(),
+                _ => (1..=12).map(|m| loc.month_name(field, m)).collect(),
             };
-            let names: Vec<(i32, String)> = match field {
-                Field::AmPm => vec![(0, loc.am_pm[0].clone()), (1, loc.am_pm[1].clone())],
-                _ => (1..=12)
-                    .map(|m| (m, loc.month_name(field, m as u8).to_owned()))
-                    .collect(),
-            };
-            let pick = if typed.chars().all(|c| c.is_ascii_digit()) {
-                typed
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|n| names.get(n))
-                    .map(|n| n.0)
-            } else {
-                let prefix = names
-                    .iter()
-                    .find(|(_, n)| n.to_lowercase().starts_with(&typed))
-                    .map(|n| n.0);
-                // Repeating one letter cycles through the names starting with it.
-                let first = typed.chars().next().unwrap_or(ch);
-                prefix.or_else(|| {
-                    if !typed.chars().all(|c| c == first) {
-                        return None;
-                    }
-                    let matching: Vec<i32> = names
-                        .iter()
-                        .filter(|(_, n)| n.to_lowercase().starts_with(first))
-                        .map(|n| n.0)
-                        .collect();
-                    let cur = ed.edit.values[i];
-                    let pos = matching.iter().position(|&v| Some(v) == cur);
-                    matching
-                        .get(pos.map_or(0, |p| (p + 1) % matching.len()))
-                        .copied()
-                })
-            };
+            // Months count from 1, AM/PM from 0.
+            let first = field.limits().0;
+            let selected = ed.edit.values[i].map(|v| (v - first) as usize);
+            let pick = state
+                .borrow_mut()
+                .forms
+                .date
+                .names
+                .pick(ch, &names, selected, Instant::now())
+                .map(|n| n as i32 + first);
             if let Some(v) = pick
                 && ed.edit.values[i] != Some(v)
             {
@@ -502,30 +625,18 @@ impl Engine {
             return;
         }
         let Some(d) = ch.to_digit(10) else {
-            // A separator typed after a field moves to the next field.
-            let next_lit = ed
-                .tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| matches!(t, datetime::Token::Field(_)))
-                .nth(i)
-                .and_then(|(p, _)| match ed.tokens.get(p + 1) {
-                    Some(datetime::Token::Lit(l)) => {
-                        l.trim().chars().next().or_else(|| l.chars().next())
-                    }
-                    _ => None,
-                });
-            if next_lit == Some(ch) && i + 1 < count {
-                self.focus_segment(el, &ed, i + 1);
-            }
             return;
         };
-        let max_len = digits(r.max);
+        let max_len = max_digits(field, ed.ranges[i].max);
         let typed = {
             let mut st = state.borrow_mut();
             let ui = &mut st.forms.date;
             if ui.typed.chars().count() >= max_len {
-                let keep: String = ui.typed.chars().skip(ui.typed.len() + 1 - max_len).collect();
+                let keep: String = ui
+                    .typed
+                    .chars()
+                    .skip(ui.typed.len() + 1 - max_len)
+                    .collect();
                 ui.typed = keep;
             }
             ui.typed.push(char::from_digit(d, 10).unwrap_or('0'));
@@ -535,8 +646,10 @@ impl Engine {
         let (hard_min, hard_max) = field.limits();
         let mut edit = ed.edit.clone();
         edit.values[i] = (n >= hard_min).then(|| n.min(hard_max));
-        let advance = typed.len() >= max_len || n.saturating_mul(10) > r.max;
+        let advance = typed.len() >= max_len || n.saturating_mul(10) > hard_max;
         if advance && i + 1 < count {
+            // Leaving the field raises a typed zero to its minimum.
+            edit.values[i] = Some(n.clamp(hard_min, hard_max));
             edit.focus = (i + 1) as u8;
             state.borrow_mut().forms.date.reset_typing();
         }
@@ -544,7 +657,8 @@ impl Engine {
     }
 
     /// Primary press on a focused date/time input: the indicator opens the
-    /// picker, elsewhere the nearest field takes focus.
+    /// picker, a field takes focus; elsewhere the focused field keeps it
+    /// (the first one gets it when none has it).
     pub(crate) fn date_mouse_down(&mut self, el: NodeId, pos: Point) {
         let Some(ed) = self.date_editor(el) else {
             return;
@@ -565,25 +679,19 @@ impl Engine {
         }
         let hit = fields
             .iter()
-            .min_by(|a, b| {
-                let d = |&(_, x0, x1): &(usize, f32, f32)| {
-                    if pos.x < x0 {
-                        x0 - pos.x
-                    } else if pos.x > x1 {
-                        pos.x - x1
-                    } else {
-                        0.0
-                    }
-                };
-                d(a).total_cmp(&d(b))
-            })
+            .find(|&&(_, x0, x1)| (x0..x1).contains(&pos.x))
             .map(|f| f.0);
-        if let Some(i) = hit {
-            self.focus_segment(el, &ed, i);
-        }
+        let focused = usize::from(ed.edit.focus);
+        let kept = if focused < ed.ranges.len() {
+            focused
+        } else {
+            0
+        };
+        self.focus_segment(el, &ed, hit.unwrap_or(kept));
     }
 
-    /// `EngineCommand::PickerReply`.
+    /// `EngineCommand::PickerReply` (stale replies — no picker open — are
+    /// ignored).
     pub(crate) fn picker_reply(&mut self, value: Option<String>, close: bool) {
         let Some(state) = self.state() else { return };
         let Some((el, opened)) = state.borrow().forms.date.picker.clone() else {
@@ -594,8 +702,7 @@ impl Engine {
             if close {
                 st.forms.date.picker = None;
             }
-            let color =
-                forms::kind(&st.doc, el) == Some(forms::Kind::Input(InputType::Color));
+            let color = forms::kind(&st.doc, el) == Some(forms::Kind::Input(InputType::Color));
             let before = forms::value(&st.doc, el).unwrap_or_default();
             if let Some(v) = &value {
                 forms::set_value(&mut st.doc, el, v);
@@ -606,14 +713,149 @@ impl Engine {
         };
         if color {
             if changed {
-                self.fire(el, "input", true, false, lumen_common::script::EventDetail::None);
+                self.fire(
+                    el,
+                    "input",
+                    true,
+                    false,
+                    lumen_common::script::EventDetail::None,
+                );
             }
             let now = forms::value(&state.borrow().doc, el).unwrap_or_default();
             if close && now != opened {
-                self.fire(el, "change", true, false, lumen_common::script::EventDetail::None);
+                self.fire(
+                    el,
+                    "change",
+                    true,
+                    false,
+                    lumen_common::script::EventDetail::None,
+                );
             }
         } else if changed {
             self.fire_input_change(el);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lumen_common::datetime::DateLocale;
+    use lumen_common::fakes::DocBuilder;
+    use lumen_common::forms::ValidityFlags;
+
+    use super::*;
+    use crate::forms::Patterns;
+
+    fn doc_with(attrs: &[(&str, &str)]) -> (Document, NodeId) {
+        let doc = DocBuilder::new("https://a.test/")
+            .open("html", &[])
+            .open("body", &[])
+            .open("input", attrs)
+            .close()
+            .close()
+            .close()
+            .finish();
+        let id = doc.element_by_id("x").unwrap();
+        (doc, id)
+    }
+
+    fn validity(doc: &mut Document, id: NodeId) -> (ValidityFlags, String) {
+        forms::sync(doc, &Patterns::default());
+        let v = forms::validity(doc, id, &Patterns::default(), &mut Vec::new());
+        (v.flags, v.message)
+    }
+
+    /// Values sanitize per type (Chrome: invalid → `""`, datetime-local
+    /// normalized, colors lowercase hex with `#000000` as the default).
+    #[test]
+    fn values_sanitize_like_chrome() {
+        let cases = [
+            ("date", "2026-02-30", ""),
+            ("date", "20261-01-01", "20261-01-01"),
+            ("month", "2026-13", ""),
+            ("week", "2020-W53", "2020-W53"),
+            ("week", "2026-W00", ""),
+            ("time", "13:45:30.2", "13:45:30.2"),
+            ("time", "1:45", ""),
+            ("datetime-local", "2026-12-20 13:45:00", "2026-12-20T13:45"),
+            ("color", "#FF8800", "#ff8800"),
+            ("color", "red", "#ff0000"),
+            ("color", "nonsense", "#000000"),
+        ];
+        for (t, raw, want) in cases {
+            let (mut doc, x) = doc_with(&[("id", "x"), ("type", t)]);
+            assert!(forms::set_value(&mut doc, x, raw));
+            assert_eq!(forms::value(&doc, x).as_deref(), Some(want), "{t} {raw}");
+        }
+        let (doc, x) = doc_with(&[("id", "x"), ("type", "color")]);
+        assert_eq!(forms::value(&doc, x).as_deref(), Some("#000000"));
+    }
+
+    /// Range, step and partial-entry validity with Chrome's messages.
+    #[test]
+    fn range_step_and_bad_input_messages() {
+        datetime::set_locale(DateLocale::en_gb());
+        let (mut doc, x) = doc_with(&[
+            ("id", "x"),
+            ("type", "date"),
+            ("min", "2026-01-01"),
+            ("max", "2026-06-30"),
+            ("value", "2027-01-01"),
+        ]);
+        let (flags, msg) = validity(&mut doc, x);
+        assert!(flags.contains(ValidityFlags::RANGE_OVERFLOW));
+        assert_eq!(msg, "Value must be 30/06/2026 or earlier.");
+        // The `value` attribute would be the step base: set the value.
+        let (mut doc, x) = doc_with(&[("id", "x"), ("type", "time"), ("step", "900")]);
+        forms::set_value(&mut doc, x, "09:10");
+        let (flags, msg) = validity(&mut doc, x);
+        assert!(flags.contains(ValidityFlags::STEP_MISMATCH));
+        assert_eq!(
+            msg,
+            "Please enter a valid value. The two nearest valid values are 09:00 and 09:15."
+        );
+        // Some fields typed, no complete value: bad input, not missing.
+        let (mut doc, x) = doc_with(&[("id", "x"), ("type", "date"), ("required", "")]);
+        assert!(
+            validity(&mut doc, x)
+                .0
+                .contains(ValidityFlags::VALUE_MISSING)
+        );
+        doc.control_mut(x).date_edit = Some(Box::new(DateEdit {
+            values: vec![Some(20), None, None],
+            ..DateEdit::default()
+        }));
+        let (flags, msg) = validity(&mut doc, x);
+        assert!(flags.contains(ValidityFlags::BAD_INPUT));
+        assert!(!flags.contains(ValidityFlags::VALUE_MISSING));
+        assert_eq!(
+            msg,
+            "Please enter a valid value. The field is incomplete or has an invalid date."
+        );
+    }
+
+    /// Script value changes drop typed fields; the editor follows the value.
+    #[test]
+    fn editor_follows_script_values() {
+        datetime::set_locale(DateLocale::en_gb());
+        let (mut doc, x) = doc_with(&[("id", "x"), ("type", "date")]);
+        doc.control_mut(x).date_edit = Some(Box::new(DateEdit {
+            values: vec![Some(3), None, None],
+            focus: 1,
+            ..DateEdit::default()
+        }));
+        assert_eq!(editor(&doc, x).unwrap().edit.values, [Some(3), None, None]);
+        forms::set_value(&mut doc, x, "2026-12-20");
+        let ed = editor(&doc, x).unwrap();
+        assert_eq!(ed.edit.values, [Some(20), Some(12), Some(2026)]);
+        assert_eq!(ed.edit.focus, 1, "the focused segment stays");
+    }
+
+    #[test]
+    fn field_rounding_matches_chrome() {
+        assert_eq!(round(7, 15, 0, true), 15);
+        assert_eq!(round(7, 15, 0, false), 0);
+        assert_eq!(round(-7, 15, 0, true), 0);
+        assert_eq!(round(30, 15, 0, true), 30);
     }
 }

@@ -76,18 +76,18 @@ fn script_processor_inverts_input_offline() {
            };
            Promise.all([render(false), render(true)]).then(([ref, sp]) => {
              let silent = true, inverted = true;
-             for (let n = 0; n < 256; n++) if (sp.data[n] !== 0) silent = false;
-             for (let n = 256; n < 4096; n++) if (Math.abs(sp.data[n] + ref.data[n - 256]) > 1e-6) inverted = false;
+             for (let n = 0; n < 512; n++) if (sp.data[n] !== 0) silent = false;
+             for (let n = 512; n < 4096; n++) if (Math.abs(sp.data[n] + ref.data[n - 512]) > 1e-6) inverted = false;
              const loud = ref.data.some(v => Math.abs(v) > 0.5);
              console.log(`script ${silent} ${inverted} ${loud} ${sp.events} ${sp.ok} ${sp.first.toFixed(6)}`);
            }, e => console.log('script failed ' + e));
         "#,
     );
     let line = wait_for(&mut f, "script ");
-    // 16 blocks of 256 frames; the first block's output plays at 256/48000 s.
+    // 16 blocks of 256 frames; Chrome plays a block's output two blocks later.
     assert_eq!(
         line,
-        "script true true true 16 true 0.005333",
+        "script true true true 16 true 0.008000",
         "{:?}",
         f.errors()
     );
@@ -209,4 +209,50 @@ fn decode_audio_data_reads_ogg_vorbis() {
         "#
     ));
     assert_eq!(wait_for(&mut f, "decoded "), "decoded 2 22050 11025");
+}
+
+/// `inputs[n]` holds the channels that arrive: none without a connection,
+/// one for a mono source (also through other nodes), a mix down for an
+/// explicit count.
+#[test]
+fn worklet_inputs_have_the_real_channel_count() {
+    let mut f = audio_fixture();
+    f.run(
+        r#"const src = `registerProcessor('count', class extends AudioWorkletProcessor {
+             process(inputs, outputs) { this.port.postMessage(inputs[0].length + '>' + outputs[0].length); return false; }
+           });`;
+           const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+           const count = async (channels, options, through) => {
+             const ctx = new OfflineAudioContext(2, 256, 48000);
+             await ctx.audioWorklet.addModule(url);
+             const node = new AudioWorkletNode(ctx, 'count', options);
+             const seen = new Promise(r => { node.port.onmessage = e => r(e.data); });
+             if (channels) {
+               const s = ctx.createBufferSource();
+               s.buffer = ctx.createBuffer(channels, 256, 48000);
+               for (let c = 0; c < channels; c++) s.buffer.getChannelData(c).fill(0.5);
+               s.start();
+               if (through) s.connect(ctx.createGain()).connect(ctx.createBiquadFilter()).connect(node);
+               s.connect(node);
+             }
+             node.connect(ctx.destination);
+             await ctx.startRendering();
+             return seen;
+           };
+           (async () => {
+             const r = [];
+             for (const c of [0, 1, 2, 6]) r.push(await count(c));
+             r.push(await count(1, {}, true));
+             r.push(await count(2, { channelCount: 1, channelCountMode: 'explicit' }));
+             r.push(await count(6, { channelCount: 2, channelCountMode: 'clamped-max', outputChannelCount: [3] }));
+             console.log('counts ' + r.join(' '));
+           })().catch(e => console.log('counts failed ' + e));
+        "#,
+    );
+    assert_eq!(
+        wait_for(&mut f, "counts "),
+        "counts 0>1 1>1 2>2 6>6 1>1 1>1 2>3",
+        "{:?}",
+        f.errors()
+    );
 }

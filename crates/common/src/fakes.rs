@@ -9,12 +9,13 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::dom::{Attribute, Document, ElementData, NodeId, VisitedLinks};
+use crate::fetch::Walk;
 use crate::image::{DecodedImage, ImageDecoder, ImageRef};
 use crate::media::{
     CanPlay, ControlsState, MediaPlayer, MediaService, PlayerSource, VideoSurface, VideoSurfaceRef,
 };
 use crate::msg::{EngineEvent, EventSink, TabId};
-use crate::net::{Fetcher, Request, Response};
+use crate::net::{Fetcher, Request, Response, Tainting};
 use crate::style::{ComputedStyle, Direction, Display, FontWeight, StyleMap};
 use crate::text::{
     BreakOpportunity, FontDescriptor, FontKey, FontMetrics, GlyphFormat, GlyphImage, GlyphKey,
@@ -144,6 +145,7 @@ impl MapFetcher {
                 status: 200,
                 headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
                 body: body.into(),
+                tainting: Tainting::Basic,
             },
         );
         self
@@ -172,9 +174,13 @@ impl MapFetcher {
     }
 }
 
+/// Enforces the same rules as the real fetcher (local URLs, CORS checks,
+/// tainting); a canned response with another URL than the requested one is
+/// what a redirect to it returned.
 impl Fetcher for MapFetcher {
     fn fetch(&self, request: &Request) -> Result<Response> {
         self.log.lock().unwrap().push(request.clone());
+        let mut walk = Walk::new(request)?;
         if request.url.scheme() == "blob" {
             let blobs = self.blobs.lock().unwrap();
             let (content_type, body) = blobs
@@ -188,12 +194,20 @@ impl Fetcher for MapFetcher {
                     ("Content-Length".to_owned(), body.len().to_string()),
                 ],
                 body: body.clone(),
+                tainting: walk.tainting,
             });
         }
-        self.responses
+        let mut response = self
+            .responses
             .get(request.url.as_str())
             .cloned()
-            .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))
+            .ok_or_else(|| Error::Network(format!("not found: {}", request.url)))?;
+        if response.url != request.url && request.url.scheme().starts_with("http") {
+            walk.redirect(302, Some(response.url.as_str()))?;
+        }
+        walk.check_response(&response.headers)?;
+        response.tainting = walk.tainting;
+        Ok(response)
     }
 
     fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
@@ -253,9 +267,15 @@ impl crate::canvas::CanvasService for NoCanvas {
         _ops: &[u8],
         _strings: &[String],
         _text: &dyn TextSystem,
-        _image: &mut dyn FnMut(u32) -> Option<crate::canvas::CanvasImage>,
+        _sources: &mut dyn crate::canvas::CanvasSources,
     ) -> bool {
         false
+    }
+
+    fn taint(&self, _handle: u32) {}
+
+    fn origin_clean(&self, _handle: u32) -> bool {
+        true
     }
 
     fn snapshot(&self, _handle: u32) -> Option<crate::canvas::CanvasImage> {

@@ -236,7 +236,7 @@ impl TextSelection {
 ///
 /// Size: ~104 bytes plus the value's heap buffer (and a file input's
 /// selection), for touched controls only.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ControlState {
     /// Current value of a text-entry `<input>`/`<textarea>` (or the value of
     /// a `hidden`/`range`/button input set by script) whenever it differs
@@ -268,6 +268,11 @@ pub struct ControlState {
     /// The segmented editor of a date/time input while the user edits it
     /// (typed fields, focused segment).
     pub date_edit: Option<Box<crate::datetime::DateEdit>>,
+    /// A browser-suggested value (a saved credential filled on load before
+    /// any user interaction): rendered in the field while its value is
+    /// empty, but never the value — script, submission, validation and
+    /// selectors all see `""` until the page reveals it.
+    pub suggested: Option<Box<str>>,
 }
 
 /// A file on disk picked by the user (file chooser, OS drop): what a
@@ -359,6 +364,24 @@ impl SelectedFile {
 pub enum EntryValue {
     Text(String),
     File(Option<SelectedFile>),
+}
+
+/// Values are left out: they may be passwords.
+impl std::fmt::Debug for ControlState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlState")
+            .field("has_value", &self.value.is_some())
+            .field("has_suggested", &self.suggested.is_some())
+            .field("dirty_value", &self.dirty_value)
+            .field("dirty_checked", &self.dirty_checked)
+            .field("selection", &self.selection)
+            .field("scroll", &self.scroll)
+            .field("custom_validity", &self.custom_validity)
+            .field("parser_form", &self.parser_form)
+            .field("files", &self.files)
+            .field("date_edit", &self.date_edit)
+            .finish()
+    }
 }
 
 impl ControlState {

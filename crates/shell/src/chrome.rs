@@ -2004,6 +2004,17 @@ pub fn build_preedit(
     (list, rect)
 }
 
+/// The text area inside the save bubble's username field.
+pub fn bubble_field_area(layout: &crate::autofill::BubbleLayout) -> Rect {
+    let r = layout.user_value;
+    Rect::new(
+        r.x + 8.0,
+        r.y + 1.0,
+        (r.width - 16.0).max(1.0),
+        r.height - 2.0,
+    )
+}
+
 /// Fonts of the autofill list: (value, label) — Chrome's 13/12 px.
 fn suggestion_fonts() -> (FontDescriptor, FontDescriptor) {
     (
@@ -2147,9 +2158,13 @@ pub fn build_key_icon(rect: Rect, open: bool, hover: bool, theme: &Theme) -> Dis
 /// Draw the "Save password?" bubble: title and ✕, the username and dotted
 /// password rows, the secondary (Never / Not now) and primary (Save /
 /// Update, accent) buttons. Rasterize with `scroll = layout.rect.origin()`.
+#[expect(clippy::too_many_arguments, reason = "plain drawing helper")]
 pub fn build_password_bubble(
     bubble: &crate::autofill::SaveBubble,
     layout: &crate::autofill::BubbleLayout,
+    username: &Omnibox,
+    username_focused: bool,
+    reveal: bool,
     hover: Option<crate::autofill::BubbleHit>,
     text: &dyn TextSystem,
     theme: &Theme,
@@ -2191,39 +2206,83 @@ pub fn build_password_bubble(
         icon: Icon::Close,
         color: theme.icon,
     });
-    let user = if bubble.username.is_empty() {
-        "(no username)"
-    } else {
-        bubble.username.as_str()
-    };
-    for (label, value, lr, vr) in [
-        ("Username", user, layout.user_label, layout.user_value),
-        (
-            "Password",
-            crate::autofill::DOTS,
-            layout.pass_label,
-            layout.pass_value,
-        ),
+    for (label, r) in [
+        ("Username", layout.user_label),
+        ("Password", layout.pass_label),
     ] {
         push_text(
             &mut list,
             text,
             label,
             &fonts.small,
-            lr.x,
-            lr,
+            r.x,
+            r,
             theme.surface_muted,
         );
-        let shaped = ellipsize(text, value, &fonts.omnibox, vr.width);
-        push_shaped(
-            &mut list,
-            &shaped,
-            &fonts.omnibox,
-            vr.x,
-            vr,
-            theme.surface_text,
-        );
     }
+    // The username is an editable field (hairline box, accent when focused).
+    list.push(DisplayItem::Border {
+        rect: layout.user_value,
+        widths: Edges::all(1.0),
+        colors: Edges::all(if username_focused {
+            theme.accent
+        } else {
+            theme.surface_line
+        }),
+        styles: Edges::all(BorderStyle::Solid),
+        radii: CornerRadii::uniform(4.0),
+    });
+    let area = bubble_field_area(layout);
+    list.push(DisplayItem::PushClip {
+        rect: area,
+        radii: CornerRadii::ZERO,
+    });
+    draw_field_text(
+        &mut list,
+        text,
+        username,
+        area,
+        &fonts.omnibox,
+        username_focused,
+        theme.surface_text,
+        theme,
+    );
+    list.push(DisplayItem::PopClip);
+    let password = if reveal {
+        bubble.password.as_str()
+    } else {
+        crate::autofill::DOTS
+    };
+    let r = Rect::new(
+        layout.pass_value.x + 8.0,
+        layout.pass_value.y,
+        layout.pass_value.width - 8.0,
+        layout.pass_value.height,
+    );
+    let shaped = ellipsize(text, password, &fonts.omnibox, r.width);
+    push_shaped(
+        &mut list,
+        &shaped,
+        &fonts.omnibox,
+        r.x,
+        r,
+        theme.surface_text,
+    );
+    if hover == Some(Hit::Reveal) {
+        list.push(DisplayItem::Rect {
+            rect: layout.reveal,
+            color: theme.button_hover,
+            radii: CornerRadii::uniform(4.0),
+        });
+    }
+    push_centered(
+        &mut list,
+        text,
+        if reveal { "Hide" } else { "Show" },
+        &fonts.small,
+        layout.reveal,
+        theme.accent,
+    );
     let (primary, secondary) = bubble.buttons();
     if hover == Some(Hit::Secondary) {
         list.push(DisplayItem::Rect {

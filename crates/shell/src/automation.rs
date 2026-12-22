@@ -123,6 +123,11 @@ pub enum Command {
     /// `password save|never|dismiss`: answer the active tab's "Save
     /// password?" bubble (announced as `lumen-password-bubble: …`).
     Password(crate::autofill::BubbleAnswer),
+    /// `password-username <text>`: replace the bubble's username field text
+    /// (as typed by the user).
+    PasswordUsername(String),
+    /// `password-reveal`: click the bubble's Show/Hide toggle.
+    PasswordReveal,
     /// `quit`: exit the event loop.
     Quit,
 }
@@ -282,6 +287,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
             .parse()
             .map(Command::SuggestDelete)
             .map_err(|_| "suggest-delete needs a row index".to_owned()),
+        "password-username" => Ok(Command::PasswordUsername(raw.to_owned())),
+        "password-reveal" => Ok(Command::PasswordReveal),
         "password" => {
             use crate::autofill::BubbleAnswer;
             Ok(Command::Password(match rest.trim() {
@@ -467,6 +474,11 @@ mod tests {
             Command::Menu("Copy link address".into())
         );
         assert_eq!(
+            parse("picker-pick 2026-12-25").unwrap(),
+            Command::PickerPick("2026-12-25".into())
+        );
+        assert_eq!(parse("picker-close").unwrap(), Command::PickerClose);
+        assert_eq!(
             parse("key Enter").unwrap(),
             Command::Key(Key::Named(NamedKey::Enter), Modifiers::default())
         );
@@ -645,5 +657,10 @@ mod tests {
             assert_eq!(parse(line), Ok(Command::Password(answer)), "{line}");
         }
         assert!(parse("password update").is_err());
+        assert_eq!(
+            parse("password-username bob@x.test"),
+            Ok(Command::PasswordUsername("bob@x.test".into()))
+        );
+        assert_eq!(parse("password-reveal"), Ok(Command::PasswordReveal));
     }
 }

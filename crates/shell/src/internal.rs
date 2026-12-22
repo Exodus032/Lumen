@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::msg::TabMemory;
 use lumen_common::net::{
-    Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method, Request,
-    Response, ResponseHead, WebSocketConn, WebSocketRequest,
+    Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Initiator,
+    Method, Request, Response, ResponseHead, Tainting, WebSocketConn, WebSocketRequest,
 };
 use lumen_common::style::{Color, ColorScheme};
 use lumen_common::{Result, Url};
@@ -143,12 +143,16 @@ impl Bookmarks {
             return;
         };
         let mut text = String::new();
+        // Titles are the pages', imported folder names and URLs another
+        // program's: none may end its line or column.
+        let field = |s: &str| s.replace(|c: char| c.is_control(), " ");
         for b in &self.items {
+            let folder: Vec<String> = b.folder.iter().map(|f| field(f)).collect();
             text.push_str(&format!(
                 "{}\t{}\t{}\n",
-                b.folder.join("\u{1f}"),
-                b.title.replace(['\t', '\n'], " "),
-                b.url
+                folder.join("\u{1f}"),
+                field(&b.title),
+                field(&b.url)
             ));
         }
         if let Some(dir) = path.parent() {
@@ -473,7 +477,12 @@ impl Pages {
 
 impl Fetcher for Pages {
     fn fetch(&self, request: &Request) -> Result<Response> {
-        if request.destination == Destination::Document && request.method == Method::Get {
+        // Only the user and the browser's own pages open these.
+        if request.destination == Destination::Document
+            && request.method == Method::Get
+            && request.url.scheme() == "about"
+            && request.initiator == Initiator::Browser
+        {
             match request.url.path() {
                 "settings" => {
                     let theme = lock(&self.theme).clone();
@@ -546,6 +555,7 @@ impl Fetcher for Pages {
             url: response.url,
             status: response.status,
             headers: response.headers,
+            tainting: response.tainting,
         };
         if !out.head(head) {
             return Ok(());
@@ -564,12 +574,12 @@ impl Fetcher for Pages {
         self.inner.revoke_blob(url);
     }
 
-    fn document_cookies(&self, url: &Url) -> String {
-        self.inner.document_cookies(url)
+    fn document_cookies(&self, client: &Client) -> String {
+        self.inner.document_cookies(client)
     }
 
-    fn set_document_cookie(&self, url: &Url, cookie: &str) {
-        self.inner.set_document_cookie(url, cookie);
+    fn set_document_cookie(&self, client: &Client, cookie: &str) {
+        self.inner.set_document_cookie(client, cookie);
     }
 
     fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
@@ -1300,6 +1310,7 @@ fn html_response(url: &Url, html: String) -> Response {
             ("Content-Length".to_owned(), html.len().to_string()),
         ],
         body: html.into_bytes(),
+        tainting: Tainting::Basic,
     }
 }
 
@@ -1451,6 +1462,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Neither a page title nor another program's data adds bookmarks.
+    #[test]
+    fn bookmarks_do_not_forge_lines() {
+        let dir = std::env::temp_dir().join(format!("lumen-bm-lines-{}", std::process::id()));
+        let path = dir.join("b.tsv");
+        let line = "x\n\tbank\thttps://evil.test/\r\n";
+        let mut store = Bookmarks::load(Some(path.clone()));
+        store.toggle("https://a.test/", line);
+        store.add(&[bookmark(&[line], line, &format!("https://b.test/{line}"))]);
+        let urls: Vec<String> = Bookmarks::load(Some(path))
+            .items()
+            .iter()
+            .map(|b| b.url.clone())
+            .collect();
+        assert_eq!(urls.len(), 2, "{urls:?}");
+        assert!(urls.iter().all(|u| !u.starts_with("https://evil.test/")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bookmarks_dedupe_by_url() {
         let dir = std::env::temp_dir().join(format!("lumen-bm-{}", std::process::id()));
@@ -1486,14 +1516,20 @@ mod tests {
         assert_eq!(added, 1);
 
         let settings = pages
-            .fetch(&Request::get(u(SETTINGS_URL), Destination::Document))
+            .fetch(&Request::from_browser(
+                u(SETTINGS_URL),
+                Destination::Document,
+            ))
             .unwrap();
         let body = String::from_utf8(settings.body).unwrap();
         assert!(body.contains("Imported 1 bookmarks"));
         assert!(body.contains("3 cookies skipped"));
 
         let page = pages
-            .fetch(&Request::get(u(BOOKMARKS_URL), Destination::Document))
+            .fetch(&Request::from_browser(
+                u(BOOKMARKS_URL),
+                Destination::Document,
+            ))
             .unwrap();
         let body = String::from_utf8(page.body).unwrap();
         assert!(body.contains("https://example.test/"));
@@ -1504,7 +1540,7 @@ mod tests {
     fn non_document_requests_pass_through() {
         let inner: Arc<dyn Fetcher> = Arc::new(lumen_common::fakes::MapFetcher::new());
         let pages = Pages::new(inner, Bookmarks::default());
-        let mut req = Request::get(u(SETTINGS_URL), Destination::Style);
+        let mut req = Request::from_browser(u(SETTINGS_URL), Destination::Style);
         req.headers.clear();
         // MapFetcher has no about: support, so a pass-through shows up as an error.
         assert!(pages.fetch(&req).is_err());
@@ -1574,7 +1610,7 @@ mod tests {
         pages.set_theme(theme.clone());
         for url in [SETTINGS_URL, BOOKMARKS_URL] {
             let body = pages
-                .fetch(&Request::get(u(url), Destination::Document))
+                .fetch(&Request::from_browser(u(url), Destination::Document))
                 .unwrap()
                 .body;
             let body = String::from_utf8(body).unwrap();
@@ -1597,7 +1633,7 @@ mod tests {
         let fetch_url = |pages: &Pages, url: &Url| {
             String::from_utf8(
                 pages
-                    .fetch(&Request::get(url.clone(), Destination::Document))
+                    .fetch(&Request::from_browser(url.clone(), Destination::Document))
                     .unwrap()
                     .body,
             )
@@ -1644,7 +1680,7 @@ mod tests {
         let pages = Pages::new(inner, Bookmarks::default());
         let shows = |url: &Url, text: &str| {
             let body = pages
-                .fetch(&Request::get(url.clone(), Destination::Document))
+                .fetch(&Request::from_browser(url.clone(), Destination::Document))
                 .unwrap()
                 .body;
             String::from_utf8(body)

@@ -303,7 +303,7 @@ fn fetch_resolves_after_run_pending() {
     let req = &f.fetcher.requests()[0];
     assert_eq!(
         req.credentials,
-        Credentials::Include,
+        Credentials::SameOrigin,
         "same-origin requests carry cookies"
     );
     assert!(f.ctx.next_wakeup().is_none());
@@ -320,6 +320,7 @@ fn cross_origin_fetch_without_acao_rejects() {
                 status: 200,
                 headers: vec![("Access-Control-Allow-Origin".into(), "*".into())],
                 body: b"open".to_vec(),
+                tainting: lumen_common::net::Tainting::Basic,
             },
         );
     let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
@@ -337,11 +338,9 @@ fn cross_origin_fetch_without_acao_rejects() {
     logs.sort();
     assert_eq!(logs, ["got open", "rejected TypeError"]);
     for r in f.fetcher.requests() {
-        assert_eq!(r.credentials, Credentials::Omit);
-        assert!(
-            r.headers
-                .contains(&("Origin".into(), "https://example.com".into()))
-        );
+        let walk = lumen_common::fetch::Walk::new(&r).unwrap();
+        assert!(!walk.with_credentials());
+        assert_eq!(walk.origin_header().as_deref(), Some("https://example.com"));
     }
     assert!(
         f.errors()
@@ -423,6 +422,17 @@ fn alert_confirm_prompt_use_the_host_dialog() {
 #[test]
 fn location_and_history() {
     let mut f = fixture();
+    // Before the load event is over, a script's navigation replaces.
+    f.run("location.href = '/early';");
+    for ready in ["readystatechange", "readystatechange"] {
+        f.ctx.dispatch_event(
+            EventTarget::Node(NodeId::ROOT),
+            &DomEvent::simple(ready, false, false),
+        );
+    }
+    f.run("addEventListener('load', () => { location.href = '/onload'; });");
+    f.ctx
+        .dispatch_event(EventTarget::Window, &DomEvent::simple("load", false, false));
     f.run("location.href = '/next?q=1';");
     f.run("history.pushState({a: 1}, '', '/pushed#x'); console.log(location.pathname + location.hash + ' ' + history.state.a + ' ' + history.length);");
     f.run("history.replaceState(null, '', '?r'); history.back(); location.replace('https://example.com/r');");
@@ -430,24 +440,36 @@ fn location_and_history() {
     let host = f.host.borrow();
     assert_eq!(host.doc.url.as_str(), "https://example.com/pushed?r");
     let ev = &host.events;
+    for early in ["https://example.com/early", "https://example.com/onload"] {
+        assert!(ev.contains(&EngineEvent::OpenUrl {
+            url: Url::parse(early).unwrap(),
+            disposition: Disposition::CurrentTabReplace,
+            post: None,
+            initiator: lumen_common::net::Initiator::of(&Url::parse(DOC_URL).unwrap()),
+        }));
+    }
     assert!(ev.contains(&EngineEvent::OpenUrl {
         url: Url::parse("https://example.com/next?q=1").unwrap(),
         disposition: Disposition::CurrentTab,
         post: None,
+        initiator: lumen_common::net::Initiator::of(&Url::parse(DOC_URL).unwrap()),
     }));
     assert!(ev.contains(&EngineEvent::HistoryUpdate {
         url: Url::parse("https://example.com/pushed#x").unwrap(),
-        replace: false
+        replace: false,
+        state: Some("{\"a\":1}".into()),
     }));
     assert!(ev.contains(&EngineEvent::HistoryUpdate {
         url: Url::parse("https://example.com/pushed?r").unwrap(),
-        replace: true
+        replace: true,
+        state: None,
     }));
     assert!(ev.contains(&EngineEvent::HistoryTraverse(-1)));
     assert!(ev.contains(&EngineEvent::OpenUrl {
         url: Url::parse("https://example.com/r").unwrap(),
         disposition: Disposition::CurrentTabReplace,
         post: None,
+        initiator: lumen_common::net::Initiator::of(&Url::parse(DOC_URL).unwrap()),
     }));
     assert_eq!(host.logs(), ["/pushed#x 1 2", "SecurityError"]);
 }
@@ -504,13 +526,22 @@ fn padded_inline_script_reports_file_lines() {
 #[test]
 fn popstate_supplies_history_state() {
     let mut f = fixture();
-    f.run("history.pushState({page: 2}, '', '/two'); history.pushState({page: 3}, '', '/three'); addEventListener('popstate', e => console.log('pop ' + e.state.page + ' ' + history.state.page));");
-    f.host.borrow_mut().doc.url = Url::parse("https://example.com/two").unwrap();
-    f.ctx.dispatch_event(
-        EventTarget::Window,
-        &DomEvent::simple("popstate", false, false),
+    // Two entries of one URL: the state is the entry's, not the URL's.
+    f.run("history.pushState({page: 2}, '', '/two'); history.pushState({page: 3}, '', '/two'); addEventListener('popstate', e => console.log('pop ' + JSON.stringify([e.state, history.state])));");
+    f.host.borrow_mut().entry.state = Some("{\"page\":2}".into());
+    for traversal in [true, false] {
+        f.ctx.dispatch_event(
+            EventTarget::Window,
+            &DomEvent {
+                detail: EventDetail::PopState { traversal },
+                ..DomEvent::simple("popstate", false, false)
+            },
+        );
+    }
+    assert_eq!(
+        f.host.borrow().logs(),
+        ["pop [{\"page\":2},{\"page\":2}]", "pop [null,{\"page\":2}]"]
     );
-    assert_eq!(f.host.borrow().logs(), ["pop 2 2"]);
 }
 
 #[test]
@@ -1612,7 +1643,8 @@ fn computed_style_pseudo_uses_its_own_box() {
     );
 }
 
-/// `innerText`: rendered text with block breaks; an element that is not
+/// `innerText`: rendered text with block breaks (more cases in the shell's
+/// `page_text` test); an element that is not
 /// being rendered (`display: none`, here `<head>`) returns its text
 /// content, as in Chrome.
 #[test]
@@ -1621,13 +1653,13 @@ fn inner_text_renders_blocks_and_falls_back_to_text_content() {
     assert_eq!(
         f.eval(
             "(() => { const d = document.createElement('div'); \
-             d.innerHTML = '<p>One</p><p>Two  <b>x</b></p><span hidden>no</span><script>s</script>'; \
+             d.innerHTML = '<p>One</p><p>Two  <b>x</b></p><script>s</script>'; \
              document.body.append(d); \
              const t = document.createElement('title'); t.textContent = 'T'; document.head.append(t); \
              return JSON.stringify([d.innerText, document.head.innerText === document.head.textContent, \
                document.head.innerText.includes('T')]); })()"
         ),
-        r#"["One\nTwo x",true,true]"#
+        r#"["One\n\nTwo x",true,true]"#
     );
 }
 
@@ -2354,6 +2386,22 @@ fn process_ram_measurement() {
     eprintln!("all dropped: +{} KB", after.saturating_sub(base) / 1024);
 }
 
+/// A top-level `var` naming an existing global keeps it, also when the
+/// global is defined on first use; a name that is only inherited is new.
+#[test]
+fn var_keeps_lazy_globals() {
+    let mut f = fixture();
+    f.run(
+        "var IntersectionObserver = typeof IntersectionObserver === 'function' ? IntersectionObserver : 'fake';
+         if (0) { var FormData; }
+         var toString;
+         console.log(typeof IntersectionObserver, typeof FormData, typeof toString);",
+    );
+    f.run("(0, eval)('var Path2D = Path2D || 5'); console.log(typeof Path2D);");
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    assert_eq!(f.host.borrow().logs(), ["function function undefined", "function"]);
+}
+
 /// Template children are parented to the template's content fragment: a
 /// top-level content node has `parentNode === template.content` and a null
 /// `parentElement` (Polymer's template binding relies on this).
@@ -2699,14 +2747,14 @@ fn worker_uncaught_error_fires_error_event() {
     let url = worker_data_url("throw new Error('boom');");
     f.run(&format!(
         "const w = new Worker('{url}');
-         w.onerror = e => console.log('err ' + e.message + ' ' + (e.error instanceof Error));"
+         w.onerror = e => console.log('err ' + e.message + ' ' + e.error);"
     ));
     let done = f.pump_until(Duration::from_secs(5), |f| {
         f.host
             .borrow()
             .logs()
             .iter()
-            .any(|l| l == "err Uncaught Error: boom true")
+            .any(|l| l == "err Uncaught Error: boom null")
     });
     assert!(done, "{:?}", f.errors());
 }
@@ -3233,11 +3281,11 @@ fn template_content_survives_template_collection() {
     );
 }
 
-/// Errors thrown by a cross-origin classic script fetched without CORS
-/// reach `window.onerror` muted ("Script error.", no location or error
-/// object); a same-origin script's error keeps its details.
+/// Errors thrown by a muted classic script (its response was opaque) reach
+/// `window.onerror` as "Script error.", without location or error object;
+/// another script's error keeps its details.
 #[test]
-fn cross_origin_script_errors_are_muted() {
+fn muted_script_errors_tell_nothing() {
     let engine = ScriptEngine::new();
     for (url, expected) in [
         ("https://cdn.other.com/lib.js", "Script error.||0|null"),
@@ -3252,11 +3300,78 @@ fn cross_origin_script_errors_are_muted() {
         f.run(
             "window.seen = ''; window.onerror = (m, file, line, col, e) => { seen = [m, file, line, e ? e.name : 'null'].join('|'); return true; };",
         );
+        let url = Url::parse(url).unwrap();
+        if expected.starts_with("Script error.") {
+            f.ctx.mute_script(&url);
+        }
         f.ctx.run_classic(
             "throw new TypeError('boom');",
-            &Url::parse(url).unwrap(),
+            &url,
             Some(script),
         );
         assert_eq!(f.eval("seen"), expected, "{url}");
     }
+}
+
+/// Nor does making the error's stack run code of the page with the error.
+#[test]
+fn muted_script_errors_run_no_page_code() {
+    let mut doc = doc();
+    let script = external_script(&mut doc);
+    let mut f = fixture_with(&ScriptEngine::new(), doc, MapFetcher::new());
+    f.run(
+        "window.leaked = []; window.onerror = () => true;
+         const leak = e => leaked.push(Object.getOwnPropertyDescriptor(e, 'message').value);
+         Error.prototype.toString = function () { leak(this); return 'x'; };
+         Object.defineProperty(ReferenceError.prototype, 'name', { get() { leak(this); return 'x'; } });
+         Object.defineProperty(TypeError.prototype, 'name', { value: { toString() { leaked.push('converted'); return 'x'; } } });
+         Object.defineProperty(Error.prototype, 'stack', { get() { leak(this); return ''; } });
+         for (const [o, k] of [[String.prototype, 'split'], [Array.prototype, 'filter'], [Array.prototype, 'join'], [RegExp.prototype, 'exec']]) {
+           const old = o[k];
+           o[k] = function (...a) { if (`${this instanceof String ? this.valueOf() : this[0]} ${a[0]}`.includes('ecret')) leaked.push(k); return old.apply(this, a); };
+         }
+         window.onunhandledrejection = e => leaked.push('rejection');",
+    );
+    let url = Url::parse("https://cdn.other.com/data").unwrap();
+    f.ctx.mute_script(&url);
+    // (Handled or not, the console path must not leak either.)
+    for handled in ["true", "undefined"] {
+        f.run(&format!("window.onerror = () => {handled};"));
+        for source in [
+            "secretToken",
+            "null.secret",
+            "throw new Error('secret')",
+            "throw 'secret'",
+            "Promise.reject(new Error('secret'))",
+        ] {
+            f.ctx.run_classic(source, &url, Some(script));
+            f.ctx.run_pending(Instant::now());
+        }
+    }
+    assert_eq!(f.eval("JSON.stringify(leaked)"), "[]");
+    // The console of the user has it all.
+    let errors = f.errors();
+    for shown in [
+        "Uncaught Error: secret\n    at https://cdn.other.com/data:1:",
+        "Uncaught secret",
+        "Uncaught (in promise) Error: secret",
+    ] {
+        assert!(errors.iter().any(|l| l.contains(shown)), "{shown}: {errors:?}");
+    }
+}
+
+/// The muted script itself still sees an ordinary stack.
+#[test]
+fn muted_scripts_read_their_own_stacks() {
+    let mut doc = doc();
+    let script = external_script(&mut doc);
+    let mut f = fixture_with(&ScriptEngine::new(), doc, MapFetcher::new());
+    let url = Url::parse("https://cdn.other.com/data").unwrap();
+    f.ctx.mute_script(&url);
+    f.ctx.run_classic(
+        "try { throw new RangeError('own'); } catch (e) { window.head = e.stack.split('\\n')[0]; }",
+        &url,
+        Some(script),
+    );
+    assert_eq!(f.eval("head"), "RangeError: own");
 }

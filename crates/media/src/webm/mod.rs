@@ -6,10 +6,9 @@
 //! - MSE ([`SegmentParser`]: init segments and media segments appended in
 //!   arbitrary slices).
 //!
-//! Decoding is Media Foundation's: VP8/VP9 through the store VP9 decoder MFT
-//! and Opus through the built-in Opus decoder MFT (see `sys::vpx`/`sys::opus`).
-//! Vorbis tracks are recognised (so the container parses) but have no decoder
-//! on this platform, so they are dropped rather than failing the whole file.
+//! VP8/VP9 decode through the store VP9 decoder MFT, Opus through the built-in
+//! Opus decoder MFT (see `sys::vpx`/`sys::opus`), Vorbis in
+//! `audio::vorbis`.
 
 pub mod ebml;
 pub mod segment;
@@ -18,6 +17,8 @@ use ebml::children;
 use lumen_common::Error;
 use lumen_common::Result;
 
+use crate::audio::vorbis::Timing;
+use crate::mp4::fragment::MAX_SAMPLES;
 use crate::mp4::{Codec, Kind, Matrix, SampleRange};
 
 pub use segment::SegmentParser;
@@ -97,11 +98,13 @@ pub struct Track {
     pub full_range: Option<bool>,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Packet lengths of a Vorbis track (from its headers).
+    pub vorbis: Option<Timing>,
 }
 
 impl Track {
     /// The decoder configuration for this track; `None` when no decoder for
-    /// its codec exists on this platform (Vorbis, AV1, …).
+    /// its codec exists on this platform (AV1, …).
     pub fn codec(&self) -> Option<Codec> {
         let matrix = self.matrix.map(matrix_from_code).unwrap_or_else(|| {
             if self.height >= 720 {
@@ -162,6 +165,8 @@ impl Track {
             self.default_duration_ns as f64 / 1e9
         } else if self.codec_id == "A_OPUS" {
             opus_packet_seconds(data)
+        } else if let Some(timing) = &self.vorbis {
+            timing.frames(data) as f64 / self.sample_rate as f64
         } else {
             0.0
         }
@@ -451,9 +456,14 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
     if kind == Kind::Audio && channels == 0 {
         channels = 1;
     }
+    let vorbis = codec_private
+        .as_deref()
+        .filter(|_| codec_id == "A_VORBIS")
+        .and_then(Timing::new);
     Some(Track {
         number,
         kind,
+        vorbis,
         codec_id,
         codec_private,
         default_duration_ns,
@@ -531,7 +541,8 @@ pub fn parse_cues(payload: &[u8], header: &Header, segment_start: u64, out: &mut
     }
 }
 
-/// Parse one complete cluster payload into block frames.
+/// Parse one complete cluster payload into block frames. `out` takes
+/// [`MAX_SAMPLES`] at most: a seven-byte block can lace 256 empty frames.
 pub fn parse_cluster(payload: &[u8], header: &Header, out: &mut Vec<BlockFrame>) {
     let mut cluster_time = 0i64;
     for child in children(payload) {
@@ -711,11 +722,13 @@ fn parse_block(
             sizes
         }
     };
-    let track = header.track(track_number);
+    let Some(track) = header.track(track_number) else {
+        return;
+    };
     let base = (cluster_time + relative as i64) as f64 * header.scale();
     let mut time = base;
     for size in sizes {
-        if payload.len() < pos + size {
+        if payload.len() < pos + size || out.len() >= MAX_SAMPLES {
             return;
         }
         let data = &payload[pos..pos + size];
@@ -723,7 +736,7 @@ fn parse_block(
         let duration = if let Some(duration) = block_duration {
             duration
         } else {
-            track.map(|t| t.frame_duration(data)).unwrap_or(0.0)
+            track.frame_duration(data)
         };
         out.push(BlockFrame {
             track: track_number,
@@ -737,11 +750,16 @@ fn parse_block(
     }
 }
 
-/// Duration of one Opus packet in seconds (RFC 6716 §3.1: TOC config and
-/// frame count). 0 when the packet is too short to tell.
+/// Duration of one Opus packet in seconds.
 pub fn opus_packet_seconds(data: &[u8]) -> f64 {
+    opus_packet_frames(data) as f64 / 48_000.0
+}
+
+/// 48 kHz frames in one Opus packet (RFC 6716 §3.1: TOC config and frame
+/// count). 0 when the packet is too short to tell.
+pub fn opus_packet_frames(data: &[u8]) -> u32 {
     let Some(&toc) = data.first() else {
-        return 0.0;
+        return 0;
     };
     let config = toc >> 3;
     let frame_samples: u32 = match config {
@@ -757,7 +775,7 @@ pub fn opus_packet_seconds(data: &[u8]) -> f64 {
         1 | 2 => 2,
         _ => data.get(1).map(|byte| (byte & 0x3F) as u32).unwrap_or(1),
     };
-    frame_samples as f64 * frames as f64 / 48_000.0
+    frame_samples * frames
 }
 
 /// Classify a WebM element ID as a segment parser element we skip whole.
@@ -786,14 +804,8 @@ mod tests {
         assert!((opus_packet_seconds(&[0x18]) - 0.060).abs() < 1e-9);
     }
 
-    #[test]
-    fn xiph_lacing_expands_audio_frames() {
-        // Block: track 1, timecode 0, flags: lacing Xiph (0x02).
-        let mut block = vec![0x81, 0x00, 0x00, 0x02, 0x02];
-        block.extend_from_slice(&[3, 255, 1]); // sizes: 3, 256
-        block.extend_from_slice(&[1, 2, 3]);
-        block.extend_from_slice(&[9u8; 256]);
-        let mut header = Header {
+    fn opus_header() -> Header {
+        Header {
             timecode_scale: DEFAULT_TIMECODE_SCALE,
             duration: None,
             tracks: vec![Track {
@@ -811,9 +823,30 @@ mod tests {
                 full_range: None,
                 sample_rate: 48_000,
                 channels: 2,
+                vorbis: None,
             }],
-        };
-        header.timecode_scale = DEFAULT_TIMECODE_SCALE;
+        }
+    }
+
+    #[test]
+    fn empty_laced_frames_are_limited() {
+        // Track 1, fixed lacing, 256 frames of no bytes.
+        let block = [0xA3, 0x85, 0x81, 0x00, 0x00, 0x04, 0xFF];
+        let mut out = Vec::new();
+        parse_cluster(&block, &opus_header(), &mut out);
+        assert_eq!(out.len(), 256);
+        parse_cluster(&block.repeat(5_000), &opus_header(), &mut out);
+        assert_eq!(out.len(), MAX_SAMPLES);
+    }
+
+    #[test]
+    fn xiph_lacing_expands_audio_frames() {
+        // Block: track 1, timecode 0, flags: lacing Xiph (0x02).
+        let mut block = vec![0x81, 0x00, 0x00, 0x02, 0x02];
+        block.extend_from_slice(&[3, 255, 1]); // sizes: 3, 256
+        block.extend_from_slice(&[1, 2, 3]);
+        block.extend_from_slice(&[9u8; 256]);
+        let header = opus_header();
         let mut out = Vec::new();
         // Wrap the block in a Cluster with Timecode 0.
         let mut cluster = vec![0xE7, 0x81, 0x00];

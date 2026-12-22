@@ -1,68 +1,45 @@
 //# chunk sw
 'use strict';
 {
-const [I, N] = globalThis.__lumenChunk;
-delete globalThis.__lumenChunk;
-const { KEY, EventTarget, Event, MessageEvent, dispatch, domErr, defineProps, getters, illegal } = I;
+const { I, N } = this;
+const { KEY, EventTarget, Event, MessageEvent, dispatch, domErr, defineProps, getters, getHandler, setHandler, illegal } = I;
 const G = globalThis;
-// The worker chunk (structured clone over the message wire) is large and
-// most pages that touch `navigator.serviceWorker` never post a message:
-// load it on first use instead of when this chunk loads. Loading it while
-// page scripts are booting also redefines worker globals mid-boot.
-const serialize = (...args) => { I.loadChunk('worker'); return I.serialize(...args); };
-const deserialize = wire => { I.loadChunk('worker'); return I.deserialize(wire); };
 const SWN = N.sw();
 // Registering the client endpoint is what lets the worker deliver messages
 // and `controllerchange` to this document.
 SWN.client();
+
+const trusted = ev => { I.evs(ev).trusted = true; return ev; };
+const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+const handlers = (C, types) => getters(C.prototype, Object.fromEntries(types.map(type => ['on' + type, [
+  function () { return getHandler(this, type); }, function (v) { setHandler(this, type, v); },
+]])));
 
 // --- ServiceWorker -----------------------------------------------------------
 class ServiceWorker extends EventTarget {
   constructor() { illegal(); }
   get scriptURL() { return this[KEY].scriptURL; }
   get state() { return this[KEY].state; }
-  postMessage(data, ...[transfer]) {
-    if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'ServiceWorker': 1 argument required, but only 0 present.");
-    const wire = serialize(data, transfer);
-    if (!SWN.post(this[KEY].id, wire)) throw domErr('InvalidStateError', 'The service worker is not running.');
+  postMessage(message, ...[transfer]) {
+    const where = "'postMessage' on 'ServiceWorker'";
+    if (!arguments.length) throw new TypeError(`Failed to execute ${where}: 1 argument required, but only 0 present.`);
+    // The messaging chunk is large and most pages that touch
+    // `navigator.serviceWorker` never post a message.
+    I.loadChunk('worker');
+    SWN.post(this[KEY].id, I.packMessage(message, transfer, where, null));
   }
 }
-Object.setPrototypeOf(ServiceWorker.prototype, I.handlerProxy);
-Object.defineProperty(ServiceWorker.prototype, Symbol.toStringTag, { value: 'ServiceWorker', configurable: true });
-
-const workers = new Map();
-function swObject(id, scriptURL, state) {
-  let sw = workers.get(id);
-  if (!sw) {
-    sw = Object.create(ServiceWorker.prototype);
-    sw[KEY] = { id, scriptURL, state };
-    workers.set(id, sw);
-  }
-  sw[KEY].scriptURL = scriptURL;
-  if (state) sw[KEY].state = state;
-  return sw;
-}
-// The controller/active object's state follows the registration's.
-function stateOf(info) {
-  if (info[4] === '1') return 'activated';
-  if (info[3] === '1') return 'installing';
-  return 'redundant';
-}
+handlers(ServiceWorker, ['error', 'statechange']);
+tag(ServiceWorker, 'ServiceWorker');
 
 // --- ServiceWorkerRegistration ----------------------------------------------
 class ServiceWorkerRegistration extends EventTarget {
   constructor() { illegal(); }
   get scope() { return this[KEY].scope; }
   get updateViaCache() { return 'imports'; }
-  get installing() {
-    const info = SWN.state(this[KEY].id);
-    return info && info[3] === '1' ? swObject(this[KEY].id, info[1], 'installing') : null;
-  }
-  get waiting() { return null; }
-  get active() {
-    const info = SWN.state(this[KEY].id);
-    return info && info[4] === '1' ? swObject(this[KEY].id, info[1], 'activated') : null;
-  }
+  get installing() { return this[KEY].installing; }
+  get waiting() { return this[KEY].waiting; }
+  get active() { return this[KEY].active; }
   get navigationPreload() {
     if (!this[KEY].preload) this[KEY].preload = {
       enable() { return Promise.resolve(); },
@@ -72,128 +49,155 @@ class ServiceWorkerRegistration extends EventTarget {
     };
     return this[KEY].preload;
   }
-  update() {
-    return new Promise((resolve, reject) => {
-      try { SWN.update(this[KEY].id); resolve(this); } catch (e) { reject(e); }
-    });
-  }
+  update() { return request(job => SWN.update(job, this[KEY].id)); }
   unregister() { return Promise.resolve(SWN.unregister(this[KEY].id)); }
 }
-Object.setPrototypeOf(ServiceWorkerRegistration.prototype, I.handlerProxy);
-Object.defineProperty(ServiceWorkerRegistration.prototype, Symbol.toStringTag, { value: 'ServiceWorkerRegistration', configurable: true });
+handlers(ServiceWorkerRegistration, ['updatefound']);
+tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
 
+// Registrations and workers mirror the manager's, from the events it queues
+// for this document: a script sees each state in turn, whatever the worker's
+// thread has reached meanwhile. A row's registration info is `[registration,
+// scriptURL, scope, version, state]`.
+const STATES = ['installing', 'installed', 'activating', 'activated', 'redundant'];
+const SLOTS = ['installing', 'waiting', 'active', 'active'];
 const registrations = new Map();
-function registrationObject(info) {
-  const id = Number(info[0]);
+const workers = new Map();
+function setState(reg, sw, state) {
+  const r = reg[KEY], old = r.active;
+  sw[KEY].state = state;
+  for (const slot of SLOTS) if (r[slot] === sw) r[slot] = null;
+  const slot = SLOTS[STATES.indexOf(state)];
+  if (!slot) return;
+  r[slot] = sw;
+  if (slot === 'active' && old && old !== sw) advance(reg, old, 'redundant');
+}
+function advance(reg, sw, state) {
+  if (STATES.indexOf(state) <= STATES.indexOf(sw[KEY].state)) return;
+  setState(reg, sw, state);
+  dispatch(sw, trusted(new Event('statechange')));
+}
+// The objects of `info`, made on first sight.
+function objects(info) {
+  const [id, scriptURL, scope, version, state] = info;
   let reg = registrations.get(id);
   if (!reg) {
     reg = Object.create(ServiceWorkerRegistration.prototype);
-    reg[KEY] = { id, scope: info[2], scriptURL: info[1], preload: null };
+    reg[KEY] = { id: Number(id), scope, installing: null, waiting: null, active: null, preload: null };
     registrations.set(id, reg);
   }
-  reg[KEY].scope = info[2];
-  reg[KEY].scriptURL = info[1];
-  return reg;
+  const key = `${id}:${version}`;
+  let sw = workers.get(key), made = false;
+  if (!sw) {
+    made = true;
+    sw = Object.create(ServiceWorker.prototype);
+    sw[KEY] = { id: Number(id), scriptURL, state };
+    workers.set(key, sw);
+    setState(reg, sw, state);
+  }
+  return { reg, sw, made };
 }
+const updateFound = (reg, sw) => { if (sw[KEY].state === 'installing') dispatch(reg, trusted(new Event('updatefound'))); };
+
+// `register()`/`update()` promises by job.
+const jobs = new Map();
+let nextJob = 1;
+const request = start => new Promise((resolve, reject) => {
+  const job = nextJob++;
+  start(job);
+  jobs.set(job, { resolve, reject });
+});
 
 // --- ServiceWorkerContainer --------------------------------------------------
 let readyResolve;
 const ready = new Promise(resolve => { readyResolve = resolve; });
-function resolveReady(reg) {
-  if (!readyResolve || !reg) return;
-  const r = readyResolve;
-  readyResolve = null;
-  r(reg);
-}
 class ServiceWorkerContainer extends EventTarget {
   constructor() { illegal(); }
   get ready() { return ready; }
   get controller() {
     const info = SWN.controller();
-    return info ? swObject(Number(info[0]), info[1], stateOf(info)) : null;
+    return info ? objects(info).reg.active : null;
   }
   getRegistration(clientURL) {
-    const info = SWN.registration(clientURL === undefined ? null : String(clientURL));
-    return Promise.resolve(info ? registrationObject(info) : undefined);
+    return new Promise(resolve => {
+      const info = SWN.registration(clientURL === undefined ? null : String(clientURL));
+      resolve(info ? objects(info).reg : undefined);
+    });
   }
   getRegistrations() {
-    return Promise.resolve(SWN.registrations().map(registrationObject));
+    return Promise.resolve(SWN.registrations().map(info => objects(info).reg));
   }
   register(scriptURL, options) {
     const o = options || {};
-    return new Promise((resolve, reject) => {
-      let url;
-      try { url = new URL(String(scriptURL), location.href); } catch (e) { reject(new TypeError(`Failed to register a ServiceWorker: The provided scriptURL ('${scriptURL}') is invalid.`)); return; }
-      if (url.origin !== location.origin) {
-        reject(domErr('SecurityError', `Failed to register a ServiceWorker: The origin of the provided scriptURL ('${url.origin}') does not match the current origin ('${location.origin}').`));
-        return;
-      }
-      let scope = new URL('./', url);
-      if (o.scope !== undefined) {
-        try { scope = new URL(String(o.scope), location.href); } catch (e) { reject(new TypeError('Failed to register a ServiceWorker: The provided scope is invalid.')); return; }
-      }
-      try {
-        const info = SWN.register(url.href, scope.href, String(o.type) === 'module');
-        const reg = registrationObject(info);
-        if (info[4] === '1') resolveReady(reg);
-        resolve(reg);
-      } catch (e) {
-        reject(e);
-      }
+    return request(job => {
+      if (I.sink) scriptURL = I.sink.url(scriptURL, 'ServiceWorkerContainer', 'register');
+      const script = new URL(String(scriptURL), document.baseURI);
+      const scope = o.scope === undefined ? new URL('./', script) : new URL(String(o.scope), document.baseURI);
+      SWN.register(job, script.href, scope.href, String(o.type) === 'module');
     });
   }
   startMessages() {}
 }
-Object.setPrototypeOf(ServiceWorkerContainer.prototype, I.handlerProxy);
-Object.defineProperty(ServiceWorkerContainer.prototype, Symbol.toStringTag, { value: 'ServiceWorkerContainer', configurable: true });
+handlers(ServiceWorkerContainer, ['controllerchange', 'message', 'messageerror']);
+tag(ServiceWorkerContainer, 'ServiceWorkerContainer');
 const container = Object.create(ServiceWorkerContainer.prototype);
-// An existing controller is known at first access (a reload is controlled
+// An existing registration is known at first access (a reload is controlled
 // from the start); `ready` then resolves without waiting.
 {
-  const info = SWN.controller();
-  if (info) {
-    swObject(Number(info[0]), info[1], stateOf(info));
-    resolveReady(registrationObject([info[0], info[1], info[2], '0', '1']));
-  } else {
-    const current = SWN.current();
-    if (current && current[4] === '1') resolveReady(registrationObject(current));
-  }
+  const info = SWN.current();
+  const { reg } = info ? objects(info) : {};
+  if (reg && reg.active) readyResolve(reg);
 }
 
 // --- Delivery from the manager (tab loop) -----------------------------------
-I.swDeliver = rows => {
-  for (const row of rows) {
-    if (row[0] === 'message') {
-      const sw = swObject(Number(row[4]), row[2], 'activated');
-      let data = null;
-      try { data = deserialize(row[1]); } catch (_) {}
-      const ev = new MessageEvent('message', { [I.KEY]: 1, data, origin: '', source: sw });
-      I.evs(ev).trusted = true;
-      dispatch(container, ev);
-    } else if (row[0] === 'controller') {
-      const sw = swObject(Number(row[4]), row[1], 'activated');
-      const reg = registrationObject([row[4], row[1], row[2], '0', '1']);
-      resolveReady(reg);
-      dispatch(container, new Event('controllerchange'));
-      for (const [id, w] of workers) {
-        if (id !== Number(row[4])) w[KEY].state = 'redundant';
-      }
-      sw[KEY].state = 'activated';
-    }
-  }
+const EVENTS = {
+  message([packed, ...info]) {
+    I.loadChunk('worker');
+    I.deliverMessageTo(container, packed, { origin: location.origin, source: objects(info).sw });
+  },
+  state(info) {
+    const known = registrations.has(info[0]);
+    const { reg, sw, made } = known ? objects(info) : {};
+    if (!known) return;
+    if (made) updateFound(reg, sw);
+    else advance(reg, sw, info[4]);
+  },
+  controller(info) {
+    const { reg } = objects(info);
+    readyResolve(reg);
+    dispatch(container, trusted(new Event('controllerchange')));
+  },
+  done([job, ...info]) {
+    const { reg, sw, made } = objects(info);
+    jobs.get(Number(job)).resolve(reg);
+    jobs.delete(Number(job));
+    // Announced by the next `found`, after the page's `then` added a listener.
+    if (made) reg[KEY].found = sw;
+  },
+  found(info) {
+    const { reg, sw } = objects(info);
+    if (reg[KEY].found !== sw) return;
+    reg[KEY].found = null;
+    updateFound(reg, sw);
+  },
+  rejected([job, name, message]) {
+    jobs.get(Number(job)).reject(name === 'TypeError' ? new TypeError(message) : domErr(name, message));
+    jobs.delete(Number(job));
+  },
 };
+I.swDeliver = ([kind, ...row]) => EVENTS[kind](row);
 
-defineProps(G, { ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration });
-Object.assign(I, { serviceWorker: container });
+I.serviceWorker = container;
+({ ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration });
 }
 
 //# chunk swglobal
 'use strict';
 {
-const [I, N] = globalThis.__lumenChunk;
-delete globalThis.__lumenChunk;
+const { I, N } = this;
 const G = globalThis;
-const { KEY, Event, EventTarget, MessageEvent, dispatch, domErr, defineProps, getters, illegal } = I;
+const { KEY, Event, EventTarget, MessageEvent, dispatch, domErr, defineProps, getters, getHandler, setHandler, illegal } = I;
+const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
 const K = Symbol('swevent');
 const info = N.swInfo();
 
@@ -203,10 +207,18 @@ class ExtendableEvent extends Event {
     this[K] = { waits: [], responded: false, response: null, type };
   }
   waitUntil(p) {
-    if (!p || typeof p.then !== 'function') throw new TypeError("Failed to execute 'waitUntil' on 'ExtendableEvent': parameter 1 is not a Promise.");
-    this[K].waits.push(p);
+    if (!arguments.length) throw new TypeError("Failed to execute 'waitUntil' on 'ExtendableEvent': 1 argument required, but only 0 present.");
+    this[K].waits.push(Promise.resolve(p));
   }
 }
+class ExtendableMessageEvent extends ExtendableEvent {
+  constructor(type, init) {
+    super(type, init);
+    init = init || {};
+    Object.assign(this[K], { data: 'data' in init ? init.data : null, origin: init.origin || '', lastEventId: '', source: init.source || null, ports: Object.freeze([...(init.ports || [])]) });
+  }
+}
+getters(ExtendableMessageEvent.prototype, Object.fromEntries(['data', 'origin', 'lastEventId', 'source', 'ports'].map(k => [k, function () { return this[K][k]; }])));
 class FetchEvent extends ExtendableEvent {
   constructor(type, init) {
     super(type, init);
@@ -234,24 +246,24 @@ class Client {
   get url() { return this[KEY].url; }
   get type() { return this[KEY].type; }
   get frameType() { return this[KEY].frameType; }
-  postMessage(data, ...[transfer]) {
-    if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'Client': 1 argument required, but only 0 present.");
-    N.swClientPost(this[KEY].id, serialize(data, transfer));
+  postMessage(message, ...[transfer]) {
+    const where = "'postMessage' on 'Client'";
+    if (!arguments.length) throw new TypeError(`Failed to execute ${where}: 1 argument required, but only 0 present.`);
+    N.swClientPost(this[KEY].id, I.packMessage(message, transfer, where, null));
   }
 }
-Object.setPrototypeOf(Client.prototype, I.handlerProxy);
-Object.defineProperty(Client.prototype, Symbol.toStringTag, { value: 'Client', configurable: true });
+class WindowClient extends Client {}
 
 class Clients {
   constructor() { illegal(); }
   matchAll(options) {
     const list = N.swClients(!!(options && options.includeUncontrolled));
-    return Promise.resolve(list.map(r => new Client(Number(r[0]), r[1], r[2])));
+    return Promise.resolve(list.map(r => new WindowClient(Number(r[0]), r[1], r[2])));
   }
   get(id) {
     const list = N.swClients(true);
     const row = list.find(r => r[0] === String(id));
-    return Promise.resolve(row ? new Client(Number(row[0]), row[1], row[2]) : undefined);
+    return Promise.resolve(row ? new WindowClient(Number(row[0]), row[1], row[2]) : undefined);
   }
   claim() {
     N.swClaim();
@@ -265,27 +277,27 @@ Object.defineProperty(Clients.prototype, Symbol.toStringTag, { value: 'Clients',
 const clients = Object.create(Clients.prototype);
 
 // The worker's own `ServiceWorker` (`self.serviceWorker`, registration slots).
-class ServiceWorker extends EventTarget { constructor() { illegal(); } }
-Object.defineProperty(ServiceWorker.prototype, Symbol.toStringTag, { value: 'ServiceWorker', configurable: true });
-function swSelf(state) {
-  const sw = Object.create(ServiceWorker.prototype);
-  Object.defineProperties(sw, {
-    scriptURL: { value: info[0], enumerable: true },
-    state: { value: state, enumerable: true },
-    postMessage: { value: postMessage, configurable: true, writable: true },
-    onstatechange: { value: null, writable: true, configurable: true },
-    onerror: { value: null, writable: true, configurable: true },
-  });
-  return sw;
+let state = info[3] ? 'activated' : 'installing';
+class ServiceWorker extends EventTarget {
+  constructor() { illegal(); }
+  get scriptURL() { return info[0]; }
+  get state() { return state; }
+  postMessage(message, ...[transfer]) {
+    const where = "'postMessage' on 'ServiceWorker'";
+    if (!arguments.length) throw new TypeError(`Failed to execute ${where}: 1 argument required, but only 0 present.`);
+    N.swSelfPost(I.packMessage(message, transfer, where, null));
+  }
 }
+tag(ServiceWorker, 'ServiceWorker');
+const serviceWorker = Object.create(ServiceWorker.prototype);
 
-class ServiceWorkerRegistration {
+class ServiceWorkerRegistration extends EventTarget {
   constructor() { illegal(); }
   get scope() { return info[1]; }
   get updateViaCache() { return 'imports'; }
-  get installing() { return null; }
-  get waiting() { return null; }
-  get active() { return swSelf('activated'); }
+  get installing() { return state === 'installing' ? serviceWorker : null; }
+  get waiting() { return state === 'installed' ? serviceWorker : null; }
+  get active() { return state === 'activating' || state === 'activated' ? serviceWorker : null; }
   get navigationPreload() {
     return {
       enable() { return Promise.resolve(); },
@@ -296,67 +308,35 @@ class ServiceWorkerRegistration {
   }
   update() { return Promise.resolve(this); }
   unregister() { return Promise.resolve(false); }
-  addEventListener(type, cb, opts) { EventTarget.prototype.addEventListener.call(this, type, cb, opts); }
-  removeEventListener(type, cb, opts) { EventTarget.prototype.removeEventListener.call(this, type, cb, opts); }
-  dispatchEvent(ev) { return dispatch(this, ev); }
 }
 Object.defineProperty(ServiceWorkerRegistration.prototype, Symbol.toStringTag, { value: 'ServiceWorkerRegistration', configurable: true });
 const registration = Object.create(ServiceWorkerRegistration.prototype);
-Object.defineProperty(registration, Symbol.toStringTag, { value: 'ServiceWorkerRegistration' });
 
-class ServiceWorkerGlobalScope extends EventTarget {}
-for (const [C, tag] of [
-  [ExtendableEvent, 'ExtendableEvent'],
-  [FetchEvent, 'FetchEvent'],
-  [ServiceWorkerGlobalScope, 'ServiceWorkerGlobalScope'],
-]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-for (const C of [ExtendableEvent, FetchEvent, Client, Clients, ServiceWorkerGlobalScope]) Object.setPrototypeOf(C.prototype, I.handlerProxy);
-
-// The engine tags every global `Window`.
-Object.defineProperty(G, Symbol.toStringTag, { value: 'ServiceWorkerGlobalScope', configurable: true });
-let protoSet = false;
-try {
-  Object.setPrototypeOf(G, ServiceWorkerGlobalScope.prototype);
-  protoSet = Object.getPrototypeOf(G) === ServiceWorkerGlobalScope.prototype;
-} catch (_) {
-  protoSet = false;
-}
-if (!protoSet) {
-  for (const type of ['install', 'activate', 'fetch', 'message', 'messageerror', 'error']) {
-    Object.defineProperty(G, 'on' + type, {
-      get() { return I.getHandler(G, type); },
-      set(v) { I.setHandler(G, type, v); },
-      configurable: true, enumerable: true,
-    });
-  }
-}
-
-getters(ServiceWorkerGlobalScope.prototype, {
-  registration() { return registration; },
-  clients() { return clients; },
-  serviceWorker() { return swSelf('activated'); },
-});
-defineProps(G, {
-  ServiceWorkerGlobalScope, ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, FetchEvent,
-  Client, Clients, WindowClient: Client, registration, clients,
+for (const C of [ExtendableEvent, ExtendableMessageEvent, FetchEvent, Client, WindowClient]) tag(C, C.name);
+I.setScope('ServiceWorkerGlobalScope', {
   skipWaiting() { N.swSkipWaiting(); return Promise.resolve(); },
-});
-Object.defineProperty(G, 'registration', { value: registration, writable: false, configurable: true, enumerable: true });
-Object.defineProperty(G, 'clients', { value: clients, writable: false, configurable: true, enumerable: true });
+}, ['install', 'activate', 'fetch', 'message', 'messageerror']);
+getters(G, { registration() { return registration; }, clients() { return clients; }, serviceWorker() { return serviceWorker; } });
+defineProps(G, { ServiceWorkerRegistration, ServiceWorker, ExtendableEvent, ExtendableMessageEvent, FetchEvent, Client, Clients, WindowClient });
 
 // --- Lifecycle and events driven by the Rust loop ---------------------------
 function startServiceWorker(resume) {
   if (resume) { N.swStarted(); return; }
   const run = type => {
     const ev = new ExtendableEvent(type, { cancelable: false });
-    try { dispatch(G, ev); } catch (e) { I.report(e); }
-    return Promise.allSettled(ev[K].waits);
+    I.evs(ev).trusted = true;
+    dispatch(G, ev);
+    return Promise.all(ev[K].waits);
   };
-  const install = run('install');
   N.swStarted();
-  install
-    .then(() => run('activate'))
-    .then(() => N.swActivated(), e => { N.swFailed(String(e)); I.report(e); });
+  run('install').then(() => {
+    state = 'installed';
+    N.swInstalled();
+    state = 'activating';
+    N.swActivating();
+    // Activation completes even when a handler's promise rejects.
+    return run('activate').catch(I.report);
+  }).then(() => { state = 'activated'; N.swActivated(); }, e => { state = 'redundant'; N.swFailed(); I.report(e); });
 }
 function fetchEvent(id, desc) {
   let request;
@@ -390,22 +370,22 @@ function fetchEvent(id, desc) {
     I.report(err);
   });
 }
-function clientMessage(client, wire) {
-  let data = null;
-  try { data = deserialize(wire); } catch (_) {}
-  let url = '';
-  try {
-    const row = N.swClients(true).find(r => r[0] === String(client));
-    if (row) url = row[1];
-  } catch (_) {}
-  const ev = new MessageEvent('message', { [I.KEY]: 1, data, origin: info[2], source: new Client(Number(client), url, 'window'), ports: [] });
+function message(packed, source) {
+  let msg, type = 'message';
+  try { msg = I.unpackMessage(packed); } catch (_) { type = 'messageerror'; msg = {}; }
+  const ev = new ExtendableMessageEvent(type, { data: msg.data, ports: msg.ports, origin: info[2], source });
   I.evs(ev).trusted = true;
   dispatch(G, ev);
+}
+function clientMessage(client, packed) {
+  const row = N.swClients(true).find(r => r[0] === String(client));
+  message(packed, new WindowClient(Number(client), row ? row[1] : '', 'window'));
 }
 
 I.initServiceWorker = internals => {
   internals.startServiceWorker = startServiceWorker;
   internals.fetchEvent = fetchEvent;
   internals.clientMessage = clientMessage;
+  internals.message = packed => message(packed, serviceWorker);
 };
 }

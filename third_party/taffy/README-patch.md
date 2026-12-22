@@ -2,7 +2,8 @@
 
 Vendored from crates.io (`[patch.crates-io]` in the workspace `Cargo.toml`).
 All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
-`src/compute/block.rs` and `src/compute/float.rs`, marked `Lumen patch`.
+`src/compute/block.rs`, `src/compute/float.rs` and
+`src/compute/grid/track_sizing.rs`, marked `Lumen patch`.
 
 - `determine_container_main_size`: the definite available space handed to
   it is the content-box space, while the line lengths it compares against
@@ -36,3 +37,13 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   bottom of that segment, so a line too wide for the space beside the
   lowest float stayed beside it at full width, overlapping the float
   (Netflix's OneTrust banner buttons covered its text).
+- `src/compute/grid/track_sizing.rs`: a grid sized under a min-content
+  constraint takes an item with its own `min-width` at that minimum
+  instead of its min-content width, as browsers do (Bootstrap's docs: the
+  code blocks in `.bd-content { min-width: 1px }` made the page 1660 px
+  wide and squeezed the sidebar away).
+- `Style::item_fills_available`, `src/compute/flexbox.rs`: a replaced
+  element with a natural ratio but no natural size (an `<svg>` with just a
+  `viewBox`) has zero min- and max-content widths, and as a row flex item
+  its flex base size is the container's main size, as in Chrome
+  (archive.org's 12 px sort arrow was 300 px wide).

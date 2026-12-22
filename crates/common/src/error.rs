@@ -18,6 +18,9 @@ pub enum Error {
     TooLarge,
     /// Content could not be decoded (bad image, bad compression, bad charset).
     Decode(String),
+    /// Refused by a security policy (local file, CORS, framing); the message
+    /// names the rule.
+    Blocked(String),
     /// Local I/O failure (`file:` URLs, history file).
     Io(String),
     /// Work was abandoned because the navigation was stopped or superseded.
@@ -38,6 +41,7 @@ impl fmt::Display for Error {
             Error::Timeout => f.write_str("timed out"),
             Error::TooLarge => f.write_str("resource too large"),
             Error::Decode(s) => write!(f, "decode error: {s}"),
+            Error::Blocked(s) => f.write_str(s),
             Error::Io(s) => write!(f, "I/O error: {s}"),
             Error::Cancelled => f.write_str("cancelled"),
             Error::Syntax(s) => write!(f, "syntax error: {s}"),

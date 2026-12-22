@@ -1,0 +1,27 @@
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "html5ever"
+version = "0.40.1"
+authors = ["The html5ever Project Developers"]
+description = "High-performance browser-grade HTML5 parser"
+documentation = "https://docs.rs/html5ever"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/servo/html5ever"
+
+[features]
+serde = ["markup5ever/serde"]
+trace_tokenizer = []
+
+[lib]
+name = "html5ever"
+path = "src/lib.rs"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.markup5ever]
+version = "0.40"
+
+[dependencies.memchr]
+version = "2.8.0"

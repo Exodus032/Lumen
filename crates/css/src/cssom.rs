@@ -31,6 +31,9 @@ pub(crate) const PENDING: char = '\u{1}';
 /// Marker of a shorthand component left out (implicit initial value).
 pub(crate) const IMPLICIT: char = '\u{2}';
 
+/// Initial values a shorthand writes for longhands its syntax cannot set.
+pub(crate) const RESET_VALUES: [&str; 3] = ["normal", "none", "auto"];
+
 /// A shorthand and its longhands, in Blink's expansion order.
 pub(crate) struct Sh {
     pub name: &'static str,
@@ -118,7 +121,8 @@ const SHORTHANDS: &[Sh] = &[
     sh!("border-inline-color": "border-inline-start-color" "border-inline-end-color"),
     sh!("border-image": "border-image-source" "border-image-slice" "border-image-width" "border-image-outset" "border-image-repeat"),
     sh!("border-radius": "border-top-left-radius" "border-top-right-radius" "border-bottom-right-radius" "border-bottom-left-radius"),
-    sh!("outline": "outline-color" "outline-style" "outline-width"),
+    sh!("outline": "outline-width" "outline-style" "outline-color"),
+    sh!("-webkit-text-stroke": "-webkit-text-stroke-width" "-webkit-text-stroke-color"),
     sh!("column-rule": "column-rule-width" "column-rule-style" "column-rule-color"),
     sh!("columns": "column-width" "column-count" "column-height" "column-wrap"),
     sh!("border-spacing": "-webkit-border-horizontal-spacing" "-webkit-border-vertical-spacing"),
@@ -194,8 +198,27 @@ fn candidates(longhand: &str) -> &'static [usize] {
 }
 
 /// Property aliases Blink resolves at parse time (lowercase input).
-fn alias(name: &str) -> &str {
+pub(crate) fn alias(name: &str) -> &str {
     match name {
+        "-webkit-margin-start" => "margin-inline-start",
+        "-webkit-margin-end" => "margin-inline-end",
+        "-webkit-margin-before" => "margin-block-start",
+        "-webkit-margin-after" => "margin-block-end",
+        "-webkit-padding-start" => "padding-inline-start",
+        "-webkit-padding-end" => "padding-inline-end",
+        "-webkit-padding-before" => "padding-block-start",
+        "-webkit-padding-after" => "padding-block-end",
+        "-webkit-border-start" => "border-inline-start",
+        "-webkit-border-end" => "border-inline-end",
+        "-webkit-border-before" => "border-block-start",
+        "-webkit-border-after" => "border-block-end",
+        "-webkit-logical-width" => "inline-size",
+        "-webkit-logical-height" => "block-size",
+        "-webkit-min-logical-width" => "min-inline-size",
+        "-webkit-min-logical-height" => "min-block-size",
+        "-webkit-max-logical-width" => "max-inline-size",
+        "-webkit-max-logical-height" => "max-block-size",
+        "-webkit-box-decoration-break" => "box-decoration-break",
         "word-wrap" => "overflow-wrap",
         "grid-gap" => "gap",
         "grid-row-gap" => "row-gap",
@@ -237,7 +260,6 @@ fn alias(name: &str) -> &str {
                 | "column-width"
                 | "columns"
                 | "filter"
-                | "backdrop-filter"
                 | "flex"
                 | "flex-basis"
                 | "flex-direction"
@@ -249,7 +271,6 @@ fn alias(name: &str) -> &str {
                 | "justify-content"
                 | "mask"
                 | "mask-clip"
-                | "mask-composite"
                 | "mask-image"
                 | "mask-origin"
                 | "mask-position"
@@ -271,7 +292,11 @@ fn alias(name: &str) -> &str {
                 | "transition-property"
                 | "transition-timing-function"
                 | "user-select"
-                | "hyphens"
+                | "text-emphasis"
+                | "text-emphasis-color"
+                | "text-emphasis-position"
+                | "text-emphasis-style"
+                | "text-orientation"
                 | "writing-mode"),
             ) => p,
             _ => name,
@@ -441,7 +466,7 @@ pub fn expand(
                 let ok = s.longhands.iter().zip(&vals).all(|(l, v)| {
                     split_top(v, ',')
                         .into_iter()
-                        .all(|p| declaration_valid(l, strip(p).0) != Some(false))
+                        .all(|p| declaration_valid(l, strip(p).0) == Some(true))
                 });
                 return ok.then(|| {
                     s.longhands
@@ -766,7 +791,7 @@ fn or_implicit(v: Option<String>, init: &'static str) -> Slot {
     v.map_or(Slot::Implicit(init), Slot::Raw)
 }
 
-fn expand_shorthand(sh: &Sh, text: &str) -> Option<Vec<String>> {
+pub(crate) fn expand_shorthand(sh: &Sh, text: &str) -> Option<Vec<String>> {
     let c = comps(text);
     let slots = shorthand_slots(sh, &c)?;
     if slots.len() != sh.longhands.len() {
@@ -928,10 +953,17 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         "outline" => {
             let (w, s, col) = border_triple(c, true)?;
             Some(vec![
-                or_implicit(col, "currentcolor"),
-                or_implicit(s, "none"),
                 or_implicit(w, "medium"),
+                or_implicit(s, "none"),
+                or_implicit(col, "currentcolor"),
             ])
+        }
+        "-webkit-text-stroke" => {
+            let (w, s, col) = border_triple(c, false)?;
+            if s.is_some() {
+                return None;
+            }
+            Some(vec![or_implicit(w, "0px"), or_implicit(col, "currentcolor")])
         }
         "border-radius" => border_radius(c),
         "border-image" => border_image(c),
@@ -982,7 +1014,7 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
                     "row" | "row-reverse" | "column" | "column-reverse" if d.is_none() => {
                         d = Some(x.raw.to_owned())
                     }
-                    "nowrap" | "wrap" | "wrap-reverse" if w.is_none() => w = Some(x.raw.to_owned()),
+                    "nowrap" | "wrap" | "wrap-reverse" | "balance" if w.is_none() => w = Some(x.raw.to_owned()),
                     _ => return None,
                 }
             }
@@ -1329,7 +1361,11 @@ fn layers(c: &[Comp<'_>], mask: bool) -> Option<Vec<Slot>> {
         let (o, cl) = if mask { (5, 6) } else { (6, 7) };
         match boxes.len() {
             1 => {
-                v[o] = Some(boxes[0].clone());
+                v[o] = Some(if boxes[0] == "text" {
+                    "padding-box".into()
+                } else {
+                    boxes[0].clone()
+                });
                 v[cl] = Some(boxes[0].clone());
             }
             2 => {
@@ -1766,6 +1802,9 @@ fn text_decoration(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
             return None;
         }
     }
+    if line.len() > 1 && line.iter().any(|l| l.eq_ignore_ascii_case("none")) {
+        return None;
+    }
     let line = (!line.is_empty()).then(|| line.join(" "));
     Some(vec![
         or_implicit(line, "none"),
@@ -2033,6 +2072,10 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
         | "border-block-end"
         | "border-inline-start"
         | "border-inline-end" => side_text(t[0], t[1], t[2]),
+        "-webkit-text-stroke" => {
+            let set: Vec<&str> = (0..2).filter(|&i| !implicit[i]).map(|i| t[i]).collect();
+            (!set.is_empty()).then(|| set.join(" "))
+        }
         "border-block" | "border-inline" => (t[0..3] == t[3..6])
             .then(|| side_text(t[0], t[1], t[2]))
             .flatten(),
@@ -2058,11 +2101,10 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
         "border-radius" => {
             let (mut h, mut v) = (Vec::new(), Vec::new());
             for c in &t[..4] {
-                let mut it = c.split(' ');
-                let a = it.next()?;
-                let b = it.next().unwrap_or(a);
+                let radii = split_top(c, ' ');
+                let a = *radii.first()?;
                 h.push(a);
-                v.push(b);
+                v.push(radii.get(1).copied().unwrap_or(a));
             }
             let hs = collapse4([h[0], h[1], h[2], h[3]]);
             let vs = collapse4([v[0], v[1], v[2], v[3]]);
@@ -2432,13 +2474,18 @@ fn fold_layers(vals: &[&str], mask: bool) -> Option<String> {
         }
         for k in 4..count {
             let (v, imp) = get(k, i);
+            // One box names both the origin and the clip.
+            let clip = if mask { 6 } else { 7 };
+            if k == clip && !get(clip - 1, i).1 && get(clip - 1, i).0 == v {
+                continue;
+            }
             if !imp {
                 parts.push(v.to_owned());
             }
         }
         if !mask && i + 1 == n {
             let (c, ci) = strip(vals[8]);
-            if !ci {
+            if !ci && c != "transparent" {
                 parts.push(c.to_owned());
             }
         }

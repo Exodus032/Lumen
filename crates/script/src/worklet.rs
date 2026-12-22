@@ -10,9 +10,9 @@
 //! [`WorkletQuantum`] per 128-frame render quantum and wakes the worklet loop;
 //! [`collect`] drains the queues and [`render`] calls the processor's
 //! `process(inputs, outputs, parameters)` once per quantum, replying with the
-//! output. The audio thread never waits on JavaScript for online contexts
-//! (it plays the oldest finished quantum: about one device period of
-//! latency); offline renders wait for every quantum.
+//! output. The audio thread waits for the reply, so worklets add no latency;
+//! online it gives up (silence) when its device queue would run dry, offline
+//! it always waits.
 //!
 //! Module loads and processor errors travel back to the page as
 //! [`FromWorker::Worklet`] events, delivered by `audio::deliver` on the
@@ -29,6 +29,7 @@ use lumen_common::Url;
 use lumen_common::media::{AudioNotify, RENDER_QUANTUM, WorkletBridge, WorkletQuantum};
 use rquickjs::{Array, ArrayBuffer, Ctx, FromJs, Function, Module, Object, Result, Value};
 
+use crate::hub::Parcel;
 use crate::shared::Shared;
 use crate::worker::{FromWorker, ToWorker, WorkerOptions, WorkerShared};
 
@@ -48,7 +49,7 @@ pub(crate) enum WorkletCommand {
         node: u32,
         name: String,
         options: String,
-        port: u64,
+        port: Parcel,
         bridge: Arc<WorkletBridge>,
     },
 }
@@ -63,6 +64,8 @@ pub(crate) enum WorkletEvent {
     },
     /// A processor's constructor or `process` threw (`processorerror`).
     ProcessorError { node: u32, message: String },
+    /// `process` returned false and nothing feeds the node: it is over.
+    Ended { node: u32 },
 }
 
 /// Worklet-thread state (in [`WorkerShared`]).
@@ -115,7 +118,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<WorkerShared>
             Function::new(ctx.clone(), move |node: u32, message: String| {
                 if let Some(state) = &sh.worklet
                     && let Some((_, bridge)) =
-                        state.bridges.borrow().iter().find(|(id, _)| *id == node)
+                        state.bridges.borrow().iter().rfind(|(id, _)| *id == node)
                 {
                     bridge.set_ready(false);
                 }
@@ -123,6 +126,23 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<WorkerShared>
                     node,
                     message,
                 }));
+            })?,
+        )?;
+    }
+    {
+        // `process` returned false without connected inputs: the graph stops
+        // calling this processor.
+        let sh = s.clone();
+        n.set(
+            "workletEnded",
+            Function::new(ctx.clone(), move |node: u32| {
+                if let Some(state) = &sh.worklet
+                    && let Some((_, bridge)) =
+                        state.bridges.borrow().iter().rfind(|(id, _)| *id == node)
+                {
+                    bridge.set_ready(false);
+                }
+                sh.send(FromWorker::Worklet(WorkletEvent::Ended { node }));
             })?,
         )?;
     }
@@ -141,7 +161,7 @@ pub(crate) fn command<'js>(
     };
     match command {
         WorkletCommand::AddModule { job, url } => {
-            let source = match crate::worker::fetch_script(shared, &url) {
+            let source = match crate::worker::fetch_module(shared, &url, false) {
                 Ok(source) => source,
                 Err(e) => {
                     shared.send(FromWorker::Worklet(WorkletEvent::Module {
@@ -187,7 +207,14 @@ pub(crate) fn command<'js>(
             port,
             bridge,
         } => {
-            state.bridges.borrow_mut().push((node, bridge.clone()));
+            {
+                let mut bridges = state.bridges.borrow_mut();
+                // Quanta on their way refer to bridges by index.
+                if state.queued.borrow().is_empty() {
+                    bridges.retain(|(_, b)| !b.is_closed());
+                }
+                bridges.push((node, bridge.clone()));
+            }
             let counts = Array::new(ctx.clone())?;
             for (k, c) in bridge.output_channel_count.iter().enumerate() {
                 counts.set(k, *c as u32)?;
@@ -197,7 +224,7 @@ pub(crate) fn command<'js>(
                     node,
                     name,
                     options,
-                    port as f64,
+                    port.text(),
                     bridge.inputs as u32,
                     bridge.outputs as u32,
                     counts,
@@ -256,8 +283,8 @@ pub(crate) fn render<'js>(ctx: &Ctx<'js>, i: &Object<'js>, shared: &WorkerShared
     let bridges = state.bridges.borrow().clone();
     for (idx, quantum) in queued {
         let (node, bridge) = &bridges[idx];
-        let header = bridge.inputs.min(quantum.data.len());
-        let channels: usize = bridge.output_channels(&quantum.data[..header]).sum();
+        let dynamic = quantum.data.get(bridge.inputs).copied().unwrap_or(1.0);
+        let channels: usize = bridge.output_channels(dynamic as usize).sum();
         let mut out = bridge.take_buffer();
         if let Some(process) = &process {
             let result = ArrayBuffer::new_copy(ctx.clone(), &quantum.data[..])
@@ -292,7 +319,8 @@ pub(crate) struct PageWorklet {
     tx: Sender<ToWorker>,
     rx: Receiver<FromWorker>,
     terminate: Arc<AtomicBool>,
-    bridges: RefCell<Vec<Arc<WorkletBridge>>>,
+    /// By node.
+    bridges: RefCell<Vec<(u32, Arc<WorkletBridge>)>>,
     closed: Cell<bool>,
 }
 
@@ -304,7 +332,11 @@ impl PageWorklet {
             url: url.clone(),
             module: true,
             name: String::new(),
-            top_level: Some(url),
+            client: s.client(),
+            origin: s.origin_key(),
+            secure: crate::worker::is_secure(&s.client().url),
+            user_agent: lumen_common::net::user_agent_for(&s.doc_url()).to_owned(),
+            caches: None,
             limits: s.limits,
             waker: s.waker.borrow().clone(),
             hub: s.hub.clone(),
@@ -317,7 +349,14 @@ impl PageWorklet {
         let (worker_tx, worker_rx) = channel();
         let terminate = Arc::new(AtomicBool::new(false));
         let flag = terminate.clone();
-        let wake_tx = tx.clone();
+        let queue = tx.clone();
+        let waker = s.waker.borrow().clone();
+        let sink = Arc::new(move |event| {
+            let _ = worker_tx.send(event);
+            if let Some(wake) = &waker {
+                wake();
+            }
+        });
         std::thread::Builder::new()
             .name("lumen-audio-worklet".to_owned())
             .stack_size(crate::worker::WORKER_STACK_SIZE)
@@ -325,10 +364,10 @@ impl PageWorklet {
                 crate::worker::worker_main_with(
                     options,
                     services,
-                    worker_tx,
+                    sink,
                     rx,
                     flag,
-                    wake_tx,
+                    queue,
                     Arc::new(AtomicUsize::new(0)),
                     Some(WorkletInit { sample_rate }),
                 )
@@ -362,13 +401,13 @@ impl PageWorklet {
         node: u32,
         name: String,
         options: String,
-        port: u64,
+        port: Parcel,
         bridge: Arc<WorkletBridge>,
     ) {
         if self.closed.get() {
             bridge.close();
         }
-        self.bridges.borrow_mut().push(bridge.clone());
+        self.bridges.borrow_mut().push((node, bridge.clone()));
         let _ = self.tx.send(ToWorker::Worklet(WorkletCommand::Create {
             node,
             name,
@@ -395,9 +434,19 @@ impl PageWorklet {
 
     fn close(&self) {
         self.closed.set(true);
-        for bridge in self.bridges.borrow().iter() {
+        for (_, bridge) in self.bridges.borrow().iter() {
             bridge.close();
         }
+    }
+
+    /// The page dropped the node, whose processor is over.
+    pub(crate) fn release(&self, node: u32) {
+        self.bridges.borrow_mut().retain(|(id, bridge)| {
+            if *id == node {
+                bridge.close();
+            }
+            *id != node
+        });
     }
 }
 

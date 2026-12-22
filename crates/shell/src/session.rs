@@ -1,8 +1,10 @@
 //! Per-tab session history (the back/forward list).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumen_common::msg::PostData;
+use lumen_common::msg::{MAX_SESSION_ENTRIES, PostData, SessionEntry};
+use lumen_common::net::Initiator;
 use lumen_common::{Point, Url};
 
 /// Largest POST body an entry keeps for a confirmed resubmission (PLAN.md
@@ -10,19 +12,28 @@ use lumen_common::{Point, Url};
 pub const MAX_KEPT_POST: usize = 64 * 1024;
 
 /// Entries kept per tab; the oldest are dropped beyond this (like Chrome).
-pub const MAX_ENTRIES: usize = 50;
+pub const MAX_ENTRIES: usize = MAX_SESSION_ENTRIES as usize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub url: Url,
     /// Last known title ("" until the page reports one).
     pub title: String,
+    /// The document it belongs to ([`SessionEntry::document`]); 0 until it
+    /// is first loaded.
+    pub document: u64,
+    /// `history.state` as JSON.
+    pub state: Option<Arc<str>>,
     /// Scroll offset to restore when returning to this entry.
     pub scroll: Point,
+    /// `history.scrollRestoration == "manual"`: `scroll` is not restored.
+    pub manual_scroll: bool,
     /// Body of the POST that produced this entry's document, when it is at
     /// most [`MAX_KEPT_POST`] bytes (shared with the navigation message).
     /// Reload/back/forward onto it re-posts only after the user confirms.
     pub post: Option<Arc<PostData>>,
+    /// Who navigated here first; loading the entry again repeats it.
+    pub initiator: Initiator,
 }
 
 impl Entry {
@@ -30,9 +41,26 @@ impl Entry {
         Entry {
             url,
             title: String::new(),
+            document: 0,
+            state: None,
             scroll: Point::ZERO,
+            manual_scroll: false,
             post: None,
+            initiator: Initiator::Browser,
         }
+    }
+
+    /// A new document is about to be loaded into this entry.
+    pub fn renew_document(&mut self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.document = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.state = None;
+        self.manual_scroll = false;
+    }
+
+    /// The offset a load of this entry restores.
+    pub fn restore(&self) -> Option<Point> {
+        (!self.manual_scroll).then_some(self.scroll)
     }
 
     /// Keep `post` when it is small enough ([`MAX_KEPT_POST`]), else none.
@@ -62,6 +90,19 @@ impl SessionHistory {
 
     pub fn current_mut(&mut self) -> &mut Entry {
         &mut self.entries[self.index]
+    }
+
+    /// The current entry as the engine sees it.
+    pub fn message(&self) -> SessionEntry {
+        let entry = self.current();
+        SessionEntry {
+            document: entry.document,
+            state: entry.state.clone(),
+            scroll: entry.scroll,
+            manual_scroll: entry.manual_scroll,
+            index: self.index as u32,
+            length: self.entries.len() as u32,
+        }
     }
 
     #[cfg(test)]
@@ -107,14 +148,21 @@ impl SessionHistory {
         self.append(Entry::new(url));
     }
 
-    /// `history.pushState`: always appends (even for the current URL), keeps
-    /// the document's title, drops the forward entries. Never carries a body.
-    pub fn push_state(&mut self, url: Url, title: &str) {
+    /// `history.pushState` or a fragment navigation: always appends (even
+    /// for the current URL), keeps the document and its title, drops the
+    /// forward entries. Never carries a body.
+    pub fn push_state(&mut self, url: Url, title: &str, state: Option<Arc<str>>) {
         self.entries.truncate(self.index + 1);
-        self.append(Entry {
+        let current = self.current();
+        let entry = Entry {
             title: title.to_owned(),
+            document: current.document,
+            state,
+            manual_scroll: current.manual_scroll,
+            initiator: current.initiator.clone(),
             ..Entry::new(url)
-        });
+        };
+        self.append(entry);
     }
 
     fn append(&mut self, entry: Entry) {
@@ -215,9 +263,17 @@ mod tests {
     fn push_state_replace_and_go() {
         let mut h = SessionHistory::new(u("a"));
         h.current_mut().title = "A".into();
-        h.push_state(u("a"), "A");
+        h.current_mut().renew_document();
+        h.current_mut().manual_scroll = true;
+        h.push_state(u("a"), "A", Some("1".into()));
         assert_eq!(urls(&h), ["a", "a"], "pushState of the same URL appends");
         assert_eq!(h.current().title, "A");
+        let message = h.message();
+        assert_ne!(message.document, 0);
+        assert_eq!(message.document, h.entries()[0].document);
+        assert_eq!(message.state.as_deref(), Some("1"));
+        assert!(message.manual_scroll, "inherited");
+        assert_eq!((message.index, message.length), (1, 2));
         h.push(u("b"));
         h.current_mut().scroll = Point::new(0.0, 50.0);
         h.replace_current(u("c"));
@@ -229,7 +285,7 @@ mod tests {
         assert_eq!(h.go(2).unwrap().url, u("c"));
         // pushState from the middle drops the forward branch.
         h.go(-1);
-        h.push_state(u("d"), "");
+        h.push_state(u("d"), "", None);
         assert_eq!(urls(&h), ["a", "a", "d"]);
     }
 
@@ -255,7 +311,7 @@ mod tests {
         assert_eq!(h.peek(-1).unwrap().post.as_ref(), Some(&small));
         assert_eq!(h.index(), 2, "peek does not move");
         assert!(h.peek(1).is_none() && h.peek(0).is_none());
-        h.push_state(u("c"), "");
+        h.push_state(u("c"), "", None);
         assert_eq!(h.current().post, None);
     }
 }

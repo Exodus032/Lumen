@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lumen_common::Url;
-use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, DisplayListBuilder};
+use lumen_common::display::{
+    CornerRadii, DecorationLine, DisplayItem, DisplayList, DisplayListBuilder,
+};
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::DecodedImage;
@@ -14,10 +16,11 @@ use lumen_common::layout::{
 };
 use lumen_common::media::VideoSurfaceRef;
 use lumen_common::style::{
-    BackgroundClip, BorderStyle, BoxShadow, Color, ColorScheme, ColorStop, ComputedStyle,
-    CornerRadius, Display, Float, Gradient, GradientKind, GradientLayer, LayerGeometry, LayerSize,
-    LengthPercentage, LengthPercentageAuto, LinearDirection, MaskImage, ObjectFit, Overflow,
-    Position, TextDecorationLine, Visibility,
+    AppliedDecoration, BackgroundClip, BorderStyle, BoxShadow, Color, ColorScheme, ColorStop,
+    ComputedStyle, CornerRadius, DecorationThickness, Display, Float, Gradient, GradientKind,
+    GradientLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
+    LinearDirection, MaskImage, ObjectFit, Overflow, Position, TextDecorationLine,
+    TextDecorationStyle, UnderlinePosition, Visibility,
 };
 use lumen_common::text::{FontKey, FontMetrics};
 use lumen_paint::Painter;
@@ -173,6 +176,7 @@ enum Op {
     Polygon(usize),
     /// `mask-image: linear-gradient()` with its tile.
     GradientMask(Rect),
+    Decoration,
 }
 
 fn ops(list: &DisplayList) -> Vec<Op> {
@@ -201,6 +205,7 @@ fn ops(list: &DisplayList) -> Vec<Op> {
             DisplayItem::BackdropFilter { rect, .. } => Op::Backdrop(*rect),
             DisplayItem::PushClipPolygon { points } => Op::Polygon(points.len()),
             DisplayItem::PushGradientMask { tiling, .. } => Op::GradientMask(tiling.tile),
+            DisplayItem::Decoration(_) => Op::Decoration,
         })
         .collect()
 }
@@ -672,18 +677,34 @@ fn opacity_multiplies_into_colors() {
     );
 }
 
+/// Every decorating box's lines paint in order: under and over the text
+/// before it, through it after; transparent ones not at all.
 #[test]
-fn text_decorations_become_rects() {
+fn text_decorations_surround_the_text() {
+    let lines = |underline, overline, line_through| TextDecorationLine {
+        underline,
+        overline,
+        line_through,
+    };
+    let deco = |line, color| AppliedDecoration {
+        line,
+        style: TextDecorationStyle::Solid,
+        color,
+        thickness: DecorationThickness::Auto,
+        underline_offset: None,
+        underline_position: UnderlinePosition::Auto,
+        skip_ink: true,
+        font_size: 10.0,
+    };
     let mut tb = TreeBuilder::new();
     let html = root(&mut tb);
     let p = tb.block(Some(html), bg(Color::TRANSPARENT), r(0.0, 0.0, 100.0, 20.0));
     let style = ComputedStyle {
-        text_decoration_line: TextDecorationLine {
-            underline: true,
-            overline: true,
-            line_through: true,
-        },
-        text_decoration_color: RED,
+        decorations: Some(Arc::new([
+            deco(lines(true, true, true), RED),
+            deco(lines(true, false, false), GREEN),
+            deco(lines(false, true, false), Color::TRANSPARENT),
+        ])),
         color: BLUE,
         ..ComputedStyle::default()
     };
@@ -691,23 +712,29 @@ fn text_decorations_become_rects() {
     let list = tb.build();
     assert_eq!(
         ops(&list),
-        [Op::Fill(RED), Op::Fill(RED), Op::Text(BLUE), Op::Fill(RED)]
+        [
+            Op::Decoration,
+            Op::Decoration,
+            Op::Decoration,
+            Op::Text(BLUE),
+            Op::Decoration
+        ]
     );
-    let rects: Vec<Rect> = list
+    let runs: Vec<_> = list
         .items
         .iter()
         .filter_map(|i| match i {
-            DisplayItem::Rect { rect, .. } => Some(*rect),
+            DisplayItem::Decoration(d) => Some((d.line, d.color, d.skip.is_some())),
             _ => None,
         })
         .collect();
-    // Baseline 10, ascent 8, x-height 5, underline offset 1, thickness 1.
     assert_eq!(
-        rects,
+        runs,
         [
-            r(4.0, 11.0, 5.0, 1.0),
-            r(4.0, 2.0, 5.0, 1.0),
-            r(4.0, 7.0, 5.0, 1.0)
+            (DecorationLine::Underline, RED, true),
+            (DecorationLine::Overline, RED, true),
+            (DecorationLine::Underline, GREEN, true),
+            (DecorationLine::LineThrough, RED, false),
         ]
     );
 }
@@ -1123,6 +1150,8 @@ fn gradient_mask_wraps_the_element() {
             },
         ],
         repeating: false,
+        hints: Vec::new(),
+        interpolation: None,
     };
     let mut tb = TreeBuilder::new();
     let html = root(&mut tb);
@@ -2199,6 +2228,8 @@ fn border_image_gradient_replaces_the_border() {
             },
         ],
         repeating: false,
+        hints: Vec::new(),
+        interpolation: None,
     };
     let build = |source: Option<BorderImageSource>| {
         let mut tb = TreeBuilder::new();
@@ -2246,6 +2277,8 @@ fn background_gradient_paints_with_its_layer_stack() {
                 },
             ],
             repeating: false,
+            hints: Vec::new(),
+            interpolation: None,
         },
         geometry: LayerGeometry::INITIAL,
         urls_above: 0,
@@ -2415,6 +2448,54 @@ fn mix_blend_mode_isolates_its_stacking_context() {
             Op::Pop
         ]
     );
+}
+
+/// A layer reaches as far as what it contains is painted: descendants moved
+/// by a transform (Leaflet's map tiles blend and are placed that way) and
+/// their shadows were cut off at their untransformed place.
+#[test]
+fn layers_cover_transformed_descendants() {
+    use lumen_common::geom::AxisTransform;
+    use lumen_common::style::{BlendMode, Position, TransformOp, TransformOrigin};
+    let mut tb = TreeBuilder::new();
+    let html = root(&mut tb);
+    let context = ComputedStyle {
+        position: Position::Relative,
+        z_index: Some(0),
+        ..ComputedStyle::default()
+    };
+    let group = tb.block(Some(html), context, r(0.0, 0.0, 0.0, 0.0));
+    let tile = ComputedStyle {
+        mix_blend_mode: BlendMode::PlusLighter,
+        ..bg(BLUE)
+    };
+    let moved = tb.block(Some(group), tile, r(0.0, 0.0, 20.0, 20.0));
+    // A quarter turn about its top left corner, below the moved tile.
+    let turned = ComputedStyle {
+        transform_matrix: Some([TransformOp::Linear([0.0, 1.0, -1.0, 0.0])].into()),
+        transform_origin: TransformOrigin {
+            x: LengthPercentage::ZERO,
+            y: LengthPercentage::ZERO,
+        },
+        ..bg(RED)
+    };
+    tb.block(Some(moved), turned, r(0.0, 20.0, 50.0, 10.0));
+    tb.tree.transforms.push((
+        moved,
+        AxisTransform {
+            offset_x: 100.0,
+            offset_y: 5.0,
+            ..AxisTransform::IDENTITY
+        },
+    ));
+    let list = tb.build();
+    // The group: the tile at (100, 5), the turned box left of and below it.
+    let layers: Vec<_> = ops(&list)
+        .into_iter()
+        .filter(|op| matches!(op, Op::Filter(_)))
+        .collect();
+    assert_eq!(layers[0], Op::Filter(r(0.0, 0.0, 120.0, 75.0)));
+    assert_eq!(layers[1], Op::Filter(r(90.0, 5.0, 30.0, 70.0)));
 }
 
 /// A card flip: the face turned away with `backface-visibility: hidden`

@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
-use lumen_common::canvas::{CanvasImage, CanvasService, HitTest};
+use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
 use lumen_common::style::{Direction, FontFamily, FontStyle, FontWeight};
 use lumen_common::text::{
     FontDescriptor, FontScope, GlyphFormat, GlyphKey, OutlineVerb, TextSystem,
@@ -42,6 +42,8 @@ struct Surface {
     save_stack: Vec<usize>,
     clip_mask: Option<Mask>,
     clip_dirty: bool,
+    /// Cross-origin pixels were drawn: script may not read the bitmap.
+    tainted: bool,
 }
 
 struct Clip {
@@ -69,6 +71,7 @@ impl Surface {
             save_stack: Vec::new(),
             clip_mask: None,
             clip_dirty: true,
+            tainted: false,
         })
     }
 
@@ -102,7 +105,8 @@ impl Surface {
     }
 
     /// `ctx.reset()`: clear the bitmap and every piece of context state the
-    /// rasterizer keeps (clip stack, save stack).
+    /// rasterizer keeps (clip stack, save stack). The surface stays tainted,
+    /// as in Chrome.
     fn hard_reset(&mut self) {
         if let Some(p) = self.pixmap.as_mut() {
             p.fill(if self.alpha {
@@ -130,6 +134,7 @@ impl Surface {
             width: p.width(),
             height: p.height(),
             pixels,
+            origin_clean: !self.tainted,
         })
     }
 
@@ -139,6 +144,7 @@ impl Surface {
             width: p.width(),
             height: p.height(),
             pixels: p.data().to_vec(),
+            origin_clean: !self.tainted,
         })
     }
 
@@ -223,16 +229,23 @@ impl CanvasStore {
     }
 
     fn copy(&mut self, handle: u32) -> Option<u32> {
-        let (width, height, alpha, pixels) = {
+        let (width, height, alpha, tainted, pixels) = {
             let s = self.surfaces.get(&handle)?;
             let p = s.pixmap.as_ref()?;
-            (p.width(), p.height(), s.alpha, p.data().to_vec())
+            (
+                p.width(),
+                p.height(),
+                s.alpha,
+                s.tainted,
+                p.data().to_vec(),
+            )
         };
         let copy = self.create(width, height, alpha)?;
-        if let Some(s) = self.surfaces.get_mut(&copy)
-            && let Some(p) = s.pixmap.as_mut()
-        {
-            p.data_mut().copy_from_slice(&pixels);
+        if let Some(s) = self.surfaces.get_mut(&copy) {
+            s.tainted = tainted;
+            if let Some(p) = s.pixmap.as_mut() {
+                p.data_mut().copy_from_slice(&pixels);
+            }
         }
         Some(copy)
     }
@@ -271,7 +284,7 @@ impl CanvasStore {
         ops: &[u8],
         strings: &[String],
         text: &dyn TextSystem,
-        image: &mut dyn FnMut(u32) -> Option<CanvasImage>,
+        sources: &mut dyn CanvasSources,
     ) -> bool {
         let Some(mut surf) = self.surfaces.remove(&handle) else {
             return false;
@@ -282,7 +295,7 @@ impl CanvasStore {
                 surfaces: &self.surfaces,
                 handle,
                 text,
-                image,
+                sources,
             };
             let mut r = Reader::new(ops, strings);
             while !r.done() {
@@ -347,9 +360,22 @@ impl CanvasService for PaintCanvas {
         ops: &[u8],
         strings: &[String],
         text: &dyn TextSystem,
-        image: &mut dyn FnMut(u32) -> Option<CanvasImage>,
+        sources: &mut dyn CanvasSources,
     ) -> bool {
-        self.lock().dispatch(handle, ops, strings, text, image)
+        self.lock().dispatch(handle, ops, strings, text, sources)
+    }
+
+    fn taint(&self, handle: u32) {
+        if let Some(surface) = self.lock().surfaces.get_mut(&handle) {
+            surface.tainted = true;
+        }
+    }
+
+    fn origin_clean(&self, handle: u32) -> bool {
+        self.lock()
+            .surfaces
+            .get(&handle)
+            .is_none_or(|s| !s.tainted)
     }
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
@@ -1090,7 +1116,7 @@ struct OpCtx<'a> {
     surfaces: &'a HashMap<u32, Surface>,
     handle: u32,
     text: &'a dyn TextSystem,
-    image: &'a mut dyn FnMut(u32) -> Option<CanvasImage>,
+    sources: &'a mut dyn CanvasSources,
 }
 
 impl OpCtx<'_> {
@@ -1362,6 +1388,7 @@ impl OpCtx<'_> {
                 let Some(source) = self.resolve_source(*src, *id) else {
                     return;
                 };
+                self.surf.tainted |= !source.origin_clean;
                 let Some(size) = IntSize::from_wh(source.width, source.height) else {
                     return;
                 };
@@ -1455,14 +1482,9 @@ impl OpCtx<'_> {
 
     fn resolve_source(&mut self, kind: u8, id: u32) -> Option<CanvasImage> {
         match kind {
-            0 => (self.image)(id),
-            1 => {
-                if id == self.handle {
-                    self.surf.snapshot()
-                } else {
-                    self.surfaces.get(&id)?.snapshot()
-                }
-            }
+            0 => self.sources.element(id),
+            1 if id == self.handle => self.surf.snapshot(),
+            1 if self.sources.surface(id) => self.surfaces.get(&id)?.snapshot(),
             _ => None,
         }
     }
@@ -1564,6 +1586,16 @@ impl OpCtx<'_> {
         let Some(source) = self.resolve_source(src_kind, src_id) else {
             return;
         };
+        // A source rectangle beside the image draws nothing, so it does not
+        // taint either; anything else does, even if clipped away.
+        if sx >= source.width as f32
+            || sy >= source.height as f32
+            || sx + sw <= 0.0
+            || sy + sh <= 0.0
+        {
+            return;
+        }
+        self.surf.tainted |= !source.origin_clean;
         let (mut x, mut y, mut w, mut h) = (dx, dy, dw, dh);
         let flip_x = w < 0.0;
         let flip_y = h < 0.0;

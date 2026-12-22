@@ -75,10 +75,10 @@ fn box_and_border_shorthands_fold() {
             "border: 1px solid red; border-image: url(a.png) 30",
             "border-width: 1px; border-style: solid; border-color: red; border-image: url(\"a.png\") 30 / 1 / 0 stretch;",
         ),
-        ("outline: 1px solid red", "outline: red solid 1px;"),
+        ("outline: 1px solid red", "outline: 1px solid red;"),
         (
             "outline: medium none currentcolor",
-            "outline: currentcolor none medium;",
+            "outline: medium none currentcolor;",
         ),
         ("outline: none", "outline: none;"),
         ("column-rule: none", "column-rule: medium;"),
@@ -98,7 +98,7 @@ fn layered_and_font_shorthands_order_components_like_chrome() {
         ),
         (
             "background: content-box red",
-            "background: content-box content-box red;",
+            "background: content-box red;",
         ),
         (
             "background: url(a) 0 0 / 10px",

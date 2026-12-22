@@ -12,7 +12,9 @@ use std::sync::Arc;
 
 use lumen_common::Error;
 use lumen_common::Result;
-use lumen_common::net::{CacheMode, Fetcher, Request};
+use lumen_common::net::{CacheMode, Fetcher, Request, Tainting};
+
+use crate::surface::SharedSurface;
 
 /// Requested range size.
 pub const CHUNK: u64 = 1 << 20;
@@ -23,10 +25,37 @@ pub const MAX_HELD: usize = 16 << 20;
 /// Largest body accepted from a server that ignores `Range`.
 pub const BODY_LIMIT: u64 = 32 << 20;
 
+/// Random access to a file's bytes.
+pub trait ByteSource {
+    /// `len` bytes at `offset`; fewer only at the end of the file.
+    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Like [`Self::read_at`] for a look somewhere else in the file (finding
+    /// its end, a seek position) that sequential reading does not continue.
+    fn probe(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.read_at(offset, len)
+    }
+    /// The file's size, when known.
+    fn size(&mut self) -> Result<Option<u64>>;
+}
+
+impl ByteSource for &[u8] {
+    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let start = (offset as usize).min(self.len());
+        let end = start.saturating_add(len).min(self.len());
+        Ok(self[start..end].to_vec())
+    }
+
+    fn size(&mut self) -> Result<Option<u64>> {
+        Ok(Some(self.len() as u64))
+    }
+}
+
 /// Bounded ranged reader over one media URL.
 pub struct RangeLoader {
     request: Request,
     fetcher: Arc<dyn Fetcher>,
+    /// Marked before unreadable (opaque) bytes are handed out.
+    surface: Arc<SharedSurface>,
     /// Cached chunks keyed by their start offset.
     chunks: BTreeMap<u64, Arc<Vec<u8>>>,
     /// Set when the server answered `200` to a ranged request.
@@ -34,12 +63,18 @@ pub struct RangeLoader {
     total: Option<u64>,
     held: usize,
     fetched: u64,
+    /// The last [`ByteSource::probe`]: offset and bytes.
+    probed: (u64, Vec<u8>),
 }
 
 impl RangeLoader {
     /// `request`'s cache mode is forced to [`CacheMode::NoStore`]; any
     /// caller-supplied `Range` header is replaced per request.
-    pub fn new(mut request: Request, fetcher: Arc<dyn Fetcher>) -> RangeLoader {
+    pub fn new(
+        mut request: Request,
+        fetcher: Arc<dyn Fetcher>,
+        surface: Arc<SharedSurface>,
+    ) -> RangeLoader {
         request.cache = CacheMode::NoStore;
         request
             .headers
@@ -47,11 +82,13 @@ impl RangeLoader {
         RangeLoader {
             request,
             fetcher,
+            surface,
             chunks: BTreeMap::new(),
             whole: None,
             total: None,
             held: 0,
             fetched: 0,
+            probed: (0, Vec::new()),
         }
     }
 
@@ -133,12 +170,41 @@ impl RangeLoader {
     }
 
     fn fetch_chunk(&mut self, start: u64) -> Result<()> {
+        let body = self.fetch_range(start, CHUNK)?;
+        if !body.is_empty() {
+            self.held += body.len();
+            self.chunks.insert(start, Arc::new(body));
+            // Seeking around leaves chunks on both sides of the position:
+            // drop the farthest ones.
+            while self.held > MAX_HELD {
+                let first = self.chunks.first_key_value().map_or(start, |(&at, _)| at);
+                let last = self.chunks.last_key_value().map_or(start, |(&at, _)| at);
+                let farthest = if start - first >= last - start {
+                    first
+                } else {
+                    last
+                };
+                match self.chunks.remove(&farthest) {
+                    Some(chunk) => self.held = self.held.saturating_sub(chunk.len()),
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Request `len` bytes at `start`. Empty past the end of the resource
+    /// and when the server sent the whole file instead (`self.whole`).
+    fn fetch_range(&mut self, start: u64, len: u64) -> Result<Vec<u8>> {
         let mut request = self.request.clone();
-        let end = start.saturating_add(CHUNK - 1);
+        let end = start.saturating_add(len - 1);
         request
             .headers
             .push(("Range".to_owned(), format!("bytes={start}-{end}")));
         let response = self.fetcher.fetch(&request)?;
+        if response.tainting == Tainting::Opaque {
+            self.surface.set_opaque();
+        }
         self.fetched += response.body.len() as u64;
         if response.status == 200 {
             if response.body.len() as u64 > BODY_LIMIT {
@@ -150,18 +216,13 @@ impl RangeLoader {
                 .saturating_sub(self.chunks.values().map(|c| c.len()).sum::<usize>());
             self.chunks.clear();
             self.whole = Some(Arc::new(response.body));
-            return Ok(());
+            return Ok(Vec::new());
         }
         if response.status == 206 {
             if let Some(total) = parse_content_range(response.header("content-range")) {
                 self.total = Some(total);
             }
-            if response.body.is_empty() {
-                return Ok(());
-            }
-            self.held += response.body.len();
-            self.chunks.insert(start, Arc::new(response.body));
-            return Ok(());
+            return Ok(response.body);
         }
         if response.status == 416 {
             if let Some(header) = response.header("content-range")
@@ -169,7 +230,7 @@ impl RangeLoader {
             {
                 self.total = Some(total);
             }
-            return Ok(());
+            return Ok(Vec::new());
         }
         Err(Error::Network(format!(
             "media range request failed: HTTP {}",
@@ -217,6 +278,41 @@ impl RangeLoader {
     }
 }
 
+impl ByteSource for RangeLoader {
+    fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.read(offset, len)
+    }
+
+    fn probe(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let end = offset + len as u64;
+        let end = self.total.map_or(end, |total| end.min(total));
+        if offset >= end {
+            return Ok(Vec::new());
+        }
+        let cached = (offset / CHUNK..=(end - 1) / CHUNK)
+            .all(|chunk| self.chunks.contains_key(&(chunk * CHUNK)));
+        if self.whole.is_some() || cached {
+            return self.read(offset, len);
+        }
+        let (at, bytes) = &self.probed;
+        if *at > offset || at + (bytes.len() as u64) < end {
+            let bytes = self.fetch_range(offset, end - offset)?;
+            if self.whole.is_some() {
+                return self.read(offset, len);
+            }
+            self.probed = (offset, bytes);
+        }
+        let (at, bytes) = &self.probed;
+        let start = ((offset - at) as usize).min(bytes.len());
+        let stop = ((end - at) as usize).min(bytes.len());
+        Ok(bytes[start..stop].to_vec())
+    }
+
+    fn size(&mut self) -> Result<Option<u64>> {
+        self.total()
+    }
+}
+
 /// `bytes 0-1023/4096` → `4096`.
 fn parse_content_range(value: Option<&str>) -> Option<u64> {
     let value = value?;
@@ -227,7 +323,7 @@ fn parse_content_range(value: Option<&str>) -> Option<u64> {
 mod tests {
     use std::sync::Mutex;
 
-    use lumen_common::net::{Credentials, Destination, Method, Response};
+    use lumen_common::net::{Destination, Response};
 
     use super::*;
 
@@ -279,6 +375,7 @@ mod tests {
                         status: 416,
                         headers: vec![("content-range".to_owned(), format!("bytes */{total}"))],
                         body: Vec::new(),
+                        tainting: lumen_common::net::Tainting::Basic,
                     });
                 }
                 return Ok(Response {
@@ -289,6 +386,7 @@ mod tests {
                         format!("bytes {start}-{end}/{total}"),
                     )],
                     body: self.data[start..=end].to_vec(),
+                    tainting: lumen_common::net::Tainting::Basic,
                 });
             }
             Ok(Response {
@@ -296,6 +394,7 @@ mod tests {
                 status: 200,
                 headers: vec![("content-length".to_owned(), total.to_string())],
                 body: self.data.clone(),
+                tainting: lumen_common::net::Tainting::Basic,
             })
         }
     }
@@ -304,22 +403,12 @@ mod tests {
         let mut url =
             lumen_common::Url::parse("http://127.0.0.1:8137/out/progressive.mp4").unwrap();
         url.set_port(None).ok();
-        Request {
-            url,
-            method: Method::Get,
-            headers: Vec::new(),
-            body: None,
-            destination: Destination::Other,
-            referrer: None,
-            cache: CacheMode::Default,
-            credentials: Credentials::Include,
-            top_level: None,
-        }
+        Request::from_browser(url, Destination::Other)
     }
 
     fn loader(data: Vec<u8>, honor: bool) -> (RangeLoader, Arc<FakeFetcher>) {
         let fetcher = Arc::new(FakeFetcher::new(data, honor));
-        let loader = RangeLoader::new(request(), fetcher.clone());
+        let loader = RangeLoader::new(request(), fetcher.clone(), Arc::default());
         (loader, fetcher)
     }
 

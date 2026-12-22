@@ -4,17 +4,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lumen_common::display::{
-    CornerRadii, DisplayItem, DisplayList, FrameBufferMut, ImageTiling, RasterParams, Rasterizer,
+    CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
+    ImageTiling, RasterParams, Rasterizer,
 };
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::{Edges, Point, Rect, Size};
 use lumen_common::image::DecodedImage;
 use lumen_common::layout::PositionedGlyph;
 use lumen_common::style::{
-    BorderStyle, Color, ColorStop, Gradient, GradientKind, GradientLayer, LayerGeometry,
-    LinearDirection,
+    AppliedDecoration, BorderStyle, Color, ColorStop, DecorationThickness, Gradient, GradientKind,
+    GradientLayer, LayerGeometry, LengthPercentage, LinearDirection, TextDecorationLine,
+    TextDecorationStyle, UnderlinePosition,
 };
-use lumen_common::text::FontKey;
+use lumen_common::text::{FontKey, FontMetrics};
 use lumen_paint::Painter;
 
 const WHITE: u32 = 0xFF_FF_FF;
@@ -443,6 +445,8 @@ fn gradient_mask_fades_and_clips() {
             },
         ],
         repeating: false,
+        hints: Vec::new(),
+        interpolation: None,
     };
     let items = vec![
         DisplayItem::PushGradientMask {
@@ -569,7 +573,7 @@ fn glyph_run_paints_boxes_in_text_color() {
     let items = vec![DisplayItem::Glyphs {
         color: Color::rgb(0, 128, 0),
         font_size: 10.0,
-        glyphs: vec![glyph('A', 2.0), glyph(' ', 7.0), glyph('B', 12.0)],
+        glyphs: vec![glyph('A', 2.0), glyph(' ', 7.0), glyph('B', 12.0)].into(),
     }];
     let buf = render(items, 20, 12);
     let green = 0x00_80_00;
@@ -597,7 +601,8 @@ fn glyphs_scale_and_clip() {
                 cluster: 0,
                 x: 0.0,
                 y: 10.0,
-            }],
+            }]
+            .into(),
         },
         DisplayItem::PopClip,
     ];
@@ -1016,7 +1021,8 @@ fn nested_rounded_and_rectangular_clips() {
                 cluster: 0,
                 x: 35.0,
                 y: 8.0,
-            }],
+            }]
+            .into(),
         },
         DisplayItem::PopClip,
         // Only the rounded clip again.
@@ -1123,7 +1129,8 @@ fn offscreen_and_degenerate_items_are_harmless() {
                 cluster: 0,
                 x: 1.0,
                 y: 9.0,
-            }],
+            }]
+            .into(),
         },
         DisplayItem::Image {
             rect: Rect::new(0.0, 0.0, 10.0, 10.0),
@@ -1585,7 +1592,7 @@ fn damage_redraw_matches_full_redraw_exactly() {
         DisplayItem::Glyphs {
             color: Color::rgb(0, 100, 0),
             font_size: 11.0,
-            glyphs: vec![glyph('A', 12.3), glyph('B', 19.9), glyph('C', 27.6)],
+            glyphs: vec![glyph('A', 12.3), glyph('B', 19.9), glyph('C', 27.6)].into(),
         },
         DisplayItem::PopClip,
         DisplayItem::PushClip {
@@ -1813,6 +1820,8 @@ fn gradient_layer(kind: GradientKind) -> Arc<GradientLayer> {
                 },
             ],
             repeating: false,
+            hints: Vec::new(),
+            interpolation: None,
         },
         geometry: LayerGeometry::INITIAL,
         urls_above: 0,
@@ -1841,6 +1850,253 @@ fn linear_gradient_interpolates_across_the_box() {
     assert!(left[0] > 200 && left[2] < 60, "left is red: {left:?}");
     assert!(right[2] > 200 && right[0] < 60, "right is blue: {right:?}");
     assert_eq!(buf.at(5, 5), WHITE, "outside the layer is untouched");
+}
+
+/// `conic-gradient()` turns clockwise from the top; a tile smaller than the
+/// area repeats (the checkerboard idiom) with hard stops kept sharp.
+#[test]
+fn conic_gradients_sweep_and_tile() {
+    const BLUE: u32 = 0x00_00_FF;
+    let stop = |color, turn: f32| ColorStop {
+        color,
+        position: Some(LengthPercentage::Percent(turn)),
+    };
+    let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+    let conic = |from: f32, tile: f32| DisplayItem::Gradient {
+        tiling: ImageTiling {
+            area: Rect::new(0.0, 0.0, 40.0, 40.0),
+            tile: Rect::new(0.0, 0.0, tile, tile),
+            repeat_x: true,
+            repeat_y: true,
+        },
+        layer: Arc::new(GradientLayer {
+            gradient: Gradient {
+                kind: GradientKind::Conic {
+                    from,
+                    position_x: LengthPercentage::Percent(0.5),
+                    position_y: LengthPercentage::Percent(0.5),
+                },
+                stops: vec![
+                    stop(red, 0.0),
+                    stop(red, 0.25),
+                    stop(blue, 0.25),
+                    stop(blue, 0.5),
+                ],
+                repeating: true,
+                hints: Vec::new(),
+                interpolation: None,
+            },
+            geometry: LayerGeometry::INITIAL,
+            urls_above: 0,
+        }),
+        opacity: 1.0,
+    };
+    // The four quadrants of a tile, clockwise from the top right.
+    let quadrants = |buf: &Buf, x: u32, y: u32, d: u32| {
+        [(x + d, y), (x + d, y + d), (x, y + d), (x, y)].map(|(x, y)| buf.at(x, y))
+    };
+    let buf = render(vec![conic(0.0, 40.0)], 40, 40);
+    assert_eq!(quadrants(&buf, 8, 8, 24), [RED, BLUE, RED, BLUE]);
+    let buf = render(vec![conic(90.0, 40.0)], 40, 40);
+    assert_eq!(quadrants(&buf, 8, 8, 24), [BLUE, RED, BLUE, RED]);
+    let buf = render(vec![conic(0.0, 20.0)], 40, 40);
+    for (x, y) in [(5, 5), (25, 5), (5, 25), (25, 25)] {
+        assert_eq!(quadrants(&buf, x, y, 10), [RED, BLUE, RED, BLUE]);
+    }
+}
+
+/// The default ending ellipse passes through the farthest corner: its radii
+/// are √2 times the half sizes of the box.
+#[test]
+fn radial_ellipse_reaches_the_corner() {
+    let r = Rect::new(0.0, 0.0, 100.0, 50.0);
+    let layer = gradient_layer(GradientKind::Radial {
+        shape: lumen_common::style::RadialShape::Ellipse,
+        size: lumen_common::style::RadialSize::FarthestCorner,
+        position_x: LengthPercentage::Percent(0.5),
+        position_y: LengthPercentage::Percent(0.5),
+    });
+    let item = DisplayItem::Gradient {
+        tiling: ImageTiling {
+            area: r,
+            tile: r,
+            repeat_x: false,
+            repeat_y: false,
+        },
+        layer,
+        opacity: 1.0,
+    };
+    let buf = render(vec![item], 100, 50);
+    // 1/√2 of the way at the middle of each side, all of it in the corners.
+    for (x, y) in [(99, 25), (0, 25), (50, 0), (50, 49)] {
+        assert_close(buf.at(x, y), [75, 0, 180], 4);
+    }
+    assert_close(buf.at(99, 49), [3, 0, 252], 4);
+}
+
+/// A gradient with a size of its own is stretched into its tile as an image
+/// (`border-image` parts): a conic boundary at 45° follows the diagonal.
+#[test]
+fn sized_gradient_stretches_into_its_tile() {
+    let stop = |color, turn: f32| ColorStop {
+        color,
+        position: Some(LengthPercentage::Percent(turn)),
+    };
+    let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+    let px = lumen_common::style::LengthPercentageAuto::Px;
+    let layer = Arc::new(GradientLayer {
+        gradient: Gradient {
+            kind: GradientKind::Conic {
+                from: 0.0,
+                position_x: LengthPercentage::Percent(0.0),
+                position_y: LengthPercentage::Percent(1.0),
+            },
+            stops: vec![stop(red, 0.125), stop(blue, 0.125)],
+            repeating: false,
+            hints: Vec::new(),
+            interpolation: None,
+        },
+        geometry: LayerGeometry {
+            size: lumen_common::style::LayerSize::Explicit(px(20.0), px(20.0)),
+            ..LayerGeometry::INITIAL
+        },
+        urls_above: 0,
+    });
+    let r = Rect::new(0.0, 0.0, 80.0, 20.0);
+    let item = DisplayItem::Gradient {
+        tiling: ImageTiling {
+            area: r,
+            tile: r,
+            repeat_x: false,
+            repeat_y: false,
+        },
+        layer,
+        opacity: 1.0,
+    };
+    let buf = render(vec![item], 80, 20);
+    assert_eq!(buf.at(30, 10), RED, "above the diagonal");
+    assert_eq!(buf.at(50, 10), 0x00_00_FF, "below the diagonal");
+}
+
+/// An underline of `style` for a 20px run at x 10..50 with its baseline at 30.
+fn decoration(style: TextDecorationStyle, tweak: impl FnOnce(&mut DecorationRun)) -> DisplayItem {
+    let mut run = DecorationRun {
+        line: DecorationLine::Underline,
+        deco: AppliedDecoration {
+            line: TextDecorationLine {
+                underline: true,
+                overline: false,
+                line_through: false,
+            },
+            style,
+            color: Color::BLACK,
+            thickness: DecorationThickness::Auto,
+            underline_offset: None,
+            underline_position: UnderlinePosition::Auto,
+            skip_ink: false,
+            font_size: 20.0,
+        },
+        color: Color::BLACK,
+        x: 10.0,
+        width: 40.0,
+        baseline: 30.0,
+        metrics: FontMetrics {
+            ascent: 18.0,
+            descent: 4.0,
+            line_gap: 0.0,
+            x_height: 10.0,
+            cap_height: 14.0,
+            underline_offset: 2.0,
+            underline_thickness: 1.0,
+        },
+        skip: None,
+    };
+    tweak(&mut run);
+    DisplayItem::Decoration(Arc::new(run))
+}
+
+/// Rows of column `x` with ink.
+fn ink_rows(buf: &Buf, x: u32) -> Vec<u32> {
+    (0..buf.height).filter(|&y| buf.at(x, y) != WHITE).collect()
+}
+
+/// Columns of row `y` with ink, as `start..end` runs.
+fn ink_columns(buf: &Buf, y: u32) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for x in (0..buf.width).filter(|&x| buf.at(x, y) != WHITE) {
+        match runs.last_mut() {
+            Some(last) if last.1 == x => last.1 = x + 1,
+            _ => runs.push((x, x + 1)),
+        }
+    }
+    runs
+}
+
+/// The pixel rows Chrome paints for 20px text: a tenth of the font size
+/// thick, half of that below the baseline, double lines a pixel apart.
+#[test]
+fn decoration_lines_land_on_chromes_rows() {
+    use TextDecorationStyle::{Double, Solid};
+    let rows = |style, tweak: &dyn Fn(&mut DecorationRun)| {
+        ink_rows(&render(vec![decoration(style, tweak)], 60, 50), 30)
+    };
+    assert_eq!(rows(Solid, &|_| {}), [31, 32]);
+    assert_eq!(rows(Double, &|_| {}), [31, 32, 34, 35]);
+    let offset_and_thickness = |r: &mut DecorationRun| {
+        r.deco.underline_offset = Some(LengthPercentage::Px(5.0));
+        r.deco.thickness = DecorationThickness::Length(LengthPercentage::Px(3.0));
+    };
+    assert_eq!(rows(Solid, &offset_and_thickness), [35, 36, 37]);
+    let under = |r: &mut DecorationRun| r.deco.underline_position = UnderlinePosition::Under;
+    assert_eq!(rows(Solid, &under), [35, 36], "below the descent");
+    let over = |r: &mut DecorationRun| r.line = DecorationLine::Overline;
+    assert_eq!(rows(Solid, &over), [10, 11]);
+    let through = |r: &mut DecorationRun| r.line = DecorationLine::LineThrough;
+    assert_eq!(rows(Solid, &through), [23, 24]);
+}
+
+/// Dashes start and end with a whole one; waves repeat with their period.
+#[test]
+fn patterned_decorations_repeat_along_the_line() {
+    let draw = |style| render(vec![decoration(style, |_| {})], 60, 50);
+    let dashes = ink_columns(&draw(TextDecorationStyle::Dashed), 31);
+    assert!(dashes.len() > 2, "{dashes:?}");
+    assert_eq!((dashes[0].0, dashes.last().unwrap().1), (10, 50));
+    // Dots as wide as their gaps, on whole pixels.
+    let dots = ink_columns(&draw(TextDecorationStyle::Dotted), 31);
+    let expected: Vec<_> = (10..50).step_by(4).map(|x| (x, x + 2)).collect();
+    assert_eq!(dots, expected);
+
+    let wave = draw(TextDecorationStyle::Wavy);
+    let tops: Vec<u32> = (10..50).map(|x| ink_rows(&wave, x)[0]).collect();
+    // The period at thickness 2 is 11px; its ends are half a wave apart.
+    assert_eq!(tops[2..13], tops[13..24], "{tops:?}");
+    assert_eq!((tops[13], tops[18]), (35, 31), "{tops:?}");
+}
+
+/// `text-decoration-skip-ink`: the line breaks around ink it crosses.
+#[test]
+fn underline_skips_the_ink_it_crosses() {
+    let draw = |offset: f32| {
+        // A solid 10px wide glyph standing on the baseline.
+        let item = decoration(TextDecorationStyle::Solid, |r| {
+            r.deco.underline_offset = Some(LengthPercentage::Px(offset));
+            r.skip = Some(GlyphRun {
+                font_size: 20.0,
+                glyphs: vec![PositionedGlyph {
+                    font: FontKey(0),
+                    glyph_id: 'a' as u16,
+                    cluster: 0,
+                    x: 26.0,
+                    y: 30.0,
+                }],
+            });
+        });
+        ink_columns(&render(vec![item], 60, 50), (30.0 + offset) as u32)
+    };
+    // One line thickness of space on both sides of the ink.
+    assert_eq!(draw(-5.0), [(10, 24), (38, 50)]);
+    assert_eq!(draw(3.0), [(10, 50)], "nothing to skip below the ink");
 }
 
 #[test]
@@ -1881,7 +2137,7 @@ fn radial_gradient_paints_a_center() {
 
 use lumen_common::fakes::StillSurface;
 use lumen_common::media::{ControlsState, VideoSurfaceRef};
-use lumen_common::style::{LengthPercentage, ObjectFit};
+use lumen_common::style::ObjectFit;
 
 fn video(
     rect: Rect,

@@ -83,6 +83,7 @@ mod table;
 mod tree;
 
 use lumen_common::dom::NodeId;
+use lumen_common::geom::Size;
 use lumen_common::layout::{LayoutEngine, LayoutInput, LayoutTree};
 
 /// Stateless layout engine (taffy for block/flex/grid, own inline and table layout).
@@ -123,7 +124,8 @@ impl LayoutEngine for TaffyLayout {
                 height: taffy::AvailableSpace::Definite(input.viewport.height),
             },
         );
-        let anchors_used = tree.anchors.is_some();
+        // Either way boxes depend on others outside their own subtree.
+        let anchors_used = tree.anchors.is_some() || tree.trims_across;
         let anchored: Vec<(NodeId, NodeId)> = tree.anchors.as_ref().map_or_else(Vec::new, |st| {
             st.links()
                 .filter_map(|(b, a)| Some((tree.node(b).dom?, a)))
@@ -163,9 +165,10 @@ impl LayoutEngine for TaffyLayout {
         incremental::relayout_controls(input, tree, controls)
     }
 
-    fn refresh_scroll_overflow(&self, tree: &mut LayoutTree) {
+    fn refresh_scroll_overflow(&self, tree: &mut LayoutTree, viewport: Size) {
         let fixed = tree.viewport_fixed();
-        tree.scroll_overflow = emit::scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root);
+        (tree.document_size, tree.scroll_overflow) =
+            emit::scroll_overflow(&tree.fragments, fixed.as_deref(), tree.root, viewport);
     }
 
     fn relayout_subtrees(

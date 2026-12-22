@@ -10,10 +10,13 @@ const RAW_N = globalThis.__lumenNatives;
 delete globalThis.__lumenNatives;
 // The native functions are installed on first use (see `natives::fill`): an
 // empty context pays only these two traps.
+// (`N`, `I` and the trap object have no prototype and the traps call no
+// builtin: page script may have replaced those and must not see `N`.)
 const N = new Proxy(RAW_N, {
-  get(t, k, r) {
+  __proto__: null,
+  get(t, k) {
     if (!(k in t) && !t.__ready) t.__initN(t);
-    return Reflect.get(t, k, r);
+    return t[k];
   },
   has(t, k) {
     if (!(k in t) && !t.__ready) t.__initN(t);
@@ -21,6 +24,8 @@ const N = new Proxy(RAW_N, {
   },
 });
 const G = globalThis;
+// (Absent without cross-origin isolation, as `crossOriginIsolated` says.)
+delete G.SharedArrayBuffer;
 const ID = Symbol.for('lumen.id');
 /// This realm's document id (same-runtime same-origin frames have distinct ids).
 const DOCID = N.docId();
@@ -42,7 +47,7 @@ const memo = (o, k, make) => {
   return c[k] || (c[k] = make());
 };
 const KEY = Symbol('key');
-const I = {};
+const I = { __proto__: null };
 // `window.event` (non-standard): the event whose listeners are running.
 let winEvent;
 const defineProps = (o, props) => {
@@ -68,7 +73,7 @@ const getters = (proto, map) => {
   }
 };
 const illegal = () => { throw new TypeError('Illegal constructor'); };
-const domErr = (name, msg) => new DOMException(msg || name, name);
+const domErr = (name, msg) => name === 'QuotaExceededError' ? (loadChunk('misc'), new I.QuotaExceededError(msg)) : new DOMException(msg || name, name);
 const str = v => (v === null ? 'null' : String(v));
 const nstr = v => (v == null ? '' : String(v));
 
@@ -88,6 +93,7 @@ const registry = new FinalizationRegistry(t => {
     listenerIds.delete(t.id);
     N.unwrapped(t.id);
     if (I.ceGone) I.ceGone(t.id);
+    if (I.mediaGone) I.mediaGone(t.id);
   }
 });
 function adopt(id, w, connected) {
@@ -116,7 +122,8 @@ function wrap(id) {
   else if (kind === 8) proto = Comment.prototype;
   else if (kind === 11) proto = info[2] === '#shadow-root' ? (loadChunk('wc'), I.ShadowRoot.prototype) : DocumentFragment.prototype;
   else if (kind === 10) proto = DocumentType.prototype;
-  else proto = Document.prototype;
+  else if (kind === 9) return loadChunk('dom'), I.liteWrapper(id);
+  else loadChunk('dom'), proto = (kind === 4 ? I.CDATASection : I.ProcessingInstruction).prototype;
   const w = Object.create(proto);
   return adopt(id, kind === 1 && info[2] === 'form' && info[3] === 0 ? new Proxy(w, formHandler) : w, info[1]);
 }
@@ -127,12 +134,13 @@ function wrap(id) {
 function collectWrappers(node, out) {
   out.push(node);
   for (const c of node.childNodes) collectWrappers(c, out);
+  if (node.localName === 'template' && node.content) collectWrappers(node.content, out);
 }
 function reown(w, newId) {
   const old = w[ID];
   const kind = w.nodeType;
   const name = kind === 1 ? w.localName : null;
-  const ns = kind === 1 ? w.namespaceURI : null;
+  const ns = kind === 1 ? N.ns(newId) : 0;
   w[ID] = newId;
   w[OWNER] = DOCID;
   // `old` numbers a node of the other document: this table's entry under
@@ -145,7 +153,7 @@ function reown(w, newId) {
   registry.register(w, t);
   N.wrap(newId);
   table.set(newId, { s: w, r: new WeakRef(w), t });
-  if (kind === 1) Object.setPrototypeOf(w, elementProto(name, ns === 'http://www.w3.org/2000/svg' ? 1 : ns === 'http://www.w3.org/1998/Math/MathML' ? 2 : 0));
+  if (kind === 1) Object.setPrototypeOf(w, elementProto(name, ns));
   else if (kind === 3) Object.setPrototypeOf(w, Text.prototype);
   else if (kind === 8) Object.setPrototypeOf(w, Comment.prototype);
   else if (kind === 11) Object.setPrototypeOf(w, DocumentFragment.prototype);
@@ -185,8 +193,8 @@ function idOf(n, what) {
 }
 // Inserted into a connected parent: keep live wrappers inside it strongly.
 function promote(parentId) {
-  if (!weakIds.size || !N.connected(parentId)) return;
-  for (const id of N.connectedAmong([...weakIds])) {
+  if (!weakIds.size || !N.kept(parentId)) return;
+  for (const id of N.keptAmong([...weakIds])) {
     const e = table.get(id);
     const w = e && e.r.deref();
     if (w) e.s = w;
@@ -211,8 +219,9 @@ I.sweep = () => {
   const ids = [];
   for (const [id, e] of table) if (e.s && id !== 0) ids.push(id);
   if (!ids.length) return;
-  for (const id of N.disconnectedAmong(ids)) {
+  for (const id of N.unkeptAmong(ids)) {
     const e = table.get(id);
+    if (I.mediaRemoved) I.mediaRemoved(id);
     if (e) { e.s = null; weakIds.add(id); }
   }
 };
@@ -331,8 +340,7 @@ function replaceChildrenWith(id, op) {
   epoch++;
   sweepDirty = true;
   promote(id);
-  // `<template>` contents stay inert until cloned: no upgrade at parse time.
-  if (I.ceUpgrade && !(N.kind(id) === 1 && N.name(id) === 'template')) I.ceUpgrade(id);
+  if (I.ceUpgrade) I.ceUpgrade(id);
   if (I.ceIns) { const now = N.childIds(id); if (now.length) I.ceIns(id, now); }
   if (old) childListRecord(id, N.childIds(id), old, null, null);
 }
@@ -520,14 +528,21 @@ const modState = function (key) {
   return { Shift: this.shiftKey, Control: this.ctrlKey, Alt: this.altKey, Meta: this.metaKey }[key] || false;
 };
 const UIEvent = evClass(Event, 'UIEvent', { view: null, detail: 0, which: 0 });
+const within = (kind, { target: t, clientX: x, clientY: y, pageX, pageY }) => {
+  if (!t || !t.getBoundingClientRect || !t.isConnected) return [pageX, pageY];
+  loadChunk('dom');
+  return I[kind](t, x, y);
+};
 const MouseEvent = evClass(UIEvent, 'MouseEvent', { screenX: 0, screenY: 0, clientX: 0, clientY: 0, button: 0, buttons: 0, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, relatedTarget: null, movementX: 0, movementY: 0 }, { getModifierState: modState });
 getters(MouseEvent.prototype, {
   pageX() { return this.clientX + scrollPos()[0]; },
   pageY() { return this.clientY + scrollPos()[1]; },
   x() { return this.clientX; },
   y() { return this.clientY; },
-  offsetX() { const t = this.target; return t && t.getBoundingClientRect ? this.clientX - t.getBoundingClientRect().left : this.clientX; },
-  offsetY() { const t = this.target; return t && t.getBoundingClientRect ? this.clientY - t.getBoundingClientRect().top : this.clientY; },
+  offsetX() { return within('offsetIn', this)[0]; },
+  offsetY() { return within('offsetIn', this)[1]; },
+  layerX() { return Math.round(within('layerIn', this)[0]); },
+  layerY() { return Math.round(within('layerIn', this)[1]); },
 });
 const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
 const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, { getModifierState: modState });
@@ -797,7 +812,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
     loadChunk('win');
     [C, init] = I.trustedInit(kind, type, d, targetId, scrollPos());
   }
-  if (kind !== 'plain' && kind !== 'submit') init.composed = true;
+  if ((kind !== 'plain' && kind !== 'submit') || type === 'input') init.composed = true;
   const ev = makeTrusted(C, type, bubbles, cancelable, init);
   const ok = dispatch(target, ev);
   if (kind === 'drag') return I.dragDone(type, ev, !ok);
@@ -826,16 +841,17 @@ function errorInfo(e) {
   }
   return { text, file, line, col };
 }
-function report(e) {
-  const info = errorInfo(e);
+function report(e, muted) {
+  // Only the console gets the details of a muted error, and nothing here may
+  // touch it: the page may have replaced any built-in.
+  const hidden = N.mutedText(e, muted === true);
+  const info = hidden === null ? errorInfo(e) : null;
   let handled = false;
   if (!reporting) {
     reporting = true;
     try {
       loadChunk('win');
-      // Errors of cross-origin no-CORS scripts are muted (the console
-      // still gets the details).
-      const ev = info.file && N.mutedScript(info.file)
+      const ev = hidden !== null
         ? new I.ErrorEvent('error', { cancelable: true, message: 'Script error.', filename: '', lineno: 0, colno: 0, error: null })
         : new I.ErrorEvent('error', { cancelable: true, message: 'Uncaught ' + info.text, filename: info.file, lineno: info.line, colno: info.col, error: e });
       ev[EV].trusted = true;
@@ -845,7 +861,9 @@ function report(e) {
       reporting = false;
     }
   }
-  if (!handled) N.consoleError('Uncaught ' + info.text + stackTail(e), info.file, info.line);
+  if (handled) return;
+  if (hidden !== null) N.consoleError('Uncaught ' + hidden, '', 0);
+  else N.consoleError('Uncaught ' + info.text + stackTail(e), info.file, info.line);
 }
 // The first frames of `e.stack`, as the console shows them under the
 // message (Chrome does too); empty without a stack.
@@ -856,6 +874,8 @@ function stackTail(e) {
 }
 I.report = report;
 I.reportRejection = (promise, reason) => {
+  const hidden = N.mutedText(reason, false);
+  if (hidden !== null) { N.consoleError('Uncaught (in promise) ' + hidden, '', 0); return; }
   loadChunk('win');
   const ev = new I.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason });
   ev[EV].trusted = true;
@@ -887,6 +907,7 @@ function convertNodes(nodes) {
   for (const n of nodes) insertNode(frag, typeof n === 'object' && n !== null ? n : document.createTextNode(String(n)), null);
   return frag;
 }
+const isData = k => k === 3 || k === 4 || k === 7 || k === 8;
 getters(Node.prototype, {
   nodeType() { return N.kind(nid(this)); },
   nodeName() {
@@ -900,29 +921,24 @@ getters(Node.prototype, {
       default: return N.name(id);
     }
   },
-  nodeValue: [function () { const k = N.kind(nid(this)); return k === 3 || k === 8 ? N.data(this[ID]) : null; }, function (v) { const k = N.kind(nid(this)); if (k === 3 || k === 8) setData(this[ID], nstr(v)); }],
+  nodeValue: [function () { return isData(N.kind(nid(this))) ? N.data(this[ID]) : null; }, function (v) { if (isData(N.kind(nid(this)))) setData(this[ID], nstr(v)); }],
   textContent: [
-    function () { const id = nid(this); const k = N.kind(id); return k === 9 || k === 10 ? null : k === 3 || k === 8 ? N.data(id) : N.text(id); },
+    function () { const id = nid(this); const k = N.kind(id); return k === 9 || k === 10 ? null : isData(k) ? N.data(id) : N.text(id); },
     function (v) {
       const id = nid(this);
       const k = N.kind(id);
-      if (k === 3 || k === 8) setData(id, nstr(v));
+      if (isData(k)) setData(id, nstr(v));
       else if (k === 1 || k === 11) replaceChildrenWith(id, () => N.setText(id, nstr(v)));
     },
   ],
   // Script-created documents: `dom` chunk.
-  ownerDocument() { const id = nid(this); return N.kind(id) === 9 ? null : I.owners ? I.ownerOf(this, id) : document; },
+  ownerDocument() { const id = nid(this); return N.kind(id) === 9 ? null : I.owners || N.inTemplate(id) ? (loadChunk('dom'), I.ownerOf(this, id)) : document; },
   parentNode() {
-    const p = N.parent(nid(this));
-    if (p == null) return null;
-    // `<template>` children live in its content DocumentFragment.
-    if (N.kind(p) === 1 && N.name(p) === 'template' && N.ns(p) === 0) return wrap(p).content;
-    return wrap(p);
+    return wrap(N.parent(nid(this)));
   },
   parentElement() {
     const p = N.parent(nid(this));
     if (p == null || N.kind(p) !== 1) return null;
-    if (N.name(p) === 'template' && N.ns(p) === 0) return null;
     return wrap(p);
   },
   childNodes() { const id = nid(this); return memo(this, 'cn', () => liveNodes(() => N.childIds(id))); },
@@ -959,7 +975,7 @@ defineProps(Node.prototype, {
     insertNode(this, node, next == null ? null : wrap(next));
     return child;
   },
-  cloneNode(deep) { const c = wrap(N.clone(nid(this), !!deep)); if (I.ceUpgrade) I.ceUpgrade(c[ID]); if (I.owners) I.own(this.ownerDocument, c); return c; },
+  cloneNode(deep) { const id = nid(this), c = wrap(N.clone(id, !!deep)); I.mediaCloned(c[ID]); if (I.ceUpgrade) I.ceUpgrade(c[ID], id); if (I.owners) I.own(this.ownerDocument, c); return c; },
   // (A node of another document, e.g. a frame's, is never contained:
   // Airbnb asks its font-size probe frame's head about a parent node.)
   contains(other) { return other != null && idOf(other) !== undefined && other[OWNER] === DOCID && N.contains(nid(this), other[ID]); },
@@ -978,7 +994,7 @@ const parentNodeMixin = {
   querySelector(sel) { const r = N.select(nid(this), String(sel), true); return r.length ? wrap(r[0]) : null; },
   querySelectorAll(sel) { return staticList(wrapAll(N.select(nid(this), String(sel), false))); },
   getElementsByTagName(name) { const id = nid(this); name = String(name); return liveElements(() => N.byTag(id, name)); },
-  getElementsByTagNameNS(ns, name) { return this.getElementsByTagName(name); },
+  getElementsByTagNameNS(ns, name) { const id = nid(this); ns = ns === '*' ? null : nstr(ns); name = String(name); return liveElements(() => N.byTagNS(id, ns, name)); },
   getElementsByClassName(names) { const id = nid(this); names = String(names); return liveElements(() => N.byClass(id, names)); },
 };
 const parentNodeGetters = {
@@ -1019,7 +1035,7 @@ class Comment extends CharacterData {
   constructor(data) { return document.createComment(data === undefined ? '' : data); }
 }
 class DocumentType extends Node {}
-getters(DocumentType.prototype, { name() { return N.name(nid(this)); }, publicId() { return ''; }, systemId() { return ''; } });
+getters(DocumentType.prototype, { name() { return N.name(nid(this)); }, publicId() { return N.xml().doctypeIds(nid(this))[0]; }, systemId() { return N.xml().doctypeIds(nid(this))[1]; } });
 defineProps(DocumentType.prototype, childNodeMixin);
 class DocumentFragment extends Node {
   constructor() { return document.createDocumentFragment(); }
@@ -1049,18 +1065,19 @@ function scrollToPoint(x, y) {
   const size = N.docSize();
   x = Math.max(0, Math.min(+x || 0, size[0] - vp[0]));
   y = Math.max(0, Math.min(+y || 0, size[1] - vp[1]));
-  pendingScroll = { x, y, vx: vp[2], vy: vp[3] };
   N.scrollTo(x, y);
+  const now = N.viewport();
+  pendingScroll = { x, y, vx: now[2], vy: now[3] };
 }
 
 getters(Element.prototype, Object.assign({
   localName() { return N.name(nid(this)); },
-  tagName() { const id = nid(this); const n = N.name(id); return N.ns(id) === 0 ? n.toUpperCase() : n; },
-  namespaceURI() { return NS[N.ns(nid(this))]; },
-  prefix() { return null; },
+  tagName() { return N.tagName(nid(this)); },
+  namespaceURI() { return N.nsUri(nid(this)); },
+  prefix() { return N.prefix(nid(this)); },
   id: [function () { return N.getAttr(nid(this), 'id') || ''; }, function (v) { setAttr(nid(this), 'id', v); }],
   className: [function () { return N.getAttr(nid(this), 'class') || ''; }, function (v) { setAttr(nid(this), 'class', v); }],
-  innerHTML: [function () { return N.innerHTML(nid(this)); }, function (v) { const id = nid(this); replaceChildrenWith(id, () => N.setInnerHTML(id, nstr(v))); }],
+  innerHTML: [function () { return N.innerHTML(nid(this)); }, function (v) { const id = N.content(nid(this)); replaceChildrenWith(id, () => N.setInnerHTML(id, nstr(v))); }],
   outerHTML: [function () { return N.outerHTML(nid(this)); }, function (v) {
     const id = nid(this);
     const p = N.parent(id);
@@ -1078,13 +1095,21 @@ getters(Element.prototype, Object.assign({
 }, parentNodeGetters, siblingGetters));
 defineProps(Element.prototype, Object.assign({
   getAttribute(n) { return N.getAttr(nid(this), String(n)); },
-  getAttributeNS(ns, n) { return N.getAttr(nid(this), String(n)); },
+  getAttributeNS(ns, n) { n = N.attrNS(nid(this), nstr(ns), String(n)); return n && N.getAttr(this[ID], n); },
   setAttribute(n, v) { setAttr(nid(this), n, v); },
-  setAttributeNS(ns, n, v) { setAttr(nid(this), n, v); },
+  setAttributeNS(ns, n, v) {
+    const id = nid(this);
+    ns = nstr(ns);
+    n = String(n);
+    if (ns !== 'http://www.w3.org/1999/xlink' && (ns && !NS.includes(ns) || n.includes(':'))) { loadChunk('xml'); I.checkAttrNS(ns, n); }
+    const old = N.attrNS(id, ns, n.slice(n.indexOf(':') + 1));
+    setAttr(id, old || n, v);
+    if (ns && !old) N.setAttrNS(id, n, ns);
+  },
   removeAttribute(n) { removeAttr(nid(this), n); },
-  removeAttributeNS(ns, n) { removeAttr(nid(this), n); },
+  removeAttributeNS(ns, n) { n = N.attrNS(nid(this), nstr(ns), String(n)); if (n) removeAttr(this[ID], n); },
   hasAttribute(n) { return N.getAttr(nid(this), String(n)) !== null; },
-  hasAttributeNS(ns, n) { return N.getAttr(nid(this), String(n)) !== null; },
+  hasAttributeNS(ns, n) { return N.attrNS(nid(this), nstr(ns), String(n)) !== null; },
   hasAttributes() { return N.attrs(nid(this)).length > 0; },
   getAttributeNames() { return N.attrs(nid(this)).filter((_, i) => i % 2 === 0); },
   toggleAttribute(n, force) {
@@ -1173,11 +1198,14 @@ function htmlClassForTag(tag) {
   }
   return tagClasses[tag];
 }
+// Known tags without an interface of their own.
+const PLAIN_TAGS = ' abbr acronym address article aside b basefont bdi bdo big center cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav nobr noembed noframes noscript plaintext rb rp rt rtc ruby s samp search section small strike strong sub summary sup tt u var wbr ';
 function elementProto(name, ns) {
   if (ns === 1) { loadChunk('svg'); return I.svgProto(name); }
   if (ns === 2) return MathMLElement.prototype;
+  if (ns === 3) return Element.prototype;
   const n = htmlClassForTag(name);
-  return n ? htmlClass(n).prototype : HTMLElement.prototype;
+  return n ? htmlClass(n).prototype : name.includes('-') || PLAIN_TAGS.includes(` ${name} `) ? HTMLElement.prototype : htmlClass('HTMLUnknownElement').prototype;
 }
 const URLI = { href: 0, origin: 1, protocol: 2, username: 3, password: 4, host: 5, hostname: 6, port: 7, pathname: 8, search: 9, hash: 10 };
 
@@ -1208,7 +1236,7 @@ getters(Document.prototype, Object.assign({
   }],
   URL() { return N.docUrl(); },
   documentURI() { return N.docUrl(); },
-  location() { return this === document ? G.location : null; },
+  location: [function () { return this === document ? G.location : null; }, function (v) { if (this === document) G.location = v; }],
   domain() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI.hostname] : ''; },
   referrer() { return ''; },
   cookie: [function () { return N.cookie(); }, function (v) { N.setCookie(String(v)); }],
@@ -1231,10 +1259,10 @@ const elemName = n => {
 defineProps(Document.prototype, Object.assign({
   createElement(name) { return wrap(N.createElement(elemName(name), 0)); },
   createElementNS(ns, qname) {
-    const n = elemName(qname);
-    const local = n.includes(':') ? n.slice(n.indexOf(':') + 1) : n;
-    const k = ns === NS[0] ? 0 : ns === NS[2] ? 2 : 1;
-    return wrap(N.createElement(local, k));
+    const k = NS.indexOf(ns);
+    qname = String(qname);
+    if (k < 0 || qname.includes(':') || (!k && qname !== qname.toLowerCase())) { loadChunk('xml'); return I.createNS(ns, qname); }
+    return wrap(N.createElement(elemName(qname), k));
   },
   createTextNode(s) { return wrap(N.createText(String(s))); },
   createComment(s) { return wrap(N.createComment(String(s))); },
@@ -1252,6 +1280,7 @@ defineProps(Document.prototype, Object.assign({
   close() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docClose(); } },
 }, parentNodeMixin));
 class HTMLDocument extends Document {}
+defineProps(Document, { parseHTMLUnsafe(html) { loadChunk('dom'); return I.parseHTML(html); } });
 
 // ---------------------------------------------------------------------------
 // Window.
@@ -1279,7 +1308,8 @@ const document = adopt(0, Object.create(HTMLDocument.prototype), true);
 Object.defineProperty(document, 'all', {
   configurable: true,
   get() {
-    const all = liveElements(() => N.byTag(0, '*'));
+    loadChunk('forms');
+    const all = liveList(I.HTMLAllCollection.prototype, () => N.byTag(0, '*'));
     N.markHTMLDDA(all);
     Object.defineProperty(document, 'all', { value: all, configurable: true });
     return all;
@@ -1412,15 +1442,16 @@ I.runFrame = ts => {
 };
 
 // location / history
-function navigate(url, replace) {
+function navigate(url, replace, anchor) {
   url = String(url);
   if (/^\s*javascript:/i.test(url)) {
     let code = url.replace(/^\s*javascript:/i, '');
     try { code = decodeURIComponent(code); } catch (_) {}
+    if (I.trustedCode && (code = I.trustedCode(code)) === null) return;
     setTimeout(() => (0, eval)(code), 0);
     return;
   }
-  N.navigate(url, !!replace);
+  if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(); }
 }
 const viewportProp = i => () => N.viewport()[i];
 getters(G, {
@@ -1452,7 +1483,7 @@ getters(G, {
   screenY() { return 0; },
   screenLeft() { return 0; },
   screenTop() { return 0; },
-  origin() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI.origin] : 'null'; },
+  origin() { return N.origin(); },
   crossOriginIsolated() { return false; },
   isSecureContext() { return /^(https:|file:|about:|data:)/.test(N.docUrl()) || /^http:\/\/(localhost|127\.0\.0\.1)[:/]/.test(N.docUrl()); },
   status: [function () { return ''; }, function () {}],
@@ -1470,7 +1501,7 @@ const windowFns = {
   requestAnimationFrame(cb) { if (typeof cb !== 'function') throw new TypeError('callback is not a function'); const id = ++rafSeq; rafs.set(id, cb); N.rafWanted(true); return id; },
   // (Observers may still want the frame: running it with no callbacks is harmless.)
   cancelAnimationFrame(id) { rafs.delete(+id); if (!rafs.size && !I.ioUpdate) N.rafWanted(false); },
-  requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => cb({ didTimeout: false, timeRemaining: () => Math.max(0, 50 - (N.now() - start)) }), 1, [], false); },
+  requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => { loadChunk('win'); cb(I.idleDeadline(start)); }, 1, [], false); },
   cancelIdleCallback(id) { clearTimer(id); },
   queueMicrotask: typeof G.queueMicrotask === 'function' ? G.queueMicrotask : cb => { Promise.resolve().then(cb); },
   alert(msg) { N.dialog(0, msg === undefined ? '' : String(msg), ''); },
@@ -1580,22 +1611,38 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // ---------------------------------------------------------------------------
 // Lazily loaded APIs (lazy.js chunks).
 // ---------------------------------------------------------------------------
+// Names by chunk. (`natives::lazy_globals` cuts this statement out of the
+// script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
   + 'audio AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
-  + 'extra MutationObserver MutationRecord DOMParser XMLSerializer MessageChannel MessagePort BroadcastChannel IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
+  + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
   + 'wc customElements ShadowRoot CSSStyleSheet Animation CustomElementRegistry ElementInternals StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
   + 'intl Intl;'
+  + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
+  + 'urlpattern URLPattern;'
+  + 'misc Touch TouchList TouchEvent DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate DeviceOrientationEvent DataTransferItem DataTransferItemList CaretPosition CommandEvent CloseWatcher ViewTransition ViewTransitionTypeSet QuotaExceededError TaskPriorityChangeEvent WebGLContextEvent;'
+  + 'win ErrorEvent FocusEvent InputEvent HashChangeEvent PopStateEvent PromiseRejectionEvent CryptoKey SubtleCrypto PerformanceNavigationTiming PerformanceResourceTiming PerformancePaintTiming PerformanceTiming IdleDeadline DOMStringList SpeechSynthesisEvent SpeechSynthesisErrorEvent webkitRequestAnimationFrame webkitCancelAnimationFrame;'
+  + 'dom DOMRectList FontFaceSetLoadEvent WebKitCSSMatrix;'
+  + 'net FileList;'
+  + 'url webkitURL;'
+  + 'extra ResizeObserverSize WebKitMutationObserver;'
+  + 'forms HTMLAllCollection HTMLFormControlsCollection HTMLOptionsCollection;'
+  + 'media TextTrack TextTrackCue TextTrackCueList TextTrackList TrackEvent VTTCue;'
+  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule;'
+  + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
+  + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
+  + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
   + 'canvas CanvasRenderingContext2D CanvasGradient CanvasPattern ImageData TextMetrics Path2D ImageBitmap OffscreenCanvas createImageBitmap;'
   + 'wasm WebAssembly;'
   + 'range Range StaticRange AbstractRange Selection;'
-  + 'worker Worker SharedWorker;'
+  + 'worker Worker SharedWorker MessageChannel MessagePort BroadcastChannel;'
   + 'dom Attr NamedNodeMap DOMTokenList CSSStyleDeclaration DOMStringMap DOMRect DOMRectReadOnly DOMMatrix DOMMatrixReadOnly FontFace Option Image Audio NodeFilter TreeWalker NodeIterator ToggleEvent DOMImplementation FontFaceSet DOMPoint DOMPointReadOnly DOMQuad CDATASection ProcessingInstruction;'
   + 'media MediaError MediaSource SourceBuffer SourceBufferList TimeRanges VideoPlaybackQuality;'
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
-  + 'win CompositionEvent DragEvent TouchEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
+  + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;' +
@@ -1623,8 +1670,7 @@ const loaded = new Set();
 function loadChunk(name) {
   if (loaded.has(name)) return;
   loaded.add(name);
-  G.__lumenChunk = [I, N];
-  const exports = N.chunk(name);
+  const exports = N.chunk(name, I, N);
   // Chunks must never replace a global that already exists: the page may
   // have overridden a lazy API (keeping its own reference), or an earlier
   // chunk may have defined the same name. Platform code keeps its own
@@ -1641,31 +1687,32 @@ function loadChunk(name) {
 // unloaded chunk loads that chunk, which defines the name on the window
 // itself. Assignments before that create the page's own property, which the
 // chunk then keeps (Chrome's replaceable globals).
-const lazyChunk = Object.create(null);
-for (const group of LAZY.split(';')) {
-  const i = group.indexOf(' '), name = group.slice(0, i);
-  // (A stray double space must not register `""`: GitHub's
-  // `window[name] = …` with an anonymous class once threw.)
-  for (const k of group.slice(i + 1).split(' ')) if (k) lazyChunk[k] = name;
-}
 {
   const lower = Object.getPrototypeOf(Window.prototype);
-  const lazy = k => typeof k === 'string' && k in lazyChunk;
+  const lazyOf = N.lazyOf;
+  const lazy = k => typeof k === 'string' ? lazyOf(k) : null;
   Object.setPrototypeOf(Window.prototype, new Proxy(lower, {
     // Also after the chunk loaded: other window-like objects (another
     // realm's stand-ins for this window, `e.source` of a frame's message)
     // inherit from `Window.prototype` and read the window's globals here.
     get(t, k, r) {
-      if (!lazy(k)) return Reflect.get(t, k, r);
-      loadChunk(lazyChunk[k]);
+      const chunk = lazy(k);
+      if (!chunk) return Reflect.get(t, k, r);
+      loadChunk(chunk);
       // If the page deleted the global since (Discord removes
       // `sessionStorage`), it is gone like in Chrome.
       const d = Object.getOwnPropertyDescriptor(G, k);
       if (!d) return undefined;
       return d.get ? d.get.call(G) : d.value;
     },
+    // Not replaceable: `location = url` navigates, also as the first use.
+    set(t, k, v, r) {
+      if (k === 'location') loadChunk('win');
+      return Reflect.set(k === 'location' ? G : t, k, v, r);
+    },
     has(t, k) {
-      return (lazy(k) && (!loaded.has(lazyChunk[k]) || Object.prototype.hasOwnProperty.call(G, k))) || Reflect.has(t, k);
+      const chunk = lazy(k);
+      return (chunk && (!loaded.has(chunk) || Object.prototype.hasOwnProperty.call(G, k))) || Reflect.has(t, k);
     },
     getPrototypeOf() { return lower; },
   }));
@@ -1708,11 +1755,12 @@ lazyLayer(Document.prototype, 'dom');
 lazyLayer(Node.prototype, 'dom');
 lazyLayer(SVGElement.prototype, 'svg');
 Object.assign(I, {
+  assign: Object.assign,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, HTML_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
+  DocumentFragment, Document, HTML_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, importForeign, DOCID, OWNER,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
@@ -1732,6 +1780,7 @@ I.mediaAttr = (id, name) => {
   loadChunk('media');
   return (I.mediaReady && I.mediaAttr(id, name)) || null;
 };
+I.mediaCloned = id => { const n = N.name(id); if ((n === 'video' || n === 'audio') && N.getAttr(id, 'src') !== null) I.mediaAttr(id, 'src')(); };
 I.mediaInserted = id => { loadChunk('media'); if (I.mediaReady) I.mediaInserted(id); };
 I.mediaControl = (id, kind, value) => { loadChunk('media'); if (I.mediaReady) I.mediaControl(id, kind, value); };
 I.mediaEvents = (id, events) => { loadChunk('media'); if (I.mediaReady) I.mediaEvents(id, events); };

@@ -15,7 +15,12 @@
 //! boundaries, and the outermost one contains the boundary it used), else
 //! the root itself when it is a form control (`relayout_controls`). Their
 //! painting calls are re-run on the new tree by a builder initialized only
-//! for those subtrees and their ancestors, and the items replace the old
+//! for those subtrees and their ancestors. A fragment that only paints
+//! differently is covered by its nearest stacking context (the root's: the
+//! patch declines, that is a build). One that changed only in what it paints
+//! itself is watched from its first such change on: later paintings record
+//! those items alone ([`UnitKind::Own`]), and a blinking background in a
+//! long page costs its few items. The items replace the old
 //! calls' items. The clip pushes and pops at both seams are recomputed from
 //! the clip keys, so the result is exactly what `build` returns. Whenever
 //! that cannot be shown (another list, a root without a fragment, a call
@@ -25,21 +30,42 @@
 //! [`DisplayListBuilder::patch`]: lumen_common::display::DisplayListBuilder::patch
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::iter::Peekable;
+use std::slice::Iter;
 use std::vec::IntoIter;
 
-use lumen_common::display::{CornerRadii, DisplayItem, DisplayList};
+use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect, Size};
-use lumen_common::layout::{FragmentKind, LayoutTree};
-use lumen_common::style::{Color, Float, Position};
+use lumen_common::layout::{Fragment, FragmentKind, LayoutTree};
+use lumen_common::style::{BackgroundClip, BlendMode, Color, Float, Position};
 
-use super::{Builder, ClipKind, ClipNode, NONE, SLOTS, Unit, UnitKind, subtree_end};
+use super::{
+    Builder, ClipKind, ClipNode, NONE, SLOT_ABS_FILTER, SLOT_FILTER, SLOT_FIXED_FILTER, SLOTS,
+    Unit, UnitKind, push_item, subtree_end,
+};
 
 thread_local! {
     /// How the last list built or patched on this thread was painted.
     static LAST: RefCell<Option<Table>> = const { RefCell::new(None) };
+    /// Nodes that changed only what they paint themselves.
+    static WATCHED: RefCell<HashSet<NodeId>> = RefCell::new(HashSet::new());
+}
+
+/// The nodes to record [`UnitKind::Own`] calls of.
+pub(super) fn watched() -> HashSet<NodeId> {
+    WATCHED.with(|w| w.borrow().clone())
+}
+
+fn watch(node: NodeId) {
+    WATCHED.with(|w| {
+        let mut w = w.borrow_mut();
+        if w.len() >= MAX_REPAINTED {
+            w.clear();
+        }
+        w.insert(node);
+    });
 }
 
 /// Keys of clips whose fragment was replaced (never equal to a live key).
@@ -148,6 +174,7 @@ fn signature(items: &[DisplayItem]) -> u64 {
             DisplayItem::TextShadow { run, blur, .. } => {
                 (18, run.glyphs.len() as u32, blur.to_bits())
             }
+            DisplayItem::Decoration(run) => (23, run.x.to_bits(), run.baseline.to_bits()),
             DisplayItem::Icon { rect, .. } => (9, rect.x.to_bits(), rect.y.to_bits()),
             DisplayItem::BoxShadow { rect, .. } => (12, rect.x.to_bits(), rect.y.to_bits()),
             DisplayItem::Gradient { tiling, .. } => {
@@ -164,15 +191,17 @@ fn signature(items: &[DisplayItem]) -> u64 {
 }
 
 /// `DisplayListBuilder::patch` for `lumen-paint`; see the module docs.
-pub(crate) fn patch(tree: &LayoutTree, list: &mut DisplayList, roots: &[NodeId]) -> bool {
-    let Some(table) = LAST.with(|l| l.borrow_mut().take()) else {
-        return false;
-    };
-    let Some((builder, plan)) = plan(&table, tree, list, roots) else {
-        return false;
-    };
-    store(apply(table, builder, plan, list));
-    true
+pub(crate) fn patch(
+    tree: &LayoutTree,
+    list: &DisplayList,
+    roots: &[NodeId],
+    repainted: &[Repaint],
+) -> Option<DisplayList> {
+    let table = LAST.with(|l| l.borrow_mut().take())?;
+    let (builder, plan) = plan(&table, tree, list, roots, repainted)?;
+    let (list, table) = apply(table, builder, plan, list);
+    store(table);
+    Some(list)
 }
 
 /// A replaced fragment subtree: `old..old_end` in the old tree is
@@ -191,6 +220,7 @@ enum Op {
     Atomic(u32, Vec<u32>),
     Deco(u32),
     Content(u32),
+    Own(u32),
 }
 
 /// Old items `start..end`, painted by the calls with `seq` in
@@ -206,6 +236,8 @@ struct Range {
 struct Plan {
     regions: Vec<Region>,
     ranges: Vec<Range>,
+    /// Fragments repainted by [`Op::Own`]; their subtrees stay.
+    own: HashSet<u32>,
 }
 
 /// Locate the replaced subtrees and their old item ranges, and prepare a
@@ -215,12 +247,14 @@ fn plan<'t>(
     tree: &'t LayoutTree,
     list: &DisplayList,
     roots: &[NodeId],
+    repainted: &[Repaint],
 ) -> Option<(Builder<'t>, Plan)> {
     let root = tree.root.filter(|r| r.index() < tree.fragments.len())?;
-    if roots.is_empty() || !table.matches(list) {
+    if roots.is_empty() && repainted.is_empty() {
         return None;
     }
     let n = tree.fragments.len();
+    let mut b = Builder::new(tree, root);
 
     // Each root's first (pre-order: its box) fragment.
     let mut first: Vec<Option<u32>> = vec![None; roots.len()];
@@ -241,7 +275,7 @@ fn plan<'t>(
     // Region roots and their ancestor paths.
     let mut found: Vec<Vec<u32>> = Vec::with_capacity(roots.len());
     for f in first {
-        let mut path = path_to(tree, root.0, f?)?;
+        let mut path = b.painted_path(root.0, f?)?;
         let target = *path.last()?;
         let outer = path.iter().position(|&p| {
             let fr = &tree.fragments[p as usize];
@@ -258,6 +292,59 @@ fn plan<'t>(
         }
         found.push(path);
     }
+    // (restacked, only its own painting) per node.
+    let mut nodes: HashMap<NodeId, (bool, bool)> = HashMap::new();
+    for r in repainted {
+        let n = nodes.entry(r.node).or_insert((false, true));
+        *n = (n.0 | r.restacked, n.1 & r.own);
+    }
+    let mut own: Vec<(Vec<u32>, Unit)> = Vec::new();
+    let mut hits = 0;
+    for (i, f) in tree.fragments.iter().enumerate() {
+        let Some((node, &(restacked, itself))) = f.node.and_then(|n| Some((n, nodes.get(&n)?)))
+        else {
+            continue;
+        };
+        hits += 1;
+        let i = i as u32;
+        if hits > MAX_REPAINTED || i == b.canvas_source {
+            return None;
+        }
+        let mut path = b.painted_path(root.0, i)?;
+        for w in path.windows(2) {
+            b.parent[w[1] as usize] = w[0];
+        }
+        let plain = match f.kind {
+            FragmentKind::Text(_) => true,
+            FragmentKind::Box => f.style.background_clip != BackgroundClip::Text,
+            _ => false,
+        };
+        // Without relayouts the fragments have their old numbers.
+        if itself && plain && roots.is_empty() {
+            let mut units = table
+                .units_in(i, i + 1)
+                .iter()
+                .filter(|u| u.kind == UnitKind::Own);
+            if let (Some(u), None) = (units.next(), units.next()) {
+                own.push((path, *u));
+                continue;
+            }
+            watch(node);
+        }
+        if restacked {
+            path.pop();
+        }
+        while !b.is_stacking_context(*path.last()?) {
+            path.pop();
+        }
+        if path.last() == Some(&root.0) {
+            return None;
+        }
+        found.push(path);
+    }
+    if (found.is_empty() && own.is_empty()) || !table.matches(list) {
+        return None;
+    }
     found.sort_unstable_by_key(|p| p[p.len() - 1]);
     let mut paths: Vec<(Vec<u32>, u32)> = Vec::with_capacity(found.len());
     for path in found {
@@ -273,7 +360,6 @@ fn plan<'t>(
     }
 
     // Initialize the builder for the regions and their ancestors.
-    let mut b = Builder::new(tree, root);
     let mut init: Vec<u32> = Vec::new();
     for (path, end) in &paths {
         for w in path.windows(2) {
@@ -290,12 +376,25 @@ fn plan<'t>(
             init.push(i);
         }
     }
+    // Repainted anyway inside a region.
+    own.retain(|(path, u)| {
+        !paths
+            .iter()
+            .any(|(p, end)| (p[p.len() - 1]..*end).contains(&u.frag))
+            && {
+                init.extend_from_slice(path);
+                true
+            }
+    });
     init.sort_unstable();
     init.dedup();
-    // Blending inside a region isolates its stacking context (inside the
-    // region too, or on a path whose layer the old list already has).
-    b.mark_isolation(init.iter().copied());
-    for i in init {
+    // Whether an ancestor is an isolated group depends on all it contains.
+    let blends = |f: &Fragment| f.style.mix_blend_mode != BlendMode::Normal;
+    if tree.fragments.iter().any(blends) {
+        b.link_all();
+        b.mark_isolation();
+    }
+    for &i in &init {
         b.init(i as usize);
     }
     if b.list.background != list.background {
@@ -421,9 +520,16 @@ fn plan<'t>(
         });
         fd += delta;
     }
-    if table.frags as i64 + fd != n as i64 {
+    if table.frags as i64 + fd != n as i64 || !same_layers(&b, table, list, &regions, &init) {
         return None;
     }
+    ranges.extend(own.iter().map(|(_, u)| Range {
+        start: u.start,
+        end: u.end,
+        seq_lo: u.seq,
+        done_lo: u.done,
+        op: Op::Own(u.frag),
+    }));
     // Calls that painted nothing share their position with a neighbour;
     // the call order (`seq`) puts them in painting order.
     ranges.sort_unstable_by_key(|r| (r.start, r.seq_lo));
@@ -431,8 +537,84 @@ fn plan<'t>(
     if !disjoint || ranges.last().is_some_and(|r| r.end as usize > table.items) {
         return None;
     }
-    Some((b, Plan { regions, ranges }))
+    let own = own.iter().map(|(_, u)| u.frag).collect();
+    Some((
+        b,
+        Plan {
+            regions,
+            ranges,
+            own,
+        },
+    ))
 }
+
+/// Whether the regions' ancestors (those of `init` outside `regions`) paint
+/// into the layers they had in the old list: a layer's bounds, and that of an
+/// isolated group its existence, depend on everything inside.
+fn same_layers(
+    b: &Builder<'_>,
+    table: &Table,
+    list: &DisplayList,
+    regions: &[Region],
+    init: &[u32],
+) -> bool {
+    let is_layer = |key: u64| {
+        matches!(
+            key % SLOTS,
+            SLOT_FILTER | SLOT_ABS_FILTER | SLOT_FIXED_FILTER
+        )
+    };
+    let mut layers: HashMap<u64, &ClipNode> = HashMap::new();
+    let mut unseen: HashSet<u64> = HashSet::new();
+    for node in b.clips.iter().filter(|c| is_layer(c.key)) {
+        let frag = node.key / SLOTS;
+        // (In the new numbering a region starts where the ones before it
+        // moved it to.)
+        let mut moved = 0;
+        let replaced = regions.iter().any(|r| {
+            let start = i64::from(r.old) + moved;
+            moved += r.delta;
+            (start..i64::from(r.old_end) + moved).contains(&(frag as i64))
+        });
+        if !replaced {
+            layers.insert(node.key, node);
+            unseen.insert(frag);
+        }
+    }
+    for &(at, key) in table.pushes.iter().filter(|(_, key)| is_layer(*key)) {
+        let Some(frag) = map_frag(regions, (key / SLOTS) as u32) else {
+            continue;
+        };
+        if init.binary_search(&frag).is_err() {
+            continue;
+        }
+        let new = layers.get(&(u64::from(frag) * SLOTS + key % SLOTS));
+        if new.is_none_or(|node| list.items.get(at as usize) != Some(&push_item(node))) {
+            return false;
+        }
+        unseen.remove(&u64::from(frag));
+    }
+    unseen.is_empty()
+}
+
+/// Old fragment index → new, `None` inside a replaced subtree.
+fn map_frag(regions: &[Region], f: u32) -> Option<u32> {
+    let mut d = 0i64;
+    for r in regions {
+        if f < r.old {
+            break;
+        }
+        if f < r.old_end {
+            return None;
+        }
+        d += r.delta;
+    }
+    Some((i64::from(f) + d) as u32)
+}
+
+/// At most this many repainted fragments are looked up before a build is
+/// the simpler way.
+const MAX_REPAINTED: usize = 256;
 
 /// Fragments from the root down to `t` (each the child whose subtree holds
 /// `t`); `None` if `t` is not in the root's subtree.
@@ -457,6 +639,16 @@ fn path_to(tree: &LayoutTree, root: u32, t: u32) -> Option<Vec<u32>> {
 }
 
 impl Builder<'_> {
+    /// [`path_to`] `t` as painting nests: from the innermost top-layer
+    /// element holding it, if any (it does not depend on its ancestors).
+    fn painted_path(&self, root: u32, t: u32) -> Option<Vec<u32>> {
+        let mut path = path_to(self.tree, root, t)?;
+        if let Some(k) = path.iter().rposition(|&p| self.top[p as usize]) {
+            path.drain(..k);
+        }
+        Some(path)
+    }
+
     /// The entries `a`'s subtree contributes to the enclosing stacking
     /// context's z-auto/zero list (as `collect_layers` finds them), or
     /// `None` if it holds a stacking context with a non-zero z-index
@@ -501,9 +693,9 @@ struct Seam {
 
 /// The splice in progress: old items are consumed in order, either copied
 /// (with their clip pushes keyed in the new tree's numbering) or replaced.
-struct Splice<'t> {
+struct Splice<'t, 'l> {
     b: Builder<'t>,
-    src: Peekable<IntoIter<DisplayItem>>,
+    src: Peekable<Iter<'l, DisplayItem>>,
     pos: u32,
     old_pushes: Peekable<IntoIter<(u32, u64)>>,
     /// Builder node per clip key.
@@ -513,22 +705,7 @@ struct Splice<'t> {
     regions: Vec<Region>,
 }
 
-impl Splice<'_> {
-    /// Old fragment index → new, `None` inside a replaced subtree.
-    fn map_frag(&self, f: u32) -> Option<u32> {
-        let mut d = 0i64;
-        for r in &self.regions {
-            if f < r.old {
-                break;
-            }
-            if f < r.old_end {
-                return None;
-            }
-            d += r.delta;
-        }
-        Some((i64::from(f) + d) as u32)
-    }
-
+impl<'l> Splice<'_, 'l> {
     /// An old subtree end (one past a fragment) → new.
     fn map_bound(&self, e: u32) -> u32 {
         let mut d = 0i64;
@@ -543,7 +720,7 @@ impl Splice<'_> {
 
     fn map_key(&self, key: u64) -> u64 {
         let frag = u32::try_from(key / SLOTS).ok();
-        match frag.and_then(|f| self.map_frag(f)) {
+        match frag.and_then(|f| map_frag(&self.regions, f)) {
             Some(f) => u64::from(f) * SLOTS + key % SLOTS,
             None => UNMAPPED | key,
         }
@@ -570,7 +747,7 @@ impl Splice<'_> {
     }
 
     /// The next old item and, for a push, its clip key (new numbering).
-    fn next_old(&mut self) -> Option<(DisplayItem, u64)> {
+    fn next_old(&mut self) -> Option<(&'l DisplayItem, u64)> {
         let item = self.src.next()?;
         let mut key = 0;
         if matches!(
@@ -616,7 +793,7 @@ impl Splice<'_> {
             }
             _ => {}
         }
-        self.b.list.items.push(item);
+        self.b.list.items.push(item.clone());
     }
 
     fn skip_old(&mut self) {
@@ -629,7 +806,7 @@ impl Splice<'_> {
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
             | DisplayItem::PushClipPolygon { .. } => {
-                self.old_stack.push((key, item));
+                self.old_stack.push((key, item.clone()));
             }
             DisplayItem::PopClip => {
                 self.old_stack.pop();
@@ -677,15 +854,22 @@ impl Splice<'_> {
             }
             Op::Deco(c) => b.paint_control_deco(*c),
             Op::Content(c) => b.paint_control_content(*c),
+            Op::Own(i) => match b.frag(*i).kind {
+                FragmentKind::Text(_) => b.paint_text(*i),
+                _ => b.paint_box_decorations(*i),
+            },
         }
     }
 }
 
-/// Splice the new calls' items into `list` and describe the result.
-fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &mut DisplayList) -> Table {
-    let Plan { regions, ranges } = plan;
-    let old_items = std::mem::take(&mut list.items);
-    let total = old_items.len();
+/// `list` with the new calls' items spliced in, and how it was painted.
+fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (DisplayList, Table) {
+    let Plan {
+        regions,
+        ranges,
+        own,
+    } = plan;
+    let total = list.items.len();
     let nodes = b
         .clips
         .iter()
@@ -699,7 +883,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &mut DisplayList) -> Ta
     } = table;
     let mut s = Splice {
         b,
-        src: old_items.into_iter().peekable(),
+        src: list.items.iter().peekable(),
         pos: 0,
         old_pushes: pushes.into_iter().peekable(),
         nodes,
@@ -789,9 +973,12 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &mut DisplayList) -> Ta
     }
     let mut all: Vec<Keyed> = Vec::new();
     for u in old_units {
-        let Some(frag) = s.map_frag(u.frag) else {
+        let Some(frag) = map_frag(&s.regions, u.frag) else {
             continue;
         };
+        if u.kind == UnitKind::Own && own.contains(&u.frag) {
+            continue;
+        }
         let start = map_pos(u.start, &|sm| u.seq < sm.seq_lo);
         let end = map_pos(u.end, &|sm| u.done < sm.done_lo);
         all.push(Keyed {
@@ -830,7 +1017,10 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &mut DisplayList) -> Ta
         .collect();
     let frags = s.b.tree.fragments.len();
     let pushes = std::mem::take(&mut s.b.pushes);
-    list.items = std::mem::take(&mut s.b.list.items);
-    list.size = s.b.tree.document_size;
-    Table::new(list, frags, units, pushes)
+    let list = std::mem::replace(
+        &mut s.b.list,
+        DisplayList::new(Size::new(0.0, 0.0), Color::TRANSPARENT),
+    );
+    let table = Table::new(&list, frags, units, pushes);
+    (list, table)
 }

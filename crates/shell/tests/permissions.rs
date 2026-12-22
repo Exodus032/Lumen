@@ -105,6 +105,7 @@ impl Page {
             url: Url::parse(&format!("{ORIGIN}/")).unwrap(),
             kind: LoadKind::Normal,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         })
         .unwrap();
         Page { tx, rx }

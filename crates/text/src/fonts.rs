@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight};
 use harfrust::{Buffer, Direction as HbDirection, Script, ShapeOptions, ShapePlan, ShaperFont};
-use lumen_common::style::{Direction, FontFace, FontFamily, FontStyle};
+use lumen_common::style::{Direction, FontFace, FontFamily, FontStyle, font_rank};
 use lumen_common::text::{
     ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, GlyphImage, GlyphKey,
     GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
@@ -265,7 +265,7 @@ impl FontState {
             return Vec::new();
         };
         let name = name.to_lowercase();
-        let score = |f: &WebFace| (style_rank(style, f.style), weight_rank(weight, f.weight));
+        let score = |f: &WebFace| font_rank(style, weight, f.style, f.weight);
         let Some(best) = faces.iter().filter(|f| *f.family == *name).map(score).min() else {
             return Vec::new();
         };
@@ -302,10 +302,13 @@ impl FontState {
 
     // ---- matching -------------------------------------------------------
 
-    /// Best face of family `name` (case-insensitive) for weight/style.
+    /// Best face of family `name` (case-insensitive) for weight/style. The
+    /// weight is matched as DirectWrite does for Chrome, not as CSS says:
+    /// the nearest one, of two equally near the heavier (below 400 the
+    /// lighter), so `font-weight: 500` is Segoe UI Semibold.
     fn query_family(&self, name: &str, weight: u16, style: FontStyle) -> Option<fontdb::ID> {
         let canonical = self.family_names.get(&name.to_lowercase())?;
-        self.db.query(&Query {
+        let found = self.db.query(&Query {
             families: &[Family::Name(canonical)],
             weight: Weight(weight),
             stretch: Stretch::Normal,
@@ -314,7 +317,19 @@ impl FontState {
                 FontStyle::Italic => Style::Italic,
                 FontStyle::Oblique => Style::Oblique,
             },
-        })
+        })?;
+        let best = self.db.face(found)?;
+        self.db
+            .faces()
+            .filter(|f| {
+                (f.style, f.stretch) == (best.style, best.stretch)
+                    && f.families.iter().any(|(family, _)| family == canonical)
+            })
+            .min_by_key(|f| {
+                let w = f.weight.0;
+                (w.abs_diff(weight), (w < weight) == (weight >= 400))
+            })
+            .map(|f| f.id)
     }
 
     /// The memory map of system font file `path` (mapped once per file).
@@ -994,39 +1009,6 @@ impl PathSink for OutlinePen {
     }
 }
 
-/// CSS font-style matching order (lower = better) of a face with style
-/// `face` for a request of `wanted`: italic → italic, oblique, normal;
-/// oblique → oblique, italic, normal; normal → normal, oblique, italic.
-fn style_rank(wanted: FontStyle, face: FontStyle) -> u8 {
-    use FontStyle::{Italic, Normal, Oblique};
-    match (wanted, face) {
-        (a, b) if a == b => 0,
-        (Italic, Oblique) | (Oblique, Italic) | (Normal, Oblique) => 1,
-        _ => 2,
-    }
-}
-
-/// CSS font-weight matching order (CSS Fonts 4 §5.2 step 4; lower =
-/// better) of a face with weight range `range` for a request of `wanted`.
-fn weight_rank(wanted: u16, (lo, hi): (u16, u16)) -> (u8, u16) {
-    if (lo..=hi).contains(&wanted) {
-        return (0, 0);
-    }
-    // The face's closest weight to the request.
-    let near = wanted.clamp(lo, hi);
-    let (below, above) = (near < wanted, near > wanted);
-    let dist = near.abs_diff(wanted);
-    match wanted {
-        // 400–500: heavier up to 500, then lighter, then heavier than 500.
-        400..=500 if above && near <= 500 => (1, dist),
-        400..=500 if below => (2, dist),
-        400..=500 => (3, dist),
-        // Light requests look lighter first, bold ones heavier first.
-        _ if wanted < 400 && below || wanted > 500 && above => (1, dist),
-        _ => (2, dist),
-    }
-}
-
 fn sanitize_size(size: f32) -> f32 {
     if size.is_finite() && size > 0.0 {
         size
@@ -1081,6 +1063,7 @@ fn shape_without_fonts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumen_common::style::{style_rank, weight_rank};
 
     #[test]
     fn css_weight_and_style_matching_order() {

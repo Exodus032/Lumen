@@ -8,7 +8,7 @@ use lumen_common::fakes::{DocBuilder, FixedWidthText};
 use lumen_common::geom::Size;
 use lumen_common::style::{
     BorderStyle, Color, ColorScheme, ComputedStyle, ContainerSize, Content, ContentItem,
-    FontWeight, GridLine, LengthPercentageAuto, MediaContext, PseudoElement, ScopedSheets,
+    FontWeight, GridLine, LengthPercentage, LengthPercentageAuto, MediaContext, PseudoElement, ScopedSheets,
     StyleEngine, StyleInput, StyleMap, Stylesheet,
 };
 use lumen_css::CssEngine;
@@ -259,7 +259,7 @@ fn font_scope_is_inherited_from_the_document() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn gradients_compute_and_unsupported_images_keep_the_fallback() {
+fn gradients_compute_in_every_kind() {
     use lumen_common::style::{GradientKind, LinearDirection, RadialShape};
     let doc = page(|b| {
         b.open(
@@ -321,8 +321,15 @@ fn gradients_compute_and_unsupported_images_keep_the_fallback() {
     assert_eq!(g.gradient.stops.len(), 2);
 
     let b = s.get("b");
-    assert_eq!(b.background_color, Color::rgb(0xee, 0xff, 0xff));
-    assert!(b.background_gradients.is_empty());
+    assert_eq!(b.background_color, Color::TRANSPARENT);
+    assert_eq!(
+        b.background_gradients[0].gradient.kind,
+        GradientKind::Conic {
+            from: 0.0,
+            position_x: LengthPercentage::Percent(0.5),
+            position_y: LengthPercentage::Percent(0.5),
+        }
+    );
 
     let c = s.get("c");
     assert!(c.background_image.is_some());
@@ -437,7 +444,7 @@ fn object_fit_text_overflow_and_svg_paint() {
     assert_eq!(s.get("v").object_fit, ObjectFit::Contain);
     let i = s.get("i");
     assert_eq!(i.object_fit, ObjectFit::Cover);
-    assert_eq!(i.object_position.1, LengthPercentage::ZERO);
+    assert_eq!(i.object_position.1, LengthPercentage::Percent(0.0));
     assert_eq!(s.get("d").text_overflow, TextOverflow::Ellipsis);
     let icon = s.get("icon");
     assert_eq!(icon.fill, SvgPaint::CurrentColor);
@@ -1180,8 +1187,12 @@ fn outline_longhands_and_shorthand() {
         (p.outline_width, p.outline_style, p.outline_color),
         (3.0, BorderStyle::Solid, Color::rgb(0, 0, 255))
     );
-    // No style: no outline width.
-    assert_eq!(s.get("q").outline_width, 0.0);
+    // No style: nothing drawn, the width stays (Chrome).
+    let q = s.get("q");
+    assert_eq!(
+        (q.outline_width, q.outline_style),
+        (5.0, BorderStyle::None)
+    );
 }
 
 #[test]
@@ -1219,8 +1230,12 @@ fn filter_functions_parse_and_resolve() {
             color: Color::rgb(0, 255, 0)
         }]
     );
-    // `url()` filters are unsupported: the declaration is dropped.
-    assert_eq!(&*s.get("c").filter, &[FilterOp::Grayscale(1.0)]);
+    // SVG filters are valid but not drawn; the other functions apply.
+    assert_eq!(&*s.get("c").filter, &[FilterOp::Blur(2.0)]);
+    assert_eq!(
+        s.get("c").property_text("filter").map(|t| &**t),
+        Some("url(\"#svg\") blur(2px)")
+    );
 }
 
 /// Several `url()` layers: the first is `background_image` (with its own

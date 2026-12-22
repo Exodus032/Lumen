@@ -4,11 +4,11 @@ use std::mem::ManuallyDrop;
 
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
-    CMSH264DecoderMFT, IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    CMSH264DecoderMFT, CODECAPI_AVDecNumWorkerThreads, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
     MFVideoInterlace_Progressive,
@@ -19,6 +19,11 @@ use windows::core::GUID;
 use super::com::ComGuard;
 use super::nv12::{Geometry, select_output};
 use crate::convert::{Crop, Nv12Frame};
+
+/// Threads of one decoder, enough for 1080p at 60 frames per second. By
+/// default it starts one per core and waits for all of them, which takes
+/// about twice as long on a busy machine.
+const WORKERS: u32 = 4;
 
 /// One H.264 decoder. Create it on the thread that will use it (COM MTA).
 pub struct H264Decoder {
@@ -43,6 +48,12 @@ impl H264Decoder {
         let transform: IMFTransform =
             unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| Error::Decode(format!("H.264 decoder MFT: {e}")))?;
+
+        // SAFETY: attribute write on a valid transform.
+        if let Ok(attributes) = unsafe { transform.GetAttributes() } {
+            // An optimization: older decoders may refuse it.
+            let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, WORKERS) };
+        }
 
         let input = unsafe { MFCreateMediaType() }
             .map_err(|e| Error::Decode(format!("MFCreateMediaType: {e}")))?;
@@ -158,6 +169,16 @@ impl H264Decoder {
     /// Pull one decoded frame, if available.
     pub fn pull(&mut self) -> Result<Option<Nv12Frame>, Error> {
         self.retry_pending();
+        for _ in 0..4 {
+            if let Some(result) = self.process_output()? {
+                return Ok(result);
+            }
+        }
+        Err(Error::Decode("H.264 decoder output type".to_owned()))
+    }
+
+    /// `None`: the decoder changed its output format; ask again.
+    fn process_output(&mut self) -> Result<Option<Option<Nv12Frame>>, Error> {
         let provides = self.info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
         let ours = if provides {
             None
@@ -191,7 +212,9 @@ impl H264Decoder {
         let _events = unsafe { ManuallyDrop::take(&mut outputs[0].pEvents) };
         match result {
             Ok(()) => {}
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                return Ok(Some(None));
+            }
             Err(e)
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
@@ -204,7 +227,7 @@ impl H264Decoder {
             Err(e) => return Err(Error::Decode(format!("H.264 ProcessOutput: {e}"))),
         }
         let Some(sample) = produced else {
-            return Ok(None);
+            return Ok(Some(None));
         };
         // SAFETY: valid sample on this thread.
         let pts = unsafe { sample.GetSampleTime() }
@@ -213,7 +236,7 @@ impl H264Decoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        self.read_frame(&sample, pts, dur).map(Some)
+        self.read_frame(&sample, pts, dur).map(|frame| Some(Some(frame)))
     }
 
     fn read_frame(&self, sample: &IMFSample, pts: f64, dur: f64) -> Result<Nv12Frame, Error> {

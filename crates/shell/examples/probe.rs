@@ -208,11 +208,17 @@ impl DisplayListBuilder for TDisplay {
         self.1.add("display", t);
         r
     }
-    fn patch(&self, tr: &LayoutTree, list: &mut DisplayList, roots: &[NodeId]) -> bool {
+    fn patch(
+        &self,
+        tr: &LayoutTree,
+        list: &DisplayList,
+        roots: &[NodeId],
+        repainted: &[lumen_common::display::Repaint],
+    ) -> Option<DisplayList> {
         let t = Instant::now();
-        let r = self.0.patch(tr, list, roots);
+        let r = self.0.patch(tr, list, roots, repainted);
         self.1.add(
-            if r {
+            if r.is_some() {
                 "display_patch"
             } else {
                 "display_patch_miss"
@@ -242,10 +248,10 @@ impl Fetcher for TFetch {
         }
         res
     }
-    fn document_cookies(&self, u: &Url) -> String {
+    fn document_cookies(&self, u: &lumen_common::net::Client) -> String {
         self.0.document_cookies(u)
     }
-    fn set_document_cookie(&self, u: &Url, c: &str) {
+    fn set_document_cookie(&self, u: &lumen_common::net::Client, c: &str) {
         self.0.set_document_cookie(u, c)
     }
     fn websocket(&self, r: WebSocketRequest) -> Result<WebSocketConn> {
@@ -357,6 +363,7 @@ fn main() {
             url: Url::parse(u).unwrap(),
             kind: LoadKind::Normal,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         })
         .unwrap();
         tx
@@ -405,6 +412,7 @@ fn main() {
         url: Url::parse(&url).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let t = Instant::now();

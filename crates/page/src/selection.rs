@@ -41,6 +41,8 @@ pub(crate) enum SelectionDrag {
     Char(Boundary),
     Word(PageSelection),
     Block(PageSelection),
+    /// In the PDF viewer, which keeps its own selection.
+    Pdf,
 }
 
 /// The selection's anchor (where it started) and focus (where it ends).
@@ -198,7 +200,7 @@ fn for_each_in_range(
 }
 
 /// Word characters for double-click selection (letters, digits, `_`).
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
@@ -960,6 +962,9 @@ impl DocState {
     /// unselectable text), white space collapsed unless preserved, line
     /// breaks between blocks (two around paragraphs) and at `<br>`.
     pub(crate) fn selection_text(&self) -> String {
+        if let Some(pdf) = self.pdf.as_deref() {
+            return pdf.selection_text();
+        }
         let Some(sel) = self.selection.filter(|s| !s.is_collapsed()) else {
             return String::new();
         };
@@ -1094,6 +1099,9 @@ impl Engine {
         modifiers: Modifiers,
         draggable: bool,
     ) {
+        if self.pdf_mouse_down(element, pos, modifiers) {
+            return;
+        }
         let Some(state) = self.state() else { return };
         let count = self.pointer.count;
         let (caret, in_control, selectable, current) = {
@@ -1175,6 +1183,7 @@ impl Engine {
     /// (the context menu then is not about the selection), inside it keeps
     /// the selection.
     pub(crate) fn selection_right_press(&mut self, pos: Point) {
+        self.pdf_right_press(pos);
         let Some(state) = self.state() else { return };
         let next = {
             let st = state.borrow();
@@ -1214,6 +1223,10 @@ impl Engine {
     /// Pointer moved with the primary button held: extend a drag selection.
     pub(crate) fn selection_mouse_move(&mut self, pos: Point) {
         let Some(state) = self.state() else { return };
+        if state.borrow().selection_drag == Some(SelectionDrag::Pdf) {
+            self.pdf_drag(pos);
+            return;
+        }
         let next = {
             let st = state.borrow();
             let Some(drag) = st.selection_drag else {
@@ -1223,6 +1236,7 @@ impl Engine {
                 return;
             };
             match drag {
+                SelectionDrag::Pdf => None,
                 SelectionDrag::Char(anchor) => Some(PageSelection { anchor, focus: at }),
                 SelectionDrag::Word(first) | SelectionDrag::Block(first) => {
                     let unit = match drag {
@@ -1366,6 +1380,10 @@ impl Engine {
 
     /// Ctrl+A outside editable content: select the whole page.
     pub(crate) fn select_all_page(&mut self) {
+        if self.is_pdf() {
+            self.pdf_select_all();
+            return;
+        }
         let all = self.state().and_then(|s| s.borrow().select_all_selection());
         if all.is_some() {
             self.apply_user_selection(all);
@@ -1375,6 +1393,9 @@ impl Engine {
     /// Ctrl+C with a page selection: `copy` event (at the selection's start
     /// element) → clipboard. `false` when nothing is selected.
     pub(crate) fn copy_page_selection(&mut self) -> bool {
+        if self.pdf_copy() {
+            return true;
+        }
         let Some(state) = self.state() else {
             return false;
         };

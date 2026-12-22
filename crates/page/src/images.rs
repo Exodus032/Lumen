@@ -44,24 +44,58 @@ pub(crate) fn is_image_element(el: &ElementData) -> bool {
     el.is("img") || el.is("video")
 }
 
-/// The URL image element `id` should display: [`choose_source`] for
+/// A `crossorigin` attribute's state (a CORS settings attribute).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CrossOrigin {
+    /// No attribute: a no-CORS request; script may not read a cross-origin
+    /// image back.
+    None,
+    Anonymous,
+    UseCredentials,
+}
+
+/// What an image is fetched from and how. Images are shared between
+/// elements only when both agree: a response fetched without CORS must not
+/// stand in for a readable one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImageSource {
+    pub url: Url,
+    pub cross_origin: CrossOrigin,
+}
+
+impl ImageSource {
+    /// A CSS image or poster.
+    pub fn no_cors(url: Url) -> ImageSource {
+        ImageSource {
+            url,
+            cross_origin: CrossOrigin::None,
+        }
+    }
+}
+
+/// The source image element `id` should display: [`choose_source`] for
 /// `<img>`, the resolved `poster` for `<video>`.
 pub(crate) fn element_source(
     doc: &Document,
     id: NodeId,
     media: &MediaContext,
     style: &dyn StyleEngine,
-) -> Option<Url> {
+) -> Option<ImageSource> {
     let el = doc.element(id)?;
     if el.is("video") {
         let poster = el.attr("poster").filter(|p| !p.trim().is_empty())?;
-        return doc.resolve_url(poster);
+        return doc.resolve_url(poster).map(ImageSource::no_cors);
     }
-    choose_source(doc, id, media, style)
+    let cross_origin = match el.attr("crossorigin") {
+        None => CrossOrigin::None,
+        Some(v) if v.eq_ignore_ascii_case("use-credentials") => CrossOrigin::UseCredentials,
+        Some(_) => CrossOrigin::Anonymous,
+    };
+    choose_source(doc, id, media, style).map(|url| ImageSource { url, cross_origin })
 }
 
 /// The URL `img` should display, or `None` when it has no usable source.
-pub(crate) fn choose_source(
+fn choose_source(
     doc: &Document,
     img: NodeId,
     media: &MediaContext,

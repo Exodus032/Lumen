@@ -7,14 +7,18 @@
 //! engine positions the pages ([`layout`]), runs the toolbar and the
 //! viewer's keys natively (no script context exists), keeps the page
 //! number in step with scrolling and asks for the renders the viewport
-//! needs.
+//! needs. Windows.Data.Pdf only renders: the text for find in page,
+//! selection, copying and links is read from the file ([`text`]) by a
+//! worker thread ([`worker`]) and used by [`interact`].
 //!
-//! Gaps against Chrome: Windows.Data.Pdf has no text layer (no selection,
-//! find in page reports 0 matches), no thumbnails sidebar, outline or
-//! annotations.
+//! Gaps against Chrome: no thumbnails sidebar, outline, forms or
+//! annotations other than links.
 
+mod interact;
 mod layout;
 mod render;
+mod text;
+mod worker;
 
 use std::sync::Arc;
 
@@ -24,7 +28,9 @@ use lumen_common::dom::{Attribute, Document, ElementData, Namespace, NodeData, N
 use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::layout::ImageMap;
 use lumen_common::media::PdfDocument;
-use lumen_common::msg::{DownloadRequest, EngineEvent, Key, KeyEvent, NamedKey, PrintJob};
+use lumen_common::msg::{
+    DownloadRequest, EngineEvent, Key, KeyEvent, Modifiers, MouseButton, NamedKey, PrintJob,
+};
 use lumen_common::style::{Color, ObjectFit};
 
 use crate::engine::Engine;
@@ -36,6 +42,7 @@ use layout::{
     zoom_label,
 };
 use render::{Key as RenderKey, PAGE_PIXEL_LIMIT, PageImage, Renderer};
+use worker::TextWorker;
 
 /// The viewer's style sheet (Chrome's PDF viewer colours and metrics:
 /// 56 px toolbar `#3c3c3c`, background `#282828`; quiet square controls).
@@ -84,6 +91,10 @@ pub(crate) struct Opened {
 /// The viewer state of a document showing a PDF (`DocState::pdf`).
 pub(crate) struct PdfView {
     renderer: Arc<Renderer>,
+    text: TextWorker,
+    interaction: interact::Interaction,
+    /// The pages on screen.
+    shown: Vec<usize>,
     bytes: Arc<Vec<u8>>,
     url: Url,
     filename: String,
@@ -180,6 +191,7 @@ pub(crate) fn viewer(
     } = opened;
     let title = info_title(&bytes).unwrap_or_else(|| filename.clone());
     let sizes: Vec<Size> = (0..pdf.page_count()).map(|i| pdf.page_size(i)).collect();
+    let text = TextWorker::new(bytes.clone(), sizes.len(), waker.clone());
     let renderer = Renderer::new(pdf, waker);
 
     let mut doc = Document::new(url.clone());
@@ -270,7 +282,7 @@ pub(crate) fn viewer(
                 &mut doc,
                 container,
                 "img",
-                &[("class", "page"), ("alt", "")],
+                &[("class", "page"), ("alt", ""), ("draggable", "false")],
             );
             images.insert(img, PageImage::image(&renderer, i, 0, false));
             img
@@ -279,6 +291,9 @@ pub(crate) fn viewer(
 
     let mut view = Box::new(PdfView {
         renderer,
+        text,
+        interaction: Default::default(),
+        shown: Vec::new(),
         bytes,
         url: url.clone(),
         filename,
@@ -464,9 +479,9 @@ impl PdfView {
         }
     }
 
-    /// Bytes held for the viewer (the PDF and the page renders).
+    /// Bytes held for the viewer (the PDF, the page renders and text).
     pub(crate) fn memory(&self) -> usize {
-        self.bytes.len() + self.renderer.cached_bytes()
+        self.bytes.len() + self.renderer.cached_bytes() + self.text.cached_bytes()
     }
 }
 
@@ -516,20 +531,35 @@ impl DocState {
 }
 
 impl Engine {
-    fn is_pdf(&self) -> bool {
+    pub(crate) fn is_pdf(&self) -> bool {
         self.state().is_some_and(|s| s.borrow().pdf.is_some())
     }
 
     /// After the viewer document was installed: tell the shell (Ctrl+wheel
-    /// zooms the PDF), go to a `#page=N` / `#zoom=N` fragment, ask for the
-    /// first renders.
-    pub(crate) fn pdf_installed(&mut self, url: &Url) {
+    /// zooms the PDF), go to the URL's fragment (unless the load restores a
+    /// scroll offset), ask for the first renders.
+    pub(crate) fn pdf_installed(&mut self) {
         if !self.is_pdf() {
             return;
         }
         if self.frame_parent.is_none() {
             self.emit(EngineEvent::PdfViewer);
         }
+        if self.load_fragment {
+            self.pdf_open_fragment();
+        } else {
+            self.pdf_scrolled();
+        }
+    }
+
+    /// In a viewer document: go to the URL's `#page=N` / `#zoom=N`.
+    pub(crate) fn pdf_open_fragment(&mut self) {
+        if !self.is_pdf() {
+            return;
+        }
+        let Some(url) = self.state().map(|s| s.borrow().doc.url.clone()) else {
+            return;
+        };
         let mut page = None;
         let mut zoom = None;
         for part in url.fragment().unwrap_or("").split('&') {
@@ -643,6 +673,12 @@ impl Engine {
             if visible {
                 let (shown, nearby) = view.wanted(scroll, viewport, scale);
                 view.renderer.want(&shown, &nearby);
+                view.want_text(&shown);
+                if !shown.iter().map(|k| k.0).eq(view.shown.iter().copied()) {
+                    view.shown = shown.iter().map(|k| k.0).collect();
+                    // Highlights are drawn on the pages on screen.
+                    st.highlights_changed();
+                }
             }
         });
     }
@@ -669,12 +705,15 @@ impl Engine {
             && let Some(view) = state.borrow().pdf.as_deref()
         {
             view.renderer.trim();
+            view.text.trim();
         }
     }
 
     /// Finished renders: those pages get a fresh image (the rasterizer
-    /// draws them again with the new render).
+    /// draws them again with the new render); and what the text worker
+    /// finished.
     pub(crate) fn pdf_poll(&mut self) {
+        self.pdf_text_poll();
         let Some(state) = self.state() else { return };
         state.borrow_mut().with_pdf(|view, st| {
             let done = view.renderer.take_completed();
@@ -693,8 +732,24 @@ impl Engine {
         });
     }
 
-    /// A left click on the viewer's toolbar: run its button's action.
-    pub(crate) fn pdf_click(&mut self, target: NodeId) -> bool {
+    /// A left or middle click in the viewer: follow a page's link, or run
+    /// a toolbar button's action (left).
+    pub(crate) fn pdf_click(
+        &mut self,
+        target: NodeId,
+        button: MouseButton,
+        modifiers: Modifiers,
+        pos: Point,
+    ) -> bool {
+        let on_page = self
+            .state()
+            .is_some_and(|s| s.borrow().pdf.as_deref().is_some_and(|v| v.pages.contains(&target)));
+        if on_page {
+            return self.pdf_click_link(button, modifiers, pos);
+        }
+        if button != MouseButton::Left {
+            return false;
+        }
         let action = self.state().and_then(|s| {
             let st = s.borrow();
             st.pdf.as_ref()?;
@@ -746,6 +801,8 @@ impl Engine {
                         filename: v.filename.clone(),
                         mime: Some("application/pdf".to_owned()),
                         body: Some(v.bytes.clone()),
+                        client: None,
+                        gesture: true,
                     })
                 });
                 if let Some(request) = request {

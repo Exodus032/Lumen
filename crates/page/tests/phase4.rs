@@ -160,7 +160,9 @@ fn document_requests_carry_top_level() {
     let seen = fetcher.seen.lock().unwrap();
     assert!(seen.len() >= 4, "{seen:?}");
     for (url, top) in seen.iter() {
-        assert_eq!(top.as_deref(), Some(HOME), "{url}");
+        // The document's own request is a top-level navigation.
+        let want = (url != HOME).then_some(HOME);
+        assert_eq!(top.as_deref(), want, "{url}");
     }
 }
 

@@ -408,3 +408,21 @@ fn incognito_denies_notifications_and_inherits_blocks() {
         "the normal profile is untouched"
     );
 }
+
+/// Device names never reach the realm before the grant, not even its own
+/// platform code (whose builtins the page may have replaced).
+#[test]
+fn device_labels_stay_out_of_the_realm_without_permission() {
+    let store = PermissionStore::in_memory();
+    let mut f = prompting(&make_engine(&store, None));
+    f.run(
+        "var seen = [], out = [];\n\
+         for (const k of ['filter', 'map', 'push']) {\n\
+           const f = Array.prototype[k];\n\
+           Array.prototype[k] = function (...a) { seen[seen.length] = JSON.stringify([this, a]); return f.apply(this, a); };\n\
+         }\n\
+         navigator.mediaDevices.enumerateDevices().then(l => { out[0] = l.length + ':' + l[0].label; });",
+    );
+    wait_for(&mut f, "out[0]", "1:");
+    assert_eq!(f.eval("seen.some(s => s.includes('Front Camera'))"), "false");
+}

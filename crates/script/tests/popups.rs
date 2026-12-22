@@ -16,7 +16,8 @@ fn by_id(f: &Fixture, id: &str) -> NodeId {
 /// Run queued tasks (setTimeout 0).
 fn settle(f: &mut Fixture) {
     for _ in 0..4 {
-        f.ctx.run_pending(std::time::Instant::now() + std::time::Duration::from_millis(5));
+        f.ctx
+            .run_pending(std::time::Instant::now() + std::time::Duration::from_millis(5));
     }
 }
 
@@ -37,11 +38,21 @@ fn show_modal_focuses_inside_and_close_restores_focus() {
     f.run("dlg.showModal(); seen.push('active=' + document.activeElement.id);");
     let dlg = by_id(&f, "dlg");
     assert!(
-        f.host.borrow().doc.element_state(dlg).contains(ElementState::MODAL),
+        f.host
+            .borrow()
+            .doc
+            .element_state(dlg)
+            .contains(ElementState::MODAL),
         "the page sees the dialog as modal (top layer + backdrop)"
     );
     f.run("dlg.close('done'); seen.push('after=' + document.activeElement.id + ' rv=' + dlg.returnValue + ' open=' + dlg.open);");
-    assert!(!f.host.borrow().doc.element_state(dlg).contains(ElementState::MODAL));
+    assert!(
+        !f.host
+            .borrow()
+            .doc
+            .element_state(dlg)
+            .contains(ElementState::MODAL)
+    );
     settle(&mut f);
     assert_eq!(
         f.eval("seen.join()"),
@@ -69,11 +80,18 @@ fn escape_cancels_a_modal_dialog_unless_prevented() {
     };
     f.run("dlg.addEventListener('cancel', e => { if (!window.allow) e.preventDefault(); }, { once: true });");
     f.ctx.dispatch_event(EventTarget::Node(ok), &esc);
-    assert_eq!(f.eval("dlg.open"), "true", "a canceled `cancel` keeps it open");
+    assert_eq!(
+        f.eval("dlg.open"),
+        "true",
+        "a canceled `cancel` keeps it open"
+    );
     f.ctx.dispatch_event(EventTarget::Node(ok), &esc);
     assert_eq!(f.eval("dlg.open"), "false");
     settle(&mut f);
-    assert_eq!(f.eval("seen.filter(s => s !== 'toggle:open').join()"), "cancel,cancel,close,toggle:closed");
+    assert_eq!(
+        f.eval("seen.filter(s => s !== 'toggle:open').join()"),
+        "cancel,cancel,close,toggle:closed"
+    );
 }
 
 #[test]
@@ -81,17 +99,23 @@ fn method_dialog_submission_closes_with_the_submitter_value() {
     let mut f = fixture();
     f.run(DIALOG);
     f.run("dlg.showModal();");
-    let form = f.host.borrow().doc.descendants(by_id(&f, "dlg")).find(|&n| {
-        f.host.borrow().doc.element(n).is_some_and(|e| e.is("form"))
-    });
+    let form = f
+        .host
+        .borrow()
+        .doc
+        .descendants(by_id(&f, "dlg"))
+        .find(|&n| f.host.borrow().doc.element(n).is_some_and(|e| e.is("form")));
     let ok = by_id(&f, "ok");
     let submit = DomEvent {
         event_type: "submit",
         bubbles: true,
         cancelable: true,
-        detail: EventDetail::Submit { submitter: Some(ok) },
+        detail: EventDetail::Submit {
+            submitter: Some(ok),
+        },
     };
-    f.ctx.dispatch_event(EventTarget::Node(form.unwrap()), &submit);
+    f.ctx
+        .dispatch_event(EventTarget::Node(form.unwrap()), &submit);
     assert_eq!(f.eval("dlg.open + ' ' + dlg.returnValue"), "false yes");
 }
 
@@ -117,9 +141,16 @@ fn details_toggle_is_a_toggle_event_with_states() {
     let d = by_id(&f, "d");
     f.host.borrow_mut().doc.set_attribute(d, "open", "");
     // The page queues `toggle` for the attribute change.
-    f.ctx
-        .dispatch_event(EventTarget::Node(d), &DomEvent::simple("toggle", false, false));
-    assert_eq!(f.eval("seen.join()"), "ToggleEvent:closed>open", "{:?}", f.errors());
+    f.ctx.dispatch_event(
+        EventTarget::Node(d),
+        &DomEvent::simple("toggle", false, false),
+    );
+    assert_eq!(
+        f.eval("seen.join()"),
+        "ToggleEvent:closed>open",
+        "{:?}",
+        f.errors()
+    );
 }
 
 #[test]
@@ -157,14 +188,19 @@ fn window_open_returns_a_window_routed_through_the_shell() {
         EventTarget::Node(body),
         &DomEvent::simple("click", true, true),
     );
-    assert_eq!(f.eval("w !== null && w.closed === false"), "true", "{:?}", f.errors());
+    assert_eq!(
+        f.eval("w !== null && w.closed === false"),
+        "true",
+        "{:?}",
+        f.errors()
+    );
     let handle = f
         .host
         .borrow()
         .events
         .iter()
         .find_map(|e| match e {
-            EngineEvent::OpenPopup { url, handle } => {
+            EngineEvent::OpenPopup { url, handle, .. } => {
                 assert_eq!(url.as_str(), "https://auth.example/login");
                 Some(*handle)
             }
@@ -179,7 +215,7 @@ fn window_open_returns_a_window_routed_through_the_shell() {
     // The popup answers; its `source` is the popup window.
     f.run("window.got = ''; addEventListener('message', e => { got = e.data + ':' + (e.source === w) + ':' + e.origin; });");
     f.ctx
-        .deliver_window_message("\"ok\"", "https://auth.example", Some(handle));
+        .deliver_window_message("\"ok\"".into(), "https://auth.example", Some(handle));
     settle(&mut f);
     assert_eq!(f.eval("got"), "ok:true:https://auth.example");
     f.ctx.popup_closed(handle);
@@ -197,7 +233,11 @@ fn a_script_opened_tab_sees_its_opener() {
         e,
         EngineEvent::WindowMessage { to: None, target, .. } if target == "https://app.example"
     )));
-    assert!(events.iter().any(|e| matches!(e, EngineEvent::CloseWindow(None))));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::CloseWindow(None)))
+    );
 }
 
 #[test]

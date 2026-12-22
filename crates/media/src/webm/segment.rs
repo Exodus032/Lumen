@@ -3,7 +3,7 @@
 //! boundaries like the MP4 segment parser.
 
 use crate::mp4::Trex;
-use crate::mp4::fragment::{Append, FragTrack, Init, ParsedSample};
+use crate::mp4::fragment::{Append, FragTrack, Init, MAX_SAMPLES, ParsedSample};
 
 use super::ebml;
 use super::{
@@ -187,9 +187,12 @@ impl SegmentParser {
             let Some(track) = header.track(frame.track) else {
                 continue;
             };
-            // Only codecs with a decoder MFT reach the player (Vorbis has
-            // none); matching the codec ID avoids building a Codec per frame.
-            if !matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9" | "A_OPUS") {
+            // Only codecs with a decoder reach the player; matching the codec
+            // ID avoids building a Codec per frame.
+            if !matches!(
+                track.codec_id.as_str(),
+                "V_VP8" | "V_VP9" | "A_OPUS" | "A_VORBIS"
+            ) {
                 continue;
             }
             let mut pts = frame.time + self.timestamp_offset;
@@ -203,6 +206,9 @@ impl SegmentParser {
                     pts = start;
                     dts = dts.max(start);
                 }
+            }
+            if out.len() >= MAX_SAMPLES {
+                return Err("too many samples in one append".to_owned());
             }
             out.push(ParsedSample {
                 track_id: frame.track as u32,
@@ -223,9 +229,6 @@ fn init_from(header: &Header) -> Init {
         .iter()
         .filter_map(|track| {
             let codec = track.codec()?;
-            if !codec.decodable() {
-                return None;
-            }
             Some(FragTrack {
                 id: track.number as u32,
                 kind: track.kind,

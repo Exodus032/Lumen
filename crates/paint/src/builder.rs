@@ -75,9 +75,13 @@ mod patch;
 
 pub(crate) use patch::patch;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use lumen_common::display::{CornerRadii, DisplayItem, DisplayList, GlyphRun, Icon, ImageTiling};
+use lumen_common::display::{
+    CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, GlyphRun, Icon,
+    ImageTiling,
+};
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
@@ -85,9 +89,10 @@ use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
 use lumen_common::style::{
-    BackgroundClip, BlendMode, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
-    ClipShape, Color, ColorScheme, ComputedStyle, Direction, Display, FilterOp, Float, Gradient,
-    GradientLayer, LayerGeometry, LayerSize, MaskImage, Overflow, Position, ScrollbarWidth,
+    AppliedDecoration, BackgroundClip, BlendMode, BorderImageLength, BorderImageSource,
+    BorderStyle, BoxShadow, ClipShape, Color, ColorScheme, ComputedStyle, DecorationThickness,
+    Direction, Display, FilterOp, Float, Gradient, GradientLayer, LayerGeometry, LayerSize,
+    LengthPercentage, LengthPercentageAuto, MaskImage, Overflow, Position, ScrollbarWidth,
     Visibility, transform_affine,
 };
 
@@ -227,6 +232,9 @@ enum UnitKind {
     Deco,
     /// Step-5 widget and contents of a block-level form control.
     Content,
+    /// What a watched fragment itself paints: a box's background, border
+    /// and outline, or a text run (see [`patch::watched`]).
+    Own,
 }
 
 /// Where one painting call put its items: `start..end` in the list, for
@@ -291,6 +299,8 @@ struct Builder<'a> {
     /// transparent backdrop) because a descendant has a `mix-blend-mode`;
     /// `None` when nothing blends.
     isolate: Option<Vec<bool>>,
+    /// Nodes whose own painting is recorded ([`UnitKind::Own`]).
+    watched: HashSet<NodeId>,
 }
 
 impl<'a> Builder<'a> {
@@ -328,11 +338,12 @@ impl<'a> Builder<'a> {
             shift: tree.scroll_shifts(),
             item_shift: Point::ZERO,
             isolate: None,
+            watched: patch::watched(),
         }
     }
 
-    /// Link and initialize every fragment.
-    fn init_all(&mut self) {
+    /// Set the parent links of all fragments.
+    fn link_all(&mut self) {
         let n = self.tree.fragments.len();
         for (i, f) in self.tree.fragments.iter().enumerate() {
             for c in &f.children {
@@ -348,7 +359,13 @@ impl<'a> Builder<'a> {
                 self.parent[i] = NONE;
             }
         }
-        self.mark_isolation(0..n as u32);
+    }
+
+    /// Link and initialize every fragment.
+    fn init_all(&mut self) {
+        let n = self.tree.fragments.len();
+        self.link_all();
+        self.mark_isolation();
         for i in 0..n {
             self.init(i);
         }
@@ -356,10 +373,10 @@ impl<'a> Builder<'a> {
 
     /// A blending element mixes with its stacking context's painting only:
     /// that context becomes an isolated group (the root's group is the
-    /// canvas itself). Parent links of `candidates` must be set.
-    fn mark_isolation(&mut self, candidates: impl Iterator<Item = u32>) {
+    /// canvas itself). All parent links must be set.
+    fn mark_isolation(&mut self) {
         let n = self.tree.fragments.len();
-        for i in candidates {
+        for i in 0..n as u32 {
             if !self.is_box(i) || self.frag(i).style.mix_blend_mode == BlendMode::Normal {
                 continue;
             }
@@ -466,12 +483,7 @@ impl<'a> Builder<'a> {
         let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
         let filter = (is_box && (!style.filter.is_empty() || blend || isolate || affine.is_some()))
             .then(|| {
-                let end = subtree_end(tree, i as u32) as usize;
-                let content = tree.fragments[i + 1..end]
-                    .iter()
-                    .map(|d| d.rect)
-                    .filter(|r| !r.is_empty())
-                    .fold(f.rect, |a, r| a.union(&r));
+                let content = subtree_bounds(tree, i);
                 let reach = filter_reach(&style.filter);
                 let ops = if blend || affine.is_some() {
                     // The blend mode and the map ride on the layer as its last ops.
@@ -1094,6 +1106,21 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_box_decorations(&mut self, i: u32) {
+        self.recorded(i, Self::paint_box_decorations_now);
+    }
+
+    /// Paint with `f` and record it if fragment `i` is watched.
+    fn recorded(&mut self, i: u32, f: impl Fn(&mut Self, u32)) {
+        if self.watched.is_empty() || !self.frag(i).node.is_some_and(|n| self.watched.contains(&n))
+        {
+            return f(self, i);
+        }
+        let start = self.begin();
+        f(self, i);
+        self.record(i, UnitKind::Own, start);
+    }
+
+    fn paint_box_decorations_now(&mut self, i: u32) {
         self.enter(i);
         let Some(op) = self.visible_opacity(i) else {
             return;
@@ -1374,7 +1401,12 @@ impl<'a> Builder<'a> {
                 } else {
                     c.max_x() - end - size.width
                 };
-                let glyph = Rect::new(x, c.y + (c.height - size.height) / 2.0, size.width, size.height);
+                let glyph = Rect::new(
+                    x,
+                    c.y + (c.height - size.height) / 2.0,
+                    size.width,
+                    size.height,
+                );
                 let color = colors.text.with_opacity(opacity.clamp(0.0, 1.0));
                 if !glyph.is_empty() && !color.is_transparent() {
                     self.emit(
@@ -1389,7 +1421,12 @@ impl<'a> Builder<'a> {
                 // Chrome rings the focused indicator's padding box.
                 if focused {
                     let ring = glyph.inflate(&Edges::all(pad));
-                    self.ring(clip, ring.inflate(&Edges::all(1.0)), colors.text, CornerRadii::default());
+                    self.ring(
+                        clip,
+                        ring.inflate(&Edges::all(1.0)),
+                        colors.text,
+                        CornerRadii::default(),
+                    );
                     self.ring(clip, ring, colors.text, CornerRadii::default());
                 }
             }
@@ -1634,6 +1671,10 @@ impl<'a> Builder<'a> {
     }
 
     fn paint_text(&mut self, i: u32) {
+        self.recorded(i, Self::paint_text_now);
+    }
+
+    fn paint_text_now(&mut self, i: u32) {
         self.enter(i);
         let Some(op) = self.visible_opacity(i) else {
             return;
@@ -1644,17 +1685,17 @@ impl<'a> Builder<'a> {
         };
         let clip = self.self_clip[i as usize];
         let style = &f.style;
-        let deco = style.text_decoration_line;
-        let deco_color = style.text_decoration_color.with_opacity(op);
-        let decorate = !deco.is_none() && !deco_color.is_transparent() && f.rect.width > 0.0;
-        let lines = decorate.then(|| DecorationLines::new(text));
-
-        if let Some(lines) = &lines {
-            if deco.underline {
-                self.emit_line(clip, f, lines.underline, lines.thickness, deco_color);
+        let decorations = style
+            .decorations
+            .as_deref()
+            .filter(|_| f.rect.width > 0.0)
+            .unwrap_or_default();
+        for deco in decorations {
+            if deco.line.underline {
+                self.emit_decoration(clip, f, text, deco, DecorationLine::Underline, op);
             }
-            if deco.overline {
-                self.emit_line(clip, f, lines.overline, lines.thickness, deco_color);
+            if deco.line.overline {
+                self.emit_decoration(clip, f, text, deco, DecorationLine::Overline, op);
             }
         }
         // Shadows under the text (and its decorations), the first on top.
@@ -1696,7 +1737,7 @@ impl<'a> Builder<'a> {
                     DisplayItem::Glyphs {
                         color,
                         font_size: text.font_size,
-                        glyphs: text.glyphs.clone(),
+                        glyphs: text.glyphs.as_slice().into(),
                     },
                 );
             }
@@ -1719,15 +1760,15 @@ impl<'a> Builder<'a> {
                     );
                 }
                 if span.underline {
-                    let lines = DecorationLines::new(text);
+                    let (underline, thickness) = composition_line(text);
                     self.emit(
                         clip,
                         DisplayItem::Rect {
                             rect: Rect::new(
                                 span.x0,
-                                lines.underline,
+                                underline,
                                 span.x1 - span.x0,
-                                lines.thickness,
+                                thickness,
                             ),
                             color: span.color.with_opacity(op),
                             radii: CornerRadii::ZERO,
@@ -1750,27 +1791,52 @@ impl<'a> Builder<'a> {
                         DisplayItem::Glyphs {
                             color: c,
                             font_size: text.font_size,
-                            glyphs: text.glyphs[k..k + run].to_vec(),
+                            glyphs: text.glyphs[k..k + run].into(),
                         },
                     );
                 }
                 k += run;
             }
         }
-        if let Some(lines) = lines.as_ref().filter(|_| deco.line_through) {
-            self.emit_line(clip, f, lines.line_through, lines.thickness, deco_color);
+        for deco in decorations.iter().filter(|d| d.line.line_through) {
+            self.emit_decoration(clip, f, text, deco, DecorationLine::LineThrough, op);
         }
     }
 
-    fn emit_line(&mut self, clip: u32, f: &Fragment, top: f32, thickness: f32, color: Color) {
-        let rect = Rect::new(f.rect.x, top, f.rect.width, thickness);
+    fn emit_decoration(
+        &mut self,
+        clip: u32,
+        f: &Fragment,
+        text: &TextFragment,
+        deco: &AppliedDecoration,
+        line: DecorationLine,
+        op: f32,
+    ) {
+        let mut color = deco.color;
+        if self.tree.printing && !f.style.print_color_adjust_exact {
+            color = color_for_white_background(color);
+        }
+        let color = color.with_opacity(op);
+        if color.is_transparent() {
+            return;
+        }
+        let skips = deco.skip_ink && line != DecorationLine::LineThrough;
+        let skip = (skips && !text.glyphs.is_empty()).then(|| GlyphRun {
+            font_size: text.font_size,
+            glyphs: text.glyphs.clone(),
+        });
         self.emit(
             clip,
-            DisplayItem::Rect {
-                rect,
+            DisplayItem::Decoration(Arc::new(DecorationRun {
+                line,
+                deco: *deco,
                 color,
-                radii: CornerRadii::ZERO,
-            },
+                x: f.rect.x,
+                width: f.rect.width,
+                baseline: text.baseline,
+                metrics: text.metrics,
+                skip,
+            })),
         );
     }
 
@@ -1882,11 +1948,18 @@ impl<'a> Builder<'a> {
                 Some(img) => (Src::Image(img.clone()), img.width as f32, img.height as f32),
                 None => return false,
             },
-            // A gradient is as large as the border image area.
+            // A gradient is as large as the border image area; the parts
+            // stretch that image.
             BorderImageSource::Gradient(g) => (
                 Src::Gradient(Arc::new(GradientLayer {
                     gradient: g.clone(),
-                    geometry: LayerGeometry::INITIAL,
+                    geometry: LayerGeometry {
+                        size: LayerSize::Explicit(
+                            LengthPercentageAuto::Px(area.width),
+                            LengthPercentageAuto::Px(area.height),
+                        ),
+                        ..LayerGeometry::INITIAL
+                    },
                     urls_above: 0,
                 })),
                 area.width,
@@ -2074,39 +2147,43 @@ impl<'a> Builder<'a> {
             for &c in &self.chain[common..] {
                 self.active.push(c);
                 let node = &self.clips[c as usize];
-                let geom_shift = node.scroll;
                 self.pushes.push((self.list.items.len() as u32, node.key));
-                let mut pushed = match &node.kind {
-                    ClipKind::Rect { rect, radii } => DisplayItem::PushClip {
-                        rect: *rect,
-                        radii: *radii,
-                    },
-                    ClipKind::Text { runs } => DisplayItem::PushTextMask { runs: runs.clone() },
-                    ClipKind::Polygon { points } => DisplayItem::PushClipPolygon {
-                        points: points.clone(),
-                    },
-                    ClipKind::Filter { ops, bounds } => DisplayItem::PushFilter {
-                        ops: ops.clone(),
-                        bounds: *bounds,
-                    },
-                    ClipKind::Mask { image, tiling } => DisplayItem::PushMask {
-                        image: image.clone(),
-                        tiling: *tiling,
-                    },
-                    ClipKind::GradientMask { gradient, tiling } => DisplayItem::PushGradientMask {
-                        gradient: gradient.clone(),
-                        tiling: *tiling,
-                    },
-                };
-                // The clip shape belongs to the element's own frame.
-                if geom_shift != Point::ZERO {
-                    translate_item(&mut pushed, geom_shift.x, geom_shift.y);
-                }
-                self.list.push(pushed);
+                self.list.push(push_item(node));
             }
         }
         self.list.push(item);
     }
+}
+
+/// The item that pushes clip `node`.
+fn push_item(node: &ClipNode) -> DisplayItem {
+    let mut pushed = match &node.kind {
+        ClipKind::Rect { rect, radii } => DisplayItem::PushClip {
+            rect: *rect,
+            radii: *radii,
+        },
+        ClipKind::Text { runs } => DisplayItem::PushTextMask { runs: runs.clone() },
+        ClipKind::Polygon { points } => DisplayItem::PushClipPolygon {
+            points: points.clone(),
+        },
+        ClipKind::Filter { ops, bounds } => DisplayItem::PushFilter {
+            ops: ops.clone(),
+            bounds: *bounds,
+        },
+        ClipKind::Mask { image, tiling } => DisplayItem::PushMask {
+            image: image.clone(),
+            tiling: *tiling,
+        },
+        ClipKind::GradientMask { gradient, tiling } => DisplayItem::PushGradientMask {
+            gradient: gradient.clone(),
+            tiling: *tiling,
+        },
+    };
+    // The clip shape belongs to the element's own frame.
+    if node.scroll != Point::ZERO {
+        translate_item(&mut pushed, node.scroll.x, node.scroll.y);
+    }
+    pushed
 }
 
 /// Corner radii under an axis-aligned transform.
@@ -2150,7 +2227,7 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
             font_size, glyphs, ..
         } => {
             *font_size *= xf.scale_y;
-            for g in glyphs {
+            for g in Arc::make_mut(glyphs) {
                 let p = xf.apply(Point::new(g.x, g.y));
                 (g.x, g.y) = (p.x, p.y);
             }
@@ -2202,6 +2279,39 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
             *offset = Point::new(offset.x * xf.scale_x, offset.y * xf.scale_y);
             *blur *= (xf.scale_x + xf.scale_y) * 0.5;
         }
+        DisplayItem::Decoration(run) => {
+            let r = Arc::make_mut(run);
+            let start = xf.apply(Point::new(r.x, r.baseline));
+            (r.x, r.baseline) = (start.x, start.y);
+            r.width *= xf.scale_x;
+            let s = xf.scale_y;
+            if s != 1.0 {
+                r.deco.font_size *= s;
+                let scale = |l: LengthPercentage| match l {
+                    LengthPercentage::Percent(p) => LengthPercentage::Percent(p),
+                    l => LengthPercentage::Px(l.resolve(r.deco.font_size / s) * s),
+                };
+                if let DecorationThickness::Length(l) = r.deco.thickness {
+                    r.deco.thickness = DecorationThickness::Length(scale(l));
+                }
+                r.deco.underline_offset = r.deco.underline_offset.map(scale);
+                let m = &mut r.metrics;
+                for v in [
+                    &mut m.ascent,
+                    &mut m.descent,
+                    &mut m.line_gap,
+                    &mut m.x_height,
+                    &mut m.cap_height,
+                    &mut m.underline_offset,
+                    &mut m.underline_thickness,
+                ] {
+                    *v *= s;
+                }
+            }
+            if let Some(skip) = &mut r.skip {
+                *skip = map_runs(xf, std::slice::from_ref(skip))[0].clone();
+            }
+        }
         DisplayItem::PopClip | DisplayItem::PushFixed | DisplayItem::PopFixed => {}
     }
 }
@@ -2242,39 +2352,20 @@ fn map_runs(xf: &AxisTransform, runs: &[GlyphRun]) -> Arc<[GlyphRun]> {
         .collect()
 }
 
-/// Vertical positions (top edges, document px) of text decoration lines.
-struct DecorationLines {
-    thickness: f32,
-    underline: f32,
-    overline: f32,
-    line_through: f32,
-}
-
-impl DecorationLines {
-    fn new(text: &TextFragment) -> DecorationLines {
-        let m = &text.metrics;
-        let thickness = if m.underline_thickness > 0.0 {
-            m.underline_thickness
-        } else {
-            (text.font_size / 16.0).max(1.0)
-        };
-        let underline_offset = if m.underline_offset > 0.0 {
-            m.underline_offset
-        } else {
-            thickness
-        };
-        let strike_center = if m.x_height > 0.0 {
-            m.x_height / 2.0
-        } else {
-            m.ascent * 0.3
-        };
-        DecorationLines {
-            thickness,
-            underline: text.baseline + underline_offset,
-            overline: text.baseline - m.ascent,
-            line_through: text.baseline - strike_center - thickness / 2.0,
-        }
-    }
+/// Top edge (document px) and thickness of an IME composition's underline.
+fn composition_line(text: &TextFragment) -> (f32, f32) {
+    let m = &text.metrics;
+    let thickness = if m.underline_thickness > 0.0 {
+        m.underline_thickness
+    } else {
+        (text.font_size / 16.0).max(1.0)
+    };
+    let offset = if m.underline_offset > 0.0 {
+        m.underline_offset
+    } else {
+        thickness
+    };
+    (text.baseline + offset, thickness)
 }
 
 /// The fragment's mask layer (masks are positioned in and clipped to the
@@ -2309,6 +2400,56 @@ fn filter_reach(ops: &[FilterOp]) -> f32 {
             _ => 0.0,
         })
         .sum()
+}
+
+/// What fragment `i` and its descendants cover, these where their
+/// transforms put them and with their outer shadows; `i`'s own transform is
+/// left out.
+fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
+    let end = subtree_end(tree, i as u32) as usize;
+    let covered = |f: &Fragment| {
+        let shadows = f.style.box_shadow.iter().filter(|s| !s.inset);
+        shadows.fold(f.rect, |a, s| {
+            let reach = s.spread + 1.5 * s.blur;
+            let r = f.rect.inflate(&EdgeSizes::all(reach));
+            a.union(&Rect::new(r.x + s.offset_x, r.y + s.offset_y, r.width, r.height))
+        })
+    };
+    let subtree = &tree.fragments[i..end];
+    let first = tree.transforms.partition_point(|(id, _)| id.index() <= i);
+    let mut own = tree.transforms[first..].iter().peekable();
+    let moved = own.peek().is_some_and(|(id, _)| id.index() < end)
+        || subtree[1..]
+            .iter()
+            .any(|f| f.style.transform_matrix.is_some());
+    let mut maps = vec![Affine::of_axis(&AxisTransform::IDENTITY); if moved { end - i } else { 0 }];
+    let mut bounds = covered(&subtree[0]);
+    for (k, f) in subtree.iter().enumerate() {
+        let mut area = covered(f);
+        if moved {
+            let axis = own.next_if(|(id, _)| id.index() == i + k);
+            let matrix = f.style.transform_matrix.as_ref();
+            let is_box = !matches!(f.kind, FragmentKind::Text(_));
+            let map = match (matrix.filter(|_| is_box && k > 0), axis) {
+                (Some(ops), _) => Some(transform_affine(ops, f.style.transform_origin, &f.rect)),
+                (None, Some((_, t))) => Some(Affine::of_axis(t)),
+                (None, None) => None,
+            };
+            if let Some(map) = map {
+                maps[k] = maps[k].after(&map);
+            }
+            area = maps[k].apply_bounds(&area);
+            for c in &f.children {
+                if c.index() > i + k && c.index() < end {
+                    maps[c.index() - i] = maps[k];
+                }
+            }
+        }
+        if !area.is_empty() {
+            bounds = bounds.union(&area);
+        }
+    }
+    bounds
 }
 
 /// One past the last fragment of `i`'s subtree (fragments are in pre-order).

@@ -9,17 +9,22 @@
 //! - `autocomplete.tsv`: `name\tvalue\tcount\tlast_used` (escaped TSV),
 //!   at most [`MAX_ENTRIES`] entries, least recently used dropped first,
 //!   entries unused for [`RETENTION_SECS`] expire (Chrome: 13 months).
-//! - `passwords.tsv`: `c\torigin\tusername\t<hex DPAPI blob>\tlast_used`
-//!   per credential and `n\torigin` per "Never" site; the password is
-//!   encrypted for the Windows user with `CryptProtectData`.
+//! - `passwords.tsv`: `p\torigin\t<hex DPAPI blob>\tlast_used` per
+//!   credential and `n\torigin` per "Never" site; the blob is
+//!   `username\tpassword` (escaped), encrypted for the Windows user with
+//!   `CryptProtectData`. Files of older versions hold
+//!   `c\torigin\tusername\t<hex DPAPI blob of the password>\tlast_used`
+//!   lines, which are read and rewritten in the new form on the next save.
 //!
 //! Incognito: its own in-memory autocomplete store (never on disk); the
-//! normal profile's passwords fill there as in Chrome, but an incognito
-//! window never offers to save (Chrome would save into the profile) and
-//! never touches the store, so nothing of it reaches the disk.
+//! normal profile's passwords are listed there but fill only on an explicit
+//! choice (never on load, as Chrome), and an incognito window never offers
+//! to save (Chrome would save into the profile) and never touches the
+//! store, so nothing of it reaches the disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use lumen_common::autofill::{AutofillQuery, DatalistOption, LoginRole, Trigger};
 use lumen_common::msg::{Key, Modifiers, NamedKey, TabId};
@@ -255,7 +260,7 @@ impl AutocompleteStore {
 // --- passwords ------------------------------------------------------------------------------
 
 /// One saved credential.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credential {
     pub origin: String,
     pub username: String,
@@ -274,7 +279,7 @@ pub enum SaveOffer {
     Update,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Passwords {
     credentials: Vec<Credential>,
     never: Vec<String>,
@@ -319,24 +324,38 @@ impl PasswordStore {
     pub fn load(path: Option<PathBuf>) -> PasswordStore {
         let mut inner = Passwords::default();
         if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            let decrypt = |blob: &str| {
+                unhex(blob)
+                    .and_then(|b| crate::sys::unprotect_data(&b))
+                    .and_then(|p| String::from_utf8(p).ok())
+            };
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
-                match f.as_slice() {
-                    ["c", origin, username, blob, used] => {
-                        let password = unhex(blob)
-                            .and_then(|b| crate::sys::unprotect_data(&b))
-                            .and_then(|p| String::from_utf8(p).ok());
-                        if let Some(password) = password {
-                            inner.credentials.push(Credential {
-                                origin: unescape(origin),
-                                username: unescape(username),
-                                password,
-                                last_used: used.parse().unwrap_or(0),
-                            });
-                        }
+                let (origin, credential, used) = match f.as_slice() {
+                    ["p", origin, blob, used] => {
+                        let credential = decrypt(blob).and_then(|plain| {
+                            let (user, password) = plain.split_once('\t')?;
+                            Some((unescape(user), unescape(password)))
+                        });
+                        (origin, credential, used)
                     }
-                    ["n", origin] => inner.never.push(unescape(origin)),
-                    _ => {}
+                    ["c", origin, username, blob, used] => {
+                        let credential = decrypt(blob).map(|p| (unescape(username), p));
+                        (origin, credential, used)
+                    }
+                    ["n", origin] => {
+                        inner.never.push(unescape(origin));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some((username, password)) = credential {
+                    inner.credentials.push(Credential {
+                        origin: unescape(origin),
+                        username,
+                        password,
+                        last_used: used.parse().unwrap_or(0),
+                    });
                 }
             }
         }
@@ -356,6 +375,16 @@ impl PasswordStore {
             .collect();
         found.sort_by_key(|c| std::cmp::Reverse(c.last_used));
         found
+    }
+
+    /// The credential to fill into a login form of `origin` when its page
+    /// loads: the only saved one, never in incognito.
+    pub fn fill_on_load(&self, origin: &str, incognito: bool) -> Option<Credential> {
+        if incognito {
+            return None;
+        }
+        let mut saved = self.for_origin(origin);
+        if saved.len() == 1 { saved.pop() } else { None }
     }
 
     /// Every saved credential, by origin then username.
@@ -472,14 +501,14 @@ impl PasswordStore {
         let Some(path) = &self.path else { return };
         let mut text = String::new();
         for c in &inner.credentials {
-            // Without an encrypted copy nothing of the password is written.
-            let Some(blob) = crate::sys::protect_data(c.password.as_bytes()) else {
+            // Without an encrypted copy nothing of the credential is written.
+            let plain = format!("{}\t{}", escape(&c.username), escape(&c.password));
+            let Some(blob) = crate::sys::protect_data(plain.as_bytes()) else {
                 continue;
             };
             text.push_str(&format!(
-                "c\t{}\t{}\t{}\t{}\n",
+                "p\t{}\t{}\t{}\n",
                 escape(&c.origin),
-                escape(&c.username),
                 hex(&blob),
                 c.last_used
             ));
@@ -513,7 +542,7 @@ const MAX_H: f32 = 320.0;
 /// Text shown for password dots.
 pub const DOTS: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RowKind {
     Entry,
     Datalist,
@@ -524,7 +553,7 @@ pub enum RowKind {
     ManagePasswords,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Row {
     pub value: String,
     /// Second line (muted), or empty.
@@ -537,10 +566,11 @@ impl Row {
         if self.label.is_empty() { ROW_H } else { ROW2_H }
     }
 
-    /// The automation marker text of this row.
+    /// The automation marker text of this row; a credential's username
+    /// stays out of it.
     pub fn marker(&self) -> String {
         match &self.kind {
-            RowKind::Credential { .. } => format!("{} (password)", self.value),
+            RowKind::Credential { .. } => "[password]".to_owned(),
             RowKind::ManagePasswords => "[Manage passwords]".to_owned(),
             _ if self.label.is_empty() => self.value.clone(),
             _ => format!("{} ({})", self.value, self.label),
@@ -621,11 +651,20 @@ pub enum SuggestInput {
     Changed,
     /// Fill row `i` (`pass`: the key still goes to the page — Tab).
     Accept { row: usize, pass: bool },
+    /// An accepting key right after the list appeared ([`ACCEPT_DELAY`]):
+    /// nothing is filled (`pass`: the key still goes to the page).
+    TooEarly { pass: bool },
     /// Close the list (`pass`: the key still goes to the page).
     Hide { pass: bool },
     /// Shift+Delete: forget entry row `i`.
     Delete(usize),
 }
+
+/// Clicks and keys accept nothing until the list has been shown this long,
+/// so a page cannot make the user hit a list that pops up under the pointer
+/// or an Enter already on its way (Chrome's
+/// `kIgnoreEarlyClicksOnSuggestionsDuration`).
+pub const ACCEPT_DELAY: Duration = Duration::from_millis(500);
 
 /// The open suggestion list of one tab.
 #[derive(Clone, Debug)]
@@ -640,6 +679,8 @@ pub struct Suggestions {
     highlighted: Option<usize>,
     /// First visible row.
     top: usize,
+    /// When the list appeared.
+    shown: Instant,
 }
 
 /// Where the list is drawn (window CSS px): its rect, each visible row's
@@ -653,7 +694,7 @@ pub struct SuggestGeometry {
 }
 
 impl Suggestions {
-    pub fn new(tab: TabId, query: &AutofillQuery, rows: Vec<Row>) -> Suggestions {
+    pub fn new(tab: TabId, query: &AutofillQuery, rows: Vec<Row>, now: Instant) -> Suggestions {
         Suggestions {
             tab,
             token: query.token,
@@ -663,7 +704,18 @@ impl Suggestions {
             rows,
             highlighted: None,
             top: 0,
+            shown: now,
         }
+    }
+
+    /// Whether the list has been shown for [`ACCEPT_DELAY`].
+    fn accepts(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.shown) >= ACCEPT_DELAY
+    }
+
+    /// The row a press at `p` starts on; none while the list is too new.
+    pub fn press(&self, g: &SuggestGeometry, p: Point, now: Instant) -> Option<usize> {
+        Suggestions::row_at(g, p).filter(|_| self.accepts(now))
     }
 
     /// New rows for the same field: the highlight stays on the same value.
@@ -686,11 +738,10 @@ impl Suggestions {
     /// datalist or the footer).
     pub fn separator_before(&self, i: usize) -> bool {
         i > 0
-            && match (&self.rows[i - 1].kind, &self.rows[i].kind) {
-                (RowKind::Entry, RowKind::Datalist) => true,
-                (_, RowKind::ManagePasswords) => true,
-                _ => false,
-            }
+            && matches!(
+                (&self.rows[i - 1].kind, &self.rows[i].kind),
+                (RowKind::Entry, RowKind::Datalist) | (_, RowKind::ManagePasswords)
+            )
     }
 
     /// Placement under `anchor` (window px; above when there is no room
@@ -713,7 +764,7 @@ impl Suggestions {
         } else {
             above
         };
-        let max_h = room.min(MAX_H).max(ROW_H + 8.0);
+        let max_h = room.clamp(ROW_H + 8.0, MAX_H);
         // Rows from `top` that fit; the highlight stays visible.
         if let Some(h) = self.highlighted {
             if h < self.top {
@@ -742,12 +793,12 @@ impl Suggestions {
             i += 1;
         }
         // Pull the list back if the last rows would leave space at the end.
-        while self.top > 0 && i == self.rows.len() && {
+        if self.top > 0 && i == self.rows.len() {
             let extra = self.sep_h(self.top) + self.rows[self.top - 1].height();
-            y + extra + 4.0 <= max_h
-        } {
-            self.top -= 1;
-            return self.place(anchor, window, content_w);
+            if y + extra + 4.0 <= max_h {
+                self.top -= 1;
+                return self.place(anchor, window, content_w);
+            }
         }
         let height = y + 4.0;
         let scrollbar = self.top > 0 || i < self.rows.len();
@@ -807,7 +858,7 @@ impl Suggestions {
 
     /// A key while the list is shown (Chrome's
     /// `AutofillPopupController::HandleKeyPressEvent`).
-    pub fn key(&mut self, key: &Key, m: Modifiers) -> SuggestInput {
+    pub fn key(&mut self, key: &Key, m: Modifiers, now: Instant) -> SuggestInput {
         let n = self.rows.len();
         if n == 0 || m.ctrl || m.alt || m.meta {
             return SuggestInput::Pass;
@@ -830,14 +881,14 @@ impl Suggestions {
                 SuggestInput::Changed
             }
             Key::Named(NamedKey::Escape) => SuggestInput::Hide { pass: false },
-            Key::Named(NamedKey::Enter) => match self.highlighted {
-                Some(row) => SuggestInput::Accept { row, pass: false },
-                None => SuggestInput::Hide { pass: true },
-            },
-            Key::Named(NamedKey::Tab) => match self.highlighted {
-                Some(row) => SuggestInput::Accept { row, pass: true },
-                None => SuggestInput::Hide { pass: true },
-            },
+            Key::Named(named @ (NamedKey::Enter | NamedKey::Tab)) => {
+                let pass = *named == NamedKey::Tab;
+                match self.highlighted {
+                    Some(_) if !self.accepts(now) => SuggestInput::TooEarly { pass },
+                    Some(row) => SuggestInput::Accept { row, pass },
+                    None => SuggestInput::Hide { pass: true },
+                }
+            }
             Key::Named(NamedKey::Delete) if m.shift => match self.highlighted {
                 Some(row) if self.rows[row].kind == RowKind::Entry => SuggestInput::Delete(row),
                 _ => SuggestInput::Pass,
@@ -868,7 +919,7 @@ impl Suggestions {
 // --- the save bubble ---------------------------------------------------------------------
 
 /// A "Save password?" / "Update password?" offer of one tab.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SaveBubble {
     pub tab: TabId,
     pub origin: String,
@@ -880,7 +931,6 @@ pub struct SaveBubble {
 }
 
 /// A credential submitted by a tab, waiting for its navigation.
-#[derive(Debug)]
 struct PendingSave {
     tab: TabId,
     origin: String,
@@ -945,6 +995,11 @@ impl SaveFlow {
         self.pending.retain(|p| p.tab != tab);
     }
 
+    /// Drop the offers of tabs that are gone.
+    pub fn sweep(&mut self, exists: impl Fn(TabId) -> bool) {
+        self.pending.retain(|p| exists(p.tab));
+    }
+
     /// `tab` finished loading: the bubble to show, if any.
     pub fn load_finished(&mut self, tab: TabId) -> Option<SaveBubble> {
         let i = self
@@ -992,13 +1047,12 @@ impl SaveBubble {
         }
     }
 
-    /// `lumen-password-bubble: save|update <origin> <username>`.
+    /// `lumen-password-bubble: save|update <origin>` (no credential).
     pub fn marker(&self) -> String {
         format!(
-            "lumen-password-bubble: {} {} {}",
+            "lumen-password-bubble: {} {}",
             if self.update { "update" } else { "save" },
-            self.origin,
-            self.username
+            self.origin
         )
     }
 }
@@ -1009,6 +1063,10 @@ pub enum BubbleHit {
     Close,
     Primary,
     Secondary,
+    /// The editable username field.
+    Username,
+    /// The password's Show/Hide toggle.
+    Reveal,
     Body,
 }
 
@@ -1018,11 +1076,14 @@ pub struct BubbleLayout {
     pub rect: Rect,
     pub title: Rect,
     pub close: Rect,
-    /// Username / password rows: label column and value column.
+    /// Username / password rows: label column and value column (the
+    /// username value is an editable field).
     pub user_label: Rect,
     pub user_value: Rect,
     pub pass_label: Rect,
     pub pass_value: Rect,
+    /// "Show"/"Hide" toggle at the password row's end.
+    pub reveal: Rect,
     pub primary: Rect,
     pub secondary: Rect,
 }
@@ -1052,7 +1113,14 @@ impl BubbleLayout {
             )
         };
         let (user_label, user_value) = row(52.0);
-        let (pass_label, pass_value) = row(84.0);
+        let (pass_label, pass_row) = row(84.0);
+        let reveal = Rect::new(pass_row.max_x() - 48.0, pass_row.y, 48.0, pass_row.height);
+        let pass_value = Rect::new(
+            pass_row.x,
+            pass_row.y,
+            (pass_row.width - reveal.width - 8.0).max(0.0),
+            pass_row.height,
+        );
         let bw = |t: f32| (t + 32.0).max(72.0);
         let primary = Rect::new(
             rect.max_x() - pad - bw(primary_w),
@@ -1074,6 +1142,7 @@ impl BubbleLayout {
             user_value,
             pass_label,
             pass_value,
+            reveal,
             primary,
             secondary,
         }
@@ -1089,9 +1158,69 @@ impl BubbleLayout {
             BubbleHit::Primary
         } else if self.secondary.contains(p) {
             BubbleHit::Secondary
+        } else if self.user_value.contains(p) {
+            BubbleHit::Username
+        } else if self.reveal.contains(p) {
+            BubbleHit::Reveal
         } else {
             BubbleHit::Body
         })
+    }
+}
+
+// Credentials never reach debug output.
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Row({})", self.marker())
+    }
+}
+
+impl std::fmt::Debug for Passwords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Passwords")
+            .field("credentials", &self.credentials.len())
+            .field("never", &self.never)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for RowKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RowKind::Entry => "Entry",
+            RowKind::Datalist => "Datalist",
+            RowKind::Credential { .. } => "Credential",
+            RowKind::ManagePasswords => "ManagePasswords",
+        })
+    }
+}
+
+impl std::fmt::Debug for SaveBubble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveBubble")
+            .field("tab", &self.tab)
+            .field("origin", &self.origin)
+            .field("update", &self.update)
+            .field("open", &self.open)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PendingSave {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSave")
+            .field("tab", &self.tab)
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1207,10 +1336,10 @@ mod tests {
             store.offer("https://a.test", "alice", "pw1"),
             SaveOffer::Save
         );
-        store.save("https://a.test", "alice", "pw1", 10);
+        store.save("https://a.test", "alice", "pw1\t\\x", 10);
         store.add_never("https://b.test");
         assert_eq!(
-            store.offer("https://a.test", "alice", "pw1"),
+            store.offer("https://a.test", "alice", "pw1\t\\x"),
             SaveOffer::Nothing
         );
         assert_eq!(
@@ -1219,13 +1348,32 @@ mod tests {
         );
         assert_eq!(store.offer("https://b.test", "x", "y"), SaveOffer::Nothing);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("pw1"), "the password is encrypted: {text}");
+        assert!(
+            !text.contains("pw1") && !text.contains("alice"),
+            "the credential is encrypted: {text}"
+        );
+        // A line of the older format (clear username) loads, too, and is
+        // rewritten encrypted.
+        std::fs::write(
+            &path,
+            format!("{text}c\thttps://c.test\tcarol\t{}\t5\n", hex(&blob)),
+        )
+        .unwrap();
+        let store = PasswordStore::load(Some(path.clone()));
+        let old = store.for_origin("https://c.test");
+        assert_eq!(
+            (old[0].username.as_str(), old[0].password.as_str()),
+            ("carol", "hunter2")
+        );
+        store.touch("https://c.test", "carol", 6);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("carol"));
         let store = PasswordStore::load(Some(path));
+        assert_eq!(store.for_origin("https://c.test").len(), 1);
         let creds = store.for_origin("https://a.test");
         assert_eq!(creds.len(), 1);
         assert_eq!(
             (creds[0].username.as_str(), creds[0].password.as_str()),
-            ("alice", "pw1")
+            ("alice", "pw1\t\\x")
         );
         assert!(store.is_never("https://b.test"));
         assert!(store.remove("https://a.test", "alice"));
@@ -1259,7 +1407,7 @@ mod tests {
             ["Lynx", "Chrome", "Edge"],
             "entries minus datalist values first"
         );
-        let s = Suggestions::new(TabId(1), &q, rows);
+        let s = Suggestions::new(TabId(1), &q, rows, Instant::now());
         assert!(s.separator_before(1) && !s.separator_before(2));
         assert_eq!(
             s.marker(),
@@ -1276,11 +1424,10 @@ mod tests {
         let mut q = query("user", "a");
         q.login = Some(LoginRole::Username);
         let rows = build_rows(&q, &entries, &passwords);
+        let v: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
+        assert_eq!(v, ["bob", "alice", "Manage passwords"]);
         let v: Vec<String> = rows.iter().map(Row::marker).collect();
-        assert_eq!(
-            v,
-            ["bob (password)", "alice (password)", "[Manage passwords]"]
-        );
+        assert_eq!(v, ["[password]", "[password]", "[Manage passwords]"]);
         q.trigger = Trigger::Typing;
         let rows = build_rows(&q, &entries, &passwords);
         assert_eq!(rows.len(), 2, "typing filters by username prefix");
@@ -1308,10 +1455,15 @@ mod tests {
         assert_eq!(bubble.buttons(), ("Save", "Never"));
         assert_eq!(
             bubble.marker(),
-            "lumen-password-bubble: save https://a.test alice"
+            "lumen-password-bubble: save https://a.test"
         );
-        assert!(!bubble.marker().contains("pw"), "no password in markers");
         assert_eq!(flow.load_finished(a), None);
+        // The tab closes while the navigation is under way.
+        flow.submitted(a, o, &cred, SaveOffer::Save);
+        flow.submitted(b, o, &cred, SaveOffer::Save);
+        flow.sweep(|t| t == b);
+        assert!(!flow.has(a) && flow.has(b));
+        flow.failed(b);
         // The login form comes back: the sign-in failed.
         flow.submitted(a, o, &cred, SaveOffer::Update);
         flow.committed(a);
@@ -1335,6 +1487,109 @@ mod tests {
     }
 
     #[test]
+    fn bubble_parts_are_hit_where_drawn() {
+        let l = BubbleLayout::new(Rect::new(900.0, 44.0, 28.0, 28.0), 1280.0, 40.0, 40.0);
+        let mid = |r: Rect| Point::new(r.x + r.width / 2.0, r.y + r.height / 2.0);
+        assert_eq!(l.hit(mid(l.user_value)), Some(BubbleHit::Username));
+        assert_eq!(l.hit(mid(l.reveal)), Some(BubbleHit::Reveal));
+        assert_eq!(l.hit(mid(l.primary)), Some(BubbleHit::Primary));
+        assert_eq!(l.hit(mid(l.secondary)), Some(BubbleHit::Secondary));
+        assert_eq!(l.hit(mid(l.close)), Some(BubbleHit::Close));
+        assert_eq!(l.hit(mid(l.pass_value)), Some(BubbleHit::Body));
+        assert_eq!(l.hit(Point::new(0.0, 0.0)), None);
+        assert!(
+            l.pass_value.max_x() <= l.reveal.x,
+            "the toggle does not cover the dots"
+        );
+        assert!(l.rect.max_x() <= 1280.0 - 8.0 + 0.01, "inside the window");
+    }
+
+    #[test]
+    fn debug_output_hides_saved_credentials() {
+        let store = PasswordStore::in_memory();
+        store.save("https://a.test", "alice", "hunter2", 1);
+        let bubble = SaveBubble {
+            tab: TabId(1),
+            origin: "https://a.test".into(),
+            username: "alice".into(),
+            password: "hunter2".into(),
+            update: false,
+            open: true,
+        };
+        let row = Row {
+            value: "alice".into(),
+            label: DOTS.into(),
+            kind: RowKind::Credential {
+                password: "hunter2".into(),
+            },
+        };
+        for s in [
+            format!("{store:?}"),
+            format!("{:?}", store.all()),
+            format!("{bubble:?}"),
+            format!("{row:?}"),
+        ] {
+            assert!(!s.contains("hunter2") && !s.contains("alice"), "{s}");
+        }
+    }
+
+    #[test]
+    fn only_one_saved_credential_fills_on_load_and_never_in_incognito() {
+        let store = PasswordStore::in_memory();
+        let o = "https://a.test";
+        assert!(store.fill_on_load(o, false).is_none());
+        store.save(o, "alice", "pw", 1);
+        assert_eq!(store.fill_on_load(o, false).unwrap().username, "alice");
+        assert!(store.fill_on_load("https://b.test", false).is_none());
+        assert!(store.fill_on_load(o, true).is_none());
+        // Still listed for an explicit choice.
+        assert_eq!(store.for_origin(o).len(), 1);
+        store.save(o, "bob", "pw", 2);
+        assert!(store.fill_on_load(o, false).is_none(), "ambiguous");
+    }
+
+    #[test]
+    fn a_new_list_ignores_accepting_input() {
+        let q = query("b", "");
+        let rows = vec![Row {
+            value: "a".into(),
+            label: String::new(),
+            kind: RowKind::Entry,
+        }];
+        let t = Instant::now();
+        let mut s = Suggestions::new(TabId(1), &q, rows.clone(), t);
+        let g = s.place(
+            Rect::new(10.0, 100.0, 200.0, 24.0),
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            50.0,
+        );
+        let on_row = Point::new(g.rows[0].1.x + 5.0, g.rows[0].1.y + 5.0);
+        let none = Modifiers::default();
+        s.hover(Some(0));
+        let early = t + ACCEPT_DELAY - Duration::from_millis(1);
+        assert_eq!(s.press(&g, on_row, early), None);
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Enter), none, early),
+            SuggestInput::TooEarly { pass: false }
+        );
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Tab), none, early),
+            SuggestInput::TooEarly { pass: true }
+        );
+        // New rows for the shown list do not start the delay again.
+        s.update(&q, rows);
+        let later = t + ACCEPT_DELAY;
+        assert_eq!(s.press(&g, on_row, later), Some(0));
+        assert_eq!(
+            s.key(&Key::Named(NamedKey::Enter), none, later),
+            SuggestInput::Accept {
+                row: 0,
+                pass: false
+            }
+        );
+    }
+
+    #[test]
     fn keys_move_wrap_accept_and_delete() {
         let q = query("b", "");
         let rows = vec![
@@ -1349,48 +1604,50 @@ mod tests {
                 kind: RowKind::Datalist,
             },
         ];
-        let mut s = Suggestions::new(TabId(1), &q, rows);
+        let now = Instant::now();
+        let mut s = Suggestions::new(TabId(1), &q, rows, now);
+        let now = now + ACCEPT_DELAY;
         let none = Modifiers::default();
         let shift = Modifiers {
             shift: true,
             ..none
         };
         assert_eq!(
-            s.key(&Key::Named(NamedKey::Enter), none),
+            s.key(&Key::Named(NamedKey::Enter), none, now),
             SuggestInput::Hide { pass: true }
         );
         assert_eq!(
-            s.key(&Key::Named(NamedKey::ArrowDown), none),
+            s.key(&Key::Named(NamedKey::ArrowDown), none, now),
             SuggestInput::Changed
         );
         assert_eq!(s.highlighted(), Some(0));
         assert_eq!(
-            s.key(&Key::Named(NamedKey::Delete), shift),
+            s.key(&Key::Named(NamedKey::Delete), shift, now),
             SuggestInput::Delete(0)
         );
-        s.key(&Key::Named(NamedKey::ArrowDown), none);
+        s.key(&Key::Named(NamedKey::ArrowDown), none, now);
         assert_eq!(
-            s.key(&Key::Named(NamedKey::Delete), shift),
+            s.key(&Key::Named(NamedKey::Delete), shift, now),
             SuggestInput::Pass,
             "datalist rows stay"
         );
-        s.key(&Key::Named(NamedKey::ArrowDown), none);
+        s.key(&Key::Named(NamedKey::ArrowDown), none, now);
         assert_eq!(s.highlighted(), Some(0), "wraps");
-        s.key(&Key::Named(NamedKey::ArrowUp), none);
+        s.key(&Key::Named(NamedKey::ArrowUp), none, now);
         assert_eq!(
-            s.key(&Key::Named(NamedKey::Enter), none),
+            s.key(&Key::Named(NamedKey::Enter), none, now),
             SuggestInput::Accept {
                 row: 1,
                 pass: false
             }
         );
         assert_eq!(
-            s.key(&Key::Named(NamedKey::Tab), none),
+            s.key(&Key::Named(NamedKey::Tab), none, now),
             SuggestInput::Accept { row: 1, pass: true }
         );
-        assert_eq!(s.key(&Key::Character('x'), none), SuggestInput::Pass);
+        assert_eq!(s.key(&Key::Character('x'), none, now), SuggestInput::Pass);
         assert_eq!(
-            s.key(&Key::Named(NamedKey::Escape), none),
+            s.key(&Key::Named(NamedKey::Escape), none, now),
             SuggestInput::Hide { pass: false }
         );
         assert!(s.remove_row(1));
@@ -1407,7 +1664,8 @@ mod tests {
                 kind: RowKind::Datalist,
             })
             .collect();
-        let mut s = Suggestions::new(TabId(1), &q, rows);
+        let now = Instant::now();
+        let mut s = Suggestions::new(TabId(1), &q, rows, now);
         let window = Rect::new(0.0, 0.0, 800.0, 600.0);
         let g = s.place(Rect::new(10.0, 100.0, 200.0, 24.0), window, 50.0);
         assert_eq!(g.rect.y, 124.0, "below the field");
@@ -1416,7 +1674,7 @@ mod tests {
         let g = s.place(Rect::new(10.0, 560.0, 200.0, 24.0), window, 50.0);
         assert!(g.rect.max_y() <= 560.0 + 0.01, "above when no room below");
         for _ in 0..12 {
-            s.key(&Key::Named(NamedKey::ArrowDown), Modifiers::default());
+            s.key(&Key::Named(NamedKey::ArrowDown), Modifiers::default(), now);
         }
         let g = s.place(Rect::new(10.0, 100.0, 200.0, 24.0), window, 50.0);
         assert!(

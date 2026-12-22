@@ -83,9 +83,14 @@ impl DateKind {
         }
     }
 
-    /// The `step` attribute is rounded to an integer (Chrome).
-    fn integer_step(self) -> bool {
-        !self.has_time()
+    /// `step` attribute value `v` (positive) in numbers, as Chrome rounds
+    /// it: whole days, months or weeks, or whole milliseconds; at least one.
+    fn scale_step(self, v: f64) -> f64 {
+        if self.has_time() {
+            (v * self.step_scale()).round().max(1.0)
+        } else {
+            v.round().max(1.0) * self.step_scale()
+        }
     }
 
     /// The fallback minimum used for the editor's seconds decision.
@@ -172,7 +177,11 @@ pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    ((yoe + era * 400 + i64::from(m <= 2)) as i32, m as u8, d as u8)
+    (
+        (yoe + era * 400 + i64::from(m <= 2)) as i32,
+        m as u8,
+        d as u8,
+    )
 }
 
 /// Day of the week of day `days` since 1970-01-01 (0 = Sunday).
@@ -249,9 +258,7 @@ impl Cursor<'_> {
         if self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
             return None;
         }
-        (1..=MAX_YEAR as u64)
-            .contains(&y)
-            .then_some(y as i32)
+        (1..=MAX_YEAR as u64).contains(&y).then_some(y as i32)
     }
 
     fn two(&mut self, min: u64, max: u64) -> Option<u8> {
@@ -321,7 +328,7 @@ pub fn parse(kind: DateKind, s: &str) -> Option<Moment> {
 fn in_limits(kind: DateKind, m: &Moment) -> bool {
     match kind {
         DateKind::Time => true,
-        DateKind::Month => m.year >= 1 && (m.year < MAX_YEAR || m.month <= 9),
+        DateKind::Month => m.year >= 1 && (m.year, m.month) <= (MAX_YEAR, 9),
         _ => m.year >= 1 && to_number(kind, m) <= MAX_MS,
     }
 }
@@ -335,7 +342,11 @@ fn time_string(m: &Moment, shortest: bool) -> String {
     }
     if m.millis != 0 {
         let ms = format!(".{:03}", m.millis);
-        s.push_str(if shortest { ms.trim_end_matches('0') } else { &ms });
+        s.push_str(if shortest {
+            ms.trim_end_matches('0')
+        } else {
+            &ms
+        });
     }
     s
 }
@@ -380,20 +391,23 @@ pub fn to_number(kind: DateKind, m: &Moment) -> f64 {
     match kind {
         DateKind::Date => m.days() as f64 * MS_PER_DAY,
         DateKind::Month => f64::from(m.year - 1970) * 12.0 + f64::from(m.month) - 1.0,
-        DateKind::Week => {
-            (week1_monday(m.year) + i64::from(m.week) * 7 - 7) as f64 * MS_PER_DAY
-        }
+        DateKind::Week => (week1_monday(m.year) + i64::from(m.week) * 7 - 7) as f64 * MS_PER_DAY,
         DateKind::Time => m.time_ms(),
         DateKind::DateTimeLocal => m.days() as f64 * MS_PER_DAY + m.time_ms(),
     }
 }
 
-/// The value whose number is `n` (fractions floored, months rounded; times
-/// wrap around the day). `None` when not finite or out of range.
+/// The value whose number is `n` (rounded; times down, wrapping around the
+/// day). `None` when not finite or out of range.
 pub fn from_number(kind: DateKind, n: f64) -> Option<Moment> {
     if !n.is_finite() {
         return None;
     }
+    let n = if kind == DateKind::Time {
+        n.floor()
+    } else {
+        n.round()
+    };
     let time = |ms: f64| {
         let ms = ms as i64;
         Moment {
@@ -410,12 +424,10 @@ pub fn from_number(kind: DateKind, n: f64) -> Option<Moment> {
             Moment::date(year, month, day)
         }
         DateKind::Month => {
-            // Chrome rounds months (`SetMonthsSinceEpoch`).
-            let k = n.round();
-            if k.abs() > 1e9 {
+            if n.abs() > 1e9 {
                 return None;
             }
-            let k = k as i64;
+            let k = n as i64;
             Moment {
                 year: (1970 + k.div_euclid(12)) as i32,
                 month: (k.rem_euclid(12) + 1) as u8,
@@ -430,15 +442,14 @@ pub fn from_number(kind: DateKind, n: f64) -> Option<Moment> {
                 ..Moment::default()
             }
         }
-        DateKind::Time => time(n.floor().rem_euclid(MS_PER_DAY)),
+        DateKind::Time => time(n.rem_euclid(MS_PER_DAY)),
         DateKind::DateTimeLocal => {
-            let ms = n.floor();
-            let (year, month, day) = civil_from_days(ms.div_euclid(MS_PER_DAY) as i64);
+            let (year, month, day) = civil_from_days(n.div_euclid(MS_PER_DAY) as i64);
             Moment {
                 year,
                 month,
                 day,
-                ..time(ms.rem_euclid(MS_PER_DAY))
+                ..time(n.rem_euclid(MS_PER_DAY))
             }
         }
     };
@@ -496,8 +507,8 @@ pub struct StepRange {
 }
 
 impl StepRange {
-    /// From the attribute values (`value` is the default value, a step
-    /// base fallback).
+    /// From the attribute values. The step base is `min`, else the default
+    /// value (`value` attribute), else the type's default.
     pub fn new(
         kind: DateKind,
         min: Option<&str>,
@@ -506,23 +517,24 @@ impl StepRange {
         value: Option<&str>,
     ) -> StepRange {
         let num = |v: Option<&str>| v.and_then(|v| parse(kind, v)).map(|m| to_number(kind, &m));
-        let step = match step.map(|s| s.trim_matches(|c: char| c.is_ascii_whitespace())) {
+        let step = match step {
             Some(s) if s.eq_ignore_ascii_case("any") => None,
-            s => {
-                let parsed = s
-                    .and_then(parse_float)
-                    .map(|v| if kind.integer_step() { v.round() } else { v })
-                    .filter(|&v| v > 0.0)
-                    .unwrap_or(kind.default_step());
-                Some(parsed * kind.step_scale())
-            }
+            s => Some(
+                kind.scale_step(
+                    s.and_then(parse_float)
+                        .filter(|&v| v > 0.0)
+                        .unwrap_or(kind.default_step()),
+                ),
+            ),
         };
         let min = num(min);
         StepRange {
             min,
             max: num(max),
             step,
-            base: min.or_else(|| num(value)).unwrap_or(kind.default_step_base()),
+            base: min
+                .or_else(|| num(value))
+                .unwrap_or(kind.default_step_base()),
         }
     }
 
@@ -530,8 +542,8 @@ impl StepRange {
         let Some(step) = self.step else {
             return false;
         };
-        let n = (v - self.base) / step;
-        (n - n.round()).abs() > 1e-9 * n.abs().max(1.0)
+        // Whole numbers (ms or months): the remainder is exact.
+        (v - self.base) % step != 0.0
     }
 
     /// The step-aligned values just below and above `v` that lie in range.
@@ -539,7 +551,7 @@ impl StepRange {
         let Some(step) = self.step else {
             return (None, None);
         };
-        let lower = self.base + ((v - self.base) / step).floor() * step;
+        let lower = v - (v - self.base).rem_euclid(step);
         let upper = lower + step;
         (
             Some(lower).filter(|&l| self.min.is_none_or(|m| l >= m)),
@@ -570,11 +582,24 @@ pub fn validation_message(
     step_mismatch: bool,
 ) -> String {
     let loc = locale();
-    let show = |n: f64| from_number(kind, n).map_or_else(String::new, |m| display(kind, &m, &loc));
-    if underflow && overflow {
-        if let (Some(min), Some(max)) = (r.min, r.max) {
-            return format!("Value must be between {} and {}.", show(min), show(max));
-        }
+    let show =
+        |n: f64| from_number(kind, n).map_or_else(String::new, |m| display(kind, &m, &loc, r.step));
+    if (underflow || overflow)
+        && kind != DateKind::Time
+        && let (Some(min), Some(max)) = (r.min, r.max)
+        && min > max
+    {
+        return format!(
+            "Minimum date ({}) must come before Maximum date ({}).",
+            show(min),
+            show(max)
+        );
+    }
+    if underflow
+        && overflow
+        && let (Some(min), Some(max)) = (r.min, r.max)
+    {
+        return format!("Value must be between {} and {}.", show(min), show(max));
     }
     if overflow && let Some(max) = r.max {
         return format!("Value must be {} or earlier.", show(max));
@@ -583,7 +608,12 @@ pub fn validation_message(
         return format!("Value must be {} or later.", show(min));
     }
     if step_mismatch {
-        return match r.nearest(v) {
+        let (lower, upper) = r.nearest(v);
+        let exists = |n: &f64| {
+            from_number(kind, *n).is_some()
+                && (kind != DateKind::Time || (0.0..MS_PER_DAY).contains(n))
+        };
+        return match (lower.filter(exists), upper.filter(exists)) {
             (Some(a), Some(b)) => format!(
                 "Please enter a valid value. The two nearest valid values are {} and {}.",
                 show(a),
@@ -872,10 +902,8 @@ pub fn time_precision(kind: DateKind, m: Option<&Moment>, r: &StepRange) -> (boo
     let min = r.min.unwrap_or(kind.minimum());
     let rem = |v: f64, d: f64| v.rem_euclid(d) != 0.0;
     let millis = m.is_some_and(|m| m.millis != 0) || rem(min, 1000.0) || rem(step, 1000.0);
-    let seconds = millis
-        || m.is_some_and(|m| m.second != 0)
-        || rem(min, 60_000.0)
-        || rem(step, 60_000.0);
+    let seconds =
+        millis || m.is_some_and(|m| m.second != 0) || rem(min, 60_000.0) || rem(step, 60_000.0);
     (seconds, millis)
 }
 
@@ -975,7 +1003,8 @@ pub fn field_ranges(kind: DateKind, tokens: &[Token], r: &StepRange) -> Vec<Fiel
                     }
                 }
                 Field::Day => {
-                    if let Some((a, b)) = both.filter(|(a, b)| (a.year, a.month) == (b.year, b.month))
+                    if let Some((a, b)) =
+                        both.filter(|(a, b)| (a.year, a.month) == (b.year, b.month))
                     {
                         (min, max) = (i32::from(a.day), i32::from(b.day));
                     }
@@ -992,8 +1021,10 @@ pub fn field_ranges(kind: DateKind, tokens: &[Token], r: &StepRange) -> Vec<Fiel
                     {
                         (min, max) = (i32::from(a.hour), i32::from(b.hour));
                     }
-                    if f != Field::Hour24 {
-                        (step, base) = (1, 0);
+                    match f {
+                        Field::Hour12 => (step, base) = field_step(3_600_000.0, MS_PER_DAY / 2.0),
+                        Field::AmPm => (step, base) = (1, 0),
+                        _ => {}
                     }
                 }
                 Field::Minute => {
@@ -1039,13 +1070,17 @@ pub fn decompose(tokens: &[Token], m: &Moment) -> Vec<Option<i32>> {
 }
 
 /// The value the editor's fields describe: `None` while a field is empty
-/// or the combination is no valid value (31 February, week 53 of a
-/// 52-week year, past the maximum).
+/// (seconds and ms may be: they count as zero, as in Chrome) or the
+/// combination is no valid value (31 February, week 53 of a 52-week year,
+/// past the maximum).
 pub fn compose(kind: DateKind, tokens: &[Token], values: &[Option<i32>]) -> Option<Moment> {
     let mut m = Moment::default();
     let (mut h12, mut pm) = (None, None);
     for (f, v) in fields(tokens).zip(values) {
-        let v = (*v)?;
+        let v = match (f, *v) {
+            (Field::Second | Field::Millis, None) => 0,
+            (_, v) => v?,
+        };
         let u = |v: i32| u8::try_from(v).ok();
         match f {
             Field::Year => m.year = v,
@@ -1069,10 +1104,37 @@ pub fn compose(kind: DateKind, tokens: &[Token], values: &[Option<i32>]) -> Opti
     parse(kind, &serialize(kind, &m))
 }
 
-/// `m` as the editor shows it (validation messages): seconds and ms only
-/// when set.
-pub fn display(kind: DateKind, m: &Moment, loc: &DateLocale) -> String {
-    let tokens = edit_tokens(kind, loc, m.second != 0 || m.millis != 0, m.millis != 0);
+/// The value string Chrome stores for edited fields (`""` while
+/// incomplete): times keep the `:00` and `.000` of filled seconds and ms
+/// fields.
+pub fn edited_value(kind: DateKind, tokens: &[Token], values: &[Option<i32>]) -> String {
+    let Some(m) = compose(kind, tokens, values) else {
+        return String::new();
+    };
+    let mut s = serialize(kind, &m);
+    if kind == DateKind::Time && m.millis == 0 {
+        let filled = |field: Field| {
+            fields(tokens)
+                .zip(values)
+                .any(|(f, v)| f == field && v.is_some())
+        };
+        let millis = filled(Field::Millis);
+        if m.second == 0 && (millis || filled(Field::Second)) {
+            s.push_str(":00");
+        }
+        if millis {
+            s.push_str(".000");
+        }
+    }
+    s
+}
+
+/// `m` as validation messages show it: ms when set, seconds also when
+/// `step` is no whole number of minutes.
+pub fn display(kind: DateKind, m: &Moment, loc: &DateLocale, step: Option<f64>) -> String {
+    let stepped = step.is_some_and(|s| s % 60_000.0 != 0.0);
+    let seconds = m.second != 0 || m.millis != 0 || stepped;
+    let tokens = edit_tokens(kind, loc, seconds, m.millis != 0);
     let values = decompose(&tokens, m);
     let mut values = values.into_iter();
     let mut out = String::new();
@@ -1089,11 +1151,13 @@ pub fn display(kind: DateKind, m: &Moment, loc: &DateLocale) -> String {
 
 /// Per-control editor state, in [`crate::forms::ControlState::date_edit`]:
 /// field values the user typed (possibly incomplete, so the value is `""`)
-/// and the focused segment. Created when the user edits; dropped when
-/// script sets the value (the fields then follow the value again).
+/// and the focused segment. Created when the user edits; `values` is
+/// emptied when script sets the value (the fields then follow the value
+/// again, the segment stays focused).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DateEdit {
     /// One per editor field, in order; `None` shows the placeholder.
+    /// Empty: the fields follow the value.
     pub values: Vec<Option<i32>>,
     /// The editor's precision when it was built (fields stay while the
     /// user edits).
@@ -1130,29 +1194,24 @@ pub fn editor_state(
     let [min, max, step, default] = attrs;
     let range = StepRange::new(kind, min, max, step, default);
     let value = parse(kind, raw);
-    let (seconds, millis) = match stored {
-        Some(s) => (s.seconds, s.millis),
-        None => time_precision(kind, value.as_ref(), &range),
-    };
-    let tokens = edit_tokens(kind, loc, seconds, millis);
+    let live = stored.and_then(|s| {
+        let tokens = edit_tokens(kind, loc, s.seconds, s.millis);
+        (s.values.len() == fields(&tokens).count() && compose(kind, &tokens, &s.values) == value)
+            .then(|| (tokens, s.clone()))
+    });
+    let (tokens, edit) = live.unwrap_or_else(|| {
+        let (seconds, millis) = time_precision(kind, value.as_ref(), &range);
+        let tokens = edit_tokens(kind, loc, seconds, millis);
+        let count = fields(&tokens).count();
+        let edit = DateEdit {
+            values: value.map_or_else(|| vec![None; count], |m| decompose(&tokens, &m)),
+            seconds,
+            millis,
+            focus: stored.map_or(0, |s| s.focus.min(count as u8)),
+        };
+        (tokens, edit)
+    });
     let ranges = field_ranges(kind, &tokens, &range);
-    let fresh = |focus: u8| DateEdit {
-        values: value.map_or_else(|| vec![None; ranges.len()], |m| decompose(&tokens, &m)),
-        seconds,
-        millis,
-        focus,
-    };
-    let edit = match stored {
-        Some(s)
-            if s.values.len() == ranges.len()
-                && compose(kind, &tokens, &s.values).map(|m| serialize(kind, &m))
-                    == value.map(|m| serialize(kind, &m)) =>
-        {
-            s.clone()
-        }
-        Some(s) => fresh(s.focus),
-        None => fresh(0),
-    };
     EditorState {
         kind,
         tokens,
@@ -1174,7 +1233,12 @@ pub struct Segment {
 }
 
 /// The editor's text, piece by piece.
-pub fn segments(kind: DateKind, tokens: &[Token], values: &[Option<i32>], loc: &DateLocale) -> Vec<Segment> {
+pub fn segments(
+    kind: DateKind,
+    tokens: &[Token],
+    values: &[Option<i32>],
+    loc: &DateLocale,
+) -> Vec<Segment> {
     let mut i = 0;
     tokens
         .iter()
@@ -1189,7 +1253,10 @@ pub fn segments(kind: DateKind, tokens: &[Token], values: &[Option<i32>], loc: &
                 i += 1;
                 Segment {
                     field: Some(i - 1),
-                    text: v.map_or_else(|| placeholder(kind, *f, loc).into_owned(), |v| field_text(*f, v, loc)),
+                    text: v.map_or_else(
+                        || placeholder(kind, *f, loc).into_owned(),
+                        |v| field_text(*f, v, loc),
+                    ),
                     placeholder: v.is_none(),
                 }
             }
@@ -1214,7 +1281,12 @@ pub fn indicator_metrics(kind: DateKind, font_size: f32) -> (f32, f32, f32) {
 
 /// The widest text a field may show (Chrome's `MaximumWidth` candidates:
 /// placeholder, the range maximum, every name for symbolic fields).
-pub fn field_width_candidates(kind: DateKind, field: Field, range: &FieldRange, loc: &DateLocale) -> Vec<String> {
+pub fn field_width_candidates(
+    kind: DateKind,
+    field: Field,
+    range: &FieldRange,
+    loc: &DateLocale,
+) -> Vec<String> {
     let mut out = vec![placeholder(kind, field, loc).into_owned()];
     match field {
         Field::MonthName | Field::MonthShort => {
@@ -1235,9 +1307,46 @@ pub fn sanitize_color(s: &str) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// A hex color (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`; alpha ignored) or
-/// a CSS color keyword, surrounding ASCII white space allowed.
+/// An `rgb()`/`rgba()`/`hsl()`/`hsla()` color with plain numbers and
+/// percentages (alpha ignored).
+fn parse_color_function(s: &str) -> Option<(u8, u8, u8)> {
+    let (name, args) = s.strip_suffix(')')?.split_once('(')?;
+    let hsl = name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla");
+    if !hsl && !name.eq_ignore_ascii_case("rgb") && !name.eq_ignore_ascii_case("rgba") {
+        return None;
+    }
+    let mut parts = args
+        .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+        .filter(|p| !p.is_empty());
+    // A percentage counts as that part of `full`.
+    let mut next = |full: f64| -> Option<f64> {
+        let p = parts.next()?;
+        match p.strip_suffix('%') {
+            Some(n) => Some(n.parse::<f64>().ok()? / 100.0 * full),
+            None => p.trim_end_matches("deg").parse().ok(),
+        }
+    };
+    let byte = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+    let color = if hsl {
+        let (h, s, l) = (next(360.0)?, next(100.0)?, next(100.0)?);
+        let (s, l) = ((s / 100.0).clamp(0.0, 1.0), (l / 100.0).clamp(0.0, 1.0));
+        let f = |n: f64| {
+            let k = (n + h / 30.0).rem_euclid(12.0);
+            byte(255.0 * (l - s * l.min(1.0 - l) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)))
+        };
+        (f(0.0), f(8.0), f(4.0))
+    } else {
+        (byte(next(255.0)?), byte(next(255.0)?), byte(next(255.0)?))
+    };
+    // At most an alpha follows.
+    (parts.count() <= 1).then_some(color)
+}
+
+/// A hex color (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`; alpha ignored), an
+/// `rgb()`/`hsl()` function (both with white space around allowed) or a CSS
+/// color keyword.
 pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
+    let keyword = s;
     let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
     if let Some(hex) = s.strip_prefix('#') {
         if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1250,6 +1359,10 @@ pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
             _ => None,
         };
     }
+    if s.ends_with(')') {
+        return parse_color_function(s);
+    }
+    let s = keyword;
     if s.eq_ignore_ascii_case("transparent") {
         return Some((0, 0, 0));
     }
@@ -1424,7 +1537,10 @@ mod tests {
         assert!(parse(DateKind::Date, "275760-09-14").is_none());
         assert!(parse(DateKind::Date, "20261-01-01").is_some());
         assert_eq!(
-            to_number(DateKind::Date, &parse(DateKind::Date, "275760-09-13").unwrap()),
+            to_number(
+                DateKind::Date,
+                &parse(DateKind::Date, "275760-09-13").unwrap()
+            ),
             MAX_MS
         );
         assert_eq!(
@@ -1467,6 +1583,11 @@ mod tests {
         assert_eq!(sanitize_color("red"), "#ff0000");
         assert_eq!(sanitize_color("#abc"), "#aabbcc");
         assert_eq!(sanitize_color(" #aabbcc"), "#aabbcc");
+        assert_eq!(sanitize_color("red "), "#000000");
+        assert_eq!(sanitize_color("rgb(1, 2, 3)"), "#010203");
+        assert_eq!(sanitize_color("rgba(100% 0 0 / .5)"), "#ff0000");
+        assert_eq!(sanitize_color("hsl(120 100% 50%)"), "#00ff00");
+        assert_eq!(sanitize_color("rgb(1, 2)"), "#000000");
         assert_eq!(sanitize_color("#12345g"), "#000000");
         assert_eq!(sanitize_color(""), "#000000");
     }
@@ -1547,7 +1668,13 @@ mod tests {
         );
         // Field ranges narrow where min and max agree (Chrome: hours 9–17,
         // minutes stepping by 15 for step=900).
-        let r = StepRange::new(DateKind::Time, Some("09:00"), Some("17:00"), Some("900"), None);
+        let r = StepRange::new(
+            DateKind::Time,
+            Some("09:00"),
+            Some("17:00"),
+            Some("900"),
+            None,
+        );
         let ranges = field_ranges(DateKind::Time, &gb.short_time, &r);
         assert_eq!((ranges[0].min, ranges[0].max), (9, 17));
         assert_eq!((ranges[1].min, ranges[1].max, ranges[1].step), (0, 59, 15));

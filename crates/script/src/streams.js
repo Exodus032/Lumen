@@ -1,8 +1,7 @@
 //# chunk streams
 'use strict';
 {
-const [I, N] = globalThis.__lumenChunk;
-delete globalThis.__lumenChunk;
+const { I, N } = this;
 const { KEY, defineProps, getters, domErr } = I;
 const G = globalThis;
 const S = Symbol('lumen.stream');
@@ -835,7 +834,18 @@ async function drainStream(stream) {
   return out;
 }
 const streamDisturbed = s => !!(s && s[S] && s[S].disturbed);
-Object.assign(I, { streamFromBytes, drainStream, streamDisturbed });
+// A TransformStream made of two given ends (a transferred one).
+const writerGetter = k => Object.getOwnPropertyDescriptor(WritableStreamDefaultWriter.prototype, k).get;
+const transformFrom = (readable, writable) => { const t = Object.create(TransformStream.prototype); t[S] = { readable, writable }; return t; };
+I.assign(I, { streamFromBytes, drainStream, streamDisturbed, streams: {
+  __proto__: null, ReadableStream, WritableStream, TransformStream, transformFrom,
+  // For transferred streams (`messaging.js`), whatever a page did to the prototypes.
+  locked: s => (s[S].reader || s[S].writer || null) !== null, sides: t => t[S],
+  getReader: ReadableStream.prototype.getReader, read: ReadableStreamDefaultReader.prototype.read, cancelReader: ReadableStreamDefaultReader.prototype.cancel,
+  enqueue: ReadableStreamDefaultController.prototype.enqueue, closeReadable: ReadableStreamDefaultController.prototype.close, errorReadable: ReadableStreamDefaultController.prototype.error,
+  getWriter: WritableStream.prototype.getWriter, write: WritableStreamDefaultWriter.prototype.write, closeWriter: WritableStreamDefaultWriter.prototype.close, abort: WritableStreamDefaultWriter.prototype.abort,
+  ready: writerGetter('ready'), closed: writerGetter('closed'), errorWritable: WritableStreamDefaultController.prototype.error,
+} });
 
 ({ ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, ByteLengthQueuingStrategy, CountQueuingStrategy, TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream });
 }

@@ -10,11 +10,17 @@
 //! outgrows the last snapshot, the realm writes a fresh snapshot, which
 //! replaces the file atomically.
 //!
-//! File: `LUMENIDB`, format `u32`, name (`u32` length + UTF-8), then
-//! frames: payload length `u32`, kind `u8` (0 snapshot, 1 operations),
-//! database version `u64`, FNV-1a checksum `u64` of the payload, payload.
-//! Loading stops at the first damaged frame (a torn append) and truncates
-//! the file there.
+//! File: `LUMENIDB`, format `u32`, name and origin (each `u32` length +
+//! UTF-8), then frames: payload length `u32`, kind `u8` (0 snapshot, 1
+//! operations), database version `u64`, FNV-1a checksum `u64` of the
+//! payload, payload. Loading stops at the first damaged frame (a torn
+//! append) and truncates the file there.
+//!
+//! Directory and file names are hashes, so the header decides whose
+//! database a file is: one of another origin or name is left alone and the
+//! database gets the next free name (`<name hash>-1.idb`, …). Format 1 had
+//! no origin; such a file belongs to the origin whose directory it is in and
+//! records it when it is first loaded.
 //!
 //! Generations order changes across realms of the process: every append
 //! and delete takes a new one; a realm whose copy has an older generation
@@ -27,20 +33,24 @@ use std::path::{Path, PathBuf};
 use crate::storage::{fnv64, origin_key, persistent, remove_file, write_atomic};
 
 const MAGIC: &[u8; 8] = b"LUMENIDB";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+/// The format without an origin in the header.
+const FORMAT_UNNAMED: u32 = 1;
 const FRAME_HEADER: usize = 4 + 1 + 8 + 8;
 /// Logs shorter than this are never compacted.
 const MIN_COMPACT: u64 = 64 << 10;
 const KIND_SNAPSHOT: u8 = 0;
 const KIND_OPS: u8 = 1;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct DbMeta {
     generation: u64,
     /// Bytes of the snapshot frame (0 = none).
     snapshot: u64,
     /// Bytes of operation frames after it.
     log: u64,
+    /// The database's file, once looked up.
+    path: Option<PathBuf>,
 }
 
 /// What [`IdbFiles::load`] read.
@@ -60,11 +70,13 @@ pub(crate) struct IdbFiles {
     next_gen: u64,
 }
 
-fn header(name: &str) -> Vec<u8> {
+fn header(origin: &str, name: &str) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     out.extend_from_slice(&FORMAT.to_le_bytes());
-    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend_from_slice(name.as_bytes());
+    for text in [name, origin] {
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
     out
 }
 
@@ -78,17 +90,43 @@ fn frame(kind: u8, version: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The database name in a file header and the header's length.
-fn parse_header(bytes: &[u8]) -> Option<(&str, usize)> {
-    if bytes.len() < 16 || &bytes[..8] != MAGIC {
-        return None;
+/// What a file says it is.
+struct Header {
+    name: String,
+    /// `None`: written before origins were recorded.
+    origin: Option<String>,
+    /// Where the frames start.
+    len: u64,
+}
+
+impl Header {
+    fn read(file: &mut (impl Read + Seek)) -> Option<Header> {
+        let total = file.seek(SeekFrom::End(0)).ok()?;
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut head = [0u8; 12];
+        file.read_exact(&mut head).ok()?;
+        let format = u32::from_le_bytes(head[8..].try_into().ok()?);
+        if &head[..8] != MAGIC || !matches!(format, FORMAT | FORMAT_UNNAMED) {
+            return None;
+        }
+        let mut text = || {
+            let mut len = [0u8; 4];
+            file.read_exact(&mut len).ok()?;
+            let len = u64::from(u32::from_le_bytes(len));
+            let mut bytes = vec![0u8; usize::try_from(len).ok().filter(|_| len <= total)?];
+            file.read_exact(&mut bytes).ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        let name = text()?;
+        let origin = if format == FORMAT { Some(text()?) } else { None };
+        let len = file.stream_position().ok()?;
+        Some(Header { name, origin, len })
     }
-    if u32::from_le_bytes(bytes[8..12].try_into().ok()?) != FORMAT {
-        return None;
+
+    /// Whether the file, found in `origin`'s directory, is that origin's.
+    fn is_of(&self, origin: &str) -> bool {
+        self.origin.as_deref().is_none_or(|o| o == origin)
     }
-    let len = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-    let name = std::str::from_utf8(bytes.get(16..16 + len)?).ok()?;
-    Some((name, 16 + len))
 }
 
 /// Parsed frames of a whole file: (version, records, snapshot bytes, log
@@ -149,20 +187,40 @@ impl IdbFiles {
         persistent(origin).then(|| dir.join(origin_key(origin)))
     }
 
-    fn path(&self, origin: &str, name: &str) -> Option<PathBuf> {
-        Some(
-            self.origin_dir(origin)?
-                .join(format!("{:016x}.idb", fnv64(name.as_bytes()))),
-        )
+    /// The database's file, whether or not it exists yet: the first name
+    /// that is free, damaged or already this database's.
+    fn path(&mut self, origin: &str, name: &str) -> Option<PathBuf> {
+        if let Some(path) = self
+            .dbs
+            .get(&(origin.to_owned(), name.to_owned()))
+            .and_then(|m| m.path.clone())
+        {
+            return Some(path);
+        }
+        let dir = self.origin_dir(origin)?;
+        let hash = fnv64(name.as_bytes());
+        let mut path = dir.join(format!("{hash:016x}.idb"));
+        let mut next = 1;
+        while let Ok(mut file) = std::fs::File::open(&path)
+            && Header::read(&mut file).is_some_and(|h| h.name != name || !h.is_of(origin))
+        {
+            path = dir.join(format!("{hash:016x}-{next}.idb"));
+            next += 1;
+        }
+        self.meta(origin, name).path = Some(path.clone());
+        Some(path)
+    }
+
+    fn meta(&mut self, origin: &str, name: &str) -> &mut DbMeta {
+        self.dbs
+            .entry((origin.to_owned(), name.to_owned()))
+            .or_default()
     }
 
     fn bump(&mut self, origin: &str, name: &str) -> &mut DbMeta {
         self.next_gen += 1;
         let generation = self.next_gen;
-        let meta = self
-            .dbs
-            .entry((origin.to_owned(), name.to_owned()))
-            .or_default();
+        let meta = self.meta(origin, name);
         meta.generation = generation;
         meta
     }
@@ -189,7 +247,7 @@ impl IdbFiles {
                 ..Loaded::default()
             };
         };
-        let Some((stored, start)) = parse_header(&bytes) else {
+        let Some(head) = Header::read(&mut std::io::Cursor::new(&bytes)) else {
             // Damaged header: treat as absent, the next write starts anew.
             remove_file(&path);
             return Loaded {
@@ -197,24 +255,27 @@ impl IdbFiles {
                 ..Loaded::default()
             };
         };
-        // A name-hash collision with another database: not ours.
-        if stored != name {
-            return Loaded {
-                generation,
-                ..Loaded::default()
-            };
-        }
+        let start = head.len as usize;
         let parsed = parse_frames(&bytes, start);
-        if parsed.valid < bytes.len() {
+        let mut torn = parsed.valid < bytes.len();
+        if head.origin.is_none() {
+            // An older file: record whose it is (kept as it was if that
+            // fails; the next load tries again).
+            let mut named = header(origin, name);
+            named.extend_from_slice(&bytes[start..parsed.valid]);
+            if let Err(e) = write_atomic(&path, &named) {
+                eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
+            } else {
+                torn = false;
+            }
+        }
+        if torn {
             // A torn tail: cut it so later appends follow valid frames.
             if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
                 let _ = f.set_len(parsed.valid as u64);
             }
         }
-        let meta = self
-            .dbs
-            .entry((origin.to_owned(), name.to_owned()))
-            .or_default();
+        let meta = self.meta(origin, name);
         meta.snapshot = parsed.snapshot;
         meta.log = parsed.log;
         Loaded {
@@ -249,7 +310,7 @@ impl IdbFiles {
                 .append(true)
                 .open(&path)?;
             if f.metadata()?.len() == 0 {
-                f.write_all(&header(name))?;
+                f.write_all(&header(origin, name))?;
             }
             f.write_all(&bytes)
         })();
@@ -279,16 +340,13 @@ impl IdbFiles {
             return;
         }
         let snap = frame(KIND_SNAPSHOT, version, text.as_bytes());
-        let mut bytes = header(name);
+        let mut bytes = header(origin, name);
         bytes.extend_from_slice(&snap);
         if let Err(e) = write_atomic(&path, &bytes) {
             eprintln!("lumen: indexedDB: cannot write {}: {e}", path.display());
             return;
         }
-        let meta = self
-            .dbs
-            .entry((origin.to_owned(), name.to_owned()))
-            .or_default();
+        let meta = self.meta(origin, name);
         meta.snapshot = snap.len() as u64;
         meta.log = 0;
     }
@@ -315,7 +373,7 @@ impl IdbFiles {
         let mut out: Vec<(String, u64)> = entries
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "idb"))
-            .filter_map(|e| list_one(&e.path()))
+            .filter_map(|e| list_one(&e.path(), origin))
             .collect();
         out.sort();
         out
@@ -330,7 +388,9 @@ impl IdbFiles {
             .map(|entries| {
                 entries
                     .flatten()
-                    .filter_map(|e| e.metadata().ok())
+                    .filter_map(|e| std::fs::File::open(e.path()).ok())
+                    .filter(|f| Header::read(&mut &*f).is_some_and(|h| h.is_of(origin)))
+                    .filter_map(|f| f.metadata().ok())
                     .map(|m| m.len())
                     .sum()
             })
@@ -345,24 +405,18 @@ impl IdbFiles {
             let meta = self.bump(&origin, &name);
             meta.snapshot = 0;
             meta.log = 0;
+            meta.path = None;
         }
     }
 }
 
-/// Name and version of one database file, walking frame heads only.
-fn list_one(path: &Path) -> Option<(String, u64)> {
+/// Name and version of one database file of `origin`, walking frame heads
+/// only.
+fn list_one(path: &Path, origin: &str) -> Option<(String, u64)> {
     let mut f = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 16];
-    f.read_exact(&mut head).ok()?;
-    if &head[..8] != MAGIC || u32::from_le_bytes(head[8..12].try_into().ok()?) != FORMAT {
-        return None;
-    }
-    let len = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
-    let mut name = vec![0u8; len];
-    f.read_exact(&mut name).ok()?;
-    let name = String::from_utf8(name).ok()?;
+    let head = Header::read(&mut f).filter(|h| h.is_of(origin))?;
     let total = f.metadata().ok()?.len();
-    let mut pos = 16 + len as u64;
+    let mut pos = head.len;
     let mut version = None;
     let mut fh = [0u8; FRAME_HEADER];
     while pos + FRAME_HEADER as u64 <= total {
@@ -375,7 +429,7 @@ fn list_one(path: &Path) -> Option<(String, u64)> {
         version = Some(u64::from_le_bytes(fh[5..13].try_into().ok()?));
         pos += FRAME_HEADER as u64 + size;
     }
-    Some((name, version?))
+    Some((head.name, version?))
 }
 
 #[cfg(test)]
@@ -450,6 +504,67 @@ mod tests {
         // Garbage instead of a header is ignored.
         std::fs::write(&path, b"nonsense").unwrap();
         assert!(files(&dir).load(O, "db").records.is_empty());
+    }
+
+    /// A file whose header names another origin (two origins with one
+    /// directory name) or another database is neither read, listed, written
+    /// nor deleted: the database gets a file of its own.
+    #[test]
+    fn files_of_other_origins_are_left_alone() {
+        let dir = TempDir::new("idborigin");
+        let mut a = files(&dir);
+        let path = a.path(O, "db").unwrap();
+        let theirs = {
+            let mut bytes = header("https://other.example", "db");
+            bytes.extend_from_slice(&frame(KIND_OPS, 1, b"secret"));
+            bytes
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &theirs).unwrap();
+        let mut a = files(&dir);
+        assert!(a.load(O, "db").records.is_empty());
+        assert!(a.list(O).is_empty());
+        assert_eq!(a.usage(O), 0);
+        let (g, ..) = a.append(O, "db", 0, 3, "mine");
+        a.snapshot(O, "db", g, 3, "mine too");
+        let mut b = files(&dir);
+        assert_eq!(b.load(O, "db").records, ["mine too"]);
+        assert_eq!(b.list(O), vec![("db".to_owned(), 3)]);
+        assert!(b.usage(O) > 0);
+        b.delete(O, "db");
+        assert!(files(&dir).list(O).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    }
+
+    /// Databases written before the header held an origin keep working and
+    /// get theirs on the first load.
+    #[test]
+    fn files_without_an_origin_are_adopted() {
+        let dir = TempDir::new("idbold");
+        let mut a = files(&dir);
+        let path = a.path(O, "db").unwrap();
+        let mut old = MAGIC.to_vec();
+        old.extend_from_slice(&FORMAT_UNNAMED.to_le_bytes());
+        old.extend_from_slice(&2u32.to_le_bytes());
+        old.extend_from_slice(b"db");
+        old.extend_from_slice(&frame(KIND_OPS, 4, b"kept"));
+        let whole = old.len();
+        old.extend_from_slice(&frame(KIND_OPS, 4, b"torn")[..9]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(a.list(O), vec![("db".to_owned(), 4)]);
+        let loaded = a.load(O, "db");
+        assert_eq!((loaded.version, loaded.records), (4, vec!["kept".into()]));
+        let new = std::fs::read(&path).unwrap();
+        assert!(new.starts_with(&header(O, "db")));
+        assert_eq!(new.len(), whole + 4 + O.len());
+        a.append(O, "db", 0, 4, "more");
+        assert_eq!(files(&dir).load(O, "db").records, ["kept", "more"]);
+
+        // Appending without loading first leaves the old header usable.
+        std::fs::write(&path, &old[..whole]).unwrap();
+        files(&dir).append(O, "db", 0, 4, "more");
+        assert_eq!(files(&dir).load(O, "db").records, ["kept", "more"]);
     }
 
     #[test]

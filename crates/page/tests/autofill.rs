@@ -151,6 +151,7 @@ fn datalist_suggestions_filter_by_substring_and_fill_like_chrome() {
     );
     let before = events_for(&shared, "#b").len();
     h.send(EngineCommand::Autofill(AutofillCommand::Accept {
+        origin: q.origin.clone(),
         token: q.token,
         value: "Edge".into(),
         fill: Fill::Datalist,
@@ -182,6 +183,7 @@ fn datalist_suggestions_filter_by_substring_and_fill_like_chrome() {
     );
     // A stale token is ignored.
     h.send(EngineCommand::Autofill(AutofillCommand::Accept {
+        origin: q.origin.clone(),
         token: q.token,
         value: "Firefox".into(),
         fill: Fill::Datalist,
@@ -280,9 +282,16 @@ fn credentials_filled_on_load_are_hidden_from_script_until_interaction() {
     }));
     drain(&h, Duration::from_millis(150));
     let call = h.layout.last();
-    let shown = |n: NodeId| call.controls.get(&n).and_then(|c| c.value.clone());
-    assert_eq!(shown(u).as_deref(), Some("alice"), "rendered filled");
-    assert_eq!(shown(p).as_deref(), Some("s3cret"));
+    let shown = |n: NodeId| {
+        let c = call.controls.get(&n);
+        (
+            c.and_then(|c| c.value.clone()),
+            c.and_then(|c| c.suggested.as_deref().map(str::to_owned)),
+        )
+    };
+    // Rendered as a suggested value; the value itself stays empty.
+    assert_eq!(shown(u), (None, Some("alice".to_owned())));
+    assert_eq!(shown(p), (None, Some("s3cret".to_owned())));
     let log = |h: &Harness| {
         h.input(InputEvent::KeyUp(key(Key::Named(
             lumen_common::msg::NamedKey::F(9),
@@ -320,7 +329,21 @@ fn login_fields_offer_credentials_and_accept_fills_both() {
     let q = query(&h);
     assert_eq!(q.login, Some(LoginRole::Username));
     assert_eq!(q.origin, "https://example.com");
+    // A choice made for a document of another origin is ignored, even with
+    // the right token.
     h.send(EngineCommand::Autofill(AutofillCommand::Accept {
+        origin: "https://evil.example".into(),
+        token: q.token,
+        value: "bob".into(),
+        fill: Fill::Credential {
+            password: "hunter2".into(),
+        },
+    }));
+    drain(&h, Duration::from_millis(150));
+    assert!(events_for(&shared, "#p").is_empty());
+    assert_eq!(probe(&h, "autofill"), "autofill false");
+    h.send(EngineCommand::Autofill(AutofillCommand::Accept {
+        origin: q.origin.clone(),
         token: q.token,
         value: "bob".into(),
         fill: Fill::Credential {
@@ -347,6 +370,7 @@ fn login_fields_offer_credentials_and_accept_fills_both() {
     let q = query(&h);
     assert_eq!(q.login, Some(LoginRole::Password));
     assert!(!q.entries, "no entries for passwords");
+    assert_eq!(q.value, "", "the password stays in the engine");
     type_text(&h, "x");
     assert_eq!(probe(&h, "autofill"), "autofill false");
     h.shutdown();
@@ -428,5 +452,269 @@ fn submission_reports_entries_and_the_typed_credential() {
             new_password: true,
         })
     );
+    h.shutdown();
+}
+
+/// The page of the side-channel test: three login forms (the first one
+/// submitted by script, the second one's field set by script, the third
+/// one's type changed) and a probe on key release.
+fn gated_page() -> Document {
+    page(|b| {
+        let mut b = b
+            .open("script", &[])
+            .text("listen keyup log-value #p1|log-value #p2|log-value #p3|log-autofill #p2|log-autofill #p3|log done")
+            .close();
+        for i in 1..=3 {
+            let (f, u, p) = (format!("f{i}"), format!("u{i}"), format!("p{i}"));
+            b = b
+                .open("form", &[("id", f.as_str()), ("action", "/done")])
+                .open("input", &[("id", u.as_str()), ("name", "user")])
+                .close()
+                .open(
+                    "input",
+                    &[
+                        ("id", p.as_str()),
+                        ("name", "pass"),
+                        ("type", "password"),
+                        ("minlength", "20"),
+                        ("pattern", "x+"),
+                    ],
+                )
+                .close()
+                .close();
+        }
+        b
+    })
+}
+
+#[test]
+fn suggested_credentials_leak_through_no_side_channel() {
+    let doc = gated_page();
+    let (p1, p2, p3) = (id(&doc, "p1"), id(&doc, "p2"), id(&doc, "p3"));
+    let (h, _shared, _) = with_js(doc);
+    h.send(EngineCommand::Autofill(AutofillCommand::FillLogin {
+        origin: "https://example.com".into(),
+        username: "alice".into(),
+        password: "s3cret".into(),
+    }));
+    drain(&h, Duration::from_millis(150));
+    // No user interaction yet. Validation sees an empty field (minlength
+    // and pattern do not apply to ""): every field is valid.
+    let call = h.layout.last();
+    assert!(
+        [p1, p2, p3]
+            .iter()
+            .all(|p| call.controls[p].value.is_none()),
+        "no value in the control state"
+    );
+    // Script sets one field (setRangeText goes through the same setter)
+    // and changes another one's type: both lose their suggestion.
+    h.send(EngineCommand::Eval {
+        source: "set-value #p2 mine; set-attr #p3 type text".into(),
+    });
+    drain(&h, Duration::from_millis(150));
+    let call = h.layout.last();
+    assert!(call.controls[&p2].suggested.is_none());
+    assert!(call.controls.get(&p3).is_none_or(|c| c.suggested.is_none()));
+    // A script submission sends the empty value.
+    h.send(EngineCommand::Eval {
+        source: "submit #f1".into(),
+    });
+    let events = h.until(|e| matches!(e, EngineEvent::OpenUrl { .. }));
+    let url = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::OpenUrl { url, .. } => Some(url.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(url.ends_with("user=&pass="), "{url}");
+    assert!(
+        !events.iter().any(|e| matches!(e, EngineEvent::Autofill(AutofillEvent::Submitted(s)) if s.credential.is_some())),
+        "no credential from a suggestion"
+    );
+    // The first interaction reveals only the untouched field.
+    click(&h, Point::new(5.0, 700.0));
+    drain(&h, Duration::from_millis(150));
+    h.input(InputEvent::KeyUp(key(Key::Named(
+        lumen_common::msg::NamedKey::F(9),
+    ))));
+    let lines: Vec<String> =
+        consoles(&h.until(|e| matches!(e, EngineEvent::Console(m) if m.text == "done")));
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("value") || l.starts_with("autofill"))
+        .collect();
+    assert_eq!(
+        lines[lines.len() - 5..],
+        [
+            "value s3cret",
+            "value mine",
+            "value ",
+            "autofill false",
+            "autofill false"
+        ]
+    );
+    h.shutdown();
+}
+
+fn script_login_page(on_click: &str) -> Document {
+    page(move |b| {
+        b.open("script", &[])
+            .text("log ready")
+            .close()
+            .open("form", &[("id", "f")])
+            .open("input", &[("id", "u"), ("name", "user")])
+            .close()
+            .open(
+                "input",
+                &[("id", "p"), ("name", "pass"), ("type", "password")],
+            )
+            .close()
+            .open(
+                "button",
+                &[("id", "b"), ("type", "button"), ("onclick", on_click)],
+            )
+            .text("Sign in")
+            .close()
+            .close()
+    })
+}
+
+fn script_login_events(on_click: &str, gesture: bool) -> Vec<EngineEvent> {
+    let doc = script_login_page(on_click);
+    let (u, p, b) = (id(&doc, "u"), id(&doc, "p"), id(&doc, "b"));
+    let fetcher = fetcher().with("https://example.com/api", "application/json", "{}");
+    let (h, _shared) = scripted(Arc::new(fetcher), vec![doc]);
+    h.navigate(HOME);
+    h.until_loaded();
+    click(&h, point_of(&h, u));
+    type_text(&h, "alice");
+    click(&h, point_of(&h, p));
+    type_text(&h, "pw1");
+    if gesture {
+        click(&h, point_of(&h, b));
+    } else {
+        h.send(EngineCommand::Eval {
+            source: on_click.replace('|', ";"),
+        });
+    }
+    let events = drain(&h, Duration::from_millis(300));
+    h.shutdown();
+    events
+}
+
+fn script_login(events: &[EngineEvent]) -> Option<SubmittedCredential> {
+    events.iter().find_map(|e| match e {
+        EngineEvent::Autofill(AutofillEvent::ScriptLogin { origin, credential }) => {
+            assert_eq!(origin, "https://example.com");
+            Some(credential.clone())
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn script_sign_ins_are_offered_after_a_request_and_a_vanished_form() {
+    let alice = SubmittedCredential {
+        username: "alice".into(),
+        password: "pw1".into(),
+        new_password: false,
+    };
+    // fetch, then the form goes away: success.
+    let events = script_login_events("fetch https://example.com/api|detach #f", true);
+    assert_eq!(script_login(&events), Some(alice.clone()));
+    // fetch, then pushState: success.
+    let events = script_login_events(
+        "fetch https://example.com/api|push https://example.com/home",
+        true,
+    );
+    assert_eq!(script_login(&events), Some(alice));
+    // The form stays with the password cleared (an error): nothing.
+    let events = script_login_events("fetch https://example.com/api|set-value #p", true);
+    assert_eq!(script_login(&events), None);
+    // The form goes away without a finished request: nothing (yet).
+    let events = script_login_events("detach #f", true);
+    assert_eq!(script_login(&events), None);
+    // No user gesture: nothing.
+    let events = script_login_events("fetch https://example.com/api|detach #f", false);
+    assert_eq!(script_login(&events), None);
+}
+
+/// Sign in by a click whose handler fetches, then navigate to `target`.
+fn script_login_then_navigate(target: &str) -> Vec<EngineEvent> {
+    let doc = script_login_page("fetch https://example.com/api");
+    let (p, b) = (id(&doc, "p"), id(&doc, "b"));
+    let fetcher = fetcher()
+        .with("https://example.com/api", "application/json", "{}")
+        .with(target, "text/html", "next");
+    let (h, _shared) = scripted(Arc::new(fetcher), vec![doc]);
+    h.navigate(HOME);
+    h.until_loaded();
+    click(&h, point_of(&h, p));
+    type_text(&h, "pw1");
+    click(&h, point_of(&h, b));
+    drain(&h, Duration::from_millis(100));
+    h.navigate(target);
+    let events = h.until_loaded();
+    h.shutdown();
+    events
+}
+
+#[test]
+fn a_script_sign_in_that_navigates_is_reported_as_submitted_before_the_commit() {
+    let events = script_login_then_navigate("https://example.com/home");
+    let submitted = events.iter().position(|e| {
+        matches!(e, EngineEvent::Autofill(AutofillEvent::Submitted(s))
+            if s.credential.as_ref().is_some_and(|c| c.password == "pw1"))
+    });
+    let committed = events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::NavigationCommitted { .. }));
+    assert!(submitted.is_some() && submitted < committed, "{events:?}");
+    // Another origin: the credential is dropped.
+    let events = script_login_then_navigate("https://other.example/home");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Autofill(AutofillEvent::Submitted(_))))
+            && script_login(&events).is_none(),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_submission_without_a_user_gesture_reports_no_credential() {
+    let (h, _shared, _) = with_js(gated_page());
+    h.send(EngineCommand::Eval {
+        source: "set-value #u1 mallory; set-value #p1 made-up; submit #f1".into(),
+    });
+    let events = h.until(|e| matches!(e, EngineEvent::OpenUrl { .. }));
+    let submitted = events.iter().find_map(|e| match e {
+        EngineEvent::Autofill(AutofillEvent::Submitted(s)) => Some(s),
+        _ => None,
+    });
+    assert!(submitted.is_some_and(|s| s.credential.is_none()));
+    h.shutdown();
+}
+
+#[test]
+fn a_press_on_the_datalist_indicator_lists_every_option() {
+    let doc = datalist_page();
+    let b = id(&doc, "b");
+    let (h, _shared, _) = with_js(doc);
+    click(&h, point_of(&h, b));
+    query(&h);
+    type_text(&h, "zz");
+    assert!(last_query(&h).datalist.is_empty());
+    // The fake layout gives the field the whole 20 px row: its inline end
+    // (a while later, so the press is no double click).
+    std::thread::sleep(Duration::from_millis(700));
+    let width = h.layout.last().viewport.width;
+    click(&h, Point::new(width - 3.0, point_of(&h, b).y));
+    let q = last_query(&h);
+    assert_eq!(q.value, "zz");
+    assert_eq!(q.datalist.len(), 4, "every option despite the typed text");
     h.shutdown();
 }

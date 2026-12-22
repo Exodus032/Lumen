@@ -691,13 +691,22 @@ impl Drop for SiteStorage {
 
 /// IndexedDB natives (`idbLoad`, `idbGen`, `idbAppend`, `idbSnapshot`,
 /// `idbDelete`, `idbList`) and `storageUsage` on a realm's native object;
-/// `origin` is the realm's origin (`null` = opaque: memory only).
+/// `origin` is the realm's origin (`None` = opaque: no storage; `idbAllowed`
+/// lets the `idb` chunk refuse as browsers do, and the natives keep nothing
+/// even when called).
 pub(crate) fn install_natives<'js>(
     ctx: &Ctx<'js>,
     n: &Object<'js>,
     storage: &Arc<SiteStorage>,
-    origin: Rc<dyn Fn() -> String>,
+    origin: Rc<dyn Fn() -> Option<String>>,
 ) -> Result<()> {
+    {
+        let origin = origin.clone();
+        n.set(
+            "idbAllowed",
+            Function::new(ctx.clone(), move || origin().is_some())?,
+        )?;
+    }
     {
         let (st, origin) = (storage.clone(), origin.clone());
         n.set(
@@ -705,8 +714,14 @@ pub(crate) fn install_natives<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, name: String| -> Result<Array<'js>> {
-                    let loaded = lock(&st.idb).load(&origin(), &name);
                     let out = Array::new(ctx.clone())?;
+                    let Some(origin) = origin() else {
+                        out.set(0, 0)?;
+                        out.set(1, 0)?;
+                        out.set(2, Vec::<String>::new())?;
+                        return Ok(out);
+                    };
+                    let loaded = lock(&st.idb).load(&origin, &name);
                     out.set(0, loaded.generation as f64)?;
                     out.set(1, loaded.version as f64)?;
                     out.set(2, loaded.records)?;
@@ -720,7 +735,7 @@ pub(crate) fn install_natives<'js>(
         n.set(
             "idbGen",
             Function::new(ctx.clone(), move |name: String| -> f64 {
-                lock(&st.idb).generation(&origin(), &name) as f64
+                origin().map_or(0.0, |o| lock(&st.idb).generation(&o, &name) as f64)
             })?,
         )?;
     }
@@ -731,8 +746,11 @@ pub(crate) fn install_natives<'js>(
             Function::new(
                 ctx.clone(),
                 move |name: String, generation: f64, version: f64, text: String| -> Vec<f64> {
+                    let Some(origin) = origin() else {
+                        return vec![generation, 0.0, 0.0];
+                    };
                     let (generation, stale, compact) = lock(&st.idb).append(
-                        &origin(),
+                        &origin,
                         &name,
                         generation as u64,
                         version as u64,
@@ -754,13 +772,15 @@ pub(crate) fn install_natives<'js>(
             Function::new(
                 ctx.clone(),
                 move |name: String, generation: f64, version: f64, text: String| {
-                    lock(&st.idb).snapshot(
-                        &origin(),
-                        &name,
-                        generation as u64,
-                        version as u64,
-                        &text,
-                    );
+                    if let Some(origin) = origin() {
+                        lock(&st.idb).snapshot(
+                            &origin,
+                            &name,
+                            generation as u64,
+                            version as u64,
+                            &text,
+                        );
+                    }
                 },
             )?,
         )?;
@@ -770,7 +790,9 @@ pub(crate) fn install_natives<'js>(
         n.set(
             "idbDelete",
             Function::new(ctx.clone(), move |name: String| {
-                lock(&st.idb).delete(&origin(), &name);
+                if let Some(origin) = origin() {
+                    lock(&st.idb).delete(&origin, &name);
+                }
             })?,
         )?;
     }
@@ -780,7 +802,8 @@ pub(crate) fn install_natives<'js>(
             "idbList",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Array<'js>> {
                 let out = Array::new(ctx.clone())?;
-                for (i, (name, version)) in lock(&st.idb).list(&origin()).into_iter().enumerate() {
+                let list = origin().map_or_else(Vec::new, |o| lock(&st.idb).list(&o));
+                for (i, (name, version)) in list.into_iter().enumerate() {
                     let row = Array::new(ctx.clone())?;
                     row.set(0, name)?;
                     row.set(1, version as f64)?;
@@ -795,7 +818,7 @@ pub(crate) fn install_natives<'js>(
         n.set(
             "storageUsage",
             Function::new(ctx.clone(), move || -> Vec<f64> {
-                let (idb, caches) = st.usage(&origin());
+                let (idb, caches) = origin().map_or((0, 0), |o| st.usage(&o));
                 vec![idb as f64, caches as f64]
             })?,
         )?;

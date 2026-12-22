@@ -153,7 +153,7 @@ fn websocket_open_send_message_binary_and_close() {
     let request = fake.ws_requests().remove(0);
     assert_eq!(request.url.as_str(), "wss://example.test/chat");
     assert_eq!(request.protocols, ["chat", "superchat"]);
-    assert_eq!(request.origin, "https://example.com");
+    assert_eq!(request.client.initiator.serialized(), "https://example.com");
 
     run(
         &mut *ctx,
@@ -286,7 +286,7 @@ fn event_source_lifecycle_and_named_events() {
     let request = fake.es_requests().remove(0);
     assert_eq!(request.url.as_str(), "https://example.com/events");
     assert!(request.with_credentials);
-    assert_eq!(request.document.unwrap().as_str(), DOC_URL);
+    assert_eq!(request.client.url.as_str(), DOC_URL);
 
     fake.send_es(EventSourceEvent::Open);
     ctx.run_pending(Instant::now());
@@ -317,4 +317,70 @@ fn event_source_lifecycle_and_named_events() {
     assert_eq!(logs(&host).last().unwrap(), "closed:2");
     // A connection that already failed needs no close command.
     assert!(!fake.es_command());
+}
+
+/// Workers open their own sockets: the events wake the worker's loop.
+#[test]
+fn worker_websocket_and_event_source() {
+    let fake = Arc::new(FakeSockets::default());
+    let (host, mut ctx) = fixture(fake.clone());
+    run(
+        &mut *ctx,
+        "const src = `const ws = new WebSocket('wss://example.test/chat'); ws.binaryType = 'arraybuffer';
+           ws.onopen = () => { ws.send('hi'); postMessage('open'); };
+           ws.onmessage = e => postMessage(typeof e.data === 'string' ? e.data : e.data.byteLength);
+           ws.onclose = e => {
+             const es = new EventSource('https://example.com/events');
+             es.onmessage = m => { es.close(); postMessage([e.code, e.wasClean, m.data, m.lastEventId].join()); };
+             postMessage('closed');
+           };
+           postMessage('ready');`;
+         new Worker('data:text/javascript,' + encodeURIComponent(src)).onmessage = e => console.log(e.data);",
+    );
+    let mut wait = |line: &str| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while logs(&host).last().map(String::as_str) != Some(line) {
+            assert!(Instant::now() < end, "no {line:?} in {:?}", logs(&host));
+            ctx.run_pending(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait("ready");
+    let request = fake.ws_requests().remove(0);
+    assert_eq!(
+        request.client.initiator.serialized(),
+        "null",
+        "a data: worker is opaque"
+    );
+    let wake = request.waker.expect("a worker wakes its own loop");
+    fake.send_ws(WebSocketEvent::Open {
+        protocol: String::new(),
+        extensions: String::new(),
+    });
+    wake();
+    wait("open");
+    assert_eq!(
+        fake.ws_command(),
+        Some(WebSocketCommand::Text("hi".to_owned()))
+    );
+    fake.send_ws(WebSocketEvent::Binary(vec![1, 2, 3]));
+    wake();
+    wait("3");
+    fake.send_ws(WebSocketEvent::Close {
+        code: 1000,
+        reason: String::new(),
+        was_clean: true,
+    });
+    wake();
+    wait("closed");
+    let wake = fake.es_requests().remove(0).waker.expect("waker");
+    fake.send_es(EventSourceEvent::Open);
+    fake.send_es(EventSourceEvent::Message {
+        event: "message".to_owned(),
+        data: "sse".to_owned(),
+        last_event_id: "7".to_owned(),
+    });
+    wake();
+    wait("1000,true,sse,7");
+    assert!(fake.es_command());
 }

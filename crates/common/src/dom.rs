@@ -54,9 +54,12 @@
 //! every flat-tree helper then equals its light-tree counterpart.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Url;
 use crate::forms::ControlState;
+
+pub mod xml;
 
 /// Index of a node in its [`Document`] arena. Only meaningful for the
 /// document that created it.
@@ -85,6 +88,9 @@ pub enum Namespace {
     Html,
     Svg,
     MathMl,
+    /// Any other namespace, or none: an index into the owning document's
+    /// table ([`Document::namespace_uri`]).
+    Other(u16),
 }
 
 /// One attribute. For HTML elements `name` is lowercase ASCII.
@@ -310,6 +316,9 @@ pub enum ShadowRootMode {
     Closed,
 }
 
+/// Element name of `DocumentFragment` nodes.
+pub const FRAGMENT: &str = "#document-fragment";
+
 /// Payload of a [`NodeData::ShadowRoot`] node (the `attachShadow` init).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShadowRootData {
@@ -480,6 +489,9 @@ impl ChangeLog {
     }
 }
 
+/// The next document's first [`Document::tree_version`].
+static NEXT_VERSIONS: AtomicU64 = AtomicU64::new(0);
+
 /// A DOM document: the node arena plus document-level metadata.
 #[derive(Clone, Debug)]
 pub struct Document {
@@ -490,6 +502,12 @@ pub struct Document {
     /// The creator's base URL for `about:blank`/`about:srcdoc` frame
     /// documents: relative URLs resolve against it, not `about:`.
     pub fallback_base: Option<Url>,
+    /// Origin, sandbox and permissions policy of a document the page
+    /// loaded; `None` for others (`DOMParser`, tests), which are of their
+    /// URL's origin. Read the origin through [`Self::origin`].
+    pub security: Option<Box<crate::security::DocSecurity>>,
+    /// `Content-Security-Policy` response header values.
+    pub csp: Vec<String>,
     pub quirks_mode: QuirksMode,
     /// Web fonts registered for this document with
     /// `TextSystem::register_web_font`; the page sets a fresh
@@ -499,6 +517,10 @@ pub struct Document {
     /// The last user input that moved focus was a pointer press (not a
     /// key): script focus then shows no `:focus-visible` ring.
     pub pointer_focus: bool,
+    /// Where Tab continues while nothing has focus (HTML "sequential focus
+    /// navigation starting point"): the last focused element, pressed node
+    /// or fragment target.
+    pub focus_start: Option<NodeId>,
     /// `Some` while change tracking is on.
     changes: Option<ChangeLog>,
     /// Recycled slots, reused by `create_node` (only after
@@ -516,6 +538,17 @@ pub struct Document {
     controls: HashMap<NodeId, ControlState>,
     /// Host → its shadow root; empty (no allocation) without shadow DOM.
     shadow_roots: HashMap<NodeId, NodeId>,
+    /// `<template>` → its content fragment, and back. The content is a tree
+    /// of its own, not connected to the document.
+    template_contents: HashMap<NodeId, NodeId>,
+    template_hosts: HashMap<NodeId, NodeId>,
+    /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
+    xml: Option<Box<xml::XmlTables>>,
+    /// See [`Self::tree_version`].
+    tree_version: u64,
+    /// A `<base>` element was created here (attached or not): without one,
+    /// [`Self::base_url`] needs no search.
+    has_base: bool,
 }
 
 impl Document {
@@ -525,9 +558,12 @@ impl Document {
             nodes: vec![Node::new(NodeData::Document)],
             url,
             fallback_base: None,
+            security: None,
+            csp: Vec::new(),
             quirks_mode: QuirksMode::NoQuirks,
             font_scope: crate::text::FontScope::NONE,
             pointer_focus: false,
+            focus_start: None,
             changes: None,
             free: Vec::new(),
             recycled: Vec::new(),
@@ -537,7 +573,59 @@ impl Document {
             target: None,
             controls: HashMap::new(),
             shadow_roots: HashMap::new(),
+            template_contents: HashMap::new(),
+            template_hosts: HashMap::new(),
+            xml: None,
+            // Distinct ranges, so a version never matches another document's.
+            tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
+            has_base: false,
         }
+    }
+
+    /// The document's content security policies: its response's headers and
+    /// the `<meta http-equiv>` elements in its head.
+    pub fn csp_policies(&self) -> impl Iterator<Item = &str> {
+        let metas = self.head().into_iter().flat_map(|h| self.children(h));
+        let metas = metas.filter_map(|n| {
+            let e = self.element(n).filter(|e| e.is("meta"))?;
+            e.attr("http-equiv")?
+                .trim()
+                .eq_ignore_ascii_case("content-security-policy")
+                .then(|| e.attr("content"))?
+        });
+        self.csp.iter().map(String::as_str).chain(metas)
+    }
+
+    /// The restrictions of the sandboxed frame it is in.
+    pub fn sandbox(&self) -> crate::security::Sandbox {
+        self.security
+            .as_ref()
+            .map_or_else(Default::default, |s| s.sandbox)
+    }
+
+    /// The document's origin for every same-origin check. Not
+    /// `url.origin()`: a sandboxed document's is opaque, `about:blank` and
+    /// `srcdoc` documents have their creator's.
+    pub fn origin(&self) -> url::Origin {
+        match &self.security {
+            Some(security) => security.origin.clone(),
+            None => self.url.origin(),
+        }
+    }
+
+    /// Whether the sandbox of the document's frame has `restriction`.
+    pub fn is_sandboxed(&self, restriction: crate::security::Sandbox) -> bool {
+        self.security
+            .as_ref()
+            .is_some_and(|s| s.sandbox.contains(restriction))
+    }
+
+    /// Changes whenever children or attributes of any node change (tracked
+    /// or not), and differs between documents: a cheap "is what I derived
+    /// from the tree still valid" test. Tree-builder writes through
+    /// [`Self::node_mut`] do not count.
+    pub fn tree_version(&self) -> u64 {
+        self.tree_version
     }
 
     /// The document node ([`NodeId::ROOT`]).
@@ -625,6 +713,12 @@ impl Document {
     }
 
     fn record(&mut self, change: DomChange) {
+        if matches!(
+            change,
+            DomChange::Children { .. } | DomChange::Attribute { .. }
+        ) {
+            self.tree_version += 1;
+        }
         if self.changes.is_none() {
             return;
         }
@@ -651,41 +745,106 @@ impl Document {
         }
     }
 
+    /// Run `build`, which makes nodes outside the document: nothing is
+    /// recorded, so no insertion looks for the document above itself.
+    fn untracked<R>(&mut self, build: impl FnOnce(&mut Self) -> R) -> R {
+        let changes = self.changes.take();
+        let result = build(self);
+        self.changes = changes;
+        result
+    }
+
     // --- tree mutation ---------------------------------------------------------
+
+    /// `cloneNode`: a detached copy of `id`, with everything below it if
+    /// `deep` (template contents, but no shadow trees).
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        self.untracked(|doc| {
+            let root = doc.copy_node(id);
+            // (An explicit stack: the depth of a tree is the page's choice.)
+            let mut stack = if deep { vec![(id, root)] } else { Vec::new() };
+            while let Some((id, copy)) = stack.pop() {
+                let mut child = doc.node(id).first_child();
+                while let Some(c) = child {
+                    let cc = doc.copy_node(c);
+                    doc.append_child(copy, cc);
+                    stack.push((c, cc));
+                    child = doc.node(c).next_sibling();
+                }
+                if let Some(content) = doc.existing_template_content(id) {
+                    let cc = doc.copy_node(content);
+                    doc.set_template_content(copy, cc);
+                    stack.push((content, cc));
+                }
+            }
+            root
+        })
+    }
+
+    /// A copy of `id` alone.
+    fn copy_node(&mut self, id: NodeId) -> NodeId {
+        let data = match &self.node(id).data {
+            NodeData::Element(e) => NodeData::Element(ElementData {
+                state: Default::default(),
+                ..e.clone()
+            }),
+            other => other.clone(),
+        };
+        let copy = self.create_node(data);
+        self.copy_xml_node(id, copy);
+        copy
+    }
 
     /// Clone `src_id`'s subtree from another document into this one (the
     /// cross-document adoption/import primitive): a new detached subtree,
     /// returned with the old→new id map in pre-order (parent first, then
     /// children in order; wrappers are re-keyed with it by script).
     pub fn clone_foreign(&mut self, src: &Document, src_id: NodeId) -> Vec<(NodeId, NodeId)> {
+        self.untracked(|doc| doc.copy_foreign(src, src_id))
+    }
+
+    fn copy_foreign(&mut self, src: &Document, src_id: NodeId) -> Vec<(NodeId, NodeId)> {
+        enum Place {
+            Root,
+            Child(NodeId),
+            Content(NodeId),
+        }
         let mut map = Vec::new();
-        self.clone_foreign_node(src, src_id, &mut map);
+        // (An explicit stack: the depth of a tree is the page's choice.)
+        let mut stack = vec![(src_id, Place::Root)];
+        while let Some((id, place)) = stack.pop() {
+            let Some(new) = self.copy_foreign_node(src, id) else {
+                continue;
+            };
+            map.push((id, new));
+            match place {
+                Place::Root => {}
+                Place::Child(parent) => self.append_child(parent, new),
+                Place::Content(template) => self.set_template_content(template, new),
+            }
+            let content = src.existing_template_content(id);
+            stack.extend(content.map(|c| (c, Place::Content(new))));
+            let start = stack.len();
+            stack.extend(src.children(id).map(|c| (c, Place::Child(new))));
+            stack[start..].reverse();
+        }
         map
     }
 
-    fn clone_foreign_node(
-        &mut self,
-        src: &Document,
-        src_id: NodeId,
-        map: &mut Vec<(NodeId, NodeId)>,
-    ) -> NodeId {
-        let data = src.node(src_id).data.clone();
+    /// A copy of one node of another document; `None` for the document node.
+    fn copy_foreign_node(&mut self, src: &Document, id: NodeId) -> Option<NodeId> {
+        let data = src.node(id).data.clone();
         if matches!(data, NodeData::Document) {
-            return NodeId::ROOT;
+            return None;
         }
         let new = self.create_node(data);
-        map.push((src_id, new));
-        for child in src.children(src_id) {
-            let c = self.clone_foreign_node(src, child, map);
-            if c != NodeId::ROOT {
-                self.append_child(new, c);
-            }
-        }
-        new
+        self.copy_xml(src, id, new);
+        Some(new)
     }
 
     /// Create an unattached node (reusing a recycled slot when available).
     pub fn create_node(&mut self, data: NodeData) -> NodeId {
+        self.has_base |= matches!(&data, NodeData::Element(e) if e.is("base"));
         while let Some(id) = self.free.pop() {
             // A revived slot (linked again through a stale id) is in use.
             if self.nodes[id.index()].recycled {
@@ -924,6 +1083,14 @@ impl Document {
                         .filter_map(|n| self.shadow_roots.remove(n)),
                 );
             }
+            if !self.template_contents.is_empty() {
+                for n in &subtree[start..] {
+                    if let Some(content) = self.template_contents.remove(n) {
+                        self.template_hosts.remove(&content);
+                        trees.push(content);
+                    }
+                }
+            }
         }
         for n in subtree {
             for slot in [
@@ -937,6 +1104,9 @@ impl Document {
                 }
             }
             self.controls.remove(&n);
+            if let Some(x) = &mut self.xml {
+                x.forget(n);
+            }
             self.nodes[n.index()] = Node {
                 recycled: true,
                 ..Node::new(NodeData::Comment(String::new()))
@@ -1060,6 +1230,7 @@ impl Document {
     pub fn set_focus(&mut self, node: Option<NodeId>) {
         let new = node.and_then(|n| self.designatable(n));
         let old = std::mem::replace(&mut self.focused, new);
+        self.focus_start = new.or(self.focus_start);
         if let Some(o) = old
             && old != new
         {
@@ -1208,6 +1379,9 @@ impl Document {
     /// creator's for `about:` frame documents, otherwise the document URL).
     pub fn base_url(&self) -> Url {
         let fallback = self.fallback_base.as_ref().unwrap_or(&self.url);
+        if !self.has_base {
+            return fallback.clone();
+        }
         self.elements_by_tag("base")
             .find_map(|id| self.element(id)?.attr("href"))
             .and_then(|href| fallback.join(href.trim()).ok())
@@ -1217,6 +1391,48 @@ impl Document {
     /// Resolve an attribute value such as `href`/`src` against [`Self::base_url`].
     pub fn resolve_url(&self, href: &str) -> Option<Url> {
         self.base_url().join(href.trim()).ok()
+    }
+
+    // --- template contents -------------------------------------------------------
+
+    /// The content fragment of `<template>` element `template`, created when
+    /// it has none yet.
+    pub fn template_content(&mut self, template: NodeId) -> NodeId {
+        if let Some(&content) = self.template_contents.get(&template) {
+            return content;
+        }
+        let content = self.create_element(FRAGMENT, Vec::new());
+        self.set_template_content(template, content);
+        content
+    }
+
+    /// [`Self::template_content`] if there is one.
+    pub fn existing_template_content(&self, template: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&template).copied()
+    }
+
+    /// Make the unattached fragment `content` the content of `template`.
+    pub fn set_template_content(&mut self, template: NodeId, content: NodeId) {
+        self.template_contents.insert(template, content);
+        self.template_hosts.insert(content, template);
+    }
+
+    /// The `<template>` whose content fragment is `root`.
+    pub fn template_host(&self, root: NodeId) -> Option<NodeId> {
+        self.template_hosts.get(&root).copied()
+    }
+
+    /// The top of the trees that keep `id` alive: its root, for template
+    /// contents that of the template.
+    pub fn owning_root(&self, id: NodeId) -> NodeId {
+        let mut n = id;
+        loop {
+            let root = self.ancestors(n).last().unwrap_or(n);
+            match self.template_host(root) {
+                Some(host) => n = host,
+                None => return root,
+            }
+        }
     }
 
     // --- shadow DOM (site compat; see the module docs) --------------------------

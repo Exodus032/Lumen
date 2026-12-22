@@ -760,7 +760,7 @@ fn mutate(doc: &mut Document, rng: &mut Rng) {
 fn restyle_equals_full_recompute_randomized() {
     let engine = CssEngine::new();
     let s = sheets(&engine, &[PROPERTY_CSS]);
-    let mut seen = [0usize; 3];
+    let mut seen = [0usize; StyleDamage::Relayout as usize + 1];
     for seed in 0..200u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let m = media(
@@ -792,8 +792,14 @@ fn restyle_equals_full_recompute_randomized() {
     }
     // The mutations exercise every damage class.
     assert!(
-        seen.iter().all(|&n| n > 20),
-        "damage counts None/Repaint/Relayout: {seen:?}"
+        [
+            StyleDamage::None,
+            StyleDamage::Repaint,
+            StyleDamage::Relayout
+        ]
+        .iter()
+        .all(|&d| seen[d as usize] > 20),
+        "damage counts None/Repaint/Transform/Relayout: {seen:?}"
     );
 }
 
@@ -818,7 +824,7 @@ fn restyle_sheets_equals_full_recompute_randomized() {
     let engine = CssEngine::new();
     let pool = sheets(&engine, SHEET_POOL);
     let own = sheets(&engine, &[PROPERTY_CSS]);
-    let mut seen = [0usize; 3];
+    let mut seen = [0usize; StyleDamage::Relayout as usize + 1];
     for seed in 0..120u64 {
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let m = media(
@@ -876,8 +882,14 @@ fn restyle_sheets_equals_full_recompute_randomized() {
         }
     }
     assert!(
-        seen.iter().all(|&n| n > 20),
-        "damage counts None/Repaint/Relayout: {seen:?}"
+        [
+            StyleDamage::None,
+            StyleDamage::Repaint,
+            StyleDamage::Relayout
+        ]
+        .iter()
+        .all(|&d| seen[d as usize] > 20),
+        "damage counts None/Repaint/Transform/Relayout: {seen:?}"
     );
 }
 

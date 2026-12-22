@@ -1,0 +1,16 @@
+literals_share_shapes_safely => [{"x":1,"z":null,"w":9},{"x":3,"y":4,"z":null},{"x":5,"y":"got","z":null},{"x":7,"y":8,"z":null},["x","z","w"],"TypeErrorTypeError",false,{"value":8,"writable":true,"enumerable":true,"configurable":true}]
+literal_keys_and_accessors => [["1","2","a","__proto__"],3,1,5,4,"undefined"]
+literal_ignores_prototype_setters => 2,true,setter 1,proto
+same_key_different_flags => true,false,false,true,true,false,false,true,{"value":1,"writable":true,"enumerable":true,"configurable":true}
+prototype_mutation_after_caching => A,A,A,B,A2,A2,TypeError,O,own1
+class_fields_on_exotic_receivers => true,a:1truetruetrue,b:undefinedtruetruetrue,c1:3truetruetrue,TypeError,TypeError,TypeError,1,true,3,0,1,["zero",6,7,"added"],4
+array_method_lookup => ,function,own,3,4,4,map/5,hole,hole,,1,4,TypeError,1,4294967295,last,no,true
+strict_equality => 101,010,010,010,101,101,101,101,010,101,010,101,101,010,010,010,101,101,010,010,010,010,010,101,101
+strict_equality_frees_operands => 1008
+function_objects => length/name/prototype,length:1:0:0:1,name:decl:0:0:1,prototype:obj:1:0:0,new,length/name,length:2:0:0:1,name:arrow:0:0:1,prototype:-,TypeError,length/name/prototype,length:0:0:0:1,name::0:0:1,prototype:obj:1:0:0,new,length/name,length:1:0:0:1,name:method:0:0:1,prototype:-,TypeError,length/name/prototype/s,length:2:0:0:1,name:K:0:0:1,prototype:obj:0:0:0,new,length/name,length:0:0:0:1,name:s:0:0:1,prototype:-,TypeError,length/name/prototype,length:1:0:0:1,name:gen:0:0:1,prototype:obj:1:0:0,TypeError,length/name,length:0:0:0:1,name:as:0:0:1,prototype:-,TypeError,length/name/prototype,length:0:0:0:1,name:ag:0:0:1,prototype:obj:1:0:0,TypeError,true,false,true
+function_property_changes_stay_local => ,1,1,mine,other,object,named,1,false,true,x,function,5,5,
+native_calls_from_bytecode => -Infinity,1,3,-1,12,TypeError,TypeError,TypeError,TypeError,RangeError,TypeError,TypeError,123,UP,RangeError,true,123
+exceptions_unwind_through_calls => 1,2,3,deep,getter,setter1,mid-literal,apply,any,1,f0,f1,ret1
+generators_and_async_frames => x,,fin,1,2,inner,3,{"value":42,"done":true},true,fin,{"value":"early","done":true},fin,boom,012,012
+continue_gets_a_new_binding => 0123,0:0 1:0 1:1 2:0 2:1 2:2 ,0f01f12f2,12,123,02,036,012321,123ab
+deletes_and_readds => acb,{"c":1,"a":2},acb,{"c":1,"a":2},acb,{"c":1,"a":2},21,k0,1,

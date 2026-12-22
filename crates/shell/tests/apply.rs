@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use lumen_common::Url;
-use lumen_common::net::Fetcher;
+use lumen_common::net::{Client, Fetcher};
 use lumen_shell::internal::Bookmarks;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -29,6 +29,7 @@ fn report() -> lumen_import::Report {
         expires: Some(soon),
         secure: true,
         http_only: true,
+        same_site: lumen_common::net::SameSite::Unspecified,
     };
     let visible = lumen_import::Cookie {
         host: ".example.com".into(),
@@ -38,6 +39,7 @@ fn report() -> lumen_import::Report {
         expires: Some(soon),
         secure: true,
         http_only: false,
+        same_site: lumen_common::net::SameSite::Unspecified,
     };
     lumen_import::Report {
         found: 1,
@@ -93,6 +95,7 @@ fn cookies_reach_the_jar_and_the_cookie_file() {
             expires: c.expires,
             secure: c.secure,
             http_only: c.http_only,
+            same_site: c.same_site,
         })
         .collect();
     assert_eq!(fetcher.import_cookies(&cookies), 2);
@@ -100,16 +103,16 @@ fn cookies_reach_the_jar_and_the_cookie_file() {
 
     let saved = std::fs::read_to_string(&file).unwrap();
     println!("FILE:\n{saved}");
-    // domain, path, name, value, expiry, secure, HttpOnly
+    // domain, path, name, value, expiry, secure, HttpOnly, SameSite
     assert!(saved.contains(".example.com\t/\tsid\tabc\t"), "{saved}");
-    assert!(saved.lines().any(|l| l.ends_with("\t1\t1")), "{saved}");
+    assert!(saved.lines().any(|l| l.ends_with("\t1\t1\t")), "{saved}");
 
     // The file reloads into a fresh jar: the domain cookie is sent to the
     // domain and its subdomains, and only the script-visible one is exposed.
     let fresh = lumen_net::NetFetcher::with_cookie_file(file);
     for host in ["https://example.com/", "https://www.example.com/"] {
         let url = Url::parse(host).unwrap();
-        let doc = fresh.document_cookies(&url);
+        let doc = fresh.document_cookies(&Client::top(url.clone()));
         assert!(doc.contains("theme=dark"), "{host}: {doc}");
         assert!(!doc.contains("sid=abc"), "{host}: {doc}");
     }

@@ -3,9 +3,13 @@
 //! tables, uniform blocks), queries and transform feedback objects.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use super::exec::LaneProgram;
 use super::glsl;
+use super::lower::{Input, Wiring};
+use super::raster::TfItem;
+use super::tabs::{Room, Share};
 use super::tex::{self, Format, Image, Texels};
 use super::vm::{Base, BlockLeaf, Compiled, Dim, Stage, Ty};
 
@@ -150,6 +154,9 @@ pub mod g {
 pub const ATTRIB_SLOTS: usize = 16;
 pub const TEXTURE_UNITS: usize = 32;
 pub const DRAW_BUFFERS: usize = 8;
+pub const MAX_VARYING_VECTORS: u32 = 30;
+/// `MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS`.
+pub const MAX_FEEDBACK_COMPONENTS: u32 = 120;
 pub const UNIFORM_BINDINGS: usize = 24;
 pub const TF_BINDINGS: usize = 4;
 /// Internal rasterizer budget of the default framebuffer. Larger canvases
@@ -546,10 +553,88 @@ pub struct Program {
     /// `transformFeedbackVaryings` (applied at link).
     pub tf_varyings_pending: (Vec<String>, u32),
     pub tf_varyings: Vec<String>,
+    pub tf_items: Vec<TfItem>,
     pub tf_mode: u32,
+    /// The shaders as lane programs, compiled by the first draw.
+    pub lanes: OnceLock<Result<LinkedLanes, String>>,
+}
+
+/// Both stages of a linked program, ready to run.
+pub struct LinkedLanes {
+    pub vs: LaneProgram,
+    pub fs: LaneProgram,
+    /// Fragment inputs interpolated across a primitive: index into the
+    /// vertex shader's varying results, fragment register.
+    pub smooth: Vec<(usize, u32)>,
+    /// The same for `flat` varyings.
+    pub flat: Vec<(usize, u32)>,
+}
+
+impl LinkedLanes {
+    fn compile(p: &Program) -> Result<LinkedLanes, String> {
+        let (Some(vs), Some(fs)) = (&p.vs, &p.fs) else {
+            return Err("the program is not linked".to_string());
+        };
+        let mut supplied = vec![false; fs.varying_slots as usize];
+        for link in &p.varying_links {
+            supplied[link.fs_off as usize..][..link.slots as usize].fill(true);
+        }
+        let fs = LaneProgram::compile(
+            fs,
+            &Wiring {
+                uniforms: &p.fs_uniform_map,
+                attribs: &[],
+                varyings: supplied,
+            },
+        )?;
+        // Vertex results nothing reads are not computed.
+        let mut read = vec![!p.tf_varyings.is_empty(); vs.varying_slots as usize];
+        let mut inputs = Vec::new();
+        for (input, reg) in &fs.inputs {
+            let Input::Varying(slot) = input else {
+                continue;
+            };
+            let link = p
+                .varying_links
+                .iter()
+                .find(|l| (l.fs_off..l.fs_off + l.slots).contains(slot));
+            if let Some(l) = link {
+                let from = l.vs_off + slot - l.fs_off;
+                read[from as usize] = true;
+                inputs.push((from, *reg, l.flat));
+            }
+        }
+        let vs = LaneProgram::compile(
+            vs,
+            &Wiring {
+                uniforms: &p.vs_uniform_map,
+                attribs: &p.vs_attrib_map,
+                varyings: read,
+            },
+        )?;
+        let (mut smooth, mut flat) = (Vec::new(), Vec::new());
+        for (from, reg, is_flat) in inputs {
+            if let Some(i) = vs.varyings.iter().position(|(slot, _)| *slot == from) {
+                if is_flat { &mut flat } else { &mut smooth }.push((i, reg));
+            }
+        }
+        Ok(LinkedLanes {
+            vs,
+            fs,
+            smooth,
+            flat,
+        })
+    }
 }
 
 impl Program {
+    pub fn lanes(&self) -> Result<&LinkedLanes, &str> {
+        self.lanes
+            .get_or_init(|| LinkedLanes::compile(self))
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
     pub fn new() -> Program {
         Program {
             vs_shader: 0,
@@ -574,7 +659,9 @@ impl Program {
             frag_outputs: Vec::new(),
             tf_varyings_pending: (Vec::new(), g::INTERLEAVED_ATTRIBS),
             tf_varyings: Vec::new(),
+            tf_items: Vec::new(),
             tf_mode: g::INTERLEAVED_ATTRIBS,
+            lanes: OnceLock::new(),
         }
     }
 
@@ -721,6 +808,10 @@ pub struct GlContext {
     pub extensions: HashSet<String>,
     pub next_object: u32,
     pub error: u32,
+    /// Its place among the contexts of its tab.
+    pub share: Arc<Share>,
+    /// The running native allocates or frees (see [`Self::settle`]).
+    pub metered: bool,
 }
 
 pub struct ContextOptions {
@@ -734,7 +825,33 @@ pub struct ContextOptions {
 }
 
 impl GlContext {
+    /// Memory of the textures, renderbuffers and buffers.
+    fn bytes(&self) -> u64 {
+        let textures = self
+            .textures
+            .values()
+            .flat_map(|t| t.levels.iter().flatten());
+        let renderbuffers = self.renderbuffers.values().filter_map(|r| r.image.as_ref());
+        let images: u64 = textures.chain(renderbuffers).map(|i| i.bytes()).sum();
+        let buffers: u64 = self.buffers.values().map(|b| b.data.len() as u64).sum();
+        images + buffers
+    }
+
+    /// For the memory the running native allocates.
+    pub fn room(&mut self) -> Room {
+        self.metered = true;
+        Room::new(&self.share, self.bytes())
+    }
+
+    /// After a native: tell the tab what it left allocated.
+    pub fn settle(&mut self) {
+        if std::mem::take(&mut self.metered) {
+            self.share.set(self.bytes());
+        }
+    }
+
     pub fn new(
+        share: Share,
         node: u32,
         surface: u32,
         width: u32,
@@ -748,6 +865,8 @@ impl GlContext {
         let mut transform_feedbacks = HashMap::new();
         transform_feedbacks.insert(0, TransformFeedback::new());
         let mut ctx = GlContext {
+            share: Arc::new(share),
+            metered: false,
             node,
             surface,
             webgl2: opts.webgl2,
@@ -1044,6 +1163,7 @@ impl GlContext {
                 t.compare_func,
             ),
         };
+        let max_anisotropy = so.map_or(t.max_anisotropy, |s| s.max_anisotropy);
         let base = t.base_level as usize;
         let first = t.level(t.base_level)?;
         if first.w == 0 || first.h == 0 {
@@ -1102,6 +1222,7 @@ impl GlContext {
             wrap,
             min_lod,
             max_lod,
+            max_anisotropy,
             compare: (compare_mode == g::COMPARE_REF_TO_TEXTURE).then_some(compare_func),
         })
     }
@@ -1173,6 +1294,7 @@ pub struct SamplerSpec {
     pub wrap: [u32; 3],
     pub min_lod: f32,
     pub max_lod: f32,
+    pub max_anisotropy: f32,
     pub compare: Option<u32>,
 }
 
@@ -1186,6 +1308,7 @@ impl SamplerSpec {
             wrap: self.wrap,
             min_lod: self.min_lod,
             max_lod: self.max_lod,
+            max_anisotropy: self.max_anisotropy,
             compare: self.compare,
         }
     }
@@ -1282,6 +1405,19 @@ fn flatten_uniform(shader: &Compiled, name: &str, ty: Ty, offset: u32, out: &mut
         array_stride: 0,
         matrix_stride: 0,
     });
+}
+
+/// What transform feedback captures for `name`: a vertex output or a
+/// built-in (single array elements are refused, as by ANGLE).
+fn feedback_item(vs: &Compiled, name: &str) -> Option<TfItem> {
+    match name {
+        "gl_Position" => Some(TfItem::Position),
+        "gl_PointSize" => Some(TfItem::PointSize),
+        _ => {
+            let v = vs.varyings.iter().find(|v| v.name == name)?;
+            Some(TfItem::Varying(v.off, v.ty.slots() as u32))
+        }
+    }
 }
 
 fn fail(program: &mut Program, log: String) {
@@ -1481,16 +1617,31 @@ pub fn link_program(program: &mut Program) {
             flat: fdecl.flat || vdecl.flat,
         });
     }
+    if links.iter().map(|l| l.slots).sum::<u32>() > 4 * MAX_VARYING_VECTORS {
+        return fail(program, "too many varyings".to_string());
+    }
     // Transform feedback varyings must exist in the vertex shader.
     let (tf_names, tf_mode) = program.tf_varyings_pending.clone();
+    let mut tf_items = Vec::with_capacity(tf_names.len());
     for name in &tf_names {
-        if name != "gl_Position" && !vs.varyings.iter().any(|v| &v.name == name) {
+        let Some(item) = feedback_item(&vs, name) else {
             return fail(
                 program,
                 format!("transform feedback varying '{name}' is not a vertex output"),
             );
-        }
+        };
+        tf_items.push(item);
     }
+    let (count, most) = (
+        tf_items.iter().map(|i| i.slots()).sum::<u32>(),
+        tf_items.iter().map(|i| i.slots()).max().unwrap_or(0),
+    );
+    if tf_mode == g::SEPARATE_ATTRIBS && (tf_items.len() > TF_BINDINGS || most > 4)
+        || tf_mode != g::SEPARATE_ATTRIBS && count > MAX_FEEDBACK_COMPONENTS
+    {
+        return fail(program, "too much transform feedback output".to_string());
+    }
+    program.tf_items = tf_items;
     program.tf_varyings = tf_names;
     program.tf_mode = tf_mode;
     program.frag_outputs = fs
@@ -1514,6 +1665,7 @@ pub fn link_program(program: &mut Program) {
     program.fs_varying_size = fs.varying_slots;
     program.vs = Some(vs);
     program.fs = Some(fs);
+    program.lanes = OnceLock::new();
     program.linked = true;
     program.log = String::new();
 }

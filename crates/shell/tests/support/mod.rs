@@ -1,0 +1,120 @@
+//! One page in the real pipeline (every service, no window).
+#![allow(dead_code)] // Each test crate uses its part.
+
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, NamedKey, TabId,
+    TabSpawner,
+};
+use lumen_common::{EngineServices, Size, Url};
+
+struct Never;
+
+impl lumen_common::dom::VisitedLinks for Never {
+    fn is_visited(&self, _: &Url) -> bool {
+        false
+    }
+}
+
+pub struct Page {
+    tx: std::sync::mpsc::Sender<EngineCommand>,
+    rx: Receiver<(TabId, EngineEvent)>,
+}
+
+impl Page {
+    pub fn open(html: &str) -> Page {
+        let services = EngineServices {
+            fetcher: Arc::new(lumen_net::NetFetcher::new()),
+            html: Arc::new(lumen_html::Html5everParser::new()),
+            style: Arc::new(lumen_css::CssEngine::new()),
+            text: Arc::new(lumen_text::LumenTextSystem::new()),
+            layout: Arc::new(lumen_layout::TaffyLayout::new()),
+            display: Arc::new(lumen_paint::Painter::new()),
+            images: Arc::new(lumen_paint::ImageCodec::new()),
+            script: Some(Arc::new(lumen_script::ScriptEngine::new())),
+            media: Arc::new(lumen_common::fakes::NoMedia),
+            canvas: Arc::new(lumen_paint::PaintCanvas::new()),
+            visited: Arc::new(Never),
+            prefs: Arc::default(),
+        };
+        let (tx_sink, rx) = std::sync::mpsc::channel();
+        let tx = lumen_page::PageSpawner::new(services).spawn(
+            TabId(1),
+            Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
+        );
+        let page = Page { tx, rx };
+        page.send(EngineCommand::Resize {
+            viewport: Size::new(1280.0, 724.0),
+            scale: 1.0,
+        });
+        let encoded: String = html
+            .chars()
+            .map(|c| match c {
+                '#' => "%23".to_owned(),
+                '%' => "%25".to_owned(),
+                '\n' => "%0A".to_owned(),
+                ' ' => "%20".to_owned(),
+                c => c.to_string(),
+            })
+            .collect();
+        page.send(EngineCommand::Navigate {
+            url: Url::parse(&format!("data:text/html,{encoded}")).unwrap(),
+            kind: LoadKind::Normal,
+            post: None,
+            initiator: lumen_common::net::Initiator::Browser,
+        });
+        page.until(|e| matches!(e, EngineEvent::LoadFinished));
+        page
+    }
+
+    pub fn send(&self, command: EngineCommand) {
+        self.tx.send(command).unwrap();
+    }
+
+    pub fn close(self) {
+        self.send(EngineCommand::Shutdown);
+    }
+
+    /// The first event `done` accepts; document scrolls on the way are
+    /// answered as the shell does.
+    pub fn until(&self, done: impl Fn(&EngineEvent) -> bool) -> EngineEvent {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (_, event) = self.rx.recv_timeout(left).expect("event in time");
+            if let EngineEvent::ScrollTo(p) = event {
+                self.send(EngineCommand::ScrollPosition(p));
+            }
+            if done(&event) {
+                return event;
+            }
+        }
+    }
+
+    pub fn eval(&self, source: &str) -> String {
+        self.send(EngineCommand::Eval {
+            source: source.to_owned(),
+        });
+        match self.until(|e| matches!(e, EngineEvent::EvalResult(_))) {
+            EngineEvent::EvalResult(Ok(value)) => value.trim_matches('"').to_owned(),
+            e => panic!("{source}: {e:?}"),
+        }
+    }
+
+    pub fn tab(&self, shift: bool) -> String {
+        self.send(EngineCommand::Input(InputEvent::KeyDown(KeyEvent {
+            key: Key::Named(NamedKey::Tab),
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            repeat: false,
+        })));
+        // The scroll it asks for arrives before the next command's answer.
+        self.eval("0");
+        self.eval("Math.round(scrollY) + ' ' + document.activeElement.id")
+    }
+}

@@ -34,6 +34,7 @@
 //! - [`display`] — [`display::DisplayList`], builder and [`display::Rasterizer`].
 //! - [`script`]  — JavaScript: [`script::ScriptService`], [`script::ScriptContext`],
 //!   [`script::ScriptHost`].
+//! - [`security`] — a document's origin, sandbox and permissions policy.
 //! - [`msg`]     — shell ⇄ engine messages, [`msg::TabSpawner`], [`msg::EventSink`].
 //! - [`prefs`]   — run-time engine preferences ([`prefs::EnginePrefs`], phase 4).
 //! - [`fakes`]   — tiny deterministic implementations for unit tests.
@@ -47,6 +48,7 @@ pub mod display;
 pub mod dom;
 pub mod error;
 pub mod fakes;
+pub mod fetch;
 pub mod forms;
 pub mod geom;
 pub mod image;
@@ -57,6 +59,8 @@ pub mod net;
 pub mod permissions;
 pub mod prefs;
 pub mod script;
+pub mod security;
+pub mod site;
 pub mod style;
 pub mod text;
 
@@ -65,7 +69,7 @@ use std::sync::Arc;
 pub use error::{Error, Result};
 pub use geom::{EdgeSizes, Edges, Point, Rect, Size};
 /// The one URL type used everywhere (WHATWG URL Standard, `url` crate).
-pub use url::Url;
+pub use url::{Origin, Url};
 
 /// All engine-side services, shared by **every** tab of the process.
 ///

@@ -416,7 +416,11 @@ fn focus_visible_keeps_border_box_size() {
         assert_eq!(before, after, "#{id}: border box must not change on focus");
         let s = map.get(x).unwrap();
         if *id == "cb" {
-            assert_eq!(s.outline_width, 0.0, "#{id}: paint draws its ring");
+            assert_eq!(
+                s.outline_style,
+                BorderStyle::None,
+                "#{id}: paint draws its ring"
+            );
         } else {
             // An outline ring: repaint only.
             assert_eq!(damage, StyleDamage::Repaint, "#{id}");
@@ -428,3 +432,38 @@ fn focus_visible_keeps_border_box_size() {
 static NO_SIZES: std::sync::LazyLock<
     std::collections::HashMap<lumen_common::dom::NodeId, lumen_common::style::ContainerSize>,
 > = std::sync::LazyLock::new(std::collections::HashMap::new);
+
+/// Date/time and color input pseudo-elements: computed only where author
+/// rules match; the indicator keeps the UA marker background unless an
+/// author `background` replaces it.
+#[test]
+fn date_and_color_pseudo_elements() {
+    let d = doc(&[
+        ("input", "a", &[("type", "date")]),
+        ("input", "b", &[("type", "date")]),
+        ("input", "c", &[("type", "color")]),
+        ("input", "plain", &[("type", "date")]),
+    ]);
+    let m = compute(
+        &d,
+        "#a::-webkit-calendar-picker-indicator { display: none }
+         #b::-webkit-calendar-picker-indicator { opacity: 0; background: transparent }
+         #b::-webkit-datetime-edit-day-field { color: red }
+         #c::-webkit-color-swatch-wrapper { padding: 0 }
+         #c::-webkit-color-swatch { border: none; border-radius: 50% }",
+        ColorScheme::Light,
+    );
+    let p = |id: &str, which| m.pseudo(find(&d, id), which);
+    let a = p("a", PseudoElement::CalendarPickerIndicator).unwrap();
+    assert_eq!(a.display, Display::None);
+    assert_eq!(
+        a.background_image.as_ref().map(Url::as_str),
+        Some("about:lumen-picker-indicator")
+    );
+    let b = p("b", PseudoElement::CalendarPickerIndicator).unwrap();
+    assert_eq!((b.opacity, b.background_image.as_ref()), (0.0, None));
+    assert_eq!(p("b", PseudoElement::DateTimeEdit).unwrap().color, RED);
+    assert!(p("plain", PseudoElement::CalendarPickerIndicator).is_none());
+    assert!(p("c", PseudoElement::ColorSwatchWrapper).is_some());
+    assert!(p("c", PseudoElement::ColorSwatch).is_some());
+}

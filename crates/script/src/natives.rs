@@ -4,17 +4,23 @@
 //! media queries through `services.style`; fragment parse/serialize through
 //! `services.html`; network through `services.fetcher`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeData, NodeId};
+use lumen_common::dom::xml::{XML_DOCUMENT, XmlNode, split_name};
+use lumen_common::dom::{
+    Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
+};
 use lumen_common::geom::Point;
 use lumen_common::msg::{ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent};
-use lumen_common::net::{CacheMode, Destination, FetchStream, Request, ResponseHead};
-use lumen_common::style::{
-    Display, MediaContext, PseudoElement, TextTransform, Visibility, WhiteSpace,
+use lumen_common::net::{
+    CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, Request, ResponseHead,
+    Tainting,
 };
+use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
+use lumen_common::style::{Display, MediaContext, PseudoElement};
 use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
 use rquickjs::function::Opt;
@@ -22,13 +28,15 @@ use rquickjs::{
     Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, TypedArray, Value,
 };
 
-use crate::net::{self, CredMode, Mode, ScriptRequest, ScriptResponse};
+use crate::hub::Parcel;
+use crate::net::{self, ScriptRequest, ScriptResponse};
 use crate::shared::{
-    MAX_HISTORY_STATE_BYTES, MAX_HISTORY_STATES, MAX_PARALLEL_FETCHES, NetDone, ReadyState, Shared,
+    MAX_HISTORY_STATE_BYTES, MAX_PARALLEL_FETCHES, NetDone, NetRealm, ReadyState, Shared,
     StreamConn, StreamEvent, StreamHead,
 };
 use crate::storage::{Change, QuotaExceeded};
 use crate::{base64, css};
+use lumen_common::script::PostedMessage;
 
 /// Lazily evaluated prelude chunks (`lazy.js`, split at `//# chunk <name>`).
 const LAZY: &str = include_str!("lazy.js");
@@ -47,6 +55,12 @@ const WEBGL: &str = include_str!("webgl.js");
 /// The service worker chunks (`sw`: page-side `navigator.serviceWorker`;
 /// `swglobal`: the service worker global scope).
 const SW: &str = include_str!("sw.js");
+/// The messaging chunk (structured clone, ports, channels, workers): page
+/// and worker realms share it.
+const MESSAGING: &str = include_str!("messaging.js");
+/// Rarely used interfaces, a chunk per feature: XML documents and XPath,
+/// Trusted Types, URLPattern and small ones.
+const INTERFACES: &str = include_str!("interfaces.js");
 
 pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
     let src = match name {
@@ -56,6 +70,8 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "ws" => WS,
         "webgl" => WEBGL,
         "sw" | "swglobal" => SW,
+        "worker" => MESSAGING,
+        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -70,6 +86,124 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         .map(|i| rest[..i].trim_end_matches(['\r', '\n']).len())
         .unwrap_or(rest.len());
     Some(&rest[..end])
+}
+
+/// An object for natives page script must never see: without a prototype,
+/// so neither a missing-member lookup nor `set` reaches an accessor the page
+/// defined on `Object.prototype` (it would get the object as `this`).
+pub(crate) fn private_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    Object::new_proto(ctx.clone(), None)
+}
+
+/// The builtins `messaging.js` uses, as they are before page script runs.
+pub(crate) fn primordials<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let mut opts = EvalOptions::default();
+    opts.filename = Some("lumen:primordials".to_owned());
+    ctx.eval_with_options(include_str!("primordials.js"), opts)
+}
+
+/// Evaluate the lazy chunk `name` (see [`eval_private`]).
+pub(crate) fn eval_chunk<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    internals: Object<'js>,
+    natives: Object<'js>,
+) -> Result<Object<'js>> {
+    let source =
+        chunk_source(name).ok_or_else(|| type_err(ctx, &format!("unknown chunk {name}")))?;
+    eval_private(ctx, name, minify(source), internals, natives)
+}
+
+/// Evaluate `source` with `{ I, N }` (the realm's internals and native
+/// object) as its top-level `this`: page script, which may already have
+/// replaced any global or builtin, has no way to observe the hand-over.
+///
+/// `unsafe` (`PLAN.md` §2.1): rquickjs cannot evaluate with a chosen `this`.
+#[allow(unsafe_code)]
+pub(crate) fn eval_private<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    source: String,
+    internals: Object<'js>,
+    natives: Object<'js>,
+) -> Result<Object<'js>> {
+    use rquickjs::qjs;
+    let this = private_object(ctx)?;
+    this.set("I", internals)?;
+    this.set("N", natives)?;
+    let mut code = source.into_bytes();
+    let len = code.len();
+    code.push(0);
+    let file = std::ffi::CString::new(format!("lumen:{name}")).unwrap_or_default();
+    // SAFETY: `ctx` is live and its runtime lock held; `code` and `file` are
+    // NUL-terminated and outlive the call; `this` is only borrowed by it. The
+    // result is an owned value or the exception marker, which owns nothing.
+    let value = unsafe {
+        let ret = qjs::JS_EvalThis(
+            ctx.as_raw().as_ptr(),
+            this.as_raw(),
+            code.as_ptr().cast(),
+            len as _,
+            file.as_ptr(),
+            qjs::JS_EVAL_TYPE_GLOBAL as i32,
+        );
+        if qjs::JS_IsException(ret) {
+            return Err(rquickjs::Error::Exception);
+        }
+        Value::from_raw(ctx.clone(), ret)
+    };
+    Object::from_value(value)
+}
+
+/// The source of a part of a page chunk that worker realms evaluate on its
+/// own: the lines between `//# part <name>` and the next `//# end part`.
+pub(crate) fn part_source(name: &str) -> Option<&'static str> {
+    let marker = format!("//# part {name}");
+    let at = LAZY
+        .match_indices(&marker)
+        .map(|(i, _)| i + marker.len())
+        .find(|&i| LAZY[i..].starts_with(['\r', '\n']))?;
+    let rest = &LAZY[at..];
+    Some(&rest[..rest.find("//# end part")?])
+}
+
+/// The prelude statement listing the lazy globals: `'chunk Name …;'` strings.
+const LAZY_START: &str = "const LAZY = '";
+
+/// The prelude without its table of lazy globals (see [`lazy_globals`]).
+pub(crate) fn without_lazy_globals(prelude: &str) -> String {
+    match lazy_statement(prelude) {
+        Some((from, to)) => [&prelude[..from], &prelude[to..]].concat(),
+        None => prelude.to_owned(),
+    }
+}
+
+fn lazy_statement(prelude: &str) -> Option<(usize, usize)> {
+    let from = prelude.find(LAZY_START)?;
+    // The statement's last line closes a string and ends it: `…;';`.
+    let len = prelude[from..].find(";';")? + 3;
+    Some((from, from + len))
+}
+
+/// Chunk by lazy global: read from the prelude once per process, so a
+/// realm's heap holds none of the names.
+pub(crate) fn lazy_globals(prelude: &'static str) -> HashMap<&'static str, &'static str> {
+    let Some((from, to)) = lazy_statement(prelude) else {
+        return HashMap::new();
+    };
+    prelude[from..to]
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .flat_map(|strings| strings.split(';'))
+        .filter_map(|group| group.split_once(' '))
+        .flat_map(|(chunk, names)| {
+            names
+                .split(' ')
+                .filter(|n| !n.is_empty())
+                .map(move |n| (n, chunk))
+        })
+        .collect()
 }
 
 /// Drop full-line comments, blank lines and indentation from prelude code
@@ -139,19 +273,36 @@ fn css_decls(flat: Vec<String>) -> Vec<lumen_common::style::CssDecl> {
 }
 
 pub(crate) fn is_fragment(doc: &Document, id: NodeId) -> bool {
-    doc.element(id)
-        .is_some_and(|e| e.name == "#document-fragment")
+    doc.element(id).is_some_and(|e| e.name == FRAGMENT)
 }
 
 fn kind(doc: &Document, id: NodeId) -> u8 {
     match &doc.node(id).data {
         NodeData::Document => 9,
         NodeData::Doctype { .. } => 10,
-        NodeData::Element(e) if e.name == "#document-fragment" => 11,
+        // (`#doc`: a script-created document.)
+        NodeData::Element(e) if e.name == FRAGMENT => {
+            if e.has_attr("#doc") {
+                9
+            } else {
+                11
+            }
+        }
         NodeData::ShadowRoot(_) => 11,
         NodeData::Element(_) => 1,
+        NodeData::Text(_) if doc.xml_node(id).is_some() => 4,
         NodeData::Text(_) => 3,
+        NodeData::Comment(_) if doc.xml_node(id).is_some() => 7,
         NodeData::Comment(_) => 8,
+    }
+}
+
+/// `innerHTML`/`outerHTML` of `id`: XML in script-created XML documents.
+fn markup(sh: &Shared, doc: &Document, id: NodeId, include: bool) -> String {
+    if doc.in_xml_tree(id) {
+        crate::xml::serialize(doc, id, include)
+    } else {
+        sh.services.html.serialize(doc, id, include)
     }
 }
 
@@ -160,6 +311,7 @@ fn ns_code(ns: Namespace) -> u8 {
         Namespace::Html => 0,
         Namespace::Svg => 1,
         Namespace::MathMl => 2,
+        Namespace::Other(_) => 3,
     }
 }
 
@@ -172,12 +324,18 @@ fn attr_name(doc: &Document, id: NodeId, name: &str) -> String {
 }
 
 /// Whether attribute `name` (already normalized) of `id` selects the source
-/// of a disconnected `<img>`, which the change log does not report (see
-/// `ScriptHost::detached_image_changed`).
+/// of a disconnected `<img>` or how it is requested, which the change log
+/// does not report (see `ScriptHost::detached_image_changed`).
 fn detached_image_source(doc: &Document, id: NodeId, name: &str) -> bool {
-    matches!(name, "src" | "srcset" | "sizes")
-        && doc.element(id).is_some_and(|e| e.is("img"))
-        && !doc.is_connected(id)
+    doc.element(id).is_some_and(|e| {
+        e.is("img")
+            && match name {
+                "src" | "srcset" | "sizes" => true,
+                // Usually set before the source.
+                "crossorigin" => e.has_attr("src") || e.has_attr("srcset"),
+                _ => false,
+            }
+    }) && !doc.is_connected(id)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -280,230 +438,38 @@ fn compare_position(doc: &Document, a: NodeId, b: NodeId) -> u16 {
 }
 
 fn nodes_equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
-    let same = match (&doc.node(a).data, &doc.node(b).data) {
-        (NodeData::Element(x), NodeData::Element(y)) => {
-            x.name == y.name
-                && x.namespace == y.namespace
-                && x.attrs.len() == y.attrs.len()
-                && x.attrs
-                    .iter()
-                    .all(|at| y.attr(&at.name) == Some(at.value.as_str()))
-        }
-        (x, y) => x == y,
-    };
-    same && doc.children(a).count() == doc.children(b).count()
-        && doc
-            .children(a)
-            .zip(doc.children(b))
-            .all(|(x, y)| nodes_equal(doc, x, y))
-}
-
-fn clone_node(doc: &mut Document, id: NodeId, deep: bool) -> NodeId {
-    let data = match &doc.node(id).data {
-        NodeData::Element(e) => NodeData::Element(ElementData {
-            state: Default::default(),
-            ..e.clone()
-        }),
-        other => other.clone(),
-    };
-    let copy = doc.create_node(data);
-    if deep {
-        let children: Vec<NodeId> = doc.children(id).collect();
-        for c in children {
-            let cc = clone_node(doc, c, true);
-            doc.append_child(copy, cc);
-        }
-    }
-    copy
-}
-
-/// `innerText` (rendered text): skips elements that are not being rendered
-/// (`display: none`, `visibility: hidden/collapse`), applies
-/// `text-transform`, collapses white space unless `white-space` preserves it,
-/// and inserts the required line breaks of block-level boxes, `<br>` and
-/// table cells (tabs).
-#[derive(Clone, Copy)]
-struct InnerStyle {
-    display: Display,
-    visibility: Visibility,
-    text_transform: TextTransform,
-    white_space: WhiteSpace,
-}
-
-impl Default for InnerStyle {
-    fn default() -> Self {
-        InnerStyle {
-            display: Display::Inline,
-            visibility: Visibility::Visible,
-            text_transform: TextTransform::None,
-            white_space: WhiteSpace::Normal,
-        }
-    }
-}
-
-fn inner_text(doc: &Document, id: NodeId, styles: &HashMap<NodeId, InnerStyle>) -> String {
-    fn newline(out: &mut String) {
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    fn push_text(t: &str, tf: TextTransform, pre: bool, out: &mut String) {
-        if pre {
-            push_transformed(t, tf, out);
-            return;
-        }
-        let mut pending = false;
-        for c in t.chars() {
-            if c.is_whitespace() {
-                pending = true;
-            } else {
-                if pending && !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
-                    out.push(' ');
-                }
-                pending = false;
-                push_transformed(&c.to_string(), tf, out);
+    // (Explicit stacks here and in `clone_node`: the depth of a tree is the
+    // page's choice.)
+    let mut stack = vec![(a, b)];
+    while let Some((a, b)) = stack.pop() {
+        let same = match (&doc.node(a).data, &doc.node(b).data) {
+            (NodeData::Element(x), NodeData::Element(y)) => {
+                x.name == y.name
+                    && x.namespace == y.namespace
+                    && x.attrs.len() == y.attrs.len()
+                    && x.attrs
+                        .iter()
+                        .all(|at| y.attr(&at.name) == Some(at.value.as_str()))
             }
+            (x, y) => x == y,
+        };
+        if !same || doc.children(a).count() != doc.children(b).count() {
+            return false;
         }
-        // Trailing white space collapses to one space before the next
-        // inline content (`Two <b>x</b>`); line breaks drop it again.
-        if pending && !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
-            out.push(' ');
-        }
+        stack.extend(doc.children(a).zip(doc.children(b)));
     }
-    fn push_transformed(t: &str, tf: TextTransform, out: &mut String) {
-        match tf {
-            TextTransform::None => out.push_str(t),
-            TextTransform::Uppercase => out.push_str(&t.to_uppercase()),
-            TextTransform::Lowercase => out.push_str(&t.to_lowercase()),
-            TextTransform::Capitalize => {
-                let mut word_start = out.is_empty() || out.ends_with([' ', '\n', '\t']);
-                for c in t.chars() {
-                    if word_start && c.is_alphabetic() {
-                        out.extend(c.to_uppercase());
-                        word_start = false;
-                    } else {
-                        out.push(c);
-                        if c.is_whitespace() {
-                            word_start = true;
-                        } else if !c.is_alphabetic() || !word_start {
-                            word_start = false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fn walk(
-        doc: &Document,
-        id: NodeId,
-        styles: &HashMap<NodeId, InnerStyle>,
-        pre: bool,
-        tf: TextTransform,
-        out: &mut String,
-    ) {
-        for c in doc.children(id) {
-            match &doc.node(c).data {
-                NodeData::Text(t) => push_text(t, tf, pre, out),
-                NodeData::Element(e) => {
-                    let name = e.name.as_str();
-                    if matches!(
-                        name,
-                        "script" | "style" | "template" | "noscript" | "head" | "title"
-                    ) || e.has_attr("hidden")
-                    {
-                        continue;
-                    }
-                    let st = styles.get(&c).copied().unwrap_or(InnerStyle {
-                        display: if matches!(
-                            name,
-                            "div"
-                                | "p"
-                                | "section"
-                                | "article"
-                                | "header"
-                                | "footer"
-                                | "nav"
-                                | "main"
-                                | "aside"
-                                | "figure"
-                                | "form"
-                                | "ul"
-                                | "ol"
-                                | "li"
-                                | "dl"
-                                | "dt"
-                                | "dd"
-                                | "blockquote"
-                                | "pre"
-                                | "hr"
-                                | "table"
-                                | "h1"
-                                | "h2"
-                                | "h3"
-                                | "h4"
-                                | "h5"
-                                | "h6"
-                        ) {
-                            Display::Block
-                        } else if name == "td" || name == "th" {
-                            Display::TableCell
-                        } else {
-                            Display::Inline
-                        },
-                        ..InnerStyle::default()
-                    });
-                    if st.display == Display::None
-                        || matches!(st.visibility, Visibility::Hidden | Visibility::Collapse)
-                    {
-                        continue;
-                    }
-                    if name == "br" {
-                        newline(out);
-                        continue;
-                    }
-                    let block = !st.display.is_inline_level()
-                        && !matches!(st.display, Display::Contents | Display::TableColumn);
-                    let cell = st.display == Display::TableCell;
-                    if block {
-                        newline(out);
-                    }
-                    let child_tf = if st.text_transform == TextTransform::None {
-                        tf
-                    } else {
-                        st.text_transform
-                    };
-                    walk(
-                        doc,
-                        c,
-                        styles,
-                        pre || !st.white_space.collapses_spaces(),
-                        child_tf,
-                        out,
-                    );
-                    if block {
-                        newline(out);
-                    }
-                    if cell && !out.ends_with('\n') {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
-                        out.push('\t');
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(t) = doc.text(id) {
-        return t.to_owned();
-    }
-    let mut out = String::new();
-    walk(doc, id, styles, false, TextTransform::None, &mut out);
-    out.trim_matches(|c: char| c == ' ' || c == '\n' || c == '\t')
-        .to_owned()
+    true
+}
+
+/// Whether `id` is an HTML `<template>`.
+fn is_template(doc: &Document, id: NodeId) -> bool {
+    doc.element(id).is_some_and(|e| e.is("template"))
+}
+
+/// Whether `id` lives in the document, template contents included: its
+/// wrapper stays (expandos on template contents survive).
+fn is_kept(doc: &Document, id: NodeId) -> bool {
+    doc.owning_root(id) == NodeId::ROOT
 }
 
 /// Pre-insertion validity (DOM §4.2.3): `HierarchyRequestError` / `NotFoundError`.
@@ -519,8 +485,20 @@ fn check_insert(
     if !matches!(pk, 1 | 9 | 11) {
         return hierarchy("The new child element cannot be inserted into a node of this type.");
     }
-    // Host-including: a host cannot go into its own shadow tree either.
-    if child == NodeId::ROOT || child == parent || doc.ancestors(parent).any(|x| x == child) {
+    // Host-including: a host cannot go into its own shadow tree either, a
+    // template not into its content.
+    let mut top = parent;
+    let inside = loop {
+        if top == child || doc.ancestors(top).any(|x| x == child) {
+            break true;
+        }
+        let root = doc.ancestors(top).last().unwrap_or(top);
+        match doc.template_host(root) {
+            Some(host) => top = host,
+            None => break false,
+        }
+    };
+    if child == NodeId::ROOT || inside {
         return hierarchy("The new child element contains the parent.");
     }
     if doc.is_shadow_root(child) {
@@ -665,6 +643,12 @@ pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
     crate::webcrypto::random_bytes(n)
 }
 
+/// The packed message `json` for another window, with what it transfers.
+fn posted(sh: &Shared, json: String) -> PostedMessage {
+    let cargo = Parcel::cargo(&sh.hub, &json);
+    PostedMessage::new(json, cargo.map(|c| std::sync::Arc::new(c) as _))
+}
+
 /// Percent-decode (for `javascript:` URLs).
 pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -772,21 +756,27 @@ pub(crate) fn url_set(href: &str, part: &str, value: &str) -> Option<String> {
     Some(u.into())
 }
 
-/// The `localStorage` origin of a document URL (`None`: opaque, no access).
-fn local_origin(url: &Url) -> Option<String> {
-    let origin = url.origin();
-    if origin.is_tuple() {
-        Some(origin.ascii_serialization())
-    } else if url.scheme() == "file" {
-        Some("file://".to_owned())
-    } else {
-        None
-    }
+/// The document's `localStorage` origin (`None`: opaque, no access).
+fn local_origin(sh: &Shared) -> Option<String> {
+    sh.origin_key().storage().map(str::to_owned)
 }
 
-fn storage_origin(ctx: &Ctx<'_>, url: &Url) -> Result<String> {
-    local_origin(url)
+fn storage_origin(ctx: &Ctx<'_>, sh: &Shared) -> Result<String> {
+    local_origin(sh)
         .ok_or_else(|| dom_err(ctx, "SecurityError", "Access is denied for this document."))
+}
+
+/// Whose cookies `document.cookie` reads and writes (`None`: the document
+/// has none); a `SecurityError` in a sandboxed document.
+fn cookie_client(ctx: &Ctx<'_>, sh: &Shared) -> Result<Option<lumen_common::net::Client>> {
+    if sh.sandboxed_origin() {
+        return Err(dom_err(
+            ctx,
+            "SecurityError",
+            "Failed to access the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.",
+        ));
+    }
+    Ok(Some(sh.client()).filter(|c| matches!(c.url.scheme(), "http" | "https")))
 }
 
 /// HTML "can have its URL rewritten": same scheme, credentials, host and
@@ -886,7 +876,8 @@ fn run_inserted_scripts<'js>(
     if roots.is_empty() {
         return Ok(());
     }
-    let ready = sh.host.borrow_mut().start_inserted_scripts(&roots);
+    let mut ready = sh.host.borrow_mut().start_inserted_scripts(&roots);
+    ready.retain(|(id, _)| !sh.trusted.denied.borrow_mut().remove(id));
     if ready.is_empty() {
         return Ok(());
     }
@@ -949,7 +940,7 @@ fn screen_metrics() -> Option<[f64; 6]> {
 /// Whether `value` is a Proxy, asked without running any of its traps (the
 /// console formats objects without invoking page code).
 #[allow(unsafe_code)]
-fn is_proxy(value: &Value<'_>) -> bool {
+pub(crate) fn is_proxy(value: &Value<'_>) -> bool {
     // SAFETY: `as_raw` is a live value borrowed for the call; `JS_IsProxy`
     // only reads its class id.
     unsafe { rquickjs::qjs::JS_IsProxy(value.as_raw()) }
@@ -1016,6 +1007,7 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
     let mode: Option<String> = desc.get("mode")?;
     let credentials: Option<String> = desc.get("credentials")?;
     let cache: Option<String> = desc.get("cache")?;
+    let redirect: Option<String> = desc.get("redirect")?;
     Ok(ScriptRequest {
         url: desc.get("url")?,
         method: desc.get("method")?,
@@ -1033,9 +1025,9 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             _ => Mode::Cors,
         },
         credentials: match credentials.as_deref() {
-            Some("omit") => CredMode::Omit,
-            Some("include") => CredMode::Include,
-            _ => CredMode::SameOrigin,
+            Some("omit") => Credentials::Omit,
+            Some("include") => Credentials::Include,
+            _ => Credentials::SameOrigin,
         },
         destination,
         cache: match cache.as_deref() {
@@ -1043,13 +1035,25 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             Some("reload" | "no-cache") => CacheMode::Reload,
             _ => CacheMode::Default,
         },
+        redirect: match redirect.as_deref() {
+            Some("manual") => Redirect::Manual,
+            Some("error") => Redirect::Error,
+            _ => Redirect::Follow,
+        },
     })
+}
+
+/// A result is queued without a helper thread that would wake the loop.
+fn wake_now(s: &impl NetRealm) {
+    if let Some(wake) = s.waker() {
+        wake();
+    }
 }
 
 /// The result object for `I.netDone` / `N.netSync`.
 pub(crate) fn net_result<'js>(
     ctx: &Ctx<'js>,
-    s: &Shared,
+    s: &impl NetRealm,
     result: std::result::Result<ScriptResponse, String>,
 ) -> Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
@@ -1058,12 +1062,13 @@ pub(crate) fn net_result<'js>(
         Ok(r) => {
             o.set("status", r.status)?;
             o.set("statusText", net::status_text(r.status))?;
-            o.set("url", r.url.as_str())?;
+            let opaque = r.kind == Tainting::Opaque;
+            o.set("url", if opaque { "" } else { r.url.as_str() })?;
             let flat: Vec<String> = r.headers.into_iter().flat_map(|(k, v)| [k, v]).collect();
             o.set("headers", flat)?;
-            o.set("type", r.kind.as_str())?;
+            o.set("type", net::type_name(r.kind))?;
             o.set("redirected", r.redirected)?;
-            let body = if r.kind == net::RespType::Opaque {
+            let body = if r.kind.is_opaque() {
                 None
             } else {
                 Some(s.store_body(r.body))
@@ -1076,7 +1081,7 @@ pub(crate) fn net_result<'js>(
 
 /// Start an asynchronous request; the result arrives through `run_pending`.
 /// A `blob:` URL registered by `URL.createObjectURL` in this document.
-fn blob_response(s: &Shared, href: &str) -> Option<ScriptResponse> {
+pub(crate) fn blob_response(s: &Shared, href: &str) -> Option<ScriptResponse> {
     let (content_type, bytes) = s.blobs.borrow().get(href)?.clone();
     Some(ScriptResponse {
         url: Url::parse(href).ok()?,
@@ -1086,14 +1091,14 @@ fn blob_response(s: &Shared, href: &str) -> Option<ScriptResponse> {
             ("content-length".to_owned(), bytes.len().to_string()),
         ],
         body: bytes,
-        kind: net::RespType::Basic,
+        kind: Tainting::Basic,
         redirected: false,
     })
 }
 
-fn net_start(s: &Shared, req: ScriptRequest) -> u32 {
-    if let Some(response) = blob_response(s, &req.url) {
-        let mut net = s.net.borrow_mut();
+fn net_start(s: &impl NetRealm, req: ScriptRequest) -> u32 {
+    if let Some(response) = s.blob(&req.url) {
+        let mut net = s.net().borrow_mut();
         let id = net.next_id;
         net.next_id = net.next_id.wrapping_add(1).max(1);
         net.outstanding += 1;
@@ -1103,14 +1108,15 @@ fn net_start(s: &Shared, req: ScriptRequest) -> u32 {
             from_thread: false,
             finished: false,
         });
+        wake_now(s);
         return id;
     }
-    let (doc_url, base) = (s.client_url(), s.with_doc(|d| d.base_url()));
-    let mut net = s.net.borrow_mut();
+    let plan = s.plan(req);
+    let mut net = s.net().borrow_mut();
     let id = net.next_id;
     net.next_id = net.next_id.wrapping_add(1).max(1);
     net.outstanding += 1;
-    match net::plan(&doc_url, &base, req) {
+    match plan {
         Err(e) => {
             let _ = net.tx.send(NetDone {
                 id,
@@ -1118,6 +1124,7 @@ fn net_start(s: &Shared, req: ScriptRequest) -> u32 {
                 from_thread: false,
                 finished: false,
             });
+            wake_now(s);
         }
         Ok(plan) => {
             if net.threads < MAX_PARALLEL_FETCHES {
@@ -1132,11 +1139,12 @@ fn net_start(s: &Shared, req: ScriptRequest) -> u32 {
     id
 }
 
-pub(crate) fn spawn_fetch(s: &Shared, id: u32, plan: net::Plan) {
-    let fetcher = s.services.fetcher.clone();
-    let tx = s.net.borrow().tx.clone();
+pub(crate) fn spawn_fetch(s: &impl NetRealm, id: u32, plan: Request) {
+    let fetcher = s.services().fetcher.clone();
+    let tx = s.net().borrow().tx.clone();
     let fallback = tx.clone();
-    let waker = s.waker.borrow().clone();
+    let waker = s.waker();
+    let failed = waker.clone();
     let spawned = std::thread::Builder::new()
         .name("lumen-script-fetch".into())
         .spawn(move || {
@@ -1158,21 +1166,23 @@ pub(crate) fn spawn_fetch(s: &Shared, id: u32, plan: net::Plan) {
             from_thread: true,
             finished: false,
         });
-        s.wake();
+        if let Some(wake) = failed {
+            wake();
+        }
     }
 }
 
 /// Start a streaming fetch. Its head and chunks travel through
 /// [`crate::shared::StreamEvent`]; the JS side pulls chunks with `netRead`.
-fn net_stream_start(s: &Shared, req: ScriptRequest) -> u32 {
-    if let Some(response) = blob_response(s, &req.url) {
+fn net_stream_start(s: &impl NetRealm, req: ScriptRequest) -> u32 {
+    if let Some(response) = s.blob(&req.url) {
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let head = StreamHead {
             url: response.url,
             status: response.status,
             status_text: net::status_text(response.status),
             headers: response.headers,
-            kind: "basic",
+            kind: Tainting::Basic,
             redirected: false,
         };
         let _ = tx.send(StreamEvent::Head(head));
@@ -1180,7 +1190,7 @@ fn net_stream_start(s: &Shared, req: ScriptRequest) -> u32 {
             let _ = tx.send(StreamEvent::Chunk(response.body));
         }
         let _ = tx.send(StreamEvent::End);
-        let mut net = s.net.borrow_mut();
+        let mut net = s.net().borrow_mut();
         let id = net.next_id;
         net.next_id = net.next_id.wrapping_add(1).max(1);
         net.outstanding += 1;
@@ -1193,14 +1203,15 @@ fn net_stream_start(s: &Shared, req: ScriptRequest) -> u32 {
                 error: None,
             },
         );
+        wake_now(s);
         return id;
     }
-    let (doc_url, base) = (s.client_url(), s.with_doc(|d| d.base_url()));
-    let mut net = s.net.borrow_mut();
+    let plan = s.plan(req);
+    let mut net = s.net().borrow_mut();
     let id = net.next_id;
     net.next_id = net.next_id.wrapping_add(1).max(1);
     net.outstanding += 1;
-    match net::plan(&doc_url, &base, req) {
+    match plan {
         Err(e) => {
             let (_tx, rx) = std::sync::mpsc::channel();
             net.streams.insert(
@@ -1212,6 +1223,7 @@ fn net_stream_start(s: &Shared, req: ScriptRequest) -> u32 {
                     error: Some(e),
                 },
             );
+            wake_now(s);
         }
         Ok(plan) => {
             let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -1237,7 +1249,7 @@ fn net_stream_start(s: &Shared, req: ScriptRequest) -> u32 {
 }
 
 struct StreamSink {
-    plan: net::Plan,
+    request: Request,
     tx: std::sync::mpsc::SyncSender<StreamEvent>,
     /// Streaming fetch threads have no other wake channel: without this the
     /// tab only sees heads/chunks/EOF on its next unrelated timer.
@@ -1254,13 +1266,10 @@ impl StreamSink {
 
 impl FetchStream for StreamSink {
     fn head(&mut self, head: ResponseHead) -> bool {
-        let ok = match net::check_stream_head(&self.plan, head) {
-            Ok(head) => self.tx.send(StreamEvent::Head(head)).is_ok(),
-            Err(e) => {
-                let _ = self.tx.send(StreamEvent::Fail(e));
-                false
-            }
-        };
+        let head = net::stream_head(&self.request, head);
+        // The body of an opaque response is not for script.
+        let opaque = head.kind.is_opaque();
+        let ok = self.tx.send(StreamEvent::Head(head)).is_ok() && !opaque;
         self.wake();
         ok
     }
@@ -1273,42 +1282,34 @@ impl FetchStream for StreamSink {
 }
 
 pub(crate) fn spawn_stream(
-    s: &Shared,
+    s: &impl NetRealm,
     id: u32,
-    plan: net::Plan,
+    plan: Request,
     tx: std::sync::mpsc::SyncSender<StreamEvent>,
 ) {
-    let fetcher = s.services.fetcher.clone();
-    let done = s.net.borrow().tx.clone();
+    let fetcher = s.services().fetcher.clone();
+    let done = s.net().borrow().tx.clone();
     let fallback = done.clone();
-    let waker = s.waker.borrow().clone();
+    let waker = s.waker();
     let thread_waker = waker.clone();
     let spawned = std::thread::Builder::new()
         .name("lumen-script-stream".into())
         .spawn(move || {
-            if let Err(e) = net::run_preflight(&*fetcher, &plan) {
-                let _ = tx.send(StreamEvent::Fail(e));
-                if let Some(wake) = &thread_waker {
-                    wake();
+            let mut sink = StreamSink {
+                request: plan.clone(),
+                tx: tx.clone(),
+                waker: thread_waker.clone(),
+            };
+            match fetcher.fetch_stream(&plan, &mut sink) {
+                Ok(()) => {
+                    let _ = tx.send(StreamEvent::End);
                 }
-            } else {
-                let mut sink = StreamSink {
-                    plan,
-                    tx: tx.clone(),
-                    waker: thread_waker.clone(),
-                };
-                let request = sink.plan.request.clone();
-                match fetcher.fetch_stream(&request, &mut sink) {
-                    Ok(()) => {
-                        let _ = tx.send(StreamEvent::End);
-                    }
-                    Err(e) => {
-                        let _ = tx.send(StreamEvent::Fail(e.to_string()));
-                    }
+                Err(e) => {
+                    let _ = tx.send(StreamEvent::Fail(e.to_string()));
                 }
-                if let Some(wake) = &thread_waker {
-                    wake();
-                }
+            }
+            if let Some(wake) = &thread_waker {
+                wake();
             }
             let _ = done.send(NetDone {
                 id,
@@ -1333,7 +1334,9 @@ pub(crate) fn spawn_stream(
 /// Build the JS object `I.netHead` receives.
 pub(crate) fn stream_head_result<'js>(ctx: &Ctx<'js>, head: &StreamHead) -> Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
-    o.set("url", head.url.as_str())?;
+    // Where an opaque response came from is not for script.
+    let opaque = head.kind == Tainting::Opaque;
+    o.set("url", if opaque { "" } else { head.url.as_str() })?;
     o.set("status", head.status)?;
     o.set("statusText", head.status_text)?;
     let flat: Vec<String> = head
@@ -1342,7 +1345,7 @@ pub(crate) fn stream_head_result<'js>(ctx: &Ctx<'js>, head: &StreamHead) -> Resu
         .flat_map(|(k, v)| [k.clone(), v.clone()])
         .collect();
     o.set("headers", flat)?;
-    o.set("type", head.kind)?;
+    o.set("type", net::type_name(head.kind))?;
     o.set("redirected", head.redirected)?;
     Ok(o)
 }
@@ -1394,9 +1397,7 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
 /// normally served by the fetcher's memory cache, which holds the response
 /// the page ran. UTF-8 only (other encodings fail the caller's hash check).
 fn refetch_script(s: &Shared, url: &str) -> Option<String> {
-    let mut req = Request::get(Url::parse(url).ok()?, Destination::Script);
-    req.referrer = Some(s.doc_url());
-    req.top_level = req.referrer.clone();
+    let req = Request::from_client(Url::parse(url).ok()?, Destination::Script, &s.client());
     let fetcher = s.services.fetcher.clone();
     let resp = s.paused(|| fetcher.fetch(&req)).ok()?;
     if !resp.is_success() {
@@ -1413,7 +1414,7 @@ fn refetch_script(s: &Shared, url: &str) -> Option<String> {
 /// use: an empty context (no script, no chunk loaded) pays one function and
 /// one trampoline instead of every native function in the JS heap.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let n = Object::new(ctx.clone())?;
+    let n = private_object(ctx)?;
     let sh = s.clone();
     n.set(
         "__initN",
@@ -1429,6 +1430,14 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         "docId",
         Function::new(ctx.clone(), move || -> u32 { sh.doc_id })?,
     )?;
+    // The chunk of a lazy global (eager: undeclared names ask it before any
+    // other native runs).
+    n.set(
+        "lazyOf",
+        Function::new(ctx.clone(), |name: String| {
+            Nullable(crate::context::LAZY_GLOBALS.get(name.as_str()).copied())
+        })?,
+    )?;
     // Whether this document has the Chrome-shaped UA (`window.chrome`).
     n.set(
         "__chromeUa",
@@ -1437,24 +1446,32 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     Ok(n)
 }
 
+/// Defines `def!("name", |sh, arg: Type…| -> Ret { … })` for the function it
+/// is used in: a native `name` on `$n` with a clone of `$s` as `sh`.
+macro_rules! define_natives {
+    ($ctx:ident, $n:ident, $s:ident, $d:tt) => {
+        macro_rules! def {
+            ($d name:literal, |$d sh:ident $d(, $d arg:ident : $d ty:ty)*| -> $d ret:ty $d body:block) => {{
+                let $d sh = $s.clone();
+                $n.set($d name, Function::new($ctx.clone(), move |$d($d arg: $d ty),*| -> $d ret {
+                    let _timer = crate::profile::NativeTimer::new($d name);
+                    $d body
+                })?)?;
+            }};
+            ($d name:literal, |$d sh:ident $d(, $d arg:ident : $d ty:ty)*| $d body:expr) => {{
+                let $d sh = $s.clone();
+                $n.set($d name, Function::new($ctx.clone(), move |$d($d arg: $d ty),*| {
+                    let _timer = crate::profile::NativeTimer::new($d name);
+                    $d body
+                })?)?;
+            }};
+        }
+    };
+}
+
 /// Install every native function into `n` (once; `__ready` guards re-entry).
 fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
-    macro_rules! def {
-        ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
-            let $sh = s.clone();
-            n.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| -> $ret {
-                let _timer = crate::profile::NativeTimer::new($name);
-                $body
-            })?)?;
-        }};
-        ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
-            let $sh = s.clone();
-            n.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| {
-                let _timer = crate::profile::NativeTimer::new($name);
-                $body
-            })?)?;
-        }};
-    }
+    define_natives!(ctx, n, s, $);
     macro_rules! doc_fn {
         ($name:literal, |$ctx:ident, $d:ident, $id:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
             let sh = s.clone();
@@ -1475,7 +1492,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, raw: u32| -> Result<Option<Array<'js>>> {
-                    let (k, connected, name, ns) = {
+                    let (k, kept, name, ns) = {
                         let host = sh.host.borrow();
                         let d = host.document();
                         let id = node(&ctx, d, raw)?;
@@ -1494,11 +1511,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                             NodeData::ShadowRoot(_) => ("#shadow-root".to_owned(), 0),
                             _ => (String::new(), 0),
                         };
-                        (kind(d, id), d.is_connected(id), name, ns)
+                        (kind(d, id), is_kept(d, id), name, ns)
                     };
                     let a = Array::new(ctx.clone())?;
                     a.set(0, k)?;
-                    a.set(1, connected)?;
+                    a.set(1, kept)?;
                     a.set(2, name)?;
                     a.set(3, ns)?;
                     Ok(Some(a))
@@ -1536,14 +1553,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             sh.unwrapped(NodeId::from_index(raw as usize));
         }
     });
-    def!("connectedAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
+    def!("keptAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
         list.into_iter()
-            .filter(|&i| (i as usize) < d.len() && d.is_connected(NodeId::from_index(i as usize)))
+            .filter(|&i| (i as usize) < d.len() && is_kept(d, NodeId::from_index(i as usize)))
             .collect::<Vec<u32>>()
     }));
-    def!("disconnectedAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
+    def!("unkeptAmong", |sh, list: Vec<u32>| sh.with_doc(|d| {
         list.into_iter()
-            .filter(|&i| (i as usize) < d.len() && !d.is_connected(NodeId::from_index(i as usize)))
+            .filter(|&i| (i as usize) < d.len() && !is_kept(d, NodeId::from_index(i as usize)))
             .collect::<Vec<u32>>()
     }));
 
@@ -1553,7 +1570,65 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         NodeData::Element(e) => e.name.clone(),
         NodeData::Doctype { name } => name.clone(),
         NodeData::ShadowRoot(_) => "#shadow-root".to_owned(),
-        _ => String::new(),
+        NodeData::Comment(_) => match d.xml_node(id) {
+            Some(XmlNode::Instruction { target }) => target.to_string(),
+            _ => String::new(),
+        },
+        NodeData::Text(_) if d.xml_node(id).is_some() => "#cdata-section".to_owned(),
+        NodeData::Text(_) | NodeData::Document => String::new(),
+    });
+    doc_fn!("tagName", |ctx, d, id| {
+        let name = d.qualified_name(id);
+        // (Only XML documents and `createElementNS` make HTML elements with
+        // upper-case letters: those names stay.)
+        if d.element(id)
+            .is_some_and(|e| e.namespace == Namespace::Html)
+            && !name.contains(|c: char| c.is_ascii_uppercase())
+            && !d.in_xml_tree(id)
+        {
+            name.to_ascii_uppercase()
+        } else {
+            name.into_owned()
+        }
+    });
+    doc_fn!("nsUri", |ctx, d, id| Nullable(
+        d.element(id)
+            .map(|e| d.namespace_uri(e.namespace).to_owned())
+            .filter(|u| !u.is_empty())
+    ));
+    doc_fn!("prefix", |ctx, d, id| Nullable(
+        d.prefix(id).map(str::to_owned)
+    ));
+    // The qualified name of the attribute `local` in namespace `uri`.
+    doc_fn!("attrNS", |ctx, d, id, uri: String, local: String| Nullable(
+        d.element(id).and_then(|e| {
+            e.attrs
+                .iter()
+                .find(|a| {
+                    let ns = d.attribute_namespace(id, &a.name);
+                    ns == uri
+                        && local
+                            == if ns.is_empty() {
+                                a.name.as_str()
+                            } else {
+                                split_name(&a.name).1
+                            }
+                })
+                .map(|a| a.name.clone())
+        })
+    ));
+    def!("setAttrNS", |sh,
+                       ctx: Ctx<'js>,
+                       raw: u32,
+                       name: String,
+                       uri: String|
+     -> Result<()> {
+        sh.with_doc_mut(|d| {
+            let id = node(&ctx, d, raw)?;
+            let name = attr_name(d, id, &name);
+            d.set_attribute_namespace(id, &name, &uri);
+            Ok(())
+        })
     });
     doc_fn!("ns", |ctx, d, id| d
         .element(id)
@@ -1572,6 +1647,31 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .children(id)
         .filter(|&c| d.node(c).is_element())));
     doc_fn!("connected", |ctx, d, id| d.is_connected(id));
+    doc_fn!("kept", |ctx, d, id| is_kept(d, id));
+    // In a document without a browsing context (template contents, script-
+    // created documents): custom elements stay as they are.
+    doc_fn!("inert", |ctx, d, id| {
+        let root = d.ancestors(id).last().unwrap_or(id);
+        d.template_host(root).is_some()
+            || d.element(root)
+                .is_some_and(|e| e.name == FRAGMENT && e.has_attr("#doc"))
+    });
+    doc_fn!("inTemplate", |ctx, d, id| {
+        let root = d.ancestors(id).last().unwrap_or(id);
+        d.template_host(root).is_some()
+    });
+    // A `<template>`'s content fragment, any other node itself.
+    def!("content", |sh, ctx: Ctx<'js>, raw: u32| -> Result<u32> {
+        sh.with_doc_mut(|d| {
+            let id = node(&ctx, d, raw)?;
+            let id = if is_template(d, id) {
+                d.template_content(id)
+            } else {
+                id
+            };
+            Ok(id.index() as u32)
+        })
+    });
     doc_fn!("ancestors", |ctx, d, id| ids(tree_ancestors(d, id)));
     doc_fn!("path", |ctx, d, id, composed: bool| ids(event_path(
         d, id, composed
@@ -1603,57 +1703,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                        raw: u32|
      -> Result<String> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        // An element that is not being rendered (it or an ancestor is
-        // `display: none`) returns its text content, like Chrome.
-        let mut at = Some(id);
-        while let Some(n) = at.filter(|&n| sh.with_doc(|d| d.node(n).is_element())) {
-            let style = sh.host.borrow_mut().computed_style(n, None);
-            match style {
-                Some(s) if s.display == Display::None => {
-                    return Ok(sh.with_doc(|d| d.text_content(id)));
-                }
-                Some(_) => at = sh.with_doc(|d| d.node(n).parent()),
-                None => break,
-            }
-        }
-        // Styles of the elements `inner_text` visits, pruned the same way:
-        // nothing below a skipped element (CNN read `innerText` of large
-        // hidden menus, whose descendants were styled one by one on demand).
-        let mut styles: HashMap<NodeId, InnerStyle> = HashMap::new();
-        let mut stack: Vec<NodeId> =
-            sh.with_doc(|d| d.children(id).filter(|&c| d.node(c).is_element()).collect());
-        while let Some(n) = stack.pop() {
-            let skipped = sh.with_doc(|d| {
-                d.element(n).is_none_or(|e| {
-                    matches!(
-                        e.name.as_str(),
-                        "script" | "style" | "template" | "noscript" | "head" | "title"
-                    ) || e.has_attr("hidden")
-                })
-            });
-            if skipped {
-                continue;
-            }
-            let style = sh.host.borrow_mut().computed_style(n, None);
-            if let Some(style) = &style {
-                styles.insert(
-                    n,
-                    InnerStyle {
-                        display: style.display,
-                        visibility: style.visibility,
-                        text_transform: style.text_transform,
-                        white_space: style.white_space,
-                    },
-                );
-                if style.display == Display::None
-                    || matches!(style.visibility, Visibility::Hidden | Visibility::Collapse)
-                {
-                    continue;
-                }
-            }
-            sh.with_doc(|d| stack.extend(d.children(n).filter(|&c| d.node(c).is_element())));
-        }
-        Ok(sh.with_doc(|d| inner_text(d, id, &styles)))
+        Ok(crate::inner_text::inner_text(&sh, id))
     });
     def!("withAttr", |sh, list: Vec<u32>, name: String| sh.with_doc(
         |d| {
@@ -1743,19 +1793,24 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             |d| d.create_node(NodeData::Comment(text)).index() as u32
         ));
     // A fragment standing for a script-created document (`:root` matches
-    // its element child).
+    // its element child); its content type, `""` for HTML.
     def!("markDocument", |sh,
                           ctx: Ctx<'js>,
-                          raw: u32|
+                          raw: u32,
+                          content_type: String|
      -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
-        sh.with_doc_mut(|d| d.set_attribute(id, "#doc", ""));
+        sh.with_doc_mut(|d| {
+            if !content_type.is_empty() {
+                d.set_attribute(id, XML_DOCUMENT, "");
+            }
+            d.set_attribute(id, "#doc", content_type);
+        });
         Ok(())
     });
-    def!("createFragment", |sh| sh
-        .with_doc_mut(
-            |d| d.create_element("#document-fragment", Vec::new()).index() as u32
-        ));
+    def!("createFragment", |sh| sh.with_doc_mut(
+        |d| d.create_element(FRAGMENT, Vec::new()).index() as u32
+    ));
     def!("checkInsert", |sh,
                          ctx: Ctx<'js>,
                          parent: u32,
@@ -1785,14 +1840,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let (p, c) = (node(&ctx, d, parent)?, node(&ctx, d, child)?);
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
             check_insert(&ctx, d, p, c, r.filter(|&r| r != c))?;
-            // `move_children` comes from a fragment wrapper; a `<template>`'s
-            // `content` wraps the template itself (its children are the
-            // content), so inserting it moves those children too.
-            let moves = move_children
-                && (is_fragment(d, c)
-                    || d.element(c)
-                        .is_some_and(|e| e.namespace == Namespace::Html && e.name == "template"));
-            let added = insert(d, p, c, r, moves);
+            let added = insert(d, p, c, r, move_children && is_fragment(d, c));
             let steps = if report.0.is_some() {
                 connected_steps(d, &added)
             } else {
@@ -1838,7 +1886,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     "Cloning the document is not supported.",
                 ));
             }
-            Ok(clone_node(d, id, deep).index() as u32)
+            Ok(d.clone_node(id, deep).index() as u32)
         })
     });
 
@@ -1919,12 +1967,27 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 name == "*"
                     || if e.namespace == Namespace::Html {
                         e.name == lower
+                    } else if name.contains(':') {
+                        d.qualified_name(n) == name
                     } else {
-                        e.name == name
+                        e.name == name && d.prefix(n).is_none()
                     }
             })
         }))
     });
+    // `uri` null: any namespace.
+    doc_fn!("byTagNS", |ctx,
+                        d,
+                        scope,
+                        uri: Option<String>,
+                        name: String| ids(d
+        .descendants(scope)
+        .filter(|&n| d.element(n).is_some_and(|e| {
+            (name == "*" || e.name == name)
+                && uri
+                    .as_deref()
+                    .is_none_or(|u| u == d.namespace_uri(e.namespace))
+        }))));
     doc_fn!("byClass", |ctx, d, scope, names: String| {
         let wanted: Vec<&str> = names.split_ascii_whitespace().collect();
         if wanted.is_empty() {
@@ -1985,29 +2048,25 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
     def!("body", |sh| sh.with_doc(|d| opt(d.body())));
     def!("focused", |sh| sh.with_doc(|d| opt(d.focused())));
+    // `:focus-visible` for script focus (Selectors 4 heuristic, as Chrome):
+    // a ring when the previously focused element has one, or when nothing
+    // has focus and the last focusing input was not a pointer press (a
+    // consent dialog focusing its button at load).
+    def!("focusRing", |sh| sh.with_doc(|d| match d.focused() {
+        Some(p) => d.element_state(p).contains(ElementState::FOCUS_VISIBLE),
+        None => !d.pointer_focus,
+    }));
     def!("setFocus", |sh,
                       ctx: Ctx<'js>,
-                      raw: Option<u32>|
-     -> Result<Nullable<u32>> {
+                      raw: Option<u32>,
+                      ring: bool|
+     -> Result<()> {
         sh.with_doc_mut(|d| {
-            let target = raw.map(|r| node(&ctx, d, r)).transpose()?;
-            let prev = d.focused();
-            // `:focus-visible` for script focus (Selectors 4 heuristic, as
-            // Chrome): a ring when the previously focused element had one,
-            // or when nothing had focus and the last focusing input was not
-            // a pointer press (a consent dialog focusing its button at load).
-            let ring = match prev {
-                Some(p) => d.element_state(p).contains(ElementState::FOCUS_VISIBLE),
-                None => !d.pointer_focus,
-            };
-            d.set_focus(target);
-            if ring
-                && let Some(t) = d.focused()
-                && Some(t) != prev
-            {
+            d.set_focus(raw.map(|r| node(&ctx, d, r)).transpose()?);
+            if ring && let Some(t) = d.focused() {
                 d.set_element_state(t, ElementState::FOCUS_VISIBLE, true);
             }
-            Ok(opt(prev))
+            Ok(())
         })
     });
 
@@ -2016,13 +2075,13 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                        ctx: Ctx<'js>,
                        raw: u32|
      -> Result<String> {
-        sh.with_doc(|d| Ok(sh.services.html.serialize(d, node(&ctx, d, raw)?, false)))
+        sh.with_doc(|d| Ok(markup(&sh, d, node(&ctx, d, raw)?, false)))
     });
     def!("outerHTML", |sh,
                        ctx: Ctx<'js>,
                        raw: u32|
      -> Result<String> {
-        sh.with_doc(|d| Ok(sh.services.html.serialize(d, node(&ctx, d, raw)?, true)))
+        sh.with_doc(|d| Ok(markup(&sh, d, node(&ctx, d, raw)?, true)))
     });
     def!("setInnerHTML", |sh,
                           ctx: Ctx<'js>,
@@ -2031,11 +2090,23 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
      -> Result<()> {
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         let html = sh.services.html.clone();
-        // A shadow root parses in the context of its host.
         let nodes = sh.with_doc_mut(|d| {
-            let context = d.shadow_host(id).unwrap_or(id);
-            html.parse_fragment(d, context, &markup)
+            if d.in_xml_tree(id) {
+                let named = |name: &str| crate::webxml::named_entity(&*html, name);
+                return crate::xml::parse_fragment(d, id, &markup, &named);
+            }
+            // A shadow root parses in the context of its host, a template's
+            // content in that of the template.
+            let context = d.shadow_host(id).or(d.template_host(id)).unwrap_or(id);
+            Some(html.parse_fragment(d, context, &markup))
         });
+        let Some(nodes) = nodes else {
+            return Err(dom_err(
+                &ctx,
+                "SyntaxError",
+                "Failed to set the 'innerHTML' property on 'Element': The provided markup is invalid XML, and therefore cannot be inserted into an XML document.",
+            ));
+        };
         clear_children(&sh, id);
         sh.with_doc_mut(|d| {
             for c in nodes {
@@ -2103,6 +2174,13 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .into_iter()
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
+    });
+    // The caret position under a client point: `[text node, UTF-16 offset]`.
+    def!("caretAt", |sh, x: f64, y: f64| -> Nullable<Vec<u32>> {
+        let scroll = sh.host.borrow().viewport().scroll;
+        let point = Point::new(x as f32 + scroll.x, y as f32 + scroll.y);
+        let at = sh.host.borrow_mut().caret_at(point);
+        Nullable(at.map(|(n, offset)| vec![n.index() as u32, offset]))
     });
     // `elementFromPoint` (client px): the hit node's element, retargeted out
     // of shadow trees to their hosts.
@@ -2190,7 +2268,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         };
         let prop = prop.to_ascii_lowercase();
         let rect = if matches!(
-            prop.as_str(),
+            css::canonical(&prop),
             "width"
                 | "height"
                 | "inline-size"
@@ -2202,7 +2280,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             match pseudo {
                 Some(which) => sh.host.borrow_mut().pseudo_rect(id, which),
                 // Layout geometry: a scaled box keeps its used size.
-                None => sh.host.borrow_mut().layout_box(id),
+                None => {
+                    let mut host = sh.host.borrow_mut();
+                    // Shapes inside an SVG image have a matrix, no box.
+                    host.layout_box(id).or_else(|| {
+                        let shape = prop == "transform" && host.svg_transform(id).is_some();
+                        shape.then(lumen_common::geom::Rect::default)
+                    })
+                }
             }
         } else {
             None
@@ -2327,11 +2412,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         });
         sh.host.borrow_mut().set_document_selection(selection);
     });
-    // An error from this script URL reaches `onerror` muted.
-    def!("mutedScript", |sh, url: String| sh
-        .muted_scripts
-        .borrow()
-        .contains(&url));
+    // The console's text for what the page must not see, else null.
+    def!("mutedText", |_sh, e: Value<'js>, thrown: bool| Nullable(
+        crate::muted::text(&e, thrown)
+    ));
     def!("selectionText", |sh| sh
         .host
         .borrow_mut()
@@ -2497,6 +2581,51 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             None => Vec::new(),
         })
     });
+    // `offsetParent` (-1: none), `offsetLeft`, `offsetTop`, `offsetWidth`,
+    // `offsetHeight`; empty when not rendered.
+    def!("offsets", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32|
+     -> Result<Vec<f64>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let found = crate::offsets::offsets(&sh, id);
+        Ok(found.map_or(Vec::new(), |o| {
+            let r = o.rect;
+            let px = |v: f32| f64::from(v).round();
+            let parent = o.parent.map_or(-1.0, |p| p.index() as f64);
+            vec![parent, px(r.x), px(r.y), px(r.width), px(r.height)]
+        }))
+    });
+    // The CSS transform of an element inside an SVG image as
+    // `[a, b, c, d, e, f]` (empty: none).
+    def!("svgTransform", |sh,
+                          ctx: Ctx<'js>,
+                          raw: u32|
+     -> Result<Vec<f32>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let found = sh.host.borrow_mut().svg_transform(id);
+        Ok(found.map_or(Vec::new(), |m| m.0.to_vec()))
+    });
+    // The element `focus()` on `raw` focuses, if any.
+    def!("focusTarget", |sh,
+                         ctx: Ctx<'js>,
+                         raw: u32,
+                         kind: bool|
+     -> Result<Option<u32>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let target = sh.host.borrow_mut().focus_target(id, kind);
+        Ok(target.map(|t| t.index() as u32))
+    });
+    // `[scrollWidth, scrollHeight]` of an element that does not scroll
+    // (empty: not a box).
+    def!("overflowSize", |sh,
+                          ctx: Ctx<'js>,
+                          raw: u32|
+     -> Result<Vec<f32>> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let size = sh.host.borrow_mut().overflow_size(id);
+        Ok(size.map_or(Vec::new(), |s| vec![s.width.round(), s.height.round()]))
+    });
     // Set an inner scroll container's offsets; returns the applied
     // `[scrollLeft, scrollTop]` (empty when it does not scroll).
     def!("setScroll", |sh,
@@ -2515,33 +2644,33 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             None => Vec::new(),
         })
     });
-    // `scrollIntoView`: scrolls the element's scroll-container ancestors and
-    // (when it returns a target) asks the shell to scroll the document.
+    // `scrollIntoView`: scrolls the element's scroll containers; returns
+    // the document's target `[x, y]` for the caller (empty: it stays).
     def!("scrollInto", |sh,
                         ctx: Ctx<'js>,
                         raw: u32,
                         block: String,
                         inline: String|
-     -> Result<bool> {
+     -> Result<Vec<f64>> {
         use lumen_common::script::ScrollAlignment as A;
         let align = |s: &str| match s {
             "center" => A::Center,
             "end" => A::End,
             "nearest" => A::Nearest,
+            "if-needed" => A::CenterIfNeeded,
             _ => A::Start,
         };
         let (b, i) = (align(&block), align(&inline));
         let id = sh.with_doc(|d| node(&ctx, d, raw))?;
         let target = sh.host.borrow_mut().scroll_element_into_view(id, b, i);
-        let Some(target) = target else {
-            return Ok(false);
-        };
-        sh.host.borrow_mut().emit(EngineEvent::ScrollTo(target));
-        Ok(true)
+        Ok(target.map_or(Vec::new(), |p| vec![p.x as f64, p.y as f64]))
     });
 
     // --- document facts -------------------------------------------------------------------
     def!("docUrl", |sh| sh.with_doc(|d| d.url.as_str().to_owned()));
+    // The document's serialized origin (not its URL's: see
+    // `Document::origin`).
+    def!("origin", |sh| sh.origin().ascii_serialization());
     def!("baseUrl", |sh| sh
         .with_doc(|d| d.base_url().as_str().to_owned()));
     def!("resolve", |sh, href: String| Nullable(
@@ -2585,19 +2714,19 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.sticky_activation.get(),
         sh.user_activation.get()
     ]);
-    def!("cookie", |sh| {
-        let url = sh.doc_url();
-        if matches!(url.scheme(), "http" | "https") {
-            sh.services.fetcher.document_cookies(&url)
-        } else {
-            String::new()
-        }
+    def!("cookie", |sh, ctx: Ctx<'js>| -> Result<String> {
+        Ok(cookie_client(&ctx, &sh)?
+            .map(|client| sh.services.fetcher.document_cookies(&client))
+            .unwrap_or_default())
     });
-    def!("setCookie", |sh, value: String| {
-        let url = sh.doc_url();
-        if matches!(url.scheme(), "http" | "https") {
-            sh.services.fetcher.set_document_cookie(&url, &value);
+    def!("setCookie", |sh,
+                       ctx: Ctx<'js>,
+                       value: String|
+     -> Result<()> {
+        if let Some(client) = cookie_client(&ctx, &sh)? {
+            sh.services.fetcher.set_document_cookie(&client, &value);
         }
+        Ok(())
     });
     // `document.write`: 1 = buffered for the running parser script, 2 = for
     // the script-created parser (`docwrite.rs`), 3 = an `about:` frame
@@ -3017,21 +3146,33 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         u.query().unwrap_or("").to_owned()
     });
 
+    install_net(ctx, n, s)?;
+    install_codecs(ctx, n)?;
+    fill_platform(ctx, s, n)
+}
+
+/// The `fetch`/`XMLHttpRequest` natives of a document or worker realm.
+pub(crate) fn install_net<'js, R: NetRealm>(
+    ctx: &Ctx<'js>,
+    n: &Object<'js>,
+    s: &Rc<R>,
+) -> Result<()> {
+    define_natives!(ctx, n, s, $);
     // --- network ---------------------------------------------------------------------------------------
     def!("netStart", |sh, desc: Object<'js>| -> Result<u32> {
         let req = script_request(&desc, Destination::Other)?;
-        Ok(net_start(&sh, req))
+        Ok(net_start(&*sh, req))
     });
     def!("netStreamStart", |sh, desc: Object<'js>| -> Result<u32> {
         let req = script_request(&desc, Destination::Other)?;
-        Ok(net_stream_start(&sh, req))
+        Ok(net_stream_start(&*sh, req))
     });
     def!("netRead", |sh,
                      ctx: Ctx<'js>,
                      id: u32|
      -> Result<Value<'js>> {
         let event = {
-            let mut net = sh.net.borrow_mut();
+            let mut net = sh.net().borrow_mut();
             match net.streams.get_mut(&id) {
                 None => None,
                 Some(conn) => conn.pending.take().or_else(|| conn.rx.try_recv().ok()),
@@ -3041,14 +3182,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             None => Ok(Value::new_undefined(ctx.clone())),
             Some(StreamEvent::Chunk(bytes)) => Ok(ArrayBuffer::new(ctx, bytes)?.into_value()),
             Some(StreamEvent::End) => {
-                let mut net = sh.net.borrow_mut();
+                let mut net = sh.net().borrow_mut();
                 if net.streams.remove(&id).is_some() {
                     net.outstanding = net.outstanding.saturating_sub(1);
                 }
                 Ok(Value::new_null(ctx))
             }
             Some(StreamEvent::Fail(message)) => {
-                let mut net = sh.net.borrow_mut();
+                let mut net = sh.net().borrow_mut();
                 if net.streams.remove(&id).is_some() {
                     net.outstanding = net.outstanding.saturating_sub(1);
                 }
@@ -3062,21 +3203,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                      desc: Object<'js>|
      -> Result<Object<'js>> {
         let req = script_request(&desc, Destination::Other)?;
-        if let Some(response) = blob_response(&sh, &req.url) {
-            return net_result(&ctx, &sh, Ok(response));
+        if let Some(response) = sh.blob(&req.url) {
+            return net_result(&ctx, &*sh, Ok(response));
         }
-        let (doc_url, base) = (sh.client_url(), sh.with_doc(|d| d.base_url()));
-        let result = net::plan(&doc_url, &base, req).and_then(|plan| {
-            let fetcher = sh.services.fetcher.clone();
+        let result = sh.plan(req).and_then(|plan| {
+            let fetcher = sh.services().fetcher.clone();
             sh.paused(|| net::execute(&*fetcher, &plan))
         });
         if let Err(e) = &result {
-            sh.console(ConsoleLevel::Error, e, None);
+            sh.console_error(e);
         }
-        net_result(&ctx, &sh, result)
+        net_result(&ctx, &*sh, result)
     });
     def!("netCancel", |sh, id: u32| {
-        let mut net = sh.net.borrow_mut();
+        let mut net = sh.net().borrow_mut();
         if net.streams.remove(&id).is_some() {
             net.outstanding = net.outstanding.saturating_sub(1);
         } else if let Some(pos) = net.queue.iter().position(|(q, _)| *q == id) {
@@ -3087,7 +3227,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         }
     });
     def!("bodyText", |sh, id: u32| {
-        let body = sh.bodies.borrow_mut().remove(&id).unwrap_or_default();
+        let body = sh.bodies().borrow_mut().remove(&id).unwrap_or_default();
         match String::from_utf8(body) {
             Ok(s) => s.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(s),
             Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
@@ -3097,17 +3237,40 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                        ctx: Ctx<'js>,
                        id: u32|
      -> Result<ArrayBuffer<'js>> {
-        let body = sh.bodies.borrow_mut().remove(&id).unwrap_or_default();
+        let body = sh.bodies().borrow_mut().remove(&id).unwrap_or_default();
         ArrayBuffer::new(ctx, body)
     });
     def!("bodyFree", |sh, id: u32| {
-        sh.bodies.borrow_mut().remove(&id);
+        sh.bodies().borrow_mut().remove(&id);
     });
     def!("bodyClone", |sh, id: u32| {
-        let copy = sh.bodies.borrow().get(&id).cloned().unwrap_or_default();
+        let copy = sh.bodies().borrow().get(&id).cloned().unwrap_or_default();
         sh.store_body(copy)
     });
 
+    Ok(())
+}
+
+/// The codecs of a realm's compression streams, by id.
+#[derive(Default)]
+struct Codecs {
+    map: RefCell<HashMap<u32, crate::codec::Codec>>,
+    next: Cell<u32>,
+}
+
+impl Codecs {
+    fn insert(&self, codec: crate::codec::Codec) -> u32 {
+        let id = self.next.get().wrapping_add(1).max(1);
+        self.next.set(id);
+        self.map.borrow_mut().insert(id, codec);
+        id
+    }
+}
+
+/// The `CompressionStream`/`DecompressionStream` natives of a realm.
+pub(crate) fn install_codecs<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<()> {
+    let s = Rc::new(Codecs::default());
+    define_natives!(ctx, n, s, $);
     // --- compression streams ---------------------------------------------------------
     def!("compressor", |sh,
                         ctx: Ctx<'js>,
@@ -3116,10 +3279,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let codec = crate::codec::compressor(&format).ok_or_else(|| {
             Exception::throw_type(&ctx, &format!("Unsupported compression format: '{format}'"))
         })?;
-        let id = sh.next_codec.get();
-        sh.next_codec.set(id.wrapping_add(1).max(1));
-        sh.codecs.borrow_mut().insert(id, codec);
-        Ok(id)
+        Ok(sh.insert(codec))
     });
     def!("decompressor", |sh,
                           ctx: Ctx<'js>,
@@ -3128,10 +3288,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let codec = crate::codec::decompressor(&format).ok_or_else(|| {
             Exception::throw_type(&ctx, &format!("Unsupported compression format: '{format}'"))
         })?;
-        let id = sh.next_codec.get();
-        sh.next_codec.set(id.wrapping_add(1).max(1));
-        sh.codecs.borrow_mut().insert(id, codec);
-        Ok(id)
+        Ok(sh.insert(codec))
     });
     def!("codecWrite", |sh,
                         ctx: Ctx<'js>,
@@ -3140,7 +3297,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
      -> Result<ArrayBuffer<'js>> {
         let input = js_bytes(value).unwrap_or_default();
         let out = {
-            let mut codecs = sh.codecs.borrow_mut();
+            let mut codecs = sh.map.borrow_mut();
             match codecs.get_mut(&id) {
                 Some(codec) => codec.write(&input),
                 None => return Err(Exception::throw_type(&ctx, "The codec has been released")),
@@ -3153,7 +3310,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                          ctx: Ctx<'js>,
                          id: u32|
      -> Result<ArrayBuffer<'js>> {
-        let codec = sh.codecs.borrow_mut().remove(&id);
+        let codec = sh.map.borrow_mut().remove(&id);
         let bytes = match codec {
             Some(codec) => codec
                 .finish()
@@ -3163,9 +3320,15 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         ArrayBuffer::new(ctx, bytes)
     });
     def!("codecFree", |sh, id: u32| {
-        sh.codecs.borrow_mut().remove(&id);
+        sh.map.borrow_mut().remove(&id);
     });
 
+    Ok(())
+}
+
+/// The rest of [`fill`]: the platform natives of a document.
+fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
+    define_natives!(ctx, n, s, $);
     def!(
         "blobRegister",
         |sh, url: String, content_type: String, value: Value<'js>| {
@@ -3186,11 +3349,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
 
     // --- navigation / history ---------------------------------------------------------------------------
+    // `true`: a fragment navigation, already committed (the caller fires
+    // `popstate`, moves focus and scrolls). `anchor`: an activated link.
     def!("navigate", |sh,
                       ctx: Ctx<'js>,
                       href: String,
-                      replace: bool|
-     -> Result<()> {
+                      replace: bool,
+                      anchor: bool|
+     -> Result<bool> {
         let url = sh.with_doc(|d| d.resolve_url(&href)).ok_or_else(|| {
             dom_err(
                 &ctx,
@@ -3198,30 +3364,59 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 &format!("'{href}' is not a valid URL."),
             )
         })?;
+        // A script's navigation before the load event has finished replaces
+        // the entry, so Back does not land on a redirecting page (Chrome).
+        let replace = replace || (!anchor && sh.loading() && !sh.user_activation.get());
+        if sh.host.borrow_mut().navigate_fragment(&url, replace) {
+            return Ok(true);
+        }
         let disposition = if replace {
             Disposition::CurrentTabReplace
         } else {
             Disposition::CurrentTab
         };
+        let initiator = sh.client().initiator;
         sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
             url,
             disposition,
             post: None,
+            initiator,
         });
-        Ok(())
+        Ok(false)
+    });
+    // After a committed fragment navigation: the element the URL's fragment
+    // names, and the `[x, y]` to scroll to (empty: nowhere).
+    def!("fragmentTarget", |sh| {
+        let target = sh.host.borrow().fragment_target();
+        opt(target)
+    });
+    def!("fragmentPoint", |sh| {
+        let point = sh.host.borrow_mut().fragment_point();
+        point.map_or(Vec::new(), |p| vec![p.x as f64, p.y as f64])
+    });
+    // Tab continues from here while nothing has focus.
+    def!("focusStart", |sh, ctx: Ctx<'js>, raw: u32| -> Result<()> {
+        sh.with_doc_mut(|d| {
+            d.focus_start = Some(node(&ctx, d, raw)?);
+            Ok(())
+        })
     });
     // `<a download>` activated by script (`a.click()`): same-origin, `blob:`
     // and `data:` targets are saved instead of followed; `false` = follow.
     def!("download", |sh, href: String, name: String| {
         let Some((url, same_origin)) = sh.with_doc(|d| {
             let url = d.resolve_url(&href)?;
-            let same = matches!(url.scheme(), "blob" | "data") || url.origin() == d.url.origin();
+            let same = matches!(url.scheme(), "blob" | "data") || url.origin() == d.origin();
             Some((url, same))
         }) else {
             return false;
         };
         if !same_origin {
             return false;
+        }
+        if sh.with_doc(|d| d.sandbox().contains(Sandbox::DOWNLOADS)) {
+            sh.console(ConsoleLevel::Error, DOWNLOAD_SANDBOXED, None);
+            return true;
         }
         let name = name.trim();
         let filename = if name.is_empty() {
@@ -3230,6 +3425,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             name.to_owned()
         };
         let filename = lumen_common::msg::DownloadRequest::sanitize_name(&filename);
+        let client = Some(Box::new(sh.client()));
+        let gesture = sh.user_activation.get();
         sh.host
             .borrow_mut()
             .emit(EngineEvent::Download(lumen_common::msg::DownloadRequest {
@@ -3237,6 +3434,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 filename,
                 mime: None,
                 body: None,
+                client,
+                gesture,
             }));
         true
     });
@@ -3252,16 +3451,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             return 0;
         }
         let handle = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        sh.host
-            .borrow_mut()
-            .emit(EngineEvent::OpenPopup { url, handle });
+        let initiator = sh.client().initiator;
+        sh.host.borrow_mut().emit(EngineEvent::OpenPopup {
+            url,
+            handle,
+            initiator,
+        });
         handle
     });
     def!("windowPost", |sh, to: i32, json: String, target: String| {
         let to = u32::try_from(to).ok();
-        sh.host
-            .borrow_mut()
-            .emit(EngineEvent::WindowMessage { to, json, target });
+        let message = posted(&sh, json);
+        sh.host.borrow_mut().emit(EngineEvent::WindowMessage {
+            to,
+            message,
+            target,
+        });
     });
     def!("windowClose", |sh, to: i32| {
         sh.host
@@ -3270,9 +3475,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
     def!("popupNavigate", |sh, handle: u32, href: String| {
         if let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) {
-            sh.host
-                .borrow_mut()
-                .emit(EngineEvent::NavigatePopup { handle, url });
+            let initiator = sh.client().initiator;
+            sh.host.borrow_mut().emit(EngineEvent::NavigatePopup {
+                handle,
+                url,
+                initiator,
+            });
         }
     });
     def!("openerOrigin", |sh| Nullable(sh.opener.borrow().clone()));
@@ -3284,10 +3492,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return false;
         }
+        let initiator = sh.client().initiator;
         sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
             url,
             disposition: Disposition::NewForegroundTab,
             post: None,
+            initiator,
         });
         true
     });
@@ -3328,41 +3538,48 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 ),
             ));
         }
-        {
-            let mut h = sh.history.borrow_mut();
-            if replace {
-                h.states.pop_back();
-            } else {
-                h.pushed += 1;
-            }
-            h.states.push_back((url.clone(), json));
-            while h.states.len() > MAX_HISTORY_STATES {
-                h.states.pop_front();
-            }
-        }
+        let state: Option<std::sync::Arc<str>> = json.map(Into::into);
         let mut host = sh.host.borrow_mut();
+        let mut entry = host.session_entry();
+        if replace {
+            entry.state = state.clone();
+        } else {
+            entry = entry.pushed(state.clone());
+        }
+        host.set_session_entry(entry);
         host.document_mut().url = url.clone();
-        host.emit(EngineEvent::HistoryUpdate { url, replace });
+        host.emit(EngineEvent::HistoryUpdate {
+            url,
+            replace,
+            state,
+        });
         Ok(())
     });
     def!("historyState", |sh| {
-        let url = sh.doc_url();
-        Nullable(sh.history.borrow().state_for(&url))
+        let state = sh.host.borrow().session_entry().state;
+        Nullable(state.map(|s| s.to_string()))
     });
-    def!("historyLength", |sh| 1 + sh.history.borrow().pushed);
-    def!("historyGo", |sh, delta: i32| {
-        if delta == 0 {
-            let url = sh.doc_url();
-            sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
-                url,
-                disposition: Disposition::CurrentTabReplace,
-                post: None,
-            });
-        } else {
-            sh.host
-                .borrow_mut()
-                .emit(EngineEvent::HistoryTraverse(delta));
+    def!("historyLength", |sh| sh
+        .host
+        .borrow()
+        .session_entry()
+        .length);
+    // `scrollRestoration`: whether it is "manual", after setting it.
+    def!("historyManual", |sh, set: Option<bool>| {
+        let mut host = sh.host.borrow_mut();
+        let mut entry = host.session_entry();
+        if let Some(manual) = set.filter(|&m| m != entry.manual_scroll) {
+            entry.manual_scroll = manual;
+            host.set_session_entry(entry);
+            host.emit(EngineEvent::ScrollRestoration(manual));
+            return manual;
         }
+        entry.manual_scroll
+    });
+    def!("historyGo", |sh, delta: i32| {
+        sh.host
+            .borrow_mut()
+            .emit(EngineEvent::HistoryTraverse(delta));
     });
 
     // --- storage -------------------------------------------------------------------------------------------
@@ -3382,14 +3599,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         };
         if area == 0 {
             // 7: subscribe to other documents' changes (a `storage`
-            // listener); never throws.
+            // listener); never throws. 8: only the access check, for the
+            // other kinds of site storage.
             if op == 7 {
-                if let Some(origin) = local_origin(&sh.client_url()) {
+                if let Some(origin) = local_origin(&sh) {
                     sh.storage_sub(&origin);
                 }
                 return Ok(Value::new_undefined(ctx.clone()));
             }
-            let origin = storage_origin(&ctx, &sh.client_url())?;
+            if op == 8 {
+                if sh.sandboxed_origin() {
+                    storage_origin(&ctx, &sh)?;
+                }
+                return Ok(Value::new_undefined(ctx.clone()));
+            }
+            let origin = storage_origin(&ctx, &sh)?;
             let sub = sh.storage_sub(&origin);
             let storage = sh.storage();
             let mut ls = storage.local();
@@ -3429,6 +3653,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
             Ok(Value::new_undefined(ctx.clone()))
         } else {
+            if sh.sandboxed_origin() {
+                storage_origin(&ctx, &sh)?;
+            }
             let mut ss = sh.session_storage.borrow_mut();
             match op {
                 0 => Nullable(ss.get(&key).map(str::to_owned)).into_js(&ctx),
@@ -3452,6 +3679,15 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         }
     });
 
+    install_webcrypto(ctx, n)?;
+    fill_chunks(ctx, s, n)
+}
+
+/// The `crypto.subtle` natives of a document or worker realm.
+pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<()> {
+    // (Stateless: `def!` clones something.)
+    let s = Rc::new(());
+    define_natives!(ctx, n, s, $);
     // --- Web Crypto (`crypto.subtle`) ---------------------------------------------------------
     // Binary arguments/results travel as Latin-1 strings (`latin1`); the JS
     // chunk converts to/from typed arrays. All CNG work is synchronous here;
@@ -3714,17 +3950,21 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
 
+    Ok(())
+}
+
+/// The rest of [`fill`]: natives of lazily loaded chunks and of frames.
+fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
+    define_natives!(ctx, n, s, $);
     // --- lazy chunks -------------------------------------------------------------------------------------------
     def!("chunk", |sh,
                    ctx: Ctx<'js>,
-                   name: String|
+                   name: String,
+                   internals: Object<'js>,
+                   natives: Object<'js>|
      -> Result<Object<'js>> {
         let _ = &sh;
-        let src =
-            chunk_source(&name).ok_or_else(|| type_err(&ctx, &format!("unknown chunk {name}")))?;
-        let mut opts = EvalOptions::default();
-        opts.filename = Some(format!("lumen:{name}"));
-        ctx.eval_with_options(minify(src), opts)
+        eval_chunk(&ctx, &name, internals, natives)
     });
     // Form-control natives, built on first use (see `forms.rs`).
     def!("forms", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
@@ -3755,8 +3995,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // the `win` chunk's StorageManager).
     {
         let sh = s.clone();
-        let origin = Rc::new(move || sh.client_url().origin().ascii_serialization())
-            as Rc<dyn Fn() -> String>;
+        let origin = Rc::new(move || sh.origin_key().storage().map(str::to_owned))
+            as Rc<dyn Fn() -> Option<String>>;
         crate::storage::install_natives(ctx, n, s.storage(), origin)?;
     }
     // Canvas 2D natives, built when the `canvas` chunk first loads (see
@@ -3788,6 +4028,16 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     // (see `socket.rs`).
     def!("ws", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
         crate::socket::install(&ctx, &sh)
+    });
+    // Trusted Types natives, built when the `trusted` chunk first loads (see
+    // `trusted.rs`).
+    def!("trusted", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        crate::trusted::install(&ctx, &sh)
+    });
+    // XML, XPath and namespace natives, built when the `xml` chunk first
+    // loads (see `webxml.rs`).
+    def!("xml", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        crate::webxml::install(&ctx, &sh)
     });
     // The system UI language (`navigator.language`) and the ECMA-402
     // formatter natives (built when the `intl` chunk first loads).
@@ -3882,12 +4132,18 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     ));
     def!("frameList", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
         let info = sh.host.borrow_mut().frame_list();
+        let own = sh.origin();
+        let own = own.is_tuple().then(|| own.ascii_serialization());
         let out = Array::new(ctx.clone())?;
         for (i, frame) in info.into_iter().enumerate() {
             let o = Object::new(ctx.clone())?;
             o.set("element", frame.element.index() as u32)?;
             o.set("name", frame.name)?;
-            o.set("url", frame.url.as_str())?;
+            // Of this document's origin, reachable from here or not. Where
+            // another site's frame went is not for script to know.
+            let same = frame.same_origin || own.as_ref() == Some(&frame.origin);
+            o.set("match", same)?;
+            o.set("url", if same { frame.url.as_str() } else { "" })?;
             o.set("origin", frame.origin)?;
             o.set("sameOrigin", frame.same_origin)?;
             o.set("loaded", frame.loaded)?;
@@ -3897,25 +4153,33 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
     def!(
         "framePostMessage",
-        |sh, id: u32, json: String, target: String| sh.host.borrow_mut().frame_post_message(
-            NodeId::from_index(id as usize),
-            &json,
-            &target
-        )
+        |sh, id: u32, json: String, target: String| {
+            let message = posted(&sh, json);
+            sh.host.borrow_mut().frame_post_message(
+                NodeId::from_index(id as usize),
+                message,
+                &target,
+            )
+        }
     );
-    def!("frameNavigate", |sh, id: u32, url: String| sh
-        .host
-        .borrow_mut()
-        .frame_navigate(NodeId::from_index(id as usize), &url));
-    def!("postToParent", |sh, json: String, target: String| sh
-        .host
-        .borrow_mut()
-        .post_to_parent(&json, &target));
+    // (-1: the parent document, for a `javascript:` URL.)
+    def!("frameNavigate", |sh, id: i64, url: String| {
+        let mut host = sh.host.borrow_mut();
+        match usize::try_from(id) {
+            Ok(id) => host.frame_navigate(NodeId::from_index(id), &url),
+            Err(_) => host.parent_navigate(&url),
+        }
+    });
+    def!("postToParent", |sh, json: String, target: String| {
+        let message = posted(&sh, json);
+        sh.host.borrow_mut().post_to_parent(message, &target)
+    });
     def!("postToSibling", |sh,
                            key: String,
                            json: String,
                            target: String| {
-        sh.host.borrow_mut().post_to_sibling(&key, &json, &target)
+        let message = posted(&sh, json);
+        sh.host.borrow_mut().post_to_sibling(&key, message, &target)
     });
     def!("docId", |sh| sh.doc_id);
     def!("adopt", |sh,

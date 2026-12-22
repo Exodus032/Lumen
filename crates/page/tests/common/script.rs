@@ -161,6 +161,14 @@ impl FakeCtx {
                 let el = find(doc, args[0]).expect("element");
                 doc.set_attribute(el, args[1], args[2]);
             }
+            // A request through the realm's fetcher (as `fetch()`/XHR).
+            "fetch" => {
+                let url = Url::parse(args[0]).expect("url");
+                let _ = self
+                    .services
+                    .fetcher
+                    .fetch(&Request::get(url, Destination::Other));
+            }
             "detach" => {
                 let mut host = self.host.borrow_mut();
                 let doc = host.document_mut();
@@ -279,9 +287,12 @@ impl FakeCtx {
                 let url = Url::parse(args[0]).unwrap();
                 let mut host = self.host.borrow_mut();
                 host.document_mut().url = url.clone();
+                let entry = host.session_entry().pushed(None);
+                host.set_session_entry(entry);
                 host.emit(EngineEvent::HistoryUpdate {
                     url,
                     replace: false,
+                    state: None,
                 });
             }
             "set-value" => {
@@ -383,6 +394,8 @@ impl FakeCtx {
 }
 
 impl ScriptContext for FakeCtx {
+    fn mute_script(&mut self, _: &Url) {}
+
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
         let external = element.is_some_and(|n| {
             self.host
@@ -476,6 +489,12 @@ impl ScriptContext for FakeCtx {
             prevented |= self.run(&body.replace('|', ";"), Some(event));
         }
         prevented && event.cancelable
+    }
+
+    /// Automation `eval`: the source runs as fake-script commands.
+    fn eval_to_string(&mut self, source: &str) -> Result<String, String> {
+        self.run(source, None);
+        Ok(String::new())
     }
 
     fn run_pending(&mut self, now: Instant) {

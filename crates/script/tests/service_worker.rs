@@ -74,7 +74,8 @@ fn wait_until(f: &mut Fixture, timeout: Duration, expr: &str, want: &str) -> boo
         if std::time::Instant::now() >= end {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        // `eval` logs its result, and a page's console takes 100 lines a second.
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -234,11 +235,11 @@ fn rejects_cross_origin_and_disallowed_scope() {
     );
     let out = f.eval("window.out.join('|')");
     assert!(
-        out.starts_with("cross:SecurityError|scope:TypeError:"),
+        out.starts_with("cross:SecurityError|scope:SecurityError:"),
         "{out}"
     );
     assert!(
-        out.contains("not allowed by the script's Service-Worker-Allowed header"),
+        out.contains("is not under the max scope allowed ('/deep/')"),
         "{out}"
     );
 }
@@ -254,6 +255,7 @@ fn service_worker_allowed_header_widens_the_scope() {
             ("Service-Worker-Allowed".to_owned(), "/".to_owned()),
         ],
         body: b"self.addEventListener('install', () => {});".to_vec(),
+        tainting: lumen_common::net::Tainting::Basic,
     };
     let mut map = site();
     map = map.with_response("https://example.com/deep/sw.js", sw_js.clone());
@@ -379,10 +381,10 @@ fn document_cookie_is_forwarded_through_the_service_worker_fetcher() {
         ) -> lumen_common::Result<lumen_common::net::Response> {
             self.inner.fetch(request)
         }
-        fn document_cookies(&self, _url: &lumen_common::Url) -> String {
+        fn document_cookies(&self, _client: &lumen_common::net::Client) -> String {
             self.jar.lock().unwrap().join("; ")
         }
-        fn set_document_cookie(&self, _url: &lumen_common::Url, cookie: &str) {
+        fn set_document_cookie(&self, _client: &lumen_common::net::Client, cookie: &str) {
             let pair = cookie.split(';').next().unwrap_or("").trim().to_owned();
             if !pair.is_empty() {
                 self.jar.lock().unwrap().push(pair);
@@ -396,10 +398,8 @@ fn document_cookie_is_forwarded_through_the_service_worker_fetcher() {
         inner: rec.clone(),
         jar: std::sync::Mutex::new(Vec::new()),
     });
-    let wrapped: Arc<dyn Fetcher> = Arc::new(ServiceWorkerFetcher::new(
-        inner,
-        engine.service_workers(),
-    ));
+    let wrapped: Arc<dyn Fetcher> =
+        Arc::new(ServiceWorkerFetcher::new(inner, engine.service_workers()));
     let host = Rc::new(RefCell::new(TestHost::new(support::doc())));
     let mut services = services(Arc::new(TestStyle::default()), rec);
     services.fetcher = wrapped;
@@ -451,9 +451,11 @@ self.addEventListener('fetch', e => {
 });
 "#;
     let engine = ScriptEngine::new();
-    let rec = Arc::new(Recorder::new(
-        MapFetcher::new().with("https://example.com/swblob.js", "text/javascript", SW_BLOB_JS),
-    ));
+    let rec = Arc::new(Recorder::new(MapFetcher::new().with(
+        "https://example.com/swblob.js",
+        "text/javascript",
+        SW_BLOB_JS,
+    )));
     let mut f = page_fixture(&engine, &rec, support::doc());
     f.run(
         r#"navigator.serviceWorker.register('/swblob.js')
@@ -463,13 +465,12 @@ self.addEventListener('fetch', e => {
              .then(t => console.log(t))
              .catch(e => console.log('error:' + e));"#,
     );
-    let done = f.pump_until(Duration::from_secs(15), |f| {
-        f.host
-            .borrow()
-            .logs()
-            .iter()
-            .any(|l| l.starts_with("swblob ") || l.starts_with("error:") || l.starts_with("swerr"))
-    });
+    let done =
+        f.pump_until(Duration::from_secs(15), |f| {
+            f.host.borrow().logs().iter().any(|l| {
+                l.starts_with("swblob ") || l.starts_with("error:") || l.starts_with("swerr")
+            })
+        });
     assert!(done, "{:?} {:?}", f.errors(), f.host.borrow().logs());
     assert_eq!(
         f.host.borrow().logs(),
@@ -478,4 +479,220 @@ self.addEventListener('fetch', e => {
         f.errors()
     );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Run `js` until it logs `done …` and return the rest of that line.
+fn outcome(f: &mut Fixture, js: &str) -> String {
+    let before = f.host.borrow().logs().len();
+    f.run(js);
+    let done = |f: &Fixture| {
+        let logs = f.host.borrow().logs();
+        logs[before..]
+            .iter()
+            .rev()
+            .find_map(|l| l.strip_prefix("done ").map(str::to_owned))
+    };
+    f.pump_until(Duration::from_secs(20), |f| done(f).is_some());
+    done(f).unwrap_or_else(|| panic!("{:?} {:?}", f.host.borrow().logs(), f.errors()))
+}
+
+/// The states of a new worker arrive one by one, after `register()`
+/// resolved with the installing worker, however fast its thread is.
+#[test]
+fn registration_reports_every_state() {
+    let rec = Arc::new(Recorder::new(
+        MapFetcher::new()
+            .with("https://example.com/a.js", "text/javascript", "1")
+            .with("https://example.com/b.js", "text/javascript", "2")
+            .with("https://example.com/bad.js", "text/javascript", "throw 1")
+            .with(
+                "https://example.com/fails.js",
+                "text/javascript",
+                "oninstall = e => e.waitUntil(Promise.reject(new Error('no')));",
+            ),
+    ));
+    let mut f = page_fixture(&ScriptEngine::new(), &rec, support::doc());
+    f.run(
+        "var sw = navigator.serviceWorker;
+         var states = (s, last) => new Promise(r => { const seen = [s.state]; s.onstatechange = () => { seen.push(s.state); if (s.state === last) r(seen.join('-')); }; });",
+    );
+    let out = outcome(
+        &mut f,
+        "(async () => {
+           const reg = await sw.register('/a.js', { scope: '/s/' }), found = [];
+           reg.onupdatefound = () => found.push(reg.installing.scriptURL.slice(-4));
+           const first = reg.installing;
+           const out = [await states(first, 'activated'), reg.active === first, reg.installing, await reg.update() === reg, reg.active === first];
+           // Another script for the scope replaces the running worker.
+           const again = await sw.register('/b.js', { scope: '/s/' });
+           out.push(again === reg, reg.active === first, await states(reg.installing, 'activated'), first.state, reg.active.scriptURL.slice(-4), found);
+           // One that throws leaves it alone.
+           out.push(await sw.register('/bad.js', { scope: '/s/' }).catch(e => e.name), reg.active.state, reg.active.scriptURL.slice(-4));
+           const last = reg.active, gone = states(last, 'redundant');
+           await reg.unregister();
+           out.push(await gone, await sw.getRegistration('/s/'));
+           const failing = await sw.register('/fails.js', { scope: '/f/' });
+           out.push(await states(failing.installing, 'redundant'), failing.installing, await sw.getRegistration('/f/'));
+           console.log('done ' + out.map(String).join(' '));
+         })().catch(e => console.log('done ' + e));",
+    );
+    assert_eq!(
+        out,
+        "installing-installed-activating-activated true null true true \
+         true true installing-installed-activating-activated redundant b.js a.js,b.js \
+         TypeError activated b.js \
+         activated-redundant undefined \
+         installing-redundant null undefined"
+    );
+}
+
+/// Ports transfer to a service worker and back (request/response over a
+/// `MessageChannel` is the usual way to talk to one).
+#[test]
+fn service_worker_messages_carry_ports() {
+    let rec = Arc::new(Recorder::new(MapFetcher::new().with(
+        "https://example.com/sw.js",
+        "text/javascript",
+        "onmessage = e => {
+           const c = new MessageChannel();
+           c.port1.postMessage('from the worker');
+           e.ports[0].postMessage([e.data.hi, e.constructor.name, e.source.constructor.name, e.origin, String(self), registration.active.state].join());
+           e.source.postMessage('to the client', [c.port2]);
+         };",
+    )));
+    let mut f = page_fixture(&ScriptEngine::new(), &rec, support::doc());
+    let out = outcome(
+        &mut f,
+        "(async () => {
+           const reg = await navigator.serviceWorker.register('/sw.js');
+           await navigator.serviceWorker.ready;
+           const c = new MessageChannel(), got = [];
+           const next = target => new Promise(r => { target.onmessage = r; });
+           const reply = next(c.port1), message = next(navigator.serviceWorker);
+           reg.active.postMessage({ hi: 1 }, [c.port2]);
+           got.push((await reply).data);
+           const e = await message;
+           got.push(e.data, e.origin, e.source === reg.active, (await next(e.ports[0])).data);
+           console.log('done ' + got.join('|'));
+         })().catch(e => console.log('done ' + e));",
+    );
+    assert_eq!(
+        out,
+        "1,ExtendableMessageEvent,WindowClient,https://example.com,[object ServiceWorkerGlobalScope],activated|to the client|https://example.com|true|from the worker"
+    );
+}
+
+/// A page can neither find nor reach the service workers of another origin,
+/// also not by putting another registration's id into its own object.
+#[test]
+fn registrations_belong_to_their_origin() {
+    let script = "let n = 0; onmessage = e => { n++; e.source.postMessage(n); };";
+    let engine = ScriptEngine::new();
+    let rec = Arc::new(Recorder::new(
+        MapFetcher::new()
+            .with("https://bank.example/sw.js", "text/javascript", script)
+            .with("https://evil.example/sw.js", "text/javascript", script),
+    ));
+    let at = |url: &str| {
+        lumen_common::fakes::DocBuilder::new(url)
+            .open("html", &[])
+            .open("body", &[])
+            .finish()
+    };
+    let register = "const reg = await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready;";
+    let mut bank = page_fixture(&engine, &rec, at("https://bank.example/"));
+    let out = outcome(
+        &mut bank,
+        &format!(
+            "(async () => {{ {register} window.reg = reg; console.log('done ' + reg.active.state); }})();"
+        ),
+    );
+    assert_eq!(out, "activated");
+    let mut evil = page_fixture(&engine, &rec, at("https://evil.example/"));
+    let out = outcome(
+        &mut evil,
+        &format!(
+            "(async () => {{
+               const fails = p => p.then(v => 'got ' + v, e => e.name + ': ' + e.message);
+               const out = [await fails(navigator.serviceWorker.getRegistration('https://bank.example/'))];
+               {register}
+               const state = o => o[Reflect.ownKeys(o).find(k => typeof k === 'symbol' && o[k] && typeof o[k].id === 'number')];
+               const own = state(reg).id, mine = reg.active, results = new Set();
+               for (let id = 0; id < 50; id++) {{
+                 if (id === own) continue;
+                 state(reg).id = state(mine).id = id;
+                 results.add(await reg.unregister());
+                 results.add((await fails(reg.update())).split(':')[0]);
+                 mine.postMessage(0);
+               }}
+               out.push([...results].join());
+               console.log('done ' + out.join('|'));
+             }})().catch(e => console.log('done ' + e));"
+        ),
+    );
+    assert_eq!(
+        out,
+        "SecurityError: Failed to get a ServiceWorkerRegistration: The origin of the provided documentURL ('https://bank.example') does not match the current origin ('https://evil.example').|false,TypeError"
+    );
+    // The bank's worker is still there and heard nothing.
+    let out = outcome(
+        &mut bank,
+        "(async () => {
+           const found = await navigator.serviceWorker.getRegistration('/');
+           const heard = new Promise(r => { navigator.serviceWorker.onmessage = e => r(e.data); });
+           reg.active.postMessage(0);
+           console.log('done ' + [found === reg, reg.active.state, await heard]);
+         })();",
+    );
+    assert_eq!(out, "true,activated,1");
+}
+
+/// A sandboxed document has an opaque origin: it is no client of the service
+/// workers of its address.
+#[test]
+fn sandboxed_documents_are_no_clients() {
+    let engine = ScriptEngine::new();
+    let rec = Arc::new(Recorder::new(MapFetcher::new().with(
+        "https://example.com/sw.js",
+        "text/javascript",
+        "onfetch = e => e.respondWith(new Response('worker'));
+         onmessage = async e => {
+           const list = await clients.matchAll({ includeUncontrolled: true });
+           for (const c of list) c.postMessage('for the site');
+           e.source.postMessage(list.length);
+         };",
+    )));
+    let mut f = page_fixture(&engine, &rec, support::doc());
+    let mut sandboxed = support::doc();
+    let url = sandboxed.url.clone();
+    let mut security = lumen_common::security::DocSecurity::of_url(&url);
+    security.sandbox = lumen_common::security::Sandbox::ORIGIN;
+    security.origin = lumen_common::Origin::new_opaque();
+    sandboxed.security = Some(Box::new(security));
+    let mut inner = page_fixture(&engine, &rec, sandboxed);
+    // (Loads the platform code behind `navigator.serviceWorker`, which throws.)
+    inner.run("typeof ServiceWorkerContainer; try { navigator.serviceWorker; console.log('there'); } catch (e) { console.log(e.name); }");
+    let out = outcome(
+        &mut f,
+        "(async () => {
+           const reg = await navigator.serviceWorker.register('/sw.js');
+           await navigator.serviceWorker.ready;
+           const got = [];
+           const both = new Promise(r => { navigator.serviceWorker.onmessage = e => { if (got.push(e.data) === 2) r(); }; });
+           reg.active.postMessage(0);
+           await both;
+           console.log('done ' + got);
+         })();",
+    );
+    assert_eq!(out, "for the site,1");
+    assert_eq!(inner.host.borrow().logs(), ["SecurityError"]);
+    let load = |sandboxed| {
+        let request = lumen_common::net::Request {
+            sandboxed,
+            ..lumen_common::net::Request::get(url.clone(), lumen_common::net::Destination::Frame)
+        };
+        f.services.fetcher.fetch(&request).map(|r| r.body)
+    };
+    assert_eq!(load(false).unwrap(), b"worker");
+    assert!(load(true).is_err(), "the network has no such document");
 }

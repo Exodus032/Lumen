@@ -3,6 +3,16 @@
 
 use super::boxes::{self, Reader};
 use super::sps;
+use crate::audio::flac::StreamInfo;
+use crate::audio::wav::PcmFormat;
+
+/// Samples of one movie whose shared size takes no space in the file: about
+/// 12 hours of AAC. Without a limit a tiny file states billions of them.
+const MAX_UNIFORM_SAMPLES: u32 = 1 << 21;
+
+/// Tracks of one movie. An empty `trak` takes eight bytes, and fragments and
+/// samples look their track up by id.
+const MAX_TRACKS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -38,16 +48,25 @@ pub enum Codec {
         matrix: sps::Matrix,
         range: sps::Range,
     },
-    /// Opus in WebM (`codec_private` is the OpusHead packet).
+    /// Opus (`codec_private` is the OpusHead packet).
     Opus {
         codec_private: Vec<u8>,
         rate: u32,
         channels: u16,
     },
-    /// Vorbis in WebM: recognised so the container parses, but no decoder is
-    /// available on this platform.
+    /// Vorbis (`codec_private` holds the three laced header packets).
     Vorbis {
         codec_private: Vec<u8>,
+        rate: u32,
+        channels: u16,
+    },
+    Flac {
+        rate: u32,
+        channels: u16,
+        bits: u16,
+    },
+    Pcm {
+        format: PcmFormat,
         rate: u32,
         channels: u16,
     },
@@ -57,13 +76,24 @@ impl Codec {
     pub fn kind(&self) -> Kind {
         match self {
             Codec::Avc { .. } | Codec::Vp8 { .. } | Codec::Vp9 { .. } => Kind::Video,
-            Codec::Aac { .. } | Codec::Opus { .. } | Codec::Vorbis { .. } => Kind::Audio,
+            Codec::Aac { .. }
+            | Codec::Opus { .. }
+            | Codec::Vorbis { .. }
+            | Codec::Flac { .. }
+            | Codec::Pcm { .. } => Kind::Audio,
         }
     }
 
-    /// Whether a decoder for this codec exists at runtime.
-    pub fn decodable(&self) -> bool {
-        !matches!(self, Codec::Vorbis { .. })
+    /// Nominal sample rate and channel count of an audio codec.
+    pub fn audio_format(&self) -> Option<(u32, u16)> {
+        match *self {
+            Codec::Aac { rate, channels, .. }
+            | Codec::Opus { rate, channels, .. }
+            | Codec::Vorbis { rate, channels, .. }
+            | Codec::Flac { rate, channels, .. }
+            | Codec::Pcm { rate, channels, .. } => Some((rate, channels)),
+            Codec::Avc { .. } | Codec::Vp8 { .. } | Codec::Vp9 { .. } => None,
+        }
     }
 }
 
@@ -215,6 +245,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     let mut duration = 0u64;
     let mut tracks = Vec::new();
     let mut trex_defaults = Vec::new();
+    let mut uniform_left = MAX_UNIFORM_SAMPLES;
 
     for (header, body) in boxes::children(payload, 0, payload.len()) {
         match &header.kind {
@@ -232,7 +263,12 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
                     duration = r.u32().ok_or("mvhd truncated")? as u64;
                 }
             }
-            b"trak" => tracks.push(parse_trak(body)?),
+            b"trak" => {
+                if tracks.len() == MAX_TRACKS {
+                    return Err("too many tracks".to_owned());
+                }
+                tracks.push(parse_trak(body, &mut uniform_left)?);
+            }
             b"mvex" => {
                 for (mh, mbody) in boxes::children(body, 0, body.len()) {
                     if &mh.kind != b"trex" {
@@ -277,7 +313,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     })
 }
 
-fn parse_trak(payload: &[u8]) -> Result<Track, String> {
+fn parse_trak(payload: &[u8], uniform_left: &mut u32) -> Result<Track, String> {
     let mut track = Track {
         id: 0,
         kind: Kind::Video,
@@ -342,7 +378,15 @@ fn parse_trak(payload: &[u8]) -> Result<Track, String> {
     }
 
     track.kind = handler.unwrap_or_else(|| track.codec.as_ref().map_or(Kind::Video, |c| c.kind()));
-    if let Some(tables) = tables {
+    if let Some(mut tables) = tables {
+        // PCM and other codecs without a decoder have one entry per audio
+        // frame: their samples are never read.
+        if tables.uniform_size != 0 && track.codec.is_some() {
+            *uniform_left = uniform_left
+                .checked_sub(tables.uniform_count)
+                .ok_or("too many samples")?;
+            tables.sample_sizes = vec![tables.uniform_size; tables.uniform_count as usize];
+        }
         track.samples = tables.build();
     }
     Ok(track)
@@ -398,7 +442,9 @@ fn parse_elst(body: &[u8], track: &mut Track) -> Result<(), String> {
 #[derive(Default)]
 struct Tables {
     sample_sizes: Vec<u32>,
+    /// Size of all `uniform_count` samples, when not zero.
     uniform_size: u32,
+    uniform_count: u32,
     stts: Vec<(u32, u32)>,
     ctts: Vec<(u32, i32)>,
     stsc: Vec<(u32, u32)>,
@@ -441,24 +487,21 @@ impl Tables {
 
         let mut out = Vec::with_capacity(self.sample_sizes.len());
         let mut sample = 0usize;
+        // `stsc` runs start at rising chunk numbers: both tables are walked
+        // once, side by side.
+        let mut runs = self.stsc.iter().peekable();
+        let mut spc = 0;
         for (chunk, &offset) in self.chunk_offsets.iter().enumerate() {
             let chunk_number = chunk as u32 + 1;
-            let spc = self
-                .stsc
-                .iter()
-                .take_while(|(first, _)| *first <= chunk_number)
-                .last()
-                .map_or(0, |(_, spc)| *spc);
+            while let Some(&(_, count)) = runs.next_if(|(first, _)| *first <= chunk_number) {
+                spc = count;
+            }
             let mut pos = offset;
             for _ in 0..spc {
                 if sample >= self.sample_sizes.len() {
-                    break;
+                    return out;
                 }
-                let size = if self.uniform_size != 0 {
-                    self.uniform_size
-                } else {
-                    self.sample_sizes[sample]
-                };
+                let size = self.sample_sizes[sample];
                 let keyframe = self.keyframes.as_ref().is_none_or(|keys| {
                     let number = sample as u32 + 1;
                     keys.binary_search(&number).is_ok()
@@ -525,12 +568,12 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<Tables, String> {
                 tables.uniform_size = r.u32().ok_or("stsz truncated")?;
                 let count = r.u32().ok_or("stsz truncated")?;
                 if tables.uniform_size == 0 {
-                    tables.sample_sizes.reserve(count as usize);
+                    tables.sample_sizes.reserve((count as usize).min(body.len() / 4));
                     for _ in 0..count {
                         tables.sample_sizes.push(r.u32().ok_or("stsz truncated")?);
                     }
                 } else {
-                    tables.sample_sizes = vec![tables.uniform_size; count as usize];
+                    tables.uniform_count = count;
                 }
             }
             b"stco" => {
@@ -555,7 +598,7 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<Tables, String> {
                 let mut r = Reader::new(body);
                 r.skip(4).ok_or("stss truncated")?;
                 let count = r.u32().ok_or("stss truncated")?;
-                let mut keys = Vec::with_capacity(count as usize);
+                let mut keys = Vec::with_capacity((count as usize).min(body.len() / 4));
                 for _ in 0..count {
                     keys.push(r.u32().ok_or("stss truncated")?);
                 }
@@ -582,6 +625,8 @@ fn parse_stsd(body: &[u8], track: &mut Track) -> Result<(), String> {
     match &header.kind {
         b"avc1" | b"avc3" => track.codec = parse_avc1(entry)?,
         b"mp4a" => track.codec = parse_mp4a(entry)?,
+        b"Opus" => track.codec = parse_opus(entry),
+        b"fLaC" => track.codec = parse_flac(entry),
         _ => {}
     }
     Ok(())
@@ -649,6 +694,29 @@ fn parse_mp4a(entry: &[u8]) -> Result<Option<Codec>, String> {
         rate,
         channels,
     }))
+}
+
+/// `dOps` holds the OpusHead fields after the magic, in big endian and with
+/// version 0.
+fn parse_opus(entry: &[u8]) -> Option<Codec> {
+    let dops = boxes::child(entry, 28, entry.len(), b"dOps")?;
+    let &[_, channels, s0, s1, r0, r1, r2, r3, g0, g1, ref mapping @ ..] = dops else {
+        return None;
+    };
+    let mut head = b"OpusHead\x01".to_vec();
+    head.extend_from_slice(&[channels, s1, s0, r3, r2, r1, r0, g1, g0]);
+    head.extend_from_slice(mapping);
+    Some(Codec::Opus {
+        codec_private: head,
+        rate: 48_000,
+        channels: channels as u16,
+    })
+}
+
+/// `dfLa` holds FLAC metadata blocks, STREAMINFO first.
+fn parse_flac(entry: &[u8]) -> Option<Codec> {
+    let dfla = boxes::child(entry, 28, entry.len(), b"dfLa")?;
+    Some(StreamInfo::parse(dfla.get(8..)?)?.codec())
 }
 
 /// Read an MPEG-4 descriptor: `(tag, payload)`.
@@ -806,5 +874,100 @@ mod tests {
             }
         }
         assert!(reordered, "expected ctts offsets with B-frames");
+    }
+
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A `trak` whose sample table holds `boxes`, of an Opus track or one
+    /// with an unknown codec.
+    fn trak(codec: &[u8; 4], boxes: &[Vec<u8>]) -> Vec<u8> {
+        let mut entry = vec![0; 28];
+        entry.extend(mp4_box(b"dOps", &[0, 2, 0, 0, 0, 0, 0xBB, 0x80, 0, 0, 0]));
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd.extend(mp4_box(codec, &entry));
+        let mut stbl = mp4_box(b"stsd", &stsd);
+        stbl.extend(boxes.concat());
+        let minf = mp4_box(b"minf", &mp4_box(b"stbl", &stbl));
+        mp4_box(b"trak", &mp4_box(b"mdia", &minf))
+    }
+
+    fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn counts_without_data_do_not_allocate() {
+        // One sample size present, 2^32 − 1 stated.
+        let sizes = mp4_box(b"stsz", &words(&[0, 0, u32::MAX, 5]));
+        assert!(parse_moov(&trak(b"Opus", &[sizes])).is_err());
+        let keys = mp4_box(b"stss", &words(&[0, u32::MAX, 1]));
+        assert!(parse_moov(&trak(b"Opus", &[keys])).is_err());
+    }
+
+    #[test]
+    fn uniform_sizes_are_limited_over_the_movie() {
+        let table = |count| {
+            [
+                mp4_box(b"stsz", &words(&[0, 100, count])),
+                mp4_box(b"stts", &words(&[0, 1, count, 10])),
+                mp4_box(b"stsc", &words(&[0, 1, 1, count, 1])),
+                mp4_box(b"stco", &words(&[0, 1, 64])),
+            ]
+        };
+        assert!(parse_moov(&trak(b"Opus", &table(u32::MAX))).is_err());
+        // Each track alone is within the limit.
+        let many = trak(b"Opus", &table(MAX_UNIFORM_SAMPLES / 2)).repeat(3);
+        assert!(parse_moov(&many).is_err());
+
+        let movie = parse_moov(&trak(b"Opus", &table(3))).expect("parses");
+        let offsets: Vec<u64> = movie.tracks[0].samples.iter().map(|s| s.offset).collect();
+        assert_eq!(offsets, [64, 164, 264]);
+
+        // Raw PCM next to a playable track is no reason to refuse the file.
+        let movie = parse_moov(&trak(b"sowt", &table(u32::MAX))).expect("parses");
+        assert!(movie.tracks[0].samples.is_empty());
+    }
+
+    #[test]
+    fn sample_tables_are_walked_once() {
+        // Every chunk starts a new run.
+        const CHUNKS: u32 = 1 << 19;
+        let runs: Vec<u32> = (1..=CHUNKS).flat_map(|n| [n, 1, 1]).collect();
+        let offsets = vec![64; CHUNKS as usize];
+        let track = trak(
+            b"Opus",
+            &[
+                mp4_box(b"stsz", &words(&[0, 100, CHUNKS])),
+                mp4_box(b"stsc", &[words(&[0, CHUNKS]), words(&runs)].concat()),
+                mp4_box(b"stco", &[words(&[0, CHUNKS]), words(&offsets)].concat()),
+            ],
+        );
+        let samples =
+            boxes::finishes(move || parse_moov(&track).expect("parses").tracks[0].samples.len());
+        assert_eq!(samples, CHUNKS as usize);
+    }
+
+    #[test]
+    fn chunk_runs_apply_from_their_first_chunk() {
+        let boxes = [
+            mp4_box(b"stsz", &words(&[0, 10, 9])),
+            // Chunk 1 has no run; 2 and 3 hold two samples, the others three.
+            mp4_box(b"stsc", &words(&[0, 2, 2, 2, 1, 4, 3, 1])),
+            mp4_box(b"stco", &words(&[0, 5, 100, 200, 300, 400, 500])),
+        ];
+        let movie = parse_moov(&trak(b"Opus", &boxes)).expect("parses");
+        let offsets: Vec<u64> = movie.tracks[0].samples.iter().map(|s| s.offset).collect();
+        assert_eq!(offsets, [200, 210, 300, 310, 400, 410, 420, 500, 510]);
+    }
+
+    #[test]
+    fn tracks_are_limited() {
+        assert!(parse_moov(&mp4_box(b"trak", &[]).repeat(MAX_TRACKS)).is_ok());
+        assert!(parse_moov(&mp4_box(b"trak", &[]).repeat(MAX_TRACKS + 1)).is_err());
     }
 }

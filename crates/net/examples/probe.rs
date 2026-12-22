@@ -1,6 +1,6 @@
 //! Throwaway: fetch URLs with Lumen's network stack and print what came back.
 use lumen_common::Url;
-use lumen_common::net::{Destination, Fetcher, Request};
+use lumen_common::net::{Client, Destination, Fetcher, Request};
 
 fn main() {
     let f = lumen_net::NetFetcher::new();
@@ -21,14 +21,20 @@ fn main() {
                     title,
                     body.contains("<textarea"),
                     body.contains("/sorry/") || body.contains("unusual traffic"),
-                    body.match_indices("action=\"").map(|(i, _)| &body[i..(i + 60).min(body.len())]).take(4).collect::<Vec<_>>()
+                    body.match_indices("action=\"")
+                        .map(|(i, _)| &body[i..(i + 60).min(body.len())])
+                        .take(4)
+                        .collect::<Vec<_>>()
                 );
                 for (k, v) in &r.headers {
                     if k.eq_ignore_ascii_case("set-cookie") {
                         println!("  set-cookie: {}", &v[..v.len().min(140)]);
                     }
                 }
-                println!("  document.cookie: {}", f.document_cookies(&r.url));
+                println!(
+                    "  document.cookie: {}",
+                    f.document_cookies(&Client::top(r.url.clone()))
+                );
                 if let Ok(p) = std::env::var("PROBE_SAVE") {
                     std::fs::write(p, &r.body).unwrap();
                 }

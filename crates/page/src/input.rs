@@ -4,6 +4,7 @@
 //! mousedown, Tab navigation, Enter on links, `KeyUnhandled` for keys the
 //! page does not consume, plus the link status bubble and cursor.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use lumen_common::Url;
@@ -13,8 +14,9 @@ use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineEvent, InputEvent, Key, KeyEvent,
     Modifiers, MouseButton, NamedKey,
 };
-use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail};
-use lumen_common::style::{Cursor, Overflow, StyleMap, Visibility};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail, ScriptHost as _};
+use lumen_common::security::Sandbox;
+use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
 use crate::engine::Engine;
 
@@ -416,6 +418,12 @@ impl Engine {
         let (old_chain, new_chain) = {
             let mut st = state.borrow_mut();
             st.doc.set_hover(new);
+            // The datalist indicator shows while its field is hovered.
+            for n in [old, new].into_iter().flatten() {
+                if st.doc.is_connected(n) && crate::autofill::has_list(&st.doc, n) {
+                    st.invalidate_control(n);
+                }
+            }
             let old = old.filter(|&o| st.doc.is_connected(o));
             (element_chain(&st.doc, old), element_chain(&st.doc, new))
         };
@@ -488,6 +496,11 @@ impl Engine {
                 })
             });
             self.move_focus(focus, false);
+            if let Some(state) = self.state()
+                && focus.is_none()
+            {
+                state.borrow_mut().doc.focus_start = Some(element);
+            }
             self.control_mouse_down(element, pos, modifiers);
             let draggable = self.drag_mouse_down(element, pos);
             self.selection_mouse_down(element, pos, modifiers, draggable);
@@ -562,8 +575,10 @@ impl Engine {
     fn click(&mut self, target: NodeId, button: MouseButton, modifiers: Modifiers, pos: Point) {
         let detail = self.press(button, modifiers);
         self.with_activation(|engine| match button {
-            MouseButton::Left if engine.pdf_click(target) => {}
+            MouseButton::Left | MouseButton::Middle
+                if engine.pdf_click(target, button, modifiers, pos) => {}
             MouseButton::Left => {
+                engine.autofill_click(target);
                 engine.activation_click(target, detail, Some(pos), false);
                 if detail.click_count == 2 && !engine.click_blocked(target) {
                     engine.dispatch_mouse(target, "dblclick", true, detail);
@@ -612,13 +627,21 @@ impl Engine {
             }
             .filter(|s| !s.is_empty());
             ContextMenuRequest {
-                link: enclosing_link(doc, target).map(|l| l.url),
+                link: enclosing_link(doc, target).map(|l| l.url).or_else(|| {
+                    let pdf = st.pdf.as_deref()?;
+                    pdf.hover(target, self.pointer.pos)?.0
+                }),
                 image,
                 selection,
                 editable,
+                initiator: st.client().initiator,
+                sandbox: doc
+                    .security
+                    .as_ref()
+                    .map_or(Sandbox::NONE, |s| s.sandbox.of_opened()),
             }
         };
-        self.emit(EngineEvent::ContextMenu(request));
+        self.emit(EngineEvent::ContextMenu(Box::new(request)));
     }
 
     /// Clicks inside disabled form controls are not dispatched.
@@ -659,7 +682,7 @@ impl Engine {
                     .find_map(|n| st.doc.element(n).filter(|e| e.is("a") || e.is("area")))?;
                 let name = el.attr("download")?;
                 let same_origin = matches!(link.url.scheme(), "blob" | "data")
-                    || link.url.origin() == st.doc.url.origin();
+                    || link.url.origin() == st.doc.origin();
                 same_origin.then(|| {
                     let name = name.trim();
                     if name.is_empty() {
@@ -670,12 +693,21 @@ impl Engine {
                 })
             })
         {
-            self.emit(EngineEvent::Download(DownloadRequest {
-                url: link.url,
-                filename,
-                mime: None,
-                body: None,
-            }));
+            let Some(state) = self.state() else { return };
+            let (client, sandbox) = {
+                let st = state.borrow();
+                (st.client(), st.doc.sandbox())
+            };
+            if self.download_allowed(sandbox) {
+                self.emit(EngineEvent::Download(DownloadRequest {
+                    url: link.url,
+                    filename,
+                    mime: None,
+                    body: None,
+                    client: Some(Box::new(client)),
+                    gesture: true,
+                }));
+            }
             return;
         }
         if link.url.scheme() == "javascript" {
@@ -685,10 +717,16 @@ impl Engine {
             return;
         }
         let disposition = disposition(button, modifiers, link.blank);
+        if disposition == Disposition::CurrentTab && self.follow_fragment(&link.url) {
+            return;
+        }
+        let Some(state) = self.state() else { return };
+        let initiator = state.borrow().client().initiator;
         self.emit(EngineEvent::OpenUrl {
             url: link.url,
             disposition,
             post: None,
+            initiator,
         });
     }
 
@@ -724,6 +762,14 @@ impl Engine {
             .styles
             .style_for(doc, node)
             .map_or(Cursor::Auto, |s| s.cursor);
+        // The PDF viewer's pages are images: it knows what is where.
+        if let Some((url, cursor)) = element.and_then(|e| st.pdf.as_deref()?.hover(e, pos)) {
+            return Some(Hit {
+                element,
+                link: url.map(|url| Link { url, blank: false }),
+                cursor,
+            });
+        }
         let text_control = element.is_some_and(|e| crate::forms::is_text_control(doc, e));
         let cursor = match style_cursor {
             Cursor::Auto if link.is_some() => Cursor::Pointer,
@@ -881,30 +927,31 @@ impl Engine {
         true
     }
 
-    /// Sequential focus navigation. Returns `false` when it ran off either
-    /// end (focus is cleared; the shell may move focus to its chrome).
+    /// Sequential focus navigation from the focused element, or from where
+    /// focus last was ([`Document::focus_start`]). Returns `false` when it
+    /// ran off either end (focus is cleared; the shell may move focus to
+    /// its chrome).
     fn focus_step(&mut self, forward: bool) -> bool {
         let Some(state) = self.state() else {
             return false;
         };
         let next = {
             let st = state.borrow();
-            let order = tab_order(&st.doc, &st.styles);
-            let current = st
-                .doc
-                .focused()
-                .and_then(|f| order.iter().position(|&n| n == f));
-            match (current, forward) {
+            let start = st.doc.focused().or(st.doc.focus_start);
+            let (order, at) = tab_order(&st.doc, &st.styles, start);
+            match (at, forward) {
                 (None, true) => order.first().copied(),
                 (None, false) => order.last().copied(),
-                (Some(i), true) => order.get(i + 1).copied(),
-                (Some(i), false) => i.checked_sub(1).map(|i| order[i]),
+                (Some(at), true) => order.get(at.end).copied(),
+                (Some(at), false) => at.start.checked_sub(1).map(|i| order[i]),
             }
         };
         self.move_focus(next, true);
         self.date_focus_entered(next, forward);
-        if let Some(next) = next {
-            self.scroll_into_view(next);
+        match next {
+            Some(next) => self.scroll_to_focus(next),
+            // Coming back from the shell starts at the page's edge.
+            None => state.borrow_mut().doc.focus_start = None,
         }
         next.is_some()
     }
@@ -941,6 +988,9 @@ impl Engine {
             }
             return;
         }
+        if let Some(o) = old {
+            self.date_blur(o);
+        }
         // An IME composition ends with the text kept, then `change` (user
         // edits since focus) comes before `blur`.
         self.finish_composition();
@@ -958,8 +1008,15 @@ impl Engine {
             detail: EventDetail::Focus { related },
         };
         if let Some(o) = old {
+            // Nothing has focus while these run, and a handler that focuses
+            // something else wins (Chrome).
+            state.borrow_mut().doc.set_focus(None);
             self.dispatch(EventTarget::Node(o), focus("blur", false, new));
             self.dispatch(EventTarget::Node(o), focus("focusout", true, new));
+            if state.borrow().doc.focused().is_some() {
+                self.reconcile_focus_events();
+                return;
+            }
         }
         {
             let mut st = state.borrow_mut();
@@ -1001,8 +1058,13 @@ fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
     let Some(style) = styles.get(f) else {
         return false;
     };
-    if !style.is_displayed() || style.visibility != Visibility::Visible {
+    let shown = style.is_displayed() && style.display != Display::Contents;
+    if style.inert || style.visibility != Visibility::Visible {
         return false;
+    }
+    if !shown {
+        // An area is where its image is.
+        return doc.element(f).is_some_and(|e| e.is("area")) && area_shown(doc, styles, f);
     }
     if crate::forms::kind(doc, f).is_some() && crate::forms::is_disabled(doc, f) {
         return false;
@@ -1018,6 +1080,59 @@ fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
         n = doc.flat_parent(a);
     }
     true
+}
+
+/// Whether a rendered image uses the `<map>` of `area`.
+fn area_shown(doc: &Document, styles: &StyleMap, area: NodeId) -> bool {
+    let map = doc
+        .ancestors(area)
+        .find_map(|n| doc.element(n).filter(|e| e.is("map")))
+        .and_then(|m| m.attr("name").or(m.attr("id")));
+    map.is_some_and(|map| {
+        doc.elements_by_tag("img").any(|i| {
+            doc.element(i)
+                .and_then(|e| e.attr("usemap"))
+                .and_then(|u| u.trim().strip_prefix('#'))
+                == Some(map)
+                && focus_rendered(doc, styles, i)
+        })
+    })
+}
+
+/// What `node.focus()` focuses: `node` when it is of a focusable `kind` and
+/// rendered; for a shadow host that delegates focus, the first such element
+/// of its shadow tree (`autofocus` first; nothing when focus is already in
+/// there).
+pub(crate) fn focus_target(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    kind: bool,
+) -> Option<NodeId> {
+    let root = doc
+        .shadow_root(node)
+        .filter(|&r| doc.shadow_root_data(r).is_some_and(|s| s.delegates_focus));
+    let Some(root) = root else {
+        return (kind && focus_rendered(doc, styles, node)).then_some(node);
+    };
+    if doc
+        .focused()
+        .is_some_and(|f| event_path(doc, f).any(|n| n == node))
+    {
+        return None;
+    }
+    let mut first = None;
+    for n in doc.descendants(root) {
+        let Some(el) = doc.element(n) else { continue };
+        let auto = el.has_attr("autofocus");
+        if (auto || first.is_none()) && is_focusable(el) && focus_rendered(doc, styles, n) {
+            if auto {
+                return Some(n);
+            }
+            first = Some(n);
+        }
+    }
+    first
 }
 
 /// `node` and its ancestors along the event path (DOM "get the parent"):
@@ -1046,6 +1161,16 @@ fn is_open_dialog(el: &ElementData) -> bool {
     el.namespace == Namespace::Html && el.name == "dialog" && el.has_attr("open")
 }
 
+/// A `tabindex` value (HTML's rules for parsing integers: `1a` is 1).
+fn tab_index(text: &str) -> Option<i32> {
+    let t = text.trim_start();
+    let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
+    let len = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    t[..t.len() - digits.len() + len].parse().ok()
+}
+
 pub(crate) fn is_focusable(el: &ElementData) -> bool {
     // `DISABLED` covers controls inside `<fieldset disabled>` too.
     let disabled = el.has_attr("disabled") || el.state.contains(ElementState::DISABLED);
@@ -1056,7 +1181,7 @@ pub(crate) fn is_focusable(el: &ElementData) -> bool {
     }
     if el
         .attr("tabindex")
-        .is_some_and(|t| t.trim().parse::<i32>().is_ok())
+        .is_some_and(|t| tab_index(t).is_some())
     {
         return true;
     }
@@ -1126,40 +1251,51 @@ fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
     doc.children(node).collect()
 }
 
-fn collect_tabbables(
-    doc: &Document,
-    styles: &StyleMap,
-    node: NodeId,
-    out: &mut Vec<(i32, NodeId)>,
-) {
-    if let Some(el) = doc.element(node)
-        && is_focusable(el)
-        && let Some(style) = styles.get(node)
-        && style.is_displayed()
-        && style.visibility == Visibility::Visible
-    {
-        let index = el
-            .attr("tabindex")
-            .and_then(|t| t.trim().parse::<i32>().ok())
-            .unwrap_or(0);
-        if index >= 0 {
-            out.push((if index > 0 { index } else { i32::MAX }, node));
-        }
-    }
-    for child in flat_children(doc, node) {
-        collect_tabbables(doc, styles, child, out);
-    }
-}
-
 /// Rendered, focusable elements with `tabindex ≥ 0`, in sequential
 /// navigation order: positive `tabindex` ascending, then flat-tree order.
-fn tab_order(doc: &Document, styles: &StyleMap) -> Vec<NodeId> {
-    let mut order = Vec::new();
-    for child in flat_children(doc, NodeId::ROOT) {
-        collect_tabbables(doc, styles, child, &mut order);
+/// Also `start`'s place in it (its index as a range; empty where it would be
+/// among the elements without a positive `tabindex` when it is not itself
+/// in the order).
+fn tab_order(
+    doc: &Document,
+    styles: &StyleMap,
+    start: Option<NodeId>,
+) -> (Vec<NodeId>, Option<Range<usize>>) {
+    let mut order: Vec<(i32, NodeId)> = Vec::new();
+    let mut before = None;
+    // (Not recursive: the depth of the tree is the page's choice.)
+    let mut stack = flat_children(doc, NodeId::ROOT);
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if Some(node) == start {
+            before = Some(order.len());
+        }
+        if let Some(el) = doc.element(node)
+            && is_focusable(el)
+            && let Some(style) = styles.get(node)
+            && !style.inert
+            && style.is_displayed()
+            && style.visibility == Visibility::Visible
+        {
+            let index = el.attr("tabindex").and_then(tab_index).unwrap_or(0);
+            if index >= 0 {
+                order.push((if index > 0 { index } else { i32::MAX }, node));
+            }
+        }
+        stack.extend(flat_children(doc, node).into_iter().rev());
     }
+    let gap = before.map(|n| {
+        // Those with a positive index all come first.
+        let positive = order[n..].iter().filter(|(i, _)| *i != i32::MAX).count();
+        n + positive
+    });
     order.sort_by_key(|&(index, _)| index);
-    order.into_iter().map(|(_, id)| id).collect()
+    let order: Vec<NodeId> = order.into_iter().map(|(_, id)| id).collect();
+    let at = match order.iter().position(|&n| Some(n) == start) {
+        Some(i) => Some(i..i + 1),
+        None => gap.map(|i| i..i),
+    };
+    (order, at)
 }
 
 /// The nearest `<a href>`/`<area href>` at or above `node`, resolved.
@@ -1179,7 +1315,7 @@ fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
 
 /// Ctrl/Cmd or middle click → background tab; with Shift → foreground tab;
 /// a plain click on a `target="_blank"` link → foreground tab.
-fn disposition(button: MouseButton, modifiers: Modifiers, blank: bool) -> Disposition {
+pub(crate) fn disposition(button: MouseButton, modifiers: Modifiers, blank: bool) -> Disposition {
     let new_tab = button == MouseButton::Middle || modifiers.ctrl || modifiers.meta;
     if new_tab {
         if modifiers.shift {

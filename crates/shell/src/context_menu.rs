@@ -4,6 +4,8 @@
 //! routes input here and runs the chosen [`MenuAction`].
 
 use lumen_common::msg::ContextMenuRequest;
+use lumen_common::net::Initiator;
+use lumen_common::security::Sandbox;
 use lumen_common::{Point, Rect, Size, Url};
 
 /// Vertical padding inside the menu's border.
@@ -32,8 +34,12 @@ pub enum MenuAction {
     Copy,
     Paste,
     SelectAll,
-    /// Open in a background tab.
-    OpenInNewTab(Url),
+    /// Open in a background tab, for the document it is in.
+    OpenInNewTab {
+        url: Url,
+        initiator: Initiator,
+        sandbox: Sandbox,
+    },
     /// Put the URL on the clipboard.
     CopyAddress(Url),
     /// Search for the full selection in a new foreground tab.
@@ -141,7 +147,11 @@ pub fn build_items(
         items.push(MenuEntry::item(
             open,
             None,
-            MenuAction::OpenInNewTab(url.clone()),
+            MenuAction::OpenInNewTab {
+                url: url.clone(),
+                initiator: req.initiator.clone(),
+                sandbox: req.sandbox,
+            },
         ));
         items.push(MenuEntry::item(
             copy,
@@ -341,6 +351,8 @@ mod tests {
             image: None,
             selection: None,
             editable: false,
+            initiator: Initiator::Browser,
+            sandbox: Sandbox::NONE,
         }
     }
 

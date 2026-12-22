@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Url;
 use lumen_common::msg::DownloadRequest;
-use lumen_common::net::{Destination, FetchStream, Fetcher, Request, ResponseHead};
+use lumen_common::net::{Client, Destination, FetchStream, Fetcher, Mode, Request, ResponseHead};
 use lumen_common::{Point, Rect};
 
 /// Identifies a download for the session.
@@ -176,6 +176,8 @@ pub struct Job {
     pub url: Url,
     pub path: PathBuf,
     pub body: Option<Arc<Vec<u8>>>,
+    /// See [`DownloadRequest::client`].
+    pub client: Option<Box<Client>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -254,6 +256,7 @@ impl Downloads {
             url: req.url.clone(),
             path,
             body: req.body.clone(),
+            client: req.client.clone(),
             cancel,
         }
     }
@@ -307,7 +310,23 @@ pub fn save_page_request(url: &Url, title: &str) -> DownloadRequest {
         filename,
         mime: Some("text/html".to_owned()),
         body: None,
+        client: None,
+        gesture: true,
     }
+}
+
+/// The request of a download `client` started: its navigation, so a redirect
+/// to another site brings no `SameSite=Strict` cookies there.
+fn request(url: &Url, client: Option<&Client>) -> Request {
+    let Some(client) = client else {
+        return Request::from_browser(url.clone(), Destination::Other);
+    };
+    let mut request = Request::from_client(url.clone(), Destination::Other, client);
+    request.mode = Mode::Navigate;
+    if client.url == client.top_level {
+        request.top_level = None;
+    }
+    request
 }
 
 /// Run `job` (blocking; call on a worker thread): fetch the URL through
@@ -371,7 +390,7 @@ fn write_job(
         last_report: Instant::now(),
         report,
     };
-    let request = Request::get(job.url.clone(), Destination::Other);
+    let request = request(&job.url, job.client.as_deref());
     let result = fetcher.fetch_stream(&request, &mut sink);
     if job.cancel.load(Ordering::Relaxed) {
         return Err(Outcome::Canceled);
@@ -644,6 +663,8 @@ mod tests {
             filename: "hi.txt".into(),
             mime: None,
             body: Some(Arc::new(b"hello".to_vec())),
+            client: None,
+            gesture: true,
         };
         let job = list.start(&req, &dir);
         assert_eq!(job.path, dir.join("hi.txt"));
@@ -671,6 +692,8 @@ mod tests {
             filename: "f.bin".into(),
             mime: None,
             body: None,
+            client: None,
+            gesture: true,
         };
         let job = list.start(&fetch("https://a.test/f.bin"), &dir);
         let path = job.path.clone();
@@ -718,5 +741,38 @@ mod tests {
             "Save As replaced the file it was given"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page's download is its navigation, wherever redirects lead; only
+    /// the user's own (Save As) is a first-party request anywhere.
+    #[test]
+    fn page_downloads_are_requests_of_the_page() {
+        use lumen_common::fetch::{SiteContext, Walk};
+        let url = |s: &str| Url::parse(s).unwrap();
+        let page = Client::top(url("https://evil.test/"));
+        let framed = Client {
+            top_level: url("https://bank.test/"),
+            cross_site_ancestor: true,
+            ..page.clone()
+        };
+        for (client, own, bank) in [
+            (Some(&page), SiteContext::Strict, SiteContext::Lax),
+            (
+                Some(&framed),
+                SiteContext::CrossSite,
+                SiteContext::CrossSite,
+            ),
+            (None, SiteContext::Strict, SiteContext::Strict),
+        ] {
+            let request = request(&url("https://evil.test/r"), client);
+            let mut walk = Walk::new(&request).unwrap();
+            assert_eq!(walk.site_context(), own);
+            assert!(
+                walk.redirect(302, Some("https://bank.test/action"))
+                    .unwrap()
+            );
+            assert_eq!(walk.site_context(), bank);
+            assert!(walk.with_credentials() && walk.check_response(&[]).is_ok());
+        }
     }
 }

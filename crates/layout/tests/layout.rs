@@ -473,11 +473,40 @@ fn vertical_align_super_and_sub() {
     let tree = layout(&doc, &st);
     let t = texts(&tree, &doc);
     let base = text_of(t[0].1).baseline;
-    // The superscript raises the line: root baseline 14.8 + 16/3 = 20.13;
-    // snapped: base 20, sup 20.13 - 5.33 → 15, sub 20.13 + 3.2 → 23.
-    assert_near(base, 20.0);
+    // The superscript raises the line by 16/3 + 1: root baseline 21.13,
+    // snapped 21; sup 14.8 → 15; sub 16/5 + 1 lower, 25.33 → 25.
+    assert_near(base, 21.0);
     assert_near(text_of(t[1].1).baseline, 15.0);
-    assert_near(text_of(t[2].1).baseline, 23.0);
+    assert_near(text_of(t[2].1).baseline, 25.0);
+}
+
+/// `middle`, `text-top` and `text-bottom` place an inline box by its line
+/// height, not by its glyphs.
+#[test]
+fn vertical_align_places_the_box_with_its_leading() {
+    let doc = doc_of(|b| {
+        b.open("p", &[])
+            .text("x")
+            .open("span", &[("id", "s")])
+            .text("y")
+            .close()
+            .close()
+    });
+    let raised = |align: VerticalAlign| {
+        let st = styles(&doc, |id, _, s| {
+            if id == "s" {
+                s.vertical_align = align;
+                s.line_height = LineHeight::Px(0.0);
+            }
+        });
+        let tree = layout(&doc, &st);
+        let t = texts(&tree, &doc);
+        text_of(t[0].1).baseline - text_of(t[1].1).baseline
+    };
+    // Without line height the box is 4.8 above to 4.8 below the baseline:
+    // a line at that height, which goes to the parent's text edges.
+    assert_near(raised(VerticalAlign::TextTop), 8.0);
+    assert_near(raised(VerticalAlign::TextBottom), -8.0);
 }
 
 #[test]
@@ -1210,6 +1239,117 @@ fn text_box_trim_cuts_to_the_cap_and_alphabetic_edges() {
         texts(&trimmed, &doc)[0].1.rect,
     );
     assert!(moved.y < line.y, "{moved:?} vs {line:?}");
+}
+
+/// Half of the leading, rounded down to whole pixels, goes above the text
+/// (also when it is negative), the rest below; lines keep their height.
+#[test]
+fn odd_leading_goes_below_the_text() {
+    let doc = doc_of(|b| b.open("div", &[("id", "d")]).text("Hi").close());
+    // FixedWidthText 16px: 12.8 above and 3.2 below the baseline.
+    for (line_height, above) in [(20.0, 2.0), (21.0, 2.0), (22.5, 3.0), (15.0, -1.0)] {
+        let st = styles(&doc, |id, _, s| {
+            if id == "d" {
+                s.line_height = LineHeight::Px(line_height);
+            }
+        });
+        let tree = layout(&doc, &st);
+        let t = texts(&tree, &doc)[0].1;
+        assert_near(text_of(t).baseline, (12.8f32 + above).round());
+        let height = frag(&tree, &doc, "d").rect.height;
+        assert!((height - line_height).abs() <= 0.5, "{height}");
+    }
+}
+
+/// `text-box-trim` reaches the first and last formatted line through nested
+/// blocks; padding, borders and flex containers on the way stop it.
+#[test]
+fn text_box_trim_reaches_lines_in_nested_blocks() {
+    use lumen_common::style::{TextBoxTrim, TextEdgeOver, TextEdgeUnder};
+    let doc = doc_of(|b| {
+        b.open("div", &[("id", "d")])
+            .open("section", &[("id", "s")])
+            .open("p", &[("id", "a")])
+            .text("One")
+            .close()
+            .close()
+            .open("p", &[("id", "m")])
+            .text("Mid")
+            .close()
+            .open("p", &[("id", "z")])
+            .text("Two")
+            .close()
+            .close()
+    });
+    let heights = |trim: TextBoxTrim, tweak: &dyn Fn(&str, &mut ComputedStyle)| {
+        let st = styles(&doc, |id, _, s| {
+            if id == "d" {
+                s.text_box_trim = trim;
+            }
+            s.text_box_edge = Some((TextEdgeOver::Cap, TextEdgeUnder::Alphabetic));
+            s.margin = lumen_common::geom::Edges::all(px(0.0));
+            tweak(id, s);
+        });
+        let tree = layout(&doc, &st);
+        ["a", "m", "z"].map(|id| frag(&tree, &doc, id).rect.height)
+    };
+    let near = |got: [f32; 3], want: [f32; 3]| {
+        assert!(
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() <= 0.5),
+            "{got:?}, expected {want:?}"
+        );
+    };
+    // The 20px line has its baseline 14.8 below its top, caps 11.2 tall.
+    let (over, under) = (20.0 - 3.6, 14.8);
+    let none = |_: &str, _: &mut ComputedStyle| {};
+    near(heights(TextBoxTrim::None, &none), [20.0; 3]);
+    near(heights(TextBoxTrim::TrimBoth, &none), [over, 20.0, under]);
+    near(heights(TextBoxTrim::TrimStart, &none), [over, 20.0, 20.0]);
+    near(heights(TextBoxTrim::TrimEnd, &none), [20.0, 20.0, under]);
+    near(
+        heights(TextBoxTrim::TrimBoth, &|id, s| match id {
+            "s" => s.padding.top = LengthPercentage::Px(5.0),
+            "z" => s.border_width.bottom = 1.0,
+            _ => {}
+        }),
+        [20.0, 20.0, 21.0],
+    );
+    near(
+        heights(TextBoxTrim::TrimBoth, &|id, s| {
+            if id == "s" {
+                s.display = Display::Flex;
+            }
+        }),
+        [20.0, 20.0, under],
+    );
+}
+
+/// `display: inline list-item`: the marker flows in front of the text.
+#[test]
+fn inline_list_item_has_an_inside_marker() {
+    let doc = doc_of(|b| {
+        b.text("x")
+            .open("span", &[("id", "i")])
+            .text("y")
+            .close()
+            .text("z")
+    });
+    let start_of_z = |list_item: bool| {
+        let st = styles(&doc, |id, _, s| {
+            if id == "i" {
+                s.display = Display::Inline;
+                s.inline_list_item = list_item;
+                s.list_style_type = lumen_common::style::ListStyleType::Decimal;
+            }
+        });
+        let tree = layout(&doc, &st);
+        let t = texts(&tree, &doc);
+        let z = t.iter().find(|(s, _)| s == "z").expect("the text after").1;
+        assert_near(z.rect.y, t[0].1.rect.y);
+        z.rect.x
+    };
+    // "1. " is three 8px glyphs.
+    assert_near(start_of_z(true) - start_of_z(false), 24.0);
 }
 
 #[test]

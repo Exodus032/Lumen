@@ -12,15 +12,19 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::media::{MediaPlayer, VideoSurfaceRef};
 use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
-use lumen_common::net::{EventSourceEvent, WebSocketCommand, WebSocketEvent};
+use lumen_common::net::{
+    Client, EventSourceEvent, Request, Tainting, WebSocketCommand, WebSocketEvent,
+};
 use lumen_common::script::ScriptHost;
-use lumen_common::{EngineServices, Url};
+use lumen_common::security::Sandbox;
+use lumen_common::{EngineServices, Origin, Url};
 use rquickjs::{Object, Persistent, Value};
 
 use crate::ScriptLimits;
 use crate::fnsource::StrippedSources;
-use crate::net::{Plan, ScriptResponse};
+use crate::net::ScriptResponse;
 use crate::storage::Area;
+use crate::worker::PageEvent;
 
 /// Console rate limit (`PLAN.md` §8.1).
 pub(crate) const CONSOLE_PER_SECOND: u32 = 100;
@@ -32,8 +36,7 @@ pub(crate) const MAX_PARALLEL_FETCHES: usize = 6;
 pub(crate) const NET_POLL: Duration = Duration::from_millis(10);
 /// Poll interval while a media player is loading/playing/seeking.
 pub(crate) const MEDIA_POLL: Duration = Duration::from_millis(40);
-/// `history` state entries kept and their size limit.
-pub(crate) const MAX_HISTORY_STATES: usize = 50;
+/// Size limit of one `history.state`.
 pub(crate) const MAX_HISTORY_STATE_BYTES: usize = 64 << 10;
 
 /// One `PerformanceResourceTiming` row kept by the engine (times relative to
@@ -65,7 +68,7 @@ pub(crate) struct StreamHead {
     pub status: u16,
     pub status_text: &'static str,
     pub headers: Vec<(String, String)>,
-    pub kind: &'static str,
+    pub kind: Tainting,
     pub redirected: bool,
 }
 
@@ -96,9 +99,9 @@ pub(crate) struct NetState {
     /// Requests started and not yet delivered to script.
     pub outstanding: usize,
     /// Planned requests waiting for a free helper.
-    pub queue: VecDeque<(u32, Plan)>,
+    pub queue: VecDeque<(u32, Request)>,
     /// Streaming requests waiting for a free helper.
-    pub stream_queue: VecDeque<(u32, Plan, SyncSender<StreamEvent>)>,
+    pub stream_queue: VecDeque<(u32, Request, SyncSender<StreamEvent>)>,
     /// Requests whose result script no longer wants (`abort()`).
     pub cancelled: HashSet<u32>,
     pub next_id: u32,
@@ -127,6 +130,141 @@ impl NetState {
     }
 }
 
+impl NetState {
+    /// A request finished ([`NetDone`]): the waiting ones that may start now.
+    pub fn finished(&mut self, done: &NetDone) -> Started {
+        let mut started = Started::default();
+        // (A streaming fetch stopped counting when its body ended; the exit of
+        // its thread must not count another request out.)
+        if !done.finished {
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
+        if done.from_thread {
+            self.threads = self.threads.saturating_sub(1);
+            while self.threads < MAX_PARALLEL_FETCHES
+                && let Some(job) = self.queue.pop_front()
+            {
+                self.threads += 1;
+                started.fetches.push(job);
+            }
+            while self.threads < MAX_PARALLEL_FETCHES
+                && let Some(job) = self.stream_queue.pop_front()
+            {
+                self.threads += 1;
+                started.streams.push(job);
+            }
+        }
+        started
+    }
+
+    /// The next streaming fetch whose head arrived, or that failed before.
+    pub fn next_head(&mut self) -> Option<(u32, Result<StreamHead, String>)> {
+        let mut found = None;
+        for (&id, conn) in &mut self.streams {
+            if let Some(message) = conn.error.take() {
+                found = Some((id, Err(message)));
+                break;
+            }
+            if conn.head_delivered {
+                continue;
+            }
+            match conn.pending.take().or_else(|| conn.rx.try_recv().ok()) {
+                Some(StreamEvent::Head(head)) => {
+                    conn.head_delivered = true;
+                    return Some((id, Ok(head)));
+                }
+                Some(StreamEvent::Fail(message)) => {
+                    found = Some((id, Err(message)));
+                    break;
+                }
+                other => conn.pending = other,
+            }
+        }
+        if let Some((id, _)) = &found {
+            self.streams.remove(id);
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
+        found
+    }
+}
+
+/// Requests to start on helper threads ([`NetState::finished`]).
+#[derive(Default)]
+pub(crate) struct Started {
+    pub fetches: Vec<(u32, Request)>,
+    pub streams: Vec<(u32, Request, SyncSender<StreamEvent>)>,
+}
+
+/// What the network natives need of the realm they run in: a document
+/// ([`Shared`]) or a worker (`worker::WorkerShared`).
+pub(crate) trait NetRealm: 'static {
+    fn services(&self) -> &EngineServices;
+    fn net(&self) -> &RefCell<NetState>;
+    fn bodies(&self) -> &RefCell<HashMap<u32, Vec<u8>>>;
+    fn store_body(&self, body: Vec<u8>) -> u32;
+    fn sockets(&self) -> &RefCell<SocketState>;
+    /// Wakes the realm's loop from a helper thread.
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>>;
+    /// What the realm's requests are made as.
+    fn client(&self) -> Client;
+    /// Check a script request against the realm's origin and base URL.
+    fn plan(&self, request: crate::net::ScriptRequest) -> Result<Request, String>;
+    /// The response of a `blob:` URL the realm may read.
+    fn blob(&self, href: &str) -> Option<ScriptResponse>;
+    /// Run `f` (which blocks) without counting the time against the entry
+    /// deadline.
+    fn paused<T>(&self, f: impl FnOnce() -> T) -> T;
+    fn console_error(&self, text: &str);
+}
+
+impl NetRealm for Shared {
+    fn services(&self) -> &EngineServices {
+        &self.services
+    }
+
+    fn net(&self) -> &RefCell<NetState> {
+        &self.net
+    }
+
+    fn bodies(&self) -> &RefCell<HashMap<u32, Vec<u8>>> {
+        &self.bodies
+    }
+
+    fn store_body(&self, body: Vec<u8>) -> u32 {
+        Shared::store_body(self, body)
+    }
+
+    fn sockets(&self) -> &RefCell<SocketState> {
+        &self.sockets
+    }
+
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.waker.borrow().clone()
+    }
+
+    fn client(&self) -> Client {
+        self.host.borrow().client()
+    }
+
+    fn plan(&self, request: crate::net::ScriptRequest) -> Result<Request, String> {
+        let base = self.with_doc(|d| d.base_url());
+        crate::net::plan(&self.client(), &base, request)
+    }
+
+    fn blob(&self, href: &str) -> Option<ScriptResponse> {
+        crate::natives::blob_response(self, href)
+            .or_else(|| crate::net::fetch_blob(&*self.services.fetcher, &self.client(), href))
+    }
+
+    fn paused<T>(&self, f: impl FnOnce() -> T) -> T {
+        Shared::paused(self, f)
+    }
+
+    fn console_error(&self, text: &str) {
+        self.console(ConsoleLevel::Error, text, None);
+    }
+}
+
 /// One live WebSocket (the thread is owned by lumen-net).
 pub(crate) struct WsConn {
     pub command: Sender<WebSocketCommand>,
@@ -151,6 +289,23 @@ impl SocketState {
     pub fn next_id(&mut self) -> u32 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.next_id
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ws.is_empty() && self.sources.is_empty()
+    }
+
+    /// The realm is going away: a polite `away` close, then the senders die
+    /// so the threads stop (EventSource threads see the dropped command
+    /// channel between body reads).
+    pub fn close_all(&mut self) {
+        for (_, conn) in self.ws.drain() {
+            let _ = conn.command.send(WebSocketCommand::Close {
+                code: 1001,
+                reason: String::new(),
+            });
+        }
+        self.sources.clear();
     }
 }
 
@@ -282,25 +437,6 @@ pub(crate) struct ConsoleLimiter {
     suppressed: u32,
 }
 
-/// `history.pushState` bookkeeping.
-#[derive(Debug, Default)]
-pub(crate) struct History {
-    /// (URL, JSON state) of pushed/replaced entries, oldest first.
-    pub states: VecDeque<(Url, Option<String>)>,
-    /// Entries added by this document (for `history.length`).
-    pub pushed: u32,
-}
-
-impl History {
-    pub fn state_for(&self, url: &Url) -> Option<String> {
-        self.states
-            .iter()
-            .rev()
-            .find(|(u, _)| u == url)
-            .and_then(|(_, s)| s.clone())
-    }
-}
-
 /// `document.readyState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReadyState {
@@ -359,6 +495,9 @@ pub(crate) struct RealmRegistry {
     /// Document ids of the realms entered, innermost last (the entry realm
     /// of a cross-realm call: `postMessage`'s `source`).
     pub entries: RefCell<Vec<u32>>,
+    /// The realm that last collected the runtime's heap, and when that
+    /// collection ended.
+    pub collected: Cell<Option<(u32, Instant)>>,
 }
 
 impl RealmRegistry {
@@ -369,6 +508,7 @@ impl RealmRegistry {
             contexts: RefCell::new(HashMap::new()),
             depth: Cell::new(0),
             entries: RefCell::new(Vec::new()),
+            collected: Cell::new(None),
         }
     }
 
@@ -388,6 +528,15 @@ impl RealmRegistry {
 
     pub(crate) fn shared_for(&self, ctx: usize) -> Option<Rc<Shared>> {
         self.contexts.borrow().get(&ctx).and_then(|w| w.upgrade())
+    }
+
+    /// The live realm of document `doc`.
+    fn shared_of_doc(&self, doc: u32) -> Option<Rc<Shared>> {
+        let contexts = self.contexts.borrow();
+        contexts
+            .values()
+            .filter_map(std::rc::Weak::upgrade)
+            .find(|s| s.doc_id == doc)
     }
 
     pub(crate) fn register(&self, host: Rc<RefCell<dyn ScriptHost>>) -> u32 {
@@ -419,16 +568,13 @@ pub(crate) struct Shared {
     pub net: RefCell<NetState>,
     /// Response bodies not yet read by script, by body id.
     pub bodies: RefCell<HashMap<u32, Vec<u8>>>,
-    /// Canvas surfaces created by script (`OffscreenCanvas`, `ImageBitmap`);
-    /// released when the context is dropped. Element canvases are owned by
-    /// the page instead.
-    pub canvas_handles: RefCell<HashSet<u32>>,
+    /// Canvas surfaces script may name; those it created (`OffscreenCanvas`,
+    /// `ImageBitmap`) are released with the context. Element canvases are
+    /// owned by the page instead.
+    pub canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
     /// WebGL contexts of this realm (software renderers and their objects).
     pub gl: RefCell<crate::webgl::Store>,
     pub next_body: Cell<u32>,
-    /// Compression/DecompressionStream codecs, by id.
-    pub codecs: RefCell<HashMap<u32, crate::codec::Codec>>,
-    pub next_codec: Cell<u32>,
     /// `blob:` URLs created by script: URL → (content type, bytes).
     pub blobs: RefCell<HashMap<String, (String, Vec<u8>)>>,
     console: RefCell<ConsoleLimiter>,
@@ -471,7 +617,6 @@ pub(crate) struct Shared {
     /// The script-created parser of `document.open()` on a frame document
     /// whose own parse finished (see `docwrite.rs`).
     pub script_parser: RefCell<Option<crate::docwrite::ScriptParser>>,
-    pub history: RefCell<History>,
     /// A trusted `click`/`keydown` is being dispatched (popups allowed).
     pub user_activation: Cell<bool>,
     /// Files the user chose or dropped that script has seen: a `File`
@@ -485,15 +630,14 @@ pub(crate) struct Shared {
     pub modules: RefCell<HashSet<String>>,
     /// Module sources fetched ahead of the loader (`modprefetch.rs`).
     pub module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
-    /// The document URL at the end of the last entry (`hashchange.oldURL`).
-    pub last_url: RefCell<Url>,
     pub rejections: Rc<RefCell<Rejections>>,
+    pub trusted: crate::trusted::State,
     /// The merged import map (`<script type="importmap">`).
     pub import_map: RefCell<crate::importmap::ImportMap>,
     /// One source copy per script compiled without function source.
     pub stripped: RefCell<StrippedSources>,
-    /// URLs of classic scripts with muted errors (cross-origin, fetched
-    /// without CORS): `window.onerror` sees "Script error." for them.
+    /// URLs of classic scripts with muted errors (see `muted.rs`):
+    /// `window.onerror` sees "Script error." for them.
     pub muted_scripts: RefCell<std::collections::HashSet<String>>,
     /// Dedicated workers started by this document (own threads; terminated
     /// with the context).
@@ -547,10 +691,23 @@ pub(crate) struct Shared {
     /// the page touches `navigator.serviceWorker`).
     pub sw_client: RefCell<Option<Arc<crate::sw::SwClient>>>,
     hub_realm: Cell<Option<u64>>,
-    hub_rx: RefCell<Option<std::sync::mpsc::Receiver<crate::hub::HubEvent>>>,
+    /// Events of this document's workers, ports and channels, in the order
+    /// they were sent.
+    events_tx: Sender<PageEvent>,
+    events: Receiver<PageEvent>,
+    /// Taken from `events` by [`Shared::events_waiting`].
+    peeked: RefCell<Option<PageEvent>>,
+    /// This document's own opaque origin, once something asked for it.
+    opaque_origin: RefCell<Option<Origin>>,
 }
 
 impl Shared {
+    /// The document's `load` event has not finished yet.
+    pub fn loading(&self) -> bool {
+        let t = self.nav_timing.get();
+        self.ready_state.get() != ReadyState::Complete || (t[2] != 0.0 && t[3] == 0.0)
+    }
+
     /// Record milestone `i` of [`Shared::nav_timing`] (first time only).
     pub fn mark_nav_timing(&self, i: usize) {
         let mut t = self.nav_timing.get();
@@ -609,15 +766,10 @@ impl Shared {
         sw: Arc<crate::sw::ServiceWorkers>,
         perms: Arc<crate::permissions::Perms>,
     ) -> Shared {
-        let (visible, url) = {
-            let h = host.borrow();
-            (h.viewport().visible, h.document().url.clone())
-        };
-        let mut history = History::default();
-        history.states.push_back((url.clone(), None));
-        let last_url = RefCell::new(url);
+        let visible = host.borrow().viewport().visible;
         let realms = Rc::new(RealmRegistry::new());
         let doc_id = realms.register(host.clone());
+        let (events_tx, events) = channel();
         Shared {
             host,
             services,
@@ -629,11 +781,9 @@ impl Shared {
             timers: RefCell::new(Timers::default()),
             net: RefCell::new(NetState::new()),
             bodies: RefCell::new(HashMap::new()),
-            canvas_handles: RefCell::new(HashSet::new()),
+            canvas_handles: Rc::default(),
             gl: RefCell::new(crate::webgl::Store::default()),
             next_body: Cell::new(1),
-            codecs: RefCell::new(HashMap::new()),
-            next_codec: Cell::new(1),
             blobs: RefCell::new(HashMap::new()),
             console: RefCell::new(ConsoleLimiter {
                 window: None,
@@ -659,15 +809,14 @@ impl Shared {
             current_script: Cell::new(None),
             write_buffer: RefCell::new(None),
             script_parser: RefCell::new(None),
-            history: RefCell::new(history),
             user_activation: Cell::new(false),
             host_files: RefCell::new(Vec::new()),
             clipboard_event: Cell::new(false),
             module_seq: Cell::new(0),
             modules: RefCell::new(HashSet::new()),
             module_prefetch: Arc::default(),
-            last_url,
             rejections: Rc::new(RefCell::new(Vec::new())),
+            trusted: Default::default(),
             stripped: RefCell::new(StrippedSources::default()),
             muted_scripts: RefCell::default(),
             import_map: RefCell::default(),
@@ -678,7 +827,10 @@ impl Shared {
             sw,
             sw_client: RefCell::new(None),
             hub_realm: Cell::new(None),
-            hub_rx: RefCell::new(None),
+            events_tx,
+            events,
+            peeked: RefCell::new(None),
+            opaque_origin: RefCell::new(None),
             sockets: RefCell::default(),
             audio: RefCell::new(None),
             media: RefCell::new(MediaState {
@@ -732,17 +884,44 @@ impl Shared {
         if let Some(id) = self.hub_realm.get() {
             return id;
         }
-        let waker = self.waker.borrow().clone();
-        let (id, rx) = self.hub.register(waker);
+        let send = self.event_sender();
+        let id = self
+            .hub
+            .register(Arc::new(move |event| send(PageEvent::Hub(event))));
         self.hub_realm.set(Some(id));
-        *self.hub_rx.borrow_mut() = Some(rx);
         id
     }
 
-    /// The next cross-realm event, if any.
-    pub fn next_hub_event(&self) -> Option<crate::hub::HubEvent> {
-        let rx = self.hub_rx.borrow_mut();
-        rx.as_ref()?.try_recv().ok()
+    /// Queues an event for this document and wakes its loop.
+    fn event_sender(&self) -> impl Fn(PageEvent) + Send + Sync + 'static {
+        let (tx, waker) = (self.events_tx.clone(), self.waker.borrow().clone());
+        move |event| {
+            let _ = tx.send(event);
+            if let Some(wake) = &waker {
+                wake();
+            }
+        }
+    }
+
+    /// The event sink of this document's worker `id`.
+    pub fn worker_sink(&self, id: u32) -> crate::worker::EventSink {
+        let send = self.event_sender();
+        Arc::new(move |event| send(PageEvent::Worker(id, event)))
+    }
+
+    /// The next worker, port or channel event, if any.
+    pub fn next_event(&self) -> Option<PageEvent> {
+        let peeked = self.peeked.borrow_mut().take();
+        peeked.or_else(|| self.events.try_recv().ok())
+    }
+
+    /// Whether [`Shared::next_event`] has more.
+    pub fn events_waiting(&self) -> bool {
+        let mut peeked = self.peeked.borrow_mut();
+        if peeked.is_none() {
+            *peeked = self.events.try_recv().ok();
+        }
+        peeked.is_some()
     }
 
     /// Wake the tab thread if it is waiting for its next deadline.
@@ -769,19 +948,42 @@ impl Shared {
         self.with_doc(|d| d.url.clone())
     }
 
-    /// The URL this document's requests and storage use (origin, same-origin
-    /// checks): the creator's for the `about:blank`/`about:srcdoc` document
-    /// of a same-origin frame (a realm with a parent window: it has its
-    /// creator's origin), otherwise the document URL. Sandboxed frames run
-    /// isolated and keep their opaque origin. (Cloudflare's bot-management
-    /// beacon posts from an `about:blank` frame: from origin `null` it
-    /// failed CORS.)
-    pub fn client_url(&self) -> Url {
-        let local_frame = self.parent_window.borrow().is_some();
-        self.with_doc(|d| match &d.fallback_base {
-            Some(creator) if local_frame && d.url.scheme() == "about" => creator.clone(),
-            _ => d.url.clone(),
-        })
+    /// The document's origin ([`Document::origin`]): what every same-origin
+    /// check and all site data go by.
+    pub fn origin(&self) -> Origin {
+        let (origin, loaded, about) =
+            self.with_doc(|d| (d.origin(), d.security.is_some(), d.url.scheme() == "about"));
+        if loaded || origin.is_tuple() {
+            return origin;
+        }
+        // A document the page did not load: its URL gives a new opaque
+        // origin every time, so keep the first (an `about:` frame's is its
+        // creator's).
+        let parent = self.parent_doc.get().filter(|_| about);
+        if let Some(parent) = parent.and_then(|doc| self.realms.shared_of_doc(doc)) {
+            return parent.origin();
+        }
+        self.opaque_origin.borrow_mut().get_or_insert(origin).clone()
+    }
+
+    /// What this document's requests are made as.
+    pub fn client(&self) -> Client {
+        NetRealm::client(self)
+    }
+
+    /// Whether the document's frame is sandboxed without
+    /// `allow-same-origin`: its URL says nothing about its origin.
+    pub fn sandboxed_origin(&self) -> bool {
+        self.with_doc(|d| d.is_sandboxed(Sandbox::ORIGIN))
+    }
+
+    /// The key of this document's origin for state shared with other realms
+    /// (see [`crate::hub::OriginKey`]).
+    pub fn origin_key(&self) -> crate::hub::OriginKey {
+        if self.doc_url().scheme() == "file" && !self.sandboxed_origin() {
+            return crate::hub::OriginKey::local_files();
+        }
+        crate::hub::OriginKey::of(&self.origin())
     }
 
     /// Run `f` (which blocks: dialog, synchronous fetch) without counting the
@@ -843,9 +1045,11 @@ impl Shared {
         if let Some(client) = self.sw_client.borrow().as_ref() {
             return client.id;
         }
-        let client = self
-            .sw
-            .new_client(self.doc_url(), self.waker.borrow().clone());
+        let client = self.sw.new_client(
+            self.doc_url(),
+            self.origin_key().as_str().to_owned(),
+            self.waker.borrow().clone(),
+        );
         let id = client.id;
         *self.sw_client.borrow_mut() = Some(client);
         id
@@ -866,7 +1070,7 @@ impl Shared {
             if node.index() >= d.len() {
                 return None;
             }
-            let top = d.ancestors(node).last().unwrap_or(node);
+            let top = d.owning_root(node);
             (top != NodeId::ROOT).then_some(top)
         });
         if let Some(top) = top {
@@ -874,22 +1078,30 @@ impl Shared {
         }
     }
 
-    /// Recycle the detached subtree at `top` (shadow trees included) unless
+    /// Recycle the detached subtree at `top` (shadow trees and template
+    /// contents included; a template's content goes with it) unless
     /// a node inside has a wrapper or is the running script.
     pub fn recycle_if_unreferenced(&self, top: NodeId) {
         let wrapped = self.wrapped.borrow();
         let current = self.current_script.get();
         let mut host = self.host.borrow_mut();
         let doc = host.document_mut();
-        if top == NodeId::ROOT || doc.node(top).parent().is_some() {
+        if top == NodeId::ROOT
+            || doc.node(top).parent().is_some()
+            || doc.template_host(top).is_some()
+        {
             return;
         }
-        let referenced = std::iter::once(top)
-            .chain(doc.shadow_including_descendants(top))
-            .any(|n| wrapped.contains(&n) || Some(n) == current);
-        if !referenced {
-            doc.recycle(top);
+        let mut trees = vec![top];
+        while let Some(tree) = trees.pop() {
+            for n in std::iter::once(tree).chain(doc.shadow_including_descendants(tree)) {
+                if wrapped.contains(&n) || Some(n) == current {
+                    return;
+                }
+                trees.extend(doc.existing_template_content(n));
+            }
         }
+        doc.recycle(top);
     }
 }
 
@@ -908,6 +1120,38 @@ pub(crate) fn truncate(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The helper thread of a streaming fetch exits after script read the
+    /// whole body, maybe once the next request started: that one is still in
+    /// flight (a worker stopped looking for its response).
+    #[test]
+    fn an_exiting_stream_thread_is_not_a_finished_request() {
+        let mut net = NetState::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        net.streams.insert(
+            2,
+            StreamConn {
+                rx,
+                pending: None,
+                head_delivered: false,
+                error: None,
+            },
+        );
+        (net.outstanding, net.threads) = (1, 2);
+        let exited = NetDone {
+            id: 1,
+            result: Err(String::new()),
+            from_thread: true,
+            finished: true,
+        };
+        net.finished(&exited);
+        assert!(net.in_flight());
+        assert_eq!(net.threads, 1);
+        assert!(net.next_head().is_none());
+        tx.send(StreamEvent::Fail("gone".into())).unwrap();
+        assert!(matches!(net.next_head(), Some((2, Err(m))) if m == "gone"));
+        assert!(!net.in_flight() && net.streams.is_empty());
+    }
 
     #[test]
     fn timers_order_and_clamp() {

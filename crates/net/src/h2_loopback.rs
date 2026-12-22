@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use lumen_common::net::{
-    CacheMode, Destination, FetchStream, Fetcher, Method, Request, ResponseHead,
+    CacheMode, Client, Destination, FetchStream, Fetcher, Method, Request, ResponseHead,
 };
 use lumen_common::{Error, Url};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -887,7 +887,7 @@ fn credentials_omit_uses_its_own_connection() {
         ok(seen.header("cookie").unwrap_or("none").to_owned())
     });
     let fetcher = fetcher();
-    fetcher.set_document_cookie(&server.url("/"), "k=v");
+    fetcher.set_document_cookie(&Client::top(server.url("/")), "k=v");
     assert_eq!(fetcher.fetch(&get(server.url("/"))).unwrap().body, b"k=v");
     let mut anonymous = get(server.url("/"));
     anonymous.credentials = lumen_common::net::Credentials::Omit;

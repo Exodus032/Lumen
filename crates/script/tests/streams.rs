@@ -7,10 +7,10 @@ mod support;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::{EngineServices, Result};
 use lumen_common::fakes::MapFetcher;
 use lumen_common::net::{FetchStream, Fetcher, Request, Response, ResponseHead};
 use lumen_common::script::ScriptService;
+use lumen_common::{EngineServices, Result};
 use lumen_script::ScriptEngine;
 use support::*;
 
@@ -31,6 +31,7 @@ impl Fetcher for HeadFirst {
             url: request.url.clone(),
             status: 200,
             headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+            tainting: lumen_common::net::Tainting::Basic,
         };
         if !out.head(head) {
             return Ok(());
@@ -54,7 +55,12 @@ impl Fetcher for HeadFirst {
 fn pump_until(f: &mut Fixture, what: &str, cond: impl Fn(&Fixture) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !cond(f) {
-        assert!(Instant::now() < deadline, "timeout: {what}; logs {:?} errors {:?}", logs(f), f.errors());
+        assert!(
+            Instant::now() < deadline,
+            "timeout: {what}; logs {:?} errors {:?}",
+            logs(f),
+            f.errors()
+        );
         match f.ctx.next_wakeup() {
             Some(due) => {
                 let delay = due.saturating_duration_since(Instant::now());
@@ -69,7 +75,9 @@ fn pump_until(f: &mut Fixture, what: &str, cond: impl Fn(&Fixture) -> bool) {
 }
 
 fn until(f: &mut Fixture, marker: &str) {
-    pump_until(f, marker, |f| f.host.borrow().logs().iter().any(|l| l == marker));
+    pump_until(f, marker, |f| {
+        f.host.borrow().logs().iter().any(|l| l == marker)
+    });
 }
 
 fn logs(f: &Fixture) -> Vec<String> {
@@ -160,7 +168,11 @@ fn byte_stream_byob_reader() {
     );
     f.ctx.run_pending(Instant::now());
     f.ctx.run_pending(Instant::now());
-    assert!(logs(&f).contains(&"byob 9,9 1,2,3 true".to_owned()), "{:?}", logs(&f));
+    assert!(
+        logs(&f).contains(&"byob 9,9 1,2,3 true".to_owned()),
+        "{:?}",
+        logs(&f)
+    );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -186,9 +198,15 @@ fn response_body_is_a_chunked_readable_stream() {
     );
     until(&mut f, "RSPDONE");
     let l = logs(&f);
-    assert!(l.contains(&"isstream true locked false used false".to_owned()), "{l:?}");
+    assert!(
+        l.contains(&"isstream true locked false used false".to_owned()),
+        "{l:?}"
+    );
     assert!(l.contains(&"lockednow true".to_owned()), "{l:?}");
-    assert!(l.contains(&"chunks true bytes 90000 usednow true".to_owned()), "{l:?}");
+    assert!(
+        l.contains(&"chunks true bytes 90000 usednow true".to_owned()),
+        "{l:?}"
+    );
     assert!(l.contains(&"second TypeError".to_owned()), "{l:?}");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
@@ -286,7 +304,11 @@ fn blob_stream_yields_its_bytes() {
     );
     f.ctx.run_pending(Instant::now());
     f.ctx.run_pending(Instant::now());
-    assert!(logs(&f).contains(&"BLOB 1,2,3,97,98".to_owned()), "{:?}", logs(&f));
+    assert!(
+        logs(&f).contains(&"BLOB 1,2,3,97,98".to_owned()),
+        "{:?}",
+        logs(&f)
+    );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -311,7 +333,6 @@ fn readable_stream_from_iterable() {
     assert!(l.contains(&"FROM2 a,b".to_owned()), "{l:?}");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
-
 
 #[test]
 fn create_object_url_makes_a_fetchable_blob_url() {
@@ -403,6 +424,10 @@ fn transform_stream_without_transform_passes_chunks_through() {
          (async () => console.log('pass ' + (await drain(a)) + ' ' + (await drain(b))))();",
     );
     until(&mut f, "pass xy xy");
-    assert!(logs(&f).contains(&"pass xy xy".to_owned()), "{:?}", logs(&f));
+    assert!(
+        logs(&f).contains(&"pass xy xy".to_owned()),
+        "{:?}",
+        logs(&f)
+    );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }

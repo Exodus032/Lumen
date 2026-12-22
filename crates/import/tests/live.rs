@@ -1,11 +1,18 @@
 //! End-to-end extraction against the browsers installed on this machine.
-//! Every case returns early when the browser or profile is absent.
+//! Every case returns early when the browser or profile is absent, or when
+//! the running browser holds the file.
 
 use lumen_import::source::{self, Kind};
+use lumen_import::sqlite::IN_USE;
 
 fn extract(browser: &str, kind: Kind) -> Option<lumen_import::Extracted> {
     let profile = source::detect_browser(browser).into_iter().next()?;
-    Some(source::extract(&profile, &[kind]).unwrap())
+    let extracted = source::extract(&profile, &[kind]);
+    if let Some((_, e)) = extracted.errors.first() {
+        assert!(e.to_string().ends_with(IN_USE), "{e}");
+        return None;
+    }
+    Some(extracted)
 }
 
 #[test]

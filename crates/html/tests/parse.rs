@@ -44,6 +44,7 @@ fn ser_into(doc: &Document, id: NodeId, out: &mut String) {
                 Namespace::Html => "",
                 Namespace::Svg => "svg:",
                 Namespace::MathMl => "math:",
+                Namespace::Other(_) => "other:",
             };
             out.push_str(&format!("<{prefix}{}", e.name));
             for a in &e.attrs {
@@ -52,7 +53,7 @@ fn ser_into(doc: &Document, id: NodeId, out: &mut String) {
             out.push('>');
         }
     }
-    for c in doc.children(id) {
+    for c in doc.children(doc.existing_template_content(id).unwrap_or(id)) {
         ser_into(doc, c, out);
     }
     if let NodeData::Element(e) = &doc.node(id).data {
@@ -60,6 +61,7 @@ fn ser_into(doc: &Document, id: NodeId, out: &mut String) {
             Namespace::Html => "",
             Namespace::Svg => "svg:",
             Namespace::MathMl => "math:",
+            Namespace::Other(_) => "other:",
         };
         out.push_str(&format!("</{prefix}{}>", e.name));
     }
@@ -327,7 +329,14 @@ fn mathml_annotation_xml_integration_point() {
 }
 
 #[test]
-fn template_contents_are_children() {
+fn template_contents_are_a_tree_of_their_own() {
+    let doc = parse("<body><template><p>x</p></template>");
+    let t = doc.elements_by_tag("template").next().unwrap();
+    assert_eq!(doc.children(t).count(), 0);
+    assert_eq!(doc.elements_by_tag("p").count(), 0);
+    let content = doc.existing_template_content(t).unwrap();
+    assert_eq!(doc.children(content).count(), 1);
+    assert!(!doc.is_connected(content));
     assert_eq!(
         body_of("<body><template><p>x</p></template>"),
         "<template><p>x</p></template>"
@@ -600,4 +609,142 @@ fn fragment_parse_records_no_parser_form() {
     let nodes = Html5everParser::new().parse_fragment(&mut doc, cell, "<input name=b>");
     assert_eq!(nodes.len(), 1);
     assert!(doc.controls().next().is_none());
+}
+
+/// The tree in document order: names, texts, `!` for a comment and `/` for the
+/// end of an element, with runs counted.
+fn outline(doc: &Document, root: NodeId) -> String {
+    let mut runs: Vec<(String, usize)> = Vec::new();
+    let mut push = |t: String| match runs.last_mut() {
+        Some((last, n)) if *last == t => *n += 1,
+        _ => runs.push((t, 1)),
+    };
+    let children = |id| doc.children(id).collect::<Vec<_>>().into_iter().rev();
+    let mut stack: Vec<Option<NodeId>> = children(root).map(Some).collect();
+    while let Some(step) = stack.pop() {
+        let Some(id) = step else {
+            push("/".to_owned());
+            continue;
+        };
+        match &doc.node(id).data {
+            NodeData::Text(t) => push(format!("{t:?}")),
+            NodeData::Comment(_) => push("!".to_owned()),
+            NodeData::Element(e) => {
+                push(e.name.clone());
+                stack.push(None);
+                stack.extend(children(id).map(Some));
+            }
+            _ => {}
+        }
+    }
+    let run = |(t, n): &(String, usize)| {
+        if *n > 1 {
+            format!("{t}*{n}")
+        } else {
+            t.clone()
+        }
+    };
+    runs.iter().map(run).collect::<Vec<_>>().join(" ")
+}
+
+/// The outlines are Chromium's.
+#[test]
+fn deep_nesting_is_flattened_like_chrome() {
+    let div = |n| "<div>".repeat(n);
+    let cases = [
+        (
+            div(511) + "<!--c--><p>t</p>u",
+            "html head / body div*511 ! \"u\" / p \"t\" /*513",
+        ),
+        (
+            div(512) + "<!--c--><p>t</p>u",
+            "html head / body div*511 / div \"u\" / ! p \"t\" /*513",
+        ),
+        (
+            div(514) + "<p>a" + &"</div>".repeat(3) + "<p>b",
+            "html head / body div*511 / div / div / div / p \"a\" / p \"b\" /*513",
+        ),
+        (
+            div(511) + "<svg><g><path/></g></svg>y",
+            "html head / body div*511 \"y\" / svg / g / path /*513",
+        ),
+        (
+            div(508) + "<table><tr><td>z<table><tr><td>q</table>w<b>f",
+            "html head / body div*508 table tbody tr / td \"zw\" / table / tbody / tr / td \"q\" / b \"f\" /*513",
+        ),
+    ];
+    for (html, want) in cases {
+        let doc = Html5everParser::new().parse(html.as_bytes(), None, &url(), true);
+        assert_eq!(outline(&doc, NodeId::ROOT), want);
+    }
+    let mut doc = Document::new(url());
+    let context = doc.create_element("div", Vec::new());
+    for n in Html5everParser::new().parse_fragment(&mut doc, context, &(div(514) + "x")) {
+        doc.append_child(context, n);
+    }
+    assert_eq!(outline(&doc, context), "div*512 / div / div \"x\" /*512");
+}
+
+/// Parse an input that takes many minutes when the parser is quadratic.
+fn parse_hostile(html: String) -> Document {
+    let (done, doc) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(parse(&html));
+    });
+    let limit = std::time::Duration::from_secs(120);
+    doc.recv_timeout(limit).expect("the parser hangs")
+}
+
+#[test]
+fn unclosed_tags_parse_in_linear_time() {
+    let doc = parse_hostile("<div>".repeat(100_000) + "x");
+    let depths = doc
+        .descendants(NodeId::ROOT)
+        .filter(|&n| doc.node(n).is_element());
+    assert_eq!(depths.map(|n| doc.ancestors(n).count()).max(), Some(513));
+    // The button ends the scope of the `p`.
+    let doc = parse_hostile("<p><button>".to_owned() + &"<div>".repeat(100_000) + "</p>");
+    assert_eq!(doc.descendants(NodeId::ROOT).count(), 100_006);
+}
+
+/// Template contents and shadow roots count as one more level: Blink limits
+/// neither, but what walks them must not run out of stack.
+#[test]
+fn nested_templates_are_limited() {
+    for open in [
+        "<template>",
+        "<template><div>",
+        "<div><template shadowrootmode=open>",
+    ] {
+        let doc = parse_hostile(open.repeat(20_000) + "x");
+        let mut stack: Vec<_> = doc.children(NodeId::ROOT).map(|c| (c, 1)).collect();
+        let (mut deepest, mut texts) = (0, 0);
+        while let Some((id, depth)) = stack.pop() {
+            deepest = deepest.max(depth);
+            texts += usize::from(doc.node(id).is_text());
+            let inner = [doc.existing_template_content(id), doc.shadow_root(id)];
+            let inner = inner
+                .into_iter()
+                .flatten()
+                .flat_map(|root| doc.children(root));
+            stack.extend(doc.children(id).chain(inner).map(|c| (c, depth + 1)));
+        }
+        assert_eq!(texts, 1, "{open}");
+        assert!((250..=515).contains(&deepest), "{open}: {deepest}");
+    }
+}
+
+#[test]
+fn many_attributes_parse_in_linear_time() {
+    let names = |from: usize| {
+        (from..from + 400_000)
+            .map(|i| format!(" a{i}"))
+            .collect::<String>()
+    };
+    // The second tag's are merged into the element, half of them new.
+    let html = format!("<body{}><body{} a7=again a7>", names(0), names(200_000));
+    let doc = parse_hostile(html);
+    let body = doc.body().and_then(|b| doc.element(b)).expect("body");
+    assert_eq!(body.attrs.len(), 600_000);
+    assert_eq!(body.attr("a7"), Some(""));
 }

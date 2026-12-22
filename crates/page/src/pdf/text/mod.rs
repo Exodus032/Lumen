@@ -1,0 +1,196 @@
+//! The text of a PDF: Windows.Data.Pdf only renders, so this reads the file
+//! itself, as far as text and links need it. Input is untrusted: nesting,
+//! object counts, decoded sizes and the work per page are bounded, and
+//! whatever is malformed reads as missing.
+//!
+//! No text: encrypted files, scanned pages, and composite fonts without a
+//! ToUnicode map whose characters only Adobe's CID tables tell.
+
+mod assemble;
+mod cmap;
+mod content;
+mod file;
+mod filter;
+mod font;
+mod links;
+mod object;
+mod tables;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use assemble::Assembler;
+use content::{Fonts, Interpreter, Matrix};
+use file::{File, MAX_STREAM, Page};
+pub(super) use links::{Link, Target};
+
+/// Stands for the hyphen at the end of a line inside a word: not part of
+/// the text when searching and copying.
+pub(super) const SOFT_HYPHEN: char = '\u{FFFE}';
+
+/// A character and where it is, in 1/65535 of the page's width and height
+/// from its top left corner as shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Char {
+    pub ch: char,
+    pub x0: u16,
+    pub x1: u16,
+    pub y0: u16,
+    pub y1: u16,
+}
+
+/// A page's text in reading order (lines end in `\n`) and its links.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct PageText {
+    pub chars: Box<[Char]>,
+    pub links: Box<[Link]>,
+}
+
+/// An open document; lives on one thread.
+pub(super) struct Reader {
+    file: File,
+    pages: Vec<Page>,
+    /// Page index by object number.
+    numbers: HashMap<u32, u32>,
+    fonts: Fonts,
+}
+
+/// A page box, turned as shown.
+#[derive(Clone, Copy)]
+struct View {
+    /// User space to the shown page: origin bottom left, y up.
+    matrix: Matrix,
+    width: f64,
+    height: f64,
+}
+
+impl Reader {
+    /// `None`: no text to be had (encrypted, or no PDF structure).
+    pub fn open(bytes: Arc<Vec<u8>>) -> Option<Reader> {
+        let file = File::open(bytes)?;
+        let pages = file.pages();
+        let numbers = pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.number != 0)
+            .map(|(i, p)| (p.number, i as u32))
+            .collect();
+        Some(Reader {
+            file,
+            pages,
+            numbers,
+            fonts: Fonts::default(),
+        })
+    }
+
+    pub fn page(&mut self, index: usize) -> PageText {
+        let Some(page) = self.pages.get(index).cloned() else {
+            return PageText::default();
+        };
+        self.file.begin();
+        let view = self.view(&page);
+        let dict = self.file.page_dict(&page);
+        let contents = self.file.value(&dict, "Contents");
+        let mut data = Vec::new();
+        let single = std::slice::from_ref(&contents);
+        let parts = match &contents {
+            object::Obj::Array(a) => a.as_slice(),
+            _ => single,
+        };
+        for part in parts {
+            if data.len() >= MAX_STREAM {
+                break;
+            }
+            if let object::Obj::Stream(s) = self.file.resolve(part)
+                && let Some(mut d) = filter::decode(&self.file, &s, MAX_STREAM)
+            {
+                if data.is_empty() {
+                    data = d;
+                } else {
+                    // Parts are separate tokens.
+                    data.push(b'\n');
+                    data.append(&mut d);
+                }
+            }
+        }
+        let resources = self.file.page_value(&page, "Resources");
+        let resources = resources.dict().cloned().unwrap_or_default();
+        let mut assembler = Assembler::new(view.width, view.height);
+        Interpreter::new(&self.file, &mut self.fonts, &mut assembler).page(
+            &data,
+            &resources,
+            view.matrix,
+        );
+        PageText {
+            chars: assembler.finish().into(),
+            links: self.links(&dict, &view).into(),
+        }
+    }
+
+    /// `page`'s crop box within its media box, turned by `/Rotate`.
+    fn view(&self, page: &Page) -> View {
+        let rect = |key: &str| -> Option<[f64; 4]> {
+            let o = self.file.page_value(page, key);
+            let mut v = [0.0; 4];
+            if o.array().len() < 4 {
+                return None;
+            }
+            for (v, o) in v.iter_mut().zip(o.array()) {
+                *v = self.file.resolve(o).num()?;
+            }
+            Some([
+                v[0].min(v[2]),
+                v[1].min(v[3]),
+                v[0].max(v[2]),
+                v[1].max(v[3]),
+            ])
+        };
+        let whole = |r: &[f64; 4]| r[2] - r[0] > 0.0 && r[3] - r[1] > 0.0;
+        let media = rect("MediaBox")
+            .filter(whole)
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let [l, b, r, t] = rect("CropBox")
+            .map(|c| {
+                [
+                    c[0].max(media[0]),
+                    c[1].max(media[1]),
+                    c[2].min(media[2]),
+                    c[3].min(media[3]),
+                ]
+            })
+            .filter(whole)
+            .unwrap_or(media);
+        let (w, h) = (r - l, t - b);
+        let rotate = self.file.page_value(page, "Rotate").num().unwrap_or(0.0) as i64;
+        let (matrix, width, height) = match rotate.rem_euclid(360) {
+            90 => ([0.0, -1.0, 1.0, 0.0, -b, r], h, w),
+            180 => ([-1.0, 0.0, 0.0, -1.0, r, t], w, h),
+            270 => ([0.0, 1.0, -1.0, 0.0, t, -l], h, w),
+            _ => ([1.0, 0.0, 0.0, 1.0, -l, -b], w, h),
+        };
+        View {
+            matrix: Matrix(matrix),
+            width,
+            height,
+        }
+    }
+}
+
+/// A PDF text string: UTF-16BE or UTF-8 with a byte order mark, else
+/// PDFDocEncoding (Latin-1 for its printable range).
+fn text_string(raw: &[u8]) -> String {
+    if let Some(utf16) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = utf16
+            .chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(utf8) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(utf8).into_owned();
+    }
+    raw.iter().map(|&b| char::from(b)).collect()
+}
+
+#[cfg(test)]
+mod tests;

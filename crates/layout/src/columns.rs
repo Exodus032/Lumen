@@ -347,10 +347,16 @@ fn layout(
         .height
         .or_else(|| style_size.and_then(|s| s.height))
         .map(|h| (h - pb.height).max(0.0));
-    // Lay the groups out at the column width.
+    // Lay the groups out at the column width. (Results for the same width
+    // stay: a flex or grid container measures its items first, and clearing
+    // them for every pass would double the work with each container around.)
+    let width = Dimension::length(col_w);
     for g in &data.groups {
         let node = tree.node_mut(g.wrapper);
-        node.taffy.size.width = Dimension::length(col_w);
+        if node.taffy.size.width == width {
+            continue;
+        }
+        node.taffy.size.width = width;
         node.taffy.min_size.width = taffy::LengthPercentageAuto::auto();
         node.taffy.max_size.width = taffy::LengthPercentageAuto::auto();
         // A column box establishes an independent formatting context: the

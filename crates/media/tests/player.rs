@@ -1,14 +1,18 @@
 //! End-to-end player test: a muted progressive MP4 over a fake fetcher must
-//! reach `Ended` within two seconds and publish increasing surface serials.
+//! reach `Ended` at the speed of the clock and publish increasing surface
+//! serials.
 
 #![cfg(windows)]
+
+mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::Progress;
 use lumen_common::media::{MediaPlayer, PlayerEvent, ReadyState};
-use lumen_common::net::{CacheMode, Credentials, Destination, Fetcher, Method, Request, Response};
+use lumen_common::net::{CacheMode, Credentials, Destination, Fetcher, Request, Response};
 use lumen_media::player::Player;
 
 struct FixtureFetcher {
@@ -38,6 +42,7 @@ impl Fetcher for FixtureFetcher {
                     format!("bytes {start}-{end}/{total}"),
                 )],
                 body: self.data[start..=end].to_vec(),
+                tainting: lumen_common::net::Tainting::Basic,
             });
         }
         Ok(Response {
@@ -45,6 +50,7 @@ impl Fetcher for FixtureFetcher {
             status: 200,
             headers: Vec::new(),
             body: self.data.clone(),
+            tainting: lumen_common::net::Tainting::Basic,
         })
     }
 }
@@ -56,7 +62,6 @@ fn fixture(name: &str) -> Vec<u8> {
 fn play_to_end(name: &str) {
     play_with(
         name,
-        Duration::from_secs(2),
         1.0,
         (160, 90),
         "http://127.0.0.1:8137/tiny.mp4",
@@ -65,7 +70,6 @@ fn play_to_end(name: &str) {
 
 fn play_with(
     name: &str,
-    timeout: Duration,
     expected_duration: f64,
     expected_size: (u32, u32),
     url: &str,
@@ -80,15 +84,9 @@ fn play_with(
     });
     let url = lumen_common::Url::parse(url).expect("url");
     let request = Request {
-        url,
-        method: Method::Get,
-        headers: Vec::new(),
-        body: None,
-        destination: Destination::Other,
-        referrer: None,
         cache: CacheMode::NoStore,
         credentials: Credentials::Omit,
-        top_level: None,
+        ..Request::from_browser(url, Destination::Other)
     };
     let waker_hits = Arc::new(AtomicUsize::new(0));
     let w = waker_hits.clone();
@@ -103,11 +101,15 @@ fn play_with(
     player.set_volume(0.0, true);
     player.play();
 
-    let start = Instant::now();
+    let mut progress = Progress::new();
+    let mut first_frame = None;
     let mut events = Vec::new();
     let mut serials = Vec::new();
-    let mut ended_at = None;
-    while start.elapsed() < timeout {
+    loop {
+        progress.check(&player);
+        if first_frame.is_none() && player.state().frames_presented > 0 {
+            first_frame = Some(Instant::now());
+        }
         events.extend(player.take_events());
         let surface = player.surface();
         let serial = surface.serial();
@@ -120,13 +122,14 @@ fn play_with(
             .iter()
             .any(|event| matches!(event, PlayerEvent::Ended))
         {
-            ended_at = Some(start.elapsed());
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let elapsed = ended_at.expect("Ended within the timeout");
+    // The first frame may be noticed a little late.
+    let played = first_frame.expect("frames").elapsed().as_secs_f64();
+    assert!(played > expected_duration * 0.7, "too fast: {played}");
     let metadata = events
         .iter()
         .position(|event| matches!(event, PlayerEvent::ReadyState(ReadyState::HaveMetadata)))
@@ -137,9 +140,9 @@ fn play_with(
         .expect("ended");
     assert!(metadata < ended, "metadata before ended");
     assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, PlayerEvent::VideoSize(w, h) if (*w, *h) == expected_size)),
+        events.iter().any(
+            |event| matches!(event, PlayerEvent::VideoSize(w, h) if (*w, *h) == expected_size)
+        ),
         "video size event: {events:?}"
     );
     assert!(
@@ -160,7 +163,6 @@ fn play_with(
     assert!(state.current_time > expected_duration - 0.1, "{state:?}");
     assert!(waker_hits.load(Ordering::Relaxed) > 0, "frame waker fired");
     assert!(*fetcher.calls.lock().unwrap() > 0);
-    assert!(elapsed < timeout);
 }
 
 #[test]
@@ -177,7 +179,6 @@ fn moov_at_end_progressive_playback_reaches_ended() {
 fn muted_progressive_webm_playback_reaches_ended() {
     play_with(
         "tiny-vp9-opus.webm",
-        Duration::from_secs(3),
         1.0,
         (320, 180),
         "http://127.0.0.1:8137/tiny-vp9-opus.webm",
@@ -196,15 +197,9 @@ fn unmuted_progressive_webm_advances_the_audio_clock() {
     });
     let url = lumen_common::Url::parse("http://127.0.0.1:8137/tiny-vp9-opus.webm").expect("url");
     let request = Request {
-        url,
-        method: Method::Get,
-        headers: Vec::new(),
-        body: None,
-        destination: Destination::Other,
-        referrer: None,
         cache: CacheMode::NoStore,
         credentials: Credentials::Omit,
-        top_level: None,
+        ..Request::from_browser(url, Destination::Other)
     };
     let mut player = Player::open(request, fetcher, true, None);
     player.set_volume(0.4, false);
@@ -235,6 +230,38 @@ fn unmuted_progressive_webm_advances_the_audio_clock() {
     }
 }
 
+/// Thumbnails: seek a paused video that nobody shows, wait for `seeked`, read
+/// the frame.
+#[test]
+fn seeked_comes_with_the_frame_at_the_position() {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    let fetcher = Arc::new(FixtureFetcher {
+        data: fixture("tiny.mp4"),
+        calls: Mutex::new(0),
+    });
+    let url = lumen_common::Url::parse("http://127.0.0.1:8137/tiny.mp4").expect("url");
+    let mut request = Request::get(url, Destination::Other);
+    request.cache = CacheMode::NoStore;
+    let mut player = Player::open(request, fetcher, true, None);
+    let mut frames = Vec::new();
+    // Between two frames, back, and at the very end.
+    for target in [0.71, 0.25, 1.0] {
+        player.take_events();
+        player.seek(target);
+        let mut progress = Progress::new();
+        while !player.take_events().contains(&PlayerEvent::Seeked) {
+            progress.check(&player);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(player.current_time(), target);
+        let frame = player.surface().current_frame().expect("a frame");
+        frames.push(frame.pixels.clone());
+        // Longer than a surface counts as shown after a read.
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    assert!(frames[0] != frames[1] && frames[1] != frames[2] && frames[0] != frames[2]);
+}
+
 #[test]
 fn progressive_webm_seek_repositions_and_keeps_presenting() {
     let _ = lumen_media::MediaEngine::new().media_foundation_available();
@@ -245,47 +272,40 @@ fn progressive_webm_seek_repositions_and_keeps_presenting() {
     });
     let url = lumen_common::Url::parse("http://127.0.0.1:8137/tiny-vp9-opus.webm").expect("url");
     let request = Request {
-        url,
-        method: Method::Get,
-        headers: Vec::new(),
-        body: None,
-        destination: Destination::Other,
-        referrer: None,
         cache: CacheMode::NoStore,
         credentials: Credentials::Omit,
-        top_level: None,
+        ..Request::from_browser(url, Destination::Other)
     };
     let mut player = Player::open(request, fetcher, true, None);
     player.set_volume(0.0, true);
     player.play();
 
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) && player.current_time() < 0.2 {
+    let mut progress = Progress::new();
+    while player.current_time() <= 0.2 {
+        progress.check(&player);
         let _ = player.surface().current_frame();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(player.current_time() > 0.2, "{:?}", player.state());
     let before = player.state().frames_presented;
     if player.current_time() > 0.6 {
         return;
     }
     player.seek(0.6);
 
-    let start = Instant::now();
+    let mut progress = Progress::new();
     loop {
+        progress.check(&player);
         let _ = player.surface().current_frame();
         let state = player.state();
         if state.current_time >= 0.6 && state.frames_presented > before {
             break;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "seek did not resume presentation: {state:?}"
-        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(player.take_events().iter().any(|event| matches!(
-        event,
-        PlayerEvent::Seeked
-    )));
+    assert!(
+        player
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::Seeked))
+    );
 }

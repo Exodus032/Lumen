@@ -116,13 +116,14 @@ impl<'t> RunBuilder<'t> {
         );
         let own = match style.vertical_align {
             VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => 0.0,
-            VerticalAlign::Sub => -parent_font.font_size / 5.0,
-            VerticalAlign::Super => parent_font.font_size / 3.0,
+            // Blink's offsets; the box aligned is the one with its leading.
+            VerticalAlign::Sub => -(parent_font.font_size / 5.0 + 1.0),
+            VerticalAlign::Super => parent_font.font_size / 3.0 + 1.0,
             VerticalAlign::Px(v) => v,
-            VerticalAlign::TextTop => parent_font.ascent - font.ascent,
-            VerticalAlign::TextBottom => font.descent - parent_font.descent,
+            VerticalAlign::TextTop => parent_font.ascent - font.above(),
+            VerticalAlign::TextBottom => font.below() - parent_font.descent,
             VerticalAlign::Middle => {
-                parent_font.x_height / 2.0 - (font.ascent - font.descent) / 2.0
+                parent_font.x_height / 2.0 - (font.above() - font.below()) / 2.0
             }
         };
         let has_edges = style.padding.left != Default::default()
@@ -527,8 +528,7 @@ fn first_line_style(
         line_height,
         letter_spacing,
         word_spacing,
-        text_decoration_line,
-        text_decoration_color
+        decorations
     );
     s
 }

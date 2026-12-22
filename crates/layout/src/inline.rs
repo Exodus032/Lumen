@@ -11,7 +11,7 @@ use std::sync::Arc;
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
     BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
-    TextAlign, TextBoxTrim, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
+    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
     VerticalAlign, WhiteSpace,
 };
 use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
@@ -51,8 +51,10 @@ impl FontInfo {
         }
     }
 
+    /// The leading above the text: half of it in whole pixels, rounded down
+    /// (Blink's `FontHeight::AddLeading`); the rest goes below.
     fn half_leading(&self) -> f32 {
-        (self.line_height - (self.ascent + self.descent)) / 2.0
+        ((self.line_height - (self.ascent + self.descent)) / 2.0).floor()
     }
 
     /// Extent above the baseline of this font's inline box (incl. half-leading).
@@ -62,7 +64,7 @@ impl FontInfo {
 
     /// Extent below the baseline (incl. half-leading).
     pub fn below(&self) -> f32 {
-        self.descent + self.half_leading()
+        self.line_height - self.above()
     }
 }
 
@@ -242,8 +244,12 @@ pub(crate) struct InlineContent {
     /// The document is in quirks mode: the line height calculation quirk
     /// (Quirks Mode §3.3) applies, so `<td><img height=5></td>` is 5px tall.
     pub quirks: bool,
-    /// The container's `text-box-trim` and `text-box-edge`.
-    pub text_box: (TextBoxTrim, Option<(TextEdgeOver, TextEdgeUnder)>),
+    /// Whether the first line's over and the last line's under side are
+    /// trimmed (`text-box-trim` of the container or of an ancestor whose
+    /// first or last formatted line this is, see `Builder::trim_text_box`),
+    /// and the container's `text-box-edge`.
+    pub trim: (bool, bool),
+    pub text_box_edge: Option<(TextEdgeOver, TextEdgeUnder)>,
     pub result: Option<InlineResult>,
 }
 
@@ -278,7 +284,8 @@ impl InlineContent {
             ellipsis: None,
             line_clamp: 0,
             quirks: false,
-            text_box: (container.text_box_trim, container.text_box_edge),
+            trim: (false, false),
+            text_box_edge: container.text_box_edge,
             result: None,
         }
     }
@@ -1316,8 +1323,8 @@ fn line_extent(
                         continue;
                     }
                     VerticalAlign::Baseline | VerticalAlign::Top | VerticalAlign::Bottom => ps,
-                    VerticalAlign::Sub => ps - pf.font_size / 5.0,
-                    VerticalAlign::Super => ps + pf.font_size / 3.0,
+                    VerticalAlign::Sub => ps - (pf.font_size / 5.0 + 1.0),
+                    VerticalAlign::Super => ps + pf.font_size / 3.0 + 1.0,
                     VerticalAlign::Px(v) => ps + v,
                     VerticalAlign::Middle => ps + pf.x_height / 2.0 - (above - below) / 2.0,
                     VerticalAlign::TextTop => ps + pf.ascent - above,
@@ -1416,20 +1423,18 @@ fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
 }
 
 /// The `text-box-trim` amounts above the first and below the last line of
-/// the container's own lines: from the line box edge to the root inline
+/// these lines: from the line box edge to the root inline
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
 /// baseline; `text`/`auto`: its ascent/descent).
 fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
-    let (trim, edge) = ic.text_box;
-    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+    let (Some(first), Some(last), true) =
+        (lines.first(), lines.last(), ic.trim != (false, false))
+    else {
         return (0.0, 0.0);
     };
-    if trim == TextBoxTrim::None {
-        return (0.0, 0.0);
-    }
-    let (over, under) = edge.unwrap_or_default();
+    let (over, under) = ic.text_box_edge.unwrap_or_default();
     let strut = ic.strut;
-    let start = if trim.start() && ic.indent_applies {
+    let start = if ic.trim.0 {
         let o = match over {
             TextEdgeOver::Text => strut.ascent,
             TextEdgeOver::Cap => strut.cap_height,
@@ -1439,7 +1444,7 @@ fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
     } else {
         0.0
     };
-    let end = if trim.end() {
+    let end = if ic.trim.1 {
         let u = match under {
             TextEdgeUnder::Text => strut.descent,
             TextEdgeUnder::Alphabetic => 0.0,

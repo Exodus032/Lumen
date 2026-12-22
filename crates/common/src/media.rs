@@ -321,6 +321,28 @@ pub enum AudioNodeKind {
     Worklet,
 }
 
+/// `AudioNode.channelCountMode`: how an input's channel count follows from
+/// its connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelCountMode {
+    /// The largest count of any connection.
+    Max,
+    /// The same, at most `channelCount`.
+    ClampedMax,
+    /// Always `channelCount`.
+    Explicit,
+}
+
+/// `AudioNode.channelInterpretation`: how connections are mixed to an
+/// input's channel count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelInterpretation {
+    /// By speaker position (mono, stereo, quad, 5.1).
+    Speakers,
+    /// Channel by channel.
+    Discrete,
+}
+
 /// One automation point on an [`AudioParam`] timeline.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioParamEvent {
@@ -367,7 +389,9 @@ pub enum AudioCommand {
         /// `AnalyserNode` window shared with the tab thread.
         ring: Option<Arc<AnalyserRing>>,
     },
-    RemoveNode {
+    /// The page cannot reach the node any more: it is freed once nothing
+    /// can make it sound again, and its id is given out again.
+    ReleaseNode {
         node: u32,
     },
     /// `param < 255` connects to parameter `param` of `dst` (the output is
@@ -380,16 +404,38 @@ pub enum AudioCommand {
         input: u8,
         param: u8,
     },
+    /// Undo a [`AudioCommand::Connect`] with the same indices.
     Disconnect {
         src: u32,
         dst: u32,
+        output: u8,
+        input: u8,
         param: u8,
     },
-    /// Intrinsic value (the AudioParam `value` setter).
+    /// `channelCount`, `channelCountMode` and `channelInterpretation`.
+    SetChannels {
+        node: u32,
+        count: u32,
+        mode: ChannelCountMode,
+        interpretation: ChannelInterpretation,
+    },
+    /// The AudioParam `value` setter.
     SetParam {
         node: u32,
         param: u8,
         value: f64,
+    },
+    /// The value a node is constructed with (not an automation event).
+    InitParam {
+        node: u32,
+        param: u8,
+        value: f64,
+    },
+    /// `AudioParam.automationRate`.
+    SetParamRate {
+        node: u32,
+        param: u8,
+        k_rate: bool,
     },
     Schedule {
         node: u32,
@@ -406,11 +452,17 @@ pub enum AudioCommand {
         option: u8,
         value: f64,
     },
-    /// PeriodicWave coefficients (`type = custom`).
+    /// `OscillatorNode.setPeriodicWave`.
     SetWave {
         node: u32,
         real: Vec<f32>,
         imag: Vec<f32>,
+        normalize: bool,
+    },
+    /// `WaveShaperNode.curve` (empty: none).
+    SetCurve {
+        node: u32,
+        curve: Vec<f32>,
     },
     /// `createIIRFilter(feedforward, feedback)`.
     SetIIR {
@@ -422,7 +474,8 @@ pub enum AudioCommand {
         node: u32,
         when: f64,
         offset: f64,
-        duration: f64,
+        /// `None`: to the end of the buffer.
+        duration: Option<f64>,
     },
     Stop {
         node: u32,
@@ -488,7 +541,7 @@ pub struct AudioContextDesc {
     pub sample_rate: f64,
     /// Offline framecount.
     pub length: u32,
-    /// Offline channel count (online output is stereo).
+    /// Channel count of the destination node.
     pub channels: u16,
     /// Online only: start running (the caller has sticky activation).
     pub running: bool,
@@ -502,9 +555,24 @@ pub trait AudioContextHandle: Send + Sync {
     /// Output-clock time in seconds; frozen while suspended or closed.
     fn current_time(&self) -> f64;
     fn sample_rate(&self) -> f64;
-    /// Render an offline context to completion (idempotent; `None` for online
-    /// or before commands settle).
+    /// An unused node id: a freed node's or a new one.
+    fn node_id(&self) -> u32;
+    /// Free what the graph has let go of and have the audio thread look for
+    /// more. Call again until it returns false: nothing is on its way then.
+    fn reap(&self) -> bool;
+    /// The value of a parameter after the last rendered quantum; `None`
+    /// while a `value` set on the way to the graph has not arrived.
+    fn param_value(&self, node: u32, param: u8) -> Option<f32>;
+    /// Render an offline context to completion, once (`None` for online
+    /// contexts and later calls). Waits while suspended.
     fn render_offline(&self) -> Option<AudioBufferData>;
+    /// Stop an offline render ahead of `frame` (a quantum boundary); false
+    /// when it is past that frame.
+    fn suspend_at(&self, frame: u64) -> bool;
+    /// The frame at which an offline render stopped, once per stop.
+    fn take_suspended(&self) -> Option<u64>;
+    /// Go on with a suspended offline render.
+    fn resume_offline(&self);
     /// Latest analyser window, in the requested representation. Byte modes
     /// return values in `0..=255`. The analyser's current options are passed
     /// in (the engine does not duplicate the JS-side setters).
@@ -519,6 +587,8 @@ pub trait AudioContextHandle: Send + Sync {
     ) -> Option<Vec<f32>>;
     /// Nodes that ended since the last call (`onended` bookkeeping).
     fn take_ended(&self) -> Vec<u32>;
+    /// `DynamicsCompressorNode.reduction` in dB.
+    fn reduction(&self, node: u32) -> f32;
 }
 
 /// Process-wide Web Audio engine (one audio thread, one WASAPI stream).
@@ -527,10 +597,30 @@ pub trait AudioContextHandle: Send + Sync {
 pub trait AudioEngine: Send + Sync {
     /// Default output device rate (fallback 48 kHz).
     fn device_sample_rate(&self) -> f64;
+    /// Channels of the default output device (fallback 2).
+    fn device_channels(&self) -> u32;
     fn create_context(&self, desc: AudioContextDesc) -> Option<Arc<dyn AudioContextHandle>>;
     /// Decode a media file to PCM at `sample_rate` (WAV in Rust; MP3/AAC via
     /// Media Foundation). Blocking: callers run it on a helper thread.
     fn decode(&self, bytes: &[u8], sample_rate: f64) -> Result<AudioBufferData, String>;
+    /// `BiquadFilterNode.getFrequencyResponse`: magnitudes and phases at
+    /// `frequencies` (Hz). `params` holds frequency, detune, Q and gain,
+    /// `kind` is the node's type option.
+    fn biquad_response(
+        &self,
+        kind: u8,
+        params: [f32; 4],
+        sample_rate: f64,
+        frequencies: &[f32],
+    ) -> (Vec<f32>, Vec<f32>);
+    /// `IIRFilterNode.getFrequencyResponse`.
+    fn iir_response(
+        &self,
+        feedforward: &[f64],
+        feedback: &[f64],
+        sample_rate: f64,
+        frequencies: &[f32],
+    ) -> (Vec<f32>, Vec<f32>);
 }
 
 /// Latest time-domain window of an `AnalyserNode`, written by the render
@@ -542,7 +632,6 @@ pub struct AnalyserRing {
 struct AnalyserRingInner {
     data: Vec<f32>,
     pos: usize,
-    filled: bool,
 }
 
 impl Default for AnalyserRing {
@@ -566,19 +655,17 @@ impl AnalyserRing {
             inner: Mutex::new(AnalyserRingInner {
                 data: vec![0.0; Self::CAPACITY],
                 pos: 0,
-                filled: false,
             }),
         }
     }
 
-    pub fn push(&self, samples: &[f32]) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for &s in samples {
-            let pos = inner.pos;
-            inner.data[pos] = s;
-            inner.pos = (pos + 1) % Self::CAPACITY;
-        }
-        inner.filled = true;
+    /// Append one render quantum.
+    pub fn push(&self, samples: &[f32; RENDER_QUANTUM]) {
+        const { assert!(AnalyserRing::CAPACITY.is_multiple_of(RENDER_QUANTUM)) };
+        let mut inner = lock(&self.inner);
+        let pos = inner.pos;
+        inner.data[pos..pos + RENDER_QUANTUM].copy_from_slice(samples);
+        inner.pos = (pos + RENDER_QUANTUM) % Self::CAPACITY;
     }
 
     /// The most recent `n` samples in time order (zero-padded while the ring
@@ -672,21 +759,25 @@ impl AudioTap {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).rate
     }
 
+    /// Channels of the element's audio (2 until it is known).
+    pub fn channels(&self) -> usize {
+        match lock(&self.inner).channels {
+            0 => 2,
+            n => n as usize,
+        }
+    }
+
     /// Fill one quantum by resampling the tap to `out_rate`; `pos` is the
-    /// fractional source-frame position (both channels). Returns `false`
-    /// (and writes silence) when the tap has no data.
+    /// fractional source-frame position (all channels). A mono tap fills
+    /// every output channel. Returns `false` (and writes silence) when the
+    /// tap has no data.
     pub fn read_quantum(
         &self,
         pos: &mut f64,
         out_rate: f64,
-        left: &mut [f32],
-        right: &mut [f32],
+        out: &mut [[f32; RENDER_QUANTUM]],
     ) -> bool {
-        let n = left.len().min(right.len());
-        for i in 0..n {
-            left[i] = 0.0;
-            right[i] = 0.0;
-        }
+        out.fill([0.0; RENDER_QUANTUM]);
         if !self.playing() {
             return false;
         }
@@ -699,23 +790,20 @@ impl AudioTap {
         let step = inner.rate as f64 / out_rate.max(1.0);
         let mut read = *pos;
         let mut wrote = false;
-        for i in 0..n {
+        for i in 0..RENDER_QUANTUM {
             let i0 = read.floor();
             let frac = (read - i0) as f32;
             if i0 < 0.0 || i0 as usize + 1 >= frames {
                 break;
             }
             let a = i0 as usize * channels;
-            let b = a + channels;
             let s = &inner.samples;
-            let l = s[a] + (s[b] - s[a]) * frac;
-            let r = if channels > 1 {
-                s[a + 1] + (s[b + 1] - s[a + 1]) * frac
-            } else {
-                l
-            };
-            left[i] = l;
-            right[i] = r;
+            for (c, out) in out.iter_mut().enumerate() {
+                let a = a + if channels == 1 { 0 } else { c };
+                if c < channels || channels == 1 {
+                    out[i] = s[a] + (s[a + channels] - s[a]) * frac;
+                }
+            }
             read += step;
             wrote = true;
         }
@@ -771,6 +859,8 @@ struct ScriptInner {
     next_seq: u64,
     pending: std::collections::VecDeque<ScriptBlock>,
     outputs: std::collections::VecDeque<(u64, Vec<Vec<f32>>)>,
+    /// Consumed input blocks for the render graph to fill again.
+    free: Vec<Vec<Vec<f32>>>,
 }
 
 impl fmt::Debug for ScriptBridge {
@@ -852,6 +942,26 @@ impl ScriptBridge {
         }
     }
 
+    /// Graph side: an empty input block (`input_channels` vectors).
+    pub fn take_input(&self) -> Vec<Vec<f32>> {
+        let mut block = lock(&self.inner).free.pop().unwrap_or_default();
+        block.resize_with(self.input_channels, || {
+            Vec::with_capacity(self.buffer_size)
+        });
+        for channel in &mut block {
+            channel.clear();
+        }
+        block
+    }
+
+    /// Page side: give a delivered input block back.
+    pub fn recycle(&self, input: Vec<Vec<f32>>) {
+        let mut inner = lock(&self.inner);
+        if inner.free.len() < Self::MAX_QUEUED {
+            inner.free.push(input);
+        }
+    }
+
     /// Page side: blocks waiting for an `audioprocess` event.
     pub fn has_pending(&self) -> bool {
         !lock(&self.inner).pending.is_empty()
@@ -896,9 +1006,10 @@ pub struct WorkletParam {
 }
 
 /// One render quantum for a worklet processor. `data` holds, in order: the
-/// channel count of every input (as `f32`, `0` = unconnected), each
-/// connected input's channels (128 frames each), then every parameter's 128
-/// values.
+/// channel count of every input (as `f32`, `0` = unconnected), the channel
+/// count of outputs without an `outputChannelCount`, each connected input's
+/// channels (128 frames each), then for every parameter the number of its
+/// values (1 or 128) and the values.
 #[derive(Debug)]
 pub struct WorkletQuantum {
     pub seq: u64,
@@ -911,10 +1022,10 @@ pub struct WorkletQuantum {
 pub const RENDER_QUANTUM: usize = 128;
 
 /// Exchange between the render graph and the thread running an
-/// `AudioWorkletNode`'s processor. The audio thread never waits on an online
-/// bridge: it queues the quantum and plays the oldest finished one (a fixed
-/// latency of about one device period; nothing finished yet is silence).
-/// Offline bridges wait for each quantum's output (no added latency).
+/// `AudioWorkletNode`'s processor. The graph hands over each quantum and
+/// waits for its output, so a worklet adds no latency; online it waits only
+/// until the deadline its device queue allows. An output that comes later is
+/// dropped (silence, like any missed deadline) and the processor catches up.
 /// Sample vectors circulate through a small pool, so steady-state rendering
 /// does not allocate.
 pub struct WorkletBridge {
@@ -979,12 +1090,12 @@ impl WorkletBridge {
         }
     }
 
-    /// Channels of every output for a quantum whose inputs have
-    /// `input_channels` channels: `outputChannelCount` when given, else the
-    /// first input's count for a one-in/one-out node (at least 1), else 1.
-    pub fn output_channels(&self, input_channels: &[f32]) -> impl Iterator<Item = usize> + '_ {
+    /// Channels of every output when the first input is mixed to `input`
+    /// channels: `outputChannelCount` when given, else that count for a
+    /// one-in/one-out node, else 1.
+    pub fn output_channels(&self, input: usize) -> impl Iterator<Item = usize> + '_ {
         let dynamic = if self.inputs == 1 && self.outputs == 1 {
-            (input_channels.first().copied().unwrap_or(0.0) as usize).max(1)
+            input.max(1)
         } else {
             1
         };
@@ -1013,9 +1124,15 @@ impl WorkletBridge {
     }
 
     /// Graph side: run one quantum (`data` laid out as in
-    /// [`WorkletQuantum`]). Returns this quantum's output (online: the oldest
-    /// finished one), laid out output by output, channel by channel.
-    pub fn process(&self, frame: u64, data: Vec<f32>) -> Option<Vec<f32>> {
+    /// [`WorkletQuantum`]). Returns its output, laid out output by output,
+    /// channel by channel; `None` when the processor is gone or (online) did
+    /// not finish by `deadline`.
+    pub fn process(
+        &self,
+        frame: u64,
+        data: Vec<f32>,
+        deadline: std::time::Instant,
+    ) -> Option<Vec<f32>> {
         let mut inner = lock(&self.inner);
         if self.blocking {
             while self.state() == Self::PENDING && !self.is_closed() {
@@ -1033,26 +1150,39 @@ impl WorkletBridge {
         {
             inner.free.push(old.data);
         }
-        let first = inner.requests.is_empty();
+        // Requests still queued: the thread has not taken the last wake-up.
+        let asleep = inner.requests.is_empty();
         inner
             .requests
             .push_back(WorkletQuantum { seq, frame, data });
-        if first || self.blocking {
-            drop(inner);
+        drop(inner);
+        if asleep {
             (self.wake)();
-            inner = lock(&self.inner);
         }
-        if !self.blocking {
-            return inner.outputs.pop_front().map(|(_, out)| out);
-        }
+        inner = lock(&self.inner);
         loop {
-            if let Some(at) = inner.outputs.iter().position(|(s, _)| *s == seq) {
-                return inner.outputs.remove(at).map(|(_, out)| out);
+            // Outputs before this one missed their deadline.
+            while let Some((done, out)) = inner.outputs.pop_front() {
+                if done == seq {
+                    return Some(out);
+                }
+                inner.free.push(out);
             }
             if self.is_closed() || self.state() != Self::READY {
                 return None;
             }
-            inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
+            inner = if self.blocking {
+                self.done.wait(inner).unwrap_or_else(|e| e.into_inner())
+            } else {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                self.done
+                    .wait_timeout(inner, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            };
         }
     }
 
@@ -1077,8 +1207,18 @@ impl WorkletBridge {
         self.done.notify_all();
     }
 
-    /// Worklet side: the processor was constructed (`true`) or failed / its
-    /// `process` threw (`false`: silence from now on).
+    /// The processor is still being constructed.
+    pub fn is_pending(&self) -> bool {
+        self.state() == Self::PENDING
+    }
+
+    /// Graph side: the processor failed or ended and stays silent.
+    pub fn is_finished(&self) -> bool {
+        self.state() == Self::FAILED || self.is_closed()
+    }
+
+    /// Worklet side: the processor was constructed (`true`) or it failed,
+    /// threw or ended (`false`: silence from now on).
     pub fn set_ready(&self, ready: bool) {
         self.state.store(
             if ready { Self::READY } else { Self::FAILED },
@@ -1173,20 +1313,37 @@ mod tests {
     }
 
     #[test]
-    fn online_worklet_bridge_never_waits() {
+    fn online_worklet_bridge_waits_only_until_the_deadline() {
+        use std::time::{Duration, Instant};
         let bridge = WorkletBridge::new(1, 1, Vec::new(), Vec::new(), false, Arc::new(|| {}));
-        // Not constructed yet: silence, no request queued.
-        assert!(bridge.process(0, vec![0.0]).is_none());
-        bridge.set_ready(true);
-        assert!(bridge.process(0, vec![0.0]).is_none());
         let mut requests = Vec::new();
+        // Not constructed yet: silence at once, no request queued.
+        let later = Instant::now() + Duration::from_secs(30);
+        assert!(bridge.process(0, vec![0.0], later).is_none());
         bridge.take_requests(&mut requests);
-        assert_eq!(requests.len(), 1);
-        let q = requests.pop().unwrap();
+        assert!(requests.is_empty());
+        bridge.set_ready(true);
+        // The deadline passes; the output that comes later is dropped.
+        assert!(bridge.process(0, vec![0.0], Instant::now()).is_none());
+        bridge.take_requests(&mut requests);
+        let q = requests.pop().expect("request");
         bridge.reply(q.seq, vec![1.0; 128], q.data);
-        assert_eq!(bridge.process(128, vec![0.0]).map(|o| o.len()), Some(128));
-        assert_eq!(bridge.output_channels(&[2.0]).collect::<Vec<_>>(), [2]);
-        assert_eq!(bridge.output_channels(&[0.0]).collect::<Vec<_>>(), [1]);
+        std::thread::scope(|s| {
+            let bridge = &bridge;
+            s.spawn(move || {
+                let mut requests = Vec::new();
+                while requests.is_empty() {
+                    std::thread::yield_now();
+                    bridge.take_requests(&mut requests);
+                }
+                let q = requests.pop().expect("request");
+                assert_eq!(q.frame, 128);
+                bridge.reply(q.seq, vec![2.0; 128], q.data);
+            });
+            assert_eq!(bridge.process(128, vec![0.0], later), Some(vec![2.0; 128]));
+        });
+        assert_eq!(bridge.output_channels(2).collect::<Vec<_>>(), [2]);
+        assert_eq!(bridge.output_channels(0).collect::<Vec<_>>(), [1]);
     }
 
     #[test]

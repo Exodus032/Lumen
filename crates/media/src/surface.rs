@@ -29,6 +29,9 @@ pub struct SharedSurface {
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
+    /// Part of the media came from another origin without CORS: script may
+    /// not read frames or samples.
+    opaque: AtomicBool,
 }
 
 impl Default for SharedSurface {
@@ -46,7 +49,18 @@ impl SharedSurface {
             controls: Mutex::new(ControlsState::default()),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
+            opaque: AtomicBool::new(false),
         }
+    }
+
+    /// Mark the media as unreadable for script, before any of its bytes are
+    /// decoded.
+    pub fn set_opaque(&self) {
+        self.opaque.store(true, Ordering::Release);
+    }
+
+    pub fn is_opaque(&self) -> bool {
+        self.opaque.load(Ordering::Acquire)
     }
 
     /// Publish a new frame. `convert` writes RGBA8 into the reused buffer.
@@ -80,6 +94,7 @@ impl SharedSurface {
         };
         {
             let decoded = Arc::get_mut(&mut image).expect("fresh image");
+            decoded.origin_clean = !self.is_opaque();
             convert(&mut decoded.pixels);
             debug_assert_eq!(decoded.pixels.len(), width as usize * height as usize * 4);
         }

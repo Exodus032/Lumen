@@ -6,20 +6,25 @@
 //! # Invariants
 //!
 //! * [`AlienBuffer`] points at a wasmi `Memory`'s bytes. The `Memory` entity
-//!   is owned by [`WasmRt`](crate::wasm::WasmRt) and stays alive because the
-//!   buffer keeps a reference to that state; between `Memory::grow` calls the
-//!   pointer is stable (wasmi's linear memory only reallocates on grow).
+//!   is owned by the store in [`WasmRt`](crate::wasm::WasmRt), which the
+//!   buffer keeps a reference to. The store ends before that when the realm
+//!   does (`release` in `wasm.rs`): it detaches every `AlienBuffer` first, as
+//!   other realms of the runtime may hold them. Between `Memory::grow` calls
+//!   the pointer is stable (wasmi's linear memory only reallocates on grow).
 //!   `wasm::sync_memories` checks every memory's base pointer and size at
 //!   each point where JavaScript can run (before host callbacks, after
-//!   exports and start functions, and in the memory natives); when they
+//!   exports and start functions, failed ones too, and in the memory
+//!   natives); when they
 //!   moved, it detaches every `AlienBuffer` aliasing that memory before JS
 //!   can touch it. The next `buffer` read creates a new one, and views over
-//!   the old buffer throw as the spec requires.
+//!   the old buffer throw as the spec requires. Script cannot move the bytes
+//!   to another object (`JS_PinArrayBuffer`).
 //! * [`caller_mut`] receives the `Caller` of a host function whose JS
 //!   callback is currently running. The host trampoline installs the pointer
 //!   immediately around the JS call and clears it afterwards, saving and
 //!   restoring any outer pointer for re-entrant wasm→JS→wasm calls. The
-//!   `Caller` outlives every use.
+//!   `Caller` outlives every use, and `wasm::with_store` takes the pointer
+//!   away while it uses it, so there is one reference at a time.
 //! * [`js_ctx`] rebuilds a `Ctx` from the context pointer the natives were
 //!   installed in; the runtime lock is held for the whole host callback.
 //!
@@ -72,14 +77,31 @@ pub(crate) fn alias_buffer<'js>(
     len: usize,
     state: Rc<RefCell<WasmRt>>,
 ) -> Result<ArrayBuffer<'js>> {
-    ArrayBuffer::from_source(
+    let buffer = ArrayBuffer::from_source(
         ctx.clone(),
         AlienBuffer {
             ptr,
             len,
             _keep: state,
         },
-    )
+    )?;
+    // SAFETY: a live value; the call only sets a flag.
+    unsafe { JS_PinArrayBuffer(buffer.as_value().as_raw()) };
+    Ok(buffer)
+}
+
+unsafe extern "C" {
+    // The vendored QuickJS (`quickjs.c`, lumen patch).
+    fn JS_PinArrayBuffer(buffer: rquickjs::qjs::JSValueConst);
+    fn JS_IsPinnedArrayBuffer(buffer: rquickjs::qjs::JSValueConst) -> bool;
+}
+
+/// Whether `value` is a buffer of [`alias_buffer`], which script cannot
+/// transfer: the new object would alias the bytes unknown to
+/// `wasm::sync_memories`.
+pub(crate) fn is_pinned(value: &rquickjs::Value<'_>) -> bool {
+    // SAFETY: a live value; the call only reads a flag.
+    unsafe { JS_IsPinnedArrayBuffer(value.as_raw()) }
 }
 
 /// A `JSContext*` of one realm, safe to carry in the wasmi `Store`.

@@ -9,11 +9,12 @@ use lumen_common::fakes::DocBuilder;
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
-    BorderStyle, CalcLength, Color, ColorScheme, ComputedStyle, CornerRadius, Cursor, Display,
+    AppliedDecoration, BorderStyle, CalcLength, Color, ColorScheme, ComputedStyle, CornerRadius,
+    Cursor, DecorationThickness, Display,
     Float, FontFamily, FontStyle, FontWeight, GridLine, LengthPercentage, LengthPercentageAuto,
     LineHeight, ListStyleType, MediaContext, Overflow, PointerEvents, Position, StyleEngine,
-    StyleInput, StyleMap, Stylesheet, TextAlign, TextDecorationLine, TrackSize, Transform,
-    TransformOrigin, VerticalAlign, WhiteSpace,
+    StyleInput, StyleMap, Stylesheet, TextAlign, TextDecorationLine, TextDecorationStyle, TrackSize,
+    Transform, TransformOrigin, UnderlinePosition, VerticalAlign, WhiteSpace,
 };
 use lumen_css::CssEngine;
 
@@ -842,7 +843,7 @@ fn root_rem_all_and_vendor_prefixes() {
     let s = style(
         doc,
         &[
-            "html { font-size: 10px; padding-left: 2rem } #x { color: red; all: unset } #y { -webkit-flex-grow: 2; -moz-border-radius: 3px; -webkit-bogus: 1 }",
+            "html { font-size: 10px; padding-left: 2rem } #x { color: red; all: unset } #y { -webkit-flex-grow: 2; -webkit-border-radius: 3px; -moz-border-radius: 4px; -webkit-bogus: 1 }",
         ],
     );
     assert_eq!(
@@ -1035,11 +1036,11 @@ fn ua_defaults() {
     assert_eq!(a.color, Color::rgb(0, 0, 0xEE));
     assert!(a.text_decoration_line.underline);
     assert_eq!(a.cursor, Cursor::Pointer);
-    assert!(
-        s.get("in-a").text_decoration_line.underline,
-        "decoration propagates"
-    );
-    assert_eq!(s.get("in-a").text_decoration_color, Color::rgb(0, 0, 0xEE));
+    let inner = s.get("in-a");
+    assert!(inner.text_decoration_line.is_none(), "not inherited");
+    let drawn = inner.decorations.as_deref().expect("propagated");
+    assert!(drawn.len() == 1 && drawn[0].line.underline);
+    assert_eq!(drawn[0].color, Color::rgb(0, 0, 0xEE));
     assert_eq!(s.get("head").display, Display::None);
     assert!(
         s.map.get(s.node("title")).is_none(),
@@ -1061,7 +1062,7 @@ fn ua_defaults() {
     assert_eq!(&*s.get("pre").font_family, &[FontFamily::Monospace]);
     assert_eq!(s.get("table").display, Display::Table);
     assert_eq!(s.get("th").display, Display::TableCell);
-    assert_eq!(s.get("th").text_align, TextAlign::WebkitCenter);
+    assert_eq!(s.get("th").text_align, TextAlign::Center);
     assert_eq!(s.get("th").font_weight, FontWeight::BOLD);
     assert_eq!(s.get("p").display, Display::None, "[hidden]");
     assert_eq!(s.get("em").font_style, FontStyle::Italic);
@@ -1536,25 +1537,42 @@ fn text_decoration_propagation() {
     let s = style(
         doc,
         &[
-            "p { text-decoration: underline; color: red } #inline { text-decoration: none; color: blue } \
-           #ib { display: inline-block } #fl { float: left; text-decoration: line-through }",
+            "p { font-size: 20px; text-decoration: underline wavy 10%; text-underline-offset: 2px; color: red } \
+           #inline { text-decoration: none; color: blue; font-size: 10px } \
+           #ib { display: inline-block } #fl { float: left; text-decoration: line-through double }",
         ],
     );
-    let inline = s.get("inline");
-    assert!(
-        inline.text_decoration_line.underline,
-        "`none` cannot remove ancestor decoration"
-    );
+    let p = s.get("p");
+    assert_eq!(p.text_decoration_style, TextDecorationStyle::Wavy);
     assert_eq!(
-        inline.text_decoration_color, RED,
-        "decoration keeps the decorating box's color"
+        p.text_decoration_thickness,
+        DecorationThickness::Length(LengthPercentage::Percent(0.1))
+    );
+    let inline = s.get("inline");
+    assert!(inline.text_decoration_line.is_none());
+    let [outer] = inline.decorations.as_deref().expect("propagated") else {
+        panic!("`none` cannot remove the ancestor's decoration");
+    };
+    assert_eq!(
+        *outer,
+        AppliedDecoration {
+            line: p.text_decoration_line,
+            style: TextDecorationStyle::Wavy,
+            color: RED,
+            thickness: p.text_decoration_thickness,
+            underline_offset: Some(LengthPercentage::Px(2.0)),
+            underline_position: UnderlinePosition::Auto,
+            skip_ink: true,
+            font_size: 20.0,
+        },
+        "every value is the decorating box's"
     );
     assert!(
-        s.get("ib").text_decoration_line.is_none(),
+        s.get("ib").decorations.is_none(),
         "no propagation into inline-blocks"
     );
-    let fl = s.get("fl");
-    assert!(!fl.text_decoration_line.underline && fl.text_decoration_line.line_through);
+    let own = s.get("fl").decorations.as_deref().expect("its own");
+    assert!(own.len() == 1 && own[0].line.line_through && !own[0].line.underline);
 }
 
 #[test]
@@ -1880,7 +1898,7 @@ fn mask_image_and_layer_geometry() {
     );
     for (value, expected) in [
         ("none", MaskImage::None),
-        ("conic-gradient(black, transparent)", MaskImage::Unsupported),
+        ("element(#x)", MaskImage::Unsupported),
         ("url(#clip)", MaskImage::Unsupported),
     ] {
         let s = one("span", &[], &format!("span {{ mask-image: {value} }}"));

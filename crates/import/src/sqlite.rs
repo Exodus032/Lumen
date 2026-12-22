@@ -9,7 +9,7 @@
 //! sidecar is honoured (frame map built once, newest committed frame per page
 //! wins) so a freshly written visit or cookie is visible without checkpointing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -18,8 +18,9 @@ use lumen_common::{Error, Result};
 
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const WAL_MAGIC: &[u8; 4] = b"\x37\x7f\x06\x82";
-/// Upper bound on pages visited in one scan (cycle guard for corrupt files).
-const MAX_PAGES: u64 = 1 << 22;
+/// Columns of a record (SQLite's own limit): a `NULL` takes one byte in the
+/// file.
+const MAX_COLUMNS: usize = 32_767;
 
 /// A column value.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,7 +72,6 @@ pub struct Db {
     usable: usize,
     encoding: Encoding,
     wal: Option<Wal>,
-    pages_read: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,10 +116,22 @@ struct Wal {
     frames: HashMap<u32, u64>,
 }
 
+/// Windows: another process opened the file without sharing it.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+/// The end of the error for a file another program holds.
+pub const IN_USE: &str = "in use by another program; close it and try again";
+
 impl Db {
     /// Open `path` read-only, honouring a `-wal` sidecar next to it.
     pub fn open(path: &Path) -> Result<Db> {
-        let mut file = File::open(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
+        let mut file = File::open(path).map_err(|e| {
+            // A running Chromium holds its cookie file exclusively.
+            if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                Error::Io(format!("{}: {IN_USE}", path.display()))
+            } else {
+                Error::Io(format!("{}: {e}", path.display()))
+            }
+        })?;
         let mut header = [0u8; 100];
         file.read_exact(&mut header)
             .map_err(|_| Error::Decode("truncated SQLite header".into()))?;
@@ -150,7 +162,6 @@ impl Db {
             usable,
             encoding,
             wal,
-            pages_read: 0,
         })
     }
 
@@ -163,32 +174,24 @@ impl Db {
 
     /// Every table in the schema.
     fn tables(&mut self) -> Result<Vec<Table>> {
-        let page = self.read_page_shared(1)?;
         let mut out = Vec::new();
-        for record in self.cell_records(&page, 100)? {
-            let (Some(kind), Some(name), Some(root), Some(sql)) =
-                (record.first(), record.get(1), record.get(3), record.get(4))
-            else {
-                continue;
-            };
-            if kind.as_str() != Some("table") {
-                continue;
+        self.walk(1, |record| {
+            if let [kind, name, _, root, sql, ..] = record
+                && kind.as_str() == Some("table")
+                && let Some(name) = name.as_str().filter(|n| !n.starts_with("sqlite_"))
+                && let Some(root) = root.as_i64().and_then(|r| u32::try_from(r).ok())
+            {
+                out.push(Table {
+                    name: name.to_owned(),
+                    root,
+                    columns: sql
+                        .as_str()
+                        .map(|s| create_table_columns(s, name))
+                        .unwrap_or_default(),
+                });
             }
-            let Some(name) = name.as_str().filter(|n| !n.starts_with("sqlite_")) else {
-                continue;
-            };
-            let Some(root) = root.as_i64().filter(|r| *r > 0) else {
-                continue;
-            };
-            out.push(Table {
-                name: name.to_owned(),
-                root: root as u32,
-                columns: sql
-                    .as_str()
-                    .map(|s| create_table_columns(s, name))
-                    .unwrap_or_default(),
-            });
-        }
+            true
+        })?;
         Ok(out)
     }
 
@@ -210,47 +213,54 @@ impl Db {
             .iter()
             .map(|w| t.columns.iter().position(|c| c.eq_ignore_ascii_case(w)))
             .collect();
-        self.pages_read = 0;
-        let mut stack = vec![t.root];
+        let mut row = Vec::with_capacity(picks.len());
+        self.walk(t.root, |record| {
+            row.clear();
+            row.extend(picks.iter().map(|pick| {
+                pick.and_then(|i| record.get(i).cloned())
+                    .unwrap_or(Value::Null)
+            }));
+            f(&row)
+        })
+    }
+
+    /// Call `f` for every record of the table b-tree at `root`, in key order,
+    /// until it returns `false`.
+    fn walk(&mut self, root: u32, mut f: impl FnMut(&[Value]) -> bool) -> Result<()> {
+        // A page belongs to one place of one table, so a file that uses one
+        // twice is corrupt: following it could go round in circles or read
+        // the same bytes for every record.
+        let mut seen = HashSet::from([root]);
+        let mut stack = vec![root];
         while let Some(page_no) = stack.pop() {
-            if self.pages_read > MAX_PAGES {
-                return Err(Error::Decode("page cycle".into()));
-            }
             let base = base_of(page_no);
             let page = self.read_page(page_no)?;
             let (kind, ptrs) = self.page_header(&page, base)?;
-            if kind == PageKind::InteriorTable {
-                // Cells hold left children; the page's rightmost pointer
-                // follows the 12-byte header. Push back-to-front so the
-                // LIFO stack yields ascending key order.
-                let at = base + 8;
-                if let Some(b) = page.get(at..at + 4) {
-                    stack.push(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                }
-                let mut children = Vec::with_capacity(ptrs.len());
-                for cell in ptrs {
-                    if cell + 4 > page.len() {
-                        return Err(Error::Decode("short interior cell".into()));
-                    }
-                    children.push(u32::from_be_bytes([
-                        page[cell],
-                        page[cell + 1],
-                        page[cell + 2],
-                        page[cell + 3],
-                    ]));
-                }
-                children.reverse();
-                stack.extend(children);
-            } else {
-                for record in self.cell_records(&page, base_of(page_no))? {
-                    let mut row = Vec::with_capacity(picks.len());
-                    for pick in &picks {
-                        row.push(pick.and_then(|i| record.get(i).cloned()).unwrap_or(Value::Null));
-                    }
-                    if !f(&row) {
-                        return Ok(());
+            match kind {
+                PageKind::InteriorTable => {
+                    // Cells hold left children; the page's rightmost pointer
+                    // follows the 12-byte header. Push back-to-front so the
+                    // LIFO stack yields ascending key order.
+                    let children = ptrs.into_iter().chain([base + 8]);
+                    for at in children.rev() {
+                        let child = page
+                            .get(at..at + 4)
+                            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                            .ok_or_else(|| Error::Decode("short interior cell".into()))?;
+                        once(&mut seen, child)?;
+                        stack.push(child);
                     }
                 }
+                PageKind::LeafTable => {
+                    let mut free = page.len();
+                    for cell in ptrs {
+                        let payload = self.payload(&page, cell, &mut free, &mut seen)?;
+                        if !f(&decode_record(&payload, self.encoding)?) {
+                            return Ok(());
+                        }
+                    }
+                }
+                PageKind::InteriorIndex | PageKind::LeafIndex => {}
             }
         }
         Ok(())
@@ -266,7 +276,9 @@ impl Db {
             Ok(()) => Ok(buf),
             // A file shorter than its schema claims: pad the tail with zeros.
             Err(_) => {
-                let read = file.stream_position().map_or(0, |p| p.saturating_sub(offset));
+                let read = file
+                    .stream_position()
+                    .map_or(0, |p| p.saturating_sub(offset));
                 buf.truncate(read as usize);
                 buf.resize(self.page_size, 0);
                 Ok(buf)
@@ -278,7 +290,6 @@ impl Db {
         if page_no == 0 {
             return Err(Error::Decode("page 0".into()));
         }
-        self.pages_read += 1;
         if let Some(wal) = &mut self.wal
             && let Some(page) = wal.page(page_no)?
         {
@@ -307,49 +318,58 @@ impl Db {
         ))
     }
 
-    /// Records of the leaf cells in `page`, following overflow chains.
-    fn cell_records(&mut self, page: &[u8], base: usize) -> Result<Vec<Vec<Value>>> {
-        let (kind, ptrs) = self.page_header(page, base)?;
-        if kind != PageKind::LeafTable {
-            return Ok(Vec::new());
+    /// The payload of the leaf cell at `cell` of `page`, with its overflow
+    /// chain. `free`: bytes of the page no cell has used yet; `seen`: see
+    /// [`Self::walk`].
+    fn payload(
+        &mut self,
+        page: &[u8],
+        cell: usize,
+        free: &mut usize,
+        seen: &mut HashSet<u32>,
+    ) -> Result<Vec<u8>> {
+        if cell >= page.len() {
+            return Err(Error::Decode("cell outside page".into()));
         }
-        let mut out = Vec::with_capacity(ptrs.len());
-        for cell in ptrs {
-            if cell >= page.len() {
-                return Err(Error::Decode("cell outside page".into()));
-            }
-            let (payload_len, n) = varint(&page[cell..])?;
-            let payload_len = payload_len as usize;
-            // Table leaf cells carry the rowid varint before the record.
-            let (_, rowid_len) = varint(&page[cell + n..])?;
-            let start = cell + n + rowid_len;
-            let local = local_payload(payload_len as u64, self.usable);
-            let take = local.min(page.len().saturating_sub(start));
-            let mut payload = page[start..start + take].to_vec();
-            let mut next = if local < payload_len && take == local {
-                let at = start + local;
-                page.get(at..at + 4)
-                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-            } else {
-                None
+        let (payload_len, n) = varint(&page[cell..])?;
+        // Table leaf cells carry the rowid varint before the record.
+        let (_, rowid_len) = varint(&page[cell + n..])?;
+        let start = cell + n + rowid_len;
+        let local = local_payload(payload_len, self.usable);
+        let payload_len = payload_len as usize;
+        let take = local.min(page.len() - start);
+        *free = free
+            .checked_sub(n + rowid_len + take)
+            .ok_or_else(|| Error::Decode("overlapping cells".into()))?;
+        let mut payload = page[start..start + take].to_vec();
+        let mut next = if local < payload_len && take == local {
+            let at = start + local;
+            page.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        } else {
+            None
+        };
+        while payload.len() < payload_len {
+            let Some(page_no) = next.filter(|p| *p != 0) else {
+                break;
             };
-            while payload.len() < payload_len {
-                let Some(page_no) = next.filter(|p| *p != 0) else {
-                    break;
-                };
-                let page = self.read_page(page_no)?;
-                // Overflow pages are a bare chain: leader + bytes.
-                let room = self.usable - 4;
-                let want = (payload_len - payload.len()).min(room);
-                let avail = want.min(page.len().saturating_sub(4));
-                payload.extend_from_slice(&page[4..4 + avail]);
-                next = page
-                    .get(0..4)
-                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-            }
-            out.push(decode_record(&payload, self.encoding)?);
+            once(seen, page_no)?;
+            let page = self.read_page(page_no)?;
+            // Overflow pages are a bare chain: leader + bytes.
+            let want = (payload_len - payload.len()).min(self.usable - 4);
+            payload.extend_from_slice(&page[4..4 + want]);
+            next = Some(u32::from_be_bytes([page[0], page[1], page[2], page[3]]));
         }
-        Ok(out)
+        Ok(payload)
+    }
+}
+
+/// Note that page `page_no` is used, which it must not be yet.
+fn once(seen: &mut HashSet<u32>, page_no: u32) -> Result<()> {
+    if seen.insert(page_no) {
+        Ok(())
+    } else {
+        Err(Error::Decode(format!("page {page_no} used twice")))
     }
 }
 
@@ -364,19 +384,28 @@ impl Wal {
         {
             return None;
         }
-        let salt = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+        let len = file.metadata().ok()?.len();
         let mut frames = HashMap::new();
+        // Frames of a transaction whose commit frame has not been seen yet.
+        let mut pending = Vec::new();
         let mut offset = 32u64;
-        // Frame: 24-byte header (page no, db size, salt1, salt2, checksum) + page.
+        // Frame: 24-byte header (page no, db size, salts, checksum) + page.
+        let frame_len = 24 + page_size as u64;
         let mut frame = [0u8; 24];
-        while file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(&mut frame).is_ok() {
+        while offset + frame_len <= len
+            && file.seek(SeekFrom::Start(offset)).is_ok()
+            && file.read_exact(&mut frame).is_ok()
+        {
             let page_no = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
-            let s1 = u32::from_be_bytes([frame[8], frame[9], frame[10], frame[11]]);
-            if page_no == 0 || s1 != salt {
-                break; // stale cells left over past a checkpoint
+            if page_no == 0 || frame[8..16] != header[16..24] {
+                break; // stale frames left over past a checkpoint
             }
-            frames.insert(page_no, offset + 24);
-            offset += 24 + page_size as u64;
+            pending.push((page_no, offset + 24));
+            // Only a transaction's last frame carries the database size.
+            if frame[4..8] != [0; 4] {
+                frames.extend(pending.drain(..));
+            }
+            offset += frame_len;
         }
         (!frames.is_empty()).then_some(Wal {
             file,
@@ -414,7 +443,11 @@ fn local_payload(payload: u64, usable: usize) -> usize {
     }
     let min_local = ((usable as u64 - 12) * 32 / 255) - 23;
     let k = min_local + (payload - min_local) % (u - 4);
-    if k <= max_local { k as usize } else { min_local as usize }
+    if k <= max_local {
+        k as usize
+    } else {
+        min_local as usize
+    }
 }
 
 /// `CREATE TABLE` statement → column names in declaration order.
@@ -474,6 +507,9 @@ fn decode_record(body: &[u8], encoding: Encoding) -> Result<Vec<Value>> {
     let mut kinds = Vec::new();
     let mut at = n;
     while at < header_len {
+        if kinds.len() == MAX_COLUMNS {
+            return Err(Error::Decode("too many columns".into()));
+        }
         let (kind, k) = varint(&body[at..header_len])?;
         kinds.push(kind);
         at += k;

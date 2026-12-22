@@ -78,6 +78,7 @@ impl Page {
             url: Url::parse(&format!("data:text/html,{encoded}")).unwrap(),
             kind: LoadKind::Normal,
             post: None,
+            initiator: lumen_common::net::Initiator::Browser,
         })
         .unwrap();
         let page = Page { tx, rx };

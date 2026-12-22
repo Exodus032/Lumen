@@ -220,6 +220,7 @@ impl Engine {
     /// `focus()`/`blur()`, node removal) and sync page-private state.
     pub(crate) fn reconcile_focus_events(&mut self) {
         self.check_composition_focus();
+        self.date_focus_reconciled();
         let Some(state) = self.state() else { return };
         let owed = state.borrow_mut().reconcile_focus();
         if let Some(el) = owed {
@@ -356,6 +357,9 @@ impl Engine {
             Key::Named(NamedKey::Insert) if ctrl => self.copy(el, false),
             Key::Named(NamedKey::Insert) if shift => self.request_paste(el),
             Key::Named(NamedKey::Enter) => {
+                if !textarea {
+                    self.autofill_provisional(el);
+                }
                 if self.dispatch(EventTarget::Node(el), key_event("keypress", key)) {
                     return Some(true);
                 }
@@ -825,7 +829,7 @@ impl Engine {
         if kind.is_text() {
             self.text_press(control, kind, pos, modifiers.shift);
             if self.pointer.count <= 1 {
-                self.autofill_query(lumen_common::autofill::Trigger::Click);
+                self.autofill_press(control, pos);
             }
         } else if kind.is_date_time() {
             self.date_mouse_down(control, pos);
@@ -1545,8 +1549,11 @@ impl Engine {
     ) {
         let Some(state) = self.state() else { return };
         let novalidate = {
-            let st = state.borrow();
+            let mut st = state.borrow_mut();
             if st.forms.submitting == Some(form) || !st.doc.is_connected(form) {
+                return;
+            }
+            if st.submission_blocked(form, submitter) {
                 return;
             }
             st.doc

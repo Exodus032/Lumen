@@ -23,8 +23,8 @@
 //! effect, so nested rounded, rectangular and image clips intersect.
 
 use lumen_common::display::{
-    CornerRadii, DisplayItem, DisplayList, FrameBufferMut, GlyphRun, Icon, ImageTiling,
-    RasterParams,
+    CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
+    Icon, ImageTiling, RasterParams,
 };
 use lumen_common::geom::{Affine, EdgeSizes, Edges, Point, Rect};
 use std::sync::Arc;
@@ -35,14 +35,15 @@ use lumen_common::image::{ImageRef, VectorImage};
 use lumen_common::layout::PositionedGlyph;
 use lumen_common::media::{ControlsState, VideoSurfaceRef};
 use lumen_common::style::{
-    BlendMode, BorderStyle, Color, ColorStop, FilterOp, Gradient, GradientKind, GradientLayer,
-    LengthPercentage, LinearDirection, ObjectFit, RadialShape, RadialSize,
+    BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer,
+    LayerSize, LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape,
+    RadialSize, TextDecorationStyle, UnderlinePosition,
 };
 use lumen_common::text::{GlyphFormat, GlyphImage, GlyphKey, TextSystem};
 use tiny_skia::{
     FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Mask, Paint,
     Path, PathBuilder, Pattern, PixmapMut, PixmapRef, RadialGradient, SpreadMode, Stroke,
-    Transform,
+    SweepGradient, Transform,
 };
 
 /// A clip mask (1 byte per pixel of a band of full-width rows) larger than
@@ -813,6 +814,7 @@ impl Ctx<'_> {
                     font_size,
                     glyphs,
                 } => self.glyphs(clip, *color, *font_size, glyphs),
+                DisplayItem::Decoration(run) => self.decoration(clip, run),
                 DisplayItem::Image {
                     rect,
                     image,
@@ -2281,6 +2283,204 @@ impl Ctx<'_> {
         }
     }
 
+    /// One `text-decoration` line, with Blink's geometry (`TextDecorationInfo`,
+    /// `DecorationLinePainter`): offsets and solid lines on whole device
+    /// pixels, dashes fitted to the length, waves of a fixed period, gaps
+    /// around the glyph ink the line crosses.
+    fn decoration(&mut self, clip: Clip, run: &DecorationRun) {
+        let s = self.scale;
+        let bounds = self.map(&run.bounds());
+        if run.color.is_transparent()
+            || !(bounds.width() > 0.0 && bounds.height() > 0.0)
+            || bounds.bounds().intersect(clip.rect).is_empty()
+        {
+            return;
+        }
+        let x0 = (run.x * s + self.ox).round();
+        let x1 = ((run.x + run.width) * s + self.ox).round();
+        let baseline = (run.baseline * s + self.oy).round();
+        let (ascent, descent) = (run.metrics.ascent * s, run.metrics.descent * s);
+        let deco = &run.deco;
+        let width = run.thickness(s);
+        let solid = width.floor().max(1.0);
+        let wavy = deco.style == TextDecorationStyle::Wavy;
+        let gap = (width / 2.0).ceil().max(1.0);
+        let offset = deco
+            .underline_offset
+            .map(|o| o.resolve(deco.font_size) * s);
+        // The line's top edge, and where a double line's second one goes.
+        let (y, second) = match run.line {
+            DecorationLine::Underline => {
+                let y = match (deco.underline_position, offset) {
+                    (UnderlinePosition::Under, o) => {
+                        baseline + descent.round() + gap + o.unwrap_or(0.0).round()
+                    }
+                    (UnderlinePosition::FromFont, o) => {
+                        baseline + (run.metrics.underline_offset * s + o.unwrap_or(0.0)).round()
+                    }
+                    (UnderlinePosition::Auto, Some(o)) => baseline + o.round(),
+                    (UnderlinePosition::Auto, None) => baseline + gap,
+                };
+                (y, width + 1.0)
+            }
+            DecorationLine::Overline => (
+                baseline - ascent - if wavy { width } else { solid },
+                -(width + 1.0),
+            ),
+            DecorationLine::LineThrough => (
+                baseline - ascent / 3.0 - width / 2.0,
+                (width + 1.0).floor(),
+            ),
+        };
+        let top = y.round();
+        // Wave geometry: period, control point distance, axis.
+        let step = 0.5 + (2.0 * width + 0.5).round();
+        let reach = 0.5 + (3.0 * width + 0.5).round();
+        let axis = 0.5
+            + match run.line {
+                DecorationLine::LineThrough => y,
+                _ => y + second,
+            };
+        // Rows the line paints, for the ink test.
+        let band = match deco.style {
+            TextDecorationStyle::Wavy => {
+                let half = reach * 0.2887 + width / 2.0;
+                (axis - half, axis + half)
+            }
+            TextDecorationStyle::Double => {
+                let b = (y + second).round();
+                (top.min(b), top.max(b) + solid)
+            }
+            _ => (top, top + solid),
+        };
+        let mut parts = vec![(x0, x1)];
+        if let Some(skip) = &run.skip {
+            for (a, b) in self.ink_crossings(skip, band) {
+                let grow = width.min(13.0);
+                let (a, b) = ((a - grow).round(), (b + grow).round());
+                parts = parts
+                    .into_iter()
+                    .flat_map(|(p, q)| [(p, q.min(a)), (p.max(b), q)])
+                    .filter(|(p, q)| q > p)
+                    .collect();
+            }
+        }
+        let path = match deco.style {
+            TextDecorationStyle::Solid => None,
+            TextDecorationStyle::Double => {
+                let other = (y + second).round();
+                for &(a, b) in &parts {
+                    let line = FRect {
+                        x0: a,
+                        y0: other,
+                        x1: b,
+                        y1: other + solid,
+                    };
+                    self.fill_irect(clip, line.snap(), run.color);
+                }
+                None
+            }
+            TextDecorationStyle::Dotted | TextDecorationStyle::Dashed => {
+                let dotted = deco.style == TextDecorationStyle::Dotted;
+                dash_path(x0, x1, top, width, dotted)
+            }
+            TextDecorationStyle::Wavy => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(x0, axis);
+                let mut x = x0;
+                while x < x1 && x - x0 < 1.0e5 {
+                    pb.cubic_to(
+                        x + step,
+                        axis + reach,
+                        x + step,
+                        axis - reach,
+                        x + 2.0 * step,
+                        axis,
+                    );
+                    x += 2.0 * step;
+                }
+                let stroke = Stroke {
+                    width,
+                    ..Stroke::default()
+                };
+                pb.finish().and_then(|p| p.stroke(&stroke, 1.0))
+            }
+        };
+        for (a, b) in parts {
+            let part = FRect {
+                x0: a,
+                y0: top,
+                x1: b,
+                y1: top + solid,
+            };
+            let Some(path) = &path else {
+                self.fill_irect(clip, part.snap(), run.color);
+                continue;
+            };
+            let column = IRect {
+                x0: a as i32,
+                x1: b as i32,
+                ..self.window
+            };
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let cut = Clip {
+                rect: clip.rect.intersect(column),
+                geo: clip.geo.intersect(column),
+                id,
+                ..clip
+            };
+            if !cut.rect.is_empty() {
+                self.fill_path(cut, path, FillRule::Winding, run.color);
+            }
+        }
+    }
+
+    /// Per glyph of `run`, the horizontal extent of its ink within the
+    /// device rows `band`.
+    fn ink_crossings(&mut self, run: &GlyphRun, band: (f32, f32)) -> Vec<(f32, f32)> {
+        let size = run.font_size * self.scale;
+        if !size.is_finite() || size <= 0.0 {
+            return Vec::new();
+        }
+        let (y0, y1) = (clamp_i32(band.0.floor()), clamp_i32(band.1.ceil()));
+        let mut out = Vec::new();
+        for g in &run.glyphs {
+            let px = g.x * self.scale + self.ox;
+            let quarter = clamp_i32((px * 4.0).round());
+            let key = GlyphKey::new(g.font, g.glyph_id, size, quarter.rem_euclid(4) as u8);
+            let Some(image) = self.text.rasterize_glyph(&key) else {
+                continue;
+            };
+            let left = quarter.div_euclid(4) + image.left;
+            let top = clamp_i32((g.y * self.scale + self.oy).round()) - image.top;
+            let (bpp, w) = match image.format {
+                GlyphFormat::Alpha => (1, image.width as usize),
+                GlyphFormat::Rgba => (4, image.width as usize),
+            };
+            let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
+            for y in y0.max(top)..y1.min(top + image.height as i32) {
+                let row = (y - top) as usize * w * bpp;
+                let Some(row) = image.data.get(row..row + w * bpp) else {
+                    break;
+                };
+                let ink = |c: usize| f32::from(row[c * bpp + bpp - 1]) / 255.0;
+                // An edge pixel's coverage tells where in it the outline is.
+                let solid = |c: &usize| ink(*c) > 0.02;
+                if let Some(c) = (0..w).find(solid) {
+                    a = a.min((left + c as i32 + 1) as f32 - ink(c));
+                }
+                if let Some(c) = (0..w).rev().find(solid) {
+                    b = b.max((left + c as i32) as f32 + ink(c));
+                }
+            }
+            if a < b {
+                out.push((a, b));
+            }
+        }
+        out
+    }
+
     fn image(
         &mut self,
         clip: Clip,
@@ -2531,11 +2731,85 @@ impl Ctx<'_> {
         let Some(area_rect) = area.to_rect() else {
             return;
         };
-        let Some(shader) = gradient_shader(&layer.gradient, r, opacity) else {
+        // Tiles that repeat inside the area: one is rendered and repeated.
+        let repeats = (tiling.repeat_x && (fill.x0 < r.x0 - 0.01 || fill.x1 > r.x1 + 0.01))
+            || (tiling.repeat_y && (fill.y0 < r.y0 - 0.01 || fill.y1 > r.y1 + 0.01));
+        if repeats {
+            self.gradient_tiles(clip, r, area, area_rect, layer, opacity);
+            return;
+        }
+        let own = own_size(layer, self.scale);
+        let Some(shader) = gradient_shader(&layer.gradient, r, own, self.scale, opacity) else {
             return;
         };
         let paint = Paint {
             shader,
+            anti_alias: false,
+            ..Paint::default()
+        };
+        self.fill_rect(clip, area, area_rect, &paint);
+    }
+
+    /// Fill `area` with tiles of the gradient `layer` the size of `tile`.
+    fn gradient_tiles(
+        &mut self,
+        clip: Clip,
+        tile: FRect,
+        area: IRect,
+        area_rect: tiny_skia::Rect,
+        layer: &GradientLayer,
+        opacity: f32,
+    ) {
+        let (w, h) = (tile.width(), tile.height());
+        // Whole pixels; the pattern is stretched to the exact tile size.
+        let (pw, ph) = (w.round().max(1.0), h.round().max(1.0));
+        if pw * ph > (16 << 20) as f32 {
+            return;
+        }
+        let local = FRect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: pw,
+            y1: ph,
+        };
+        let (Some(shader), Some(mut pixmap), Some(full)) = (
+            gradient_shader(
+                &layer.gradient,
+                local,
+                own_size(layer, self.scale),
+                self.scale,
+                opacity,
+            ),
+            tiny_skia::Pixmap::new(pw as u32, ph as u32),
+            tiny_skia::Rect::from_xywh(0.0, 0.0, pw, ph),
+        ) else {
+            return;
+        };
+        let fill = Paint {
+            shader,
+            anti_alias: false,
+            ..Paint::default()
+        };
+        pixmap.fill_rect(full, &fill, Transform::identity(), None);
+        let exact = (w - pw).abs() < 1e-3 && (h - ph).abs() < 1e-3;
+        let (x, y) = if exact {
+            (tile.x0.round(), tile.y0.round())
+        } else {
+            (tile.x0, tile.y0)
+        };
+        let quality = if exact {
+            FilterQuality::Nearest
+        } else {
+            FilterQuality::Bilinear
+        };
+        let paint = Paint {
+            shader: Pattern::new(
+                pixmap.as_ref(),
+                SpreadMode::Repeat,
+                quality,
+                1.0,
+                Transform::from_row(w / pw, 0.0, 0.0, h / ph, x, y),
+            ),
             anti_alias: false,
             ..Paint::default()
         };
@@ -2584,7 +2858,7 @@ impl Ctx<'_> {
                     x1: tile.x1 - target.x0,
                     y1: tile.y1 - target.y0,
                 };
-                let shader = gradient_shader(gradient, local, 1.0)?;
+                let shader = gradient_shader(gradient, local, None, self.scale, 1.0)?;
                 let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
                 pixmap.fill_rect(
                     tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32)?,
@@ -2640,14 +2914,102 @@ impl Ctx<'_> {
     }
 }
 
+/// Dashes (`dotted`: dots) of a decoration line from `x0` to `x1` whose top
+/// edge is `top`, spaced to end with a whole one (Blink's
+/// `StyledStrokeData`).
+fn dash_path(x0: f32, x1: f32, top: f32, width: f32, dotted: bool) -> Option<Path> {
+    let w = width.round();
+    let len = x1 - x0;
+    let axis = top + (width / 2.0).floor() + if w % 2.0 == 1.0 { 0.5 } else { 0.0 };
+    let (dash, gap) = match (dotted, w >= 3.0) {
+        (true, _) => (w, w),
+        (false, true) => (2.0 * w, w),
+        (false, false) => (3.0 * w, 2.0 * w),
+    };
+    let least = ((len + gap) / (dash + gap)).floor();
+    let spacing = |n: f32| (len - n * dash) / (n - 1.0);
+    let (wide, tight) = (spacing(least), spacing(least + 1.0));
+    // Small dots are squares a dot apart, wherever the last one ends up.
+    let gap = if dotted && w <= 3.0 {
+        gap
+    } else if tight <= 0.0 || (wide - gap).abs() < (tight - gap).abs() {
+        wide
+    } else {
+        tight
+    };
+    // A line shorter than two dashes is one dash.
+    let period = if gap.is_finite() && gap > 0.0 {
+        dash + gap
+    } else {
+        f32::INFINITY
+    };
+    let mut pb = PathBuilder::new();
+    let mut x = x0;
+    while x < x1 - 0.01 && x - x0 < 1.0e5 {
+        if dotted && w > 3.0 {
+            pb.push_circle(x + dash / 2.0, axis, width / 2.0);
+        } else if let Some(r) = tiny_skia::Rect::from_ltrb(
+            x,
+            axis - width / 2.0,
+            (x + dash).min(x1),
+            axis + width / 2.0,
+        ) {
+            pb.push_rect(r);
+        }
+        x += period;
+    }
+    pb.finish()
+}
+
+/// The size in device px a gradient `layer` was given in CSS px: the image
+/// its tile shows stretched (`border-image` parts, scaled boxes).
+fn own_size(layer: &GradientLayer, scale: f32) -> Option<(f32, f32)> {
+    match layer.geometry.size {
+        LayerSize::Explicit(LengthPercentageAuto::Px(w), LengthPercentageAuto::Px(h))
+            if w > 0.0 && h > 0.0 =>
+        {
+            Some((w * scale, h * scale))
+        }
+        _ => None,
+    }
+}
+
 /// The shader painting gradient `g` into tile `r` (device px), its stops'
-/// alpha times `opacity`; `None` when it paints nothing.
-fn gradient_shader(g: &Gradient, r: FRect, opacity: f32) -> Option<tiny_skia::Shader<'static>> {
+/// alpha times `opacity`; `own`: the gradient's size when the tile
+/// stretches it; `scale`: device px per CSS px. `None` when it paints
+/// nothing.
+fn gradient_shader(
+    g: &Gradient,
+    r: FRect,
+    own: Option<(f32, f32)>,
+    scale: f32,
+    opacity: f32,
+) -> Option<tiny_skia::Shader<'static>> {
+    // Beyond what pixel snapping changes.
+    let stretched = |a: f32, b: f32| (a - b).abs() > 1.0f32.max(0.02 * b);
+    let (r, outer) = match own {
+        Some((w, h)) if stretched(r.width(), w) || stretched(r.height(), h) => (
+            FRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: w,
+                y1: h,
+            },
+            Transform::from_row(r.width() / w, 0.0, 0.0, r.height() / h, r.x0, r.y0),
+        ),
+        _ => (r, Transform::identity()),
+    };
     let (w, h) = (r.width().max(1.0), r.height().max(1.0));
     let mode = if g.repeating {
         SpreadMode::Repeat
     } else {
         SpreadMode::Pad
+    };
+    let center = |x: &LengthPercentage, y: &LengthPercentage| {
+        (
+            r.x0 + scaled(*x, scale).resolve(w),
+            r.y0 + scaled(*y, scale).resolve(h),
+        )
     };
     match &g.kind {
         GradientKind::Linear(dir) => {
@@ -2655,17 +3017,12 @@ fn gradient_shader(g: &Gradient, r: FRect, opacity: f32) -> Option<tiny_skia::Sh
             let len = (w * angle.sin().abs() + h * angle.cos().abs()).max(1e-3);
             let (cx, cy) = ((r.x0 + r.x1) * 0.5, (r.y0 + r.y1) * 0.5);
             let (dx, dy) = (angle.sin() * len * 0.5, -angle.cos() * len * 0.5);
-            let stops = gradient_stops(&g.stops, len, opacity);
-            if stops.len() < 2 {
-                return None;
-            }
-            LinearGradient::new(
-                tiny_skia::Point::from_xy(cx - dx, cy - dy),
-                tiny_skia::Point::from_xy(cx + dx, cy + dy),
-                stops,
-                mode,
-                Transform::identity(),
-            )
+            let stops = gradient_stops(g, len / scale, opacity);
+            let (stops, from, to) = fit_stops(stops, g.repeating)?;
+            let at = |t: f32| {
+                tiny_skia::Point::from_xy(cx + dx * (2.0 * t - 1.0), cy + dy * (2.0 * t - 1.0))
+            };
+            LinearGradient::new(at(from), at(to), stops, mode, outer)
         }
         GradientKind::Radial {
             shape,
@@ -2673,16 +3030,19 @@ fn gradient_shader(g: &Gradient, r: FRect, opacity: f32) -> Option<tiny_skia::Sh
             position_x,
             position_y,
         } => {
-            let cx = r.x0 + position_x.resolve(w);
-            let cy = r.y0 + position_y.resolve(h);
-            let (rx, ry) = radial_radii(*shape, size, cx, cy, &r, w, h);
+            let (cx, cy) = center(position_x, position_y);
+            let size = match size {
+                RadialSize::Explicit(a, b) => {
+                    RadialSize::Explicit(scaled(*a, scale), scaled(*b, scale))
+                }
+                s => *s,
+            };
+            let (rx, ry) = radial_radii(*shape, &size, cx, cy, &r, w, h);
             if !(rx > 0.0 && ry > 0.0 && rx.is_finite() && ry.is_finite()) {
                 return None;
             }
-            let stops = gradient_stops(&g.stops, rx.max(ry), opacity);
-            if stops.len() < 2 {
-                return None;
-            }
+            let stops = gradient_stops(g, rx / scale, opacity);
+            let (stops, to) = from_zero(stops, g.repeating)?;
             // A unit circle shader mapped onto the ellipse by `transform`.
             RadialGradient::new(
                 tiny_skia::Point::from_xy(0.0, 0.0),
@@ -2691,10 +3051,178 @@ fn gradient_shader(g: &Gradient, r: FRect, opacity: f32) -> Option<tiny_skia::Sh
                 1.0,
                 stops,
                 mode,
-                Transform::from_row(rx, 0.0, 0.0, ry, cx, cy),
+                Transform::from_row(rx * to, 0.0, 0.0, ry * to, cx, cy).post_concat(outer),
+            )
+        }
+        GradientKind::Conic {
+            from,
+            position_x,
+            position_y,
+        } => {
+            let (cx, cy) = center(position_x, position_y);
+            let stops = gradient_stops(g, 360.0, opacity);
+            let stops = full_turn(stops, g.repeating);
+            if stops.len() < 2 {
+                return None;
+            }
+            // The shader's 0° points right; CSS starts at the top.
+            SweepGradient::new(
+                tiny_skia::Point::from_xy(0.0, 0.0),
+                0.0,
+                360.0,
+                sk_stops(&stops),
+                SpreadMode::Pad,
+                Transform::from_rotate(from - 90.0)
+                    .post_translate(cx, cy)
+                    .post_concat(outer),
             )
         }
     }
+}
+
+/// `l` with its lengths times `scale`.
+fn scaled(l: LengthPercentage, scale: f32) -> LengthPercentage {
+    match l {
+        LengthPercentage::Px(v) => LengthPercentage::Px(v * scale),
+        LengthPercentage::Percent(p) => LengthPercentage::Percent(p),
+        LengthPercentage::Calc(mut c) => {
+            c.px *= scale;
+            c.min_px *= scale;
+            c.max_px *= scale;
+            LengthPercentage::Calc(c)
+        }
+    }
+}
+
+/// A resolved stop: position along the line (1 = its end), color.
+type Stop = (f32, Color);
+
+fn sk_stops(stops: &[Stop]) -> Vec<GradientStop> {
+    stops
+        .iter()
+        .map(|&(p, c)| GradientStop::new(p, tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)))
+        .collect()
+}
+
+/// `a` and `b` mixed at `t`, premultiplied.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (aa, ba) = (f32::from(a.a) * (1.0 - t), f32::from(b.a) * t);
+    let alpha = aa + ba;
+    if alpha <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let ch = |x: u8, y: u8| ((f32::from(x) * aa + f32::from(y) * ba) / alpha).round() as u8;
+    Color::rgba(
+        ch(a.r, b.r),
+        ch(a.g, b.g),
+        ch(a.b, b.b),
+        alpha.round() as u8,
+    )
+}
+
+/// The color of ascending `stops` at `p` (padded beyond the ends).
+fn color_at(stops: &[Stop], p: f32) -> Color {
+    let k = stops.partition_point(|s| s.0 <= p);
+    match (k.checked_sub(1).map(|i| stops[i]), stops.get(k)) {
+        (Some(a), Some(b)) if b.0 > a.0 => mix(a.1, b.1, (p - a.0) / (b.0 - a.0)),
+        (Some(a), _) => a.1,
+        (None, Some(b)) => b.1,
+        (None, None) => Color::TRANSPARENT,
+    }
+}
+
+/// Stops on 0..=1 and the positions 0 and 1 stand for: the pattern itself
+/// when it repeats, else the whole line extended to outlying stops.
+fn fit_stops(stops: Vec<Stop>, repeating: bool) -> Option<(Vec<GradientStop>, f32, f32)> {
+    let (first, last) = (stops.first()?, stops.last()?);
+    let (from, to) = if repeating {
+        (first.0, last.0)
+    } else {
+        (first.0.min(0.0), last.0.max(1.0))
+    };
+    if to - from < 1e-5 {
+        // A pattern without length is its last color.
+        let c = last.1;
+        return Some((sk_stops(&[(0.0, c), (1.0, c)]), 0.0, 1.0));
+    }
+    let fitted: Vec<Stop> = stops
+        .iter()
+        .map(|&(p, c)| ((p - from) / (to - from), c))
+        .collect();
+    Some((sk_stops(&fitted), from, to))
+}
+
+/// Stops of a ray, which starts at 0: `(stops on 0..=1, the position 1
+/// stands for)`. A repeating pattern is turned to start there.
+fn from_zero(stops: Vec<Stop>, repeating: bool) -> Option<(Vec<GradientStop>, f32)> {
+    let (first, last) = (*stops.first()?, *stops.last()?);
+    if !repeating {
+        let to = last.0.max(1.0);
+        let fitted: Vec<Stop> = window(&stops, 0.0, to, 1.0 / to);
+        return Some((sk_stops(&fitted), to));
+    }
+    let period = last.0 - first.0;
+    if period < 1e-5 {
+        return Some((sk_stops(&[(0.0, last.1), (1.0, last.1)]), 1.0));
+    }
+    let turned = repeated(&stops, period);
+    Some((sk_stops(&window(&turned, 0.0, period, 1.0 / period)), period))
+}
+
+/// The stops of `stops` repeated every `period` to cover `0..=period`.
+fn repeated(stops: &[Stop], period: f32) -> Vec<Stop> {
+    let first = stops[0].0;
+    let start = first - (first / period).ceil() * period - first;
+    (0..3)
+        .flat_map(|k| {
+            stops
+                .iter()
+                .map(move |&(p, c)| (p + start + k as f32 * period, c))
+        })
+        .collect()
+}
+
+/// `stops` cut to `lo..=hi`, positions from 0 times `scale`.
+fn window(stops: &[Stop], lo: f32, hi: f32, scale: f32) -> Vec<Stop> {
+    let mut out = Vec::with_capacity(stops.len() + 2);
+    if stops[0].0 != lo {
+        out.push((0.0, color_at(stops, lo)));
+    }
+    out.extend(
+        stops
+            .iter()
+            .filter(|s| (lo..=hi).contains(&s.0))
+            .map(|&(p, c)| ((p - lo) * scale, c)),
+    );
+    if out.last().is_none_or(|s| s.0 < (hi - lo) * scale) {
+        out.push(((hi - lo) * scale, color_at(stops, hi)));
+    }
+    out
+}
+
+/// Conic stops over the full turn, a repeating pattern written out.
+fn full_turn(stops: Vec<Stop>, repeating: bool) -> Vec<Stop> {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return Vec::new();
+    };
+    let period = last.0 - first.0;
+    if !repeating || period >= 1.0 && first.0 <= 0.0 {
+        return window(&stops, 0.0, 1.0, 1.0);
+    }
+    // Finer than about a device pixel at any useful radius: its last color.
+    if period < 1.0 / 2000.0 {
+        return vec![(0.0, last.1), (1.0, last.1)];
+    }
+    let start = -(first.0 / period).ceil() * period;
+    let count = (1.0 / period).ceil() as usize + 2;
+    let all: Vec<Stop> = (0..count)
+        .flat_map(|k| {
+            stops
+                .iter()
+                .map(move |&(p, c)| (p + start + k as f32 * period, c))
+        })
+        .collect();
+    window(&all, 0.0, 1.0, 1.0)
 }
 
 /// Where an image of `natural` size is drawn inside `content` under
@@ -2782,6 +3310,16 @@ fn radial_radii(
         };
         return (radius, radius);
     }
+    // The ellipse through that corner with the proportions of the
+    // `*-side` one (CSS Images 3 §3.2.2).
+    let through = |(x, y): (f32, f32), (side_x, side_y): (f32, f32)| {
+        if side_x <= 0.0 || side_y <= 0.0 {
+            return (side_x, side_y);
+        }
+        let ratio = side_x / side_y;
+        let rx = x.hypot(y * ratio);
+        (rx, rx / ratio)
+    };
     let corner = |pick: fn(f32, f32) -> bool| -> (f32, f32) {
         let mut best = (dl, dt);
         let mut best_d = dl.hypot(dt);
@@ -2797,62 +3335,128 @@ fn radial_radii(
     match size {
         RadialSize::ClosestSide => (min_x, min_y),
         RadialSize::FarthestSide => (max_x, max_y),
-        RadialSize::ClosestCorner => corner(|d, best| d < best),
-        RadialSize::FarthestCorner | RadialSize::Explicit(..) => corner(|d, best| d > best),
+        RadialSize::ClosestCorner => through(corner(|d, best| d < best), (min_x, min_y)),
+        RadialSize::FarthestCorner | RadialSize::Explicit(..) => {
+            through(corner(|d, best| d > best), (max_x, max_y))
+        }
     }
 }
 
-/// Resolve the stops' positions: an omitted first/last is 0/1, runs of
-/// omitted interior positions are spread evenly between their positioned
-/// neighbours, and positions never decrease. `basis` is the gradient line
-/// (linear) or ray (radial) length for absolute lengths.
-fn gradient_stops(stops: &[ColorStop], basis: f32, opacity: f32) -> Vec<GradientStop> {
-    let n = stops.len();
+/// The stops of `g` with resolved positions: an omitted first/last is 0/1,
+/// runs of omitted interior positions are spread evenly between their
+/// positioned neighbours, positions never decrease, hints become stops, and
+/// alpha changes are premultiplied. `basis` is the gradient line (linear),
+/// ray (radial) or turn (conic, degrees) length in the unit of the stops'
+/// lengths.
+fn gradient_stops(g: &Gradient, basis: f32, opacity: f32) -> Vec<Stop> {
+    let n = g.stops.len();
     if n < 2 {
         return Vec::new();
     }
     let basis = basis.max(1e-3);
-    let mut pos: Vec<Option<f32>> = stops
-        .iter()
-        .map(|s| {
-            s.position.map(|p| match p {
-                LengthPercentage::Px(v) => v / basis,
-                LengthPercentage::Percent(p) => p,
-                LengthPercentage::Calc(c) => c.resolve(basis) / basis,
-            })
-        })
-        .collect();
-    pos[0].get_or_insert(0.0);
-    pos[n - 1].get_or_insert(1.0);
+    let resolve = |p: LengthPercentage| match p {
+        LengthPercentage::Px(v) => v / basis,
+        LengthPercentage::Percent(p) => p,
+        LengthPercentage::Calc(c) => c.resolve(basis) / basis,
+    };
+    // Stops and hints in order; a hint has no color.
+    let mut items: Vec<(Option<f32>, Option<Color>)> = Vec::with_capacity(n + g.hints.len());
+    let mut hints = g.hints.iter().peekable();
+    for (i, s) in g.stops.iter().enumerate() {
+        items.push((s.position.map(resolve), Some(s.color.with_opacity(opacity))));
+        while let Some((_, p)) = hints.next_if(|h| h.0 == i) {
+            items.push((Some(resolve(*p)), None));
+        }
+    }
+    let n = items.len();
+    items[0].0.get_or_insert(0.0);
+    items[n - 1].0.get_or_insert(1.0);
+    let mut floor = f32::NEG_INFINITY;
+    for p in items.iter_mut().filter_map(|i| i.0.as_mut()) {
+        *p = p.max(floor);
+        floor = *p;
+    }
     let mut i = 0;
     while i < n {
-        if pos[i].is_some() {
+        if items[i].0.is_some() {
             i += 1;
             continue;
         }
         let start = i;
-        while i < n && pos[i].is_none() {
+        while items[i].0.is_none() {
             i += 1;
         }
-        let a = pos[start - 1].unwrap_or(0.0);
-        let b = pos[i.min(n - 1)].unwrap_or(1.0);
-        let count = i - start + 1;
-        for k in 0..i - start {
-            pos[start + k] = Some(a + (b - a) * (k + 1) as f32 / count as f32);
+        let a = items[start - 1].0.unwrap_or(0.0);
+        let b = items[i].0.unwrap_or(1.0);
+        let count = (i - start + 1) as f32;
+        for (k, item) in items[start..i].iter_mut().enumerate() {
+            item.0 = Some(a + (b - a) * (k + 1) as f32 / count);
         }
     }
-    let mut out = Vec::with_capacity(n);
-    let mut prev = 0.0f32;
-    for (stop, p) in stops.iter().zip(&pos) {
-        let px = p.unwrap_or(0.0).clamp(prev, 1.0);
-        prev = px;
-        let c = stop.color.with_opacity(opacity);
-        out.push(GradientStop::new(
-            px,
-            tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a),
-        ));
+    let mut out: Vec<Stop> = Vec::with_capacity(n);
+    for (k, &(p, c)) in items.iter().enumerate() {
+        let p = p.unwrap_or(0.0);
+        let Some(c) = c else {
+            if let (Some(&(a, from)), Some(&(Some(b), Some(to)))) = (out.last(), items.get(k + 1)) {
+                hint_stops(&mut out, (a, from), p, (b, to));
+            }
+            continue;
+        };
+        if let Some(&(a, from)) = out.last()
+            && from.a != c.a
+        {
+            // The rasterizer mixes straight alpha: a transparent end takes
+            // the other's color, other pairs get intermediate stops.
+            if from.a == 0 {
+                out.push((a, Color { a: 0, ..c }));
+            } else if c.a == 0 {
+                out.push((p, Color { a: 0, ..from }));
+            } else if (from.r, from.g, from.b) != (c.r, c.g, c.b) && p > a {
+                for k in 1..8 {
+                    let t = k as f32 / 8.0;
+                    out.push((a + (p - a) * t, mix(from, c, t)));
+                }
+            }
+        }
+        out.push((p, c));
     }
     out
+}
+
+/// The stops standing for a color hint at `at` between two stops (Blink's
+/// `ReplaceColorHintsWithColorStops`).
+fn hint_stops(out: &mut Vec<Stop>, from: Stop, at: f32, to: Stop) {
+    let (left, right, total) = (at - from.0, to.0 - at, to.0 - from.0);
+    if total <= 0.0 || (left - right).abs() < 1e-6 {
+        return;
+    }
+    if left <= 0.0 {
+        out.push((from.0, to.1));
+        return;
+    }
+    if right <= 0.0 {
+        out.push((to.0, from.1));
+        return;
+    }
+    let mut points = [0.0f32; 9];
+    if left > right {
+        for (y, p) in points[..7].iter_mut().enumerate() {
+            *p = from.0 + left * (7 + y) as f32 / 13.0;
+        }
+        points[7] = at + right / 3.0;
+        points[8] = at + right * 2.0 / 3.0;
+    } else {
+        points[0] = from.0 + left / 3.0;
+        points[1] = from.0 + left * 2.0 / 3.0;
+        for (y, p) in points[2..].iter_mut().enumerate() {
+            *p = at + right * y as f32 / 13.0;
+        }
+    }
+    let power = 0.5f32.ln() / (left / total).ln();
+    out.extend(points.map(|p| {
+        let t = ((p - from.0) / total).powf(power);
+        (p, mix(from.1, to.1, t))
+    }));
 }
 
 /// Source-over blend of a glyph bitmap whose top-left is at (`x`, `y`),
@@ -3497,6 +4101,17 @@ fn icon_path(icon: Icon, x0: f32, y0: f32, side: f32) -> Option<Path> {
             svg_path(&mut pb, CLOCK_PATH, x0, y0, side / 24.0);
             return pb.finish();
         }
+        Icon::DatalistArrow => {
+            // Chrome's ▼ (measured at 13.33 px: 8 × 7 px in the 8.8 px box).
+            let (l, t) = at(0.04, 0.24);
+            let (r, _) = at(0.92, 0.24);
+            let (cx, b) = at(0.48, 0.98);
+            pb.move_to(l, t);
+            pb.line_to(r, t);
+            pb.line_to(cx, b);
+            pb.close();
+            return pb.finish();
+        }
         Icon::Dash => {
             let (l, t) = at(0.2, 0.5 - 1.0 / 12.0);
             let (r, b) = at(0.8, 0.5 + 1.0 / 12.0);
@@ -3607,7 +4222,9 @@ fn svg_path(pb: &mut PathBuilder, d: &str, x0: f32, y0: f32, scale: f32) {
         let (ox, oy) = if rel { (cx, cy) } else { (0.0, 0.0) };
         match cmd.to_ascii_uppercase() {
             b'M' | b'L' => {
-                let (Some(x), Some(y)) = (num(&mut i), num(&mut i)) else { return };
+                let (Some(x), Some(y)) = (num(&mut i), num(&mut i)) else {
+                    return;
+                };
                 (cx, cy) = (ox + x, oy + y);
                 let (px, py) = at(cx, cy);
                 if cmd.eq_ignore_ascii_case(&b'm') {
@@ -3636,7 +4253,9 @@ fn svg_path(pb: &mut PathBuilder, d: &str, x0: f32, y0: f32, scale: f32) {
             }
             c @ (b'C' | b'S') => {
                 let (x1, y1) = if c == b'C' {
-                    let (Some(x), Some(y)) = (num(&mut i), num(&mut i)) else { return };
+                    let (Some(x), Some(y)) = (num(&mut i), num(&mut i)) else {
+                        return;
+                    };
                     (ox + x, oy + y)
                 } else {
                     ctrl.map_or((cx, cy), |(px, py)| (2.0 * cx - px, 2.0 * cy - py))
@@ -3824,6 +4443,7 @@ mod tests {
             vector: Some(vector),
             natural_size: true,
             animation: None,
+            origin_clean: true,
         });
         let tile = Rect::new(10.0, 10.0, 10.0, 16.0);
         let items = || {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use lumen_common::media::AppendError;
 
+use crate::audio::Span;
 use crate::mp4::{Codec, Kind};
 
 /// Coded-frame quota for a video `SourceBuffer`.
@@ -27,6 +28,8 @@ pub struct Sample {
     /// came with (`None`: the track's own). A quality switch appends a new
     /// one; the decoder is rebuilt where its frames start.
     pub codec: Option<Arc<Codec>>,
+    /// Exact PCM accounting, from the audio-only containers.
+    pub span: Option<Span>,
 }
 
 /// Coded samples of one track.
@@ -41,6 +44,9 @@ pub struct TrackBuffer {
     pub bytes: usize,
     pub quota: usize,
     pub eos: bool,
+    /// The seek the samples were read for; `None` when they are not refilled
+    /// from the start by every seek.
+    pub generation: Option<u64>,
 }
 
 impl TrackBuffer {
@@ -54,7 +60,14 @@ impl TrackBuffer {
             bytes: 0,
             quota,
             eos: false,
+            generation: None,
         }
+    }
+
+    /// Whether the samples are from before seek `generation`: those of the
+    /// new position are still to come.
+    pub fn stale(&self, generation: u64) -> bool {
+        self.generation.is_some_and(|own| own != generation)
     }
 
     pub fn len(&self) -> usize {
@@ -84,6 +97,14 @@ impl TrackBuffer {
         Ok(())
     }
 
+    /// Append the next samples of a file read in order. The reader limits how
+    /// far it runs ahead, so there is no quota.
+    pub fn push(&mut self, samples: Vec<Sample>) {
+        self.evict_older();
+        self.bytes += samples.iter().map(|s| s.data.len()).sum::<usize>();
+        self.samples.extend(samples);
+    }
+
     /// MSE coded frame replacement: pending frames whose decode times fall
     /// in the new frames' span are removed (a re-append or another quality
     /// of the same time range), and the frames after them that depended on
@@ -97,12 +118,15 @@ impl TrackBuffer {
         if batch.is_empty() || start >= end {
             return;
         }
-        // Half a frame of slack: rounding between encodings of one range.
-        let slack = batch.first().map_or(0.0, |s| s.dur.max(0.0) * 0.5);
+        let first = batch.first().map_or(0.0, |s| s.dur.max(0.0));
         let mut i = self.pos;
         let mut removed_any = false;
         while i < self.samples.len() {
             let s = &self.samples[i];
+            // Half a frame of slack: rounding between encodings of one
+            // range. Of the shorter frame: a short Vorbis block in front of
+            // a long one stays.
+            let slack = s.dur.max(0.0).min(first) * 0.5;
             let inside = s.dts + slack >= start && s.dts + slack < end;
             let after = s.dts + slack >= end;
             if inside || (after && removed_any && !s.keyframe) {
@@ -237,6 +261,13 @@ impl TrackBuffer {
             self.samples
                 .iter()
                 .rposition(|s| s.pts <= target + 1e-3)
+                // A silent packet that primes the decoder starts together
+                // with the next one.
+                .map(|index| {
+                    let pts = self.samples[index].pts;
+                    let same = self.samples.iter().take(index).rev();
+                    index - same.take_while(|s| s.pts == pts).count()
+                })
                 .unwrap_or(0)
         };
         self.pos = index;
@@ -282,6 +313,7 @@ mod tests {
             keyframe: key,
             data: vec![0u8; size],
             codec: None,
+            span: None,
         }
     }
 
@@ -306,6 +338,7 @@ mod tests {
                 keyframe: false,
                 data: vec![1; 1],
                 codec: None,
+                span: None,
             }])
             .unwrap();
         assert!(buffer.samples.iter().any(|s| (s.dts - 0.5).abs() < 1e-9));
@@ -407,6 +440,7 @@ mod tests {
                 keyframe: i == 0,
                 data: vec![0; 4],
                 codec: None,
+                span: None,
             }))
             .expect("fits");
         let ranges = buffer.buffered();

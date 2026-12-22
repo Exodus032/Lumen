@@ -769,3 +769,85 @@ fn bench_5000_paragraphs_1000_inputs() {
     eprintln!("5000 paragraphs + 1000 inputs: {elapsed:?}");
     assert!(elapsed.as_millis() < 350, "layout took {elapsed:?}");
 }
+
+/// Date/time inputs size like Chrome's editor: each field at its widest
+/// text (placeholder, range maximum: six-digit years) plus 1 px padding
+/// per side, literals, then the picker indicator (1em + 2 px padding; a
+/// time's clock 1.05em + 3 px after 8 px); the height fits the padded
+/// fields or the indicator. Color inputs are 44×23 swatch buttons.
+#[test]
+fn date_time_and_color_intrinsic_sizes() {
+    use lumen_common::datetime::{self, DateLocale};
+    datetime::set_locale(DateLocale::en_gb());
+    let doc = doc_of(|b| {
+        b.open(
+            "input",
+            &[("id", "d"), ("type", "date"), ("value", "2026-12-20")],
+        )
+        .close()
+        .open(
+            "input",
+            &[
+                ("id", "y"),
+                ("type", "date"),
+                ("min", "2026-01-01"),
+                ("max", "2026-12-31"),
+            ],
+        )
+        .close()
+        .open("input", &[("id", "t"), ("type", "time")])
+        .close()
+        .open("input", &[("id", "c"), ("type", "color")])
+        .close()
+    });
+    let tree = layout(&doc, &styles(&doc, |_, _| {}));
+    let edges = 2.0 * 2.0 + 2.0 * 2.0;
+    // dd(2) / mm(2) / yyyy(6: "275760"): 18 + 8 + 18 + 8 + 50, then 16 + 4.
+    let d = frag(&tree, &doc, "d");
+    assert_eq!(d.rect.width, 102.0 + 20.0 + edges);
+    assert_eq!(d.rect.height, 22.0 + 2.0 + 4.0);
+    assert!(matches!(
+        widget(d),
+        Widget::Indicator { size, end: 2.0, opacity: 1.0, .. } if size == Size::new(16.0, 16.0)
+    ));
+    // `min`/`max` in one year: the year field needs four digits only.
+    assert_eq!(frag(&tree, &doc, "y").rect.width, 86.0 + 20.0 + edges);
+    // HH(2) : mm(2), then 8 + 16.8 + 6 (fragments snap to whole px).
+    let t = frag(&tree, &doc, "t");
+    assert!((t.rect.width - (44.0 + 30.8 + edges)).abs() < 1.0);
+    assert!((t.rect.height - (22.8 + 2.0 + 4.0)).abs() < 1.0);
+    let c = frag(&tree, &doc, "c");
+    assert_eq!(c.rect.width, 44.0 + edges);
+    assert!(matches!(widget(c), Widget::Swatch { border: 1.0, .. }));
+}
+
+/// `::-webkit-calendar-picker-indicator`: `display: none` removes the
+/// indicator and its space; `opacity` fades it; replacing its background
+/// (sites hide Chrome's icon that way) hides it but keeps the space.
+#[test]
+fn picker_indicator_pseudo_element() {
+    let doc = input_doc(&[("id", "d"), ("type", "date")]);
+    let base = frag(&layout(&doc, &styles(&doc, |_, _| {})), &doc, "d")
+        .rect
+        .width;
+    let id = el(&doc, "d");
+    let with = |f: &dyn Fn(&mut ComputedStyle)| {
+        let mut st = styles(&doc, |_, _| {});
+        let mut ps = ComputedStyle::inherit_from(st.get(id).unwrap());
+        ps.background_image =
+            Some(lumen_common::Url::parse("about:lumen-picker-indicator").unwrap());
+        f(&mut ps);
+        st.set_pseudo(id, PseudoElement::CalendarPickerIndicator, Arc::new(ps));
+        let tree = layout(&doc, &st);
+        let f = frag(&tree, &doc, "d");
+        (f.rect.width, widget(f))
+    };
+    let (w, wd) = with(&|s| s.display = Display::None);
+    assert_eq!((w, wd), (base - 20.0, Widget::Plain));
+    let (w, wd) = with(&|s| s.opacity = 0.5);
+    assert_eq!(w, base);
+    assert!(matches!(wd, Widget::Indicator { opacity: 0.5, .. }));
+    let (w, wd) = with(&|s| s.background_image = None);
+    assert_eq!(w, base);
+    assert!(matches!(wd, Widget::Indicator { opacity: 0.0, .. }));
+}

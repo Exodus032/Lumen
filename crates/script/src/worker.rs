@@ -1,40 +1,38 @@
-//! Dedicated Web Workers: each worker is its own QuickJS runtime + context on
-//! its own thread (PLAN.md §8.2). The page realm gets `Worker` from the
-//! `worker` chunk (`lazy.js`): that chunk serializes a message into a compact
+//! Web Workers: each dedicated or shared worker is its own QuickJS runtime +
+//! context on its own thread (PLAN.md §8.2). The page realm gets `Worker`,
+//! `SharedWorker`, `MessagePort` and `BroadcastChannel` from the `worker`
+//! chunk (`messaging.js`): that chunk serializes a message into a compact
 //! tagged-JSON wire form and hands it to the natives built here
-//! ([`install_page`]); the worker thread deserializes it into its own realm
-//! and dispatches `message`. Replies travel the other way.
+//! ([`install_page`]); the receiving realm deserializes it and dispatches
+//! `message`. A worker realm loads the same chunk, so workers nest.
 //!
-//! Wire format: arrays tagged by kind (`['a', …]` Array, `['o', …]` object,
-//! `['m', …]` Map, `['s', …]` Set, `['b', base64]` ArrayBuffer, …); object
-//! containers are indexed in pre-order so cycles and shared references
-//! survive. `postMessage`'s transfer list is detached in the sender realm
-//! after its bytes were copied (`ArrayBuffer::detach`).
+//! Every realm has one event queue: worker events, port messages and
+//! broadcasts arrive in the order they were sent, whatever they were sent
+//! through. A worker's thread waits on its queue ([`ToWorker`]) and runs one
+//! event per turn, then due timers; the page's `run_pending` drains its
+//! queue ([`PageEvent`]) and is woken for new events by the host's waker
+//! (hosts without one poll).
 //!
 //! Workers respect the per-context heap limits ([`ScriptLimits`]); their
 //! runtime is created lazily on their thread and dropped when the worker
 //! exits (or with the document: [`crate::context::JsContext`] terminates
-//! every worker it started). Worker messages are delivered by the page's
-//! `run_pending` as tasks, and `next_wakeup` polls briefly while workers
-//! exist (there is no wake channel from the worker thread to the tab
-//! thread's command wait).
-//!
-//! Import maps and `SharedWorker`/`ServiceWorker` are not provided; nested
-//! workers are not supported (`Worker` in a worker realm throws).
+//! every worker it started). A shared worker runs until the last document
+//! connected to it is gone.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
-use std::sync::{Arc, LazyLock};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_common::Origin;
 use lumen_common::Url;
-use lumen_common::net::{Destination, Request};
+use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
-use rquickjs::function::IntoArgs;
+use rquickjs::function::{IntoArgs, Rest};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{
@@ -43,9 +41,13 @@ use rquickjs::{
 };
 
 use crate::ScriptLimits;
-use crate::natives::{self, Nullable, chunk_source, minify, percent_decode, url_parts, url_set};
+use crate::hub::{HubEvent, OriginKey, Parcel};
+use crate::natives::{
+    self, Nullable, minify, net_result, percent_decode, spawn_fetch, spawn_stream,
+    stream_head_result, url_parts, url_set,
+};
 use crate::net::{self, ScriptRequest, ScriptResponse};
-use crate::shared::{MAX_PARALLEL_FETCHES, NetDone, NetState, Timers};
+use crate::shared::{NetRealm, NetState, SocketState, Timers};
 
 /// The dedicated-worker global prelude (`worker.js`).
 const WORKER_PRELUDE: &str = include_str!("worker.js");
@@ -62,12 +64,16 @@ pub(crate) const WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Commands sent to a worker thread.
 pub(crate) enum ToWorker {
-    Message(String),
+    Message(Parcel),
     Terminate,
+    /// A port message or broadcast for this realm.
+    Hub(HubEvent),
+    /// An event of a nested worker.
+    Child(u32, FromWorker),
     /// A helper thread queued an event; the worker loop should drain it.
     Wake,
     /// A `SharedWorker` connection: the transferred worker-side port.
-    Connect(u64),
+    Connect(Parcel),
     /// A service worker `fetch` event; the answer goes through `reply`.
     Fetch {
         id: u32,
@@ -77,7 +83,7 @@ pub(crate) enum ToWorker {
     /// A page message for a service worker (`event.source` is the client).
     ClientMessage {
         client: u32,
-        wire: String,
+        wire: Parcel,
     },
     /// An `AudioWorkletGlobalScope` command (`worklet.rs`).
     Worklet(crate::worklet::WorkletCommand),
@@ -86,92 +92,126 @@ pub(crate) enum ToWorker {
 /// Events sent from a worker thread to its document.
 pub(crate) enum FromWorker {
     /// A `postMessage` payload (wire format).
-    Message(String),
-    /// An uncaught error (`ErrorEvent`).
+    Message(Parcel),
+    /// An uncaught error (`ErrorEvent`; the thrown value stays in the
+    /// worker, as in browsers).
     Error {
         message: String,
         filename: String,
         line: u32,
         col: u32,
-        /// The thrown value, serialized (`ErrorEvent.error`).
-        wire: Option<String>,
+        /// Its stack frames, for the console.
+        stack: String,
     },
+    /// The worker's script (or a module it imports) could not be loaded: a
+    /// plain `error` event.
+    LoadFailed(String),
     /// `console.*` output; level as in [`console_level`].
     Console(u8, String),
     /// The worker ended (script failure, `close()`, terminate or panic).
     Closed,
-    /// A service worker finished installing and activating.
-    SwActivated,
-    /// A service worker's `install`/`activate` failed.
-    SwFailed(String),
+    /// A service worker's lifecycle.
+    Sw(crate::sw::SwEvent),
     /// A service worker stopped after being idle; the registration stays.
     Idle,
     /// An `AudioWorkletGlobalScope` event (`worklet.rs`).
     Worklet(crate::worklet::WorkletEvent),
 }
 
+/// Where a worker's events go: the queue of the realm that owns it.
+pub(crate) type EventSink = Arc<dyn Fn(FromWorker) + Send + Sync>;
+
+/// An event in a document's queue (`Shared::next_event`).
+pub(crate) enum PageEvent {
+    Hub(HubEvent),
+    Worker(u32, FromWorker),
+}
+
 pub(crate) struct PageWorker {
-    pub(crate) tx: Sender<ToWorker>,
-    rx: Receiver<FromWorker>,
-    pub(crate) terminate: Arc<AtomicBool>,
+    tx: Sender<ToWorker>,
+    terminate: Arc<AtomicBool>,
     /// JS heap bytes of the worker runtime (updated by its thread).
     heap: Arc<AtomicUsize>,
 }
 
-/// Workers of one document. Lives in [`crate::shared::Shared`].
+impl Drop for PageWorker {
+    fn drop(&mut self) {
+        // The flag also interrupts a running script.
+        self.terminate.store(true, Ordering::Relaxed);
+        let _ = self.tx.send(ToWorker::Terminate);
+    }
+}
+
+/// Start a worker thread; its events go to `sink`, `Closed` last.
+fn spawn_worker(
+    name: String,
+    options: WorkerOptions,
+    services: lumen_common::EngineServices,
+    sink: EventSink,
+) -> std::result::Result<PageWorker, String> {
+    let (tx, rx) = channel();
+    let terminate = Arc::new(AtomicBool::new(false));
+    let heap = Arc::new(AtomicUsize::new(0));
+    let (flag, own_tx, own_heap) = (terminate.clone(), tx.clone(), heap.clone());
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn(move || worker_main(options, services, sink, rx, flag, own_tx, own_heap))
+        .map_err(|e| format!("cannot start the worker: {e}"))?;
+    Ok(PageWorker {
+        tx,
+        terminate,
+        heap,
+    })
+}
+
+/// Workers of one document (or, nested, of one worker).
 #[derive(Default)]
 pub(crate) struct PageWorkers {
-    pub map: HashMap<u32, PageWorker>,
+    map: HashMap<u32, PageWorker>,
+    /// Shared workers this document is connected to.
+    shared: Vec<SharedLink>,
     next_id: u32,
 }
 
 impl PageWorkers {
+    fn next_id(&mut self) -> u32 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    /// Start a worker; `sink` makes the event sink for its id.
     fn create(
         &mut self,
         options: WorkerOptions,
         services: lumen_common::EngineServices,
+        sink: impl FnOnce(u32) -> EventSink,
     ) -> std::result::Result<u32, String> {
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let id = self.next_id;
-        let (tx, rx) = channel();
-        let (worker_tx, worker_rx) = channel();
-        let terminate = Arc::new(AtomicBool::new(false));
-        let flag = terminate.clone();
-        let wake_tx = tx.clone();
-        let heap = Arc::new(AtomicUsize::new(0));
-        let worker_heap = heap.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("lumen-worker-{id}"))
-            .stack_size(WORKER_STACK_SIZE)
-            .spawn(move || {
-                worker_main(options, services, worker_tx, rx, flag, wake_tx, worker_heap)
-            });
-        if let Err(e) = spawned {
-            return Err(format!("cannot start the worker: {e}"));
-        }
-        self.map.insert(
-            id,
-            PageWorker {
-                tx,
-                rx: worker_rx,
-                terminate,
-                heap,
-            },
-        );
+        let id = self.next_id();
+        let worker = spawn_worker(format!("lumen-worker-{id}"), options, services, sink(id))?;
+        self.map.insert(id, worker);
         Ok(id)
     }
 
-    fn post(&self, id: u32, wire: String) {
+    fn post(&self, id: u32, wire: Parcel) {
         if let Some(w) = self.map.get(&id) {
             let _ = w.tx.send(ToWorker::Message(wire));
         }
     }
 
-    fn terminate(&mut self, id: u32) {
-        if let Some(w) = self.map.remove(&id) {
-            w.terminate.store(true, Ordering::Relaxed);
-            let _ = w.tx.send(ToWorker::Terminate);
-        }
+    /// Forget worker `id` (`terminate()`, or its thread ended).
+    pub(crate) fn remove(&mut self, id: u32) {
+        self.map.remove(&id);
+    }
+
+    /// Terminate every worker and leave the shared ones.
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.shared.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty() && self.shared.is_empty()
     }
 
     /// JS heap of all workers of this document, in bytes.
@@ -181,50 +221,27 @@ impl PageWorkers {
             .map(|w| w.heap.load(Ordering::Relaxed))
             .sum()
     }
-
-    /// The next event of any worker; `Closed` removes the worker.
-    pub fn next_event(&mut self) -> Option<(u32, FromWorker)> {
-        let mut found = None;
-        for (&id, w) in self.map.iter() {
-            match w.rx.try_recv() {
-                Ok(event) => {
-                    found = Some((id, event));
-                    break;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    found = Some((id, FromWorker::Closed));
-                    break;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some((id, FromWorker::Closed)) = &found {
-            self.map.remove(id);
-        }
-        found
-    }
 }
 
-impl Drop for PageWorkers {
-    fn drop(&mut self) {
-        for (_, w) in self.map.drain() {
-            w.terminate.store(true, Ordering::Relaxed);
-            let _ = w.tx.send(ToWorker::Terminate);
-        }
-    }
-}
+/// (document origin, script URL, name).
+type SharedKey = (String, String, String);
 
-/// Process-wide `SharedWorker` registry: one runtime per
-/// (origin, script URL, name), shared by every connecting document.
+/// Process-wide `SharedWorker` registry: one runtime per [`SharedKey`],
+/// shared by every connecting document.
 #[derive(Default)]
 pub(crate) struct SharedWorkers {
-    map: HashMap<(String, String, String), SharedWorkerEntry>,
+    map: HashMap<SharedKey, SharedWorkerEntry>,
+    /// Client and instance ids.
+    next_id: u64,
 }
 
 struct SharedWorkerEntry {
-    tx: Sender<ToWorker>,
-    terminate: Arc<AtomicBool>,
-    _rx: Receiver<FromWorker>,
+    /// Tells this runtime's events from those of a stopped predecessor.
+    instance: u64,
+    worker: PageWorker,
+    module: bool,
+    /// The connected documents' sinks, in connection order.
+    clients: Vec<(u64, EventSink)>,
 }
 
 impl std::fmt::Debug for SharedWorkers {
@@ -233,55 +250,117 @@ impl std::fmt::Debug for SharedWorkers {
     }
 }
 
-impl SharedWorkers {
-    /// Connect to the shared worker at `key`, spawning its runtime on first
-    /// use; `worker_port` is the worker-side port endpoint (moved here).
-    pub(crate) fn connect(
-        &mut self,
-        key: (String, String, String),
-        options: WorkerOptions,
-        services: lumen_common::EngineServices,
-        worker_port: u64,
-    ) -> std::result::Result<(), String> {
-        if !self.map.contains_key(&key) {
-            let (tx, rx) = channel();
-            let (worker_tx, worker_rx) = channel();
-            let terminate = Arc::new(AtomicBool::new(false));
-            let flag = terminate.clone();
-            let wake_tx = tx.clone();
-            // Shared runtimes are process-wide: not counted in a document's
-            // heap.
-            let worker_heap = Arc::new(AtomicUsize::new(0));
-            let spawned = std::thread::Builder::new()
-                .name("lumen-shared-worker".into())
-                .stack_size(WORKER_STACK_SIZE)
-                .spawn(move || {
-                    worker_main(options, services, worker_tx, rx, flag, wake_tx, worker_heap)
-                });
-            if let Err(e) = spawned {
-                return Err(format!("cannot start the shared worker: {e}"));
+/// A document's connection to a shared worker; the worker ends with the
+/// last one.
+struct SharedLink {
+    workers: Arc<Mutex<SharedWorkers>>,
+    key: SharedKey,
+    client: u64,
+}
+
+impl Drop for SharedLink {
+    fn drop(&mut self) {
+        let mut workers = lock_shared(&self.workers);
+        if let Some(entry) = workers.map.get_mut(&self.key) {
+            entry.clients.retain(|(id, _)| *id != self.client);
+            if entry.clients.is_empty() {
+                workers.map.remove(&self.key);
             }
-            self.map.insert(
-                key.clone(),
-                SharedWorkerEntry {
-                    tx,
-                    terminate,
-                    _rx: worker_rx,
-                },
-            );
         }
-        let entry = self.map.get(&key).expect("inserted above");
-        let _ = entry.tx.send(ToWorker::Connect(worker_port));
-        Ok(())
     }
 }
 
-impl Drop for SharedWorkers {
-    fn drop(&mut self) {
-        for (_, e) in self.map.drain() {
-            e.terminate.store(true, Ordering::Relaxed);
-            let _ = e.tx.send(ToWorker::Terminate);
+fn lock_shared(workers: &Mutex<SharedWorkers>) -> std::sync::MutexGuard<'_, SharedWorkers> {
+    workers.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Connect to the shared worker at `key`, starting it on first use.
+/// `worker_port` is the worker-side port (in transit); a failed load reaches
+/// `client`.
+fn connect_shared(
+    workers: &Arc<Mutex<SharedWorkers>>,
+    key: SharedKey,
+    options: WorkerOptions,
+    services: lumen_common::EngineServices,
+    worker_port: Parcel,
+    client: EventSink,
+) -> std::result::Result<SharedLink, String> {
+    let mut locked = lock_shared(workers);
+    locked.next_id += 1;
+    let id = locked.next_id;
+    let link = |key| SharedLink {
+        workers: workers.clone(),
+        key,
+        client: id,
+    };
+    if let Some(entry) = locked.map.get_mut(&key) {
+        if entry.module != options.module {
+            client(FromWorker::LoadFailed(
+                "the running shared worker has another type".to_owned(),
+            ));
+        } else {
+            entry.clients.push((id, client));
+            let _ = entry.worker.tx.send(ToWorker::Connect(worker_port));
         }
+        return Ok(link(key));
+    }
+    let module = options.module;
+    let sink: EventSink = {
+        let (workers, key) = (Arc::downgrade(workers), key.clone());
+        Arc::new(move |event| {
+            if let Some(workers) = workers.upgrade() {
+                shared_worker_event(&workers, &key, id, event);
+            }
+        })
+    };
+    let worker = spawn_worker("lumen-shared-worker".to_owned(), options, services, sink)?;
+    let _ = worker.tx.send(ToWorker::Connect(worker_port));
+    locked.map.insert(
+        key.clone(),
+        SharedWorkerEntry {
+            instance: id,
+            worker,
+            module,
+            clients: vec![(id, client)],
+        },
+    );
+    Ok(link(key))
+}
+
+/// An event of the shared worker runtime `instance`: every client hears of a
+/// failed load, the console output goes to the first one.
+fn shared_worker_event(
+    workers: &Mutex<SharedWorkers>,
+    key: &SharedKey,
+    instance: u64,
+    event: FromWorker,
+) {
+    let mut workers = lock_shared(workers);
+    let Some(entry) = workers.map.get(key).filter(|e| e.instance == instance) else {
+        return;
+    };
+    match event {
+        FromWorker::LoadFailed(message) => {
+            for (_, client) in &entry.clients {
+                client(FromWorker::LoadFailed(message.clone()));
+            }
+            workers.map.remove(key);
+        }
+        FromWorker::Closed => {
+            workers.map.remove(key);
+        }
+        // Uncaught errors stay in the worker, as in browsers.
+        FromWorker::Error { message, stack, .. } => {
+            if let Some((_, client)) = entry.clients.first() {
+                client(FromWorker::Console(4, format!("{message}{stack}")));
+            }
+        }
+        FromWorker::Console(level, text) => {
+            if let Some((_, client)) = entry.clients.first() {
+                client(FromWorker::Console(level, text));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -290,7 +369,7 @@ pub(crate) fn install_page<'js>(
     ctx: &Ctx<'js>,
     s: &Rc<crate::shared::Shared>,
 ) -> Result<Object<'js>> {
-    let n = Object::new(ctx.clone())?;
+    let n = crate::natives::private_object(ctx)?;
     {
         let sh = s.clone();
         n.set(
@@ -298,38 +377,24 @@ pub(crate) fn install_page<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, input: String, module: bool, name: String| -> Result<u32> {
-                    let Some(url) = sh.with_doc(|d| d.resolve_url(&input)) else {
-                        return Err(Exception::throw_dom(
-                            &ctx,
-                            "SyntaxError",
-                            &format!("Failed to construct 'Worker': The URL '{input}' is invalid."),
-                        ));
-                    };
-                    let top_level = sh.with_doc(|d| Some(d.url.clone()));
-                    // Worker scripts are same-origin (or `data:`); anything
-                    // else throws at construction, as in Chrome (LinkedIn
-                    // probes `chrome://juggler/content` this way).
-                    if let Some(doc_url) = &top_level
-                        && url.scheme() != "data"
-                    {
-                        let doc_origin = doc_url.origin();
-                        if doc_origin.is_tuple() && url.origin() != doc_origin {
-                            return Err(Exception::throw_dom(
-                                &ctx,
-                                "SecurityError",
-                                &format!(
-                                    "Failed to construct 'Worker': Script at '{url}' cannot be accessed from origin '{}'.",
-                                    doc_origin.ascii_serialization()
-                                ),
-                            ));
-                        }
-                    }
+                    let url = script_url(
+                        &ctx,
+                        "Worker",
+                        sh.with_doc(|d| d.resolve_url(&input)),
+                        &input,
+                        &sh.origin(),
+                    )?;
+                    let client = sh.client();
                     let options = WorkerOptions {
-                        source: preload_blob(&sh.services, &url),
+                        source: preload_blob(&sh.services, &client, &url, module),
+                        origin: worker_origin(&url, sh.origin_key()),
                         url,
                         module,
                         name,
-                        top_level,
+                        client,
+                        secure: is_secure(&sh.client().url),
+                        user_agent: lumen_common::net::user_agent_for(&sh.doc_url()).to_owned(),
+                        caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
                         waker: sh.waker.borrow().clone(),
                         hub: sh.hub.clone(),
@@ -337,10 +402,10 @@ pub(crate) fn install_page<'js>(
                         shared: false,
                         sw: None,
                     };
-                    match sh.workers.borrow_mut().create(options, sh.services.clone()) {
-                        Ok(id) => Ok(id),
-                        Err(e) => Err(Exception::throw_dom(&ctx, "NetworkError", &e)),
-                    }
+                    sh.workers
+                        .borrow_mut()
+                        .create(options, sh.services.clone(), |id| sh.worker_sink(id))
+                        .map_err(|e| Exception::throw_dom(&ctx, "NetworkError", &e))
                 },
             )?,
         )?;
@@ -350,7 +415,7 @@ pub(crate) fn install_page<'js>(
         n.set(
             "post",
             Function::new(ctx.clone(), move |id: u32, wire: String| {
-                sh.workers.borrow().post(id, wire);
+                sh.workers.borrow().post(id, Parcel::new(&sh.hub, wire));
             })?,
         )?;
     }
@@ -359,77 +424,77 @@ pub(crate) fn install_page<'js>(
         n.set(
             "terminate",
             Function::new(ctx.clone(), move |id: u32| {
-                sh.workers.borrow_mut().terminate(id);
+                sh.workers.borrow_mut().remove(id);
             })?,
         )?;
     }
-    n.set(
-        "detach",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
-                let mut buffer = ArrayBuffer::from_value(value).ok_or_else(|| {
-                    Exception::throw_dom(
-                        &ctx,
-                        "DataCloneError",
-                        "The provided value is not transferable.",
-                    )
-                })?;
-                buffer.detach();
-                Ok(())
-            },
-        )?,
-    )?;
     {
         let sh = s.clone();
         n.set(
             "sharedWorkerConnect",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, input: String, module: bool, name: String| -> Result<u64> {
-                    let Some(url) = sh.with_doc(|d| d.resolve_url(&input)) else {
+                move |ctx: Ctx<'js>,
+                      input: String,
+                      module: bool,
+                      name: String|
+                      -> Result<Vec<u64>> {
+                    let origin = sh.origin_key();
+                    if origin.storage().is_none() {
                         return Err(Exception::throw_dom(
                             &ctx,
-                            "SyntaxError",
-                            &format!(
-                                "Failed to construct 'SharedWorker': The URL '{input}' is invalid."
-                            ),
-                        ));
-                    };
-                    let top_level = sh.with_doc(|d| Some(d.url.clone()));
-                    let origin = url.origin().ascii_serialization();
-                    let key = (origin, url.as_str().to_owned(), name.clone());
-                    let realm = sh.hub_realm();
-                    let (page_port, worker_port) = sh.hub.pair(realm);
-                    if !sh.hub.move_port(realm, worker_port) {
-                        return Err(Exception::throw_dom(
-                            &ctx,
-                            "NetworkError",
-                            "cannot transfer the shared worker port",
+                            "SecurityError",
+                            "Failed to construct 'SharedWorker': Access to shared workers is denied to origin 'null'.",
                         ));
                     }
+                    let url = script_url(
+                        &ctx,
+                        "SharedWorker",
+                        sh.with_doc(|d| d.resolve_url(&input)),
+                        &input,
+                        &sh.origin(),
+                    )?;
+                    // By the creator's origin: a `data:` script's own is
+                    // opaque.
+                    let key = (
+                        origin.as_str().to_owned(),
+                        url.as_str().to_owned(),
+                        name.clone(),
+                    );
+                    let realm = sh.hub_realm();
+                    let (page_port, worker_port) = sh.hub.pair(realm);
+                    let worker_port = Parcel::port(&sh.hub, realm, worker_port);
+                    let client = sh.client();
                     let options = WorkerOptions {
-                        source: preload_blob(&sh.services, &url),
+                        source: preload_blob(&sh.services, &client, &url, module),
+                        origin: worker_origin(&url, origin),
                         url,
                         module,
                         name,
-                        top_level,
+                        client,
+                        secure: is_secure(&sh.client().url),
+                        user_agent: lumen_common::net::user_agent_for(&sh.doc_url()).to_owned(),
+                        caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
-                        waker: None,
+                        waker: sh.waker.borrow().clone(),
                         hub: sh.hub.clone(),
                         storage: sh.storage().clone(),
                         shared: true,
                         sw: None,
                     };
-                    match sh
-                        .shared_workers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .connect(key, options, sh.services.clone(), worker_port)
-                    {
-                        Ok(()) => Ok(page_port),
-                        Err(e) => Err(Exception::throw_dom(&ctx, "NetworkError", &e)),
-                    }
+                    let mut workers = sh.workers.borrow_mut();
+                    let id = workers.next_id();
+                    let link = connect_shared(
+                        &sh.shared_workers,
+                        key,
+                        options,
+                        sh.services.clone(),
+                        worker_port,
+                        sh.worker_sink(id),
+                    )
+                    .map_err(|e| Exception::throw_dom(&ctx, "NetworkError", &e))?;
+                    workers.shared.push(link);
+                    Ok(vec![u64::from(id), page_port])
                 },
             )?,
         )?;
@@ -440,7 +505,7 @@ pub(crate) fn install_page<'js>(
     };
     let origin = {
         let sh = s.clone();
-        Rc::new(move || sh.doc_url().origin().ascii_serialization()) as Rc<dyn Fn() -> String>
+        Rc::new(move || sh.origin_key()) as Rc<dyn Fn() -> OriginKey>
     };
     install_messaging(ctx, &n, s.hub.clone(), realm, origin)?;
     Ok(n)
@@ -455,10 +520,10 @@ pub(crate) struct WorkerOptions {
     pub(crate) url: Url,
     pub(crate) module: bool,
     pub(crate) name: String,
-    pub(crate) top_level: Option<Url>,
+    /// The document or worker that started it.
+    pub(crate) client: Client,
     pub(crate) limits: ScriptLimits,
-    /// Wakes the tab thread (or, for a nested worker, the parent worker
-    /// thread) when this worker queues an event.
+    /// Wakes the tab thread to repaint after canvas draws.
     pub(crate) waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Process-wide cross-realm port/broadcast hub.
     pub(crate) hub: Arc<crate::hub::Hub>,
@@ -468,51 +533,157 @@ pub(crate) struct WorkerOptions {
     pub(crate) shared: bool,
     /// This is a service worker runtime (`swglobal` prelude, lifecycle).
     pub(crate) sw: Option<crate::sw::SwInit>,
+    /// The realm's origin (see [`worker_origin`]).
+    pub(crate) origin: OriginKey,
+    /// `isSecureContext`, from the creator.
+    pub(crate) secure: bool,
+    /// The creator's user agent string (a host can have its own).
+    pub(crate) user_agent: String,
+    /// CacheStorage (`None`: an audio worklet).
+    pub(crate) caches: Option<std::sync::Weak<crate::sw::ServiceWorkers>>,
     /// The script of a `blob:` URL, read at construction (see
     /// [`preload_blob`]).
-    pub(crate) source: Option<String>,
+    pub(crate) source: Option<std::result::Result<TopScript, String>>,
+}
+
+/// A worker's own script: its source and the URL that answered (after
+/// redirects), which becomes the realm's `location`.
+#[derive(Clone)]
+pub(crate) struct TopScript {
+    source: String,
+    url: Url,
+}
+
+impl TopScript {
+    pub(crate) fn new(source: String, url: Url) -> TopScript {
+        TopScript { source, url }
+    }
 }
 
 /// A `blob:` worker script is read when the worker is constructed: pages
 /// revoke the URL right after `new Worker(url)` (Adobe, Dropbox), and the
 /// worker thread would fetch it too late.
-pub(crate) fn preload_blob(services: &lumen_common::EngineServices, url: &Url) -> Option<String> {
-    if url.scheme() != "blob" {
-        return None;
+fn preload_blob(
+    services: &lumen_common::EngineServices,
+    client: &Client,
+    url: &Url,
+    module: bool,
+) -> Option<std::result::Result<TopScript, String>> {
+    (url.scheme() == "blob").then(|| fetch_top_script(services, client, url, module))
+}
+
+/// The one origin check of `Worker` and `SharedWorker` (and nested workers):
+/// `url` is the resolved script URL of a constructor called by the document
+/// or worker of `origin`. A script has that origin or is a `data:`
+/// URL (which runs in an opaque origin of its own); anything else throws, as
+/// in Chrome (LinkedIn probes `chrome://juggler/content` this way).
+fn script_url(
+    ctx: &Ctx<'_>,
+    interface: &str,
+    url: Option<Url>,
+    input: &str,
+    origin: &Origin,
+) -> Result<Url> {
+    let Some(url) = url else {
+        return Err(Exception::throw_dom(
+            ctx,
+            "SyntaxError",
+            &format!("Failed to construct '{interface}': '{input}' is not a valid URL."),
+        ));
+    };
+    let same = if origin.is_tuple() {
+        url.origin() == *origin
+    } else {
+        // An opaque client can only name its own `blob:null/…` URLs.
+        url.scheme() == "blob" && !url.origin().is_tuple()
+    };
+    if same || url.scheme() == "data" {
+        return Ok(url);
     }
-    let response = services
-        .fetcher
-        .fetch(&Request::get(url.clone(), Destination::Script))
-        .ok()?;
-    Some(String::from_utf8_lossy(strip_bom(&response.body)).into_owned())
+    Err(Exception::throw_dom(
+        ctx,
+        "SecurityError",
+        &format!(
+            "Failed to construct '{interface}': Script at '{url}' cannot be accessed from origin '{}'.",
+            origin.ascii_serialization()
+        ),
+    ))
+}
+
+/// A client URL whose document or worker is a secure context.
+pub(crate) fn is_secure(url: &Url) -> bool {
+    let inner = match url.scheme() {
+        "blob" => Url::parse(&url.origin().ascii_serialization()).ok(),
+        _ => None,
+    };
+    let url = inner.as_ref().unwrap_or(url);
+    matches!(url.scheme(), "https" | "file")
+        || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// The origin of a worker running `url` for a client of origin `client`: a
+/// `data:` worker gets a new opaque one, any other script passed
+/// [`script_url`] and shares the client's.
+fn worker_origin(url: &Url, client: OriginKey) -> OriginKey {
+    if url.scheme() == "data" {
+        OriginKey::opaque()
+    } else {
+        client
+    }
+}
+
+/// What a worker running `url` makes its requests as: its own URL, the origin
+/// [`worker_origin`] gives it, and its creator's place on the page.
+fn worker_client(url: &Url, creator: Client) -> Client {
+    Client {
+        url: url.clone(),
+        initiator: if url.scheme() == "data" {
+            Initiator::Origin(Origin::new_opaque())
+        } else {
+            creator.initiator
+        },
+        ..creator
+    }
 }
 
 pub(crate) struct WorkerShared {
     pub(crate) url: Url,
+    pub(crate) origin: OriginKey,
+    pub(crate) caches: Option<std::sync::Weak<crate::sw::ServiceWorkers>>,
+    secure: bool,
     module: bool,
     name: String,
     user_agent: String,
-    top_level: Option<Url>,
+    /// What this worker's requests are made as.
+    client: Client,
     services: lumen_common::EngineServices,
     limits: ScriptLimits,
-    tx: Sender<FromWorker>,
+    sink: EventSink,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// This worker's own queue.
+    queue: Sender<ToWorker>,
     /// Wakes this worker's own loop (helper threads).
     local_wake: Arc<dyn Fn() + Send + Sync>,
     terminate: Arc<AtomicBool>,
     timers: RefCell<Timers>,
     net: RefCell<NetState>,
+    /// WebSockets and EventSources (one thread each, closed with the realm).
+    sockets: RefCell<SocketState>,
     bodies: RefCell<HashMap<u32, Vec<u8>>>,
     next_body: Cell<u32>,
-    /// Canvas surfaces this realm's script created (`OffscreenCanvas`,
-    /// `ImageBitmap`); released when the worker stops. Transferred element
-    /// placeholders belong to the page and are not in here.
-    canvas_handles: Rc<RefCell<HashSet<u32>>>,
+    /// Canvas surfaces this realm may name: those its script created
+    /// (`OffscreenCanvas`, `ImageBitmap`; released when the worker stops) and
+    /// transferred element placeholders, which belong to the page.
+    canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
     deadline: Rc<Cell<Option<Instant>>>,
     interrupted: Rc<Cell<bool>>,
     time_origin: Instant,
     close_requested: Cell<bool>,
+    /// A module of the worker's own graph could not be fetched.
+    load_failed: RefCell<Option<String>>,
     rejections: Rc<RefCell<crate::shared::Rejections>>,
+    /// Promises handled after they were rejected without a handler.
+    handled: Rc<RefCell<Vec<Persistent<Value<'static>>>>>,
     /// Workers started by this worker (`new Worker` inside a worker).
     children: RefCell<PageWorkers>,
     shared: bool,
@@ -520,7 +691,6 @@ pub(crate) struct WorkerShared {
     pub hub: Arc<crate::hub::Hub>,
     storage: Arc<crate::storage::SiteStorage>,
     hub_realm: Cell<Option<u64>>,
-    hub_rx: RefCell<Option<Receiver<crate::hub::HubEvent>>>,
     /// Service worker runtime state (`None` for ordinary workers).
     pub(crate) sw: Option<crate::sw::SwWorker>,
     /// Audio worklet scope state (`None` for ordinary workers).
@@ -529,23 +699,27 @@ pub(crate) struct WorkerShared {
 
 impl WorkerShared {
     pub(crate) fn send(&self, event: FromWorker) {
-        let _ = self.tx.send(event);
-        if let Some(wake) = &self.waker {
-            wake();
-        }
+        (self.sink)(event);
+    }
+
+    /// A message this realm posts to itself (a service worker's own object).
+    pub(crate) fn post_to_self(&self, wire: String) {
+        let wire = Parcel::new(&self.hub, wire);
+        let _ = self.queue.send(ToWorker::Message(wire));
     }
 
     fn console(&self, level: u8, text: String) {
         self.send(FromWorker::Console(level, text));
     }
 
-    fn error(&self, message: String, filename: String, line: u32, col: u32, wire: Option<String>) {
+    /// An uncaught error without a location in the script.
+    fn error(&self, message: String, filename: String) {
         self.send(FromWorker::Error {
             message,
             filename,
-            line,
-            col,
-            wire,
+            line: 0,
+            col: 0,
+            stack: String::new(),
         });
     }
 
@@ -554,21 +728,11 @@ impl WorkerShared {
         if let Some(id) = self.hub_realm.get() {
             return id;
         }
-        let (id, rx) = self.hub.register(Some(self.local_wake.clone()));
+        let queue = self.queue.clone();
+        let id = self.hub.register(Arc::new(move |event| {
+            let _ = queue.send(ToWorker::Hub(event));
+        }));
         self.hub_realm.set(Some(id));
-        *self.hub_rx.borrow_mut() = Some(rx);
-        id
-    }
-
-    fn next_hub_event(&self) -> Option<crate::hub::HubEvent> {
-        let rx = self.hub_rx.borrow_mut();
-        rx.as_ref()?.try_recv().ok()
-    }
-
-    fn store_body(&self, body: Vec<u8>) -> u32 {
-        let id = self.next_body.get();
-        self.next_body.set(id.wrapping_add(1).max(1));
-        self.bodies.borrow_mut().insert(id, body);
         id
     }
 }
@@ -576,13 +740,24 @@ impl WorkerShared {
 pub(crate) fn worker_main(
     options: WorkerOptions,
     services: lumen_common::EngineServices,
-    tx: Sender<FromWorker>,
+    sink: EventSink,
     rx: Receiver<ToWorker>,
     terminate: Arc<AtomicBool>,
-    wake_tx: Sender<ToWorker>,
+    queue: Sender<ToWorker>,
     heap: Arc<AtomicUsize>,
 ) {
-    worker_main_with(options, services, tx, rx, terminate, wake_tx, heap, None);
+    worker_main_with(options, services, sink, rx, terminate, queue, heap, None);
+}
+
+/// Tells the owner of a worker whose thread panics that it is gone.
+struct ClosedOnPanic(EventSink);
+
+impl Drop for ClosedOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            (self.0)(FromWorker::Closed);
+        }
+    }
 }
 
 /// [`worker_main`]; `worklet` makes the realm an `AudioWorkletGlobalScope`
@@ -591,47 +766,76 @@ pub(crate) fn worker_main(
 pub(crate) fn worker_main_with(
     mut options: WorkerOptions,
     services: lumen_common::EngineServices,
-    tx: Sender<FromWorker>,
+    sink: EventSink,
     rx: Receiver<ToWorker>,
     terminate: Arc<AtomicBool>,
-    wake_tx: Sender<ToWorker>,
+    queue: Sender<ToWorker>,
     heap: Arc<AtomicUsize>,
     worklet: Option<crate::worklet::WorkletInit>,
 ) {
+    let _closed = ClosedOnPanic(sink.clone());
     let local_wake: Arc<dyn Fn() + Send + Sync> = {
-        let tx = wake_tx;
+        let queue = queue.clone();
         Arc::new(move || {
-            let _ = tx.send(ToWorker::Wake);
+            let _ = queue.send(ToWorker::Wake);
         })
     };
+    // Fetch the worker's own script first: no runtime is needed to fail
+    // cleanly, and the response URL is the realm's location.
+    let mut source = String::new();
+    if worklet.is_none() {
+        let script = options.source.take().unwrap_or_else(|| {
+            fetch_top_script(&services, &options.client, &options.url, options.module)
+        });
+        match script {
+            Ok(script) => {
+                source = script.source;
+                options.url = script.url;
+            }
+            Err(e) => {
+                sink(FromWorker::LoadFailed(format!(
+                    "Failed to load worker script '{}': {e}",
+                    options.url
+                )));
+                sink(FromWorker::Closed);
+                return;
+            }
+        }
+    }
     let shared = Rc::new(WorkerShared {
-        user_agent: lumen_common::net::user_agent_for(&options.url).to_owned(),
+        user_agent: options.user_agent.clone(),
+        caches: options.caches.clone(),
+        secure: options.secure,
         url: options.url.clone(),
+        origin: options.origin.clone(),
         module: options.module,
         name: options.name.clone(),
-        top_level: options.top_level.clone(),
+        client: worker_client(&options.url, options.client.clone()),
         services,
         limits: options.limits,
-        tx,
+        sink,
         waker: options.waker.clone(),
+        queue,
         local_wake: local_wake.clone(),
         terminate: terminate.clone(),
         timers: RefCell::new(Timers::default()),
         net: RefCell::new(NetState::new()),
+        sockets: RefCell::default(),
         bodies: RefCell::new(HashMap::new()),
         next_body: Cell::new(1),
-        canvas_handles: Rc::new(RefCell::new(HashSet::new())),
+        canvas_handles: Rc::default(),
         deadline: Rc::new(Cell::new(None)),
         interrupted: Rc::new(Cell::new(false)),
         time_origin: Instant::now(),
         close_requested: Cell::new(false),
+        load_failed: RefCell::new(None),
         rejections: Rc::new(RefCell::new(Vec::new())),
+        handled: Rc::default(),
         children: RefCell::new(PageWorkers::default()),
         shared: options.shared,
         hub: options.hub.clone(),
         storage: options.storage.clone(),
         hub_realm: Cell::new(None),
-        hub_rx: RefCell::new(None),
         sw: options.sw.as_ref().map(|sw| crate::sw::SwWorker {
             manager: sw.manager.clone(),
             reg: sw.reg,
@@ -644,58 +848,6 @@ pub(crate) fn worker_main_with(
         }),
         worklet: worklet.map(crate::worklet::WorkletState::new),
     });
-
-    // Fetch the worker script first: no runtime is needed to fail cleanly.
-    let source = match &options.sw {
-        _ if shared.worklet.is_some() => String::new(),
-        Some(sw) => match crate::sw::fetch_script(&shared.services, &options.url) {
-            Ok((source, headers)) => {
-                if !crate::sw::scope_allowed(&headers, &sw.script_dir, &sw.scope) {
-                    let message = format!(
-                        "The scope '{}' is not allowed by the script's Service-Worker-Allowed header",
-                        sw.scope.as_str()
-                    );
-                    if let Some(tx) = shared.sw.as_ref().and_then(|w| w.start.borrow_mut().take()) {
-                        let _ = tx.send(Err(message.clone()));
-                    }
-                    shared.error(message, options.url.as_str().to_owned(), 0, 0, None);
-                    shared.send(FromWorker::Closed);
-                    return;
-                }
-                source
-            }
-            Err(e) => {
-                let message = format!(
-                    "Failed to load service worker script '{}': {e}",
-                    options.url
-                );
-                if let Some(tx) = shared.sw.as_ref().and_then(|w| w.start.borrow_mut().take()) {
-                    let _ = tx.send(Err(message.clone()));
-                }
-                shared.error(message, options.url.as_str().to_owned(), 0, 0, None);
-                shared.send(FromWorker::Closed);
-                return;
-            }
-        },
-        None => match options
-            .source
-            .take()
-            .map_or_else(|| fetch_script(&shared, &options.url), Ok)
-        {
-            Ok(source) => source,
-            Err(e) => {
-                shared.error(
-                    format!("Failed to load worker script '{}': {e}", options.url),
-                    options.url.as_str().to_owned(),
-                    0,
-                    0,
-                    None,
-                );
-                shared.send(FromWorker::Closed);
-                return;
-            }
-        },
-    };
 
     let runtime =
         Runtime::new_with_alloc(RustAllocator).expect("cannot allocate a QuickJS runtime");
@@ -721,13 +873,19 @@ pub(crate) fn worker_main_with(
     }
     {
         let rejections = shared.rejections.clone();
+        let late = shared.handled.clone();
         runtime.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx, promise, reason, handled| {
                 let mut list = rejections.borrow_mut();
                 if handled {
+                    let before = list.len();
                     list.retain(|(p, _)| {
                         p.clone().restore(&ctx).is_ok_and(|v: Value| v != promise)
                     });
+                    let mut late = late.borrow_mut();
+                    if list.len() == before && late.len() < 64 {
+                        late.push(Persistent::save(&ctx, promise));
+                    }
                 } else if list.len() < 64 {
                     list.push((
                         Persistent::save(&ctx, promise),
@@ -749,6 +907,7 @@ pub(crate) fn worker_main_with(
     let internals = context.with(|ctx| {
         let built = (|| {
             let n = install_worker(&ctx, &shared)?;
+            n.set("primordials", natives::primordials(&ctx)?)?;
             ctx.globals().set("__lumenWorker", n)?;
             let mut opts = EvalOptions::default();
             opts.filename = Some("lumen:worker".to_owned());
@@ -765,9 +924,6 @@ pub(crate) fn worker_main_with(
                 shared.error(
                     format!("JavaScript unavailable: worker prelude failed: {msg}"),
                     String::new(),
-                    0,
-                    0,
-                    None,
                 );
                 None
             }
@@ -788,6 +944,7 @@ pub(crate) fn worker_main_with(
         internals: Some(internals),
         timeout_reported: Cell::new(false),
         heap,
+        next_measure: Cell::new(Instant::now()),
     };
     let started = worker.shared.worklet.is_some() || worker.start(&source);
     if worker.shared.sw.is_some() {
@@ -821,6 +978,8 @@ struct WorkerThread {
     internals: Option<Persistent<Object<'static>>>,
     timeout_reported: Cell<bool>,
     heap: Arc<AtomicUsize>,
+    /// When `heap` may be measured again.
+    next_measure: Cell<Instant>,
 }
 
 impl WorkerThread {
@@ -839,7 +998,14 @@ impl WorkerThread {
                 ctx.eval_with_options::<Value, _>(source, opts).map(drop)
             };
             if let Err(e) = result {
-                self.report_error(ctx, i, e);
+                // An import that cannot be fetched is a failed load, not an
+                // uncaught error.
+                if let Some(message) = self.shared.load_failed.borrow_mut().take() {
+                    let _ = ctx.catch();
+                    self.shared.send(FromWorker::LoadFailed(message));
+                } else {
+                    self.report_error(ctx, i, e);
+                }
                 false
             } else {
                 true
@@ -885,9 +1051,16 @@ impl WorkerThread {
                 None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(d) => self.rx.recv_timeout(d),
             };
-            let mut message = None;
             match received {
-                Ok(ToWorker::Message(wire)) => message = Some(wire),
+                Ok(ToWorker::Message(wire)) => {
+                    self.entry(|ctx, i| self.call::<_, ()>(ctx, i, "message", (wire.text(),)));
+                }
+                Ok(ToWorker::Hub(event)) => {
+                    self.entry(|ctx, i| self.deliver_hub(ctx, i, event));
+                }
+                Ok(ToWorker::Child(id, event)) => {
+                    self.entry(|ctx, i| self.deliver_child(ctx, i, id, event));
+                }
                 Ok(ToWorker::Wake) => {}
                 Ok(ToWorker::Fetch { id, request, reply }) => {
                     if let Some(sw) = &self.shared.sw {
@@ -903,6 +1076,14 @@ impl WorkerThread {
                                 desc.set("body", ArrayBuffer::new(ctx.clone(), body.clone())?)?;
                             }
                             desc.set("destination", request.destination.clone())?;
+                            desc.set(
+                                "redirect",
+                                match request.redirect {
+                                    Redirect::Follow => "follow",
+                                    Redirect::Manual => "manual",
+                                    Redirect::Error => "error",
+                                },
+                            )?;
                             desc.set("clientUrl", request.client_url.clone())?;
                             Ok(desc)
                         })();
@@ -924,7 +1105,7 @@ impl WorkerThread {
                     self.entry(|ctx, i| {
                         if let Err(e) = i
                             .get::<_, Function>("clientMessage")
-                            .and_then(|f| f.call::<_, ()>((client, wire)))
+                            .and_then(|f| f.call::<_, ()>((client, wire.text())))
                         {
                             self.report_error(ctx, i, e);
                         }
@@ -941,7 +1122,7 @@ impl WorkerThread {
                     self.entry(|ctx, i| {
                         if let Err(e) = i
                             .get::<_, Function>("connect")
-                            .and_then(|f| f.call::<_, ()>((port,)))
+                            .and_then(|f| f.call::<_, ()>((port.text(),)))
                         {
                             self.report_error(ctx, i, e);
                         }
@@ -959,18 +1140,14 @@ impl WorkerThread {
                     }
                 }
             }
-            if let Some(wire) = message {
+            if self.shared.net.borrow().in_flight() {
                 self.entry(|ctx, i| {
-                    if let Err(e) = i
-                        .get::<_, Function>("message")
-                        .and_then(|f| f.call::<_, ()>((wire,)))
-                    {
-                        self.report_error(ctx, i, e);
-                    }
+                    self.deliver_network(ctx, i);
+                    self.deliver_heads(ctx, i);
                 });
             }
-            if self.shared.net.borrow().in_flight() {
-                self.entry(|ctx, i| self.deliver_network(ctx, i));
+            if !self.shared.sockets.borrow().is_empty() {
+                self.entry(|ctx, i| self.deliver_sockets(ctx, i));
             }
             let now = Instant::now();
             if self
@@ -982,8 +1159,6 @@ impl WorkerThread {
             {
                 self.entry(|ctx, i| self.run_timers(ctx, i, now));
             }
-            self.entry_deliver_hub();
-            self.entry_deliver_children();
             if crate::worklet::collect(&self.shared) {
                 self.entry(|ctx, i| crate::worklet::render(ctx, i, &self.shared));
             }
@@ -994,73 +1169,64 @@ impl WorkerThread {
         }
     }
 
-    /// Deliver cross-realm MessagePort/BroadcastChannel events.
-    fn entry_deliver_hub(&self) {
-        if self.shared.hub_realm.get().is_none() {
-            return;
-        }
-        self.entry(|ctx, i| {
-            while let Some(event) = self.shared.next_hub_event() {
-                match event {
-                    crate::hub::HubEvent::PortMessage { port, wire } => {
-                        self.call::<_, ()>(ctx, i, "portMessage", (port, wire));
-                    }
-                    crate::hub::HubEvent::PortClosed { port } => {
-                        self.call::<_, ()>(ctx, i, "portClosed", (port,));
-                    }
-                    crate::hub::HubEvent::Broadcast { sub, wire, origin } => {
-                        self.call::<_, ()>(ctx, i, "broadcastMessage", (sub, wire, origin));
-                    }
-                    // Workers have no `localStorage` and never subscribe to
-                    // permission changes or ask the platform.
-                    crate::hub::HubEvent::Storage { .. }
-                    | crate::hub::HubEvent::Permission { .. }
-                    | crate::hub::HubEvent::NotificationEvent { .. }
-                    | crate::hub::HubEvent::Platform { .. } => {}
+    /// Deliver a `MessagePort`/`BroadcastChannel` event.
+    fn deliver_hub<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, event: HubEvent) {
+        match event {
+            HubEvent::PortReady { port } => {
+                let Some(realm) = self.shared.hub_realm.get() else {
+                    return;
+                };
+                if let Some(wire) = self.shared.hub.take(realm, port) {
+                    self.call::<_, ()>(ctx, i, "portMessage", (port, wire.text()));
                 }
-                self.drain(ctx, i);
             }
-        });
+            HubEvent::PortDone { port } => {
+                self.call::<_, ()>(ctx, i, "portDone", (port,));
+            }
+            HubEvent::Broadcast { sub, wire, origin } => {
+                self.call::<_, ()>(ctx, i, "broadcastMessage", (sub, wire, origin));
+            }
+            // Workers have no `localStorage` and never subscribe to
+            // permission changes or ask the platform.
+            HubEvent::Storage { .. }
+            | HubEvent::Permission { .. }
+            | HubEvent::NotificationEvent { .. }
+            | HubEvent::Platform { .. }
+            | HubEvent::WebGlEvicted => {}
+        }
     }
 
-    /// Deliver nested workers' events (they wake this loop through
-    /// `local_wake`).
-    fn entry_deliver_children(&self) {
-        if self.shared.children.borrow().map.is_empty() {
-            return;
-        }
-        self.entry(|ctx, i| {
-            loop {
-                let Some((id, event)) = self.shared.children.borrow_mut().next_event() else {
-                    break;
-                };
-                match event {
-                    FromWorker::Message(wire) => {
-                        self.call::<_, ()>(ctx, i, "workerMessage", (id, wire));
-                    }
-                    FromWorker::Error {
-                        message,
-                        filename,
-                        line,
-                        col,
-                        wire,
-                    } => {
-                        self.call::<_, ()>(
-                            ctx,
-                            i,
-                            "workerError",
-                            (id, message, filename, line, col, wire),
-                        );
-                    }
-                    FromWorker::Console(level, text) => self.shared.console(level, text),
-                    FromWorker::Closed => {
-                        self.call::<_, ()>(ctx, i, "workerClosed", (id,));
-                    }
-                    _ => {}
-                }
-                self.drain(ctx, i);
+    /// Deliver an event of nested worker `id`.
+    fn deliver_child<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, id: u32, event: FromWorker) {
+        match event {
+            FromWorker::Message(wire) => {
+                self.call::<_, ()>(ctx, i, "workerMessage", (id, wire.text()));
             }
-        });
+            FromWorker::Error {
+                message,
+                filename,
+                line,
+                col,
+                stack,
+            } => {
+                self.call::<_, ()>(
+                    ctx,
+                    i,
+                    "workerError",
+                    (id, message, filename, line, col, stack),
+                );
+            }
+            FromWorker::LoadFailed(message) => {
+                self.shared.console(4, message);
+                self.call::<_, ()>(ctx, i, "workerLoadFailed", (id,));
+            }
+            FromWorker::Console(level, text) => self.shared.console(level, text),
+            FromWorker::Closed => {
+                self.shared.children.borrow_mut().remove(id);
+                self.call::<_, ()>(ctx, i, "workerClosed", (id,));
+            }
+            _ => {}
+        }
     }
 
     fn finish(&self) {
@@ -1081,6 +1247,7 @@ impl Drop for WorkerThread {
         if let Some(id) = self.shared.hub_realm.take() {
             self.shared.hub.unregister(id);
         }
+        self.shared.children.borrow_mut().clear();
         // WebAssembly state holds strong JS references (imported functions,
         // externrefs, cached wrappers): break those cycles while the context
         // is alive, or QuickJS's GC object list is non-empty when the
@@ -1095,9 +1262,11 @@ impl Drop for WorkerThread {
             });
         }
         self.shared.rejections.borrow_mut().clear();
+        self.shared.handled.borrow_mut().clear();
+        self.shared.sockets.borrow_mut().close_all();
         // Surfaces this realm created (`OffscreenCanvas`, `ImageBitmap`):
         // transferred element placeholders were disowned at transfer time.
-        for handle in self.shared.canvas_handles.borrow_mut().drain() {
+        for handle in self.shared.canvas_handles.borrow_mut().take_owned() {
             self.shared.services.canvas.release(handle);
         }
         self.internals = None;
@@ -1126,12 +1295,23 @@ impl WorkerThread {
         });
         s.deadline.set(None);
         s.interrupted.set(false);
+        self.measure_heap();
+        out
+    }
+
+    /// Publish the heap size. The engine walks every object for it, so a busy
+    /// worker spends at most a twentieth of its time here.
+    fn measure_heap(&self) {
+        let start = Instant::now();
+        if start < self.next_measure.get() {
+            return;
+        }
         self.heap.store(
             usize::try_from(self._runtime.memory_usage().malloc_size).unwrap_or(0)
                 + self.shared.children.borrow().heap_bytes(),
             Ordering::Relaxed,
         );
-        out
+        self.next_measure.set(Instant::now() + start.elapsed() * 20);
     }
 
     fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(
@@ -1158,7 +1338,7 @@ impl WorkerThread {
             }
             other => self
                 .shared
-                .error(format!("Uncaught {other}"), String::new(), 0, 0, None),
+                .error(format!("Uncaught {other}"), String::new()),
         }
     }
 
@@ -1170,9 +1350,6 @@ impl WorkerThread {
                 s.error(
                     format!("Script ran longer than {secs} s and was aborted"),
                     s.url.as_str().to_owned(),
-                    0,
-                    0,
-                    None,
                 );
             }
             return;
@@ -1182,13 +1359,12 @@ impl WorkerThread {
             .is_none()
         {
             let _ = ctx.catch();
-            s.error(
-                format!("Uncaught {}", describe(&v)),
-                String::new(),
-                0,
-                0,
-                None,
-            );
+            // (The page that owns the worker gets this.)
+            let message = match crate::muted::text(&v, false) {
+                Some(_) => "Script error.".to_owned(),
+                None => format!("Uncaught {}", describe(&v)),
+            };
+            s.error(message, String::new());
         }
     }
 
@@ -1226,6 +1402,12 @@ impl WorkerThread {
             }
             self.drain(ctx, i);
         }
+        for p in std::mem::take(&mut *s.handled.borrow_mut()) {
+            if let Ok(p) = p.restore(ctx) {
+                self.call::<_, ()>(ctx, i, "rejectionHandled", (p,));
+            }
+        }
+        self.drain(ctx, i);
     }
 
     /// Deliver finished network requests (worker-internal fetches).
@@ -1235,22 +1417,12 @@ impl WorkerThread {
             let Ok(done) = s.net.borrow().rx.try_recv() else {
                 break;
             };
-            let mut start = Vec::new();
-            {
-                let mut net = s.net.borrow_mut();
-                net.outstanding = net.outstanding.saturating_sub(1);
-                if done.from_thread {
-                    net.threads = net.threads.saturating_sub(1);
-                    while net.threads < MAX_PARALLEL_FETCHES
-                        && let Some(job) = net.queue.pop_front()
-                    {
-                        net.threads += 1;
-                        start.push(job);
-                    }
-                }
+            let started = s.net.borrow_mut().finished(&done);
+            for (id, plan) in started.fetches {
+                spawn_fetch(&**s, id, plan);
             }
-            for (id, plan) in start {
-                spawn_fetch(s, id, plan);
+            for (id, plan, tx) in started.streams {
+                spawn_stream(&**s, id, plan, tx);
             }
             if done.finished {
                 continue;
@@ -1261,7 +1433,7 @@ impl WorkerThread {
             if let Err(e) = &done.result {
                 s.console(4, e.clone());
             }
-            match net_result(ctx, s, done.result) {
+            match net_result(ctx, &**s, done.result) {
                 Ok(obj) => {
                     self.call::<_, ()>(ctx, i, "netDone", (done.id, obj));
                 }
@@ -1271,6 +1443,44 @@ impl WorkerThread {
             if s.interrupted.get() {
                 break;
             }
+        }
+    }
+
+    /// Deliver streaming fetch heads (the script pulls the chunks).
+    fn deliver_heads<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        while !s.interrupted.get() {
+            let Some((id, head)) = s.net.borrow_mut().next_head() else {
+                break;
+            };
+            match head.map(|head| stream_head_result(ctx, &head)) {
+                Ok(Ok(obj)) => {
+                    self.call::<_, ()>(ctx, i, "netHead", (id, obj));
+                }
+                Ok(Err(e)) => self.report_error(ctx, i, e),
+                Err(message) => {
+                    s.console(4, message);
+                    self.call::<_, ()>(ctx, i, "netFail", (id,));
+                }
+            }
+            self.drain(ctx, i);
+        }
+    }
+
+    fn deliver_sockets<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+        let s = &self.shared;
+        while !s.interrupted.get() {
+            let Some((name, args)) = crate::socket::next_call(ctx, &mut s.sockets.borrow_mut())
+            else {
+                break;
+            };
+            match args {
+                Ok(args) => {
+                    self.call::<_, ()>(ctx, i, name, (Rest(args),));
+                }
+                Err(e) => self.report_error(ctx, i, e),
+            }
+            self.drain(ctx, i);
         }
     }
 
@@ -1351,126 +1561,245 @@ fn strip_bom(body: &[u8]) -> &[u8] {
     body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body)
 }
 
-/// `data:` URL text (blob URLs are `data:` URLs in this engine: see
-/// `URL.createObjectURL` in the `url` chunk).
-fn data_url_text(url: &Url) -> Option<String> {
-    let rest = url.as_str().strip_prefix("data:")?;
-    let (meta, data) = rest.split_once(',')?;
-    let bytes = if meta.rsplit(';').next() == Some("base64") {
-        crate::base64::decode(data)?
-    } else {
-        percent_decode(data).into_bytes()
+/// A `data:` script URL's MIME type and text.
+fn data_url_script(url: &Url) -> std::result::Result<(String, String), String> {
+    let invalid = || "invalid data: URL".to_owned();
+    let rest = url.as_str().strip_prefix("data:").ok_or_else(invalid)?;
+    let (meta, data) = rest.split_once(',').ok_or_else(invalid)?;
+    let (mime, bytes) = match meta.strip_suffix(";base64") {
+        Some(mime) => (mime, crate::base64::decode(data).ok_or_else(invalid)?),
+        None => (meta, percent_decode(data).into_bytes()),
     };
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Ok((
+        mime.to_owned(),
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
 }
 
-/// Fetch a worker/importScripts/module source synchronously on the worker
-/// thread.
-pub(crate) fn fetch_script(
-    shared: &WorkerShared,
-    url: &Url,
-) -> std::result::Result<String, String> {
-    if url.scheme() == "data" {
-        return data_url_text(url).ok_or_else(|| "invalid data: URL".to_owned());
+/// The lowercase MIME essence of a `Content-Type` value.
+pub(crate) fn essence(content_type: &str) -> String {
+    let essence = content_type.split(';').next().unwrap_or("");
+    essence.trim().to_ascii_lowercase()
+}
+
+/// A JavaScript MIME type (MIME Sniffing §4.6).
+pub(crate) fn is_js_mime(essence: &str) -> bool {
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    match kind {
+        "application" => matches!(
+            subtype,
+            "ecmascript" | "javascript" | "x-ecmascript" | "x-javascript"
+        ),
+        "text" => matches!(
+            subtype,
+            "ecmascript"
+                | "javascript"
+                | "javascript1.0"
+                | "javascript1.1"
+                | "javascript1.2"
+                | "javascript1.3"
+                | "javascript1.4"
+                | "javascript1.5"
+                | "jscript"
+                | "livescript"
+                | "x-ecmascript"
+                | "x-javascript"
+        ),
+        _ => false,
     }
-    let mut request = Request::get(url.clone(), Destination::Script);
-    request.referrer = shared.top_level.clone();
-    request.top_level = shared.top_level.clone();
-    let fetcher = shared.services.fetcher.clone();
-    let response = fetcher.fetch(&request).map_err(|e| e.to_string())?;
+}
+
+fn is_json_mime(essence: &str) -> bool {
+    matches!(essence, "application/json" | "text/json") || essence.ends_with("+json")
+}
+
+/// MIME types Chrome refuses for any classic script; other ones (`text/html`,
+/// `text/plain`, none at all) still start a same-origin classic worker, but
+/// never an `importScripts()` or module script.
+fn is_blocked_script_mime(essence: &str) -> bool {
+    ["audio/", "image/", "video/"]
+        .iter()
+        .any(|kind| essence.starts_with(kind))
+        || essence == "text/csv"
+}
+
+fn wrong_mime(essence: &str) -> String {
+    format!("MIME type ('{essence}') is not executable")
+}
+
+pub(crate) fn script_text(body: &[u8]) -> String {
+    String::from_utf8_lossy(strip_bom(body)).into_owned()
+}
+
+/// Fetch a classic script; returns its text, response URL and MIME essence,
+/// and whether its errors are muted (an opaque response).
+fn fetch_classic(
+    services: &lumen_common::EngineServices,
+    client: &Client,
+    mode: Mode,
+    url: &Url,
+) -> std::result::Result<(String, Url, String, bool), String> {
+    if url.scheme() == "data" {
+        let (mime, text) = data_url_script(url)?;
+        return Ok((text, url.clone(), essence(&mime), false));
+    }
+    let mut request = Request::from_client(url.clone(), Destination::Script, client);
+    request.mode = mode;
+    let response = services
+        .fetcher
+        .fetch(&request)
+        .map_err(|e| e.to_string())?;
     if !response.is_success() {
         return Err(format!("HTTP status {}", response.status));
     }
-    Ok(String::from_utf8_lossy(strip_bom(&response.body)).into_owned())
+    let mime = essence(response.header("content-type").unwrap_or(""));
+    let muted = response.tainting.is_opaque();
+    Ok((script_text(&response.body), response.url, mime, muted))
 }
 
-/// The result object for `I.netDone` / `W.netSync`.
-fn net_result<'js>(
-    ctx: &Ctx<'js>,
-    s: &WorkerShared,
-    result: std::result::Result<ScriptResponse, String>,
-) -> Result<Object<'js>> {
-    let o = Object::new(ctx.clone())?;
-    match result {
-        Err(e) => o.set("error", e)?,
-        Ok(r) => {
-            o.set("status", r.status)?;
-            o.set("statusText", net::status_text(r.status))?;
-            o.set("url", r.url.as_str())?;
-            let flat: Vec<String> = r.headers.into_iter().flat_map(|(k, v)| [k, v]).collect();
-            o.set("headers", flat)?;
-            o.set("type", r.kind.as_str())?;
-            o.set("redirected", r.redirected)?;
-            let body = if r.kind == net::RespType::Opaque {
-                None
-            } else {
-                Some(s.store_body(r.body))
+/// Fetch the script a worker is constructed with, on the calling thread. The
+/// constructor checked the origin of `url` ([`script_url`]); the request mode
+/// keeps redirects in it.
+fn fetch_top_script(
+    services: &lumen_common::EngineServices,
+    client: &Client,
+    url: &Url,
+    module: bool,
+) -> std::result::Result<TopScript, String> {
+    let (source, final_url, mime, _) = fetch_classic(services, client, Mode::SameOrigin, url)?;
+    let network = matches!(url.scheme(), "http" | "https");
+    if (network && is_blocked_script_mime(&mime)) || (module && !is_js_mime(&mime)) {
+        return Err(wrong_mime(&mime));
+    }
+    Ok(TopScript {
+        source,
+        url: final_url,
+    })
+}
+
+/// Fetch an `importScripts()` script and whether its errors are muted: any
+/// origin, but only a JavaScript MIME type.
+fn fetch_import(
+    shared: &WorkerShared,
+    url: &Url,
+) -> std::result::Result<(String, bool), String> {
+    let (source, _, mime, muted) = fetch_classic(&shared.services, &shared.client, Mode::NoCors, url)?;
+    if matches!(url.scheme(), "http" | "https") && !is_js_mime(&mime) {
+        return Err(wrong_mime(&mime));
+    }
+    Ok((source, muted))
+}
+
+/// Fetch an imported module (also `audioWorklet.addModule`): CORS applies to
+/// other origins, and the MIME type must match the import.
+pub(crate) fn fetch_module(
+    shared: &WorkerShared,
+    url: &Url,
+    json: bool,
+) -> std::result::Result<String, String> {
+    let (source, mime) = match url.scheme() {
+        "data" | "blob" => {
+            let (source, _, mime, _) =
+                fetch_classic(&shared.services, &shared.client, Mode::Cors, url)?;
+            (source, mime)
+        }
+        _ => {
+            let request = ScriptRequest {
+                url: url.as_str().to_owned(),
+                method: "GET".to_owned(),
+                headers: Vec::new(),
+                body: None,
+                mode: Mode::Cors,
+                credentials: lumen_common::net::Credentials::SameOrigin,
+                destination: Destination::Script,
+                cache: lumen_common::net::CacheMode::Default,
+                redirect: Redirect::Follow,
             };
-            o.set("body", body)?;
-        }
-    }
-    Ok(o)
-}
-
-fn net_start(s: &Rc<WorkerShared>, req: ScriptRequest) -> u32 {
-    let base = s.url.clone();
-    let mut net = s.net.borrow_mut();
-    let id = net.next_id;
-    net.next_id = net.next_id.wrapping_add(1).max(1);
-    net.outstanding += 1;
-    match net::plan(&base, &base, req) {
-        Err(e) => {
-            let _ = net.tx.send(NetDone {
-                id,
-                result: Err(e),
-                from_thread: false,
-                finished: false,
-            });
-        }
-        Ok(plan) => {
-            if net.threads < MAX_PARALLEL_FETCHES {
-                net.threads += 1;
-                drop(net);
-                spawn_fetch(s, id, plan);
-            } else {
-                net.queue.push_back((id, plan));
+            let plan = net::plan(&shared.client, &shared.url, request)?;
+            let response = net::execute(&*shared.services.fetcher, &plan)?;
+            if !(200..300).contains(&response.status) {
+                return Err(format!("HTTP status {}", response.status));
             }
+            let mime = response
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map_or_else(String::new, |(_, v)| essence(v));
+            (script_text(&response.body), mime)
         }
+    };
+    let ok = if json {
+        is_json_mime(&mime)
+    } else {
+        is_js_mime(&mime)
+    };
+    if ok {
+        Ok(source)
+    } else {
+        Err(wrong_mime(&mime))
     }
-    id
 }
 
-fn spawn_fetch(s: &Rc<WorkerShared>, id: u32, plan: net::Plan) {
-    let fetcher = s.services.fetcher.clone();
-    let tx = s.net.borrow().tx.clone();
-    let fallback = tx.clone();
-    let wake = s.local_wake.clone();
-    let spawned = std::thread::Builder::new()
-        .name("lumen-worker-fetch".into())
-        .spawn(move || {
-            let result = net::execute(&*fetcher, &plan);
-            let _ = tx.send(NetDone {
-                id,
-                result,
-                from_thread: true,
-                finished: false,
-            });
-            wake();
-        });
-    if let Err(e) = spawned {
-        let _ = fallback.send(NetDone {
-            id,
-            result: Err(format!("cannot start request: {e}")),
-            from_thread: true,
-            finished: false,
-        });
-        (s.local_wake)();
+impl NetRealm for WorkerShared {
+    fn services(&self) -> &lumen_common::EngineServices {
+        &self.services
+    }
+
+    fn net(&self) -> &RefCell<NetState> {
+        &self.net
+    }
+
+    fn bodies(&self) -> &RefCell<HashMap<u32, Vec<u8>>> {
+        &self.bodies
+    }
+
+    fn store_body(&self, body: Vec<u8>) -> u32 {
+        let id = self.next_body.get();
+        self.next_body.set(id.wrapping_add(1).max(1));
+        self.bodies.borrow_mut().insert(id, body);
+        id
+    }
+
+    fn sockets(&self) -> &RefCell<SocketState> {
+        &self.sockets
+    }
+
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        Some(self.local_wake.clone())
+    }
+
+    fn client(&self) -> Client {
+        self.client.clone()
+    }
+
+    fn plan(&self, request: ScriptRequest) -> std::result::Result<Request, String> {
+        net::plan(&self.client, &self.url, request)
+    }
+
+    fn blob(&self, href: &str) -> Option<ScriptResponse> {
+        net::fetch_blob(&*self.services.fetcher, &self.client, href)
+    }
+
+    fn paused<T>(&self, f: impl FnOnce() -> T) -> T {
+        let armed = self.deadline.take();
+        let out = f();
+        if armed.is_some() {
+            self.deadline
+                .set(Some(Instant::now() + self.limits.entry_timeout));
+        }
+        out
+    }
+
+    fn console_error(&self, text: &str) {
+        self.console(4, text.to_owned());
     }
 }
 
 /// Build the worker-native object `W`.
 fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'js>> {
-    let n = Object::new(ctx.clone())?;
+    let n = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -1482,7 +1811,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         }};
     }
     def!("postMessage", |sh, wire: String| {
-        sh.send(FromWorker::Message(wire));
+        sh.send(FromWorker::Message(Parcel::new(&sh.hub, wire)));
     });
     if s.worklet.is_some() {
         crate::worklet::install(ctx, &n, s)?;
@@ -1498,8 +1827,14 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                    filename: String,
                    line: u32,
                    col: u32,
-                   wire: Option<String>| {
-        sh.error(message, filename, line, col, wire);
+                   stack: String| {
+        sh.send(FromWorker::Error {
+            message,
+            filename,
+            line,
+            col,
+            stack,
+        });
     });
     // WebAssembly in the worker realm: same wasmi natives as the document,
     // sharing only this worker's entry deadline.
@@ -1639,21 +1974,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     def!("resolve", |sh, href: String| {
         sh.url.join(&href).ok().map(|u| u.as_str().to_owned())
     });
-    def!("detach", |sh,
-                    ctx: Ctx<'js>,
-                    value: Value<'js>|
-     -> Result<()> {
-        let _ = &sh;
-        let mut buffer = ArrayBuffer::from_value(value).ok_or_else(|| {
-            Exception::throw_dom(
-                &ctx,
-                "DataCloneError",
-                "The provided value is not transferable.",
-            )
-        })?;
-        buffer.detach();
-        Ok(())
-    });
+    def!("origin", |sh| sh.client.initiator.serialized());
     {
         let sh = s.clone();
         n.set(
@@ -1661,28 +1982,77 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, href: String| -> Result<()> {
-                    let url = sh.url.join(&href).map_err(|_| {
+                    let error = |name: &str, what: String| {
                         Exception::throw_dom(
                             &ctx,
-                            "SyntaxError",
-                            &format!("Failed to execute 'importScripts': Invalid URL '{href}'."),
+                            name,
+                            &format!(
+                                "Failed to execute 'importScripts' on 'WorkerGlobalScope': {what}"
+                            ),
                         )
-                    })?;
-                    let source = fetch_script(&sh, &url).map_err(|e| {
-                        Exception::throw_dom(
-                            &ctx,
+                    };
+                    let url = sh
+                        .url
+                        .join(&href)
+                        .or_else(|_| Url::parse(&href))
+                        .map_err(|_| {
+                            error("SyntaxError", format!("The URL '{href}' is invalid."))
+                        })?;
+                    let failed = || {
+                        error(
                             "NetworkError",
-                            &format!("Failed to execute 'importScripts': {e}"),
+                            format!("The script at '{url}' failed to load."),
                         )
+                    };
+                    let (source, muted) = sh.paused(|| fetch_import(&sh, &url)).map_err(|e| {
+                        sh.console(4, format!("importScripts('{url}'): {e}"));
+                        failed()
                     })?;
+                    // What went wrong in another origin's script stays there.
+                    if muted {
+                        crate::muted::mute(&ctx, url.as_str())?;
+                    }
                     let mut opts = EvalOptions::default();
                     opts.strict = false;
                     opts.filename = Some(url.as_str().to_owned());
-                    ctx.eval_with_options::<Value, _>(source, opts).map(drop)
+                    match ctx.eval_with_options::<Value, _>(source, opts) {
+                        Err(rquickjs::Error::Exception) if muted => {
+                            let _ = ctx.catch();
+                            Err(failed())
+                        }
+                        other => other.map(drop),
+                    }
                 },
             )?,
         )?;
     }
+    n.set(
+        "mutedText",
+        Function::new(ctx.clone(), |e: Value<'js>| {
+            crate::natives::Nullable(crate::muted::text(&e, false))
+        })?,
+    )?;
+    n.set(
+        "part",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             name: String,
+             before: String,
+             after: String,
+             internals: Object<'js>,
+             natives: Object<'js>|
+             -> Result<Object<'js>> {
+                let part = natives::part_source(&name)
+                    .ok_or_else(|| Exception::throw_type(&ctx, &format!("unknown part {name}")))?;
+                let source = format!(
+                    "'use strict';{{const {{I,N}}=this;const G=globalThis,{{KEY,EventTarget,Event,domErr,getters,defineProps,illegal,dispatch,needArgs}}=I;\n{before}\n{}\n{after}\n}}",
+                    minify(part)
+                );
+                natives::eval_private(&ctx, &name, source, internals, natives)
+            },
+        )?,
+    )?;
     n.set(
         "intl",
         Function::new(ctx.clone(), |ctx: Ctx<'js>| crate::intl::install(&ctx))?,
@@ -1696,24 +2066,19 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             })?,
         )?;
     }
-    {
-        let sh = s.clone();
-        n.set(
-            "chunk",
-            Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, name: String| -> Result<Object<'js>> {
-                    let _ = &sh;
-                    let src = chunk_source(&name).ok_or_else(|| {
-                        Exception::throw_type(&ctx, &format!("unknown chunk {name}"))
-                    })?;
-                    let mut opts = EvalOptions::default();
-                    opts.filename = Some(format!("lumen:{name}"));
-                    ctx.eval_with_options(minify(src), opts)
-                },
-            )?,
-        )?;
-    }
+    n.set(
+        "chunk",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>,
+             name: String,
+             internals: Object<'js>,
+             natives: Object<'js>|
+             -> Result<Object<'js>> {
+                natives::eval_chunk(&ctx, &name, internals, natives)
+            },
+        )?,
+    )?;
     {
         let sh = s.clone();
         n.set(
@@ -1721,7 +2086,13 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Array<'js>> {
                 let a = Array::new(ctx.clone())?;
                 a.set(0, sh.url.as_str().to_owned())?;
-                a.set(1, sh.url.origin().ascii_serialization())?;
+                a.set(
+                    1,
+                    match sh.origin.storage() {
+                        Some(origin) if origin != "file://" => origin,
+                        _ => "null",
+                    },
+                )?;
                 a.set(2, sh.name.clone())?;
                 a.set(3, sh.user_agent.clone())?;
                 a.set(
@@ -1729,60 +2100,49 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                     std::thread::available_parallelism().map_or(4, |n| n.get() as u32),
                 )?;
                 a.set(5, sh.module)?;
-                a.set(6, sh.shared)?;
+                let kind = match (&sh.sw, &sh.worklet) {
+                    (Some(_), _) => "service",
+                    (_, Some(_)) => "worklet",
+                    _ if sh.shared => "shared",
+                    _ => "dedicated",
+                };
+                a.set(6, kind)?;
+                a.set(7, sh.secure)?;
                 Ok(a)
             })?,
         )?;
     }
-    // --- network -----------------------------------------------------------------
-    def!("netStart", |sh, desc: Object<'js>| -> Result<u32> {
-        let req = natives::script_request(&desc, Destination::Other)?;
-        Ok(net_start(&sh, req))
-    });
-    def!("netSync", |sh,
-                     ctx: Ctx<'js>,
-                     desc: Object<'js>|
-     -> Result<Object<'js>> {
-        let req = natives::script_request(&desc, Destination::Other)?;
-        let base = sh.url.clone();
-        let result = net::plan(&base, &base, req).and_then(|plan| {
-            let fetcher = sh.services.fetcher.clone();
-            net::execute(&*fetcher, &plan)
-        });
-        if let Err(e) = &result {
-            sh.console(4, e.clone());
+    natives::install_net(ctx, &n, s)?;
+    natives::install_codecs(ctx, &n)?;
+    natives::install_webcrypto(ctx, &n)?;
+    {
+        let sh = s.clone();
+        n.set(
+            "ws",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+                crate::socket::install(&ctx, &sh)
+            })?,
+        )?;
+    }
+    def!(
+        "blobRegister",
+        |sh, url: String, content_type: String, value: Value<'js>| {
+            if let Ok(url) = Url::parse(&url) {
+                let bytes = natives::js_bytes(value).unwrap_or_default();
+                sh.services
+                    .fetcher
+                    .register_blob(&url, &content_type, bytes);
+            }
         }
-        net_result(&ctx, &sh, result)
-    });
-    def!("netCancel", |sh, id: u32| {
-        let mut net = sh.net.borrow_mut();
-        if let Some(pos) = net.queue.iter().position(|(q, _)| *q == id) {
-            net.queue.remove(pos);
-            net.outstanding -= 1;
-        } else {
-            net.cancelled.insert(id);
-        }
-    });
-    def!("bodyText", |sh, id: u32| {
-        let body = sh.bodies.borrow_mut().remove(&id).unwrap_or_default();
-        match String::from_utf8(body) {
-            Ok(s) => s.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(s),
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    );
+    def!("blobRevoke", |sh, url: String| {
+        if let Ok(url) = Url::parse(&url) {
+            sh.services.fetcher.revoke_blob(&url);
         }
     });
-    def!("bodyBytes", |sh,
-                       ctx: Ctx<'js>,
-                       id: u32|
-     -> Result<ArrayBuffer<'js>> {
-        let body = sh.bodies.borrow_mut().remove(&id).unwrap_or_default();
-        ArrayBuffer::new(ctx, body)
-    });
-    def!("bodyFree", |sh, id: u32| {
-        sh.bodies.borrow_mut().remove(&id);
-    });
-    def!("bodyClone", |sh, id: u32| {
-        let copy = sh.bodies.borrow().get(&id).cloned().unwrap_or_default();
-        sh.store_body(copy)
+    def!("language", |sh| {
+        let _ = &sh;
+        crate::intl::system_locale()
     });
     def!("consoleError", |sh,
                           message: String,
@@ -1807,9 +2167,13 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
     };
     let origin = {
         let sh = s.clone();
-        Rc::new(move || sh.url.origin().ascii_serialization()) as Rc<dyn Fn() -> String>
+        Rc::new(move || sh.origin.clone()) as Rc<dyn Fn() -> OriginKey>
     };
-    crate::storage::install_natives(ctx, &n, &s.storage, origin.clone())?;
+    let storage_origin = {
+        let sh = s.clone();
+        Rc::new(move || sh.origin.storage().map(str::to_owned)) as Rc<dyn Fn() -> Option<String>>
+    };
+    crate::storage::install_natives(ctx, &n, &s.storage, storage_origin)?;
     install_messaging(ctx, &n, s.hub.clone(), realm, origin)?;
     Ok(n)
 }
@@ -1821,8 +2185,52 @@ fn install_messaging<'js>(
     n: &Object<'js>,
     hub: Arc<crate::hub::Hub>,
     realm: Rc<dyn Fn() -> u64>,
-    origin: Rc<dyn Fn() -> String>,
+    origin: Rc<dyn Fn() -> OriginKey>,
 ) -> Result<()> {
+    n.set(
+        "detach",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
+                let mut buffer = ArrayBuffer::from_value(value).ok_or_else(|| {
+                    Exception::throw_dom(
+                        &ctx,
+                        "DataCloneError",
+                        "The provided value is not transferable.",
+                    )
+                })?;
+                buffer.detach();
+                Ok(())
+            },
+        )?,
+    )?;
+    n.set(
+        "isPinned",
+        Function::new(ctx.clone(), |value: Value<'js>| {
+            crate::wasm_abi::is_pinned(&value)
+        })?,
+    )?;
+    n.set(
+        "toBase64",
+        Function::new(ctx.clone(), |value: Value<'js>| -> String {
+            crate::base64::encode(&natives::js_bytes(value).unwrap_or_default())
+        })?,
+    )?;
+    n.set(
+        "fromBase64",
+        Function::new(
+            ctx.clone(),
+            |ctx: Ctx<'js>, text: String| -> Result<ArrayBuffer<'js>> {
+                let bytes = crate::base64::decode(&text)
+                    .ok_or_else(|| Exception::throw_type(&ctx, "invalid clone data"))?;
+                ArrayBuffer::new(ctx, bytes)
+            },
+        )?,
+    )?;
+    n.set(
+        "isProxy",
+        Function::new(ctx.clone(), |value: Value<'js>| natives::is_proxy(&value))?,
+    )?;
     {
         let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
@@ -1841,22 +2249,43 @@ fn install_messaging<'js>(
         n.set(
             "portPost",
             Function::new(ctx.clone(), move |port: u64, wire: String| {
-                hub.post(realm(), port, wire);
+                hub.post(realm(), port, Parcel::new(&hub, wire));
+            })?,
+        )?;
+    }
+    n.set("ticket", Function::new(ctx.clone(), crate::hub::ticket)?)?;
+    {
+        let (hub, realm) = (hub.clone(), realm.clone());
+        n.set(
+            "portMove",
+            Function::new(ctx.clone(), move |port: u64, ticket: String| {
+                hub.move_port(realm(), port, ticket)
             })?,
         )?;
     }
     {
         let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
-            "portMove",
-            Function::new(ctx.clone(), move |port: u64| hub.move_port(realm(), port))?,
+            "portBind",
+            Function::new(ctx.clone(), move |ticket: String| {
+                hub.bind_port(realm(), &ticket).unwrap_or(0)
+            })?,
+        )?;
+    }
+    {
+        let hub = hub.clone();
+        n.set(
+            "discard",
+            Function::new(ctx.clone(), move |packed: String| {
+                drop(Parcel::new(&hub, packed));
+            })?,
         )?;
     }
     {
         let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
-            "portBind",
-            Function::new(ctx.clone(), move |port: u64| hub.bind_port(realm(), port))?,
+            "portStart",
+            Function::new(ctx.clone(), move |port: u64| hub.start_port(realm(), port))?,
         )?;
     }
     {
@@ -1867,37 +2296,36 @@ fn install_messaging<'js>(
         )?;
     }
     {
-        let (hub, realm, origin2) = (hub.clone(), realm.clone(), origin.clone());
+        let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
             "broadcastCreate",
             Function::new(ctx.clone(), move |name: String| {
-                hub.subscribe(realm(), origin2(), name)
+                hub.subscribe(realm(), origin().as_str().to_owned(), name)
             })?,
         )?;
     }
     {
-        let hub = hub.clone();
+        let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
             "broadcastPost",
             Function::new(ctx.clone(), move |sub: u64, wire: String| {
-                hub.broadcast(sub, wire);
+                hub.broadcast(realm(), sub, wire);
             })?,
         )?;
     }
     {
-        let hub = hub.clone();
+        let (hub, realm) = (hub.clone(), realm.clone());
         n.set(
             "broadcastClose",
-            Function::new(ctx.clone(), move |sub: u64| hub.unsubscribe(sub))?,
+            Function::new(ctx.clone(), move |sub: u64| hub.unsubscribe(realm(), sub))?,
         )?;
     }
-    let _ = origin;
     Ok(())
 }
 
 /// The `Worker` natives available inside a worker realm (nested workers).
 fn install_child_workers<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'js>> {
-    let n = Object::new(ctx.clone())?;
+    let n = crate::natives::private_object(ctx)?;
     {
         let sh = s.clone();
         n.set(
@@ -1905,40 +2333,39 @@ fn install_child_workers<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Ob
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, input: String, module: bool, name: String| -> Result<u32> {
-                    let url = sh
-                        .url
-                        .join(&input)
-                        .or_else(|_| Url::parse(&input))
-                        .map_err(|_| {
-                            Exception::throw_dom(
-                                &ctx,
-                                "SyntaxError",
-                                &format!(
-                                    "Failed to construct 'Worker': The URL '{input}' is invalid."
-                                ),
-                            )
-                        })?;
+                    let url = script_url(
+                        &ctx,
+                        "Worker",
+                        sh.url.join(&input).or_else(|_| Url::parse(&input)).ok(),
+                        &input,
+                        &sh.url.origin(),
+                    )?;
                     let options = WorkerOptions {
-                        source: preload_blob(&sh.services, &url),
+                        source: preload_blob(&sh.services, &sh.client, &url, module),
+                        origin: worker_origin(&url, sh.origin.clone()),
                         url,
                         module,
                         name,
-                        top_level: sh.top_level.clone(),
+                        client: sh.client.clone(),
+                        secure: sh.secure,
+                        user_agent: sh.user_agent.clone(),
+                        caches: sh.caches.clone(),
                         limits: sh.limits,
-                        waker: Some(sh.local_wake.clone()),
+                        waker: sh.waker.clone(),
                         hub: sh.hub.clone(),
                         storage: sh.storage.clone(),
                         shared: false,
                         sw: None,
                     };
-                    match sh
-                        .children
+                    let queue = sh.queue.clone();
+                    sh.children
                         .borrow_mut()
-                        .create(options, sh.services.clone())
-                    {
-                        Ok(id) => Ok(id),
-                        Err(e) => Err(Exception::throw_dom(&ctx, "NetworkError", &e)),
-                    }
+                        .create(options, sh.services.clone(), |id| {
+                            Arc::new(move |event| {
+                                let _ = queue.send(ToWorker::Child(id, event));
+                            })
+                        })
+                        .map_err(|e| Exception::throw_dom(&ctx, "NetworkError", &e))
                 },
             )?,
         )?;
@@ -1948,7 +2375,7 @@ fn install_child_workers<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Ob
         n.set(
             "post",
             Function::new(ctx.clone(), move |id: u32, wire: String| {
-                sh.children.borrow().post(id, wire);
+                sh.children.borrow().post(id, Parcel::new(&sh.hub, wire));
             })?,
         )?;
     }
@@ -1957,34 +2384,17 @@ fn install_child_workers<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Ob
         n.set(
             "terminate",
             Function::new(ctx.clone(), move |id: u32| {
-                sh.children.borrow_mut().terminate(id);
+                sh.children.borrow_mut().remove(id);
             })?,
         )?;
     }
-    n.set(
-        "detach",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, value: Value<'js>| -> Result<()> {
-                let mut buffer = ArrayBuffer::from_value(value).ok_or_else(|| {
-                    Exception::throw_dom(
-                        &ctx,
-                        "DataCloneError",
-                        "The provided value is not transferable.",
-                    )
-                })?;
-                buffer.detach();
-                Ok(())
-            },
-        )?,
-    )?;
     let realm = {
         let sh = s.clone();
         Rc::new(move || sh.hub_realm()) as Rc<dyn Fn() -> u64>
     };
     let origin = {
         let sh = s.clone();
-        Rc::new(move || sh.url.origin().ascii_serialization()) as Rc<dyn Fn() -> String>
+        Rc::new(move || sh.origin.clone()) as Rc<dyn Fn() -> OriginKey>
     };
     install_messaging(ctx, &n, s.hub.clone(), realm, origin)?;
     Ok(n)
@@ -2001,21 +2411,28 @@ struct WorkerResolver {
 impl Resolver for WorkerResolver {
     fn resolve<'js>(
         &mut self,
-        _ctx: &Ctx<'js>,
+        ctx: &Ctx<'js>,
         base: &str,
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<String> {
-        let base_url = Url::parse(base).unwrap_or_else(|_| self.base.clone());
-        match base_url.join(name) {
-            Ok(url) => Ok(url.into()),
-            Err(_) => {
-                let msg = format!(
+        // A bare specifier would need an import map, which workers lack.
+        let relative = ["/", "./", "../"].iter().any(|p| name.starts_with(p));
+        let url = if relative {
+            Url::parse(base)
+                .unwrap_or_else(|_| self.base.clone())
+                .join(name)
+        } else {
+            Url::parse(name)
+        };
+        url.map(Into::into).map_err(|_| {
+            Exception::throw_type(
+                ctx,
+                &format!(
                     "Failed to resolve module specifier \"{name}\". Relative references must start with either \"/\", \"./\", or \"../\"."
-                );
-                Err(rquickjs::Error::new_resolving_message(base, name, msg))
-            }
-        }
+                ),
+            )
+        })
     }
 }
 
@@ -2033,19 +2450,22 @@ impl Loader for WorkerLoader {
         let json = attributes
             .and_then(|a| a.get_type().ok().flatten())
             .is_some_and(|t| t == "json");
-        let url = Url::parse(name).map_err(|_| {
-            self.shared.console(
-                4,
-                format!("Failed to load module script '{name}': invalid URL"),
-            );
-            rquickjs::Error::new_loading_message(name, "invalid URL")
-        })?;
-        let source = fetch_script(&self.shared, &url).map_err(|e| {
+        let fetched = Url::parse(name).map_err(|e| e.to_string()).and_then(|url| {
             self.shared
-                .console(4, format!("Failed to load module script '{name}': {e}"));
-            rquickjs::Error::new_loading_message(name, e)
+                .paused(|| fetch_module(&self.shared, &url, json))
+        });
+        let source = fetched.map_err(|e| {
+            let message = format!("Failed to load module script '{name}': {e}");
+            *self.shared.load_failed.borrow_mut() = Some(message.clone());
+            self.shared.console(4, message);
+            Exception::throw_type(
+                ctx,
+                &format!("Failed to fetch dynamically imported module: {name}"),
+            )
         })?;
         let source = if json {
+            // Parsed first: a JSON module must not run as code.
+            ctx.json_parse(source.as_str())?;
             format!("export default ({source}\n);")
         } else {
             source

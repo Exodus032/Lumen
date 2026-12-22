@@ -653,6 +653,14 @@ fn extremum(args: impl Iterator<Item = CalcVal>, is_min: bool) -> CalcVal {
     }
 }
 
+/// `infinity` in `calc()`: finite, so that products with zero stay zero;
+/// lengths are cut to [`MAX_LENGTH`] and integers to their type's range.
+const INFINITY: f32 = 1e30;
+
+/// Blink's largest length (`LayoutUnit`), what `calc(infinity * 1px)`
+/// (Tailwind's `rounded-full`) computes to.
+const MAX_LENGTH: f32 = 33_554_400.0;
+
 const DUMMY_CTX: LenCtx = LenCtx {
     em: 16.0,
     rem: 16.0,
@@ -886,6 +894,9 @@ fn parse_calc_value(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Ki
         Token::Ident(id) => match &*lower(&id) {
             "pi" => Ok((Calc::Num(std::f32::consts::PI), Kind::Num)),
             "e" => Ok((Calc::Num(std::f32::consts::E), Kind::Num)),
+            "infinity" => Ok((Calc::Num(INFINITY), Kind::Num)),
+            "-infinity" => Ok((Calc::Num(-INFINITY), Kind::Num)),
+            "nan" => Ok((Calc::Num(0.0), Kind::Num)),
             _ => fail(),
         },
         _ => fail(),
@@ -1026,6 +1037,13 @@ pub(crate) enum LenSpec {
 impl LenSpec {
     pub const ZERO: LenSpec = LenSpec::Len(Len::ZERO);
 
+    /// A multiple of a font's size (as `font-size` value: `calc()` is not
+    /// looked into).
+    pub fn is_font_relative(&self) -> bool {
+        use Unit::{Ch, Em, Ex, Lh, Percent, Rem, Rlh};
+        matches!(self, LenSpec::Len(l) if matches!(l.unit, Em | Rem | Ex | Ch | Lh | Rlh | Percent))
+    }
+
     /// The clamped linear value; `None` for `auto` and intrinsic keywords.
     pub fn eval(&self, ctx: &LenCtx) -> Option<Lin> {
         Some(match self {
@@ -1034,7 +1052,10 @@ impl LenSpec {
             }
             LenSpec::Len(l) => l.resolve(ctx),
             LenSpec::Calc(c) => match c.eval(ctx) {
-                CalcVal::Len(l) => l,
+                CalcVal::Len(l) => Lin {
+                    px: l.px.clamp(-MAX_LENGTH, MAX_LENGTH),
+                    ..l
+                },
                 CalcVal::Num(n) => Lin::linear(n, 0.0),
             },
         })
@@ -1129,8 +1150,8 @@ pub(crate) fn parse_length(input: &mut Parser<'_>, opts: LenOpts) -> PResult<Len
             if calc.is_absolute()
                 && let CalcVal::Len(l) = calc.eval(&DUMMY_CTX)
             {
-                let px = l.resolve(0.0);
-                let px = if opts.negative { px } else { px.max(0.0) };
+                let lowest = if opts.negative { -MAX_LENGTH } else { 0.0 };
+                let px = l.resolve(0.0).clamp(lowest, MAX_LENGTH);
                 return Ok(LenSpec::Len(Len::px(px)));
             }
             // Values out of range are clamped at computed-value time.
@@ -1301,6 +1322,8 @@ pub(crate) enum SystemColor {
     Canvas,
     CanvasText,
     LinkText,
+    /// `-webkit-link`: what links are drawn in.
+    Link,
     VisitedText,
     ActiveText,
     ButtonFace,
@@ -1326,8 +1349,9 @@ impl SystemColor {
             "canvas" | "window" | "background" | "appworkspace" => S::Canvas,
             "canvastext" | "windowtext" | "menutext" | "captiontext" | "infotext" => S::CanvasText,
             "linktext" => S::LinkText,
+            "-webkit-link" => S::Link,
             "visitedtext" => S::VisitedText,
-            "activetext" => S::ActiveText,
+            "activetext" | "-webkit-activelink" => S::ActiveText,
             "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface"
             | "threedhighlight" | "threedlightshadow" | "threeddarkshadow" | "threedshadow"
             | "menu" | "infobackground" | "activecaption" | "inactivecaption" | "scrollbar" => {
@@ -1363,19 +1387,21 @@ impl SystemColor {
                 | S::SelectedItemText
                 | S::AccentColorText => Color::WHITE,
                 S::CanvasText | S::ButtonText | S::FieldText | S::MarkText => Color::BLACK,
-                S::LinkText => rgb(0, 0, 0xEE),
+                S::LinkText => rgb(0, 0x66, 0xCC),
+                S::Link => rgb(0, 0, 0xEE),
                 S::VisitedText => rgb(0x55, 0x1A, 0x8B),
                 S::ActiveText => rgb(0xEE, 0, 0),
                 S::ButtonFace => rgb(0xF0, 0xF0, 0xF0),
                 S::ButtonBorder => rgb(0x76, 0x76, 0x76),
-                S::Highlight | S::SelectedItem | S::AccentColor => rgb(0x00, 0x78, 0xD7),
+                S::AccentColor => rgb(0, 0x75, 0xFF),
+                S::Highlight | S::SelectedItem => rgb(0x00, 0x78, 0xD7),
                 S::Mark => rgb(0xFF, 0xFF, 0x00),
                 S::GrayText => rgb(0x6D, 0x6D, 0x6D),
             },
             ColorScheme::Dark => match self {
                 S::Canvas => rgb(0x12, 0x12, 0x12),
                 S::CanvasText | S::ButtonText | S::FieldText | S::MarkText => Color::WHITE,
-                S::LinkText => rgb(0x9E, 0x9E, 0xFF),
+                S::LinkText | S::Link => rgb(0x9E, 0x9E, 0xFF),
                 S::VisitedText => rgb(0xD0, 0xAD, 0xF0),
                 S::ActiveText => rgb(0xFF, 0x9E, 0x9E),
                 S::ButtonFace => rgb(0x6B, 0x6B, 0x6B),

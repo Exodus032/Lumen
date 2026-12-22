@@ -54,7 +54,8 @@ pub struct AutofillQuery {
     pub origin: String,
     /// The field's name (`name`, else `id`): the autocomplete-entry key.
     pub name: String,
-    /// The current value (the typed prefix).
+    /// The current value (the typed prefix); always empty for password
+    /// fields, whose text never leaves the engine this way.
     pub value: String,
     /// Autocomplete entries may be offered (a text-like field with a name,
     /// not a password, no `autocomplete=off` on it or its form).
@@ -67,7 +68,7 @@ pub struct AutofillQuery {
 }
 
 /// A credential typed into a submitted login form.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SubmittedCredential {
     /// May be empty (password-only forms).
     pub username: String,
@@ -98,6 +99,13 @@ pub enum AutofillEvent {
     /// handling, document gone).
     Hide,
     Submitted(SubmittedForm),
+    /// A sign-in done by script without a navigation (fetch/XHR, then the
+    /// password form went away or the URL changed by `pushState`), after
+    /// the user submitted it: offer to save at once.
+    ScriptLogin {
+        origin: String,
+        credential: SubmittedCredential,
+    },
     /// The document has a login form (first seen after `DOMContentLoaded`
     /// or `load`): the shell may answer [`AutofillCommand::FillLogin`].
     LoginForm {
@@ -106,12 +114,14 @@ pub enum AutofillEvent {
 }
 
 /// Shell → engine.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum AutofillCommand {
     /// The user chose a suggestion for the field of query `token`: fill it
     /// with `value` (`keydown`, `input`, `change`, `keyup` as plain events,
-    /// like Chrome's `SetAutofillValue`).
+    /// like Chrome's `SetAutofillValue`). `origin` is the query's: a
+    /// document of another origin (tokens are per document) ignores it.
     Accept {
+        origin: String,
         token: u64,
         value: String,
         fill: Fill,
@@ -127,7 +137,7 @@ pub enum AutofillCommand {
 }
 
 /// Where an accepted suggestion came from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Fill {
     /// A datalist option: the field is not marked autofilled.
     Datalist,
@@ -136,6 +146,57 @@ pub enum Fill {
     /// A saved credential: `value` is the username, filled into the form's
     /// username field, and this into its password field (both highlighted).
     Credential { password: String },
+}
+
+/// Credentials never reach debug output.
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for SubmittedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmittedCredential")
+            .field("username", &REDACTED)
+            .field("password", &REDACTED)
+            .field("new_password", &self.new_password)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Fill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fill::Datalist => f.write_str("Datalist"),
+            Fill::Entry => f.write_str("Entry"),
+            Fill::Credential { .. } => f.write_str("Credential"),
+        }
+    }
+}
+
+impl std::fmt::Debug for AutofillCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AutofillCommand::Accept {
+                origin,
+                token,
+                value,
+                fill,
+            } => {
+                let shown = match fill {
+                    Fill::Credential { .. } => REDACTED,
+                    Fill::Datalist | Fill::Entry => value,
+                };
+                f.debug_struct("Accept")
+                    .field("origin", origin)
+                    .field("token", token)
+                    .field("value", &shown)
+                    .field("fill", fill)
+                    .finish()
+            }
+            AutofillCommand::FillLogin { origin, .. } => f
+                .debug_struct("FillLogin")
+                .field("origin", origin)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Whether `value` looks like a payment card number (12–19 digits, spaces
@@ -181,6 +242,53 @@ pub fn is_sensitive_number(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_hides_credentials() {
+        let (username, password) = ("alice".to_owned(), "hunter2".to_owned());
+        let submitted = SubmittedCredential {
+            username: username.clone(),
+            password: password.clone(),
+            new_password: false,
+        };
+        let state = crate::forms::ControlState {
+            value: Some(password.clone()),
+            suggested: Some(password.as_str().into()),
+            ..Default::default()
+        };
+        for s in [
+            format!("{submitted:?}"),
+            format!("{state:?}"),
+            format!(
+                "{:?}",
+                AutofillEvent::ScriptLogin {
+                    origin: "https://a.test".into(),
+                    credential: submitted.clone(),
+                }
+            ),
+            format!(
+                "{:?}",
+                AutofillCommand::Accept {
+                    origin: "https://a.test".into(),
+                    token: 1,
+                    value: username.clone(),
+                    fill: Fill::Credential {
+                        password: password.clone(),
+                    },
+                }
+            ),
+            format!(
+                "{:?}",
+                AutofillCommand::FillLogin {
+                    origin: "https://a.test".into(),
+                    username: username.clone(),
+                    password: password.clone(),
+                }
+            ),
+        ] {
+            assert!(!s.contains("hunter2") && !s.contains("alice"), "{s}");
+        }
+    }
 
     #[test]
     fn card_and_ssn_numbers_are_sensitive() {

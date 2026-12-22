@@ -7,6 +7,10 @@
 //! press or key in the document (Chrome's `PasswordValueGatekeeper`). The
 //! shell owns the stores and the list: see [`lumen_common::autofill`].
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use lumen_common::autofill::{
     AutofillCommand, AutofillEvent, AutofillQuery, DatalistOption, Fill, LoginRole,
     SubmittedCredential, SubmittedForm, Trigger, is_sensitive_number,
@@ -15,7 +19,12 @@ use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::forms::InputType;
 use lumen_common::geom::Rect;
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, NamedKey};
+use lumen_common::net::{
+    Client, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Request, Response,
+    WebSocketConn, WebSocketRequest,
+};
 use lumen_common::script::{DomEvent, EventDetail, EventTarget};
+use lumen_common::{Point, Url};
 
 use crate::engine::Engine;
 use crate::forms::{self, Kind};
@@ -24,6 +33,85 @@ use crate::state::DocState;
 /// Longest value remembered as an autocomplete entry (Chrome's
 /// `kMaxDataLength`).
 const MAX_ENTRY_LEN: usize = 1024;
+
+/// How long a sign-in handled by script may take to show its result.
+const SCRIPT_LOGIN_WAIT: Duration = Duration::from_secs(30);
+
+/// A credential the user submitted to a form that script handles (no
+/// navigation yet): offered once a request finished and the password field
+/// went away, or the URL changed (`pushState`). In memory only, dropped with
+/// the document; its `Debug` never shows the password.
+struct ScriptLogin {
+    /// The password field it came from (`None`: removed and recycled).
+    password: Option<NodeId>,
+    origin: String,
+    /// The document URL at the submission.
+    url: Url,
+    credential: SubmittedCredential,
+    /// Script requests finished at the submission ([`CountingFetcher`]).
+    requests: u64,
+    at: Instant,
+}
+
+impl std::fmt::Debug for ScriptLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptLogin")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The script realm's fetcher, counting finished requests (fetch, XHR,
+/// streams): the "a request finished" signal of script sign-ins.
+pub(crate) struct CountingFetcher {
+    pub inner: Arc<dyn Fetcher>,
+    pub done: Arc<AtomicU64>,
+}
+
+impl Fetcher for CountingFetcher {
+    fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        let result = self.inner.fetch(request);
+        self.done.fetch_add(1, Ordering::AcqRel);
+        result
+    }
+
+    fn fetch_stream(
+        &self,
+        request: &Request,
+        out: &mut dyn FetchStream,
+    ) -> lumen_common::Result<()> {
+        let result = self.inner.fetch_stream(request, out);
+        self.done.fetch_add(1, Ordering::AcqRel);
+        result
+    }
+
+    fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
+        self.inner.register_blob(url, content_type, bytes);
+    }
+
+    fn revoke_blob(&self, url: &Url) {
+        self.inner.revoke_blob(url);
+    }
+
+    fn document_cookies(&self, client: &Client) -> String {
+        self.inner.document_cookies(client)
+    }
+
+    fn set_document_cookie(&self, client: &Client, cookie: &str) {
+        self.inner.set_document_cookie(client, cookie);
+    }
+
+    fn websocket(&self, request: WebSocketRequest) -> lumen_common::Result<WebSocketConn> {
+        self.inner.websocket(request)
+    }
+
+    fn event_source(
+        self: Arc<Self>,
+        request: EventSourceRequest,
+    ) -> lumen_common::Result<EventSourceConn> {
+        Arc::clone(&self.inner).event_source(request)
+    }
+}
 
 /// The list the shell may be showing for the focused field.
 #[derive(Debug)]
@@ -43,9 +131,11 @@ pub(crate) struct AutofillUi {
     session: Option<(NodeId, u64)>,
     next_token: u64,
     shown: Option<Shown>,
-    /// Fields filled from a saved credential before any user interaction:
-    /// script reads `""` until the user presses or types.
-    gated: Vec<NodeId>,
+    /// Fields holding a suggested credential (filled on load before any
+    /// user interaction) and the input type they had then.
+    gated: Vec<(NodeId, InputType)>,
+    /// A submitted sign-in script is handling.
+    script_login: Option<ScriptLogin>,
     /// The user pressed a button or key in this document.
     interacted: bool,
     /// `LoginForm` was reported for this document.
@@ -53,14 +143,28 @@ pub(crate) struct AutofillUi {
 }
 
 impl AutofillUi {
-    /// Script must not read this field's value yet.
-    pub fn is_gated(&self, element: NodeId) -> bool {
-        !self.gated.is_empty() && self.gated.contains(&element)
+    /// A form submission navigates: the shell's save flow takes over.
+    /// Whether the user interacted with the document so far (a credential
+    /// is only reported then).
+    pub fn submitted(&mut self) -> bool {
+        self.script_login = None;
+        self.interacted
+    }
+
+    /// When a pending script sign-in expires (a wake-up of the engine loop:
+    /// the credential does not outlive it).
+    pub fn script_login_expiry(&self) -> Option<Instant> {
+        self.script_login.as_ref().map(|l| l.at + SCRIPT_LOGIN_WAIT)
     }
 
     /// A recycled node loses its state.
     pub fn purge(&mut self, node: NodeId) {
-        self.gated.retain(|&g| g != node);
+        self.gated.retain(|&(g, _)| g != node);
+        if let Some(l) = self.script_login.as_mut()
+            && l.password == Some(node)
+        {
+            l.password = None;
+        }
         if self.session.is_some_and(|(e, _)| e == node) {
             self.session = None;
         }
@@ -89,6 +193,13 @@ fn suggestion_type(doc: &Document, el: NodeId) -> Option<InputType> {
             | InputType::Password
     );
     (ok && !forms::is_disabled(doc, el) && !doc.element(el)?.has_attr("readonly")).then_some(t)
+}
+
+/// An `<input>` with a `list` attribute (its datalist indicator follows
+/// hover and focus).
+pub(crate) fn has_list(doc: &Document, el: NodeId) -> bool {
+    doc.element(el)
+        .is_some_and(|e| e.is("input") && e.attr("list").is_some_and(|l| !l.is_empty()))
 }
 
 /// The field's name for autocomplete entries: `name`, else `id`.
@@ -202,10 +313,16 @@ pub(crate) fn datalist_options(doc: &Document, el: NodeId, full: bool) -> Vec<Da
         .collect()
 }
 
-/// The fields of a login form: one form's listed inputs, or every
-/// form-less input of the document (Chrome's synthetic form).
-fn scope_inputs(doc: &Document, field: NodeId) -> Vec<NodeId> {
-    match forms::form_owner(doc, field) {
+/// The fields of the login form around `anchor` (a field, or a button that
+/// may be a plain `role=button` element inside the form): one form's listed
+/// inputs, or every form-less input of the document (Chrome's synthetic
+/// form).
+fn scope_inputs(doc: &Document, anchor: NodeId) -> Vec<NodeId> {
+    let owner = forms::form_owner(doc, anchor).or_else(|| {
+        doc.ancestors(anchor)
+            .find(|&n| doc.element(n).is_some_and(|e| e.is("form")))
+    });
+    match owner {
         Some(form) => forms::form_elements(doc, form)
             .into_iter()
             .filter(|&n| matches!(forms::kind(doc, n), Some(Kind::Input(_))))
@@ -324,13 +441,14 @@ pub(crate) fn login_form(doc: &Document, inputs: &[NodeId]) -> Option<LoginForm>
 /// The serialized origin of the document, `None` when opaque (no
 /// credentials for `file:`/`data:` documents).
 fn origin(doc: &Document) -> Option<String> {
-    let origin = doc.url.origin().ascii_serialization();
+    let origin = doc.origin().ascii_serialization();
     (origin != "null").then_some(origin)
 }
 
-/// What a submission of `form` reports (autocomplete entries, a typed
-/// credential); `None` when there is nothing worth reporting.
-pub(crate) fn submitted(doc: &Document, form: NodeId) -> Option<SubmittedForm> {
+/// What a submission of `form` reports (autocomplete entries and, if the
+/// user interacted with the document (`gesture`), its credential); `None`
+/// when there is nothing worth reporting.
+pub(crate) fn submitted(doc: &Document, form: NodeId, gesture: bool) -> Option<SubmittedForm> {
     let inputs: Vec<NodeId> = forms::form_elements(doc, form)
         .into_iter()
         .filter(|&n| matches!(forms::kind(doc, n), Some(Kind::Input(_))))
@@ -355,7 +473,10 @@ pub(crate) fn submitted(doc: &Document, form: NodeId) -> Option<SubmittedForm> {
         }
         entries.push((name, value));
     }
-    let credential = origin(doc).and(login_form(doc, &inputs)).and_then(|login| {
+    let login = origin(doc)
+        .filter(|_| gesture)
+        .and_then(|_| login_form(doc, &inputs));
+    let credential = login.and_then(|login| {
         let value = |n: NodeId| forms::raw_value(doc, n).into_owned();
         let new = login
             .new
@@ -377,7 +498,7 @@ pub(crate) fn submitted(doc: &Document, form: NodeId) -> Option<SubmittedForm> {
         return None;
     }
     Some(SubmittedForm {
-        origin: doc.url.origin().ascii_serialization(),
+        origin: doc.origin().ascii_serialization(),
         entries,
         credential,
     })
@@ -398,7 +519,89 @@ impl DocState {
             self.doc
                 .set_element_state(element, ElementState::AUTOFILL, false);
         }
-        self.forms.autofill.gated.retain(|&g| g != element);
+        self.drop_suggestion(element);
+    }
+
+    /// Show `value` in `element` as a suggested value: rendered and
+    /// highlighted, but the value stays `""` for script, submission,
+    /// validation and selectors until [`Engine::autofill_gesture`].
+    fn suggest_value(&mut self, element: NodeId, value: &str, t: InputType) {
+        self.doc.control_mut(element).suggested = Some(value.into());
+        self.doc
+            .set_element_state(element, ElementState::AUTOFILL, true);
+        self.forms.autofill.gated.retain(|&(g, _)| g != element);
+        self.forms.autofill.gated.push((element, t));
+        self.invalidate_control(element);
+    }
+
+    /// Forget `element`'s suggested value (no events).
+    fn drop_suggestion(&mut self, element: NodeId) {
+        let gated = &mut self.forms.autofill.gated;
+        let count = gated.len();
+        gated.retain(|&(g, _)| g != element);
+        let had = self
+            .doc
+            .control(element)
+            .is_some_and(|c| c.suggested.is_some());
+        if had {
+            self.doc.control_mut(element).suggested = None;
+        }
+        // A form reset drops the suggested value but not the highlight.
+        if had || self.forms.autofill.gated.len() != count {
+            self.doc
+                .set_element_state(element, ElementState::AUTOFILL, false);
+            self.invalidate_control(element);
+        }
+    }
+
+    /// Whether `element` is rendered and visible (the last layout gave it
+    /// a non-empty box; it and its ancestors are shown).
+    fn field_visible(&self, element: NodeId) -> bool {
+        if !self.doc.is_connected(element) {
+            return false;
+        }
+        let shown = std::iter::once(element)
+            .chain(self.doc.ancestors(element))
+            .filter(|&n| self.doc.element(n).is_some())
+            .all(|n| {
+                self.styles
+                    .get(n)
+                    .is_some_and(|s| s.is_displayed() && s.opacity > 0.0)
+            });
+        shown
+            && self
+                .styles
+                .get(element)
+                .is_some_and(|s| s.visibility == lumen_common::style::Visibility::Visible)
+            && self
+                .layout
+                .visual_rect(element)
+                .is_some_and(|r| r.width > 0.0 && r.height > 0.0)
+    }
+
+    /// The credential of the login form around `anchor` (a field or a
+    /// button of it) as the user submitted it.
+    fn capture_login(&self, anchor: NodeId) -> Option<(NodeId, SubmittedCredential)> {
+        origin(&self.doc)?;
+        let doc = &self.doc;
+        let form = login_form(doc, &scope_inputs(doc, anchor))?;
+        let value = |n: NodeId| forms::raw_value(doc, n).into_owned();
+        let (field, new_password) = match form.new.first() {
+            Some(&n) if !value(n).is_empty() => (n, true),
+            _ => (*form.current.first()?, false),
+        };
+        let password = value(field);
+        if password.is_empty() {
+            return None;
+        }
+        Some((
+            field,
+            SubmittedCredential {
+                username: form.username.map(value).unwrap_or_default(),
+                password,
+                new_password,
+            },
+        ))
     }
 
     /// Focus moved: the list of another field goes away and a new focus
@@ -421,6 +624,26 @@ impl DocState {
     /// After DOM changes: a removed or blurred field hides its list; a
     /// changed datalist updates an open one (`Trigger::Refresh`).
     pub(crate) fn autofill_refresh(&mut self) {
+        // A suggested value goes away once its field changed type, got a
+        // value of its own or was reset.
+        if !self.forms.autofill.gated.is_empty() {
+            let stale: Vec<NodeId> = self
+                .forms
+                .autofill
+                .gated
+                .iter()
+                .filter(|&&(el, t)| {
+                    !self.doc.is_connected(el)
+                        || forms::kind(&self.doc, el) != Some(Kind::Input(t))
+                        || !forms::raw_value(&self.doc, el).is_empty()
+                        || self.doc.control(el).is_none_or(|c| c.suggested.is_none())
+                })
+                .map(|&(el, _)| el)
+                .collect();
+            for el in stale {
+                self.drop_suggestion(el);
+            }
+        }
         let Some(shown) = &self.forms.autofill.shown else {
             return;
         };
@@ -444,7 +667,9 @@ impl DocState {
     }
 
     /// The query for the focused field, or `None` when it offers nothing.
-    fn autofill_query(&mut self, trigger: Trigger) -> Option<AutofillQuery> {
+    /// `all`: a press on the datalist indicator (every option, whatever is
+    /// typed).
+    fn autofill_query(&mut self, trigger: Trigger, all: bool) -> Option<AutofillQuery> {
         let el = self.doc.focused()?;
         let t = suggestion_type(&self.doc, el)?;
         let value = forms::raw_value(&self.doc, el).into_owned();
@@ -468,8 +693,9 @@ impl DocState {
             }
         };
         // A press on a field that already had the list shows every option.
-        let full = trigger == Trigger::Click && ui.shown.as_ref().is_some_and(|s| s.element == el)
-            || ui.shown.as_ref().is_some_and(|s| s.element == el && s.full) && value.is_empty();
+        let full = all
+            || (trigger == Trigger::Click && ui.shown.as_ref().is_some_and(|s| s.element == el))
+            || (ui.shown.as_ref().is_some_and(|s| s.element == el && s.full) && value.is_empty());
         let name = field_name(&self.doc, el);
         let entries = t != InputType::Password
             && !name.is_empty()
@@ -483,9 +709,13 @@ impl DocState {
         let query = AutofillQuery {
             token,
             anchor,
-            origin: self.doc.url.origin().ascii_serialization(),
+            origin: self.doc.origin().ascii_serialization(),
             name,
-            value,
+            value: if t == InputType::Password {
+                String::new()
+            } else {
+                value
+            },
             entries,
             datalist,
             login,
@@ -563,7 +793,14 @@ impl DocState {
             session.value_at_focus = forms::raw_value(&self.doc, element).into_owned();
             session.edited = false;
         }
-        self.forms.autofill.gated.retain(|&g| g != element);
+        self.forms.autofill.gated.retain(|&(g, _)| g != element);
+        if self
+            .doc
+            .control(element)
+            .is_some_and(|c| c.suggested.is_some())
+        {
+            self.doc.control_mut(element).suggested = None;
+        }
         self.doc
             .set_element_state(element, ElementState::AUTOFILL, highlight);
         self.sync_control(element);
@@ -576,10 +813,42 @@ impl Engine {
     /// Ask the shell for suggestions for the focused field (or hide them
     /// when it offers none).
     pub(crate) fn autofill_query(&mut self, trigger: Trigger) {
+        self.autofill_query_with(trigger, false);
+    }
+
+    /// A primary press on the focused text field at `pos` (document px):
+    /// on its datalist indicator (the inline-end strip it reserves, plus
+    /// the frame) every option is listed, as Chrome.
+    pub(crate) fn autofill_press(&mut self, el: NodeId, pos: Point) {
+        let on_indicator = self.state().is_some_and(|state| {
+            let mut st = state.borrow_mut();
+            if !has_list(&st.doc, el) || datalist_options(&st.doc, el, true).is_empty() {
+                return false;
+            }
+            let font = st.styles.get(el).map_or(13.333, |s| s.font_size);
+            let rtl = st
+                .styles
+                .get(el)
+                .is_some_and(|s| s.direction == lumen_common::style::Direction::Rtl);
+            let pos = st.to_layout_space(el, pos);
+            // 0.66em glyph + 2 × 0.17em padding, 2 px border + 2 px padding.
+            let strip = font + 4.0;
+            st.border_box(el).is_some_and(|b| {
+                if rtl {
+                    pos.x < b.x + strip
+                } else {
+                    pos.x >= b.max_x() - strip
+                }
+            })
+        });
+        self.autofill_query_with(Trigger::Click, on_indicator);
+    }
+
+    fn autofill_query_with(&mut self, trigger: Trigger, all: bool) {
         let Some(state) = self.state() else { return };
         let (query, login) = {
             let mut st = state.borrow_mut();
-            let query = st.autofill_query(trigger);
+            let query = st.autofill_query(trigger, all);
             // A login form that appeared after load (single-page apps)
             // is reported when its field is used.
             let login = query
@@ -649,21 +918,154 @@ impl Engine {
             if ui.gated.is_empty() {
                 return;
             }
-            std::mem::take(&mut ui.gated)
+            ui.gated.clone()
         };
-        for el in gated {
-            let connected = state.borrow().doc.is_connected(el);
-            if connected {
-                self.fill_events(el, |_| {});
+        for (el, t) in gated {
+            // Still the field it was filled into, still empty: reveal.
+            let value = {
+                let mut st = state.borrow_mut();
+                let doc = &st.doc;
+                let intact = doc.is_connected(el)
+                    && forms::kind(doc, el) == Some(Kind::Input(t))
+                    && forms::raw_value(doc, el).is_empty();
+                let value = doc
+                    .control(el)
+                    .and_then(|c| c.suggested.as_deref())
+                    .filter(|_| intact)
+                    .map(str::to_owned);
+                if value.is_none() {
+                    st.drop_suggestion(el);
+                }
+                value
+            };
+            if let Some(value) = value {
+                self.fill_events(el, |st| st.autofill_store(el, &value, true));
             }
+        }
+    }
+
+    /// A trusted click: a button of a login form (also `type=button`, for
+    /// script-driven sign-ins) remembers the typed credential.
+    pub(crate) fn autofill_click(&mut self, target: NodeId) {
+        let Some(state) = self.state() else { return };
+        let button = {
+            let st = state.borrow();
+            let doc = &st.doc;
+            std::iter::once(target)
+                .chain(doc.ancestors(target))
+                .find(|&n| {
+                    forms::kind(doc, n).is_some_and(forms::is_button)
+                        || doc.element(n).is_some_and(|e| {
+                            e.attr("role")
+                                .is_some_and(|r| r.trim().eq_ignore_ascii_case("button"))
+                        })
+                })
+        };
+        if let Some(button) = button {
+            self.autofill_provisional(button);
+        }
+    }
+
+    /// The user submitted the login form around `anchor` (Enter in a
+    /// field, a click on its button): remember the credential until the
+    /// outcome shows (see [`ScriptLogin`]).
+    pub(crate) fn autofill_provisional(&mut self, anchor: NodeId) {
+        let Some(state) = self.state() else { return };
+        let requests = self.net_done.load(Ordering::Acquire);
+        let mut st = state.borrow_mut();
+        let Some((field, credential)) = st.capture_login(anchor) else {
+            return;
+        };
+        let origin = st.doc.origin().ascii_serialization();
+        let url = st.doc.url.clone();
+        st.forms.autofill.script_login = Some(ScriptLogin {
+            password: Some(field),
+            origin,
+            url,
+            credential,
+            requests,
+            at: Instant::now(),
+        });
+    }
+
+    /// Once per turn: the outcome of a sign-in script handles. Success: a
+    /// request finished and the password field is gone or hidden, or the
+    /// URL changed (`pushState`/`replaceState`). Failure: the field still
+    /// shows with another value (cleared or refilled with an error), or
+    /// nothing happened for [`SCRIPT_LOGIN_WAIT`].
+    pub(crate) fn autofill_script_login_check(&mut self) {
+        let Some(state) = self.state() else { return };
+        let net = self.net_done.load(Ordering::Acquire);
+        let success = {
+            let mut st = state.borrow_mut();
+            let Some(login) = &st.forms.autofill.script_login else {
+                return;
+            };
+            let visible = login.password.is_some_and(|p| st.field_visible(p));
+            let outcome = if login.at.elapsed() >= SCRIPT_LOGIN_WAIT {
+                Some(false)
+            } else if net > login.requests && (st.doc.url != login.url || !visible) {
+                Some(true)
+            } else if visible
+                && login
+                    .password
+                    .is_some_and(|p| forms::raw_value(&st.doc, p) != login.credential.password)
+            {
+                Some(false)
+            } else {
+                None
+            };
+            match outcome {
+                None => return,
+                Some(ok) => st.forms.autofill.script_login.take().filter(|_| ok),
+            }
+        };
+        if let Some(login) = success {
+            self.emit(EngineEvent::Autofill(AutofillEvent::ScriptLogin {
+                origin: login.origin,
+                credential: login.credential,
+            }));
+        }
+    }
+
+    /// The document is being replaced by a navigation to `url`: a pending
+    /// script sign-in that moved on with `location` on the same origin goes
+    /// the way of a submitted form (offered once the new document loaded
+    /// without a login form); any other is dropped.
+    pub(crate) fn autofill_navigated(&mut self, url: &Url) {
+        let Some(state) = self.state() else { return };
+        let net = self.net_done.load(Ordering::Acquire);
+        let login = state.borrow_mut().forms.autofill.script_login.take();
+        if let Some(login) = login
+            && net > login.requests
+            && login.at.elapsed() < SCRIPT_LOGIN_WAIT
+            && url.origin().ascii_serialization() == login.origin
+        {
+            // The shell sees no navigation of a frame: offer at once there.
+            let event = if self.frame_top.is_some() {
+                AutofillEvent::ScriptLogin {
+                    origin: login.origin,
+                    credential: login.credential,
+                }
+            } else {
+                AutofillEvent::Submitted(SubmittedForm {
+                    origin: login.origin,
+                    entries: Vec::new(),
+                    credential: Some(login.credential),
+                })
+            };
+            self.emit(EngineEvent::Autofill(event));
         }
     }
 
     pub(crate) fn autofill_command(&mut self, cmd: AutofillCommand) {
         match cmd {
-            AutofillCommand::Accept { token, value, fill } => {
-                self.autofill_accept(token, value, fill)
-            }
+            AutofillCommand::Accept {
+                origin,
+                token,
+                value,
+                fill,
+            } => self.autofill_accept(&origin, token, value, fill),
             AutofillCommand::FillLogin {
                 origin,
                 username,
@@ -672,11 +1074,15 @@ impl Engine {
         }
     }
 
-    /// A chosen suggestion for the field of query `token`.
-    fn autofill_accept(&mut self, token: u64, value: String, fill: Fill) {
+    /// A chosen suggestion for the field of query `token` of a document of
+    /// `origin`.
+    fn autofill_accept(&mut self, origin: &str, token: u64, value: String, fill: Fill) {
         let Some(state) = self.state() else { return };
         let targets: Vec<(NodeId, String, bool)> = {
             let mut st = state.borrow_mut();
+            if st.doc.origin().ascii_serialization() != origin {
+                return;
+            }
             let Some((el, t)) = st.forms.autofill.session else {
                 return;
             };
@@ -742,8 +1148,10 @@ impl Engine {
                     self.fill_events(el, |st| st.autofill_store(el, value, true));
                 } else {
                     let mut st = state.borrow_mut();
-                    st.autofill_store(el, value, true);
-                    st.forms.autofill.gated.push(el);
+                    let Some(Kind::Input(t)) = forms::kind(&st.doc, el) else {
+                        continue;
+                    };
+                    st.suggest_value(el, value, t);
                 }
             }
         }

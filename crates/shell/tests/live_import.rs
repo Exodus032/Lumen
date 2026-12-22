@@ -7,7 +7,7 @@ fn firefox_cookies_survive_the_funnel() {
         return;
     };
     let x =
-        lumen_import::source::extract(&profile, &[lumen_import::source::Kind::Cookies]).unwrap();
+        lumen_import::source::extract(&profile, &[lumen_import::source::Kind::Cookies]);
     println!("extracted {}", x.cookies.len());
     let cookies: Vec<lumen_net::CookieIn> = x
         .cookies
@@ -21,6 +21,7 @@ fn firefox_cookies_survive_the_funnel() {
             expires: c.expires,
             secure: c.secure,
             http_only: c.http_only,
+            same_site: c.same_site,
         })
         .collect();
     let dir = std::env::temp_dir().join("lumen-ff-cookie");

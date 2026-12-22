@@ -1,8 +1,8 @@
-// Dedicated worker global scope prelude. Evaluated once per worker realm,
-// before the worker's script. The private native object comes in through
-// `globalThis.__lumenWorker`; the block's completion value is the internals
-// object the worker's Rust event loop drives (`message`, `runTimer`,
-// `netDone`, `reportRejection`).
+// Worker global scope prelude (dedicated, shared, service workers and audio
+// worklets). Evaluated once per worker realm, before the worker's script. The
+// private native object comes in through `globalThis.__lumenWorker`; the
+// block's completion value is the internals object the worker's Rust event
+// loop drives (`message`, `runTimer`, `netDone`, `reportRejection`).
 'use strict';
 {
 const W = globalThis.__lumenWorker;
@@ -21,6 +21,7 @@ const getters = (o, map) => {
     Object.defineProperty(o, k, typeof d === 'function' ? { get: d, configurable: true, enumerable: true } : { get: d[0], set: d[1], configurable: true, enumerable: true });
   }
 };
+const members = (o, map) => { for (const k of Object.keys(map)) Object.defineProperty(o, k, { value: map[k], writable: true, enumerable: true, configurable: true }); };
 const domErr = (name, msg) => new DOMException(msg || name, name);
 
 // ---------------------------------------------------------------------------
@@ -31,11 +32,15 @@ function evs(e) {
   if (!s) throw new TypeError('Illegal invocation');
   return s;
 }
+const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs(this).trusted; } }, 'isTrusted');
+isTrusted.configurable = false;
 class Event {
   constructor(type, init) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
     init = init || {};
     this[EV] = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: W.now(), dispatching: false };
+    // (An own property of every event, as WebIDL's `LegacyUnforgeable`.)
+    Object.defineProperty(this, 'isTrusted', isTrusted);
   }
   get type() { return evs(this).type; }
   get target() { return evs(this).target; }
@@ -46,7 +51,6 @@ class Event {
   get cancelable() { return evs(this).cancelable; }
   get composed() { return evs(this).composed; }
   get defaultPrevented() { return evs(this).canceled; }
-  get isTrusted() { return evs(this).trusted; }
   get timeStamp() { return evs(this).time; }
   get returnValue() { return !evs(this).canceled; }
   set returnValue(v) { if (!v) this.preventDefault(); }
@@ -62,27 +66,45 @@ class Event {
     s.type = String(type); s.bubbles = !!bubbles; s.cancelable = !!cancelable; s.canceled = false; s.stop = s.stopImm = false;
   }
 }
+const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+tag(Event, 'Event');
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) {
   Event[n] = i;
   Event.prototype[n] = i;
 }
+// Event subclasses: `fields` are the members and their defaults. (Platform
+// events pass `[KEY]`: their members are exact, so a message whose data is
+// `undefined` keeps it.)
 const evClass = (Base, name, fields) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
     constructor(type, init) {
       super(type, init);
       init = init || {};
-      // (Platform events pass `[KEY]`: their members are exact, so a message
-      // whose data is `undefined` keeps it.)
-      for (const k of keys) Object.defineProperty(this, k, { value: init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k], enumerable: true, configurable: true });
+      const s = this[EV];
+      for (const k of keys) {
+        const v = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
+        s['$' + k] = k === 'ports' ? Object.freeze([...v]) : v;
+      }
     }
   } }[name];
+  getters(C.prototype, Object.fromEntries(keys.map(k => [k, function () { return evs(this)['$' + k]; }])));
+  tag(C, name);
+  Object.defineProperty(C, 'length', { value: 1 });
   return C;
 };
 const illegal = () => { throw new TypeError('Illegal constructor'); };
 const MessageEvent = evClass(Event, 'MessageEvent', { data: null, origin: '', lastEventId: '', source: null, ports: [] });
+Object.defineProperty(MessageEvent.prototype, 'initMessageEvent', { value(type, bubbles = false, cancelable = false, data = null, origin = '', lastEventId = '', source = null, ports = []) {
+  const s = evs(this);
+  if (s.dispatching) return;
+  this.initEvent(type, bubbles, cancelable);
+  Object.assign(s, { $data: data, $origin: String(origin), $lastEventId: String(lastEventId), $source: source, $ports: Object.freeze([...ports]) });
+}, writable: true, configurable: true, enumerable: true });
+getters(MessageEvent.prototype, { userActivation() { evs(this); return null; } });
 const ErrorEvent = evClass(Event, 'ErrorEvent', { message: '', filename: '', lineno: 0, colno: 0, error: null });
 const ProgressEvent = evClass(Event, 'ProgressEvent', { lengthComputable: false, loaded: 0, total: 0 });
+const PromiseRejectionEvent = evClass(Event, 'PromiseRejectionEvent', { promise: undefined, reason: undefined });
 const CustomEvent = evClass(Event, 'CustomEvent', { detail: null });
 
 function dispatch(target, ev) {
@@ -148,10 +170,13 @@ class EventTarget {
     if (i >= 0) { list[i].removed = true; list.splice(i, 1); }
   }
   dispatchEvent(ev) {
-    if (evs(ev).dispatching) throw domErr('InvalidStateError', 'The event is already being dispatched.');
-    return dispatch(this, ev);
+    const s = evs(ev);
+    if (s.dispatching) throw domErr('InvalidStateError', 'The event is already being dispatched.');
+    s.trusted = false;
+    return dispatch(this == null ? G : this, ev);
   }
 }
+tag(EventTarget, 'EventTarget');
 function handlerEntry(t, type, create) {
   let hs = t[HS];
   if (!hs) {
@@ -165,10 +190,9 @@ function handlerEntry(t, type, create) {
     h.l = ev => {
       const fn = h.fn;
       if (typeof fn !== 'function') return;
-      let ret;
-      if (ev.type === 'error' && t === G && ev instanceof ErrorEvent) ret = fn.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error);
-      else ret = fn.call(t, ev);
-      if (ret === false) ev.preventDefault();
+      if (ev.type === 'error' && t === G && ev instanceof ErrorEvent) {
+        if (fn.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) === true) ev.preventDefault();
+      } else if (fn.call(t, ev) === false) ev.preventDefault();
     };
     EventTarget.prototype.addEventListener.call(t, type, h.l);
     hs.set(type, h);
@@ -215,93 +239,131 @@ function errorInfo(e) {
   if (e instanceof Error || (e && typeof e === 'object' && 'stack' in e && 'message' in e)) {
     text = `${e.name || 'Error'}: ${e.message}`;
     const stack = String(e.stack || '');
+    // `at <url>:<line>:<col>` or `at <function> (<url>:…)`; URLs may hold
+    // parentheses themselves.
     for (const ln of stack.split('\n')) {
-      const m = /(?:\(|at )([^()\s]+):(\d+):(\d+)\)?\s*$/.exec(ln);
+      const m = /^\s*at (?:.*? \()?(\S+?):(\d+):(\d+)\)?\s*$/.exec(ln);
       if (m && !m[1].startsWith('lumen:')) { file = m[1]; line = +m[2]; col = +m[3]; break; }
     }
   } else {
-    try { text = typeof e === 'string' ? e : fmt(e); } catch (_) { text = 'exception'; }
+    try { text = String(e); } catch (_) { text = 'exception'; }
   }
   return { text, file, line, col };
 }
+// The stack frames of `e`, as the console shows them under the message.
+const stackTail = e => String((e && typeof e === 'object' && e.stack) || '').split('\n').filter(l => /^\s*at /.test(l)).slice(0, 6).map(l => '\n' + l).join('');
 function report(e) {
-  const info = errorInfo(e);
-  let handled = false;
+  let message = 'Script error.', file = '', line = 0, col = 0, stack = '';
+  // (A muted error is not touched: the page may have replaced built-ins.)
+  if (W.mutedText(e) === null) {
+    const info = errorInfo(e);
+    ({ file, line, col } = info);
+    message = 'Uncaught ' + info.text;
+    stack = stackTail(e);
+  } else e = null;
   if (!reporting) {
     reporting = true;
     try {
-      const ev = new ErrorEvent('error', { cancelable: true, message: 'Uncaught ' + info.text, filename: info.file, lineno: info.line, colno: info.col, error: e });
+      const ev = new ErrorEvent('error', { cancelable: true, message, filename: file, lineno: line, colno: col, error: e });
       ev[EV].trusted = true;
-      handled = !dispatch(G, ev);
-    } catch (_) {
+      if (!dispatch(G, ev)) return;
     } finally {
       reporting = false;
     }
   }
-  if (!handled) {
-    let wire = null;
-    try { if (I.serialize) wire = I.serialize(e); } catch (_) {}
-    W.error('Uncaught ' + info.text, info.file, info.line, info.col, wire);
+  W.error(message, file, line, col, stack);
+}
+// The scope's members live on `WorkerGlobalScope.prototype`, constructors on
+// the global itself, as in Chrome.
+class WorkerGlobalScope extends EventTarget { constructor() { illegal(); } }
+tag(WorkerGlobalScope, 'WorkerGlobalScope');
+const SCOPE = WorkerGlobalScope.prototype;
+const SCOPE_MEMBERS = new Set(['fetch', 'caches', 'scheduler', 'indexedDB', 'createImageBitmap', 'crypto', 'performance']);
+const replaceable = (o, k, get) => Object.defineProperty(o, k, {
+  get, set(value) { Object.defineProperty(G, k, { value, writable: true, enumerable: true, configurable: true }); },
+  enumerable: true, configurable: true,
+});
+function expose(exports) {
+  for (const k of Object.keys(exports)) {
+    const value = exports[k];
+    if (!SCOPE_MEMBERS.has(k)) {
+      // (Unless the script assigned or deleted the lazy name before.)
+      const d = Object.getOwnPropertyDescriptor(G, k);
+      if (d ? d.get && d.get.lazy : !lazyNames.has(k)) defineProps(G, { [k]: value });
+    } else if (typeof value === 'function') Object.defineProperty(SCOPE, k, { value, writable: true, enumerable: true, configurable: true });
+    else if (k === 'performance' || k === 'scheduler') replaceable(SCOPE, k, () => value);
+    else getters(SCOPE, { [k]: () => value });
   }
 }
 const loadedChunks = new Set();
-// Lazy chunks a worker realm can use: WebAssembly, Intl, IndexedDB (all its
-// own JS), canvas 2D (transferred `OffscreenCanvas`/`ImageBitmap`) and the
-// service worker global surface; `util` holds helpers shared chunks use.
-const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'swglobal', 'util', 'audioworklet']);
+const lazyNames = new Set();
+// Chunks (`chunk_source`) and marked parts of page chunks (`part_source`,
+// with the code around them) a worker realm uses; everything else is
+// evaluated eagerly below or page-only.
+const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'swglobal', 'util', 'audioworklet', 'ws']);
+const interfaceMembers = 'for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(OBJ))) { Object.defineProperty(CLASS.prototype, k, { ...d, enumerable: true }); delete OBJ[k]; }\nObject.setPrototypeOf(OBJ, CLASS.prototype);';
+const tagged = name => `Object.defineProperty(${name}.prototype, Symbol.toStringTag, { value: '${name}', configurable: true });\n`;
+const WORKER_PARTS = {
+  geometry: ['', '({ ...I.geometry });'],
+  crypto: ['class Crypto { constructor() { illegal(); } }', interfaceMembers.replaceAll('OBJ', 'crypto').replaceAll('CLASS', 'Crypto') + tagged('Crypto') + '({ Crypto, CryptoKey, SubtleCrypto, crypto });'],
+  performance: ['class Performance extends EventTarget { constructor() { illegal(); } }', "for (const k of ['timing', 'navigation', 'eventCounts', 'memory']) delete Performance.prototype[k];\nI.performance = performanceObj;\n" + tagged('Performance') + "({ Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, performance: performanceObj });"],
+  observer: ['', '({ PerformanceObserver, PerformanceObserverEntryList });'],
+  locks: ['', 'I.locks = Object.create(LockManager.prototype);\n({ Lock, LockManager });'],
+  connection: ['', 'I.connection = Object.create(NetworkInformation.prototype);\n({ NetworkInformation });'],
+  storage: ['const permChunk = () => ({ persisted: () => false });', 'delete StorageManager.prototype.persist;\nI.storageManager = storageManager;\n({ StorageManager });'],
+  uadata: ["const CHROME_MAJOR = (/ Chrome\\/(\\d+)/.exec(N.meta()[3]) || [])[1];", '}\nI.uaData = uaData;\n({ NavigatorUAData });'],
+};
 function loadChunk(name) {
-  // Everything else a worker needs (url, net, streams, worker) is evaluated
-  // eagerly below; page-only chunks (win) stay unavailable here.
-  if (!WORKER_CHUNKS.has(name) || loadedChunks.has(name)) return;
+  const part = WORKER_PARTS[name];
+  if ((!part && !WORKER_CHUNKS.has(name)) || loadedChunks.has(name)) return;
   loadedChunks.add(name);
-  globalThis.__lumenChunk = [I, W];
-  const exports = W.chunk(name);
-  for (const k of Object.keys(exports)) defineProps(G, { [k]: exports[k] });
+  const exports = part ? W.part(name, part[0], part[1], I, W) : W.chunk(name, I, W);
+  if (name === 'canvas') {
+    // A worker's 2D contexts are always an OffscreenCanvas's.
+    const C = exports.CanvasRenderingContext2D;
+    delete exports.CanvasRenderingContext2D;
+    Object.defineProperty(C, 'name', { value: 'OffscreenCanvasRenderingContext2D' });
+    tag(C, C.name);
+    exports.OffscreenCanvasRenderingContext2D = C;
+  }
+  expose(exports);
 }
-const I = { KEY, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
-// Lazy `WebAssembly` (the `wasm` chunk), like the document's Window getter:
-// only workers that use it pay for wasmi and the chunk.
-Object.defineProperty(G, 'WebAssembly', {
-  configurable: true,
-  get() {
-    loadChunk('wasm');
-    const d = Object.getOwnPropertyDescriptor(G, 'WebAssembly');
-    return d && d.value;
-  },
-});
-
-// Lazy `IndexedDB` (its own in-realm JS, as in the document).
-Object.defineProperty(G, 'indexedDB', {
-  configurable: true, enumerable: true,
-  get() {
-    loadChunk('idb');
-    const d = Object.getOwnPropertyDescriptor(G, 'indexedDB');
-    return d && d.value;
-  },
-});
-
-// Lazy canvas globals (the `canvas` chunk): WordPress detects emoji support
-// with an `OffscreenCanvas` in a worker.
-for (const k of ['OffscreenCanvas', 'ImageData', 'ImageBitmap', 'Path2D', 'CanvasGradient', 'CanvasPattern', 'TextMetrics', 'createImageBitmap']) {
-  Object.defineProperty(G, k, {
-    configurable: true,
-    get() {
-      loadChunk('canvas');
-      const d = Object.getOwnPropertyDescriptor(G, k);
-      return d && (d.get ? undefined : d.value);
-    },
-  });
-}
-
-// Lazy `Intl` (the `intl` chunk over the system ICU), as in the document.
-Object.defineProperty(G, 'Intl', {
-  configurable: true,
-  get() {
-    loadChunk('intl');
-    const d = Object.getOwnPropertyDescriptor(G, 'Intl');
-    return d && d.value;
-  },
-});
+const I = { __proto__: null, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+// Names a chunk defines on first use, so only workers that use them pay.
+const lazy = (chunk, names) => {
+  for (const k of names.split(' ')) {
+    const get = function () {
+      loadChunk(chunk);
+      const d = Object.getOwnPropertyDescriptor(SCOPE_MEMBERS.has(k) ? SCOPE : G, k);
+      return d && (d.get && !d.get.lazy ? d.get.call(G) : d.value);
+    };
+    get.lazy = true;
+    if (SCOPE_MEMBERS.has(k)) { replaceable(SCOPE, k, get); continue; }
+    lazyNames.add(k);
+    Object.defineProperty(G, k, { get, set(value) { Object.defineProperty(G, k, { value, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+  }
+};
+lazy('wasm', 'WebAssembly');
+lazy('intl', 'Intl');
+lazy('idb', 'indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent');
+lazy('canvas', 'OffscreenCanvas OffscreenCanvasRenderingContext2D ImageData ImageBitmap Path2D CanvasGradient CanvasPattern TextMetrics createImageBitmap');
+lazy('ws', 'WebSocket EventSource CloseEvent');
+lazy('geometry', 'DOMRectReadOnly DOMRect DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix');
+lazy('crypto', 'crypto Crypto CryptoKey SubtleCrypto');
+lazy('performance', 'performance Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceResourceTiming');
+lazy('observer', 'PerformanceObserver PerformanceObserverEntryList');
+lazy('locks', 'Lock LockManager');
+lazy('connection', 'NetworkInformation');
+lazy('storage', 'StorageManager');
+lazy('uadata', 'NavigatorUAData');
+// (The engine's own versions would hide the scope's; without cross-origin
+// isolation there is no `SharedArrayBuffer`.)
+for (const k of ['performance', 'queueMicrotask', 'atob', 'btoa', 'navigator', 'SharedArrayBuffer']) delete G[k];
+// The page chunks the parts come from read the document's timings here.
+const timeOrigin = Date.now() - W.now();
+W.timeOrigin = () => timeOrigin;
+W.perfPaintTimes = W.perfResources = () => null;
+W.perfClearResources = W.perfSetLimit = () => {};
 
 // Locale-sensitive built-ins through `Intl`, as in the document (QuickJS's
 // own ignore locales and options).
@@ -341,22 +403,15 @@ const console = {
   timeLog() {},
 };
 const timers = new Map();
-function makeTimer(repeat) {
-  return function (fn, delay, ...args) {
-    if (typeof fn !== 'function') {
-      const src = String(fn);
-      fn = () => (0, eval)(src);
-    } else if (args.length) {
-      const f = fn;
-      fn = () => f(...args);
-    }
-    const id = W.setTimer(Number(delay) || 0, repeat);
-    timers.set(id, fn);
-    return id;
-  };
+function addTimer(fn, delay, repeat, args) {
+  const src = typeof fn === 'function' ? null : String(fn);
+  const run = src === null ? () => { Reflect.apply(fn, G, args); } : () => { (0, eval)(src); };
+  const id = W.setTimer(Number(delay) || 0, repeat);
+  timers.set(id, { run, repeat });
+  return id;
 }
-const setTimeout = makeTimer(false);
-const setInterval = makeTimer(true);
+function setTimeout(handler, ...[delay, ...args]) { return addTimer(handler, delay, false, args); }
+function setInterval(handler, ...[delay, ...args]) { return addTimer(handler, delay, true, args); }
 function clearTimer(id) {
   id = Number(id) || 0;
   timers.delete(id);
@@ -373,35 +428,19 @@ function queueMicrotask(cb) {
 // Lazily shared APIs: URL/URLSearchParams/TextEncoder/TextDecoder and the
 // fetch/XHR/Blob chunk (same source as the document realm).
 // ---------------------------------------------------------------------------
-G.__lumenChunk = [I, W];
-try {
-  const exports = W.chunk('url');
-  for (const k of Object.keys(exports)) defineProps(G, { [k]: exports[k] });
-} catch (e) {
-  throw new Error('loading chunk url: ' + e);
+for (const name of ['url', 'net', 'streams', 'worker']) {
+  try {
+    const exports = W.chunk(name, I, W);
+    // Shared and service workers cannot start workers, and a service worker
+    // has no `XMLHttpRequest`.
+    const kind = W.meta()[6];
+    if (name === 'worker' && kind !== 'dedicated') delete exports.Worker;
+    if (name === 'net' && kind === 'service') for (const k of ['XMLHttpRequest', 'XMLHttpRequestEventTarget', 'XMLHttpRequestUpload']) delete exports[k];
+    expose(exports);
+  } catch (e) {
+    throw new Error(`loading chunk ${name}: ${e}`);
+  }
 }
-G.__lumenChunk = [I, W];
-try {
-  const exports = W.chunk('net');
-  for (const k of Object.keys(exports)) defineProps(G, { [k]: exports[k] });
-} catch (e) {
-  throw new Error('loading chunk net: ' + e);
-}
-G.__lumenChunk = [I, W];
-try {
-  const exports = W.chunk('streams');
-  for (const k of Object.keys(exports)) defineProps(G, { [k]: exports[k] });
-} catch (e) {
-  throw new Error('loading chunk streams: ' + e);
-}
-G.__lumenChunk = [I, W];
-try {
-  const exports = W.chunk('worker');
-  for (const k of Object.keys(exports)) defineProps(G, { [k]: exports[k] });
-} catch (e) {
-  throw new Error('loading chunk worker: ' + e);
-}
-
 I.structuredCloneLite = v => I.deserialize(I.serialize(v));
 
 const meta = W.meta();
@@ -410,35 +449,42 @@ const parts = W.urlParse(meta[0], null);
 // ---------------------------------------------------------------------------
 // Worker global scope objects.
 // ---------------------------------------------------------------------------
-class Location {
+class WorkerLocation {
+  constructor() { illegal(); }
   toString() { return this.href; }
 }
+tag(WorkerLocation, 'WorkerLocation');
 for (const [i, name] of ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].entries()) {
-  Object.defineProperty(Location.prototype, name, { get() { return parts[i]; }, enumerable: true, configurable: true });
+  if (name !== 'username' && name !== 'password') getters(WorkerLocation.prototype, { [name]() { return parts[i]; } });
 }
-const location = Object.create(Location.prototype);
+const location = Object.create(WorkerLocation.prototype);
 
-class WorkerNavigator {
-  get userAgent() { return meta[3]; }
-  get appVersion() { return String(meta[3]).slice(8); }
-  get appName() { return 'Netscape'; }
-  get appCodeName() { return 'Mozilla'; }
-  get product() { return 'Gecko'; }
-  get productSub() { return '20030107'; }
-  get vendor() { return ''; }
-  get vendorSub() { return ''; }
-  get platform() { return 'Win32'; }
-  get language() { return 'en-US'; }
-  get languages() { return languages; }
-  get onLine() { return true; }
-  get hardwareConcurrency() { return meta[4]; }
-  get maxTouchPoints() { return 0; }
-  get doNotTrack() { return null; }
-  get webdriver() { return false; }
-  get mediaCapabilities() { return mediaCapabilities; }
-}
+class WorkerNavigator { constructor() { illegal(); } }
+tag(WorkerNavigator, 'WorkerNavigator');
+const part = (chunk, key) => () => { loadChunk(chunk); return I[key]; };
+getters(WorkerNavigator.prototype, {
+  userAgent() { return meta[3]; },
+  appVersion() { return String(meta[3]).slice(8); },
+  appName() { return 'Netscape'; },
+  appCodeName() { return 'Mozilla'; },
+  product() { return 'Gecko'; },
+  platform() { return 'Win32'; },
+  language() { return languages[0]; },
+  languages() { return languages; },
+  onLine() { return true; },
+  hardwareConcurrency() { return meta[4]; },
+  deviceMemory() { return 8; },
+  mediaCapabilities() { return mediaCapabilities; },
+  locks: part('locks', 'locks'),
+  connection: part('connection', 'connection'),
+  storage: part('storage', 'storageManager'),
+});
+// (Only a Chrome user agent comes with client hints, as in the document.)
+if (/ Chrome\//.test(meta[3])) getters(WorkerNavigator.prototype, { userAgentData: part('uadata', 'uaData') });
 // `navigator.mediaCapabilities` (decoding answers from the media engine).
-const mediaCapabilities = {
+class MediaCapabilities { constructor() { illegal(); } }
+tag(MediaCapabilities, 'MediaCapabilities');
+members(MediaCapabilities.prototype, {
   decodingInfo(config) {
     if (!config || typeof config !== 'object' || (!config.video && !config.audio)) {
       return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The provided value is not a valid MediaDecodingConfiguration."));
@@ -447,49 +493,12 @@ const mediaCapabilities = {
     return Promise.resolve({ supported: ok, smooth: ok, powerEfficient: ok, configuration: config });
   },
   encodingInfo(config) { return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: config }); },
-};
-const languages = Object.freeze(['en-US', 'en']);
+});
+const mediaCapabilities = Object.create(MediaCapabilities.prototype);
+const language = W.language();
+const languages = Object.freeze([language, language.split('-')[0]]);
 const navigator = Object.create(WorkerNavigator.prototype);
 
-const performance = {
-  now() { return W.now(); },
-  get timeOrigin() { return Date.now() - W.now(); },
-  mark() {},
-  measure() {},
-  clearMarks() {},
-  clearMeasures() {},
-  getEntries() { return []; },
-  getEntriesByName() { return []; },
-  getEntriesByType() { return []; },
-  toJSON() { return { timeOrigin: this.timeOrigin }; },
-};
-
-function latin1(u8) {
-  let s = '';
-  for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
-  return s;
-}
-const crypto = {
-  getRandomValues(a) {
-    if (!ArrayBuffer.isView(a)) throw new TypeError("Failed to execute 'getRandomValues' on 'Crypto': parameter 1 is not of type 'ArrayBufferView'.");
-    if (a.byteLength > 65536) throw domErr('QuotaExceededError');
-    new Uint8Array(a.buffer, a.byteOffset, a.byteLength).set(new Uint8Array(W.random(a.byteLength)));
-    return a;
-  },
-  randomUUID() {
-    const b = new Uint8Array(W.random(16));
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
-    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-  },
-  subtle: undefined,
-};
-
-function postMessage(data, ...[transfer]) {
-  if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.");
-  W.postMessage(I.packMessage(I.serialize(data, transfer)));
-}
 function close() {
   W.close();
 }
@@ -497,209 +506,125 @@ function importScripts(...urls) {
   if (meta[5]) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
   for (const u of urls) W.importScript(String(u));
 }
-function structuredClone(v, opts) {
-  return I.deserialize(I.serialize(v, opts && opts.transfer));
+const needArgs = (n, name) => { if (!n) throw new TypeError(`Failed to execute '${name}' on 'WorkerGlobalScope': 1 argument required, but only 0 present.`); };
+function structuredClone(value, options) {
+  needArgs(arguments.length, 'structuredClone');
+  return I.structuredClone(value, options, "'structuredClone' on 'WorkerGlobalScope'");
 }
-function atob(s) { return W.atob(String(s)); }
-function btoa(s) { return W.btoa(String(s)); }
+function atob(data) { needArgs(arguments.length, 'atob'); return W.atob(String(data)); }
+function btoa(data) { needArgs(arguments.length, 'btoa'); return W.btoa(String(data)); }
+function reportError(e) { needArgs(arguments.length, 'reportError'); report(e); }
 
-const portMap = new Map();
-const bcs = new Map();
-I.ports = portMap;
-I.bcs = bcs;
-I.isPort = v => !!v && typeof v === 'object' && v[KEY] && typeof v[KEY].id === 'number' && typeof v.start === 'function';
-const makePort = id => {
-  const p = Object.create(MessagePort.prototype);
-  p[KEY] = { id, closed: false };
-  portMap.set(id, p);
-  return p;
+// Blocking reads, only for workers.
+class FileReaderSync {}
+tag(FileReaderSync, 'FileReaderSync');
+const blobBytes = (b, name) => {
+  if (!(b instanceof I.Blob)) throw new TypeError(`Failed to execute '${name}' on 'FileReaderSync': parameter 1 is not of type 'Blob'.`);
+  return b[KEY].bytes;
 };
-I.makePort = makePort;
-class MessagePort extends EventTarget {
-  constructor() { super(); throw new TypeError('Illegal constructor'); }
-  postMessage(data, ...[transfer]) {
-    if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.");
-    const k = this[KEY];
-    if (k.closed) return;
-    W.portPost(k.id, I.packMessage(I.serialize(data, transfer)));
-  }
-  start() {}
-  close() {
-    const k = this[KEY];
-    if (k.closed) return;
-    k.closed = true;
-    portMap.delete(k.id);
-    W.portClose(k.id);
-  }
-}
-Object.setPrototypeOf(MessagePort.prototype, handlerProxy);
-class MessageChannel {
-  constructor() {
-    const ids = W.portPair();
-    this[KEY] = [makePort(ids[0]), makePort(ids[1])];
-  }
-  get port1() { return this[KEY][0]; }
-  get port2() { return this[KEY][1]; }
-}
-class BroadcastChannel extends EventTarget {
-  constructor(name) {
-    super();
-    const n = String(name);
-    this[KEY] = { id: W.broadcastCreate(n), name: n, closed: false };
-    bcs.set(this[KEY].id, this);
-  }
-  get name() { return this[KEY].name; }
-  postMessage(data) {
-    if (!arguments.length) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
-    const k = this[KEY];
-    if (k.closed) throw domErr('InvalidStateError', 'Channel is closed');
-    W.broadcastPost(k.id, I.serialize(data));
-  }
-  close() {
-    const k = this[KEY];
-    if (k.closed) return;
-    k.closed = true;
-    bcs.delete(k.id);
-    W.broadcastClose(k.id);
-  }
-}
-Object.setPrototypeOf(BroadcastChannel.prototype, handlerProxy);
-I.portMessage = (id, wire) => {
-  const p = portMap.get(id);
-  if (!p) return;
-  let msg;
-  try { msg = I.unpackMessage(wire); } catch (_) { dispatch(p, new MessageEvent('messageerror', { data: null })); return; }
-  const ev = new MessageEvent('message', { [I.KEY]: 1, data: msg.data, ports: msg.ports });
-  evs(ev).trusted = true;
-  dispatch(p, ev);
-};
-I.portClosed = id => {
-  const p = portMap.get(id);
-  if (p) { p[KEY].closed = true; portMap.delete(id); }
-};
-I.broadcastMessage = (id, wire, origin) => {
-  const c = bcs.get(id);
-  if (!c) return;
-  const ev = new MessageEvent('message', { [I.KEY]: 1, data: I.deserialize(wire), origin });
-  evs(ev).trusted = true;
-  dispatch(c, ev);
-};
+const binary = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)); return s; };
+defineProps(FileReaderSync.prototype, {
+  readAsText(blob, encoding = 'utf-8') { return new TextDecoder(encoding).decode(blobBytes(blob, 'readAsText')); },
+  readAsArrayBuffer(blob) { return blobBytes(blob, 'readAsArrayBuffer').slice().buffer; },
+  readAsBinaryString(blob) { return binary(blobBytes(blob, 'readAsBinaryString')); },
+  readAsDataURL(blob) { const b = W.btoa(binary(blobBytes(blob, 'readAsDataURL'))); return `data:${blob.type || 'application/octet-stream'};base64,${b}`; },
+});
 
-class WorkerGlobalScope extends EventTarget {}
-Object.setPrototypeOf(WorkerGlobalScope.prototype, handlerProxy);
-class DedicatedWorkerGlobalScope extends WorkerGlobalScope {
-  get name() { return meta[2]; }
-  get location() { return location; }
-  get navigator() { return navigator; }
-  get performance() { return performance; }
-  get crypto() { return crypto; }
-  get console() { return console; }
-}
-class SharedWorkerGlobalScope extends WorkerGlobalScope {
-  get name() { return meta[2]; }
-  get location() { return location; }
-  get navigator() { return navigator; }
-  get performance() { return performance; }
-  get crypto() { return crypto; }
-  get console() { return console; }
-}
-const GLOBAL_SCOPE = meta[6] ? SharedWorkerGlobalScope : DedicatedWorkerGlobalScope;
-// The engine tags every global `Window`.
-Object.defineProperty(G, Symbol.toStringTag, { value: meta[6] ? 'SharedWorkerGlobalScope' : 'DedicatedWorkerGlobalScope', configurable: true });
-let protoSet = false;
-try {
-  Object.setPrototypeOf(G, GLOBAL_SCOPE.prototype);
-  protoSet = Object.getPrototypeOf(G) === GLOBAL_SCOPE.prototype;
-} catch (_) {
-  protoSet = false;
-}
-if (!protoSet) {
-  defineProps(G, {
-    addEventListener: EventTarget.prototype.addEventListener,
-    removeEventListener: EventTarget.prototype.removeEventListener,
-    dispatchEvent: EventTarget.prototype.dispatchEvent,
-  });
-  for (const type of ['message', 'messageerror', 'error', 'connect']) {
-    Object.defineProperty(G, 'on' + type, {
-      get() { return getHandler(G, type); },
-      set(v) { setHandler(G, type, v); },
-      configurable: true,
-      enumerable: true,
-    });
-  }
-}
+getters(SCOPE, {
+  self() { return G; },
+  location() { return location; },
+  navigator() { return navigator; },
+  isSecureContext() { return meta[7]; },
+  crossOriginIsolated() { return false; },
+});
+replaceable(SCOPE, 'origin', () => meta[1]);
+members(SCOPE, {
+  atob, btoa, importScripts, queueMicrotask, reportError, structuredClone, setTimeout, setInterval,
+  clearTimeout(id) { clearTimer(id); }, clearInterval(id) { clearTimer(id); },
+});
+const handlers = (o, types) => getters(o, Object.fromEntries(types.map(type => ['on' + type, [
+  () => getHandler(G, type), v => setHandler(G, type, v),
+]])));
+handlers(SCOPE, ['error', 'languagechange', 'rejectionhandled', 'unhandledrejection']);
 defineProps(G, {
-  EventTarget, Event, MessageEvent, ErrorEvent, ProgressEvent, CustomEvent,
-  WorkerGlobalScope, DedicatedWorkerGlobalScope, SharedWorkerGlobalScope, Location, WorkerNavigator, MessagePort, MessageChannel, BroadcastChannel,
-  self: G,
-  postMessage, close, importScripts, setTimeout, setInterval,
-  clearTimeout: clearTimer, clearInterval: clearTimer,
-  queueMicrotask, structuredClone, atob, btoa, console, navigator, location, performance, crypto,
-  // Dedicated workers animate too (frames at ~60 Hz on timers).
-  requestAnimationFrame(cb) { return setTimeout(() => cb(performance.now()), 16); },
-  cancelAnimationFrame(id) { clearTimer(id); },
+  EventTarget, Event, MessageEvent, ErrorEvent, ProgressEvent, CustomEvent, PromiseRejectionEvent,
+  WorkerGlobalScope, WorkerLocation, WorkerNavigator, MediaCapabilities, FileReaderSync, console,
 });
-Object.defineProperty(G, 'isSecureContext', {
-  get() { return String(meta[1]).startsWith('https:') || /^http:\/\/(localhost|127\.0\.0\.1)(:|$)/.test(meta[1]); },
-  configurable: true, enumerable: true,
-});
-Object.defineProperty(G, 'crossOriginIsolated', { get() { return false; }, configurable: true, enumerable: true });
-
+// The global's own class and what only it has: `kind` is its interface.
+I.setScope = (kind, own, types) => {
+  const C = { [kind]: class extends WorkerGlobalScope { constructor() { illegal(); } } }[kind];
+  tag(C, kind);
+  defineProps(G, { [kind]: C });
+  // The engine tags every global `Window`.
+  delete G[Symbol.toStringTag];
+  Object.setPrototypeOf(G, C.prototype);
+  members(G, own);
+  handlers(G, types);
+};
+const POST = "'postMessage' on 'DedicatedWorkerGlobalScope'";
+if (meta[6] === 'dedicated') {
+  replaceable(G, 'name', () => meta[2]);
+  I.setScope('DedicatedWorkerGlobalScope', {
+    postMessage(message, ...[transfer]) {
+      if (!arguments.length) throw new TypeError(`Failed to execute ${POST}: 1 argument required, but only 0 present.`);
+      W.postMessage(I.packMessage(message, transfer, POST, null));
+    },
+    close,
+    // Dedicated workers animate too (frames at ~60 Hz on timers).
+    requestAnimationFrame(callback) { return setTimeout(() => callback(G.performance.now()), 16); },
+    cancelAnimationFrame(id) { clearTimer(id); },
+  }, ['message', 'messageerror']);
+} else if (meta[6] === 'shared') {
+  replaceable(G, 'name', () => meta[2]);
+  I.setScope('SharedWorkerGlobalScope', { close }, ['connect']);
+} else if (meta[6] === 'worklet') {
+  defineProps(G, { queueMicrotask, structuredClone });
+}
 // ---------------------------------------------------------------------------
 // Rust event-loop hooks.
 // ---------------------------------------------------------------------------
+// Rejected promises already reported (`rejectionhandled` may follow).
+const reported = new WeakMap();
 const internals = {
-  mark() {},
-  sweep() {},
-  message(wire) {
-    let msg;
-    try {
-      msg = I.unpackMessage(wire);
-    } catch (e) {
-      report(e);
-      dispatch(G, new MessageEvent('messageerror', { data: null }));
-      return;
-    }
-    // From the owner page: origin '' and source null, as in Chrome
-    // (Cloudflare's worker only evaluates messages that match exactly).
-    const ev = new MessageEvent('message', { [I.KEY]: 1, data: msg.data, ports: msg.ports });
+  // (Called when the worker ends, see the `wasm` chunk.)
+  get __lumenWasmRelease() { return I.__lumenWasmRelease; },
+  // From the owner: origin '' and source null, as in Chrome (Cloudflare's
+  // worker only evaluates messages that match exactly).
+  message(packed) { I.deliverMessageTo(G, packed); },
+  runTimer(id) {
+    const t = timers.get(id);
+    if (!t) return;
+    if (!t.repeat) timers.delete(id);
+    try { t.run(); } catch (e) { report(e); }
+  },
+  reportValue(v) { report(v); },
+  connect(ticket) {
+    const p = I.boundPort(ticket);
+    const ev = new MessageEvent('connect', { source: p, ports: [p] });
     evs(ev).trusted = true;
     dispatch(G, ev);
   },
-  runTimer(id) {
-    const fn = timers.get(id);
-    if (!fn) return;
-    try { fn(); } catch (e) { report(e); }
-  },
-  netDone(id, res) { I.netDone(id, res); },
-  workerMessage(id, wire) { I.workerMessage(id, wire); },
-  portMessage(id, wire) { I.portMessage(id, wire); },
-  portClosed(id) { I.portClosed(id); },
-  broadcastMessage(id, wire, origin) { I.broadcastMessage(id, wire, origin); },
-  workerError(id, message, filename, line, col, wire) {
-    I.workerError(id, message, filename, line, col, wire);
-  },
-  workerClosed(id) { I.workerClosed(id); },
-  reportValue(v) { report(v); },
-  connect(port) {
-    W.portBind(port);
-    dispatch(G, new MessageEvent('connect', { ports: [makePort(port)] }));
-  },
   reportRejection(p, r) {
-    try {
-      const ev = new Event('unhandledrejection', { cancelable: true });
-      Object.defineProperties(ev, { promise: { value: p }, reason: { value: r } });
-      ev[EV].trusted = true;
-      if (!dispatch(G, ev)) {
-        const info = errorInfo(r);
-        W.error('Uncaught (in promise) ' + info.text, info.file, info.line, info.col, null);
-      }
-    } catch (e) {
-      report(e);
-    }
+    const hidden = W.mutedText(r);
+    if (hidden !== null) { W.consoleError('Uncaught (in promise) ' + hidden, '', 0); return; }
+    reported.set(p, r);
+    const ev = new PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise: p, reason: r });
+    evs(ev).trusted = true;
+    if (!dispatch(G, ev)) return;
+    const info = errorInfo(r);
+    W.consoleError('Uncaught (in promise) ' + info.text + stackTail(r), info.file, info.line);
+  },
+  rejectionHandled(p) {
+    if (!reported.has(p)) return;
+    const ev = new PromiseRejectionEvent('rejectionhandled', { promise: p, reason: reported.get(p) });
+    evs(ev).trusted = true;
+    reported.delete(p);
+    dispatch(G, ev);
   },
   watch(p) { p.then(null, report); },
 };
+for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage']) internals[k] = (...args) => I[k](...args);
+for (const k of ['wsOpen', 'wsText', 'wsBinary', 'wsError', 'wsClose', 'esOpen', 'esMessage', 'esError', 'esFatal']) internals[k] = (...args) => I[k](...args);
 // A service worker global: the extra chunks define `self.registration`,
 // `clients`, the `fetch` event and the lifecycle hooks on `internals`.
 if (W.swInfo && W.swInfo()) {

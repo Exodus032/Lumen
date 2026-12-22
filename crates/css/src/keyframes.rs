@@ -228,15 +228,18 @@ fn timing_ident(s: &str) -> Option<&'static str> {
     })
 }
 
-/// A timing function call's arguments, normalized to text. `cubic-bezier()`
-/// and `steps()` are kept; other functional easings (`linear(…)`) become
-/// `linear`.
+/// A timing function call's arguments, normalized to text.
 fn timing_call(name: &str, input: &mut Parser<'_>) -> PResult<Box<str>> {
     let l = name.to_ascii_lowercase();
     match l.as_str() {
         "cubic-bezier" => {
             let nums = input.parse_comma_separated(parse_number)?;
-            if nums.len() != 4 || nums.iter().any(|n| !n.is_finite()) {
+            let x_ok = |x: &f32| (0.0..=1.0).contains(x);
+            if nums.len() != 4
+                || nums.iter().any(|n| !n.is_finite())
+                || !x_ok(&nums[0])
+                || !x_ok(&nums[2])
+            {
                 return fail();
             }
             Ok(format!(
@@ -263,10 +266,37 @@ fn timing_call(name: &str, input: &mut Parser<'_>) -> PResult<Box<str>> {
             };
             Ok(format!("steps({n},{pos})").into())
         }
-        _ => {
-            while input.next().is_ok() {}
-            Ok("linear".into())
+        "linear" => {
+            let points = input.parse_comma_separated(|i| -> PResult<String> {
+                let mut value = None;
+                let mut inputs = String::new();
+                let mut count = 0;
+                while !i.is_exhausted() {
+                    if value.is_none()
+                        && let Ok(v) = i.try_parse(parse_number)
+                    {
+                        value = Some(v);
+                        continue;
+                    }
+                    match i.next()? {
+                        Token::Percentage { unit_value, .. } if count < 2 => {
+                            count += 1;
+                            inputs.push_str(&format!(" {}%", unit_value * 100.0));
+                        }
+                        _ => return fail(),
+                    }
+                }
+                match value {
+                    Some(v) => Ok(format!("{v}{inputs}")),
+                    None => fail(),
+                }
+            })?;
+            if points.len() < 2 {
+                return fail();
+            }
+            Ok(format!("linear({})", points.join(",")).into())
         }
+        _ => fail(),
     }
 }
 
@@ -309,10 +339,10 @@ pub(crate) fn parse_longhand(prop: Prop, input: &mut Parser<'_>) -> PResult<Arc<
         let item: Box<str> = match (prop, part(i)?) {
             (Prop::AnimationName, Part::Name(n)) => n,
             (Prop::AnimationName, Part::Fill("none")) => "none".into(),
+            (Prop::AnimationDuration, Part::Time(t)) if t < 0.0 => return fail(),
+            // Without a scroll timeline `auto` is 0s.
+            (Prop::AnimationDuration, Part::Name(n)) if n.eq_ignore_ascii_case("auto") => "0".into(),
             (Prop::AnimationDuration | Prop::AnimationDelay, Part::Time(t)) => t.to_string().into(),
-            (Prop::AnimationDuration | Prop::AnimationDelay, Part::Count(c)) if &*c == "0" => {
-                "0".into()
-            }
             (Prop::AnimationIterationCount, Part::Count(c)) => c,
             (Prop::AnimationDirection, Part::Direction(d)) => d.into(),
             (Prop::AnimationFillMode, Part::Fill(f)) => f.into(),
@@ -392,11 +422,10 @@ pub(crate) fn parse_transition_longhand(
             (
                 Prop::TransitionDuration | Prop::TransitionDelay,
                 Token::Dimension { value, unit, .. },
-            ) => time_seconds(value, &unit).map_or_else(fail, |t| Ok(t.to_string().into())),
-            (
-                Prop::TransitionDuration | Prop::TransitionDelay,
-                Token::Number { value: 0.0, .. },
-            ) => Ok("0".into()),
+            ) => match time_seconds(value, &unit) {
+                Some(t) if t >= 0.0 || prop == Prop::TransitionDelay => Ok(t.to_string().into()),
+                _ => fail(),
+            },
             (Prop::TransitionTimingFunction, Token::Ident(s)) => {
                 timing_ident(&s.to_ascii_lowercase()).map_or_else(fail, |t| Ok(t.into()))
             }
@@ -407,6 +436,9 @@ pub(crate) fn parse_transition_longhand(
             _ => fail(),
         }
     })?;
+    if prop == Prop::TransitionProperty && items.len() > 1 && items.iter().any(|p| &**p == "none") {
+        return fail();
+    }
     Ok(items.into())
 }
 
@@ -471,6 +503,24 @@ pub(crate) fn parse_transition(input: &mut Parser<'_>) -> PResult<Expanded> {
             (prop, Value::Anim(list))
         })
         .collect())
+}
+
+/// One normalized list item of longhand `prop` as computed text.
+pub(crate) fn item_text(prop: Prop, item: &str) -> String {
+    use lumen_common::style::TimingFunction;
+    match prop {
+        Prop::AnimationDuration
+        | Prop::AnimationDelay
+        | Prop::TransitionDuration
+        | Prop::TransitionDelay => format!("{item}s"),
+        Prop::AnimationTimingFunction | Prop::TransitionTimingFunction => {
+            match TimingFunction::from_css(item) {
+                Some(t) => t.css_text(),
+                None => item.to_owned(),
+            }
+        }
+        _ => item.to_owned(),
+    }
 }
 
 /// The cascaded `animation-*` lists of one element.

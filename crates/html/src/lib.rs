@@ -10,7 +10,7 @@
 //!   `<noscript>` content is parsed as markup; on → it is raw text.
 //! * Comments are kept when scripting is on (fragment parses always) and
 //!   dropped otherwise; adjacent text is merged, `<template>` contents
-//!   become children of the template element, SVG/MathML namespaces are kept.
+//!   go to the template's content fragment, SVG/MathML namespaces are kept.
 //! * `parse_fragment` runs the HTML fragment parsing algorithm (scripting
 //!   on, the document's quirks mode, the context's nearest `<form>`) into
 //!   the caller's document; `serialize` is the fragment serialization
@@ -33,7 +33,7 @@ use html5ever::{ParseOpts, parse_document};
 use lumen_common::Url;
 use lumen_common::dom::{self, Document, HtmlParser, NodeId};
 
-use crate::sink::{DomSink, Handle};
+use crate::sink::DomSink;
 
 /// Size of the decode buffer handed to the tokenizer per step.
 const DECODE_CHUNK: usize = 16 * 1024;
@@ -110,6 +110,7 @@ impl HtmlParser for Html5everParser {
 
         let sink = DomSink::for_fragment(taken);
         let placeholder = sink.document();
+        let (context, form) = (sink.existing(context), form.map(|f| sink.existing(f)));
         let opts = ParseOpts {
             tree_builder: TreeBuilderOpts {
                 scripting_enabled: true,
@@ -118,13 +119,7 @@ impl HtmlParser for Html5everParser {
             },
             ..ParseOpts::default()
         };
-        let parser = parse_fragment_for_element(
-            sink,
-            opts,
-            Handle::Node(context),
-            true,
-            form.map(Handle::Node),
-        );
+        let parser = parse_fragment_for_element(sink, opts, context, true, form);
         *doc = parser.one(StrTendril::from_slice(html));
 
         // The tree builder put an `<html>` root under the placeholder; the

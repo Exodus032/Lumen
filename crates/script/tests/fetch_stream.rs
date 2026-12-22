@@ -6,9 +6,9 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use lumen_common::Url;
 use lumen_common::fakes::MapFetcher;
 use lumen_common::net::Response;
-use lumen_common::Url;
 use lumen_script::ScriptEngine;
 use support::*;
 
@@ -18,6 +18,7 @@ fn response(url: &str, status: u16, body: &str) -> Response {
         status,
         headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
         body: body.as_bytes().to_vec(),
+        tainting: lumen_common::net::Tainting::Basic,
     }
 }
 

@@ -594,6 +594,70 @@ impl TextDecorationLine {
     }
 }
 
+/// `text-decoration-style`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationStyle {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
+/// `text-decoration-thickness`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DecorationThickness {
+    /// A tenth of the font size.
+    #[default]
+    Auto,
+    /// The font's own underline thickness.
+    FromFont,
+    /// Percentages are of the font size.
+    Length(LengthPercentage),
+}
+
+/// `text-underline-position` (the vertical-text sides are not kept).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnderlinePosition {
+    #[default]
+    Auto,
+    /// The font's own underline position.
+    FromFont,
+    /// Below the descenders.
+    Under,
+}
+
+/// The lines one decorating box (`text-decoration-line` other than `none`)
+/// draws on its text, with its other `text-decoration-*` values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppliedDecoration {
+    pub line: TextDecorationLine,
+    pub style: TextDecorationStyle,
+    pub color: Color,
+    pub thickness: DecorationThickness,
+    /// `text-underline-offset` (`None` = `auto`; percentages are of the
+    /// font size).
+    pub underline_offset: Option<LengthPercentage>,
+    pub underline_position: UnderlinePosition,
+    /// `text-decoration-skip-ink` is not `none`.
+    pub skip_ink: bool,
+    /// The decorating box's font size in px.
+    pub font_size: f32,
+}
+
+/// The computed value of a property as text, kept where the other
+/// [`ComputedStyle`] fields do not hold all of it: properties Lumen accepts
+/// without modelling them (`touch-action`), and values whose field is
+/// coarser than the keyword (`display: table-header-group`). Only
+/// `getComputedStyle()` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertyText {
+    pub name: &'static str,
+    pub text: Arc<str>,
+    pub inherited: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextTransform {
     #[default]
@@ -621,6 +685,9 @@ pub enum TimingFunction {
     CubicBezier(f32, f32, f32, f32),
     /// `steps(n, position)`.
     Steps(u32, StepPosition),
+    /// `linear(…)`: (input, output) points, inputs ascending from 0 to 1
+    /// unless given beyond (interned, so the value stays `Copy`).
+    LinearStops(&'static [(f32, f32)]),
 }
 
 /// Where a `steps()` easing jumps relative to each step interval.
@@ -651,6 +718,57 @@ impl TimingFunction {
             TimingFunction::StepStart => steps(1, StepPosition::JumpStart, t),
             TimingFunction::StepEnd => steps(1, StepPosition::JumpEnd, t),
             TimingFunction::Steps(n, pos) => steps(n, pos, t),
+            TimingFunction::LinearStops(points) => piecewise(points, t),
+        }
+    }
+
+    /// The computed value as `getComputedStyle()` prints it.
+    pub fn css_text(self) -> String {
+        // Six significant digits, as Chrome.
+        let num = |v: f32| {
+            let v = f64::from(v);
+            let digits = if v == 0.0 {
+                0
+            } else {
+                (5 - v.abs().log10().floor() as i32).clamp(0, 17)
+            };
+            let s = format!("{v:.*}", digits as usize);
+            if s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.').to_owned()
+            } else {
+                s
+            }
+        };
+        match self {
+            TimingFunction::Ease => "ease".into(),
+            TimingFunction::Linear => "linear".into(),
+            TimingFunction::EaseIn => "ease-in".into(),
+            TimingFunction::EaseOut => "ease-out".into(),
+            TimingFunction::EaseInOut => "ease-in-out".into(),
+            TimingFunction::StepStart => "steps(1, start)".into(),
+            TimingFunction::StepEnd => "steps(1)".into(),
+            TimingFunction::CubicBezier(a, b, c, d) => {
+                format!(
+                    "cubic-bezier({}, {}, {}, {})",
+                    num(a),
+                    num(b),
+                    num(c),
+                    num(d)
+                )
+            }
+            TimingFunction::Steps(n, pos) => match pos {
+                StepPosition::JumpEnd => format!("steps({n})"),
+                StepPosition::JumpStart => format!("steps({n}, start)"),
+                StepPosition::JumpNone => format!("steps({n}, jump-none)"),
+                StepPosition::JumpBoth => format!("steps({n}, jump-both)"),
+            },
+            TimingFunction::LinearStops(points) => {
+                let points: Vec<String> = points
+                    .iter()
+                    .map(|(x, y)| format!("{} {}%", num(*y), num(x * 100.0)))
+                    .collect();
+                format!("linear({})", points.join(", "))
+            }
         }
     }
 
@@ -679,6 +797,7 @@ impl TimingFunction {
                     .collect();
                 (v.len() == 4).then(|| TimingFunction::CubicBezier(v[0], v[1], v[2], v[3]))
             }
+            "linear" => linear_stops(&nums).map(TimingFunction::LinearStops),
             "steps" if !nums.is_empty() => {
                 let n: u32 = nums[0].parse().ok().filter(|&n| n > 0)?;
                 let pos = match nums.get(1).copied().unwrap_or("jump-end") {
@@ -693,6 +812,73 @@ impl TimingFunction {
             _ => None,
         }
     }
+}
+
+/// The points of `linear(<number> <percentage>{0,2}, …)`: omitted inputs
+/// spread evenly between their neighbours. Equal lists share one leaked
+/// allocation (a page uses a handful of distinct easings).
+fn linear_stops(items: &[&str]) -> Option<&'static [(f32, f32)]> {
+    static INTERNED: std::sync::Mutex<Vec<&'static [(f32, f32)]>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut points: Vec<(Option<f32>, f32)> = Vec::with_capacity(items.len());
+    for item in items {
+        let (mut value, mut inputs) = (None, Vec::new());
+        for w in item.split_ascii_whitespace() {
+            match w.strip_suffix('%') {
+                Some(p) => inputs.push(p.parse::<f32>().ok()? / 100.0),
+                None if value.is_none() => value = Some(w.parse::<f32>().ok()?),
+                None => return None,
+            }
+        }
+        let value = value?;
+        match inputs.as_slice() {
+            [] => points.push((None, value)),
+            [a] => points.push((Some(*a), value)),
+            [a, b] => points.extend([(Some(*a), value), (Some(*b), value)]),
+            _ => return None,
+        }
+    }
+    if points.len() < 2 {
+        return None;
+    }
+    points[0].0.get_or_insert(0.0);
+    points.last_mut()?.0.get_or_insert(1.0);
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(points.len());
+    let mut i = 0;
+    while i < points.len() {
+        let floor = out.last().map_or(f32::NEG_INFINITY, |p| p.0);
+        if let Some(x) = points[i].0 {
+            out.push((x.max(floor), points[i].1));
+            i += 1;
+            continue;
+        }
+        let end = (i..points.len()).find(|&k| points[k].0.is_some())?;
+        let to = points[end].0?.max(floor);
+        let n = (end - i + 1) as f32;
+        for (k, p) in points[i..end].iter().enumerate() {
+            out.push((floor + (to - floor) * (k + 1) as f32 / n, p.1));
+        }
+        i = end;
+    }
+    let mut all = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = all.iter().find(|s| ***s == *out) {
+        return Some(found);
+    }
+    let list: &'static [(f32, f32)] = Box::leak(out.into_boxed_slice());
+    all.push(list);
+    Some(list)
+}
+
+/// `linear()` output at `t`: piecewise linear, the end segments extended.
+fn piecewise(points: &[(f32, f32)], t: f32) -> f32 {
+    let k = points
+        .partition_point(|p| p.0 <= t)
+        .clamp(1, points.len() - 1);
+    let (a, b) = (points[k - 1], points[k]);
+    if b.0 <= a.0 {
+        return b.1;
+    }
+    a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0)
 }
 
 /// `steps()` output for a linear progress `t`.
@@ -828,6 +1014,52 @@ pub struct MotionStart {
     pub duration: f32,
     /// Iterations (`f32::INFINITY`: never ends); 1 for transitions.
     pub iterations: f32,
+}
+
+/// An element with running animations or transitions
+/// ([`StyleEngine::motion_targets`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionTarget {
+    pub node: NodeId,
+    /// Something animates that layout depends on.
+    pub layout: bool,
+    /// `transform` animates, and how far it can take the element.
+    pub transform: Option<TransformReach>,
+    /// The values change from here on (the end of the shortest delay).
+    pub from: std::time::Instant,
+    /// The first run to finish does so here (`None`: all repeat forever);
+    /// the element's style settles.
+    pub end: Option<std::time::Instant>,
+    /// A transition just started: the next frame's tick takes it from its
+    /// old value ("not shown yet") to its running one.
+    pub fresh: bool,
+}
+
+/// Bounds of the transforms an animation goes through: a point at distance
+/// `d` from the transform origin stays within `scale * d + px + percent *
+/// size` of it, `size` being the larger side of the border box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformReach {
+    pub scale: f32,
+    pub px: f32,
+    pub percent: f32,
+}
+
+impl TransformReach {
+    pub const IDENTITY: TransformReach = TransformReach {
+        scale: 1.0,
+        px: 0.0,
+        percent: 0.0,
+    };
+
+    /// Bounds covering both.
+    pub fn union(self, other: TransformReach) -> TransformReach {
+        TransformReach {
+            scale: self.scale.max(other.scale),
+            px: self.px.max(other.px),
+            percent: self.percent.max(other.percent),
+        }
+    }
 }
 
 /// `circle()`/`ellipse()` radius.
@@ -1165,6 +1397,12 @@ impl WhiteSpace {
             (ws, _) => ws,
         }
     }
+
+    /// This value with `white-space-collapse` replaced; `collapse` names it
+    /// by its wrapping value.
+    pub fn with_collapse(self, collapse: WhiteSpace) -> WhiteSpace {
+        collapse.with_wrap(self.wraps())
+    }
 }
 
 /// `vertical-align` (inline-level boxes only).
@@ -1199,6 +1437,25 @@ pub enum ListStyleType {
     DisclosureClosed,
     /// `disclosure-open` (▾).
     DisclosureOpen,
+}
+
+impl ListStyleType {
+    /// The CSS keyword.
+    pub fn as_css(self) -> &'static str {
+        match self {
+            ListStyleType::None => "none",
+            ListStyleType::Disc => "disc",
+            ListStyleType::Circle => "circle",
+            ListStyleType::Square => "square",
+            ListStyleType::Decimal => "decimal",
+            ListStyleType::LowerAlpha => "lower-alpha",
+            ListStyleType::UpperAlpha => "upper-alpha",
+            ListStyleType::LowerRoman => "lower-roman",
+            ListStyleType::UpperRoman => "upper-roman",
+            ListStyleType::DisclosureClosed => "disclosure-closed",
+            ListStyleType::DisclosureOpen => "disclosure-open",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1377,7 +1634,7 @@ pub struct ColorOrigins {
     pub slots: [Option<ColorOrigin>; ColorSlot::COUNT],
 }
 
-/// `cursor` (subset).
+/// `cursor` (the keyword; images fall back to it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Cursor {
     /// Resolves to `Text` over text, `Pointer` over links, else `Default`.
@@ -1392,6 +1649,33 @@ pub enum Cursor {
     NotAllowed,
     Crosshair,
     Help,
+    /// No cursor is drawn.
+    None,
+    ContextMenu,
+    Alias,
+    Copy,
+    NoDrop,
+    Cell,
+    VerticalText,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+    Grab,
+    Grabbing,
+    ColResize,
+    RowResize,
+    NResize,
+    EResize,
+    SResize,
+    WResize,
+    NeResize,
+    NwResize,
+    SeResize,
+    SwResize,
+    EwResize,
+    NsResize,
+    NeswResize,
+    NwseResize,
 }
 
 /// `break-before` / `break-after` for paged media (printing): `page`
@@ -1498,8 +1782,8 @@ impl LayerGeometry {
     /// The initial values.
     pub const INITIAL: LayerGeometry = LayerGeometry {
         size: LayerSize::Explicit(LengthPercentageAuto::Auto, LengthPercentageAuto::Auto),
-        position_x: LengthPercentage::ZERO,
-        position_y: LengthPercentage::ZERO,
+        position_x: LengthPercentage::Percent(0.0),
+        position_y: LengthPercentage::Percent(0.0),
         repeat_x: true,
         repeat_y: true,
     };
@@ -1518,10 +1802,10 @@ pub enum MaskImage {
     None,
     /// Absolute URL of an image whose alpha channel masks the element.
     Url(Arc<Url>),
-    /// A `linear-gradient()`/`radial-gradient()` whose alpha masks the
+    /// A CSS gradient whose alpha masks the
     /// element (fade-out edges).
     Gradient(Arc<Gradient>),
-    /// A mask Lumen cannot render (`conic-gradient()`, `element()`,
+    /// A mask Lumen cannot render (`element()`, `cross-fade()`,
     /// references to SVG `<mask>` elements). Paint skips the element's own
     /// background and border so it never shows as an unmasked block.
     Unsupported,
@@ -1541,8 +1825,7 @@ impl MaskImage {
 }
 
 /// One color stop of a [`Gradient`] (`currentColor` already resolved). A
-/// double-position stop (`red 10% 20%`) becomes two stops; color hints
-/// (bare `50%` between stops) are dropped.
+/// double-position stop (`red 10% 20%`) becomes two stops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorStop {
     pub color: Color,
@@ -1586,6 +1869,16 @@ pub enum RadialSize {
     Explicit(LengthPercentage, LengthPercentage),
 }
 
+/// The color space a [`Gradient`] interpolates in (`linear-gradient(in
+/// oklab, …)`). The gradient's stop list already holds the interpolated
+/// colors: `steps − 1` automatic stops after each specified one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientInterpolation {
+    /// `in <space> [<method> hue]?` as serialized.
+    pub text: Arc<str>,
+    pub steps: u8,
+}
+
 /// Geometry of a [`Gradient`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GradientKind {
@@ -1597,9 +1890,18 @@ pub enum GradientKind {
         position_x: LengthPercentage,
         position_y: LengthPercentage,
     },
+    /// `conic-gradient()`: stop positions are of the full turn, with
+    /// [`LengthPercentage::Px`] holding **degrees**.
+    Conic {
+        /// Start angle in degrees (0 = up, clockwise).
+        from: f32,
+        /// Center, against the gradient box.
+        position_x: LengthPercentage,
+        position_y: LengthPercentage,
+    },
 }
 
-/// A computed `linear-gradient()`/`radial-gradient()` (and their
+/// A computed `linear-`/`radial-`/`conic-gradient()` (and their
 /// `repeating-`/`-webkit-` forms). Painted into the image layer's tile (the
 /// positioning area unless `background-size` says otherwise).
 #[derive(Clone, Debug, PartialEq)]
@@ -1609,6 +1911,11 @@ pub struct Gradient {
     pub stops: Vec<ColorStop>,
     /// `repeating-*-gradient()`: the stop pattern repeats along the line.
     pub repeating: bool,
+    /// Color hints: a position between stop `i` and the next one where
+    /// their mix is even.
+    pub hints: Vec<(usize, LengthPercentage)>,
+    /// `None` = sRGB.
+    pub interpolation: Option<GradientInterpolation>,
 }
 
 /// The first gradient layer of `background-image`.
@@ -1729,7 +2036,66 @@ pub struct FontFace {
     pub display: FontDisplay,
 }
 
+/// How well a face of a family matches a request (lower = better); the
+/// faces with the best rank are used, whatever their `unicode-range`.
+pub type FontRank = (u8, (u8, u16));
+
+/// CSS font matching (CSS Fonts 4 §5.2) of a face with style `face_style`
+/// and weight range `face_weight` for `style` and `weight`.
+pub fn font_rank(
+    style: FontStyle,
+    weight: u16,
+    face_style: FontStyle,
+    face_weight: (u16, u16),
+) -> FontRank {
+    (
+        style_rank(style, face_style),
+        weight_rank(weight, face_weight),
+    )
+}
+
+/// CSS font-style matching order (lower = better) of a face with style
+/// `face` for a request of `wanted`: italic → italic, oblique, normal;
+/// oblique → oblique, italic, normal; normal → normal, oblique, italic.
+pub fn style_rank(wanted: FontStyle, face: FontStyle) -> u8 {
+    use FontStyle::{Italic, Normal, Oblique};
+    match (wanted, face) {
+        (a, b) if a == b => 0,
+        (Italic, Oblique) | (Oblique, Italic) | (Normal, Oblique) => 1,
+        _ => 2,
+    }
+}
+
+/// CSS font-weight matching order (CSS Fonts 4 §5.2 step 4; lower =
+/// better) of a face with weight range `range` for a request of `wanted`.
+pub fn weight_rank(wanted: u16, (lo, hi): (u16, u16)) -> (u8, u16) {
+    if (lo..=hi).contains(&wanted) {
+        return (0, 0);
+    }
+    // The face's closest weight to the request.
+    let near = wanted.clamp(lo, hi);
+    let (below, above) = (near < wanted, near > wanted);
+    let dist = near.abs_diff(wanted);
+    match wanted {
+        // 400–500: heavier up to 500, then lighter, then heavier than 500.
+        400..=500 if above && near <= 500 => (1, dist),
+        400..=500 if below => (2, dist),
+        400..=500 => (3, dist),
+        // Light requests look lighter first, bold ones heavier first.
+        _ if wanted < 400 && below || wanted > 500 && above => (1, dist),
+        _ => (2, dist),
+    }
+}
+
 impl FontFace {
+    /// Its [`FontRank`] for `style` and `weight`; `None` when its weights
+    /// are only known once it is loaded.
+    pub fn rank(&self, style: FontStyle, weight: FontWeight) -> Option<FontRank> {
+        let (lo, hi) = self.weight?;
+        let range = (lo.0.min(hi.0).clamp(1, 1000), hi.0.max(lo.0).clamp(1, 1000));
+        Some(font_rank(style, weight.0, self.style, range))
+    }
+
     /// Whether the face's `unicode-range` includes `c`.
     pub fn covers(&self, c: char) -> bool {
         let c = c as u32;
@@ -1903,8 +2269,14 @@ pub struct ComputedStyle {
     pub color_origins: Option<Arc<ColorOrigins>>,
     /// Shared so inheriting styles don't copy the family list.
     pub font_family: Arc<[FontFamily]>,
+    /// Inside an element with the `inert` attribute: no hits, no focus.
+    pub inert: bool,
     /// px.
     pub font_size: f32,
+    /// `font_size` goes back to a length (not a keyword or the initial
+    /// size): it stays when the family changes to or from the generic
+    /// `monospace`, whose default size is smaller.
+    pub font_size_fixed: bool,
     pub font_weight: FontWeight,
     pub font_style: FontStyle,
     /// The document's web-font scope (`Document::font_scope`); inherited
@@ -1917,10 +2289,21 @@ pub struct ComputedStyle {
     /// px; `normal` = 0.
     pub word_spacing: f32,
     pub text_align: TextAlign,
-    /// Decoration lines that apply to this box's text, **with CSS propagation
-    /// to descendants already applied** by the style engine.
+    /// The element's own `text-decoration-*` (not inherited); what paints
+    /// is [`ComputedStyle::decorations`].
     pub text_decoration_line: TextDecorationLine,
     pub text_decoration_color: Color,
+    pub text_decoration_style: TextDecorationStyle,
+    pub text_decoration_thickness: DecorationThickness,
+    /// `None` = `auto`. Inherited.
+    pub text_underline_offset: Option<LengthPercentage>,
+    /// Inherited.
+    pub text_underline_position: UnderlinePosition,
+    /// `text-decoration-skip-ink: none`. Inherited.
+    pub text_decoration_ink: bool,
+    /// The decorations drawn on this box's text: the ones propagated from
+    /// its ancestors' decorating boxes, outermost first, then its own.
+    pub decorations: Option<Arc<[AppliedDecoration]>>,
     pub text_transform: TextTransform,
     pub text_indent: LengthPercentage,
     /// Not inherited.
@@ -2080,6 +2463,11 @@ pub struct ComputedStyle {
     /// `text-shadow` in declaration order (the first paints on top); spread
     /// and `inset` unused. Empty = `none`. Inherited.
     pub text_shadow: Arc<[BoxShadow]>,
+    /// `display: inline list-item` (with `flow-root`: an inline block):
+    /// an inline-level box that has a marker, always inside.
+    pub inline_list_item: bool,
+    /// See [`PropertyText`]; sorted by name.
+    pub texts: Option<Arc<[PropertyText]>>,
 }
 
 impl Default for ComputedStyle {
@@ -2152,7 +2540,9 @@ impl Default for ComputedStyle {
             color: Color::BLACK,
             color_origins: None,
             font_family: Arc::from([FontFamily::Serif]),
+            inert: false,
             font_size: 16.0,
+            font_size_fixed: false,
             font_weight: FontWeight::NORMAL,
             font_style: FontStyle::Normal,
             font_scope: crate::text::FontScope::NONE,
@@ -2162,6 +2552,14 @@ impl Default for ComputedStyle {
             text_align: TextAlign::Start,
             text_decoration_line: TextDecorationLine::NONE,
             text_decoration_color: Color::BLACK,
+            text_decoration_style: TextDecorationStyle::Solid,
+            text_decoration_thickness: DecorationThickness::Auto,
+            text_underline_offset: None,
+            text_underline_position: UnderlinePosition::Auto,
+            text_decoration_ink: false,
+            decorations: None,
+            inline_list_item: false,
+            texts: None,
             text_transform: TextTransform::None,
             text_indent: LengthPercentage::ZERO,
             text_overflow: TextOverflow::Clip,
@@ -2275,15 +2673,15 @@ impl ComputedStyle {
         let mut color_origins = ColorOrigins::default();
         if let Some(p) = parent.color_origins.as_deref() {
             color_origins.slots[ColorSlot::Color as usize] = p.slots[ColorSlot::Color as usize];
-            color_origins.slots[ColorSlot::TextDecorationColor as usize] =
-                p.slots[ColorSlot::TextDecorationColor as usize];
         }
         ComputedStyle {
             color: parent.color,
             color_origins: (color_origins.slots.iter().any(Option::is_some))
                 .then(|| Arc::new(color_origins)),
             font_family: parent.font_family.clone(),
+            inert: parent.inert,
             font_size: parent.font_size,
+            font_size_fixed: parent.font_size_fixed,
             font_weight: parent.font_weight,
             font_style: parent.font_style,
             font_scope: parent.font_scope,
@@ -2296,8 +2694,11 @@ impl ComputedStyle {
             text_align: parent.text_align,
             text_wrap_style: parent.text_wrap_style,
             text_box_edge: parent.text_box_edge,
-            text_decoration_line: parent.text_decoration_line,
-            text_decoration_color: parent.text_decoration_color,
+            text_underline_offset: parent.text_underline_offset,
+            text_underline_position: parent.text_underline_position,
+            text_decoration_ink: parent.text_decoration_ink,
+            decorations: parent.decorations.clone(),
+            texts: parent.inherited_texts(),
             text_transform: parent.text_transform,
             text_indent: parent.text_indent,
             white_space: parent.white_space,
@@ -2322,6 +2723,60 @@ impl ComputedStyle {
             text_shadow: parent.text_shadow.clone(),
             ..ComputedStyle::default()
         }
+    }
+
+    /// The texts a child inherits.
+    fn inherited_texts(&self) -> Option<Arc<[PropertyText]>> {
+        let texts = self.texts.as_ref()?;
+        if texts.iter().all(|t| t.inherited) {
+            return Some(texts.clone());
+        }
+        let kept: Vec<PropertyText> = texts.iter().filter(|t| t.inherited).cloned().collect();
+        (!kept.is_empty()).then(|| kept.into())
+    }
+
+    /// The [`PropertyText`] of `name`.
+    pub fn property_text(&self, name: &str) -> Option<&Arc<str>> {
+        let texts = self.texts.as_deref()?;
+        let i = texts.binary_search_by(|t| t.name.cmp(name)).ok()?;
+        Some(&texts[i].text)
+    }
+
+    /// Sets or clears the [`PropertyText`] of `name`.
+    pub fn set_property_text(
+        &mut self,
+        name: &'static str,
+        inherited: bool,
+        text: Option<Arc<str>>,
+    ) {
+        let old = self.texts.as_deref().unwrap_or_default();
+        let found = old.binary_search_by(|t| t.name.cmp(name));
+        let mut list;
+        match (found, text) {
+            (Err(_), None) => return,
+            (Ok(i), Some(text)) => {
+                if old[i].text == text {
+                    return;
+                }
+                list = old.to_vec();
+                list[i].text = text;
+            }
+            (Ok(i), None) => {
+                list = old.to_vec();
+                list.remove(i);
+            }
+            (Err(i), Some(text)) => {
+                list = Vec::with_capacity(old.len() + 1);
+                list.extend_from_slice(&old[..i]);
+                list.push(PropertyText {
+                    name,
+                    text,
+                    inherited,
+                });
+                list.extend_from_slice(&old[i..]);
+            }
+        }
+        self.texts = (!list.is_empty()).then(|| list.into());
     }
 
     /// Used line height in px without font metrics (`normal` = 1.2 ×
@@ -2489,6 +2944,24 @@ pub enum PseudoElement {
     ColorSwatch,
 }
 
+impl PseudoElement {
+    /// Every pseudo-element a [`StyleMap`] may hold a style of.
+    pub const ALL: [PseudoElement; 12] = [
+        PseudoElement::Before,
+        PseudoElement::After,
+        PseudoElement::Marker,
+        PseudoElement::FirstLine,
+        PseudoElement::FirstLetter,
+        PseudoElement::Placeholder,
+        PseudoElement::Selection,
+        PseudoElement::Backdrop,
+        PseudoElement::CalendarPickerIndicator,
+        PseudoElement::DateTimeEdit,
+        PseudoElement::ColorSwatchWrapper,
+        PseudoElement::ColorSwatch,
+    ];
+}
+
 /// Computed styles of a document, indexed by [`NodeId`].
 ///
 /// Invariant (guaranteed by the style engine): every element that is
@@ -2522,6 +2995,9 @@ pub enum PseudoElement {
 pub struct StyleMap {
     styles: Vec<Option<Arc<ComputedStyle>>>,
     pseudo: HashMap<(NodeId, PseudoElement), Arc<ComputedStyle>>,
+    /// One bit per node index: the element has entries in `pseudo`. Most
+    /// lookups are for elements without any; the bit spares them the hash.
+    pseudo_owners: Vec<u64>,
     engine: Option<Box<dyn Any + Send + Sync>>,
     /// Some applicable rule is gated by `@container`: the page must feed
     /// layout-measured container sizes back into the style engine and may
@@ -2534,6 +3010,21 @@ pub struct StyleMap {
     /// Animations/transitions started by the last computation (drained by
     /// the page with [`StyleMap::take_motion`]).
     motion: Vec<MotionStart>,
+    /// What changed since [`StyleMap::record_changes`] (`None`: nobody
+    /// asked).
+    changes: Option<Vec<StyleChange>>,
+}
+
+/// One replaced style of a [`StyleMap`] (see [`StyleMap::record_changes`]).
+#[derive(Clone, Debug)]
+pub struct StyleChange {
+    pub node: NodeId,
+    /// `None`: the element's own style.
+    pub pseudo: Option<PseudoElement>,
+    /// The style before (`None`: there was none).
+    pub old: Option<Arc<ComputedStyle>>,
+    /// What this change alone invalidates.
+    pub damage: StyleDamage,
 }
 
 impl Clone for StyleMap {
@@ -2541,10 +3032,12 @@ impl Clone for StyleMap {
         StyleMap {
             styles: self.styles.clone(),
             pseudo: self.pseudo.clone(),
+            pseudo_owners: self.pseudo_owners.clone(),
             engine: None,
             has_container_queries: self.has_container_queries,
             uses_font_metrics: self.uses_font_metrics,
             motion: Vec::new(),
+            changes: None,
         }
     }
 }
@@ -2555,10 +3048,42 @@ impl StyleMap {
         StyleMap {
             styles: vec![None; node_count],
             pseudo: HashMap::new(),
+            pseudo_owners: Vec::new(),
             engine: None,
             has_container_queries: false,
             uses_font_metrics: false,
             motion: Vec::new(),
+            changes: None,
+        }
+    }
+
+    /// Start listing every style replaced, added or removed from here on,
+    /// until [`Self::take_changes`]: a restyle's page side then looks at
+    /// what changed instead of comparing whole maps.
+    pub fn record_changes(&mut self) {
+        self.changes = Some(Vec::new());
+    }
+
+    /// The changes since [`Self::record_changes`], in order; `None` when
+    /// they were not recorded (a style engine that replaces the map).
+    pub fn take_changes(&mut self) -> Option<Vec<StyleChange>> {
+        self.changes.take()
+    }
+
+    fn changed(
+        &mut self,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        old: Option<Arc<ComputedStyle>>,
+        damage: StyleDamage,
+    ) {
+        if let Some(changes) = &mut self.changes {
+            changes.push(StyleChange {
+                node,
+                pseudo,
+                old,
+                damage,
+            });
         }
     }
 
@@ -2620,17 +3145,24 @@ impl StyleMap {
 
     /// Set a node's style, growing the map if needed.
     pub fn set(&mut self, id: NodeId, style: Arc<ComputedStyle>) {
+        self.replace(id, style, StyleDamage::Relayout);
+    }
+
+    /// [`Self::set`] when the style engine knows what the change
+    /// invalidates.
+    pub fn replace(&mut self, id: NodeId, style: Arc<ComputedStyle>, damage: StyleDamage) {
         if id.index() >= self.styles.len() {
             self.styles.resize(id.index() + 1, None);
         }
-        self.styles[id.index()] = Some(style);
+        let old = self.styles[id.index()].replace(style);
+        self.changed(id, None, old, damage);
     }
 
     /// Clear a node's own style and all its pseudo-element styles (restyle of
     /// a removed, recycled or newly hidden node).
     pub fn remove(&mut self, id: NodeId) {
-        if let Some(slot) = self.styles.get_mut(id.index()) {
-            *slot = None;
+        if let Some(old) = self.styles.get_mut(id.index()).and_then(Option::take) {
+            self.changed(id, None, Some(old), StyleDamage::Relayout);
         }
         self.remove_pseudo(id);
     }
@@ -2645,20 +3177,50 @@ impl StyleMap {
     /// The style of `element`'s pseudo-element `which`, if it exists (see the
     /// type-level invariant).
     pub fn pseudo(&self, element: NodeId, which: PseudoElement) -> Option<&Arc<ComputedStyle>> {
-        if self.pseudo.is_empty() {
+        if !self.has_pseudo(element) {
             return None;
         }
         self.pseudo.get(&(element, which))
     }
 
     pub fn set_pseudo(&mut self, element: NodeId, which: PseudoElement, style: Arc<ComputedStyle>) {
-        self.pseudo.insert((element, which), style);
+        self.replace_pseudo(element, which, style, StyleDamage::Relayout);
+    }
+
+    /// [`Self::set_pseudo`] when the style engine knows what the change
+    /// invalidates.
+    pub fn replace_pseudo(
+        &mut self,
+        element: NodeId,
+        which: PseudoElement,
+        style: Arc<ComputedStyle>,
+        damage: StyleDamage,
+    ) {
+        let word = element.index() / 64;
+        if word >= self.pseudo_owners.len() {
+            self.pseudo_owners.resize(word + 1, 0);
+        }
+        self.pseudo_owners[word] |= 1 << (element.index() % 64);
+        let old = self.pseudo.insert((element, which), style);
+        self.changed(element, Some(which), old, damage);
+    }
+
+    /// Whether `element` has any pseudo-element style.
+    pub fn has_pseudo(&self, element: NodeId) -> bool {
+        self.pseudo_owners
+            .get(element.index() / 64)
+            .is_some_and(|w| w >> (element.index() % 64) & 1 != 0)
     }
 
     /// Remove all pseudo-element styles of `element`.
     pub fn remove_pseudo(&mut self, element: NodeId) {
-        if !self.pseudo.is_empty() {
-            self.pseudo.retain(|&(id, _), _| id != element);
+        if self.has_pseudo(element) {
+            self.pseudo_owners[element.index() / 64] &= !(1 << (element.index() % 64));
+            for which in PseudoElement::ALL {
+                if let Some(old) = self.pseudo.remove(&(element, which)) {
+                    self.changed(element, Some(which), Some(old), StyleDamage::Relayout);
+                }
+            }
         }
     }
 
@@ -2667,24 +3229,29 @@ impl StyleMap {
         !self.pseudo.is_empty()
     }
 
-    /// Lowercased names of every named family in the `font-family` lists
-    /// of the computed styles (elements and pseudo-elements): what the page
-    /// matches against [`FontFace::family`] to fetch only the web fonts in
-    /// use. One pass; lists shared between styles are visited once.
-    pub fn used_font_families(&self) -> std::collections::HashSet<String> {
+    /// What the computed styles (elements and pseudo-elements) ask of each
+    /// named family in their `font-family` lists, by lowercased name: what
+    /// the page matches `@font-face` rules against to fetch only the web
+    /// fonts in use. One pass; equal requests are looked at once.
+    pub fn used_fonts(&self) -> HashMap<String, Vec<(FontStyle, FontWeight)>> {
         let mut seen = std::collections::HashSet::new();
-        let mut names = std::collections::HashSet::new();
+        let mut fonts: HashMap<String, Vec<(FontStyle, FontWeight)>> = HashMap::new();
         for style in self.styles.iter().flatten().chain(self.pseudo.values()) {
-            if !seen.insert(Arc::as_ptr(&style.font_family).cast::<FontFamily>()) {
+            let request = (style.font_style, style.font_weight);
+            let list = Arc::as_ptr(&style.font_family).cast::<FontFamily>();
+            if !seen.insert((list, request)) {
                 continue;
             }
             for family in style.font_family.iter() {
                 if let FontFamily::Named(name) = family {
-                    names.insert(name.to_lowercase());
+                    let requests = fonts.entry(name.to_lowercase()).or_default();
+                    if !requests.contains(&request) {
+                        requests.push(request);
+                    }
                 }
             }
         }
-        names
+        fonts
     }
 }
 
@@ -2835,6 +3402,10 @@ pub enum StyleDamage {
     /// text-decoration color): rebuild the display list from the existing
     /// layout tree after refreshing fragment styles.
     Repaint,
+    /// The value of a `transform` changed too (from and to one that is not
+    /// `none`): boxes keep their layout, [`crate::layout::LayoutTree::transforms`]
+    /// changes.
+    Transform,
     /// Anything else changed: lay out again.
     Relayout,
 }
@@ -2990,16 +3561,23 @@ pub trait StyleEngine: Send + Sync {
         let _ = (input, styles, element);
         None
     }
-    /// Whether a CSS animation or transition is running (its values change
-    /// with time). The page then restyles again on the next animation frame;
-    /// when this stays `false` an idle page does no work.
-    fn motion_active(&self, _styles: &StyleMap) -> bool {
-        false
+
+    /// The elements with running CSS animations or transitions (their
+    /// computed values change with time). The page advances the ones that
+    /// can show on its animation frames; with none an idle page does no
+    /// work.
+    fn motion_targets(&self, _styles: &StyleMap) -> Vec<MotionTarget> {
+        Vec::new()
     }
 
-    /// Advance running animations and transitions to now and restyle only
-    /// the elements they affect.
-    fn tick_motion(&self, _input: &StyleInput<'_>, _styles: &mut StyleMap) -> StyleDamage {
+    /// Advance the running animations and transitions of `nodes` (`None`:
+    /// all) to now and restyle only the elements they affect.
+    fn tick_motion(
+        &self,
+        _input: &StyleInput<'_>,
+        _styles: &mut StyleMap,
+        _nodes: Option<&[NodeId]>,
+    ) -> StyleDamage {
         StyleDamage::None
     }
 

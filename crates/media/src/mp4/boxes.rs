@@ -197,6 +197,15 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Run the parse of an input that takes hours when a parser is quadratic.
+#[cfg(test)]
+pub(super) fn finishes<T: Send + 'static>(parse: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(parse()));
+    let limit = std::time::Duration::from_secs(120);
+    result.recv_timeout(limit).expect("the parse hangs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

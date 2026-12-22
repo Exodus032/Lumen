@@ -3,8 +3,11 @@
 
 #![cfg(windows)]
 
-use std::time::{Duration, Instant};
+mod common;
 
+use std::time::Duration;
+
+use common::Progress;
 use lumen_common::media::{MediaPlayer, PlayerEvent, PlayerState, ReadyState};
 use lumen_media::player::Player;
 
@@ -56,26 +59,20 @@ fn mse_appends_split_segments_and_plays_to_end() {
     player.set_volume(0.0, true);
     player.play();
 
-    let start = Instant::now();
+    let mut progress = Progress::new();
     let mut events: Vec<PlayerEvent> = Vec::new();
-    let mut ended = false;
-    while start.elapsed() < Duration::from_secs(4) {
+    loop {
+        progress.check(&player);
         events.extend(player.take_events());
         let _ = player.surface().current_frame();
         if events
             .iter()
             .any(|event| matches!(event, PlayerEvent::Ended))
         {
-            ended = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        ended,
-        "MSE playback did not end within 4 s: {:?}",
-        player.state()
-    );
     let state: PlayerState = player.state();
     assert!(state.frames_presented > 0, "{state:?}");
     assert_eq!(state.video_size, Some((160, 90)));
@@ -100,9 +97,10 @@ fn source_buffer_quota_and_removal() {
     assert!(!before.is_empty());
     let after = player.remove(sb, 0.0, 1.0);
     assert!(after.len() <= before.len());
-    // An unsupported codec is rejected; WebM Opus and AAC are accepted when
-    // their decoders exist.
-    assert!(!player.change_type(sb, "audio/webm; codecs=\"vorbis\""));
+    // An unsupported codec is rejected; WebM Vorbis, Opus (when its decoder
+    // exists) and AAC are accepted.
+    assert!(!player.change_type(sb, "audio/webm; codecs=\"flac\""));
+    assert!(player.change_type(sb, "audio/webm; codecs=\"vorbis\""));
     if lumen_media::decode::opus_available() {
         assert!(player.change_type(sb, "audio/webm; codecs=\"opus\""));
     }
@@ -156,26 +154,20 @@ fn mse_webm_init_and_media_segments_play_to_end() {
     player.set_volume(0.0, true);
     player.play();
 
-    let start = Instant::now();
+    let mut progress = Progress::new();
     let mut events: Vec<PlayerEvent> = Vec::new();
-    let mut ended = false;
-    while start.elapsed() < Duration::from_secs(5) {
+    loop {
+        progress.check(&player);
         events.extend(player.take_events());
         let _ = player.surface().current_frame();
         if events
             .iter()
             .any(|event| matches!(event, PlayerEvent::Ended))
         {
-            ended = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        ended,
-        "WebM MSE playback did not end within 5 s: {:?}",
-        player.state()
-    );
     let state: PlayerState = player.state();
     assert!(state.frames_presented > 0, "{state:?}");
     assert_eq!(state.video_size, Some((320, 180)));

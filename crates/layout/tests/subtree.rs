@@ -506,6 +506,11 @@ fn in_flow_relayout_refuses_what_crosses_the_box() {
         ".a { position: absolute; top: 0 }",
         r#"<div style="position: relative"><div class="f"><div><span id="t">text</span><div class="a">abs</div></div></div></div>"#,
     );
+    // The first line is trimmed by an ancestor.
+    refused(
+        "",
+        r#"<div class="f"><div style="text-box: trim-both cap alphabetic"><p id="t">text</p></div></div>"#,
+    );
     // Multi-column fragmentation.
     refused(
         ".m { columns: 2 }",

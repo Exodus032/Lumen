@@ -34,12 +34,14 @@ use std::time::Duration;
 
 use lumen_common::EngineServices;
 use lumen_common::Url;
+use lumen_common::fetch::method_name;
 use lumen_common::net::{
-    Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method, Request,
-    Response, ResponseHead, WebSocketConn, WebSocketRequest,
+    Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method,
+    Request, Response, ResponseHead, Tainting, WebSocketConn, WebSocketRequest,
 };
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
+use crate::hub::{OriginKey, Parcel};
 use crate::natives::{Nullable, js_bytes};
 use crate::shared::Shared;
 use crate::worker::{self, FromWorker, ToWorker, WorkerOptions};
@@ -57,15 +59,60 @@ pub(crate) const IDLE: Duration = Duration::from_secs(30);
 // Registrations.
 // ---------------------------------------------------------------------------
 
-struct RegState {
-    /// The script ran and its `activate` event completed at least once.
-    installed: bool,
-    /// The registration currently controls clients (installing done).
-    active: bool,
-    /// `install`/`activate` failed (the registration stays, inactive).
-    failed: Option<String>,
-    runtime: Option<Arc<SwRuntime>>,
+/// `ServiceWorker.state` of a registration's worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Installing,
+    Installed,
+    Activating,
+    Activated,
+    Redundant,
 }
+
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Phase::Installing => "installing",
+            Phase::Installed => "installed",
+            Phase::Activating => "activating",
+            Phase::Activated => "activated",
+            Phase::Redundant => "redundant",
+        }
+    }
+}
+
+struct RegState {
+    script_url: Url,
+    module: bool,
+    /// The text the current worker runs (`None`: restored, not fetched yet);
+    /// `update()` compares.
+    source: Option<String>,
+    /// Counts the workers this registration had: each is its own
+    /// `ServiceWorker` object.
+    version: u32,
+    phase: Phase,
+    /// A worker of this registration was activated: it controls clients.
+    active: bool,
+    runtime: Option<Arc<SwRuntime>>,
+    /// The activated worker a new one is replacing: it comes back when the
+    /// new one fails.
+    previous: Option<Replaced>,
+    /// `register()` calls answered when the started worker evaluated.
+    jobs: Vec<Job>,
+}
+
+/// A worker's script, module flag, text and version.
+type Replaced = (Url, bool, Option<String>, u32);
+
+/// A `register()`/`update()` call: the client and its id for the promise.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Job {
+    client: u32,
+    id: u32,
+}
+
+/// Why `register()` rejects: exception name and message.
+type Rejection = (&'static str, String);
 
 /// A live worker thread of one registration.
 pub(crate) struct SwRuntime {
@@ -95,11 +142,7 @@ impl std::fmt::Debug for SwRuntime {
 pub(crate) struct Registration {
     pub id: u32,
     pub origin: String,
-    pub script_url: Url,
     pub scope: Url,
-    pub module: bool,
-    /// The directory of the script URL: the default (widest) scope.
-    script_dir: Url,
     manager: Weak<ServiceWorkers>,
     state: Mutex<RegState>,
     /// Serializes starts of the runtime.
@@ -124,20 +167,21 @@ impl Registration {
         scope: Url,
         module: bool,
     ) -> Registration {
-        let script_dir = script_url.join("./").unwrap_or_else(|_| script_url.clone());
         Registration {
             id,
             origin,
-            script_url,
             scope,
-            module,
-            script_dir,
             manager,
             state: Mutex::new(RegState {
-                installed: false,
+                script_url,
+                module,
+                source: None,
+                version: 0,
+                phase: Phase::Redundant,
                 active: false,
-                failed: None,
                 runtime: None,
+                previous: None,
+                jobs: Vec::new(),
             }),
             start_lock: Mutex::new(()),
         }
@@ -155,29 +199,19 @@ impl Registration {
     ) -> Registration {
         let reg = Registration::new(manager, id, origin, script_url, scope, module);
         {
-            let mut st = reg.state.lock().unwrap();
-            st.installed = true;
+            let mut st = reg.state();
+            st.phase = Phase::Activated;
             st.active = true;
         }
         reg
     }
 
-    fn installed(&self) -> bool {
-        self.state.lock().unwrap().installed
-    }
-
-    /// State as the page sees it: `[installing, active]`.
-    fn flags(&self) -> (bool, bool) {
-        let st = self.state.lock().unwrap();
-        (!st.installed && st.failed.is_none(), st.active)
-    }
-
-    fn set_runtime(&self, runtime: Arc<SwRuntime>) {
-        self.state.lock().unwrap().runtime = Some(runtime);
+    fn state(&self) -> std::sync::MutexGuard<'_, RegState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn clear_runtime(&self, which: &Arc<SwRuntime>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state();
         if let Some(current) = &st.runtime
             && Arc::ptr_eq(current, which)
         {
@@ -186,64 +220,93 @@ impl Registration {
     }
 
     fn stop_runtime(&self) {
-        if let Some(runtime) = self.state.lock().unwrap().runtime.take() {
+        let runtime = self.state().runtime.take();
+        if let Some(runtime) = runtime {
             runtime.stop();
         }
     }
 
-    fn set_active(&self) {
-        let mut st = self.state.lock().unwrap();
-        st.installed = true;
-        st.active = true;
-        st.failed = None;
-    }
-
-    fn set_failed(&self, message: String) {
-        let mut st = self.state.lock().unwrap();
-        st.failed = Some(message);
-        st.active = false;
+    /// The new worker failed: the one it was replacing stays (its script
+    /// starts again for the next event). `false`: there was none.
+    fn revert(&self) -> bool {
+        let mut st = self.state();
+        let Some((script_url, module, source, version)) = st.previous.take() else {
+            return false;
+        };
+        st.script_url = script_url;
+        st.module = module;
+        st.source = source;
+        st.version = version;
+        st.phase = Phase::Activated;
+        true
     }
 
     /// The live runtime, starting one (resume, no install) when the
     /// registration is installed but its worker was stopped.
     fn ensure_runtime(self: &Arc<Self>) -> Option<Arc<SwRuntime>> {
-        if let Some(rt) = self.state.lock().unwrap().runtime.clone() {
-            return Some(rt);
+        let running = self.state().runtime.clone();
+        if running.is_some() {
+            return running;
         }
-        self.start(false).ok()?;
-        self.state.lock().unwrap().runtime.clone()
+        self.start(None).ok()?;
+        self.state().runtime.clone()
     }
 
     /// Start the worker thread; blocks until the script was evaluated (and,
-    /// for `fresh`, its `install` event dispatched). `fresh` runs install and
-    /// activate; otherwise the script is resumed for an event.
-    fn start(self: &Arc<Self>, fresh: bool) -> std::result::Result<(), String> {
+    /// for a new worker, its `install` event dispatched). `fresh` holds the
+    /// fetched script of a new worker, which installs and activates;
+    /// otherwise the current one is resumed for an event.
+    fn start(self: &Arc<Self>, fresh: Option<String>) -> std::result::Result<(), Rejection> {
+        let failed = |message: &str| ("TypeError", message.to_owned());
         let manager = self
             .manager
             .upgrade()
-            .ok_or_else(|| "the service worker manager is gone".to_owned())?;
+            .ok_or_else(|| failed("the service worker manager is gone"))?;
         let services = manager
             .worker_services()
-            .ok_or_else(|| "service workers are not available".to_owned())?;
-        let _guard = self.start_lock.lock().unwrap();
-        if let Some(rt) = self.state.lock().unwrap().runtime.clone() {
-            if !fresh {
-                return Ok(());
+            .ok_or_else(|| failed("service workers are not available"))?;
+        let _guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (Its own statement: the lock must be free again below.)
+        let running = self.state().runtime.clone();
+        if running.is_some() && fresh.is_none() {
+            return Ok(());
+        }
+        let resume = fresh.is_none();
+        let (script_url, module) = {
+            let st = self.state();
+            (st.script_url.clone(), st.module)
+        };
+        let source = match fresh {
+            Some(source) => source,
+            None => fetch_script(&services, &script_url, &self.scope)?,
+        };
+        let previous = {
+            let mut st = self.state();
+            st.source = Some(source.clone());
+            if !resume {
+                st.version = st.version.wrapping_add(1).max(1);
+                st.phase = Phase::Installing;
             }
-            // A fresh start (register/update) replaces the old worker.
-            rt.stop();
-            self.state.lock().unwrap().runtime = None;
+            st.runtime.take()
+        };
+        // A new worker replaces the old one.
+        if let Some(previous) = previous {
+            previous.stop();
         }
         let (to_tx, to_rx) = mpsc::channel();
         let (from_tx, from_rx) = mpsc::channel();
         let (start_tx, start_rx) = mpsc::channel();
         let terminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let options = WorkerOptions {
-            source: None,
-            url: self.script_url.clone(),
-            module: self.module,
+            source: Some(Ok(worker::TopScript::new(source, script_url.clone()))),
+            url: script_url.clone(),
+            module,
             name: String::new(),
-            top_level: None,
+            client: Client::top(script_url.clone()),
+            origin: OriginKey::tuple(self.origin.clone()),
+            secure: true,
+            user_agent: lumen_common::net::user_agent_for(&script_url).to_owned(),
+            caches: Some(self.manager.clone()),
             limits: manager.limits,
             waker: None,
             hub: manager.hub.clone(),
@@ -254,8 +317,7 @@ impl Registration {
                 reg: self.id,
                 origin: self.origin.clone(),
                 scope: self.scope.clone(),
-                script_dir: self.script_dir.clone(),
-                resume: !fresh,
+                resume,
                 start: start_tx,
             }),
         };
@@ -280,7 +342,7 @@ impl Registration {
                         manager.handle_event(&reg, &monitor_runtime, event);
                     }
                 })
-                .map_err(|e| format!("cannot start the service worker: {e}"))?;
+                .map_err(|e| failed(&format!("cannot start the service worker: {e}")))?;
         }
         {
             let heap = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -289,36 +351,36 @@ impl Registration {
                 .name(format!("lumen-sw-script-{}", self.id))
                 .stack_size(worker::WORKER_STACK_SIZE)
                 .spawn(move || {
-                    worker::worker_main(options, services, from_tx, to_rx, terminate, wake, heap)
+                    let sink = Arc::new(move |event| {
+                        let _ = from_tx.send(event);
+                    });
+                    worker::worker_main(options, services, sink, to_rx, terminate, wake, heap)
                 });
             if let Err(e) = spawned {
-                return Err(format!("cannot start the service worker: {e}"));
+                return Err(failed(&format!("cannot start the service worker: {e}")));
             }
         }
-        self.set_runtime(runtime.clone());
-        match start_rx.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                runtime.stop();
-                self.clear_runtime(&runtime);
-                Err(e)
-            }
-            Err(_) => {
-                runtime.stop();
-                self.clear_runtime(&runtime);
-                Err("the service worker script did not start in time".to_owned())
-            }
-        }
+        self.state().runtime = Some(runtime.clone());
+        let started = match start_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(_) => "the service worker script did not start in time".to_owned(),
+        };
+        runtime.stop();
+        self.clear_runtime(&runtime);
+        Err(failed(&started))
     }
 
+    /// What the page side needs of the registration and its worker:
+    /// `[registration, scriptURL, scope, version, state]`.
     fn info(&self) -> Vec<String> {
-        let (installing, active) = self.flags();
+        let st = self.state();
         vec![
             self.id.to_string(),
-            self.script_url.as_str().to_owned(),
+            st.script_url.as_str().to_owned(),
             self.scope.as_str().to_owned(),
-            u8::from(installing).to_string(),
-            u8::from(active).to_string(),
+            st.version.to_string(),
+            st.phase.as_str().to_owned(),
         ]
     }
 }
@@ -345,16 +407,24 @@ pub(crate) struct SwClient {
     manager: Weak<ServiceWorkers>,
 }
 
-#[derive(Clone, Debug)]
+/// An event for a document's `navigator.serviceWorker` objects; `info` is
+/// [`Registration::info`] when it was sent.
+#[derive(Debug)]
 pub(crate) enum ClientMsg {
-    Message {
-        wire: String,
-        script_url: String,
-        scope: String,
-    },
-    Controller {
-        script_url: String,
-        scope: String,
+    /// The service worker posted a message.
+    Message { info: Vec<String>, wire: Parcel },
+    /// The registration controls the document now.
+    Controller { info: Vec<String> },
+    /// Its worker changed state (or a new one is installing).
+    State { info: Vec<String> },
+    /// The worker a `Done` introduced can be announced (`updatefound`).
+    Found { info: Vec<String> },
+    /// A `register()`/`update()` promise resolves.
+    Done { info: Vec<String>, job: u32 },
+    Rejected {
+        job: u32,
+        name: &'static str,
+        message: String,
     },
 }
 
@@ -366,21 +436,8 @@ impl SwClient {
     }
 
     /// Take the queued events (kind tag + strings, as `swDeliver` expects).
-    pub(crate) fn take(&self) -> Vec<Vec<String>> {
-        let mut queue = self.queue.lock().unwrap();
-        std::mem::take(&mut *queue)
-            .into_iter()
-            .map(|m| match m {
-                ClientMsg::Message {
-                    wire,
-                    script_url,
-                    scope,
-                } => vec!["message".to_owned(), wire, script_url, scope],
-                ClientMsg::Controller { script_url, scope } => {
-                    vec!["controller".to_owned(), script_url, scope]
-                }
-            })
-            .collect()
+    pub(crate) fn take(&self) -> Vec<ClientMsg> {
+        std::mem::take(&mut *self.queue.lock().unwrap())
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -393,6 +450,30 @@ impl Drop for SwClient {
         if let Some(manager) = self.manager.upgrade() {
             manager.inner.lock().unwrap().clients.remove(&self.id);
         }
+    }
+}
+
+impl ClientMsg {
+    /// The row `I.swDeliver` takes: the kind, what belongs to it, the info.
+    pub(crate) fn row(&self) -> Vec<String> {
+        let (kind, info, extra) = match self {
+            ClientMsg::Message { info, wire } => {
+                ("message", &info[..], vec![wire.text().to_owned()])
+            }
+            ClientMsg::Controller { info } => ("controller", &info[..], Vec::new()),
+            ClientMsg::State { info } => ("state", &info[..], Vec::new()),
+            ClientMsg::Found { info } => ("found", &info[..], Vec::new()),
+            ClientMsg::Done { info, job } => ("done", &info[..], vec![job.to_string()]),
+            ClientMsg::Rejected { job, name, message } => (
+                "rejected",
+                &[][..],
+                vec![job.to_string(), (*name).to_owned(), message.clone()],
+            ),
+        };
+        let mut row = vec![kind.to_owned()];
+        row.extend(extra);
+        row.extend_from_slice(info);
+        row
     }
 }
 
@@ -529,12 +610,13 @@ impl ServiceWorkers {
             .regs
             .iter()
             .map(|r| {
+                let st = r.state();
                 format!(
                     "{}\t{}\t{}\t{}\n",
                     r.origin,
-                    r.script_url.as_str(),
+                    st.script_url.as_str(),
                     r.scope.as_str(),
-                    u8::from(r.module)
+                    u8::from(st.module)
                 )
             })
             .collect();
@@ -543,96 +625,244 @@ impl ServiceWorkers {
 
     // --- registrations ---------------------------------------------------
 
-    /// Register (or update) `script_url` under `scope` for `origin`.
+    /// `register()`: checks the URLs, then registers `script_url` under
+    /// `scope` for `origin` on a thread of its own; `job` settles the promise.
     pub(crate) fn register(
         &self,
         origin: &str,
         script_url: Url,
         scope: Url,
         module: bool,
-    ) -> std::result::Result<u32, String> {
+        job: Job,
+    ) -> std::result::Result<(), Rejection> {
+        let failed =
+            |name, why: String| Err((name, format!("Failed to register a ServiceWorker: {why}")));
         if !matches!(script_url.scheme(), "http" | "https") {
-            return Err(format!(
-                "Failed to register a ServiceWorker: The URL protocol of the script ('{}') is not supported.",
-                script_url.scheme()
-            ));
+            return failed(
+                "TypeError",
+                format!("The URL protocol of the script ('{script_url}') is not supported."),
+            );
         }
-        if script_url.origin().ascii_serialization() != origin {
-            return Err(format!(
-                "Failed to register a ServiceWorker: The origin of the provided scriptURL ('{}') does not match the current origin ('{origin}').",
-                script_url.origin().ascii_serialization()
-            ));
+        for (what, url) in [("scriptURL", &script_url), ("scope", &scope)] {
+            let theirs = url.origin().ascii_serialization();
+            if theirs != origin {
+                return failed(
+                    "SecurityError",
+                    format!(
+                        "The origin of the provided {what} ('{theirs}') does not match the current origin ('{origin}')."
+                    ),
+                );
+            }
         }
-        if scope.origin().ascii_serialization() != origin {
-            return Err(format!(
-                "Failed to register a ServiceWorker: The origin of the provided scope ('{}') does not match the current origin ('{origin}').",
-                scope.origin().ascii_serialization()
-            ));
+        let origin = origin.to_owned();
+        self.run_job(job, move |manager| {
+            manager.register_now(origin, script_url, scope, module, job)
+        })
+    }
+
+    /// `registration.update()`: a changed script installs as a new worker.
+    pub(crate) fn update(
+        &self,
+        origin: &str,
+        id: u32,
+        job: Job,
+    ) -> std::result::Result<(), Rejection> {
+        let reg = self.own_registration(origin, id);
+        self.run_job(job, move |manager| {
+            let reg = reg
+                .filter(|r| manager.registration(r.id).is_some())
+                .ok_or_else(|| {
+                    (
+                        "TypeError",
+                        "Failed to update a ServiceWorker: The registration was removed."
+                            .to_owned(),
+                    )
+                })?;
+            let (url, old) = {
+                let st = reg.state();
+                (st.script_url.clone(), st.source.clone())
+            };
+            let source = manager.fetch(&url, &reg.scope)?;
+            if old.is_none_or(|old| old == source) {
+                manager.finish(&reg, job);
+                return Ok(());
+            }
+            let module = reg.state().module;
+            manager.install(&reg, (url, module, source), job)
+        })
+    }
+
+    /// Run `work` (it fetches and waits for scripts) off the calling tab's
+    /// thread; an error rejects `job`.
+    fn run_job(
+        &self,
+        job: Job,
+        work: impl FnOnce(&ServiceWorkers) -> std::result::Result<(), Rejection> + Send + 'static,
+    ) -> std::result::Result<(), Rejection> {
+        let manager = self.weak_self();
+        let run = move || {
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            if let Err((name, message)) = work(&manager) {
+                let id = job.id;
+                manager.push_to_client(
+                    job.client,
+                    ClientMsg::Rejected {
+                        job: id,
+                        name,
+                        message,
+                    },
+                );
+            }
+        };
+        std::thread::Builder::new()
+            .name("lumen-sw-register".into())
+            .spawn(run)
+            .map(drop)
+            .map_err(|e| ("TypeError", format!("cannot start the service worker: {e}")))
+    }
+
+    fn fetch(&self, url: &Url, scope: &Url) -> std::result::Result<String, Rejection> {
+        let services = self
+            .worker_services()
+            .ok_or_else(|| ("TypeError", "service workers are not available".to_owned()))?;
+        fetch_script(&services, url, scope)
+    }
+
+    fn finish(&self, reg: &Registration, job: Job) {
+        let info = reg.info();
+        self.push_to_client(job.client, ClientMsg::Done { info, job: job.id });
+    }
+
+    /// Start a new worker of `reg` from (script URL, module flag, text);
+    /// `job` resolves when it was evaluated.
+    fn install(
+        &self,
+        reg: &Arc<Registration>,
+        (script_url, module, source): (Url, bool, String),
+        job: Job,
+    ) -> std::result::Result<(), Rejection> {
+        {
+            let mut st = reg.state();
+            if st.phase == Phase::Activated {
+                st.previous = Some((
+                    st.script_url.clone(),
+                    st.module,
+                    st.source.clone(),
+                    st.version,
+                ));
+            }
+            st.script_url = script_url;
+            st.module = module;
+            st.jobs.push(job);
         }
-        let existing = {
-            let state = self.inner.lock().unwrap();
+        reg.start(Some(source)).inspect_err(|_| {
+            reg.state()
+                .jobs
+                .retain(|j| (j.client, j.id) != (job.client, job.id));
+            if !reg.revert() {
+                reg.state().phase = Phase::Redundant;
+            }
+        })
+    }
+
+    fn register_now(
+        &self,
+        origin: String,
+        script_url: Url,
+        scope: Url,
+        module: bool,
+        job: Job,
+    ) -> std::result::Result<(), Rejection> {
+        let find = |state: &SwState| {
             state
                 .regs
                 .iter()
                 .find(|r| r.origin == origin && r.scope == scope)
                 .cloned()
         };
-        if let Some(reg) = &existing
-            && reg.script_url == script_url
-            && reg.module == module
-            && reg.installed()
-            && reg.state.lock().unwrap().runtime.is_some()
-        {
-            return Ok(reg.id);
-        }
-        if let Some(reg) = existing {
-            reg.start(true)?;
-            return Ok(reg.id);
-        }
-        let reg = {
-            let mut state = self.inner.lock().unwrap();
-            let id = state.next_reg;
-            state.next_reg = state.next_reg.wrapping_add(1).max(1);
-            let reg = Arc::new(Registration::new(
-                self.weak_self(),
-                id,
-                origin.to_owned(),
-                script_url,
-                scope,
-                module,
-            ));
-            state.regs.push(reg.clone());
-            self.save_locked(&state);
-            reg
-        };
-        match reg.start(true) {
-            Ok(()) => Ok(reg.id),
-            Err(e) => {
-                let mut state = self.inner.lock().unwrap();
-                state.regs.retain(|r| r.id != reg.id);
-                self.save_locked(&state);
-                Err(e)
+        let existing = find(&self.inner.lock().unwrap());
+        if let Some(reg) = &existing {
+            let st = reg.state();
+            if st.script_url == script_url && st.module == module && st.phase != Phase::Redundant {
+                drop(st);
+                self.finish(reg, job);
+                return Ok(());
             }
         }
+        let source = self.fetch(&script_url, &scope)?;
+        let mut state = self.inner.lock().unwrap();
+        // (Another call may have registered the scope meanwhile.)
+        let (reg, new) = match find(&state) {
+            Some(reg) => (reg, false),
+            None => {
+                let id = state.next_reg;
+                state.next_reg = state.next_reg.wrapping_add(1).max(1);
+                let reg = Arc::new(Registration::new(
+                    self.weak_self(),
+                    id,
+                    origin.clone(),
+                    script_url.clone(),
+                    scope.clone(),
+                    module,
+                ));
+                state.regs.push(reg.clone());
+                (reg, true)
+            }
+        };
+        drop(state);
+        let result = self.install(&reg, (script_url, module, source), job);
+        if result.is_err() && new {
+            self.remove(reg.id);
+        } else {
+            self.save_locked(&self.inner.lock().unwrap());
+        }
+        result
     }
 
-    pub(crate) fn unregister(&self, id: u32) -> bool {
-        let reg = {
-            let mut state = self.inner.lock().unwrap();
-            let Some(reg) = state.regs.iter().find(|r| r.id == id).cloned() else {
-                return false;
-            };
-            state.regs.retain(|r| r.id != id);
-            self.save_locked(&state);
-            reg
-        };
+    /// Forget registration `id` and stop its worker.
+    fn remove(&self, id: u32) -> Option<Arc<Registration>> {
+        let mut state = self.inner.lock().unwrap();
+        let at = state.regs.iter().position(|r| r.id == id)?;
+        let reg = state.regs.remove(at);
+        self.save_locked(&state);
+        drop(state);
         reg.stop_runtime();
+        Some(reg)
+    }
+
+    pub(crate) fn unregister(&self, origin: &str, id: u32) -> bool {
+        let Some(reg) = self
+            .own_registration(origin, id)
+            .and_then(|r| self.remove(r.id))
+        else {
+            return false;
+        };
+        self.set_phase(&reg, Phase::Redundant);
         true
     }
 
-    pub(crate) fn update(&self, id: u32) -> std::result::Result<(), String> {
-        let reg = self.registration(id).ok_or("no such registration")?;
-        reg.start(true)
+    /// The worker of `reg` reached `phase`: its clients hear of it.
+    fn set_phase(&self, reg: &Registration, phase: Phase) {
+        {
+            let mut st = reg.state();
+            st.phase = phase;
+            if phase == Phase::Activated {
+                st.active = true;
+                st.previous = None;
+            }
+        }
+        let info = reg.info();
+        self.notify(
+            |c| c.origin == reg.origin,
+            || ClientMsg::State { info: info.clone() },
+        );
+    }
+
+    /// Registration `id`, if it is one of `origin`: script names it.
+    fn own_registration(&self, origin: &str, id: u32) -> Option<Arc<Registration>> {
+        self.registration(id).filter(|r| r.origin == origin)
     }
 
     fn registration(&self, id: u32) -> Option<Arc<Registration>> {
@@ -659,11 +889,7 @@ impl ServiceWorkers {
     }
 
     pub(crate) fn controller_info(&self, url: &Url) -> Option<Vec<String>> {
-        self.controller(url).map(|r| {
-            let mut info = r.info();
-            info.truncate(3);
-            info
-        })
+        self.controller(url).map(|r| r.info())
     }
 
     pub(crate) fn registrations_info(&self, origin: &str) -> Vec<Vec<String>> {
@@ -676,12 +902,7 @@ impl ServiceWorkers {
             .collect()
     }
 
-    pub(crate) fn registration_info(&self, id: u32) -> Option<Vec<String>> {
-        self.registration(id).map(|r| r.info())
-    }
-
-    /// The registration matching `url` (its scope containing the URL) or,
-    /// for `None`, the current document's registration.
+    /// The registration matching `url`.
     pub(crate) fn registration_for_url(&self, url: &Url) -> Option<Vec<String>> {
         self.controller(url)
             .or_else(|| {
@@ -702,6 +923,7 @@ impl ServiceWorkers {
     pub(crate) fn new_client(
         self: &Arc<Self>,
         url: Url,
+        origin: String,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Arc<SwClient> {
         let id = {
@@ -712,7 +934,7 @@ impl ServiceWorkers {
         };
         let client = Arc::new(SwClient {
             id,
-            origin: url.origin().ascii_serialization(),
+            origin,
             url,
             queue: Mutex::new(Vec::new()),
             waker,
@@ -734,32 +956,36 @@ impl ServiceWorkers {
         }
     }
 
-    fn notify_controllers(&self, reg: &Registration) {
+    /// Queue `msg()` for every live client `wanted` picks.
+    fn notify(&self, wanted: impl Fn(&SwClient) -> bool, msg: impl Fn() -> ClientMsg) {
         let clients: Vec<Arc<SwClient>> = {
             let state = self.inner.lock().unwrap();
-            state
-                .clients
-                .values()
-                .filter_map(Weak::upgrade)
-                .filter(|c| c.origin == reg.origin && scope_matches(&reg.scope, &c.url))
-                .collect()
+            state.clients.values().filter_map(Weak::upgrade).collect()
         };
         for client in clients {
-            client.queue.lock().unwrap().push(ClientMsg::Controller {
-                script_url: reg.script_url.as_str().to_owned(),
-                scope: reg.scope.as_str().to_owned(),
-            });
-            client.wake();
+            if wanted(&client) {
+                client.queue.lock().unwrap().push(msg());
+                client.wake();
+            }
         }
     }
 
-    fn clients_of(&self, reg: &Registration) -> Vec<(u32, String)> {
+    fn notify_controllers(&self, reg: &Registration) {
+        let info = reg.info();
+        self.notify(
+            |c| c.origin == reg.origin && scope_matches(&reg.scope, &c.url),
+            || ClientMsg::Controller { info: info.clone() },
+        );
+    }
+
+    /// Documents of `reg`'s origin: those in its scope, or `all`.
+    fn clients_of(&self, reg: &Registration, all: bool) -> Vec<(u32, String)> {
         let state = self.inner.lock().unwrap();
         state
             .clients
             .values()
             .filter_map(Weak::upgrade)
-            .filter(|c| c.origin == reg.origin && scope_matches(&reg.scope, &c.url))
+            .filter(|c| c.origin == reg.origin && (all || scope_matches(&reg.scope, &c.url)))
             .map(|c| (c.id, c.url.as_str().to_owned()))
             .collect()
     }
@@ -768,12 +994,48 @@ impl ServiceWorkers {
 
     fn handle_event(&self, reg: &Arc<Registration>, runtime: &Arc<SwRuntime>, event: FromWorker) {
         match event {
-            FromWorker::SwActivated => {
-                reg.set_active();
-                self.notify_controllers(reg);
-            }
-            FromWorker::SwFailed(message) => {
-                reg.set_failed(message);
+            // The states of a stopped worker no longer matter.
+            FromWorker::Sw(event) => {
+                let current = reg.state().runtime.clone();
+                if current.is_some_and(|rt| !Arc::ptr_eq(&rt, runtime)) {
+                    return;
+                }
+                match event {
+                    SwEvent::Evaluated => {
+                        // The promise settles first, then `updatefound`.
+                        let jobs = std::mem::take(&mut reg.state().jobs);
+                        for &job in &jobs {
+                            self.finish(reg, job);
+                        }
+                        self.set_phase(reg, Phase::Installing);
+                        for job in jobs {
+                            let info = reg.info();
+                            self.push_to_client(job.client, ClientMsg::Found { info });
+                        }
+                    }
+                    SwEvent::Installed => self.set_phase(reg, Phase::Installed),
+                    SwEvent::Activating => self.set_phase(reg, Phase::Activating),
+                    SwEvent::Activated => {
+                        let claimed = reg.state().active;
+                        self.set_phase(reg, Phase::Activated);
+                        if !claimed {
+                            self.notify_controllers(reg);
+                        }
+                    }
+                    SwEvent::Claim => {
+                        reg.state().active = true;
+                        self.notify_controllers(reg);
+                    }
+                    SwEvent::Failed => {
+                        self.set_phase(reg, Phase::Redundant);
+                        if reg.revert() {
+                            self.save_locked(&self.inner.lock().unwrap());
+                            reg.stop_runtime();
+                        } else {
+                            self.remove(reg.id);
+                        }
+                    }
+                }
             }
             FromWorker::Console(level, text) => {
                 let name = match level {
@@ -809,12 +1071,12 @@ impl ServiceWorkers {
         if !matches!(request.url.scheme(), "http" | "https") {
             return None;
         }
-        if request.method == Method::Options {
+        if request.method == Method::Options || request.sandboxed {
             return None;
         }
         let state = self.inner.lock().unwrap();
         let origin = request.url.origin().ascii_serialization();
-        if request.destination == Destination::Document {
+        if request.destination.is_navigation() {
             // A navigation is handled by the worker registered under the
             // URL being navigated to.
             return state
@@ -825,7 +1087,11 @@ impl ServiceWorkers {
                 .max_by_key(|r| r.scope.as_str().len())
                 .cloned();
         }
-        let client = request.referrer.as_ref().or(request.top_level.as_ref())?;
+        let client = controlled_client(request)?;
+        // A sandboxed document at a URL in scope is not controlled.
+        if !request.initiator.same_origin(client) {
+            return None;
+        }
         let client_origin = client.origin().ascii_serialization();
         state
             .regs
@@ -850,11 +1116,8 @@ impl ServiceWorkers {
                 .collect(),
             body: request.body.clone(),
             destination: destination_name(request.destination).to_owned(),
-            client_url: request
-                .referrer
-                .as_ref()
-                .or(request.top_level.as_ref())
-                .map(|u| u.as_str().to_owned()),
+            redirect: request.redirect,
+            client_url: controlled_client(request).map(|u| u.as_str().to_owned()),
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         if runtime
@@ -874,6 +1137,9 @@ impl ServiceWorkers {
                 status: reply.status,
                 headers: reply.headers,
                 body: reply.body,
+                // Only responses the worker itself could read reach it
+                // (`respondWith` an opaque one goes to the network).
+                tainting: Tainting::Basic,
             }),
             Ok(None) => None,
             Err(RecvTimeoutError::Disconnected) => None,
@@ -980,9 +1246,18 @@ impl Drop for ServiceWorkers {
 
 impl Registration {
     fn active_or_installed(&self) -> bool {
-        let st = self.state.lock().unwrap();
-        st.active && st.installed
+        self.state().active
     }
+}
+
+/// The document or worker a subresource request belongs to. A `blob:` worker
+/// is controlled like the page that started it.
+fn controlled_client(request: &Request) -> Option<&Url> {
+    request
+        .referrer
+        .as_ref()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .or(request.top_level.as_ref())
 }
 
 fn scope_matches(scope: &Url, url: &Url) -> bool {
@@ -1006,21 +1281,10 @@ fn path_within(child: &str, parent: &str) -> bool {
         || (child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/'))
 }
 
-fn method_name(method: Method) -> &'static str {
-    match method {
-        Method::Get => "GET",
-        Method::Head => "HEAD",
-        Method::Post => "POST",
-        Method::Put => "PUT",
-        Method::Delete => "DELETE",
-        Method::Patch => "PATCH",
-        Method::Options => "OPTIONS",
-    }
-}
-
 fn destination_name(destination: Destination) -> &'static str {
     match destination {
         Destination::Document => "document",
+        Destination::Frame => "iframe",
         Destination::Style => "style",
         Destination::Image => "image",
         Destination::Script => "script",
@@ -1029,40 +1293,77 @@ fn destination_name(destination: Destination) -> &'static str {
     }
 }
 
-/// Fetch a service worker script: text plus headers (for the
-/// `Service-Worker-Allowed` check).
-pub(crate) fn fetch_script(
+/// Fetch a service worker script and check that it may control `scope`.
+fn fetch_script(
     services: &EngineServices,
     url: &Url,
-) -> std::result::Result<(String, Vec<(String, String)>), String> {
-    let mut request = Request::get(url.clone(), Destination::Script);
+    scope: &Url,
+) -> std::result::Result<String, Rejection> {
+    let failed = |name, why: String| {
+        Err((
+            name,
+            format!(
+                "Failed to register a ServiceWorker for scope ('{scope}') with script ('{url}'): {why}"
+            ),
+        ))
+    };
+    // Fetched as its own client: the registering document has its origin.
+    let mut request =
+        Request::from_client(url.clone(), Destination::Script, &Client::top(url.clone()));
+    request.mode = lumen_common::net::Mode::SameOrigin;
     request.cache = lumen_common::net::CacheMode::Reload;
-    let response = services
-        .fetcher
-        .fetch(&request)
-        .map_err(|e| e.to_string())?;
+    let response = match services.fetcher.fetch(&request) {
+        Ok(response) => response,
+        Err(e) => {
+            return failed(
+                "TypeError",
+                format!("An unknown error occurred when fetching the script ({e})."),
+            );
+        }
+    };
     if !response.is_success() {
-        return Err(format!("HTTP status {}", response.status));
+        return failed(
+            "TypeError",
+            format!(
+                "A bad HTTP response code ({}) was received when fetching the script.",
+                response.status
+            ),
+        );
     }
-    let text = String::from_utf8_lossy(
-        response
-            .body
-            .strip_prefix(b"\xEF\xBB\xBF")
-            .unwrap_or(&response.body),
-    )
-    .into_owned();
-    Ok((text, response.headers))
+    if response.url != *url {
+        return failed(
+            "SecurityError",
+            "The script resource is behind a redirect, which is disallowed.".to_owned(),
+        );
+    }
+    let mime = worker::essence(response.header("content-type").unwrap_or(""));
+    if !worker::is_js_mime(&mime) {
+        return failed(
+            "SecurityError",
+            format!("The script has an unsupported MIME type ('{mime}')."),
+        );
+    }
+    let max = max_scope(&response, url);
+    if !path_within(scope.path(), &max) {
+        return failed(
+            "SecurityError",
+            format!(
+                "The path of the provided scope ('{}') is not under the max scope allowed ('{max}'). Adjust the scope, move the Service Worker script, or use the Service-Worker-Allowed HTTP header to allow the scope.",
+                scope.path()
+            ),
+        );
+    }
+    Ok(worker::script_text(&response.body))
 }
 
-/// Whether `scope` is allowed by the script's `Service-Worker-Allowed`
-/// header (or the script's own directory when there is none).
-pub(crate) fn scope_allowed(headers: &[(String, String)], script_dir: &Url, scope: &Url) -> bool {
-    let allowed = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("service-worker-allowed"))
-        .and_then(|(_, v)| scope.join(v.trim()).ok());
-    let max = allowed.unwrap_or_else(|| script_dir.clone());
-    path_within(scope.path(), max.path())
+/// The widest scope path a script may control: its `Service-Worker-Allowed`
+/// header, or its own directory.
+fn max_scope(response: &Response, url: &Url) -> String {
+    response
+        .header("service-worker-allowed")
+        .and_then(|v| url.join(v.trim()).ok())
+        .or_else(|| url.join("./").ok())
+        .map_or_else(|| "/".to_owned(), |u| u.path().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,6 +1413,7 @@ impl Fetcher for ServiceWorkerFetcher {
                 url: response.url,
                 status: response.status,
                 headers: response.headers,
+                tainting: response.tainting,
             };
             if !out.head(head) {
                 return Ok(());
@@ -1138,12 +1440,12 @@ impl Fetcher for ServiceWorkerFetcher {
     // jar behind `document.cookie` lives in the wrapped fetcher, and
     // WebSocket/EventSource threads need its transport (a tab wrapped for
     // service workers still has a normal cookie jar and network stack).
-    fn document_cookies(&self, url: &Url) -> String {
-        self.inner.document_cookies(url)
+    fn document_cookies(&self, client: &Client) -> String {
+        self.inner.document_cookies(client)
     }
 
-    fn set_document_cookie(&self, url: &Url, cookie: &str) {
-        self.inner.set_document_cookie(url, cookie);
+    fn set_document_cookie(&self, client: &Client, cookie: &str) {
+        self.inner.set_document_cookie(client, cookie);
     }
 
     fn websocket(&self, request: WebSocketRequest) -> lumen_common::Result<WebSocketConn> {
@@ -1163,47 +1465,24 @@ impl Fetcher for ServiceWorkerFetcher {
 // ---------------------------------------------------------------------------
 
 impl ServiceWorkers {
-    fn clients_of_reg(&self, reg: u32) -> Option<Vec<(u32, String)>> {
+    fn clients_of_reg(&self, reg: u32, all: bool) -> Option<Vec<(u32, String)>> {
         let reg = self.registration(reg)?;
-        Some(self.clients_of(&reg))
+        Some(self.clients_of(&reg, all))
     }
 
-    /// `clients.claim()`: this registration takes over every client in its
-    /// scope; each gets a `controllerchange`.
-    fn claim(&self, reg: u32) -> u32 {
-        let Some(registration) = self.registration(reg) else {
-            return 0;
-        };
-        let clients = self.clients_of(&registration);
-        for (id, _) in &clients {
-            self.push_to_client(
-                *id,
-                ClientMsg::Controller {
-                    script_url: registration.script_url.as_str().to_owned(),
-                    scope: registration.scope.as_str().to_owned(),
-                },
-            );
+    fn client_message_from_worker(&self, reg: u32, client: u32, wire: Parcel) {
+        if let Some(registration) = self.registration(reg) {
+            let info = registration.info();
+            let own = self.clients_of(&registration, true);
+            if own.iter().any(|(id, _)| *id == client) {
+                self.push_to_client(client, ClientMsg::Message { info, wire });
+            }
         }
-        clients.len() as u32
     }
 
-    fn client_message_from_worker(&self, reg: u32, client: u32, wire: String) {
-        let Some(registration) = self.registration(reg) else {
-            return;
-        };
-        self.push_to_client(
-            client,
-            ClientMsg::Message {
-                wire,
-                script_url: registration.script_url.as_str().to_owned(),
-                scope: registration.scope.as_str().to_owned(),
-            },
-        );
-    }
-
-    /// `postMessage` from a page to the worker controlling `reg`.
-    pub(crate) fn post_to_worker(&self, reg: u32, client: u32, wire: String) -> bool {
-        let Some(registration) = self.registration(reg) else {
+    /// `postMessage` from a page of `origin` to the worker of `reg`.
+    fn post_to_worker(&self, origin: &str, reg: u32, client: u32, wire: Parcel) -> bool {
+        let Some(registration) = self.own_registration(origin, reg) else {
             return false;
         };
         let Some(runtime) = registration.ensure_runtime() else {
@@ -1226,15 +1505,23 @@ fn cache_natives<'js>(
     ctx: &Ctx<'js>,
     n: &Object<'js>,
     sw: Option<Arc<ServiceWorkers>>,
-    origin: Rc<dyn Fn() -> String>,
+    origin: Rc<dyn Fn() -> Option<String>>,
 ) -> Result<()> {
+    {
+        let origin = origin.clone();
+        n.set(
+            "cacheAllowed",
+            Function::new(ctx.clone(), move || origin().is_some())?,
+        )?;
+    }
     {
         let (sw, origin) = (sw.clone(), origin.clone());
         n.set(
             "cacheNames",
             Function::new(ctx.clone(), move || -> Vec<String> {
                 sw.as_ref()
-                    .map(|s| s.cache_names(&origin()))
+                    .zip(origin())
+                    .map(|(s, o)| s.cache_names(&o))
                     .unwrap_or_default()
             })?,
         )?;
@@ -1244,7 +1531,9 @@ fn cache_natives<'js>(
         n.set(
             "cacheHas",
             Function::new(ctx.clone(), move |name: String| -> bool {
-                sw.as_ref().is_some_and(|s| s.cache_has(&origin(), &name))
+                sw.as_ref()
+                    .zip(origin())
+                    .is_some_and(|(s, o)| s.cache_has(&o, &name))
             })?,
         )?;
     }
@@ -1254,7 +1543,8 @@ fn cache_natives<'js>(
             "cacheDelete",
             Function::new(ctx.clone(), move |name: String| -> bool {
                 sw.as_ref()
-                    .is_some_and(|s| s.cache_delete(&origin(), &name))
+                    .zip(origin())
+                    .is_some_and(|(s, o)| s.cache_delete(&o, &name))
             })?,
         )?;
     }
@@ -1266,7 +1556,8 @@ fn cache_natives<'js>(
                 ctx.clone(),
                 move |name: String, url: Option<String>, ignore: bool| -> Vec<String> {
                     sw.as_ref()
-                        .map(|s| s.cache_keys(&origin(), &name, url.as_deref(), ignore))
+                        .zip(origin())
+                        .map(|(s, o)| s.cache_keys(&o, &name, url.as_deref(), ignore))
                         .unwrap_or_default()
                 },
             )?,
@@ -1286,7 +1577,8 @@ fn cache_natives<'js>(
                     let out = Array::new(ctx.clone())?;
                     let rows = sw
                         .as_ref()
-                        .map(|s| s.cache_match_all(&origin(), &name, url.as_deref(), ignore))
+                        .zip(origin())
+                        .map(|(s, o)| s.cache_match_all(&o, &name, url.as_deref(), ignore))
                         .unwrap_or_default();
                     for (i, entry) in rows.into_iter().enumerate() {
                         let row = Array::new(ctx.clone())?;
@@ -1321,7 +1613,7 @@ fn cache_natives<'js>(
                       headers: Vec<String>,
                       body: Value<'js>|
                       -> bool {
-                    let Some(sw) = sw.as_ref() else {
+                    let Some((sw, origin)) = sw.as_ref().zip(origin()) else {
                         return false;
                     };
                     let body = js_bytes(body).unwrap_or_default();
@@ -1331,7 +1623,7 @@ fn cache_natives<'js>(
                         .map(|c| (c[0].clone(), c[1].clone()))
                         .collect();
                     sw.cache_put(
-                        &origin(),
+                        &origin,
                         &name,
                         url,
                         status as u16,
@@ -1349,7 +1641,8 @@ fn cache_natives<'js>(
             "cacheDeleteEntry",
             Function::new(ctx.clone(), move |name: String, url: String| -> bool {
                 sw.as_ref()
-                    .is_some_and(|s| s.cache_delete_entry(&origin(), &name, &url))
+                    .zip(origin())
+                    .is_some_and(|(s, o)| s.cache_delete_entry(&o, &name, &url))
             })?,
         )?;
     }
@@ -1366,14 +1659,30 @@ pub(crate) fn install_caches_page<'js>(
 ) -> Result<()> {
     let origin = {
         let sh = s.clone();
-        Rc::new(move || sh.doc_url().origin().ascii_serialization()) as Rc<dyn Fn() -> String>
+        Rc::new(move || sh.origin_key().storage().map(str::to_owned))
+            as Rc<dyn Fn() -> Option<String>>
     };
     cache_natives(ctx, n, Some(s.sw.clone()), origin)
 }
 
+/// The document's URL for looking up its service worker; `None` for an
+/// opaque origin, which has none.
+fn service_url(sh: &Shared) -> Option<Url> {
+    sh.origin().is_tuple().then(|| sh.doc_url())
+}
+
+/// A [`Rejection`] as an exception.
+fn reject(ctx: &Ctx<'_>, name: &str, message: &str) -> rquickjs::Error {
+    if name == "TypeError" {
+        Exception::throw_type(ctx, message)
+    } else {
+        Exception::throw_dom(ctx, name, message)
+    }
+}
+
 /// Natives behind the page realm's `navigator.serviceWorker`.
 pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let out = Object::new(ctx.clone())?;
+    let out = crate::natives::private_object(ctx)?;
     {
         let sh = s.clone();
         out.set(
@@ -1386,7 +1695,7 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
         out.set(
             "controller",
             Function::new(ctx.clone(), move || -> Nullable<Vec<String>> {
-                Nullable(sh.sw.controller_info(&sh.doc_url()))
+                Nullable(service_url(&sh).and_then(|url| sh.sw.controller_info(&url)))
             })?,
         )?;
     }
@@ -1395,7 +1704,7 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
         out.set(
             "current",
             Function::new(ctx.clone(), move || -> Nullable<Vec<String>> {
-                Nullable(sh.sw.registration_for_url(&sh.doc_url()))
+                Nullable(service_url(&sh).and_then(|url| sh.sw.registration_for_url(&url)))
             })?,
         )?;
     }
@@ -1406,55 +1715,33 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>,
+                      job: u32,
                       script: String,
                       scope: String,
                       module: bool|
-                      -> Result<Vec<String>> {
+                      -> Result<()> {
                     let doc = sh.doc_url();
-                    let origin = doc.origin().ascii_serialization();
-                    let script_url = doc.join(&script).map_err(|_| {
-                        Exception::throw_dom(
-                            &ctx,
-                            "SyntaxError",
-                            &format!(
-                                "Failed to register a ServiceWorker: The provided scriptURL ('{script}') is invalid."
-                            ),
-                        )
-                    })?;
-                    let scope_url = doc.join(&scope).map_err(|_| {
-                        Exception::throw_dom(
-                            &ctx,
-                            "SyntaxError",
-                            &format!(
-                                "Failed to register a ServiceWorker: The provided scope ('{scope}') is invalid."
-                            ),
-                        )
-                    })?;
-                    match sh.sw.register(&origin, script_url, scope_url, module) {
-                        Ok(id) => sh
-                            .sw
-                            .registration_info(id)
-                            .ok_or_else(|| Exception::throw_type(&ctx, "registration disappeared")),
-                        Err(e) => {
-                            let name = if e.contains("origin") {
-                                "SecurityError"
-                            } else {
-                                "TypeError"
-                            };
-                            Err(Exception::throw_dom(&ctx, name, &e))
-                        }
-                    }
+                    let origin = sh.origin().ascii_serialization();
+                    let parse = |what: &str, url: &str| {
+                        doc.join(url).map_err(|_| {
+                            Exception::throw_type(
+                                &ctx,
+                                &format!(
+                                    "Failed to register a ServiceWorker: The provided {what} ('{url}') is invalid."
+                                ),
+                            )
+                        })
+                    };
+                    let (script, scope) = (parse("scriptURL", &script)?, parse("scope", &scope)?);
+                    let job = Job {
+                        client: sh.sw_client_id(),
+                        id: job,
+                    };
+                    sh.sw
+                        .register(&origin, script, scope, module, job)
+                        .map_err(|(name, message)| reject(&ctx, name, &message))
                 },
             )?,
-        )?;
-    }
-    {
-        let sh = s.clone();
-        out.set(
-            "state",
-            Function::new(ctx.clone(), move |id: u32| -> Nullable<Vec<String>> {
-                Nullable(sh.sw.registration_info(id))
-            })?,
         )?;
     }
     {
@@ -1463,7 +1750,7 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
             "registrations",
             Function::new(ctx.clone(), move || -> Vec<Vec<String>> {
                 sh.sw
-                    .registrations_info(&sh.doc_url().origin().ascii_serialization())
+                    .registrations_info(&sh.origin().ascii_serialization())
             })?,
         )?;
     }
@@ -1473,10 +1760,29 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
             "registration",
             Function::new(
                 ctx.clone(),
-                move |url: Option<String>| -> Nullable<Vec<String>> {
-                    let doc = sh.doc_url();
-                    let parsed = url.as_deref().and_then(|u| doc.join(u).ok()).unwrap_or(doc);
-                    Nullable(sh.sw.registration_for_url(&parsed))
+                move |ctx: Ctx<'js>, url: Option<String>| -> Result<Nullable<Vec<String>>> {
+                    let Some(doc) = service_url(&sh) else {
+                        return Ok(Nullable(None));
+                    };
+                    let url = match url {
+                        None => Some(doc),
+                        Some(url) => sh.with_doc(|d| d.resolve_url(&url)),
+                    };
+                    let own = sh.origin();
+                    let Some(url) = url.as_ref().filter(|u| u.origin() == own) else {
+                        // (What is no URL has the origin `null`, as in Chrome.)
+                        let theirs =
+                            url.map_or("null".to_owned(), |u| u.origin().ascii_serialization());
+                        return Err(Exception::throw_dom(
+                            &ctx,
+                            "SecurityError",
+                            &format!(
+                                "Failed to get a ServiceWorkerRegistration: The origin of the provided documentURL ('{theirs}') does not match the current origin ('{}').",
+                                own.ascii_serialization()
+                            ),
+                        ));
+                    };
+                    Ok(Nullable(sh.sw.registration_for_url(url)))
                 },
             )?,
         )?;
@@ -1485,18 +1791,27 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
         let sh = s.clone();
         out.set(
             "unregister",
-            Function::new(ctx.clone(), move |id: u32| -> bool { sh.sw.unregister(id) })?,
+            Function::new(ctx.clone(), move |id: u32| -> bool {
+                sh.sw.unregister(&sh.origin().ascii_serialization(), id)
+            })?,
         )?;
     }
     {
         let sh = s.clone();
         out.set(
             "update",
-            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: u32| -> Result<()> {
-                sh.sw
-                    .update(id)
-                    .map_err(|e| Exception::throw_dom(&ctx, "TypeError", &e))
-            })?,
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, job: u32, id: u32| -> Result<()> {
+                    let job = Job {
+                        client: sh.sw_client_id(),
+                        id: job,
+                    };
+                    sh.sw
+                        .update(&sh.origin().ascii_serialization(), id, job)
+                        .map_err(|(name, message)| reject(&ctx, name, &message))
+                },
+            )?,
         )?;
     }
     {
@@ -1505,20 +1820,9 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
             "post",
             Function::new(ctx.clone(), move |id: u32, wire: String| -> bool {
                 let client = sh.sw_client_id();
-                sh.sw.post_to_worker(id, client, wire)
-            })?,
-        )?;
-    }
-    {
-        let sh = s.clone();
-        out.set(
-            "messages",
-            Function::new(ctx.clone(), move || -> Vec<Vec<String>> {
-                sh.sw_client
-                    .borrow()
-                    .as_ref()
-                    .map(|c| c.take())
-                    .unwrap_or_default()
+                let wire = Parcel::new(&sh.hub, wire);
+                let origin = sh.origin().ascii_serialization();
+                sh.sw.post_to_worker(&origin, id, client, wire)
             })?,
         )?;
     }
@@ -1537,14 +1841,9 @@ pub(crate) fn install_worker<'js>(
     s: &Rc<crate::worker::WorkerShared>,
 ) -> Result<()> {
     let sw = s.sw.as_ref();
-    let origin = sw
-        .map(|w| w.origin.clone())
-        .unwrap_or_else(|| s.url.origin().ascii_serialization());
-    let manager = sw.and_then(|w| w.manager.upgrade());
-    let origin_fn = {
-        let origin = origin.clone();
-        Rc::new(move || origin.clone()) as Rc<dyn Fn() -> String>
-    };
+    let origin = s.origin.storage().map(str::to_owned);
+    let manager = s.caches.as_ref().and_then(std::sync::Weak::upgrade);
+    let origin_fn = { Rc::new(move || origin.clone()) as Rc<dyn Fn() -> Option<String>> };
     cache_natives(ctx, n, manager.clone(), origin_fn)?;
     let Some(_) = sw else {
         return Ok(());
@@ -1575,26 +1874,33 @@ pub(crate) fn install_worker<'js>(
                 if let Some(sw) = ws.sw.as_ref()
                     && let Some(tx) = sw.start.borrow_mut().take()
                 {
+                    if !sw.resume {
+                        ws.send(FromWorker::Sw(SwEvent::Evaluated));
+                    }
                     let _ = tx.send(Ok(()));
                 }
             })?,
         )?;
     }
-    {
+    for (name, event) in [
+        ("swInstalled", SwEvent::Installed),
+        ("swActivating", SwEvent::Activating),
+        ("swActivated", SwEvent::Activated),
+        ("swFailed", SwEvent::Failed),
+        ("swClaim", SwEvent::Claim),
+    ] {
         let ws = s.clone();
         n.set(
-            "swActivated",
-            Function::new(ctx.clone(), move || {
-                ws.send(FromWorker::SwActivated);
-            })?,
+            name,
+            Function::new(ctx.clone(), move || ws.send(FromWorker::Sw(event)))?,
         )?;
     }
     {
         let ws = s.clone();
         n.set(
-            "swFailed",
-            Function::new(ctx.clone(), move |message: String| {
-                ws.send(FromWorker::SwFailed(message));
+            "swSelfPost",
+            Function::new(ctx.clone(), move |wire: String| {
+                ws.post_to_self(wire);
             })?,
         )?;
     }
@@ -1642,7 +1948,7 @@ pub(crate) fn install_worker<'js>(
         let ws = s.clone();
         n.set(
             "swClients",
-            Function::new(ctx.clone(), move || -> Vec<Vec<String>> {
+            Function::new(ctx.clone(), move |all: bool| -> Vec<Vec<String>> {
                 let Some(sw) = ws.sw.as_ref() else {
                     return Vec::new();
                 };
@@ -1650,7 +1956,7 @@ pub(crate) fn install_worker<'js>(
                     return Vec::new();
                 };
                 manager
-                    .clients_of_reg(sw.reg)
+                    .clients_of_reg(sw.reg, all)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(id, url)| vec![id.to_string(), url, "window".to_owned()])
@@ -1667,20 +1973,9 @@ pub(crate) fn install_worker<'js>(
                     return;
                 };
                 if let Some(manager) = sw.manager.upgrade() {
+                    let wire = Parcel::new(&ws.hub, wire);
                     manager.client_message_from_worker(sw.reg, client, wire);
                 }
-            })?,
-        )?;
-    }
-    {
-        let ws = s.clone();
-        n.set(
-            "swClaim",
-            Function::new(ctx.clone(), move || -> u32 {
-                let Some(sw) = ws.sw.as_ref() else {
-                    return 0;
-                };
-                sw.manager.upgrade().map_or(0, |m| m.claim(sw.reg))
             })?,
         )?;
     }
@@ -1700,6 +1995,21 @@ pub(crate) fn install_worker<'js>(
 // Types shared with `worker.rs`.
 // ---------------------------------------------------------------------------
 
+/// Lifecycle progress of a service worker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SwEvent {
+    /// The script ran; `install` is being dispatched.
+    Evaluated,
+    Installed,
+    Activating,
+    Activated,
+    /// `install` failed.
+    Failed,
+    /// `clients.claim()`: the registration takes over every client in its
+    /// scope.
+    Claim,
+}
+
 /// Per-worker service worker configuration.
 #[derive(Clone)]
 pub(crate) struct SwInit {
@@ -1707,8 +2017,6 @@ pub(crate) struct SwInit {
     pub reg: u32,
     pub origin: String,
     pub scope: Url,
-    /// The script's own directory (default maximum scope).
-    pub script_dir: Url,
     /// Start the script for events without running install/activate again.
     pub resume: bool,
     /// Signals `register()` when the script started (or failed).
@@ -1736,6 +2044,7 @@ pub(crate) struct SwRequestDesc {
     pub headers: Vec<String>,
     pub body: Option<Vec<u8>>,
     pub destination: String,
+    pub redirect: lumen_common::net::Redirect,
     pub client_url: Option<String>,
 }
 

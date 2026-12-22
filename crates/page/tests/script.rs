@@ -14,10 +14,10 @@ use common::*;
 use lumen_common::Result;
 use lumen_common::dom::{Attribute, DomChange, ElementState};
 use lumen_common::fakes::{DocBuilder, MapFetcher};
-use lumen_common::geom::Size;
+use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
     DialogKind, DialogReply, DialogRequest, Disposition, EngineCommand, EngineEvent, InputEvent,
-    Key, NamedKey,
+    Key, LoadKind, NamedKey, SessionEntry,
 };
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::style::StyleDamage;
@@ -626,6 +626,7 @@ fn keys_route_to_script_and_unconsumed_ones_return() {
         url: url_of("https://example.com/two"),
         disposition: Disposition::CurrentTab,
         post: None,
+        initiator: lumen_common::net::Initiator::of(&url_of(HOME)),
     }));
     let focus: Vec<String> = shared
         .log()
@@ -722,7 +723,7 @@ fn shutdown_during_dialog_exits() {
 // --- history -----------------------------------------------------------------------
 
 #[test]
-fn navigate_to_pushed_url_is_same_document() {
+fn traversal_to_a_pushed_entry_stays_in_the_document() {
     let doc = page(|b| {
         b.open("script", &[])
             .text("push https://example.com/page2")
@@ -730,24 +731,43 @@ fn navigate_to_pushed_url_is_same_document() {
     });
     let fetcher = Arc::new(html_fetcher());
     let (h, shared) = scripted(fetcher.clone(), vec![doc]);
+    h.send(EngineCommand::SetSessionEntry(SessionEntry {
+        document: 1,
+        ..SessionEntry::default()
+    }));
     h.navigate(HOME);
     let events = h.until_loaded();
     let page2 = url_of("https://example.com/page2");
     assert!(events.contains(&EngineEvent::HistoryUpdate {
         url: page2.clone(),
-        replace: false
+        replace: false,
+        state: None,
     }));
     let fetches = fetcher.requests().len();
 
-    h.navigate(HOME);
-    assert_eq!(
-        h.next(),
-        EngineEvent::NavigationCommitted { url: url_of(HOME) }
-    );
-    h.navigate(page2.as_str());
-    assert_eq!(h.next(), EngineEvent::NavigationCommitted { url: page2 });
-    assert!(h.shutdown().is_empty());
+    // Back and forward between the entries this document made.
+    for (url, index) in [(url_of(HOME), 0), (page2.clone(), 1)] {
+        h.send(EngineCommand::SetSessionEntry(SessionEntry {
+            document: 1,
+            index,
+            length: 2,
+            ..SessionEntry::default()
+        }));
+        h.send(EngineCommand::Navigate {
+            url: url.clone(),
+            kind: LoadKind::Traverse,
+            post: None,
+            initiator: lumen_common::net::Initiator::Browser,
+        });
+        assert_eq!(h.next(), EngineEvent::NavigationCommitted { url });
+        assert_eq!(h.next(), EngineEvent::ScrollTo(Point::ZERO));
+    }
     assert_eq!(fetcher.requests().len(), fetches, "no refetch");
+    // The same URL as a new navigation is another document, whatever this
+    // one pushed.
+    h.navigate(HOME);
+    assert!(names(&h.until_loaded()).contains(&"LoadStarted"));
+    h.shutdown();
     let pops = shared
         .log()
         .iter()

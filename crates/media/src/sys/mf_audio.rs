@@ -1,18 +1,73 @@
 //! `decodeAudioData` via a Media Foundation source reader (MP3, AAC/M4A,
-//! WMA; FLAC on Win11). Part of the `sys` unsafe island: the reader, media
+//! WMA). Part of the `sys` unsafe island: the reader, media
 //! types and COM buffer access are platform calls.
 
 #![allow(unsafe_code)]
+
+use std::sync::mpsc;
+use std::time::Duration;
 
 use lumen_common::media::AudioBufferData;
 
 use super::com::{ComGuard, mf_startup};
 use crate::webaudio::decode::resample;
 
-/// Decode any file Media Foundation can demux (MP3, AAC/M4A, WMA, FLAC on
-/// Win11) to PCM at `target_rate`.
+/// A decoder silent for this long never returns (seen with the FLAC one).
+const STALLED: Duration = Duration::from_secs(20);
+
+/// The file being decoded, deleted afterwards.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    // Media Foundation demuxes from a file; decodeAudioData payloads are
+    // small, so one temporary file per decode is acceptable and keeps the
+    // COM byte-stream code out of this crate.
+    fn new(bytes: &[u8]) -> Result<TempFile, String> {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("lumen-decode-{}-{}.bin", std::process::id(), n);
+        let file = TempFile(std::env::temp_dir().join(name));
+        std::fs::write(&file.0, bytes).map_err(|e| e.to_string())?;
+        Ok(file)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Decode any file Media Foundation can demux (MP3, AAC/M4A, WMA) to PCM at
+/// `target_rate`. It runs on a thread of its own, left behind when the
+/// decoder hangs.
 pub fn decode_media(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, String> {
-    use std::io::Write;
+    let file = TempFile::new(bytes)?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("lumen-audio-file".to_owned())
+        .spawn(move || {
+            let result = read_file(&file, target_rate, || {
+                let _ = sender.send(None);
+            });
+            let _ = sender.send(Some(result));
+        })
+        .map_err(|e| format!("audio decoder thread: {e}"))?;
+    loop {
+        match receiver.recv_timeout(STALLED) {
+            Ok(None) => {}
+            Ok(Some(result)) => return result,
+            Err(_) => return Err("the audio decoder stopped responding".to_owned()),
+        }
+    }
+}
+
+/// `progress` is called before each packet.
+fn read_file(
+    file: &TempFile,
+    target_rate: f64,
+    progress: impl Fn(),
+) -> Result<AudioBufferData, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Media::MediaFoundation::{
         IMFMediaType, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
@@ -29,25 +84,8 @@ pub fn decode_media(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, S
         return Err("Media Foundation is not available".to_owned());
     }
 
-    // Media Foundation demuxes from a file; decodeAudioData payloads are
-    // small, so one temporary file per decode is acceptable and keeps the
-    // COM byte-stream code out of this crate.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("lumen-decode-{}-{}.bin", std::process::id(), n));
-    {
-        let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-    }
-    struct Guard(std::path::PathBuf);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let _guard = Guard(path.clone());
-
-    let wide: Vec<u16> = path
+    let wide: Vec<u16> = file
+        .0
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -121,6 +159,7 @@ pub fn decode_media(bytes: &[u8], target_rate: f64) -> Result<AudioBufferData, S
     let max_samples = (out_rate as usize * out_channels as usize) * 60 * 30; // 30 min cap
     let mut guard = 0usize;
     loop {
+        progress();
         guard += 1;
         if guard > 500_000 {
             return Err("audio decode did not finish".to_owned());

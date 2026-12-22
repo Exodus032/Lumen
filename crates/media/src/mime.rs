@@ -5,12 +5,15 @@
 //! additionally validates the `width`/`height`/`framerate`/`eotf` parameters a
 //! page may pass.
 //!
-//! Supported containers: MP4/fMP4 with H.264 + AAC, and WebM with VP8/VP9 +
-//! Opus. WebM support is gated on the decoders actually present at runtime:
-//! VP8/VP9 need the "VP9 Video Extensions" decoder MFT, Opus the built-in
-//! Opus decoder MFT. Vorbis has no decoder here, so it is reported as
-//! unsupported (the demuxer still recognises it so a VP8/VP9+music file plays
-//! picture-only).
+//! Supported containers: MP4/fMP4 with H.264 + AAC/Opus/FLAC, WebM with
+//! VP8/VP9 + Opus/Vorbis, and the files without MSE support: Ogg with
+//! Vorbis/Opus/FLAC, native FLAC and WAV. Codecs are gated on the decoders
+//! actually present at runtime: VP8/VP9 need the "VP9 Video Extensions"
+//! decoder MFT, Opus the built-in decoder MFT.
+//!
+//! The answers for the audio formats equal Chrome's (checked against 159),
+//! except that VP8 in Ogg is not claimed: only the audio of an Ogg file
+//! plays.
 
 use std::sync::LazyLock;
 
@@ -30,6 +33,9 @@ pub enum Kind {
 enum Container {
     Mp4,
     Webm,
+    Ogg,
+    Flac,
+    Wav,
 }
 
 /// A codec string this crate can decode.
@@ -49,8 +55,12 @@ pub enum CodecName {
     Vp9,
     /// `opus`.
     Opus,
-    /// `vorbis` (recognised; no decoder on this platform).
+    /// `vorbis`.
     Vorbis,
+    /// `flac` / `fLaC`.
+    Flac,
+    /// `1`: the WAVE format tag of linear PCM.
+    Pcm,
 }
 
 /// Highest H.264 level (`level_idc`) advertised as "probably".
@@ -77,6 +87,9 @@ fn parse(mime: &str) -> Option<Parsed> {
         "audio/mp4" => (Kind::Audio, Container::Mp4),
         "video/webm" => (Kind::Video, Container::Webm),
         "audio/webm" => (Kind::Audio, Container::Webm),
+        "audio/ogg" | "video/ogg" | "application/ogg" => (Kind::Audio, Container::Ogg),
+        "audio/flac" => (Kind::Audio, Container::Flac),
+        "audio/wav" | "audio/x-wav" => (Kind::Audio, Container::Wav),
         _ => return None,
     };
     let mut param_map = Vec::new();
@@ -93,10 +106,10 @@ fn parse(mime: &str) -> Option<Parsed> {
     }
     let codecs = param_map
         .iter()
-        .filter(|(name, _)| name == "codecs")
+        .filter(|(name, value)| name == "codecs" && !value.is_empty())
+        // An empty entry in a list is no codec: nothing matches it.
         .flat_map(|(_, value)| value.split(','))
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty())
+        .map(|c| c.trim().to_owned())
         .collect();
     Some(Parsed {
         essence,
@@ -109,6 +122,15 @@ fn parse(mime: &str) -> Option<Parsed> {
 
 /// Classify one `codecs` entry.
 fn classify(codec: &str) -> Option<CodecName> {
+    // Chrome knows these in exactly these spellings.
+    match codec {
+        "opus" | "Opus" => return Some(CodecName::Opus),
+        "vorbis" => return Some(CodecName::Vorbis),
+        "flac" | "fLaC" => return Some(CodecName::Flac),
+        "1" => return Some(CodecName::Pcm),
+        _ => {}
+    }
+    let codec = codec.to_ascii_lowercase();
     if let Some(rest) = codec.strip_prefix("avc1.") {
         if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -145,12 +167,6 @@ fn classify(codec: &str) -> Option<CodecName> {
         }
         return None;
     }
-    if codec == "opus" {
-        return Some(CodecName::Opus);
-    }
-    if codec == "vorbis" {
-        return Some(CodecName::Vorbis);
-    }
     None
 }
 
@@ -162,7 +178,13 @@ fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
         CodecName::Vp8 | CodecName::Vp9 => container == Container::Webm && kind == Kind::Video,
         // An audio codec listed on a `video/webm` type is legal (as one of
         // two entries); only the full list decides.
-        CodecName::Opus | CodecName::Vorbis => container == Container::Webm,
+        CodecName::Opus => matches!(
+            container,
+            Container::Webm | Container::Mp4 | Container::Ogg
+        ),
+        CodecName::Vorbis => matches!(container, Container::Webm | Container::Ogg),
+        CodecName::Flac => matches!(container, Container::Mp4 | Container::Ogg),
+        CodecName::Pcm => container == Container::Wav,
     }
 }
 
@@ -175,10 +197,13 @@ static OPUS: LazyLock<bool> = LazyLock::new(decode::opus_available);
 /// gated at the engine level by `MediaEngine::media_foundation_available`).
 fn available(codec: CodecName) -> bool {
     match codec {
-        CodecName::Avc1 { .. } | CodecName::Aac { .. } => true,
+        CodecName::Avc1 { .. }
+        | CodecName::Aac { .. }
+        | CodecName::Vorbis
+        | CodecName::Flac
+        | CodecName::Pcm => true,
         CodecName::Vp8 | CodecName::Vp9 => *VPX,
         CodecName::Opus => *OPUS,
-        CodecName::Vorbis => false,
     }
 }
 
@@ -188,8 +213,12 @@ pub fn can_play(mime: &str) -> CanPlay {
         return CanPlay::No;
     };
     if parsed.codecs.is_empty() {
-        // The container is understood but the codec is unknown.
-        return CanPlay::Maybe;
+        return match parsed.container {
+            // The type names the codec.
+            Container::Flac => CanPlay::Probably,
+            // The container is understood but the codec is unknown.
+            _ => CanPlay::Maybe,
+        };
     }
     // Every listed codec decodes: "probably", unless a video level is
     // beyond what plays smoothly. An audio-only `video/mp4` is "probably"
@@ -220,7 +249,7 @@ pub fn is_type_supported(mime: &str) -> bool {
     let Some(parsed) = parse(mime) else {
         return false;
     };
-    if parsed.codecs.is_empty() {
+    if parsed.codecs.is_empty() || !matches!(parsed.container, Container::Mp4 | Container::Webm) {
         return false;
     }
     for codec in &parsed.codecs {
@@ -371,7 +400,6 @@ mod tests {
             "video/mp4; codecs=\"av01.0.05M.08\"",
             "video/mp4; codecs=\"hev1.1.6.L93.B0\"",
             "video/mp4; codecs=\"hvc1.1.6.L93.B0\"",
-            "audio/mp4; codecs=\"opus\"",
             "audio/mp4; codecs=\"ec-3\"",
             "audio/mpeg",
             "video/mp4; codecs=\"vp09.00.10.08\"",
@@ -409,9 +437,10 @@ mod tests {
                 assert_eq!(can_play(mime), CanPlay::No, "{mime}");
             }
         }
-        // Vorbis has no decoder here.
-        assert_eq!(can_play("audio/webm; codecs=\"vorbis\""), CanPlay::No);
-        assert!(!is_type_supported("audio/webm; codecs=\"vorbis\""));
+        let vorbis = "audio/webm; codecs=\"vorbis\"";
+        assert_eq!(can_play(vorbis), CanPlay::Probably);
+        assert!(is_type_supported(vorbis));
+        assert_eq!(source_buffer_kind(vorbis), Some(Kind::Audio));
         // WebM codecs on an MP4 container are invalid.
         assert_eq!(can_play("video/mp4; codecs=\"vp9\""), CanPlay::No);
         if decode::vp9_available() && decode::opus_available() {
@@ -424,6 +453,67 @@ mod tests {
             assert_eq!(can_play(audio_only), CanPlay::Probably);
             assert!(is_type_supported(audio_only));
             assert_eq!(source_buffer_kind(audio_only), Some(Kind::Audio));
+        }
+    }
+
+    /// Chrome 159's answers (`canPlayType`, `MediaSource.isTypeSupported`)
+    /// for the Ogg, FLAC and WAV types and their codecs in WebM and MP4.
+    #[test]
+    fn audio_types_answer_like_chrome() {
+        use CanPlay::{Maybe, No, Probably};
+        if !decode::opus_available() {
+            return;
+        }
+        let codecs = [
+            "", "opus", "Opus", "OPUS", "vorbis", "Vorbis", "flac", "fLaC", "FLAC", "1", "theora",
+            "speex", "opus,",
+        ];
+        // Per container: the answer without codecs, then for each of `codecs`
+        // ('m' maybe, 'p' probably, '-' no), and whether MSE takes them.
+        let table = [
+            ("audio/ogg", Maybe, "mpp-p-pp-----", false),
+            ("video/ogg", Maybe, "mpp-p-pp-----", false),
+            ("application/ogg", Maybe, "mpp-p-pp-----", false),
+            ("AUDIO/OGG", Maybe, "mpp-p-pp-----", false),
+            ("audio/flac", Probably, "p------------", false),
+            ("audio/wav", Maybe, "m--------p---", false),
+            ("audio/x-wav", Maybe, "m--------p---", false),
+            ("audio/webm", Maybe, "mpp-p--------", true),
+            ("video/webm", Maybe, "mpp-p--------", true),
+            ("audio/mp4", Maybe, "mpp---pp-----", true),
+            ("video/mp4", Maybe, "mpp---pp-----", true),
+            ("audio/opus", No, "-------------", false),
+            ("audio/vorbis", No, "-------------", false),
+            ("audio/x-flac", No, "-------------", false),
+            ("audio/wave", No, "-------------", false),
+            ("audio/vnd.wave", No, "-------------", false),
+        ];
+        for (container, bare, answers, mse) in table {
+            assert_eq!(can_play(container), bare, "{container}");
+            assert!(!is_type_supported(container), "{container}");
+            for (codec, answer) in codecs.iter().zip(answers.chars()) {
+                let mime = format!("{container}; codecs=\"{codec}\"");
+                let expected = match answer {
+                    'm' => Maybe,
+                    'p' => Probably,
+                    _ => No,
+                };
+                assert_eq!(can_play(&mime), expected, "{mime}");
+                let listed = !codec.is_empty() && expected == Probably;
+                assert_eq!(is_type_supported(&mime), mse && listed, "{mime}");
+            }
+        }
+        for (mime, expected) in [
+            ("audio/ogg; codecs=\"opus, vorbis\"", Probably),
+            ("audio/ogg; codecs=\"theora, vorbis\"", No),
+            ("audio/ogg;codecs=opus", Probably),
+            ("audio/ogg;  codecs = opus", Probably),
+            ("audio/ogg; CODECS=opus; rate=48000", Probably),
+            ("audio/ogg; codecs='opus'", No),
+            ("audio/ogg; foo=bar", Maybe),
+            ("audio/wav; codecs=1", Probably),
+        ] {
+            assert_eq!(can_play(mime), expected, "{mime}");
         }
     }
 

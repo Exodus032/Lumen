@@ -10,6 +10,10 @@ use std::collections::HashMap;
 use super::boxes::{self, Reader};
 use super::moov::{self, Codec, Kind, Trex};
 
+/// Samples accepted from the `moof`s of one append: hours of audio.
+/// A `trun` states its count without spending bytes on each sample.
+pub(crate) const MAX_SAMPLES: usize = 1 << 20;
+
 /// Codec configuration of one fragment track (from the init segment).
 #[derive(Clone, Debug)]
 pub struct FragTrack {
@@ -123,24 +127,33 @@ impl SegmentParser {
         }
         self.pending.extend_from_slice(bytes);
         let mut out = Append::default();
+        let mut at = 0;
+        let result = self.complete_boxes(&mut at, &mut out);
+        // (Once per append: a segment may consist of eight-byte boxes.)
+        self.pending.drain(..at);
+        self.stream_pos += at as u64;
+        result.map(|()| out)
+    }
 
-        loop {
-            if self.pending.len() < 8 {
-                break;
-            }
-            let header = boxes::read_header(&self.pending, 0)
+    /// Parse the complete boxes of `pending` from `at` on, moving it behind
+    /// each one.
+    fn complete_boxes(&mut self, at: &mut usize, out: &mut Append) -> Result<(), String> {
+        let mut samples_left = MAX_SAMPLES;
+        while self.pending.len() - *at >= 8 {
+            let pending = &self.pending[*at..];
+            let header = boxes::read_header(pending, 0)
                 .ok_or_else(|| "invalid box header in segment".to_owned())?;
             if header.size > boxes::MAX_BOX {
                 return Err("segment box too large".to_owned());
             }
             let size = header.size as usize;
-            if self.pending.len() < size {
+            if pending.len() < size {
                 break;
             }
-            let start_abs = self.stream_pos;
+            let start_abs = self.stream_pos + *at as u64;
             match &header.kind {
                 b"moov" => {
-                    let movie = moov::parse_moov_payload(&self.pending[header.header..size])?;
+                    let movie = moov::parse_moov_payload(&pending[header.header..size])?;
                     let tracks: Vec<FragTrack> = movie
                         .tracks
                         .iter()
@@ -166,17 +179,19 @@ impl SegmentParser {
                         .ok_or_else(|| "moof without init segment".to_owned())?;
                     let mut samples = Vec::new();
                     parse_moof(
-                        &self.pending[..size],
+                        &pending[..size],
                         init,
                         &mut self.next_dts,
+                        samples_left,
                         &mut samples,
                     )?;
+                    samples_left -= samples.len();
                     self.pending_moof_start = start_abs;
                     self.pending_samples = samples;
                 }
                 b"mdat" => {
                     let payload_abs = start_abs + header.header as u64;
-                    let payload = &self.pending[header.header..size];
+                    let payload = &pending[header.header..size];
                     if let Some(init) = self.init.as_ref() {
                         resolve_mdat(
                             payload,
@@ -192,10 +207,9 @@ impl SegmentParser {
                 }
                 _ => {}
             }
-            self.pending.drain(..size);
-            self.stream_pos += size as u64;
+            *at += size;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -203,6 +217,7 @@ fn parse_moof(
     moof: &[u8],
     init: &Init,
     next_dts: &mut HashMap<u32, u64>,
+    limit: usize,
     out: &mut Vec<PendingSample>,
 ) -> Result<(), String> {
     let header = boxes::read_header(moof, 0).ok_or("moof truncated")?;
@@ -277,6 +292,9 @@ fn parse_moof(
             let version = r.u8().ok_or("trun truncated")?;
             let flags = r.u24().ok_or("trun truncated")?;
             let count = r.u32().ok_or("trun truncated")?;
+            if count as usize > limit - out.len() {
+                return Err("too many samples in one append".to_owned());
+            }
             let mut data_offset: Option<i32> = None;
             if flags & 0x000001 != 0 {
                 data_offset = Some(r.i32().ok_or("trun truncated")?);
@@ -357,6 +375,7 @@ fn resolve_mdat(
     out: &mut Vec<ParsedSample>,
 ) -> Result<(), String> {
     let mut sequential = 0u64;
+    let mut unread = payload.len();
     for sample in pending.drain(..) {
         let abs = match sample.offset {
             DataOffset::MoofRel(rel) => {
@@ -382,8 +401,11 @@ fn resolve_mdat(
             .ok_or("sample size overflow")?;
         let data = payload
             .get(start..end)
-            .ok_or_else(|| "sample data outside mdat".to_owned())?
-            .to_vec();
+            .ok_or_else(|| "sample data outside mdat".to_owned())?;
+        // Runs that read the same bytes again multiply a small segment.
+        unread = unread
+            .checked_sub(data.len())
+            .ok_or("overlapping sample data")?;
 
         let Some(track) = init.tracks.iter().find(|t| t.id == sample.track_id) else {
             continue;
@@ -410,7 +432,7 @@ fn resolve_mdat(
             pts,
             dur,
             keyframe: sample.keyframe,
-            data,
+            data: data.to_vec(),
         });
     }
     Ok(())
@@ -497,5 +519,77 @@ mod tests {
         assert!(init.tracks.iter().any(|t| t.kind == Kind::Audio));
         assert!(out.samples.len() > 50, "{}", out.samples.len());
         assert!(out.samples.iter().all(|s| !s.data.is_empty()));
+    }
+
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// `moof` with runs of `counts` samples of `size` bytes, each run
+    /// starting at the front of the `mdat` of `data` bytes behind it.
+    fn uniform_runs(track: u32, size: u32, counts: &[u32], data: usize) -> Vec<u8> {
+        // Default size and default-base-is-moof.
+        let tfhd = [0x02_0010u32, track, size].map(u32::to_be_bytes).concat();
+        let moof_len = 8 + 8 + (8 + tfhd.len()) + counts.len() * 20;
+        let mut traf = mp4_box(b"tfhd", &tfhd);
+        for &count in counts {
+            let trun = [1u32, count, moof_len as u32 + 8].map(u32::to_be_bytes);
+            traf.extend(mp4_box(b"trun", &trun.concat()));
+        }
+        let mut out = mp4_box(b"moof", &mp4_box(b"traf", &traf));
+        assert_eq!(out.len(), moof_len);
+        out.extend(mp4_box(b"mdat", &vec![7; data]));
+        out
+    }
+
+    /// A parser holding the init segment of the audio fixture, and its track.
+    fn audio_parser() -> (SegmentParser, u32) {
+        let mut parser = SegmentParser::new();
+        let init = parser.append(&fixture("tiny-frag-a.mp4")).expect("append").init;
+        (parser, init.expect("init").tracks[0].id)
+    }
+
+    #[test]
+    fn field_less_runs_are_limited() {
+        let (mut parser, track) = audio_parser();
+        let good = parser.append(&uniform_runs(track, 4, &[3], 12)).expect("append");
+        assert_eq!(good.samples.len(), 3);
+        assert!(parser.append(&uniform_runs(track, 4, &[u32::MAX], 12)).is_err());
+
+        // Each run alone is within the limit.
+        let (mut parser, track) = audio_parser();
+        let half = MAX_SAMPLES as u32 / 2 + 1;
+        assert!(parser.append(&uniform_runs(track, 4, &[half, half], 12)).is_err());
+    }
+
+    #[test]
+    fn runs_cannot_read_the_same_data_twice() {
+        let (mut parser, track) = audio_parser();
+        assert!(parser.append(&uniform_runs(track, 4, &[3, 3], 12)).is_err());
+    }
+
+    #[test]
+    fn segments_of_tiny_boxes_are_walked_once() {
+        let left = boxes::finishes(|| {
+            let mut parser = SegmentParser::new();
+            parser
+                .append(&mp4_box(b"free", &[]).repeat(1 << 21))
+                .expect("append");
+            parser.pending_len()
+        });
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn samples_of_one_append_are_limited_over_its_fragments() {
+        // Each `moof` states its samples in 100 bytes and has no data.
+        let (mut parser, track) = audio_parser();
+        let mut moof = uniform_runs(track, 4, &[MAX_SAMPLES as u32 / 2 + 1], 0);
+        moof.truncate(moof.len() - 8);
+        assert!(parser.append(&moof).is_ok());
+        assert!(parser.append(&moof.repeat(2)).is_err());
     }
 }

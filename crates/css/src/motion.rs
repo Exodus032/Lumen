@@ -16,12 +16,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::style::{
     AnimationDirection, AnimationFillMode, AnimationRun, CalcLength, Color, LengthPercentage,
-    LengthPercentageAuto, TimingFunction, Visibility,
+    LengthPercentageAuto, MotionTarget, TimingFunction, TransformReach, Visibility,
 };
 
 use crate::values::Lin;
@@ -94,7 +94,15 @@ impl MotionValue {
                 MotionValue::LengthAuto(lin_to_lpa(lerp_lin(a, b, t)))
             }
             (MotionValue::Visibility(a), MotionValue::Visibility(b)) => {
-                MotionValue::Visibility(if t < 0.5 { *a } else { *b })
+                // Visible all along when either end is (css-values, 3.4).
+                let visible = |v: &Visibility| *v == Visibility::Visible;
+                MotionValue::Visibility(match t {
+                    0.0 => *a,
+                    1.0 => *b,
+                    _ if visible(a) || visible(b) => Visibility::Visible,
+                    _ if t < 0.5 => *a,
+                    _ => *b,
+                })
             }
             _ => return None,
         })
@@ -105,6 +113,7 @@ impl MotionValue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MotionProp {
     Opacity,
+    Visibility,
     Transform,
     Color,
     BackgroundColor,
@@ -133,11 +142,29 @@ pub(crate) enum MotionProp {
 }
 
 impl MotionProp {
+    /// Layout depends on it (else it is only painted; `transform` moves
+    /// painted boxes).
+    pub(crate) fn affects_layout(self) -> bool {
+        !matches!(
+            self,
+            MotionProp::Opacity
+                | MotionProp::Transform
+                | MotionProp::Color
+                | MotionProp::BackgroundColor
+                | MotionProp::BorderColor
+                | MotionProp::BorderTopColor
+                | MotionProp::BorderRightColor
+                | MotionProp::BorderBottomColor
+                | MotionProp::BorderLeftColor
+        )
+    }
+
     /// The animatable property a `transition-property` name selects, if
     /// interpolation supports it.
     pub(crate) fn from_name(name: &str) -> Option<MotionProp> {
         Some(match name {
             "opacity" => MotionProp::Opacity,
+            "visibility" => MotionProp::Visibility,
             "transform" => MotionProp::Transform,
             "color" => MotionProp::Color,
             "background-color" => MotionProp::BackgroundColor,
@@ -178,6 +205,76 @@ pub(crate) struct Anim {
     pub fill: AnimationFillMode,
     pub timing: TimingFunction,
     pub start: Instant,
+    /// What its keyframes animate (`None`: not looked at yet).
+    pub effect: Option<Effect>,
+}
+
+/// What a run's values reach, so the page knows whether it can show.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Effect {
+    /// A property that layout depends on.
+    pub layout: bool,
+    pub transform: Option<TransformReach>,
+}
+
+impl Effect {
+    pub(crate) fn add(&mut self, other: Effect) {
+        self.layout |= other.layout;
+        self.transform = match (self.transform, other.transform) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// Bounds of everything between the transform lists `lists` (interpolated
+/// by a factor that leaves `0..=1` by up to `excess`).
+pub(crate) fn transform_reach<'a>(
+    lists: impl IntoIterator<Item = &'a [MOp]>,
+    excess: f32,
+) -> TransformReach {
+    // Interpolation works function by function: per position, the largest
+    // scale and translation of any list bound every value between them.
+    let mut ops: Vec<TransformReach> = Vec::new();
+    for list in lists {
+        for (i, op) in list.iter().enumerate() {
+            let own = match op {
+                MOp::Translate(x, y) => TransformReach {
+                    scale: 1.0,
+                    px: x.px.abs() + y.px.abs(),
+                    percent: x.pct.abs() + y.pct.abs(),
+                },
+                MOp::Scale(a, b) => TransformReach {
+                    scale: a.abs().max(b.abs()).max(1.0),
+                    ..TransformReach::IDENTITY
+                },
+                MOp::Rotate(_) => TransformReach::IDENTITY,
+                MOp::Linear(m) => TransformReach {
+                    scale: m.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0),
+                    ..TransformReach::IDENTITY
+                },
+            };
+            match ops.get_mut(i) {
+                Some(o) => *o = o.union(own),
+                None => ops.push(own),
+            }
+        }
+    }
+    let k = 1.0 + 2.0 * excess;
+    let mut out = TransformReach::IDENTITY;
+    for op in ops {
+        out.px += out.scale * op.px * k;
+        out.percent += out.scale * op.percent * k;
+        out.scale *= if op.scale > 1.0 { op.scale * k } else { 1.0 };
+    }
+    out
+}
+
+/// How far `timing` leaves `0..=1` (`cubic-bezier` and `linear()` may).
+pub(crate) fn overshoot(timing: TimingFunction) -> f32 {
+    (0..=32)
+        .map(|i| timing.eval(i as f32 / 32.0))
+        .fold(0.0, |e: f32, v| e.max(v - 1.0).max(-v))
 }
 
 impl Anim {
@@ -191,7 +288,19 @@ impl Anim {
             fill: run.fill,
             timing: run.timing,
             start,
+            effect: None,
         }
+    }
+
+    /// When its values start to change and when it finishes.
+    fn span(&self) -> (Instant, Option<Instant>) {
+        let from = self.start + seconds(self.delay);
+        (
+            from,
+            self.iterations
+                .is_finite()
+                .then(|| from + seconds(self.duration * self.iterations)),
+        )
     }
 
     /// The eased keyframe offset (0..=1) to show now; `None` when the
@@ -264,6 +373,9 @@ impl Anim {
 pub(crate) struct Trans {
     pub prop: MotionProp,
     pub start: Instant,
+    /// Ticks until the first frame shows it: the one that follows its
+    /// start, then the frame's. Script sees the old value until then.
+    pub unseen: u8,
     pub delay: f32,
     pub duration: f32,
     pub timing: TimingFunction,
@@ -273,7 +385,35 @@ pub(crate) struct Trans {
     pub to: MotionValue,
 }
 
+/// `s` seconds; none when negative or not a number.
+fn seconds(s: f32) -> Duration {
+    // A year is as good as forever and fits every clock.
+    Duration::from_secs_f32(s.clamp(0.0, 3.2e7))
+}
+
 impl Trans {
+    fn effect(&self) -> Effect {
+        let transform = match (&self.from, &self.to) {
+            (MotionValue::Transform(a), MotionValue::Transform(b)) => {
+                Some(transform_reach([&a[..], &b[..]], overshoot(self.timing)))
+            }
+            _ => None,
+        };
+        Effect {
+            layout: self.prop.affects_layout(),
+            transform,
+        }
+    }
+
+    fn span(&self) -> (Instant, Option<Instant>) {
+        let from = self.start + seconds(self.delay);
+        // A negative delay starts it partway through.
+        let left = self.duration + self.delay.min(0.0);
+        let end = from + seconds(left);
+        // Not shown yet: the next frame counts, delay or not.
+        (if self.unseen > 0 { self.start } else { from }, Some(end))
+    }
+
     /// The eased progress `0..=1` (held at 0 during a positive delay);
     /// `None` once it finished.
     pub(crate) fn progress(&self, now: Instant) -> Option<f32> {
@@ -284,6 +424,9 @@ impl Trans {
         }
         if self.duration <= 0.0 || self.duration.is_nan() || t >= self.duration {
             return None;
+        }
+        if self.unseen > 0 {
+            return Some(0.0);
         }
         Some(self.timing.eval(t / self.duration))
     }
@@ -318,8 +461,76 @@ impl Motion {
         self.anims.is_empty() && self.trans.is_empty()
     }
 
-    pub(crate) fn active(&self) -> bool {
-        !self.is_empty()
+    /// The elements with something running, in document slot order.
+    pub(crate) fn targets(&self) -> Vec<MotionTarget> {
+        let mut out: Vec<MotionTarget> = Vec::new();
+        let mut add = |node: NodeId,
+                       effect: Option<Effect>,
+                       span: (Instant, Option<Instant>),
+                       fresh: bool| {
+            // Not looked at yet: it may move anything.
+            let effect = effect.unwrap_or(Effect {
+                layout: true,
+                transform: None,
+            });
+            match out.iter_mut().rev().find(|t| t.node == node) {
+                Some(t) => {
+                    let mut all = Effect {
+                        layout: t.layout,
+                        transform: t.transform,
+                    };
+                    all.add(effect);
+                    (t.layout, t.transform) = (all.layout, all.transform);
+                    t.from = t.from.min(span.0);
+                    t.fresh |= fresh;
+                    t.end = match (t.end, span.1) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+                None => out.push(MotionTarget {
+                    node,
+                    layout: effect.layout,
+                    transform: effect.transform,
+                    from: span.0,
+                    end: span.1,
+                    fresh,
+                }),
+            }
+        };
+        for (&node, runs) in &self.anims {
+            // An element's runs are added back to back.
+            for a in runs {
+                add(node, a.effect, a.span(), false);
+            }
+            for t in self.trans.get(&node).into_iter().flatten() {
+                add(node, Some(t.effect()), t.span(), t.unseen > 0);
+            }
+        }
+        for (&node, list) in &self.trans {
+            if !self.anims.contains_key(&node) {
+                for t in list {
+                    add(node, Some(t.effect()), t.span(), t.unseen > 0);
+                }
+            }
+        }
+        out.sort_unstable_by_key(|t| t.node);
+        out
+    }
+
+    /// The keyframes may have changed: look at them again.
+    pub(crate) fn forget_effects(&mut self) {
+        for a in self.anims.values_mut().flatten() {
+            a.effect = None;
+        }
+    }
+
+    pub(crate) fn set_effect(&mut self, node: NodeId, name: &str, effect: Effect) {
+        for a in self.anims.get_mut(&node).into_iter().flatten() {
+            if &*a.name == name {
+                a.effect = Some(effect);
+            }
+        }
     }
 
     /// The element has a running animation or transition (its computed
@@ -374,7 +585,9 @@ impl Motion {
         from: MotionValue,
         to: MotionValue,
     ) {
-        if duration <= 0.0 || duration.is_nan() {
+        // (No duration but a delay: the change is held back, as in
+        // `transition: visibility 0s .3s`.)
+        if duration.max(0.0) + delay <= 0.0 || duration.is_nan() {
             return;
         }
         let list = self.trans.entry(node).or_default();
@@ -382,6 +595,7 @@ impl Motion {
         list.push(Trans {
             prop,
             start: self.now,
+            unseen: 2,
             delay,
             duration,
             timing,
@@ -432,15 +646,17 @@ impl Motion {
         self.trans.remove(&node);
     }
 
-    /// Advance to `now`: drop finished, detached and `display: none` runs.
-    /// Returns the elements whose computed style must be refreshed (an
+    /// Advance the runs of `only` (ascending; `None`: all) to `now`: drop
+    /// finished, detached and `display: none` ones. Returns the elements whose computed style must be refreshed (an
     /// animating value changed, or an override went away).
     pub(crate) fn tick(
         &mut self,
         now: Instant,
         doc: &Document,
         styles: &lumen_common::style::StyleMap,
+        only: Option<&[NodeId]>,
     ) -> Vec<NodeId> {
+        let skip = |node: &NodeId| only.is_some_and(|o| o.binary_search(node).is_err());
         self.now = now;
         self.finished.clear();
         let visible = |node: NodeId| {
@@ -452,6 +668,10 @@ impl Motion {
         let mut nodes = Vec::new();
         let anims = std::mem::take(&mut self.anims);
         for (node, mut runs) in anims {
+            if skip(&node) {
+                self.anims.insert(node, runs);
+                continue;
+            }
             if !visible(node) {
                 continue;
             }
@@ -469,11 +689,16 @@ impl Motion {
         }
         let trans = std::mem::take(&mut self.trans);
         for (node, mut list) in trans {
+            if skip(&node) {
+                self.trans.insert(node, list);
+                continue;
+            }
             if !visible(node) {
                 continue;
             }
             let before = list.len();
-            for t in &list {
+            for t in &mut list {
+                t.unseen = t.unseen.saturating_sub(1);
                 if t.progress(now).is_none() {
                     self.finished.push((node, t.prop));
                 }
@@ -661,6 +886,7 @@ mod tests {
             fill: AnimationFillMode::None,
             timing: TimingFunction::Linear,
             start: Instant::now(),
+            effect: None,
         }
     }
 
@@ -760,6 +986,7 @@ mod tests {
         let t = Trans {
             prop: MotionProp::Opacity,
             start: Instant::now(),
+            unseen: 0,
             delay: 0.5,
             duration: 1.0,
             timing: TimingFunction::Linear,

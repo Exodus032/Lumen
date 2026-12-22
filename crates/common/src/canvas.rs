@@ -22,6 +22,19 @@ pub struct CanvasImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    /// Script may read the pixels (HTML "origin-clean"); drawing an unclean
+    /// image taints the surface.
+    pub origin_clean: bool,
+}
+
+/// What a batch of drawing commands may read besides its own surface.
+pub trait CanvasSources {
+    /// Pixels of the `<img>`/`<video>` with this node index (premultiplied).
+    fn element(&mut self, node: u32) -> Option<CanvasImage>;
+
+    /// Whether the drawing realm may use the surface `handle`: handles are
+    /// process-wide, so another document's must not resolve.
+    fn surface(&mut self, handle: u32) -> bool;
 }
 
 /// Parameters of `isPointInPath`/`isPointInStroke`.
@@ -60,7 +73,8 @@ pub trait CanvasService: Send + Sync {
     /// Free a surface (element recycled or document gone).
     fn release(&self, handle: u32);
 
-    /// Copy of a surface (`createImageBitmap`, `transferToImageBitmap`).
+    /// Copy of a surface (`createImageBitmap`, `transferToImageBitmap`),
+    /// tainted if the original is.
     fn copy(&self, handle: u32) -> Option<u32>;
 
     /// A surface from RGBA8 pixels (straight when `premultiplied` is false).
@@ -72,17 +86,26 @@ pub trait CanvasService: Send + Sync {
         premultiplied: bool,
     ) -> Option<u32>;
 
-    /// Apply one batch of drawing commands. `image` resolves an `<img>` node
-    /// index referenced by `drawImage`/`createPattern` (premultiplied
-    /// pixels); canvas/`ImageBitmap` sources are resolved by the service.
+    /// Apply one batch of drawing commands. `sources` resolves the elements
+    /// and vets the surfaces `drawImage`/`createPattern` refer to; drawing an
+    /// unclean image or a tainted surface taints this one.
     fn dispatch(
         &self,
         handle: u32,
         ops: &[u8],
         strings: &[String],
         text: &dyn TextSystem,
-        image: &mut dyn FnMut(u32) -> Option<CanvasImage>,
+        sources: &mut dyn CanvasSources,
     ) -> bool;
+
+    /// Mark a surface as holding pixels script may not read. Only
+    /// [`Self::reset`] clears it.
+    fn taint(&self, handle: u32);
+
+    /// Whether script may read the surface back (`true` for unknown handles).
+    /// The methods returning pixels do not check it themselves: painting
+    /// needs them too.
+    fn origin_clean(&self, handle: u32) -> bool;
 
     /// Premultiplied copy of the bitmap (painting the element).
     fn snapshot(&self, handle: u32) -> Option<CanvasImage>;

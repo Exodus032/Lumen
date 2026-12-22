@@ -559,3 +559,270 @@ fn webgl2_texture_formats_and_buffer_copies() {
     );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
+
+/// Integer uniforms, attributes, textures, targets and transform feedback
+/// keep all 32 bits, and calls of the wrong type or size fail; the expected
+/// text is Chrome's.
+#[test]
+fn webgl2_integers_and_transform_feedback_match_chrome() {
+    let mut f = fixture();
+    let got = f.eval(
+        r#"(() => {
+            const gl = document.createElement('canvas').getContext('webgl2');
+            const program = (vs, fs, feedback, mode) => {
+              const p = gl.createProgram();
+              for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+                const s = gl.createShader(type); gl.shaderSource(s, '#version 300 es\n' + src); gl.compileShader(s);
+                if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+                gl.attachShader(p, s);
+              }
+              if (feedback) gl.transformFeedbackVaryings(p, feedback, mode);
+              gl.linkProgram(p);
+              if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+              gl.useProgram(p);
+              return p;
+            };
+            const out = [];
+            const p = program(
+              `in vec2 pos; in uvec2 key; in int bias; flat out uvec2 vKey; flat out int vBias;
+               void main() { vKey = key; vBias = bias; gl_Position = vec4(pos, 0.0, 1.0); }`,
+              `precision highp float; precision highp int; precision highp usampler2D;
+               uniform uint seed; uniform ivec2 pair; uniform usampler2D map; uniform float f; uniform bool b;
+               flat in uvec2 vKey; flat in int vBias; out uvec4 o;
+               uint hash(uint x) { x ^= x >> 16u; x *= 0x85ebca6bu; x ^= x >> 13u; x *= 0xc2b2ae35u; return x ^ (x >> 16u); }
+               void main() { uvec4 t = texelFetch(map, ivec2(0), 0);
+                 o = uvec4(hash(seed ^ vKey.x), uint(vBias) + t.x, uint(pair.x) * vKey.y, floatBitsToUint(f) + (b ? 1u : 0u)); }`);
+            const at = n => gl.getUniformLocation(p, n);
+            gl.uniform1ui(at('seed'), 4000000001); gl.uniform2iv(at('pair'), [-2147483648, -7]);
+            gl.uniform1f(at('f'), 1.1); gl.uniform1i(at('b'), 5);
+            out.push(gl.getUniform(p, at('seed')), Array.from(gl.getUniform(p, at('pair'))), gl.getUniform(p, at('b')), gl.getError());
+            gl.uniform1f(at('seed'), 1); out.push(gl.getError());
+            gl.uniform1i(at('f'), 1); out.push(gl.getError());
+            gl.uniform1ui(at('map'), 0); out.push(gl.getError());
+            const tex = (format, w, h, data) => {
+              gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+              gl.texImage2D(gl.TEXTURE_2D, 0, format, w, h, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, data);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+              gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            };
+            tex(gl.RGBA32UI, 4, 4, null);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+            gl.clearBufferuiv(gl.COLOR, 0, [4294967295, 16777217, 0, 3]);
+            const read = () => { const v = new Uint32Array(4); gl.readPixels(1, 1, 1, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, v); return Array.from(v); };
+            out.push(read());
+            tex(gl.RGBA32UI, 1, 1, new Uint32Array([4294967290, 0, 0, 0]));
+            const buffer = data => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW); return b; };
+            const loc = n => gl.getAttribLocation(p, n);
+            buffer(new Float32Array([-1, -1, 3, -1, -1, 3])); gl.enableVertexAttribArray(loc('pos')); gl.vertexAttribPointer(loc('pos'), 2, gl.FLOAT, false, 0, 0);
+            const key = 3735928559; buffer(new Uint32Array([key, 5, key, 5, key, 3])); gl.enableVertexAttribArray(loc('key')); gl.vertexAttribIPointer(loc('key'), 2, gl.UNSIGNED_INT, 0, 0);
+            gl.vertexAttribI4i(loc('bias'), -2147483647, 0, 0, 1);
+            out.push(Array.from(gl.getVertexAttrib(loc('bias'), gl.CURRENT_VERTEX_ATTRIB)));
+            gl.viewport(0, 0, 4, 4); gl.drawArrays(gl.TRIANGLES, 0, 3); out.push(read(), gl.getError());
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+            const q = program(
+              `in uint id; flat out uint hashed; out vec3 v; flat out int back;
+               void main() { hashed = id * 2654435761u; v = vec3(0.5, float(id), -1.0); back = -int(id);
+                 gl_Position = vec4(float(id), 0.0, 0.0, 1.0); gl_PointSize = float(id) + 0.5; }`,
+              `precision highp float; out vec4 o; void main() { o = vec4(1.0); }`,
+              ['hashed', 'v', 'back', 'gl_PointSize'], gl.INTERLEAVED_ATTRIBS);
+            gl.bindVertexArray(gl.createVertexArray());
+            buffer(new Uint32Array([1, 2, 77777, 4])); gl.enableVertexAttribArray(0); gl.vertexAttribIPointer(0, 1, gl.UNSIGNED_INT, 0, 0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, null);
+            const result = gl.createBuffer(); gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER, result);
+            gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER, 3 * 24 + 8, gl.STATIC_READ);
+            gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, result);
+            const query = gl.createQuery(); gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+            gl.enable(gl.RASTERIZER_DISCARD); gl.beginTransformFeedback(gl.POINTS);
+            gl.drawArrays(gl.TRIANGLES, 0, 3); out.push(gl.getError());
+            gl.drawArrays(gl.POINTS, 0, 4); out.push(gl.getError());
+            gl.drawArrays(gl.POINTS, 0, 2); gl.drawArrays(gl.POINTS, 2, 1); out.push(gl.getError());
+            gl.drawArrays(gl.POINTS, 0, 1); out.push(gl.getError());
+            gl.endTransformFeedback(); gl.disable(gl.RASTERIZER_DISCARD); gl.endQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+            const got = new ArrayBuffer(72); gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER, 0, new Uint8Array(got));
+            const u = new Uint32Array(got), i = new Int32Array(got), f = new Float32Array(got);
+            for (let k = 0; k < 3; k++) out.push([u[6 * k], f[6 * k + 1], f[6 * k + 2], f[6 * k + 3], i[6 * k + 4], f[6 * k + 5]]);
+            const info = gl.getTransformFeedbackVarying(q, 1); out.push([info.name, info.size, info.type], gl.getError());
+            return JSON.stringify(out);
+            })()"#,
+    );
+    assert_eq!(
+        got,
+        "[4000000001,[-2147483648,-7],true,0,1282,1282,1282,[4294967295,16777217,0,3],[-2147483647,0,0,1],[1368192620,2147483643,2147483648,1066192078],0,1282,1282,0,1282,[2654435761,0.5,1,-1,-1,1.5],[1013904226,0.5,2,-1,-2,2.5],[3562199169,0.5,77777,-1,-77777,77777.5],[\"v\",1,35665],0]"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Textures, renderbuffers and buffers of a context share a memory limit;
+/// draws whose vertices would not fit are refused.
+#[test]
+fn webgl2_memory_is_limited() {
+    let mut f = ctx2_setup(16, 16);
+    let storage = "gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 4096, 4096)";
+    f.run(&format!(
+        "globalThis.make = () => {{ const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); {storage}; return t; }}; \
+         globalThis.list = [];"
+    ));
+    // 256 MiB each.
+    assert_eq!(
+        f.eval("(() => { const e = []; for (let i = 0; i < 5; i++) { list.push(make()); e.push(gl.getError()); } return e.join(); })()"),
+        "0,0,0,0,1285"
+    );
+    assert_eq!(
+        f.eval(
+            "(() => { const e = []; \
+             gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer()); \
+             gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA32UI, 4096, 4096); e.push(gl.getError()); \
+             gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); \
+             gl.bufferData(gl.ARRAY_BUFFER, 2e9, gl.STATIC_DRAW); e.push(gl.getError()); \
+             gl.bindTexture(gl.TEXTURE_2D, gl.createTexture()); \
+             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4096, 4096, 0, gl.RGBA, gl.FLOAT, null); e.push(gl.getError()); \
+             gl.readPixels(0, 0, 60000, 60000, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); e.push(gl.getError() !== 0); \
+             for (const t of list) gl.deleteTexture(t); make(); e.push(gl.getError()); return e.join(); })()"
+        ),
+        "1285,1285,1285,true,0"
+    );
+    assert!(make_program(
+        &mut f,
+        "#version 300 es\nout vec4 a, b, d, e; void main() { a = b = d = e = vec4(gl_VertexID); gl_Position = vec4(2.0); }",
+        "#version 300 es\nprecision highp float; in vec4 a, b, d, e; out vec4 o; void main() { o = a + b + d + e; }"
+    ));
+    assert_eq!(
+        f.eval("(gl.drawArrays(gl.POINTS, 0, 16000000), gl.getError())"),
+        "1285"
+    );
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Linear filtering of cube maps crosses the edges and corners of the
+/// faces: a diagonal through three faces, compared with Chrome's (Direct3D
+/// 11) values.
+#[test]
+fn cube_map_filtering_is_seamless() {
+    let mut f = fixture();
+    let got = f.eval(
+        r#"(kind => {
+          const c = document.createElement('canvas'); c.width = c.height = 32;
+          const gl = c.getContext(kind, { antialias: false, preserveDrawingBuffer: true });
+          const p = gl.createProgram();
+          for (const [t, s] of [[gl.VERTEX_SHADER, 'attribute vec2 p; varying vec2 uv; void main() { uv = p; gl_Position = vec4(p, 0.0, 1.0); }'],
+            [gl.FRAGMENT_SHADER, 'precision highp float; varying vec2 uv; uniform samplerCube map; uniform mat3 m; void main() { gl_FragColor = vec4(textureCube(map, m * vec3(uv * 1.6, 1.0)).rgb, 1.0); }']]) {
+            const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); gl.attachShader(p, o);
+          }
+          gl.linkProgram(p); gl.useProgram(p);
+          gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          gl.bindTexture(gl.TEXTURE_CUBE_MAP, gl.createTexture());
+          for (let f = 0; f < 6; f++) {
+            const d = new Uint8Array(4 * 4 * 4);
+            for (let i = 0; i < 16; i++) d.set([f * 40 + 20, (i % 4) * 80, (i >> 2) * 80, 255], i * 4);
+            gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
+          }
+          gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          const out = [];
+          for (const m of [[0.7,0.1,-0.7,-0.5,0.7,-0.5,0.5,0.7,0.5]]) {
+            gl.uniformMatrix3fv(gl.getUniformLocation(p, 'm'), false, m);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            const px = new Uint8Array(32 * 32 * 4); gl.readPixels(0, 0, 32, 32, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            for (let i = 0; i < 32; i++) out.push(...px.slice(i * 33 * 4, i * 33 * 4 + 3));
+          }
+          return gl.getError() + ':' + out.join();
+        })('webgl')"#,
+    );
+    #[rustfmt::skip]
+    let chrome = [
+        180, 133, 157, 180, 135, 153, 180, 137, 149, 180, 140, 144,
+        180, 143, 139, 180, 146, 133, 180, 150, 126, 180, 155, 118,
+        180, 160, 108, 180, 166, 97, 180, 174, 84, 180, 183, 68,
+        180, 195, 47, 180, 210, 20, 163, 231, 50, 116, 239, 193,
+        100, 230, 215, 100, 223, 182, 100, 218, 156, 100, 213, 133,
+        100, 209, 114, 100, 206, 97, 100, 202, 83, 100, 200, 71,
+        100, 198, 60, 100, 196, 50, 100, 194, 41, 100, 192, 33,
+        100, 191, 26, 100, 189, 19, 100, 188, 13, 100, 187, 8,
+    ];
+    let got: Vec<i32> = got
+        .strip_prefix("0:")
+        .unwrap_or_else(|| panic!("{got}"))
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(got.len(), chrome.len());
+    for (i, (a, b)) in got.iter().zip(&chrome).enumerate() {
+        assert!((a - b).abs() <= 1, "pixel {}: {a} instead of {b}", i / 3);
+    }
+}
+
+/// A tab has at most 16 contexts: a new one takes the oldest away, as in
+/// Chrome (what the lost one answers is Chromium's).
+#[test]
+fn the_seventeenth_context_loses_the_oldest() {
+    let mut f = fixture();
+    f.run(
+        r#"globalThis.log = []; globalThis.all = [];
+        globalThis.add = i => {
+          const c = document.createElement('canvas'); c.width = c.height = 4;
+          const gl = c.getContext(i % 2 ? 'webgl' : 'webgl2', { preserveDrawingBuffer: true });
+          c.addEventListener('webglcontextlost', e => log.push([i, e.constructor.name, e.type, e.statusMessage, e.bubbles, e.cancelable, e.isTrusted, gl.isContextLost()].join(' ')));
+          gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+          all.push(gl);
+        };
+        globalThis.lost = () => all.map((g, i) => g.isContextLost() ? i : '').join('');
+        globalThis.drawn = g => { const p = new Uint8Array(4); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, p); return p.join(); };
+        for (let i = 0; i < 16; i++) add(i);"#,
+    );
+    assert_eq!(f.eval("lost()"), "");
+    f.run("globalThis.buffer = all[0].createBuffer(); all[0].bindBuffer(all[0].ARRAY_BUFFER, buffer); add(16);");
+    assert_eq!(f.eval("lost()"), "0");
+    f.run("add(17);");
+    assert_eq!(f.eval("lost()"), "01");
+    f.run("setTimeout(() => { globalThis.done = true; }, 0)");
+    while f.eval("globalThis.done") != "true" {
+        f.ctx.run_pending(std::time::Instant::now());
+    }
+    let event = "WebGLContextEvent webglcontextlost  false true true true";
+    assert_eq!(f.eval("log.join('|')"), format!("0 {event}|1 {event}"));
+    assert_eq!(f.eval("drawn(all[2])"), "255,0,0,255");
+    assert_eq!(
+        f.eval(
+            "(g => [g.getError(), g.getError(), g.createTexture() instanceof WebGLTexture, g.createShader(g.VERTEX_SHADER) instanceof WebGLShader, \
+             g.getParameter(g.MAX_TEXTURE_SIZE), g.getContextAttributes(), g.getExtension('WEBGL_multi_draw'), \
+             g.getSupportedExtensions(), g.checkFramebufferStatus(g.FRAMEBUFFER), g.clear(g.COLOR_BUFFER_BIT), \
+             g.isBuffer(buffer), g.drawingBufferWidth, g.fenceSync(g.SYNC_GPU_COMMANDS_COMPLETE, 0) instanceof WebGLSync, g.isEnabled(g.BLEND), \
+             g.getShaderPrecisionFormat(g.VERTEX_SHADER, g.HIGH_FLOAT), g.canvas.getContext('webgl2') === g, \
+             (g.canvas.width = 8, g.isContextLost()), drawn(g)].map(String).join(' '))(all[0])"
+        ),
+        "37442 0 true true null null null null 36061 undefined false 0 true false null true true 0,0,0,0"
+    );
+    let warnings = f.host.borrow().console();
+    let warnings = warnings
+        .iter()
+        .filter(|(_, t)| t.contains("Too many active WebGL contexts"));
+    assert_eq!(warnings.count(), 2);
+}
+
+/// The contexts of a tab share one memory budget, and one the page can no
+/// longer reach returns its part and its place.
+#[test]
+fn contexts_share_the_memory_of_the_tab() {
+    let mut f = fixture();
+    f.run(
+        "globalThis.make = () => document.createElement('canvas').getContext('webgl'); \
+         globalThis.fill = (g, size) => { g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, size, g.STATIC_DRAW); return g.getError(); }; \
+         globalThis.a = make(); globalThis.b = make(); globalThis.all = Array.from({ length: 14 }, make);",
+    );
+    assert_eq!(
+        f.eval("[fill(a, 6e8), fill(b, 6e8), fill(b, 4e8), fill(all[0], 1e8)]"),
+        "0,1285,0,1285"
+    );
+    f.run("a = null;");
+    f.ctx.collect_garbage();
+    f.ctx.run_pending(std::time::Instant::now());
+    assert_eq!(f.eval("fill(b, 6e8)"), "0");
+    f.run("a = make();");
+    assert_eq!(
+        f.eval("[b, ...all].filter(g => g.isContextLost()).length"),
+        "0"
+    );
+}

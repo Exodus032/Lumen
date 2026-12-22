@@ -3,7 +3,10 @@
 //! elements and checks each `relayout_subtrees` patch against a fresh full
 //! layout.
 //!
-//! `cargo run --release -p lumen-shell --example layout_bench -- page.html [n] [edits]`
+//! `cargo run --release -p lumen-shell --example layout_bench -- page.html [n] [edits] [images]`
+//!
+//! With `images`, every edit is the arrival of an `<img>`'s picture (of a
+//! random size) instead.
 #![allow(clippy::all)]
 
 use std::sync::Arc;
@@ -12,6 +15,7 @@ use std::time::{Duration, Instant};
 use lumen_common::Url;
 use lumen_common::dom::{Document, HtmlParser, NodeId};
 use lumen_common::geom::Size;
+use lumen_common::image::DecodedImage;
 use lumen_common::layout::{ImageMap, LayoutEngine, LayoutInput, LayoutTree};
 use lumen_common::style::{
     ColorScheme, MediaContext, PseudoElement, StyleEngine, StyleInput, StyleMap, Stylesheet,
@@ -77,7 +81,8 @@ fn main() {
         .filter(|&n| doc.element(n).is_some_and(|e| e.is("style")))
         .map(|n| engine.parse_stylesheet(&doc.text_content(n), &url, &[]))
         .collect();
-    let images = ImageMap::new();
+    let only_images = args.get(4).is_some_and(|s| s == "images");
+    let mut images = ImageMap::new();
     let layout = TaffyLayout::new();
     let mut st = styles(&engine, &doc, &sheets, &text);
     let mut tree = layout.layout(&input(&doc, &st, &text, &images));
@@ -96,7 +101,9 @@ fn main() {
         tree.fragments.iter().filter_map(|f| f.node).collect();
     let targets: Vec<NodeId> = doc
         .ids()
-        .filter(|&id| doc.element(id).is_some() && laid.contains(&id))
+        .filter(|&id| {
+            doc.element(id).is_some_and(|e| !only_images || e.is("img")) && laid.contains(&id)
+        })
         .collect();
     let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
     let mut rand = move |n: usize| {
@@ -106,7 +113,7 @@ fn main() {
         (seed % n as u64) as usize
     };
     let (mut patched, mut refused, mut wrong) = (0, 0, 0);
-    let (mut t_patch, mut t_full) = (Duration::ZERO, Duration::ZERO);
+    let (mut t_patch, mut t_full, mut t_refused) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     for k in 0..edits {
         let el = targets[rand(targets.len())];
         if !doc.is_connected(el) {
@@ -121,6 +128,14 @@ fn main() {
         // Text into the element (root: it), or a change of the element
         // itself (root: its parent element).
         let root = match k % 5 {
+            _ if only_images => {
+                let (w, h) = (1 + rand(1200) as u32, 1 + rand(900) as u32);
+                images.insert(
+                    el,
+                    Arc::new(DecodedImage::raster(w, h, vec![0; (w * h * 4) as usize])),
+                );
+                doc.node(el).parent().unwrap_or(el)
+            }
             0 | 1 => {
                 doc.append_text(el, words[k % words.len()]);
                 el
@@ -278,14 +293,16 @@ fn main() {
             }
         } else {
             refused += 1;
+            t_refused += dt;
             assert!(tree == before, "refusal changed the tree");
             tree = full;
         }
     }
     if edits > 0 {
         println!(
-            "edits {edits}: patched {patched} (avg {:.3} ms), refused {refused}, wrong {wrong}; full avg {:.2} ms",
+            "edits {edits}: patched {patched} (avg {:.3} ms), refused {refused} (avg {:.3} ms), wrong {wrong}; full avg {:.2} ms",
             t_patch.as_secs_f64() * 1e3 / patched.max(1) as f64,
+            t_refused.as_secs_f64() * 1e3 / refused.max(1) as f64,
             t_full.as_secs_f64() * 1e3 / edits as f64
         );
     }

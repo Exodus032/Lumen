@@ -5,7 +5,7 @@
 //! fixed parameters, a string table, and path bytes shared by `fill`,
 //! `stroke` and `clip`.
 
-use lumen_common::canvas::{CanvasService, HitTest};
+use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
 use lumen_common::fakes::FixedWidthText;
 use lumen_common::style::Direction;
 use lumen_common::text::{
@@ -147,12 +147,30 @@ impl PathData {
     }
 }
 
+/// Sources of a realm that may name every surface but `foreign`; its only
+/// element (node 7) is an unclean 4×4 image.
+#[derive(Default)]
+struct Sources {
+    foreign: Option<u32>,
+}
+
+impl CanvasSources for Sources {
+    fn element(&mut self, node: u32) -> Option<CanvasImage> {
+        (node == 7).then(|| CanvasImage {
+            width: 4,
+            height: 4,
+            pixels: [9, 8, 7, 255].repeat(16),
+            origin_clean: false,
+        })
+    }
+
+    fn surface(&mut self, handle: u32) -> bool {
+        self.foreign != Some(handle)
+    }
+}
+
 fn run(canvas: &PaintCanvas, handle: u32, ops: Ops) {
-    let mut image = |_id: u32| None;
-    assert!(
-        canvas.dispatch(handle, &ops.data, &ops.strings, &FixedWidthText, &mut image),
-        "dispatch failed"
-    );
+    run_with(canvas, handle, ops, &FixedWidthText);
 }
 
 fn pixel(canvas: &PaintCanvas, handle: u32, x: u32, y: u32) -> [u8; 4] {
@@ -540,8 +558,11 @@ impl TextSystem for OutlineText {
 }
 
 fn run_with(canvas: &PaintCanvas, handle: u32, ops: Ops, text: &dyn TextSystem) {
-    let mut image = |_id: u32| None;
-    assert!(canvas.dispatch(handle, &ops.data, &ops.strings, text, &mut image));
+    let mut sources = Sources::default();
+    assert!(
+        canvas.dispatch(handle, &ops.data, &ops.strings, text, &mut sources),
+        "dispatch failed"
+    );
 }
 
 #[test]
@@ -610,6 +631,92 @@ fn text_max_width_condenses_horizontally() {
     let full = draw(1.0);
     let condensed = draw(0.5);
     assert!(condensed < full * 3 / 4, "full {full}, condensed {condensed}");
+}
+
+/// `drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh)`.
+fn draw_image(kind: u8, id: u32, rect: [f32; 8]) -> Ops {
+    let mut ops = Ops::default();
+    ops.u8(9);
+    ops.transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    ops.u8(kind);
+    ops.u32(id);
+    for v in rect {
+        ops.f32(v);
+    }
+    ops.u8(0);
+    ops.shadow(None);
+    ops.f32(1.0);
+    ops.u8(0);
+    ops
+}
+
+const WHOLE: [f32; 8] = [0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0];
+
+/// Cross-origin pixels mark every surface they reach, through images,
+/// patterns, other surfaces and copies; only new dimensions clear the mark.
+#[test]
+fn unclean_pixels_taint_the_surfaces_they_reach() {
+    let canvas = PaintCanvas::new();
+    let new = || canvas.create(4, 4, true).unwrap();
+    let after = |ops: Ops| {
+        let h = new();
+        run(&canvas, h, ops);
+        canvas.origin_clean(h)
+    };
+    let tainted = new();
+    run(&canvas, tainted, draw_image(0, 7, WHOLE));
+    assert_eq!(pixel(&canvas, tainted, 1, 1), [9, 8, 7, 255]);
+    assert!(!canvas.origin_clean(tainted));
+    assert!(!canvas.snapshot(tainted).unwrap().origin_clean);
+
+    let clean = canvas
+        .bitmap_from_pixels(4, 4, vec![255; 64], true)
+        .unwrap();
+    assert!(after(draw_image(1, clean, WHOLE)), "clean surface");
+    assert!(!after(draw_image(1, tainted, WHOLE)), "tainted surface");
+    let far = [0.0, 0.0, 4.0, 4.0, 90.0, 90.0, 4.0, 4.0];
+    assert!(!after(draw_image(0, 7, far)), "drawn outside the canvas");
+    let beside = [4.0, 0.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0];
+    assert!(after(draw_image(0, 7, beside)), "source beside the image");
+    let mut pattern = Ops::default();
+    pattern.u8(6);
+    pattern.transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    pattern.data.extend_from_slice(&[4, 0]);
+    pattern.u32(7);
+    pattern.data.extend_from_slice(&[0, 0]);
+    pattern.shadow(None);
+    pattern.f32(1.0);
+    pattern.u8(0);
+    for v in [0.0, 0.0, 2.0, 2.0] {
+        pattern.f32(v);
+    }
+    assert!(!after(pattern), "pattern");
+
+    assert!(!canvas.origin_clean(canvas.copy(tainted).unwrap()));
+    assert!(canvas.origin_clean(canvas.copy(clean).unwrap()));
+    let mut reset = Ops::default();
+    reset.u8(13);
+    run(&canvas, tainted, reset);
+    assert!(!canvas.origin_clean(tainted), "ctx.reset() keeps it");
+    canvas.reset(tainted, 4, 4, true);
+    assert!(canvas.origin_clean(tainted), "new bitmap");
+}
+
+/// A surface the drawing realm may not name (another document's) is not a
+/// source, whatever the command stream says.
+#[test]
+fn foreign_surfaces_are_not_drawn() {
+    let canvas = PaintCanvas::new();
+    let other = canvas
+        .bitmap_from_pixels(4, 4, vec![255; 64], true)
+        .unwrap();
+    let h = canvas.create(4, 4, true).unwrap();
+    let ops = draw_image(1, other, WHOLE);
+    let mut sources = Sources {
+        foreign: Some(other),
+    };
+    assert!(canvas.dispatch(h, &ops.data, &ops.strings, &FixedWidthText, &mut sources));
+    assert_eq!(pixel(&canvas, h, 1, 1), [0; 4]);
 }
 
 #[test]

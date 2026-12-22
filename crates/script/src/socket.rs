@@ -1,17 +1,19 @@
 //! WebSocket/EventSource natives, built when the `ws` chunk first loads
 //! (`N.ws()`): open a connection through the shared fetcher, queue frames
 //! into its thread, drop it — and nothing else. Events travel the other way
-//! through [`Shared::sockets`](crate::shared::Shared), delivered to the page
-//! by the event loop (`context.rs`).
+//! through the realm's [`SocketState`], delivered by its event loop
+//! ([`next_call`]).
 
 use std::rc::Rc;
 
 use lumen_common::Url;
-use lumen_common::net::{EventSourceRequest, WebSocketCommand, WebSocketRequest};
-use rquickjs::{Ctx, Exception, Function, Object, Result, Value};
+use lumen_common::net::{
+    EventSourceEvent, EventSourceRequest, WebSocketCommand, WebSocketEvent, WebSocketRequest,
+};
+use rquickjs::{ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, Value};
 
 use crate::natives::js_bytes;
-use crate::shared::{EsConn, Shared, WsConn};
+use crate::shared::{EsConn, NetRealm, SocketState, WsConn};
 
 fn syntax(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     Exception::throw_dom(ctx, "SyntaxError", message)
@@ -21,42 +23,90 @@ fn network(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     Exception::throw_dom(ctx, "NetworkError", message)
 }
 
-pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let n = Object::new(ctx.clone())?;
+/// The next event of any socket as a call of the `ws` chunk's hooks: name and
+/// arguments. A closed socket leaves the table first.
+pub(crate) fn next_call<'js>(
+    ctx: &Ctx<'js>,
+    sockets: &mut SocketState,
+) -> Option<(&'static str, Result<Vec<Value<'js>>>)> {
+    macro_rules! call {
+        ($name:literal $(, $arg:expr)*) => {
+            Some(($name, (|| Ok(vec![$($arg.into_js(ctx)?),*]))()))
+        };
+    }
+    let ws = sockets
+        .ws
+        .iter()
+        .find_map(|(&id, c)| Some((id, c.events.try_recv().ok()?)));
+    if let Some((id, event)) = ws {
+        return match event {
+            WebSocketEvent::Open {
+                protocol,
+                extensions,
+            } => call!("wsOpen", id, protocol, extensions),
+            WebSocketEvent::Text(text) => call!("wsText", id, text),
+            WebSocketEvent::Binary(bytes) => {
+                call!("wsBinary", id, ArrayBuffer::new(ctx.clone(), bytes)?)
+            }
+            WebSocketEvent::Error(message) => call!("wsError", id, message),
+            WebSocketEvent::Close {
+                code,
+                reason,
+                was_clean,
+            } => {
+                sockets.ws.remove(&id);
+                call!("wsClose", id, code, reason, was_clean)
+            }
+        };
+    }
+    let (id, event) = sockets
+        .sources
+        .iter()
+        .find_map(|(&id, c)| Some((id, c.events.try_recv().ok()?)))?;
+    match event {
+        EventSourceEvent::Open => call!("esOpen", id),
+        EventSourceEvent::Message {
+            event,
+            data,
+            last_event_id,
+        } => call!("esMessage", id, event, data, last_event_id),
+        EventSourceEvent::Error(message) => call!("esError", id, message),
+        EventSourceEvent::Fatal(message) => {
+            sockets.sources.remove(&id);
+            call!("esFatal", id, message)
+        }
+    }
+}
 
-    // `open(url, "p1,p2", origin, documentURL)` → connection id.
+pub(crate) fn install<'js, R: NetRealm>(ctx: &Ctx<'js>, s: &Rc<R>) -> Result<Object<'js>> {
+    let n = crate::natives::private_object(ctx)?;
+
+    // `open(url, "p1,p2")` → connection id.
     {
         let sh = s.clone();
         n.set(
             "open",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      url: String,
-                      protocols: String,
-                      origin: String,
-                      top_level: Option<String>|
-                      -> Result<u32> {
+                move |ctx: Ctx<'js>, url: String, protocols: String| -> Result<u32> {
                     let url = Url::parse(&url).map_err(|e| syntax(&ctx, &e.to_string()))?;
                     let protocols = if protocols.is_empty() {
                         Vec::new()
                     } else {
                         protocols.split(',').map(str::to_owned).collect()
                     };
-                    let top_level = top_level.and_then(|u| Url::parse(&u).ok());
                     let request = WebSocketRequest {
                         url,
                         protocols,
-                        origin,
-                        top_level,
-                        waker: sh.waker.borrow().clone(),
+                        client: sh.client(),
+                        waker: sh.waker(),
                     };
                     let conn = sh
-                        .services
+                        .services()
                         .fetcher
                         .websocket(request)
                         .map_err(|e| network(&ctx, &e.to_string()))?;
-                    let mut sockets = sh.sockets.borrow_mut();
+                    let mut sockets = sh.sockets().borrow_mut();
                     let id = sockets.next_id();
                     sockets.ws.insert(
                         id,
@@ -77,7 +127,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         n.set(
             "sendText",
             Function::new(ctx.clone(), move |id: u32, text: String| -> bool {
-                sh.sockets
+                sh.sockets()
                     .borrow()
                     .ws
                     .get(&id)
@@ -93,7 +143,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 let Some(bytes) = js_bytes(data) else {
                     return false;
                 };
-                sh.sockets
+                sh.sockets()
                     .borrow()
                     .ws
                     .get(&id)
@@ -106,7 +156,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         n.set(
             "close",
             Function::new(ctx.clone(), move |id: u32, code: u16, reason: String| {
-                if let Some(conn) = sh.sockets.borrow().ws.get(&id) {
+                if let Some(conn) = sh.sockets().borrow().ws.get(&id) {
                     let _ = conn.command.send(WebSocketCommand::Close { code, reason });
                 }
             })?,
@@ -117,35 +167,31 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         n.set(
             "forget",
             Function::new(ctx.clone(), move |id: u32| {
-                sh.sockets.borrow_mut().ws.remove(&id);
+                sh.sockets().borrow_mut().ws.remove(&id);
             })?,
         )?;
     }
 
-    // `sourceOpen(url, withCredentials, documentURL)` → connection id.
+    // `sourceOpen(url, withCredentials)` → connection id.
     {
         let sh = s.clone();
         n.set(
             "sourceOpen",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>,
-                      url: String,
-                      with_credentials: bool,
-                      document: Option<String>|
-                      -> Result<u32> {
+                move |ctx: Ctx<'js>, url: String, with_credentials: bool| -> Result<u32> {
                     let url = Url::parse(&url).map_err(|e| syntax(&ctx, &e.to_string()))?;
                     let request = EventSourceRequest {
                         url,
                         with_credentials,
-                        document: document.and_then(|u| Url::parse(&u).ok()),
-                        waker: sh.waker.borrow().clone(),
+                        client: sh.client(),
+                        waker: sh.waker(),
                     };
-                    let fetcher = sh.services.fetcher.clone();
+                    let fetcher = sh.services().fetcher.clone();
                     let conn = fetcher
                         .event_source(request)
                         .map_err(|e| network(&ctx, &e.to_string()))?;
-                    let mut sockets = sh.sockets.borrow_mut();
+                    let mut sockets = sh.sockets().borrow_mut();
                     let id = sockets.next_id();
                     sockets.sources.insert(
                         id,
@@ -164,7 +210,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         n.set(
             "sourceClose",
             Function::new(ctx.clone(), move |id: u32| {
-                if let Some(conn) = sh.sockets.borrow_mut().sources.remove(&id) {
+                if let Some(conn) = sh.sockets().borrow_mut().sources.remove(&id) {
                     let _ = conn.command.send(());
                 }
             })?,

@@ -31,7 +31,7 @@ pub(crate) struct FindState {
 
 /// Lowercase and collapse white space runs to one space (`None`: the
 /// query is blank).
-fn normalize_query(q: &str) -> Option<String> {
+pub(crate) fn normalize_query(q: &str) -> Option<String> {
     let mut out = String::new();
     let mut space = false;
     for c in q.trim().chars() {
@@ -131,15 +131,17 @@ impl DocState {
 impl Engine {
     /// `EngineCommand::Find`.
     pub(crate) fn find(&mut self, query: String, forward: bool, next: bool) {
-        // The PDF viewer has no text layer (Windows.Data.Pdf renders pages
-        // as images): nothing to find.
-        let Some(state) = self.state().filter(|s| s.borrow().pdf.is_none()) else {
+        let Some(state) = self.state() else {
             self.emit(EngineEvent::FindReply {
                 matches: 0,
                 active: 0,
             });
             return;
         };
+        if state.borrow().pdf.is_some() {
+            self.pdf_find(query, forward, next);
+            return;
+        }
         let scroll_y = self.scroll.y;
         let target = {
             let mut st = state.borrow_mut();
@@ -201,6 +203,10 @@ impl Engine {
     /// becomes the selection.
     pub(crate) fn stop_find(&mut self) {
         let Some(state) = self.state() else { return };
+        if state.borrow().pdf.is_some() {
+            self.pdf_stop_find();
+            return;
+        }
         let selected = {
             let mut st = state.borrow_mut();
             let Some(f) = st.find.take() else { return };

@@ -9,17 +9,17 @@
 
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lumen_common::Url;
 use lumen_common::net::{
     CacheMode, Credentials, Destination, EventSourceConn, EventSourceEvent, EventSourceRequest,
-    FetchStream, Fetcher, Request, ResponseHead, WebSocketCommand, WebSocketConn, WebSocketEvent,
-    WebSocketRequest, user_agent_for,
+    FetchStream, Fetcher, Mode, Request, ResponseHead, WebSocketCommand, WebSocketConn,
+    WebSocketEvent, WebSocketRequest, user_agent_for,
 };
 use lumen_common::prefs::EnginePrefs;
+use lumen_common::{Error, Url};
 use tungstenite::client::{ClientRequestBuilder, IntoClientRequest, client_with_config};
 use tungstenite::client_tls_with_config;
 use tungstenite::protocol::frame::CloseFrame;
@@ -28,7 +28,8 @@ use tungstenite::protocol::{Message, WebSocketConfig};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Error as WsError, HandshakeError};
 
-use crate::{TIMEOUT, cookie, site};
+use crate::cookie::Jar;
+use crate::{TIMEOUT, blocks_cookies};
 
 /// How long a blocking WebSocket read waits before commands are checked.
 const WS_POLL: Duration = Duration::from_millis(250);
@@ -73,7 +74,7 @@ fn ws_config() -> WebSocketConfig {
 /// socket thread. Failures arrive as `Error` + `Close` events.
 pub(crate) fn websocket(
     request: WebSocketRequest,
-    agent: ureq::Agent,
+    jar: Arc<Mutex<Jar>>,
     prefs: Arc<EnginePrefs>,
 ) -> WebSocketConn {
     let (command, commands) = mpsc::channel();
@@ -84,7 +85,7 @@ pub(crate) fn websocket(
     };
     let spawned = std::thread::Builder::new()
         .name("lumen-websocket".into())
-        .spawn(move || ws_thread(&request, &agent, &prefs, &commands, &sender));
+        .spawn(move || ws_thread(&request, &jar, &prefs, &commands, &sender));
     if let Err(e) = spawned {
         let _ = events.send(WebSocketEvent::Error(format!(
             "cannot start WebSocket thread: {e}"
@@ -101,26 +102,14 @@ pub(crate) fn websocket(
     }
 }
 
-/// `http`/`https` form of a `ws`/`wss` URL (cookie jar lookups).
-fn http_equivalent(url: &Url) -> Url {
-    let mut http = url.clone();
-    let scheme = if url.scheme() == "wss" {
-        "https"
-    } else {
-        "http"
-    };
-    let _ = http.set_scheme(scheme);
-    http
-}
-
 fn ws_thread(
     request: &WebSocketRequest,
-    agent: &ureq::Agent,
+    jar: &Mutex<Jar>,
     prefs: &EnginePrefs,
     commands: &Receiver<WebSocketCommand>,
     events: &Events<WebSocketEvent>,
 ) {
-    if let Err(message) = ws_session(request, agent, prefs, commands, events) {
+    if let Err(message) = ws_session(request, jar, prefs, commands, events) {
         let _ = events.send(WebSocketEvent::Error(message));
         let _ = events.send(WebSocketEvent::Close {
             code: 1006,
@@ -132,7 +121,7 @@ fn ws_thread(
 
 fn ws_session(
     request: &WebSocketRequest,
-    agent: &ureq::Agent,
+    jar: &Mutex<Jar>,
     prefs: &EnginePrefs,
     commands: &Receiver<WebSocketCommand>,
     events: &Events<WebSocketEvent>,
@@ -143,12 +132,8 @@ fn ws_session(
         "wss" => true,
         other => return Err(format!("unsupported WebSocket scheme {other}")),
     };
-    if !tls
-        && request
-            .top_level
-            .as_ref()
-            .is_some_and(|top| top.scheme() == "https")
-    {
+    let client = &request.client;
+    if !tls && (client.url.scheme() == "https" || client.top_level.scheme() == "https") {
         return Err("mixed content: ws: from an HTTPS document is blocked".to_owned());
     }
     let host = url
@@ -161,16 +146,13 @@ fn ws_session(
         .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
     let _ = stream.set_nodelay(true);
 
-    let prefs = prefs.get();
-    let third_party = prefs.block_third_party_cookies
-        && request
-            .top_level
-            .as_ref()
-            .is_some_and(|top| site::is_third_party(url, top));
-    let cookies = if third_party {
+    let blocked = blocks_cookies(prefs.get(), client, url);
+    let context = client.site_context(url);
+    let lock = || jar.lock().unwrap_or_else(PoisonError::into_inner);
+    let cookies = if blocked {
         String::new()
     } else {
-        cookie::jar_cookies(agent, &http_equivalent(url), true)
+        lock().header(url, context, true)
     };
 
     let uri: tungstenite::http::Uri = url
@@ -178,9 +160,7 @@ fn ws_session(
         .parse()
         .map_err(|e| format!("invalid WebSocket URI: {e}"))?;
     let mut builder = ClientRequestBuilder::new(uri);
-    if !request.origin.is_empty() {
-        builder = builder.with_header("Origin", request.origin.clone());
-    }
+    builder = builder.with_header("Origin", client.initiator.serialized());
     if !cookies.is_empty() {
         builder = builder.with_header("Cookie", cookies);
     }
@@ -221,16 +201,12 @@ fn ws_session(
             return Err("WebSocket handshake interrupted".to_owned());
         }
     };
-    if !third_party {
-        cookie::store_set_cookies(
-            agent,
-            &http_equivalent(url),
-            response
-                .headers()
-                .get_all("set-cookie")
-                .into_iter()
-                .filter_map(|v| v.to_str().ok()),
-        );
+    if !blocked {
+        for value in response.headers().get_all("set-cookie") {
+            if let Ok(value) = value.to_str() {
+                lock().set(value, url, context);
+            }
+        }
     }
     let header = |name: &str| {
         response
@@ -522,54 +498,34 @@ fn sse_connection(
     if !matches!(url.scheme(), "http" | "https") {
         return SseOutcome::Fatal(format!("unsupported EventSource scheme {url:?}"));
     }
-    if url.scheme() == "http"
-        && request
-            .document
-            .as_ref()
-            .is_some_and(|doc| doc.scheme() == "https")
-    {
+    if url.scheme() == "http" && request.client.url.scheme() == "https" {
         return SseOutcome::Fatal(
             "mixed content: http: EventSource from an HTTPS document is blocked".to_owned(),
         );
     }
-    let document = request.document.as_ref();
-    let same_origin = document.is_some_and(|doc| doc.origin() == url.origin());
-    let mut header_map: Vec<(&str, String)> = vec![
-        ("Accept", "text/event-stream".to_owned()),
-        ("Cache-Control", "no-cache".to_owned()),
+    let mut headers = vec![
+        ("Accept".to_owned(), "text/event-stream".to_owned()),
+        ("Cache-Control".to_owned(), "no-cache".to_owned()),
     ];
-    if !same_origin && let Some(doc) = document {
-        header_map.push(("Origin", doc.origin().ascii_serialization()));
-    }
     if !state.last_event_id.is_empty() {
-        header_map.push(("Last-Event-ID", state.last_event_id.clone()));
+        headers.push(("Last-Event-ID".to_owned(), state.last_event_id.clone()));
     }
     let req = Request {
-        url: url.clone(),
-        method: lumen_common::net::Method::Get,
-        headers: header_map
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect(),
-        body: None,
-        destination: Destination::Other,
-        referrer: None,
+        headers,
         cache: CacheMode::NoStore,
-        credentials: if request.with_credentials || same_origin {
+        mode: Mode::Cors,
+        credentials: if request.with_credentials {
             Credentials::Include
         } else {
-            Credentials::Omit
+            Credentials::SameOrigin
         },
-        top_level: document.cloned(),
+        ..Request::from_client(url.clone(), Destination::Other, &request.client)
     };
     let mut sink = SseSink {
         events,
         commands,
         parser: SseParser::default(),
         last_event_id: state.last_event_id.clone(),
-        allow_cors: document
-            .and_then(|doc| (!same_origin).then(|| doc.origin().ascii_serialization())),
-        with_credentials: request.with_credentials,
         retry: state.retry,
         failure: None,
         fatal: None,
@@ -589,6 +545,8 @@ fn sse_connection(
     }
     match result {
         Ok(()) => SseOutcome::Retry("EventSource connection was closed".to_owned()),
+        // CORS and the like: asking again gives the same answer.
+        Err(Error::Blocked(why)) => SseOutcome::Fatal(why),
         Err(e) => SseOutcome::Retry(e.to_string()),
     }
 }
@@ -599,8 +557,6 @@ struct SseSink<'a> {
     commands: &'a Receiver<()>,
     parser: SseParser,
     last_event_id: String,
-    allow_cors: Option<String>,
-    with_credentials: bool,
     retry: Duration,
     failure: Option<String>,
     fatal: Option<String>,
@@ -622,33 +578,12 @@ impl SseSink<'_> {
         self.fatal = Some(message);
         false
     }
-
-    fn header<'h>(head: &'h ResponseHead, name: &str) -> Option<&'h str> {
-        head.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    }
 }
 
 impl FetchStream for SseSink<'_> {
     fn head(&mut self, head: ResponseHead) -> bool {
         if self.is_closed() {
             return false;
-        }
-        let Some(origin) = self.allow_cors.as_deref() else {
-            return self.check_head(&head);
-        };
-        let allowed = match Self::header(&head, "access-control-allow-origin") {
-            Some("*") => !self.with_credentials,
-            Some(value) => value == origin,
-            None => false,
-        };
-        if !allowed {
-            return self.fatal(format!(
-                "EventSource CORS check failed for {}",
-                head.url.as_str()
-            ));
         }
         self.check_head(&head)
     }

@@ -138,7 +138,7 @@ impl Generated {
     pub fn enter(&mut self, e: &ElementData, style: &ComputedStyle, parent: DomId) {
         let name = html_name(e);
         let is_list = matches!(name, Some("ol" | "ul" | "menu"));
-        let list_item = style.display == Display::ListItem;
+        let list_item = style.display == Display::ListItem || style.inline_list_item;
         if style.counter_reset.is_none()
             && style.counter_increment.is_none()
             && style.counter_set.is_none()

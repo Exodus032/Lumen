@@ -36,7 +36,9 @@ fn download_wasi_sdk() -> PathBuf {
             other => panic!("Unsupported platform tuple {:?}", other),
         };
 
-        let uri = format!("https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-{major_version}/wasi-sdk-{major_version}.{minor_version}-{file_suffix}.tar.gz");
+        let uri = format!(
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-{major_version}/wasi-sdk-{major_version}.{minor_version}-{file_suffix}.tar.gz"
+        );
 
         println!("Downloading WASI SDK archive from {uri} to {archive_path:?}");
 
@@ -192,6 +194,11 @@ fn main() {
             builder.flag("/std:c11").flag("/experimental:c11atomics");
         } else {
             builder.flag("-std=c11");
+            // Windows has no red zone; GCC still uses one in `sysv_abi`
+            // functions (`JS_CALL_ABI` in quickjs.c).
+            if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+                builder.flag("-mno-red-zone");
+            }
         }
     }
 

@@ -105,7 +105,7 @@ fn template_context() {
     let (html, nodes, doc) = inner("template", "<td>cell</td>");
     assert_eq!(names(&doc, &nodes), ["td"]);
     assert_eq!(html, "<td>cell</td>");
-    // A template inside the fragment keeps its contents as children.
+    // A template inside the fragment serializes its contents.
     let (html, _, _) = inner("div", "<template><tr><td>1</td></tr></template>");
     assert_eq!(html, "<template><tr><td>1</td></tr></template>");
 }

@@ -149,13 +149,13 @@ fn vp8_vorbis_header_recognises_both_tracks() {
         .find(|track| track.codec_id == "V_VP8")
         .expect("VP8 track");
     let codec = vp8.codec().expect("VP8 codec");
-    assert!(codec.decodable());
+    assert!(matches!(codec, lumen_media::mp4::Codec::Vp8 { .. }));
     let vorbis = tracks
         .iter()
         .find(|track| track.codec_id == "A_VORBIS")
         .expect("Vorbis track");
     let codec = vorbis.codec().expect("Vorbis recognised");
-    assert!(!codec.decodable(), "no Vorbis decoder on this platform");
+    assert!(matches!(codec, lumen_media::mp4::Codec::Vorbis { .. }));
 }
 
 #[test]

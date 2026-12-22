@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use lumen_common::Url;
 use lumen_common::net::{
-    EventSourceEvent, EventSourceRequest, Fetcher, WebSocketCommand, WebSocketConn, WebSocketEvent,
-    WebSocketRequest,
+    Client, EventSourceEvent, EventSourceRequest, Fetcher, WebSocketCommand, WebSocketConn,
+    WebSocketEvent, WebSocketRequest,
 };
 use lumen_net::NetFetcher;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -110,19 +110,21 @@ fn websocket_roundtrip_protocols_and_headers() {
     let (port, seen) = echo_server();
     let fetcher = NetFetcher::new();
     let http = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-    fetcher.set_document_cookie(&http, "sid=42; Path=/");
+    fetcher.set_document_cookie(&Client::top(http.clone()), "sid=42; Path=/");
     let conn = fetcher
         .websocket(WebSocketRequest {
             url: Url::parse(&format!("ws://127.0.0.1:{port}/echo?x=1")).unwrap(),
             protocols: vec!["chat".to_owned(), "superchat".to_owned()],
-            origin: "https://example.com".to_owned(),
-            top_level: None,
+            client: Client::top(http.clone()),
             waker: None,
         })
         .unwrap();
 
     let headers = seen.recv_timeout(TIMEOUT).expect("server saw no handshake");
-    assert_eq!(header(&headers, "origin"), Some("https://example.com"));
+    assert_eq!(
+        header(&headers, "origin"),
+        Some(http.origin().ascii_serialization().as_str())
+    );
     assert_eq!(
         header(&headers, "sec-websocket-protocol"),
         Some("chat, superchat")
@@ -180,8 +182,7 @@ fn websocket_reports_server_close() {
         .websocket(WebSocketRequest {
             url: Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap(),
             protocols: Vec::new(),
-            origin: "https://example.com".to_owned(),
-            top_level: None,
+            client: Client::top(Url::parse("http://example.com/").unwrap()),
             waker: None,
         })
         .unwrap();
@@ -207,8 +208,7 @@ fn websocket_mixed_content_is_refused() {
         .websocket(WebSocketRequest {
             url: Url::parse("ws://example.test/socket").unwrap(),
             protocols: Vec::new(),
-            origin: "https://example.test".to_owned(),
-            top_level: Some(Url::parse("https://example.test/").unwrap()),
+            client: Client::top(Url::parse("https://example.test/").unwrap()),
             waker: None,
         })
         .unwrap();
@@ -284,7 +284,7 @@ fn event_source_streams_and_reconnects() {
         .event_source(EventSourceRequest {
             url: Url::parse(&format!("http://127.0.0.1:{port}/events")).unwrap(),
             with_credentials: false,
-            document: None,
+            client: Client::top(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap()),
             waker: None,
         })
         .unwrap();
@@ -363,7 +363,7 @@ fn event_source_fails_on_non_event_stream() {
         .event_source(EventSourceRequest {
             url: Url::parse(&format!("http://127.0.0.1:{port}/events")).unwrap(),
             with_credentials: false,
-            document: None,
+            client: Client::top(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap()),
             waker: None,
         })
         .unwrap();
@@ -416,7 +416,7 @@ fn event_source_reads_from_a_raw_socket() {
         .event_source(EventSourceRequest {
             url: Url::parse(&format!("http://127.0.0.1:{port}/events")).unwrap(),
             with_credentials: false,
-            document: None,
+            client: Client::top(Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap()),
             waker: None,
         })
         .unwrap();
@@ -430,4 +430,3 @@ fn event_source_reads_from_a_raw_socket() {
         other => panic!("expected second chunk, got {other:?}"),
     }
 }
-

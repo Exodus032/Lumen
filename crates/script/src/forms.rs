@@ -14,6 +14,7 @@ use std::rc::Rc;
 use lumen_common::dom::{Document, ElementState, Namespace, NodeId};
 use lumen_common::forms::{EntryValue, InputType, SelectedFile, TextSelection};
 use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
+use lumen_common::security::Sandbox;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
 use crate::natives::{Nullable, ids, node, opt};
@@ -89,7 +90,7 @@ fn is_submit_button(d: &Document, id: NodeId) -> bool {
 
 /// Build `F`.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let f = Object::new(ctx.clone())?;
+    let f = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -395,7 +396,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     });
     // `showPicker()` on a date/time/color input (script checked the user
     // activation): the shell's picker opens.
-    def!("openPicker", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+    def!("openPicker", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32|
+     -> Result<bool> {
         let el = id(&ctx, &sh, raw)?;
         if !sh.user_activation.get() {
             return Ok(false);
@@ -443,6 +447,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("dragFiles", |sh| -> Result<Vec<u32>> {
         let files = sh.host.borrow().drag_files();
         Ok(files.into_iter().map(|f| file_handle(&sh, f)).collect())
+    });
+    // Whether `submit` does nothing but say so: no validation, no events.
+    def!("submitBlocked", |sh| -> Result<bool> {
+        Ok(sh.with_doc(|d| d.is_sandboxed(Sandbox::FORMS)))
     });
     def!("submit", |sh,
                     ctx: Ctx<'js>,

@@ -17,6 +17,7 @@ use lumen_common::prefs::EnginePrefs;
 
 use lumen_common::display::{DisplayItem, DisplayList, FrameBufferMut, RasterParams, Rasterizer};
 use lumen_common::msg::{self, EngineEvent, InputEvent, Modifiers, MouseButton, TabId};
+use lumen_common::net::Initiator;
 use lumen_common::style::{Color, ColorScheme, Cursor};
 use lumen_common::text::TextSystem;
 use lumen_common::{Error, Point, Rect, Size, Url};
@@ -84,6 +85,7 @@ fn cookies_in(cookies: &[lumen_import::Cookie]) -> Vec<lumen_net::CookieIn> {
             expires: c.expires,
             secure: c.secure,
             http_only: c.http_only,
+            same_site: c.same_site,
         })
         .collect()
 }
@@ -297,6 +299,8 @@ struct App {
     pointer_in_page: bool,
     omnibox_drag: bool,
     cursor_icon: CursorIcon,
+    /// The page hides the pointer (`cursor: none`).
+    cursor_hidden: bool,
     window_title: String,
     viewport_dirty: bool,
     blank: DisplayList,
@@ -505,6 +509,7 @@ impl App {
             pointer_in_page: false,
             omnibox_drag: false,
             cursor_icon: CursorIcon::Default,
+            cursor_hidden: false,
             window_title: String::new(),
             viewport_dirty: false,
             blank: DisplayList::new(Size::ZERO, Color::WHITE),
@@ -906,6 +911,7 @@ impl App {
                 url,
                 disposition: msg::Disposition::CurrentTabReplace,
                 post: None,
+                initiator: Initiator::Browser,
             };
             self.tabs.handle_event(tab, epoch, replace, Instant::now());
         }
@@ -1460,7 +1466,27 @@ impl App {
         self.request_redraw();
     }
 
+    fn hide_cursor(&mut self, hide: bool) {
+        if hide != self.cursor_hidden {
+            self.cursor_hidden = hide;
+            if let Some(g) = &self.gfx {
+                g.window.set_cursor_visible(!hide);
+            }
+        }
+    }
+
+    /// Show the cursor the page asks for.
+    fn apply_page_cursor(&mut self) {
+        self.set_cursor(self.page_cursor());
+        self.hide_cursor(
+            self.tabs
+                .active()
+                .is_some_and(|t| t.cursor() == Cursor::None),
+        );
+    }
+
     fn set_cursor(&mut self, icon: CursorIcon) {
+        self.hide_cursor(false);
         if icon != self.cursor_icon {
             self.cursor_icon = icon;
             if let Some(g) = &self.gfx {
@@ -1480,6 +1506,33 @@ impl App {
             Cursor::NotAllowed => CursorIcon::NotAllowed,
             Cursor::Crosshair => CursorIcon::Crosshair,
             Cursor::Help => CursorIcon::Help,
+            // Hidden by `apply_page_cursor`.
+            Cursor::None => CursorIcon::Default,
+            Cursor::ContextMenu => CursorIcon::ContextMenu,
+            Cursor::Alias => CursorIcon::Alias,
+            Cursor::Copy => CursorIcon::Copy,
+            Cursor::NoDrop => CursorIcon::NoDrop,
+            Cursor::Cell => CursorIcon::Cell,
+            Cursor::VerticalText => CursorIcon::VerticalText,
+            Cursor::AllScroll => CursorIcon::AllScroll,
+            Cursor::ZoomIn => CursorIcon::ZoomIn,
+            Cursor::ZoomOut => CursorIcon::ZoomOut,
+            Cursor::Grab => CursorIcon::Grab,
+            Cursor::Grabbing => CursorIcon::Grabbing,
+            Cursor::ColResize => CursorIcon::ColResize,
+            Cursor::RowResize => CursorIcon::RowResize,
+            Cursor::NResize => CursorIcon::NResize,
+            Cursor::EResize => CursorIcon::EResize,
+            Cursor::SResize => CursorIcon::SResize,
+            Cursor::WResize => CursorIcon::WResize,
+            Cursor::NeResize => CursorIcon::NeResize,
+            Cursor::NwResize => CursorIcon::NwResize,
+            Cursor::SeResize => CursorIcon::SeResize,
+            Cursor::SwResize => CursorIcon::SwResize,
+            Cursor::EwResize => CursorIcon::EwResize,
+            Cursor::NsResize => CursorIcon::NsResize,
+            Cursor::NeswResize => CursorIcon::NeswResize,
+            Cursor::NwseResize => CursorIcon::NwseResize,
         }
     }
 
@@ -1846,7 +1899,7 @@ impl App {
             self.pointer_in_page = true;
             let pos = self.to_document(p);
             self.tabs.send_input(InputEvent::MouseMove { pos });
-            self.set_cursor(self.page_cursor());
+            self.apply_page_cursor();
         }
     }
 
@@ -1866,6 +1919,7 @@ impl App {
             self.hover = Hit::None;
             self.request_redraw();
         }
+        self.hide_cursor(false);
     }
 
     /// The page area in window CSS px.
@@ -2021,7 +2075,13 @@ impl App {
                     self.find_insert(&text);
                     return;
                 }
+                if self.bubble_field_insert(&text) {
+                    return;
+                }
                 for c in text.chars().filter(|c| !c.is_control()) {
+                    if self.picker_key(&msg::Key::Character(c), Modifiers::default()) {
+                        continue;
+                    }
                     self.tabs.send_input(InputEvent::Text(c));
                 }
             }
@@ -2105,6 +2165,8 @@ impl App {
             Command::Suggest(pick) => self.automation_suggest(pick),
             Command::SuggestDelete(row) => self.automation_suggest_delete(row),
             Command::Password(answer) => self.automation_password(answer),
+            Command::PasswordUsername(text) => self.automation_password_username(&text),
+            Command::PasswordReveal => self.automation_password_reveal(),
             Command::Notification(click) => match crate::permissions::newest_notification() {
                 Some(id) => {
                     if let Ok(p) = self.proxy.lock() {
@@ -2675,9 +2737,11 @@ impl App {
             MenuAction::Copy => self.send_shortcut('c'),
             MenuAction::Paste => self.send_shortcut('v'),
             MenuAction::SelectAll => self.send_shortcut('a'),
-            MenuAction::OpenInNewTab(url) => {
-                self.tabs.open_tab(url, OpenMode::Background, None, now);
-            }
+            MenuAction::OpenInNewTab {
+                url,
+                initiator,
+                sandbox,
+            } => self.tabs.open_link(url, initiator, sandbox, now),
             MenuAction::CopyAddress(url) => self.tabs.copy_to_clipboard(url.as_str()),
             MenuAction::Search(query) => {
                 let url = omnibox::search_url(&query, self.settings.search_template());
@@ -3103,7 +3167,10 @@ impl App {
     /// Keep the engines' keyboard focus in sync: the page area has it while
     /// the window is focused and the omnibox is not.
     fn sync_focus(&mut self) {
-        let focused = self.window_focused && !self.omnibox.is_focused() && !self.find_focused();
+        let focused = self.window_focused
+            && !self.omnibox.is_focused()
+            && !self.find_focused()
+            && !self.bubble_field_focused();
         self.tabs.set_page_focus(focused);
     }
 
@@ -3498,7 +3565,10 @@ impl App {
                     self.request_redraw();
                 } else if self.find_focused() {
                     self.find_insert(&s);
-                } else if self.tabs.popup().is_none() && self.context_menu.is_none() {
+                } else if !self.bubble_field_insert(&s)
+                    && self.tabs.popup().is_none()
+                    && self.context_menu.is_none()
+                {
                     for c in s.chars().filter(|c| !c.is_control()) {
                         self.tabs.send_input(InputEvent::Text(c));
                     }
@@ -3524,6 +3594,7 @@ impl App {
             && !self.find_focused()
             && self.tabs.popup().is_none()
             && self.context_menu.is_none()
+            && !self.bubble_field_focused()
             && self.tabs.text_input().is_some()
     }
 
@@ -3546,6 +3617,7 @@ impl App {
             && self.tabs.popup().is_none()
             && self.context_menu.is_none()
             && !self.find_focused()
+            && !self.bubble_field_focused()
             && self.preedit.is_none()
     }
 
@@ -4194,6 +4266,7 @@ impl App {
             url,
             disposition,
             post: None,
+            ..
         } = &event
             && let Some(request) = ImportRequest::parse(url)
         {
@@ -4211,7 +4284,10 @@ impl App {
             }
         }
         if let EngineEvent::OpenUrl {
-            url, post: None, ..
+            url,
+            post: None,
+            initiator: Initiator::Browser,
+            ..
         } = &event
             && url.as_str() == SETTINGS_URL
         {
@@ -4229,7 +4305,14 @@ impl App {
         }
         if let EngineEvent::Download(req) = &event {
             // Saved here; the tab then drops the navigation it was.
-            self.start_download(req);
+            if self.tabs.may_download(tab, epoch, req.gesture) {
+                self.start_download(req);
+            } else {
+                eprintln!(
+                    "lumen: download: {}: the page already started one without the user",
+                    req.filename
+                );
+            }
         }
         if let EngineEvent::ContextMenu(req) = &event {
             self.open_context_menu(tab, req);
@@ -4294,7 +4377,7 @@ impl App {
             }
         }
         if cursor_event && self.pointer_in_page {
-            self.set_cursor(self.page_cursor());
+            self.apply_page_cursor();
         }
     }
 
@@ -4307,6 +4390,8 @@ impl App {
             field.insert(text, None);
         } else if self.find_focused() {
             self.find_insert(text);
+        } else {
+            self.bubble_field_insert(text);
         }
         self.request_redraw();
     }
@@ -4412,6 +4497,7 @@ impl App {
         self.expire_zoom_bubble(now);
         self.expire_downloads(now);
         self.sweep_prompts();
+        self.sweep_autofill();
         if self.printing.expire(now) {
             self.request_redraw();
         }
@@ -4575,8 +4661,10 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::Memory(_)
         | EngineEvent::PdfViewer
         | EngineEvent::Autofill(_)
+        | EngineEvent::ScrollRestoration(_)
         | EngineEvent::WindowMessage { .. }
         | EngineEvent::NavigatePopup { .. }
+        | EngineEvent::DocumentOrigin(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.
@@ -4587,6 +4675,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::LoadFinished
         | EngineEvent::LoadFailed { .. }
         | EngineEvent::OpenUrl { .. }
+        | EngineEvent::OpenSandboxed { .. }
         | EngineEvent::OpenPopup { .. }
         | EngineEvent::Download(_)
         | EngineEvent::CloseWindow(_)
@@ -5376,6 +5465,7 @@ fn item_bounds(item: &DisplayItem) -> Option<Rect> {
         | DisplayItem::Video { rect, .. }
         | DisplayItem::Frame { rect, .. }
         | DisplayItem::Icon { rect, .. } => Some(*rect),
+        DisplayItem::Decoration(run) => Some(run.bounds()),
         DisplayItem::TiledImage { tiling, .. } => Some(tiling.area),
         DisplayItem::Gradient { tiling, .. } => Some(tiling.area),
         DisplayItem::TextShadow {
@@ -5879,6 +5969,7 @@ mod tests {
             vector: None,
             natural_size: true,
             animation: Some(Arc::new(animation)),
+            origin_clean: true,
         })
     }
 

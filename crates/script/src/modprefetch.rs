@@ -15,9 +15,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use lumen_common::Url;
-use lumen_common::net::{CacheMode, Destination, Fetcher};
+use lumen_common::net::{CacheMode, Client, Credentials, Destination, Fetcher, Mode};
 
-use crate::net::{self, CredMode, Mode, ScriptRequest};
+use crate::net::{self, ScriptRequest};
 use crate::shared::MAX_PARALLEL_FETCHES;
 
 /// Prefetched modules per document at most (sources held until the loader
@@ -27,7 +27,7 @@ const MAX_ENTRIES: usize = 1024;
 /// What a module fetch needs off the realm's thread.
 #[derive(Clone)]
 pub(crate) struct FetchContext {
-    pub doc_url: Url,
+    pub client: Client,
     pub base: Url,
     pub fetcher: Arc<dyn Fetcher>,
 }
@@ -154,11 +154,12 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str) -> Result<String, String> {
         headers: Vec::new(),
         body: None,
         mode: Mode::Cors,
-        credentials: CredMode::SameOrigin,
+        credentials: Credentials::SameOrigin,
         destination: Destination::Script,
         cache: CacheMode::Default,
+        redirect: lumen_common::net::Redirect::Follow,
     };
-    let plan = net::plan(&cx.doc_url, &cx.base, req)?;
+    let plan = net::plan(&cx.client, &cx.base, req)?;
     let resp = net::execute(&*cx.fetcher, &plan)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP status {}", resp.status));

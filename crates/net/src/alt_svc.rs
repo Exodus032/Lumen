@@ -133,6 +133,10 @@ impl AltSvcCache {
                 let Some((authority, params)) = split_quoted(rest) else {
                     continue;
                 };
+                // The host becomes a column of the file.
+                if authority.contains(|c: char| c.is_control() || c == ' ') {
+                    continue;
+                }
                 let mut max_age = DEFAULT_MAX_AGE;
                 for param in params.split(';') {
                     let Some((name, value)) = param.split_once('=') else {

@@ -5,7 +5,7 @@
 //! futures state); tab threads may use `std::thread::scope` to fetch several
 //! subresources concurrently.
 
-use crate::{Error, Result, Url};
+use crate::{Error, Origin, Result, Url};
 
 /// Lumen's own `User-Agent`: a plain Lumen token, because a Chrome-shaped UA
 /// from a non-Chrome TLS stack trips more bot checks than it passes
@@ -171,7 +171,7 @@ pub enum Method {
     Delete,
     /// `fetch()`/XHR only.
     Patch,
-    /// CORS preflight (sent by `lumen-script`).
+    /// CORS preflights (sent by the fetcher) and `fetch()`/XHR.
     Options,
 }
 
@@ -179,13 +179,23 @@ pub enum Method {
 /// and cache policy inside the fetcher).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Destination {
+    /// A top-level navigation.
     #[default]
     Document,
+    /// A navigation of a child frame.
+    Frame,
     Style,
     Image,
     Script,
     Font,
     Other,
+}
+
+impl Destination {
+    /// The response becomes a document.
+    pub fn is_navigation(self) -> bool {
+        matches!(self, Destination::Document | Destination::Frame)
+    }
 }
 
 /// Cache behaviour for one request.
@@ -200,16 +210,122 @@ pub enum CacheMode {
     NoStore,
 }
 
-/// Whether the fetcher attaches cookies to the request and stores
-/// `Set-Cookie` from the response (Fetch "credentials mode").
+/// Fetch "credentials mode": when a hop of a request carries cookies and
+/// stores those its response sets (`SameSite` and third-party blocking then
+/// decide per cookie and hop).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Credentials {
-    /// Navigation, subresources, same-origin script requests.
+    /// Every hop: navigations, no-CORS subresources,
+    /// `credentials: 'include'`, `crossorigin="use-credentials"`.
     #[default]
     Include,
-    /// Cross-origin script requests without `credentials: 'include'` /
-    /// `withCredentials` (CORS safety: no ambient authority).
+    /// Until the request leaves the initiator's origin: `fetch()`'s default,
+    /// `crossorigin="anonymous"`, fonts and module scripts.
+    SameOrigin,
+    /// No hop.
     Omit,
+}
+
+/// The `SameSite` attribute of a cookie.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SameSite {
+    /// Absent or unknown: `Lax`, relaxed for new cookies.
+    #[default]
+    Unspecified,
+    None,
+    Lax,
+    Strict,
+}
+
+/// Fetch "request mode".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    /// Documents and frames.
+    Navigate,
+    /// Fails as soon as a hop leaves the initiator's origin.
+    SameOrigin,
+    /// Classic subresources: any origin, the response is opaque
+    /// ([`Tainting::Opaque`]) once a hop is cross-origin.
+    NoCors,
+    /// Cross-origin hops need `Access-Control-Allow-Origin` (and a preflight
+    /// for an [`Request::unsafe_request`]); without it the request fails.
+    Cors,
+}
+
+/// Who caused a request or navigation: a document's or worker's origin, or
+/// the browser itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Initiator {
+    /// The user or the browser: typed URLs, bookmarks, history, reload, the
+    /// browser's own pages.
+    Browser,
+    /// A `file:` document the user opened. Its origin is opaque, but it may
+    /// load other local files.
+    LocalFile,
+    /// Web content of this origin (opaque: sandboxed frames, `data:`).
+    Origin(Origin),
+}
+
+impl Initiator {
+    /// The initiator a document at `url` is (its own origin, not one it
+    /// inherited or lost to a sandbox).
+    pub fn of(url: &Url) -> Initiator {
+        if is_internal_page(url) {
+            return Initiator::Browser;
+        }
+        match url.scheme() {
+            "file" => Initiator::LocalFile,
+            _ => Initiator::Origin(url.origin()),
+        }
+    }
+
+    /// Whether `url` has this initiator's origin.
+    pub fn same_origin(&self, url: &Url) -> bool {
+        matches!(self, Initiator::Origin(origin) if origin.is_tuple() && *origin == url.origin())
+    }
+
+    /// The `Origin` header value.
+    pub fn serialized(&self) -> String {
+        match self {
+            Initiator::Origin(origin) => origin.ascii_serialization(),
+            Initiator::Browser | Initiator::LocalFile => "null".to_owned(),
+        }
+    }
+}
+
+/// The browser's own pages (any query); they run no script.
+pub fn is_internal_page(url: &Url) -> bool {
+    url.scheme() == "about"
+        && matches!(
+            url.path(),
+            "settings" | "bookmarks" | "newtab" | "history" | "downloads"
+        )
+}
+
+/// The document or worker requests are made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Client {
+    /// Its URL (`Referer`).
+    pub url: Url,
+    pub initiator: Initiator,
+    /// URL of the top-level document (its own unless it is a frame).
+    pub top_level: Url,
+    /// Some ancestor frame is cross-site to the top-level document: no
+    /// request from here is a first-party one, even back to the top-level
+    /// site.
+    pub cross_site_ancestor: bool,
+}
+
+impl Client {
+    /// A top-level document at `url`.
+    pub fn top(url: Url) -> Client {
+        Client {
+            initiator: Initiator::of(&url),
+            top_level: url.clone(),
+            url,
+            cross_site_ancestor: false,
+        }
+    }
 }
 
 /// A request. Supported schemes (by `lumen-net`): `http`, `https`, `data`,
@@ -218,25 +334,48 @@ pub enum Credentials {
 pub struct Request {
     pub url: Url,
     pub method: Method,
-    /// Extra headers; the fetcher adds `User-Agent`, `Accept`, `Accept-Encoding`, cookies.
+    /// Extra headers; the fetcher adds `User-Agent`, `Accept`, `Accept-Encoding`,
+    /// `Origin`, cookies.
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub destination: Destination,
     pub referrer: Option<Url>,
     pub cache: CacheMode,
+    /// Decides, hop by hop, which origins the request may visit and what
+    /// its response reveals ([`Response::tainting`]).
+    pub mode: Mode,
     pub credentials: Credentials,
+    /// Who made the request. [`Request::get`] sets an unknown opaque
+    /// origin, the least trusted choice.
+    pub initiator: Initiator,
+    /// Method and headers were chosen by script (`fetch()`, XHR): those
+    /// that are not CORS-safelisted need a preflight.
+    pub unsafe_request: bool,
+    pub redirect: Redirect,
     /// URL of the top-level document the request is made for (subresources,
-    /// script fetches); `None` for top-level navigations and requests made
-    /// by no document (shell, imports). A request whose URL's registrable
-    /// domain differs from this one's is third-party: with
-    /// `Prefs::block_third_party_cookies` the fetcher neither sends nor
-    /// stores cookies for it (phase 4, PLAN.md §10.4).
+    /// script fetches, frames); `None` for top-level navigations and
+    /// requests made by no document (shell, imports). A request to another
+    /// site than this one is third-party: `SameSite` cookies are left out,
+    /// and with `Prefs::block_third_party_cookies` the fetcher neither
+    /// sends nor stores any cookie for it (phase 4, PLAN.md §10.4).
     pub top_level: Option<Url>,
+    /// [`Client::cross_site_ancestor`].
+    pub cross_site_ancestor: bool,
+    /// A navigation whose document will be sandboxed into an opaque origin:
+    /// no service worker handles it.
+    pub sandboxed: bool,
 }
 
 impl Request {
-    /// A plain GET with default cache mode and no extra headers.
+    /// A plain GET with default cache mode and no extra headers, made by an
+    /// unknown origin. Navigations have mode `Navigate`, fonts `Cors` with
+    /// same-origin credentials, everything else `NoCors`.
     pub fn get(url: Url, destination: Destination) -> Request {
+        let (mode, credentials) = match destination {
+            Destination::Document | Destination::Frame => (Mode::Navigate, Credentials::Include),
+            Destination::Font => (Mode::Cors, Credentials::SameOrigin),
+            _ => (Mode::NoCors, Credentials::Include),
+        };
         Request {
             url,
             method: Method::Get,
@@ -245,10 +384,73 @@ impl Request {
             destination,
             referrer: None,
             cache: CacheMode::Default,
-            credentials: Credentials::Include,
+            mode,
+            credentials,
+            initiator: Initiator::Origin(Origin::new_opaque()),
+            unsafe_request: false,
+            redirect: Redirect::Follow,
             top_level: None,
+            cross_site_ancestor: false,
+            sandboxed: false,
         }
     }
+
+    /// [`Request::get`] made by `client`.
+    pub fn from_client(url: Url, destination: Destination, client: &Client) -> Request {
+        Request {
+            referrer: Some(client.url.clone()),
+            initiator: client.initiator.clone(),
+            top_level: Some(client.top_level.clone()),
+            cross_site_ancestor: client.cross_site_ancestor,
+            ..Request::get(url, destination)
+        }
+    }
+
+    /// [`Request::get`] made by the browser itself.
+    pub fn from_browser(url: Url, destination: Destination) -> Request {
+        Request {
+            initiator: Initiator::Browser,
+            ..Request::get(url, destination)
+        }
+    }
+}
+
+/// Fetch "response tainting": what the initiator may learn from a response.
+/// It never improves along a redirect chain (own origin → other → own stays
+/// `Cors` or `Opaque`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tainting {
+    /// Every hop had the initiator's origin (or it is a navigation, or
+    /// `data:`): everything is readable.
+    #[default]
+    Basic,
+    /// A cross-origin hop, each one allowed by CORS: the body and the
+    /// exposed headers are readable.
+    Cors,
+    /// A cross-origin hop without CORS: usable (images, scripts), but
+    /// nothing may be read back.
+    Opaque,
+    /// The redirect a [`Redirect::Manual`] request stopped at: script learns
+    /// that there was one, not where it leads.
+    OpaqueRedirect,
+}
+
+impl Tainting {
+    /// Status, headers and body are not for script.
+    pub fn is_opaque(self) -> bool {
+        matches!(self, Tainting::Opaque | Tainting::OpaqueRedirect)
+    }
+}
+
+/// What a request does at a redirect (`fetch()`'s `redirect` option).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Redirect {
+    #[default]
+    Follow,
+    /// Stop there ([`Tainting::OpaqueRedirect`]).
+    Manual,
+    /// Fail.
+    Error,
 }
 
 /// A complete (fully buffered, already decompressed) response.
@@ -266,6 +468,8 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// Decompressed body (`Content-Encoding` already removed).
     pub body: Vec<u8>,
+    /// What the request's initiator may read of it.
+    pub tainting: Tainting,
 }
 
 impl Response {
@@ -312,6 +516,8 @@ pub struct ResponseHead {
     pub url: Url,
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// What the request's initiator may read of it.
+    pub tainting: Tainting,
 }
 
 /// Sink for a response body delivered as it arrives. Returning `false` from
@@ -329,11 +535,9 @@ pub struct WebSocketRequest {
     pub url: Url,
     /// Requested subprotocols, in order.
     pub protocols: Vec<String>,
-    /// The document's origin for the `Origin` header (`"null"` for opaque
-    /// origins).
-    pub origin: String,
-    /// Top-level document URL (third-party cookie policy).
-    pub top_level: Option<Url>,
+    /// The document or worker that opened it (`Origin`, mixed content,
+    /// cookies).
+    pub client: Client,
     /// Called after an event is queued for the tab thread (the script
     /// host's waker); `None` when the consumer polls instead.
     pub waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -377,8 +581,9 @@ pub struct WebSocketConn {
 pub struct EventSourceRequest {
     pub url: Url,
     pub with_credentials: bool,
-    /// The document URL (CORS and mixed-content checks, cookie policy).
-    pub document: Option<Url>,
+    /// The document or worker that opened it (CORS and mixed-content
+    /// checks, cookies).
+    pub client: Client,
     /// Called after an event is queued for the tab thread (the script
     /// host's waker); `None` when the consumer polls instead.
     pub waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -424,6 +629,7 @@ pub trait Fetcher: Send + Sync {
             url: response.url,
             status: response.status,
             headers: response.headers,
+            tainting: response.tainting,
         };
         if !out.head(head) {
             return Ok(());
@@ -447,19 +653,19 @@ pub trait Fetcher: Send + Sync {
         let _ = url;
     }
 
-    /// The `document.cookie` string for `url`: `name=value` pairs of the
-    /// non-`HttpOnly` cookies that would be sent to it, joined by `"; "`.
-    /// The default has no cookie jar.
-    fn document_cookies(&self, url: &Url) -> String {
-        let _ = url;
+    /// The `document.cookie` string for the document `client`: `name=value`
+    /// pairs of the non-`HttpOnly` cookies a same-origin request from it
+    /// would carry, joined by `"; "`. The default has no cookie jar.
+    fn document_cookies(&self, client: &Client) -> String {
+        let _ = client;
         String::new()
     }
 
     /// Store one cookie written by script (`document.cookie = "a=b; Path=/"`)
-    /// as if received in a `Set-Cookie` header from `url`; `HttpOnly` is
-    /// refused. The default ignores it.
-    fn set_document_cookie(&self, url: &Url, cookie: &str) {
-        let _ = (url, cookie);
+    /// as if received in a `Set-Cookie` header from the URL of the document
+    /// `client`; `HttpOnly` is refused. The default ignores it.
+    fn set_document_cookie(&self, client: &Client, cookie: &str) {
+        let _ = (client, cookie);
     }
 
     /// Open a WebSocket: the handshake and all IO run on their own thread,

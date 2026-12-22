@@ -14,10 +14,9 @@ use std::time::{Duration, Instant};
 use encoding_rs::Encoding;
 use lumen_common::Url;
 use lumen_common::dom::{Document, ElementData, HtmlParser, NodeId};
-use lumen_common::net::Destination;
+use lumen_common::net::{Credentials, Destination, Mode, Request};
 use lumen_common::script::{DomEvent, EventTarget, ScriptContext};
 
-use crate::css::in_template;
 use crate::engine::{Cancelled, Engine};
 use crate::loader::FetchCx;
 
@@ -139,6 +138,14 @@ pub(crate) fn script_kind(el: &ElementData) -> Option<ScriptKind> {
     }
 }
 
+/// A fetched script.
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptSource {
+    pub text: String,
+    /// Its errors are not for the page (an opaque response).
+    pub muted: bool,
+}
+
 /// Run `source` in `ctx` as a script of `kind`; an import map's relative
 /// URLs resolve against `base` (the document's base URL).
 pub(crate) fn run_script(
@@ -156,22 +163,55 @@ pub(crate) fn run_script(
     }
 }
 
+/// How a `<script src>` asks for its file.
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptFetch {
+    charset: Option<String>,
+    /// A CORS request with these credentials: module scripts, and classic
+    /// ones with `crossorigin`.
+    cors: Option<Credentials>,
+}
+
+impl ScriptFetch {
+    pub fn of(el: &ElementData, kind: ScriptKind) -> ScriptFetch {
+        let cors = match el.attr("crossorigin") {
+            Some(v) if v.eq_ignore_ascii_case("use-credentials") => Some(Credentials::Include),
+            None if kind != ScriptKind::Module => None,
+            _ => Some(Credentials::SameOrigin),
+        };
+        ScriptFetch {
+            charset: el.attr("charset").map(str::to_owned),
+            cors,
+        }
+    }
+}
+
 /// Fetch and decode an external script: `charset` attribute →
 /// `Content-Type` charset → document encoding (a BOM overrides all).
 pub(crate) fn fetch_script(
     cx: &FetchCx,
     url: &Url,
-    charset: Option<&str>,
+    fetch: &ScriptFetch,
     fallback: &'static Encoding,
-) -> Option<String> {
-    let response = cx.get(url, Destination::Script)?;
+) -> Option<ScriptSource> {
+    let mut request = Request::from_client(url.clone(), Destination::Script, &cx.client);
+    if let Some(credentials) = fetch.cors {
+        request.mode = Mode::Cors;
+        request.credentials = credentials;
+    }
+    let response = cx.send(request)?;
     let label = |l: &str| Encoding::for_label(l.trim().as_bytes());
-    let encoding = charset
+    let encoding = fetch
+        .charset
+        .as_deref()
         .and_then(label)
         .or_else(|| response.charset().and_then(label))
         .unwrap_or(fallback);
     let (text, _, _) = encoding.decode(&response.body);
-    Some(text.into_owned())
+    Some(ScriptSource {
+        text: text.into_owned(),
+        muted: response.tainting.is_opaque(),
+    })
 }
 
 /// The 1-based file line on which the text of each inline `<script>`
@@ -245,9 +285,9 @@ pub(crate) struct ParserScript {
     defer: bool,
     /// `Some(None)`: a `src` attribute that does not resolve.
     src: Option<Option<Url>>,
-    charset: Option<String>,
+    fetch: ScriptFetch,
     /// Inline text, or the fetched source (`None`: fetch failed).
-    source: Option<String>,
+    source: Option<ScriptSource>,
     /// Fetch completion order (external scripts).
     seq: usize,
     /// File line of an inline script's first line (1 when unknown).
@@ -271,9 +311,12 @@ impl ParserScript {
             kind,
             is_async: el.has_attr("async"),
             defer: el.has_attr("defer"),
-            source: src.is_none().then(|| doc.text_content(node)),
+            source: src.is_none().then(|| ScriptSource {
+                text: doc.text_content(node),
+                muted: false,
+            }),
             src,
-            charset: el.attr("charset").map(str::to_owned),
+            fetch: ScriptFetch::of(el, kind),
             seq: 0,
             line: 1,
         })
@@ -324,7 +367,6 @@ impl Engine {
             let doc = &st.doc;
             let nodes: Vec<NodeId> = doc
                 .elements_by_tag("script")
-                .filter(|&n| !in_template(doc, n))
                 .collect();
             st.started.extend(nodes.iter().copied());
             let doc = &st.doc;
@@ -353,17 +395,17 @@ impl Engine {
             let classic = script.kind == ScriptKind::Classic;
             match &script.src {
                 Some(Some(url)) => {
-                    let source = fetch_script(cx, url, script.charset.as_deref(), encoding);
+                    let source = fetch_script(cx, url, &script.fetch, encoding);
                     let seq = completed.fetch_add(1, Ordering::Relaxed);
                     if classic && let (Some(source), Some(service)) = (&source, &cx.script) {
-                        service.precompile_classic(source, url, true, false);
+                        service.precompile_classic(&source.text, url, true, false);
                     }
                     (source, seq)
                 }
                 Some(None) => (None, 0),
                 None => {
                     if classic && let (Some(text), Some(service)) = (&script.source, &cx.script) {
-                        let text = at_line(text, script.line);
+                        let text = at_line(&text.text, script.line);
                         service.precompile_classic(&text, &doc_url, false, false);
                     }
                     (None, 0)
@@ -424,9 +466,15 @@ impl Engine {
             lock(&marks).write_context = state.borrow().doc.node(script.node).parent();
         }
         let node = Some(script.node);
-        let source = at_line(source, script.line);
+        let muted = source.muted;
+        let source = at_line(&source.text, script.line);
         let base = state.borrow().doc.base_url();
-        self.with_script(|ctx| run_script(ctx, script.kind, &source, &url, node, &base));
+        self.with_script(|ctx| {
+            if muted {
+                ctx.mute_script(&url);
+            }
+            run_script(ctx, script.kind, &source, &url, node, &base);
+        });
         let written = {
             let mut marks = lock(&marks);
             marks.write_context = None;
@@ -450,7 +498,7 @@ impl Engine {
                 if let Some(Some(url)) = &next.src {
                     // Written external scripts block like parser scripts.
                     let cx = st.loader.cx().clone();
-                    next.source = fetch_script(&cx, url, next.charset.as_deref(), st.encoding);
+                    next.source = fetch_script(&cx, url, &next.fetch, st.encoding);
                 }
                 next
             };

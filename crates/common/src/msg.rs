@@ -7,13 +7,17 @@
 //!
 //! Division of responsibility:
 //! - **Shell** owns navigation *policy and state*: per-tab session history
-//!   (back/forward list), scroll offsets, omnibox, which tabs are live. Back,
-//!   forward and link clicks all become plain `Navigate` commands.
+//!   (back/forward list), scroll offsets, omnibox, which tabs are live. Link
+//!   clicks, back/forward and reloads become `Navigate` commands of the
+//!   matching [`LoadKind`], each preceded by the [`SessionEntry`] they
+//!   commit to.
 //! - **Engine** owns loading and rendering of exactly one document at a time
 //!   (including its scripts), and reports results. It never navigates on its
 //!   own: link clicks and script navigations come back as
 //!   [`EngineEvent::OpenUrl`], `history.back()` as
-//!   [`EngineEvent::HistoryTraverse`].
+//!   [`EngineEvent::HistoryTraverse`]. Only fragment navigations stay inside
+//!   the engine (reported like `pushState`, as
+//!   [`EngineEvent::HistoryUpdate`]).
 //! - Coordinates in [`InputEvent`]s are **document** CSS px (the shell adds
 //!   its scroll offset); the engine learns the scroll offset only for script
 //!   (`scrollY`, viewport-relative rects) via [`EngineCommand::ScrollPosition`].
@@ -24,8 +28,10 @@ use std::sync::mpsc::Sender;
 use crate::display::DisplayList;
 use crate::forms::SelectedFile;
 use crate::geom::{EdgeSizes, Point, Rect, Size};
+use crate::net::Initiator;
+use crate::security::Sandbox;
 use crate::style::{Color, ColorScheme, Cursor};
-use crate::{Error, Url};
+use crate::{Error, Origin, Url};
 
 /// Identifies a tab for the lifetime of the process (never reused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,11 +40,84 @@ pub struct TabId(pub u64);
 /// How to load in [`EngineCommand::Navigate`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LoadKind {
-    /// Normal navigation (typed URL, link, back/forward): cache allowed.
+    /// A new navigation (typed URL, link, script): cache allowed. To a URL
+    /// that differs from the document's only by its fragment, it scrolls
+    /// instead of loading.
     #[default]
     Normal,
     /// User reload: bypass the cache for the document and subresources.
     Reload,
+    /// `location.reload()`, `history.go(0)`: fetch the document again,
+    /// subresources as cached.
+    ScriptReload,
+    /// Back/forward (or a discarded tab coming back) to an existing
+    /// session-history entry: `popstate` without a load when the current
+    /// document is the one the entry belongs to
+    /// ([`SessionEntry::document`]), else a load.
+    Traverse,
+}
+
+impl LoadKind {
+    /// Loads an existing entry again (its scroll offset is restored).
+    pub fn is_reload(self) -> bool {
+        matches!(self, LoadKind::Reload | LoadKind::ScriptReload)
+    }
+}
+
+/// Most entries a tab's session history keeps, as in Chrome.
+pub const MAX_SESSION_ENTRIES: u32 = 50;
+
+/// The session-history entry a document shows (`history.state`,
+/// `history.length`, `history.scrollRestoration`). The shell owns the list
+/// and sends the entry of a navigation ahead of its `Navigate`
+/// ([`EngineCommand::SetSessionEntry`]); the engine keeps it current for
+/// script and reports changes with [`EngineEvent::HistoryUpdate`] and
+/// [`EngineEvent::ScrollRestoration`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionEntry {
+    /// The document the entry belongs to: entries made by one document
+    /// (`pushState`, fragments) share it, also after that document was
+    /// loaded again. 0: none.
+    pub document: u64,
+    /// `history.state` as JSON.
+    pub state: Option<Arc<str>>,
+    /// Offset the user left the entry at (same-document traversals restore
+    /// it in the engine, loads in the shell).
+    pub scroll: Point,
+    /// `history.scrollRestoration == "manual"`.
+    pub manual_scroll: bool,
+    /// Position in the list and the list's length.
+    pub index: u32,
+    pub length: u32,
+}
+
+impl Default for SessionEntry {
+    fn default() -> SessionEntry {
+        SessionEntry {
+            document: 0,
+            state: None,
+            scroll: Point::ZERO,
+            manual_scroll: false,
+            index: 0,
+            length: 1,
+        }
+    }
+}
+
+impl SessionEntry {
+    /// The entry the same document appends after this one (`pushState`, a
+    /// fragment navigation); entries ahead of this one are dropped.
+    pub fn pushed(&self, state: Option<Arc<str>>) -> SessionEntry {
+        let index = (self.index + 1).min(MAX_SESSION_ENTRIES - 1);
+        SessionEntry {
+            document: self.document,
+            state,
+            scroll: Point::ZERO,
+            manual_scroll: self.manual_scroll,
+            index,
+            length: index + 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -294,6 +373,10 @@ pub struct PickerRequest {
     /// for `step=any` (and colors), with its base.
     pub step: Option<f64>,
     pub step_base: f64,
+    /// The control's used color scheme (the picker follows it, as Chrome's).
+    pub color_scheme: crate::style::ColorScheme,
+    /// The editor's focused field: the time list that takes the keys first.
+    pub focus: u8,
 }
 
 /// A constraint-validation message to show next to a control (interactive
@@ -308,15 +391,22 @@ pub struct ValidationMessage {
 /// Shell → engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
-    /// Load `url`, replacing the current document. Same-document fragment
-    /// changes (only `#hash` differs) must not refetch: commit + `ScrollTo`.
+    /// The session-history entry the next `Navigate` commits to (sent right
+    /// before it; without one, the document is alone in its history).
+    SetSessionEntry(SessionEntry),
+    /// Load `url`, replacing the current document. Same-document
+    /// navigations (see [`LoadKind`]) must not refetch: commit + `ScrollTo`.
     /// `post`: send a POST with this body (form submission, or a
     /// resubmission the user confirmed) — never a same-document navigation
     /// and never served from the cache.
+    ///
+    /// `initiator`: who asked for it (decides local files, `SameSite`
+    /// cookies and `Origin`).
     Navigate {
         url: Url,
         kind: LoadKind,
         post: Option<Arc<PostData>>,
+        initiator: Initiator,
     },
     /// Abort the current load; keep showing whatever was last rendered.
     Stop,
@@ -378,7 +468,10 @@ pub enum EngineCommand {
     /// control's value (date/time: `input` + `change`; color: `input`, and
     /// `change` once the picker closes after a change); `close` ends the
     /// picker (`value: None, close: true` = dismissed).
-    PickerReply { value: Option<String>, close: bool },
+    PickerReply {
+        value: Option<String>,
+        close: bool,
+    },
     /// Answer to [`EngineEvent::SelectPopup`]: the chosen index into its
     /// `items`, or `None` when dismissed (Escape, click outside, tab switch).
     SelectPopupReply(Option<usize>),
@@ -404,11 +497,16 @@ pub enum EngineCommand {
     SetOpener(Option<String>),
     /// A `postMessage` from another window: the opener (`from: None`) or
     /// this document's popup `from: Some(handle)`; `origin` is the sender's.
+    /// Delivered only to a document of the origin `target` (`"*"`: any).
     WindowMessage {
-        json: String,
+        message: crate::script::PostedMessage,
         origin: String,
         from: Option<u32>,
+        target: String,
     },
+    /// The tab was opened from a sandboxed frame: every document it shows
+    /// has the frame's restrictions.
+    SetSandbox(Sandbox),
     /// This document's popup `handle` was closed.
     PopupClosed(u32),
     /// Print the document with these settings (Ctrl+P, the menu), or the
@@ -584,20 +682,37 @@ pub enum EngineEvent {
         disposition: Disposition,
         /// Form submission with `method=post`.
         post: Option<Arc<PostData>>,
+        /// The document it came from.
+        initiator: Initiator,
     },
+    /// Like `OpenUrl` into a new tab, from a sandboxed frame without
+    /// `allow-popups-to-escape-sandbox`: the tab keeps `sandbox`
+    /// ([`EngineCommand::SetSandbox`]).
+    OpenSandboxed {
+        url: Url,
+        disposition: Disposition,
+        post: Option<Arc<PostData>>,
+        initiator: Initiator,
+        sandbox: Sandbox,
+    },
+    /// Follows `NavigationCommitted` when the new document's origin is not
+    /// its URL's: a sandboxed tab, or `about:blank` with its creator's.
+    DocumentOrigin(Origin),
     /// `window.open(url, …)` with an opener (user gesture): the shell opens
     /// `url` in a new foreground tab whose `window.opener` is this document;
     /// `handle` names that window in later window events.
     OpenPopup {
         url: Url,
         handle: u32,
+        initiator: Initiator,
     },
     /// `postMessage` to another window: this document's opener (`to:
     /// None`) or its popup `to: Some(handle)`; delivered only when `target`
-    /// (`*`, or an origin) matches the receiver's origin.
+    /// (`*`, `/` for this document's origin, or an origin) matches the
+    /// receiver's origin.
     WindowMessage {
         to: Option<u32>,
-        json: String,
+        message: crate::script::PostedMessage,
         target: String,
     },
     /// `popup.close()` (`Some(handle)`) or `window.close()` (`None`; only
@@ -607,22 +722,28 @@ pub enum EngineEvent {
     NavigatePopup {
         handle: u32,
         url: Url,
+        initiator: Initiator,
     },
     /// Scroll so that this document point is at the top of the viewport
     /// (fragment navigation, `window.scrollTo`, `scrollIntoView`).
     ScrollTo(Point),
     /// `history.pushState` (`replace: false`) / `replaceState` (`true`): the
-    /// document URL changed without a load. The shell updates the omnibox and
-    /// pushes or replaces a session-history entry (no `LoadStarted`). Going
-    /// back/forward to such an entry is a plain `Navigate`; the engine treats
-    /// a `Navigate` to a URL its current document pushed (or started with) as
-    /// a same-document traversal: `NavigationCommitted` + `popstate`, no
+    /// document URL changed without a load; fragment navigations report the
+    /// same. The shell updates the omnibox and pushes or replaces a
+    /// session-history entry with `state` (no `LoadStarted`). Going back/
+    /// forward to such an entry is a [`LoadKind::Traverse`] with the same
+    /// [`SessionEntry::document`]: `NavigationCommitted` + `popstate`, no
     /// refetch (PLAN.md §8).
     HistoryUpdate {
         url: Url,
         replace: bool,
+        state: Option<Arc<str>>,
     },
-    /// `history.back()`/`forward()`/`go(delta)`: move in session history.
+    /// `history.scrollRestoration` of the current entry was set (`true`:
+    /// `"manual"`, the shell and engine do not restore its scroll offset).
+    ScrollRestoration(bool),
+    /// `history.back()`/`forward()`/`go(delta)`: move in session history
+    /// (0: `location.reload()`).
     HistoryTraverse(i32),
     /// A `KeyDown` the page did not consume; the shell applies its default.
     KeyUnhandled(KeyEvent),
@@ -683,7 +804,7 @@ pub enum EngineEvent {
     },
     /// A right click whose `contextmenu` event nobody canceled: the shell
     /// opens its context menu for what was under the pointer.
-    ContextMenu(ContextMenuRequest),
+    ContextMenu(Box<ContextMenuRequest>),
     /// `window.print()`: answer with [`EngineCommand::Print`] to print or
     /// [`EngineCommand::PrintDone`] to refuse (script waits for either).
     PrintRequest,
@@ -717,6 +838,12 @@ pub struct DownloadRequest {
     /// The already fetched body (navigation downloads); `None`: fetch `url`
     /// (same-origin, `blob:` or `data:` links with `download`).
     pub body: Option<Arc<Vec<u8>>>,
+    /// The document that asked: `url` is fetched as its navigation, not as
+    /// the user's (`None`: the browser's own download).
+    pub client: Option<Box<crate::net::Client>>,
+    /// The user asked for it. A page may start one other download until the
+    /// user interacts with it again.
+    pub gesture: bool,
 }
 
 impl DownloadRequest {
@@ -757,7 +884,7 @@ impl DownloadRequest {
 
 /// What a right click was over (see [`EngineEvent::ContextMenu`]); the
 /// shell opens the menu at its pointer.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContextMenuRequest {
     /// The enclosing link's target.
     pub link: Option<Url>,
@@ -768,6 +895,11 @@ pub struct ContextMenuRequest {
     pub selection: Option<String>,
     /// The click was in an editable text control (cut/paste apply).
     pub editable: bool,
+    /// The document that was clicked in, which may be a frame's: it is what
+    /// opens `link` and `image`.
+    pub initiator: Initiator,
+    /// The restrictions a tab opened from that document gets.
+    pub sandbox: Sandbox,
 }
 
 /// What one tab's engine holds, in bytes (estimates from the owning data

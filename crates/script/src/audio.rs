@@ -19,12 +19,13 @@ use std::sync::mpsc::Receiver;
 
 use lumen_common::media::{
     AnalyserMode, AudioBufferData, AudioCommand, AudioContextDesc, AudioContextHandle,
-    AudioContextState, AudioEngine, AudioNodeKind, AudioParamEvent, AudioTap, ScriptBridge,
-    WorkletBridge, WorkletParam,
+    AudioContextState, AudioEngine, AudioNodeKind, AudioParamEvent, AudioTap, ChannelCountMode,
+    ChannelInterpretation, ScriptBridge, WorkletBridge, WorkletParam,
 };
 use lumen_common::msg::ConsoleLevel;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
+use crate::hub::Parcel;
 use crate::natives::js_bytes;
 use crate::shared::Shared;
 use crate::worker::FromWorker;
@@ -64,6 +65,14 @@ pub(crate) struct AudioNatives {
 
 impl Drop for AudioNatives {
     fn drop(&mut self) {
+        // A suspended offline render would wait forever.
+        let contexts = self.contexts.borrow();
+        for id in self.offline_contexts.borrow().iter() {
+            if let Some(context) = contexts.get(id) {
+                let state = AudioContextState::Closed;
+                context.send(AudioCommand::SetState { state });
+            }
+        }
         // Offline renders waiting for `audioprocess` replies finish silently.
         for entry in self.scripts.borrow().iter() {
             entry.bridge.close();
@@ -135,8 +144,22 @@ fn f32_values(value: &Value<'_>) -> Option<Vec<f32>> {
     )
 }
 
+/// A JS `Float64Array`.
 fn f64_values(value: &Value<'_>) -> Option<Vec<f64>> {
-    f32_values(value).map(|v| v.into_iter().map(f64::from).collect())
+    let bytes = js_bytes(value.clone())?;
+    let (values, _) = bytes.as_chunks::<8>();
+    Some(values.iter().map(|b| f64::from_le_bytes(*b)).collect())
+}
+
+/// Magnitudes and phases as two `ArrayBuffer`s of floats.
+fn response_array<'js>(
+    ctx: &Ctx<'js>,
+    (magnitudes, phases): (Vec<f32>, Vec<f32>),
+) -> Result<Array<'js>> {
+    let out = Array::new(ctx.clone())?;
+    out.set(0, ArrayBuffer::new(ctx.clone(), magnitudes)?)?;
+    out.set(1, ArrayBuffer::new(ctx.clone(), phases)?)?;
+    Ok(out)
 }
 
 /// A JS `Float32Array[]` (one per channel).
@@ -193,7 +216,7 @@ fn error_array<'js>(ctx: &Ctx<'js>, message: &str) -> Result<Array<'js>> {
 
 /// Build the `A` object.
 pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let a = Object::new(ctx.clone())?;
+    let a = crate::natives::private_object(&ctx)?;
     let host = Rc::new(AudioNatives {
         engine: s.services.media.audio_engine(),
         contexts: RefCell::new(HashMap::new()),
@@ -247,6 +270,10 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
             .as_ref()
             .map(|e| e.device_sample_rate())
             .unwrap_or(48_000.0)
+    });
+    def!("deviceChannels", ctx, |h, sh| -> u32 {
+        let _ = sh;
+        h.engine.as_ref().map_or(2, |e| e.device_channels())
     });
     def!("wavShape", ctx, |h,
                            sh,
@@ -435,10 +462,7 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
             offline,
             worklet.waker(),
         ));
-        let port = port as u64;
-        if !sh.hub.move_port(sh.hub_realm(), port) {
-            return false;
-        }
+        let port = Parcel::port(&sh.hub, sh.hub_realm(), port as u64);
         context.send(AudioCommand::SetWorklet {
             node,
             bridge: bridge.clone(),
@@ -449,7 +473,8 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
     // Pending script blocks and worklet events, in delivery order:
     // `['p', ctx, node, seq, playbackTime, ch…]` audioprocess block,
     // `['m', ctx, job, ok, text]` module result,
-    // `['e', ctx, node, message]` processorerror.
+    // `['e', ctx, node, message]` processorerror, `['x', ctx, node]` the
+    // processor is over.
     def!("events", ctx, |h, sh| -> Result<Array<'js>> {
         let out = Array::new(ctx.clone())?;
         let mut n = 0usize;
@@ -464,6 +489,7 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
                 for (c, chan) in block.input.iter().enumerate() {
                     row.set(5 + c, ArrayBuffer::new_copy(ctx.clone(), &chan[..])?)?;
                 }
+                entry.bridge.recycle(block.input);
                 out.set(n, row)?;
                 n += 1;
             }
@@ -484,6 +510,10 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
                     row.set(0, "e")?;
                     row.set(2, node)?;
                     row.set(3, message)?;
+                }
+                FromWorker::Worklet(WorkletEvent::Ended { node }) => {
+                    row.set(0, "x")?;
+                    row.set(2, node)?;
                 }
                 FromWorker::Console(level, text) => {
                     sh.console(crate::natives::console_level(level), &text, None);
@@ -526,6 +556,42 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         );
         true
     });
+    // The id for a new node.
+    def!("nodeId", ctx, |h, sh, id: u32| -> u32 {
+        let _ = &sh;
+        h.context(id).map_or(1, |c| c.node_id())
+    });
+    // The page cannot reach the node any more.
+    def!("release", ctx, |h, sh, id: u32, node: u32| {
+        let _ = &sh;
+        h.scripts.borrow_mut().retain(|e| {
+            let gone = e.ctx == id && e.node == node;
+            if gone {
+                e.bridge.close();
+            }
+            !gone
+        });
+        if let Some(worklet) = h.worklets.borrow().get(&id) {
+            worklet.release(node);
+        }
+        h.send(id, AudioCommand::ReleaseNode { node });
+    });
+    def!("reap", ctx, |h, sh, id: u32| -> bool {
+        let _ = &sh;
+        h.context(id).is_some_and(|c| c.reap())
+    });
+    // NaN: the last `value` set has not arrived yet.
+    def!("paramValue", ctx, |h,
+                             sh,
+                             id: u32,
+                             node: u32,
+                             param: u32|
+     -> f64 {
+        let _ = &sh;
+        h.context(id)
+            .and_then(|c| c.param_value(node, param as u8))
+            .map_or(f64::NAN, f64::from)
+    });
     def!("connect", ctx, |h,
                           sh,
                           id: u32,
@@ -553,16 +619,75 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
                              id: u32,
                              src: u32,
                              dst: u32,
+                             output: u32,
+                             input: u32,
                              param: u32| {
         let _ = &sh;
-        // 0 dst with param 255: every outgoing connection (the JS wrapper
-        // sends each known target; this fallback clears node inputs).
         h.send(
             id,
             AudioCommand::Disconnect {
                 src,
                 dst,
-                param: if param > 254 { u8::MAX } else { param as u8 },
+                output: output as u8,
+                input: input as u8,
+                param: param as u8,
+            },
+        );
+    });
+    // Mode: 0 max, 1 clamped-max, 2 explicit; interpretation: 0 speakers,
+    // 1 discrete.
+    def!("channels", ctx, |h,
+                           sh,
+                           id: u32,
+                           node: u32,
+                           count: u32,
+                           mode: u32,
+                           interpretation: u32| {
+        let _ = &sh;
+        let mode = match mode {
+            0 => ChannelCountMode::Max,
+            1 => ChannelCountMode::ClampedMax,
+            _ => ChannelCountMode::Explicit,
+        };
+        let interpretation = if interpretation == 0 {
+            ChannelInterpretation::Speakers
+        } else {
+            ChannelInterpretation::Discrete
+        };
+        h.send(
+            id,
+            AudioCommand::SetChannels {
+                node,
+                count,
+                mode,
+                interpretation,
+            },
+        );
+    });
+    def!("paramInit", ctx, |h,
+                            sh,
+                            id: u32,
+                            node: u32,
+                            param: u32,
+                            value: f64| {
+        let _ = &sh;
+        let param = param as u8;
+        h.send(id, AudioCommand::InitParam { node, param, value });
+    });
+    def!("paramRate", ctx, |h,
+                            sh,
+                            id: u32,
+                            node: u32,
+                            param: u32,
+                            k_rate: bool| {
+        let _ = &sh;
+        let param = param as u8;
+        h.send(
+            id,
+            AudioCommand::SetParamRate {
+                node,
+                param,
+                k_rate,
             },
         );
     });
@@ -651,19 +776,19 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
                             rate: f64|
      -> bool {
         let _ = &sh;
-        let Some(channels) = channel_values(&channels) else {
-            return false;
+        // `null` clears the buffer.
+        let buffer = if channels.is_null() {
+            None
+        } else {
+            let Some(channels) = channel_values(&channels) else {
+                return false;
+            };
+            Some(AudioBufferData {
+                sample_rate: rate,
+                channels,
+            })
         };
-        h.send(
-            id,
-            AudioCommand::SetBuffer {
-                node,
-                buffer: Some(AudioBufferData {
-                    sample_rate: rate,
-                    channels,
-                }),
-            },
-        );
+        h.send(id, AudioCommand::SetBuffer { node, buffer });
         true
     });
     def!("setOption", ctx, |h,
@@ -687,14 +812,71 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
                           id: u32,
                           node: u32,
                           real: Value<'js>,
-                          imag: Value<'js>|
+                          imag: Value<'js>,
+                          normalize: bool|
      -> bool {
         let _ = &sh;
         let (Some(real), Some(imag)) = (f32_values(&real), f32_values(&imag)) else {
             return false;
         };
-        h.send(id, AudioCommand::SetWave { node, real, imag });
+        h.send(
+            id,
+            AudioCommand::SetWave {
+                node,
+                real,
+                imag,
+                normalize,
+            },
+        );
         true
+    });
+    // `null`: no curve.
+    def!("setCurve", ctx, |h, sh, id: u32, node: u32, curve: Value<'js>| {
+        let _ = &sh;
+        let curve = f32_values(&curve).unwrap_or_default();
+        h.send(id, AudioCommand::SetCurve { node, curve });
+    });
+    def!("reduction", ctx, |h, sh, id: u32, node: u32| -> f32 {
+        let _ = &sh;
+        h.context(id).map_or(0.0, |c| c.reduction(node))
+    });
+    // `params`: frequency, detune, Q, gain.
+    def!("biquadResponse", ctx, |h,
+                                 sh,
+                                 kind: u32,
+                                 params: Vec<f32>,
+                                 rate: f64,
+                                 frequencies: Value<'js>|
+     -> Result<Option<Array<'js>>> {
+        let _ = &sh;
+        let (Some(engine), Ok(params), Some(frequencies)) = (
+            h.engine.as_ref(),
+            <[f32; 4]>::try_from(params),
+            f32_values(&frequencies),
+        ) else {
+            return Ok(None);
+        };
+        let response = engine.biquad_response(kind as u8, params, rate, &frequencies);
+        response_array(&ctx, response).map(Some)
+    });
+    def!("iirResponse", ctx, |h,
+                              sh,
+                              feed: Value<'js>,
+                              feedback: Value<'js>,
+                              rate: f64,
+                              frequencies: Value<'js>|
+     -> Result<Option<Array<'js>>> {
+        let _ = &sh;
+        let (Some(engine), Some(feed), Some(feedback), Some(frequencies)) = (
+            h.engine.as_ref(),
+            f64_values(&feed),
+            f64_values(&feedback),
+            f32_values(&frequencies),
+        ) else {
+            return Ok(None);
+        };
+        let response = engine.iir_response(&feed, &feedback, rate, &frequencies);
+        response_array(&ctx, response).map(Some)
     });
     def!("setIIR", ctx, |h,
                          sh,
@@ -723,7 +905,7 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
                         node: u32,
                         when: f64,
                         offset: f64,
-                        duration: f64| {
+                        duration: Option<f64>| {
         let _ = &sh;
         h.send(
             id,
@@ -797,6 +979,24 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         let job = h.next_job();
         h.offline.borrow_mut().insert(job, OfflineJob { rx });
         job
+    });
+    // Suspend an offline render ahead of `frame`; false: too late.
+    def!("offlineSuspend", ctx, |h, sh, id: u32, frame: f64| -> bool {
+        let _ = &sh;
+        h.context(id).is_some_and(|c| c.suspend_at(frame as u64))
+    });
+    // The frame the render stopped at, once; −1 otherwise.
+    def!("offlineSuspended", ctx, |h, sh, id: u32| -> f64 {
+        let _ = &sh;
+        h.context(id)
+            .and_then(|c| c.take_suspended())
+            .map_or(-1.0, |frame| frame as f64)
+    });
+    def!("offlineResume", ctx, |h, sh, id: u32| {
+        let _ = &sh;
+        if let Some(context) = h.context(id) {
+            context.resume_offline();
+        }
     });
     def!("offlinePoll", ctx, |h,
                               sh,

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::canvas::{CanvasImage, CanvasService, HitTest};
+use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
 use lumen_common::display::{DisplayList, DisplayListBuilder};
 use lumen_common::dom::{
     Attribute, Document, ElementState, HtmlParser, Namespace, NodeData, NodeId,
@@ -27,7 +27,7 @@ use lumen_common::media::{
     AppendError, AppendResult, CanPlay, MediaPlayer, MediaService, PlayerEvent, PlayerSource,
     PlayerState, VideoSurfaceRef,
 };
-use lumen_common::msg::{ConsoleLevel, DialogReply, DialogRequest, EngineEvent};
+use lumen_common::msg::{ConsoleLevel, DialogReply, DialogRequest, EngineEvent, SessionEntry};
 use lumen_common::net::{Fetcher, Request, Response};
 use lumen_common::script::{
     ElementScroll, FrameInfo, ScriptContext, ScriptHost, ScriptService, ScrollAlignment,
@@ -66,6 +66,7 @@ pub fn doc() -> Document {
 
 pub struct TestHost {
     pub doc: Document,
+    pub entry: SessionEntry,
     pub events: Vec<EngineEvent>,
     pub dialogs: Vec<DialogRequest>,
     pub reply: DialogReply,
@@ -79,6 +80,8 @@ pub struct TestHost {
     pub adopted_sheets: Vec<(NodeId, Vec<u32>)>,
     /// Canvas host calls (`canvas_element`, `canvas_reset`, `image_pixels`).
     pub canvas_calls: Vec<String>,
+    /// `image_pixels` answers.
+    pub images: HashMap<NodeId, CanvasImage>,
     /// `media_surface_changed` calls, in order.
     pub media_changes: Vec<(NodeId, Option<VideoSurfaceRef>)>,
     /// `frame_list` answer (same-origin child realms in frame tests).
@@ -179,6 +182,7 @@ impl TestHost {
     pub fn new(doc: Document) -> TestHost {
         TestHost {
             doc,
+            entry: SessionEntry::default(),
             events: Vec::new(),
             dialogs: Vec::new(),
             reply: DialogReply {
@@ -200,6 +204,7 @@ impl TestHost {
             constructed_sheets: Vec::new(),
             adopted_sheets: Vec::new(),
             canvas_calls: Vec::new(),
+            images: HashMap::new(),
             media_changes: Vec::new(),
             frames: Vec::new(),
             pseudo_styles: HashMap::new(),
@@ -258,6 +263,15 @@ impl ScriptHost for TestHost {
     fn document_mut(&mut self) -> &mut Document {
         &mut self.doc
     }
+
+    fn session_entry(&self) -> SessionEntry {
+        self.entry.clone()
+    }
+
+    fn set_session_entry(&mut self, entry: SessionEntry) {
+        self.entry = entry;
+    }
+
     fn set_sheet_override(&mut self, owner: NodeId, css: &str) {
         self.sheet_overrides.push((owner, css.to_owned()));
     }
@@ -317,7 +331,7 @@ impl ScriptHost for TestHost {
 
     fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
         self.canvas_calls.push(format!("pixels {element:?}"));
-        None
+        self.images.get(&element).cloned()
     }
 
     fn media_surface_changed(&mut self, element: NodeId, surface: Option<VideoSurfaceRef>) {
@@ -974,6 +988,11 @@ impl HtmlParser for TestHtml {
                     Some(&p) => doc.append_child(p, id),
                     None => top.push(id),
                 }
+                let id = if name == "template" {
+                    doc.template_content(id)
+                } else {
+                    id
+                };
                 if !VOID.contains(&name.as_str()) {
                     stack.push(id);
                 }
@@ -1006,7 +1025,7 @@ impl HtmlParser for TestHtml {
                     if VOID.contains(&e.name.as_str()) {
                         return;
                     }
-                    for c in doc.children(n) {
+                    for c in doc.children(doc.existing_template_content(n).unwrap_or(n)) {
                         ser(doc, c, out);
                     }
                     out.push_str(&format!("</{}>", e.name));
@@ -1020,7 +1039,7 @@ impl HtmlParser for TestHtml {
         if include_node {
             ser(doc, node, &mut out);
         } else {
-            for c in doc.children(node) {
+            for c in doc.children(doc.existing_template_content(node).unwrap_or(node)) {
                 ser(doc, c, &mut out);
             }
         }
@@ -1159,6 +1178,7 @@ pub struct TestSurface {
     pub pixels: Vec<u8>,
     pub revision: u64,
     pub alpha: bool,
+    pub tainted: bool,
 }
 
 impl TestCanvas {
@@ -1188,6 +1208,7 @@ impl TestCanvas {
                 pixels,
                 revision,
                 alpha,
+                tainted: false,
             },
         );
         Some(handle)
@@ -1219,6 +1240,7 @@ impl CanvasService for TestCanvas {
                     pixels,
                     revision,
                     alpha,
+                    tainted: false,
                 },
             );
         }
@@ -1229,15 +1251,16 @@ impl CanvasService for TestCanvas {
     }
 
     fn copy(&self, handle: u32) -> Option<u32> {
-        let (width, height, alpha, pixels) = {
+        let (width, height, alpha, tainted, pixels) = {
             let m = self.lock();
             let s = m.surfaces.get(&handle)?;
-            (s.width, s.height, s.alpha, s.pixels.clone())
+            (s.width, s.height, s.alpha, s.tainted, s.pixels.clone())
         };
         let mut m = self.lock();
         let copy = Self::create_surface(&mut m, width, height, alpha)?;
         if let Some(s) = m.surfaces.get_mut(&copy) {
             s.pixels = pixels;
+            s.tainted = tainted;
         }
         Some(copy)
     }
@@ -1276,7 +1299,7 @@ impl CanvasService for TestCanvas {
         ops: &[u8],
         strings: &[String],
         _text: &dyn TextSystem,
-        _image: &mut dyn FnMut(u32) -> Option<CanvasImage>,
+        _sources: &mut dyn CanvasSources,
     ) -> bool {
         let mut m = self.lock();
         m.dispatches.push((handle, ops.len(), strings.to_vec()));
@@ -1290,6 +1313,19 @@ impl CanvasService for TestCanvas {
         }
     }
 
+    fn taint(&self, handle: u32) {
+        if let Some(s) = self.lock().surfaces.get_mut(&handle) {
+            s.tainted = true;
+        }
+    }
+
+    fn origin_clean(&self, handle: u32) -> bool {
+        self.lock()
+            .surfaces
+            .get(&handle)
+            .is_none_or(|s| !s.tainted)
+    }
+
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
         let m = self.lock();
         let s = m.surfaces.get(&handle)?;
@@ -1297,6 +1333,7 @@ impl CanvasService for TestCanvas {
             width: s.width,
             height: s.height,
             pixels: s.pixels.clone(),
+            origin_clean: !s.tainted,
         })
     }
 

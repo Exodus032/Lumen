@@ -424,3 +424,205 @@ fn active_players_come_due_without_timers() {
     f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("v.duration"), "10");
 }
+
+/// Whether the context still owns player `index`.
+fn alive(media: &Arc<FakeMedia>, index: usize) -> bool {
+    Arc::strong_count(&media.players.lock().unwrap()[index]) > 1
+}
+
+const DETACHED: &str = "var log = [];
+    function sound(url) {
+      const a = new Audio(url);
+      for (const t of ['loadstart','loadedmetadata','canplay','canplaythrough','play','playing','pause','seeked','ended'])
+        a.addEventListener(t, () => log.push(t));
+      return a;
+    }";
+
+/// An `<audio>` outside the document loads by itself, plays to `ended` and
+/// plays again, over one player.
+#[test]
+fn detached_audio_loads_plays_and_replays() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(DETACHED);
+    f.run("var a = sound('s.mp4')");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("log.join(',')"),
+        "loadstart,loadedmetadata,canplay,canplaythrough"
+    );
+    assert_eq!(f.eval("a.duration + ' ' + a.preload"), "10 auto");
+
+    // The autoplay policy is the one for elements in the page.
+    f.run("a.play().catch(e => window.r = e.name)");
+    assert_eq!(f.eval("r"), "NotAllowedError");
+    let v = vnode(&f);
+    f.ctx.dispatch_event(EventTarget::Node(v), &click());
+
+    f.run("log = []; a.play()");
+    let player = media.player(0);
+    *player.current.lock().unwrap() = 10.0;
+    f.ctx.run_pending(Instant::now());
+    let events = f.host.borrow().events.clone();
+    assert!(events.contains(&EngineEvent::AudioPlaying(true)), "{events:?}");
+    player.push(PlayerEvent::Ended);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("log.join(',')"), "play,playing,ended");
+    assert_eq!(f.eval("[a.ended, a.paused, a.currentTime] + ''"), "true,true,10");
+
+    f.run("log = []; a.play()");
+    player.push(PlayerEvent::Seeked);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("[a.ended, a.paused, a.currentTime] + ''"), "false,false,0");
+    assert_eq!(f.eval("log.includes('playing')"), "true");
+    let calls = player.calls();
+    assert_eq!(calls, ["rate 1", "play", "seek 0", "play"]);
+    assert_eq!(media.count(), 1);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Resource selection waits for the script: attributes and a position set
+/// after `src` count.
+#[test]
+fn attributes_set_after_src_count() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run("var a = new Audio(); a.src = 's.mp4'; a.crossOrigin = 'anonymous'; a.currentTime = 3");
+    assert_eq!(f.eval("a.currentTime"), "3");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        media.request(0).expect("progressive").credentials,
+        lumen_common::net::Credentials::SameOrigin
+    );
+    assert_eq!(media.player(0).calls(), ["rate 1", "seek 3"]);
+
+    f.run("var b = new Audio(); b.src = 's.mp4'; b.preload = 'none'");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(media.count(), 1);
+    // `play()` in the same task does not wait.
+    f.run("var c = new Audio(); c.src = 's.mp4'; c.muted = true; c.play(); window.was = c.paused");
+    assert_eq!(f.eval("was"), "false");
+    assert_eq!(media.count(), 2);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Script need not hold a playing element: it plays on, reports `ended` and
+/// is freed with its player after that.
+#[test]
+fn unreferenced_audio_plays_to_the_end() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(DETACHED);
+    f.run("{ const a = sound('s.mp4'); a.muted = true; a.onended = () => log.push('by ' + a.localName); a.play(); }");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.collect_garbage();
+    assert!(alive(&media, 0));
+    media.player(0).push(PlayerEvent::Ended);
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("log.slice(-2).join(',')"), "ended,by audio");
+    // The stopped `timeupdate` timer was the last to know it.
+    f.ctx.run_pending(Instant::now() + Duration::from_millis(300));
+    f.ctx.collect_garbage();
+    assert!(!alive(&media, 0));
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Paused elements keep their player while script can reach them, through
+/// any node of their tree.
+#[test]
+fn paused_detached_elements_live_while_reachable() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run(
+        "var a = new Audio('a.mp4');
+         var d = document.createElement('div');
+         d.append(document.createElement('video'));
+         d.firstChild.src = 'b.mp4';
+         new Audio('c.mp4');",
+    );
+    f.ctx.run_pending(Instant::now());
+    f.ctx.collect_garbage();
+    let state = |media| [0, 1, 2].map(|i| alive(media, i));
+    assert_eq!(state(&media), [true, true, false]);
+    assert_eq!(f.eval("d.firstChild.readyState"), "4");
+    f.run("a = null; d = null");
+    f.ctx.collect_garbage();
+    assert_eq!(state(&media), [false; 3]);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+#[test]
+fn removal_from_the_document_pauses() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    listen(&mut f);
+    start(&mut f);
+    f.run("v.muted = true; v.play()");
+    // Moved within a task: goes on.
+    f.run("v.remove(); document.body.append(v)");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.paused"), "false");
+
+    f.run("log.length = 0; v.remove()");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("v.paused"), "true");
+    assert_eq!(f.eval("log.filter(t => t === 'pause').length"), "1");
+    assert_eq!(media.player(0).calls(), ["rate 1", "play", "pause"]);
+
+    // It keeps its media and may play outside.
+    f.run("v.play()");
+    f.ctx
+        .run_pending(Instant::now() + Duration::from_millis(300));
+    assert_eq!(f.eval("v.paused + ' ' + v.readyState"), "false 4");
+    assert_eq!(media.count(), 1);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// The overlapping-sounds idiom: every clone loads, plays and is released.
+#[test]
+fn cloned_sounds_overlap_and_are_released() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run("var a = new Audio('s.mp4'); a.muted = true;");
+    f.run(
+        "for (let i = 0; i < 50; i++) {
+           const c = a.cloneNode();
+           c.onended = () => { window.last = c; };
+           c.play();
+         }",
+    );
+    f.ctx.run_pending(Instant::now());
+    f.ctx.collect_garbage();
+    assert_eq!(media.count(), 51);
+    assert!((0..51).all(|i| alive(&media, i)));
+    for i in 1..51 {
+        media.player(i).push(PlayerEvent::Ended);
+    }
+    // Without a collection from outside: the original and `last` remain.
+    let base = Instant::now();
+    f.ctx.run_pending(base);
+    for ms in [1_100, 1_200, 1_300] {
+        f.ctx.run_pending(base + Duration::from_millis(ms));
+    }
+    assert_eq!((0..51).filter(|&i| alive(&media, i)).count(), 2);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Navigation and closing the tab drop the context.
+#[test]
+fn players_end_with_their_context() {
+    let media = FakeMedia::new();
+    loaded(&media);
+    let mut f = media_fixture(media.clone());
+    f.run("{ const a = new Audio('s.mp4'); a.muted = true; a.loop = true; a.play(); }");
+    f.ctx.run_pending(Instant::now());
+    assert!(alive(&media, 0));
+    drop(f);
+    assert!(!alive(&media, 0));
+}

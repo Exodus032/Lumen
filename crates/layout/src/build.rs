@@ -25,7 +25,7 @@ use lumen_common::media::VideoMap;
 use lumen_common::style::{
     BorderCollapse, BorderStyle, Color, ComputedStyle, Content, Direction, Display, Float,
     LengthPercentage, LengthPercentageAuto, ListStylePosition, ListStyleType, Overflow, Position,
-    PseudoElement, StyleMap, TableLayout,
+    PseudoElement, StyleMap, TableLayout, TextBoxTrim,
 };
 use lumen_common::text::{FontDescriptor, ShapedText, TextSystem};
 use taffy::NodeId;
@@ -671,6 +671,7 @@ impl<'a> Builder<'a> {
                 replaced: true,
             };
             let mut ts = self.taffy_style(style, Inner::Flow, role);
+            ts.item_fills_available = rep.natural.is_none() && rep.ratio.is_some();
             let (font, root_font) = self.svg_fonts(id);
             let attr_dim = |name: &str| {
                 let v = e.attr(name)?;
@@ -742,7 +743,7 @@ impl<'a> Builder<'a> {
         }
 
         let mut inside_marker = None;
-        if style.display == Display::ListItem {
+        if style.display == Display::ListItem || style.inline_list_item {
             inside_marker = self.marker(id, node, style);
         }
 
@@ -773,6 +774,10 @@ impl<'a> Builder<'a> {
                 } else {
                     self.build_flow_children(node, id, style, inside_marker);
                 }
+                let trim = style.text_box_trim;
+                if trim != TextBoxTrim::None {
+                    self.trim_text_box(node, trim.start(), trim.end());
+                }
                 // Unconsumed (no line inside): an ancestor's pending pseudo-element
                 // still applies to whatever line comes next.
                 if self.first_line.as_ref().is_some_and(|p| p.token == token) {
@@ -798,6 +803,55 @@ impl<'a> Builder<'a> {
         node
     }
 
+    /// Trim the first (`start`) and last (`end`) formatted line in block
+    /// container `node` (CSS Inline 3 §5.2): its own lines, or those of its
+    /// first/last in-flow block without padding or border on that side.
+    fn trim_text_box(&mut self, node: NodeId, start: bool, end: bool) {
+        for (side, wanted) in [(0, start), (1, end)] {
+            if !wanted {
+                continue;
+            }
+            let mut at = node;
+            loop {
+                let n = self.tree.node_mut(at);
+                match &mut n.kind {
+                    BoxKind::Inline(ic) => {
+                        if side == 0 {
+                            ic.trim.0 = true;
+                        } else {
+                            ic.trim.1 = true;
+                        }
+                        break;
+                    }
+                    BoxKind::Block | BoxKind::Columns(_) => {}
+                    _ => break,
+                }
+                let in_flow = |c: &&NodeId| !is_out_of_flow(&self.tree.node(**c).style);
+                let children = &self.tree.node(at).children;
+                let next = if side == 0 {
+                    children.iter().find(in_flow)
+                } else {
+                    children.iter().rev().find(in_flow)
+                };
+                let Some(&next) = next else { break };
+                let child = self.tree.node(next);
+                let s = &child.style;
+                let (padding, border) = if side == 0 {
+                    (s.padding.top, s.border_width.top)
+                } else {
+                    (s.padding.bottom, s.border_width.bottom)
+                };
+                if child.dom.is_some() {
+                    if padding != LengthPercentage::ZERO || border != 0.0 {
+                        break;
+                    }
+                    self.tree.trims_across = true;
+                }
+                at = next;
+            }
+        }
+    }
+
     /// The list item's marker: an outside marker is attached to `node`; an
     /// inside marker is returned as generated text to put in the first line.
     fn marker(
@@ -808,7 +862,9 @@ impl<'a> Builder<'a> {
     ) -> Option<(String, Arc<ComputedStyle>)> {
         let pseudo = self.pseudo(id, PseudoElement::Marker);
         let ms = pseudo.clone().unwrap_or_else(|| style.clone());
-        let outside = style.list_style_position == ListStylePosition::Outside;
+        // An inline-level list item's marker is always inside.
+        let outside = style.list_style_position == ListStylePosition::Outside
+            && !style.inline_list_item;
         let generated = matches!(
             pseudo.as_ref().map(|p| &p.content),
             Some(Content::None | Content::Items(_))
@@ -832,16 +888,7 @@ impl<'a> Builder<'a> {
             }));
             return None;
         }
-        let text = match pseudo.as_ref().map(|p| &p.content) {
-            Some(Content::None) => None,
-            Some(Content::Items(items)) => {
-                let items = items.clone();
-                self.counters.enter_pseudo(&ms, id);
-                Some(self.counters.content_text(&items))
-            }
-            _ => marker_text(ms.list_style_type, self.counters.list_item()),
-        }
-        .filter(|t| !t.is_empty())?;
+        let (text, ms) = self.marker_text(id, style)?;
         if !outside {
             return Some((text, ms));
         }
@@ -855,6 +902,28 @@ impl<'a> Builder<'a> {
         }));
         None
     }
+
+    /// The marker's text and style; `None` when it has none.
+    fn marker_text(
+        &mut self,
+        id: DomId,
+        style: &Arc<ComputedStyle>,
+    ) -> Option<(String, Arc<ComputedStyle>)> {
+        let pseudo = self.pseudo(id, PseudoElement::Marker);
+        let ms = pseudo.clone().unwrap_or_else(|| style.clone());
+        let text = match pseudo.as_ref().map(|p| &p.content) {
+            Some(Content::None) => None,
+            Some(Content::Items(items)) => {
+                let items = items.clone();
+                self.counters.enter_pseudo(&ms, id);
+                Some(self.counters.content_text(&items))
+            }
+            _ => marker_text(ms.list_style_type, self.counters.list_item()),
+        }
+        .filter(|t| !t.is_empty())?;
+        Some((text, ms))
+    }
+
 
     fn build_flow_children(
         &mut self,
@@ -1287,6 +1356,14 @@ impl<'a> Builder<'a> {
                         }
                     }
                     flow.open.push((child, style.clone()));
+                    if style.inline_list_item
+                        && let Some((marker, ms)) = self.marker_text(child, &style)
+                        && let Some(run) = flow.run.as_mut()
+                    {
+                        run.open_box(child, &ms, true);
+                        run.push_generated(child, &marker, &ms);
+                        run.close_box();
+                    }
                     self.collect_pseudo(child, PseudoElement::Before, flow);
                     self.collect_children(child, &style, flow);
                     self.collect_pseudo(child, PseudoElement::After, flow);

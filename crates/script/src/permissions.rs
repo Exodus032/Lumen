@@ -13,18 +13,20 @@
 //! devices, clipboard text) come back from helper threads as
 //! [`HubEvent::Platform`] to the asking realm.
 //!
-//! Documents without a secure tuple origin, and frames of another origin
-//! than their parent, are denied every permission without a prompt
-//! (Chrome: powerful features need a secure context; cross-origin frames
-//! need a Permissions Policy delegation, which Lumen does not model).
+//! Insecure documents and pages of opaque origin are denied every
+//! permission without a prompt. Frames follow their permissions policy
+//! (`lumen_common::security::PermissionsPolicy`: `allow` attributes and
+//! `Permissions-Policy` headers of all ancestors) and act in the name of
+//! the top-level document's origin, as in Chrome.
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lumen_common::Url;
 use lumen_common::msg::EngineEvent;
 use lumen_common::permissions::{
-    Answer, DeviceServices, GeoError, MediaDevice, NotificationAction, NotificationRequest,
+    Answer, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction, NotificationRequest,
     PermissionName, PermissionPrompt, PermissionState, PermissionStore, Position, SiteEvent,
     next_id, origin_key,
 };
@@ -82,22 +84,45 @@ pub(crate) enum PlatformAnswer {
     Clipboard(Option<String>),
 }
 
-/// The realm's permission key: its secure tuple origin, `None` when it
-/// gets no permissions (insecure, opaque, or a cross-origin frame).
-fn key(sh: &Shared) -> Option<String> {
-    let origin = origin_key(&sh.doc_url())?;
-    if sh.is_frame.get()
-        && let Some(parent) = sh.parent_origin.borrow().as_deref()
-        && parent != origin
-    {
-        return None;
+/// Whose permissions the document uses: the top-level document's secure
+/// tuple origin (Chrome's permission delegation: a frame asks in the name
+/// of the page the user is on). `None`: it gets none (insecure, or the top
+/// document is opaque).
+fn site(sh: &Shared) -> Option<String> {
+    let url = sh.client().url;
+    let policy = sh.with_doc(|d| d.security.as_ref().map(|s| s.policy.top().clone()));
+    let Some(top) = policy else {
+        return origin_key(&url);
+    };
+    // Insecure documents get nothing, wherever they are framed.
+    if url.scheme() == "http" {
+        origin_key(&url)?;
     }
-    Some(origin)
+    origin_key(&Url::parse(&top.ascii_serialization()).ok()?)
+}
+
+/// The key of `name`'s decisions for the document ([`site`]), `None` when
+/// it does not have the permission's feature: geolocation, capture and
+/// clipboard follow the frames' permissions policy; notifications and
+/// persistent storage only documents of the top-level origin may ask for.
+fn key(sh: &Shared, name: PermissionName) -> Option<String> {
+    let allowed = sh.with_doc(|d| {
+        d.security.as_ref().is_none_or(|s| {
+            s.policy
+                .allows(name)
+                .unwrap_or_else(|| s.origin == *s.policy.top())
+        })
+    });
+    if allowed { site(sh) } else { None }
 }
 
 fn state_of(sh: &Shared, name: PermissionName) -> PermissionState {
-    match key(sh) {
+    match key(sh, name) {
         Some(origin) => sh.perms.store.state(&origin, name),
+        // (`persist()` refuses there; Chrome's query does not say so.)
+        None if name == PermissionName::PersistentStorage && site(sh).is_some() => {
+            PermissionState::Prompt
+        }
         None => PermissionState::Denied,
     }
 }
@@ -136,6 +161,36 @@ fn device_hash(sh: &Shared, origin: &str, salt: &str, id: &str) -> String {
         .collect()
 }
 
+/// The devices this realm may see: all of a kind once its capture permission
+/// is granted (speakers go with the microphone); before that one row without
+/// id and label per kind present, as Chrome lists them.
+fn visible_devices(sh: &Shared, list: Vec<MediaDevice>) -> Vec<[String; 4]> {
+    // (Ids are the frame's own site's, not the page's.)
+    let origin = sh.origin().ascii_serialization();
+    let mut rows = Vec::new();
+    for (kind, permission) in [
+        (MediaKind::AudioInput, PermissionName::Microphone),
+        (MediaKind::VideoInput, PermissionName::Camera),
+        (MediaKind::AudioOutput, PermissionName::Microphone),
+    ] {
+        let name = || kind.as_str().to_owned();
+        let mut devices = list.iter().filter(|d| d.kind == kind);
+        if state_of(sh, permission) == PermissionState::Granted {
+            rows.extend(devices.map(|d| {
+                [
+                    name(),
+                    device_hash(sh, &origin, "id", &d.id),
+                    d.label.clone(),
+                    device_hash(sh, &origin, "group", &d.id),
+                ]
+            }));
+        } else if devices.next().is_some() {
+            rows.push([name(), String::new(), String::new(), String::new()]);
+        }
+    }
+    rows
+}
+
 /// A platform answer as script sees it: a position object (or `{code,
 /// message}`), `[kind, deviceId, label, groupId]` rows, or the text.
 pub(crate) fn answer_to_js<'js>(
@@ -168,15 +223,9 @@ pub(crate) fn answer_to_js<'js>(
             o.into_value()
         }
         PlatformAnswer::Devices(list) => {
-            let origin = key(sh).unwrap_or_default();
             let rows = Array::new(ctx.clone())?;
-            for (i, d) in list.into_iter().enumerate() {
-                let row = Array::new(ctx.clone())?;
-                row.set(0, d.kind.as_str())?;
-                row.set(1, device_hash(sh, &origin, "id", &d.id))?;
-                row.set(2, d.label)?;
-                row.set(3, device_hash(sh, &origin, "group", &d.id))?;
-                rows.set(i, row)?;
+            for (i, device) in visible_devices(sh, list).into_iter().enumerate() {
+                rows.set(i, Vec::from(device))?;
             }
             rows.into_value()
         }
@@ -189,7 +238,7 @@ pub(crate) fn answer_to_js<'js>(
 
 /// Build `N.perm()`.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
-    let f = Object::new(ctx.clone())?;
+    let f = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -202,7 +251,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     });
     // Subscribe to change events (a `PermissionStatus` exists).
     def!("watch", |sh| -> Result<()> {
-        if let Some(origin) = key(&sh) {
+        if let Some(origin) = site(&sh) {
             subscribe(&sh, &origin);
         }
         Ok(())
@@ -212,15 +261,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     // dismissed at once (the host shows no prompts), else the id of the
     // prompt now showing.
     def!("request", |sh, names: String| -> Result<f64> {
-        let Some(origin) = key(&sh) else {
+        let Some(origin) = site(&sh) else {
             return Ok(0.0);
         };
         let names: Vec<PermissionName> =
             names.split(',').filter_map(PermissionName::parse).collect();
-        let states: Vec<PermissionState> = names
-            .iter()
-            .map(|&n| sh.perms.store.state(&origin, n))
-            .collect();
+        let states: Vec<PermissionState> = names.iter().map(|&n| state_of(&sh, n)).collect();
         if states.contains(&PermissionState::Denied) || !states.contains(&PermissionState::Prompt) {
             return Ok(0.0);
         }
@@ -252,7 +298,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     // Chrome denies notification requests in incognito after a random
     // delay, as if the user had blocked them.
     def!("incognitoDeny", |sh| -> Result<()> {
-        if let Some(origin) = key(&sh)
+        if let Some(origin) = key(&sh, PermissionName::Notifications)
             && sh.perms.store.is_incognito()
             && sh.perms.store.state(&origin, PermissionName::Notifications)
                 == PermissionState::Prompt
@@ -266,7 +312,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     // `navigator.storage.persist()`: granted with notification permission
     // (one of Chrome's engagement heuristics), never prompted.
     def!("persist", |sh| -> Result<bool> {
-        let Some(origin) = key(&sh) else {
+        let Some(origin) = key(&sh, PermissionName::PersistentStorage) else {
             return Ok(false);
         };
         let store = &sh.perms.store;
@@ -330,7 +376,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     tag: String,
                     flags: u32|
      -> Result<f64> {
-        let Some(origin) = key(&sh) else {
+        let Some(origin) = key(&sh, PermissionName::Notifications) else {
             return Ok(0.0);
         };
         if sh.perms.store.state(&origin, PermissionName::Notifications) != PermissionState::Granted

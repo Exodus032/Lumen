@@ -4,6 +4,11 @@
 //! stencil and depth tests, blending into several colour targets, and
 //! transform feedback capture.
 //!
+//! Vertices and fragments run through lane programs ([`super::exec`]) in
+//! batches of [`N`]. A batch takes fragments of successive primitives;
+//! their results are tested and written in submission order. Draws worth
+//! it split into bands of rows shaded by several threads.
+//!
 //! Render targets are GL-oriented: row 0 is window y = 0 (the bottom). The
 //! default framebuffer may render at a reduced internal resolution (see
 //! [`super::state::MAX_INTERNAL_PIXELS`]); `scale_x/y` map canvas pixels to
@@ -11,12 +16,18 @@
 //! shared edges are hit exactly once.
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
+use super::exec::{LaneProgram, Machine};
+use super::lanes::{self, Lanes, Mask, N, bits, from_i32};
+use super::lower::Input;
 use super::state::{
-    ATTRIB_SLOTS, AttribPointer, Buffer, GlState, Program, StencilFace, VertexArray, g,
+    ATTRIB_SLOTS, AttribPointer, Buffer, GlState, LinkedLanes, Program, StencilFace, VertexArray, g,
 };
 use super::tex::{self, Format, Kind, Sampler};
-use super::vm::{FragInputs, Vm, run_quad};
 
 pub enum TargetData<'a> {
     U8(&'a mut [u8]),
@@ -38,10 +49,27 @@ pub struct Targets<'a> {
     pub height: u32,
 }
 
-/// Transform feedback capture: per item the vertex shader varying offset
-/// (`None`: `gl_Position`) and slot count.
+/// What transform feedback captures of every vertex.
 pub struct TfSpec {
-    pub items: Vec<(Option<u32>, u32)>,
+    pub items: Vec<TfItem>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TfItem {
+    Position,
+    PointSize,
+    /// Vertex shader varying slots: offset and count.
+    Varying(u32, u32),
+}
+
+impl TfItem {
+    pub fn slots(self) -> u32 {
+        match self {
+            TfItem::Position => 4,
+            TfItem::PointSize => 1,
+            TfItem::Varying(_, n) => n,
+        }
+    }
 }
 
 pub struct DrawRequest<'a> {
@@ -76,27 +104,11 @@ pub struct DrawResult {
     pub samples: u64,
     /// Captured transform feedback values, interleaved per vertex.
     pub captured: Vec<f32>,
-    pub captured_vertices: u64,
+    /// The draw was refused because it needs too much memory.
+    pub out_of_memory: bool,
 }
 
-#[derive(Clone)]
-struct VertexOut {
-    clip: [f32; 4],
-    point_size: f32,
-    vary: Vec<f32>,
-}
-
-/// A bound attribute buffer: its bytes, layout and divisor.
-type AttribSource<'a> = (&'a [u8], AttribPointer, u32);
-
-/// Vertex shading inputs shared by every vertex of a draw.
-struct VertexFetch<'a> {
-    /// Per program attribute: per column location, the bound buffer or the
-    /// generic value.
-    attrs: Vec<(usize, Option<AttribSource<'a>>)>,
-}
-
-fn read_attrib(data: &[u8], ptr: &AttribPointer, vertex: usize) -> [f32; 4] {
+pub(super) fn read_attrib(data: &[u8], ptr: &AttribPointer, vertex: usize) -> [f32; 4] {
     let comps = ptr.size.clamp(1, 4) as usize;
     let size = match ptr.ty {
         g_ty::FLOAT | g_ty::INT | g_ty::UNSIGNED_INT | g_ty::FIXED => 4,
@@ -115,7 +127,34 @@ fn read_attrib(data: &[u8], ptr: &AttribPointer, vertex: usize) -> [f32; 4] {
         elem
     };
     let base = vertex * stride + ptr.offset.max(0) as usize;
+    if ptr.integer {
+        // `vertexAttribIPointer`: integer slots.
+        let mut out = [0.0, 0.0, 0.0, from_i32(1)];
+        for (slot, raw) in out.iter_mut().take(comps).zip(
+            data.get(base..base + elem)
+                .unwrap_or_default()
+                .chunks_exact(size),
+        ) {
+            *slot = from_i32(match (ptr.ty, raw) {
+                (g_ty::BYTE, [a]) => i32::from(*a as i8),
+                (_, [a]) => i32::from(*a),
+                (g_ty::SHORT, [a, b]) => i32::from(i16::from_le_bytes([*a, *b])),
+                (_, [a, b]) => i32::from(u16::from_le_bytes([*a, *b])),
+                (_, [a, b, c, d]) => i32::from_le_bytes([*a, *b, *c, *d]),
+                _ => 0,
+            });
+        }
+        return out;
+    }
     let mut out = [0.0f32, 0.0, 0.0, 1.0];
+    if ptr.ty == g_ty::FLOAT
+        && let Some(raw) = data.get(base..base + elem)
+    {
+        for (slot, raw) in out.iter_mut().zip(raw.chunks_exact(4)) {
+            *slot = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        }
+        return out;
+    }
     if packed {
         let Some(raw) = data.get(base..base + 4) else {
             return out;
@@ -144,7 +183,7 @@ fn read_attrib(data: &[u8], ptr: &AttribPointer, vertex: usize) -> [f32; 4] {
         }
         return out;
     }
-    let norm = ptr.normalized && !ptr.integer;
+    let norm = ptr.normalized;
     for (i, slot) in out.iter_mut().take(comps).enumerate() {
         let at = base + i * size;
         let Some(raw) = data.get(at..at + size) else {
@@ -208,7 +247,7 @@ mod g_ty {
 }
 
 /// Read the index list of an indexed draw (`None`: out of range).
-fn read_indices(buffer: &[u8], ty: u32, offset: u64, count: usize) -> Option<Vec<u32>> {
+pub(super) fn read_indices(buffer: &[u8], ty: u32, offset: u64, count: usize) -> Option<Vec<u32>> {
     let size = match ty {
         0x1401 => 1,
         0x1403 => 2,
@@ -230,14 +269,344 @@ fn read_indices(buffer: &[u8], ty: u32, offset: u64, count: usize) -> Option<Vec
     })
 }
 
+/// The vertices of a draw after shading (clipping appends more).
+struct Vertices {
+    clip: Vec<[f32; 4]>,
+    point_size: Vec<f32>,
+    /// `stride` varying values per vertex, in the order of the vertex
+    /// program's results.
+    vary: Vec<f32>,
+    stride: usize,
+}
+
+impl Vertices {
+    fn truncate(&mut self, n: usize) {
+        self.clip.truncate(n);
+        self.point_size.truncate(n);
+        self.vary.truncate(n * self.stride);
+    }
+
+    fn vary(&self, v: usize) -> &[f32] {
+        &self.vary[v * self.stride..(v + 1) * self.stride]
+    }
+
+    /// Append the vertex `t` of the way from `a` to `b`.
+    fn lerp(&mut self, a: usize, b: usize, t: f32) -> usize {
+        let (p, q) = (self.clip[a], self.clip[b]);
+        self.clip
+            .push(std::array::from_fn(|c| p[c] + (q[c] - p[c]) * t));
+        self.point_size.push(self.point_size[a]);
+        for i in 0..self.stride {
+            let (x, y) = (
+                self.vary[a * self.stride + i],
+                self.vary[b * self.stride + i],
+            );
+            self.vary.push(x + (y - x) * t);
+        }
+        self.clip.len() - 1
+    }
+}
+
+/// Where the vertex program reads one attribute location.
+struct AttribFetch<'a> {
+    /// Bytes, layout and divisor of the bound buffer (`None`: the generic
+    /// value).
+    source: Option<(&'a [u8], AttribPointer, u32)>,
+    generic: [f32; 4],
+    /// Component and register.
+    regs: Vec<(usize, u32)>,
+}
+
+/// The benchmark's limit on the threads of a draw.
+#[cfg(test)]
+pub(super) static THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub(super) fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let cores =
+        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(16)));
+    #[cfg(test)]
+    let cores = cores.min(THREADS.load(Relaxed));
+    cores
+}
+
+impl AttribFetch<'_> {
+    /// Set the registers of the first `n` lanes, which hold vertices
+    /// `index` of the instances `instance`.
+    fn read(&self, index: &[u32; N], instance: &[u32; N], n: usize, regs: &mut [Lanes]) {
+        let Some((data, ptr, divisor)) = &self.source else {
+            for (comp, reg) in &self.regs {
+                regs[*reg as usize] = Lanes::splat(self.generic[*comp]);
+            }
+            return;
+        };
+        let mut element = *index;
+        if *divisor > 0 {
+            element = instance.map(|i| i / divisor);
+        }
+        let element = &element[..n];
+        let ptr = AttribPointer {
+            size: ptr.size.clamp(1, 4),
+            offset: ptr.offset.max(0),
+            ..*ptr
+        };
+        let float = !ptr.integer;
+        for (comp, reg) in &self.regs {
+            let out = &mut regs[*reg as usize];
+            let from = (*data, &ptr, element, *comp);
+            // The common formats, a whole component at a time.
+            match (ptr.ty, ptr.normalized) {
+                (g_ty::FLOAT, _) => column(from, out, f32::from_le_bytes),
+                (g_ty::SHORT, false) if float => {
+                    column(from, out, |b| f32::from(i16::from_le_bytes(b)));
+                }
+                (g_ty::UNSIGNED_SHORT, false) if float => {
+                    column(from, out, |b| f32::from(u16::from_le_bytes(b)));
+                }
+                (g_ty::UNSIGNED_BYTE, false) if float => column(from, out, |[b]| f32::from(b)),
+                (g_ty::UNSIGNED_BYTE, true) if float => {
+                    column(from, out, |[b]| f32::from(b) / 255.0);
+                }
+                _ => {
+                    for (l, element) in element.iter().enumerate() {
+                        out.set(l, read_attrib(data, &ptr, *element as usize)[*comp]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read component `comp` of the vertices `element` with `decode`.
+#[inline(always)]
+fn column<const S: usize>(
+    (data, ptr, element, comp): (&[u8], &AttribPointer, &[u32], usize),
+    out: &mut Lanes,
+    decode: impl Fn([u8; S]) -> f32,
+) {
+    let missing = if comp == 3 { 1.0 } else { 0.0 };
+    if comp >= ptr.size as usize {
+        *out = Lanes::splat(missing);
+        return;
+    }
+    let stride = match ptr.stride {
+        0 => S * ptr.size as usize,
+        n => n as usize,
+    };
+    let data = data.get(ptr.offset as usize + comp * S..).unwrap_or(&[]);
+    for (o, element) in out.as_flat_mut().iter_mut().zip(element) {
+        let raw = data
+            .get(*element as usize * stride..)
+            .and_then(|rest| rest.first_chunk::<S>());
+        *o = raw.map_or(missing, |raw| decode(*raw));
+    }
+}
+
+/// Recent nanoseconds a draw's own thread spent waiting for the others at
+/// the end: next to nothing on an idle machine, but many milliseconds when
+/// new threads have to queue for a core.
+static WAIT: AtomicU64 = AtomicU64::new(100_000);
+
+/// Threads worth using for `nanoseconds` of work: starting one takes the
+/// starter about 45 µs, so the time is least near the square root of the
+/// ratio. Work that would gain less than the expected wait stays on one
+/// thread; the estimate fades meanwhile, so it is tried again.
+fn worker_count(nanoseconds: f64) -> usize {
+    const START: f64 = 45_000.0;
+    let threads = ((nanoseconds / START).sqrt() as usize).min(cores());
+    if threads < 2 {
+        return 1;
+    }
+    let gain = nanoseconds - nanoseconds / threads as f64 - threads as f64 * START;
+    let wait = WAIT.load(Relaxed);
+    if gain < wait as f64 {
+        WAIT.store(wait - wait / 32, Relaxed);
+        return 1;
+    }
+    threads
+}
+
+fn note_wait(waited: Duration) {
+    let (old, new) = (WAIT.load(Relaxed), waited.as_nanos() as u64);
+    let mean = if new > old {
+        old.midpoint(new)
+    } else {
+        old - (old - new) / 4
+    };
+    WAIT.store(mean, Relaxed);
+}
+
+/// Run every item of `work` on `threads` threads; each takes the next one
+/// when it is done. `start` makes a thread's state.
+fn run_parallel<T: Send, S, R: Send>(
+    threads: usize,
+    work: Vec<T>,
+    start: impl Fn() -> S + Sync,
+    run: impl Fn(&mut S, T) -> R + Sync,
+) -> Vec<R> {
+    if threads <= 1 || work.len() <= 1 {
+        let mut state = start();
+        return work.into_iter().map(|item| run(&mut state, item)).collect();
+    }
+    let threads = threads.min(work.len());
+    let count = work.len();
+    let queue = Mutex::new(work.into_iter().enumerate());
+    let worker = || {
+        let mut state = start();
+        let mut out = Vec::new();
+        loop {
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((i, item)) = next else {
+                return out;
+            };
+            out.push((i, run(&mut state, item)));
+        }
+    };
+    let mut results: Vec<(usize, R)> = Vec::with_capacity(count);
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
+        results.extend(worker());
+        let start = Instant::now();
+        for handle in others {
+            results.extend(
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        note_wait(start.elapsed());
+    });
+    results.sort_unstable_by_key(|(i, _)| *i);
+    results.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Shade `count` vertices: vertex `j` is `j % per_instance` of instance
+/// `j / per_instance`, its index given by `index_of`.
+fn shade_vertices(
+    req: &DrawRequest<'_>,
+    vs: &LaneProgram,
+    draw_id: i32,
+    count: usize,
+    per_instance: usize,
+    index_of: impl Fn(usize) -> u32 + Sync,
+) -> Vertices {
+    let mut fetches: Vec<AttribFetch<'_>> = Vec::new();
+    let mut slots: Vec<usize> = Vec::new();
+    let (mut vertex_id, mut instance_id) = (None, None);
+    for (input, reg) in &vs.inputs {
+        match input {
+            Input::Attrib(loc, comp) => {
+                let loc = *loc as usize;
+                if loc >= ATTRIB_SLOTS {
+                    continue;
+                }
+                let at = slots.iter().position(|l| *l == loc).unwrap_or_else(|| {
+                    let source = req.vao.pointers[loc]
+                        .filter(|_| req.vao.enabled[loc])
+                        .and_then(|ptr| {
+                            let buffer = req.buffers.get(&ptr.buffer)?;
+                            Some((&buffer.data[..], ptr, req.vao.divisors[loc]))
+                        });
+                    slots.push(loc);
+                    fetches.push(AttribFetch {
+                        source,
+                        generic: req.state.attrib_values[loc],
+                        regs: Vec::new(),
+                    });
+                    fetches.len() - 1
+                });
+                fetches[at].regs.push((usize::from(*comp), *reg));
+            }
+            Input::VertexId => vertex_id = Some(*reg as usize),
+            Input::InstanceId => instance_id = Some(*reg as usize),
+            _ => {}
+        }
+    }
+    let uniforms = &req.program.uniform_values[..];
+    let values = vs.uniform_values(uniforms, [1.0; 2], draw_id);
+    let stride = vs.varyings.len();
+    let shade = |machine: &mut Machine<'_>, range: Range<usize>| -> Vertices {
+        let n = range.len();
+        let mut out = Vertices {
+            clip: vec![[0.0; 4]; n],
+            point_size: vec![0.0; n],
+            vary: vec![0.0; n * stride],
+            stride,
+        };
+        let mut vertex = range.start % per_instance;
+        let mut current = (range.start / per_instance) as u32;
+        for (batch, start) in range.clone().step_by(N).enumerate() {
+            let n = N.min(range.end - start);
+            let (mut index, mut instance) = ([0; N], [0; N]);
+            for l in 0..n {
+                index[l] = index_of(vertex);
+                instance[l] = current;
+                vertex += 1;
+                if vertex == per_instance {
+                    (vertex, current) = (0, current + 1);
+                }
+            }
+            for f in &fetches {
+                f.read(&index, &instance, n, &mut machine.regs);
+            }
+            for (reg, ids) in [(vertex_id, &index), (instance_id, &instance)] {
+                if let Some(reg) = reg {
+                    for (o, id) in machine.regs[reg].as_flat_mut().iter_mut().zip(ids) {
+                        *o = f32::from_bits(*id);
+                    }
+                }
+            }
+            machine.run(lanes::first(n));
+            let at = batch * N;
+            if let Some((position, size)) = &vs.position {
+                for (k, reg) in position.iter().enumerate() {
+                    for (l, v) in machine.reg(*reg).as_flat()[..n].iter().enumerate() {
+                        out.clip[at + l][k] = *v;
+                    }
+                }
+                out.point_size[at..at + n].copy_from_slice(&machine.reg(*size).as_flat()[..n]);
+            }
+            for (k, (_, reg)) in vs.varyings.iter().enumerate() {
+                for (l, v) in machine.reg(*reg).as_flat()[..n].iter().enumerate() {
+                    out.vary[(at + l) * stride + k] = *v;
+                }
+            }
+        }
+        out
+    };
+    let threads = worker_count(count as f64 * f64::from(20.0 + vs.weight()));
+    let start = || Machine::new(vs, uniforms, &values, req.samplers, false);
+    if threads <= 1 {
+        return shade(&mut start(), 0..count);
+    }
+    let per = count.div_ceil(threads * 4).next_multiple_of(N);
+    let ranges = (0..count)
+        .step_by(per)
+        .map(|s| s..(s + per).min(count))
+        .collect();
+    let parts = run_parallel(threads, ranges, start, shade);
+    let mut all = Vertices {
+        clip: Vec::with_capacity(count),
+        point_size: Vec::with_capacity(count),
+        vary: Vec::with_capacity(count * stride),
+        stride,
+    };
+    for part in parts {
+        all.clip.extend(part.clip);
+        all.point_size.extend(part.point_size);
+        all.vary.extend(part.vary);
+    }
+    all
+}
+
 /// Draw `call` into `targets`.
 pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -> DrawResult {
     let mut result = DrawResult::default();
-    let Some(vs) = req.program.vs.as_ref() else {
+    let Ok(program) = req.program.lanes() else {
         return result;
     };
-    if req.program.fs.is_none() || call.count <= 0 || call.count > 16_000_000 || call.instances == 0
-    {
+    if call.count <= 0 || call.count > 16_000_000 || call.instances == 0 {
         return result;
     }
     let (indices, restart_value) = match call.elements {
@@ -261,26 +630,6 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         Some(list) => list.len(),
         None => call.count as usize,
     };
-    // Attributes: resolve each location's buffer once.
-    let mut fetch_spec = VertexFetch { attrs: Vec::new() };
-    for attr in &req.program.attributes {
-        let cols = attr.base.mat_dims().0.max(1);
-        for c in 0..cols {
-            let loc = attr.location as usize + c;
-            if loc >= ATTRIB_SLOTS {
-                continue;
-            }
-            let bound = if req.vao.enabled[loc] {
-                req.vao.pointers[loc].and_then(|ptr| {
-                    let buffer = req.buffers.get(&ptr.buffer)?;
-                    Some((&buffer.data[..], ptr, req.vao.divisors[loc]))
-                })
-            } else {
-                None
-            };
-            fetch_spec.attrs.push((loc, bound));
-        }
-    }
     // Indexed draws shade every distinct vertex once (a GPU's post-transform
     // cache): meshes share each vertex between ~6 triangles.
     let mut slots: Vec<u32> = Vec::new();
@@ -329,81 +678,22 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
     if shade_count == 0 || shade_count > 32_000_000 {
         return result;
     }
+    let bytes = shade_count * (20 + 4 * program.vs.varyings.len());
+    if bytes > MAX_VERTEX_BYTES || vertex_count as u64 * u64::from(call.instances) > MAX_INDICES {
+        result.out_of_memory = true;
+        return result;
+    }
     let first = call.first.max(0) as u32;
-    let (program, state, samplers) = (req.program, req.state, req.samplers);
-    let fetch_spec = &fetch_spec;
-    let fetch = &fetch;
-    let shade = |range: std::ops::Range<usize>| -> Vec<VertexOut> {
-        let mut vm = Vm::new(
-            vs,
-            &program.uniform_values,
-            &program.vs_uniform_map,
-            &vs.consts,
-            &program.vs_attrib_map,
-            samplers,
-        );
-        vm.draw_id = call.draw_id;
-        let mut out_verts = Vec::with_capacity(range.len());
-        for j in range {
-            let instance = j / per_instance;
-            let k = j % per_instance;
-            let index = if indexed { fetch[k] } else { first + k as u32 };
-            for (loc, bound) in &fetch_spec.attrs {
-                vm.attribs[*loc] = match bound {
-                    Some((data, ptr, divisor)) => {
-                        let element = if *divisor == 0 {
-                            index as usize
-                        } else {
-                            instance / *divisor as usize
-                        };
-                        read_attrib(data, ptr, element)
-                    }
-                    None => state.attrib_values[*loc],
-                };
-            }
-            vm.vertex_id = index as i32;
-            vm.instance_id = instance as i32;
-            let out = vm.run();
-            out_verts.push(VertexOut {
-                clip: out.position,
-                point_size: out.point_size,
-                vary: vm.varyings_out.clone(),
-            });
-        }
-        out_verts
-    };
-    // Vertex shaders can be long: large batches shade on several threads.
-    let threads = if shade_count >= 512 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(1)
-    } else {
-        1
-    };
-    let mut vertices: Vec<VertexOut> = if threads <= 1 {
-        shade(0..shade_count)
-    } else {
-        let per = shade_count.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let parts: Vec<_> = (0..shade_count)
-                .step_by(per)
-                .map(|start| {
-                    let shade = &shade;
-                    scope.spawn(move || shade(start..(start + per).min(shade_count)))
-                })
-                .collect();
-            let mut all = Vec::with_capacity(shade_count);
-            for part in parts {
-                all.extend(
-                    part.join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                );
-            }
-            all
-        })
-    };
+    let vertices = shade_vertices(
+        req,
+        &program.vs,
+        call.draw_id,
+        shade_count,
+        per_instance,
+        |k| if indexed { fetch[k] } else { first + k as u32 },
+    );
     // Primitive assembly: segments split at restart indices.
-    let mut segments: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut segments: Vec<Range<usize>> = Vec::new();
     {
         let mut start = 0;
         #[allow(clippy::needless_range_loop)] // `slots` is empty when not indexed
@@ -415,176 +705,298 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         }
         segments.push(start..vertex_count);
     }
-    let mut tris: Vec<[usize; 3]> = Vec::new();
-    let mut lines: Vec<[usize; 2]> = Vec::new();
-    let mut points: Vec<usize> = Vec::new();
+    let values = program.fs.uniform_values(
+        &req.program.uniform_values,
+        [req.scale_x, req.scale_y],
+        call.draw_id,
+    );
+    let mut assembly = Assembly {
+        ctx: FragCtx::new(req, program, &values, targets.width, targets.height),
+        tf: req.tf,
+        shaded: vertices.clip.len(),
+        vertices,
+        targets,
+        tris: Vec::new(),
+        lines: Vec::new(),
+        points: Vec::new(),
+        projected: Vec::new(),
+        result,
+    };
     for inst in 0..instances {
         let base = inst * per_instance;
         let at = |i: usize| base + if indexed { slots[i] as usize } else { i };
         for seg in &segments {
-            let n = seg.len();
-            let s = seg.start;
+            let (s, n) = (seg.start, seg.len());
             match call.mode {
                 g::TRIANGLES => {
-                    let mut i = 0;
-                    while i + 2 < n {
-                        tris.push([at(s + i), at(s + i + 1), at(s + i + 2)]);
-                        i += 3;
+                    for i in (0..n.saturating_sub(2)).step_by(3) {
+                        assembly.triangle([at(s + i), at(s + i + 1), at(s + i + 2)]);
                     }
                 }
                 g::TRIANGLE_STRIP => {
                     for i in 0..n.saturating_sub(2) {
                         if i % 2 == 0 {
-                            tris.push([at(s + i), at(s + i + 1), at(s + i + 2)]);
+                            assembly.triangle([at(s + i), at(s + i + 1), at(s + i + 2)]);
                         } else {
-                            tris.push([at(s + i + 1), at(s + i), at(s + i + 2)]);
+                            assembly.triangle([at(s + i + 1), at(s + i), at(s + i + 2)]);
                         }
                     }
                 }
                 g::TRIANGLE_FAN => {
                     for i in 1..n.saturating_sub(1) {
-                        tris.push([at(s), at(s + i), at(s + i + 1)]);
+                        assembly.triangle([at(s), at(s + i), at(s + i + 1)]);
                     }
                 }
                 g::LINES => {
-                    let mut i = 0;
-                    while i + 1 < n {
-                        lines.push([at(s + i), at(s + i + 1)]);
-                        i += 2;
+                    for i in (0..n.saturating_sub(1)).step_by(2) {
+                        assembly.line([at(s + i), at(s + i + 1)]);
                     }
                 }
                 g::LINE_STRIP | g::LINE_LOOP => {
                     for i in 0..n.saturating_sub(1) {
-                        lines.push([at(s + i), at(s + i + 1)]);
+                        assembly.line([at(s + i), at(s + i + 1)]);
                     }
                     if call.mode == g::LINE_LOOP && n > 2 {
-                        lines.push([at(s + n - 1), at(s)]);
+                        assembly.line([at(s + n - 1), at(s)]);
                     }
                 }
-                g::POINTS => points.extend((0..n).map(|i| at(s + i))),
+                g::POINTS => {
+                    for i in 0..n {
+                        assembly.point(at(s + i));
+                    }
+                }
                 _ => {}
             }
         }
     }
-    if let Some(tf) = req.tf {
-        let order: Vec<usize> = if !tris.is_empty() {
-            tris.iter().flatten().copied().collect()
-        } else if !lines.is_empty() {
-            lines.iter().flatten().copied().collect()
-        } else {
-            points.clone()
-        };
+    assembly.flush();
+    assembly.result
+}
+
+/// Primitives a draw collects before it clips and shades them.
+const CHUNK: usize = 1 << 16;
+/// Memory for the shaded vertices of a draw.
+const MAX_VERTEX_BYTES: usize = 1 << 30;
+/// Vertices of all instances of a draw.
+const MAX_INDICES: u64 = 1 << 28;
+
+/// The primitives of a draw on their way to the targets.
+struct Assembly<'a, 't, 'd> {
+    ctx: FragCtx<'a>,
+    tf: Option<&'a TfSpec>,
+    vertices: Vertices,
+    /// Vertices the vertex shader made; clipping appends more.
+    shaded: usize,
+    targets: &'t mut Targets<'d>,
+    tris: Vec<[usize; 3]>,
+    lines: Vec<[usize; 2]>,
+    points: Vec<usize>,
+    /// The vertices in window space (as far as they are needed).
+    projected: Vec<Projected>,
+    result: DrawResult,
+}
+
+impl Assembly<'_, '_, '_> {
+    fn triangle(&mut self, v: [usize; 3]) {
+        self.tris.push(v);
+        if self.tris.len() == CHUNK {
+            self.flush();
+        }
+    }
+
+    fn line(&mut self, v: [usize; 2]) {
+        self.lines.push(v);
+        if self.lines.len() == CHUNK {
+            self.flush();
+        }
+    }
+
+    fn point(&mut self, v: usize) {
+        self.points.push(v);
+        if self.points.len() == CHUNK {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some(tf) = self.tf {
+            self.capture(tf);
+        }
+        if !self.ctx.state.rasterizer_discard {
+            self.shade();
+        }
+        self.tris.clear();
+        self.lines.clear();
+        self.points.clear();
+    }
+
+    fn shade(&mut self) {
+        let Assembly {
+            ctx,
+            vertices,
+            targets,
+            tris,
+            lines,
+            points,
+            projected,
+            result,
+            ..
+        } = self;
+        if !tris.is_empty() && projected.is_empty() {
+            projected.extend(vertices.clip.iter().map(|clip| ctx.window(*clip)));
+        }
+        // Clip and set up triangles.
+        let mut geoms: Vec<TriGeom> = Vec::with_capacity(tris.len());
+        for tri in tris.iter() {
+            clip_triangle(ctx, vertices, projected, *tri, &mut geoms);
+        }
+        if !geoms.is_empty() {
+            result.samples += shade_triangles(ctx, targets, vertices, &geoms);
+        }
+        if !lines.is_empty() || !points.is_empty() {
+            let segments: Vec<Segment> = lines
+                .iter()
+                .filter_map(|[a, b]| clip_line(ctx, vertices, *a, *b))
+                .collect();
+            let mut band = Band::whole(targets);
+            let mut shader = FragShader::new(ctx, vertices, &geoms, false);
+            for s in &segments {
+                shader.line(&mut band, s);
+            }
+            for p in points.iter() {
+                shader.point(&mut band, *p);
+            }
+            shader.flush(&mut band);
+            result.samples += shader.samples;
+        }
+        vertices.truncate(self.shaded);
+        projected.truncate(self.shaded);
+    }
+
+    /// Transform feedback: append the vertices of the collected primitives.
+    fn capture(&mut self, tf: &TfSpec) {
+        let program = self.ctx.program;
+        let order = self
+            .tris
+            .iter()
+            .flatten()
+            .chain(self.lines.iter().flatten())
+            .chain(&self.points);
         for v in order {
-            let vert = &vertices[v];
-            for (off, n) in &tf.items {
-                match off {
-                    None => result.captured.extend_from_slice(&vert.clip),
-                    Some(off) => {
-                        for k in 0..*n as usize {
-                            result
-                                .captured
-                                .push(vert.vary.get(*off as usize + k).copied().unwrap_or(0.0));
+            let captured = &mut self.result.captured;
+            for item in &tf.items {
+                match *item {
+                    TfItem::Position => captured.extend(self.vertices.clip[*v]),
+                    TfItem::PointSize => captured.push(self.vertices.point_size[*v]),
+                    TfItem::Varying(off, n) => {
+                        let vary = self.vertices.vary(*v);
+                        for slot in off..off + n {
+                            let at = program.vs.varyings.iter().position(|(s, _)| *s == slot);
+                            captured.push(at.map_or(0.0, |i| vary[i]));
                         }
                     }
                 }
             }
-            result.captured_vertices += 1;
         }
     }
-    if state.rasterizer_discard {
-        return result;
-    }
-    let ctx = FragCtx::new(req, targets.width, targets.height);
-    // Clip and set up triangles.
-    let mut geoms: Vec<TriGeom> = Vec::new();
-    for tri in &tris {
-        clip_triangle(&ctx, &mut vertices, *tri, &mut geoms);
-    }
-    if !geoms.is_empty() {
-        result.samples += shade_triangles(&ctx, targets, &vertices, &geoms);
-    }
-    if !lines.is_empty() || !points.is_empty() {
-        let mut band = Band::whole(targets);
-        let mut shader = FragShader::new(&ctx);
-        for l in &lines {
-            result.samples += line(&ctx, &mut band, &mut shader, &vertices, l[0], l[1]);
-        }
-        for p in &points {
-            result.samples += point(&ctx, &mut band, &mut shader, &vertices, *p);
-        }
-    }
-    result
 }
 
 struct FragCtx<'a> {
-    program: &'a Program,
+    program: &'a LinkedLanes,
+    uniforms: &'a [f32],
+    /// Per-draw values of the fragment program.
+    values: &'a [f32],
     state: &'a GlState,
     samplers: &'a [Option<Sampler<'a>>],
-    width: u32,
-    height: u32,
     scale_x: f32,
     scale_y: f32,
     quads: bool,
     /// Depth/stencil tests can run before the fragment shader.
     early: bool,
     discards: bool,
-    /// Varying links that interpolate (the rest are flat).
-    smooth: Vec<(usize, usize)>,
-    flat: Vec<(usize, usize)>,
+    /// Some outcome of the tests changes the stencil buffer.
+    stencil_writes: bool,
+    /// Early tests may miss writes of fragments that are still in the
+    /// batch: true when that cannot turn a pass into a fail.
+    reorders: bool,
+    /// Pixels fragments may touch (viewport ∩ scissor ∩ target), inclusive.
+    bounds: (i32, i32, i32, i32),
 }
 
 impl<'a> FragCtx<'a> {
-    fn new(req: &DrawRequest<'a>, width: u32, height: u32) -> FragCtx<'a> {
+    fn new(
+        req: &DrawRequest<'a>,
+        program: &'a LinkedLanes,
+        values: &'a [f32],
+        width: u32,
+        height: u32,
+    ) -> FragCtx<'a> {
+        let state = req.state;
         let fs = req.program.fs.as_ref().expect("linked program");
-        let mut smooth = Vec::new();
-        let mut flat = Vec::new();
-        for link in &req.program.varying_links {
-            for k in 0..link.slots as usize {
-                let pair = (link.vs_off as usize + k, link.fs_off as usize + k);
-                if link.flat {
-                    flat.push(pair);
-                } else {
-                    smooth.push(pair);
-                }
-            }
+        let early = !fs.writes_frag_depth;
+        let stencil_writes = state.stencil_test
+            && state.stencil.iter().any(|f| {
+                f.write_mask & 0xFF != 0
+                    && [f.fail, f.zfail, f.zpass].iter().any(|op| *op != g::KEEP)
+            });
+        let v = &state.viewport;
+        let (sx, sy) = (req.scale_x, req.scale_y);
+        let mut x0 = (v[0] as f32 * sx).floor() as i32;
+        let mut y0 = (v[1] as f32 * sy).floor() as i32;
+        let mut x1 = ((v[0] + v[2]) as f32 * sx).ceil() as i32 - 1;
+        let mut y1 = ((v[1] + v[3]) as f32 * sy).ceil() as i32 - 1;
+        if state.scissor_test {
+            let s = &state.scissor;
+            x0 = x0.max((s[0] as f32 * sx).floor() as i32);
+            y0 = y0.max((s[1] as f32 * sy).floor() as i32);
+            x1 = x1.min(((s[0] + s[2]) as f32 * sx).ceil() as i32 - 1);
+            y1 = y1.min(((s[1] + s[3]) as f32 * sy).ceil() as i32 - 1);
         }
         FragCtx {
-            program: req.program,
-            state: req.state,
+            program,
+            uniforms: &req.program.uniform_values,
+            values,
+            state,
             samplers: req.samplers,
-            width,
-            height,
-            scale_x: req.scale_x,
-            scale_y: req.scale_y,
+            scale_x: sx,
+            scale_y: sy,
             quads: req.quads,
-            early: !fs.writes_frag_depth,
+            early,
             discards: fs.has_discard,
-            smooth,
-            flat,
+            stencil_writes,
+            // LESS and its kind only reject more as the buffer fills.
+            reorders: !early
+                || !stencil_writes
+                    && !(state.depth_test && state.depth_mask && state.depth_func == g::NOTEQUAL),
+            bounds: (
+                x0.max(0),
+                y0.max(0),
+                x1.min(width as i32 - 1),
+                y1.min(height as i32 - 1),
+            ),
         }
     }
 
-    /// The pixel rectangle fragments may touch (viewport ∩ scissor ∩
-    /// target), inclusive.
-    fn bounds(&self) -> (i32, i32, i32, i32) {
-        let v = &self.state.viewport;
-        let mut x0 = (v[0] as f32 * self.scale_x).floor() as i32;
-        let mut y0 = (v[1] as f32 * self.scale_y).floor() as i32;
-        let mut x1 = ((v[0] + v[2]) as f32 * self.scale_x).ceil() as i32 - 1;
-        let mut y1 = ((v[1] + v[3]) as f32 * self.scale_y).ceil() as i32 - 1;
-        if self.state.scissor_test {
-            let s = &self.state.scissor;
-            x0 = x0.max((s[0] as f32 * self.scale_x).floor() as i32);
-            y0 = y0.max((s[1] as f32 * self.scale_y).floor() as i32);
-            x1 = x1.min(((s[0] + s[2]) as f32 * self.scale_x).ceil() as i32 - 1);
-            y1 = y1.min(((s[1] + s[3]) as f32 * self.scale_y).ceil() as i32 - 1);
+    /// What triangle setup needs of a vertex.
+    fn window(&self, clip: [f32; 4]) -> Projected {
+        let mut out = Projected {
+            code: 0,
+            p: [0; 2],
+            z: 0.0,
+            iw: 0.0,
+        };
+        for (i, plane) in PLANES.iter().enumerate() {
+            let d = distance(plane, &clip);
+            out.code |= u8::from(d < 0.0 || d.is_nan()) << i;
         }
-        (
-            x0.max(0),
-            y0.max(0),
-            x1.min(self.width as i32 - 1),
-            y1.min(self.height as i32 - 1),
-        )
+        match self.project(clip) {
+            Some((p, z, iw)) => {
+                out.p = p.map(|v| (v * SUBPIXEL).round() as i64);
+                (out.z, out.iw) = (z, iw);
+            }
+            None => out.code |= UNPROJECTABLE,
+        }
+        out
     }
 
     /// Clip-space position → window pixels (internal resolution), window
@@ -611,11 +1023,42 @@ const SUBPIXEL: f32 = 256.0;
 /// clipped so fixed-point coordinates stay small.
 const GUARD: f32 = 8.0;
 
+/// Clip planes: near, far and the guard band. A point is inside when
+/// `plane · position ≥ 0`.
+const PLANES: [[f32; 4]; 6] = [
+    [0.0, 0.0, 1.0, 1.0],
+    [0.0, 0.0, -1.0, 1.0],
+    [1.0, 0.0, 0.0, GUARD],
+    [-1.0, 0.0, 0.0, GUARD],
+    [0.0, 1.0, 0.0, GUARD],
+    [0.0, -1.0, 0.0, GUARD],
+];
+
+fn distance(plane: &[f32; 4], c: &[f32; 4]) -> f32 {
+    plane[0] * c[0] + plane[1] * c[1] + plane[2] * c[2] + plane[3] * c[3]
+}
+
+/// Bit of [`Projected::code`]: the position has no place in the window.
+const UNPROJECTABLE: u8 = 1 << 6;
+
+/// A vertex in window space.
+#[derive(Clone, Copy)]
+struct Projected {
+    /// The planes the vertex is outside of, one bit each.
+    code: u8,
+    /// Fixed-point position (×256).
+    p: [i64; 2],
+    z: f32,
+    iw: f32,
+}
+
 #[derive(Clone, Copy)]
 struct TriGeom {
     /// Fixed-point window positions (×256), CCW (positive area).
     p: [[i64; 2]; 3],
-    area: i64,
+    inv_area: f64,
+    /// Change of each edge function per pixel to the right.
+    step: [f64; 3],
     /// Top-left-rule ownership of each edge (pixels exactly on it).
     owns: [bool; 3],
     z: [f32; 3],
@@ -636,85 +1079,47 @@ struct TriGeom {
 /// set up the resulting triangles.
 fn clip_triangle(
     ctx: &FragCtx<'_>,
-    verts: &mut Vec<VertexOut>,
+    verts: &mut Vertices,
+    projected: &mut Vec<Projected>,
     tri: [usize; 3],
     out: &mut Vec<TriGeom>,
 ) {
     let provoking = tri[2];
-    // Per plane: distance = a·clip (inside when >= 0).
-    let planes: [[f32; 4]; 6] = [
-        [0.0, 0.0, 1.0, 1.0],
-        [0.0, 0.0, -1.0, 1.0],
-        [1.0, 0.0, 0.0, GUARD],
-        [-1.0, 0.0, 0.0, GUARD],
-        [0.0, 1.0, 0.0, GUARD],
-        [0.0, -1.0, 0.0, GUARD],
-    ];
-    let dist = |p: &[f32; 4], c: &[f32; 4]| p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] * c[3];
-    let mut mask = 0u32;
-    for (i, p) in planes.iter().enumerate() {
-        let outside = tri
-            .iter()
-            .filter(|&&v| {
-                let d = dist(p, &verts[v].clip);
-                d < 0.0 || d.is_nan()
-            })
-            .count();
-        if outside == 3 {
-            return;
-        }
-        if outside > 0 {
-            mask |= 1 << i;
-        }
+    let corners = tri.map(|v| projected[v]);
+    let [a, b, c] = corners.map(|p| p.code);
+    if a & b & c != 0 {
+        return;
     }
-    if mask == 0 {
-        if let Some(geom) = triangle_geom(ctx, verts, tri, provoking) {
-            out.push(geom);
-        }
+    if a | b | c == 0 {
+        out.extend(triangle_geom(ctx, corners, tri, provoking));
         return;
     }
     let mut poly: Vec<usize> = tri.to_vec();
-    for (i, p) in planes.iter().enumerate() {
-        if mask & (1 << i) == 0 || poly.len() < 3 {
+    for (i, plane) in PLANES.iter().enumerate() {
+        if (a | b | c) & (1 << i) == 0 || poly.len() < 3 {
             continue;
         }
         let mut next = Vec::with_capacity(poly.len() + 2);
         for k in 0..poly.len() {
             let a = poly[k];
             let b = poly[(k + 1) % poly.len()];
-            let da = dist(p, &verts[a].clip);
-            let db = dist(p, &verts[b].clip);
+            let da = distance(plane, &verts.clip[a]);
+            let db = distance(plane, &verts.clip[b]);
             let a_in = da >= 0.0;
             let b_in = db >= 0.0;
             if a_in {
                 next.push(a);
             }
             if a_in != b_in {
-                let t = da / (da - db);
-                let (va, vb) = (&verts[a], &verts[b]);
-                let clip: [f32; 4] =
-                    std::array::from_fn(|c| va.clip[c] + (vb.clip[c] - va.clip[c]) * t);
-                let vary = va
-                    .vary
-                    .iter()
-                    .zip(&vb.vary)
-                    .map(|(x, y)| x + (y - x) * t)
-                    .collect();
-                let point_size = va.point_size;
-                verts.push(VertexOut {
-                    clip,
-                    point_size,
-                    vary,
-                });
-                next.push(verts.len() - 1);
+                next.push(verts.lerp(a, b, da / (da - db)));
             }
         }
         poly = next;
     }
+    projected.extend(verts.clip[projected.len()..].iter().map(|c| ctx.window(*c)));
     for k in 1..poly.len().saturating_sub(1) {
-        if let Some(geom) = triangle_geom(ctx, verts, [poly[0], poly[k], poly[k + 1]], provoking) {
-            out.push(geom);
-        }
+        let v = [poly[0], poly[k], poly[k + 1]];
+        out.extend(triangle_geom(ctx, v.map(|v| projected[v]), v, provoking));
     }
 }
 
@@ -726,22 +1131,16 @@ fn edge_fx(a: [i64; 2], b: [i64; 2], p: [i64; 2]) -> i64 {
 /// of it is drawn.
 fn triangle_geom(
     ctx: &FragCtx<'_>,
-    verts: &[VertexOut],
+    corners: [Projected; 3],
     v: [usize; 3],
     provoking: usize,
 ) -> Option<TriGeom> {
-    let pa = ctx.project(verts[v[0]].clip)?;
-    let pb = ctx.project(verts[v[1]].clip)?;
-    let pc = ctx.project(verts[v[2]].clip)?;
-    let fx = |p: [f32; 2]| {
-        [
-            (p[0] * SUBPIXEL).round() as i64,
-            (p[1] * SUBPIXEL).round() as i64,
-        ]
-    };
-    let mut p = [fx(pa.0), fx(pb.0), fx(pc.0)];
-    let mut z = [pa.1, pb.1, pc.1];
-    let mut iw = [pa.2, pb.2, pc.2];
+    if corners.iter().any(|c| c.code & UNPROJECTABLE != 0) {
+        return None;
+    }
+    let mut p = corners.map(|c| c.p);
+    let mut z = corners.map(|c| c.z);
+    let mut iw = corners.map(|c| c.iw);
     let mut v = v;
     let area = edge_fx(p[0], p[1], p[2]);
     if area == 0 {
@@ -772,11 +1171,19 @@ fn triangle_geom(
         // Left edges (going down) and top edges (horizontal, going left).
         d[1] < 0 || (d[1] == 0 && d[0] < 0)
     });
-    let (bx0, by0, bx1, by1) = ctx.bounds();
-    let min_x = ((p.iter().map(|q| q[0]).min()? as f32 / SUBPIXEL).floor() as i32).max(bx0);
-    let max_x = ((p.iter().map(|q| q[0]).max()? as f32 / SUBPIXEL).ceil() as i32).min(bx1);
-    let min_y = ((p.iter().map(|q| q[1]).min()? as f32 / SUBPIXEL).floor() as i32).max(by0);
-    let max_y = ((p.iter().map(|q| q[1]).max()? as f32 / SUBPIXEL).ceil() as i32).min(by1);
+    let (bx0, by0, bx1, by1) = ctx.bounds;
+    // Pixels whose centre lies within the corners' box.
+    let range = |k: usize, low: i32, high: i32| {
+        let [a, b, c] = p.map(|p| p[k]);
+        let first = (a.min(b).min(c) + 127) >> 8;
+        let last = (a.max(b).max(c) - 128) >> 8;
+        (
+            first.max(i64::from(low)) as i32,
+            last.min(i64::from(high)) as i32,
+        )
+    };
+    let (min_x, max_x) = range(0, bx0, bx1);
+    let (min_y, max_y) = range(1, by0, by1);
     if max_x < min_x || max_y < min_y {
         return None;
     }
@@ -799,9 +1206,10 @@ fn triangle_geom(
     } else {
         0.0
     };
-    Some(TriGeom {
+    let mut geom = TriGeom {
         p,
-        area,
+        inv_area: 1.0 / area as f64,
+        step: [0.0; 3],
         owns,
         z,
         iw,
@@ -813,16 +1221,17 @@ fn triangle_geom(
         v,
         provoking,
         offset,
-    })
+    };
+    geom.step = geom.edge_steps().map(|s| s as f64);
+    Some(geom)
 }
 
-/// Shade `tris` in order. Draws covering many pixels split the rows into
-/// bands, one thread (and one fragment shader) per band walking every
-/// triangle, so per-pixel order (depth, blending) is the submission order.
+/// Shade `tris` in order. The rows are split into bands; each band walks
+/// its triangles in submission order (depth and blending depend on it).
 fn shade_triangles(
     ctx: &FragCtx<'_>,
     targets: &mut Targets<'_>,
-    verts: &[VertexOut],
+    verts: &Vertices,
     tris: &[TriGeom],
 ) -> u64 {
     let Some(mut min_y) = tris.iter().map(|t| t.min_y).min() else {
@@ -837,45 +1246,44 @@ fn shade_triangles(
         .map(|t| (t.max_y - t.min_y + 1) as i64 * (t.max_x - t.min_x + 1) as i64 / 2)
         .sum();
     let rows = (max_y - min_y + 1) as usize;
-    let threads = if pixels >= 12_000 {
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(1)
-            .min(rows)
-    } else {
-        1
-    };
-    let shade_band = |mut band: Band<'_>| -> u64 {
-        let mut shader = FragShader::new(ctx);
-        let mut samples = 0;
-        let last_row = band.first_row + band.rows - 1;
-        for geom in tris {
-            let (r0, r1) = (geom.min_y.max(band.first_row), geom.max_y.min(last_row));
-            if r0 <= r1 {
-                samples += shader.triangle(ctx, &mut band, verts, geom, r0, r1);
+    let per_pixel = f64::from(10.0 + ctx.program.fs.weight());
+    let threads = worker_count(pixels as f64 * per_pixel + tris.len() as f64 * 50.0);
+    if threads <= 1 || rows < 4 {
+        let mut shader = FragShader::new(ctx, verts, tris, ctx.quads);
+        for mut band in Band::split(targets, min_y, max_y, rows) {
+            for i in 0..tris.len() {
+                shader.triangle(&mut band, i);
             }
+            shader.flush(&mut band);
         }
-        samples
-    };
-    let mut per = rows.div_ceil(threads.max(1));
-    if ctx.quads {
-        per = per.div_ceil(2) * 2;
+        return shader.samples;
     }
+    // More bands than threads: their costs differ.
+    let per = rows.div_ceil(threads * 4).next_multiple_of(2).max(4);
     let bands = Band::split(targets, min_y, max_y, per);
-    if bands.len() <= 1 {
-        return bands.into_iter().map(shade_band).sum();
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); bands.len()];
+    for (i, t) in tris.iter().enumerate() {
+        let from = (t.min_y - min_y) as usize / per;
+        let to = (t.max_y - min_y) as usize / per;
+        for list in &mut lists[from..=to] {
+            list.push(i as u32);
+        }
     }
-    std::thread::scope(|scope| {
-        let shade_band = &shade_band;
-        let handles: Vec<_> = bands
-            .into_iter()
-            .map(|band| scope.spawn(move || shade_band(band)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-            .sum()
-    })
+    let work: Vec<_> = bands.into_iter().zip(lists).collect();
+    run_parallel(
+        threads,
+        work,
+        || FragShader::new(ctx, verts, tris, ctx.quads),
+        |shader, (mut band, list)| {
+            for i in list {
+                shader.triangle(&mut band, i as usize);
+            }
+            shader.flush(&mut band);
+            std::mem::take(&mut shader.samples)
+        },
+    )
+    .into_iter()
+    .sum()
 }
 
 /// Rows `first_row..first_row + rows` of every target.
@@ -1106,16 +1514,212 @@ fn fail_writes_stencil(state: &GlState, front: bool, test: Test) -> bool {
     state.stencil_test && stencil_op_of(face_state(state, front), test) != g::KEEP
 }
 
-/// Write the fragment outputs of `vm` at band index `i`.
-fn write_colors(state: &GlState, band: &mut Band<'_>, i: usize, vm: &Vm<'_>) {
-    for (loc, target) in band.colors.iter_mut().enumerate() {
-        let Some((data, format)) = target else {
-            continue;
+/// Lanes of `mask` whose pixel a lower lane of `mask` has too.
+fn repeated(at: &[u32; N], mask: Mask) -> Mask {
+    let mut out = 0;
+    for l in bits(mask) {
+        let mut same = 0;
+        for (c, chunk) in at.as_chunks::<4>().0.iter().enumerate() {
+            let mut hits = 0;
+            for (i, other) in chunk.iter().enumerate() {
+                hits |= u32::from(*other == at[l]) << i;
+            }
+            same |= hits << (4 * c);
+        }
+        out |= Mask::from(same & mask & ((1 << l) - 1) != 0) << l;
+    }
+    out
+}
+
+/// Write the colours `src` of the lanes in `mask` to pixels `at`, in lane
+/// order. `distinct`: no pixel occurs twice.
+fn write_colors(
+    state: &GlState,
+    data: &mut TargetData<'_>,
+    format: Format,
+    at: &[u32; N],
+    mask: Mask,
+    mut src: [Lanes; 4],
+    distinct: bool,
+) {
+    let c = format.channels as usize;
+    let blend = state.blend && !format.is_integer();
+    if format.srgb {
+        for l in bits(mask) {
+            write_color(state, data, format, at[l] as usize, src.map(|c| c.get(l)));
+        }
+        return;
+    }
+    if blend && !distinct {
+        // Fragments for a pixel an earlier lane writes wait for it.
+        let mut rest = mask;
+        while rest != 0 {
+            let later = repeated(at, rest);
+            write_colors(state, data, format, at, rest & !later, src, true);
+            rest = later;
+        }
+        return;
+    }
+    let pixel = |l: usize| at[l] as usize * c;
+    if blend {
+        let mut dst = [Lanes::ZERO, Lanes::ZERO, Lanes::ZERO, Lanes::splat(1.0)];
+        match &*data {
+            TargetData::U8(bytes) => {
+                for l in bits(mask) {
+                    for (d, v) in dst.iter_mut().zip(&bytes[pixel(l)..pixel(l) + c]) {
+                        d.set(l, f32::from(*v) / 255.0);
+                    }
+                }
+                for v in src.iter_mut().flat_map(Lanes::as_flat_mut) {
+                    *v = unorm(*v);
+                }
+            }
+            TargetData::F32(values) => {
+                for l in bits(mask) {
+                    for (d, v) in dst.iter_mut().zip(&values[pixel(l)..pixel(l) + c]) {
+                        d.set(l, *v);
+                    }
+                }
+            }
+        }
+        src = blend_lanes(state, &src, &dst);
+    }
+    match data {
+        TargetData::U8(bytes) => {
+            let mut out = [[0u8; N]; 4];
+            for (k, (out, v)) in out.iter_mut().zip(&src).enumerate().take(c) {
+                let bits = format.bits[k];
+                if bits > 0 && bits < 8 {
+                    for (o, v) in out.iter_mut().zip(v.as_flat()) {
+                        *o = quantize(format, k, unorm(*v));
+                    }
+                } else {
+                    for (o, v) in out.iter_mut().zip(v.as_flat()) {
+                        // The integer ends up in the low mantissa bits.
+                        *o = (lanes::round(unorm(*v) * 255.0) + 8_388_608.0).to_bits() as u8;
+                    }
+                }
+            }
+            let all = state.color_mask[..c].iter().all(|m| *m);
+            for l in bits(mask) {
+                let px = &mut bytes[pixel(l)..pixel(l) + c];
+                if all && let Ok(px) = <&mut [u8; 4]>::try_from(&mut *px) {
+                    *px = [out[0][l], out[1][l], out[2][l], out[3][l]];
+                    continue;
+                }
+                for (k, px) in px.iter_mut().enumerate() {
+                    if state.color_mask[k] {
+                        *px = out[k][l];
+                    }
+                }
+            }
+        }
+        TargetData::F32(values) => {
+            for l in bits(mask) {
+                let px = &mut values[pixel(l)..pixel(l) + c];
+                for (k, px) in px.iter_mut().enumerate() {
+                    if state.color_mask[k] {
+                        *px = to_float_format(format, k, src[k].get(l));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A colour component for a normalized format.
+#[inline(always)]
+fn unorm(v: f32) -> f32 {
+    let v = if v > 0.0 { v } else { 0.0 };
+    if v > 1.0 { 1.0 } else { v }
+}
+
+#[inline]
+fn to_float_format(format: Format, k: usize, v: f32) -> f32 {
+    match format.kind {
+        Kind::Int | Kind::UInt => format.clamp_int(k, v),
+        Kind::Unorm => v.clamp(0.0, 1.0),
+        Kind::Snorm => v.clamp(-1.0, 1.0),
+        _ => v,
+    }
+}
+
+/// [`blend_colors`] for every lane.
+fn blend_lanes(state: &GlState, src: &[Lanes; 4], dst: &[Lanes; 4]) -> [Lanes; 4] {
+    let mut out = [Lanes::ZERO; 4];
+    for (k, out) in out.iter_mut().enumerate() {
+        let (eq, sf, df) = if k < 3 {
+            (state.blend_eq_rgb, state.blend_src_rgb, state.blend_dst_rgb)
+        } else {
+            (
+                state.blend_eq_alpha,
+                state.blend_src_alpha,
+                state.blend_dst_alpha,
+            )
         };
-        let Some(src) = vm.frag_color(loc as u32) else {
-            continue;
-        };
-        write_color(state, data, *format, i, src);
+        let sf = factor_lanes(sf, k, src, dst, state.blend_color);
+        let df = factor_lanes(df, k, src, dst, state.blend_color);
+        let each = out
+            .as_flat_mut()
+            .iter_mut()
+            .zip(src[k].as_flat().iter().zip(sf.as_flat()))
+            .zip(dst[k].as_flat().iter().zip(df.as_flat()));
+        macro_rules! run {
+            ($f:expr) => {
+                for ((o, (s, sf)), (d, df)) in each {
+                    *o = $f(*s, *d, *s * *sf, *d * *df);
+                }
+            };
+        }
+        match eq {
+            g::FUNC_SUBTRACT => run!(|_, _, s: f32, d: f32| s - d),
+            g::FUNC_REVERSE_SUBTRACT => run!(|_, _, s: f32, d: f32| d - s),
+            // MIN/MAX ignore the factors.
+            g::MIN => run!(|s: f32, d: f32, _, _| s.min(d)),
+            g::MAX => run!(|s: f32, d: f32, _, _| s.max(d)),
+            _ => run!(|_, _, s: f32, d: f32| s + d),
+        }
+    }
+    out
+}
+
+/// Channel `k` of [`blend_factor`] for every lane.
+fn factor_lanes(
+    factor: u32,
+    k: usize,
+    src: &[Lanes; 4],
+    dst: &[Lanes; 4],
+    constant: [f32; 4],
+) -> Lanes {
+    let inverse = |v: &Lanes| {
+        let mut out = *v;
+        for v in out.as_flat_mut() {
+            *v = 1.0 - *v;
+        }
+        out
+    };
+    match factor {
+        g::ZERO => Lanes::ZERO,
+        g::SRC_COLOR => src[k],
+        g::ONE_MINUS_SRC_COLOR => inverse(&src[k]),
+        g::SRC_ALPHA => src[3],
+        g::ONE_MINUS_SRC_ALPHA => inverse(&src[3]),
+        g::DST_ALPHA => dst[3],
+        g::ONE_MINUS_DST_ALPHA => inverse(&dst[3]),
+        g::DST_COLOR => dst[k],
+        g::ONE_MINUS_DST_COLOR => inverse(&dst[k]),
+        g::CONSTANT_COLOR => Lanes::splat(constant[k]),
+        g::ONE_MINUS_CONSTANT_COLOR => Lanes::splat(1.0 - constant[k]),
+        g::CONSTANT_ALPHA => Lanes::splat(constant[3]),
+        g::ONE_MINUS_CONSTANT_ALPHA => Lanes::splat(1.0 - constant[3]),
+        g::SRC_ALPHA_SATURATE if k < 3 => {
+            let mut out = inverse(&dst[3]);
+            for (o, s) in out.as_flat_mut().iter_mut().zip(src[3].as_flat()) {
+                *o = s.min(*o);
+            }
+            out
+        }
+        _ => Lanes::splat(1.0),
     }
 }
 
@@ -1186,12 +1790,7 @@ fn write_color(
             };
             for k in 0..c {
                 if mask[k] {
-                    px[k] = match format.kind {
-                        Kind::Int | Kind::UInt => out[k].trunc(),
-                        Kind::Unorm => out[k].clamp(0.0, 1.0),
-                        Kind::Snorm => out[k].clamp(-1.0, 1.0),
-                        _ => out[k],
-                    };
+                    px[k] = to_float_format(format, k, out[k]);
                 }
             }
         }
@@ -1270,500 +1869,594 @@ fn blend_factor(factor: u32, src: [f32; 4], dst: [f32; 4], k: [f32; 4]) -> [f32;
     }
 }
 
-/// Four fragment VMs (lane 0 alone outside quad mode) reused across the
-/// primitives of one band.
+/// What the lanes from `start` on belong to.
+#[derive(Clone, Copy)]
+struct Run {
+    start: usize,
+    source: Source,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    /// Index into the draw's triangles.
+    Triangle(u32),
+    /// Clipped end points.
+    /// End points and provoking vertex.
+    Line(usize, usize, usize),
+    Point(usize),
+}
+
+/// Collects fragments into batches, shades and writes them in submission
+/// order.
 struct FragShader<'a> {
-    lanes: [Vm<'a>; 4],
-    /// Per smooth varying: values at the triangle's three vertices.
-    tri_vary: Vec<[f32; 3]>,
+    ctx: &'a FragCtx<'a>,
+    verts: &'a Vertices,
+    tris: &'a [TriGeom],
+    machine: Machine<'a>,
+    /// Lanes in use.
+    n: usize,
+    runs: Vec<Run>,
+    /// Lanes that are fragments of the primitive (the others are helpers).
+    cover: Mask,
+    front: Mask,
+    x: [i32; N],
+    y: [i32; N],
+    /// Pixel in the band.
+    at: [u32; N],
+    depth: Lanes,
+    /// Triangles: screen barycentrics. Lines: end point weights over w.
+    /// Points: `gl_PointCoord`.
+    bary: [Lanes; 3],
+    samples: u64,
 }
 
 impl<'a> FragShader<'a> {
-    fn new(ctx: &FragCtx<'a>) -> FragShader<'a> {
-        let fs = ctx.program.fs.as_ref().expect("linked program");
-        let make = || {
-            let mut vm = Vm::new(
-                fs,
-                &ctx.program.uniform_values,
-                &ctx.program.fs_uniform_map,
-                &fs.consts,
-                &[],
-                ctx.samplers,
-            );
-            vm.grad_scale = [ctx.scale_x, ctx.scale_y];
-            vm
-        };
+    fn new(
+        ctx: &'a FragCtx<'a>,
+        verts: &'a Vertices,
+        tris: &'a [TriGeom],
+        quads: bool,
+    ) -> FragShader<'a> {
         FragShader {
-            lanes: [make(), make(), make(), make()],
-            tri_vary: Vec::new(),
+            ctx,
+            verts,
+            tris,
+            machine: Machine::new(
+                &ctx.program.fs,
+                ctx.uniforms,
+                ctx.values,
+                ctx.samplers,
+                quads,
+            ),
+            n: 0,
+            runs: Vec::new(),
+            cover: 0,
+            front: 0,
+            x: [0; N],
+            y: [0; N],
+            at: [0; N],
+            depth: Lanes::ZERO,
+            bary: [Lanes::ZERO; 3],
+            samples: 0,
         }
     }
 
-    /// Load flat varyings and the per-vertex smooth values of a triangle.
-    fn setup(&mut self, ctx: &FragCtx<'_>, verts: &[VertexOut], geom: &TriGeom) {
-        let pv = &verts[geom.provoking].vary;
-        for lane in &mut self.lanes {
-            for &(vs, fs) in &ctx.flat {
-                if let Some(slot) = lane.varyings_in.get_mut(fs) {
-                    *slot = pv.get(vs).copied().unwrap_or(0.0);
-                }
-            }
+    /// Start adding fragments of `source`.
+    fn begin(&mut self, band: &mut Band<'_>, source: Source) {
+        if self.n > 0 && !self.ctx.reorders {
+            self.flush(band);
         }
-        let (a, b, c) = (
-            &verts[geom.v[0]].vary,
-            &verts[geom.v[1]].vary,
-            &verts[geom.v[2]].vary,
-        );
-        self.tri_vary.clear();
-        for &(vs, _) in &ctx.smooth {
-            self.tri_vary.push([
-                a.get(vs).copied().unwrap_or(0.0),
-                b.get(vs).copied().unwrap_or(0.0),
-                c.get(vs).copied().unwrap_or(0.0),
-            ]);
+        match self.runs.last_mut() {
+            Some(run) if run.start == self.n => run.source = source,
+            _ => self.runs.push(Run {
+                start: self.n,
+                source,
+            }),
         }
     }
 
-    /// Interpolate smooth varyings into lane `l` with perspective weights.
-    fn interpolate(&mut self, ctx: &FragCtx<'_>, l: usize, w: [f32; 3]) {
-        let lane = &mut self.lanes[l];
-        for (k, &(_, fs)) in ctx.smooth.iter().enumerate() {
-            let v = self.tri_vary[k];
-            if let Some(slot) = lane.varyings_in.get_mut(fs) {
-                *slot = v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
-            }
+    /// The early depth and stencil tests: whether the fragment still has to
+    /// be shaded.
+    #[inline]
+    fn early_test(&self, band: &mut Band<'_>, i: usize, depth: f32, front: bool) -> bool {
+        let ctx = self.ctx;
+        if !ctx.early {
+            return true;
         }
+        let test = depth_stencil_test(ctx.state, band, i, depth, front);
+        if test != Test::Pass && !(ctx.discards && fail_writes_stencil(ctx.state, front, test)) {
+            apply_stencil(ctx.state, band, i, front, test);
+            return false;
+        }
+        true
     }
 
-    /// Shade rows `row0..=row1` of `geom` into `band`; returns the number of
-    /// fragments written.
-    fn triangle(
+    /// Fill the next lane.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push(
         &mut self,
-        ctx: &FragCtx<'_>,
-        band: &mut Band<'_>,
-        verts: &[VertexOut],
-        geom: &TriGeom,
-        row0: i32,
-        row1: i32,
-    ) -> u64 {
-        self.setup(ctx, verts, geom);
-        if ctx.quads {
-            return self.triangle_quads(ctx, band, geom, row0, row1);
+        x: i32,
+        y: i32,
+        at: usize,
+        depth: f32,
+        bary: [f32; 3],
+        front: bool,
+        cover: bool,
+    ) {
+        let l = self.n % N;
+        self.x[l] = x;
+        self.y[l] = y;
+        self.at[l] = at as u32;
+        self.depth.set(l, depth);
+        for (d, b) in self.bary.iter_mut().zip(bary) {
+            d.set(l, b);
         }
-        let mut samples = 0;
-        for row in row0..=row1 {
-            for x in geom.min_x..=geom.max_x {
-                let Some((bary, persp, iw)) = coverage(geom, x, row) else {
-                    continue;
+        self.cover |= Mask::from(cover) << l;
+        self.front |= Mask::from(front) << l;
+        self.n += 1;
+    }
+
+    /// Add the fragments of triangle `i` that lie in `band`.
+    fn triangle(&mut self, band: &mut Band<'_>, i: usize) {
+        let geom = &self.tris[i];
+        let first = geom.min_y.max(band.first_row);
+        let last = geom.max_y.min(band.first_row + band.rows - 1);
+        if first > last {
+            return;
+        }
+        self.begin(band, Source::Triangle(i as u32));
+        let source = Source::Triangle(i as u32);
+        if self.machine.quads {
+            let mut y = first & !1;
+            while y <= last {
+                let row = |y: i32| {
+                    if (first..=last).contains(&y) {
+                        geom.span(y)
+                    } else {
+                        (0, -1)
+                    }
                 };
-                let depth = frag_depth(geom, bary);
-                samples += self.fragment(ctx, band, geom, x, row, 0, bary, persp, iw, depth, true);
+                self.quad_rows(band, geom, y, [row(y), row(y + 1)], source);
+                y += 2;
             }
+            return;
         }
-        samples
-    }
-
-    fn triangle_quads(
-        &mut self,
-        ctx: &FragCtx<'_>,
-        band: &mut Band<'_>,
-        geom: &TriGeom,
-        row0: i32,
-        row1: i32,
-    ) -> u64 {
-        let mut samples = 0;
-        let (bx0, by0, bx1, by1) = ctx.bounds();
-        let mut qy = row0 & !1;
-        while qy <= row1 {
-            let mut qx = geom.min_x & !1;
-            while qx <= geom.max_x {
-                let mut live = [false; 4];
-                let mut info = [None; 4];
-                for l in 0..4 {
-                    let (x, y) = (qx + (l as i32 & 1), qy + (l as i32 >> 1));
-                    let inside = x >= geom.min_x
-                        && x <= geom.max_x
-                        && y >= row0
-                        && y <= row1
-                        && x >= bx0
-                        && x <= bx1
-                        && y >= by0
-                        && y <= by1
-                        && band.contains_row(y);
-                    if inside && let Some(c) = coverage(geom, x, y) {
-                        info[l] = Some(c);
-                        live[l] = true;
+        for y in first..=last {
+            let (from, to) = geom.span(y);
+            let edges = geom.edges(from, y);
+            let row = band.index(0, y);
+            for x in from..=to {
+                let bary = geom.bary(edges, (x - from) as f64);
+                let depth = frag_depth(geom, bary);
+                let at = row + x as usize;
+                if self.early_test(band, at, depth, geom.front) {
+                    self.push(x, y, at, depth, bary, geom.front, true);
+                    if self.n == N {
+                        self.flush(band);
+                        self.begin(band, source);
                     }
                 }
-                if !live.iter().any(|v| *v) {
-                    qx += 2;
-                    continue;
+            }
+        }
+    }
+
+    /// Add the quads of rows `y` and `y + 1`, which the triangle covers
+    /// over `spans`.
+    fn quad_rows(
+        &mut self,
+        band: &mut Band<'_>,
+        geom: &TriGeom,
+        y: i32,
+        spans: [(i32, i32); 2],
+        source: Source,
+    ) {
+        let used = || spans.iter().filter(|s| s.0 <= s.1);
+        let Some(from) = used().map(|s| s.0).min() else {
+            return;
+        };
+        let from = from & !1;
+        let to = used().map(|s| s.1).max().unwrap_or(from);
+        let rows = [geom.edges(from, y), geom.edges(from, y + 1)];
+        let mut x = from;
+        while x <= to {
+            let mut cover = [false; 4];
+            let mut bary = [[0.0f32; 3]; 4];
+            let mut depth = [0.0f32; 4];
+            let mut any = false;
+            for l in 0..4 {
+                let (px, r) = (x + (l as i32 & 1), l >> 1);
+                bary[l] = geom.bary(rows[r], (px - from) as f64);
+                depth[l] = frag_depth(geom, bary[l]);
+                if px >= spans[r].0 && px <= spans[r].1 {
+                    let at = band.index(px, y + r as i32);
+                    cover[l] = self.early_test(band, at, depth[l], geom.front);
+                    any |= cover[l];
                 }
-                // Early tests decide which covered lanes still matter.
-                let mut early_done = [false; 4];
-                if ctx.early {
-                    for l in 0..4 {
-                        let Some((bary, _, _)) = info[l] else {
-                            continue;
-                        };
-                        let (x, y) = (qx + (l as i32 & 1), qy + (l as i32 >> 1));
-                        let i = band.index(x, y);
-                        let depth = frag_depth(geom, bary);
-                        let test = depth_stencil_test(ctx.state, band, i, depth, geom.front);
-                        if test != Test::Pass
-                            && !(ctx.discards && fail_writes_stencil(ctx.state, geom.front, test))
+            }
+            if any {
+                for l in 0..4 {
+                    let (px, py) = (x + (l as i32 & 1), y + (l as i32 >> 1));
+                    let at = if cover[l] { band.index(px, py) } else { 0 };
+                    self.push(px, py, at, depth[l], bary[l], geom.front, cover[l]);
+                }
+                if self.n == N {
+                    self.flush(band);
+                    self.begin(band, source);
+                }
+            }
+            x += 2;
+        }
+    }
+
+    /// Shade the collected lanes and write the surviving fragments.
+    fn flush(&mut self, band: &mut Band<'_>) {
+        let n = std::mem::take(&mut self.n);
+        let cover = std::mem::take(&mut self.cover);
+        if n == 0 || self.machine.stuck {
+            self.front = 0;
+            self.runs.clear();
+            return;
+        }
+        self.inputs(n);
+        let alive = self.machine.run(lanes::first(n)) & cover;
+        self.finish(band, alive);
+        self.front = 0;
+        self.runs.clear();
+    }
+
+    /// Set the fragment program's inputs for lanes `0..n`.
+    fn inputs(&mut self, n: usize) {
+        let program = self.ctx.program;
+        // Weights of the vertices, perspective-correct, and 1/w.
+        let mut weights = self.bary;
+        let mut over_w = Lanes::splat(1.0);
+        for (r, run) in self.runs.iter().enumerate() {
+            let end = self.runs.get(r + 1).map_or(n, |next| next.start);
+            let range = run.start..end;
+            let [w0, w1, w2] = &mut weights;
+            let (w0, w1, w2) = (
+                &mut w0.as_flat_mut()[range.clone()],
+                &mut w1.as_flat_mut()[range.clone()],
+                &mut w2.as_flat_mut()[range.clone()],
+            );
+            let sums = &mut over_w.as_flat_mut()[range.clone()];
+            // Interpolate; the primitive's last vertex supplies `flat` ones.
+            let provoking = match run.source {
+                Source::Triangle(t) => {
+                    let geom = &self.tris[t as usize];
+                    for (((w0, w1), w2), sum) in w0
+                        .iter_mut()
+                        .zip(w1.iter_mut())
+                        .zip(w2.iter_mut())
+                        .zip(sums.iter_mut())
+                    {
+                        let (a, b, c) = (*w0 * geom.iw[0], *w1 * geom.iw[1], *w2 * geom.iw[2]);
+                        let s = a + b + c;
+                        let s = if s.abs() < 1e-30 { 1e-30 } else { s };
+                        (*w0, *w1, *w2, *sum) = (a / s, b / s, c / s, s);
+                    }
+                    let [a, b, c] = geom.v.map(|v| self.verts.vary(v));
+                    for (i, reg) in &program.smooth {
+                        let out = self.machine.regs[*reg as usize].as_flat_mut();
+                        let (a, b, c) = (a[*i], b[*i], c[*i]);
+                        for (((o, w0), w1), w2) in out[range.clone()]
+                            .iter_mut()
+                            .zip(w0.iter())
+                            .zip(w1.iter())
+                            .zip(w2.iter())
                         {
-                            apply_stencil(ctx.state, band, i, geom.front, test);
-                            live[l] = false;
-                            early_done[l] = true;
+                            *o = a * w0 + b * w1 + c * w2;
                         }
                     }
-                    if !live.iter().any(|v| *v) {
-                        qx += 2;
-                        continue;
+                    geom.provoking
+                }
+                Source::Line(a, b, provoking) => {
+                    for ((w0, w1), sum) in w0.iter().zip(w1.iter()).zip(sums.iter_mut()) {
+                        *sum = w0 + w1;
                     }
-                }
-                // Every lane (helpers too) gets inputs at its pixel centre.
-                for (l, lane) in info.iter().enumerate() {
-                    let (x, y) = (qx + (l as i32 & 1), qy + (l as i32 >> 1));
-                    let (bary, persp, iw) = lane.unwrap_or_else(|| extrapolate(geom, x, y));
-                    let depth = frag_depth(geom, bary);
-                    self.interpolate(ctx, l, persp);
-                    self.lanes[l].frag = frag_inputs(ctx, x, y, depth, iw, geom.front);
-                }
-                run_quad(&mut self.lanes);
-                for l in 0..4 {
-                    if !live[l] || early_done[l] {
-                        continue;
+                    let (from, to) = (self.verts.vary(a), self.verts.vary(b));
+                    for (i, reg) in &program.smooth {
+                        let out = self.machine.regs[*reg as usize].as_flat_mut();
+                        let (a, b) = (from[*i], to[*i]);
+                        for (((o, w0), w1), sum) in out[range.clone()]
+                            .iter_mut()
+                            .zip(w0.iter())
+                            .zip(w1.iter())
+                            .zip(sums.iter())
+                        {
+                            *o = (a * w0 + b * w1) / sum;
+                        }
                     }
-                    let Some((bary, _, _)) = info[l] else {
-                        continue;
-                    };
-                    let (x, y) = (qx + (l as i32 & 1), qy + (l as i32 >> 1));
-                    let depth = frag_depth(geom, bary);
-                    samples += self.finish(ctx, band, geom.front, x, y, l, depth);
+                    provoking
                 }
-                qx += 2;
-            }
-            qy += 2;
-        }
-        samples
-    }
-
-    /// Test, shade and write one fragment with lane `l` (single-lane mode).
-    #[allow(clippy::too_many_arguments)]
-    fn fragment(
-        &mut self,
-        ctx: &FragCtx<'_>,
-        band: &mut Band<'_>,
-        geom: &TriGeom,
-        x: i32,
-        y: i32,
-        l: usize,
-        _bary: [f32; 3],
-        persp: [f32; 3],
-        iw: f32,
-        depth: f32,
-        front: bool,
-    ) -> u64 {
-        let front = front && geom.front;
-        let i = band.index(x, y);
-        if ctx.early {
-            let test = depth_stencil_test(ctx.state, band, i, depth, front);
-            if test != Test::Pass {
-                if !(ctx.discards && fail_writes_stencil(ctx.state, front, test)) {
-                    apply_stencil(ctx.state, band, i, front, test);
-                    return 0;
+                Source::Point(v) => {
+                    sums.fill(1.0 / self.verts.clip[v][3]);
+                    let vary = self.verts.vary(v);
+                    for (i, reg) in &program.smooth {
+                        let out = self.machine.regs[*reg as usize].as_flat_mut();
+                        out[range.clone()].fill(vary[*i]);
+                    }
+                    v
                 }
-                self.interpolate(ctx, l, persp);
-                self.lanes[l].frag = frag_inputs(ctx, x, y, depth, iw, front);
-                self.lanes[l].run();
-                if !self.lanes[l].discarded() {
-                    apply_stencil(ctx.state, band, i, front, test);
-                }
-                return 0;
+            };
+            let flats = self.verts.vary(provoking);
+            for (i, reg) in &program.flat {
+                self.machine.regs[*reg as usize].as_flat_mut()[range.clone()].fill(flats[*i]);
             }
         }
-        self.interpolate(ctx, l, persp);
-        self.lanes[l].frag = frag_inputs(ctx, x, y, depth, iw, front);
-        self.lanes[l].run();
-        self.finish(ctx, band, front, x, y, l, depth)
+        for (input, reg) in &program.fs.inputs {
+            let out = &mut self.machine.regs[*reg as usize];
+            match input {
+                Input::FragCoord(0) => {
+                    for (o, x) in out.as_flat_mut().iter_mut().zip(&self.x) {
+                        *o = (*x as f32 + 0.5) / self.ctx.scale_x;
+                    }
+                }
+                Input::FragCoord(1) => {
+                    for (o, y) in out.as_flat_mut().iter_mut().zip(&self.y) {
+                        *o = (*y as f32 + 0.5) / self.ctx.scale_y;
+                    }
+                }
+                Input::FragCoord(2) => *out = self.depth,
+                Input::FragCoord(_) => *out = over_w,
+                Input::PointCoord(k) => {
+                    *out = Lanes::ZERO;
+                    for (r, run) in self.runs.iter().enumerate() {
+                        let end = self.runs.get(r + 1).map_or(n, |next| next.start);
+                        if let Source::Point(_) = run.source {
+                            let from = &self.bary[usize::from(*k)];
+                            out.as_flat_mut()[run.start..end]
+                                .copy_from_slice(&from.as_flat()[run.start..end]);
+                        }
+                    }
+                }
+                Input::FrontFacing => {
+                    for l in 0..N {
+                        out.set(l, (self.front >> l & 1) as f32);
+                    }
+                }
+                Input::Varying(_) | Input::Attrib(..) | Input::VertexId | Input::InstanceId => {}
+            }
+        }
     }
 
-    /// After the shader ran: late tests, colour/depth/stencil writes.
-    #[allow(clippy::too_many_arguments)]
-    fn finish(
-        &mut self,
-        ctx: &FragCtx<'_>,
-        band: &mut Band<'_>,
-        front: bool,
-        x: i32,
-        y: i32,
-        l: usize,
-        depth: f32,
-    ) -> u64 {
-        let vm = &self.lanes[l];
-        if vm.discarded() {
-            return 0;
+    /// Late tests and depth, stencil and colour writes for the lanes of
+    /// `alive`, in order.
+    fn finish(&mut self, band: &mut Band<'_>, alive: Mask) {
+        let state = self.ctx.state;
+        let mut write = alive;
+        // Lines can hit a pixel twice, different primitives can too.
+        let distinct = self.runs.len() == 1 && !matches!(self.runs[0].source, Source::Line(..));
+        let writes_depth = state.depth_test && state.depth_mask;
+        if self.ctx.early && !self.ctx.stencil_writes && (distinct || !writes_depth) {
+            // Nothing in this batch can have changed the early results.
+            if writes_depth && let Some(d) = band.depth.as_deref_mut() {
+                for l in bits(alive) {
+                    d[self.at[l] as usize] = self.depth.get(l);
+                }
+            }
+        } else if state.depth_test || state.stencil_test {
+            let shader_depth = self
+                .ctx
+                .program
+                .fs
+                .depth
+                .map(|d| d.map(|r| *self.machine.reg(r)));
+            for l in bits(alive) {
+                let i = self.at[l] as usize;
+                let front = self.front >> l & 1 != 0;
+                let depth = match &shader_depth {
+                    Some([d, written]) if written.get(l) != 0.0 => d.get(l).clamp(0.0, 1.0),
+                    _ => self.depth.get(l),
+                };
+                let test = depth_stencil_test(state, band, i, depth, front);
+                apply_stencil(state, band, i, front, test);
+                if test != Test::Pass {
+                    write &= !(1 << l);
+                } else if state.depth_test
+                    && state.depth_mask
+                    && let Some(d) = band.depth.as_deref_mut().and_then(|d| d.get_mut(i))
+                {
+                    *d = depth;
+                }
+            }
         }
-        let i = band.index(x, y);
-        let depth = match vm.frag_depth() {
-            Some(d) => d.clamp(0.0, 1.0),
-            None => depth,
+        self.samples += u64::from(write.count_ones());
+        if write == 0 {
+            return;
+        }
+        for (loc, regs) in &self.ctx.program.fs.colors {
+            let Some(Some((data, format))) = band.colors.get_mut(*loc as usize) else {
+                continue;
+            };
+            let src = regs.map(|r| *self.machine.reg(r));
+            write_colors(state, data, *format, &self.at, write, src, distinct);
+        }
+    }
+
+    /// Add the pixels of a line, stepping along its longer axis.
+    fn line(&mut self, band: &mut Band<'_>, s: &Segment) {
+        let (bx0, by0, bx1, by1) = self.ctx.bounds;
+        let source = Source::Line(s.a, s.b, s.provoking);
+        let (dx, dy) = (s.to[0] - s.from[0], s.to[1] - s.from[1]);
+        let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 65_536.0) as i32;
+        self.begin(band, source);
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) / steps as f32;
+            let x = (s.from[0] + dx * t).floor() as i32;
+            let y = (s.from[1] + dy * t).floor() as i32;
+            if x < bx0 || y < by0 || x > bx1 || y > by1 || !band.contains_row(y) {
+                continue;
+            }
+            let depth = (s.z[0] + (s.z[1] - s.z[0]) * t).clamp(0.0, 1.0);
+            let (wa, wb) = (s.iw[0] * (1.0 - t), s.iw[1] * t);
+            if (wa + wb).abs() < 1e-30 {
+                continue;
+            }
+            self.single(band, source, [x, y], depth, [wa, wb, 0.0]);
+        }
+    }
+
+    /// Add the square of a point.
+    fn point(&mut self, band: &mut Band<'_>, v: usize) {
+        let clip = self.verts.clip[v];
+        if clip[2] < -clip[3] || clip[2] > clip[3] {
+            return;
+        }
+        let Some((center, depth, _)) = self.ctx.project(clip) else {
+            return;
         };
-        let test = depth_stencil_test(ctx.state, band, i, depth, front);
-        apply_stencil(ctx.state, band, i, front, test);
-        if test != Test::Pass {
-            return 0;
+        let size = (self.verts.point_size[v] * self.ctx.scale_y).clamp(1.0, 1024.0);
+        if !size.is_finite() {
+            return;
         }
-        write_colors(ctx.state, band, i, vm);
-        if ctx.state.depth_test
-            && ctx.state.depth_mask
-            && let Some(d) = band.depth.as_deref_mut().and_then(|d| d.get_mut(i))
-        {
-            *d = depth;
+        let half = size * 0.5;
+        let left = center[0] - half;
+        let bottom = center[1] - half;
+        let (bx0, by0, bx1, by1) = self.ctx.bounds;
+        let x0 = (left.round() as i32).max(bx0);
+        let y0 = (bottom.round() as i32).max(by0);
+        let x1 = ((left + size).round() as i32 - 1).min(bx1);
+        let y1 = ((bottom + size).round() as i32 - 1).min(by1);
+        let source = Source::Point(v);
+        self.begin(band, source);
+        for y in y0.max(band.first_row)..=y1.min(band.first_row + band.rows - 1) {
+            for x in x0..=x1 {
+                // gl_PointCoord: origin at the top-left of the point.
+                let coord = [
+                    (x as f32 + 0.5 - left) / size,
+                    1.0 - (y as f32 + 0.5 - bottom) / size,
+                    0.0,
+                ];
+                self.single(band, source, [x, y], depth, coord);
+            }
         }
-        1
+    }
+
+    /// Add one front-facing fragment of a line or point.
+    fn single(
+        &mut self,
+        band: &mut Band<'_>,
+        source: Source,
+        [x, y]: [i32; 2],
+        depth: f32,
+        bary: [f32; 3],
+    ) {
+        let at = band.index(x, y);
+        if !self.early_test(band, at, depth, true) {
+            return;
+        }
+        self.push(x, y, at, depth, bary, true, true);
+        if self.n == N || !self.ctx.reorders {
+            self.flush(band);
+            self.begin(band, source);
+        }
     }
 }
 
-fn frag_inputs(ctx: &FragCtx<'_>, x: i32, y: i32, depth: f32, iw: f32, front: bool) -> FragInputs {
-    FragInputs {
-        coord: [
-            (x as f32 + 0.5) / ctx.scale_x,
-            (y as f32 + 0.5) / ctx.scale_y,
-            depth,
-            iw,
-        ],
-        point_coord: [0.0, 0.0],
-        front_facing: front,
-    }
+/// A clipped line in window coordinates.
+struct Segment {
+    a: usize,
+    b: usize,
+    /// The unclipped second vertex.
+    provoking: usize,
+    from: [f32; 2],
+    to: [f32; 2],
+    z: [f32; 2],
+    iw: [f32; 2],
 }
 
-/// Screen barycentrics, perspective-correct weights and interpolated 1/w
-/// of pixel `(x, y)` when the triangle covers its centre.
-#[inline]
-fn coverage(geom: &TriGeom, x: i32, y: i32) -> Option<([f32; 3], [f32; 3], f32)> {
-    let half = (SUBPIXEL / 2.0) as i64;
-    let p = [
-        x as i64 * SUBPIXEL as i64 + half,
-        y as i64 * SUBPIXEL as i64 + half,
-    ];
-    let e = [
-        edge_fx(geom.p[1], geom.p[2], p),
-        edge_fx(geom.p[2], geom.p[0], p),
-        edge_fx(geom.p[0], geom.p[1], p),
-    ];
-    for (&ek, &owns) in e.iter().zip(&geom.owns) {
-        if ek < 0 || (ek == 0 && !owns) {
+/// Clip a line's end points against the near/far planes and project them.
+fn clip_line(ctx: &FragCtx<'_>, verts: &mut Vertices, a: usize, b: usize) -> Option<Segment> {
+    let provoking = b;
+    let (mut a, mut b) = (a, b);
+    for sign in [1.0f32, -1.0] {
+        let distance = |v: usize| sign * verts.clip[v][2] + verts.clip[v][3];
+        let (da, db) = (distance(a), distance(b));
+        if da < 0.0 && db < 0.0 {
             return None;
         }
+        if da < 0.0 || db < 0.0 {
+            let cut = verts.lerp(a, b, da / (da - db));
+            if da < 0.0 {
+                a = cut;
+            } else {
+                b = cut;
+            }
+        }
     }
-    Some(weights(geom, e))
+    let (from, za, iwa) = ctx.project(verts.clip[a])?;
+    let (to, zb, iwb) = ctx.project(verts.clip[b])?;
+    Some(Segment {
+        a,
+        b,
+        provoking,
+        from,
+        to,
+        z: [za, zb],
+        iw: [iwa, iwb],
+    })
 }
 
-/// Weights of a pixel outside the triangle (helper lanes).
-fn extrapolate(geom: &TriGeom, x: i32, y: i32) -> ([f32; 3], [f32; 3], f32) {
-    let half = (SUBPIXEL / 2.0) as i64;
-    let p = [
-        x as i64 * SUBPIXEL as i64 + half,
-        y as i64 * SUBPIXEL as i64 + half,
-    ];
-    let e = [
-        edge_fx(geom.p[1], geom.p[2], p),
-        edge_fx(geom.p[2], geom.p[0], p),
-        edge_fx(geom.p[0], geom.p[1], p),
-    ];
-    weights(geom, e)
-}
+impl TriGeom {
+    /// Edge function values at the centre of pixel `(x, y)` (exact: they
+    /// stay below 2⁵³).
+    fn edges(&self, x: i32, y: i32) -> [f64; 3] {
+        let half = (SUBPIXEL / 2.0) as i64;
+        let p = [
+            i64::from(x) * SUBPIXEL as i64 + half,
+            i64::from(y) * SUBPIXEL as i64 + half,
+        ];
+        [
+            edge_fx(self.p[1], self.p[2], p) as f64,
+            edge_fx(self.p[2], self.p[0], p) as f64,
+            edge_fx(self.p[0], self.p[1], p) as f64,
+        ]
+    }
 
-#[inline]
-fn weights(geom: &TriGeom, e: [i64; 3]) -> ([f32; 3], [f32; 3], f32) {
-    let inv = 1.0 / geom.area as f64;
-    let b = [
-        (e[0] as f64 * inv) as f32,
-        (e[1] as f64 * inv) as f32,
-        (e[2] as f64 * inv) as f32,
-    ];
-    let w = [b[0] * geom.iw[0], b[1] * geom.iw[1], b[2] * geom.iw[2]];
-    let sum = w[0] + w[1] + w[2];
-    let sum = if sum.abs() < 1e-30 { 1e-30 } else { sum };
-    (
-        [b[0], b[1], b[2]],
-        [w[0] / sum, w[1] / sum, w[2] / sum],
-        sum,
-    )
+    /// Change of the edge functions per pixel to the right.
+    fn edge_steps(&self) -> [i64; 3] {
+        [(1, 2), (2, 0), (0, 1)]
+            .map(|(a, b): (usize, usize)| -(self.p[b][1] - self.p[a][1]) * SUBPIXEL as i64)
+    }
+
+    /// Barycentrics `dx` pixels right of where the edge values are `edges`.
+    #[inline]
+    fn bary(&self, edges: [f64; 3], dx: f64) -> [f32; 3] {
+        let at = |k: usize| ((edges[k] + self.step[k] * dx) * self.inv_area) as f32;
+        [at(0), at(1), at(2)]
+    }
+
+    /// First and last covered pixel of row `y` (empty: first > last).
+    fn span(&self, y: i32) -> (i32, i32) {
+        let (mut from, mut to) = (i64::from(self.min_x), i64::from(self.max_x));
+        let start = self.edges(self.min_x, y);
+        let steps = self.edge_steps();
+        for k in 0..3 {
+            // Pixels exactly on an edge belong to one of its triangles.
+            let value = start[k] as i64 - i64::from(!self.owns[k]);
+            match steps[k] {
+                0 if value < 0 => return (0, -1),
+                0 => {}
+                s if s > 0 => {
+                    if value < 0 {
+                        from = from.max(i64::from(self.min_x) + (-value + s - 1) / s);
+                    }
+                }
+                s => {
+                    if value < 0 {
+                        return (0, -1);
+                    }
+                    to = to.min(i64::from(self.min_x) + value / -s);
+                }
+            }
+        }
+        (from as i32, to as i32)
+    }
 }
 
 #[inline]
 fn frag_depth(geom: &TriGeom, b: [f32; 3]) -> f32 {
     (b[0] * geom.z[0] + b[1] * geom.z[1] + b[2] * geom.z[2] + geom.offset).clamp(0.0, 1.0)
-}
-
-/// Clip a line segment's endpoints against the near/far planes.
-fn clip_line(a: &VertexOut, b: &VertexOut) -> Option<(VertexOut, VertexOut)> {
-    let mut a = a.clone();
-    let mut b = b.clone();
-    for sign in [1.0f32, -1.0] {
-        let da = sign * a.clip[2] + a.clip[3];
-        let db = sign * b.clip[2] + b.clip[3];
-        if da < 0.0 && db < 0.0 {
-            return None;
-        }
-        if da < 0.0 || db < 0.0 {
-            let t = da / (da - db);
-            let lerp = |p: &VertexOut, q: &VertexOut| VertexOut {
-                clip: std::array::from_fn(|c| p.clip[c] + (q.clip[c] - p.clip[c]) * t),
-                point_size: p.point_size,
-                vary: p
-                    .vary
-                    .iter()
-                    .zip(&q.vary)
-                    .map(|(x, y)| x + (y - x) * t)
-                    .collect(),
-            };
-            if da < 0.0 {
-                a = lerp(&a, &b);
-            } else {
-                b = lerp(&a, &b);
-            }
-        }
-    }
-    Some((a, b))
-}
-
-fn line(
-    ctx: &FragCtx<'_>,
-    band: &mut Band<'_>,
-    shader: &mut FragShader<'_>,
-    verts: &[VertexOut],
-    a: usize,
-    b: usize,
-) -> u64 {
-    let Some((va, vb)) = clip_line(&verts[a], &verts[b]) else {
-        return 0;
-    };
-    let (Some((pa, za, iwa)), Some((pb, zb, iwb))) = (ctx.project(va.clip), ctx.project(vb.clip))
-    else {
-        return 0;
-    };
-    let (bx0, by0, bx1, by1) = ctx.bounds();
-    let dx = pb[0] - pa[0];
-    let dy = pb[1] - pa[1];
-    let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 65_536.0) as i32;
-    // Flat varyings from the second (provoking) vertex.
-    for lane in &mut shader.lanes[..1] {
-        for &(vs, fs) in &ctx.flat {
-            if let Some(slot) = lane.varyings_in.get_mut(fs) {
-                *slot = vb.vary.get(vs).copied().unwrap_or(0.0);
-            }
-        }
-    }
-    let mut samples = 0;
-    for s in 0..steps {
-        let t = (s as f32 + 0.5) / steps as f32;
-        let px = (pa[0] + dx * t).floor() as i32;
-        let py = (pa[1] + dy * t).floor() as i32;
-        if px < bx0 || py < by0 || px > bx1 || py > by1 || !band.contains_row(py) {
-            continue;
-        }
-        let depth = (za + (zb - za) * t).clamp(0.0, 1.0);
-        let wa = iwa * (1.0 - t);
-        let wb = iwb * t;
-        let iw = wa + wb;
-        if iw.abs() < 1e-30 {
-            continue;
-        }
-        let lane = &mut shader.lanes[0];
-        for &(vs, fs) in &ctx.smooth {
-            let x = va.vary.get(vs).copied().unwrap_or(0.0);
-            let y = vb.vary.get(vs).copied().unwrap_or(0.0);
-            if let Some(slot) = lane.varyings_in.get_mut(fs) {
-                *slot = (x * wa + y * wb) / iw;
-            }
-        }
-        samples += simple_fragment(ctx, band, shader, px, py, depth, iw, None);
-    }
-    samples
-}
-
-/// A fragment of a line or point (no derivatives, front-facing).
-#[allow(clippy::too_many_arguments)]
-fn simple_fragment(
-    ctx: &FragCtx<'_>,
-    band: &mut Band<'_>,
-    shader: &mut FragShader<'_>,
-    x: i32,
-    y: i32,
-    depth: f32,
-    iw: f32,
-    point_coord: Option<[f32; 2]>,
-) -> u64 {
-    let i = band.index(x, y);
-    if ctx.early {
-        let test = depth_stencil_test(ctx.state, band, i, depth, true);
-        if test != Test::Pass && !(ctx.discards && fail_writes_stencil(ctx.state, true, test)) {
-            apply_stencil(ctx.state, band, i, true, test);
-            return 0;
-        }
-    }
-    let mut inputs = frag_inputs(ctx, x, y, depth, iw, true);
-    if let Some(pc) = point_coord {
-        inputs.point_coord = pc;
-    }
-    shader.lanes[0].frag = inputs;
-    shader.lanes[0].run();
-    shader.finish(ctx, band, true, x, y, 0, depth)
-}
-
-fn point(
-    ctx: &FragCtx<'_>,
-    band: &mut Band<'_>,
-    shader: &mut FragShader<'_>,
-    verts: &[VertexOut],
-    index: usize,
-) -> u64 {
-    let v = &verts[index];
-    if v.clip[2] < -v.clip[3] || v.clip[2] > v.clip[3] {
-        return 0;
-    }
-    let Some((center, depth, iw)) = ctx.project(v.clip) else {
-        return 0;
-    };
-    let size = (v.point_size * ctx.scale_y).clamp(1.0, 1024.0);
-    if !size.is_finite() {
-        return 0;
-    }
-    let half = size * 0.5;
-    let left = center[0] - half;
-    let bottom = center[1] - half;
-    let (bx0, by0, bx1, by1) = ctx.bounds();
-    let x0 = (left.round() as i32).max(bx0);
-    let y0 = (bottom.round() as i32).max(by0);
-    let x1 = ((left + size).round() as i32 - 1).min(bx1);
-    let y1 = ((bottom + size).round() as i32 - 1).min(by1);
-    if x1 < x0 || y1 < y0 {
-        return 0;
-    }
-    let lane = &mut shader.lanes[0];
-    for &(vs, fs) in ctx.smooth.iter().chain(&ctx.flat) {
-        if let Some(slot) = lane.varyings_in.get_mut(fs) {
-            *slot = v.vary.get(vs).copied().unwrap_or(0.0);
-        }
-    }
-    let mut samples = 0;
-    for py in y0..=y1 {
-        if !band.contains_row(py) {
-            continue;
-        }
-        for px in x0..=x1 {
-            // gl_PointCoord: origin at the top-left of the point.
-            let pc = [
-                (px as f32 + 0.5 - left) / size,
-                1.0 - (py as f32 + 0.5 - bottom) / size,
-            ];
-            samples += simple_fragment(ctx, band, shader, px, py, depth, iw, Some(pc));
-        }
-    }
-    samples
 }

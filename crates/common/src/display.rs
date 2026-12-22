@@ -17,8 +17,11 @@ use crate::geom::{EdgeSizes, Edges, Point, Rect, Size};
 use crate::image::ImageRef;
 use crate::layout::{LayoutTree, PositionedGlyph};
 use crate::media::VideoSurfaceRef;
-use crate::style::{BorderStyle, Color, GradientLayer, LengthPercentage, ObjectFit};
-use crate::text::TextSystem;
+use crate::style::{
+    AppliedDecoration, BorderStyle, Color, DecorationThickness, GradientLayer, LengthPercentage,
+    ObjectFit,
+};
+use crate::text::{FontMetrics, TextSystem};
 
 /// One paint operation. Coordinates in CSS px (document space for pages,
 /// window space for chrome). Items paint in list order (painter's algorithm).
@@ -42,7 +45,8 @@ pub enum DisplayItem {
     Glyphs {
         color: Color,
         font_size: f32,
-        glyphs: Vec<PositionedGlyph>,
+        /// Shared: patched lists copy most items of the previous one.
+        glyphs: Arc<[PositionedGlyph]>,
     },
     /// One `text-shadow` layer of a glyph run: the glyphs' coverage moved by
     /// `offset`, blurred by `blur` (CSS blur radius; Gaussian sigma
@@ -53,6 +57,8 @@ pub enum DisplayItem {
         offset: Point,
         blur: f32,
     },
+    /// One line of a `text-decoration` under, over or through a text run.
+    Decoration(Arc<DecorationRun>),
     /// Image scaled into `rect`. `opacity` in `0.0..=1.0` (accumulated
     /// ancestor opacity) is multiplied into the image's alpha. `fit` and
     /// `position` are the element's `object-fit`/`object-position`: the
@@ -184,6 +190,64 @@ pub enum DisplayItem {
     PopFixed,
 }
 
+/// Which line a [`DecorationRun`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecorationLine {
+    Underline,
+    Overline,
+    LineThrough,
+}
+
+/// A text decoration line, positioned at raster time (its geometry snaps to
+/// device pixels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecorationRun {
+    pub line: DecorationLine,
+    /// The decorating box's values (lengths in CSS px).
+    pub deco: AppliedDecoration,
+    /// `deco.color` with the accumulated opacity.
+    pub color: Color,
+    /// The decorated text: horizontal extent, baseline and font metrics.
+    pub x: f32,
+    pub width: f32,
+    pub baseline: f32,
+    pub metrics: FontMetrics,
+    /// Glyphs whose ink the line skips (`text-decoration-skip-ink`).
+    pub skip: Option<GlyphRun>,
+}
+
+impl DecorationRun {
+    /// The line thickness before snapping, for lengths scaled by `scale`
+    /// (at least one device pixel).
+    pub fn thickness(&self, scale: f32) -> f32 {
+        let size = self.deco.font_size * scale;
+        let t = match self.deco.thickness {
+            DecorationThickness::Auto => size / 10.0,
+            DecorationThickness::FromFont if self.metrics.underline_thickness > 0.0 => {
+                self.metrics.underline_thickness * scale
+            }
+            DecorationThickness::FromFont => size / 10.0,
+            DecorationThickness::Length(l) => {
+                let px = l.resolve(self.deco.font_size) * scale;
+                px.round()
+            }
+        };
+        t.max(1.0)
+    }
+
+    /// An area containing everything the line can paint.
+    pub fn bounds(&self) -> Rect {
+        let t = self.thickness(1.0) + 1.0;
+        let offset = self
+            .deco
+            .underline_offset
+            .map_or(0.0, |o| o.resolve(self.deco.font_size));
+        let top = self.baseline - self.metrics.ascent - 6.0 * t + offset.min(0.0);
+        let bottom = self.baseline + self.metrics.descent + 6.0 * t + offset.max(0.0);
+        Rect::new(self.x - t, top, self.width + 2.0 * t, bottom - top)
+    }
+}
+
 /// Glyphs of one size (a text fragment's run) for [`DisplayItem::PushTextMask`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlyphRun {
@@ -269,6 +333,8 @@ pub enum Icon {
     Dash,
     /// Downward chevron of a drop-down `<select>`.
     ChevronDown,
+    /// Chrome's datalist indicator: a filled downward triangle.
+    DatalistArrow,
     /// Chrome's date picker indicator (Material "event" calendar glyph,
     /// drawn over the whole square).
     Calendar,
@@ -351,7 +417,7 @@ pub trait DisplayListBuilder: Send + Sync {
     /// Emit items in CSS painting order (backgrounds, borders, then content;
     /// positioned descendants after in-flow ones, sorted by z-index;
     /// `overflow != visible` → clip; `visibility: hidden` → skip; `opacity`
-    /// approximated by alpha multiplication). Text decorations become `Rect`s.
+    /// approximated by alpha multiplication).
     fn build(&self, tree: &LayoutTree) -> DisplayList;
 
     /// [`Self::build`] with room for `capacity` items reserved up front —
@@ -364,18 +430,37 @@ pub trait DisplayListBuilder: Send + Sync {
         self.build(tree)
     }
 
-    /// Bring `list` (built earlier from the same document) up to date after
-    /// an incremental relayout confined to the subtrees of `roots`
+    /// `list` (built earlier from the same document) brought up to date
+    /// after an incremental relayout confined to the subtrees of `roots`
     /// (`LayoutEngine::relayout_subtrees` / `relayout_controls` returned
-    /// `true` for them). Returns `true` when `list` now equals what
-    /// [`Self::build`] would return for `tree`; `false` (list untouched)
+    /// `true` for them) and style changes of `repainted` that kept their
+    /// boxes where they were ([`crate::style::StyleDamage::Transform`] or
+    /// less). Equals what [`Self::build`] would return for `tree`; `None`
     /// when it cannot — the caller builds fully. Phase 4 (PLAN.md §10.6):
     /// typing on Wikipedia rebuilt all ≈ 9,800 items per key (6–8 ms). The
     /// default never patches.
-    fn patch(&self, tree: &LayoutTree, list: &mut DisplayList, roots: &[NodeId]) -> bool {
-        let _ = (tree, list, roots);
-        false
+    fn patch(
+        &self,
+        tree: &LayoutTree,
+        list: &DisplayList,
+        roots: &[NodeId],
+        repainted: &[Repaint],
+    ) -> Option<DisplayList> {
+        let _ = (tree, list, roots, repainted);
+        None
     }
+}
+
+/// A node whose fragments paint differently in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Repaint {
+    pub node: NodeId,
+    /// It became or stopped being a stacking context: what it paints moved
+    /// within the enclosing one.
+    pub restacked: bool,
+    /// Only colors, shadows and outlines changed: what its own fragments
+    /// paint, not how its subtree composes.
+    pub own: bool,
 }
 
 /// A mutable view of a window-sized pixel buffer in the softbuffer format:

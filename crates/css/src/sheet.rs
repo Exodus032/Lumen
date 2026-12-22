@@ -60,11 +60,38 @@ pub(crate) struct CustomDecl {
 pub(crate) struct DeclBlock {
     pub decls: Vec<Decl>,
     pub customs: Vec<CustomDecl>,
+    /// Declarations of properties Lumen does not model.
+    pub others: Vec<OtherDecl>,
+}
+
+/// A declaration of an unmodelled property ([`crate::other`]).
+#[derive(Clone, Debug)]
+pub(crate) struct OtherDecl {
+    pub target: OtherTarget,
+    pub important: bool,
+    pub value: OtherValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OtherTarget {
+    /// Index in [`crate::other::OTHERS`].
+    One(u8),
+    /// The unmodelled longhands the named shorthand resets.
+    ResetBy(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum OtherValue {
+    Wide(Wide),
+    /// Canonical specified text and the base for its URLs.
+    Text(Arc<str>, Option<Arc<Url>>),
+    /// With `var()`: the value and the declared (maybe shorthand) name.
+    Unparsed(Arc<Unparsed>, Box<str>),
 }
 
 impl DeclBlock {
     pub fn is_empty(&self) -> bool {
-        self.decls.is_empty() && self.customs.is_empty()
+        self.decls.is_empty() && self.customs.is_empty() && self.others.is_empty()
     }
 
     pub fn push(&mut self, prop: Prop, value: Value) {
@@ -461,15 +488,23 @@ pub(crate) fn parse_declaration(
                 value: Value::Wide(w),
             });
         }
+        block.others.push(OtherDecl {
+            target: OtherTarget::ResetBy("all"),
+            important,
+            value: OtherValue::Wide(w),
+        });
         return Ok(());
     }
-    // Vendor-prefixed aliases of supported properties (`-webkit-flex`…).
-    let unprefixed = ["-webkit-", "-moz-", "-ms-", "-o-"]
-        .iter()
-        .find_map(|p| lname.strip_prefix(p));
-    let Some(prop) = lookup(&lname).or_else(|| unprefixed.and_then(lookup)) else {
-        return fail();
+    let name = crate::cssom::alias(&lname);
+    let Some(prop) = lookup(name) else {
+        return parse_other(name, text, important, has_var, base, block);
     };
+    let text = &*legacy_value(name, text);
+    if let PropName::Short(_) = prop
+        && !crate::other::reset_by(name).is_empty()
+    {
+        parse_partly_modelled(name, text, important, has_var, block, base)?;
+    }
     if has_var {
         if text.is_empty() {
             return fail();
@@ -503,6 +538,134 @@ pub(crate) fn parse_declaration(
     Ok(())
 }
 
+/// `page-break-*: always` is `break-*: page`.
+pub(crate) fn legacy_value<'t>(name: &str, text: &'t str) -> std::borrow::Cow<'t, str> {
+    if name.starts_with("page-break-") && text.eq_ignore_ascii_case("always") {
+        "page".into()
+    } else {
+        text.into()
+    }
+}
+
+/// A shorthand that also sets or resets longhands Lumen does not model
+/// (`background` and `background-attachment`).
+fn parse_partly_modelled(
+    name: &str,
+    text: &str,
+    important: bool,
+    has_var: bool,
+    block: &mut DeclBlock,
+    base: Option<&Url>,
+) -> PResult<()> {
+    let Some(sh) = crate::cssom::shorthand(name) else {
+        return fail();
+    };
+    block.others.push(OtherDecl {
+        target: OtherTarget::ResetBy(sh.name),
+        important,
+        value: OtherValue::Wide(parse_wide_text(text).unwrap_or(Wide::Initial)),
+    });
+    if has_var || parse_wide_text(text).is_some() {
+        return Ok(());
+    }
+    // A value the declaration-block model does not know only resets them.
+    let Some(values) = crate::cssom::expand_shorthand(sh, text) else {
+        return Ok(());
+    };
+    for (l, v) in sh.longhands.iter().zip(values) {
+        if v.contains(crate::cssom::IMPLICIT) {
+            continue;
+        }
+        if let Some(i) = crate::other::find(l)
+            && !crate::cssom::RESET_VALUES.contains(&v.as_str())
+            && crate::other::valid(i, &v)
+        {
+            block.others.push(OtherDecl {
+                target: OtherTarget::One(i),
+                important,
+                value: OtherValue::Text(v.into(), base.map(|b| Arc::new(b.clone()))),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A declaration of a property (or shorthand) Lumen does not model.
+fn parse_other(
+    name: &str,
+    text: &str,
+    important: bool,
+    has_var: bool,
+    base: Option<&Url>,
+    block: &mut DeclBlock,
+) -> PResult<()> {
+    let sh = crate::cssom::shorthand(name);
+    let targets: Vec<u8> = match sh {
+        Some(sh) => sh
+            .longhands
+            .iter()
+            .filter_map(|l| crate::other::find(l))
+            .collect(),
+        None => crate::other::find(name).into_iter().collect(),
+    };
+    if targets.is_empty() || text.is_empty() {
+        return fail();
+    }
+    let mut push = |i: u8, value: OtherValue| {
+        block.others.push(OtherDecl {
+            target: OtherTarget::One(i),
+            important,
+            value,
+        });
+    };
+    if let Some(w) = parse_wide_text(text) {
+        for i in targets {
+            push(i, OtherValue::Wide(w));
+        }
+        return Ok(());
+    }
+    if has_var {
+        let un = Arc::new(Unparsed {
+            text: text.into(),
+            shorthand: None,
+            base: base.cloned(),
+        });
+        for i in targets {
+            push(i, OtherValue::Unparsed(un.clone(), name.into()));
+        }
+        return Ok(());
+    }
+    let base = base.map(|b| Arc::new(b.clone()));
+    for (longhand, text) in other_values(name, text).map_or_else(fail, Ok)? {
+        if let Some(i) = crate::other::find(longhand) {
+            push(i, OtherValue::Text(text.into(), base.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// The canonical longhand values `name: text` sets for an unmodelled
+/// property or shorthand; `None` when invalid.
+pub(crate) fn other_values(name: &str, text: &str) -> Option<Vec<(&'static str, String)>> {
+    if let Some(i) = crate::other::find(name) {
+        return crate::other::valid(i, text).then(|| {
+            let name = crate::other::OTHERS[usize::from(i)].name;
+            vec![(name, crate::cssom_value::canon(name, text))]
+        });
+    }
+    let sh = crate::cssom::shorthand(name)?;
+    let values = crate::cssom::expand_shorthand(sh, text)?;
+    let mut out = Vec::with_capacity(values.len());
+    for (&l, v) in sh.longhands.iter().zip(values) {
+        let v = v.trim_start_matches(crate::cssom::IMPLICIT).to_owned();
+        match crate::other::find(l) {
+            Some(i) if !crate::other::valid(i, &v) => return None,
+            _ => out.push((l, v)),
+        }
+    }
+    Some(out)
+}
+
 fn parse_wide_text(text: &str) -> Option<Wide> {
     let mut p = Parser::new(text);
     p.try_parse(crate::properties::parse_wide).ok()
@@ -522,12 +685,17 @@ fn parse_declaration_quirky(
         return parse_declaration(name, input, base, block);
     }
     let start = input.state();
-    let (decls, customs) = (block.decls.len(), block.customs.len());
+    let (decls, customs, others) = (
+        block.decls.len(),
+        block.customs.len(),
+        block.others.len(),
+    );
     if parse_declaration(name, input, base, block).is_ok() {
         return Ok(());
     }
     block.decls.truncate(decls);
     block.customs.truncate(customs);
+    block.others.truncate(others);
     input.reset(&start);
     let (text, important, _) = scan_value(input)?;
     let Some(fixed) = quirky_lengths(name, text) else {
@@ -544,6 +712,7 @@ fn parse_declaration_quirky(
     }
     block.decls.extend(parsed.decls);
     block.customs.extend(parsed.customs);
+    block.others.extend(parsed.others);
     Ok(())
 }
 
@@ -916,9 +1085,9 @@ fn query_len_ctx(media: &MediaContext, root_font: f32) -> LenCtx {
 fn parse_container_prelude(input: &mut Parser<'_>) -> PResult<ContainerQuery> {
     let state = input.state();
     let name = if let Ok(id) =
-        input.try_parse(|i| Ok::<_, ParseError<()>>(lower(i.expect_ident()?).into_owned()))
+        input.try_parse(|i| Ok::<_, ParseError<()>>(i.expect_ident()?.to_string()))
     {
-        if id == "not" {
+        if id.eq_ignore_ascii_case("not") {
             input.reset(&state);
             None
         } else {
@@ -1680,6 +1849,7 @@ impl NestedParser<'_, '_> {
             return;
         }
         block.decls.shrink_to_fit();
+        block.others.shrink_to_fit();
         block.customs.shrink_to_fit();
         let has_content = block.decls.iter().any(|d| d.prop == Prop::Content);
         let uses_aux = block.decls.iter().any(|d| {
@@ -1687,7 +1857,10 @@ impl NestedParser<'_, '_> {
                 d.value,
                 Value::Unparsed(_) | Value::GridLine(crate::grid::GridLineSpec::Named { .. })
             )
-        });
+        }) || block
+            .others
+            .iter()
+            .any(|d| matches!(d.value, OtherValue::Unparsed(..)));
         self.rules.push(StyleRule {
             selectors,
             block: Arc::new(block),

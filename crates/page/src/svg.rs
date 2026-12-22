@@ -16,7 +16,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
-use lumen_common::style::{Color, StyleMap, SvgPaint};
+use lumen_common::geom::{Affine, Rect};
+use lumen_common::style::{
+    Color, ComputedStyle, Display, FontFamily, FontStyle, StyleMap, SvgPaint, Visibility,
+    transform_affine,
+};
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -234,23 +238,23 @@ fn write_subtree(
         };
         match &doc.node(id).data {
             NodeData::Element(el) => {
-                if !writable(el) {
+                let style = styles.get(id);
+                if !writable(el) || (renders(&el.name) && style.is_some_and(|s| s.display == Display::None)) {
                     continue;
                 }
                 let start = out.len();
                 out.push('<');
                 out.push_str(&el.name);
                 let is_root = id == top && root_color.is_some();
+                let transform = if is_root {
+                    None
+                } else {
+                    own_transform(doc, styles, id, root_size)
+                };
                 let mut has_id = false;
                 let mut has_xmlns = false;
                 let mut has_xlink = false;
                 let mut has_color = false;
-                let mut has_fill = false;
-                let mut has_stroke = false;
-                let mut has_stroke_width = false;
-                let mut paint_style = String::new();
-                // The element's own `style`, merged with `paint_style` (a
-                // second `style` attribute is an XML error).
                 let mut own_style: Option<&str> = None;
                 for attr in &el.attrs {
                     let name = attr.name.as_str();
@@ -258,9 +262,14 @@ fn write_subtree(
                         own_style = Some(attr.value.as_str());
                         continue;
                     }
-                    has_fill |= name == "fill";
-                    has_stroke |= name == "stroke";
-                    has_stroke_width |= name == "stroke-width";
+                    // The root's box paints with these.
+                    if (is_root && matches!(name, "opacity" | "transform"))
+                        || (name == "transform" && transform.is_some())
+                        || (GEOMETRY.contains(&name)
+                            && style.is_some_and(|s| s.property_text(name).is_some()))
+                    {
+                        continue;
+                    }
                     has_id |= name == "id";
                     if let Some((prefix, _)) = name.split_once(':')
                         && !prefixes.contains(prefix)
@@ -277,21 +286,13 @@ fn write_subtree(
                         // Any other default namespace would hide the SVG.
                         continue;
                     }
-                    if (name == "fill" || name == "stroke") && attr.value.contains("var(") {
-                        // usvg cannot resolve CSS variables: write the cascade's
-                        // computed paint (also covers GitHub's
+                    if (name == "fill" || name == "stroke")
+                        && attr.value.contains("var(")
+                        && style.is_some()
+                    {
+                        // usvg cannot resolve CSS variables: the computed
+                        // paint follows in the style (also covers GitHub's
                         // `fill="var(--brand-color-canvas-subtle)"`).
-                        let paint = styles
-                            .get(id)
-                            .map(|s| if name == "fill" { s.fill } else { s.stroke });
-                        if let Some(v) = paint.and_then(css_paint) {
-                            if !paint_style.is_empty() {
-                                paint_style.push(';');
-                            }
-                            paint_style.push_str(name);
-                            paint_style.push(':');
-                            paint_style.push_str(&v);
-                        }
                         continue;
                     }
                     if attr.value.contains("var(") {
@@ -342,34 +343,13 @@ fn write_subtree(
                     }
                     write_attr(out, name, &attr.value);
                 }
-                // Shapes painted only by CSS classes (no fill/stroke/
-                // stroke-width attribute): usvg never sees the page's
-                // stylesheet, so write the cascade's computed values
-                // (GitHub's mascot particles; its hero grid's
-                // `fill: none` corner path was a black triangle).
-                if draws(el.name.as_str())
-                    && let Some(s) = styles.get(id)
-                {
-                    if !has_stroke_width && let Some(w) = s.stroke_width {
-                        if !paint_style.is_empty() {
-                            paint_style.push(';');
-                        }
-                        paint_style.push_str(&format!("stroke-width:{w}"));
-                    }
-                    for (name, has, paint) in
-                        [("fill", has_fill, s.fill), ("stroke", has_stroke, s.stroke)]
-                    {
-                        if has {
-                            continue;
-                        }
-                        if let Some(v) = css_paint(paint) {
-                            if !paint_style.is_empty() {
-                                paint_style.push(';');
-                            }
-                            paint_style.push_str(name);
-                            paint_style.push(':');
-                            paint_style.push_str(&v);
-                        }
+                if let Some(m) = transform {
+                    let [a, b, c, d, e, f] = m.0;
+                    write_attr(out, "transform", &format!("matrix({a} {b} {c} {d} {e} {f})"));
+                }
+                for name in GEOMETRY {
+                    if let Some(v) = style.and_then(|s| s.property_text(name)) {
+                        write_attr(out, name, v);
                     }
                 }
                 if !has_id && let Some(k) = numbers.and_then(|m| m.get(&id)) {
@@ -397,33 +377,30 @@ fn write_subtree(
                     let value = format!("rgba({},{},{},{alpha})", color.r, color.g, color.b);
                     write_attr(out, "color", &value);
                 }
-                // usvg cannot evaluate CSS color functions in the element's
-                // own `style` (draw.io's `fill: light-dark(#eef4ff, #171c25)`
-                // left its shapes unpainted): the cascade's computed paint
-                // follows and wins.
-                let own_style = match own_style {
-                    Some(own)
-                        if ["light-dark(", "var(", "color-mix(", "env("]
-                            .iter()
-                            .any(|f| own.contains(f))
-                            && let Some(s) = styles.get(id) =>
-                    {
-                        let mut v = own.to_owned();
-                        for (name, paint) in [("fill", s.fill), ("stroke", s.stroke)] {
-                            if let Some(p) = css_paint(paint) {
-                                v.push_str(&format!(";{name}:{p}"));
-                            }
-                        }
-                        // `currentColor` below follows this `color`
-                        // (Reddit's wordmark: `color: var(--…-wordmark)`
-                        // painted black).
-                        let c = s.color;
-                        let alpha = f32::from(c.a) / 255.0;
-                        v.push_str(&format!(";color:rgba({},{},{},{alpha})", c.r, c.g, c.b));
-                        Some(std::borrow::Cow::Owned(v))
+                // usvg never sees the page's stylesheets, nor does it know
+                // CSS color functions (draw.io's `light-dark()` fills) or
+                // units in transforms: the cascade's values follow the
+                // element's own `style` and win.
+                let parent = doc.node(id).parent().filter(|_| !is_root);
+                let computed = style
+                    .map(|s| {
+                        let inherited = parent.and_then(|p| styles.get(p));
+                        presentation(el, s, inherited.map(|p| &**p), is_root)
+                    })
+                    .unwrap_or_default();
+                let own_style = own_style.map(|own| {
+                    let boxed = |name: &str| {
+                        matches!(
+                            name,
+                            "transform" | "transform-origin" | "translate" | "rotate" | "scale"
+                        ) || (is_root && matches!(name, "opacity" | "display" | "filter" | "color"))
+                    };
+                    if own.contains(['t', 'T']) || is_root {
+                        without_declarations(own, boxed)
+                    } else {
+                        std::borrow::Cow::Borrowed(own)
                     }
-                    other => other.map(std::borrow::Cow::Borrowed),
-                };
+                });
                 // usvg knows only `clip-path: url(#…)`: a CSS `path()` clip
                 // becomes a `<clipPath>` beside the element (inside it for
                 // the root), and the declaration leaves the style. Google's
@@ -434,23 +411,17 @@ fn write_subtree(
                     .map(|(d, rule)| (d.to_owned(), rule.map(str::to_owned)));
                 let own_style = match (&path_clip, own_style) {
                     (Some(_), Some(own)) => Some(std::borrow::Cow::Owned(
-                        own.split(';')
-                            .filter(|decl| {
-                                decl.split_once(':').is_none_or(|(name, _)| {
-                                    !name.trim().eq_ignore_ascii_case("clip-path")
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                            .join(";"),
+                        without_declarations(&own, |name| name == "clip-path").into_owned(),
                     )),
                     (_, own) => own,
                 };
                 match own_style.as_deref() {
-                    Some(own) if !paint_style.is_empty() => {
-                        write_attr(out, "style", &format!("{paint_style};{own}"));
+                    Some(own) if !computed.is_empty() => {
+                        let own = own.trim_end().trim_end_matches(';');
+                        write_attr(out, "style", &format!("{own};{computed}"));
                     }
                     Some(own) => write_attr(out, "style", own),
-                    None if !paint_style.is_empty() => write_attr(out, "style", &paint_style),
+                    None if !computed.is_empty() => write_attr(out, "style", &computed),
                     None => {}
                 }
                 let clip = path_clip.map(|(d, rule)| {
@@ -585,23 +556,228 @@ fn writable(el: &ElementData) -> bool {
     el.namespace == Namespace::Svg && !el.name.contains(':') && el.name != "script"
 }
 
-/// Elements to which `fill`/`stroke` apply (CSS painting, SVG 2 §13).
-fn draws(name: &str) -> bool {
+/// Elements that `display: none` takes out of the drawing (not the
+/// definitions other elements refer to).
+fn renders(name: &str) -> bool {
     matches!(
         name,
-        "rect"
-            | "circle"
+        "a" | "circle"
             | "ellipse"
+            | "foreignObject"
+            | "g"
+            | "image"
             | "line"
-            | "polyline"
-            | "polygon"
             | "path"
+            | "polygon"
+            | "polyline"
+            | "rect"
+            | "svg"
+            | "switch"
             | "text"
-            | "tspan"
             | "textPath"
+            | "tspan"
             | "use"
     )
 }
+
+/// Properties the cascade keeps as text that usvg reads from a `style`.
+const TEXT_PROPERTIES: &[&str] = &[
+    "clip-rule",
+    "color-interpolation-filters",
+    "dominant-baseline",
+    "fill-opacity",
+    "fill-rule",
+    "paint-order",
+    "shape-rendering",
+    "stop-color",
+    "stop-opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "text-anchor",
+];
+
+/// Geometry properties: attributes for usvg.
+const GEOMETRY: &[&str] = &["cx", "cy", "r", "rx", "ry"];
+
+/// The declarations that give `el` its computed style where it differs from
+/// the `inherited` one (content cloned by a `<use>` inherits from there), or
+/// where an attribute or its own `style` says otherwise.
+fn presentation(
+    el: &ElementData,
+    s: &ComputedStyle,
+    inherited: Option<&ComputedStyle>,
+    is_root: bool,
+) -> String {
+    use std::fmt::Write;
+    let initial;
+    let from = match inherited {
+        Some(p) => p,
+        None => {
+            initial = ComputedStyle::default();
+            &initial
+        }
+    };
+    let styled = el.attr("style").is_some();
+    let said = |name: &str| styled || el.attr(name).is_some();
+    let mut out = String::new();
+    let mut put = |name: &str, value: &dyn std::fmt::Display| {
+        let sep = if out.is_empty() { "" } else { ";" };
+        let _ = write!(out, "{sep}{name}:{value}");
+    };
+    for (name, paint, parent) in [("fill", s.fill, from.fill), ("stroke", s.stroke, from.stroke)] {
+        if (paint != parent || said(name))
+            && let Some(v) = css_paint(paint)
+        {
+            put(name, &v);
+        }
+    }
+    if let Some(w) = s.stroke_width
+        && (s.stroke_width != from.stroke_width || said("stroke-width"))
+    {
+        put("stroke-width", &w);
+    }
+    // `currentColor` follows it.
+    if !is_root && (s.color != from.color || said("color")) {
+        let c = s.color;
+        let alpha = f32::from(c.a) / 255.0;
+        put("color", &format_args!("rgba({},{},{},{alpha})", c.r, c.g, c.b));
+    }
+    if !is_root && (s.opacity != 1.0 || said("opacity")) {
+        put("opacity", &s.opacity);
+    }
+    if s.visibility != from.visibility || said("visibility") {
+        let v = match s.visibility {
+            Visibility::Visible => "visible",
+            _ => "hidden",
+        };
+        put("visibility", &v);
+    }
+    for name in TEXT_PROPERTIES {
+        let text = s.property_text(name);
+        if let Some(v) = text
+            && (text != from.property_text(name) || said(name))
+        {
+            put(name, v);
+        }
+    }
+    let text = el.name == "text";
+    if text || matches!(el.name.as_str(), "tspan" | "textPath") {
+        if text || s.font_size != from.font_size {
+            put("font-size", &format_args!("{}px", s.font_size));
+        }
+        if text || s.font_family != from.font_family {
+            let list: Vec<String> = s.font_family.iter().map(family_name).collect();
+            put("font-family", &list.join(","));
+        }
+        if text || s.font_weight != from.font_weight {
+            put("font-weight", &s.font_weight.0);
+        }
+        if s.font_style != FontStyle::Normal || s.font_style != from.font_style {
+            let v = match s.font_style {
+                FontStyle::Normal => "normal",
+                FontStyle::Italic => "italic",
+                FontStyle::Oblique => "oblique",
+            };
+            put("font-style", &v);
+        }
+        if s.letter_spacing != 0.0 {
+            put("letter-spacing", &format_args!("{}px", s.letter_spacing));
+        }
+    }
+    out
+}
+
+fn family_name(family: &FontFamily) -> String {
+    match family {
+        FontFamily::Named(name) => format!("'{}'", name.replace(['\'', ';'], "")),
+        FontFamily::Serif => "serif".to_owned(),
+        FontFamily::SansSerif | FontFamily::SystemUi => "sans-serif".to_owned(),
+        FontFamily::Monospace => "monospace".to_owned(),
+        FontFamily::Cursive => "cursive".to_owned(),
+        FontFamily::Fantasy => "fantasy".to_owned(),
+    }
+}
+
+/// `style` without the declarations whose (lowercase) name `drop` picks.
+fn without_declarations(style: &str, drop: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
+    let dropped = |decl: &str| {
+        decl.split_once(':')
+            .is_some_and(|(name, _)| drop(&name.trim().to_ascii_lowercase()))
+    };
+    if !style.split(';').any(dropped) {
+        return std::borrow::Cow::Borrowed(style);
+    }
+    let kept: Vec<&str> = style.split(';').filter(|d| !dropped(d)).collect();
+    std::borrow::Cow::Owned(kept.join(";"))
+}
+
+/// The CSS `transform` of `node`, an element inside an `<svg>`, as a map of
+/// its parent's user space (`transform-box: view-box`, also in place of
+/// `fill-box` for shapes other than the basic ones). `root_size`: the
+/// outermost `<svg>`'s used size when it has no `viewBox`.
+pub(crate) fn own_transform(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    root_size: Option<(f32, f32)>,
+) -> Option<Affine> {
+    let s = styles.get(node)?;
+    if s.transform.is_none() && s.transform_matrix.is_none() {
+        return None;
+    }
+    let number = |e: &ElementData, name: &str| e.attr(name)?.trim().trim_end_matches("px").parse::<f32>().ok();
+    let el = doc.element(node)?;
+    let fill_box = || {
+        let at = |name| number(el, name).unwrap_or(0.0);
+        Some(match el.name.as_str() {
+            "rect" | "image" => Rect::new(at("x"), at("y"), at("width"), at("height")),
+            "circle" => {
+                let r = at("r");
+                Rect::new(at("cx") - r, at("cy") - r, 2.0 * r, 2.0 * r)
+            }
+            "ellipse" => {
+                let (rx, ry) = (at("rx"), at("ry"));
+                Rect::new(at("cx") - rx, at("cy") - ry, 2.0 * rx, 2.0 * ry)
+            }
+            _ => return None,
+        })
+    };
+    let view_box = || {
+        let svg = doc
+            .ancestors(node)
+            .find(|&n| doc.element(n).is_some_and(|e| e.name == "svg"))?;
+        let e = doc.element(svg)?;
+        let numbers: Option<Vec<f32>> = e.attr("viewBox").and_then(|v| {
+            v.split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|p| !p.is_empty())
+                .map(|p| p.parse().ok())
+                .collect()
+        });
+        let (w, h) = match numbers.as_deref() {
+            Some(&[_, _, w, h]) => (w, h),
+            _ => root_size
+                .filter(|_| is_outermost_svg(doc, svg))
+                .unwrap_or((number(e, "width")?, number(e, "height")?)),
+        };
+        Some(Rect::new(0.0, 0.0, w, h))
+    };
+    let on_fill_box = s
+        .property_text("transform-box")
+        .is_some_and(|b| matches!(&**b, "fill-box" | "content-box" | "stroke-box" | "border-box"));
+    let rect = (if on_fill_box { fill_box() } else { None })
+        .or_else(view_box)
+        .unwrap_or_default();
+    Some(match (&s.transform_matrix, s.transform) {
+        (Some(ops), _) => transform_affine(ops, s.transform_origin, &rect),
+        (None, Some(t)) => Affine::of_axis(&t.resolve(s.transform_origin, &rect)),
+        (None, None) => return None,
+    })
+}
+
 
 /// CSS text of a computed SVG paint; `None` for a paint server, whose
 /// `url(#id)` only the original attribute can name.
@@ -874,7 +1050,7 @@ mod tests {
         );
         let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
         assert!(!m.text.contains("var("), "{}", m.text);
-        assert!(m.text.contains("style=\"fill:rgb(1,2,3);"), "{}", m.text);
+        assert!(m.text.contains("style=\"fill:rgb(1,2,3)"), "{}", m.text);
     }
 
     /// A shape with a `var()` stroke attribute and its fill and stroke
@@ -1045,7 +1221,7 @@ mod tests {
         assert!(!m.text.contains("path(evenodd"), "{}", m.text);
     }
 
-    /// A `color: var(…)` own style gets the computed color after it, so the
+    /// A `color: var(…)` own style gives way to the computed color, so the
     /// `currentColor` fills below follow it (Reddit's wordmark).
     #[test]
     fn var_color_style_gets_the_computed_color() {
@@ -1067,9 +1243,9 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
+        let m = markup(&doc, svg, Color::rgb(255, 255, 255), None, &styles, &no_vars);
         assert!(
-            m.text.contains(";color:rgba(255,255,255,1)\""),
+            m.text.contains("color=\"rgba(255,255,255,1)\"") && !m.text.contains("var("),
             "{}",
             m.text
         );
@@ -1130,10 +1306,9 @@ mod tests {
         );
         let m = markup(&doc, svg, Color::BLACK, None, &styles, &no_vars);
         assert_eq!(m.text.matches("style=").count(), 1, "{}", m.text);
-        // The element's own declarations come last and win.
+        // The computed values follow the element's own and win.
         assert!(
-            m.text
-                .contains("fill:rgb(4,5,6);stroke:none;stroke-width:.89px\""),
+            m.text.contains("\"stroke-width:.89px;fill:rgb(4,5,6);stroke:none;"),
             "{}",
             m.text
         );

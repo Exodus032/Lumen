@@ -127,11 +127,14 @@ mod forms;
 mod hub;
 mod idb_store;
 mod importmap;
+mod inner_text;
 mod intl;
 mod media;
 mod modprefetch;
+mod muted;
 mod natives;
 mod net;
+mod offsets;
 mod permissions;
 mod precompile;
 mod profile;
@@ -139,6 +142,7 @@ mod shared;
 mod socket;
 mod storage;
 mod sw;
+mod trusted;
 // WebAssembly's only unsafe island: an ArrayBuffer aliasing wasmi linear
 // memory and re-entry from a host callback (PLAN.md §5).
 mod wasm;
@@ -148,6 +152,9 @@ mod wc;
 /// Windows CNG backend (`bcrypt.dll`): the crate's crypto `unsafe` island.
 #[allow(unsafe_code)]
 mod webcrypto;
+mod webxml;
+mod xml;
+mod xpath;
 /// Software WebGL 1.0 (GLSL compiler, CPU rasterizer). Helpers that complete
 /// the GL/GLSL surface but are not called yet are kept for the next passes.
 #[allow(dead_code)]

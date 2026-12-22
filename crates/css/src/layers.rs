@@ -23,7 +23,7 @@ pub(crate) struct PosSpec {
 impl PosSpec {
     pub const START: PosSpec = PosSpec {
         from_end: false,
-        len: LenSpec::ZERO,
+        len: LenSpec::Len(Len::pct(0.0)),
     };
     pub const CENTER: PosSpec = PosSpec {
         from_end: false,
@@ -169,7 +169,7 @@ fn edge_offsets(items: &[Item]) -> Option<(PosSpec, PosSpec)> {
         Edge::Center => PosSpec::CENTER,
         _ => PosSpec {
             from_end: matches!(e, Edge::Right | Edge::Bottom),
-            len: off.cloned().unwrap_or(LenSpec::ZERO),
+            len: off.cloned().unwrap_or(LenSpec::Len(Len::pct(0.0))),
         },
     };
     let horizontal = |e: Edge| matches!(e, Edge::Left | Edge::Right);
@@ -202,7 +202,7 @@ pub(crate) fn position_axis(input: &mut Parser<'_>, horizontal: bool) -> PResult
     };
     let len = input
         .try_parse(|i| parse_length(i, LP))
-        .unwrap_or(LenSpec::ZERO);
+        .unwrap_or(LenSpec::Len(Len::pct(0.0)));
     Ok(PosSpec { from_end, len })
 }
 
@@ -293,8 +293,8 @@ pub(crate) enum ImageSpec {
 }
 
 /// `<image> | none` for `background-image`: `None` for `none` and URLs that
-/// don't resolve. Image functions Lumen cannot render (`conic-gradient()`,
-/// `element()`, `cross-fade()`, `paint()`) fail, so the declaration is
+/// don't resolve. Image functions Lumen cannot render (`element()`,
+/// `cross-fade()`, `paint()`) fail, so the declaration is
 /// dropped and an earlier fallback still applies.
 pub(crate) fn background_image(
     input: &mut Parser<'_>,

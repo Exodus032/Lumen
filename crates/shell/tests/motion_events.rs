@@ -79,6 +79,7 @@ fn animation_and_transition_events_fire() {
         url: Url::parse(&format!("data:text/html,{encoded}")).unwrap(),
         kind: LoadKind::Normal,
         post: None,
+        initiator: lumen_common::net::Initiator::Browser,
     })
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);

@@ -111,7 +111,7 @@ impl Engine {
         }
         let applied = self.with_script(edit).unwrap_or(false);
         if applied {
-            state.borrow_mut().paint_dirty = true;
+            state.borrow_mut().repaint_all();
         }
         applied
     }

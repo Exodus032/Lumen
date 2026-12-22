@@ -486,6 +486,9 @@ pub(crate) fn build(
         }
         ControlKind::Text { password } => {
             content = build_text(cx, id, e, style, &mut cb, false, password);
+            if !password {
+                datalist_indicator(cx, id, e, style, &mut cb);
+            }
         }
         ControlKind::TextArea => {
             cb.center = false;
@@ -699,10 +702,7 @@ pub(crate) fn build(
 
 /// `::-webkit-calendar-picker-indicator` of `id`: `None` with
 /// `display: none`, else its author style (if any).
-pub(crate) fn indicator_pseudo(
-    cx: &Ctx<'_, '_>,
-    id: DomId,
-) -> Option<Option<Arc<ComputedStyle>>> {
+pub(crate) fn indicator_pseudo(cx: &Ctx<'_, '_>, id: DomId) -> Option<Option<Arc<ComputedStyle>>> {
     match cx.styles.pseudo(id, PseudoElement::CalendarPickerIndicator) {
         Some(s) if s.display == Display::None => None,
         s => Some(s.cloned()),
@@ -734,7 +734,12 @@ fn build_date(
     let ed = datetime::editor_state(
         kind,
         raw,
-        [e.attr("min"), e.attr("max"), e.attr("step"), e.attr("value")],
+        [
+            e.attr("min"),
+            e.attr("max"),
+            e.attr("step"),
+            e.attr("value"),
+        ],
         cs.and_then(|c| c.date_edit.as_deref()),
         &loc,
     );
@@ -833,6 +838,66 @@ fn build_date(
     run.significant.then(|| run.finish())
 }
 
+/// Chrome's datalist indicator for a text field whose `list` names a
+/// `<datalist>`: a 0.66em ▼ with 0.17em padding at the inline end, its
+/// space always taken from the text area, drawn only while the field is
+/// hovered or focused (`::-webkit-calendar-picker-indicator`, which author
+/// styles may hide).
+fn datalist_indicator(
+    cx: &Ctx<'_, '_>,
+    id: DomId,
+    e: &ElementData,
+    style: &ComputedStyle,
+    cb: &mut ControlBox,
+) {
+    if !matches!(
+        InputType::parse(e.attr("type")),
+        InputType::Text | InputType::Search | InputType::Url | InputType::Tel | InputType::Email
+    ) {
+        return;
+    }
+    let Some(list) = e.attr("list").filter(|l| !l.is_empty()) else {
+        return;
+    };
+    let doc = cx.doc;
+    let root = doc.root_node(id);
+    let is_datalist = doc
+        .descendants(root)
+        .find(|&n| doc.element(n).is_some_and(|x| x.id() == Some(list)))
+        .is_some_and(|n| doc.element(n).is_some_and(|x| x.is("datalist")));
+    if !is_datalist {
+        return;
+    }
+    let Some(pseudo) = indicator_pseudo(cx, id) else {
+        return;
+    };
+    let glyph = style.font_size * 0.66;
+    let pad = style.font_size * 0.17;
+    cb.end_reserve = glyph + 2.0 * pad;
+    let state = doc.element_state(id);
+    let active = state.intersects(ElementState::HOVER.union(ElementState::FOCUS))
+        && !state.contains(ElementState::DISABLED)
+        && !e.has_attr("readonly");
+    let shown = pseudo.as_ref().is_none_or(|p| {
+        p.visibility == Visibility::Visible
+            && p.background_image
+                .as_ref()
+                .is_some_and(|u| u.as_str() == INDICATOR_MARKER)
+    });
+    cb.widget = Widget::Indicator {
+        icon: Icon::DatalistArrow,
+        size: Size::new(glyph, glyph),
+        end: pad,
+        pad,
+        opacity: if active && shown {
+            pseudo.as_ref().map_or(1.0, |p| p.opacity)
+        } else {
+            0.0
+        },
+        focused: false,
+    };
+}
+
 /// Chrome's menu-list internal paddings (inline start, block start/end).
 const MENU_LIST_START: f32 = 4.0;
 const MENU_LIST_BLOCK: f32 = 1.0;
@@ -901,13 +966,19 @@ fn build_text(
             }
         })
         .filter(|p| !p.is_empty());
-    let shows_placeholder = value.is_empty() && placeholder.is_some();
+    // A suggested value (credentials filled before any user interaction)
+    // shows in place of an empty value, as generated text like the
+    // placeholder: it is no part of the value.
+    let suggested = cs
+        .and_then(|s| s.suggested.as_deref())
+        .filter(|s| value.is_empty() && !multiline && !s.is_empty());
+    let shows_placeholder = value.is_empty() && placeholder.is_some() && suggested.is_none();
     let mut edit = TextEdit {
         element: id,
         multiline,
         value_len: value.len() as u32,
         newlines: Vec::new(),
-        placeholder: shows_placeholder,
+        placeholder: shows_placeholder || suggested.is_some(),
         focus: None,
     };
     let mut selected_style = None;
@@ -947,7 +1018,14 @@ fn build_text(
         });
     }
     let mut run = RunBuilder::new(cx.text, &vs);
-    if let Some(p) = placeholder.filter(|_| shows_placeholder) {
+    if let Some(sv) = suggested {
+        let shown: Cow<'_, str> = if password {
+            Cow::Owned("\u{2022}".repeat(sv.graphemes(true).count()))
+        } else {
+            strip_newlines(sv)
+        };
+        run.push_generated(id, &shown, &vs);
+    } else if let Some(p) = placeholder.filter(|_| shows_placeholder) {
         let ps = match cx.styles.pseudo(id, PseudoElement::Placeholder) {
             Some(s) => Arc::new(ComputedStyle {
                 white_space: ws,

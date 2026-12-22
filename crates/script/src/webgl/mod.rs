@@ -10,6 +10,7 @@
 //! [`state::MAX_INTERNAL_PIXELS`] pixels) and are upscaled on upload.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Result, Value};
 
@@ -17,19 +18,29 @@ use crate::natives::Nullable;
 use crate::shared::Shared;
 
 pub(crate) mod api;
+#[cfg(test)]
+mod difftests;
+pub(crate) mod exec;
 pub(crate) mod glsl;
+pub(crate) mod lanes;
+pub(crate) mod lower;
 pub(crate) mod raster;
+#[cfg(test)]
+mod reference;
+mod sampling;
 pub(crate) mod state;
+pub(crate) mod tabs;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tex;
 pub(crate) mod vm;
 
-/// One tab's WebGL contexts, keyed by handle.
+/// One realm's WebGL contexts, keyed by handle.
 #[derive(Default)]
 pub struct Store {
     pub contexts: HashMap<u32, state::GlContext>,
     next: u32,
+    tab: Option<Arc<tabs::Tab>>,
 }
 
 impl Store {
@@ -38,6 +49,13 @@ impl Store {
         self.next = id.wrapping_add(1).max(1);
         self.contexts.insert(id, context);
         id
+    }
+
+    /// Drop the contexts lost to newer ones of the tab and return their
+    /// handles.
+    fn take_evicted(&mut self) -> Vec<u32> {
+        let evicted = self.contexts.extract_if(|_, c| c.share.evicted());
+        evicted.map(|(handle, _)| handle).collect()
     }
 }
 
@@ -59,9 +77,19 @@ fn gpu_work<T>(sh: &Shared, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Run a native that may allocate or free memory of context `handle`: what
+/// it claimed beforehand becomes what the context really holds now.
+fn metered<T>(sh: &Shared, handle: u32, f: impl FnOnce() -> T) -> T {
+    let out = f();
+    if let Some(c) = sh.gl.borrow_mut().contexts.get_mut(&handle) {
+        c.settle();
+    }
+    out
+}
+
 /// Build the `GL` natives object the `webgl` chunk installs on first use.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Object<'js>> {
-    let c = Object::new(ctx.clone())?;
+    let c = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -94,6 +122,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Ob
     def!("upload", |sh, handle: u32| {
         api::upload(&sh, handle);
     });
+    // Handles of this realm's contexts lost to newer ones (gone natively).
+    def!("evicted", |sh| -> Vec<u32> {
+        sh.gl.borrow_mut().take_evicted()
+    });
     def!("release", |sh, handle: u32| {
         api::release(&sh, handle);
     });
@@ -104,7 +136,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Ob
                   nums: Vec<f64>,
                   strs: Vec<String>|
      -> Result<Value<'js>> {
-        gpu_work(&sh, || api::call(&sh, &ctx, handle, op, &nums, &strs))
+        gpu_work(&sh, || {
+            metered(&sh, handle, || {
+                api::call(&sh, &ctx, handle, op, &nums, &strs)
+            })
+        })
     });
     def!("bufferData", |sh,
                         handle: u32,
@@ -113,14 +149,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Ob
                         usage: u32,
                         size: f64|
      -> bool {
-        api::buffer_data(
-            &sh,
-            handle,
-            target,
-            (!data.is_null() && !data.is_undefined()).then_some(data),
-            usage,
-            size,
-        )
+        let data = (!data.is_null() && !data.is_undefined()).then_some(data);
+        metered(&sh, handle, || {
+            api::buffer_data(&sh, handle, target, data, usage, size)
+        })
     });
     def!("bufferSubData", |sh,
                            handle: u32,
@@ -151,7 +183,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Ob
                      flags: u32|
      -> bool {
         let pixels = (!pixels.is_null() && !pixels.is_undefined()).then_some(pixels);
-        gpu_work(&sh, || api::tex_data(&sh, handle, &nums, pixels, flags))
+        gpu_work(&sh, || {
+            metered(&sh, handle, || {
+                api::tex_data(&sh, handle, &nums, pixels, flags)
+            })
+        })
     });
     def!("readPixels", |sh,
                         ctx: Ctx<'js>,

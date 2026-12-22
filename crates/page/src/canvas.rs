@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use lumen_common::canvas::CanvasImage;
 use lumen_common::dom::NodeId;
-use lumen_common::image::DecodedImage;
+use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::FragmentKind;
 
 use crate::images;
@@ -53,7 +53,7 @@ impl DocState {
                     revision: u64::MAX,
                 },
             );
-            self.paint_dirty = true;
+            self.repaint_all();
             return Some(handle);
         }
         let handle = self.services.canvas.create(width, height, alpha)?;
@@ -65,7 +65,7 @@ impl DocState {
                 revision: u64::MAX,
             },
         );
-        self.paint_dirty = true;
+        self.repaint_all();
         Some(handle)
     }
 
@@ -86,13 +86,13 @@ impl DocState {
                         revision: u64::MAX,
                     },
                 );
-                self.paint_dirty = true;
+                self.repaint_all();
                 Some(handle)
             }
             None => {
                 self.images.remove(&element);
                 self.clear_canvas_fragments(element);
-                self.paint_dirty = true;
+                self.repaint_all();
                 None
             }
         }
@@ -148,8 +148,7 @@ impl DocState {
             }
         }
         if dirty {
-            self.paint_dirty = true;
-            self.patch_roots = None;
+            self.repaint_all();
         }
     }
 
@@ -176,35 +175,48 @@ impl DocState {
         }
     }
 
-    /// Pixels of an `<img>`/`<video>` element for `drawImage`, patterns and
-    /// `createImageBitmap` (premultiplied RGBA8). Falls back to recently
-    /// preloaded pixels of a detached `new Image()`.
-    pub(crate) fn image_pixels(&mut self, element: NodeId) -> Option<CanvasImage> {
+    /// What an `<img>` or `<video>` draws on a canvas now: the loaded image
+    /// (falling back to recently preloaded pixels of a detached
+    /// `new Image()`), or the current video frame (never the poster).
+    fn drawable(&self, element: NodeId) -> Option<ImageRef> {
         let el = self.doc.element(element)?;
-        if !images::is_image_element(el) {
-            return None;
-        }
-        let detached = self.detached_images_image(element);
-        let image = match self.images.get(&element).cloned().or(detached) {
-            Some(image) => image,
-            None => {
-                let url = images::element_source(
-                    &self.doc,
-                    element,
-                    &self.media,
-                    self.services.style.as_ref(),
-                )?;
-                self.preloaded
-                    .iter()
-                    .rev()
-                    .find(|(u, _)| *u == url)
-                    .map(|(_, image)| image.clone())?
+        let image = if el.is("video") {
+            self.videos.get(&element)?.current_frame()?
+        } else if el.is("img") {
+            let detached = self.detached_images_image(element);
+            match self.images.get(&element).cloned().or(detached) {
+                Some(image) => image,
+                None => {
+                    let source = images::element_source(
+                        &self.doc,
+                        element,
+                        &self.media,
+                        self.services.style.as_ref(),
+                    )?;
+                    self.preloaded
+                        .iter()
+                        .rev()
+                        .find(|(s, _)| *s == source)
+                        .map(|(_, image)| image.clone())?
+                }
             }
-        };
-        let (width, height) = (image.width, image.height);
-        if width == 0 || height == 0 {
+        } else {
             return None;
-        }
+        };
+        (image.width > 0 && image.height > 0).then_some(image)
+    }
+
+    /// Size and origin-clean flag of [`Self::image_pixels`].
+    pub(crate) fn image_info(&self, element: NodeId) -> Option<(u32, u32, bool)> {
+        self.drawable(element)
+            .map(|i| (i.width, i.height, i.origin_clean))
+    }
+
+    /// Pixels of an `<img>`/`<video>` element for `drawImage`, patterns and
+    /// `createImageBitmap` (premultiplied RGBA8).
+    pub(crate) fn image_pixels(&self, element: NodeId) -> Option<CanvasImage> {
+        let image = self.drawable(element)?;
+        let (width, height) = (image.width, image.height);
         let pixels = match &image.vector {
             Some(vector) => vector.render(width, height)?,
             None => match image.animation.as_ref() {
@@ -216,6 +228,7 @@ impl DocState {
             width,
             height,
             pixels,
+            origin_clean: image.origin_clean,
         })
     }
 

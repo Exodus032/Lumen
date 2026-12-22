@@ -1,8 +1,7 @@
 //# chunk wasm
 "use strict";
 {
-const [I, N] = globalThis.__lumenChunk;
-delete globalThis.__lumenChunk;
+const { I, N } = this;
 const G = globalThis;
 // The WebAssembly namespace (see wasm.rs for the wasmi-backed natives).
 const W = N.wasm();
@@ -11,7 +10,7 @@ I.__lumenWasmRelease = W.release;
 // i64 <-> BigInt: wasm parameters/results are JS BigInts. The helper is
 // compiled in the global scope so the realm's state does not hold a closure
 // over this chunk (and thus back to the state).
-W.setBigIntHelper((0, eval)("(v => { if (typeof v !== 'bigint') throw new TypeError('Cannot convert ' + typeof v + ' to a BigInt'); const u = BigInt.asUintN(64, v); return [Number(u & 0xffffffffn), Number(u >> 32n)] })"));
+W.setBigIntHelper((I.trustedFunction || Function)('', "return (v => { if (typeof v !== 'bigint') throw new TypeError('Cannot convert ' + typeof v + ' to a BigInt'); const u = BigInt.asUintN(64, v); return [Number(u & 0xffffffffn), Number(u >> 32n)] })")());
 const define = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
 const bytesOf = b => b instanceof ArrayBuffer ? new Uint8Array(b)
   : (ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : b);

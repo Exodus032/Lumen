@@ -1,8 +1,7 @@
 //# chunk webgl
 'use strict';
 {
-const [I, N] = globalThis.__lumenChunk;
-delete globalThis.__lumenChunk;
+const { I, N } = this;
 I.loadChunk('dom');
 const { domErr, defineProps, getters, nid } = I;
 const C = I.GL || (I.GL = N.webgl());
@@ -65,7 +64,38 @@ const OP = {
 // Object kinds of CREATE/DELETE/IS_OBJECT.
 const KIND = { buffer: 0, texture: 1, shader: 2, program: 3, framebuffer: 4, renderbuffer: 5, vao: 6, sampler: 7, query: 8, tf: 9 };
 
-const callN = (s, op, nums, strs) => C.call(s.glid, op, nums || [], strs || []);
+const callN = (s, op, nums, strs) => (s.lost ? lostResult(s, op) : C.call(s.glid, op, nums || [], strs || []));
+
+// --- lost contexts ------------------------------------------------------------
+// The tab keeps a limited number of contexts: a new one takes the oldest away.
+// What a lost one still answers (everything else: null).
+const LOST = new Map([
+  [OP.CREATE, 0xffffffff], [OP.CREATE_SHADER, 0xffffffff], [OP.IS_ENABLED, false],
+  [OP.CHECK_FRAMEBUFFER_STATUS, K.FRAMEBUFFER_UNSUPPORTED], [OP.GET_ATTRIB_LOCATION, -1],
+  [OP.GET_FRAG_DATA_LOCATION, -1], [OP.GET_UNIFORM_BLOCK_INDEX, 0xffffffff],
+]);
+function lostResult(s, op) {
+  if (op === OP.GET_ERROR) { const e = s.lostError; s.lostError = 0; return e; }
+  return LOST.get(op) ?? null;
+}
+// The contexts by native handle, as long as the page can reach them.
+const LIVE = new Map();
+const unreachable = new FinalizationRegistry(id => { LIVE.delete(id); C.release(id); });
+I.glEvicted = () => { for (const id of C.evicted()) lose(LIVE.get(id)?.deref()?.[KEY]); };
+function lose(s) {
+  if (!s) return;
+  DIRTY.delete(s);
+  s.lost = true;
+  s.lostError = K.CONTEXT_LOST_WEBGL;
+  CV.reset(nid(s.el), s.w >>> 0, s.h >>> 0);
+  s.w = s.h = 0;
+  setTimeout(() => {
+    I.loadChunk('misc');
+    const ev = new I.WebGLContextEvent('webglcontextlost', { cancelable: true });
+    I.evs(ev).trusted = true;
+    I.dispatch(s.el, ev);
+  }, 0);
+}
 
 function meta(o) { return o && o[KEY]; }
 function idOf(o) { const m = meta(o); return m ? m.id : 0; }
@@ -147,11 +177,15 @@ I.webglContext = function (el, type, opts) {
     powerPreference: typeof o.powerPreference === 'string' ? o.powerPreference : 'default',
     objects: new Map(), exts: Object.create(null), ctx: null,
     unpackFlipY: false, unpackPremultiply: false, colorSpace: 'srgb', unpackColorSpace: 'srgb',
+    lost: false, lostError: 0,
   };
   const ctx = Object.create((v2 ? WebGL2RenderingContext : WebGLRenderingContext).prototype);
   Object.defineProperty(ctx, KEY, { value: s, configurable: true });
   s.ctx = ctx;
   STATES.set(el, s);
+  LIVE.set(handle, new WeakRef(ctx));
+  unreachable.register(ctx, handle);
+  I.glEvicted();
   return ctx;
 };
 I.hasGlContext = el => STATES.has(el);
@@ -163,6 +197,7 @@ I.glUpload = function (el) {
 I.glResized = function (el) {
   const s = STATES.get(el);
   if (!s) return;
+  if (s.lost) { CV.reset(nid(el), attrDim(el, 'width', 300) >>> 0, attrDim(el, 'height', 150) >>> 0); return; }
   s.w = attrDim(el, 'width', 300);
   s.h = attrDim(el, 'height', 150);
   C.resize(s.glid, s.w >>> 0, s.h >>> 0);
@@ -221,12 +256,15 @@ function attrib(ctx, index, kind, v) {
   callN(ctx[KEY], OP.VERTEX_ATTRIB, [+index, kind, +v[0], +v[1], +v[2], +v[3]]);
 }
 function premultiplyNone() {}
-function pixelSource(source) {
+const taintedSource = (ctx, method, why) => domErr('SecurityError', "Failed to execute '" + method + "' on '" + ctx.constructor.name + "': " + why);
+function pixelSource(source, ctx, method) {
   if (!source) return null;
   if (typeof ImageData !== 'undefined' && source instanceof ImageData) {
     const s = source[KEY];
     return { w: s.width, h: s.height, pixels: s.data, premultiplied: false };
   }
+  // (Its pending 2D drawing lands first, and with it any taint.)
+  if (I.canvasFlush) I.canvasFlush();
   const info = I.canvasSourceInfo ? I.canvasSourceInfo(source) : null;
   if (!info || !info.kind && !info.id) return null;
   if (info.kind === 1) {
@@ -234,11 +272,14 @@ function pixelSource(source) {
     const gl = STATES.get(source);
     if (gl) C.upload(gl.glid);
     const img = CV.imageData(info.id);
+    // `false`: not origin-clean, script may not read it.
+    if (img === false) throw taintedSource(ctx, method, source instanceof I.ImageBitmap ? 'The ImageBitmap contains cross-origin data, and may not be loaded.' : 'Tainted canvases may not be loaded.');
     if (!img) return null;
     return { w: img.width, h: img.height, pixels: new Uint8Array(img.data), premultiplied: false };
   }
   if (info.kind === 0) {
     const px = CV.elementPixels(info.id);
+    if (px === false) throw taintedSource(ctx, method, 'The ' + (source.tagName === 'VIDEO' ? 'video' : 'image') + ' element contains cross-origin data, and may not be loaded.');
     if (!px) return null;
     return { w: px.width, h: px.height, pixels: new Uint8Array(px.data), premultiplied: true };
   }
@@ -246,14 +287,14 @@ function pixelSource(source) {
 }
 const isSource = v => v != null && typeof v === 'object' && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer);
 // nums: [sub, target, level, internal, x, y, z, w, h, d, border, format, type]
-function texData(ctx, nums, pixels, srcOffset) {
+function texData(ctx, nums, pixels, srcOffset, method) {
   const s = ctx[KEY];
   if (typeof pixels === 'number') {
     C.texData(s.glid, nums, pixels, 0);
     return;
   }
   if (isSource(pixels)) {
-    const src = pixelSource(pixels);
+    const src = pixelSource(pixels, ctx, method);
     if (!src || !src.pixels) return;
     if (nums[7] < 0) { nums[7] = src.w; nums[8] = src.h; }
     C.texData(s.glid, nums, src.pixels, 2 | (src.premultiplied ? 1 : 0));
@@ -346,6 +387,7 @@ function extension(ctx, name) {
 const M = {
   getContextAttributes() {
     const s = this[KEY];
+    if (s.lost) return null;
     return {
       alpha: s.alpha, antialias: s.antialias, depth: s.depth, desynchronized: false,
       failIfMajorPerformanceCaveat: false, powerPreference: s.powerPreference,
@@ -353,7 +395,7 @@ const M = {
       xrCompatible: false,
     };
   },
-  isContextLost() { return false; },
+  isContextLost() { return this[KEY].lost; },
   makeXRCompatible() { return Promise.resolve(); },
   getError() { return callN(this[KEY], OP.GET_ERROR); },
   getExtension(name) {
@@ -363,7 +405,7 @@ const M = {
   },
   getSupportedExtensions() {
     const v = callN(this[KEY], OP.GET_SUPPORTED_EXTENSIONS);
-    return Array.isArray(v) ? v.slice() : [];
+    return Array.isArray(v) ? v.slice() : null;
   },
   getShaderPrecisionFormat(shaderType, precisionType) {
     const v = callN(this[KEY], OP.GET_SHADER_PRECISION_FORMAT, [+shaderType, +precisionType]);
@@ -412,11 +454,11 @@ const M = {
   texImage2D(...a) {
     const n = a.length;
     if (n === 6) {
-      texData(this, [0, +a[0], +a[1], +a[2], 0, 0, 0, -1, -1, 1, 0, +a[3], +a[4]], a[5]);
+      texData(this, [0, +a[0], +a[1], +a[2], 0, 0, 0, -1, -1, 1, 0, +a[3], +a[4]], a[5], 0, 'texImage2D');
       return;
     }
     if (n >= 8) {
-      texData(this, [0, +a[0], +a[1], +a[2], 0, 0, 0, +a[3], +a[4], 1, +a[5], +a[6], +a[7]], n > 8 ? a[8] : null, a[9]);
+      texData(this, [0, +a[0], +a[1], +a[2], 0, 0, 0, +a[3], +a[4], 1, +a[5], +a[6], +a[7]], n > 8 ? a[8] : null, a[9], 'texImage2D');
       return;
     }
     throw new TypeError("Failed to execute 'texImage2D' on '" + this.constructor.name + "': 6 or 9 arguments required, but only " + n + ' present.');
@@ -424,11 +466,11 @@ const M = {
   texSubImage2D(...a) {
     const n = a.length;
     if (n === 7) {
-      texData(this, [1, +a[0], +a[1], 0, +a[2], +a[3], 0, -1, -1, 1, 0, +a[4], +a[5]], a[6]);
+      texData(this, [1, +a[0], +a[1], 0, +a[2], +a[3], 0, -1, -1, 1, 0, +a[4], +a[5]], a[6], 0, 'texSubImage2D');
       return;
     }
     if (n >= 9) {
-      texData(this, [1, +a[0], +a[1], 0, +a[2], +a[3], 0, +a[4], +a[5], 1, 0, +a[6], +a[7]], a[8], a[9]);
+      texData(this, [1, +a[0], +a[1], 0, +a[2], +a[3], 0, +a[4], +a[5], 1, 0, +a[6], +a[7]], a[8], a[9], 'texSubImage2D');
       return;
     }
     throw new TypeError("Failed to execute 'texSubImage2D' on '" + this.constructor.name + "': 7 or 9 arguments required, but only " + n + ' present.');
@@ -639,10 +681,10 @@ const M2 = {
     return (+target === K2.UNIFORM_BUFFER_BINDING || +target === K2.TRANSFORM_FEEDBACK_BUFFER_BINDING) ? fromId(s, v) : v;
   },
   texImage3D(...a) {
-    texData(this, [0, +a[0], +a[1], +a[2], 0, 0, 0, +a[3], +a[4], +a[5], +a[6], +a[7], +a[8]], a.length > 9 ? a[9] : null, a[10]);
+    texData(this, [0, +a[0], +a[1], +a[2], 0, 0, 0, +a[3], +a[4], +a[5], +a[6], +a[7], +a[8]], a.length > 9 ? a[9] : null, a[10], 'texImage3D');
   },
   texSubImage3D(...a) {
-    texData(this, [1, +a[0], +a[1], 0, +a[2], +a[3], +a[4], +a[5], +a[6], +a[7], 0, +a[8], +a[9]], a.length > 10 ? a[10] : null, a[11]);
+    texData(this, [1, +a[0], +a[1], 0, +a[2], +a[3], +a[4], +a[5], +a[6], +a[7], 0, +a[8], +a[9]], a.length > 10 ? a[10] : null, a[11], 'texSubImage3D');
   },
   copyTexSubImage3D(target, level, xoffset, yoffset, zoffset, x, y, width, height) {
     callN(this[KEY], OP.COPY_TEX_IMAGE, [1, +target, +level, 0, +xoffset, +yoffset, +zoffset, +x, +y, +width, +height]);

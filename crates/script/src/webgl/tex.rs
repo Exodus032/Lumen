@@ -6,9 +6,12 @@
 //! Every image level stores its texels either as bytes (8-bit normalized
 //! formats, sRGB ones still encoded) or as `f32` (float, integer, depth and
 //! other wide formats), `format.channels` components per texel. Integer
-//! texels hold their value as an `f32`, like the shader VM.
+//! texels hold their 32 bits as an `f32`, like the slots of a shader.
 
 use std::sync::LazyLock;
+
+use super::lanes::{from_i32, to_i32};
+use super::tabs::Room;
 
 /// GL enums of formats, types and texture parameters.
 #[allow(dead_code)]
@@ -160,6 +163,28 @@ pub struct Format {
 impl Format {
     pub fn is_integer(&self) -> bool {
         matches!(self.kind, Kind::Int | Kind::UInt)
+    }
+
+    /// Bytes one texel takes in memory.
+    pub fn texel_bytes(&self) -> u64 {
+        u64::from(self.channels) * if self.float { 4 } else { 1 } + u64::from(self.has_stencil())
+    }
+
+    /// What a component the format lacks reads as in alpha.
+    #[inline]
+    pub fn one(&self) -> f32 {
+        if self.is_integer() { from_i32(1) } else { 1.0 }
+    }
+
+    /// An integer slot limited to the range of component `k`.
+    #[inline]
+    pub fn clamp_int(&self, k: usize, v: f32) -> f32 {
+        let unused = 32 - u32::from(self.bits[k.min(3)]).clamp(1, 32);
+        if self.kind == Kind::UInt {
+            f32::from_bits(v.to_bits().min(u32::MAX >> unused))
+        } else {
+            from_i32(to_i32(v).clamp(i32::MIN >> unused, i32::MAX >> unused))
+        }
     }
 
     pub fn is_depth(&self) -> bool {
@@ -439,9 +464,14 @@ pub struct Image {
 /// `OUT_OF_MEMORY` instead of aborting the process.
 pub const MAX_TEXELS: u64 = 1 << 26;
 
+/// Bytes one `readPixels` may return.
+const MAX_PACKED: usize = 1 << 30;
+
 impl Image {
     pub fn new(format: Format, w: u32, h: u32, d: u32) -> Option<Image> {
-        let texels = u64::from(w) * u64::from(h) * u64::from(d.max(1));
+        let texels = u64::from(w)
+            .saturating_mul(u64::from(h))
+            .saturating_mul(u64::from(d.max(1)));
         if texels > MAX_TEXELS {
             return None;
         }
@@ -466,6 +496,21 @@ impl Image {
         })
     }
 
+    /// [`Image::new`] if there is `room` for it.
+    pub fn new_within(room: &mut Room, format: Format, w: u32, h: u32, d: u32) -> Option<Image> {
+        let texels = u64::from(w)
+            .saturating_mul(u64::from(h))
+            .saturating_mul(u64::from(d.max(1)));
+        room.claim(texels.saturating_mul(format.texel_bytes()))
+            .then(|| Image::new(format, w, h, d))
+            .flatten()
+    }
+
+    /// Memory of the texels.
+    pub fn bytes(&self) -> u64 {
+        self.texel_count() as u64 * self.format.texel_bytes()
+    }
+
     pub fn texel_count(&self) -> usize {
         self.w as usize * self.h as usize * self.d as usize
     }
@@ -476,7 +521,7 @@ impl Image {
     pub fn texel(&self, x: u32, y: u32, z: u32) -> [f32; 4] {
         let i = (z as usize * self.h as usize + y as usize) * self.w as usize + x as usize;
         let c = self.format.channels as usize;
-        let mut out = [0.0, 0.0, 0.0, 1.0];
+        let mut out = [0.0, 0.0, 0.0, self.format.one()];
         match &self.data {
             Texels::U8(bytes) => {
                 let Some(px) = bytes.get(i * c..i * c + c) else {
@@ -577,7 +622,7 @@ pub fn store_floats(
         px[k] = match format.kind {
             Kind::Unorm | Kind::Depth | Kind::DepthStencil => rgba[k].clamp(0.0, 1.0),
             Kind::Snorm => rgba[k].clamp(-1.0, 1.0),
-            Kind::Int | Kind::UInt => rgba[k].trunc(),
+            Kind::Int | Kind::UInt => format.clamp_int(k, rgba[k]),
             _ => rgba[k],
         };
     }
@@ -743,7 +788,7 @@ pub struct UploadFlags {
 }
 
 /// Decode one client pixel into RGBA (normalized for unorm/float targets,
-/// raw values for integer targets), plus a stencil value.
+/// integer slots for integer targets), plus a stencil value.
 #[inline]
 #[allow(clippy::needless_range_loop)] // `k` also picks the source bytes
 fn decode_pixel(src: &[u8], format: u32, ty: u32, integer: bool) -> ([f32; 4], u8) {
@@ -755,33 +800,48 @@ fn decode_pixel(src: &[u8], format: u32, ty: u32, integer: bool) -> ([f32; 4], u
     match ty {
         e::UNSIGNED_BYTE => {
             for k in 0..comps {
-                let v = f32::from(src[k]);
-                c[k] = if integer { v } else { v / 255.0 };
+                c[k] = if integer {
+                    from_i32(i32::from(src[k]))
+                } else {
+                    f32::from(src[k]) / 255.0
+                };
             }
         }
         e::BYTE => {
             for k in 0..comps {
-                let v = f32::from(src[k] as i8);
-                c[k] = if integer { v } else { (v / 127.0).max(-1.0) };
+                let v = src[k] as i8;
+                c[k] = if integer {
+                    from_i32(i32::from(v))
+                } else {
+                    (f32::from(v) / 127.0).max(-1.0)
+                };
             }
         }
         e::UNSIGNED_SHORT => {
             for k in 0..comps {
-                let v = f32::from(rd16(k * 2));
-                c[k] = if integer { v } else { v / 65535.0 };
+                let v = rd16(k * 2);
+                c[k] = if integer {
+                    from_i32(i32::from(v))
+                } else {
+                    f32::from(v) / 65535.0
+                };
             }
         }
         e::SHORT => {
             for k in 0..comps {
-                let v = f32::from(rd16(k * 2) as i16);
-                c[k] = if integer { v } else { (v / 32767.0).max(-1.0) };
+                let v = rd16(k * 2) as i16;
+                c[k] = if integer {
+                    from_i32(i32::from(v))
+                } else {
+                    (f32::from(v) / 32767.0).max(-1.0)
+                };
             }
         }
         e::UNSIGNED_INT => {
             for k in 0..comps {
                 let v = rd32(k * 4);
                 c[k] = if integer {
-                    v as f32
+                    f32::from_bits(v)
                 } else {
                     (f64::from(v) / f64::from(u32::MAX)) as f32
                 };
@@ -789,7 +849,12 @@ fn decode_pixel(src: &[u8], format: u32, ty: u32, integer: bool) -> ([f32; 4], u
         }
         e::INT => {
             for k in 0..comps {
-                c[k] = rd32(k * 4) as i32 as f32;
+                let v = rd32(k * 4);
+                c[k] = if integer {
+                    f32::from_bits(v)
+                } else {
+                    (f64::from(v as i32) / f64::from(i32::MAX)).max(-1.0) as f32
+                };
             }
         }
         e::FLOAT => {
@@ -838,7 +903,7 @@ fn decode_pixel(src: &[u8], format: u32, ty: u32, integer: bool) -> ([f32; 4], u
             for k in 0..4 {
                 let max = if k == 3 { 3.0 } else { 1023.0 };
                 c[k] = if integer {
-                    parts[k] as f32
+                    f32::from_bits(parts[k])
                 } else {
                     parts[k] as f32 / max
                 };
@@ -881,11 +946,12 @@ fn decode_pixel(src: &[u8], format: u32, ty: u32, integer: bool) -> ([f32; 4], u
         _ => {}
     }
     // Expand the client format to RGBA (alpha 1 when missing).
+    let one = if integer { from_i32(1) } else { 1.0 };
     let rgba = match format {
         e::RGBA | e::RGBA_INTEGER | e::SRGB_ALPHA_EXT => c,
-        e::RGB | e::RGB_INTEGER | e::SRGB_EXT => [c[0], c[1], c[2], 1.0],
-        e::RG | e::RG_INTEGER => [c[0], c[1], 0.0, 1.0],
-        e::RED | e::RED_INTEGER | e::DEPTH_COMPONENT => [c[0], 0.0, 0.0, 1.0],
+        e::RGB | e::RGB_INTEGER | e::SRGB_EXT => [c[0], c[1], c[2], one],
+        e::RG | e::RG_INTEGER => [c[0], c[1], 0.0, one],
+        e::RED | e::RED_INTEGER | e::DEPTH_COMPONENT => [c[0], 0.0, 0.0, one],
         e::LUMINANCE => [c[0], c[0], c[0], 1.0],
         e::LUMINANCE_ALPHA => [c[0], c[0], c[0], c[1]],
         e::ALPHA => [0.0, 0.0, 0.0, c[0]],
@@ -1027,6 +1093,17 @@ fn encode_pixel(out: &mut [u8], rgba: [f32; 4], format: u32, ty: u32) {
         e::LUMINANCE_ALPHA => &[0, 3],
         _ => &[0, 1, 2, 3],
     };
+    if matches!(
+        format,
+        e::RGBA_INTEGER | e::RGB_INTEGER | e::RG_INTEGER | e::RED_INTEGER
+    ) {
+        for (i, &k) in comps.iter().enumerate() {
+            let v = rgba[k].to_bits().to_le_bytes();
+            let size = out.len() / comps.len();
+            out[i * size..(i + 1) * size].copy_from_slice(&v[..size]);
+        }
+        return;
+    }
     let unorm = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max).round();
     match ty {
         e::UNSIGNED_BYTE => {
@@ -1118,6 +1195,9 @@ pub fn pack(
     } else {
         start + (h as usize - 1) * row_stride + w as usize * bpp
     };
+    if total > MAX_PACKED {
+        return None;
+    }
     let mut out = vec![0u8; total];
     for row in 0..h {
         for col in 0..w {
@@ -1208,6 +1288,10 @@ impl Dim {
     }
 }
 
+/// Lookups of an anisotropic filter. Pages usually ask for the maximum
+/// (16); a few keep most of the detail for a quarter of the time.
+pub const MAX_TAPS: f32 = 4.0;
+
 /// A complete texture bound for sampling, with the sampler state in effect.
 #[derive(Clone)]
 pub struct Sampler<'a> {
@@ -1219,12 +1303,13 @@ pub struct Sampler<'a> {
     pub wrap: [u32; 3],
     pub min_lod: f32,
     pub max_lod: f32,
+    pub max_anisotropy: f32,
     /// Depth comparison function (`COMPARE_REF_TO_TEXTURE`).
     pub compare: Option<u32>,
 }
 
 #[inline]
-fn wrap_coord(x: i32, size: i32, mode: u32) -> i32 {
+pub fn wrap_coord(x: i32, size: i32, mode: u32) -> i32 {
     if size <= 1 {
         return 0;
     }
@@ -1262,6 +1347,44 @@ pub fn cube_face(x: f32, y: f32, z: f32) -> (u32, f32, f32) {
         return (face, 0.5, 0.5);
     }
     (face, (sc / ma + 1.0) * 0.5, (tc / ma + 1.0) * 0.5)
+}
+
+/// The direction of face coordinates (-1…1, and a little beyond) on a cube
+/// map face: the inverse of [`cube_face`].
+fn cube_direction(face: u32, u: f32, v: f32) -> [f32; 3] {
+    match face {
+        0 => [1.0, -v, -u],
+        1 => [-1.0, -v, u],
+        2 => [u, 1.0, v],
+        3 => [u, -1.0, -v],
+        4 => [u, -v, 1.0],
+        _ => [-u, -v, -1.0],
+    }
+}
+
+/// Texel `(x, y)` of a cube map face, where `x` and `y` may lie one texel
+/// outside: filters read across edges, and at a corner, where only three
+/// texels meet, their mean.
+fn cube_texel(img: &Image, face: u32, x: i32, y: i32) -> [f32; 4] {
+    let size = img.w as i32;
+    let inside = |v: i32| (0..size).contains(&v);
+    let clamp = |v: i32| v.clamp(0, size - 1);
+    match (inside(x), inside(y)) {
+        (true, true) => img.texel(x as u32, y as u32, face),
+        (false, false) => {
+            let own = img.texel(clamp(x) as u32, clamp(y) as u32, face);
+            let a = cube_texel(img, face, x, clamp(y));
+            let b = cube_texel(img, face, clamp(x), y);
+            std::array::from_fn(|k| (own[k] + a[k] + b[k]) / 3.0)
+        }
+        _ => {
+            let at = |v: i32| (v as f32 * 2.0 + 1.0) / size as f32 - 1.0;
+            let [dx, dy, dz] = cube_direction(face, at(x), at(y));
+            let (face, s, t) = cube_face(dx, dy, dz);
+            let to = |v: f32| clamp((v * size as f32) as i32) as u32;
+            img.texel(to(s), to(t), face)
+        }
+    }
 }
 
 fn compare(func: u32, reference: f32, value: f32) -> f32 {
@@ -1307,7 +1430,7 @@ impl Sampler<'_> {
         rho.log2()
     }
 
-    fn mipmapped(&self) -> bool {
+    pub fn mipmapped(&self) -> bool {
         matches!(
             self.min_filter,
             e::NEAREST_MIPMAP_NEAREST
@@ -1315,6 +1438,14 @@ impl Sampler<'_> {
                 | e::NEAREST_MIPMAP_LINEAR
                 | e::LINEAR_MIPMAP_LINEAR
         )
+    }
+
+    /// Whether lookups follow long pixel footprints with several taps.
+    pub fn anisotropic(&self) -> bool {
+        self.max_anisotropy > 1.0
+            && self.mipmapped()
+            && self.levels.len() > 1
+            && matches!(self.dim, Dim::D2 | Dim::Array)
     }
 
     /// Whether implicit-LOD sampling of this texture depends on derivatives.
@@ -1363,9 +1494,15 @@ impl Sampler<'_> {
         let (fx, fy) = (x - x0, y - y0);
         let mut taps = [0.0f32; 4];
         for (i, (dx, dy)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-            let xi = wrap_coord(x0 as i32 + dx, img.w as i32, self.wrap[0]);
-            let yi = wrap_coord(y0 as i32 + dy, img.h as i32, self.wrap[1]);
-            taps[i] = compare(func, reference, img.texel(xi as u32, yi as u32, layer)[0]);
+            let (xi, yi) = (x0 as i32 + dx, y0 as i32 + dy);
+            let depth = if self.dim == Dim::Cube {
+                cube_texel(img, layer, xi, yi)[0]
+            } else {
+                let xi = wrap_coord(xi, img.w as i32, self.wrap[0]);
+                let yi = wrap_coord(yi, img.h as i32, self.wrap[1]);
+                img.texel(xi as u32, yi as u32, layer)[0]
+            };
+            taps[i] = compare(func, reference, depth);
         }
         let top = taps[0] + (taps[1] - taps[0]) * fx;
         let bottom = taps[2] + (taps[3] - taps[2]) * fx;
@@ -1395,7 +1532,7 @@ impl Sampler<'_> {
     }
 
     /// Levels to read and the blend between them for `lod`.
-    fn select(&self, lod: f32) -> (usize, usize, f32, bool) {
+    pub fn select(&self, lod: f32) -> (usize, usize, f32, bool) {
         let last = self.levels.len().saturating_sub(1);
         if lod <= 0.0 {
             return (0, 0, 0.0, self.mag_filter == e::LINEAR);
@@ -1436,7 +1573,7 @@ impl Sampler<'_> {
         }
     }
 
-    fn sample_level(
+    pub fn sample_level(
         &self,
         level: usize,
         coord: [f32; 4],
@@ -1478,6 +1615,9 @@ impl Sampler<'_> {
             }
             return out;
         }
+        if linear && self.dim == Dim::Cube {
+            return mix_taps(x, y, |x, y| cube_texel(img, layer, x, y));
+        }
         if !linear {
             // Nearest: floor of the texel-space coordinate.
             let xi = wrap_coord((x + 0.5).floor() as i32, img.w as i32, wrap[0]);
@@ -1490,19 +1630,24 @@ impl Sampler<'_> {
 
 #[inline]
 fn bilinear(img: &Image, x: f32, y: f32, z: u32, wrap: [u32; 3]) -> [f32; 4] {
-    let x0 = x.floor();
-    let y0 = y.floor();
-    let fx = x - x0;
-    let fy = y - y0;
-    let (w, h) = (img.w as i32, img.h as i32);
-    let xa = wrap_coord(x0 as i32, w, wrap[0]) as u32;
-    let xb = wrap_coord(x0 as i32 + 1, w, wrap[0]) as u32;
-    let ya = wrap_coord(y0 as i32, h, wrap[1]) as u32;
-    let yb = wrap_coord(y0 as i32 + 1, h, wrap[1]) as u32;
-    let c00 = img.texel(xa, ya, z);
-    let c10 = img.texel(xb, ya, z);
-    let c01 = img.texel(xa, yb, z);
-    let c11 = img.texel(xb, yb, z);
+    mix_taps(x, y, |x, y| {
+        let x = wrap_coord(x, img.w as i32, wrap[0]);
+        let y = wrap_coord(y, img.h as i32, wrap[1]);
+        img.texel(x as u32, y as u32, z)
+    })
+}
+
+/// Interpolate the four texels around `(x, y)` (in units of texels, whole
+/// numbers at texel centres).
+#[inline]
+fn mix_taps(x: f32, y: f32, tap: impl Fn(i32, i32) -> [f32; 4]) -> [f32; 4] {
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let (xi, yi) = (x0 as i32, y0 as i32);
+    let c00 = tap(xi, yi);
+    let c10 = tap(xi + 1, yi);
+    let c01 = tap(xi, yi + 1);
+    let c11 = tap(xi + 1, yi + 1);
     let mut out = [0.0f32; 4];
     for k in 0..4 {
         let a = c00[k] + (c10[k] - c00[k]) * fx;

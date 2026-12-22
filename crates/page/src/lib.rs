@@ -93,11 +93,13 @@ mod files;
 mod find;
 mod forms;
 mod frames;
+mod framing;
 mod images;
 mod ime;
 mod input;
 mod loader;
 mod memory;
+mod motion;
 mod pdf;
 mod pipeline;
 mod print;
@@ -105,6 +107,7 @@ mod refresh;
 mod richtext;
 mod scripts;
 mod selection;
+mod session;
 mod state;
 mod svg;
 mod view_source;
@@ -115,11 +118,13 @@ use std::sync::mpsc::Sender;
 use lumen_common::EngineServices;
 use lumen_common::msg::{EngineCommand, EventSink, TabId, TabSpawner};
 
-/// Stack reserved for each tab thread. Parsing, styling and layout recurse
-/// over the DOM, and a stack overflow aborts the whole process (it cannot be
-/// caught like a panic), so reserve generously: this is address space, only
-/// the pages actually touched are committed (RAM).
-const TAB_STACK_SIZE: usize = 16 * 1024 * 1024;
+/// Stack reserved for the thread of a tab or frame. Layout and painting
+/// recurse over the boxes, as deep as styles go (`MAX_DEPTH` in lumen-css; up
+/// to 40 KiB per nested table in debug builds), also when script asks for a
+/// size at the end of its own 10 MiB. A stack overflow aborts the whole
+/// process (it cannot be caught like a panic), so reserve generously: this is
+/// address space, only the pages actually touched are committed (RAM).
+pub(crate) const TAB_STACK_SIZE: usize = 64 * 1024 * 1024;
 
 /// Spawns one engine thread per live tab, all sharing `services`.
 #[derive(Clone, Debug)]

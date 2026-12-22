@@ -1080,6 +1080,7 @@ fn determine_flex_base_size(
         let percent_resolution_main_size =
             if constants.known_main_size_is_definite { constants.node_inner_size.main(dir) } else { None };
         let flex_basis_style = child_style.flex_basis();
+        let fills_available = child_style.fills_available();
         let flex_basis = flex_basis_style
             .maybe_resolve(percent_resolution_main_size, |val, basis| tree.calc(val, basis))
             .maybe_add(box_sizing_adjustment);
@@ -1197,6 +1198,14 @@ fn determine_flex_base_size(
                 if let (Some(ratio), Some(cross)) = (child.aspect_ratio, child_known_dimensions.cross(dir)) {
                     child.flex_basis_is_definite = true;
                     break 'flex_basis if dir.is_row() { cross * ratio } else { cross / ratio };
+                }
+            }
+
+            // Lumen patch: a replaced element with only a natural ratio is as wide as the
+            // space available to it (its max-content contribution is zero).
+            if fills_available && dir.is_row() && child_known_dimensions.cross(dir).is_none() {
+                if let Some(size) = main_stretch_size {
+                    break 'flex_basis size;
                 }
             }
 

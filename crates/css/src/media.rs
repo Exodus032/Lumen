@@ -4,7 +4,7 @@
 use cssparser::{Parser, Token};
 use lumen_common::style::{ColorScheme, MediaContext};
 
-use crate::properties::{PropName, ValueCtx, lookup, parse_value_text};
+use crate::properties::{ValueCtx, lookup, parse_value_text};
 use crate::selectors::parse_selector_list;
 use crate::values::{LenCtx, PResult, fail, ident_lower, len_from_dimension, lower};
 
@@ -540,17 +540,32 @@ pub(crate) fn supports_str(text: &str) -> bool {
 /// Whether `value` parses for property `name` (CSS-wide keywords and
 /// `var()` always do); `None` when the engine does not model `name`.
 pub(crate) fn declaration_valid(name: &str, value: &str) -> Option<bool> {
-    let prop: PropName = lookup(&lower(name))?;
+    let lname = lower(name);
+    let name = crate::cssom::alias(&lname);
     let value = value.trim();
     let lower_value = value.to_ascii_lowercase();
     if matches!(
         lower_value.as_str(),
         "initial" | "inherit" | "unset" | "revert" | "revert-layer"
     ) || lower_value.contains("var(")
+        || lower_value.contains("env(")
     {
-        return Some(true);
+        let known = lookup(name).is_some()
+            || name == "all"
+            || crate::other::find(name).is_some()
+            || crate::cssom::shorthand(name)
+                .is_some_and(|s| s.longhands.iter().any(|l| crate::other::find(l).is_some()));
+        return known.then_some(true);
     }
-    Some(parse_value_text(prop, value, &ValueCtx { base: None }).is_ok())
+    if name == "all" {
+        return Some(false);
+    }
+    let Some(prop) = lookup(name) else {
+        let known = crate::other::find(name).is_some() || crate::cssom::shorthand(name).is_some();
+        return known.then(|| crate::sheet::other_values(name, value).is_some());
+    };
+    let value = crate::sheet::legacy_value(name, value);
+    Some(parse_value_text(prop, &value, &ValueCtx { base: None }).is_ok())
 }
 
 #[cfg(test)]

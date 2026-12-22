@@ -86,7 +86,7 @@ tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
 tr { display: table-row; }
 td, th { display: table-cell; padding: 1px; }
-th { font-weight: bold; text-align: -webkit-center; }
+th { font-weight: bold; text-align: -internal-center; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }
 
@@ -106,7 +106,7 @@ nobr { white-space: nowrap; }
 rt { font-size: 50%; }
 
 /* Links */
-:link { color: LinkText; }
+:link { color: -webkit-link; }
 :visited { color: VisitedText; }
 :link:active, :visited:active { color: ActiveText; }
 :link, :visited { text-decoration: underline; cursor: pointer; }
@@ -217,6 +217,11 @@ select :is(option, optgroup) { white-space: nowrap; }
 select optgroup { font-weight: bold; }
 select optgroup option { padding-left: 20px; font-weight: normal; }
 option { padding: 0 2px 1px; min-height: 1.2em; }
+/* SVG content transforms about the origin of its user space. */
+svg:not(:root) { overflow: hidden; }
+svg :is(a, circle, ellipse, foreignObject, g, image, line, path, polygon, polyline, rect, svg, switch, text, tspan, use) {
+  transform-origin: 0 0;
+}
 /* Fullscreen (the top layer's only member): the element covers the viewport. */
 :fullscreen, :-webkit-full-screen {
   position: fixed !important;

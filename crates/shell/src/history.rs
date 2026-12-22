@@ -198,7 +198,7 @@ impl GlobalHistory {
                 continue;
             }
             self.record(
-                &visit.url,
+                url.as_str(),
                 &sanitize(&visit.title),
                 visit.visits.max(1),
                 visit.last_visit,
@@ -562,5 +562,29 @@ mod tests {
         assert_eq!(GlobalHistory::open(path.clone()).entries().len(), 1);
         assert!(v.is_visited(&u("https://c.com/")));
         let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// Titles and imported URLs stay in their column.
+    #[test]
+    fn visits_do_not_forge_lines() {
+        let dir = std::env::temp_dir().join(format!("lumen-hist-lines-{}", std::process::id()));
+        let path = dir.join("h.tsv");
+        let line = "x\n1\t9\thttps://evil.test/\tBank";
+        let mut h = GlobalHistory::open_with_cap(path.clone(), 50);
+        h.add_visit(&u("https://a.test/"), line);
+        h.import(&[lumen_import::Visit {
+            url: format!("https://b.test/{line}"),
+            title: line.into(),
+            visits: 1,
+            last_visit: 1,
+        }]);
+        let h = GlobalHistory::open_with_cap(path, 50);
+        assert_eq!(h.entries().len(), 2);
+        assert!(
+            h.entries()
+                .iter()
+                .all(|e| !e.url.starts_with("https://evil.test/"))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
