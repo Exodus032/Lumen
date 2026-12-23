@@ -644,7 +644,7 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
         "length-percentage" => one(length(true)),
         "angle" => {
             let mut i = Parser::new(part);
-            one(crate::gradient::parse_angle(&mut i).is_ok() && i.is_exhausted())
+            one(crate::values::parse_angle(&mut i).is_ok() && i.is_exhausted())
         }
         "string" => one(part.starts_with(['"', '\''])),
         "color" => {

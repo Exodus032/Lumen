@@ -604,13 +604,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             )),
         }
     });
-    // Handles of the files of the OS drag being dispatched.
+    // Types of the files of the OS drag being dispatched.
+    def!("dragFileTypes", |sh| -> Result<Vec<String>> {
+        Ok(sh.host.borrow().drag_file_types())
+    });
+    // Handles of the files of the `drop` being dispatched (none before it:
+    // a handle is all it takes to read a file).
     def!("dragFiles", |sh| -> Result<Vec<u32>> {
         let files = sh.host.borrow().drag_files();
         Ok(files.into_iter().map(|f| file_handle(&sh, f)).collect())
     });
-    // `[effectAllowed, format, value, …]` of the drag from a document
-    // around this frame (empty: files from the OS).
+    // `[effectAllowed, format, value, …]` of the drag being dispatched
+    // (empty: files from the OS); the values are "" except for a `drop`.
     def!("dragItems", |sh| -> Result<Vec<String>> {
         let data = sh.host.borrow().drag_data();
         Ok(data.map_or(Vec::new(), |d| {

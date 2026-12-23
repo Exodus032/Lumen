@@ -11,7 +11,7 @@
 //! `I.mstream.wrapTrack(id, …)` makes the `MediaStreamTrack`) and get at the
 //! track behind one with [`track`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,19 +24,22 @@ use lumen_common::permissions::{
     CameraFormat, CaptureRequest, MediaDevice, MediaKind, PermissionName, PermissionState,
 };
 use lumen_common::tracks::{
-    PixelFormat, Track, TrackKind, TrackSource, VideoFormat, VideoFrame, now_us,
+    FrameBudget, PixelFormat, Track, TrackKind, TrackSource, VideoFormat, VideoFrame, now_us,
+    picture_size,
 };
 use rquickjs::{Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::hub::HubEvent;
 use crate::natives::Nullable;
-use crate::permissions::{PlatformAnswer, device_ids, reply, state_of, subscribe};
+use crate::permissions::{PlatformAnswer, device_ids, reply, state_of, subscribe, visible_devices};
 use crate::shared::Shared;
 
+/// When a canvas is tried again after there was no room for its picture.
+const BUSY: Duration = Duration::from_millis(100);
 /// Rate of a captured canvas nobody named one for.
 const CANVAS_RATE: f64 = 60.0;
-/// Largest side of the picture of a canvas nothing drew on.
-const MAX_BLANK: u32 = 4096;
+/// Recordings one document may have at a time; each is a thread.
+const MAX_RECORDERS: usize = 64;
 
 /// One document's media streams (`Shared::mstream`, from the first use).
 #[derive(Default)]
@@ -49,6 +52,8 @@ pub(crate) struct Streams {
     /// The devices last listed: script names them by their hashed ids.
     known: RefCell<Vec<MediaDevice>>,
     next: Cell<u32>,
+    /// The tab's, for the pictures of all tracks.
+    budget: OnceCell<Arc<FrameBudget>>,
 }
 
 struct CanvasCapture {
@@ -80,10 +85,16 @@ fn streams(sh: &Shared) -> Rc<Streams> {
     Rc::clone(sh.mstream.borrow_mut().get_or_insert_default())
 }
 
+fn budget<'a>(sh: &Shared, streams: &'a Streams) -> &'a Arc<FrameBudget> {
+    let new = || FrameBudget::of(sh.host.borrow().tab());
+    streams.budget.get_or_init(new)
+}
+
 /// Give script a track: its id.
 pub(crate) fn adopt(sh: &Shared, track: Arc<Track>) -> u32 {
     let streams = streams(sh);
     let id = streams.id();
+    track.charge(Arc::clone(budget(sh, &streams)));
     let (hub, realm) = (Arc::clone(&sh.hub), sh.hub_realm());
     track.watch(Some(Arc::new(move || {
         hub.send_to(realm, HubEvent::Track { id });
@@ -189,26 +200,46 @@ pub(crate) fn run(sh: &Shared) {
             continue;
         }
         c.due = now + c.period.unwrap_or_default();
-        c.sent = Some(state);
         // What was drawn since the capture began may be unreadable.
         let clean = surface.is_none_or(|s| service.origin_clean(s));
         c.source.set_muted(!clean);
-        let picture = match surface {
-            Some(s) => service.snapshot(s).map(|i| (i.width, i.height, i.pixels)),
-            None => {
-                let (w, h) = c.size;
-                Some((w, h, vec![0; w as usize * h as usize * 4]))
-            }
+        let size = surface.map_or(Some(c.size), |s| service.size(s));
+        let Some((width, height)) = size.filter(|s| clean && s.0 > 0 && s.1 > 0) else {
+            c.sent = Some(state);
+            continue;
         };
-        if clean && let Some((width, height, data)) = picture {
-            c.source.push_video(Arc::new(VideoFrame {
+        let frame = budget(sh, &streams).make(PixelFormat::Rgba.size(width, height), || {
+            let data = match surface {
+                Some(s) => service.snapshot(s).map(|i| i.pixels),
+                None => None,
+            };
+            let blank = || vec![0; PixelFormat::Rgba.size(width, height)];
+            let data = data.unwrap_or_else(blank);
+            let frame = VideoFrame {
                 width,
                 height,
                 format: PixelFormat::Rgba,
                 bt709: false,
                 timestamp_us: now_us(),
                 data,
-            }));
+            };
+            let (w, h) = picture_size(width, height);
+            Arc::new(if (w, h) == (width, height) {
+                frame
+            } else {
+                frame.crop_and_scale(w, h)
+            })
+        });
+        match frame {
+            Some(frame) => {
+                c.sent = Some(state);
+                c.source.push_video(frame);
+            }
+            // Later, when the readers of others are done with theirs.
+            None => {
+                c.due = now + BUSY;
+                c.requested.set(true);
+            }
         }
     }
 }
@@ -222,10 +253,8 @@ pub(crate) fn answer_to_js<'js>(
     match answer {
         PlatformAnswer::Known(list) => {
             let rows = Array::new(ctx.clone())?;
-            for (i, d) in list.iter().enumerate() {
-                let (id, group) = device_ids(sh, d);
-                let kind = d.kind.as_str().to_owned();
-                rows.set(i, vec![kind, id, d.label.clone(), group])?;
+            for (i, row) in visible_devices(sh, &list).into_iter().enumerate() {
+                rows.set(i, Vec::from(row))?;
             }
             *streams(sh).known.borrow_mut() = list;
             rows.into_js(ctx)
@@ -322,8 +351,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     }
 
     // --- devices ----------------------------------------------------------
-    // Every device, whatever the permissions: for the chunk's own use.
-    def!("allDevices", |sh, request: u32| -> () {
+    // The devices the page may see at the time of the answer. (The page can
+    // read whatever the chunk gets, by replacing builtins.)
+    def!("devices", |sh, request: u32| -> () {
         let done = reply(&sh, request);
         sh.perms
             .devices
@@ -459,8 +489,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             return 0;
         }
         let source = TrackSource::new(TrackKind::Video, || {});
-        source.set_video_size(w, h);
-        let size = (w.clamp(1, MAX_BLANK), h.clamp(1, MAX_BLANK));
+        let size = picture_size(w, h);
+        source.set_video_size(size.0, size.1);
         let rate = if rate < 0.0 {
             CANVAS_RATE
         } else {
@@ -527,6 +557,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     slice: f64|
      -> u32 {
         let streams = streams(&sh);
+        if streams.recorders.borrow().len() >= MAX_RECORDERS {
+            return 0;
+        }
         let id = streams.id();
         let options = RecorderOptions {
             mime,

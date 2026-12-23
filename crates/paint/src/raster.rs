@@ -54,9 +54,18 @@ use tiny_skia::{
 const MASK_KEEP_BYTES: usize = 256 * 1024;
 
 /// Byte budget of the vector-image render cache (renders of SVGs at the
-/// device size they are drawn); the most recent render is kept even if it
-/// alone exceeds it.
+/// device size they are drawn) of what the running frame does not draw.
 const VECTOR_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Budget with the renders the running frame does draw: evicting those
+/// means rendering them again for the next one.
+const VECTOR_FRAME_BYTES: usize = 24 * 1024 * 1024;
+
+/// Vector images drawn over more pixels than this are only rendered around
+/// the part that shows, in steps of [`PART_STEP`] pixels (cloudflare.com
+/// lays one dotted SVG behind its whole 6,900 px high page).
+const WHOLE_VECTOR_PIXELS: f32 = 1_000_000.0;
+const PART_STEP: u32 = 256;
 
 /// Reusable rasterization state (owned by `Painter`). No pixel buffer: the
 /// target is drawn into directly. `mask` (1 byte per pixel) covers only the
@@ -71,38 +80,55 @@ pub(crate) struct Scratch {
 }
 
 /// Renders of vector images at device sizes, least recently used evicted
-/// beyond [`VECTOR_CACHE_BYTES`]; renders of images nobody else references
+/// beyond the budgets above; renders of images nobody else references
 /// any more are dropped at the start of each frame.
 #[derive(Default)]
 pub(crate) struct VectorCache {
     entries: Vec<VectorEntry>,
     bytes: usize,
     tick: u64,
+    /// `tick` when the running frame started.
+    frame: u64,
 }
 
 struct VectorEntry {
     source: Arc<dyn VectorImage>,
     width: u32,
     height: u32,
+    /// The rectangle rendered: `[x, y, width, height]`.
+    part: [u32; 4],
     pixels: Arc<[u8]>,
     used: u64,
 }
 
 impl VectorCache {
-    /// `source` rendered at `width × height`, from the cache or fresh.
-    fn get(&mut self, source: &Arc<dyn VectorImage>, width: u32, height: u32) -> Option<Arc<[u8]>> {
+    /// `part` of `source` rendered at `width × height`, from the cache or
+    /// fresh.
+    fn get(
+        &mut self,
+        source: &Arc<dyn VectorImage>,
+        width: u32,
+        height: u32,
+        part: [u32; 4],
+    ) -> Option<Arc<[u8]>> {
         self.tick += 1;
         let same = |e: &VectorEntry| {
             std::ptr::addr_eq(Arc::as_ptr(&e.source), Arc::as_ptr(source))
                 && e.width == width
                 && e.height == height
+                && e.part == part
         };
         if let Some(e) = self.entries.iter_mut().find(|e| same(e)) {
             e.used = self.tick;
             return Some(e.pixels.clone());
         }
-        let pixels: Arc<[u8]> = source.render(width, height)?.into();
-        if pixels.len() != width as usize * height as usize * 4 {
+        let pixels: Arc<[u8]> = if part == [0, 0, width, height] {
+            source.render(width, height)?
+        } else {
+            source.render_part(width, height, part)?
+        }
+        .into();
+        if pixels.len() != part[2] as usize * part[3] as usize * 4 {
             return None;
         }
         self.bytes += pixels.len();
@@ -110,6 +136,7 @@ impl VectorCache {
             source: source.clone(),
             width,
             height,
+            part,
             pixels: pixels.clone(),
             used: self.tick,
         });
@@ -117,13 +144,18 @@ impl VectorCache {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].used)
                 .expect("non-empty");
+            if self.entries[oldest].used > self.frame && self.bytes <= VECTOR_FRAME_BYTES {
+                break;
+            }
             let e = self.entries.swap_remove(oldest);
             self.bytes -= e.pixels.len();
         }
         Some(pixels)
     }
 
+    /// A frame starts.
     fn release_unused(&mut self) {
+        self.frame = self.tick;
         let bytes = &mut self.bytes;
         self.entries.retain(|e| {
             let keep = Arc::strong_count(&e.source) > 1;
@@ -142,6 +174,9 @@ struct ImagePixels {
     data: PixelData,
     width: u32,
     height: u32,
+    /// Of a render of a part of a vector image: where it is, and the size
+    /// of the whole.
+    part: Option<([u32; 2], [u32; 2])>,
 }
 
 enum PixelData {
@@ -164,9 +199,15 @@ impl ImagePixels {
                 let limit = v.pixel_limit().unwrap_or(crate::codec::MAX_SVG_PIXELS);
                 let (width, height) = fit_vector_size(device_w, device_h, limit)?;
                 Some(ImagePixels {
-                    data: PixelData::Rendered(vectors.get(v, width, height)?),
+                    data: PixelData::Rendered(vectors.get(
+                        v,
+                        width,
+                        height,
+                        [0, 0, width, height],
+                    )?),
                     width,
                     height,
+                    part: None,
                 })
             }
             None => {
@@ -177,15 +218,50 @@ impl ImagePixels {
                         data: PixelData::Frame(frame),
                         width: image.width,
                         height: image.height,
+                        part: None,
                     });
                 }
                 (len > 0 && image.pixels.len() >= len).then(|| ImagePixels {
                     data: PixelData::Raster(image.clone()),
                     width: image.width,
                     height: image.height,
+                    part: None,
                 })
             }
         }
+    }
+
+    /// The surroundings of `shown` of a vector image drawn once over `tile`
+    /// (device pixels) that is much larger than what shows of it.
+    fn visible_part(
+        image: &ImageRef,
+        tile: &FRect,
+        shown: IRect,
+        vectors: &mut VectorCache,
+    ) -> Option<ImagePixels> {
+        let source = image.vector.as_ref()?;
+        if source.pixel_limit().is_some() || tile.width() * tile.height() <= WHOLE_VECTOR_PIXELS {
+            return None;
+        }
+        let (width, height) = fit_vector_size(tile.width(), tile.height(), u64::MAX)?;
+        let steps = |lo: i32, hi: i32, start: f32, scale: f32, len: u32| {
+            let lo = ((lo as f32 - start) * scale - 1.0).clamp(0.0, len as f32) as u32;
+            let hi = ((hi as f32 - start) * scale + 2.0).clamp(0.0, len as f32) as u32;
+            let lo = lo / PART_STEP * PART_STEP;
+            (lo, hi.next_multiple_of(PART_STEP).min(len) - lo)
+        };
+        let (sx, sy) = (width as f32 / tile.width(), height as f32 / tile.height());
+        let (x, w) = steps(shown.x0, shown.x1, tile.x0, sx, width);
+        let (y, h) = steps(shown.y0, shown.y1, tile.y0, sy, height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(ImagePixels {
+            data: PixelData::Rendered(vectors.get(source, width, height, [x, y, w, h])?),
+            width: w,
+            height: h,
+            part: Some(([x, y], [width, height])),
+        })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -316,6 +392,54 @@ impl FRect {
 fn clamp_i32(v: f32) -> i32 {
     // `as` saturates; keep well inside i32 so later arithmetic cannot overflow.
     v.clamp(-1.0e8, 1.0e8) as i32
+}
+
+/// The pixels of a shadow's coverage along one axis: those of the drawn
+/// area, or those of the whole shadow without the run of equal ones in its
+/// middle (from `cut` on, all but one of them).
+struct ShadowAxis {
+    start: i32,
+    len: usize,
+    cut: i32,
+    removed: i32,
+}
+
+impl ShadowAxis {
+    /// `edges`: per outline, its ends and the largest corner radius; a blur
+    /// reaches `reach` px to either side of them.
+    fn new(
+        area: (i32, i32),
+        whole: (i32, i32),
+        edges: impl Iterator<Item = (f32, f32, f32)>,
+        reach: i32,
+    ) -> ShadowAxis {
+        let (mut lo, mut hi) = (whole.0, whole.1);
+        for (start, end, radius) in edges {
+            lo = lo.max(clamp_i32((start + radius).ceil()) + reach);
+            hi = hi.min(clamp_i32((end - radius).floor()) - reach);
+        }
+        let kept = (whole.1 - whole.0) - (hi - lo - 1);
+        if hi - lo > 1 && kept < area.1 - area.0 {
+            return ShadowAxis {
+                start: whole.0,
+                len: kept as usize,
+                cut: lo,
+                removed: hi - lo - 1,
+            };
+        }
+        ShadowAxis {
+            start: area.0,
+            len: (area.1 - area.0) as usize,
+            cut: area.1,
+            removed: 0,
+        }
+    }
+
+    /// Where the coverage of device pixel `at` is.
+    fn at(&self, at: i32) -> usize {
+        let past = (at - self.cut).clamp(0, self.removed);
+        (at - self.start - past) as usize
+    }
 }
 
 /// Device-px corner radii `(horizontal, vertical)`, `[tl, tr, br, bl]`.
@@ -1451,6 +1575,7 @@ impl Ctx<'_> {
                     data: PixelData::Rendered(data.into()),
                     width: w as u32,
                     height: h as u32,
+                    part: None,
                 },
                 tile: FRect {
                     x0: region.x0 as f32,
@@ -1619,6 +1744,7 @@ impl Ctx<'_> {
                 data: PixelData::Rendered(rgba.into()),
                 width: w as u32,
                 height: h as u32,
+                part: None,
             },
             tile,
             repeat_x: false,
@@ -1707,6 +1833,7 @@ impl Ctx<'_> {
                 data: PixelData::Rendered(rgba.into()),
                 width: w,
                 height: h,
+                part: None,
             },
             tile: FRect {
                 x0: area.x0 as f32,
@@ -2008,15 +2135,39 @@ impl Ctx<'_> {
         if area.is_empty() {
             return;
         }
-        let (w, h) = ((area.x1 - area.x0) as usize, (area.y1 - area.y0) as usize);
+        // Between the corners all rows and columns are alike: one of each
+        // is enough.
+        let edges = [
+            Some((&shape, &shape_radii)),
+            Some((&m, &radii)),
+            hole.as_ref().map(|(r, radii)| (r, radii)),
+        ];
+        let edges = || edges.iter().flatten();
+        let widest = |radii: &Radii, side: fn(&(f32, f32)) -> f32| {
+            radii.iter().map(side).fold(0.0, f32::max)
+        };
+        let reach = reach.bounds();
+        let xs = ShadowAxis::new(
+            (area.x0, area.x1),
+            (reach.x0, reach.x1),
+            edges().map(|(r, radii)| (r.x0, r.x1, widest(radii, |c| c.0))),
+            pad + 2,
+        );
+        let ys = ShadowAxis::new(
+            (area.y0, area.y1),
+            (reach.y0, reach.y1),
+            edges().map(|(r, radii)| (r.y0, r.y1, widest(radii, |c| c.1))),
+            pad + 2,
+        );
+        let (w, h) = (xs.len, ys.len);
         let Some(mut mask) = Mask::new(w as u32, h as u32) else {
             return;
         };
         let local = |r: &FRect| FRect {
-            x0: r.x0 - area.x0 as f32,
-            y0: r.y0 - area.y0 as f32,
-            x1: r.x1 - area.x0 as f32,
-            y1: r.y1 - area.y0 as f32,
+            x0: r.x0 - xs.start as f32,
+            y0: r.y0 - ys.start as f32,
+            x1: r.x1 - (xs.start + xs.removed) as f32,
+            y1: r.y1 - (ys.start + ys.removed) as f32,
         };
         let mut pb = PathBuilder::new();
         push_rounded_rect(&mut pb, &local(&shape), &shape_radii);
@@ -2068,11 +2219,12 @@ impl Ctx<'_> {
         let src = mask.data();
         let data = self.pixmap.data_mut();
         let a = u32::from(color.a);
-        for y in 0..h {
-            let base = y * w;
-            let cy = area.y0 as usize + y;
-            for x in 0..w {
-                let mut cov = u32::from(src[base + x]) * a;
+        let columns: Vec<usize> = (area.x0..area.x1).map(|x| xs.at(x)).collect();
+        for y in area.y0..area.y1 {
+            let row = &src[ys.at(y) * w..][..w];
+            let cy = y as usize;
+            for (x, &column) in columns.iter().enumerate() {
+                let mut cov = u32::from(row[column]) * a;
                 if cov == 0 {
                     continue;
                 }
@@ -3017,14 +3169,22 @@ impl Ctx<'_> {
         let Some(area_rect) = area.to_rect() else {
             return;
         };
-        let Some(pixels) = ImagePixels::new(image, r.width(), r.height(), self.vectors) else {
+        let once = !tiling.repeat_x && !tiling.repeat_y;
+        let part = once
+            .then(|| ImagePixels::visible_part(image, &r, area, self.vectors))
+            .flatten();
+        let whole = || ImagePixels::new(image, r.width(), r.height(), self.vectors);
+        let Some(pixels) = part.or_else(whole) else {
             return;
         };
         let Some(src) = PixmapRef::from_bytes(pixels.bytes(), pixels.width, pixels.height) else {
             return;
         };
-        let sx = r.width() / pixels.width as f32;
-        let sy = r.height() / pixels.height as f32;
+        let ([part_x, part_y], [width, height]) = pixels
+            .part
+            .unwrap_or(([0, 0], [pixels.width, pixels.height]));
+        let sx = r.width() / width as f32;
+        let sy = r.height() / height as f32;
         let aligned = (sx - 1.0).abs() < 1e-4
             && (sy - 1.0).abs() < 1e-4
             && (r.x0 - r.x0.round()).abs() < 1e-3
@@ -3039,7 +3199,8 @@ impl Ctx<'_> {
         } else {
             SpreadMode::Pad
         };
-        let transform = Transform::from_row(sx, 0.0, 0.0, sy, r.x0, r.y0);
+        let (x0, y0) = (r.x0 + part_x as f32 * sx, r.y0 + part_y as f32 * sy);
+        let transform = Transform::from_row(sx, 0.0, 0.0, sy, x0, y0);
         let paint = Paint {
             shader: Pattern::new(src, spread, quality, opacity, transform),
             anti_alias: false,
@@ -3180,6 +3341,15 @@ impl Ctx<'_> {
             area.y1 = area.y1.min(tile.y1);
         }
         let visible = parent.rect.intersect(area.snap());
+        if gradient.stops.iter().all(|s| s.color.a == 255) {
+            // Nothing but a clip.
+            self.clips.push(Clip {
+                rect: visible,
+                geo: parent.geo.intersect(area.snap()),
+                ..parent
+            });
+            return;
+        }
         let repeats = (tiling.repeat_x && (area.x0 < tile.x0 || area.x1 > tile.x1))
             || (tiling.repeat_y && (area.y0 < tile.y0 || area.y1 > tile.y1));
         // The rendered rectangle: the whole tile when it repeats, else the
@@ -3220,6 +3390,7 @@ impl Ctx<'_> {
                     data: PixelData::Rendered(pixmap.take().into()),
                     width: w,
                     height: h,
+                    part: None,
                 })
             })
             .flatten();
@@ -3431,12 +3602,7 @@ fn scaled(l: LengthPercentage, scale: f32) -> LengthPercentage {
     match l {
         LengthPercentage::Px(v) => LengthPercentage::Px(v * scale),
         LengthPercentage::Percent(p) => LengthPercentage::Percent(p),
-        LengthPercentage::Calc(mut c) => {
-            c.px *= scale;
-            c.min_px *= scale;
-            c.max_px *= scale;
-            LengthPercentage::Calc(c)
-        }
+        LengthPercentage::Calc(c) => LengthPercentage::Calc(c.scale(scale, 1.0)),
     }
 }
 
@@ -4348,8 +4514,123 @@ fn color_matrix(op: &FilterOp) -> [[f32; 4]; 3] {
     }
 }
 
+/// How many pixels per axis [`blur_reduced`] averages into one: what keeps
+/// at least 4 samples per standard deviation.
+fn blur_step(sigma: f32) -> usize {
+    let mut step = 1;
+    while step < 32 && (step * 8) as f32 <= sigma {
+        step *= 2;
+    }
+    step
+}
+
+/// [`blur_rgba`] of a wide blur, which leaves nothing smaller than `step`
+/// pixels to see: the average of each `step × step` block is blurred and
+/// interpolated between the block centers.
+fn blur_reduced(buf: &mut [u8], w: usize, h: usize, sigma: f32, step: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let (sw, sh) = (w.div_ceil(step), h.div_ceil(step));
+    // Averages in 1/256.
+    let mut small = Vec::with_capacity(sw * sh);
+    let mut sums = vec![[0u32; 4]; sw];
+    for rows in buf.chunks(w * 4 * step) {
+        sums.fill([0; 4]);
+        let height = rows.len() / (w * 4);
+        for row in rows.chunks_exact(w * 4) {
+            for (sum, block) in sums.iter_mut().zip(row.chunks(step * 4)) {
+                for p in block.chunks_exact(4) {
+                    for k in 0..4 {
+                        sum[k] += u32::from(p[k]);
+                    }
+                }
+            }
+        }
+        small.extend(sums.iter().enumerate().map(|(i, sum)| {
+            let n = (height * step.min(w - i * step)) as u32;
+            sum.map(|v| (v * 256 / n) as u16)
+        }));
+    }
+    // Averaging and interpolating blur by `step² / 4` already.
+    let step_f = step as f32;
+    let variance = (sigma / step_f).powi(2) - 0.25;
+    // Three boxes of odd widths whose variances add up to it.
+    let ideal = (4.0 * variance + 1.0).sqrt();
+    let narrow = (((ideal - 1.0) / 2.0) as usize).max(1);
+    let wl = (2 * narrow + 1) as f32;
+    let narrow_boxes = ((12.0 * variance - 3.0 * wl * wl - 12.0 * wl - 9.0) / (-4.0 * wl - 4.0))
+        .round()
+        .clamp(0.0, 3.0) as usize;
+    let mut line = Vec::with_capacity(sw.max(sh));
+    for pass in 0..3 {
+        let r = narrow + usize::from(pass >= narrow_boxes);
+        for y in 0..sh {
+            box_blur_line(&mut small, y * sw, 1, sw, r, &mut line);
+        }
+        for x in 0..sw {
+            box_blur_line(&mut small, x, sw, sh, r, &mut line);
+        }
+    }
+    // The two samples around pixel `i` and the second one's weight in 1/256.
+    let around = |i: usize, len: usize| {
+        let at = ((i as f32 + 0.5) / step_f - 0.5).clamp(0.0, (len - 1) as f32);
+        let lo = at as usize;
+        (lo, (lo + 1).min(len - 1), ((at - lo as f32) * 256.0) as u32)
+    };
+    let mix = |a: u32, b: u32, t: u32| (a * (256 - t) + b * t) >> 8;
+    let columns: Vec<_> = (0..w).map(|x| around(x, sw)).collect();
+    for (y, row) in buf.chunks_exact_mut(w * 4).enumerate() {
+        let (y0, y1, t) = around(y, sh);
+        for (x, sum) in sums.iter_mut().enumerate() {
+            let (a, b) = (small[y0 * sw + x], small[y1 * sw + x]);
+            *sum = std::array::from_fn(|k| mix(u32::from(a[k]), u32::from(b[k]), t));
+        }
+        for (p, &(x0, x1, t)) in row.chunks_exact_mut(4).zip(&columns) {
+            let (a, b) = (&sums[x0], &sums[x1]);
+            for k in 0..4 {
+                p[k] = ((mix(a[k], b[k], t) + 128) >> 8) as u8;
+            }
+        }
+    }
+}
+
+/// One box blur of radius `r` over the `len` samples from `start`, `stride`
+/// apart; the ends repeat. `line` is scratch space.
+fn box_blur_line(
+    data: &mut [[u16; 4]],
+    start: usize,
+    stride: usize,
+    len: usize,
+    r: usize,
+    line: &mut Vec<[u16; 4]>,
+) {
+    line.clear();
+    line.extend((0..len).map(|i| data[start + i * stride]));
+    let at = |i: isize| line[i.clamp(0, len as isize - 1) as usize].map(u32::from);
+    let (r, win) = (r as isize, 2 * r as u32 + 1);
+    let mut acc = [0u32; 4];
+    for i in -r..=r {
+        let v = at(i);
+        for k in 0..4 {
+            acc[k] += v[k];
+        }
+    }
+    for x in 0..len {
+        data[start + x * stride] = acc.map(|a| (a / win) as u16);
+        let (add, sub) = (at(x as isize + r + 1), at(x as isize - r));
+        for k in 0..4 {
+            acc[k] = acc[k] + add[k] - sub[k];
+        }
+    }
+}
+
 /// Gaussian-ish blur of each channel of a premultiplied RGBA buffer.
 fn blur_rgba(buf: &mut [u8], w: usize, h: usize, sigma: f32) {
+    let step = blur_step(sigma);
+    if step > 1 {
+        return blur_reduced(buf, w, h, sigma, step);
+    }
     let mut channel = vec![0u8; w * h];
     for k in 0..4 {
         for (c, p) in channel.iter_mut().zip(buf.chunks_exact(4)) {
@@ -4706,6 +4987,20 @@ mod tests {
     }
 
     fn frame(scratch: &mut Scratch, items: Vec<DisplayItem>, w: u32, h: u32, scale: f32) {
+        paint(scratch, items, w, h, scale);
+    }
+
+    fn pixels(scratch: &mut Scratch, items: Vec<DisplayItem>, w: u32, h: u32) -> Vec<u32> {
+        paint(scratch, items, w, h, 1.0)
+    }
+
+    fn paint(
+        scratch: &mut Scratch,
+        items: Vec<DisplayItem>,
+        w: u32,
+        h: u32,
+        scale: f32,
+    ) -> Vec<u32> {
         let list = DisplayList {
             items,
             size: lumen_common::geom::Size::new(w as f32, h as f32),
@@ -4730,6 +5025,7 @@ mod tests {
             &mut fb,
             &params,
         );
+        pixels
     }
 
     /// A 20 px masked icon in a 1920×1004 viewport needs a mask of its 20
@@ -4779,6 +5075,143 @@ mod tests {
         ];
         frame(&mut scratch, items, 1920, 1004, 1.0);
         assert_eq!(scratch.mask.capacity(), 0);
+    }
+
+    /// A wide blur is computed on averages; it is still the Gaussian (as far
+    /// as three boxes are).
+    #[test]
+    fn wide_blurs_are_gaussian() {
+        let (w, h, sigma) = (300usize, 260usize, 24.0f32);
+        let (x0, x1, y0, y1) = (100, 203, 90, 171);
+        let mut buf = vec![0u8; w * h * 4];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                buf[(y * w + x) * 4..][..4].copy_from_slice(&[200, 100, 0, 255]);
+            }
+        }
+        assert!(blur_step(sigma) > 1);
+        blur_rgba(&mut buf, w, h, sigma);
+        // The Gaussian's weight between two edges, summed per pixel.
+        let share = |at: usize, lo: usize, hi: usize| {
+            let g = |i: usize| (-0.5 * ((i as f32 - at as f32) / sigma).powi(2)).exp();
+            (lo..hi).map(g).sum::<f32>() / (sigma * std::f32::consts::TAU.sqrt())
+        };
+        for y in (0..h).step_by(7) {
+            for x in (0..w).step_by(7) {
+                let k = share(x, x0, x1) * share(y, y0, y1);
+                let p = &buf[(y * w + x) * 4..][..4];
+                for (got, full) in p.iter().zip([200.0, 100.0, 0.0, 255.0]) {
+                    let off = f32::from(*got) - full * k;
+                    assert!(off.abs() <= 6.0, "({x}, {y}): {p:?}, expected {full} * {k}");
+                }
+            }
+        }
+    }
+
+    /// The straight sides of a shadow are computed once: a large box has
+    /// the corners of a small one and even sides between them.
+    #[test]
+    fn large_shadows_have_the_corners_of_small_ones() {
+        let paint = |w: f32, h: f32, inset: bool| {
+            let shadow = DisplayItem::BoxShadow {
+                rect: Rect::new(60.0, 60.0, w, h),
+                radii: CornerRadii::uniform(12.0),
+                color: Color::BLACK,
+                offset: Point::new(3.0, 5.0),
+                blur: 20.0,
+                spread: 2.0,
+                inset,
+            };
+            let mut scratch = Scratch::default();
+            pixels(&mut scratch, vec![shadow], 720, 720)
+        };
+        for inset in [false, true] {
+            let (small, large) = (paint(110.0, 110.0, inset), paint(580.0, 580.0, inset));
+            let at = |p: &[u32], x: usize, y: usize| p[y * 720 + x];
+            for y in 0..115 {
+                for x in 0..115 {
+                    assert_eq!(at(&small, x, y), at(&large, x, y), "{x},{y} {inset}");
+                    let (ex, ey) = (x + 115, y + 115);
+                    assert_eq!(
+                        at(&small, ex, ey),
+                        at(&large, ex + 470, ey + 470),
+                        "{ex},{ey} {inset}"
+                    );
+                }
+                assert_eq!(at(&large, 200, y), at(&large, 500, y));
+                assert_eq!(at(&large, y, 200), at(&large, y, 500));
+            }
+        }
+        let axis = ShadowAxis::new((0, 720), (20, 680), [(60.0, 640.0, 12.0)].into_iter(), 33);
+        assert_eq!(axis.len, 171, "72 + 33 px at each end and one between");
+    }
+
+    /// An image much larger than what shows of it is only rendered around
+    /// that, and renders a frame draws stay for the next one.
+    #[test]
+    fn a_huge_vector_image_renders_what_shows() {
+        #[derive(Default)]
+        struct Parts(std::sync::Mutex<Vec<[u32; 4]>>);
+        impl VectorImage for Parts {
+            fn render(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+                self.render_part(width, height, [0, 0, width, height])
+            }
+
+            fn render_part(&self, _: u32, height: u32, part: [u32; 4]) -> Option<Vec<u8>> {
+                self.0.lock().unwrap().push(part);
+                // A row's color tells its place in the whole image.
+                let rows = part[1]..part[1] + part[3];
+                let row = |y: u32| [(y * 255 / height) as u8, 0, 0, 255].repeat(part[2] as usize);
+                Some(rows.flat_map(row).collect())
+            }
+
+            fn byte_size(&self) -> usize {
+                0
+            }
+        }
+        let sources: Vec<Arc<Parts>> = (0..4).map(|_| Arc::default()).collect();
+        let items = || {
+            let sizes = [
+                (700.0, 6000.0),
+                (600.0, 600.0),
+                (600.0, 600.0),
+                (600.0, 600.0),
+            ];
+            let image = |(source, (w, h)): (&Arc<Parts>, (f32, f32))| {
+                let rect = Rect::new(0.0, 0.0, w, h);
+                DisplayItem::TiledImage {
+                    image: Arc::new(lumen_common::image::DecodedImage {
+                        width: w as u32,
+                        height: h as u32,
+                        pixels: Vec::new(),
+                        vector: Some(source.clone()),
+                        natural_size: true,
+                        animation: None,
+                        origin_clean: true,
+                    }),
+                    tiling: ImageTiling {
+                        area: rect,
+                        tile: rect,
+                        repeat_x: false,
+                        repeat_y: false,
+                    },
+                    opacity: 1.0,
+                }
+            };
+            let mut items: Vec<_> = sources.iter().zip(sizes).map(image).collect();
+            items.reverse();
+            items
+        };
+        let mut scratch = Scratch::default();
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown = pixels(&mut scratch, items(), 700, 700);
+        }
+        assert_eq!(*sources[0].0.lock().unwrap(), [[0, 0, 700, 768]]);
+        for source in &sources[1..] {
+            assert_eq!(source.0.lock().unwrap().len(), 1, "drawn every frame");
+        }
+        assert_eq!(shown[600 * 700] >> 16 & 0xff, 600 * 255 / 6000);
     }
 
     /// Vector images render at the drawn device size, once while cached,

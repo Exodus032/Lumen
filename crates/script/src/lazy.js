@@ -1781,13 +1781,6 @@ const declOps = {
     const text = cssBlock.text(list);
     declMemo = { text, list };
     setAttr(k.id, 'style', text, true);
-    // Inline-style writes on elements with a filled animation (see the
-    // `wc` chunk's `restore`).
-    const w = I.styleWrites;
-    if (w && w.has(k.id)) {
-      w.set(k.id, w.get(k.id) + 1);
-      I.refill(k.id);
-    }
   },
   get(t, name) {
     const k = t[KEY];
@@ -1826,6 +1819,7 @@ defineProps(CSSStyleDeclaration.prototype, {
   },
   item(i) { const d = declOps.list(this)[i]; return d ? d[0] : ''; },
 });
+CSSStyleDeclaration.prototype[Symbol.iterator] = Array.prototype.values;
 // The properties `name in el.style` reports (Chrome's unprefixed list):
 // libraries probe support this way (gsap's CSSPlugin skips a property
 // that is not `in` the style; jQuery then tries vendor-prefixed names).
@@ -2510,8 +2504,8 @@ defineProps(Element.prototype, {
   scrollBy(a, b) { scrollApply(this, a, b, true); },
   // Shadow DOM, Web Animations: the `wc` chunk.
   attachShadow(init) { return wc().attachShadow(this, init); },
-  animate(keyframes, opts) { return wc().animate(this, keyframes, opts); },
-  getAnimations() { return I.WC ? I.WC.animationsOf(this) : []; },
+  animate(...args) { return wc().animate(this, ...args); },
+  getAnimations(options) { return wc().animationsOf(this, options); },
   // Pointer capture for the mouse (pointerId 1): while a button is held,
   // pointer events (and their compatibility mouse events) target the
   // capturing element; pointerup releases it (Pointer Events §10).
@@ -3562,41 +3556,88 @@ defineProps(Text.prototype, {
 });
 for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMMatrix, 'DOMMatrix'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [FontFace, 'FontFace'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, cssNamesOf, knownCss, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
-// CSS animation/transition events (`I.motion` in the prelude): rows
-// [node, name, transition, delay s, duration s, iterations]; `addTimer` is
-// the prelude's timer queue.
-const heard = el => {
-  for (let t = el; t; t = t === G ? null : t.parentNode || G) if (I.listens(t, 'animationiteration') || I.listens(t, 'webkitAnimationIteration')) return true;
-  return false;
-};
-I.motionEvents = (list, addTimer) => {
-  for (const [id, name, transition, delay, duration, iterations] of list) {
-    const el = wrap(id);
-    if (!el) continue;
-    const fire = (type, elapsed) => {
-      if (!el.isConnected) return;
-      const init = transition ? { propertyName: name } : { animationName: name };
-      const ev = new (transition ? I.TransitionEvent : I.AnimationEvent)(type, Object.assign(init, { elapsedTime: elapsed, bubbles: true }));
-      I.evs(ev).trusted = true;
-      dispatch(el, ev);
-    };
-    const running = () => el.isConnected && G.getComputedStyle(el).animationName.split(', ').includes(name);
-    const ms = s => Math.max(0, s * 1000);
-    if (transition) {
-      fire('transitionrun', 0);
-      addTimer(() => fire('transitionstart', 0), ms(delay), [], false);
-      addTimer(() => fire('transitionend', duration), ms(delay + duration), [], false);
-    } else {
-      addTimer(() => fire('animationstart', 0), ms(delay), [], false);
-      if (Number.isFinite(iterations)) addTimer(() => { if (running()) fire('animationend', duration * iterations); }, ms(delay + duration * iterations), [], false);
-      // (Counted only for who listens when the animation starts.)
-      if (iterations > 1 && duration > 0 && heard(el)) {
-        let n = 0;
-        const next = () => { if (++n < iterations && running()) { fire('animationiteration', duration * n); addTimer(next, ms(duration), [], false); } };
-        addTimer(next, ms(delay + duration), [], false);
-      }
+// CSS animations and transitions (`I.motion` in the prelude, and
+// `getAnimations()`): rows [change, node, name, transition, delay, duration,
+// iterations, paused], times in seconds. Each run fires its events from a
+// timer (`addTimer` is the prelude's queue).
+const cssRuns = new Map(); // node -> Map(key -> run)
+let runSeq = 0;
+I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) => {
+  const now = N.now(), fired = [];
+  const drop = run => {
+    clearTimer(run.timer);
+    const runs = cssRuns.get(run.node);
+    if (runs && runs.get(run.key) === run && runs.delete(run.key) && !runs.size) cssRuns.delete(run.node);
+  };
+  const event = (run, type, elapsed) => () => {
+    const init = run.transition ? { propertyName: run.name } : { animationName: run.name };
+    init.elapsedTime = Math.max(0, elapsed);
+    dispatch(run.el, makeTrusted(run.transition ? G.TransitionEvent : G.AnimationEvent, (run.transition ? 'transition' : 'animation') + type, true, false, init));
+  };
+  // The events due at `at` (milliseconds on the run's own clock), and the
+  // next time there are any.
+  const step = (run, at, out) => {
+    clearTimer(run.timer);
+    const active = run.duration * run.iterations || 0, done = at / 1000 - run.delay;
+    if (!run.started && done >= 0) { run.started = true; run.iteration = 0; out.push(event(run, 'start', Math.min(-run.delay, active))); }
+    if (run.started && done >= active) {
+      out.push(event(run, 'end', active));
+      run.over = true;
+      if (run.js) run.js.ended();
+      return drop(run);
+    }
+    // (Only listeners make a page wake up for every iteration.)
+    const counts = !run.transition && I.iterationEvents && run.duration > 0;
+    if (run.started && counts) {
+      const i = Math.floor(done / run.duration);
+      if (i > run.iteration) { run.iteration = i; out.push(event(run, 'iteration', i * run.duration)); }
+    }
+    if (run.paused !== null) return;
+    const next = !run.started ? run.delay : counts ? run.delay + Math.min((run.iteration + 1) * run.duration, active) : run.delay + active;
+    if (Number.isFinite(next)) run.timer = addTimer(() => { const due = []; run.step(run, run.time(), due); for (const f of due) f(); }, Math.max(0, next * 1000 - at), [], false);
+  };
+  const sorted = rows.filter(r => r[0] === 'start' && r[3]).map(r => r[2]).sort();
+  if (sorted.length > 1) {
+    // Transitions of one update come by name.
+    const order = r => (r[0] === 'cancel' ? -1 : r[3] ? sorted.indexOf(r[2]) : sorted.length);
+    rows = rows.map((r, i) => [r, i]).sort(([a, i], [b, j]) => order(a) - order(b) || i - j).map(([r]) => r);
+  }
+  for (const [change, node, name, transition, delay, duration, iterations, paused] of rows) {
+    const key = (transition ? 't ' : 'a ') + name;
+    let runs = cssRuns.get(node), run = runs && runs.get(key);
+    if (change === 'start') {
+      const el = wrap(node);
+      if (!el) continue;
+      if (run) drop(run);
+      run = { node, key, el, name, transition, delay, duration, iterations, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
+        time() { return this.paused === null ? N.now() - this.start : this.paused; } };
+      if (!(runs = cssRuns.get(node))) cssRuns.set(node, (runs = new Map()));
+      runs.set(key, run);
+      if (transition) fired.push(event(run, 'run', Math.min(-delay, duration)));
+      step(run, 0, fired);
+    } else if (run && change === 'cancel') {
+      const at = run.time() / 1000, done = at - run.delay;
+      drop(run);
+      run.over = true;
+      fired.push(event(run, 'cancel', run.started ? done : run.transition ? 0 : at));
+      if (run.js) run.js.canceled();
+    } else if (run) {
+      const at = run.time();
+      Object.assign(run, { delay, duration, iterations, paused: paused ? at : null, start: now - at });
+      step(run, at, fired);
+      if (run.js) run.js.retimed();
     }
   }
+  if (!fired.length) return;
+  if (later) addTimer(() => { for (const f of fired) f(); }, 0, [], false);
+  else for (const f of fired) f();
+};
+// The runs of one element, or of a whole document.
+I.cssRuns = node => {
+  const rows = N.takeMotion();
+  if (rows.length) I.motion(rows, true);
+  const of = m => [...m.values()];
+  return node === undefined ? [...cssRuns.values()].flatMap(of) : cssRuns.has(node) ? of(cssRuns.get(node)) : [];
 };
 I.loadChunk('util');
 I.loadChunk('elements');
@@ -4153,6 +4194,7 @@ class SourceBufferList extends EventTarget {
   constructor() { super(); this[KEY] = []; }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][toIndex(i)] || null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
 Object.defineProperty(SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
 class SourceBuffer extends EventTarget {
@@ -5242,6 +5284,7 @@ defineProps(OPTIONS, { add(o, before) { this[KEY].add(o, before); }, remove(i) {
 htmlClass('HTMLSelectElement', ['select'], p => {
   reflect(p, [['name'], ['disabled', 'disabled', 'bool'], ['multiple', 'multiple', 'bool'], ['required', 'required', 'bool'], ['size', 'size', 'int', 0], ['autocomplete']]);
   controlCommon(p, true);
+  p[Symbol.iterator] = function () { return this.options[Symbol.iterator](); };
   getters(p, {
     value: [function () { return F.value(this[ID]) ?? ''; }, function (v) { F.setValue(this[ID], nstr(v)); }],
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
@@ -5292,6 +5335,7 @@ htmlClass('HTMLButtonElement', ['button'], p => {
 });
 htmlClass('HTMLFormElement', ['form'], p => {
   reflect(p, [['name'], ['target'], ['rel'], ['acceptCharset', 'accept-charset'], ['autocomplete'], ['noValidate', 'novalidate', 'bool'], ['enctype', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['encoding', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['method', 'method', 'enum', ['get', 'post', 'dialog'], 'get']]);
+  p[Symbol.iterator] = function () { return this.elements[Symbol.iterator](); };
   getters(p, {
     action: [function () { const v = N.getAttr(this[ID], 'action'); return v ? N.resolve(v) ?? v : N.docUrl(); }, function (v) { setAttr(this[ID], 'action', String(v)); }],
     elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => F.elements(id, false))); },
@@ -5412,10 +5456,12 @@ class DataTransfer {
   constructor() { this[KEY] = { items: new Map(), paste: false }; }
 }
 const clipFormat = f => { f = String(f).toLowerCase(); return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f; };
-// Drag and drop: one data store per operation (`k.items` is the store's
-// map), read/write in `dragstart`, read-only in `drop`, protected (types
-// only) otherwise; the operation follows `effectAllowed` and the
-// `dropEffect` of the last accepting `dragover`.
+// Drag and drop: one store per operation (`k.items` is its map), read/write
+// in `dragstart`, read-only in `drop`, protected (types only) otherwise.
+// The page can read all of this, so after `dragstart` the store has the
+// formats with empty values and the files' types; the engine keeps the
+// contents and hands them out for a `drop` only. The operation follows
+// `effectAllowed` and the `dropEffect` of the last accepting `dragover`.
 const EFFECTS = ['none', 'copy', 'link', 'move'];
 const ALLOWED = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
 // Blink's default: a move if that is allowed, unless everything is.
@@ -5434,16 +5480,15 @@ function dragMarkup(el) {
 // order (Chrome on Windows).
 const PLATFORM = ['text/plain', 'text/uri-list', 'text/html'];
 const targetTypes = items => { const own = [...items.keys()]; return [...PLATFORM.filter(t => items.has(t)), ...own.filter(t => !PLATFORM.includes(t))]; };
+const dragFlat = flat => { const items = new Map(); for (let i = 1; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]); return items; };
 // `fileDrag`: the number of a drag from elsewhere (0 for one of this
-// document): files of the OS (readable in `drop` only), or what a document
-// around this frame lets go over it.
+// document): files of the OS, or what a document around this frame lets go
+// over it.
 I.dragData = (type, targetId, fileDrag) => {
   if (fileDrag) {
     if (!dragStore || dragStore.fileDrag !== fileDrag) {
-      I.loadChunk('net');
-      const [allowed = 'all', ...flat] = forms().dragItems(), items = new Map();
-      for (let i = 0; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]);
-      dragStore = { items, effectAllowed: allowed, op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
+      const flat = forms().dragItems();
+      dragStore = { items: dragFlat(flat), effectAllowed: flat[0] ?? 'all', op: 'none', fileDrag, fileTypes: forms().dragFileTypes() };
     }
   } else if (type === 'dragstart' || !dragStore) {
     dragStore = { items: new Map(), effectAllowed: 'uninitialized', op: 'none' };
@@ -5461,6 +5506,10 @@ I.dragData = (type, targetId, fileDrag) => {
   const k = d[KEY];
   k.items = dragStore.items;
   k.drag = dragStore;
+  if (type === 'drop') {
+    k.items = dragFlat(forms().dragItems());
+    if (fileDrag) { I.loadChunk('net'); k.files = forms().dragFiles().map(I.hostFile); }
+  }
   k.target = type !== 'dragstart' && type !== 'drag' && type !== 'dragend';
   k.mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'protected';
   k.dropEffect = type === 'dragenter' || type === 'dragover' ? effectFor(dragStore.effectAllowed) : type === 'drop' || type === 'dragend' ? dragStore.op : 'none';
@@ -5471,7 +5520,12 @@ I.dragData = (type, targetId, fileDrag) => {
 I.dragDone = (type, ev, canceled, targetId) => {
   const store = dragStore;
   if (!store) return canceled;
-  if (type === 'dragstart' && !canceled) forms().dragStart([store.effectAllowed, ...[...store.items].flat()]);
+  if (type === 'dragstart') {
+    const k = ev.dataTransfer[KEY], items = store.items;
+    k.items = store.items = new Map([...items.keys()].map(t => [t, '']));
+    k.mode = 'protected';
+    if (!canceled) forms().dragStart([store.effectAllowed, ...[...items].flat()]);
+  }
   if (type === 'dragover') {
     const e = ev.dataTransfer[KEY].dropEffect;
     if (canceled) store.op = effectAllowedBy(store.effectAllowed, e) ? e : 'none';
@@ -5485,8 +5539,8 @@ I.dragDone = (type, ev, canceled, targetId) => {
 };
 I.dragOp = op => { if (dragStore) dragStore.op = op; };
 getters(DataTransfer.prototype, {
-  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...((k.drag && k.drag.files) || k.files || []).length ? ['Files'] : []]); },
-  files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.drag && k.drag.fileDrag ? (k.mode === 'ro' ? k.drag.files : []) : k.files || []); },
+  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...(k.files || (k.drag && k.drag.fileTypes) || []).length ? ['Files'] : []]); },
+  files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.files || []); },
   items() { I.loadChunk('misc'); return I.transferItems(this); },
   dropEffect: [function () { return this[KEY].dropEffect ?? 'none'; }, function (v) { if (EFFECTS.includes(v)) this[KEY].dropEffect = v; }],
   effectAllowed: [function () { const k = this[KEY], a = k.drag ? k.drag.effectAllowed : 'none'; return a === 'uninitialized' && k.target && k.mode !== 'ro' ? 'all' : a; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],
@@ -6035,24 +6089,31 @@ const hashName = a => {
   if (!HASH_LEN[n]) throw domErr('NotSupportedError', `Unrecognized algorithm name '${n}'.`);
   return n;
 };
+// `this[KEY]` has the algorithm, the usages and `key`: a native object with
+// the type, `extractable` and the key material, which only natives open. The
+// material goes from native to native as a string and never through the
+// page's builtins, unless the page may have it.
 class CryptoKey { constructor() { illegal(); } }
 getters(CryptoKey.prototype, {
-  type() { return this[KEY].type; },
-  extractable() { return this[KEY].extractable; },
+  type() { return N.keyType(this[KEY].key); },
+  extractable() { return N.keyExtractable(this[KEY].key); },
   algorithm() { return this[KEY].algorithm; },
   usages() { return this[KEY].usages.slice(); },
 });
 class SubtleCrypto { constructor() { illegal(); } }
 Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag, { value: 'SubtleCrypto', configurable: true });
 const newSubtle = () => Object.create(SubtleCrypto.prototype);
-const makeKey = (type, extractable, algorithm, usages, bytes) => {
+// A key with `material` (a Latin-1 string: raw bytes, SPKI or PKCS#8), or
+// with what natives sealed already.
+const keyWith = (key, algorithm, usages) => {
   const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { type, extractable: !!extractable, algorithm, usages: [...usages].map(String), bytes };
+  k[KEY] = { key, algorithm, usages: [...usages].map(String) };
   return k;
 };
-const keyBytes = key => {
+const makeKey = (type, extractable, algorithm, usages, material) => keyWith(N.keySeal(type, !!extractable, material), algorithm, usages);
+const materialOf = key => {
   if (!key || !(key instanceof CryptoKey)) throw new TypeError("The provided key is not a CryptoKey.");
-  return key[KEY].bytes;
+  return N.keyMaterial(key[KEY].key);
 };
 const checkUsages = (alg, usages) => {
   const allowed = alg === 'HMAC' ? ['sign', 'verify']
@@ -6069,20 +6130,15 @@ const checkUsages = (alg, usages) => {
 const isRsaName = n => n === 'RSASSA-PKCS1-v1_5' || n === 'RSA-PSS' || n === 'RSA-OAEP';
 const isEcName = n => n === 'ECDSA' || n === 'ECDH';
 const CURVE_BITS = { 'P-256': 256, 'P-384': 384, 'P-521': 521 };
-const makeAsym = (type, extractable, algorithm, usages, der) => {
-  const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { type, extractable: !!extractable, algorithm, usages: usages.map(String), der };
-  return k;
-};
 const derOf = key => {
-  if (!key || !(key instanceof CryptoKey)) throw new TypeError('The provided key is not a CryptoKey.');
-  if (!key[KEY].der) throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
-  return key[KEY].der;
+  const material = materialOf(key);
+  if (N.keyType(key[KEY].key) === 'secret') throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
+  return material;
 };
 const b64bytes = v => bytesOfLatin(N.atob(String(v).replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(v).length / 4) * 4, '=')));
 const syncHash = (h, data) => bytesOfLatin(N.subtleDigest(hashName(h), latinOf(toBytes(data))));
 const pointOf = (wrapped) => {
-  if (!(wrapped instanceof CryptoKey) || wrapped[KEY].type !== 'public') throw new TypeError('An ECDH public key is required.');
+  if (!(wrapped instanceof CryptoKey) || wrapped.type !== 'public') throw new TypeError('An ECDH public key is required.');
   return derOf(wrapped);
 };
 const rsaAlg = (name, modulusLength, publicExponent, hash) => ({ name, modulusLength, publicExponent: publicExponent || Uint8Array.of(1, 0, 1), hash: { name: hashName(hash) } });
@@ -6092,52 +6148,123 @@ const asymGenerate = (alg, extractable, usages) => {
   if (isRsaName(name)) {
     const bits = Number(alg.modulusLength);
     if (!(bits >= 512 && bits <= 16384)) throw domErr('OperationError', 'The modulus length is not supported.');
-    const [spki, pkcs8] = N.subtleRsaGenerate(bits).map(v => bytesOfLatin(v));
+    const pair = N.subtleRsaGenerate(bits, !!extractable);
     const algorithm = rsaAlg(name, bits, undefined, alg.hash);
     const pub = name === 'RSA-OAEP' ? usages.filter(u => u === 'encrypt' || u === 'wrapKey') : usages.filter(u => u === 'verify');
     const priv = name === 'RSA-OAEP' ? usages.filter(u => u === 'decrypt' || u === 'unwrapKey') : usages.filter(u => u === 'sign');
-    return { publicKey: makeAsym('public', extractable, algorithm, pub, spki), privateKey: makeAsym('private', extractable, algorithm, priv, pkcs8) };
+    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
   }
   if (isEcName(name)) {
     const curve = String(alg.namedCurve);
     if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
-    const [spki, pkcs8] = N.subtleEcGenerate(curve).map(v => bytesOfLatin(v));
+    const pair = N.subtleEcGenerate(curve, !!extractable);
     const algorithm = ecAlg(name, curve);
     const pub = name === 'ECDSA' ? usages.filter(u => u === 'verify') : [];
     const priv = name === 'ECDSA' ? usages.filter(u => u === 'sign') : [];
-    return { publicKey: makeAsym('public', extractable, algorithm, pub, spki), privateKey: makeAsym('private', extractable, algorithm, priv, pkcs8) };
+    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
   }
   return null;
 };
 const subtle = SubtleCrypto.prototype;
+const bufOf = latin => bytesOfLatin(latin).buffer;
 const async = fn => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); } };
 const b64url = bytes => N.btoa(latinOf(bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const exportRaw = key => {
-  const k = key[KEY];
-  if (!k.extractable) throw domErr('InvalidAccessError', 'The key is not extractable.');
-  return k.bytes.slice();
+const exportable = key => {
+  const material = materialOf(key);
+  if (!N.keyExtractable(key[KEY].key)) throw domErr('InvalidAccessError', 'The key is not extractable.');
+  return material;
 };
 const aesIv = alg => {
   if (!alg.iv) throw domErr('OperationError', 'A required parameter (iv) was missing.');
   return toBytes(alg.iv);
 };
+// (Data and result: Latin-1 strings.)
 const aesRun = (alg, op, key, data) => {
   const name = algName(alg);
   const keyAlg = key[KEY].algorithm.name;
   if (keyAlg !== name) throw domErr('InvalidAccessError', `The key algorithm ${keyAlg} does not match ${name}.`);
   if (!key[KEY].usages.includes(op)) throw domErr('InvalidAccessError', 'The key does not support this operation.');
   const encrypt = op === 'encrypt' || op === 'wrapKey';
-  if (name === 'AES-KW') return bytesOfLatin(N.subtleAesKw(encrypt, latinOf(keyBytes(key)), latinOf(data)));
+  if (name === 'AES-KW') return N.subtleAesKw(encrypt, materialOf(key), data);
   const iv = name === 'AES-CTR'
     ? (alg.counter ? toBytes(alg.counter) : (() => { throw domErr('OperationError', 'A required parameter (counter) was missing.'); })())
     : aesIv(alg);
   const aad = alg.additionalData ? toBytes(alg.additionalData) : new Uint8Array(0);
   if (name === 'AES-GCM' && alg.tagLength !== undefined && alg.tagLength !== 128) throw domErr('NotSupportedError', 'Only 128-bit AES-GCM tags are supported.');
-  return bytesOfLatin(N.subtleAes(name, encrypt, latinOf(keyBytes(key)), latinOf(iv), latinOf(data), latinOf(aad)));
+  return N.subtleAes(name, encrypt, materialOf(key), latinOf(iv), data, latinOf(aad));
+};
+// Key data as a Latin-1 string: a BufferSource, or what was unwrapped.
+const given = v => typeof v === 'string' ? v : latinOf(toBytes(v));
+const importKey = (format, keyData, alg, extractable, usages) => {
+  const name = algName(alg);
+  if (isRsaName(name)) {
+    const hash = { name: hashName(alg.hash) };
+    if (format === 'spki' || format === 'pkcs8') {
+      const privateKey = format === 'pkcs8';
+      const der = given(keyData);
+      const parts = N.subtleRsaPublic(der, privateKey);
+      const n = bytesOfLatin(parts[0]);
+      return makeKey(privateKey ? 'private' : 'public', extractable, { name, modulusLength: n.length * 8, publicExponent: bytesOfLatin(parts[1]), hash }, checkUsages(name, usages), der);
+    }
+    if (format === 'jwk') {
+      if (!keyData || keyData.kty !== 'RSA') throw domErr('DataError', 'The JWK is not an RSA key.');
+      const privateKey = keyData.d !== undefined;
+      const part = (k) => keyData[k] === undefined ? new Uint8Array(0) : b64bytes(keyData[k]);
+      const parts = [part('n'), part('e'), part('d'), part('p'), part('q'), part('dp'), part('dq'), part('qi')];
+      const der = N.subtleRsaFromParts(parts.map(latinOf), privateKey);
+      return makeKey(privateKey ? 'private' : 'public', extractable, { name, modulusLength: parts[0].length * 8, publicExponent: parts[1], hash }, checkUsages(name, usages), der);
+    }
+    throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
+  }
+  if (isEcName(name)) {
+    const curve = String(alg.namedCurve);
+    if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
+    const algorithm = { name, namedCurve: curve };
+    if (format === 'spki' || format === 'pkcs8') {
+      const privateKey = format === 'pkcs8';
+      return makeKey(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), given(keyData));
+    }
+    if (format === 'raw') {
+      const p = bytesOfLatin(given(keyData));
+      const cb = CURVE_BITS[curve] / 8;
+      if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
+      const der = N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), '');
+      return makeKey('public', extractable, algorithm, checkUsages(name, usages), der);
+    }
+    if (format === 'jwk') {
+      if (!keyData || keyData.kty !== 'EC' || keyData.crv !== curve) throw domErr('DataError', 'The JWK is not an EC key for this curve.');
+      const d = keyData.d === undefined ? '' : latinOf(b64bytes(keyData.d));
+      const der = N.subtleEcFromParts(curve, latinOf(b64bytes(keyData.x)), latinOf(b64bytes(keyData.y)), d);
+      return makeKey(d ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
+    }
+    throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
+  }
+  if (format === 'raw') {
+    const bytes = given(keyData);
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+      if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
+      return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
+    }
+    if (name === 'PBKDF2' || name === 'HKDF') return makeKey('secret', extractable, { name }, checkUsages(name, usages), bytes);
+    throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  }
+  if (format === 'jwk') {
+    if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
+    const bytes = latinOf(b64bytes(keyData.k));
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+      if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
+      return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
+    }
+    throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  }
+  // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
+  throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
 };
 defineProps(subtle, {
   digest(alg, data) {
-    return async(() => toBuf(bytesOfLatin(N.subtleDigest(hashName(alg), latinOf(toBytes(data))))));
+    return async(() => bufOf(N.subtleDigest(hashName(alg), latinOf(toBytes(data)))));
   },
   generateKey(alg, extractable, usages) {
     return async(() => {
@@ -6147,105 +6274,36 @@ defineProps(subtle, {
       usages = checkUsages(name, usages);
       if (name === 'HMAC') {
         const h = hashName(alg.hash);
-        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, new Uint8Array(N.random(HASH_LEN[h])));
+        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, N.randomLatin(HASH_LEN[h]));
       }
       if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
         const bits = Number(alg.length);
         if (![128, 192, 256].includes(bits)) throw domErr('OperationError', 'AES key length must be 128, 192 or 256 bits.');
-        return makeKey('secret', extractable, { name, length: bits }, usages, new Uint8Array(N.random(bits / 8)));
+        return makeKey('secret', extractable, { name, length: bits }, usages, N.randomLatin(bits / 8));
       }
       throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
     });
   },
-  importKey(format, keyData, alg, extractable, usages) {
-    return async(() => {
-      const name = algName(alg);
-      if (isRsaName(name)) {
-        const hash = { name: hashName(alg.hash) };
-        if (format === 'spki' || format === 'pkcs8') {
-          const privateKey = format === 'pkcs8';
-          const der = toBytes(keyData);
-          const parts = N.subtleRsaParts(latinOf(der), privateKey);
-          const n = bytesOfLatin(parts[0]);
-          return makeAsym(privateKey ? 'private' : 'public', extractable, { name, modulusLength: n.length * 8, publicExponent: bytesOfLatin(parts[1]), hash }, checkUsages(name, usages), der);
-        }
-        if (format === 'jwk') {
-          if (!keyData || keyData.kty !== 'RSA') throw domErr('DataError', 'The JWK is not an RSA key.');
-          const privateKey = keyData.d !== undefined;
-          const part = (k) => keyData[k] === undefined ? new Uint8Array(0) : b64bytes(keyData[k]);
-          const parts = [part('n'), part('e'), part('d'), part('p'), part('q'), part('dp'), part('dq'), part('qi')];
-          const der = bytesOfLatin(N.subtleRsaFromParts(parts.map(latinOf), privateKey));
-          return makeAsym(privateKey ? 'private' : 'public', extractable, { name, modulusLength: parts[0].length * 8, publicExponent: parts[1], hash }, checkUsages(name, usages), der);
-        }
-        throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
-      }
-      if (isEcName(name)) {
-        const curve = String(alg.namedCurve);
-        if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
-        const algorithm = { name, namedCurve: curve };
-        if (format === 'spki' || format === 'pkcs8') {
-          const privateKey = format === 'pkcs8';
-          return makeAsym(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), toBytes(keyData));
-        }
-        if (format === 'raw') {
-          const p = toBytes(keyData);
-          const cb = CURVE_BITS[curve] / 8;
-          if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
-          const der = bytesOfLatin(N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), ''));
-          return makeAsym('public', extractable, algorithm, checkUsages(name, usages), der);
-        }
-        if (format === 'jwk') {
-          if (!keyData || keyData.kty !== 'EC' || keyData.crv !== curve) throw domErr('DataError', 'The JWK is not an EC key for this curve.');
-          const d = keyData.d === undefined ? '' : latinOf(b64bytes(keyData.d));
-          const der = bytesOfLatin(N.subtleEcFromParts(curve, latinOf(b64bytes(keyData.x)), latinOf(b64bytes(keyData.y)), d));
-          return makeAsym(d ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
-        }
-        throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
-      }
-      if (format === 'raw') {
-        const bytes = toBytes(keyData);
-        if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
-        if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-          if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
-          return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
-        }
-        if (name === 'PBKDF2' || name === 'HKDF') return makeKey('secret', extractable, { name }, checkUsages(name, usages), bytes);
-        throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
-      }
-      if (format === 'jwk') {
-        if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
-        const bytes = bytesOfLatin(N.atob(keyData.k.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(keyData.k.length / 4) * 4, '=')));
-        if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
-        if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-          if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
-          return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
-        }
-        throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
-      }
-      // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
-      throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
-    });
-  },
+  importKey(format, keyData, alg, extractable, usages) { return async(() => importKey(format, typeof keyData === 'string' ? toBytes(keyData) : keyData, alg, extractable, usages)); },
   exportKey(format, key) {
     return async(() => {
-      const k = key[KEY];
-      if (!k.extractable) throw domErr('InvalidAccessError', 'The key is not extractable.');
-      if (k.der && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
+      const material = exportable(key), k = { type: key.type, extractable: true, algorithm: key[KEY].algorithm, usages: key[KEY].usages };
+      if (k.type !== 'secret' && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
         const rsa = isRsaName(k.algorithm.name);
         if (format === 'spki' || format === 'pkcs8' || (format === 'raw' && !rsa && k.type === 'public')) {
           if (format === 'spki' && k.type !== 'public') throw domErr('InvalidAccessError', 'SPKI export needs a public key.');
           if (format === 'pkcs8' && k.type !== 'private') throw domErr('InvalidAccessError', 'PKCS#8 export needs a private key.');
           if (format === 'raw') {
-            const parts = N.subtleEcParts(latinOf(k.der), false);
+            const parts = N.subtleEcParts(material, false);
             const x = bytesOfLatin(parts[1]); const y = bytesOfLatin(parts[2]);
             const out = new Uint8Array(1 + x.length + y.length); out[0] = 4; out.set(x, 1); out.set(y, 1 + x.length);
             return out.buffer;
           }
-          return toBuf(k.der);
+          return bufOf(material);
         }
         if (format === 'jwk') {
           if (rsa) {
-            const p = N.subtleRsaParts(latinOf(k.der), k.type === 'private').map(v => bytesOfLatin(v));
+            const p = N.subtleRsaParts(material, k.type === 'private').map(v => bytesOfLatin(v));
             const jwk = { kty: 'RSA', n: b64url(new Uint8Array(p[0])), e: b64url(new Uint8Array(p[1])), ext: k.extractable, key_ops: k.usages.slice() };
             if (k.type === 'private') {
               jwk.d = b64url(new Uint8Array(p[2])); jwk.p = b64url(new Uint8Array(p[3])); jwk.q = b64url(new Uint8Array(p[4]));
@@ -6253,17 +6311,17 @@ defineProps(subtle, {
             }
             return jwk;
           }
-          const p = N.subtleEcParts(latinOf(k.der), k.type === 'private').map(v => typeof v === 'string' ? v : '');
+          const p = N.subtleEcParts(material, k.type === 'private').map(v => typeof v === 'string' ? v : '');
           const jwk = { kty: 'EC', crv: p[0], x: b64url(bytesOfLatin(p[1])), y: b64url(bytesOfLatin(p[2])), ext: k.extractable, key_ops: k.usages.slice() };
           if (k.type === 'private') jwk.d = b64url(bytesOfLatin(p[3]));
           return jwk;
         }
         throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
       }
-      if (format === 'raw') return toBuf(k.bytes);
+      if (format === 'raw') return bufOf(material);
       if (format === 'jwk') {
         if (k.algorithm.name !== 'HMAC' && !k.algorithm.name.startsWith('AES')) throw domErr('NotSupportedError', 'Only secret keys can be exported as JWK.');
-        return { kty: 'oct', k: b64url(k.bytes), alg: k.algorithm.name === 'HMAC' ? `HS${HASH_LEN[k.algorithm.hash.name] * 8}` : undefined, ext: k.extractable, key_ops: k.usages.slice() };
+        return { kty: 'oct', k: b64url(bytesOfLatin(material)), alg: k.algorithm.name === 'HMAC' ? `HS${HASH_LEN[k.algorithm.hash.name] * 8}` : undefined, ext: k.extractable, key_ops: k.usages.slice() };
       }
       throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
     });
@@ -6275,16 +6333,16 @@ defineProps(subtle, {
         if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
         const h = syncHash(k.algorithm.hash.name, data);
         const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return toBuf(bytesOfLatin(N.subtleRsaSign(latinOf(k.der), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt)));
+        return bufOf(N.subtleRsaSign(materialOf(key), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt));
       }
       if (k.algorithm.name === 'ECDSA') {
         if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
         const h = syncHash(alg.hash, data);
-        return toBuf(bytesOfLatin(N.subtleEcSign(latinOf(k.der), latinOf(h))));
+        return bufOf(N.subtleEcSign(materialOf(key), latinOf(h)));
       }
-      if (k.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
+      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
       if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
-      return toBuf(bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, latinOf(k.bytes), latinOf(toBytes(data)))));
+      return bufOf(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
     });
   },
   verify(alg, key, signature, data) {
@@ -6294,16 +6352,16 @@ defineProps(subtle, {
         if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
         const h = syncHash(k.algorithm.hash.name, data);
         const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return N.subtleRsaVerify(latinOf(k.der), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
+        return N.subtleRsaVerify(materialOf(key), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
       }
       if (k.algorithm.name === 'ECDSA') {
         if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
         const h = syncHash(alg.hash, data);
-        return N.subtleEcVerify(latinOf(k.der), latinOf(h), latinOf(toBytes(signature)));
+        return N.subtleEcVerify(materialOf(key), latinOf(h), latinOf(toBytes(signature)));
       }
-      if (k.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
+      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
       if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
-      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, latinOf(k.bytes), latinOf(toBytes(data))));
+      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
       const b = toBytes(signature);
       if (a.length !== b.length) return false;
       let d = 0;
@@ -6317,9 +6375,9 @@ defineProps(subtle, {
       if (k.algorithm.name === 'RSA-OAEP') {
         if (!k.usages.includes('encrypt')) throw domErr('InvalidAccessError', 'The key does not support encryption.');
         const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return toBuf(bytesOfLatin(N.subtleRsaEncrypt(latinOf(k.der), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data)))));
+        return bufOf(N.subtleRsaEncrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
       }
-      return toBuf(aesRun(alg, 'encrypt', key, toBytes(data)));
+      return bufOf(aesRun(alg, 'encrypt', key, latinOf(toBytes(data))));
     });
   },
   decrypt(alg, key, data) {
@@ -6328,9 +6386,9 @@ defineProps(subtle, {
       if (k.algorithm.name === 'RSA-OAEP') {
         if (!k.usages.includes('decrypt')) throw domErr('InvalidAccessError', 'The key does not support decryption.');
         const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return toBuf(bytesOfLatin(N.subtleRsaDecrypt(latinOf(k.der), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data)))));
+        return bufOf(N.subtleRsaDecrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
       }
-      return toBuf(aesRun(alg, 'decrypt', key, toBytes(data)));
+      return bufOf(aesRun(alg, 'decrypt', key, latinOf(toBytes(data))));
     });
   },
   deriveBits(alg, baseKey, length) {
@@ -6340,19 +6398,19 @@ defineProps(subtle, {
         const curve = baseKey[KEY].algorithm.namedCurve;
         const bits = length == null ? CURVE_BITS[curve] : Number(length);
         if (!(bits > 0) || bits % 8 !== 0 || bits > CURVE_BITS[curve]) throw domErr('OperationError', 'Invalid ECDH derived length.');
-        return toBuf(bytesOfLatin(N.subtleEcdh(latinOf(derOf(baseKey)), latinOf(derOf(alg.public)), bits / 8)));
+        return bufOf(N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8));
       }
       const bits = Number(length);
       if (!(bits > 0) || bits % 8 !== 0) throw domErr('OperationError', 'The length must be a positive multiple of 8 bits.');
       const h = hashName(alg.hash);
-      const ikm = keyBytes(baseKey);
+      const ikm = materialOf(baseKey);
       if (name === 'PBKDF2') {
         const iter = Number(alg.iterations);
         if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-        return toBuf(bytesOfLatin(N.subtlePbkdf2(h, latinOf(ikm), latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8)));
+        return bufOf(N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
       }
       if (name === 'HKDF') {
-        return toBuf(bytesOfLatin(N.subtleHkdf(h, latinOf(ikm), latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8)));
+        return bufOf(N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
       }
       throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
     });
@@ -6375,37 +6433,35 @@ defineProps(subtle, {
         throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
       }
       // Compute the bits with the base algorithm, then wrap as a key.
-      const bytes = this._derive(alg, baseKey, bits);
+      const bytes = derive(alg, baseKey, bits);
       return makeKey('secret', extractable, algorithm, usages, bytes);
     });
   },
   wrapKey(format, key, wrappingKey, alg) {
     return async(() => {
-      if (!(key instanceof CryptoKey)) throw new TypeError('The provided key is not a CryptoKey.');
-      const raw = exportRaw(key);
-      return toBuf(aesRun(alg, 'wrapKey', wrappingKey, raw));
+      return bufOf(aesRun(alg, 'wrapKey', wrappingKey, exportable(key)));
     });
   },
   unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlg, unwrappedKeyAlg, extractable, usages) {
     return async(() => {
-      const raw = aesRun(unwrapAlg, 'unwrapKey', unwrappingKey, toBytes(wrappedKey));
-      return this.importKey(format, toBuf(raw), unwrappedKeyAlg, extractable, usages);
+      const raw = aesRun(unwrapAlg, 'unwrapKey', unwrappingKey, latinOf(toBytes(wrappedKey)));
+      return importKey(format, raw, unwrappedKeyAlg, extractable, usages);
     });
   },
 });
 // `deriveKey` needs synchronously computed bits from the base algorithm.
-subtle._derive = function (alg, baseKey, bits) {
+const derive = (alg, baseKey, bits) => {
   const name = algName(alg);
-  if (name === 'ECDH') return bytesOfLatin(N.subtleEcdh(latinOf(derOf(baseKey)), latinOf(derOf(alg.public)), bits / 8));
+  if (name === 'ECDH') return N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8);
   const h = hashName(alg.hash);
-  const ikm = keyBytes(baseKey);
+  const ikm = materialOf(baseKey);
   if (name === 'PBKDF2') {
     const iter = Number(alg.iterations);
     if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-    return bytesOfLatin(N.subtlePbkdf2(h, latinOf(ikm), latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
+    return N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8);
   }
   if (name === 'HKDF') {
-    return bytesOfLatin(N.subtleHkdf(h, latinOf(ikm), latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
+    return N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8);
   }
   throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
 };
@@ -6732,7 +6788,9 @@ class Location {
   constructor() { illegal(); }
 }
 const location = Object.create(Location.prototype);
+Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
 for (const part of Object.keys(URLI)) {
+  if (part === 'username' || part === 'password') continue;
   Object.defineProperty(location, part, {
     get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
     set(v) {
@@ -6752,7 +6810,6 @@ defineProps(location, {
   toString() { return N.docUrl(); },
   valueOf() { return this; },
 });
-Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]) });
 let stateCache = { json: undefined, value: null };
 function historyState() {
   const json = N.historyState();
@@ -8018,6 +8075,7 @@ class MediaList {
   set mediaText(v) { this[KEY] = String(v).split(',').map(s => s.trim()).filter(Boolean); }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][i] ?? null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
   appendMedium(m) { if (!this[KEY].includes(String(m))) this[KEY].push(String(m)); }
   deleteMedium(m) { const i = this[KEY].indexOf(String(m)); if (i >= 0) this[KEY].splice(i, 1); }
   toString() { return this.mediaText; }
@@ -8185,6 +8243,7 @@ class CSSKeyframesRule extends CSSRule {
   set name(v) { this[KEY].cond = String(v); this[KEY].changed(); }
   get cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); }
   get length() { return this[KEY].rules.length; }
+  [Symbol.iterator]() { return this[KEY].rules[Symbol.iterator](); }
   appendRule(text) { const s = this[KEY]; s.rules.push(makeRule(String(text), s.sheet, this, s.changed, true)); s.changed(); }
   deleteRule(key) { const s = this[KEY]; const i = s.rules.findIndex(r => r.keyText === String(key)); if (i >= 0) { s.rules.splice(i, 1); s.changed(); } }
   findRule(key) { return this[KEY].rules.find(r => r.keyText === String(key)) || null; }
@@ -8301,9 +8360,29 @@ function deleteFrom(rules, index, changed, parent) {
 }
 let sheetSeq = 0;
 const dropped = new FinalizationRegistry(id => W.dropConstructed(id));
-const dirtySheets = new Set();
-I.flushSheets = () => { if (dirtySheets.size) flushSheets(); };
+// Changed rules reach the page before anything reads styles or layout, at
+// the latest after the script: a sheet built rule by rule is put together
+// once. Until then the reading natives are the ones of `flushFirst`.
+const dirtySheets = new Set(), dirtyAdopted = new Map();
+const STYLE_READS = ['hit', 'rects', 'textRects', 'caretAt', 'hitTest', 'docSize', 'cs', 'csAll', 'selectionText', 'modifySelection', 'scrollInfo', 'svgTransform', 'focusTarget', 'offsets', 'overflowSize', 'setScroll', 'scrollInto'];
+let direct = null;
+function rulesPending() {
+  if (direct) return;
+  direct = {};
+  for (const k of STYLE_READS) {
+    direct[k] = N[k];
+    N[k] = function flushFirst(...a) { flushSheets(); return N[k](...a); };
+  }
+  queueMicrotask(flushSheets);
+}
+I.flushSheets = () => flushSheets();
 function flushSheets() {
+  if (!direct) return;
+  Object.assign(N, direct);
+  direct = null;
+  const adopting = [...dirtyAdopted];
+  dirtyAdopted.clear();
+  for (const [id, arr] of adopting) pushAdopted(id, arr);
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
@@ -8352,7 +8431,7 @@ class StyleSheet {
 function newSheet(init) {
   const sheet = Object.create(CSSStyleSheet.prototype);
   const s = Object.assign({ sheet, rules: null, list: null, owner: null, kind: null, src: '', href: null, constructed: false, modified: false }, init);
-  s.changed = () => { if (!dirtySheets.size) queueMicrotask(flushSheets); dirtySheets.add(s); };
+  s.changed = () => { dirtySheets.add(s); rulesPending(); };
   sheet[KEY] = s;
   return sheet;
 }
@@ -8418,8 +8497,7 @@ function adopted(scope) {
   let p = adoptedOf.get(id);
   if (!p) {
     const arr = [];
-    let queued = false;
-    const sync = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; pushAdopted(id, arr); }); } };
+    const sync = () => { dirtyAdopted.set(id, arr); rulesPending(); };
     p = new Proxy(arr, {
       set(t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) checkAdoptable(v); t[k] = v; sync(); return true; },
       deleteProperty(t, k) { delete t[k]; sync(); return true; },
@@ -8457,200 +8535,519 @@ function setAdopted(scope, v) {
   const p = adopted(scope);
   p.length = 0;
   p.push(...list);
-  pushAdopted(nid(scope), list);
 }
 
-// --- Web Animations (minimal) ------------------------------------------------------
-// Animations are not rendered: they run on a timer and, when they finish,
-// apply the last keyframe if `fill` keeps it (forwards/both), fire
-// `finish` and resolve `finished`.
-const anims = new WeakMap(); // element → Set<Animation>
-class AnimationTimeline { get currentTime() { return performance.now(); } }
+// --- Web Animations ------------------------------------------------------------
+// The style engine animates (`N.animate`): it gets each animation's keyframes
+// and clock whenever script changes them. Here are the state machine, the
+// events and the objects of CSS animations and transitions.
+const anims = new Map(); // node -> Set<Animation> with an effect or not over
+const getComputedStyle = G.getComputedStyle;
+let animSeq = 0;
+const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
+class AnimationTimeline { get currentTime() { return N.now(); } get duration() { return null; } }
 class DocumentTimeline extends AnimationTimeline {}
 const timeline = new DocumentTimeline();
-class AnimationEffect {
-  getTiming() { return Object.assign({}, this[KEY].timing); }
-  getComputedTiming() { const t = this[KEY].timing; return Object.assign({ activeDuration: t.duration * t.iterations, endTime: t.delay + t.duration * t.iterations + t.endDelay, progress: null, currentIteration: null }, t); }
-  updateTiming(t) { Object.assign(this[KEY].timing, t); }
+const badAnim = (m, where = 'animate', on = 'Element') => new TypeError(`Failed to execute '${where}' on '${on}': ${m}`);
+const TIMING = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
+function easingOf(v, fail) {
+  const s = String(v).trim().toLowerCase();
+  if (/^(var|env)\(/.test(s) || !N.cssSupports(`(animation-timing-function: ${s})`) || (N.easing(s, 0) ?? null) === null) throw fail(`'${v}' is not a valid value for easing`);
+  return s;
 }
-class KeyframeEffect extends AnimationEffect {
-  constructor(target, keyframes, opts) {
-    super();
-    const o = typeof opts === 'number' ? { duration: opts } : Object(opts || {});
-    const dur = o.duration === 'auto' || o.duration === undefined ? 0 : Number(o.duration);
-    this[KEY] = { target, keyframes: normalizeKeyframes(keyframes), timing: { delay: +o.delay || 0, endDelay: +o.endDelay || 0, duration: dur, iterations: o.iterations === undefined ? 1 : Number(o.iterations), fill: o.fill || 'auto', easing: o.easing || 'linear', direction: o.direction || 'normal', iterationStart: 0 } };
+function readTiming(o, into, fail) {
+  const out = Object.assign({}, into);
+  if (o == null) return out;
+  if (typeof o !== 'object' && typeof o !== 'function') { o = { duration: o }; }
+  const finite = (v, name) => { v = Number(v); if (!Number.isFinite(v)) throw fail(`Failed to read the '${name}' property from 'OptionalEffectTiming': The provided double value is non-finite.`); return v; };
+  for (const k of ['delay', 'endDelay', 'iterationStart']) if (o[k] !== undefined) out[k] = finite(o[k], k);
+  if (out.iterationStart < 0) throw fail('iterationStart must be non-negative.');
+  if (o.iterations !== undefined) { out.iterations = Number(o.iterations); if (!(out.iterations >= 0)) throw fail('iterationCount must be non-negative.'); }
+  if (o.duration !== undefined) {
+    out.duration = typeof o.duration === 'string' && !/^[\d.+-]/.test(o.duration.trim()) ? o.duration : Number(o.duration);
+    if (out.duration !== 'auto' && !(out.duration >= 0)) throw fail('duration must be non-negative or auto');
   }
-  get target() { return this[KEY].target; }
-  getKeyframes() { return this[KEY].keyframes.map(k => Object.assign({}, k)); }
-  setKeyframes(k) { this[KEY].keyframes = normalizeKeyframes(k); }
-}
-function normalizeKeyframes(k) {
-  if (k == null) return [];
-  if (Array.isArray(k) || typeof k[Symbol.iterator] === 'function') return Array.from(k, f => Object.assign({}, f));
-  const out = [];
-  for (const [p, v] of Object.entries(k)) {
-    const vals = Array.isArray(v) ? v : [v];
-    vals.forEach((x, i) => { (out[i] || (out[i] = {}))[p] = x; });
+  for (const [k, words] of [['direction', ['normal', 'reverse', 'alternate', 'alternate-reverse']], ['fill', ['none', 'forwards', 'backwards', 'both', 'auto']]]) {
+    if (o[k] === undefined) continue;
+    out[k] = String(o[k]);
+    if (!words.includes(out[k])) throw fail(`Failed to read the '${k}' property from 'OptionalEffectTiming': The provided value '${out[k]}' is not a valid enum value of type ${k === 'fill' ? 'FillMode' : 'PlaybackDirection'}.`);
   }
+  if (o.easing !== undefined) out.easing = easingOf(o.easing, fail);
   return out;
 }
-const NOT_PROPS = new Set(['offset', 'easing', 'composite']);
-class Animation extends EventTarget {
-  constructor(effect, tl) {
-    super();
-    let resolve, reject;
-    const finished = new Promise((a, b) => { resolve = a; reject = b; });
-    finished.catch(() => {});
-    this[KEY] = { effect: effect || null, timeline: tl === undefined ? timeline : tl, state: 'idle', start: null, hold: 0, timer: 0, resolve, reject, finished, saved: null, id: '' };
+const COMPOSITE = ['replace', 'add', 'accumulate', 'auto'];
+const compositeOf = (v, fail) => { v = String(v); if (!COMPOSITE.includes(v)) throw fail(`The provided value '${v}' is not a valid enum value of type CompositeOperationOrAuto.`); return v; };
+const animProp = k => (k === 'cssOffset' ? 'offset' : k.startsWith('--') ? k : camelToProp(k));
+const NOT_PROPS = new Set(['offset', 'easing', 'composite', 'computedOffset']);
+// Script's keyframes: `[{ offset, easing, composite, css: [[key, value]…] }]`.
+function readKeyframes(k, fail) {
+  if (k == null) return [];
+  if (typeof k !== 'object' && typeof k !== 'function') throw fail("parameter 1 is not of type 'object'.");
+  const frames = [];
+  const offset = v => { if (v == null) return null; v = Number(v); if (!Number.isFinite(v)) throw fail('The provided double value is non-finite.'); return v; };
+  if (typeof k[Symbol.iterator] === 'function') {
+    for (const f of k) {
+      if (f != null && typeof f !== 'object') throw fail('Keyframes must be objects.');
+      const o = f || {};
+      frames.push({ offset: offset(o.offset), easing: o.easing === undefined ? 'linear' : easingOf(o.easing, fail), composite: o.composite === undefined ? 'auto' : compositeOf(o.composite, fail),
+        css: Object.keys(o).filter(p => !NOT_PROPS.has(p)).map(p => [p, String(o[p])]) });
+    }
+  } else {
+    // Every property has its own list, spread evenly.
+    const at = new Map();
+    for (const p of Object.keys(k)) {
+      if (NOT_PROPS.has(p)) continue;
+      const v = k[p], list = v != null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function' ? [...v] : [v];
+      list.forEach((x, i) => {
+        const o = list.length === 1 ? 1 : i / (list.length - 1);
+        if (!at.has(o)) at.set(o, []);
+        at.get(o).push([p, String(x)]);
+      });
+    }
+    const list = v => (v != null && typeof v === 'object' ? [...v] : [v]);
+    const offsets = k.offset === undefined ? [] : list(k.offset).map(offset);
+    const easings = k.easing === undefined ? ['linear'] : list(k.easing).map(e => easingOf(e, fail));
+    const composites = k.composite === undefined ? ['auto'] : list(k.composite).map(c => compositeOf(c, fail));
+    [...at.keys()].sort((a, b) => a - b).forEach((o, i) => frames.push({ offset: i < offsets.length ? offsets[i] : null, even: o, easing: easings[i % easings.length] ?? 'linear', composite: composites[i % composites.length] ?? 'auto', css: at.get(o) }));
   }
-  get effect() { return this[KEY].effect; }
-  set effect(v) { this[KEY].effect = v; }
-  get timeline() { return this[KEY].timeline; }
+  let last = 0;
+  for (const f of frames) {
+    if (f.offset === null) continue;
+    if (f.offset < 0 || f.offset > 1) throw fail('Offsets must be null or in the range [0,1].');
+    if (f.offset < last) throw fail('Offsets must be monotonically non-decreasing.');
+    last = f.offset;
+  }
+  // Frames without an offset spread between their neighbours.
+  const n = frames.length, computed = frames.map(f => f.offset);
+  if (n) {
+    if (computed[n - 1] === null) computed[n - 1] = 1;
+    if (computed[0] === null) computed[0] = 0;
+    for (let i = 1; i < n; i++) {
+      if (computed[i] !== null) continue;
+      let j = i;
+      while (computed[j] === null) j++;
+      for (let q = i; q < j; q++) computed[q] = computed[i - 1] + (computed[j] - computed[i - 1]) * (q - i + 1) / (j - i + 1);
+      i = j;
+    }
+  }
+  frames.forEach((f, i) => { f.computed = computed[i]; });
+  return frames;
+}
+const lengthOf = t => (t.duration === 'auto' ? 0 : t.duration);
+const activeOf = t => (lengthOf(t) && t.iterations ? lengthOf(t) * t.iterations : 0);
+const endOf = t => Math.max(0, t.delay + activeOf(t) + t.endDelay);
+class AnimationEffect {
+  constructor() { illegal(); }
+  getTiming() { return Object.assign({}, this[KEY].timing); }
+  getComputedTiming() {
+    const { timing: t, anim } = this[KEY], active = activeOf(t), local = anim ? anim.currentTime : null;
+    const out = Object.assign({}, t, { duration: lengthOf(t), fill: t.fill === 'auto' ? 'none' : t.fill, activeDuration: active, currentIteration: null, endTime: endOf(t), localTime: local, progress: null });
+    if (local === null) return out;
+    const back = anim.playbackRate < 0, at = local - t.delay;
+    const before = at < 0 || (back && at === 0), after = !before && (at > active || (!back && at === active));
+    if ((before && !/^(backwards|both)$/.test(out.fill)) || (after && !/^(forwards|both)$/.test(out.fill))) return out;
+    const time = before ? 0 : Math.min(at, active);
+    const all = t.iterationStart + (out.duration ? time / out.duration : before ? 0 : t.iterations);
+    const whole = after && all % 1 === 0 && time === active && t.iterations;
+    let i = after && t.iterations === Infinity ? Infinity : Math.floor(all), p = all === Infinity ? t.iterationStart % 1 : all % 1;
+    if (whole) { i -= 1; p = 1; }
+    const odd = i !== Infinity && i % 2 === 1;
+    if (t.direction === 'reverse' || (t.direction === 'alternate' && odd) || (t.direction === 'alternate-reverse' && !odd)) p = 1 - p;
+    out.currentIteration = i;
+    out.progress = N.easing(t.easing, p) ?? p;
+    return out;
+  }
+  updateTiming(o) {
+    const s = this[KEY];
+    s.timing = readTiming(o, s.timing, m => badAnim(m, 'updateTiming', 'AnimationEffect'));
+    if (s.anim) changed(s.anim, false);
+  }
+}
+class KeyframeEffect extends AnimationEffect {
+  constructor(target, keyframes, options) {
+    if (target instanceof KeyframeEffect) { const o = target[KEY]; return makeEffect(o.target, o.frames, Object.assign({}, o.timing), o.pseudo, o.composite); }
+    if (target != null && !(target instanceof G.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    return readEffect(target, keyframes, options, m => new TypeError(`Failed to construct 'KeyframeEffect': ${m}`));
+  }
+  get target() { return this[KEY].target; }
+  set target(v) { const s = this[KEY], a = s.anim; if (a) detach(a); s.target = v; if (a) changed(a, true); }
+  get pseudoElement() { return this[KEY].pseudo; }
+  set pseudoElement(v) { this[KEY].pseudo = v == null ? null : String(v); }
+  get composite() { return this[KEY].composite; }
+  set composite(v) { this[KEY].composite = compositeOf(v, m => new TypeError(m)); if (this[KEY].anim) changed(this[KEY].anim, true); }
+  getKeyframes() {
+    const s = this[KEY];
+    if (s.run) return cssFrames(s.run);
+    return s.frames.map(f => Object.assign({ offset: f.offset, easing: f.easing, composite: f.composite }, Object.fromEntries(f.css), { computedOffset: f.computed }));
+  }
+  setKeyframes(k) { const s = this[KEY]; s.frames = readKeyframes(k, m => badAnim(m, 'setKeyframes', 'KeyframeEffect')); if (s.anim) changed(s.anim, true); }
+}
+function makeEffect(target, frames, timing, pseudo = null, composite = 'replace') {
+  const e = Object.create(KeyframeEffect.prototype);
+  e[KEY] = { target: target ?? null, frames, timing, pseudo, composite, anim: null, run: null };
+  return e;
+}
+function readEffect(target, keyframes, options, fail) {
+  const frames = readKeyframes(keyframes, fail), o = typeof options === 'object' && options ? options : {};
+  return makeEffect(target, frames, readTiming(options, TIMING, fail), o.pseudoElement == null ? null : String(o.pseudoElement), o.composite === undefined ? 'replace' : compositeOf(o.composite, fail));
+}
+// Of a CSS animation or transition: only what the rule says.
+function cssFrames(run) {
+  if (run.transition) return [];
+  const find = rules => { for (const r of [...rules].reverse()) { if (r instanceof CSSKeyframesRule && r.name === run.name) return r; const inner = r.cssRules && !(r instanceof CSSKeyframesRule) && find(r.cssRules); if (inner) return inner; } return null; };
+  for (const sheet of [...styleSheets(document)].reverse()) {
+    let rule = null;
+    try { rule = find(sheet.cssRules); } catch (_) { continue; }
+    if (rule) return [...rule.cssRules].flatMap(r => r.keyText.split(',').map(t => { const at = parseFloat(t) / 100; return Object.assign({ offset: at, easing: 'ease', composite: 'auto' }, Object.fromEntries([...r.style].map(p => [cssName(p), r.style.getPropertyValue(p)])), { computedOffset: at }); })).sort((a, b) => a.offset - b.offset);
+  }
+  return [];
+}
+const cssName = p => (p.startsWith('--') ? p : p === 'float' ? 'cssFloat' : p === 'offset' ? 'cssOffset' : p.replace(/-([a-z])/g, (m, c) => c.toUpperCase()));
+
+function newPromise(s, name) {
+  let resolve, reject;
+  s[name] = new Promise((a, b) => { resolve = a; reject = b; });
+  s[name].catch(() => {});
+  s[name + 'Is'] = { resolve, reject, settled: false };
+}
+class Animation extends EventTarget {
+  constructor(effect = null, tl) {
+    super();
+    if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
+    const s = this[KEY] = { effect: null, timeline: tl === undefined ? timeline : tl, start: null, hold: null, rate: 1, nextRate: null, pending: null, timer: 0, seq: ++animSeq, id: '', replaced: 'active', shown: false, live: false };
+    newPromise(s, 'finished');
+    newPromise(s, 'ready');
+    s.readyIs.resolve(this);
+    if (effect) { const old = effect[KEY].anim; if (old) old.effect = null; s.effect = effect; effect[KEY].anim = this; }
+  }
   get id() { return this[KEY].id; }
   set id(v) { this[KEY].id = String(v); }
-  // (Over at once without a duration, although the event comes later.)
-  get playState() { const s = this[KEY]; return s.state === 'running' && s.effect && endTime(s) <= 0 ? 'finished' : s.state; }
-  get pending() { return false; }
-  get replaceState() { return 'active'; }
-  get playbackRate() { return 1; }
-  set playbackRate(_) {}
+  get effect() { return this[KEY].effect; }
+  set effect(v) {
+    const s = this[KEY];
+    if (v === s.effect) return;
+    detach(this);
+    if (s.effect) s.effect[KEY].anim = null;
+    if (v) { const old = v[KEY].anim; if (old) old.effect = null; v[KEY].anim = this; }
+    s.effect = v ?? null;
+    changed(this, true);
+  }
+  get timeline() { return this[KEY].timeline; }
+  set timeline(v) { this[KEY].timeline = v; changed(this, false); }
   get startTime() { return this[KEY].start; }
   set startTime(v) {
-    const s = this[KEY];
-    if (v == null) { if (s.state === 'running') this.pause(); s.start = null; return; }
-    s.start = +v;
-    if (s.state !== 'running') {
-      const t = s.effect && s.effect.target;
-      if (t) { let set = anims.get(t); if (!set) anims.set(t, (set = new Set())); set.add(this); }
-      s.state = 'running';
-    }
-    schedule(this);
+    const s = this[KEY], at = this.currentTime;
+    v = v == null ? null : Number(v);
+    applyRate(s);
+    s.start = v;
+    if (v === null) s.hold = at;
+    else if (s.rate !== 0) s.hold = null;
+    ready(this);
+    settle(this, true);
+    changed(this, false);
   }
-  get currentTime() { const s = this[KEY]; return s.state === 'running' ? Math.min(performance.now() - s.start, Math.max(endTime(s), 0)) : s.state === 'idle' ? null : s.hold; }
-  set currentTime(v) { const s = this[KEY]; s.hold = +v || 0; if (s.state === 'running') { s.start = performance.now() - s.hold; schedule(this); } }
-  get ready() { return Promise.resolve(this); }
+  get currentTime() {
+    const s = this[KEY];
+    return s.hold !== null ? s.hold : s.start === null || !s.timeline ? null : (N.now() - s.start) * s.rate;
+  }
+  set currentTime(v) {
+    const s = this[KEY];
+    if (v == null) { if (this.currentTime !== null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved"); return; }
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': The provided double value is non-finite.");
+    if (s.hold !== null || s.start === null || s.rate === 0) s.hold = v;
+    else s.start = N.now() - v / s.rate;
+    if (s.pending === 'pause') { s.start = null; s.hold = v; ready(this); }
+    settle(this, true);
+    changed(this, false);
+  }
+  get playbackRate() { return this[KEY].rate; }
+  set playbackRate(v) {
+    const s = this[KEY], at = this.currentTime;
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'playbackRate' property on 'Animation': The provided double value is non-finite.");
+    s.nextRate = null;
+    s.rate = v;
+    if (at !== null) this.currentTime = at;
+  }
+  get pending() { return this[KEY].pending !== null; }
+  get playState() {
+    const s = this[KEY], at = this.currentTime, rate = s.nextRate ?? s.rate;
+    if (at === null && !s.pending) return 'idle';
+    if (s.pending === 'pause' || (s.start === null && s.pending !== 'play')) return 'paused';
+    return at !== null && ((rate > 0 && at >= endOfAnim(s)) || (rate < 0 && at <= 0)) ? 'finished' : 'running';
+  }
+  get replaceState() { return this[KEY].replaced; }
+  get ready() { return this[KEY].ready; }
   get finished() { return this[KEY].finished; }
-  play() {
+  play() { play(this, true); }
+  pause() {
     const s = this[KEY];
-    if (s.state === 'running') return;
-    if (s.state === 'finished' || s.state === 'idle') s.hold = 0;
-    s.state = 'running';
-    s.start = performance.now() - s.hold;
-    const t = s.effect && s.effect.target;
-    if (t) { let set = anims.get(t); if (!set) anims.set(t, (set = new Set())); set.add(this); }
-    schedule(this);
+    if (s.pending === 'pause' || this.playState === 'paused') return;
+    let at = this.currentTime;
+    if (at === null) at = s.rate < 0 ? endOfAnim(s) : 0;
+    if (at === Infinity) throw domErr('InvalidStateError', "Failed to execute 'pause' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
+    s.hold = at;
+    applyRate(s);
+    s.start = null;
+    wait(this, 'pause');
+    settle(this, false);
+    changed(this, false);
   }
-  pause() { const s = this[KEY]; if (s.state !== 'running') return; s.hold = performance.now() - s.start; s.state = 'paused'; clearTimeout(s.timer); }
-  finish() { finishAnimation(this); }
+  finish() {
+    const s = this[KEY];
+    applyRate(s);
+    const end = endOfAnim(s);
+    if (s.rate === 0) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with a playbackRate of 0.");
+    if (s.rate > 0 && end === Infinity) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with an infinite target effect end.");
+    const to = s.rate > 0 ? end : 0;
+    s.hold = to;
+    s.start = N.now() - to / s.rate;
+    ready(this);
+    settle(this, true, true);
+    changed(this, false);
+  }
   cancel() {
     const s = this[KEY];
-    if (s.state === 'idle') return;
-    clearTimeout(s.timer);
-    restore(s);
-    s.state = 'idle';
-    s.start = null;
-    untrack(this);
-    s.reject(domErr('AbortError', 'The user aborted a request.'));
-    const f = new Promise((a, b) => { s.resolve = a; s.reject = b; });
-    f.catch(() => {});
-    s.finished = f;
-    dispatch(this, new AnimationPlaybackEvent('cancel', { timelineTime: performance.now() }));
+    if (this.playState !== 'idle') {
+      if (s.pending) { s.pending = null; I.clearTimer(s.readyTimer); if (!s.readyIs.settled) s.readyIs.reject(abort()); newPromise(s, 'ready'); s.readyIs.settled = true; s.readyIs.resolve(this); }
+      if (s.finishedIs.settled !== true) s.finishedIs.reject(abort());
+      newPromise(s, 'finished');
+      const e = new AnimationPlaybackEvent('cancel', { timelineTime: N.now() });
+      lateTimer(() => dispatch(this, e), 0);
+    }
+    s.hold = s.start = null;
+    I.clearTimer(s.timer);
+    detach(this);
   }
-  reverse() {}
-  updatePlaybackRate() {}
-  persist() {}
-  commitStyles() { applyEnd(this[KEY], false); }
+  reverse() {
+    const s = this[KEY], old = s.nextRate;
+    s.nextRate = -(s.nextRate ?? s.rate);
+    try { play(this, true); } catch (e) { s.nextRate = old; throw e; }
+  }
+  updatePlaybackRate(v) {
+    const s = this[KEY], at = this.currentTime, was = this.playState;
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to execute 'updatePlaybackRate' on 'Animation': The provided double value is non-finite.");
+    s.nextRate = v;
+    if (s.pending) return;
+    if (was === 'idle' || was === 'paused') applyRate(s);
+    else if (was === 'finished') { s.start = v === 0 ? null : N.now() - at / v; applyRate(s); settle(this, false); changed(this, false); }
+    else play(this, false);
+  }
+  persist() { this[KEY].replaced = 'persisted'; changed(this, false); }
+  commitStyles() {
+    const s = this[KEY], e = s.effect && s.effect[KEY], el = e && e.target;
+    if (!el) return;
+    if (e.pseudo || !el.style) throw domErr('NoModificationAllowedError', "Failed to execute 'commitStyles' on 'Animation': Animation not associated with a styled element");
+    if (!el.isConnected || !N.rects(nid(el)).length && getComputedStyle(el).display === 'none') throw domErr('InvalidStateError', "Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.");
+    const names = s.run ? (s.run.transition ? [s.run.name] : cssFrames(s.run).flatMap(f => Object.keys(f).filter(k => !NOT_PROPS.has(k)).map(animProp))) : e.frames.flatMap(f => f.css.map(([k]) => animProp(k)));
+    const now = getComputedStyle(el), values = [...new Set(names)].map(p => [p, now.getPropertyValue(p)]);
+    for (const [p, v] of values) if (v) el.style.setProperty(p, v);
+  }
 }
+const abort = () => domErr('AbortError', 'The user aborted a request.');
 getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
-function endTime(s) {
-  const t = s.effect ? s.effect[KEY].timing : null;
-  return t ? t.delay + t.duration * t.iterations + t.endDelay : 0;
+const endOfAnim = s => (s.run ? (s.run.delay + s.run.duration * s.run.iterations) * 1000 : s.effect ? endOf(s.effect[KEY].timing) : 0);
+function applyRate(s) { if (s.nextRate !== null) { s.rate = s.nextRate; s.nextRate = null; } }
+function play(a, rewind) {
+  const s = a[KEY], wasPausing = s.pending === 'pause';
+  const rate = s.nextRate ?? s.rate, end = endOfAnim(s), at = a.currentTime;
+  let hold = s.hold;
+  const stopped = s.start === null;
+  if (rewind && (at === null || (rate >= 0 && (at < 0 || at >= end)) || (rate < 0 && (at <= 0 || at > end)))) {
+    if (rate < 0 && end === Infinity) throw domErr('InvalidStateError', `Failed to execute '${s.nextRate === null ? 'play' : 'reverse'}' on 'Animation': Cannot play reversed Animation with infinite target effect end.`);
+    hold = rate >= 0 ? 0 : end;
+  } else if (at === null) hold = 0;
+  else if (s.nextRate !== null) hold = at;
+  if (hold === null && !wasPausing && !stopped && s.nextRate === null) return;
+  if (hold !== null) s.start = null;
+  s.hold = hold;
+  s.replaced = s.replaced === 'removed' ? 'active' : s.replaced;
+  wait(a, 'play');
+  settle(a, false);
+  changed(a, true);
 }
+// What `play()` and `pause()` asked for happens with the next frame.
+function wait(a, what) {
+  const s = a[KEY];
+  if (s.pending) I.clearTimer(s.readyTimer);
+  else newPromise(s, 'ready');
+  s.pending = what;
+  s.asked = N.now();
+  s.readyTimer = lateTimer(() => {
+    applyRate(s);
+    if (s.pending === 'play') {
+      if (s.hold !== null) { s.start = s.rate === 0 ? s.asked : s.asked - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
+    }
+    ready(a);
+    settle(a, false);
+    schedule(a);
+  }, 0);
+}
+function ready(a) {
+  const s = a[KEY];
+  if (!s.pending) return;
+  s.pending = null;
+  I.clearTimer(s.readyTimer);
+  s.readyIs.settled = true;
+  s.readyIs.resolve(a);
+}
+// "Update an animation's finished state".
+function settle(a, seeked, sync) {
+  const s = a[KEY], end = endOfAnim(s);
+  if (s.start !== null && !s.pending && s.rate !== 0) {
+    const at = seeked && s.hold !== null ? s.hold : (N.now() - s.start) * s.rate;
+    if (s.rate > 0 && at >= end) s.hold = seeked ? at : end;
+    else if (s.rate < 0 && at <= 0) s.hold = seeked ? at : 0;
+    else { if (seeked && s.hold !== null) s.start = N.now() - s.hold / s.rate; s.hold = null; }
+  }
+  const done = a.playState === 'finished';
+  if (done && !s.finishedIs.settled) {
+    s.finishedIs.settled = 'soon';
+    const go = () => {
+      if (s.finishedIs.settled !== 'soon') return;
+      if (a.playState !== 'finished') { s.finishedIs.settled = false; return; }
+      s.finishedIs.settled = true;
+      s.finishedIs.resolve(a);
+      const e = new AnimationPlaybackEvent('finish', { currentTime: a.currentTime, timelineTime: N.now() });
+      lateTimer(() => dispatch(a, e), 0);
+      if (!s.run) { if (!fills(s)) detach(a); else replaceOthers(a); }
+    };
+    if (sync) go(); else queueMicrotask(go);
+  } else if (!done && s.finishedIs.settled) {
+    if (s.finishedIs.settled === true) newPromise(s, 'finished');
+    s.finishedIs.settled = false;
+  }
+}
+const fills = s => { const t = s.effect && s.effect[KEY].timing; return !!t && (t.fill === 'both' || t.fill === (s.rate < 0 ? 'backwards' : 'forwards')); };
+// Wake up when it finishes.
 function schedule(a) {
   const s = a[KEY];
-  clearTimeout(s.timer);
-  const left = endTime(s) - (performance.now() - s.start);
-  if (left === Infinity || Number.isNaN(left)) return;
-  s.timer = setTimeout(() => finishAnimation(a), Math.max(0, left));
+  I.clearTimer(s.timer);
+  if (s.start === null || s.pending || s.rate === 0 || s.hold !== null) return;
+  const at = a.currentTime, left = s.rate > 0 ? (endOfAnim(s) - at) / s.rate : at / -s.rate;
+  if (Number.isFinite(left)) s.timer = lateTimer(() => { settle(a, false); schedule(a); }, Math.max(0, Math.ceil(left)));
 }
-function untrack(a) { const t = a[KEY].effect && a[KEY].effect.target; const set = t && anims.get(t); if (set) set.delete(a); }
-function applyEnd(s, save) {
-  const e = s.effect;
-  const t = e && e[KEY].target;
-  const frames = e ? e[KEY].keyframes : [];
-  if (!t || !frames.length || !t.style) return;
-  const last = frames[frames.length - 1];
-  for (const [k, v] of Object.entries(last)) {
-    if (NOT_PROPS.has(k)) continue;
-    const prop = k.startsWith('--') ? k : camelToProp(k);
-    const old = save ? t.style.getPropertyValue(prop) : '';
-    t.style.setProperty(prop, String(v));
-    if (save) (s.saved || (s.saved = [])).push([prop, old]);
-  }
-  if (save) (I.styleWrites || (I.styleWrites = new Map())).set(nid(t), 0);
-}
-// A finished animation that fills forwards still wins over inline style
-// (Framer Motion's render writes `opacity: 0` after its WAAPI fade-in
-// finished): after a page write, put the end values back and remember the
-// page's values for `restore`.
-let refilling = false;
-I.refill = id => {
-  const t = wrap(id), set = t && anims.get(t);
-  if (refilling || !set) return;
-  refilling = true;
-  try {
-    for (const a of set) {
-      const s = a[KEY];
-      if (s.state !== 'finished' || !s.saved) continue;
-      const frames = s.effect[KEY].keyframes, last = frames[frames.length - 1];
-      for (const [k, v] of Object.entries(last)) {
-        if (NOT_PROPS.has(k)) continue;
-        const prop = k.startsWith('--') ? k : camelToProp(k);
-        const page = t.style.getPropertyValue(prop), end = String(v);
-        if (page === end) continue;
-        // The page's own value comes back on cancel.
-        const saved = s.saved.find(e => e[0] === prop);
-        if (saved) { saved[1] = page; saved[2] = true; } else s.saved.push([prop, page, true]);
-        t.style.setProperty(prop, end);
-      }
-    }
-  } finally { refilling = false; }
-};
-// Undo `applyEnd` unless the page wrote inline style since: libraries
-// commit the final value to inline style themselves, then cancel.
-function restore(s) {
-  const t = s.effect && s.effect[KEY].target;
-  if (t && s.saved) {
-    const id = nid(t), w = I.styleWrites;
-    const untouched = !w || !w.has(id) || w.get(id) === 0;
-    if (w) w.delete(id);
-    for (const [p, old, page] of s.saved.reverse()) if (untouched || page) t.style.setProperty(p, old);
-  }
-  s.saved = null;
-}
-function finishAnimation(a) {
+// Tell the style engine about the animation as it is now.
+function changed(a, frames) {
   const s = a[KEY];
-  if (s.state === 'finished' || s.state === 'idle') return;
-  clearTimeout(s.timer);
-  s.state = 'finished';
-  s.hold = endTime(s);
-  const fill = s.effect ? s.effect[KEY].timing.fill : 'none';
-  if ((fill === 'forwards' || fill === 'both') && !s.saved) applyEnd(s, true);
-  if (fill !== 'forwards' && fill !== 'both') untrack(a);
-  s.resolve(a);
-  // (After the reactions to `finished`.)
-  queueMicrotask(() => { dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() })); });
+  if (s.run) return steer(a);
+  schedule(a);
+  const e = s.effect && s.effect[KEY], state = a.playState;
+  if (!e || !e.target || state === 'idle' || s.replaced === 'removed' || (state === 'finished' && !fills(s))) {
+    if (state === 'finished' && e && e.target && !s.finishedIs.settled) return;
+    return detach(a, state !== 'idle' && state !== 'finished');
+  }
+  const id = nid(e.target), t = e.timing;
+  if (s.live && s.live !== e.target) detach(a);
+  s.live = e.target;
+  let set = anims.get(id);
+  if (!set) anims.set(id, (set = new Set()));
+  set.add(a);
+  if (e.pseudo || !e.frames.length) return;
+  const css = f => f.css.map(([k, v]) => `${animProp(k)}:${v}`).join(';');
+  const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
+  const forever = v => (v === Infinity ? 3.2e7 : v / 1000);
+  const stands = s.start === null && s.pending !== 'play' || s.hold !== null && s.pending !== 'play';
+  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, a.currentTime / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
+  s.shown = true;
 }
-function animate(el, keyframes, opts) {
-  const a = new Animation(new KeyframeEffect(el, keyframes, opts), timeline);
-  if (opts && typeof opts === 'object' && opts.id != null) a.id = opts.id;
-  a.play();
+// It has no effect any more; `known`: `getAnimations()` still has it.
+function detach(a, known) {
+  const s = a[KEY], el = s.live;
+  if (!el || s.run) return;
+  const id = nid(el);
+  if (s.shown) { s.shown = false; N.animateStop(id, s.seq); }
+  if (known) return;
+  s.live = false;
+  const set = anims.get(id);
+  if (set && set.delete(a) && !set.size) anims.delete(id);
+}
+// A filled animation below another one that sets the same properties has
+// nothing left to show: browsers remove it.
+function replaceOthers(top) {
+  const s = top[KEY], set = anims.get(nid(s.effect[KEY].target));
+  if (!set) return;
+  const props = a => new Set(a[KEY].effect[KEY].frames.flatMap(f => f.css.map(([k]) => animProp(k))));
+  const over = new Set();
+  for (const a of [...set].sort((x, y) => y[KEY].seq - x[KEY].seq)) {
+    const o = a[KEY], own = props(a);
+    if (o.finishedIs.settled !== true) continue;
+    if (o.replaced === 'active' && own.size && [...own].every(p => over.has(p))) {
+      o.replaced = 'removed';
+      detach(a);
+      const e = new AnimationPlaybackEvent('remove', { currentTime: a.currentTime, timelineTime: N.now() });
+      lateTimer(() => dispatch(a, e), 0);
+    } else if (o.effect[KEY].composite === 'replace') for (const p of own) over.add(p);
+  }
+}
+function animate(el, keyframes, options) {
+  if (!arguments.length || arguments.length < 2) throw badAnim('1 argument required, but only 0 present.');
+  const effect = readEffect(el, keyframes, options, badAnim), o = typeof options === 'object' && options ? options : {};
+  const a = new Animation(effect, o.timeline === undefined ? timeline : o.timeline);
+  if (o.id != null) a.id = o.id;
+  play(a, true);
   return a;
 }
-const animationsOf = el => [...(anims.get(el) || [])].filter(a => a.playState !== 'idle');
-// `DocumentOrShadowRoot.getAnimations()` (Cloudflare's number widgets ask
-// their shadow roots).
-const subtreeAnimations = root => { const out = []; for (const id of N.byTag(nid(root), '*')) { const set = anims.get(wrap(id)); if (set) for (const a of set) if (a.playState !== 'idle') out.push(a); } return out; };
+
+// CSS animations and transitions: their run (`I.cssRuns`) keeps the time.
+class CSSAnimation extends Animation { constructor() { illegal(); } get animationName() { return this[KEY].run.name; } }
+class CSSTransition extends Animation { constructor() { illegal(); } get transitionProperty() { return this[KEY].run.name; } }
+function cssAnimation(run) {
+  if (run.js) return run.js.animation;
+  const a = new Animation(null), s = a[KEY];
+  const easing = getComputedStyle(run.el)[run.transition ? 'transitionTimingFunction' : 'animationTimingFunction'];
+  const frames = [], timing = Object.assign({}, TIMING, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations, fill: run.transition ? 'backwards' : getComputedStyle(run.el).animationFillMode.split(',')[0], easing: run.transition ? easing.split(/,(?![^(]*\))/)[0] : 'linear' });
+  s.effect = makeEffect(run.el, frames, timing);
+  s.effect[KEY].anim = a;
+  s.effect[KEY].run = s.run = run;
+  const sync = () => { const at = run.time(); if (run.paused === null) { s.start = run.start; s.hold = null; } else { s.start = null; s.hold = at; } };
+  sync();
+  run.js = {
+    animation: Object.setPrototypeOf(a, (run.transition ? CSSTransition : CSSAnimation).prototype),
+    ended() { s.hold = endOfAnim(s); settle(a, false); },
+    canceled() { if (s.finishedIs.settled !== true) { s.finishedIs.reject(abort()); newPromise(s, 'finished'); } s.start = s.hold = null; },
+    retimed() { Object.assign(timing, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations }); sync(); },
+  };
+  return a;
+}
+// Script changed the object of a run: take over its state.
+function steer(a) {
+  const s = a[KEY], run = s.run, id = nid(run.el);
+  if (run.over) return;
+  const tell = (what, to = 0) => N.motionControl(id, run.name, run.transition, what, to);
+  const state = a.playState, at = a.currentTime;
+  if (state === 'idle') return tell('cancel');
+  tell('seek', at / 1000);
+  const paused = state === 'paused';
+  if (paused !== (run.paused !== null)) tell(paused ? 'pause' : 'run');
+  run.start = N.now() - at;
+  run.paused = paused ? at : null;
+  const due = [];
+  run.step(run, at, due);
+  if (due.length) lateTimer(() => { for (const f of due) f(); }, 0);
+}
+const cancelScripted = Animation.prototype.cancel;
+defineProps(Animation.prototype, { cancel() {
+  const s = this[KEY];
+  if (s.run && !s.run.over) N.motionControl(nid(s.run.el), s.run.name, s.run.transition, 'cancel', 0);
+  cancelScripted.call(this);
+} });
+
+const running = a => a.playState !== 'idle' && a[KEY].replaced !== 'removed' && (a.playState !== 'finished' || fills(a[KEY]));
+const bySeq = (a, b) => a[KEY].seq - b[KEY].seq;
+const cssOf = node => I.cssRuns(node).sort((a, b) => b.transition - a.transition || a.seq - b.seq).map(cssAnimation);
+function animationsOf(el, options) {
+  const id = nid(el), out = [...cssOf(id), ...[...(anims.get(id) || [])].filter(running).sort(bySeq)];
+  if (options && options.subtree) for (const n of N.byTag(id, '*')) out.push(...animationsOf(wrap(n)));
+  return out;
+}
+// `DocumentOrShadowRoot.getAnimations()`.
+function subtreeAnimations(root) {
+  const inside = a => { const el = a.effect && a.effect.target; return !!el && el.getRootNode() === root; };
+  return [...cssOf(undefined), ...[...anims.values()].flatMap(s => [...s]).filter(running).sort(bySeq)].filter(inside);
+}
 defineProps(G.Document.prototype, { getAnimations() { return subtreeAnimations(this); } });
 defineProps(ShadowRoot.prototype, { getAnimations() { return subtreeAnimations(this); } });
 
@@ -9267,11 +9664,11 @@ I.WC = {
   W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
-for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
+for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
   ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
   CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
-  Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
+  Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
 }
 //# chunk intl
 'use strict';
@@ -10350,7 +10747,9 @@ function clientRects(r) {
   const out = [];
   for (const n of rectNodes(s)) {
     if (n.nodeType !== 1 && n.nodeType !== 3) continue;
-    const f = N.rects(n[ID]);
+    // Of a text node, only the part inside.
+    const from = n === s.sc ? s.so : 0, to = n === s.ec ? s.eo : Infinity;
+    const f = n.nodeType === 3 ? N.textRects(n[ID], from, Math.min(to, n.length)) : N.rects(n[ID]);
     for (let i = 0; i < f.length; i += 4) out.push(new G.DOMRect(f[i] - sp[0], f[i + 1] - sp[1], f[i + 2], f[i + 3]));
   }
   if (!I.rectList) I.loadChunk('dom');

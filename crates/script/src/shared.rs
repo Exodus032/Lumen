@@ -673,6 +673,10 @@ pub(crate) struct Shared {
     pub current_script: Cell<Option<NodeId>>,
     /// `document.write` output of the running parser-inserted script.
     pub write_buffer: RefCell<Option<String>>,
+    /// The last node the running script wrote, and the last one any script
+    /// in `<head>` wrote into the body.
+    pub written: Cell<Option<NodeId>>,
+    pub written_to_body: Cell<Option<NodeId>>,
     /// The script-created parser of `document.open()` on a frame document
     /// whose own parse finished (see `docwrite.rs`).
     pub script_parser: RefCell<Option<crate::docwrite::ScriptParser>>,
@@ -892,6 +896,8 @@ impl Shared {
             perf_win_loaded: Cell::new(false),
             current_script: Cell::new(None),
             write_buffer: RefCell::new(None),
+            written: Cell::new(None),
+            written_to_body: Cell::new(None),
             script_parser: RefCell::new(None),
             user_activation: Cell::new(false),
             host_files: RefCell::new(Vec::new()),

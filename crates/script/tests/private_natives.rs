@@ -14,7 +14,7 @@ use support::*;
 const MARKERS: &str = "loadChunk chunk __initN bitmapFromPixels texData createMse checkedAmong \
      readClipboard wavShape sheetOwners portPair sendBinary asciiCompare numResolved \
      memoryGeneration registrations swInfo importScript doctypeIds rejects \
-     captureCanvas recorderDo wrapTrack dropCertificate";
+     captureCanvas recorderDo wrapTrack dropCertificate keyMaterial";
 
 /// Every member name platform scripts use on a capitalised (private) object:
 /// a page accessor on `Object.prototype` for such a name would see that

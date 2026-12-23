@@ -47,3 +47,10 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   `viewBox`) has zero min- and max-content widths, and as a row flex item
   its flex base size is the container's main size, as in Chrome
   (archive.org's 12 px sort arrow was 300 px wide).
+- `Size::apply_aspect_ratio_within` (`src/geometry.rs`, used by every
+  layout mode for the preferred size): the definite axis transfers through
+  `aspect-ratio` after its own minimum and maximum limited it. A flex item
+  with `width: 100%; max-width: 576px; aspect-ratio: 1` was as tall as its
+  container is wide (deno.com). Absolutely positioned boxes and grid items
+  under measurement transfer a minimum or maximum only into an automatic
+  axis, like the others (`transfer_limit`).

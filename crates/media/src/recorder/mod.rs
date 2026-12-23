@@ -13,13 +13,15 @@ mod mp4;
 mod mux;
 mod webm;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lumen_common::Error;
 use lumen_common::media::{MediaRecorder, RecorderEvent, RecorderOptions};
 use lumen_common::tracks::{
-    AUDIO_RATE, AudioBlock, Sample, TrackNotify, TrackReader, VideoFrame, now_us,
+    AUDIO_RATE, AudioBlock, FrameBudget, PixelFormat, Reserved, Sample, TrackNotify, TrackReader,
+    VideoFrame, now_us,
 };
 
 use crate::encode::Packet;
@@ -34,6 +36,11 @@ const GOP: u32 = 90;
 /// any frame.
 const FRAGMENT_US: i64 = 1_000_000;
 const LONG_FRAGMENT_US: i64 = 5_000_000;
+/// Bytes all recordings together keep in memory; the one that reaches it
+/// ends there, with what it has.
+const MAX_HELD: usize = 1 << 30;
+/// Longest stretch of silence made at once.
+const SILENCE_US: i64 = 1_000_000;
 /// Sound this much later than expected leaves silence.
 const GAP_US: i64 = 50_000;
 /// How long a file waits for the first sample of a silent track.
@@ -47,6 +54,33 @@ const BASELINE: u8 = 0x42;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Coded bytes the recordings hold.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// A recording's part of [`HELD`].
+struct Share {
+    all: &'static AtomicUsize,
+    own: usize,
+}
+
+impl Share {
+    fn set(&mut self, bytes: usize) {
+        self.all.fetch_add(bytes, Ordering::Relaxed);
+        let old = std::mem::replace(&mut self.own, bytes);
+        self.all.fetch_sub(old, Ordering::Relaxed);
+    }
+
+    fn full(&self) -> bool {
+        self.own > 0 && self.all.load(Ordering::Relaxed) >= MAX_HELD
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.set(0);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,6 +403,7 @@ impl Session {
                     self.writer.audio(&block, at)?;
                 }
             }
+            let over = over || self.writer.full();
             let last = stop || over;
             if last {
                 let now = recorded_time(&cuts, now_us());
@@ -448,6 +483,12 @@ struct Writer {
     whole: bool,
     body: Vec<u8>,
     header_out: bool,
+    /// Coded bytes in `frames` and `held`, and those with `body`.
+    coded: usize,
+    share: Share,
+    budget: Option<Arc<FrameBudget>>,
+    /// For the encoder's pictures.
+    pictures: Option<Reserved>,
 }
 
 impl Writer {
@@ -471,7 +512,17 @@ impl Writer {
             whole: options.timeslice.is_none(),
             body: Vec::new(),
             header_out: false,
+            coded: 0,
+            share: Share { all: &HELD, own: 0 },
+            budget: options.video.as_ref().and_then(|t| t.budget().cloned()),
+            pictures: None,
         }
+    }
+
+    /// No room for more.
+    fn full(&mut self) -> bool {
+        self.share.set(self.body.len() + self.coded);
+        self.share.full()
     }
 
     /// Some sample arrived.
@@ -511,6 +562,12 @@ impl Writer {
                 None => (2, MAX_VP8_SIZE),
             };
             let size = coded_size(frame.width, frame.height, least, most);
+            if let Some(budget) = &self.budget {
+                // Two of its input, about as much of its references.
+                let bytes = PixelFormat::I420.size(size.0, size.1) * 5;
+                let none = || Error::Other("not enough memory to record".to_owned());
+                self.pictures = Some(budget.reserve(bytes).ok_or_else(none)?);
+            }
             self.video = Some(VideoEncoder::new(size, self.bitrates.0, self.format.h264)?);
         }
         let Some(encoder) = &mut self.video else {
@@ -524,6 +581,7 @@ impl Writer {
 
     fn coded_video(&mut self, packets: Vec<Packet>) {
         for packet in packets {
+            self.coded += packet.data.len();
             let data = match self.format.h264 {
                 Some(_) => h264::split(&packet.data, &mut self.parameters),
                 None => packet.data,
@@ -580,27 +638,45 @@ impl Writer {
         if self.sound.is_none() {
             self.open_sound(channels, at)?;
         }
+        let Some((_, coded)) = &self.sound else {
+            return Ok(());
+        };
+        let coded = *coded;
+        let expected = self.sound_start + frames_us(self.sound_frames);
+        let mut gap = at - expected;
+        if gap > GAP_US {
+            while gap > 0 && !self.full() {
+                let now = gap.min(SILENCE_US);
+                gap -= now;
+                let missing = now * i64::from(AUDIO_RATE) / 1_000_000;
+                self.samples(&vec![0.0; missing as usize * usize::from(coded)])?;
+            }
+        }
+        match (block.channels, coded) {
+            (1, 2) => {
+                let both: Vec<f32> = block.samples.iter().flat_map(|&s| [s, s]).collect();
+                self.samples(&both)
+            }
+            (2, 1) => {
+                let pairs = block.samples.chunks_exact(2);
+                self.samples(&pairs.map(|s| (s[0] + s[1]) / 2.0).collect::<Vec<f32>>())
+            }
+            _ => self.samples(&block.samples),
+        }
+    }
+
+    /// The next samples, in the coded channels.
+    fn samples(&mut self, samples: &[f32]) -> Result<(), Error> {
         let Some((sound, coded)) = &mut self.sound else {
             return Ok(());
         };
         let expected = self.sound_start + frames_us(self.sound_frames);
-        let gap = at - expected;
-        let mut samples = Vec::new();
-        if gap > GAP_US {
-            let missing = gap * i64::from(AUDIO_RATE) / 1_000_000;
-            samples.resize(missing as usize * usize::from(*coded), 0.0);
-        }
-        match (block.channels, *coded) {
-            (1, 2) => samples.extend(block.samples.iter().flat_map(|&s| [s, s])),
-            (2, 1) => samples.extend(block.samples.chunks_exact(2).map(|s| (s[0] + s[1]) / 2.0)),
-            _ => samples.extend(&block.samples),
-        }
         let count = samples.len() / usize::from(*coded);
         self.sound_frames += count as i64;
         self.end = self
             .end
             .max(self.sound_start + frames_us(self.sound_frames));
-        let packets = sound.encode(&samples, expected)?;
+        let packets = sound.encode(samples, expected)?;
         let frame = sound.frame().unwrap_or(count as i64);
         self.coded_audio(packets, frame);
         // Without pictures nothing else ends a fragment.
@@ -624,6 +700,7 @@ impl Writer {
     /// Packets of `length` frames each.
     fn coded_audio(&mut self, packets: Vec<Vec<u8>>, length: i64) {
         for data in packets {
+            self.coded += data.len();
             let from = self.sound_start + frames_us(self.sound_written);
             self.sound_written += length;
             let to = self.sound_start + frames_us(self.sound_written);
@@ -701,6 +778,7 @@ impl Writer {
     fn write(&mut self) {
         if let Some(muxer) = &mut self.muxer {
             let frames = std::mem::take(&mut self.frames);
+            self.coded = self.held.as_ref().map_or(0, |f| f.data.len());
             self.body.extend(muxer.fragment(frames));
         }
     }

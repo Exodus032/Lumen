@@ -688,7 +688,9 @@ pub(crate) fn set_files(doc: &mut Document, id: NodeId, files: Vec<SelectedFile>
 /// What the file chooser of file input `id` offers (`multiple`,
 /// `webkitdirectory`, the `accept` tokens).
 pub(crate) fn chooser_request(el: &ElementData) -> FileChooserRequest {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
     FileChooserRequest {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
         multiple: el.has_attr("multiple"),
         directory: el.has_attr("webkitdirectory"),
         accept: el

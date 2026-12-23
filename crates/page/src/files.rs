@@ -11,14 +11,17 @@ use crate::forms;
 
 impl Engine {
     /// `EngineCommand::FilesChosen`: empty = canceled (`cancel`, bubbling,
-    /// at the input), else the input's new selection.
-    pub(crate) fn files_chosen(&mut self, files: Vec<SelectedFile>) {
-        if self.chooser_frame.is_some() {
-            self.files_to_frame(files);
+    /// at the input), else the new selection of the input that made request
+    /// `id`. Nobody gets files meant for a document that is gone.
+    pub(crate) fn files_chosen(&mut self, id: u64, files: Vec<SelectedFile>) {
+        if let Some(at) = self.chooser_frames.iter().position(|f| f.0 == id) {
+            let (_, frame) = self.chooser_frames.remove(at);
+            self.files_to_frame(frame, id, files);
             return;
         }
         let Some(state) = self.state() else { return };
-        let Some(input) = state.borrow_mut().forms.file_chooser.take() else {
+        let asked = state.borrow_mut().forms.file_chooser.take_if(|c| c.0 == id);
+        let Some((_, input)) = asked else {
             return;
         };
         if files.is_empty() {

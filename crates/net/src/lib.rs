@@ -40,7 +40,8 @@
 //!   `Cache-Control`/`Expires`, `Vary` and [`CacheMode`].
 //! * With a proxy (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`) everything goes
 //!   through it: HTTP over ureq's HTTP/1.1, WebSockets through a tunnel
-//!   (`proxy.rs`), no HTTP/3.
+//!   (`proxy.rs`), no HTTP/3, WebRTC only over TURN relays reached through
+//!   it by TCP or TLS.
 //!
 //! When a response carries no `Content-Type`, one is sniffed from the body
 //! (image magic bytes, HTML signatures, otherwise `text/plain`) and added.
@@ -113,6 +114,7 @@ pub struct NetFetcher {
     /// TLS for both agents and HTTP/3, and the HTTP/2 connection pool.
     tcp: Arc<tcp::Tcp>,
     proxy: Option<ureq::Proxy>,
+    rtc: lumen_rtc::Rtc,
     /// [`H3_TIMEOUT`] except in tests.
     h3_timeout: Duration,
     cache: Mutex<MemoryCache>,
@@ -158,6 +160,9 @@ impl NetFetcher {
         NetFetcher {
             agent: new_agent(&tcp, proxy.clone(), false),
             anonymous: OnceLock::new(),
+            rtc: proxy.clone().map_or_else(Default::default, |proxy| {
+                lumen_rtc::Rtc::through(proxy::tunnel(proxy, Arc::clone(&tcp)))
+            }),
             tcp,
             proxy,
             h3_timeout: H3_TIMEOUT,
@@ -1136,7 +1141,7 @@ impl NetFetcher {
 
 impl Fetcher for NetFetcher {
     fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
-        Some(&lumen_rtc::Rtc)
+        Some(&self.rtc)
     }
 
     fn fetch(&self, request: &Request) -> Result<Response> {
@@ -1374,6 +1379,9 @@ fn request_headers(
     // A Chrome-shaped UA without Chrome's client hints and Fetch Metadata is
     // itself a bot signal (Google's anti-abuse checks look at both).
     let chrome = uses_chrome_ua(url);
+    // Fetch Metadata: every browser sends it to secure servers, and some
+    // refuse scripts without it (fandom.com).
+    let metadata = chrome || url.scheme() == "https";
     let destination = request.destination;
     let navigation = destination.is_navigation();
     let top_level_navigation = destination == Destination::Document;
@@ -1425,7 +1433,7 @@ fn request_headers(
             push("origin", origin);
         }
         push("user-agent", user_agent);
-        if chrome {
+        if metadata {
             push("sec-fetch-mode", "cors");
             push("sec-fetch-site", site);
             push("sec-fetch-dest", dest);
@@ -1448,7 +1456,7 @@ fn request_headers(
         push("upgrade-insecure-requests", "1");
         push("user-agent", user_agent);
         push("accept", &accept);
-        if chrome {
+        if metadata {
             push("sec-fetch-site", site);
             push("sec-fetch-mode", mode);
             if top_level_navigation {
@@ -1484,7 +1492,7 @@ fn request_headers(
         {
             push("origin", origin);
         }
-        if chrome {
+        if metadata {
             push("sec-fetch-site", site);
             push("sec-fetch-mode", mode);
             push("sec-fetch-dest", dest);
@@ -1825,7 +1833,8 @@ mod tests {
             ]
         );
 
-        // Other hosts keep Lumen's UA and send no client hints.
+        // Other hosts keep Lumen's UA and get no client hints, but Fetch
+        // Metadata when they are secure.
         let other = url("https://example.com/");
         let request = Request::from_browser(other.clone(), Destination::Document);
         let headers = request_headers(
@@ -1836,7 +1845,12 @@ mod tests {
         );
         let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
         assert!(!names.contains(&"sec-ch-ua"));
-        assert!(!names.iter().any(|n| n.starts_with("sec-fetch-")));
+        assert!(names.contains(&"sec-fetch-dest"));
+        let plain = url("http://example.com/");
+        let request = Request::from_browser(plain, Destination::Document);
+        let walk = Walk::new(&request).unwrap();
+        let sent = request_headers(Prefs::default(), &request, &walk, None);
+        assert!(!sent.iter().any(|(n, _)| n.starts_with("sec-fetch-")));
         assert_eq!(
             headers
                 .iter()

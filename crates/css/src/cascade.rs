@@ -37,21 +37,23 @@ use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
-    CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain,
-    ContainerSize, ContainerType, Containment, Content, ContentItem, CornerRadius,
-    DecorationThickness, Display, FilterOp, Float, FontStyle, FontWeight, Gradient,
-    GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart,
-    MotionTarget, Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage,
-    StyleInput, StyleMap, StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform,
-    TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
+    ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain, ContainerSize,
+    ContainerType, Containment, Content, ContentItem, CornerRadius, DecorationThickness, Display,
+    FilterOp, Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind,
+    GradientLayer, GridLineName, ImageLayer, LayerGeometry, LayerSize, LengthPercentage,
+    LengthPercentageAuto, LineHeight, MediaContext, MotionTarget, Overflow, Position,
+    PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap, StyleOrigin,
+    Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform, TransformOp, TransformOrigin,
+    TransitionItem, VerticalAlign,
 };
 use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
 
-use crate::motion::{Effect, MOp, Motion, MotionProp, MotionValue, transform_reach};
+use crate::keyframes::Keyframe;
+use crate::motion::{Effect, End, MOp, Motion, MotionProp, MotionValue, transform_reach};
 
+use crate::customs::CustomMap;
 use crate::deps::{D_SELF, D_SUBTREE, Invalidation, invalidate};
 use crate::gradient::{KindSpec, RadialSizeSpec};
 use crate::grid::{GridAreas, GridNames, TrackItem, TrackList, TrackSpec};
@@ -69,9 +71,6 @@ use crate::sheet::{
     RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
-
-/// Computed custom properties of an element (`--name` → token text).
-type CustomMap = HashMap<Arc<str>, Arc<str>>;
 
 /// CSS initial values (`ComputedStyle::default()` plus `border-width: medium`).
 static INITIAL: LazyLock<ComputedStyle> = LazyLock::new(|| ComputedStyle {
@@ -337,17 +336,6 @@ fn aux_fingerprint(customs: u64, grid: Option<&GridNames>) -> u64 {
     h.finish()
 }
 
-/// Order-independent content hash of a custom property map.
-fn customs_fingerprint(map: &CustomMap) -> u64 {
-    use std::hash::{Hash, Hasher};
-    map.iter().fold(map.len() as u64, |acc, (k, v)| {
-        let mut h = std::hash::DefaultHasher::new();
-        k.hash(&mut h);
-        v.hash(&mut h);
-        acc.wrapping_add(h.finish())
-    })
-}
-
 /// Style-sharing cache key.
 #[derive(Hash, PartialEq, Eq)]
 struct ShareKey<'d> {
@@ -457,11 +445,15 @@ pub(crate) fn run(
     // and quirks mode stay the same, else rebuilt. Without a usable cache
     // (first compute, a cloned map, other media) everything is recomputed;
     // with one, the change log and the sheet diff mark what to recompute.
-    let old = styles
+    // What runs goes on either way.
+    let cache = styles
         .engine_data()
         .take()
-        .and_then(|d| d.downcast::<DocCache>().ok())
-        .filter(|c| incremental && c.quirks == quirks && c.media == *input.media);
+        .and_then(|d| d.downcast::<DocCache>().ok());
+    let (old, carried) = match cache {
+        Some(c) if incremental && c.quirks == quirks && c.media == *input.media => (Some(c), None),
+        c => (None, c.map(|c| c.motion)),
+    };
     let (marks, cache, base) = match (changes, old) {
         (Some(ch), Some(mut old)) => {
             let (groups, scopes) = scope_groups(input, quirks, &mut old.groups);
@@ -474,7 +466,11 @@ pub(crate) fn run(
             match diff {
                 None => {
                     let base = doc.base_url();
-                    (None, DocCache::new(sheets, input, quirks, &base), base)
+                    let cache = DocCache {
+                        motion: old.motion,
+                        ..DocCache::new(sheets, input, quirks, &base)
+                    };
+                    (None, cache, base)
                 }
                 Some((added, removed)) => {
                     let mut dep_sheets = sheets.to_vec();
@@ -601,8 +597,13 @@ pub(crate) fn run(
         store.clear();
         aux_deps.clear();
     }
-    let mut motion = motion;
+    let mut motion = carried.unwrap_or(motion);
     motion.now = motion_now();
+    for c in changes.iter().flat_map(|c| &c.changes) {
+        if let DomChange::Recycled { node } = c {
+            motion.forget(*node);
+        }
+    }
     if force_all || matches!(mode, Mode::Sheets(_)) {
         motion.forget_effects();
     }
@@ -794,6 +795,14 @@ pub(crate) fn run(
     let aux_deps = std::mem::take(&mut t.aux_deps);
     let damage = t.damage;
     if probe.is_none() {
+        let mut motion = motion.borrow_mut();
+        if !motion.is_empty() {
+            motion.drop_undeclared(styles);
+            if force_all || tree_changed || t.hidden {
+                motion.sweep(doc, styles);
+            }
+        }
+        styles.extend_motion(motion.take_events());
         svg_filters.append(&mut t.svg_filters);
         svg_filters.sort_unstable();
         svg_filters.dedup();
@@ -1156,7 +1165,7 @@ struct Traversal<'a> {
     store: HashMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
     aux_deps: Vec<u64>,
-    /// [`customs_fingerprint`] by map address (the maps outlive the pass).
+    /// [`CustomMap::fingerprint`] by map address (the maps outlive the pass).
     fingerprints: HashMap<usize, u64>,
     /// Some element became `display: none` (its descendants lose their
     /// styles).
@@ -1380,12 +1389,12 @@ impl<'a> Traversal<'a> {
                         visited,
                     );
                     self.ctx.starting.set(false);
-                    transition_starts(id, &before, &new, styles, &mut motion.borrow_mut());
+                    transition_starts(id, &before, &new, &mut motion.borrow_mut());
                 }
                 let style = match old {
                     Some(o) if Arc::ptr_eq(&o, &new) || *o == *new => o,
                     Some(o) => {
-                        motion_starts(id, Some(&o), &new, styles, &mut motion.borrow_mut());
+                        motion_starts(id, Some(&o), &new, &mut motion.borrow_mut());
                         let damage = classify(&o, &new);
                         self.bump(damage);
                         self.hidden |= new.display == Display::None && o.display != Display::None;
@@ -1400,7 +1409,7 @@ impl<'a> Traversal<'a> {
                         if self.incremental {
                             self.bump(StyleDamage::Relayout);
                         }
-                        motion_starts(id, None, &new, styles, &mut motion.borrow_mut());
+                        motion_starts(id, None, &new, &mut motion.borrow_mut());
                         styles.set(id, new.clone());
                         changed = true;
                         new
@@ -1455,7 +1464,7 @@ impl<'a> Traversal<'a> {
             let customs = *self
                 .fingerprints
                 .entry(ptr(&aux.customs))
-                .or_insert_with(|| customs_fingerprint(&aux.customs));
+                .or_insert_with(|| aux.customs.fingerprint());
             aux_fingerprint(customs, aux.grid.as_deref())
         });
         let old = match new {
@@ -1595,7 +1604,6 @@ fn motion_starts(
     id: NodeId,
     old: Option<&ComputedStyle>,
     new: &ComputedStyle,
-    styles: &mut StyleMap,
     motion: &mut Motion,
 ) {
     if new.display == Display::None {
@@ -1604,80 +1612,48 @@ fn motion_starts(
     }
     match &new.animations {
         Some(runs) => {
+            motion.retain_anims(id, |name| runs.iter().any(|r| &*r.name == name));
             let before = old.and_then(|o| o.animations.as_deref()).unwrap_or(&[]);
             for run in runs.iter() {
-                if before.iter().any(|b| b.name == run.name) {
-                    motion.redrive(id, run);
-                    continue;
-                }
-                if run.drive.is_some() {
-                    motion.start_anim(id, run);
-                } else {
-                    styles.push_motion(MotionStart {
-                        node: id,
-                        name: run.name.clone(),
-                        transition: false,
-                        delay: run.delay,
-                        duration: run.duration,
-                        iterations: run.iterations,
-                    });
-                    motion.start_anim(id, run);
-                }
+                let known = before.iter().any(|b| b.name == run.name);
+                motion.declare_anim(id, run, known);
             }
-            motion.retain_anims(id, |name| runs.iter().any(|r| &*r.name == name));
         }
         None => motion.retain_anims(id, |_| false),
     }
     if let Some(old) = old.filter(|o| o.display != Display::None) {
-        transition_starts(id, old, new, styles, motion);
+        transition_starts(id, old, new, motion);
     }
 }
 
 /// The transitions that start when `id`'s style goes from `old` to `new`.
-fn transition_starts(
-    id: NodeId,
-    old: &ComputedStyle,
-    new: &ComputedStyle,
-    styles: &mut StyleMap,
-    motion: &mut Motion,
-) {
+fn transition_starts(id: NodeId, old: &ComputedStyle, new: &ComputedStyle, motion: &mut Motion) {
     let Some(items) = &new.transitions else {
         return;
     };
-    for (name, changed) in TRANSITIONABLE {
+    for &(name, changed) in TRANSITIONABLE {
         if !changed(old, new) {
             continue;
         }
-        if let Some(t) = transition_item(items, name) {
-            let prop = MotionProp::from_name(name);
-            // The value a transition itself produced must not start
-            // another one: while it runs, or in the restyle after it ends,
-            // the change is the transition's, not a style change.
-            let running = prop.is_some_and(|p| motion.has_trans(id, p));
-            let just_finished = prop.is_some_and(|p| motion.take_finished(id, p));
-            if running || just_finished {
-                continue;
-            }
-            let ends = prop.and_then(|p| {
-                Some((
-                    computed_motion_value(old, p)?,
-                    computed_motion_value(new, p)?,
-                ))
-            });
-            if ends.as_ref().is_some_and(|(a, b)| !a.interpolates_to(b)) {
-                continue;
-            }
-            styles.push_motion(MotionStart {
-                node: id,
-                name: Arc::from(*name),
-                transition: true,
-                delay: t.delay,
-                duration: t.duration,
-                iterations: 1.0,
-            });
-            if let (Some(prop), Some((from, to))) = (prop, ends) {
-                motion.start_trans(id, prop, t.duration, t.delay, t.timing, from, to);
-            }
+        let (Some(item), Some(prop)) = (transition_item(items, name), MotionProp::from_name(name))
+        else {
+            continue;
+        };
+        // The value a transition itself produced must not start another one:
+        // while it runs, or in the restyle after it ends, the change is the
+        // transition's, not a style change. Nor is an animation's.
+        if motion.has_trans(id, prop) || motion.take_finished(id, prop) || motion.animates(id, name)
+        {
+            continue;
+        }
+        let ends = (
+            computed_motion_value(old, prop),
+            computed_motion_value(new, prop),
+        );
+        if let (Some(from), Some(to)) = ends
+            && from.interpolates_to(&to)
+        {
+            motion.start_trans(id, (name, prop), item, from, to);
         }
     }
 }
@@ -1685,14 +1661,28 @@ fn transition_starts(
 /// The item that applies to property `name`: the last one naming it (or
 /// `all`).
 fn transition_item<'t>(items: &'t [TransitionItem], name: &str) -> Option<&'t TransitionItem> {
+    let border = |end: &str| name.starts_with("border-") && name.ends_with(end);
     items.iter().rev().find(|t| {
-        &*t.property == "all"
-            || &*t.property == name
+        &*t.property == name
             || name
                 .strip_prefix(&*t.property)
                 .is_some_and(|rest| rest.starts_with('-'))
-            // The individual transform properties compose into `transform`.
-            || (name == "transform" && matches!(&*t.property, "translate" | "scale" | "rotate"))
+            || match &*t.property {
+                "all" => true,
+                // The individual transform properties compose into
+                // `transform`.
+                "translate" | "scale" | "rotate" => name == "transform",
+                "border-color" => border("-color"),
+                "border-width" => border("-width"),
+                "border-radius" => border("-radius"),
+                "gap" => matches!(name, "row-gap" | "column-gap"),
+                "flex" => name == "flex-grow",
+                "font" => name == "font-size",
+                "inset" => matches!(name, "top" | "right" | "bottom" | "left"),
+                "inline-size" => name == "width",
+                "block-size" => name == "height",
+                _ => false,
+            }
     })
 }
 
@@ -1751,12 +1741,6 @@ fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<Moti
         MotionProp::Translate | MotionProp::Rotate | MotionProp::Scale => return None,
         MotionProp::Color => MotionValue::Color(style.color),
         MotionProp::BackgroundColor => MotionValue::Color(style.background_color),
-        MotionProp::BorderColor => MotionValue::BorderColors([
-            style.border_color.top,
-            style.border_color.right,
-            style.border_color.bottom,
-            style.border_color.left,
-        ]),
         MotionProp::BorderTopColor => MotionValue::Color(style.border_color.top),
         MotionProp::BorderRightColor => MotionValue::Color(style.border_color.right),
         MotionProp::BorderBottomColor => MotionValue::Color(style.border_color.bottom),
@@ -1777,6 +1761,37 @@ fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<Moti
         MotionProp::PaddingLeft => MotionValue::Length(style.padding.left),
         MotionProp::MaxWidth => MotionValue::LengthAuto(style.max_width),
         MotionProp::MaxHeight => MotionValue::LengthAuto(style.max_height),
+        MotionProp::MinWidth => MotionValue::LengthAuto(style.min_width),
+        MotionProp::MinHeight => MotionValue::LengthAuto(style.min_height),
+        MotionProp::BorderWidth(i) => {
+            let w = &style.border_width;
+            MotionValue::Number([w.top, w.right, w.bottom, w.left][usize::from(i)])
+        }
+        MotionProp::Radius(i) => {
+            let r = style.border_radius[usize::from(i)];
+            MotionValue::Pair(r.x, r.y)
+        }
+        MotionProp::BoxShadow => MotionValue::Shadows(style.box_shadow.clone()),
+        MotionProp::Filter => MotionValue::Filters(style.filter.clone()),
+        MotionProp::BackdropFilter => MotionValue::Filters(style.backdrop_filter.clone()),
+        MotionProp::FontSize => MotionValue::Number(style.font_size),
+        MotionProp::LetterSpacing => MotionValue::Number(style.letter_spacing),
+        MotionProp::FlexGrow => MotionValue::Number(style.flex_grow),
+        MotionProp::RowGap => MotionValue::Length(style.row_gap),
+        MotionProp::ColumnGap => MotionValue::Length(style.column_gap),
+        MotionProp::Fill | MotionProp::Stroke => {
+            let paint = if prop == MotionProp::Fill {
+                style.fill
+            } else {
+                style.stroke
+            };
+            MotionValue::Color(match paint {
+                SvgPaint::Color(c) => c,
+                SvgPaint::CurrentColor => style.color,
+                SvgPaint::None | SvgPaint::Url => return None,
+            })
+        }
+        MotionProp::StrokeWidth => MotionValue::Number(style.stroke_width.unwrap_or(1.0)),
     })
 }
 
@@ -1871,7 +1886,7 @@ fn stretch_size(s: &mut ComputedStyle, k: usize) {
     let size = if around == 0.0 {
         LengthPercentageAuto::Percent(1.0)
     } else {
-        LengthPercentageAuto::Calc(CalcLength::linear(-around, 1.0))
+        LengthPercentageAuto::Calc(lumen_common::style::CalcLength::linear(-around, 1.0))
     };
     *match k {
         0 => &mut s.width,
@@ -1940,13 +1955,73 @@ fn lp_scale(l: LengthPercentage, k: f32) -> LengthPercentage {
     match l {
         LengthPercentage::Px(v) => LengthPercentage::Px(v * k),
         LengthPercentage::Percent(p) => LengthPercentage::Percent(p * k),
-        LengthPercentage::Calc(c) => LengthPercentage::Calc(CalcLength {
-            px: c.px * k,
-            percent: c.percent * k,
-            min_px: c.min_px,
-            max_px: c.max_px,
-        }),
+        LengthPercentage::Calc(c) => LengthPercentage::Calc(c.scale(k, k)),
     }
+}
+
+/// The engine's running animations.
+fn motion_of(styles: &mut StyleMap) -> Option<&mut Motion> {
+    let cache = styles.engine_data().as_mut()?.downcast_mut::<DocCache>()?;
+    cache.motion.now = motion_now();
+    Some(&mut cache.motion)
+}
+
+/// See [`StyleEngine::set_animation`].
+///
+/// [`StyleEngine::set_animation`]: lumen_common::style::StyleEngine
+pub(crate) fn set_animation(
+    styles: &mut StyleMap,
+    base: &Url,
+    a: lumen_common::style::ScriptAnimation,
+) {
+    let Some(motion) = motion_of(styles) else {
+        return;
+    };
+    let frames = a.frames.map(|frames| {
+        frames
+            .into_iter()
+            .map(|f| {
+                let mut block = parse_declaration_list(&f.css, Some(base), false);
+                block.decls.retain(|d| {
+                    !d.important && !crate::keyframes::ANIMATION_LONGHANDS.contains(&d.prop)
+                });
+                Keyframe {
+                    offset: f.offset,
+                    block: Arc::new(block),
+                    easing: Some(f.easing),
+                    add: f.add,
+                }
+            })
+            .collect()
+    });
+    let clock = (a.time, a.rate);
+    motion.set_scripted(a.node, a.id, frames, &a.run, a.iteration_start, clock);
+}
+
+/// See [`StyleEngine::remove_animation`].
+///
+/// [`StyleEngine::remove_animation`]: lumen_common::style::StyleEngine
+pub(crate) fn remove_animation(styles: &mut StyleMap, node: NodeId, id: u32) {
+    if let Some(motion) = motion_of(styles) {
+        motion.remove_scripted(node, id);
+    }
+}
+
+/// See [`StyleEngine::control_motion`].
+///
+/// [`StyleEngine::control_motion`]: lumen_common::style::StyleEngine
+pub(crate) fn control_motion(
+    styles: &mut StyleMap,
+    node: NodeId,
+    name: &str,
+    transition: bool,
+    control: lumen_common::style::MotionControl,
+) {
+    let events = motion_of(styles).map(|motion| {
+        motion.control(node, name, transition, control);
+        motion.take_events()
+    });
+    styles.extend_motion(events.unwrap_or_default());
 }
 
 /// The elements with running CSS animations/transitions.
@@ -2037,7 +2112,6 @@ const TRANSITIONABLE: &[(&str, Changed)] = &[
         a.padding.bottom != b.padding.bottom
     }),
     ("padding-left", |a, b| a.padding.left != b.padding.left),
-    ("border-color", |a, b| a.border_color != b.border_color),
     ("border-top-color", |a, b| {
         a.border_color.top != b.border_color.top
     }),
@@ -2056,6 +2130,41 @@ const TRANSITIONABLE: &[(&str, Changed)] = &[
     ("fill", |a, b| a.fill != b.fill),
     ("stroke", |a, b| a.stroke != b.stroke),
     ("stroke-width", |a, b| a.stroke_width != b.stroke_width),
+    ("min-width", |a, b| a.min_width != b.min_width),
+    ("min-height", |a, b| a.min_height != b.min_height),
+    ("border-top-width", |a, b| {
+        a.border_width.top != b.border_width.top
+    }),
+    ("border-right-width", |a, b| {
+        a.border_width.right != b.border_width.right
+    }),
+    ("border-bottom-width", |a, b| {
+        a.border_width.bottom != b.border_width.bottom
+    }),
+    ("border-left-width", |a, b| {
+        a.border_width.left != b.border_width.left
+    }),
+    ("border-top-left-radius", |a, b| {
+        a.border_radius[0] != b.border_radius[0]
+    }),
+    ("border-top-right-radius", |a, b| {
+        a.border_radius[1] != b.border_radius[1]
+    }),
+    ("border-bottom-right-radius", |a, b| {
+        a.border_radius[2] != b.border_radius[2]
+    }),
+    ("border-bottom-left-radius", |a, b| {
+        a.border_radius[3] != b.border_radius[3]
+    }),
+    ("backdrop-filter", |a, b| {
+        a.backdrop_filter != b.backdrop_filter
+    }),
+    ("letter-spacing", |a, b| {
+        a.letter_spacing != b.letter_spacing
+    }),
+    ("flex-grow", |a, b| a.flex_grow != b.flex_grow),
+    ("row-gap", |a, b| a.row_gap != b.row_gap),
+    ("column-gap", |a, b| a.column_gap != b.column_gap),
 ];
 
 /// Damage between two computed styles of one element.
@@ -3174,7 +3283,7 @@ fn compute_customs(
             };
         }
     }
-    Arc::new(map)
+    Arc::new(map.settled())
 }
 
 /// `value` computed for a typed registered syntax (`None`: it does not
@@ -3877,6 +3986,42 @@ type MotionLists = (Option<Arc<[AnimationRun]>>, Option<Arc<[TransitionItem]>>);
 /// Winning declaration per longhand.
 type Winners<'m> = [Option<Winner<'m>>; PROP_COUNT];
 
+/// An animation of the element being styled.
+struct Playing {
+    frames: Arc<[Keyframe]>,
+    /// Its place in the keyframes; `None`: no effect now.
+    at: Option<f32>,
+    /// Between keyframes that say nothing else.
+    easing: TimingFunction,
+    /// Of a CSS animation.
+    name: Option<Arc<str>>,
+    /// What it reaches is known ([`Effect`]).
+    known: bool,
+}
+
+/// Properties without computed interpolation that layout does not depend
+/// on.
+const PAINTED: [Prop; 18] = [
+    Prop::BackgroundPositionX,
+    Prop::BackgroundPositionY,
+    Prop::BackgroundSize,
+    Prop::BackgroundImage,
+    Prop::BorderTopLeftRadius,
+    Prop::BorderTopRightRadius,
+    Prop::BorderBottomRightRadius,
+    Prop::BorderBottomLeftRadius,
+    Prop::BoxShadow,
+    Prop::ClipPath,
+    Prop::Filter,
+    Prop::BackdropFilter,
+    Prop::Fill,
+    Prop::Stroke,
+    Prop::OutlineColor,
+    Prop::OutlineWidth,
+    Prop::MaskPositionX,
+    Prop::MaskPositionY,
+];
+
 /// A winning declaration: its value, origin and itself.
 type Winner<'m> = (&'m Value, u8, &'m Decl);
 
@@ -3988,14 +4133,8 @@ fn used_scheme(spec: SchemeSpec, preferred: ColorScheme) -> ColorScheme {
 /// The plain value of an anchor-dependent length where anchor functions
 /// do not apply: a lone reference's fallback, else `auto`.
 fn plain_fallback(a: &AnchorLength) -> LengthPercentageAuto {
-    a.plain_fallback().map_or(LengthPercentageAuto::Auto, |c| {
-        lin_to_lpa(Lin {
-            px: c.px,
-            pct: c.percent,
-            min: c.min_px,
-            max: c.max_px,
-        })
-    })
+    a.plain_fallback()
+        .map_or(LengthPercentageAuto::Auto, |c| lin_to_lpa(c.into()))
 }
 
 /// [`lin_to_lpa`] without `auto` (translations).
@@ -4011,6 +4150,9 @@ fn lin_to_lp(l: Lin) -> LengthPercentage {
 /// `Lin` → computed `<length-percentage> | auto` (clamps that can never bind
 /// for a non-negative basis are dropped).
 fn lin_to_lpa(mut l: Lin) -> LengthPercentageAuto {
+    if l.min.is_nan() {
+        return LengthPercentageAuto::Calc(l.calc());
+    }
     if l.pct >= 0.0 && l.min <= l.px {
         l.min = f32::NEG_INFINITY;
     }
@@ -4023,12 +4165,7 @@ fn lin_to_lpa(mut l: Lin) -> LengthPercentageAuto {
     if !l.is_clamped() && l.px == 0.0 {
         return LengthPercentageAuto::Percent(l.pct);
     }
-    LengthPercentageAuto::Calc(CalcLength {
-        px: l.px,
-        percent: l.pct,
-        min_px: l.min,
-        max_px: l.max,
-    })
+    LengthPercentageAuto::Calc(l.calc())
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
@@ -4173,6 +4310,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                         .unwrap_or_default(),
                     fill: AnimationFillMode::from_css(nth(fills, i, "none")).unwrap_or_default(),
                     timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
+                    paused: false,
                     drive: None,
                 })
                 .collect();
@@ -4188,6 +4326,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 list(Prop::TransitionDelay),
                 list(Prop::TransitionTimingFunction),
             );
+            // Items without a duration start nothing (`0s` with a delay
+            // holds the change back), but let what runs go on.
+            let runs = self.ctx.motion.borrow().trans.contains_key(&self.id);
             let items: Vec<TransitionItem> = props
                 .iter()
                 .enumerate()
@@ -4197,8 +4338,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                     delay: at(delays, i, 0.0),
                     timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
                 })
-                // (`0s` with a delay holds the change back.)
-                .filter(|t| t.duration.max(0.0) + t.delay > 0.0 && &*t.property != "none")
+                .filter(|t| runs || t.duration.max(0.0) + t.delay > 0.0)
+                .filter(|t| &*t.property != "none")
                 .collect();
             (!items.is_empty()).then(|| items.into())
         });
@@ -4241,14 +4382,20 @@ impl<'b, 'a> Builder<'b, 'a> {
         // form the animation origin (above normal declarations, below
         // `!important` ones; `keyframes.rs`).
         let settled = self.settled_animations(&first);
+        // So do the running ones with what only mixes as specified.
+        let playing = self.playing();
+        let mixed: Vec<DeclBlock> = playing
+            .iter()
+            .filter_map(|p| self.mixed_block(p, &first))
+            .collect();
         let extended: Vec<Matched<'_>>;
-        let winners = if settled.is_empty() {
+        let winners = if settled.is_empty() && mixed.is_empty() {
             first
         } else {
             extended = matched
                 .iter()
                 .copied()
-                .chain(settled.into_iter().map(|block| Matched {
+                .chain(settled.into_iter().chain(&mixed).map(|block| Matched {
                     block,
                     origin: AUTHOR,
                     rank: 0,
@@ -4323,6 +4470,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.motion_texts(&winners);
         self.apply_others(matched);
         self.drive_animations(&winners);
+        self.pause_animations(&winners);
         self.mask_layers();
         // Chrome's `LayoutTheme::IsControlStyled`: an author border,
         // border radius or background turns the native look off.
@@ -4330,7 +4478,107 @@ impl<'b, 'a> Builder<'b, 'a> {
             && !NATIVE_LOOK_PROPS
                 .iter()
                 .any(|&p| matches!(winners[p as usize], Some((_, origin, _)) if origin > 0));
-        self.apply_motion();
+        self.apply_motion(&playing);
+    }
+
+    /// `animation-play-state`.
+    fn pause_animations(&mut self, w: &Winners<'_>) {
+        let states = self.s.property_text("animation-play-state");
+        let (Some(runs), Some(states)) = (&self.s.animations, states) else {
+            return;
+        };
+        let Some((Value::Anim(names), ..)) = w[Prop::AnimationName as usize] else {
+            return;
+        };
+        let states: Vec<&str> = states.split(',').map(str::trim).collect();
+        if !states.contains(&"paused") {
+            return;
+        }
+        let mut runs: Vec<AnimationRun> = runs.to_vec();
+        for run in &mut runs {
+            let k = names.iter().position(|n| **n == *run.name).unwrap_or(0);
+            run.paused = states[k % states.len()] == "paused";
+        }
+        self.s.animations = Some(runs.into());
+    }
+
+    /// The running animations that have an effect now, from the lowest.
+    fn playing(&self) -> Vec<Playing> {
+        if self.pseudo.is_some() {
+            return Vec::new();
+        }
+        let motion = self.ctx.motion.borrow();
+        if motion.is_empty() {
+            return Vec::new();
+        }
+        let named = self.s.animations.as_deref().unwrap_or(&[]);
+        let anims = motion.anims.get(&self.id).into_iter().flatten();
+        let css = anims.filter_map(|a| {
+            named.iter().find(|r| r.name == a.name)?;
+            Some(Playing {
+                frames: self.ctx.keyframes.get(&*a.name)?.frames.clone(),
+                at: a.progress(motion.now),
+                easing: a.timing,
+                name: Some(a.name.clone()),
+                known: a.effect.is_some(),
+            })
+        });
+        let scripted = motion.scripted.get(&self.id).into_iter().flatten();
+        let scripted = scripted.map(|s| Playing {
+            frames: s.frames.clone(),
+            at: s.progress(motion.now),
+            easing: TimingFunction::Linear,
+            name: None,
+            known: s.run.effect.is_some(),
+        });
+        css.chain(scripted).collect()
+    }
+
+    /// What `playing` sets of the properties without computed
+    /// interpolation, by the cascade `w` without it.
+    fn mixed_block(&self, playing: &Playing, w: &Winners<'_>) -> Option<DeclBlock> {
+        let p = playing.at?;
+        let mut block = DeclBlock::default();
+        for prop in crate::mix::declared(&playing.frames) {
+            if motion_prop_for(prop).is_some() {
+                continue;
+            }
+            let css = playing.name.is_some();
+            let Some(step) = crate::mix::step(&playing.frames, prop, p, playing.easing, css) else {
+                continue;
+            };
+            let own = || {
+                let (value, ..) = w[prop as usize]?;
+                self.specified(prop, value)
+            };
+            let at = |v: Option<(&Value, bool)>| match v {
+                Some((v, _)) => self.specified(prop, v),
+                None => own(),
+            };
+            let (from, to) = (at(step.from), at(step.to));
+            let current = self.parent.color;
+            let mixed = match (&from, &to) {
+                (Some(a), Some(b)) => {
+                    crate::mix::mix(a, b, step.t, current, self.parent.color_scheme)
+                }
+                _ => None,
+            };
+            let value = mixed.or(if step.t < 0.5 { from } else { to });
+            if let Some(value) = value {
+                block.push(prop, value);
+            }
+        }
+        (!block.is_empty()).then_some(block)
+    }
+
+    /// `value` with its `var()`s replaced; `None`: a CSS-wide keyword or
+    /// invalid.
+    fn specified(&self, prop: Prop, value: &Value) -> Option<Value> {
+        let value = match value {
+            Value::Unparsed(u) => self.resolve_unparsed(prop, u, &mut Vec::new())?,
+            value => value.clone(),
+        };
+        (!matches!(value, Value::Wide(_))).then_some(value)
     }
 
     /// What drives the animations with an `animation-timeline`.
@@ -4616,9 +4864,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let words: Vec<&str> = text.split(' ').collect();
                 let angle = words
                     .iter()
-                    .filter_map(|w| {
-                        crate::gradient::parse_angle(&mut cssparser::Parser::new(w)).ok()
-                    })
+                    .filter_map(|w| crate::values::parse_angle(&mut cssparser::Parser::new(w)).ok())
                     .sum::<f32>();
                 let turned = if words.contains(&"reverse") {
                     180.0
@@ -4755,7 +5001,7 @@ impl<'b, 'a> Builder<'b, 'a> {
 
     /// Apply running animations and transitions (the interpolation origin
     /// above the cascade).
-    fn apply_motion(&mut self) {
+    fn apply_motion(&mut self, playing: &[Playing]) {
         if self.pseudo.is_some() {
             return;
         }
@@ -4767,85 +5013,82 @@ impl<'b, 'a> Builder<'b, 'a> {
         let now = motion.now;
         // (property, current value, new target) of transitions whose
         // underlying value changed mid-flight.
-        let mut retargets: Vec<(MotionProp, MotionValue, MotionValue)> = Vec::new();
-        // Transitions that are over: whether each ran to its end (else the
-        // element no longer transitions the property, which cancels it).
-        let mut over: Vec<(MotionProp, bool)> = Vec::new();
+        let mut retargets: Vec<(MotionProp, TransitionItem, MotionValue, MotionValue)> = Vec::new();
+        let mut over: Vec<(MotionProp, End)> = Vec::new();
         if let Some(list) = motion.trans.get(&self.id) {
+            let items = self.s.transitions.clone();
             for t in list {
-                let items = self.s.transitions.as_deref().unwrap_or(&[]);
-                if !TRANSITIONABLE.iter().any(|(name, _)| {
-                    MotionProp::from_name(name) == Some(t.prop)
-                        && transition_item(items, name).is_some()
-                }) {
-                    over.push((t.prop, false));
-                    continue;
-                }
                 let to = self.own_motion_value(t.prop, true);
                 let Some(p) = t.progress(now) else {
                     // Its time is up, though no tick has said so yet. A
                     // change to anything but its target is a new one.
-                    over.push((t.prop, to.as_ref() == Some(&t.to)));
+                    let there = to.as_ref() == Some(&t.to);
+                    over.push((t.prop, if there { End::Arrived } else { End::Overtaken }));
                     continue;
                 };
-                let Some(to) = to else {
+                let item = transition_item(items.as_deref().unwrap_or(&[]), t.name);
+                let Some(item) = item else {
+                    over.push((t.prop, End::Canceled));
                     continue;
                 };
-                let current = t
-                    .from
-                    .interpolate(&t.to, p)
-                    .or_else(|| t.from.interpolate(&to, p));
-                if let Some(v) = &current {
-                    self.set_motion_value(t.prop, v.clone());
-                    if to != t.to {
-                        retargets.push((t.prop, v.clone(), to));
-                    }
-                }
-            }
-        }
-        let mut effects: Vec<(Arc<str>, Effect)> = Vec::new();
-        if let Some(list) = motion.anims.get(&self.id) {
-            for anim in list {
-                let declared = self
-                    .s
-                    .animations
-                    .as_deref()
-                    .is_some_and(|runs| runs.iter().any(|r| r.name == anim.name));
-                if !declared {
-                    continue;
-                }
-                if anim.effect.is_none() {
-                    effects.push((anim.name.clone(), self.animation_effect(&anim.name)));
-                }
-                let Some(progress) = anim.progress(now) else {
+                let (Some(to), Some(current)) = (to, t.from.interpolate(&t.to, p)) else {
                     continue;
                 };
-                self.apply_animation(&anim.name, progress);
+                if to == t.to {
+                    self.set_motion_value(t.prop, current);
+                    continue;
+                }
+                if current.interpolates_to(&to) && item.duration.max(0.0) + item.delay > 0.0 {
+                    self.set_motion_value(t.prop, current.clone());
+                }
+                retargets.push((t.prop, item.clone(), current, to));
             }
         }
         drop(motion);
-        for (name, effect) in effects {
-            cell.borrow_mut().set_effect(self.id, &name, effect);
+        let mut names: Vec<&'static str> = Vec::new();
+        let mut scripted: Vec<Effect> = Vec::new();
+        for p in playing {
+            match &p.name {
+                Some(name) if !p.known => {
+                    let effect = self.animation_effect(&p.frames, p.easing);
+                    cell.borrow_mut().set_effect(self.id, name, effect);
+                }
+                Some(_) => {}
+                None => scripted.push(self.animation_effect(&p.frames, p.easing)),
+            }
+            let Some(at) = p.at else {
+                continue;
+            };
+            names.extend(crate::mix::declared(&p.frames).into_iter().map(|p| {
+                match motion_prop_for(p).and_then(MotionProp::transform_part) {
+                    Some(_) => "transform",
+                    None => p.name(),
+                }
+            }));
+            self.apply_animation(p, at);
         }
-        for (prop, from, to) in retargets {
-            cell.borrow_mut().restart_trans(self.id, prop, from, to);
+        let mut motion = cell.borrow_mut();
+        if !scripted.is_empty() {
+            motion.set_scripted_effects(self.id, scripted);
         }
-        for (prop, ended) in over {
-            cell.borrow_mut().end_trans(self.id, prop, ended);
+        motion.set_animated(self.id, names);
+        for (prop, item, from, to) in retargets {
+            motion.retarget_trans(self.id, prop, &item, from, to);
+        }
+        for (prop, end) in over {
+            motion.end_trans(self.id, prop, end);
         }
     }
 
-    /// What the keyframes of animation `name` can do to the element.
-    fn animation_effect(&self, name: &str) -> Effect {
+    /// What `frames` can do to the element.
+    fn animation_effect(&self, frames: &[Keyframe], easing: TimingFunction) -> Effect {
         let mut effect = Effect::default();
-        let Some(kf) = self.ctx.keyframes.get(name) else {
-            return effect;
-        };
         // Offsets without a `transform` use the underlying one.
         let mut lists = vec![self.composed_transform()];
         let mut transforms = false;
-        for d in kf.frames.iter().flat_map(|(_, block)| &block.decls) {
+        for d in frames.iter().flat_map(|f| &f.block.decls) {
             let Some(prop) = motion_prop_for(d.prop) else {
+                effect.layout |= !PAINTED.contains(&d.prop);
                 continue;
             };
             effect.layout |= prop.affects_layout();
@@ -4858,21 +5101,26 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
             }
         }
-        // Keyframes ease between their own values: never beyond them.
-        effect.transform =
-            transforms.then(|| transform_reach(lists.iter().map(Vec::as_slice), 0.0));
+        effect.transform = transforms.then(|| {
+            // (Values added to the element's own come on top of each other.)
+            let sum: Vec<MOp> = if frames.iter().any(|f| f.add) {
+                lists.concat()
+            } else {
+                Vec::new()
+            };
+            let excess = frames
+                .iter()
+                .map(|f| crate::motion::overshoot(f.easing.unwrap_or(easing)))
+                .fold(0.0, f32::max);
+            let lists = lists.iter().map(Vec::as_slice).chain([&sum[..]]);
+            transform_reach(lists, excess)
+        });
         effect
     }
 
-    /// Interpolate the keyframes of animation `name` at `progress` and set
-    /// the supported properties.
-    fn apply_animation(&mut self, name: &str, progress: f32) {
-        let map = self.ctx.keyframes;
-        let Some(kf) = map.get(name).copied() else {
-            return;
-        };
-        let mut updates: Vec<(MotionProp, MotionValue)> = Vec::new();
-        self.keyframe_values(kf, progress, &mut updates);
+    /// Set the properties that interpolate as computed values.
+    fn apply_animation(&mut self, playing: &Playing, at: f32) {
+        let updates = self.keyframe_values(playing, at);
         for (prop, value) in updates {
             match (prop.transform_part(), value) {
                 (Some(part), MotionValue::Transform(ops)) => {
@@ -4885,73 +5133,34 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
     }
 
-    /// One animated value per property declared by `kf`, at `progress`.
-    fn keyframe_values(
-        &self,
-        kf: &crate::keyframes::Keyframes,
-        progress: f32,
-        out: &mut Vec<(MotionProp, MotionValue)>,
-    ) {
-        let mut order: Vec<usize> = (0..kf.frames.len()).collect();
-        order.sort_by(|&a, &b| kf.frames[a].0.total_cmp(&kf.frames[b].0));
-        let mut props: Vec<Prop> = Vec::new();
-        for &i in &order {
-            for d in &kf.frames[i].1.decls {
-                if motion_prop_for(d.prop).is_some() && !props.contains(&d.prop) {
-                    props.push(d.prop);
-                }
-            }
-        }
-        for prop in props {
+    /// One animated value per property that interpolates as a computed
+    /// value.
+    fn keyframe_values(&self, playing: &Playing, at: f32) -> Vec<(MotionProp, MotionValue)> {
+        let mut out = Vec::new();
+        for prop in crate::mix::declared(&playing.frames) {
             let Some(mprop) = motion_prop_for(prop) else {
                 continue;
             };
-            // The keyframes that declare this property, merged by offset.
-            let mut frames: Vec<(f32, Option<&Value>)> = Vec::new();
-            for &i in &order {
-                let (off, block) = &kf.frames[i];
-                let Some(d) = block.decls.iter().rev().find(|d| d.prop == prop) else {
-                    continue;
-                };
-                match frames.last_mut() {
-                    Some(last) if (last.0 - off).abs() < 1e-6 => last.1 = Some(&d.value),
-                    _ => frames.push((*off, Some(&d.value))),
-                }
-            }
-            let Some(first) = frames.first() else {
+            let css = playing.name.is_some();
+            let Some(step) = crate::mix::step(&playing.frames, prop, at, playing.easing, css)
+            else {
                 continue;
             };
-            if first.0 > 0.0 {
-                frames.insert(0, (0.0, None));
-            }
-            if frames.last().is_some_and(|f| f.0 < 1.0) {
-                frames.push((1.0, None));
-            }
-            let mut lo = 0;
-            for (i, (off, _)) in frames.iter().enumerate() {
-                if *off <= progress + 1e-6 {
-                    lo = i;
+            let own = || self.own_motion_value(mprop, false);
+            let value = |v: Option<(&Value, bool)>| match v {
+                Some((v, add)) => {
+                    let v = self.motion_keyframe_value(prop, mprop, v)?;
+                    if add { own()?.plus(v) } else { Some(v) }
                 }
-            }
-            let hi = (lo + 1).min(frames.len() - 1);
-            let (lo_off, lo_val) = frames[lo];
-            let (hi_off, hi_val) = frames[hi];
-            let t = if hi_off > lo_off {
-                ((progress - lo_off) / (hi_off - lo_off)).clamp(0.0, 1.0)
-            } else {
-                0.0
+                None => own(),
             };
-            let at = |v: Option<&Value>| match v {
-                Some(v) => self.motion_keyframe_value(prop, mprop, v),
-                None => self.own_motion_value(mprop, false),
-            };
-            let (Some(a), Some(b)) = (at(lo_val), at(hi_val)) else {
-                continue;
-            };
-            if let Some(v) = a.interpolate(&b, t) {
+            if let (Some(a), Some(b)) = (value(step.from), value(step.to))
+                && let Some(v) = a.interpolate(&b, step.t)
+            {
                 out.push((mprop, v));
             }
         }
+        out
     }
 
     /// A keyframe declaration's value as an interpolable value.
@@ -4963,6 +5172,9 @@ impl<'b, 'a> Builder<'b, 'a> {
     ) -> Option<MotionValue> {
         Some(match v {
             Value::WithText(v, _) => return self.motion_keyframe_value(prop, mprop, v),
+            Value::Unparsed(_) => {
+                return self.motion_keyframe_value(prop, mprop, &self.specified(prop, v)?);
+            }
             Value::Number(n) if prop == Prop::Opacity => MotionValue::Opacity(n.clamp(0.0, 1.0)),
             Value::Color(c) => MotionValue::Color(c.resolve(self.s.color, self.s.color_scheme)),
             Value::Transform(t) => {
@@ -5005,8 +5217,19 @@ impl<'b, 'a> Builder<'b, 'a> {
 
     /// Set one property to an interpolated value (overwriting the cascade).
     fn set_motion_value(&mut self, prop: MotionProp, value: MotionValue) {
+        // (Easings overshoot into what no declaration could say.)
+        let size = |v: LengthPercentageAuto| match v {
+            LengthPercentageAuto::Px(v) => LengthPercentageAuto::Px(v.max(0.0)),
+            LengthPercentageAuto::Percent(v) => LengthPercentageAuto::Percent(v.max(0.0)),
+            v => v,
+        };
+        let length = |v: LengthPercentage| match v {
+            LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
+            LengthPercentage::Percent(v) => LengthPercentage::Percent(v.max(0.0)),
+            v => v,
+        };
         match (prop, value) {
-            (MotionProp::Opacity, MotionValue::Opacity(v)) => self.s.opacity = v,
+            (MotionProp::Opacity, MotionValue::Opacity(v)) => self.s.opacity = v.clamp(0.0, 1.0),
             (MotionProp::Visibility, MotionValue::Visibility(v)) => self.s.visibility = v,
             (MotionProp::Color, MotionValue::Color(c)) => {
                 self.s.color = c;
@@ -5015,13 +5238,6 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::BackgroundColor, MotionValue::Color(c)) => {
                 self.s.background_color = c;
                 self.s.set_color_origin(ColorSlot::BackgroundColor, None);
-            }
-            (MotionProp::BorderColor, MotionValue::BorderColors(cs)) => {
-                for (i, c) in cs.into_iter().enumerate() {
-                    *edge(&mut self.s.border_color, i) = c;
-                    self.s.set_color_origin(ColorSlot::border(i), None);
-                    self.f.border_color_current[i] = false;
-                }
             }
             (prop, MotionValue::Color(c))
                 if matches!(
@@ -5045,10 +5261,34 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::Transform, MotionValue::Transform(ops)) => {
                 self.f.motion_transform = Some(ops);
             }
-            (MotionProp::Width, MotionValue::LengthAuto(v)) => self.s.width = v,
-            (MotionProp::Height, MotionValue::LengthAuto(v)) => self.s.height = v,
-            (MotionProp::MaxWidth, MotionValue::LengthAuto(v)) => self.s.max_width = v,
-            (MotionProp::MaxHeight, MotionValue::LengthAuto(v)) => self.s.max_height = v,
+            (MotionProp::Width, MotionValue::LengthAuto(v)) => self.s.width = size(v),
+            (MotionProp::Height, MotionValue::LengthAuto(v)) => self.s.height = size(v),
+            (MotionProp::MaxWidth, MotionValue::LengthAuto(v)) => self.s.max_width = size(v),
+            (MotionProp::MaxHeight, MotionValue::LengthAuto(v)) => self.s.max_height = size(v),
+            (MotionProp::MinWidth, MotionValue::LengthAuto(v)) => self.s.min_width = size(v),
+            (MotionProp::MinHeight, MotionValue::LengthAuto(v)) => self.s.min_height = size(v),
+            (MotionProp::BorderWidth(i), MotionValue::Number(v)) => {
+                let w = &mut self.s.border_width;
+                *[&mut w.top, &mut w.right, &mut w.bottom, &mut w.left][usize::from(i)] =
+                    v.max(0.0);
+            }
+            (MotionProp::Radius(i), MotionValue::Pair(x, y)) => {
+                let corner = &mut self.s.border_radius[usize::from(i)];
+                (corner.x, corner.y) = (length(x), length(y));
+            }
+            (MotionProp::BoxShadow, MotionValue::Shadows(v)) => self.s.box_shadow = v,
+            (MotionProp::Filter, MotionValue::Filters(v)) => self.s.filter = v,
+            (MotionProp::BackdropFilter, MotionValue::Filters(v)) => self.s.backdrop_filter = v,
+            (MotionProp::FontSize, MotionValue::Number(v)) => self.s.font_size = v.max(0.0),
+            (MotionProp::LetterSpacing, MotionValue::Number(v)) => self.s.letter_spacing = v,
+            (MotionProp::FlexGrow, MotionValue::Number(v)) => self.s.flex_grow = v.max(0.0),
+            (MotionProp::RowGap, MotionValue::Length(v)) => self.s.row_gap = length(v),
+            (MotionProp::ColumnGap, MotionValue::Length(v)) => self.s.column_gap = length(v),
+            (MotionProp::Fill, MotionValue::Color(c)) => self.s.fill = SvgPaint::Color(c),
+            (MotionProp::Stroke, MotionValue::Color(c)) => self.s.stroke = SvgPaint::Color(c),
+            (MotionProp::StrokeWidth, MotionValue::Number(v)) => {
+                self.s.stroke_width = Some(v.max(0.0));
+            }
             (MotionProp::Top, MotionValue::LengthAuto(v)) => self.s.inset.top = v,
             (MotionProp::Right, MotionValue::LengthAuto(v)) => self.s.inset.right = v,
             (MotionProp::Bottom, MotionValue::LengthAuto(v)) => self.s.inset.bottom = v,
@@ -5057,10 +5297,12 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::MarginRight, MotionValue::LengthAuto(v)) => self.s.margin.right = v,
             (MotionProp::MarginBottom, MotionValue::LengthAuto(v)) => self.s.margin.bottom = v,
             (MotionProp::MarginLeft, MotionValue::LengthAuto(v)) => self.s.margin.left = v,
-            (MotionProp::PaddingTop, MotionValue::Length(v)) => self.s.padding.top = v,
-            (MotionProp::PaddingRight, MotionValue::Length(v)) => self.s.padding.right = v,
-            (MotionProp::PaddingBottom, MotionValue::Length(v)) => self.s.padding.bottom = v,
-            (MotionProp::PaddingLeft, MotionValue::Length(v)) => self.s.padding.left = v,
+            (MotionProp::PaddingTop, MotionValue::Length(v)) => self.s.padding.top = length(v),
+            (MotionProp::PaddingRight, MotionValue::Length(v)) => self.s.padding.right = length(v),
+            (MotionProp::PaddingBottom, MotionValue::Length(v)) => {
+                self.s.padding.bottom = length(v);
+            }
+            (MotionProp::PaddingLeft, MotionValue::Length(v)) => self.s.padding.left = length(v),
             _ => {}
         }
     }
@@ -6585,6 +6827,7 @@ mod tests {
     use lumen_common::style::{ColorScheme, LengthPercentage, LengthPercentageAuto, StyleEngine};
 
     use super::*;
+    use lumen_common::style::{MotionChange, MotionEvent};
     use crate::CssEngine;
 
     const CSS: &str = "
@@ -7528,7 +7771,10 @@ mod tests {
             doc.set_attribute(x, "class", class);
             let changes = doc.take_changes();
             engine.restyle(&motion_input(doc, &sheets, &media), map, &changes);
-            (map.take_motion().len(), map.get(x).unwrap().opacity)
+            let starts = |e: &&MotionEvent| e.change == MotionChange::Start;
+            let events = map.take_motion();
+            let started = events.iter().filter(starts).count();
+            (started, map.get(x).unwrap().opacity)
         };
         for round in 0..3 {
             // (The page's tick then puts it at its first value.)
@@ -7554,5 +7800,54 @@ mod tests {
         assert!((map.get(x).unwrap().opacity - 0.52).abs() < 1e-5);
         assert_eq!(set(&mut doc, &mut map, ""), (0, 1.0), "canceled at once");
         assert!(engine.motion_targets(&map).is_empty());
+    }
+
+    /// Transitions and animations say when they are canceled, retargeted or
+    /// retimed; a reversed transition takes as long as it ran.
+    #[test]
+    fn runs_report_what_happens_to_them() {
+        use MotionChange::{Cancel, Retime, Start};
+        advance(0);
+        let (engine, mut doc, sheets, x) = motion_fixture(
+            "#x { opacity: 1; transition: opacity .2s linear } #x.go { opacity: 0 }
+             #x.half { opacity: .5 } #x.stop { opacity: 0; transition: none }
+             @keyframes k { to { color: red } }
+             #x.k { animation: k .4s } #x.long { animation: k 1s }
+             #x.wait { animation: k .4s; animation-play-state: paused } #x.gone { display: none }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let mut map = engine.compute_styles(&motion_input(&doc, &sheets, &media));
+        let mut set = |class: &str| {
+            for _ in 0..3 {
+                engine.tick_motion(&motion_input(&doc, &sheets, &media), &mut map, None);
+            }
+            advance(50);
+            engine.tick_motion(&motion_input(&doc, &sheets, &media), &mut map, None);
+            doc.set_attribute(x, "class", class);
+            let changes = doc.take_changes();
+            engine.restyle(&motion_input(&doc, &sheets, &media), &mut map, &changes);
+            map.take_motion()
+                .iter()
+                .map(|e| (e.change, (e.duration * 1000.0).round()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(set("go"), [(Start, 200.0)]);
+        assert_eq!(set("half"), [(Cancel, 200.0), (Start, 200.0)]);
+        assert_eq!(set("stop"), [(Cancel, 200.0)]);
+        assert_eq!(set(""), [(Start, 200.0)]);
+        // Back after a quarter of the way.
+        assert_eq!(set("go"), [(Cancel, 200.0), (Start, 50.0)]);
+        assert_eq!(set(""), [(Start, 200.0)], "the other one was over");
+        assert_eq!(set("gone"), [(Cancel, 200.0)]);
+        assert_eq!(set("k"), [(Start, 400.0)]);
+        assert_eq!(set("long"), [(Retime, 1000.0)]);
+        assert_eq!(set("wait"), [(Retime, 400.0)]);
+        assert_eq!(set(""), [(Cancel, 400.0)]);
     }
 }

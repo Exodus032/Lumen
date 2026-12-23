@@ -568,19 +568,19 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     let size_style = child_style.size();
     let style_size = size_style
         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
+        .apply_aspect_ratio_within(aspect_ratio, || (child_style.min_size().maybe_resolve(area_size, |val, basis| tree.calc(val, basis)), child_style.max_size().maybe_resolve(area_size, |val, basis| tree.calc(val, basis))))
         .maybe_add(box_sizing_adjustment);
     let mut min_size = child_style
         .min_size()
         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
+        .transfer_limit(size_style.maybe_resolve(area_size, |val, basis| tree.calc(val, basis)), aspect_ratio)
         .maybe_add(box_sizing_adjustment)
         .or(padding_border_sum.map(Some))
         .maybe_max(padding_border_sum);
     let max_size = child_style
         .max_size()
         .maybe_resolve(area_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
+        .transfer_limit(size_style.maybe_resolve(area_size, |val, basis| tree.calc(val, basis)), aspect_ratio)
         .maybe_add(box_sizing_adjustment);
     let mut known_dimensions = style_size.maybe_clamp(min_size, max_size);
 

@@ -1,6 +1,7 @@
 //! Fonts as far as text needs them: how strings split into codes, each
 //! code's text and advance width, and the line's vertical extent.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::cid;
@@ -12,6 +13,8 @@ use super::tables;
 
 /// Most width entries kept of a composite font.
 const MAX_WIDTHS: usize = 1 << 17;
+/// Longest glyph name read.
+const MAX_NAME: usize = 255;
 /// Most a ToUnicode CMap or an embedded font file may decode to.
 const MAX_FONT_DATA: usize = MAX_STREAM / 4;
 
@@ -61,6 +64,9 @@ enum Encoding {
 /// `uniXXXX`/`uXXXXXX`, `_` and `.` conventions).
 fn glyph_text(name: &[u8]) -> Option<String> {
     let name = std::str::from_utf8(name).ok()?;
+    if name.len() > MAX_NAME {
+        return None;
+    }
     let name = name.split('.').next().filter(|n| !n.is_empty())?;
     let mut out = String::new();
     for part in name.split('_') {
@@ -243,6 +249,24 @@ impl Font {
         }
     }
 
+    /// Memory it takes.
+    pub fn bytes(&self) -> usize {
+        let codes = match &self.codes {
+            Codes::Simple { .. } => 2048,
+            Codes::Composite {
+                encoding, widths, ..
+            } => {
+                let map = match encoding {
+                    Encoding::Custom(map) => map.bytes(),
+                    Encoding::Legacy(codes) => codes.bytes(),
+                    Encoding::Identity | Encoding::Utf16(_) => 0,
+                };
+                size_of_val(&**widths) + map
+            }
+        };
+        size_of::<Font>() + self.to_unicode.bytes() + codes
+    }
+
     /// Helvetica, for text shown without a usable font.
     pub fn fallback() -> Font {
         let dict = Dict::default();
@@ -292,7 +316,7 @@ impl Font {
             };
         }
         // Names of several characters (`f_i`) go beside the table.
-        let mut several: Vec<(u32, String)> = Vec::new();
+        let mut several: BTreeMap<u32, String> = BTreeMap::new();
         if let Some(d) = encoding.dict() {
             let differences = file.value(d, "Differences");
             file.charge(differences.array().len());
@@ -310,7 +334,9 @@ impl Font {
                             let mut chars = s.chars();
                             *slot = chars.next().unwrap_or('\0');
                             if chars.next().is_some() {
-                                several.push((code as u32, s));
+                                several.insert(code as u32, s);
+                            } else {
+                                several.remove(&(code as u32));
                             }
                         }
                         code = code.saturating_add(1);
@@ -458,6 +484,10 @@ impl Font {
             };
             match second {
                 Obj::Array(a) => {
+                    // (The same array may come again and again.)
+                    if !file.charge(a.len()) {
+                        break;
+                    }
                     for (c, w) in (first..).zip(a.iter()) {
                         let w = file.resolve(w).num().unwrap_or(0.0) as f32;
                         // Runs of one width share an entry.

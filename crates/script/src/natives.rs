@@ -1458,30 +1458,127 @@ fn media_context(s: &Shared) -> MediaContext {
     }
 }
 
-/// Insert the `document.write` output buffered while the parser-inserted
-/// script `script` ran, right after it.
+/// Whether written markup stands on its own, so that script finds its
+/// elements right after `document.write()`: every element is closed. Scripts
+/// wait for the end of the running one.
+fn is_complete_markup(markup: &str) -> bool {
+    const VOID: [&str; 13] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+        "track", "wbr",
+    ];
+    let mut open: Vec<String> = Vec::new();
+    let mut rest = markup;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            let Some(end) = comment.find("-->") else {
+                return false;
+            };
+            rest = &comment[end + 3..];
+            continue;
+        }
+        let close = rest.starts_with('/');
+        let name: String = rest[usize::from(close)..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '>' | '/' | '<'))
+            .flat_map(char::to_lowercase)
+            .collect();
+        let mut quote = None;
+        let end = rest.char_indices().find(|&(_, c)| match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                false
+            }
+            None => {
+                if matches!(c, '"' | '\'') {
+                    quote = Some(c);
+                }
+                c == '>'
+            }
+        });
+        let Some((end, _)) = end else {
+            return false;
+        };
+        rest = &rest[end + 1..];
+        if close {
+            if open.last().is_some_and(|o| *o == name) {
+                open.pop();
+            }
+        } else if name == "script" {
+            return false;
+        } else if name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !VOID.contains(&name.as_str())
+        {
+            open.push(name);
+        }
+    }
+    open.is_empty()
+}
+
+/// Insert `document.write` output of the parser-inserted script `script`
+/// right after it and what it wrote before. In `<head>`, the first element
+/// that does not belong there starts the body, as in the parser.
 pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
+    const HEAD: [&str; 8] = [
+        "base", "link", "meta", "noscript", "script", "style", "template", "title",
+    ];
     let html = s.services.html.clone();
     let mut host = s.host.borrow_mut();
     let doc = host.document_mut();
     let Some(parent) = doc.node(script).parent() else {
         return;
     };
-    let nodes = html.parse_fragment(doc, parent, markup);
-    let next = doc.node(script).next_sibling();
+    let in_head = doc.element(parent).is_some_and(|e| e.is("head"));
+    let body = doc.body().filter(|_| in_head);
+    let nodes = html.parse_fragment(doc, body.unwrap_or(parent), markup);
+    let tail = |cell: &std::cell::Cell<Option<NodeId>>, doc: &Document, parent| {
+        cell.get().filter(|&t| doc.node(t).parent() == Some(parent))
+    };
+    let mut last = tail(&s.written, doc, parent).unwrap_or(script);
+    let mut in_body = tail(&s.written_to_body, doc, body.unwrap_or(parent));
     for n in nodes {
-        match next {
-            Some(r) => doc.insert_before(parent, n, r),
-            None => doc.append_child(parent, n),
+        let fits = body.is_none()
+            || match doc.element(n) {
+                Some(e) => HEAD.contains(&e.name.as_str()),
+                None => doc.text(n).is_none_or(|t| t.trim().is_empty()),
+            };
+        if let (Some(body), true) = (body, !fits || in_body.is_some()) {
+            let next = match in_body {
+                Some(t) => doc.node(t).next_sibling(),
+                None => doc.node(body).first_child(),
+            };
+            insert_at(doc, body, n, next);
+            in_body = Some(n);
+        } else {
+            let next = doc.node(last).next_sibling();
+            insert_at(doc, parent, n, next);
+            last = n;
         }
+    }
+    s.written.set(Some(last));
+    if body.is_some() {
+        s.written_to_body.set(in_body);
+    }
+}
+
+fn insert_at(doc: &mut Document, parent: NodeId, node: NodeId, next: Option<NodeId>) {
+    match next {
+        Some(r) => doc.insert_before(parent, node, r),
+        None => doc.append_child(parent, node),
     }
 }
 
 /// The text of stripped script `url` again, for `toString` (`fnsource.rs`):
 /// normally served by the fetcher's memory cache, which holds the response
 /// the page ran. UTF-8 only (other encodings fail the caller's hash check).
-fn refetch_script(s: &Shared, url: &str) -> Option<String> {
+fn refetch_script(s: &Shared, url: &str, cors: Option<Credentials>) -> Option<String> {
     let mut req = Request::from_client(Url::parse(url).ok()?, Destination::Script, &s.client());
+    if let Some(credentials) = cors {
+        req.mode = Mode::Cors;
+        req.credentials = credentials;
+    }
     // (It was allowed when it ran.)
     req.checks.clear();
     let fetcher = s.services.fetcher.clone();
@@ -1571,6 +1668,36 @@ macro_rules! define_natives {
             }};
         }
     };
+}
+
+/// `[change, node, name, transition, delay, duration, iterations, paused]`
+/// per event (`I.motion`).
+pub(crate) fn motion_rows<'js>(
+    ctx: &Ctx<'js>,
+    events: &[lumen_common::style::MotionEvent],
+) -> Result<rquickjs::Array<'js>> {
+    use lumen_common::style::MotionChange as C;
+    let rows = rquickjs::Array::new(ctx.clone())?;
+    for (k, m) in events.iter().enumerate() {
+        let row = rquickjs::Array::new(ctx.clone())?;
+        row.set(
+            0,
+            match m.change {
+                C::Start => "start",
+                C::Cancel => "cancel",
+                C::Retime => "retime",
+            },
+        )?;
+        row.set(1, m.node.index() as u32)?;
+        row.set(2, &*m.name)?;
+        row.set(3, m.transition)?;
+        row.set(4, m.delay)?;
+        row.set(5, m.duration)?;
+        row.set(6, m.iterations)?;
+        row.set(7, m.paused)?;
+        rows.set(k, row)?;
+    }
+    Ok(rows)
 }
 
 /// Install every native function into `n` (once; `__ready` guards re-entry).
@@ -2285,6 +2412,34 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
     });
+    // `rects` of UTF-16 units `from..to` of a text node.
+    def!("textRects", |sh,
+                       ctx: Ctx<'js>,
+                       raw: u32,
+                       from: usize,
+                       to: usize|
+     -> Result<Vec<f64>> {
+        let (id, bytes) = sh.with_doc(|d| -> Result<_> {
+            let id = node(&ctx, d, raw)?;
+            let text = d.text(id).unwrap_or("");
+            let byte = |units: usize| {
+                let mut seen = 0;
+                text.char_indices()
+                    .find(|(_, c)| {
+                        let found = seen >= units;
+                        seen += c.len_utf16();
+                        found
+                    })
+                    .map_or(text.len(), |(i, _)| i)
+            };
+            Ok((id, byte(from)..byte(to)))
+        })?;
+        let rects = sh.host.borrow_mut().text_rects(id, bytes);
+        Ok(rects
+            .into_iter()
+            .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
+            .collect())
+    });
     // The caret position under a client point: `[text node, UTF-16 offset]`.
     def!("caretAt", |sh, x: f64, y: f64| -> Nullable<Vec<u32>> {
         let scroll = sh.host.borrow().viewport().scroll;
@@ -2733,6 +2888,106 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             vec![parent, px(r.x), px(r.y), px(r.width), px(r.height)]
         }))
     });
+    // `Element.animate()`: animation `id` of `raw` with keyframes `[offset,
+    // declarations, easing, adds]` (null: as before) and its numbers
+    // `[duration, delay, iterations, iteration start, current time, rate]`
+    // (seconds).
+    def!("animate", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     id: u32,
+                     frames: Option<Vec<rquickjs::Array<'js>>>,
+                     numbers: Vec<f64>,
+                     words: Vec<String>|
+     -> Result<()> {
+        use lumen_common::style as css;
+        let node = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let easing = |s: &str| css::TimingFunction::from_css(s).unwrap_or_default();
+        let frames = frames.map(|frames| {
+            let frame = |f: rquickjs::Array<'js>| -> Result<css::ScriptKeyframe> {
+                Ok(css::ScriptKeyframe {
+                    offset: f.get::<f64>(0)? as f32,
+                    css: f.get(1)?,
+                    easing: easing(&f.get::<String>(2)?),
+                    add: f.get(3)?,
+                })
+            };
+            frames.into_iter().map(frame).collect::<Result<Vec<_>>>()
+        });
+        let number = |i: usize| numbers.get(i).map_or(0.0, |v| *v as f32);
+        let word = |i: usize| words.get(i).map_or("", |w| w.as_str());
+        let animation = css::ScriptAnimation {
+            id,
+            node,
+            frames: frames.transpose()?,
+            run: css::AnimationRun {
+                name: "".into(),
+                duration: number(0),
+                delay: number(1),
+                iterations: number(2),
+                direction: css::AnimationDirection::from_css(word(0)).unwrap_or_default(),
+                fill: css::AnimationFillMode::from_css(word(1)).unwrap_or_default(),
+                timing: easing(word(2)),
+                paused: word(3) == "paused",
+                drive: None,
+            },
+            iteration_start: number(3),
+            time: number(4),
+            rate: number(5),
+        };
+        sh.host.borrow_mut().set_animation(animation);
+        Ok(())
+    });
+    def!("animateStop", |sh, raw: u32, id: u32| {
+        // (Its element may be gone: ids of freed nodes name nothing.)
+        let node = sh.with_doc(|d| {
+            let node = NodeId::from_index(raw as usize);
+            (raw as usize) < d.len() && d.node(node).is_element()
+        });
+        if node {
+            let node = NodeId::from_index(raw as usize);
+            sh.host.borrow_mut().remove_animation(node, id);
+        }
+    });
+    // A CSS animation or transition: `what` is `cancel`, `pause`, `run` or
+    // `seek` (to `to` seconds).
+    def!("motionControl", |sh,
+                           ctx: Ctx<'js>,
+                           raw: u32,
+                           name: String,
+                           transition: bool,
+                           what: String,
+                           to: f64|
+     -> Result<()> {
+        use lumen_common::style::MotionControl as C;
+        let node = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let control = match what.as_str() {
+            "cancel" => C::Cancel,
+            "pause" => C::Pause(true),
+            "run" => C::Pause(false),
+            _ => C::Seek(to as f32),
+        };
+        sh.host
+            .borrow_mut()
+            .control_motion(node, &name, transition, control);
+        Ok(())
+    });
+    // What bringing styles up to date does to animations (`I.motion` rows).
+    def!("takeMotion", |sh,
+                        ctx: Ctx<'js>|
+     -> Result<rquickjs::Array<'js>> {
+        let events = sh.host.borrow_mut().take_motion();
+        motion_rows(&ctx, &events)
+    });
+    def!("easing", |sh, text: String, t: f64| -> Option<f64> {
+        let _ = &sh;
+        let easing = lumen_common::style::TimingFunction::from_css(&text)?;
+        Some(if (0.0..=1.0).contains(&t) {
+            f64::from(easing.eval(t as f32))
+        } else {
+            t
+        })
+    });
     // The CSS transform of an element inside an SVG image as
     // `[a, b, c, d, e, f]` (empty: none).
     def!("svgTransform", |sh,
@@ -2877,7 +3132,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         match buf.as_mut() {
             Some(b) if sh.ready_state.get() == ReadyState::Loading => {
                 b.push_str(&markup);
-                1
+                let script = sh.current_script.get();
+                let (Some(script), true) = (script, is_complete_markup(b)) else {
+                    return 1;
+                };
+                let markup = std::mem::take(b);
+                drop(buf);
+                flush_document_write(&sh, script, &markup);
+                4
             }
             _ if sh.is_frame.get()
                 && sh.ready_state.get() != ReadyState::Loading
@@ -3277,7 +3539,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let r = sh
             .stripped
             .borrow_mut()
-            .function_source(&file, line, column, |url| refetch_script(&sh, url))
+            .function_source(&file, line, column, |url, cors| {
+                refetch_script(&sh, url, cors)
+            })
             .map(str::to_owned);
         if *crate::profile::TRACE && started.elapsed().as_millis() >= 10 {
             eprintln!(
@@ -3993,6 +4257,8 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
 
 /// The `crypto.subtle` natives of a document or worker realm.
 pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<()> {
+    use crate::webcrypto::Sealed as Key;
+    type Sealed<'js> = rquickjs::Class<'js, Key>;
     // (Stateless: `def!` clones something.)
     let s = Rc::new(());
     define_natives!(ctx, n, s, $);
@@ -4000,6 +4266,25 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
     // Binary arguments/results travel as Latin-1 strings (`latin1`); the JS
     // chunk converts to/from typed arrays. All CNG work is synchronous here;
     // the JS side resolves the returned promise asynchronously.
+    def!("keySeal", |_sh,
+                     kind: String,
+                     extractable: bool,
+                     material: String|
+     -> Key {
+        Key::new(&kind, extractable, latin1(&material))
+    });
+    def!("keyType", |_sh, key: Sealed<'js>| -> &'static str {
+        key.borrow().kind
+    });
+    def!("keyExtractable", |_sh, key: Sealed<'js>| -> bool {
+        key.borrow().extractable
+    });
+    def!("keyMaterial", |_sh, key: Sealed<'js>| -> String {
+        latin1_string(&key.borrow().material)
+    });
+    def!("randomLatin", |_sh, len: u32| -> String {
+        latin1_string(&random_bytes(len.min(65536) as usize))
+    });
     def!("subtleDigest", |_sh,
                           ctx: Ctx<'js>,
                           alg: String,
@@ -4105,18 +4390,20 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
     // --- Web Crypto: asymmetric keys (RSA/ECDSA/ECDH) --------------------------------------
     def!("subtleRsaGenerate", |_sh,
                                ctx: Ctx<'js>,
-                               bits: u32|
-     -> Result<Vec<String>> {
+                               bits: u32,
+                               extractable: bool|
+     -> Result<Vec<Key>> {
         crate::webcrypto::rsa_generate(bits)
-            .map(|(p, s)| vec![latin1_string(&p), latin1_string(&s)])
+            .map(|pair| Key::pair(pair, extractable))
             .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
     def!("subtleEcGenerate", |_sh,
                               ctx: Ctx<'js>,
-                              curve: String|
-     -> Result<Vec<String>> {
+                              curve: String,
+                              extractable: bool|
+     -> Result<Vec<Key>> {
         crate::webcrypto::ec_generate(&curve)
-            .map(|(p, s)| vec![latin1_string(&p), latin1_string(&s)])
+            .map(|pair| Key::pair(pair, extractable))
             .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
     def!("subtleRsaSign", |_sh,
@@ -4210,6 +4497,16 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
      -> Result<String> {
         crate::webcrypto::ecdh(&latin1(&priv_der), &latin1(&pub_der), len as usize)
             .map(|v| latin1_string(&v))
+            .map_err(|m| dom_err(&ctx, "OperationError", &m))
+    });
+    // Only the modulus and the public exponent of a key of either kind.
+    def!("subtleRsaPublic", |_sh,
+                             ctx: Ctx<'js>,
+                             der: String,
+                             private: bool|
+     -> Result<Vec<String>> {
+        crate::webcrypto::rsa_parts(&latin1(&der), private)
+            .map(|parts| parts.iter().take(2).map(|v| latin1_string(v)).collect())
             .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
     def!("subtleRsaParts", |_sh,

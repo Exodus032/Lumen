@@ -4,8 +4,10 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::Instant;
 
+use lumen_rtc::Connection;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use ureq::{Proxy, ProxyProtocol};
@@ -115,6 +117,19 @@ pub(crate) fn connect(
         }
         other => Err(refused(&format!("unsupported proxy type {other}"))),
     }
+}
+
+/// The way of WebRTC through `proxy`.
+pub(crate) fn tunnel(proxy: Proxy, tcp: Arc<tcp::Tcp>) -> lumen_rtc::Tunnel {
+    Arc::new(move |host, port| {
+        Ok(match connect(Some(&proxy), &tcp, host, port)? {
+            Stream::Tcp(socket) => Connection { socket, tls: None },
+            Stream::Tls(stream) => Connection {
+                socket: stream.sock,
+                tls: Some(stream.conn),
+            },
+        })
+    })
 }
 
 fn refused(why: &str) -> io::Error {
@@ -384,6 +399,47 @@ mod tests {
             assert_eq!(&hi, b"hi", "{scheme}");
             assert_eq!(seen.recv().unwrap(), expected, "{scheme}");
         }
+    }
+
+    /// So do relays of WebRTC, the one thing it may use then.
+    #[test]
+    fn webrtc_uses_the_proxy() {
+        use lumen_common::net::Fetcher;
+        use lumen_common::rtc::{ChannelInit, Configuration, Event, IceServer, Shown};
+        let connect = b"CONNECT relay.invalid:443 HTTP/1.1\r\nHost: relay.invalid:443\r\n\r\n";
+        let refusal = b"HTTP/1.1 403 No\r\n\r\n";
+        let (port, seen) = scripted(vec![(connect.to_vec(), refusal.to_vec())]);
+        let proxy = Proxy::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let fetcher = crate::NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), Some(proxy));
+        let server = |url: &str| IceServer {
+            url: url.to_owned(),
+            username: String::new(),
+            credential: String::new(),
+        };
+        let config = Configuration {
+            servers: vec![
+                server("stun:stun.invalid"),
+                server("turns:relay.invalid:443"),
+            ],
+            ..Configuration::default()
+        };
+        let (tx, wake) = mpsc::channel();
+        let waker = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut peer = fetcher.rtc().unwrap().open(config, None, Some(waker));
+        peer.create_channel(ChannelInit::default()).unwrap();
+        peer.set_local(None, "", Shown { addresses: false })
+            .unwrap();
+        let mut done = false;
+        while !done {
+            while let Some(event) = peer.next_event() {
+                assert!(!matches!(event, Event::Candidate(_)), "{event:?}");
+                done |= event == Event::Gathering("complete");
+            }
+            let _ = wake.recv_timeout(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(seen.recv().unwrap(), [connect.to_vec()]);
     }
 
     /// `new WebSocket` goes through the fetcher's proxy, names unresolved.

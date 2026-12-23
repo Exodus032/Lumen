@@ -31,6 +31,16 @@ pub(crate) enum Target {
     },
 }
 
+impl Link {
+    pub fn bytes(&self) -> usize {
+        let text = match &self.target {
+            Target::Url(url) => url.len(),
+            Target::Page { .. } => 0,
+        };
+        size_of::<Link>() + text
+    }
+}
+
 /// `v` of `size` as a fraction of 65535.
 pub(super) fn fraction(v: f64, size: f64) -> u16 {
     ((v / size).clamp(0.0, 1.0) * 65_535.0).round() as u16
@@ -74,7 +84,7 @@ impl Reader {
                 let uri = self.file.value(a, "URI");
                 let uri = uri.string().filter(|u| u.len() <= MAX_URL)?;
                 let uri = String::from_utf8_lossy(uri).trim().to_owned();
-                (!uri.is_empty()).then(|| Target::Url(uri.into()))
+                (!uri.is_empty() && self.keep(uri.len())).then(|| Target::Url(uri.into()))
             }
             Some(a) if self.file.value(a, "S").is_name("GoTo") => {
                 self.destination(&self.file.value(a, "D"))

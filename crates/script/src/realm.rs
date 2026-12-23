@@ -80,3 +80,40 @@ pub(crate) fn ask<'js>(ctx: &Ctx<'js>, doc: u32, question: &Value<'js>) -> Resul
     }
     Ok(value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rquickjs::{Context, Function, Runtime};
+
+    /// A hook that replaces itself stays whole until it returns.
+    #[test]
+    fn a_running_hook_is_held() {
+        let runtime = Runtime::new().unwrap();
+        let owner = Context::full(&runtime).unwrap();
+        let other = Context::full(&runtime).unwrap();
+        owner.with(|ctx| {
+            let replace = Function::new(ctx.clone(), |ctx: Ctx<'_>| -> Result<()> {
+                let name = ctx.eval("'owner'")?;
+                set_hook(&ctx, 7, &name, &ctx.eval("() => 'new'")?)
+            });
+            ctx.globals().set("replace", replace.unwrap()).unwrap();
+            let hook = ctx.eval::<Value<'_>, _>(
+                // (Nothing but the engine refers to it.)
+                "(() => { const hook = question => { replace(); \
+                   return question + (held.deref() === undefined ? ' freed' : ' held'); }; \
+                 globalThis.held = new WeakRef(hook); return hook; })()",
+            );
+            let name = ctx.eval("'owner'").unwrap();
+            set_hook(&ctx, 7, &name, &hook.unwrap()).unwrap();
+        });
+        let ask = || {
+            other.with(|ctx| {
+                let question = ctx.eval("'asked'").unwrap();
+                ask(&ctx, 7, &question).unwrap().get::<String>().unwrap()
+            })
+        };
+        assert_eq!(ask(), "asked held");
+        assert_eq!(ask(), "new");
+    }
+}

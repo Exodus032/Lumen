@@ -348,12 +348,12 @@ impl GridItem {
         let inherent_size = self
             .size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
+            .apply_aspect_ratio_within(aspect_ratio, || (self.min_size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis)), self.max_size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))))
             .maybe_add(box_sizing_adjustment);
         let min_size = self
             .min_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
+            .transfer_limit(self.size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis)), aspect_ratio)
             .maybe_add(box_sizing_adjustment)
             // The size of the item is floored by its padding and border
             .or(padding_border_size.map(Some))
@@ -361,7 +361,7 @@ impl GridItem {
         let max_size = self
             .max_size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
+            .transfer_limit(self.size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis)), aspect_ratio)
             .maybe_add(box_sizing_adjustment);
 
         let grid_area_minus_item_margins_size = grid_area_size.maybe_sub(margins).maybe_max(Size::ZERO);
@@ -713,7 +713,7 @@ impl GridItem {
             if self.box_sizing == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
         self.size
             .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(self.aspect_ratio)
+            .apply_aspect_ratio_within(self.aspect_ratio, || (self.min_size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis)), self.max_size.maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))))
             .maybe_add(box_sizing_adjustment)
             .get(axis)
             .map(|size| {

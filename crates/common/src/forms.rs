@@ -340,6 +340,15 @@ impl SelectedFile {
         }
     }
 
+    /// What a document may know of a dragged file before it is dropped
+    /// there: its type.
+    pub fn before_drop(&self) -> SelectedFile {
+        SelectedFile {
+            mime: self.mime.clone(),
+            ..SelectedFile::default()
+        }
+    }
+
     /// The regular file at `path` (`None`: missing, a directory, unreadable
     /// metadata).
     pub fn from_path(path: &Path) -> Option<SelectedFile> {

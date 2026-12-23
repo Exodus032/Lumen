@@ -43,6 +43,7 @@ use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
 use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, Loader, Payload, Target, Work};
+use crate::motion::Asked;
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
 use crate::vitals::Vitals;
@@ -253,7 +254,8 @@ pub(crate) struct DocState {
     /// The source URL chosen for each `<img>` (loaded or loading).
     image_srcs: HashMap<NodeId, ImageSource>,
     /// `<img>` elements whose source must be (re)selected.
-    image_checks: Vec<NodeId>,
+    pub(crate) image_checks: Vec<NodeId>,
+    pub(crate) lazy_images: crate::lazy_images::LazyImages,
     /// Disconnected `<img>`s whose source script set (`new Image()`
     /// preloads, see [`Self::check_detached_image`]): the source and its
     /// outcome. They fetch without being displayed; the decoded pixels are
@@ -295,9 +297,13 @@ pub(crate) struct DocState {
     /// Innermost scroll container of the last pointer press (or of the
     /// focused element): keyboard scrolling targets it first.
     pub scroll_focus: Option<NodeId>,
-    /// Animations/transitions started by style updates since the engine
-    /// last handed them to script.
-    pub motion: Vec<lumen_common::style::MotionStart>,
+    /// What style updates did to animations and transitions since the
+    /// engine last handed it to script.
+    pub motion: Vec<lumen_common::style::MotionEvent>,
+    /// Some of it came since the last rendering turn.
+    pub(crate) motion_waits: bool,
+    /// Elements whose animations script changed since the last style update.
+    animated: Vec<NodeId>,
     /// The running CSS animations/transitions and which of them need frames.
     pub(crate) motion_plan: crate::motion::MotionPlan,
     /// Scrolling drives some animation: it needs a rendering update.
@@ -358,6 +364,8 @@ pub(crate) struct DocState {
     pub selection_drag: Option<crate::selection::SelectionDrag>,
     /// Files dragged from the OS over this document.
     pub file_drag: Option<crate::dnd::FileDrag>,
+    /// What the `drop` being dispatched delivers (script may read it).
+    pub dropped: Option<crate::dnd::Dropped>,
     /// What script said during `dragstart`: what the drag carries, and its
     /// picture with the pointer's place in it.
     pub drag_data: Option<Arc<lumen_common::msg::DragData>>,
@@ -562,6 +570,7 @@ impl DocState {
             content_image_urls: HashSet::new(),
             css_scan: true,
             image_checks,
+            lazy_images: Default::default(),
             detached_images: HashMap::new(),
             failed_images: HashSet::new(),
             preloaded: Vec::new(),
@@ -576,6 +585,8 @@ impl DocState {
             scroll_ended: Vec::new(),
             scroll_focus: None,
             motion: Vec::new(),
+            motion_waits: false,
+            animated: Vec::new(),
             motion_plan: Default::default(),
             scroll_driven: false,
             link_events: HashSet::new(),
@@ -604,6 +615,7 @@ impl DocState {
             selection: None,
             selection_drag: None,
             file_drag: None,
+            dropped: None,
             drag_data: None,
             drag_image: None,
             drag_operation: Default::default(),
@@ -661,6 +673,8 @@ impl DocState {
             || !self.svg_checks.is_empty()
             || self.doc.has_changes()
             || self.sheets_changed
+            || !self.animated.is_empty()
+            || self.motion_waits
     }
 
     /// New media (viewport, scale, color scheme): full restyle, and
@@ -693,7 +707,7 @@ impl DocState {
     /// style computation after sheet/media changes or log overflow), then
     /// image source selection and the title.
     pub fn update_style(&mut self) {
-        self.restyle(true);
+        self.restyle(None);
         self.check_images();
         self.check_css_images();
         self.check_svgs();
@@ -710,13 +724,19 @@ impl DocState {
     /// from the last frame (they advance once per frame, as in the HTML
     /// event loop's "update animations" step).
     pub fn update_style_query(&mut self) {
-        self.restyle(false);
+        self.restyle(Some(Asked::Boxes));
     }
 
-    fn restyle(&mut self, frame: bool) {
+    /// [`Self::update_style_query`] for a question about one node.
+    fn update_node_style(&mut self, node: NodeId) {
+        self.restyle(Some(Asked::Node(node)));
+    }
+
+    /// `asked`: for a question from script instead of a frame.
+    fn restyle(&mut self, asked: Option<Asked>) {
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
-        self.restyle_inner(frame);
+        self.restyle_inner(asked);
         if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
             eprintln!(
                 "lumen-engine: style {} {} ms",
@@ -726,7 +746,7 @@ impl DocState {
         }
     }
 
-    fn restyle_inner(&mut self, frame: bool) {
+    fn restyle_inner(&mut self, asked: Option<Asked>) {
         self.collect_changes();
         if std::mem::take(&mut self.sheets_dirty) {
             self.rebuild_sheets();
@@ -749,7 +769,7 @@ impl DocState {
                 scroll,
                 ..LayoutTree::default()
             };
-            self.styles = StyleMap::new(0);
+            let old = std::mem::replace(&mut self.styles, StyleMap::new(0));
             let input = StyleInput {
                 document: &self.doc,
                 author_sheets: &self.sheets,
@@ -758,7 +778,8 @@ impl DocState {
                 media: &self.media,
                 text: self.services.text.as_ref(),
             };
-            self.styles = self.services.style.compute_styles(&input);
+            // (Which keeps of `old` only what runs.)
+            self.styles = self.services.style.recompute_styles(&input, old);
             self.check_restyled_svgs();
             self.invalidate_layout();
             self.css_scan = true;
@@ -789,37 +810,39 @@ impl DocState {
         let started = self.styles.take_motion();
         // New ones show their first value at once.
         let mut nodes: Vec<NodeId> = started.iter().map(|m| m.node).collect();
+        nodes.append(&mut self.animated);
         // Bounded: a page that never runs script must not accumulate.
+        self.motion_waits |= !started.is_empty();
         if self.motion.len() < MOTION_LIMIT {
             self.motion.extend(started);
         }
         self.motion_plan.stale |= !nodes.is_empty();
         // Running CSS animations and transitions advance once per frame; the
-        // ones nobody sees when script asks for a value (once per task, as
-        // Chrome's timeline stands still inside one: a read/write loop must
-        // not re-cascade each time).
-        if !frame && self.motion_plan.behind(now, self.viewport.visible) {
-            // What shows keeps the values of the last frame.
-            nodes.extend(self.motion_plan.hidden());
+        // ones nobody sees when script asks for a value that depends on them
+        // (once per task, as Chrome's timeline stands still inside one: a
+        // read/write loop must not re-cascade each time).
+        let visible = self.viewport.visible;
+        if asked.is_some() && !visible && self.motion_plan.behind(now) {
+            self.motion_plan.settle(now);
+            self.tick_motion(None);
+            self.motion_plan.ticked(now, false);
+            return;
+        }
+        if let Some(asked) = asked {
             nodes.extend(self.motion_plan.settle(now));
+            if visible {
+                // What shows keeps the values of the last frame.
+                nodes.extend(self.motion_plan.take_behind(asked, &self.doc, now));
+            }
+        } else if visible {
+            nodes.extend(self.motion_plan.due(now));
+        }
+        if !nodes.is_empty() {
             nodes.sort_unstable();
             nodes.dedup();
-            let only = self.viewport.visible.then_some(&nodes[..]);
-            self.tick_motion(only);
-            self.motion_plan.ticked(now, false);
-        } else {
-            if !frame {
-                nodes.extend(self.motion_plan.settle(now));
-            } else if self.viewport.visible {
-                nodes.extend(self.motion_plan.due(now));
-            }
-            if !nodes.is_empty() {
-                nodes.sort_unstable();
-                nodes.dedup();
-                self.tick_motion(Some(&nodes));
-                if frame {
-                    self.motion_plan.ticked(now, true);
-                }
+            self.tick_motion(Some(&nodes));
+            if asked.is_none() {
+                self.motion_plan.ticked(now, true);
             }
         }
     }
@@ -839,6 +862,12 @@ impl DocState {
             .services
             .style
             .tick_motion(&input, &mut self.styles, nodes);
+        // (It may be the pass that sees a changed attribute.)
+        let events = self.styles.take_motion();
+        self.motion_waits |= !events.is_empty();
+        if self.motion.len() < MOTION_LIMIT {
+            self.motion.extend(events);
+        }
         self.apply_style_damage(damage);
     }
 
@@ -1565,9 +1594,8 @@ impl DocState {
             return;
         }
         match (el.name.as_str(), name) {
-            ("img", "src" | "srcset" | "sizes" | "crossorigin") | ("video", "poster") => {
-                self.image_checks.push(element)
-            }
+            ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
+            | ("video", "poster") => self.image_checks.push(element),
             ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
                 if let Some(parent) = self.doc.node(element).parent() {
                     self.check_picture(parent);
@@ -1647,6 +1675,7 @@ impl DocState {
         self.failed_images.remove(&node);
         self.detached_images.remove(&node);
         self.image_checks.retain(|&n| n != node);
+        self.lazy_images.forget(node);
         self.svgs.remove(&node);
         self.svg_checks.retain(|&n| n != node);
         self.sheet_overrides.remove(&node);
@@ -2103,6 +2132,10 @@ impl DocState {
                 continue;
             };
             let is_img = el.is("img");
+            let lazy = is_img
+                && el
+                    .attr("loading")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
             if !self.doc.is_connected(img) {
                 if is_img {
                     self.check_detached_image(img);
@@ -2123,13 +2156,16 @@ impl DocState {
             if self.image_srcs.get(&img) == Some(&source) {
                 continue;
             }
-            self.image_srcs.insert(img, source.clone());
-            self.failed_images.remove(&img);
             let shared = self
                 .image_srcs
                 .iter()
                 .find(|(n, s)| **n != img && **s == source && self.images.contains_key(n))
                 .and_then(|(n, _)| self.images.get(n).cloned());
+            if lazy && shared.is_none() && self.defer_image(img) {
+                continue;
+            }
+            self.image_srcs.insert(img, source.clone());
+            self.failed_images.remove(&img);
             if let Some(image) = shared {
                 self.images.insert(img, image);
                 self.invalidate_layout();
@@ -2767,6 +2803,10 @@ impl DocState {
     /// Inner-scroll geometry of `element` (flush first); `None` when it is
     /// not an inner scroll container.
     pub fn scroll_info(&mut self, element: NodeId) -> Option<ElementScroll> {
+        // Most elements asked about do not scroll, whatever moves inside.
+        self.update_node_style(element);
+        self.flush_layout();
+        self.layout.scroll_extent(element)?;
         self.update_style_query();
         self.flush_layout();
         let (scroll, client) = self.layout.scroll_extent(element)?;
@@ -3185,7 +3225,7 @@ impl ScriptHost for DocState {
         element: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> Option<Arc<ComputedStyle>> {
-        self.update_style_query();
+        self.update_node_style(element);
         if !self.doc.is_connected(element) {
             return None;
         }
@@ -3212,7 +3252,7 @@ impl ScriptHost for DocState {
     }
 
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let rects = self.layout.document_rects_in(
             node,
@@ -3223,24 +3263,31 @@ impl ScriptHost for DocState {
         self.with_block_in_inline_boxes(node, rects)
     }
 
+    fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
+        self.update_node_style(node);
+        self.flush_layout();
+        self.layout
+            .document_text_rects(node, bytes, self.viewport.scroll, &self.geometry)
+    }
+
     fn layout_edges(
         &mut self,
         node: NodeId,
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.used_edges(node, self.styles.get(node))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let i = self.layout.own_fragment(node, self.styles.get(node))?;
         Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let found = self.layout.own_fragment(node, self.styles.get(node));
         let is_inline = found.is_none_or(|i| {
@@ -3315,8 +3362,45 @@ impl ScriptHost for DocState {
         crate::input::focus_target(&self.doc, &self.styles, node, kind)
     }
 
-    fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {
+    fn set_animation(&mut self, animation: lumen_common::style::ScriptAnimation) {
+        if self.styles.engine_data_ref().is_none() {
+            // Nothing was styled yet.
+            self.update_style_query();
+        }
+        self.animated.push(animation.node);
+        let base = self.doc.base_url();
+        self.services
+            .style
+            .set_animation(&mut self.styles, &base, animation);
+    }
+
+    fn remove_animation(&mut self, node: NodeId, id: u32) {
+        self.animated.push(node);
+        self.services
+            .style
+            .remove_animation(&mut self.styles, node, id);
+    }
+
+    fn control_motion(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: lumen_common::style::MotionControl,
+    ) {
+        self.animated.push(node);
+        self.services
+            .style
+            .control_motion(&mut self.styles, node, name, transition, control);
+    }
+
+    fn take_motion(&mut self) -> Vec<lumen_common::style::MotionEvent> {
         self.update_style_query();
+        std::mem::take(&mut self.motion)
+    }
+
+    fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {
+        self.update_node_style(node);
         self.flush_layout();
         let svg = svg::outermost_svg_of(&self.doc, node).filter(|&s| s != node)?;
         let size = unscaled_svg_size(&self.doc, &self.layout, svg);
@@ -3324,7 +3408,7 @@ impl ScriptHost for DocState {
     }
 
     fn layout_insets(&mut self, node: NodeId) -> Option<lumen_common::geom::Edges<Option<f32>>> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.resolved_insets(node)
     }
@@ -3395,7 +3479,7 @@ impl ScriptHost for DocState {
     }
 
     fn grid_tracks(&mut self, node: NodeId) -> Option<lumen_common::layout::GridTracks> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.grid_tracks.get(&node).cloned()
     }
@@ -3489,7 +3573,7 @@ impl ScriptHost for DocState {
     }
 
     fn custom_property(&mut self, element: NodeId, name: &str) -> Option<String> {
-        self.update_style_query();
+        self.update_node_style(element);
         if !self.doc.is_connected(element) {
             return None;
         }
@@ -3737,13 +3821,23 @@ impl ScriptHost for DocState {
     }
 
     fn drag_files(&self) -> Vec<lumen_common::forms::SelectedFile> {
-        self.file_drag
+        self.dropped
             .as_ref()
             .map_or_else(Vec::new, |d| d.files.clone())
     }
 
+    fn drag_file_types(&self) -> Vec<String> {
+        self.file_drag.as_ref().map_or_else(Vec::new, |d| {
+            d.files.iter().map(|f| f.mime.clone()).collect()
+        })
+    }
+
     fn drag_data(&self) -> Option<Arc<lumen_common::msg::DragData>> {
-        self.file_drag.as_ref()?.data.clone()
+        if let Some(dropped) = &self.dropped {
+            return dropped.data.clone();
+        }
+        let data = self.file_drag.as_ref()?.data.as_ref()?;
+        Some(Arc::new(data.before_drop()))
     }
 
     fn set_drag_data(&mut self, data: lumen_common::msg::DragData) {

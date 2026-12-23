@@ -1200,16 +1200,25 @@ fn file_chooser_round_trip_and_multipart_upload() {
     let (h, shared) = with_js(doc);
     let file = temp_file("chooser", "a.txt", "hello file");
     click(&h, point_of(&h, up));
-    let events = h.until(|e| matches!(e, EngineEvent::FileChooser(_)));
+    let request = |h: &Harness| {
+        let events = h.until(|e| matches!(e, EngineEvent::FileChooser(_)));
+        match events.last() {
+            Some(EngineEvent::FileChooser(request)) => request.clone(),
+            e => panic!("{e:?}"),
+        }
+    };
+    let asked = request(&h);
+    let chooser = asked.id;
     assert_eq!(
-        events.last(),
-        Some(&EngineEvent::FileChooser(FileChooserRequest {
+        asked,
+        FileChooserRequest {
+            id: chooser,
             multiple: false,
             directory: false,
             accept: vec![".txt".into(), "image/*".into()],
-        }))
+        }
     );
-    h.send(EngineCommand::FilesChosen(vec![file.clone()]));
+    h.send(EngineCommand::FilesChosen(chooser, vec![file.clone()]));
     let events = h.until(|e| matches!(e, EngineEvent::Console(m) if m.text.starts_with("value ")));
     assert_eq!(
         consoles(&events).pop().as_deref(),
@@ -1220,8 +1229,8 @@ fn file_chooser_round_trip_and_multipart_upload() {
         Some(vec![file.clone()])
     );
     click(&h, point_of(&h, up));
-    h.until(|e| matches!(e, EngineEvent::FileChooser(_)));
-    h.send(EngineCommand::FilesChosen(Vec::new()));
+    let chooser = request(&h).id;
+    h.send(EngineCommand::FilesChosen(chooser, Vec::new()));
     settle(&h);
     click(&h, point_of(&h, go));
     let post = posted(&h.until(|e| matches!(e, EngineEvent::OpenUrl { .. })));

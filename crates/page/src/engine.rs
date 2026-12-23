@@ -476,9 +476,9 @@ pub(crate) struct Engine {
     pub(crate) focus_frame: Option<NodeId>,
     /// The iframe element under the pointer (frame `MouseLeave` routing).
     pub(crate) hover_frame: Option<NodeId>,
-    /// The iframe element whose engine asked for files (the shell's answer
-    /// goes there).
-    pub(crate) chooser_frame: Option<NodeId>,
+    /// The iframe elements whose engines asked for files, by the number of
+    /// the request (the shell's answer goes there).
+    pub(crate) chooser_frames: Vec<(u64, NodeId)>,
     /// Top-level document URL for a frame engine (frame fetches partition
     /// cookies third-party relative to it), set when this engine is a frame.
     pub(crate) frame_top: Option<Url>,
@@ -585,7 +585,7 @@ impl Engine {
             frames: Vec::new(),
             focus_frame: None,
             hover_frame: None,
-            chooser_frame: None,
+            chooser_frames: Vec::new(),
             frame_top: None,
             frame_referrer: None,
             frame_ancestors: Vec::new(),
@@ -969,7 +969,7 @@ impl Engine {
                 self.wake_pending = true;
             }
             EngineCommand::Paste(text) => self.paste(text),
-            EngineCommand::FilesChosen(files) => self.files_chosen(files),
+            EngineCommand::FilesChosen(id, files) => self.files_chosen(id, files),
             EngineCommand::FileDrag { phase, pos, files } => {
                 self.foreign_drag(phase, pos, None, files);
             }
@@ -1431,6 +1431,7 @@ impl Engine {
             self.declarative_refresh(now);
         }
         self.render(false);
+        self.wake_lazy_images();
         trace.mark("render");
         self.watch_canvases();
         self.autofill_script_login_check();
@@ -1680,12 +1681,15 @@ impl Engine {
         if self.refresh_patterns() {
             state.borrow_mut().update_style();
         }
-        let started = std::mem::take(&mut state.borrow_mut().motion);
-        if !started.is_empty()
-            && let Content::Page(page) = &self.content
+        state.borrow_mut().motion_waits = false;
+        // (What ran before there is a script waits for it.)
+        if let Content::Page(page) = &self.content
             && let Some(script) = &page.script
         {
-            script.borrow_mut().motion(&started);
+            let events = std::mem::take(&mut state.borrow_mut().motion);
+            if !events.is_empty() {
+                script.borrow_mut().motion(&events);
+            }
         }
         self.focus_fixup();
         let mut st = state.borrow_mut();

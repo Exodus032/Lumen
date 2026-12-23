@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use ring::hmac;
+
 use crate::candidate::{Kind, Local, RelayProtocol, foundation, may_contact, priority};
 use crate::stun::{self, Attr, Class, Message, TxId};
 use crate::turn::{self, Turn};
@@ -161,6 +163,8 @@ impl Pair {
 pub(crate) struct Ice {
     pub controlling: bool,
     tie_breaker: u64,
+    /// Of the foundations. (The peer is told the tie-breaker.)
+    secret: hmac::Key,
     local: Credentials,
     /// The credentials before a restart, valid until the new ones work.
     old: Option<Credentials>,
@@ -192,6 +196,7 @@ impl Ice {
         Ice {
             controlling,
             tie_breaker: u64::from_be_bytes(random_array()),
+            secret: hmac::Key::new(hmac::HMAC_SHA256, &random_array::<32>()),
             local,
             old: None,
             remote: None,
@@ -247,13 +252,13 @@ impl Ice {
             Via::Socket(s) => {
                 let (at, name) = self.base(s)?;
                 let ip = at.ip().to_string();
-                let own = foundation(Kind::Host, at.ip(), None);
+                let own = foundation(&self.secret, Kind::Host, at.ip(), None);
                 let address = name.unwrap_or(&ip);
                 line(&own, pair.local_priority, address, at.port(), Kind::Host)
             }
             Via::Relay(r) => {
                 let (at, protocol, _) = self.relay(r)?;
-                let own = foundation(Kind::Relay, at.ip(), Some(protocol));
+                let own = foundation(&self.secret, Kind::Relay, at.ip(), Some(protocol));
                 let address = at.ip().to_string();
                 line(&own, pair.local_priority, &address, at.port(), Kind::Relay)
             }
@@ -310,7 +315,7 @@ impl Ice {
             },
             port: base.addr.port(),
             priority: priority(Kind::Host, base.addr.ip(), None),
-            foundation: foundation(Kind::Host, base.addr.ip(), None),
+            foundation: foundation(&self.secret, Kind::Host, base.addr.ip(), None),
             related: None,
             relay: None,
             url: String::new(),
@@ -391,7 +396,7 @@ impl Ice {
             address: mapped.ip().to_string(),
             port: mapped.port(),
             priority: priority(Kind::ServerReflexive, mapped.ip(), None),
-            foundation: foundation(Kind::ServerReflexive, base.addr.ip(), None),
+            foundation: foundation(&self.secret, Kind::ServerReflexive, base.addr.ip(), None),
             related: Some(related),
             relay: None,
             url: url.to_owned(),
@@ -414,7 +419,7 @@ impl Ice {
             address: relayed.ip().to_string(),
             port: relayed.port(),
             priority: priority(Kind::Relay, relayed.ip(), Some(protocol)),
-            foundation: foundation(Kind::Relay, relayed.ip(), Some(protocol)),
+            foundation: foundation(&self.secret, Kind::Relay, relayed.ip(), Some(protocol)),
             related: Some(related),
             relay: Some(protocol),
             url: turn.config.url.clone(),
@@ -1502,6 +1507,34 @@ mod tests {
         assert!(done && lines.contains("abc.local 1000 typ host"));
         assert!(lines.contains("198.51.100.7 4444 typ srflx raddr 0.0.0.0 rport 0"));
         assert!(!lines.contains("192.168"));
+    }
+
+    /// Foundations group the candidates of one connection and are worth
+    /// nothing outside it: nobody can try addresses against them.
+    #[test]
+    fn foundations_are_the_connections_own() {
+        let gather = || {
+            let now = Instant::now();
+            let mut ice = Ice::new(true, Credentials::random(), false, now);
+            let mut out = Vec::new();
+            for socket in 0..3 {
+                let base = ["192.168.1.2:1000", "192.168.1.2:1001", "10.0.0.1:1000"][socket];
+                ice.add_socket(socket, at(base), Some(format!("{socket}.local")));
+                if socket == 1 {
+                    ice.restart(Credentials::random());
+                }
+            }
+            while let Some(e) = ice.poll_event() {
+                if let Event::Candidate(c) = e {
+                    out.push(c.foundation);
+                }
+            }
+            out
+        };
+        let (a, b) = (gather(), gather());
+        assert_eq!(a[0], a[a.len() - 2], "stable, also over a restart: {a:?}");
+        assert_ne!(a[0], a[a.len() - 1]);
+        assert_ne!(a[0], b[0]);
     }
 
     #[test]

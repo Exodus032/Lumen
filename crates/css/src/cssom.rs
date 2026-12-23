@@ -2051,9 +2051,9 @@ fn animation(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
                 && v[4].is_none()
             {
                 set(&mut v, 4)
-            } else if g == "none" && v[7].is_none() {
-                set(&mut v, 7)
             } else if matches!(g, "none" | "forwards" | "backwards" | "both") && v[5].is_none() {
+                // (`none` is the fill mode before it is a name, as this
+                // shorthand is serialized.)
                 set(&mut v, 5)
             } else if matches!(g, "running" | "paused") && v[6].is_none() {
                 set(&mut v, 6)

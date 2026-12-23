@@ -391,6 +391,12 @@ pub trait ScriptHost {
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
 
+    /// [`Self::layout_rects`] of the bytes `bytes` of a text node.
+    fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
+        let _ = bytes;
+        self.layout_rects(node)
+    }
+
     /// Used margins and padding (px) of `node`'s first fragment, for the
     /// resolved values of `margin-*`/`padding-*` (`getComputedStyle` gives
     /// `auto` and percentages as px); `None` when not rendered.
@@ -434,6 +440,33 @@ pub trait ScriptHost {
     fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
         let _ = node;
         None
+    }
+
+    /// `Element.animate()`: run or change an animation.
+    fn set_animation(&mut self, animation: crate::style::ScriptAnimation) {
+        let _ = animation;
+    }
+
+    /// Animation `id` of `node` has no effect any more.
+    fn remove_animation(&mut self, node: NodeId, id: u32) {
+        let _ = (node, id);
+    }
+
+    /// Change a running CSS animation or transition of `node`.
+    fn control_motion(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: crate::style::MotionControl,
+    ) {
+        let _ = (node, name, transition, control);
+    }
+
+    /// Bring styles up to date and return what that did to CSS animations
+    /// and transitions, as [`ScriptContext::motion`] gets it otherwise.
+    fn take_motion(&mut self) -> Vec<crate::style::MotionEvent> {
+        Vec::new()
     }
 
     /// The CSS `transform` of the SVG element `node` (inside an image) as a
@@ -917,13 +950,21 @@ pub trait ScriptHost {
         false
     }
 
-    /// The files of the OS file drag being dispatched (empty without one);
-    /// script asks once per drag (`EventDetail::Drag::file_drag`).
+    /// The types of the files of the OS file drag being dispatched (empty
+    /// without one): all a document may know of them before the drop.
+    fn drag_file_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The files of the `drop` being dispatched. Empty at any other time:
+    /// the page can reach whatever its realm is given.
     fn drag_files(&self) -> Vec<crate::forms::SelectedFile> {
         Vec::new()
     }
 
-    /// What the drag from elsewhere being dispatched carries besides files.
+    /// What the drag being dispatched carries besides files: with values
+    /// during a `drop`; before it only the formats, and only of a drag from
+    /// elsewhere (the realm knows its own).
     fn drag_data(&self) -> Option<Arc<crate::msg::DragData>> {
         None
     }
@@ -1256,9 +1297,10 @@ pub enum EventDetail {
     /// `dropEffect` other than `none`, or a field that takes the text; see
     /// [`ScriptHost::set_drag_operation`]). `operation`: for `drop` and
     /// `dragend`, what the drop does. `file_drag`: the number of the drag
-    /// from elsewhere this event belongs to (no source element here; its
-    /// store holds [`ScriptHost::drag_files`] and
-    /// [`ScriptHost::drag_data`]), 0 for an in-page drag.
+    /// from elsewhere this event belongs to (no source element here), 0
+    /// for an in-page drag. The contents come from
+    /// [`ScriptHost::drag_files`] and [`ScriptHost::drag_data`], for `drop`
+    /// only.
     Drag {
         mouse: MouseDetail,
         operation: DragOperation,
@@ -1446,11 +1488,11 @@ pub trait ScriptContext {
         let _ = (first_paint, first_contentful);
     }
 
-    /// CSS animations/transitions started by the last style update: fire
-    /// their `animation*`/`transition*` events (start now, end after the
-    /// delay and duration).
-    fn motion(&mut self, starts: &[crate::style::MotionStart]) {
-        let _ = starts;
+    /// What the last style updates did to CSS animations and transitions:
+    /// fire their `animation*`/`transition*` events, now and when the rest
+    /// of each run comes to them.
+    fn motion(&mut self, events: &[crate::style::MotionEvent]) {
+        let _ = events;
     }
 
     /// Run the registered animation frame callbacks with
