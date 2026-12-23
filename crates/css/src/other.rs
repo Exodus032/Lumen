@@ -353,11 +353,6 @@ pub(crate) const OTHERS: &[Other] = &[
         "none | match-element | <custom-ident>",
     ),
     inh("widows", "<integer[1]>"),
-    inh(
-        "writing-mode",
-        "horizontal-tb | vertical-rl | vertical-lr | sideways-rl | sideways-lr | tb | tb-rl | \
-         lr | lr-tb | rl | rl-tb",
-    ),
     own("x", "<length-percentage>"),
     own("y", "<length-percentage>"),
     own("zoom", "normal | <number[0]> | <percentage[0]>"),

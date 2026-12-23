@@ -5,7 +5,7 @@ use lumen_common::geom::Rect;
 use lumen_common::style::{
     BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, ClipPath, Color,
     ColorOrigin, ColorSlot, ColorSpace, ComputedStyle, Content, ContentDistribution, ContentItem,
-    CornerRadius, CounterChange, DecorationThickness, Direction, Display,
+    CornerRadius, CounterChange, DecorationThickness, Display,
     FilterOp, FontFamily, GridAutoFlow, GridLine, ItemAlignment, LayerGeometry, LayerSize,
     LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius,
     SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign, transform_mat4,
@@ -577,11 +577,6 @@ fn family(f: &FontFamily) -> String {
 /// The property a legacy name stands for.
 pub(crate) fn canonical(prop: &str) -> &str {
     match prop {
-        // The logical axes of horizontal text.
-        "overflow-block" => "overflow-y",
-        "overflow-inline" => "overflow-x",
-        "overscroll-behavior-block" => "overscroll-behavior-y",
-        "overscroll-behavior-inline" => "overscroll-behavior-x",
         "-webkit-box-decoration-break" => "box-decoration-break",
         "-webkit-writing-mode" => "writing-mode",
         "word-wrap" => "overflow-wrap",
@@ -651,6 +646,9 @@ pub(crate) fn value_of(
     };
     let legacy_break = prop.starts_with("page-break-");
     let prop = canonical(prop);
+    if let Some(physical) = s.flow().physical_name(prop) {
+        return value_of(s, &physical, rect, padding, replaced);
+    }
     // A list shorter than the background layers repeats.
     let cut = |text: &str| {
         matches!(
@@ -665,11 +663,6 @@ pub(crate) fn value_of(
         return Some(match prop {
             "perspective-origin" => perspective_origin(text, rect),
             "stroke-dasharray" | "stroke-dashoffset" => with_px(text),
-            "writing-mode" => match &**text {
-                "tb" | "tb-rl" => "vertical-rl".into(),
-                "lr" | "lr-tb" | "rl" | "rl-tb" => "horizontal-tb".into(),
-                t => t.to_owned(),
-            },
             _ => text.to_string(),
         });
     }
@@ -1462,6 +1455,7 @@ pub(crate) fn value_of(
         "grid-area" => grid_area_text(s),
         "grid-template-areas" => grid_areas(&s.grid_template_areas),
         "direction" => kebab(s.direction),
+        "writing-mode" => s.writing_mode.css_text().into(),
         "unicode-bidi" => kebab(s.unicode_bidi),
         // As specified (the used scheme is `s.color_scheme`).
         "color-scheme" => {
@@ -1631,15 +1625,6 @@ pub(crate) fn value_of(
         "transition-duration" => return transitions(s, prop, |t| seconds(t.duration)),
         "transition-delay" => return transitions(s, prop, |t| seconds(t.delay)),
         "transition-timing-function" => return transitions(s, prop, |t| timing(t.timing)),
-        // Logical properties: horizontal writing mode, by `direction`.
-        "margin-block-start" => lpa(s.margin.top, "auto"),
-        "margin-block-end" => lpa(s.margin.bottom, "auto"),
-        "margin-inline-start" => lpa(inline_pair(s, s.margin.left, s.margin.right).0, "auto"),
-        "margin-inline-end" => lpa(inline_pair(s, s.margin.left, s.margin.right).1, "auto"),
-        "padding-block-start" => lp(s.padding.top),
-        "padding-block-end" => lp(s.padding.bottom),
-        "padding-inline-start" => lp(inline_pair(s, s.padding.left, s.padding.right).0),
-        "padding-inline-end" => lp(inline_pair(s, s.padding.left, s.padding.right).1),
         "inset" => collapse4([
             lpa(s.inset.top, "auto"),
             lpa(s.inset.right, "auto"),
@@ -1647,61 +1632,10 @@ pub(crate) fn value_of(
             lpa(s.inset.left, "auto"),
         ]),
         "inset-block" | "inset-inline" => {
-            let (a, b) = if prop == "inset-block" {
-                (s.inset.top, s.inset.bottom)
-            } else {
-                inline_pair(s, s.inset.left, s.inset.right)
-            };
-            let (a, b) = (lpa(a, "auto"), lpa(b, "auto"));
+            let side = |end: &str| value(s, &format!("{prop}-{end}"), rect);
+            let (a, b) = (side("start")?, side("end")?);
             if a == b { a } else { format!("{a} {b}") }
         }
-        "inset-block-start" => lpa(s.inset.top, "auto"),
-        "inset-block-end" => lpa(s.inset.bottom, "auto"),
-        "inset-inline-start" => lpa(inline_pair(s, s.inset.left, s.inset.right).0, "auto"),
-        "inset-inline-end" => lpa(inline_pair(s, s.inset.left, s.inset.right).1, "auto"),
-        "border-block-start-width" => px(s.border_width.top),
-        "border-block-end-width" => px(s.border_width.bottom),
-        "border-inline-start-width" => {
-            px(inline_pair(s, s.border_width.left, s.border_width.right).0)
-        }
-        "border-inline-end-width" => {
-            px(inline_pair(s, s.border_width.left, s.border_width.right).1)
-        }
-        "border-block-start-style" => border_style(s.border_style.top),
-        "border-block-end-style" => border_style(s.border_style.bottom),
-        "border-inline-start-style" => {
-            border_style(inline_pair(s, s.border_style.left, s.border_style.right).0)
-        }
-        "border-inline-end-style" => {
-            border_style(inline_pair(s, s.border_style.left, s.border_style.right).1)
-        }
-        "border-block-start-color" => color_prop(s, ColorSlot::BorderTop, s.border_color.top),
-        "border-block-end-color" => color_prop(s, ColorSlot::BorderBottom, s.border_color.bottom),
-        "border-inline-start-color" | "border-inline-end-color" => {
-            let start = prop == "border-inline-start-color";
-            let left = (s.direction == Direction::Ltr) == start;
-            if left {
-                color_prop(s, ColorSlot::BorderLeft, s.border_color.left)
-            } else {
-                color_prop(s, ColorSlot::BorderRight, s.border_color.right)
-            }
-        }
-        "border-start-start-radius" => radius(corner(s, 0, 1)),
-        "border-start-end-radius" => radius(corner(s, 1, 0)),
-        "border-end-end-radius" => radius(corner(s, 2, 3)),
-        "border-end-start-radius" => radius(corner(s, 3, 2)),
-        "inline-size" => match rect {
-            Some(r) if !inline_unrendered => used(r.width, true),
-            _ => lpa(s.width, "auto"),
-        },
-        "block-size" => match rect {
-            Some(r) if !inline_unrendered => used(r.height, false),
-            _ => lpa(s.height, "auto"),
-        },
-        "min-inline-size" => lpa(s.min_width, "auto"),
-        "min-block-size" => lpa(s.min_height, "auto"),
-        "max-inline-size" => lpa(s.max_width, "none"),
-        "max-block-size" => lpa(s.max_height, "none"),
         // Properties Lumen does not model: Chrome's value on a plain
         // element; colors that default to `currentColor` follow `color`.
         "text-emphasis-color" | "-webkit-text-stroke-color" | "row-rule-color" => color(s.color),
@@ -1906,6 +1840,8 @@ pub(crate) fn used_edge(
     margin: lumen_common::geom::EdgeSizes,
     padding: lumen_common::geom::EdgeSizes,
 ) -> Option<String> {
+    let physical = s.flow().physical_name(prop);
+    let prop = physical.as_deref().unwrap_or(prop);
     let (edges, side) = match prop.split_once('-') {
         Some(("margin", side)) => (margin, side),
         Some(("padding", side)) => (padding, side),
@@ -1918,17 +1854,9 @@ pub(crate) fn used_edge(
         "right" => px(edges.right),
         "bottom" => px(edges.bottom),
         "left" => px(edges.left),
-        "block-start" => px(edges.top),
-        "block-end" => px(edges.bottom),
-        "inline-start" => px(inline_pair(s, edges.left, edges.right).0),
-        "inline-end" => px(inline_pair(s, edges.left, edges.right).1),
         "block" | "inline" => {
-            let (a, b) = if side == "block" {
-                (edges.top, edges.bottom)
-            } else {
-                inline_pair(s, edges.left, edges.right)
-            };
-            let (a, b) = (px(a), px(b));
+            let end = |end: &str| used_edge(s, &format!("{prop}-{end}"), margin, padding);
+            let (a, b) = (end("start")?, end("end")?);
             if a == b { a } else { format!("{a} {b}") }
         }
         "" => collapse4([
@@ -1951,6 +1879,8 @@ pub(crate) fn used_inset(
     prop: &str,
     insets: lumen_common::geom::Edges<Option<f32>>,
 ) -> Option<String> {
+    let physical = s.flow().physical_name(prop);
+    let prop = physical.as_deref().unwrap_or(prop);
     let side = |v: Option<f32>, computed: LengthPercentageAuto| {
         v.map_or_else(|| lpa(computed, "auto"), px)
     };
@@ -1958,20 +1888,16 @@ pub(crate) fn used_inset(
     let right = || side(insets.right, s.inset.right);
     let bottom = || side(insets.bottom, s.inset.bottom);
     let left = || side(insets.left, s.inset.left);
-    let pair = |a: String, b: String| if a == b { a } else { format!("{a} {b}") };
-    let inline = || inline_pair(s, left(), right());
     Some(match prop {
-        "top" | "inset-block-start" => top(),
+        "top" => top(),
         "right" => right(),
-        "bottom" | "inset-block-end" => bottom(),
+        "bottom" => bottom(),
         "left" => left(),
-        "inset-inline-start" => inline().0,
-        "inset-inline-end" => inline().1,
         "inset" => collapse4([top(), right(), bottom(), left()]),
-        "inset-block" => pair(top(), bottom()),
-        "inset-inline" => {
-            let (start, end) = inline();
-            pair(start, end)
+        "inset-block" | "inset-inline" => {
+            let end = |end: &str| used_inset(s, &format!("{prop}-{end}"), insets);
+            let (a, b) = (end("start")?, end("end")?);
+            if a == b { a } else { format!("{a} {b}") }
         }
         _ => return None,
     })
@@ -2083,25 +2009,6 @@ fn transitions(
         Some(list) if !list.is_empty() => Some(list.iter().map(f).collect::<Vec<_>>().join(", ")),
         _ => chrome_default(prop),
     }
-}
-
-/// `(inline-start, inline-end)` of a physical `(left, right)` pair.
-fn inline_pair<T>(s: &ComputedStyle, left: T, right: T) -> (T, T) {
-    if s.direction == Direction::Rtl {
-        (right, left)
-    } else {
-        (left, right)
-    }
-}
-
-/// The physical corner (`border_radius` index: tl, tr, br, bl) of a
-/// logical one: `ltr` in left-to-right text, `rtl` otherwise.
-fn corner(s: &ComputedStyle, ltr: usize, rtl: usize) -> CornerRadius {
-    s.border_radius[if s.direction == Direction::Rtl {
-        rtl
-    } else {
-        ltr
-    }]
 }
 
 /// Every `background-image` layer in list order (Chrome's serialization:

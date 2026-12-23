@@ -27,8 +27,8 @@ dl, dt, dd, ol, ul, menu, dir, fieldset, details, summary, optgroup, frameset, f
 
 :root { color: CanvasText; }
 body { margin: 8px; }
-blockquote, figure, listing, p, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em; }
-blockquote, figure { margin-left: 40px; margin-right: 40px; }
+blockquote, figure, listing, p, plaintext, pre, xmp { margin-block: 1em; }
+blockquote, figure { margin-inline: 40px; }
 address { font-style: italic; }
 listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; }
 center { text-align: -webkit-center; }
@@ -54,18 +54,18 @@ dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 
 /* Headings */
 h1, h2, h3, h4, h5, h6 { font-weight: bold; }
-h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2em; }
-h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.5em; }
-h3 { margin-top: 1em; margin-bottom: 1em; font-size: 1.17em; }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1em; }
-h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
-h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
+h1 { margin-block: 0.67em; font-size: 2em; }
+h2 { margin-block: 0.83em; font-size: 1.5em; }
+h3 { margin-block: 1em; font-size: 1.17em; }
+h4 { margin-block: 1.33em; font-size: 1em; }
+h5 { margin-block: 1.67em; font-size: 0.83em; }
+h6 { margin-block: 2.33em; font-size: 0.67em; }
 
 /* Lists */
-dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em; }
-:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-top: 0; margin-bottom: 0; }
-dd { margin-left: 40px; }
-dir, menu, ol, ul { padding-left: 40px; }
+dir, dl, menu, ol, ul { margin-block: 1em; }
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) { margin-block: 0; }
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
 li { display: list-item; text-align: match-parent; }
 dir, menu, ul { list-style-type: disc; }
 ol { list-style-type: decimal; }
@@ -126,15 +126,15 @@ q::after { content: close-quote; }
 /* Rules and embedded content */
 hr {
   color: gray; border-style: inset; border-width: 1px;
-  margin-top: 0.5em; margin-bottom: 0.5em; margin-left: auto; margin-right: auto; overflow: hidden;
+  margin-block: 0.5em; margin-inline: auto; overflow: hidden;
 }
 iframe { border: 2px inset; }
 video { object-fit: contain; }
 fieldset {
-  margin-left: 2px; margin-right: 2px; border: groove 2px ThreeDFace;
+  margin-inline: 2px; border: groove 2px ThreeDFace;
   padding: 0.35em 0.75em 0.625em;
 }
-legend { padding-left: 2px; padding-right: 2px; }
+legend { padding-inline: 2px; }
 
 /* Form controls (PLAN.md §9.2 "Rendering"): light controls use Field/FieldText with #767676
    borders, dark ones #3B3B3B/#FFFFFF (the system colors follow the used color scheme).
@@ -215,7 +215,7 @@ select:is([multiple], [size]):not([size="0"], [size="1"]) :is(option, optgroup),
 select[multiple]:is([size="0"], [size="1"]) :is(option, optgroup) { display: block; }
 select :is(option, optgroup) { white-space: nowrap; }
 select optgroup { font-weight: bold; }
-select optgroup option { padding-left: 20px; font-weight: normal; }
+select optgroup option { padding-inline-start: 20px; font-weight: normal; }
 option { padding: 0 2px 1px; min-height: 1.2em; }
 /* SVG content transforms about the origin of its user space. */
 svg:not(:root) { overflow: hidden; }

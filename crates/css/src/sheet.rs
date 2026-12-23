@@ -22,7 +22,7 @@ use lumen_common::style::{
 use crate::deps::Deps;
 use crate::media::{MediaList, parse_media_list, parse_media_str, parse_supports};
 use crate::properties::{
-    ALL_PROPS, Prop, PropName, Unparsed, Value, ValueCtx, Wide, lookup, parse_value_text,
+    ALL_PROPS, Prop, PropName, Unparsed, Value, ValueCtx, Wide, is_flow_relative, lookup, parse_value_text,
 };
 use crate::selectors::{
     Selector, exclude_scope_limits, parse_nested_selector_list, parse_scoped_selector_list,
@@ -35,6 +35,9 @@ use crate::values::{LenCtx, LenSpec, PResult, fail, len_from_dimension, lower};
 pub(crate) struct Decl {
     pub prop: Prop,
     pub important: bool,
+    /// Declared by a flow-relative name: `prop` is what it sets in
+    /// horizontal left-to-right text ([`Prop::in_flow`]).
+    pub flow: bool,
     pub value: Value,
 }
 
@@ -62,6 +65,10 @@ pub(crate) struct DeclBlock {
     pub customs: Vec<CustomDecl>,
     /// Declarations of properties Lumen does not model.
     pub others: Vec<OtherDecl>,
+    /// Some declaration is flow-relative ([`Decl::flow`]).
+    pub flow: bool,
+    /// `direction` or `writing-mode` is declared.
+    pub sets_flow: bool,
 }
 
 /// A declaration of an unmodelled property ([`crate::other`]).
@@ -95,9 +102,11 @@ impl DeclBlock {
     }
 
     pub fn push(&mut self, prop: Prop, value: Value) {
+        self.sets_flow |= matches!(prop, Prop::Direction | Prop::WritingMode);
         self.decls.push(Decl {
             prop,
             important: false,
+            flow: false,
             value,
         });
     }
@@ -506,6 +515,7 @@ pub(crate) fn parse_declaration(
             block.decls.push(Decl {
                 prop: p,
                 important,
+                flow: false,
                 value: Value::Wide(w),
             });
         }
@@ -521,6 +531,16 @@ pub(crate) fn parse_declaration(
         return parse_other(name, text, important, has_var, base, block);
     };
     let text = &*legacy_value(name, text);
+    let flow = is_flow_relative(name)
+        || matches!(prop, PropName::Long(Prop::Float | Prop::Clear))
+            && text
+                .get(..6)
+                .is_some_and(|t| t.eq_ignore_ascii_case("inline"));
+    block.flow |= flow;
+    block.sets_flow |= matches!(
+        prop,
+        PropName::Long(Prop::Direction | Prop::WritingMode)
+    );
     if let PropName::Short(_) = prop
         && !crate::other::reset_by(name).is_empty()
     {
@@ -543,6 +563,7 @@ pub(crate) fn parse_declaration(
             block.decls.push(Decl {
                 prop: p,
                 important,
+                flow,
                 value: Value::Unparsed(un.clone()),
             });
         }
@@ -553,6 +574,7 @@ pub(crate) fn parse_declaration(
         block.decls.push(Decl {
             prop: p,
             important,
+            flow,
             value,
         });
     }

@@ -11,6 +11,7 @@ use crate::grid::{
 use crate::layers;
 use cssparser::{Parser, Token};
 use lumen_common::Url;
+use lumen_common::flow::{Flow, WritingMode};
 use lumen_common::matrix::Mat4;
 use lumen_common::style::{
     Appearance, BackgroundClip, BorderCollapse, BorderStyle, BoxShadow, BoxSizing, CaptionSide,
@@ -213,6 +214,7 @@ props! {
     CaptionSide = "caption-side", true;
     TableLayout = "table-layout", false;
     Direction = "direction", true;
+    WritingMode = "writing-mode", true;
     UnicodeBidi = "unicode-bidi", false;
     Content = "content", false;
     CounterReset = "counter-reset", false;
@@ -657,6 +659,59 @@ pub(crate) fn lookup(name: &str) -> Option<PropName> {
     Some(PropName::Long(p))
 }
 
+/// Whether the (lowercase) longhand or shorthand `name` is flow-relative:
+/// [`lookup`] gives its properties in horizontal left-to-right text.
+pub(crate) fn is_flow_relative(name: &str) -> bool {
+    // (`inline-size` is a value of `contain`, not a prefix here.)
+    name.contains("block") && !name.starts_with("grid")
+        || name.contains("inline")
+        || matches!(
+            name,
+            "border-start-start-radius"
+                | "border-start-end-radius"
+                | "border-end-start-radius"
+                | "border-end-end-radius"
+        )
+}
+
+impl Prop {
+    /// The property a flow-relative declaration of `self` (what it sets in
+    /// horizontal left-to-right text) sets in `flow`.
+    pub fn in_flow(self, flow: Flow) -> Prop {
+        for group in [&MARGIN, &PADDING, &INSET, &BORDER_WIDTH, &BORDER_STYLE, &BORDER_COLOR] {
+            if let Some(k) = group.iter().position(|p| *p == self) {
+                return group[flow.sides()[k]];
+            }
+        }
+        const RADII: [Prop; 4] = [
+            P::BorderTopLeftRadius,
+            P::BorderTopRightRadius,
+            P::BorderBottomRightRadius,
+            P::BorderBottomLeftRadius,
+        ];
+        if let Some(k) = RADII.iter().position(|p| *p == self) {
+            return RADII[flow.corner(k)];
+        }
+        if flow.mode.is_vertical() {
+            for (x, y) in [
+                (P::Width, P::Height),
+                (P::MinWidth, P::MinHeight),
+                (P::MaxWidth, P::MaxHeight),
+                (P::OverflowX, P::OverflowY),
+                (P::OverscrollBehaviorX, P::OverscrollBehaviorY),
+            ] {
+                if self == x {
+                    return y;
+                }
+                if self == y {
+                    return x;
+                }
+            }
+        }
+        self
+    }
+}
+
 /// CSS-wide keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wide {
@@ -878,6 +933,7 @@ pub(crate) enum Value {
     CaptionSide(CaptionSide),
     TableLayout(TableLayout),
     Direction(Direction),
+    WritingMode(WritingMode),
     UnicodeBidi(UnicodeBidi),
     GenContent(ContentSpec),
     /// `counter-*`; `None` = `none`.
@@ -3303,6 +3359,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             "rtl" => Some(Direction::Rtl),
             _ => None,
         })?),
+        P::WritingMode => V::WritingMode(kw(input, WritingMode::from_css)?),
         P::UnicodeBidi => V::UnicodeBidi(kw(input, |s| {
             Some(match s {
                 "normal" => UnicodeBidi::Normal,

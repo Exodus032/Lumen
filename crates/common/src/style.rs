@@ -2468,6 +2468,8 @@ pub struct ComputedStyle {
     // --- bidi ----------------------------------------------------------------
     /// Inherited; the `dir` attribute maps to it as a presentational hint.
     pub direction: Direction,
+    /// `writing-mode`. Inherited.
+    pub writing_mode: crate::flow::WritingMode,
     pub unicode_bidi: UnicodeBidi,
 
     // --- generated content -----------------------------------------------------
@@ -2674,6 +2676,7 @@ impl Default for ComputedStyle {
             caption_side: CaptionSide::Top,
             table_layout: TableLayout::Auto,
             direction: Direction::Ltr,
+            writing_mode: crate::flow::WritingMode::HorizontalTb,
             unicode_bidi: UnicodeBidi::Normal,
             content: Content::Normal,
             counter_reset: None,
@@ -2765,6 +2768,7 @@ impl ComputedStyle {
             border_spacing: parent.border_spacing,
             caption_side: parent.caption_side,
             direction: parent.direction,
+            writing_mode: parent.writing_mode,
             color_scheme: parent.color_scheme,
             color_scheme_spec: parent.color_scheme_spec,
             accent_color: parent.accent_color,
@@ -4155,6 +4159,14 @@ impl AnchorStyle {
 }
 
 impl ComputedStyle {
+    /// Where its flow-relative directions point.
+    pub fn flow(&self) -> crate::flow::Flow {
+        crate::flow::Flow {
+            mode: self.writing_mode,
+            direction: self.direction,
+        }
+    }
+
     /// An absolutely positioned or fixed box placed by anchor positioning.
     pub fn anchor_positioned(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed)

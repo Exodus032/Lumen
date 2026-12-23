@@ -27,10 +27,12 @@ use std::sync::{Arc, LazyLock};
 use cssparser::{ParseError, Parser, Token};
 use lumen_common::Url;
 use lumen_common::filter::SvgFilter;
+use lumen_common::flow::Flow;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
 use lumen_common::geom::{Edges, Size};
+use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
@@ -60,7 +62,7 @@ use crate::properties::{
 };
 use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
 use crate::sheet::{
-    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+    CustomDecl, CustomValue, Decl, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext, RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
@@ -3619,6 +3621,7 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::CaptionSide => dst.caption_side = src.caption_side,
         P::TableLayout => dst.table_layout = src.table_layout,
         P::Direction => dst.direction = src.direction,
+        P::WritingMode => dst.writing_mode = src.writing_mode,
         P::UnicodeBidi => dst.unicode_bidi = src.unicode_bidi,
         P::Content => dst.content.clone_from(&src.content),
         P::CounterReset => dst.counter_reset.clone_from(&src.counter_reset),
@@ -3698,15 +3701,23 @@ fn grid_name_slot(prop: Prop) -> Option<usize> {
 type MotionLists = (Option<Arc<[AnimationRun]>>, Option<Arc<[TransitionItem]>>);
 
 /// Winning declaration per longhand.
-type Winners<'m> = [Option<(&'m Value, u8)>; PROP_COUNT];
+type Winners<'m> = [Option<Winner<'m>>; PROP_COUNT];
+
+/// A winning declaration: its value, origin and itself.
+type Winner<'m> = (&'m Value, u8, &'m Decl);
 
 /// Cascade `matched` (already in ascending origin/specificity/order) for
 /// origins `< origin_limit`.
-fn cascade<'m>(matched: &[Matched<'m>], origin_limit: u8) -> Winners<'m> {
+/// `flow`: the element's, where it is not horizontal left-to-right text.
+fn cascade<'m>(matched: &[Matched<'m>], origin_limit: u8, flow: Option<Flow>) -> Winners<'m> {
     let mut w: Winners<'m> = [None; PROP_COUNT];
+    let slot = |d: &Decl| match flow {
+        Some(flow) if d.flow => d.prop.in_flow(flow) as usize,
+        _ => d.prop as usize,
+    };
     for m in matched.iter().filter(|m| m.origin < origin_limit) {
         for d in m.block.decls.iter().filter(|d| !d.important) {
-            w[d.prop as usize] = Some((&d.value, m.origin));
+            w[slot(d)] = Some((&d.value, m.origin, d));
         }
     }
     // Important declarations: reverse origin order (UA important wins), and
@@ -3720,7 +3731,7 @@ fn cascade<'m>(matched: &[Matched<'m>], origin_limit: u8) -> Winners<'m> {
         for origin in (0..origin_limit).rev() {
             for m in important_order(matched, origin) {
                 for d in m.block.decls.iter().filter(|d| d.important) {
-                    w[d.prop as usize] = Some((&d.value, m.origin));
+                    w[slot(d)] = Some((&d.value, m.origin, d));
                 }
             }
         }
@@ -3920,7 +3931,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// The final keyframe blocks of the element's finished animations.
     fn settled_animations(&self, w: &Winners<'_>) -> Vec<&'a DeclBlock> {
         let list = |p: Prop| match w[p as usize] {
-            Some((Value::Anim(l), _)) => Some(&**l),
+            Some((Value::Anim(l), ..)) => Some(&**l),
             _ => None,
         };
         let lists = crate::keyframes::AnimLists {
@@ -3948,7 +3959,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// page's `animation*`/`transition*` events).
     fn motion_lists(&self, w: &Winners<'_>) -> MotionLists {
         let list = |p: Prop| match w[p as usize] {
-            Some((Value::Anim(l), _)) => Some(&**l),
+            Some((Value::Anim(l), ..)) => Some(&**l),
             _ => None,
         };
         let at = |l: Option<&[Box<str>]>, i: usize, default: f32| -> f32 {
@@ -4015,8 +4026,37 @@ impl<'b, 'a> Builder<'b, 'a> {
         (animations, transitions)
     }
 
+    /// The element's flow, if `matched` has flow-relative declarations and
+    /// it is not horizontal left-to-right text.
+    fn flow_of(&mut self, matched: &[Matched<'_>]) -> Option<Flow> {
+        if !matched.iter().any(|m| m.block.flow) {
+            return None;
+        }
+        if !matched.iter().any(|m| m.block.sets_flow) && self.parent.flow() == Flow::default() {
+            return None;
+        }
+        // What the two properties come to, applied ahead of their turn.
+        let w = cascade(matched, 3, None);
+        for prop in [Prop::Direction, Prop::WritingMode] {
+            let Some((value, ..)) = w[prop as usize] else {
+                continue;
+            };
+            let resolved = match value {
+                Value::Unparsed(u) => self.resolve_unparsed(prop, u, &mut Vec::new()),
+                _ => None,
+            };
+            match resolved.as_ref().unwrap_or(value) {
+                Value::Wide(w) => self.apply_wide(prop, *w),
+                Value::Unparsed(_) => {}
+                v => self.apply(prop, v),
+            }
+        }
+        Some(self.s.flow()).filter(|f| *f != Flow::default())
+    }
+
     fn build_only(&mut self, matched: &[Matched<'_>]) {
-        let first = cascade(matched, 3);
+        let flow = self.flow_of(matched);
+        let first = cascade(matched, 3, flow);
         (self.s.animations, self.s.transitions) = self.motion_lists(&first);
         // Finished CSS animations that fill forwards: their final keyframes
         // form the animation origin (above normal declarations, below
@@ -4035,7 +4075,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     rank: 0,
                 }))
                 .collect();
-            cascade(&extended, 3)
+            cascade(&extended, 3, flow)
         };
         let mut shorthand_cache: Vec<(*const Unparsed, Option<Expanded>)> = Vec::new();
         let order = FIRST
@@ -4045,10 +4085,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             if prop == Prop::LineHeight {
                 self.generic_font_size(matches!(
                     winners[Prop::FontSize as usize],
-                    Some((Value::Number(_), _))
+                    Some((Value::Number(_), ..))
                 ));
             }
-            let Some((value, origin)) = winners[prop as usize] else {
+            let Some((value, origin, decl)) = winners[prop as usize] else {
                 continue;
             };
             let mut owned: Option<Value> = None;
@@ -4056,10 +4096,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             if let Value::Wide(Wide::Revert) = value {
                 // Roll back to the cascade of the lower origins.
                 match (origin > 0)
-                    .then(|| cascade(matched, origin)[prop as usize])
+                    .then(|| cascade(matched, origin, flow)[prop as usize])
                     .flatten()
                 {
-                    Some((v, _)) if !matches!(v, Value::Wide(Wide::Revert)) => value = v,
+                    Some((v, ..)) if !matches!(v, Value::Wide(Wide::Revert)) => value = v,
                     _ => {
                         self.apply_wide(prop, Wide::Unset);
                         continue;
@@ -4068,7 +4108,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             if let Value::Unparsed(u) = value {
                 owned = Some(
-                    self.resolve_unparsed(prop, u, &mut shorthand_cache)
+                    self.resolve_unparsed(decl.prop, u, &mut shorthand_cache)
                         .unwrap_or(Value::Wide(Wide::Unset)),
                 );
             }
@@ -4077,6 +4117,21 @@ impl<'b, 'a> Builder<'b, 'a> {
                 Value::Wide(w) => {
                     let w = if *w == Wide::Revert { Wide::Unset } else { *w };
                     self.apply_wide(prop, w);
+                }
+                // The line's start is on the right.
+                Value::Float(f) if decl.flow && self.s.direction == Direction::Rtl => {
+                    self.s.float = match f {
+                        Float::Left => Float::Right,
+                        Float::Right => Float::Left,
+                        Float::None => Float::None,
+                    };
+                }
+                Value::Clear(c) if decl.flow && self.s.direction == Direction::Rtl => {
+                    self.s.clear = match c {
+                        Clear::Left => Clear::Right,
+                        Clear::Right => Clear::Left,
+                        c => *c,
+                    };
                 }
                 v => self.apply(prop, v),
             }
@@ -4088,7 +4143,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.s.native_frame = self.s.appearance == Appearance::Auto
             && !NATIVE_LOOK_PROPS
                 .iter()
-                .any(|&p| matches!(winners[p as usize], Some((_, origin)) if origin > 0));
+                .any(|&p| matches!(winners[p as usize], Some((_, origin, _)) if origin > 0));
         self.apply_motion();
     }
 
@@ -4109,7 +4164,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// without `@keyframes`).
     fn motion_texts(&mut self, w: &Winners<'_>) {
         let list = |p: Prop| match w[p as usize] {
-            Some((Value::Anim(l), _)) => Some(&**l),
+            Some((Value::Anim(l), ..)) => Some(&**l),
             _ => None,
         };
         let len = |p: Prop| list(p).map_or(0, <[_]>::len);
@@ -5589,6 +5644,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::CaptionSide, V::CaptionSide(c)) => self.s.caption_side = *c,
             (P::TableLayout, V::TableLayout(t)) => self.s.table_layout = *t,
             (P::Direction, V::Direction(d)) => self.s.direction = *d,
+            (P::WritingMode, V::WritingMode(m)) => self.s.writing_mode = *m,
             (P::UnicodeBidi, V::UnicodeBidi(u)) => self.s.unicode_bidi = *u,
             (P::Content, V::GenContent(c)) => self.s.content = self.content(c),
             (P::CounterReset, V::Counters(c)) => self.s.counter_reset.clone_from(c),
