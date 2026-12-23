@@ -42,7 +42,8 @@ margin-bottom:24px}\
 .tab.on{color:#8ab4f8}\
 .tab.on::before{content:'';position:absolute;left:0;top:0;width:4px;height:36px;background:#8ab4f8;\
 border-radius:0 4px 4px 0}\
-.panel{flex:1 1 0;min-width:0;height:100%;box-sizing:border-box;overflow:auto}\
+.panel{flex:1 1 0;min-width:0;height:100%;box-sizing:border-box;overflow:auto;\
+scrollbar-color:#9aa0a6 transparent}\
 #thumbs{padding-bottom:24px}\
 #tabs:not([hidden])~#thumbs{padding-right:28px}\
 .thumb{padding-top:24px;text-align:center;line-height:13px}\
@@ -102,7 +103,8 @@ background:transparent;color:transparent;outline:0;resize:none;font-family:Arial
 .field.box:focus-visible{outline:2px solid #1a73e8}\
 .field.typed{opacity:0}\
 .field.typed:focus{opacity:1;background:#fff}\
-[data-present] #toolbar,[data-present] #side,[data-present] .menu{display:none}";
+[data-present] #toolbar,[data-present] #side,[data-present] .menu{display:none}\
+[data-locked] #center,[data-locked] #end{visibility:hidden}";
 
 /// Toolbar icons: 24-unit outline paths drawn at 20 px.
 const ICON_MENU: &str = "M4 7h16M4 12h16M4 17h16";
