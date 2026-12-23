@@ -855,6 +855,19 @@ pub(crate) fn value_of(
             let style = value(s, "text-emphasis-style", rect)?;
             format!("{style} {}", value(s, "text-emphasis-color", rect)?)
         }
+        "font-synthesis" => {
+            let names = ["weight", "style", "small-caps"].into_iter();
+            let on = names.filter(|n| {
+                let text = s.property_text(&format!("font-synthesis-{n}"));
+                text.is_none_or(|t| &**t == "auto")
+            });
+            let on: Vec<&str> = on.collect();
+            if on.is_empty() {
+                "none".into()
+            } else {
+                on.join(" ")
+            }
+        }
         "font-variant" => {
             let parts: Vec<String> = [
                 "ligatures",

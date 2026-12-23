@@ -20,6 +20,7 @@ use lumen_common::style::{
 };
 
 use crate::deps::Deps;
+use crate::font_settings::FeatureValuesRule;
 use crate::media::{MediaList, parse_media_list, parse_media_str, parse_supports};
 use crate::properties::{
     ALL_PROPS, Prop, PropName, Unparsed, Value, ValueCtx, Wide, is_flow_relative, lookup,
@@ -169,6 +170,8 @@ pub(crate) struct Sheet {
     pub keyframes: Vec<Arc<crate::keyframes::Keyframes>>,
     /// `@position-try` rules, in order.
     pub tries: Vec<PositionTryRule>,
+    /// `@font-feature-values` rules, in order.
+    pub feature_values: Vec<Arc<FeatureValuesRule>>,
     /// `@property` registrations, in order.
     pub properties: Vec<PropertyRule>,
     /// `@page` rules without a page selector (also in conditional
@@ -309,6 +312,7 @@ impl Stylesheet for Sheet {
             layer_decls,
             keyframes: self.keyframes.clone(),
             tries: self.tries.clone(),
+            feature_values: self.feature_values.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
         }))
@@ -340,6 +344,7 @@ impl Stylesheet for Sheet {
             layer_decls: self.layer_decls.clone(),
             keyframes: self.keyframes.clone(),
             tries: self.tries.clone(),
+            feature_values: self.feature_values.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
         }))
@@ -362,6 +367,7 @@ pub(crate) fn parse_sheet(
     let mut font_faces = Vec::new();
     let mut keyframes = Vec::new();
     let mut tries = Vec::new();
+    let mut feature_values = Vec::new();
     let mut properties = Vec::new();
     let mut pages = Vec::new();
     let mut layer_decls: Vec<Box<str>> = Vec::new();
@@ -375,6 +381,7 @@ pub(crate) fn parse_sheet(
             font_faces: &mut font_faces,
             keyframes: &mut keyframes,
             tries: &mut tries,
+            feature_values: &mut feature_values,
             properties: &mut properties,
             pages: &mut pages,
             media: None,
@@ -403,6 +410,7 @@ pub(crate) fn parse_sheet(
         layer_decls,
         keyframes,
         tries,
+        feature_values,
         properties,
         pages,
     }
@@ -866,6 +874,7 @@ struct SheetParser<'a> {
     font_faces: &'a mut Vec<FontFace>,
     keyframes: &'a mut Vec<Arc<crate::keyframes::Keyframes>>,
     tries: &'a mut Vec<PositionTryRule>,
+    feature_values: &'a mut Vec<Arc<FeatureValuesRule>>,
     properties: &'a mut Vec<PropertyRule>,
     pages: &'a mut Vec<PageRule>,
     media: Option<Arc<MediaChain>>,
@@ -910,6 +919,8 @@ enum AtPrelude {
     Keyframes(Box<str>),
     /// `@position-try <dashed-ident>`.
     PositionTry(Arc<str>),
+    /// `@font-feature-values <families>`.
+    FeatureValues(Vec<Box<str>>),
     /// `@property <custom-property-name>`.
     Property(Arc<str>),
     /// `@scope (<root>) [to (<limit>)]`.
@@ -1523,6 +1534,7 @@ impl SheetParser<'_> {
             font_faces: self.font_faces,
             keyframes: self.keyframes,
             tries: self.tries,
+            feature_values: self.feature_values,
             properties: self.properties,
             pages: self.pages,
             media,
@@ -1595,6 +1607,9 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 }
                 Ok(AtPrelude::PositionTry(Arc::from(&*name)))
             }
+            "font-feature-values" => {
+                crate::font_settings::parse_families(input).map(AtPrelude::FeatureValues)
+            }
             "property" => {
                 let name = input.expect_ident()?.clone();
                 if !name.starts_with("--") {
@@ -1634,6 +1649,7 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
             }
             AtPrelude::Media(_) | AtPrelude::Supports(_) | AtPrelude::FontFace => Err(()),
             AtPrelude::Keyframes(_) | AtPrelude::PositionTry(_) => Err(()),
+            AtPrelude::FeatureValues(_) => Err(()),
             AtPrelude::Container(_) | AtPrelude::Property(_) | AtPrelude::Scope(_) => Err(()),
             AtPrelude::Page(_) | AtPrelude::Starting => Err(()),
         }
@@ -1709,6 +1725,13 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                     media: self.media.clone(),
                     block: Arc::new(block),
                 });
+            }
+            AtPrelude::FeatureValues(families) => {
+                self.feature_values.push(Arc::new(FeatureValuesRule {
+                    families,
+                    media: self.media.clone(),
+                    values: crate::font_settings::parse_values(input),
+                }));
             }
             AtPrelude::FontFace => {
                 self.font_faces
@@ -2185,6 +2208,7 @@ impl<'i> AtRuleParser<'i> for NestedParser<'_, '_> {
             | AtPrelude::Property(_)
             | AtPrelude::Scope(_)
             | AtPrelude::PositionTry(_)
+            | AtPrelude::FeatureValues(_)
             | AtPrelude::Page(_) => {
                 while input.next().is_ok() {}
                 return Ok(());

@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight};
-use harfrust::{Buffer, Direction as HbDirection, Script, ShapeOptions, ShapePlan, ShaperFont};
+use harfrust::{
+    Buffer, Direction as HbDirection, Feature, Language, ShapeOptions, ShapePlan, ShaperFont,
+};
 use lumen_common::style::{
     Direction, FontFace, FontFamily, FontMetricOverrides, FontStyle, font_rank,
 };
 use lumen_common::text::{
-    ControlCharWidths, FontAxes, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript,
-    GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
+    ControlCharWidths, FontCaps, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript,
+    FontSettings, GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
 };
 use skrifa::font::Blob;
 use skrifa::font::glyph::outline::DrawOptions;
@@ -43,6 +45,8 @@ pub(crate) const MAX_GLYPH_SIZE: f32 = 2048.0;
 /// Skew of upright faces used for italic requests (tan 14°, as swash and
 /// cosmic-text did before).
 const FAKE_ITALIC_SKEW: f32 = 0.249_328;
+/// Size of synthetic small capitals (Chrome's).
+const SMALL_CAPS_SCALE: f32 = 0.7;
 
 /// Key used when the system has no fonts at all; never rasterizes.
 const NO_FONT: FontKey = FontKey(u32::MAX);
@@ -68,14 +72,9 @@ fn fake_bold_extra(size: f32) -> f32 {
 }
 
 /// One concrete face instance behind a [`FontKey`].
+#[derive(Clone)]
 struct Face {
-    /// Whose fonts `font` belongs to ([`FontScope::NONE`] = system fonts).
-    scope: FontScope,
-    /// Upright face used for an italic/oblique request: skewed at raster time.
-    fake_italic: bool,
-    /// Face lighter than 600 used for a bold (≥ 600) request: emboldened at
-    /// raster time (Chrome's synthetic bold).
-    fake_bold: bool,
+    spec: FaceSpec,
     /// The face at its instance location. Owns its data
     /// (a memory map for system fonts); clones share it.
     font: Font,
@@ -85,9 +84,9 @@ struct Face {
     overrides: FontMetricOverrides,
     /// A variable face at the weight asked for: [`FontState::chain`] picks an
     /// instance for the font size and `font-variation-settings` instead.
-    variable: Option<FaceSpec>,
-    /// The `font-variation-settings` of its `@font-face` rule.
-    axes: Option<Arc<FontAxes>>,
+    variable: bool,
+    /// The settings of its `@font-face` rule.
+    settings: Option<Arc<FontSettings>>,
     /// Memo of cmap lookups for U+0000..U+00FF (bit per code point).
     latin1_known: [u64; 4],
     latin1_has: [u64; 4],
@@ -95,14 +94,50 @@ struct Face {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FaceSpec {
+    /// Whose fonts the face belongs to ([`FontScope::NONE`] = system fonts).
     scope: FontScope,
     id: FaceId,
     weight: u16,
+    /// Upright face used for an italic/oblique request: skewed at raster time.
     fake_italic: bool,
+    /// Face lighter than 600 used for a bold (≥ 600) request: emboldened at
+    /// raster time (Chrome's synthetic bold).
     fake_bold: bool,
+    /// At [`SMALL_CAPS_SCALE`] of the font size.
+    small: bool,
     /// Tags and values (`f32` bits) of the axes that are neither at `weight`
     /// nor at their default, by tag.
     axes: Vec<([u8; 4], u32)>,
+}
+
+/// A stretch of the text drawn with one face.
+struct FontRun {
+    /// Bytes of the text.
+    range: std::ops::Range<usize>,
+    key: FontKey,
+    /// The features for `font-variant-caps`.
+    caps: &'static [[u8; 4]],
+    /// Its letters are shaped as capitals.
+    upper: bool,
+}
+
+fn feature((tag, value): ([u8; 4], u32)) -> Feature {
+    Feature::new(harfrust::Tag::new(&tag), value, ..)
+}
+
+/// What space between the letters turns off (as Chrome, whatever
+/// `font-variant-ligatures` says).
+fn no_ligatures(spaced: bool) -> impl Iterator<Item = ([u8; 4], u32)> {
+    let tags = [*b"liga", *b"clig", *b"calt"];
+    tags.into_iter().filter(move |_| spaced).map(|tag| (tag, 0))
+}
+
+fn has_feature(font: &Font, tag: [u8; 4]) -> bool {
+    let Ok(list) = font.tables().gsub().and_then(|gsub| gsub.feature_list()) else {
+        return false;
+    };
+    let mut records = list.feature_records().iter();
+    records.any(|record| record.feature_tag().to_be_bytes() == tag)
 }
 
 type ChainKey = (Arc<[FontFamily]>, u16, FontStyle, FontScope, FontScript);
@@ -119,8 +154,7 @@ struct WebFace {
     /// The decoded file's first face at its default location.
     font: Font,
     overrides: FontMetricOverrides,
-    /// The rule's `font-variation-settings`.
-    axes: Option<Arc<FontAxes>>,
+    settings: Option<Arc<FontSettings>>,
     order: u32,
 }
 
@@ -144,12 +178,12 @@ pub(crate) struct FontState {
     /// (With whether a face is variable.)
     chains: HashMap<ChainKey, (Arc<[FontKey]>, bool)>,
     named: HashMap<(&'static str, u16, FontStyle), Option<FontKey>>,
-    /// HarfBuzz shape plans per (face, script, direction), bounded.
-    plans: VecDeque<(FontKey, Option<Script>, HbDirection, ShapePlan)>,
+    /// HarfBuzz shape plans, bounded.
+    plans: VecDeque<(FontKey, Box<[Feature]>, ShapePlan)>,
     /// Hinted scalers per (face, size bits), bounded.
     scalers: VecDeque<(FontKey, u32, ScalerFont)>,
-    /// Scratch list of `(byte range, face)` font runs, reused across calls.
-    runs: Vec<(std::ops::Range<usize>, FontKey)>,
+    /// Scratch list of font runs, reused across calls.
+    runs: Vec<FontRun>,
     /// Per-character memo of the full-font scan in `last_resort`.
     last_resort: HashMap<char, Option<fontdb::ID>>,
     buffer: Option<Buffer>,
@@ -301,7 +335,7 @@ impl FontState {
             ranges: face.unicode_range.clone(),
             font,
             overrides: face.overrides,
-            axes: face.axes.clone(),
+            settings: face.settings.clone(),
             order: face.order,
         });
         self.chains.retain(|k, _| k.3 != scope);
@@ -315,7 +349,7 @@ impl FontState {
         let gone: Vec<FontKey> = self
             .web_faces
             .iter()
-            .filter(|(_, f)| f.scope == scope)
+            .filter(|(_, f)| f.spec.scope == scope)
             .map(|(&k, _)| FontKey(k))
             .collect();
         for key in &gone {
@@ -350,7 +384,7 @@ impl FontState {
             return Vec::new();
         };
         /// Face, base font, weight within the rule's range, synthetic
-        /// italic, unicode ranges, metric overrides, axes.
+        /// italic, unicode ranges, metric overrides, settings.
         type Pick = (
             FaceId,
             Font,
@@ -358,7 +392,7 @@ impl FontState {
             bool,
             Option<Arc<[(u32, u32)]>>,
             FontMetricOverrides,
-            Option<Arc<FontAxes>>,
+            Option<Arc<FontSettings>>,
         );
         let mut matching: Vec<(usize, &WebFace)> = faces
             .iter()
@@ -376,17 +410,17 @@ impl FontState {
                     style != FontStyle::Normal && f.style == FontStyle::Normal,
                     (!f.ranges.is_empty()).then(|| Arc::clone(&f.ranges)),
                     f.overrides,
-                    f.axes.clone(),
+                    f.settings.clone(),
                 )
             })
             .collect();
         picked
             .into_iter()
-            .filter_map(|(id, base, w, fake, ranges, overrides, axes)| {
+            .filter_map(|(id, base, w, fake, ranges, overrides, settings)| {
                 let own = base.default_attributes().weight.value().round() as u16;
                 let key = self.instance(scope, id, &base, own, w, weight, fake, ranges)?;
                 if let Some(face) = self.face_mut(key) {
-                    (face.overrides, face.axes) = (overrides, axes);
+                    (face.overrides, face.settings) = (overrides, settings);
                 }
                 Some(key)
             })
@@ -509,6 +543,7 @@ impl FontState {
             weight,
             fake_italic,
             fake_bold,
+            small: false,
             axes: Vec::new(),
         };
         if let Some(&key) = self.face_keys.get(&spec) {
@@ -521,19 +556,16 @@ impl FontState {
                 .build(),
             None => base.clone(),
         };
-        let face = Face {
-            scope,
-            fake_italic,
-            fake_bold,
+        self.add_face(Face {
+            spec,
             font,
             ranges,
             overrides: FontMetricOverrides::default(),
-            variable: (!base.axes().is_empty()).then(|| spec.clone()),
-            axes: None,
+            variable: !base.axes().is_empty(),
+            settings: None,
             latin1_known: [0; 4],
             latin1_has: [0; 4],
-        };
-        self.add_face(spec, face)
+        })
     }
 
     /// `key` at the optical size of the font size and its
@@ -542,23 +574,21 @@ impl FontState {
         let Some(face) = self.face(key) else {
             return key;
         };
-        let Some(spec) = &face.variable else {
+        if !face.variable {
             return key;
-        };
+        }
+        let spec = &face.spec;
         let mut axes = Vec::new();
         for axis in face.font.axes().iter() {
             let tag = axis.tag().to_be_bytes();
-            let set = [&font.axes, &face.axes]
+            let set = [&font.settings, &face.settings]
                 .into_iter()
                 .flatten()
-                .find_map(|a| {
-                    let mut settings = a.settings.iter().rev();
-                    settings.find(|(t, _)| *t == tag)
-                });
+                .find_map(|s| s.axes.iter().rev().find(|(t, _)| *t == tag));
             let value = match set {
                 Some(&(_, bits)) => f32::from_bits(bits),
                 None if tag == *b"opsz"
-                    && !font.axes.as_ref().is_some_and(|a| a.no_optical_sizing) =>
+                    && !font.settings.as_ref().is_some_and(|s| s.no_optical_sizing) =>
                 {
                     // Eighths of a px: a bounded number of instances.
                     (sanitize_size(font.size) * 8.0).round() / 8.0
@@ -598,22 +628,51 @@ impl FontState {
             .variations(std::iter::once(weight).chain(set))
             .build();
         let sized = Face {
-            scope: face.scope,
-            fake_italic: face.fake_italic,
-            fake_bold: face.fake_bold,
+            spec,
             font,
-            ranges: face.ranges.clone(),
-            overrides: face.overrides,
-            variable: None,
-            axes: None,
-            latin1_known: face.latin1_known,
-            latin1_has: face.latin1_has,
+            variable: false,
+            ..face.clone()
         };
         self.varied_faces += 1;
-        self.add_face(spec, sized).unwrap_or(key)
+        self.add_face(sized).unwrap_or(key)
     }
 
-    fn add_face(&mut self, spec: FaceSpec, face: Face) -> Option<FontKey> {
+    /// `key` with another synthesis.
+    fn synthesized(&mut self, key: FontKey, change: impl FnOnce(&mut FaceSpec)) -> FontKey {
+        let Some(face) = self.face(key) else {
+            return key;
+        };
+        let mut spec = face.spec.clone();
+        change(&mut spec);
+        if spec == face.spec {
+            return key;
+        }
+        if let Some(&found) = self.face_keys.get(&spec) {
+            return found;
+        }
+        let mut face = Face {
+            spec,
+            ..face.clone()
+        };
+        if face.spec.small {
+            face.overrides.size_adjust *= SMALL_CAPS_SCALE;
+        }
+        self.add_face(face).unwrap_or(key)
+    }
+
+    /// `key` without the synthesis `font-synthesis` forbids.
+    fn unfaked(&mut self, key: FontKey, font: &FontDescriptor) -> FontKey {
+        match &font.settings {
+            Some(s) if s.no_fake_bold || s.no_fake_italic => self.synthesized(key, |spec| {
+                spec.fake_bold &= !s.no_fake_bold;
+                spec.fake_italic &= !s.no_fake_italic;
+            }),
+            _ => key,
+        }
+    }
+
+    fn add_face(&mut self, face: Face) -> Option<FontKey> {
+        let spec = face.spec.clone();
         let key = if spec.scope == FontScope::NONE {
             let key = FontKey(
                 u32::try_from(self.faces.len())
@@ -668,10 +727,16 @@ impl FontState {
     /// [`Self::base_chain`] at the optical size and variation settings.
     fn chain(&mut self, font: &FontDescriptor) -> Arc<[FontKey]> {
         let (chain, variable) = self.base_chain(font);
-        if !variable {
+        if !variable && font.settings.is_none() {
             return chain;
         }
-        chain.iter().map(|&key| self.varied(key, font)).collect()
+        chain
+            .iter()
+            .map(|&key| {
+                let key = self.unfaked(key, font);
+                self.varied(key, font)
+            })
+            .collect()
     }
 
     /// Faces for the descriptor's family list, in preference order, deduped.
@@ -744,7 +809,7 @@ impl FontState {
         }
         let variable = chain
             .iter()
-            .any(|&key| self.face(key).is_some_and(|f| f.variable.is_some()));
+            .any(|&key| self.face(key).is_some_and(|f| f.variable));
         let chain = (Arc::from(chain), variable);
         if self.chains.len() >= MAX_CHAINS {
             self.chains.clear();
@@ -987,25 +1052,39 @@ impl FontState {
         let mut chars = text.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
             let next = chars.peek().map(|&(_, n)| n);
-            let prev = runs.last().map(|(_, key)| *key);
+            let prev = runs.last().map(|run| run.key);
             let key = self
                 .pick_font(c, next, prev, &chain, weight, style, font.script)
                 .unwrap_or(primary);
+            let range = i..i + c.len_utf8();
             match runs.last_mut() {
-                Some((range, current)) if *current == key => range.end = i + c.len_utf8(),
-                _ => runs.push((i..i + c.len_utf8(), key)),
+                Some(run) if run.key == key => run.range.end = range.end,
+                _ => runs.push(FontRun {
+                    range,
+                    key,
+                    caps: &[],
+                    upper: false,
+                }),
+            }
+        }
+        if let Some(settings) = &font.settings {
+            for run in &mut runs {
+                run.key = self.unfaked(run.key, font);
+            }
+            if settings.caps != FontCaps::Normal {
+                runs = self.capital_runs(text, runs, settings);
             }
         }
         let mut glyphs = Vec::with_capacity(text.len());
         match direction {
             Direction::Ltr => {
-                for (range, key) in &runs {
-                    self.shape_run(*key, text, range.clone(), size, direction, &mut glyphs);
+                for run in &runs {
+                    self.shape_run(run, text, font, size, direction, &mut glyphs);
                 }
             }
             Direction::Rtl => {
-                for (range, key) in runs.iter().rev() {
-                    self.shape_run(*key, text, range.clone(), size, direction, &mut glyphs);
+                for run in runs.iter().rev() {
+                    self.shape_run(run, text, font, size, direction, &mut glyphs);
                 }
             }
         }
@@ -1018,25 +1097,135 @@ impl FontState {
         }
     }
 
-    /// Shapes `text[range]` with one face in `direction`, appending glyphs in
-    /// visual order. ASCII controls shape as spaces; all but TAB get zero
-    /// advance.
+    /// `runs` with the features for `font-variant-caps`, split where small
+    /// capitals have to be made of scaled capitals (Blink's
+    /// `OpenTypeCapsSupport`: petite capitals fall back to small ones).
+    fn capital_runs(
+        &mut self,
+        text: &str,
+        runs: Vec<FontRun>,
+        settings: &FontSettings,
+    ) -> Vec<FontRun> {
+        let wanted: &[&'static [[u8; 4]]] = match settings.caps {
+            FontCaps::Normal => &[],
+            FontCaps::Small => const { &[&[*b"smcp"]] },
+            FontCaps::AllSmall => const { &[&[*b"smcp", *b"c2sc"]] },
+            FontCaps::Petite => const { &[&[*b"pcap"], &[*b"smcp"]] },
+            FontCaps::AllPetite => const { &[&[*b"pcap", *b"c2pc"], &[*b"smcp", *b"c2sc"]] },
+            FontCaps::Unicase => const { &[&[*b"unic"]] },
+            FontCaps::Titling => const { &[&[*b"titl"]] },
+        };
+        let all = matches!(settings.caps, FontCaps::AllSmall | FontCaps::AllPetite);
+        let made = all || matches!(settings.caps, FontCaps::Small | FontCaps::Petite);
+        let mut out = Vec::with_capacity(runs.len());
+        for mut run in runs {
+            let has = |tag: &[u8; 4]| {
+                let face = self.face(run.key);
+                face.is_some_and(|f| has_feature(&f.font, *tag))
+            };
+            if let Some(caps) = wanted.iter().find(|tags| tags.iter().all(has)) {
+                run.caps = caps;
+                out.push(run);
+                continue;
+            }
+            if !made || settings.no_fake_caps {
+                out.push(run);
+                continue;
+            }
+            let small = self.synthesized(run.key, |spec| spec.small = true);
+            if all {
+                (run.key, run.upper) = (small, true);
+                out.push(run);
+                continue;
+            }
+            let from = out.len();
+            for (i, c) in text[run.range.clone()].char_indices() {
+                let at = run.range.start + i;
+                let upper = !c.to_uppercase().eq(std::iter::once(c));
+                match out[from..].last_mut() {
+                    Some(last) if last.upper == upper => last.range.end = at + c.len_utf8(),
+                    _ => out.push(FontRun {
+                        range: at..at + c.len_utf8(),
+                        key: if upper { small } else { run.key },
+                        caps: &[],
+                        upper,
+                    }),
+                }
+            }
+        }
+        out
+    }
+
+    /// The features `font` asks of the face of `run`; of several of one tag
+    /// the last applies.
+    fn features(&self, run: &FontRun, face: &Face, font: &FontDescriptor) -> Vec<Feature> {
+        let Some(settings) = &font.settings else {
+            // (Neither allocates.)
+            if !font.spaced && face.settings.is_none() {
+                return Vec::new();
+            }
+            let given = face
+                .settings
+                .iter()
+                .flat_map(|s| s.features.iter().copied());
+            return given
+                .chain(no_ligatures(font.spaced))
+                .map(feature)
+                .collect();
+        };
+        let given = face
+            .settings
+            .iter()
+            .flat_map(|s| s.features.iter().copied());
+        let alternates = settings
+            .alternates
+            .iter()
+            .filter(|(family, _)| self.is_of_family(&face.spec, family))
+            .flat_map(|(_, features)| features.iter().copied());
+        given
+            .chain(settings.variants.iter().copied())
+            .chain(no_ligatures(font.spaced))
+            .chain(alternates)
+            .chain(run.caps.iter().map(|&tag| (tag, 1)))
+            .chain(settings.features.iter().copied())
+            .map(feature)
+            .collect()
+    }
+
+    /// Whether the face belongs to the family `name` (lowercase).
+    fn is_of_family(&self, spec: &FaceSpec, name: &str) -> bool {
+        match spec.id {
+            FaceId::Web(i) => {
+                let faces = self.web.get(&spec.scope);
+                faces.is_some_and(|f| f.get(i as usize).is_some_and(|f| *f.family == *name))
+            }
+            FaceId::System(id) => self.db.face(id).is_some_and(|f| {
+                let mut families = f.families.iter();
+                families.any(|(family, _)| family.to_lowercase() == name)
+            }),
+        }
+    }
+
+    /// Shapes the text of `run` in `direction`, appending glyphs in visual
+    /// order. ASCII controls shape as spaces; all but TAB get zero advance.
     fn shape_run(
         &mut self,
-        key: FontKey,
+        run: &FontRun,
         text: &str,
-        range: std::ops::Range<usize>,
+        descriptor: &FontDescriptor,
         size: f32,
         direction: Direction,
         out: &mut Vec<ShapedGlyph>,
     ) {
+        let (key, range) = (run.key, run.range.clone());
         let Some(face) = self.face(key) else {
             return;
         };
+        let features = self.features(run, face, descriptor);
         let font = face.font.clone();
         let size = size * face.overrides.size_adjust;
-        let run = &text[range.clone()];
-        let has_controls = run.bytes().any(|b| b.is_ascii_control());
+        let part = &text[range.clone()];
+        let has_controls = part.bytes().any(|b| b.is_ascii_control());
         let hb_direction = match direction {
             Direction::Ltr => HbDirection::LeftToRight,
             Direction::Rtl => HbDirection::RightToLeft,
@@ -1044,37 +1233,53 @@ impl FontState {
         let mut buffer = self.buffer.take().unwrap_or_default();
         buffer.clear();
         buffer.set_direction(hb_direction);
-        if has_controls {
-            let cleaned: String = run
+        if run.upper {
+            for (i, c) in part.char_indices() {
+                let c = if c.is_ascii_control() { ' ' } else { c };
+                for upper in c.to_uppercase() {
+                    buffer.push(upper as u32, i as u32);
+                }
+            }
+        } else if has_controls {
+            let cleaned: String = part
                 .chars()
                 .map(|c| if c.is_ascii_control() { ' ' } else { c })
                 .collect();
             buffer.push_str(&cleaned);
         } else {
-            buffer.push_str(run);
+            buffer.push_str(part);
         }
         buffer.set_pre_context(&text[..range.start]);
         buffer.set_post_context(&text[range.end..]);
         buffer.guess_segment_properties();
-        let script = buffer.script();
+        let language = descriptor.settings.as_ref();
+        if let Some(language) = language.and_then(|s| s.language.as_deref()) {
+            buffer.set_language(Language::new(language));
+        }
+        let (script, language) = (buffer.script(), buffer.language());
 
-        let plan_index = match self
-            .plans
-            .iter()
-            .position(|(k, s, d, _)| *k == key && *s == script && *d == hb_direction)
-        {
+        let plan_index = match self.plans.iter().position(|(k, f, plan)| {
+            *k == key
+                && plan.script() == script
+                && plan.direction() == hb_direction
+                && plan.language() == language
+                && **f == *features
+        }) {
             Some(i) => i,
             None => {
                 if self.plans.len() >= MAX_PLANS {
                     self.plans.pop_front();
                 }
-                let plan = ShapePlan::new(&font, hb_direction, script, buffer.language(), &[]);
-                self.plans.push_back((key, script, hb_direction, plan));
+                let plan = ShapePlan::new(&font, hb_direction, script, language, &features);
+                self.plans
+                    .push_back((key, features.as_slice().into(), plan));
                 self.plans.len() - 1
             }
         };
         let shaper = ShaperFont::new(&font);
-        let options = ShapeOptions::new().plan(Some(&self.plans[plan_index].3));
+        let options = ShapeOptions::new()
+            .plan(Some(&self.plans[plan_index].2))
+            .features(&features);
         if harfrust::shape(&shaper, &mut buffer, options).is_ok() {
             let scale = size / f32::from(font.units_per_em().max(1));
             let bytes = text.as_bytes();
@@ -1163,12 +1368,12 @@ impl FontState {
             return None;
         }
         let font = face.font.clone();
-        let skew = if face.fake_italic {
+        let skew = if face.spec.fake_italic {
             FAKE_ITALIC_SKEW
         } else {
             0.0
         };
-        let embolden = if face.fake_bold {
+        let embolden = if face.spec.fake_bold {
             fake_bold_extra(size) / 2.0
         } else {
             0.0

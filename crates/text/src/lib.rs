@@ -57,8 +57,11 @@
 //! premultiplied RGBA images; everything else is a coverage mask with
 //! quarter-pixel horizontal positioning.
 //!
-//! Non-goals: vertical text, hyphenation, OpenType feature control, LCD
-//! antialiasing.
+//! OpenType features: a descriptor's [`FontSettings`] choose axes, features
+//! and the language system; small capitals a font lacks are its capitals at
+//! 0.7 of the size.
+//!
+//! Non-goals: vertical text, hyphenation, LCD antialiasing.
 
 // The only `unsafe` is memory-mapping font files (`fonts::map_font_file`).
 #![deny(unsafe_code)]
@@ -233,7 +236,8 @@ fn shape_hash(text: &str, font: &FontDescriptor, direction: Direction) -> u64 {
     font.style.hash(&mut hasher);
     font.scope.hash(&mut hasher);
     font.script.hash(&mut hasher);
-    font.axes.hash(&mut hasher);
+    font.settings.hash(&mut hasher);
+    font.spaced.hash(&mut hasher);
     direction.hash(&mut hasher);
     hasher.finish()
 }

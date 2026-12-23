@@ -2339,8 +2339,9 @@ pub struct FontFace {
     pub unicode_range: Arc<[(u32, u32)]>,
     pub display: FontDisplay,
     pub overrides: FontMetricOverrides,
-    /// `font-variation-settings`: under those of the element.
-    pub axes: Option<Arc<crate::text::FontAxes>>,
+    /// `font-variation-settings` and `font-feature-settings`: under those
+    /// of the element.
+    pub settings: Option<Arc<crate::text::FontSettings>>,
     /// Where the rule stands among the document's, set when its font
     /// registers: the last one of equally good faces draws.
     pub order: u32,
@@ -2602,7 +2603,7 @@ pub struct ComputedStyle {
     /// Of the closest `lang` attribute.
     pub font_script: crate::text::FontScript,
     /// `font-variation-settings` and `font-optical-sizing`.
-    pub font_axes: Option<Arc<crate::text::FontAxes>>,
+    pub font_settings: Option<Arc<crate::text::FontSettings>>,
     pub line_height: LineHeight,
     /// px; `normal` = 0.
     pub letter_spacing: f32,
@@ -2872,7 +2873,7 @@ impl Default for ComputedStyle {
             font_style: FontStyle::Normal,
             font_scope: crate::text::FontScope::NONE,
             font_script: crate::text::FontScript::Common,
-            font_axes: None,
+            font_settings: None,
             line_height: LineHeight::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -3014,7 +3015,7 @@ impl ComputedStyle {
             font_style: parent.font_style,
             font_scope: parent.font_scope,
             font_script: parent.font_script,
-            font_axes: parent.font_axes.clone(),
+            font_settings: parent.font_settings.clone(),
             fill: parent.fill,
             stroke: parent.stroke,
             stroke_width: parent.stroke_width,

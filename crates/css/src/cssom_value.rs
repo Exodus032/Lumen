@@ -1912,7 +1912,6 @@ fn post(prop: &str, s: String) -> String {
         }
         "font-size-adjust" => s.trim_start_matches("ex-height ").to_owned(),
         "font-style" if s == "oblique 0deg" => "normal".into(),
-        "font-synthesis" => in_order(&s, &["weight", "style", "small-caps"]),
         "text-underline-position" => in_order(&s, &["from-font", "under", "left", "right"]),
         "text-indent" => {
             let mut words = split_top(&s, ' ');

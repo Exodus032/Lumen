@@ -1,8 +1,8 @@
 //! `@font-face` rules: the descriptors Lumen uses (`font-family`, `src`,
 //! `font-weight`, `font-style`, `unicode-range`, `font-display`,
-//! `size-adjust`, the metric overrides and `font-variation-settings`) parsed
-//! into [`FontFace`]; the
-//! rest (`font-stretch`, feature descriptors) is ignored.
+//! `size-adjust`, the metric overrides, `font-variation-settings` and
+//! `font-feature-settings`) parsed into [`FontFace`]; the rest
+//! (`font-stretch`, …) is ignored.
 
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use lumen_common::style::{
     FontDisplay, FontFace, FontFormat, FontMetricOverrides, FontSource, FontStyle, FontWeight,
 };
 
-use lumen_common::text::FontAxes;
+use lumen_common::text::FontSettings;
 
 use crate::values::{PResult, fail, lower};
 
@@ -28,7 +28,7 @@ struct Descriptors {
     unicode_range: Option<Vec<(u32, u32)>>,
     display: Option<FontDisplay>,
     overrides: FontMetricOverrides,
-    axes: FontAxes,
+    settings: FontSettings,
 }
 
 struct FaceParser<'a> {
@@ -54,7 +54,7 @@ pub(crate) fn parse_font_face(input: &mut Parser<'_>, base: &Url) -> Option<Font
         unicode_range: d.unicode_range.unwrap_or_default().into(),
         display: d.display.unwrap_or_default(),
         overrides: d.overrides,
-        axes: (d.axes != FontAxes::default()).then(|| Arc::new(d.axes)),
+        settings: (d.settings != FontSettings::default()).then(|| Arc::new(d.settings)),
         order: 0,
     })
 }
@@ -256,7 +256,7 @@ impl<'i> DeclarationParser<'i> for FaceParser<'_> {
                 d.unicode_range = Some(list);
             }
             "font-variation-settings" => {
-                d.axes.settings = if input
+                d.settings.axes = if input
                     .try_parse(|i| i.expect_ident_matching("normal"))
                     .is_ok()
                 {
@@ -271,6 +271,18 @@ impl<'i> DeclarationParser<'i> for FaceParser<'_> {
                         }
                     })?
                 };
+            }
+            "font-feature-settings" => {
+                let start = input.position();
+                while input.next().is_ok() {}
+                let text = input.slice_from(start).trim();
+                match crate::other::find("font-feature-settings") {
+                    Some(i) if crate::other::valid(i, text) => {
+                        let text = crate::cssom_value::canon("font-feature-settings", text);
+                        d.settings.features = crate::font_settings::feature_settings(&text);
+                    }
+                    _ => return fail(),
+                }
             }
             "size-adjust" => d.overrides.size_adjust = parse_percentage(input)?,
             "ascent-override" => d.overrides.ascent = parse_override(input)?,
@@ -337,7 +349,8 @@ mod tests {
              unicode-range: U+0000-00FF, U+0131, U+F0??; font-display: swap;
              size-adjust: 107.06%; ascent-override: 90.44%; descent-override: normal;
              line-gap-override: 0%; line-gap-override: -1%;
-             font-variation-settings: 'opsz' 30, \"wght\" 500; font-variation-settings: 'x' 1",
+             font-variation-settings: 'opsz' 30, \"wght\" 500; font-variation-settings: 'x' 1;
+             font-feature-settings: 'ss01', 'liga' off; font-feature-settings: ss01",
         )
         .unwrap();
         assert_eq!(
@@ -349,10 +362,10 @@ mod tests {
                 line_gap: Some(0.0),
             }
         );
-        assert_eq!(
-            f.axes,
-            FontAxes::parse(Some("\"opsz\" 30, \"wght\" 500"), None)
-        );
+        let settings = f.settings.as_deref().unwrap();
+        let axes = [(*b"opsz", 30f32.to_bits()), (*b"wght", 500f32.to_bits())];
+        assert_eq!(settings.axes, axes);
+        assert_eq!(settings.features, [(*b"ss01", 1), (*b"liga", 0)]);
         assert_eq!(f.sources[0], FontSource::Local("Fira".into()));
         assert_eq!(&*f.family, "Fira Sans");
         assert_eq!(f.weight, Some((FontWeight(300), FontWeight(700))));

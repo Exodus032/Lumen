@@ -138,6 +138,7 @@ const SHORTHANDS: &[Sh] = &[
     },
     sh!("font-variant": "font-variant-ligatures" "font-variant-caps" "font-variant-numeric"
         "font-variant-east-asian" "font-variant-alternates" "font-variant-position" "font-variant-emoji"),
+    sh!("font-synthesis": "font-synthesis-weight" "font-synthesis-style" "font-synthesis-small-caps"),
     sh!("flex": "flex-grow" "flex-shrink" "flex-basis"),
     sh!("flex-flow": "flex-direction" "flex-wrap"),
     sh!("gap": "row-gap" "column-gap"),
@@ -1051,6 +1052,26 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         }
         "font" => font(c),
         "font-variant" => font_variant(c),
+        "font-synthesis" => {
+            if !plain(c) || c.is_empty() {
+                return None;
+            }
+            let names = ["weight", "style", "small-caps"];
+            let given: Vec<&str> = c.iter().map(|x| x.g.as_str()).collect();
+            let known = given.iter().all(|g| names.contains(g));
+            let twice = (1..given.len()).any(|i| given[..i].contains(&given[i]));
+            if given != ["none"] && (!known || twice) {
+                return None;
+            }
+            let of = |name| {
+                if given.contains(&name) {
+                    "auto"
+                } else {
+                    "none"
+                }
+            };
+            Some(names.map(|name| Slot::Raw(of(name).into())).into())
+        }
         "flex" => flex(c),
         "flex-flow" => {
             if !plain(c) || c.len() > 2 {
@@ -1567,6 +1588,7 @@ fn variant_slot(g: &str) -> Option<usize> {
         | "no-historical-ligatures"
         | "contextual"
         | "no-contextual" => 0,
+        _ if g.ends_with(')') => 4,
         "small-caps" | "all-small-caps" | "petite-caps" | "all-petite-caps" | "unicase"
         | "titling-caps" => 1,
         "lining-nums" | "oldstyle-nums" | "proportional-nums" | "tabular-nums"
@@ -2295,6 +2317,18 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
                     .collect::<Vec<_>>()
                     .join(" "),
             )
+        }
+        "font-synthesis" => {
+            let names = ["weight", "style", "small-caps"].into_iter().zip(&t);
+            let on: Vec<&str> = names
+                .filter(|(_, v)| **v == "auto")
+                .map(|(n, _)| n)
+                .collect();
+            Some(if on.is_empty() {
+                "none".into()
+            } else {
+                on.join(" ")
+            })
         }
         "flex" => Some(format!("{} {} {}", t[0], t[1], t[2])),
         "flex-flow" => Some(match (t[0], t[1]) {

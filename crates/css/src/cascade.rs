@@ -368,7 +368,7 @@ struct MetricsKey {
     weight: u16,
     style: FontStyle,
     script: lumen_common::text::FontScript,
-    axes: Option<Arc<lumen_common::text::FontAxes>>,
+    settings: Option<Arc<lumen_common::text::FontSettings>>,
 }
 
 /// Elements an `appearance` applies to (Chrome's effective appearance;
@@ -678,6 +678,12 @@ pub(crate) fn run(
             }
         }
     }
+    let applying = sheets.iter().filter(|s| s.applies(input.media));
+    let feature_values: Vec<&crate::font_settings::FeatureValuesRule> = applying
+        .flat_map(|s| s.feature_values.iter())
+        .filter(|r| r.media.as_ref().is_none_or(|m| m.matches(input.media)))
+        .map(|r| &**r)
+        .collect();
     // `@property` registrations (the last one per name wins): the root
     // starts from every initial value; non-inherited ones reset per element.
     let mut registered: HashMap<&str, &crate::sheet::PropertyRule> = HashMap::new();
@@ -743,6 +749,7 @@ pub(crate) fn run(
         starting: Cell::new(false),
         has_starting: Cell::new(false),
         tries: &tries,
+        feature_values: &feature_values,
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -2375,6 +2382,7 @@ struct Ctx<'a> {
     has_starting: Cell<bool>,
     /// `@position-try` blocks by name.
     tries: &'a HashMap<&'a str, &'a Arc<DeclBlock>>,
+    feature_values: &'a [&'a crate::font_settings::FeatureValuesRule],
 }
 
 impl<'a> Ctx<'a> {
@@ -3029,7 +3037,7 @@ impl<'a> Ctx<'a> {
             weight: style.font_weight.0,
             style: style.font_style,
             script: style.font_script,
-            axes: style.font_axes.clone(),
+            settings: style.font_settings.clone(),
         };
         if let Some(&m) = self.metrics.borrow().get(&key) {
             return m;
@@ -4469,6 +4477,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         self.motion_texts(&winners);
         self.apply_others(matched);
+        self.font_settings();
         self.drive_animations(&winners);
         self.pause_animations(&winners);
         self.mask_layers();
@@ -4794,6 +4803,20 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
     }
 
+    /// The font properties kept as text, for the text system: the parent's
+    /// unless something may differ.
+    fn font_settings(&mut self) {
+        let texts = |s: &ComputedStyle| s.texts.as_ref().map(|t| t.as_ptr());
+        let lang = self.el.attr("lang").filter(|_| self.pseudo.is_none());
+        let rules = self.ctx.feature_values;
+        // (`font-variant-alternates` depends on the family.)
+        let alternates =
+            !rules.is_empty() && self.s.property_text("font-variant-alternates").is_some();
+        if lang.is_some() || alternates || texts(&self.s) != texts(self.parent) {
+            self.s.font_settings = crate::font_settings::resolve(&self.s, self.parent, lang, rules);
+        }
+    }
+
     fn apply_other(&mut self, i: u8, value: &OtherValue) {
         let def = &crate::other::OTHERS[usize::from(i)];
         let text = match value {
@@ -4818,13 +4841,6 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         };
         self.s.set_property_text(def.name, def.inherited, text);
-        if matches!(def.name, "font-variation-settings" | "font-optical-sizing") {
-            let text = |name| self.s.property_text(name).map(|t| &**t);
-            self.s.font_axes = lumen_common::text::FontAxes::parse(
-                text("font-variation-settings"),
-                text("font-optical-sizing"),
-            );
-        }
     }
 
     /// The computed form of the canonical specified `text` of `name`.
@@ -6827,8 +6843,8 @@ mod tests {
     use lumen_common::style::{ColorScheme, LengthPercentage, LengthPercentageAuto, StyleEngine};
 
     use super::*;
-    use lumen_common::style::{MotionChange, MotionEvent};
     use crate::CssEngine;
+    use lumen_common::style::{MotionChange, MotionEvent};
 
     const CSS: &str = "
         :root { --gap: 3px }

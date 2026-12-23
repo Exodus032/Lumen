@@ -158,11 +158,14 @@ pub(crate) const OTHERS: &[Other] = &[
         "normal | ultra-condensed | extra-condensed | condensed | semi-condensed | \
          semi-expanded | expanded | extra-expanded | ultra-expanded | <percentage[0]>",
     ),
-    inh("font-synthesis", "none | [ weight || style || small-caps ]"),
     inh("font-synthesis-small-caps", "auto | none"),
     inh("font-synthesis-style", "auto | none"),
     inh("font-synthesis-weight", "auto | none"),
-    inh("font-variant-alternates", "normal | historical-forms"),
+    inh(
+        "font-variant-alternates",
+        "normal | [ historical-forms || <stylistic()> || <styleset()> || <character-variant()> || \
+         <swash()> || <ornaments()> || <annotation()> ]",
+    ),
     inh(
         "font-variant-caps",
         "normal | small-caps | all-small-caps | petite-caps | all-petite-caps | unicase | \
@@ -672,6 +675,22 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
         "ray()" => one(part
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("ray("))),
+        "stylistic()"
+        | "styleset()"
+        | "character-variant()"
+        | "swash()"
+        | "ornaments()"
+        | "annotation()" => {
+            let kind = &name[..name.len() - 1];
+            let names = part
+                .get(..kind.len())
+                .filter(|p| p.eq_ignore_ascii_case(kind))
+                .and_then(|_| part[kind.len()..].strip_suffix(')'));
+            let several = matches!(kind, "styleset(" | "character-variant(");
+            one(names.is_some_and(|names| {
+                names.split(',').all(|n| is_ident(n.trim())) && (several || !names.contains(','))
+            }))
+        }
         "dashed-ident" => one(part.len() > 2 && part.starts_with("--") && is_ident(part)),
         "custom-ident" => one(is_ident(part)
             && !matches!(
