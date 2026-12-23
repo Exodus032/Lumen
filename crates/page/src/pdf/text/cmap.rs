@@ -33,10 +33,7 @@ pub(super) struct CMap {
 }
 
 fn code(bytes: &[u8]) -> u32 {
-    bytes
-        .iter()
-        .take(4)
-        .fold(0, |v, &b| v << 8 | u32::from(b))
+    bytes.iter().take(4).fold(0, |v, &b| v << 8 | u32::from(b))
 }
 
 /// The text a `bfchar`/`bfrange` string stands for (UTF-16BE).
