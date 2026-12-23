@@ -386,14 +386,13 @@ pub(crate) fn presentational_hints(
             | "embed"
             | "object"
             | "video"
-            | "canvas"
     ) && let Some(w) = attr("width").and_then(non_zero_dimension)
     {
         b.push(Prop::Width, Value::Length(w));
     }
     if matches!(
         name,
-        "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video" | "canvas"
+        "table" | "td" | "th" | "tr" | "img" | "iframe" | "embed" | "object" | "video"
     ) && let Some(h) = attr("height").and_then(non_zero_dimension)
     {
         b.push(Prop::Height, Value::Length(h));

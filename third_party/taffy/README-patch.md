@@ -54,3 +54,14 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   container is wide (deno.com). Absolutely positioned boxes and grid items
   under measurement transfer a minimum or maximum only into an automatic
   axis, like the others (`transfer_limit`).
+- `src/compute/block.rs`: sizing passes (`RunMode::ComputeSize`) no longer
+  skip a box of known size whose margins may collapse with what is around
+  it. A flex item with a `height: 0` child came out too tall by that child's
+  margins (aljazeera.com's placeholder cards).
+- `src/compute/flexbox.rs`: an item's automatic cross size follows its used
+  main size through `aspect-ratio`, not its preferred main size, which also
+  no longer floors its automatic minimum (aljazeera.com's card images).
+  Measured widths of column items respect the item's `min-width` and
+  `max-width`. The automatic minimum of a replaced item is its natural size
+  even with a percentage `max-width` (`img { max-width: 100% }` does not
+  shrink in a row).

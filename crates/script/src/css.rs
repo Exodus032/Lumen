@@ -771,21 +771,22 @@ pub(crate) fn value_of(
         "margin-right" => lpa(s.margin.right, "auto"),
         "margin-bottom" => lpa(s.margin.bottom, "auto"),
         "margin-left" => lpa(s.margin.left, "auto"),
-        "margin" => [s.margin.top, s.margin.right, s.margin.bottom, s.margin.left]
-            .map(|m| lpa(m, "auto"))
-            .join(" "),
+        "margin" => collapse4(
+            [s.margin.top, s.margin.right, s.margin.bottom, s.margin.left].map(|m| lpa(m, "auto")),
+        ),
         "padding-top" => lp(s.padding.top),
         "padding-right" => lp(s.padding.right),
         "padding-bottom" => lp(s.padding.bottom),
         "padding-left" => lp(s.padding.left),
-        "padding" => [
-            s.padding.top,
-            s.padding.right,
-            s.padding.bottom,
-            s.padding.left,
-        ]
-        .map(lp)
-        .join(" "),
+        "padding" => collapse4(
+            [
+                s.padding.top,
+                s.padding.right,
+                s.padding.bottom,
+                s.padding.left,
+            ]
+            .map(lp),
+        ),
         "outline-width" => px(s.outline_width),
         "outline-style" => border_style(s.outline_style),
         "outline-color" => color_prop(s, ColorSlot::OutlineColor, s.outline_color),

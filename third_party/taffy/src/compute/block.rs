@@ -475,10 +475,19 @@ pub fn compute_block_layout(
     let styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size).or(clamped_style_size).maybe_max(padding_border_size);
 
+    // Lumen patch: the margins of the contents, or of a box without height, may collapse with what is
+    // around the box: its size is then not all the parent needs.
+    let margins_reach_outside = inputs.vertical_margins_are_collapsible.start
+        && !establishes_new_bfc
+        && padding.top == 0.0
+        && border.top == 0.0;
+
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
     if run_mode == RunMode::ComputeSize {
-        if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
+        if let (false, Size { width: Some(width), height: Some(height) }) =
+            (margins_reach_outside, styled_based_known_dimensions)
+        {
             return LayoutOutput::from_outer_size(Size { width, height });
         }
 
@@ -647,7 +656,10 @@ fn compute_inner(
     });
 
     // Short-circuit if computing size and both dimensions known
-    if let (RunMode::ComputeSize, Some(container_outer_height)) = (run_mode, known_dimensions.height) {
+    // (Lumen patch: unless margins may collapse through its top edge, see `compute_block_layout`)
+    if let (RunMode::ComputeSize, false, Some(container_outer_height)) =
+        (run_mode, children_margins_adjoin_own_edges.start, known_dimensions.height)
+    {
         return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
     }
 

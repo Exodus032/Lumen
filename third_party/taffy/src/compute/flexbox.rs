@@ -872,14 +872,24 @@ fn generate_anonymous_flex_items(
             } else {
                 Size::ZERO
             };
+            let limits = || {
+                let limits = [child_style.min_size(), child_style.max_size()];
+                let [min, max] = limits
+                    .map(|limit| limit.maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis)));
+                (min, max)
+            };
+            let mut size =
+                child_style.size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
+            // Lumen patch: an automatic cross size follows the item's used main size through the aspect
+            // ratio, not its preferred main size.
+            if size.main(constants.dir).is_none() {
+                size = size.apply_aspect_ratio_within(aspect_ratio, limits);
+            }
+            let size = size.maybe_add(box_sizing_adjustment);
             FlexItem {
                 node: child,
                 order: index as u32,
-                size: child_style
-                    .size()
-                    .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                    .apply_aspect_ratio_within(aspect_ratio, || (child_style.min_size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis)), child_style.max_size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))))
-                    .maybe_add(box_sizing_adjustment),
+                size,
                 size_style: child_style.size(),
                 min_size: child_style
                     .min_size()
@@ -1081,6 +1091,7 @@ fn determine_flex_base_size(
             if constants.known_main_size_is_definite { constants.node_inner_size.main(dir) } else { None };
         let flex_basis_style = child_style.flex_basis();
         let fills_available = child_style.fills_available();
+        let is_compressible_replaced = child_style.is_compressible_replaced();
         let flex_basis = flex_basis_style
             .maybe_resolve(percent_resolution_main_size, |val, basis| tree.calc(val, basis))
             .maybe_add(box_sizing_adjustment);
@@ -1106,7 +1117,7 @@ fn determine_flex_base_size(
                 dir.cross_axis(),
                 Line::FALSE,
             );
-            child_known_dimensions.with_cross(dir, Some(cross))
+            child_known_dimensions.with_cross(dir, Some(cross.maybe_clamp(child_min_cross, child_max_cross)))
         } else {
             child_known_dimensions
         };
@@ -1270,7 +1281,15 @@ fn determine_flex_base_size(
 
         child.resolved_minimum_main_size = style_min_main_size.unwrap_or_else(|| {
             let min_content_main_size = {
-                let child_available_space = Size::MIN_CONTENT.with_cross(dir, cross_axis_available_space);
+                // Lumen patch: a percentage makes the min-content contribution of a replaced element
+                // zero while its container is sized; the item's own minimum is its natural size.
+                let main = if is_compressible_replaced && constants.node_inner_size.main(dir).is_some() {
+                    AvailableSpace::MaxContent
+                } else {
+                    AvailableSpace::MinContent
+                };
+                let child_available_space =
+                    Size::MIN_CONTENT.with_main(dir, main).with_cross(dir, cross_axis_available_space);
 
                 debug_log!("COMPUTE CHILD MIN SIZE:");
                 tree.measure_child_size(
@@ -1730,6 +1749,7 @@ fn determine_container_main_size(
                                         dir.cross_axis(),
                                         Line::FALSE,
                                     );
+                                    let cross = cross.maybe_clamp(child_min_cross, child_max_cross);
                                     child_known_dimensions.set_cross(dir, Some(cross));
                                 }
                                 // Either the min- or max- content size depending on which constraint we are sizing under.

@@ -938,12 +938,14 @@ fn compute_inline_inner(
             height: 0.0,
         });
     }
+    // (Margins may collapse through a box without height.)
     if inputs.run_mode == RunMode::ComputeSize
-        && let Some(h) = known.height
+        && let Some(height) = known.height.map(|h| h.max(pb.height))
+        && height > 0.0
     {
         return LayoutOutput::from_outer_size(taffy::Size {
             width: border_w,
-            height: h.max(pb.height),
+            height,
         });
     }
 
