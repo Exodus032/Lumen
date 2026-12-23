@@ -25,6 +25,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use lumen_common::EngineServices;
 use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
 use lumen_common::dom::NodeId;
+use rquickjs::function::Opt;
 use rquickjs::{ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
 use crate::natives::{Nullable, js_bytes, node};
@@ -42,8 +43,14 @@ pub(crate) struct Handles {
 }
 
 impl Handles {
-    fn contains(&self, handle: u32) -> bool {
+    pub(crate) fn contains(&self, handle: u32) -> bool {
         self.owned.contains(&handle) || self.lent.contains_key(&handle)
+    }
+
+    /// The surface of `element`.
+    pub(crate) fn of_element(&self, element: NodeId) -> Option<u32> {
+        let found = self.lent.iter().find(|(_, e)| **e == Some(element));
+        found.map(|(&handle, _)| handle)
     }
 
     /// `element`'s surface is now `handle`; its earlier one is gone.
@@ -289,13 +296,13 @@ pub(crate) fn install_worker<'js>(
     ctx: &Ctx<'js>,
     services: &EngineServices,
     handles: Rc<RefCell<Handles>>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: Rc<dyn Fn()>,
 ) -> Result<Object<'js>> {
     let backend = CanvasBackend {
         services: services.clone(),
         handles,
         pixels: Rc::new(|_| None),
-        paint: Rc::new(move || wake()),
+        paint: wake,
     };
     install_common(ctx, &backend)
 }
@@ -440,14 +447,22 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
 
     def!(
         "imageData",
-        |sh, ctx: Ctx<'js>, handle: u32| -> Result<Readable<Nullable<Object<'js>>>> {
+        |sh,
+         ctx: Ctx<'js>,
+         handle: u32,
+         premultiplied: Opt<bool>|
+         -> Result<Readable<Nullable<Object<'js>>>> {
             if !sh.may_use(handle) {
                 return Ok(Readable::Yes(Nullable(None)));
             }
             if !sh.services.canvas.origin_clean(handle) {
                 return Ok(Readable::Tainted);
             }
-            let image = sh.services.canvas.image_data(handle);
+            let image = if premultiplied.0 == Some(true) {
+                sh.services.canvas.snapshot(handle)
+            } else {
+                sh.services.canvas.image_data(handle)
+            };
             Ok(Readable::Yes(Nullable(
                 image.map(|i| image_object(&ctx, i)).transpose()?,
             )))

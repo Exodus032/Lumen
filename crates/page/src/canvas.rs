@@ -127,7 +127,7 @@ impl DocState {
             let image = shown
                 .then(|| {
                     handle
-                        .and_then(|h| self.services.canvas.snapshot(h))
+                        .and_then(|h| self.services.canvas.compose(h))
                         .map(|img| {
                             Arc::new(DecodedImage::raster(img.width, img.height, img.pixels))
                         })
@@ -230,6 +230,15 @@ impl DocState {
             pixels,
             origin_clean: image.origin_clean,
         })
+    }
+
+    /// The picture of an `<img>` or `<canvas>` for a drag (not of vector
+    /// images, which layout paints).
+    pub(crate) fn drag_picture(&self, element: NodeId) -> Option<ImageRef> {
+        let el = self.doc.element(element)?;
+        (el.is("img") || el.is("canvas"))
+            .then(|| self.drawable(element))
+            .flatten()
     }
 
     /// Bytes held by this document's canvas bitmaps.

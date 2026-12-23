@@ -105,6 +105,15 @@ pub(crate) enum HubEvent {
     Permission { dismissed: Option<u64> },
     /// A WebGL context of the realm was lost to a newer one of its tab.
     WebGlEvicted,
+    /// Media track `id` was muted, unmuted or ended by its source.
+    Track { id: u32 },
+    /// The media devices changed.
+    MediaDevices,
+    /// What recording `id` reports.
+    Recorder {
+        id: u32,
+        event: lumen_common::media::RecorderEvent,
+    },
     /// Notification `id` was clicked (`click: true`) or closed.
     NotificationEvent { id: u64, click: bool },
     /// A platform answer for this realm (`permissions.rs`): a position
@@ -297,6 +306,12 @@ impl Hub {
             tickets.iter().for_each(|t| crate::canvas::discard(t));
             tickets = trash.into_iter().flat_map(Parcel::unload).collect();
         }
+    }
+
+    /// Tells `realm` that it lost a WebGL context.
+    pub fn eviction_notice(self: &Arc<Hub>, realm: u64) -> Box<dyn Fn() + Send> {
+        let hub = self.clone();
+        Box::new(move || hub.send_to(realm, HubEvent::WebGlEvicted))
     }
 
     /// Register a realm by its event sink; returns its id.

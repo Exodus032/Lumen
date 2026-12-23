@@ -233,6 +233,31 @@ gave `1, 1`. Fix: it jumps to the end of the body (`label_iter_end`), where
 the scope is closed. Pinned by `engine_semantics.rs`
 (`continue_gets_a_new_binding`).
 
+## Calls with more than 65,535 arguments
+
+`build_arg_list()` refused argument arrays longer than `JS_MAX_LOCAL_VARS`,
+the limit of the 16-bit operands of local variables. V8's limit is its stack:
+about 124,000 arguments, and svelte.dev's playground passes that many. The
+array is on the heap and its length a `uint32_t`, so `apply()`,
+`Reflect.apply()`/`construct()` and spread calls now take
+`JS_MAX_CALL_ARGS` (124,108, Chrome 159's limit for `Math.max.apply`) and
+throw V8's `RangeError: Maximum call stack size exceeded` beyond it. Callees
+that copy arguments to the C stack (bound functions, built-ins called with too
+few) check the stack limit before they do. Pinned by
+`crates/script/tests/engine_semantics.rs::calls_take_as_many_arguments_as_v8`.
+
+## Nodes of another realm (`JS_SetRealmHook`)
+
+A node moved from one same-origin realm's document to another's keeps the
+prototypes of the realm that made it, as in V8. The browser's functions on
+them (compiled from `lumen:` files) work on their own realm's document,
+though. `JS_MarkAdopted()` flags such an object; when `JS_CallInternal()`
+enters a function of a `lumen:` file (`JSFunctionBytecode.is_platform`) with
+a flagged `this` whose owner property names another realm, that realm's hook
+(`JS_SetRealmHook()`) supplies the function to run instead. Other calls pay
+one bit test. `JS_CallRealmHook()` lets a realm ask another one's hook.
+Pinned by `crates/shell/tests/realms.rs`.
+
 ## Pinned array buffers
 
 `JS_PinArrayBuffer()` marks a buffer script cannot transfer

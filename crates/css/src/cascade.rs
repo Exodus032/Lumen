@@ -29,18 +29,19 @@ use lumen_common::Url;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
+use lumen_common::forms::InputType;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
-    CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
-    ContainerType, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
-    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer,
-    GridLineName, ImageLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
-    LineHeight, MediaContext, MotionStart, MotionTarget, Overflow, Position, PseudoElement,
-    RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap, StyleOrigin, Stylesheet, SvgPaint,
-    TimingFunction, TrackSize, Transform, TransformOp, TransformOrigin, TransitionItem,
-    VerticalAlign,
+    CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain,
+    ContainerSize, ContainerType, Containment, Content, ContentItem, CornerRadius,
+    DecorationThickness, Display, FilterOp, Float, FontStyle, FontWeight, Gradient,
+    GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
+    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart,
+    MotionTarget, Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage,
+    StyleInput, StyleMap, StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform,
+    TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
 };
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
@@ -371,6 +372,7 @@ struct MetricsKey {
     size: u32,
     weight: u16,
     style: FontStyle,
+    script: lumen_common::text::FontScript,
 }
 
 /// Elements an `appearance` applies to (Chrome's effective appearance;
@@ -780,7 +782,7 @@ pub(crate) fn run(
         scheme,
         groups,
         scopes,
-        motion: motion.into_inner(),
+        motion: motion.into_inner().settled(),
         // A probe styles nothing: changed sizes stay pending.
         container_sizes: if probe.is_some() || container_sizes == *input.container_sizes {
             container_sizes
@@ -1537,15 +1539,7 @@ fn motion_starts(
         if !changed(old, new) {
             continue;
         }
-        // The last item naming the property (or `all`) applies.
-        let item = items.iter().rev().find(|t| {
-            &*t.property == "all"
-                || &*t.property == *name
-                || name.strip_prefix(&*t.property).is_some_and(|rest| rest.starts_with('-'))
-                // The individual transform properties compose into `transform`.
-                || (*name == "transform" && matches!(&*t.property, "translate" | "scale" | "rotate"))
-        });
-        if let Some(t) = item {
+        if let Some(t) = transition_item(items, name) {
             let prop = MotionProp::from_name(name);
             // The value a transition itself produced must not start
             // another one: while it runs, or in the restyle after it ends,
@@ -1573,6 +1567,20 @@ fn motion_starts(
             }
         }
     }
+}
+
+/// The item that applies to property `name`: the last one naming it (or
+/// `all`).
+fn transition_item<'t>(items: &'t [TransitionItem], name: &str) -> Option<&'t TransitionItem> {
+    items.iter().rev().find(|t| {
+        &*t.property == "all"
+            || &*t.property == name
+            || name
+                .strip_prefix(&*t.property)
+                .is_some_and(|rest| rest.starts_with('-'))
+            // The individual transform properties compose into `transform`.
+            || (name == "transform" && matches!(&*t.property, "translate" | "scale" | "rotate"))
+    })
 }
 
 /// Item `i` of a comma-separated list, repeating as the spec requires;
@@ -1809,6 +1817,71 @@ const TRANSITIONABLE: &[(&str, Changed)] = &[
 ];
 
 /// Damage between two computed styles of one element.
+/// See [`ComputedStyle::contains_fixed`].
+fn contains_fixed(s: &ComputedStyle) -> bool {
+    let text = |name| s.property_text(name).map_or("", |t| &**t);
+    let promised = |name: &str| {
+        [
+            "transform",
+            "translate",
+            "rotate",
+            "scale",
+            "perspective",
+            "filter",
+            "backdrop-filter",
+            "contain",
+        ]
+        .iter()
+        .any(|p| name.trim().eq_ignore_ascii_case(p))
+    };
+    s.containment.layout
+        || s.containment.paint
+        || !s.filter.is_empty()
+        || !s.backdrop_filter.is_empty()
+        || !matches!(text("perspective"), "" | "none")
+        || text("will-change").split(',').any(promised)
+}
+
+/// See [`Containment`]. Inline boxes contain nothing.
+fn containment(s: &ComputedStyle) -> Containment {
+    let text = |name| s.property_text(name).map_or("", |t| &**t);
+    if matches!(s.display, Display::Inline | Display::Contents) {
+        return Containment::default();
+    }
+    let bits = s.contain.0;
+    let has = |flags: u8| bits & (flags | Contain::STRICT) != 0;
+    let visibility = text("content-visibility");
+    let skips = visibility == "hidden";
+    let skippable = skips || visibility == "auto";
+    let size = has(Contain::SIZE) || s.container_type == ContainerType::Size || skips;
+    let layout = has(Contain::LAYOUT | Contain::CONTENT) || skippable;
+    let paint = has(Contain::PAINT | Contain::CONTENT) || skippable;
+    // `auto 300px`: the remembered size, before the first rendering 300px.
+    let intrinsic = |name| {
+        let length = text(name).rsplit(' ').next();
+        let px = length.and_then(|l| l.strip_suffix("px"));
+        px.and_then(|n| n.parse::<f32>().ok()).unwrap_or(0.0)
+    };
+    Containment {
+        size,
+        inline_size: size
+            || has(Contain::INLINE_SIZE)
+            || s.container_type == ContainerType::InlineSize,
+        intrinsic: if size {
+            (
+                intrinsic("contain-intrinsic-width"),
+                intrinsic("contain-intrinsic-height"),
+            )
+        } else {
+            (0.0, 0.0)
+        },
+        layout,
+        paint,
+
+        skips_contents: skips,
+    }
+}
+
 pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage {
     if old == new {
         return StyleDamage::None;
@@ -2249,7 +2322,8 @@ impl<'a> Ctx<'a> {
         }
         let hints = presentational_hints(self.doc, id, el, self.base);
         let cq = self.cq_ref(styles, id);
-        let key = (hints.is_none() && !el.has_attr("inert")).then(|| ShareKey {
+        let own = el.has_attr("inert") || el.has_attr("lang");
+        let key = (hints.is_none() && !own).then(|| ShareKey {
             parent: parent.map_or(0, ptr),
             parent_customs: ptr(&paux.customs),
             parent_grid: paux.grid.as_ref().map_or(0, ptr),
@@ -2499,6 +2573,7 @@ impl<'a> Ctx<'a> {
             size: style.font_size.to_bits(),
             weight: style.font_weight.0,
             style: style.font_style,
+            script: style.font_script,
         };
         if let Some(&m) = self.metrics.borrow().get(&key) {
             return m;
@@ -3602,6 +3677,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut s = ComputedStyle::inherit_from(parent);
         s.border_width = Edges::all(3.0);
         s.inert |= el.has_attr("inert");
+        if let Some(lang) = el.attr("lang") {
+            s.font_script = lumen_common::text::FontScript::of_lang(lang);
+        }
         if is_root {
             // Inherited from here by every element (web fonts).
             s.font_scope = ctx.doc.font_scope;
@@ -4050,10 +4128,27 @@ impl<'b, 'a> Builder<'b, 'a> {
         // (property, current value, new target) of transitions whose
         // underlying value changed mid-flight.
         let mut retargets: Vec<(MotionProp, MotionValue, MotionValue)> = Vec::new();
+        // Transitions that are over: whether each ran to its end (else the
+        // element no longer transitions the property, which cancels it).
+        let mut over: Vec<(MotionProp, bool)> = Vec::new();
         if let Some(list) = motion.trans.get(&self.id) {
             for t in list {
-                let Some(p) = t.progress(now) else { continue };
-                let Some(to) = computed_motion_value(&self.s, t.prop) else {
+                let items = self.s.transitions.as_deref().unwrap_or(&[]);
+                if !TRANSITIONABLE.iter().any(|(name, _)| {
+                    MotionProp::from_name(name) == Some(t.prop)
+                        && transition_item(items, name).is_some()
+                }) {
+                    over.push((t.prop, false));
+                    continue;
+                }
+                let to = computed_motion_value(&self.s, t.prop);
+                let Some(p) = t.progress(now) else {
+                    // Its time is up, though no tick has said so yet. A
+                    // change to anything but its target is a new one.
+                    over.push((t.prop, to.as_ref() == Some(&t.to)));
+                    continue;
+                };
+                let Some(to) = to else {
                     continue;
                 };
                 let current = t
@@ -4094,6 +4189,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         for (prop, from, to) in retargets {
             cell.borrow_mut().restart_trans(self.id, prop, from, to);
+        }
+        for (prop, ended) in over {
+            cell.borrow_mut().end_trans(self.id, prop, ended);
         }
     }
 
@@ -5577,6 +5675,18 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.display = Display::InlineBlock;
         }
         s.native_frame &= control;
+        // The native check box and radio button have no frame of their own:
+        // padding and border do not apply (`LayoutTheme::AdjustStyle`).
+        if control
+            && s.appearance == Appearance::Auto
+            && matches!(
+                InputType::of(self.el),
+                Some(InputType::Checkbox | InputType::Radio)
+            )
+        {
+            s.padding = Edges::all(LengthPercentage::ZERO);
+            s.border_width = Edges::all(0.0);
+        }
 
         // Text decorations propagate to in-flow, non-atomic descendants.
         let atomic = matches!(
@@ -5639,6 +5749,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.outline_width = ((s.outline_width * dpr).floor() / dpr).max(1.0 / dpr);
         }
 
+        self.s.containment = containment(&self.s);
+        self.s.contains_fixed = !self.is_root && contains_fixed(&self.s);
         let grid = GridNames::build(
             self.f.rows.as_deref(),
             self.f.cols.as_deref(),
@@ -6657,6 +6769,54 @@ mod tests {
         engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0);
         assert_eq!(map.get(x).unwrap().background_color, Color::rgb(255, 51, 0));
+        assert!(engine.motion_targets(&map).is_empty());
+    }
+
+    /// A script may start the next transition before any tick has removed
+    /// the one that just ran out, and `transition: none` stops one at once.
+    #[test]
+    fn transitions_start_again_without_a_tick_and_stop_on_none() {
+        advance(0);
+        let (engine, mut doc, sheets, x) = motion_fixture(
+            "#x { opacity: 1 } #x.go { opacity: 0; transition: opacity .1s linear }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let mut map = engine.compute_styles(&motion_input(&doc, &sheets, &media));
+        let set = |doc: &mut Document, map: &mut StyleMap, class: &str| {
+            doc.set_attribute(x, "class", class);
+            let changes = doc.take_changes();
+            engine.restyle(&motion_input(doc, &sheets, &media), map, &changes);
+            (map.take_motion().len(), map.get(x).unwrap().opacity)
+        };
+        for round in 0..3 {
+            // (The page's tick then puts it at its first value.)
+            assert_eq!(set(&mut doc, &mut map, "go").0, 1, "round {round} starts");
+            advance(150);
+            assert_eq!(
+                set(&mut doc, &mut map, ""),
+                (0, 1.0),
+                "round {round} resets"
+            );
+        }
+        // The end itself starts nothing, with or without a tick.
+        assert_eq!(set(&mut doc, &mut map, "go").0, 1);
+        advance(150);
+        assert_eq!(set(&mut doc, &mut map, "go now"), (0, 0.0));
+        assert_eq!(set(&mut doc, &mut map, ""), (0, 1.0));
+        // In the middle of one.
+        assert_eq!(set(&mut doc, &mut map, "go").0, 1);
+        for _ in 0..3 {
+            advance(16);
+            engine.tick_motion(&motion_input(&doc, &sheets, &media), &mut map, None);
+        }
+        assert!((map.get(x).unwrap().opacity - 0.52).abs() < 1e-5);
+        assert_eq!(set(&mut doc, &mut map, ""), (0, 1.0), "canceled at once");
         assert!(engine.motion_targets(&map).is_empty());
     }
 }

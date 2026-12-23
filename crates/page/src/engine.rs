@@ -476,6 +476,10 @@ pub(crate) struct Engine {
     pub pointer: Pointer,
     /// The last `keydown` was canceled: its `Text` is not inserted.
     pub text_suppressed: bool,
+    /// The element Space went down at; its release activates it.
+    pub(crate) space_press: Option<NodeId>,
+    /// A press on native media controls: the element and the control.
+    pub(crate) media_press: Option<(NodeId, Option<lumen_common::media::MediaPart>)>,
     /// Child frames of the current document.
     pub(crate) frames: Vec<crate::frames::FrameSlot>,
     /// The iframe element that last received a click (keyboard target).
@@ -584,6 +588,8 @@ impl Engine {
             next_entry: None,
             pointer: Pointer::default(),
             text_suppressed: false,
+            space_press: None,
+            media_press: None,
             frames: Vec::new(),
             focus_frame: None,
             hover_frame: None,
@@ -644,6 +650,7 @@ impl Engine {
                 }
                 let mut trace = TurnTrace::start();
                 let name = trace.on().then(|| command_name(&cmd));
+                self.new_task();
                 self.guarded(|e| e.handle(cmd));
                 if let Some(name) = name {
                     trace.mark(name);
@@ -773,6 +780,10 @@ impl Engine {
                     }
                 }
             }
+        }
+        // A drag goes on while the pointer rests.
+        if let Some(drag) = &self.pointer.drag {
+            at(drag.next);
         }
         // Local child engines have no thread of their own.
         if let Some(t) = self.local_due {
@@ -947,6 +958,7 @@ impl Engine {
             }
             EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
             EngineCommand::SetFocus(focused) => self.set_page_focus(focused),
+            EngineCommand::FocusEdge { forward } => self.focus_edge(forward),
             EngineCommand::SetColorScheme(scheme) => {
                 self.color_scheme = scheme;
                 self.push_viewport();
@@ -961,7 +973,15 @@ impl Engine {
             }
             EngineCommand::Paste(text) => self.paste(text),
             EngineCommand::FilesChosen(files) => self.files_chosen(files),
-            EngineCommand::FileDrag { phase, pos, files } => self.file_drag(phase, pos, files),
+            EngineCommand::FileDrag { phase, pos, files } => {
+                self.foreign_drag(phase, pos, None, files);
+            }
+            EngineCommand::FrameDrag {
+                phase,
+                pos,
+                data,
+                files,
+            } => self.foreign_drag(phase, pos, data, files),
             EngineCommand::Find {
                 query,
                 forward,
@@ -971,7 +991,15 @@ impl Engine {
             EngineCommand::Print(settings) => self.print(Some(settings)),
             // No print job is waiting (it is consumed inside the job).
             EngineCommand::PrintDone => {}
-            EngineCommand::SelectPopupReply(index) => self.popup_reply(index),
+            // The answers go to the frame that asked.
+            EngineCommand::SelectPopupReply { .. } | EngineCommand::PickerReply { .. }
+                if self.focus_frame.is_some_and(|f| self.has_child_engine(f)) =>
+            {
+                if let Some(frame) = self.focus_frame {
+                    self.send_to_frame(frame, cmd);
+                }
+            }
+            EngineCommand::SelectPopupReply { index, click } => self.popup_reply(index, click),
             EngineCommand::PickerReply { value, close } => self.picker_reply(value, close),
             EngineCommand::Autofill(cmd) => {
                 if !self.autofill_frame(&cmd) {
@@ -1147,10 +1175,10 @@ impl Engine {
         }
         self.focused = focused;
         self.push_viewport();
-        for slot in &self.frames {
-            if let Some(rt) = &slot.runtime {
-                let _ = rt.commands.send(EngineCommand::SetFocus(focused));
-            }
+        // Only the window with the keyboard focus sees it come and go.
+        if let Some(frame) = self.focus_frame {
+            self.send_to_frame(frame, EngineCommand::SetFocus(focused));
+            return;
         }
         let event = if focused { "focus" } else { "blur" };
         self.dispatch(EventTarget::Window, DomEvent::simple(event, false, false));
@@ -1371,11 +1399,13 @@ impl Engine {
                     state.borrow_mut().poll_loader();
                     self.pdf_poll();
                     self.deliver_resource_timings();
+                    self.new_task();
                     self.run_tasks();
                 }
             }
             "script" => {
                 let woke = std::mem::take(&mut self.wake_pending);
+                self.new_task();
                 if let Content::Page(page) = &mut self.content
                     && let Some(script) = page.script.as_ref()
                 {
@@ -1388,6 +1418,8 @@ impl Engine {
             "gc" => self.scheduled_collection(now),
             "raf" => {
                 if self.state().is_some() {
+                    self.drag_repeat(now);
+                    self.new_task();
                     self.animation_frame(now);
                     self.reconcile_focus_events();
                     self.declarative_refresh(now);
@@ -1425,6 +1457,13 @@ impl Engine {
                 script.borrow_mut().collect_garbage();
                 self.gc_cost = start.elapsed();
             }
+        }
+    }
+
+    /// Script runs next: animations it asks about move on to now.
+    pub(crate) fn new_task(&self) {
+        if let Some(state) = self.state() {
+            state.borrow_mut().motion_plan.new_task();
         }
     }
 
@@ -1660,11 +1699,10 @@ impl Engine {
         }
         st.layout.css_images = Arc::clone(&st.css_images);
         st.layout.transparent_canvas = self.frame_parent.is_some();
-        // The PDF viewer's lists have its highlights added: built afresh.
-        let roots = st
-            .patch_roots
-            .replace(Vec::new())
-            .filter(|_| st.pdf.is_none());
+        // The PDF viewer's lists have its highlights added, those of a drag
+        // its picture: built afresh.
+        let plain = st.pdf.is_none() && self.pointer.drag_image.is_none();
+        let roots = st.patch_roots.replace(Vec::new()).filter(|_| plain);
         let repainted = std::mem::take(&mut st.repainted);
         let mut list = match self.patched_list(&st.layout, roots, &repainted) {
             Some(list) => list,
@@ -1680,8 +1718,9 @@ impl Engine {
             },
         };
         if let Some(pdf) = st.pdf.as_deref() {
-            pdf.paint_highlights(&mut list);
+            pdf.paint_over(&mut list, st.doc.focused());
         }
+        self.paint_drag_image(&mut list);
         let first_paint = !self.painted;
         let first_contentful = !self.painted_contentful && has_paint_content(&list);
         if first_paint || first_contentful {

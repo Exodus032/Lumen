@@ -1,0 +1,139 @@
+//! WebGL canvases as image sources, on `OffscreenCanvas` and in workers,
+//! multisampling and compressed textures through the real pipeline.
+//! `fixtures/webgl_canvas.txt` is what the same page read in Chromium.
+
+mod support;
+
+use support::Page;
+
+const SCRIPT: &str = include_str!("fixtures/webgl_canvas.js");
+const CHROMIUM: &str = include_str!("fixtures/webgl_canvas.txt");
+
+/// Equal, but for one level in the colours (lists of four or more values):
+/// GPUs round halves the other way.
+fn alike(got: &str, expected: &str) -> bool {
+    let words = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let (got, expected) = (words(got), words(expected));
+    got.len() == expected.len()
+        && got.iter().zip(&expected).all(|(got, expected)| {
+            let levels = |s: &str| {
+                let values: Option<Vec<i32>> = s.split(',').map(|v| v.parse().ok()).collect();
+                values.filter(|v| v.len() >= 4 && v.iter().all(|v| *v < 256))
+            };
+            match (levels(got), levels(expected)) {
+                (Some(a), Some(b)) => {
+                    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= 1)
+                }
+                _ => got == expected,
+            }
+        })
+}
+
+/// What `cases[case]` of a page with `script` returns, one entry per line.
+fn run(script: &str, case: &str) -> String {
+    let page = Page::open(&format!("<!doctype html><body><script>{script}</script>"));
+    page.eval(&format!(
+        "Promise.resolve().then(cases.{case}).then(r => {{ window.result = r.map(l => l.join(' ')).join('\\n'); }}, \
+         e => {{ window.result = 'failed: ' + e + e.stack; }}); 0"
+    ));
+    let got = (0..20_000)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let got = page.eval("window.result === undefined ? '' : result");
+            (!got.is_empty()).then_some(got)
+        })
+        .expect("the case ends")
+        .replace("\\n", "\n");
+    page.close();
+    got
+}
+
+fn check(case: &str) {
+    let got = run(SCRIPT, case);
+    let expected = CHROMIUM
+        .split("## ")
+        .find_map(|part| part.strip_prefix(case)?.strip_prefix('\n'))
+        .expect("recorded case");
+    let wrong: Vec<String> = got
+        .lines()
+        .zip(expected.lines())
+        .filter(|(got, expected)| !alike(got, expected))
+        .map(|(got, expected)| format!("Lumen    {got}\nChromium {expected}"))
+        .collect();
+    assert!(wrong.is_empty(), "{case}:\n{}", wrong.join("\n"));
+    assert_eq!(got.lines().count(), expected.lines().count(), "{got}");
+}
+
+#[test]
+fn drawing_buffer_is_gone_once_shown() {
+    check("presented");
+}
+
+#[test]
+fn webgl_canvas_as_image_source() {
+    check("sources");
+}
+
+#[test]
+fn image_bitmaps_of_canvases() {
+    check("bitmaps");
+}
+
+#[test]
+fn webgl_on_offscreen_canvases() {
+    check("offscreen");
+}
+
+#[test]
+fn webgl_in_a_worker() {
+    check("worker");
+}
+
+/// A page and its workers share the tab's memory (1 GiB) and its 16 live
+/// contexts, whose oldest is lost.
+#[test]
+fn page_and_workers_share_a_budget() {
+    let script = r#"
+      const storage = "const big = g => { g.bindTexture(g.TEXTURE_2D, g.createTexture()); g.texStorage2D(g.TEXTURE_2D, 1, g.RGBA32F, 4096, 4096); return g.getError(); };";
+      const worker = () => {
+        const g = new OffscreenCanvas(4, 4).getContext('webgl2');
+        g.canvas.addEventListener('webglcontextlost', () => postMessage('lost ' + g.isContextLost()));
+        onmessage = () => postMessage([big(g), big(g)].join());
+      };
+      const cases = { async budget() {
+        eval(storage.replace('const big', 'window.big'));
+        const w = new Worker(URL.createObjectURL(new Blob([storage + '(' + worker + ')()'])));
+        const answer = () => new Promise(r => { w.onmessage = e => r(e.data); });
+        const g = document.createElement('canvas').getContext('webgl2'), out = [];
+        out.push(['page', big(g), big(g), big(g)]);
+        w.postMessage(0);
+        out.push(['worker', await answer()]);
+        w.terminate();
+        let error;
+        do { await new Promise(r => setTimeout(r, 5)); error = big(g); } while (error);
+        out.push(['ended worker']);
+        const v = new Worker(URL.createObjectURL(new Blob([storage + '(' + worker + ')(); postMessage(0)'])));
+        await new Promise(r => { v.onmessage = r; });
+        const lost = new Promise(r => { v.onmessage = e => r(e.data); });
+        const more = Array.from({ length: 15 }, () => document.createElement('canvas').getContext('webgl'));
+        await new Promise(r => setTimeout(r));
+        out.push(['page lost', g.isContextLost()]);
+        more.push(document.createElement('canvas').getContext('webgl'));
+        out.push(['worker', await lost], ['left', more.filter(c => !c.isContextLost()).length]);
+        return out;
+      } };"#;
+    assert_eq!(
+        run(script, "budget"),
+        "page 0 0 0\nworker 0,1285\nended worker\npage lost true\nworker lost true\nleft 16"
+    );
+}
+
+#[test]
+fn multisampling() {
+    check("multisampling");
+}
+
+#[test]
+fn compressed_textures() {
+    check("compressed");
+}

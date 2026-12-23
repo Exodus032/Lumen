@@ -37,6 +37,8 @@ use crate::generated::{Generated, marker_text};
 use crate::inline_build::{RunBuilder, first_letter_range};
 use crate::subtree;
 use crate::table::{self, CellInfo, RowInfo, TableData};
+use lumen_common::media::ControlsBar;
+
 use crate::tree::{BoxKind, BoxNode, BoxTree, Marker, Replaced};
 
 /// How the parent lays out the box being built.
@@ -71,6 +73,10 @@ pub(crate) struct Builder<'a> {
     next_token: u32,
     /// Average character widths for control sizing (this layout only).
     avg: AvgCharCache,
+    /// Top-layer elements in top-layer order: their boxes are children of
+    /// the root box, not of their parent's (CSS Positioned Layout 4 §3), so
+    /// positioned, transformed or clipping ancestors do not affect them.
+    hoisted: Vec<DomId>,
 }
 
 /// Children being collected for a block container.
@@ -204,7 +210,7 @@ fn svg_replaced(
         natural,
         ratio,
         video: None,
-        controls: false,
+        controls: ControlsBar::None,
     }
 }
 
@@ -287,6 +293,7 @@ impl<'a> Builder<'a> {
             first_letter: None,
             next_token: 0,
             avg: AvgCharCache::default(),
+            hoisted: Vec::new(),
         }
     }
 
@@ -297,7 +304,62 @@ impl<'a> Builder<'a> {
         if !style.is_displayed() {
             return None;
         }
-        Some(self.build_box(html, &style, ParentKind::Flow))
+        if matches!(
+            style.display,
+            Display::Block | Display::Flex | Display::Grid
+        ) {
+            self.hoisted = self.top_layer();
+        }
+        let root = self.build_box(html, &style, ParentKind::Flow);
+        for el in self.hoisted.clone() {
+            // (Top-layer descendants of its own are skipped too.)
+            let Some(style) = self.styles.get(el).cloned() else {
+                continue;
+            };
+            let b = self.build_box(el, &style, ParentKind::Flow);
+            // The static position of a top-layer box is the origin of the
+            // initial containing block.
+            let inset = &mut self.tree.node_mut(b).taffy.inset;
+            if inset.left.is_auto() && inset.right.is_auto() {
+                inset.left = taffy::LengthPercentageAuto::length(0.0);
+            }
+            if inset.top.is_auto() && inset.bottom.is_auto() {
+                inset.top = taffy::LengthPercentageAuto::length(0.0);
+            }
+            self.tree.node_mut(root).children.push(b);
+        }
+        self.hoisted = Vec::new();
+        Some(root)
+    }
+
+    /// The rendered elements of the top layer that are out of flow, unless
+    /// the root is one.
+    fn top_layer(&self) -> Vec<DomId> {
+        let shown = |n: DomId| {
+            self.styles
+                .get(n)
+                .is_some_and(|s| s.display != Display::None)
+        };
+        self.doc
+            .top_layer()
+            .iter()
+            .map(|e| e.node)
+            .filter(|&n| {
+                self.doc.is_connected(n)
+                    && self
+                        .doc
+                        .element(n)
+                        .is_some_and(|e| is_top_layer(self.doc, n, e))
+                    && self.styles.get(n).is_some_and(|s| {
+                        s.is_displayed()
+                            && !s.anchor_positioned()
+                            && matches!(s.position, Position::Absolute | Position::Fixed)
+                    })
+                    && std::iter::successors(Some(n), |&n| self.doc.flat_parent(n))
+                        .filter(|&n| self.doc.element(n).is_some())
+                        .all(shown)
+            })
+            .collect()
     }
 
     /// Build the box of `el`, an out-of-flow element whose parent is a
@@ -323,11 +385,7 @@ impl<'a> Builder<'a> {
     ) -> NodeId {
         match item_of {
             None => self.build_box(el, style, ParentKind::Flow),
-            Some(container) => {
-                let b = self.build_box(el, style, ParentKind::Item);
-                self.adjust_item(b, style, container);
-                b
-            }
+            Some(_) => self.build_box(el, style, ParentKind::Item),
         }
     }
 
@@ -337,21 +395,10 @@ impl<'a> Builder<'a> {
         self.counters.missed
     }
 
-    /// What a flex or grid container with style `container` changes on its
-    /// item box `b` (style `style`) after building it.
-    fn adjust_item(&mut self, b: NodeId, style: &ComputedStyle, container: &ComputedStyle) {
-        if style.container_type == lumen_common::style::ContainerType::Size
-            && style.height.is_auto()
-            && crate::convert::inner_display(container) == Inner::Grid
-        {
-            // A size container's auto height is 0 for its contents, yet
-            // the grid area still stretches it (grid rows here rarely size
-            // to content).
-            self.tree.node_mut(b).taffy.size.height = taffy::Dimension::auto();
-        }
-    }
-
     fn style(&self, id: DomId) -> Option<Arc<ComputedStyle>> {
+        if self.hoisted.contains(&id) {
+            return None;
+        }
         self.styles.get(id).cloned()
     }
 
@@ -425,7 +472,7 @@ impl<'a> Builder<'a> {
                     natural,
                     ratio,
                     video: None,
-                    controls: false,
+                    controls: ControlsBar::None,
                 });
             }
             "input" if InputType::of(e) == Some(InputType::Image) => {
@@ -436,7 +483,7 @@ impl<'a> Builder<'a> {
                     natural,
                     ratio: None,
                     video: None,
-                    controls: false,
+                    controls: ControlsBar::None,
                 });
             }
             // A video's natural size is its surface's once metadata is known
@@ -455,7 +502,10 @@ impl<'a> Builder<'a> {
                     natural: Some(natural),
                     ratio: None,
                     video,
-                    controls: e.attr("controls").is_some(),
+                    controls: match e.attr("controls") {
+                        Some(_) => ControlsBar::Video,
+                        None => ControlsBar::None,
+                    },
                 });
             }
             // An audio element with controls paints its surface (there is no
@@ -469,7 +519,7 @@ impl<'a> Builder<'a> {
                     natural: Some((300.0, 54.0)),
                     ratio: None,
                     video: Some(video),
-                    controls: true,
+                    controls: ControlsBar::Audio,
                 });
             }
             // A canvas is a replaced box showing its bitmap (put in the
@@ -485,7 +535,7 @@ impl<'a> Builder<'a> {
                     natural: Some(natural),
                     ratio: None,
                     video: None,
-                    controls: false,
+                    controls: ControlsBar::None,
                 });
             }
             "iframe" | "embed" | "object" => (300.0, 150.0),
@@ -496,7 +546,7 @@ impl<'a> Builder<'a> {
             natural: Some(natural),
             ratio: None,
             video: None,
-            controls: false,
+            controls: ControlsBar::None,
         })
     }
 
@@ -518,7 +568,7 @@ impl<'a> Builder<'a> {
             natural,
             ratio,
             video: None,
-            controls: false,
+            controls: ControlsBar::None,
         }
     }
 
@@ -1124,6 +1174,9 @@ impl<'a> Builder<'a> {
         parent_style: &Arc<ComputedStyle>,
         flow: &mut Flow<'a>,
     ) {
+        if parent_style.containment.skips_contents {
+            return;
+        }
         let children: Vec<DomId> = self.doc.flat_children(parent).collect();
         self.collect_child_list(parent, parent_style, flow, &children);
     }
@@ -1332,7 +1385,7 @@ impl<'a> Builder<'a> {
                     self.first_letter = None;
                     flow.run
                         .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
-                        .push_break();
+                        .push_br(child, &style);
                     return;
                 }
                 let replaced = self.replaced(child, e, &style).is_some()
@@ -1496,6 +1549,9 @@ impl<'a> Builder<'a> {
         run: &mut Option<RunBuilder<'a>>,
         anon: &mut Option<Arc<ComputedStyle>>,
     ) {
+        if parent_style.containment.skips_contents {
+            return;
+        }
         let doc = self.doc;
         let mut parts: Vec<DomId> = Vec::new();
         for child in doc.flat_children(parent) {
@@ -1556,6 +1612,15 @@ impl<'a> Builder<'a> {
                         }
                         _ => {}
                     }
+                    if e.is("br") {
+                        // Part of the text around it, not an item.
+                        let anon_style = anon
+                            .get_or_insert_with(|| anon_style(container, Display::Block))
+                            .clone();
+                        run.get_or_insert_with(|| RunBuilder::new(self.text, &anon_style))
+                            .push_br(child, &style);
+                        continue;
+                    }
                     self.flush_item_run(container, items, run, anon);
                     let order = if matches!(style.position, Position::Absolute | Position::Fixed) {
                         0
@@ -1563,7 +1628,6 @@ impl<'a> Builder<'a> {
                         style.order
                     };
                     let b = self.build_box(child, &style, ParentKind::Item);
-                    self.adjust_item(b, &style, container);
                     items.push((order, b));
                 }
                 _ => {}

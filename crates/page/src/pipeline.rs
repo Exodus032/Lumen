@@ -931,7 +931,7 @@ impl Engine {
             return None;
         }
         let bytes = Arc::new(std::mem::take(&mut response.body));
-        let doc = match self.services.media.open_pdf(Arc::clone(&bytes)) {
+        let doc = match crate::pdf::open(&*self.services.media, &bytes) {
             Some(Ok(doc)) => doc,
             Some(Err(error)) => return Some(Err(error)),
             None => {
@@ -968,7 +968,14 @@ impl Engine {
         if let Some(opened) = pdf {
             let framed = self.frame_parent.is_some();
             let (doc, images, view) =
-                crate::pdf::viewer(url, opened, self.viewport, framed, self.pdf_waker());
+                crate::pdf::viewer(
+                    url,
+                    opened,
+                    self.viewport,
+                    framed,
+                    self.services.media.clone(),
+                    self.pdf_waker(),
+                );
             return Ok(Built {
                 doc,
                 images,

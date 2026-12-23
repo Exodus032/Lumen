@@ -300,7 +300,7 @@ const lazyNames = new Set();
 // Chunks (`chunk_source`) and marked parts of page chunks (`part_source`,
 // with the code around them) a worker realm uses; everything else is
 // evaluated eagerly below or page-only.
-const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'swglobal', 'util', 'audioworklet', 'ws']);
+const WORKER_CHUNKS = new Set(['wasm', 'intl', 'idb', 'canvas', 'webgl', 'swglobal', 'util', 'audioworklet', 'ws']);
 const interfaceMembers = 'for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(OBJ))) { Object.defineProperty(CLASS.prototype, k, { ...d, enumerable: true }); delete OBJ[k]; }\nObject.setPrototypeOf(OBJ, CLASS.prototype);';
 const tagged = name => `Object.defineProperty(${name}.prototype, Symbol.toStringTag, { value: '${name}', configurable: true });\n`;
 const WORKER_PARTS = {
@@ -347,6 +347,7 @@ lazy('wasm', 'WebAssembly');
 lazy('intl', 'Intl');
 lazy('idb', 'indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent');
 lazy('canvas', 'OffscreenCanvas OffscreenCanvasRenderingContext2D ImageData ImageBitmap Path2D CanvasGradient CanvasPattern TextMetrics createImageBitmap');
+lazy('webgl', 'WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLContextEvent');
 lazy('ws', 'WebSocket EventSource CloseEvent');
 lazy('geometry', 'DOMRectReadOnly DOMRect DOMPointReadOnly DOMPoint DOMQuad DOMMatrixReadOnly DOMMatrix');
 lazy('crypto', 'crypto Crypto CryptoKey SubtleCrypto');
@@ -623,7 +624,7 @@ const internals = {
   },
   watch(p) { p.then(null, report); },
 };
-for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage']) internals[k] = (...args) => I[k](...args);
+for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted']) internals[k] = (...args) => I[k](...args);
 for (const k of ['wsOpen', 'wsText', 'wsBinary', 'wsError', 'wsClose', 'esOpen', 'esMessage', 'esError', 'esFatal']) internals[k] = (...args) => I[k](...args);
 // A service worker global: the extra chunks define `self.registration`,
 // `clients`, the `fetch` event and the lifecycle hooks on `internals`.

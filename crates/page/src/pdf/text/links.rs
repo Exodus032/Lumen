@@ -32,7 +32,7 @@ pub(crate) enum Target {
 }
 
 /// `v` of `size` as a fraction of 65535.
-fn fraction(v: f64, size: f64) -> u16 {
+pub(super) fn fraction(v: f64, size: f64) -> u16 {
     ((v / size).clamp(0.0, 1.0) * 65_535.0).round() as u16
 }
 
@@ -54,25 +54,8 @@ impl Reader {
         if !self.file.value(dict, "Subtype").is_name("Link") {
             return None;
         }
-        let rect = self.file.value(dict, "Rect");
-        let mut r = [0.0; 4];
-        for (i, v) in r.iter_mut().enumerate() {
-            *v = self.file.resolve(rect.array().get(i)?).num()?;
-        }
-        let action = self.file.value(dict, "A");
-        let target = match action.dict() {
-            Some(a) if self.file.value(a, "S").is_name("URI") => {
-                let uri = self.file.value(a, "URI");
-                let uri = uri.string().filter(|u| u.len() <= MAX_URL)?;
-                let uri = String::from_utf8_lossy(uri).trim().to_owned();
-                (!uri.is_empty()).then(|| Target::Url(uri.into()))?
-            }
-            Some(a) if self.file.value(a, "S").is_name("GoTo") => {
-                self.destination(&self.file.value(a, "D"))?
-            }
-            Some(_) => return None,
-            None => self.destination(&self.file.value(dict, "Dest"))?,
-        };
+        let r = self.rect(dict)?;
+        let target = self.target(dict)?;
         let (a, b) = (view.matrix.apply(r[0], r[1]), view.matrix.apply(r[2], r[3]));
         Some(Link {
             x0: fraction(a.0.min(b.0), view.width),
@@ -81,6 +64,24 @@ impl Reader {
             y1: fraction(view.height - a.1.min(b.1), view.height),
             target,
         })
+    }
+
+    /// Where a link or an outline item leads.
+    pub(super) fn target(&self, dict: &Dict) -> Option<Target> {
+        let action = self.file.value(dict, "A");
+        match action.dict() {
+            Some(a) if self.file.value(a, "S").is_name("URI") => {
+                let uri = self.file.value(a, "URI");
+                let uri = uri.string().filter(|u| u.len() <= MAX_URL)?;
+                let uri = String::from_utf8_lossy(uri).trim().to_owned();
+                (!uri.is_empty()).then(|| Target::Url(uri.into()))
+            }
+            Some(a) if self.file.value(a, "S").is_name("GoTo") => {
+                self.destination(&self.file.value(a, "D"))
+            }
+            Some(_) => None,
+            None => self.destination(&self.file.value(dict, "Dest")),
+        }
     }
 
     /// A destination: an array, or the name of one.

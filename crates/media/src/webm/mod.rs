@@ -18,6 +18,7 @@ use lumen_common::Error;
 use lumen_common::Result;
 
 use crate::audio::vorbis::Timing;
+use crate::audio::wav::PcmFormat;
 use crate::mp4::fragment::MAX_SAMPLES;
 use crate::mp4::{Codec, Kind, Matrix, SampleRange};
 
@@ -53,6 +54,7 @@ pub const ID_RANGE: u32 = 0x55B9;
 pub const ID_AUDIO: u32 = 0xE1;
 pub const ID_SAMPLING_FREQUENCY: u32 = 0xB5;
 pub const ID_CHANNELS: u32 = 0x9F;
+pub const ID_BIT_DEPTH: u32 = 0x6264;
 pub const ID_CLUSTER: u32 = 0x1F43_B675;
 pub const ID_CLUSTER_TIMECODE: u32 = 0xE7;
 pub const ID_SIMPLE_BLOCK: u32 = 0xA3;
@@ -98,6 +100,8 @@ pub struct Track {
     pub full_range: Option<bool>,
     pub sample_rate: u32,
     pub channels: u16,
+    /// `BitDepth` of PCM.
+    pub bits: u16,
     /// Packet lengths of a Vorbis track (from its headers).
     pub vorbis: Option<Timing>,
 }
@@ -141,8 +145,24 @@ impl Track {
                 rate: self.sample_rate.max(8000),
                 channels: self.channels.max(1),
             }),
+            "V_MPEG4/ISO/AVC" => crate::mp4::moov::parse_avcc(self.codec_private.as_deref()?).ok(),
+            "A_AAC" => Some(Codec::Aac {
+                asc: self.codec_private.clone()?,
+                rate: self.sample_rate.max(8000),
+                channels: self.channels.max(1),
+            }),
+            "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" => Some(Codec::Pcm {
+                format: self.pcm_format()?,
+                rate: self.sample_rate.max(8000),
+                channels: self.channels.max(1),
+            }),
             _ => None,
         }
+    }
+
+    fn pcm_format(&self) -> Option<PcmFormat> {
+        let float = self.codec_id == "A_PCM/FLOAT/IEEE";
+        PcmFormat::new(if float { 3 } else { 1 }, self.bits)
     }
 
     /// The size published for this track (display size when set, else pixels).
@@ -167,6 +187,11 @@ impl Track {
             opus_packet_seconds(data)
         } else if let Some(timing) = &self.vorbis {
             timing.frames(data) as f64 / self.sample_rate as f64
+        } else if self.codec_id.starts_with("A_PCM/") {
+            let frame = usize::from(self.bits / 8 * self.channels).max(1);
+            (data.len() / frame) as f64 / f64::from(self.sample_rate)
+        } else if self.codec_id == "A_AAC" {
+            1024.0 / f64::from(self.sample_rate)
         } else {
             0.0
         }
@@ -394,6 +419,7 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
     let mut full_range = None;
     let mut sample_rate = 0u32;
     let mut channels = 0u16;
+    let mut bits = 0u16;
     for child in children(payload) {
         match child.id {
             ID_TRACK_NUMBER => number = ebml::uint(child.payload),
@@ -439,6 +465,7 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
                             }
                         }
                         ID_CHANNELS => channels = ebml::uint(audio.payload) as u16,
+                        ID_BIT_DEPTH => bits = ebml::uint(audio.payload) as u16,
                         _ => {}
                     }
                 }
@@ -476,6 +503,7 @@ fn parse_track_entry(payload: &[u8]) -> Option<Track> {
         full_range,
         sample_rate,
         channels,
+        bits,
     })
 }
 
@@ -823,6 +851,7 @@ mod tests {
                 full_range: None,
                 sample_rate: 48_000,
                 channels: 2,
+                bits: 0,
                 vorbis: None,
             }],
         }

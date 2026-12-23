@@ -30,6 +30,9 @@
 //! - [`image`]   — [`image::DecodedImage`], [`image::ImageDecoder`].
 //! - [`media`]   — media elements: [`media::VideoSurface`], [`media::MediaPlayer`],
 //!   the process-wide [`media::MediaService`] and [`media::VideoMap`].
+//! - [`tracks`]  — live media tracks behind `MediaStreamTrack`: producers,
+//!   readers, frames and sound blocks.
+//! - [`capture_use`] — which tabs hold a camera or microphone open.
 //! - [`layout`]  — fragment tree [`layout::LayoutTree`] + [`layout::LayoutEngine`].
 //! - [`display`] — [`display::DisplayList`], builder and [`display::Rasterizer`].
 //! - [`script`]  — JavaScript: [`script::ScriptService`], [`script::ScriptContext`],
@@ -41,8 +44,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod address;
 pub mod autofill;
 pub mod canvas;
+pub mod capture_use;
 pub mod datetime;
 pub mod display;
 pub mod dom;
@@ -64,6 +69,7 @@ pub mod security;
 pub mod site;
 pub mod style;
 pub mod text;
+pub mod tracks;
 
 use std::sync::Arc;
 

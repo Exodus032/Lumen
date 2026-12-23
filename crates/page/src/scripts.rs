@@ -538,6 +538,7 @@ impl Engine {
         let turn = Instant::now();
         loop {
             run.collect();
+            self.new_task();
             let next = match run.order.front() {
                 Some(&next) if !run.scripts[next].fetched => break,
                 Some(_) => run.order.pop_front(),

@@ -46,6 +46,9 @@ const STREAMS: &str = include_str!("streams.js");
 const CANVAS: &str = include_str!("canvas.js");
 /// The WebAssembly chunk (its own file: the namespace and its classes).
 const WASM: &str = include_str!("wasm.js");
+/// The media stream chunks (`mstream`: streams, tracks, capture devices;
+/// `recorder`: `MediaRecorder`).
+const MSTREAM: &str = include_str!("mstream.js");
 /// The WebSocket/EventSource chunk (its own file: only pages that use them
 /// pay for it).
 const WS: &str = include_str!("ws.js");
@@ -68,10 +71,11 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "canvas" => CANVAS,
         "wasm" => WASM,
         "ws" => WS,
+        "mstream" | "recorder" => MSTREAM,
         "webgl" => WEBGL,
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
-        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
+        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -1432,6 +1436,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         "docId",
         Function::new(ctx.clone(), move || -> u32 { sh.doc_id })?,
     )?;
+    let sh = s.clone();
+    n.set(
+        "realmHook",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, owner: Value<'js>, hook: Value<'js>| {
+                crate::realm::set_hook(&ctx, sh.doc_id, &owner, &hook)
+            },
+        )?,
+    )?;
     // The chunk of a lazy global (eager: undeclared names ask it before any
     // other native runs).
     n.set(
@@ -2451,7 +2465,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.services
             .style
             .parse_font_face(&body, &base)
-            .map(|f| f.sources.iter().map(|s| s.url.to_string()).collect())
+            .map(|f| {
+                let urls = f.sources.iter().filter_map(|s| s.url());
+                urls.map(|u| u.to_string()).collect()
+            })
             .unwrap_or_default()
     });
     def!("addFontFace", |sh,
@@ -4009,7 +4026,14 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // Software WebGL natives, built when the `webgl` chunk first loads (see
     // `webgl/mod.rs`).
     def!("webgl", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
-        crate::webgl::install(&ctx, &sh)
+        let realm = crate::webgl::Realm {
+            gl: Default::default(),
+            canvas: sh.services.canvas.clone(),
+            handles: sh.canvas_handles.clone(),
+            deadline: sh.deadline.clone(),
+            host: Box::new(sh.clone()),
+        };
+        crate::webgl::install(&ctx, realm)
     });
     // WebAssembly natives, built when the `wasm` chunk first loads (see
     // `wasm.rs`).
@@ -4020,6 +4044,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // loads (see `media.rs`).
     def!("media", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
         crate::media::install(&ctx, &sh)
+    });
+    // Media stream natives, built when the `mstream` chunk first loads (see
+    // `mstream.rs`).
+    def!("mstream", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        crate::mstream::install(&ctx, &sh)
     });
     // Web Audio natives, built when the `audio` chunk first loads (see
     // `audio.rs`).
@@ -4228,6 +4257,26 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             dst.document_mut().clone_foreign(src.document(), id)
         };
         map.first().map_or(0, |(_, new)| new.index() as u32)
+    });
+
+    // Nodes keep the prototypes of the realm that made them when another
+    // realm's document adopts them (`realm.rs`; `realmHook` is eager).
+    def!("markAdopted", |_sh, node: Value<'js>| {
+        crate::realm::mark_adopted(&node)
+    });
+    def!("askRealm", |_sh,
+                      ctx: Ctx<'js>,
+                      doc: u32,
+                      question: Value<'js>|
+     -> Result<Value<'js>> {
+        crate::realm::ask(&ctx, doc, &question)
+    });
+
+    def!("askRealms", |_sh,
+                       ctx: Ctx<'js>,
+                       question: Value<'js>|
+     -> Result<Value<'js>> {
+        crate::realm::ask_others(&ctx, &question)
     });
 
     n.set("__ready", true)?;

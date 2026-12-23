@@ -78,6 +78,7 @@
 
 #![forbid(unsafe_code)]
 
+mod address;
 mod autofill;
 mod canvas;
 mod controls;
@@ -91,6 +92,7 @@ mod engine;
 mod fields;
 mod files;
 mod find;
+mod focus;
 mod forms;
 mod frames;
 mod framing;
@@ -99,6 +101,7 @@ mod ime;
 mod input;
 mod load;
 mod loader;
+mod media_controls;
 mod memory;
 mod motion;
 mod pdf;
@@ -108,6 +111,7 @@ mod refresh;
 mod richtext;
 mod scripts;
 mod selection;
+mod selects;
 mod session;
 mod state;
 mod svg;

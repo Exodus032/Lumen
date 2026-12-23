@@ -1014,7 +1014,7 @@ fn reset_restores_defaults_and_drops_state() {
 fn select_popup_round_trip_ignores_stale_replies() {
     let doc = page(|b| {
         b.open("script", &[])
-            .text("listen keyup append #s option")
+            .text("log ready")
             .close()
             .open("select", &[("id", "s")])
             .open("option", &[("id", "o1")])
@@ -1042,15 +1042,23 @@ fn select_popup_round_trip_ignores_stale_replies() {
     let labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(labels, ["A", "B", "C"]);
     assert_eq!(popup.selected, Some(0));
-    h.send(EngineCommand::SelectPopupReply(Some(2)));
+    h.send(EngineCommand::SelectPopupReply {
+        index: Some(2),
+        click: true,
+    });
     assert!(settle(&h).checked.contains(&o3));
 
     // Reopen, then let script add an option: the reply is stale.
     click(&h, point_of(&h, s));
     h.until(|e| matches!(e, EngineEvent::SelectPopup(Some(_))));
-    h.input(InputEvent::KeyUp(key(Key::Named(NamedKey::F(9)))));
+    h.send(EngineCommand::Eval {
+        source: "append #s option".into(),
+    });
     settle(&h);
-    h.send(EngineCommand::SelectPopupReply(Some(0)));
+    h.send(EngineCommand::SelectPopupReply {
+        index: Some(0),
+        click: true,
+    });
     let call = settle(&h);
     assert!(call.checked.contains(&o3) && !call.checked.contains(&o1));
     h.shutdown();

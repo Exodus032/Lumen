@@ -239,6 +239,10 @@ typedef enum JSErrorEnum {
 } JSErrorEnum;
 
 #define JS_MAX_LOCAL_VARS 65535
+/* Lumen patch: the arguments of `apply`, `Reflect.*` and spread calls live in
+   a heap array, so their number is not tied to 16-bit bytecode operands.
+   V8 fits this many into its 984 KiB stack. */
+#define JS_MAX_CALL_ARGS 124108
 #define JS_STACK_SIZE_MAX 65534
 #define JS_STRING_LEN_MAX ((1 << 30) - 1)
 // 1,024 bytes is about the cutoff point where it starts getting
@@ -388,6 +392,7 @@ struct JSRuntime {
     JSClass *class_array;
 
     struct list_head context_list; /* list of JSContext.link */
+    JSAtom owner_atom; /* Lumen patch: JS_SetRealmHook() */
     /* Lumen patch: files whose errors are muted (JS_MuteScript()) */
     JSAtom *muted_files;
     int muted_count;
@@ -673,6 +678,9 @@ struct JSContext {
     /* Lumen patch: JS_SetEvalHook() */
     JSValue (*eval_hook)(JSContext *ctx, JSValueConst val);
     bool eval_hook_strings;
+    /* Lumen patch: JS_SetRealmHook() */
+    int32_t realm_id;
+    JSValue realm_hook;
 };
 
 typedef union JSFloat64Union {
@@ -929,7 +937,8 @@ typedef struct JSFunctionBytecode {
     uint8_t super_allowed : 1;
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
-    /* XXX: 5 bits available */
+    uint8_t is_platform : 1; /* Lumen patch: of a `lumen:` file */
+    /* XXX: 4 bits available */
     uint8_t *byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
@@ -1205,6 +1214,7 @@ struct JSObject {
     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
     uint8_t is_muted : 1; /* Lumen patch: an error of a muted script */
+    uint8_t is_adopted : 1; /* Lumen patch: JS_MarkAdopted() */
     uint16_t class_id; /* see JS_CLASS_x */
     /* byte offsets: 16/24 */
     JSShape *shape; /* prototype and property names + flag */
@@ -3002,6 +3012,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_ctor = JS_NULL;
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
+    ctx->realm_id = -1;
+    ctx->realm_hook = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
     init_list_head(&ctx->loaded_modules);
     if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
@@ -3142,6 +3154,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     JS_MarkValue(rt, ctx->throw_type_error, mark_func);
     JS_MarkValue(rt, ctx->eval_obj, mark_func);
+    JS_MarkValue(rt, ctx->realm_hook, mark_func);
 
     JS_MarkValue(rt, ctx->array_proto_values, mark_func);
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
@@ -3230,6 +3243,7 @@ void JS_FreeContext(JSContext *ctx)
 
     JS_FreeValue(ctx, ctx->throw_type_error);
     JS_FreeValue(ctx, ctx->eval_obj);
+    JS_FreeValue(ctx, ctx->realm_hook);
 
     JS_FreeValue(ctx, ctx->array_proto_values);
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
@@ -6524,6 +6538,7 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->is_muted = 0;
+    p->is_adopted = 0;
     p->is_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
@@ -8674,7 +8689,7 @@ static int lumen_frame_kind(JSContext *ctx, JSStackFrame *sf)
         return 2;
     p = JS_VALUE_GET_OBJ(sf->cur_func);
     if (js_class_has_bytecode(p->class_id))
-        return lumen_is_platform_bytecode(ctx, p->u.func.function_bytecode) ? 1 : 0;
+        return p->u.func.function_bytecode->is_platform ? 1 : 0;
     if (p->class_id == JS_CLASS_C_FUNCTION
     &&  (p->u.cfunc.c_function.generic == (JSCFunction *)js_function_call
     ||   p->u.cfunc.c_function.generic_magic == js_function_apply
@@ -18940,6 +18955,109 @@ static force_inline JSValue js_call_bytecode(JSContext *ctx, JSValueConst func_o
     return JS_CallInternal(ctx, func_obj, this_obj, JS_UNDEFINED, argc, argv, 0);
 }
 
+/* Lumen patch: DOM nodes adopted by another realm's document keep the
+   prototypes of the realm that made them, as in V8, but the browser's functions
+   on those prototypes work on their own realm's document. So a function of a
+   `lumen:` file called on such a node is replaced by its counterpart in the
+   realm whose document has the node (the node's `owner` property is that
+   realm's id); that realm's hook finds it. */
+JS_EXTERN int JS_SetRealmHook(JSContext *ctx, int32_t id, JSValueConst owner, JSValueConst hook);
+int JS_SetRealmHook(JSContext *ctx, int32_t id, JSValueConst owner, JSValueConst hook)
+{
+    JSAtom atom = JS_ValueToAtom(ctx, owner);
+    if (atom == JS_ATOM_NULL)
+        return -1;
+    JS_FreeAtomRT(ctx->rt, ctx->rt->owner_atom);
+    ctx->rt->owner_atom = atom;
+    ctx->realm_id = id;
+    JS_FreeValue(ctx, ctx->realm_hook);
+    ctx->realm_hook = js_dup(hook);
+    return 0;
+}
+
+JS_EXTERN void JS_MarkAdopted(JSValueConst obj);
+void JS_MarkAdopted(JSValueConst obj)
+{
+    if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        p->is_adopted = 1;
+        /* (`<form>` wrappers are proxies.) */
+        if (p->class_id == JS_CLASS_PROXY && p->u.proxy_data)
+            JS_MarkAdopted(p->u.proxy_data->target);
+    }
+}
+
+static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
+{
+    struct list_head *el;
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        if (ctx->realm_id == id && !JS_IsUndefined(ctx->realm_hook))
+            return ctx;
+    }
+    return NULL;
+}
+
+/* Calls the hook of realm `id`; undefined without such a realm. */
+JS_EXTERN JSValue JS_CallRealmHook(JSContext *ctx, int32_t id, int argc, JSValueConst *argv);
+JSValue JS_CallRealmHook(JSContext *ctx, int32_t id, int argc, JSValueConst *argv)
+{
+    JSContext *realm = lumen_find_realm(ctx->rt, id);
+    if (!realm)
+        return JS_UNDEFINED;
+    return JS_Call(realm, realm->realm_hook, JS_UNDEFINED, argc, argv);
+}
+
+/* Asks the hooks of the runtime's other realms; the first answer that is not
+   undefined, or an exception. */
+JS_EXTERN JSValue JS_AskOtherRealms(JSContext *ctx, JSValueConst question);
+JSValue JS_AskOtherRealms(JSContext *ctx, JSValueConst question)
+{
+    JSValue ret = JS_UNDEFINED;
+    int32_t *ids;
+    int n = 0, count = 0;
+    struct list_head *el;
+
+    /* (A hook runs code: contexts may come and go.) */
+    list_for_each(el, &ctx->rt->context_list)
+        count++;
+    ids = js_malloc(ctx, sizeof(*ids) * max_int(count, 1));
+    if (!ids)
+        return JS_EXCEPTION;
+    list_for_each(el, &ctx->rt->context_list) {
+        JSContext *c = list_entry(el, JSContext, link);
+        if (c != ctx && !JS_IsUndefined(c->realm_hook))
+            ids[n++] = c->realm_id;
+    }
+    for (count = 0; count < n && JS_IsUndefined(ret); count++)
+        ret = JS_CallRealmHook(ctx, ids[count], 1, &question);
+    js_free(ctx, ids);
+    return ret;
+}
+
+/* The function to call instead of `func_obj` of `realm` on the adopted node
+   `this_obj`: undefined for none (owned), or an exception. */
+static no_inline JSValue lumen_adopted_twin(JSContext *realm, JSValueConst func_obj,
+                                            JSValueConst this_obj)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(this_obj);
+    JSValueConst args[2];
+    JSProperty *pr;
+    if (p->class_id == JS_CLASS_PROXY) {
+        JSProxyData *s = p->u.proxy_data;
+        if (!s || JS_VALUE_GET_TAG(s->target) != JS_TAG_OBJECT)
+            return JS_UNDEFINED;
+        p = JS_VALUE_GET_OBJ(s->target);
+    }
+    if (!find_own_property(&pr, p, realm->rt->owner_atom) ||
+        JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_INT ||
+        JS_VALUE_GET_INT(pr->u.value) == realm->realm_id)
+        return JS_UNDEFINED;
+    args[0] = func_obj;
+    args[1] = this_obj;
+    return JS_CallRealmHook(realm, JS_VALUE_GET_INT(pr->u.value), 2, args);
+}
+
 /* in the interpreter loop (undefined after it) */
 #define JS_FreeValue(ctx, v) js_free_value_inline(rt, v)
 
@@ -19024,6 +19142,20 @@ static JS_CALL_ABI JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst f
                          argv, flags);
     }
     b = p->u.func.function_bytecode;
+
+    if (b->is_platform && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
+        unlikely(JS_VALUE_GET_OBJ(this_obj)->is_adopted) &&
+        !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
+        JSValue twin = lumen_adopted_twin(b->realm, func_obj, this_obj);
+        if (JS_IsException(twin))
+            return twin;
+        if (!JS_IsUndefined(twin)) {
+            ret_val = JS_CallInternal(caller_ctx, twin, this_obj, new_target,
+                                      argc, argv, flags);
+            JS_FreeValue(caller_ctx, twin);
+            return ret_val;
+        }
+    }
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -38255,6 +38387,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
        JSFunctionBytecode structure, avoiding allocation overhead
      */
     b->filename = fd->filename;
+    b->is_platform = lumen_is_platform_bytecode(ctx, b);
     b->line_num = fd->line_num;
     b->col_num = fd->col_num;
 
@@ -41082,6 +41215,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc_read_trace(s, "debug {\n");
     if (bc_get_atom(s, &b->filename))
         goto fail;
+    b->is_platform = lumen_is_platform_bytecode(ctx, b);
     if (bc_get_leb128_int(s, &b->line_num))
         goto fail;
     if (bc_get_leb128_int(s, &b->col_num))
@@ -43675,10 +43809,10 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
     }
     if (js_get_length32(ctx, &len, array_arg))
         return NULL;
-    if (len > JS_MAX_LOCAL_VARS) {
-        // XXX: check for stack overflow?
-        JS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)",
-                           JS_MAX_LOCAL_VARS);
+    /* (The callees that copy the arguments to the C stack, like bound
+       functions, check its limit themselves.) */
+    if (len > JS_MAX_CALL_ARGS) {
+        JS_ThrowStackOverflow(ctx);
         return NULL;
     }
     /* avoid allocating 0 bytes */

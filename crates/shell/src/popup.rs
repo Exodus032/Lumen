@@ -25,8 +25,10 @@ pub enum PopupInput {
     Ignored,
     /// Highlight or scroll changed: redraw.
     Changed,
-    /// Close the list and answer the page with this item (`None`: dismissed).
+    /// Close the list and answer the page with this item.
     Reply(Option<usize>),
+    /// Close the list; where the keyboard went counts ([`Popup::moved_to`]).
+    Close,
 }
 
 /// An open drop-down list.
@@ -37,6 +39,8 @@ pub struct Popup {
     anchor: Rect,
     font_size: f32,
     highlighted: Option<usize>,
+    /// The item last moved to with the keyboard.
+    moved_to: Option<usize>,
     /// First visible row.
     top: usize,
     /// Rows that fit (≤ [`MAX_ROWS`]), set from the geometry.
@@ -58,6 +62,7 @@ impl Popup {
             anchor: p.anchor,
             font_size: p.font_size,
             highlighted,
+            moved_to: None,
             top: 0,
             rows,
             typeahead: String::new(),
@@ -82,6 +87,12 @@ impl Popup {
 
     pub fn highlighted(&self) -> Option<usize> {
         self.highlighted
+    }
+
+    /// The item last moved to with the keyboard: the select takes it however
+    /// the list closes (Chrome).
+    pub fn moved_to(&self) -> Option<usize> {
+        self.moved_to
     }
 
     /// First visible row.
@@ -149,6 +160,7 @@ impl Popup {
             return PopupInput::Ignored;
         }
         self.highlighted = found;
+        self.moved_to = found;
         self.reveal();
         PopupInput::Changed
     }
@@ -158,12 +170,10 @@ impl Popup {
         let cur = self.highlighted.map_or(-1, |h| h as isize);
         let page = self.rows.saturating_sub(1).max(1) as isize;
         match key {
-            Key::Named(NamedKey::Escape) => PopupInput::Reply(None),
+            Key::Named(NamedKey::Escape) => PopupInput::Close,
             Key::Named(NamedKey::Enter | NamedKey::Tab) => PopupInput::Reply(self.highlighted),
-            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if m.alt => {
-                PopupInput::Reply(self.highlighted)
-            }
-            Key::Named(NamedKey::F(4)) => PopupInput::Reply(self.highlighted),
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if m.alt => PopupInput::Close,
+            Key::Named(NamedKey::F(4)) => PopupInput::Close,
             Key::Named(NamedKey::ArrowDown) => {
                 if cur < 0 {
                     self.move_to(0, 1)
@@ -183,9 +193,7 @@ impl Popup {
             Key::Named(NamedKey::End) => self.move_to(self.items.len() as isize - 1, -1),
             Key::Named(NamedKey::PageDown) => self.move_to(cur.max(0) + page, 1),
             Key::Named(NamedKey::PageUp) => self.move_to(cur - page, -1),
-            Key::Character(' ') if self.typeahead_live(now).is_none() => {
-                PopupInput::Reply(self.highlighted)
-            }
+            Key::Character(' ') if self.typeahead_live(now).is_none() => PopupInput::Ignored,
             Key::Character(c) if !m.ctrl && !m.alt && !m.meta => self.type_char(*c, now),
             _ => PopupInput::Ignored,
         }
@@ -229,6 +237,7 @@ impl Popup {
         match found {
             Some(i) if Some(i) != self.highlighted => {
                 self.highlighted = Some(i);
+                self.moved_to = Some(i);
                 self.reveal();
                 PopupInput::Changed
             }
@@ -408,12 +417,13 @@ mod tests {
         );
         assert_eq!(
             p.key(&named(NamedKey::Escape), NONE, now),
-            PopupInput::Reply(None)
+            PopupInput::Close
         );
+        assert_eq!(p.moved_to(), Some(1), "Escape keeps the keyboard's choice");
         let alt = Modifiers { alt: true, ..NONE };
         assert_eq!(
             p.key(&named(NamedKey::ArrowUp), alt, now),
-            PopupInput::Reply(Some(1))
+            PopupInput::Close
         );
     }
 
@@ -461,7 +471,7 @@ mod tests {
         assert_eq!(p.highlighted(), Some(4), "next 'b' after Blueberry");
         p.key(&c('b'), NONE, t2);
         assert_eq!(p.highlighted(), Some(1), "wraps around");
-        // Space during type-ahead searches; otherwise it chooses.
+        // Space during type-ahead searches; otherwise it does nothing.
         let mut q = popup(&["New York", "New Delhi", "Newark"], None);
         q.key(&c('n'), NONE, t);
         q.key(&c('e'), NONE, t);
@@ -470,7 +480,7 @@ mod tests {
         q.key(&c('d'), NONE, t);
         assert_eq!(q.highlighted(), Some(1));
         let later = t + Duration::from_secs(3);
-        assert_eq!(q.key(&c(' '), NONE, later), PopupInput::Reply(Some(1)));
+        assert_eq!(q.key(&c(' '), NONE, later), PopupInput::Ignored);
     }
 
     #[test]
@@ -486,6 +496,7 @@ mod tests {
         let row1 = Point::new(20.0, 121.0 + row_h * 1.5);
         assert_eq!(p.item_at(&g, row1), Some(1));
         assert_eq!(p.hover(Some(1)), PopupInput::Changed);
+        assert_eq!(p.moved_to(), None, "hovering chooses nothing");
         assert_eq!(p.hover(Some(2)), PopupInput::Ignored, "disabled");
         assert_eq!(p.highlighted(), Some(1));
         assert_eq!(p.click(1), PopupInput::Reply(Some(1)));

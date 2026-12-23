@@ -100,8 +100,9 @@ pub(crate) const HINT_ATTRS: &[&str] = &[
     "type",
     "cellspacing",
     "dir",
-    // (No declaration: `ComputedStyle::inert`.)
+    // (No declarations: `ComputedStyle::inert` and `font_script`.)
     "inert",
+    "lang",
 ];
 
 /// SVG presentation attributes parsed like declarations.

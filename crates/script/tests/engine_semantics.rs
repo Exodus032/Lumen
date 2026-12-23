@@ -39,6 +39,54 @@ fn fast_paths_match_v8() {
         .unwrap();
 }
 
+/// Chrome's calls take about 124,000 arguments and throw a `RangeError`
+/// beyond, whatever the callee and the way of calling (svelte.dev's playground
+/// passes more than 65,535).
+#[test]
+fn calls_take_as_many_arguments_as_v8() {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let mut f = fixture();
+            f.run(
+                "var calls = {
+                   apply: a => Math.max.apply(null, a),
+                   spread: a => Math.max(...a),
+                   reflect: a => Reflect.apply(Math.max, null, a),
+                   push: a => [].push(...a) - 1,
+                   args: a => (function () { return arguments[arguments.length - 1]; })(...a),
+                   strict: a => (function () { 'use strict'; return arguments[arguments.length - 1]; })(...a),
+                   mapped: a => (function (x) { x = 0; return arguments[0] + arguments[arguments.length - 1]; })(...a),
+                   rest: a => ((...r) => r.at(-1))(...a),
+                   construct: a => new Array(...a).at(-1),
+                   bound: a => (function () { return arguments[arguments.length - 1]; }).bind(null, 1)(...a),
+                   generator: a => (function* () { yield arguments[arguments.length - 1]; })(...a).next().value,
+                   text: a => String.fromCharCode(...a).length - 1,
+                 };
+                 function outcome(n) {
+                   const a = Array.from({ length: n }, (_, i) => i);
+                   return Object.keys(calls).map(k => { try { return k + ' ' + calls[k](a); } catch (e) { return k + ' ' + e; } }).join('\\n');
+                 }",
+            );
+            let all = |f: &mut support::Fixture, n: u32, want: &str| {
+                for line in f.eval(&format!("outcome({n})")).lines() {
+                    let (call, got) = line.split_once(' ').unwrap();
+                    assert_eq!(got, want, "{call} with {n} arguments");
+                }
+            };
+            all(&mut f, 65_536, "65535");
+            all(&mut f, 120_000, "119999");
+            all(
+                &mut f,
+                130_000,
+                "RangeError: Maximum call stack size exceeded",
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Cached shape transitions hold prototypes only until the next collection:
 /// objects reachable from a dropped prototype go with it.
 #[test]

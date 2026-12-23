@@ -1180,6 +1180,7 @@ pub struct TestSurface {
     pub revision: u64,
     pub alpha: bool,
     pub tainted: bool,
+    pub shown: u64,
 }
 
 impl TestCanvas {
@@ -1210,6 +1211,7 @@ impl TestCanvas {
                 revision,
                 alpha,
                 tainted: false,
+                shown: 0,
             },
         );
         Some(handle)
@@ -1242,6 +1244,7 @@ impl CanvasService for TestCanvas {
                     revision,
                     alpha,
                     tainted: false,
+                    shown: 0,
                 },
             );
         }
@@ -1321,10 +1324,7 @@ impl CanvasService for TestCanvas {
     }
 
     fn origin_clean(&self, handle: u32) -> bool {
-        self.lock()
-            .surfaces
-            .get(&handle)
-            .is_none_or(|s| !s.tainted)
+        self.lock().surfaces.get(&handle).is_none_or(|s| !s.tainted)
     }
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
@@ -1336,6 +1336,39 @@ impl CanvasService for TestCanvas {
             pixels: s.pixels.clone(),
             origin_clean: !s.tainted,
         })
+    }
+
+    fn compose(&self, handle: u32) -> Option<CanvasImage> {
+        let mut m = self.lock();
+        let s = m.surfaces.get_mut(&handle)?;
+        s.shown = s.revision;
+        drop(m);
+        self.snapshot(handle)
+    }
+
+    fn shown(&self, handle: u32) -> u64 {
+        self.lock().surfaces.get(&handle).map_or(0, |s| s.shown)
+    }
+
+    fn write(&self, handle: u32, write: &mut dyn FnMut(&mut [u8])) -> u64 {
+        let mut m = self.lock();
+        m.revision += 1;
+        let revision = m.revision;
+        let Some(s) = m.surfaces.get_mut(&handle) else {
+            return 0;
+        };
+        // (This store keeps straight alpha.)
+        write(&mut s.pixels);
+        for px in s.pixels.chunks_exact_mut(4) {
+            let a = u32::from(px[3]);
+            if a > 0 && a < 255 {
+                for c in &mut px[..3] {
+                    *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        s.revision = revision;
+        revision
     }
 
     fn image_data(&self, handle: u32) -> Option<CanvasImage> {
@@ -1788,7 +1821,7 @@ impl MediaService for FakeMedia {
     ) -> Result<Box<dyn MediaPlayer>, Error> {
         let request = match source {
             PlayerSource::Url { request, .. } => Some(request),
-            PlayerSource::MediaSource => None,
+            PlayerSource::MediaSource | PlayerSource::Stream => None,
         };
         let state = Arc::new(FakePlayerState::default());
         *state.video_size.lock().unwrap() = if video {

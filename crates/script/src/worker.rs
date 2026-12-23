@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Origin;
 use lumen_common::Url;
+use lumen_common::msg::TabId;
 use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
@@ -397,6 +398,7 @@ pub(crate) fn install_page<'js>(
                         caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
                         waker: sh.waker.borrow().clone(),
+                        tab: sh.host.borrow().tab(),
                         hub: sh.hub.clone(),
                         storage: sh.storage().clone(),
                         shared: false,
@@ -477,6 +479,7 @@ pub(crate) fn install_page<'js>(
                         caches: Some(Arc::downgrade(&sh.sw)),
                         limits: sh.limits,
                         waker: sh.waker.borrow().clone(),
+                        tab: None,
                         hub: sh.hub.clone(),
                         storage: sh.storage().clone(),
                         shared: true,
@@ -525,6 +528,8 @@ pub(crate) struct WorkerOptions {
     pub(crate) limits: ScriptLimits,
     /// Wakes the tab thread to repaint after canvas draws.
     pub(crate) waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The tab a dedicated worker belongs to.
+    pub(crate) tab: Option<TabId>,
     /// Process-wide cross-realm port/broadcast hub.
     pub(crate) hub: Arc<crate::hub::Hub>,
     /// The profile's site storage (IndexedDB files).
@@ -660,6 +665,7 @@ pub(crate) struct WorkerShared {
     limits: ScriptLimits,
     sink: EventSink,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    tab: Option<TabId>,
     /// This worker's own queue.
     queue: Sender<ToWorker>,
     /// Wakes this worker's own loop (helper threads).
@@ -712,6 +718,11 @@ impl WorkerShared {
         self.send(FromWorker::Console(level, text));
     }
 
+    /// The page has something new to paint.
+    fn wake_page(&self) {
+        self.waker.as_ref().unwrap_or(&self.local_wake)();
+    }
+
     /// An uncaught error without a location in the script.
     fn error(&self, message: String, filename: String) {
         self.send(FromWorker::Error {
@@ -734,6 +745,24 @@ impl WorkerShared {
         }));
         self.hub_realm.set(Some(id));
         id
+    }
+}
+
+impl crate::webgl::Host for Rc<WorkerShared> {
+    fn tab(&self) -> Arc<crate::webgl::tabs::Tab> {
+        self.hub.gl_tabs.get(self.tab)
+    }
+
+    fn eviction_notice(&self) -> Box<dyn Fn() + Send> {
+        self.hub.eviction_notice(self.hub_realm())
+    }
+
+    fn warn(&self, text: &str) {
+        self.console(3, text.to_owned());
+    }
+
+    fn painted(&self) {
+        self.wake_page();
     }
 }
 
@@ -815,6 +844,7 @@ pub(crate) fn worker_main_with(
         limits: options.limits,
         sink,
         waker: options.waker.clone(),
+        tab: options.tab,
         queue,
         local_wake: local_wake.clone(),
         terminate: terminate.clone(),
@@ -1192,7 +1222,12 @@ impl WorkerThread {
             | HubEvent::Permission { .. }
             | HubEvent::NotificationEvent { .. }
             | HubEvent::Platform { .. }
-            | HubEvent::WebGlEvicted => {}
+            | HubEvent::Track { .. }
+            | HubEvent::MediaDevices
+            | HubEvent::Recorder { .. } => {}
+            HubEvent::WebGlEvicted => {
+                self.call::<_, ()>(ctx, i, "glEvicted", ());
+            }
         }
     }
 
@@ -1681,11 +1716,9 @@ fn fetch_top_script(
 
 /// Fetch an `importScripts()` script and whether its errors are muted: any
 /// origin, but only a JavaScript MIME type.
-fn fetch_import(
-    shared: &WorkerShared,
-    url: &Url,
-) -> std::result::Result<(String, bool), String> {
-    let (source, _, mime, muted) = fetch_classic(&shared.services, &shared.client, Mode::NoCors, url)?;
+fn fetch_import(shared: &WorkerShared, url: &Url) -> std::result::Result<(String, bool), String> {
+    let (source, _, mime, muted) =
+        fetch_classic(&shared.services, &shared.client, Mode::NoCors, url)?;
     if matches!(url.scheme(), "http" | "https") && !is_js_mime(&mime) {
         return Err(wrong_mime(&mime));
     }
@@ -1856,17 +1889,30 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
         n.set(
             "canvas",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
-                let page = sh.waker.clone();
-                let local = sh.local_wake.clone();
+                let page = sh.clone();
                 crate::canvas::install_worker(
                     &ctx,
                     &sh.services,
                     sh.canvas_handles.clone(),
-                    Arc::new(move || match &page {
-                        Some(wake) => wake(),
-                        None => local(),
-                    }),
+                    Rc::new(move || page.wake_page()),
                 )
+            })?,
+        )?;
+    }
+    // WebGL on the same canvases.
+    {
+        let sh = s.clone();
+        n.set(
+            "webgl",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
+                let realm = crate::webgl::Realm {
+                    gl: RefCell::default(),
+                    canvas: sh.services.canvas.clone(),
+                    handles: sh.canvas_handles.clone(),
+                    deadline: sh.deadline.clone(),
+                    host: Box::new(sh.clone()),
+                };
+                crate::webgl::install(&ctx, realm)
             })?,
         )?;
     }
@@ -2352,6 +2398,7 @@ fn install_child_workers<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Ob
                         caches: sh.caches.clone(),
                         limits: sh.limits,
                         waker: sh.waker.clone(),
+                        tab: sh.tab,
                         hub: sh.hub.clone(),
                         storage: sh.storage.clone(),
                         shared: false,

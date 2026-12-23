@@ -1,0 +1,17 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>
+#modal{position:fixed;top:50%;left:50%;width:300px;padding:20px;background:#fff;border:1px solid;z-index:10;opacity:0;transform:translate(-50%,-50%) scale(.7);transition:opacity .3s, transform .3s;pointer-events:none}
+#modal.open{opacity:1;transform:translate(-50%,-50%) scale(1);pointer-events:auto}
+#sheet{position:fixed;left:0;right:0;bottom:0;height:120px;background:#eee;transform:translateY(100%);transition:transform .25s}
+#sheet.open{transform:translateY(0)}
+</style></head><body>
+<button id="openb">Open</button><button id="opens">Sheet</button>
+<div id="modal"><button id="mok">OK</button><button id="mx" style="float:right">X</button></div>
+<div id="sheet"><button id="sbtn" style="margin:20px">Sheet button</button></div>
+<script>
+openb.onclick=()=>{modal.classList.add('open');L('APP open')};
+mok.onclick=()=>{modal.classList.remove('open');L('APP ok')};
+mx.onclick=()=>{modal.classList.remove('open');L('APP x')};
+opens.onclick=()=>{sheet.classList.add('open');L('APP sheet')};
+sbtn.onclick=()=>{sheet.classList.remove('open');L('APP sbtn')};
+window.__steps=[{click:'#openb'},{wait:600},{click:'#mok'},{wait:600},{click:'#openb'},{wait:600},{click:'#mx'},{wait:600},{click:'#opens'},{wait:500},{click:'#sbtn'}];
+</script></body></html>

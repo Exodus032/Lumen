@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<div id="src" draggable="true" style="width:80px;height:40px;background:#fcc">drag me</div>
+<a id="lnk" href="http://example.com/x">link text</a> <img id="img" alt="alt" width="40" height="40" src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>">
+<p id="para">some words to select here</p>
+<input id="field" value="abcdef" style="width:200px;font:16px monospace"><textarea id="area" style="font:16px monospace">line</textarea>
+<div id="ce" contenteditable style="width:300px;font:16px monospace">edit me</div>
+<input id="ro" readonly value="read only"><input id="num" type="number"><input id="cbx" type="checkbox">
+<script>
+src.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','XY')});
+for(const t of ['dragstart','drop','dragend'])document.addEventListener(t,e=>L(t+'@'+__desc(e.target)+' '+e.dataTransfer.dropEffect+' '+[...e.dataTransfer.types].join()));
+for(const t of ['beforeinput','input'])document.addEventListener(t,e=>L(t+'@'+__desc(e.target)+' '+e.inputType+' '+e.data+' '+(e.dataTransfer?e.dataTransfer.getData('text/plain'):'null')));
+document.addEventListener('dragstart',e=>{if(e.target!==src)L('html '+e.dataTransfer.getData('text/html').replace(/<meta[^>]*>/,'')+' | '+e.dataTransfer.getData('text/uri-list')+' | '+e.dataTransfer.getData('text/plain'))});
+const state={eval:"[field.value,area.value,ce.textContent,ro.value,num.value,document.activeElement.id,field.selectionStart,field.selectionEnd].join('|')"};
+const drag=(from,to,fx)=>[{down:from},{move:from,fx:.9},{move:to,fx},{up:to,fx},state];
+window.__steps=[...drag('#src','#field',.15),...drag('#src','#area',.9),...drag('#src','#ce',.1),...drag('#src','#ro',.5),...drag('#src','#num',.5),...drag('#src','#cbx',.5),...drag('#lnk','#field',.95),...drag('#img','#ce',.9)];
+</script></body></html>

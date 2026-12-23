@@ -881,6 +881,7 @@ fn inline_size_container_has_no_intrinsic_width() {
                 s.padding.left = LengthPercentage::Px(5.0);
                 if contain {
                     s.container_type = lumen_common::style::ContainerType::InlineSize;
+                    s.containment.inline_size = true;
                 }
             }
             "wide" => {
@@ -2159,7 +2160,10 @@ fn size_containers_stretch_in_grid_areas() {
             ];
         }
         "side" => s.height = px(300.0),
-        "main" | "flow" => s.container_type = lumen_common::style::ContainerType::Size,
+        "main" | "flow" => {
+            s.container_type = lumen_common::style::ContainerType::Size;
+            s.containment.size = true;
+        }
         "kid" => s.height = px(40.0),
         _ => {}
     });
@@ -2686,7 +2690,7 @@ fn video_with_surface_uses_its_video_size() {
     assert_eq!(f.rect.size(), Size::new(640.0, 360.0));
     assert_eq!(v.surface, surface);
     assert!(v.poster.is_none());
-    assert!(!v.controls);
+    assert_eq!(v.controls, lumen_common::media::ControlsBar::None);
 }
 
 #[test]
@@ -2769,7 +2773,7 @@ fn audio_with_controls_is_300x54_and_without_is_hidden() {
         panic!("expected a video fragment, got {:?}", f.kind);
     };
     assert_eq!(f.rect.size(), Size::new(300.0, 54.0));
-    assert!(v.controls);
+    assert_eq!(v.controls, lumen_common::media::ControlsBar::Audio);
     assert!(tree.first_fragment_for(el(&doc, "b")).is_none());
 }
 
@@ -3589,7 +3593,7 @@ fn modal_dialog_backdrop_blocks_the_document() {
             .close()
     });
     let dlg = el(&doc, "dlg");
-    doc.set_element_state(dlg, ElementState::MODAL, true);
+    doc.set_top_layer(dlg, ElementState::MODAL, true, None);
     let mut st = styles(&doc, |id, _, s| {
         if id == "dlg" {
             s.position = Position::Fixed;
