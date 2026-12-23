@@ -79,6 +79,14 @@ pub enum Vital {
     LongTask { start: Instant, duration: Duration },
 }
 
+/// One custom highlight: its `::highlight()` and its ranges as
+/// `(start node, offset, end node, offset)`, in tree order each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomHighlight {
+    pub which: PseudoElement,
+    pub ranges: Vec<(NodeId, u32, NodeId, u32)>,
+}
+
 /// A box a layout shift moved: its visible part before and after, relative
 /// to the viewport.
 #[derive(Clone, Debug)]
@@ -615,6 +623,11 @@ pub trait ScriptHost {
 
     /// A page observes layout shifts from now on.
     fn observe_layout_shifts(&mut self) {}
+
+    /// The custom highlights (`CSS.highlights`), lowest first.
+    fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
+        let _ = highlights;
+    }
 
     /// Whether an [`crate::msg::EngineEvent::PermissionPrompt`] reaches
     /// someone who answers it (the shell). Hosts that cannot show prompts

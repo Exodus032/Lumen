@@ -500,3 +500,73 @@ document.addEventListener('visibilitychange', () => {
 });
 ({ PerformanceEventTiming, LargestContentfulPaint, LayoutShift, LayoutShiftAttribution, PerformanceLongTaskTiming, TaskAttributionTiming, VisibilityStateEntry });
 }
+//# chunk highlight
+'use strict';
+{
+const { I, N } = this;
+I.loadChunk('range');
+// Custom highlights: named sets of ranges painted with `::highlight(name)`.
+const { KEY, ID, getters, defineProps, illegal } = I;
+const G = globalThis;
+let scheduled = false;
+// The engine gets the registered highlights once per task, lowest priority
+// first, then in registration order.
+const changed = () => {
+  if (scheduled) return;
+  scheduled = true;
+  I.addTimer(() => {
+    scheduled = false;
+    const all = [...registry[KEY]].sort((a, b) => a[1].priority - b[1].priority);
+    const flat = set => [...set[KEY].set].map(r => [r.startContainer[ID], r.startOffset, r.endContainer[ID], r.endOffset]).flat();
+    N.setHighlights(all.map(([name]) => name), all.map(([, h]) => flat(h)));
+  }, 0, [], false);
+};
+const using = h => { for (const other of registry[KEY].values()) if (other === h) { changed(); return; } };
+I.rangeMoved = () => { if (registry[KEY].size) changed(); };
+const TYPES = ['highlight', 'spelling-error', 'grammar-error'];
+const rangeArg = (r, on) => { if (!(r instanceof G.AbstractRange)) throw new TypeError(`${on}parameter 1 is not of type 'AbstractRange'.`); return r; };
+class Highlight {
+  constructor(...ranges) { for (const r of ranges) rangeArg(r, "Failed to construct 'Highlight': "); this[KEY] = { set: new Set(ranges), priority: 0, type: 'highlight' }; }
+  add(range) { if (!arguments.length) I.needArgs(0, 1, 'add', 'Highlight'); this[KEY].set.add(rangeArg(range, "Failed to execute 'add' on 'Highlight': ")); using(this); return this; }
+  clear() { this[KEY].set.clear(); using(this); }
+  delete(range) { const had = this[KEY].set.delete(rangeArg(range, "Failed to execute 'delete' on 'Highlight': ")); if (had) using(this); return had; }
+  has(range) { return this[KEY].set.has(rangeArg(range, "Failed to execute 'has' on 'Highlight': ")); }
+  forEach(f, self) { this[KEY].set.forEach((v, k) => f.call(self, v, k, this)); }
+  entries() { return this[KEY].set.entries(); }
+  keys() { return this[KEY].set.keys(); }
+  values() { return this[KEY].set.values(); }
+}
+getters(Highlight.prototype, {
+  size() { return this[KEY].set.size; },
+  priority: [function () { return this[KEY].priority; }, function (v) { this[KEY].priority = v | 0; using(this); }],
+  type: [function () { return this[KEY].type; }, function (v) { v = String(v); if (TYPES.includes(v)) this[KEY].type = v; }],
+});
+class HighlightRegistry {
+  constructor() { illegal('HighlightRegistry'); }
+  set(name, highlight) {
+    I.needArgs(arguments.length, 2, 'set', 'HighlightRegistry');
+    if (!(highlight instanceof Highlight)) throw new TypeError("Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'.");
+    this[KEY].set(String(name), highlight);
+    changed();
+    return this;
+  }
+  get(name) { return this[KEY].get(String(name)); }
+  has(name) { return this[KEY].has(String(name)); }
+  delete(name) { const had = this[KEY].delete(String(name)); if (had) changed(); return had; }
+  clear() { this[KEY].clear(); changed(); }
+  forEach(f, self) { this[KEY].forEach((v, k) => f.call(self, v, k, this)); }
+  entries() { return this[KEY].entries(); }
+  keys() { return this[KEY].keys(); }
+  values() { return this[KEY].values(); }
+}
+getters(HighlightRegistry.prototype, { size() { return this[KEY].size; } });
+for (const [C, iterate] of [[Highlight, 'values'], [HighlightRegistry, 'entries']]) {
+  const own = Object.getOwnPropertyDescriptors(C.prototype);
+  for (const [k, d] of Object.entries(own)) if (k !== 'constructor') Object.defineProperty(C.prototype, k, { ...d, enumerable: true });
+  Object.defineProperty(C.prototype, Symbol.iterator, { value: C.prototype[iterate], writable: true, configurable: true });
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+}
+const registry = I.highlights = Object.create(HighlightRegistry.prototype);
+registry[KEY] = new Map();
+({ Highlight, HighlightRegistry });
+}

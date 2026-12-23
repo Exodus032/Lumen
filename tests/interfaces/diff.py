@@ -42,6 +42,8 @@ known = []
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         name = self.path.split("?")[0].strip("/")
         if name == "known.js":
@@ -55,6 +57,7 @@ class Handler(BaseHTTPRequestHandler):
             body, kind = b"timed response", "text/plain; charset=utf-8"
         else:
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         self.send_response(200)

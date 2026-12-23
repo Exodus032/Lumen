@@ -1151,6 +1151,7 @@ impl Engine {
             fetcher: Arc::new(crate::autofill::CountingFetcher {
                 inner: self.services.fetcher.clone(),
                 done: Arc::clone(&self.net_done),
+                timings: Arc::clone(&self.resource_timings),
             }),
             ..self.services.clone()
         };
@@ -1580,9 +1581,13 @@ impl Engine {
         st.flush_layout();
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
-        if st.highlights_key != Some(key) {
+        // (Custom highlights also change with the styles alone.)
+        if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
             let spans = st.highlight_spans();
-            st.layout.highlights = spans;
+            if st.layout.highlights != spans {
+                st.patch_roots = None;
+                st.layout.highlights = spans;
+            }
             st.highlights_key = Some(key);
         }
         st.layout.css_images = Arc::clone(&st.css_images);

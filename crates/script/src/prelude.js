@@ -508,6 +508,11 @@ class Event {
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) { Event[n] = i; Event.prototype[n] = i; }
 // Event subclasses keep their fields in the event's private state, as `$name`,
 // behind getters on the prototype (`'key' in KeyboardEvent.prototype`).
+const eventGetters = (proto, keys) => { for (const k of keys) { const f = '$' + k; getters(proto, { [k]() { return evs(this)[f]; } }); } };
+// Those of the classes below wait for the first event or the first use of
+// a class by name.
+let eventMembers = [];
+function installEvents() { const l = eventMembers; eventMembers = null; for (let i = 0; i < l.length; i += 2) eventGetters(l[i], l[i + 1]); }
 const evClass = (Base, name, fields, extra) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
@@ -516,11 +521,12 @@ const evClass = (Base, name, fields, extra) => {
       init = init || {};
       // (Platform events pass `[KEY]`: their members are exact, so a message
       // whose data is `undefined` keeps it.)
+      if (eventMembers) installEvents();
       const s = this[EV];
       for (const k of keys) s['$' + k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
     }
   } }[name];
-  for (const k of keys) { const f = '$' + k; getters(C.prototype, { [k]() { return evs(this)[f]; } }); }
+  if (eventMembers) eventMembers.push(C.prototype, keys); else eventGetters(C.prototype, keys);
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   Object.defineProperty(C, 'length', { value: 1 });
   if (extra) defineProps(C.prototype, extra);
@@ -754,6 +760,7 @@ function invoke(t, ev, phase, wantCapture) {
   }
   s.type = type;
 }
+I.installEvents = () => { if (eventMembers) installEvents(); };
 I.listens = (t, type) => { syncAttrHandler(t, type); const list = t[LS] && t[LS].get(type); return !!list && list.length > 0; };
 function dispatch(target, ev) {
   const s = ev[EV];
@@ -1207,7 +1214,7 @@ for (const entry of HTML_CLASS_ENTRIES.split(' ')) {
     loadChunk(FORM_CLASSES.includes(` ${name} `) ? 'forms' : 'dom');
     defineProps(G, { [name]: C });
     return C;
-  }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
+  }, configurable: true });
 }
 // Tag → class name, built on first element wrapper (an empty context keeps
 // only the compact entry table).
@@ -1627,15 +1634,15 @@ Object.defineProperty(G, 'globalThis', { value: G, writable: true, configurable:
 }
 defineProps(G, {
   console, navigator, performance,
-  EventTarget, Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent,
+  EventTarget, Event,
   CharacterData, Text, Comment, DocumentType, DocumentFragment, SVGElement, MathMLElement,
   HTMLDocument, NodeList, HTMLCollection, Window,
 });
 // Naming one of these installs the `dom` chunk's members first (scripts copy
 // and wrap their prototypes' own property descriptors).
-for (const C of [Node, Element, HTMLElement, Document]) {
+for (const C of [Node, Element, HTMLElement, Document, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent]) {
   const { name } = C;
-  Object.defineProperty(G, name, { get() { loadChunk('dom'); defineProps(G, { [name]: C }); return C; }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
+  Object.defineProperty(G, name, { get() { if (!name.endsWith('Event')) loadChunk('dom'); else if (eventMembers) installEvents(); defineProps(G, { [name]: C }); return C; }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
 }
 // Chrome-UA pages (site interventions) have Chrome's `window.chrome`.
 if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
@@ -1679,6 +1686,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
   + 'vitals PerformanceEventTiming LargestContentfulPaint LayoutShift LayoutShiftAttribution PerformanceLongTaskTiming TaskAttributionTiming VisibilityStateEntry;'
+  + 'highlight Highlight HighlightRegistry;'
   + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'

@@ -24,7 +24,7 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    NavigationTiming,    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
+    CustomHighlight, NavigationTiming,    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
     ViewportInfo,
 };
 use lumen_common::security::Sandbox;
@@ -374,6 +374,8 @@ pub(crate) struct DocState {
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
     pub highlight_epoch: u64,
+    /// The page's custom highlights (`CSS.highlights`), lowest first.
+    pub custom_highlights: Vec<CustomHighlight>,
     pub highlights_key: Option<(u64, u64)>,
     marks: Arc<Mutex<FragmentMarks>>,
     pub loader: Loader,
@@ -588,6 +590,7 @@ impl DocState {
             pdf: None,
             layout_epoch: 0,
             highlight_epoch: 0,
+            custom_highlights: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
             loader: Loader::new(parts.fetch),
@@ -3289,6 +3292,13 @@ impl ScriptHost for DocState {
 
     fn navigation_timing(&self) -> Option<NavigationTiming> {
         self.navigation_timing.clone()
+    }
+
+    fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
+        if self.custom_highlights != highlights {
+            self.custom_highlights = highlights;
+            self.highlights_changed();
+        }
     }
 
     fn observe_layout_shifts(&mut self) {

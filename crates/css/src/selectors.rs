@@ -667,6 +667,13 @@ fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PRes
             }
             Ok(Pseudo::Shadow(ShadowPseudo::Part(names.into()), c))
         }
+        "highlight" => {
+            let name = input.expect_ident_cloned()?;
+            if !input.is_exhausted() {
+                return fail();
+            }
+            Ok(Pseudo::Element(PseudoElement::highlight(&name)))
+        }
         _ => {
             while input.next().is_ok() {}
             Ok(Pseudo::Element(None))

@@ -5159,6 +5159,7 @@ I.onDesc = type => {
 };
 // Form-control natives (`forms.rs`), built on first use.
 const forms = () => I.F || (I.F = N.forms());
+I.installEvents();
 const WheelEvent = evClass(MouseEvent, 'WheelEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, wheelDelta: 0, wheelDeltaX: 0, wheelDeltaY: 0 });
 // Trusted `wheel` init from the page's payload (pixel deltas; the legacy
 // `wheelDelta` is -120 per 100px notch like Chrome's).
@@ -6131,6 +6132,7 @@ subtle._derive = function (alg, baseKey, bits) {
 I.CryptoKey = CryptoKey;
 //# end part
 const CSS = {
+  get highlights() { I.loadChunk('highlight'); return I.highlights; },
   // Evaluated like the style sheets' `@supports` (what Lumen renders).
   supports(a, b) {
     needArgs(arguments.length, 1, 'supports', 'CSS');
@@ -9772,6 +9774,8 @@ class StaticRange extends AbstractRange {
     return self;
   }
 }
+// (Highlights follow the ranges in them.)
+const moved = () => { if (I.rangeMoved) I.rangeMoved(); };
 function newRange(sc, so, ec, eo) {
   const r = Object.create(Range.prototype);
   r[KEY] = { sc, so, ec, eo };
@@ -9788,12 +9792,14 @@ function setStart(r, node, offset) {
   offset = boundary(node, offset);
   const s = r[KEY];
   s.sc = node; s.so = offset;
+  moved();
   if (rootOf(s.ec) !== rootOf(node) || cmp(node, offset, s.ec, s.eo) > 0) { s.ec = node; s.eo = offset; }
 }
 function setEnd(r, node, offset) {
   offset = boundary(node, offset);
   const s = r[KEY];
   s.ec = node; s.eo = offset;
+  moved();
   if (rootOf(s.sc) !== rootOf(node) || cmp(node, offset, s.sc, s.so) < 0) { s.sc = node; s.so = offset; }
 }
 const parentOrThrow = n => { checkNode(n); const p = n.parentNode; if (!p) throw domErr('InvalidNodeTypeError', 'the given Node has no parent.'); return p; };

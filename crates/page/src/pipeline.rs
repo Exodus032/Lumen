@@ -594,9 +594,8 @@ impl Engine {
         self.time_origin = self.navigation_start;
         self.painted = false;
         self.painted_contentful = false;
-        if let Ok(mut timings) = self.resource_timings.lock() {
-            timings.clear();
-        }
+        // (A new list: requests of the old document may still end.)
+        self.resource_timings = Arc::default();
         self.reset_pointer();
     }
 

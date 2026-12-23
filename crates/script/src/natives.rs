@@ -20,6 +20,7 @@ use lumen_common::net::{
     Tainting,
 };
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
+use lumen_common::script::CustomHighlight;
 use lumen_common::style::{Display, MediaContext, PseudoElement};
 use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
@@ -77,7 +78,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
         "elements" | "svgparts" | "internals" => ELEMENTS,
-        "navigation" | "vitals" => WEBAPIS,
+        "navigation" | "vitals" | "highlight" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -631,7 +632,7 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "marker" => Some(PseudoElement::Marker),
         "first-line" => Some(PseudoElement::FirstLine),
         "first-letter" => Some(PseudoElement::FirstLetter),
-        _ => None,
+        name => PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim()),
     }
 }
 
@@ -3003,6 +3004,28 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .checked_sub(since)
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    });
+    // `CSS.highlights`, lowest first: names and flat ranges
+    // `[node, offset, node, offset, …]`.
+    def!("setHighlights", |sh,
+                           ctx: Ctx<'js>,
+                           names: Vec<String>,
+                           ranges: Vec<Vec<u32>>|
+     -> Result<()> {
+        let list = sh.with_doc(|d| {
+            let list = names.iter().zip(&ranges).filter_map(|(name, flat)| {
+                let which = PseudoElement::highlight(name)?;
+                let ranges = flat.chunks_exact(4).map(|r| {
+                    let (a, b) = (node(&ctx, d, r[0])?, node(&ctx, d, r[2])?);
+                    Ok((a, r[1], b, r[3]))
+                });
+                let ranges = ranges.collect::<Result<_>>();
+                Some(ranges.map(|ranges| CustomHighlight { which, ranges }))
+            });
+            list.collect::<Result<Vec<_>>>()
+        })?;
+        sh.host.borrow_mut().set_highlights(list);
+        Ok(())
     });
     def!("navInfo", |sh, ctx: Ctx<'js>| crate::vitals::navigation_row(
         &ctx, &sh
