@@ -1,12 +1,68 @@
-//! WebRTC for Lumen.
+//! WebRTC for Lumen: SDP and JSEP, ICE with STUN and TURN, DTLS 1.2, SCTP
+//! data channels.
+//!
+//! The protocol modules (`stun`, `turn`, `ice`, `dtls`, `sctp`) do no IO:
+//! packets and the time go in, packets and events come out, so tests run
+//! them over simulated networks. [`agent`] drives them on one thread per
+//! connection, which starts with the first applied description; [`session`]
+//! keeps the signaling state on the tab thread behind
+//! [`lumen_common::rtc::Peer`].
+//!
+//! Every parser reads through [`wire::Reader`] and bounds what it keeps.
 #![deny(unsafe_code)]
 
-pub mod candidate;
-pub mod cert;
+mod agent;
+mod candidate;
+mod cert;
 mod dtls;
 mod hash;
-pub mod ice;
+mod ice;
+mod mdns;
 mod sctp;
+mod sdp;
+mod servers;
+mod session;
 mod stun;
+#[cfg(windows)]
+mod sys;
 mod turn;
 mod wire;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lumen_common::rtc::{self, Configuration, Peer};
+
+/// The engine behind `RTCPeerConnection`; costs nothing until used.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rtc;
+
+impl rtc::Certificate for cert::Certificate {
+    fn expires_ms(&self) -> u64 {
+        self.expires_ms()
+    }
+
+    fn fingerprint(&self) -> String {
+        self.fingerprint()
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
+impl rtc::RtcService for Rtc {
+    fn open(
+        &self,
+        configuration: Configuration,
+        certificate: Option<Arc<dyn rtc::Certificate>>,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Box<dyn Peer> {
+        let cert = certificate.and_then(|c| c.as_any().downcast().ok());
+        Box::new(session::Session::new(configuration, cert, waker))
+    }
+
+    fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn rtc::Certificate> {
+        Arc::new(cert::Certificate::generate(lifetime))
+    }
+}

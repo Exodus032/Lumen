@@ -515,7 +515,10 @@ impl Sctp {
     /// Tell the peer and stop.
     pub fn abort(&mut self, why: &'static str) {
         if self.peer_tag != 0 && self.state != State::Closed {
-            let packet = self.packet(&[chunk(ABORT, 0, &[])]);
+            // "User-initiated abort" with libwebrtc's reason.
+            let mut cause = vec![0, 12, 0, 16];
+            cause.extend_from_slice(b"Close called");
+            let packet = self.packet(&[chunk(ABORT, 0, &cause)]);
             self.out.push_back(packet);
         }
         self.close(why);

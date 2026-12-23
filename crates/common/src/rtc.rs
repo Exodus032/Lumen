@@ -1,0 +1,285 @@
+//! WebRTC contract between script (`RTCPeerConnection` and its objects) and
+//! the engine behind it (`lumen-rtc`), reached through
+//! [`Fetcher::rtc`](crate::net::Fetcher::rtc).
+//!
+//! A [`Peer`] lives on the tab thread and answers every call at once (offers,
+//! answers and state changes are pure bookkeeping). Sockets and cryptography
+//! run on a thread that starts when a description is applied; what happens
+//! there arrives as [`Event`]s.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Direction of a transceiver or media section.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    #[default]
+    SendRecv,
+    SendOnly,
+    RecvOnly,
+    Inactive,
+}
+
+impl Direction {
+    pub fn new(send: bool, receive: bool) -> Direction {
+        match (send, receive) {
+            (true, true) => Direction::SendRecv,
+            (true, false) => Direction::SendOnly,
+            (false, true) => Direction::RecvOnly,
+            (false, false) => Direction::Inactive,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Direction> {
+        Some(match s {
+            "sendrecv" => Direction::SendRecv,
+            "sendonly" => Direction::SendOnly,
+            "recvonly" => Direction::RecvOnly,
+            "inactive" => Direction::Inactive,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Direction::SendRecv => "sendrecv",
+            Direction::SendOnly => "sendonly",
+            Direction::RecvOnly => "recvonly",
+            Direction::Inactive => "inactive",
+        }
+    }
+
+    pub fn sends(self) -> bool {
+        matches!(self, Direction::SendRecv | Direction::SendOnly)
+    }
+
+    pub fn receives(self) -> bool {
+        matches!(self, Direction::SendRecv | Direction::RecvOnly)
+    }
+
+    /// The other side's view.
+    pub fn reversed(self) -> Direction {
+        Direction::new(self.receives(), self.sends())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdpKind {
+    Offer,
+    Pranswer,
+    Answer,
+    Rollback,
+}
+
+impl SdpKind {
+    pub fn parse(s: &str) -> Option<SdpKind> {
+        Some(match s {
+            "offer" => SdpKind::Offer,
+            "pranswer" => SdpKind::Pranswer,
+            "answer" => SdpKind::Answer,
+            "rollback" => SdpKind::Rollback,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SdpKind::Offer => "offer",
+            SdpKind::Pranswer => "pranswer",
+            SdpKind::Answer => "answer",
+            SdpKind::Rollback => "rollback",
+        }
+    }
+}
+
+/// Becomes a `DOMException` called `name`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtcError {
+    pub name: &'static str,
+    pub message: String,
+}
+
+impl RtcError {
+    pub fn new(name: &'static str, message: impl Into<String>) -> RtcError {
+        RtcError {
+            name,
+            message: message.into(),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, RtcError>;
+
+/// An entry of `iceServers`, one per URL. `Debug` hides the credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IceServer {
+    pub url: String,
+    pub username: String,
+    pub credential: String,
+}
+
+impl std::fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IceServer({})", self.url)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Configuration {
+    pub servers: Vec<IceServer>,
+    /// `iceTransportPolicy: "relay"`.
+    pub relay_only: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelInit {
+    pub label: String,
+    pub protocol: String,
+    pub unordered: bool,
+    /// Milliseconds.
+    pub max_lifetime: Option<u16>,
+    pub max_retransmits: Option<u16>,
+    /// The stream number of a channel both sides create themselves.
+    pub negotiated: Option<u16>,
+}
+
+/// A key pair with its certificate.
+pub trait Certificate: Send + Sync {
+    /// Milliseconds since the Unix epoch.
+    fn expires_ms(&self) -> u64;
+    /// `AB:CD:…` (SHA-256).
+    fn fingerprint(&self) -> String;
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
+}
+
+/// A candidate of this side.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Candidate {
+    /// `candidate:…`
+    pub line: String,
+    pub mid: String,
+    pub index: u16,
+    pub ufrag: String,
+    pub url: String,
+    pub relay_protocol: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatValue {
+    Number(f64),
+    Text(String),
+    Flag(bool),
+}
+
+/// One dictionary of an `RTCStatsReport`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stat {
+    pub id: String,
+    pub kind: &'static str,
+    pub values: Vec<(&'static str, StatValue)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    /// `gathering`/`complete`.
+    Gathering(&'static str),
+    Candidate(Candidate),
+    CandidateError {
+        url: String,
+        code: u16,
+        text: String,
+    },
+    /// `RTCIceConnectionState`.
+    Ice(&'static str),
+    /// `RTCPeerConnectionState`.
+    Connection(&'static str),
+    /// `RTCDtlsTransportState`, with the peer's certificate once connected.
+    Dtls(&'static str, Vec<u8>),
+    /// `RTCSctpTransportState`.
+    Sctp(&'static str),
+    /// The peer opened a channel: its number here, its stream.
+    ChannelIncoming(u32, u16, ChannelInit),
+    ChannelOpen(u32),
+    ChannelMessage {
+        channel: u32,
+        text: bool,
+        data: Vec<u8>,
+    },
+    /// Bytes left the queue of a channel.
+    ChannelSent(u32, usize),
+    /// The peer is closing the channel.
+    ChannelClosing(u32),
+    /// `Some`: an error came first.
+    ChannelClosed(u32, Option<String>),
+    /// The answer to [`Peer::request_stats`].
+    Stats(u32, Vec<Stat>),
+}
+
+/// Which description [`Peer::description`] returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    CurrentLocal,
+    PendingLocal,
+    CurrentRemote,
+    PendingRemote,
+}
+
+/// What the page wants of the next description.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    /// The page may capture audio or video, so it may see this host's
+    /// addresses; otherwise candidates carry random mDNS names.
+    pub addresses: bool,
+}
+
+/// One connection. Dropping it closes it.
+pub trait Peer {
+    fn configure(&mut self, configuration: Configuration);
+    fn certificates(&self) -> Vec<Arc<dyn Certificate>>;
+    fn create_offer(&mut self, restart: bool) -> Result<String>;
+    fn create_answer(&mut self) -> Result<String>;
+    /// `None`: whatever the signaling state asks for (`offer` or `answer`),
+    /// made now.
+    fn set_local(&mut self, kind: Option<SdpKind>, sdp: &str, shown: Shown) -> Result<()>;
+    fn set_remote(&mut self, kind: SdpKind, sdp: &str) -> Result<()>;
+    /// An empty `line` ends the candidates.
+    fn add_candidate(
+        &mut self,
+        line: &str,
+        mid: Option<&str>,
+        index: Option<u16>,
+        ufrag: Option<&str>,
+    ) -> Result<()>;
+    fn restart_ice(&mut self);
+    /// `RTCSignalingState`.
+    fn signaling(&self) -> &'static str;
+    fn description(&self, which: Which) -> Option<(SdpKind, String)>;
+    fn needs_negotiation(&self) -> bool;
+    /// The peer understood `trickle`.
+    fn can_trickle(&self) -> Option<bool>;
+    /// A new channel's number.
+    fn create_channel(&mut self, init: ChannelInit) -> Result<u32>;
+    /// The channel's stream, once it is known.
+    fn channel_stream(&self, channel: u32) -> Option<u16>;
+    fn send(&mut self, channel: u32, text: bool, data: Vec<u8>);
+    fn close_channel(&mut self, channel: u32);
+    /// Largest message the peer takes (0: no limit), once negotiated.
+    fn max_message(&self) -> Option<u64>;
+    fn request_stats(&mut self, request: u32);
+    fn next_event(&mut self) -> Option<Event>;
+    fn close(&mut self);
+}
+
+/// Creates connections.
+pub trait RtcService: Send + Sync {
+    /// `waker` runs on the connection's thread after an event was queued.
+    fn open(
+        &self,
+        configuration: Configuration,
+        certificate: Option<Arc<dyn Certificate>>,
+        waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Box<dyn Peer>;
+
+    /// A new ECDSA P-256 certificate (`RTCPeerConnection.generateCertificate`).
+    fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn Certificate>;
+}

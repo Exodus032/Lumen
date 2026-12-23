@@ -686,6 +686,12 @@ pub trait Fetcher: Send + Sync {
         let _ = request;
         Err(Error::UnsupportedScheme("eventsource".to_owned()))
     }
+
+    /// WebRTC connections. The default has none (`RTCPeerConnection` then
+    /// cannot be constructed).
+    fn rtc(&self) -> Option<&dyn crate::rtc::RtcService> {
+        None
+    }
 }
 
 /// Decode `%XX` escapes; malformed escapes are kept verbatim.
