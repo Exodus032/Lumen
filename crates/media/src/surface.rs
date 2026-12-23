@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_common::image::{DecodedImage, ImageRef};
-use lumen_common::media::{ControlsState, VideoSurface};
+use lumen_common::media::{ControlsState, MediaPart, VideoSurface};
 
 /// Milliseconds since the process started-ish (monotonic enough for the
 /// "was the surface read recently?" heuristic; wall-clock jumps only make
@@ -26,6 +26,7 @@ pub struct SharedSurface {
     /// `width << 32 | height`, 0 = unknown.
     size: AtomicU64,
     controls: Mutex<ControlsState>,
+    focused: Mutex<Option<MediaPart>>,
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
@@ -47,6 +48,7 @@ impl SharedSurface {
             serial: AtomicU64::new(0),
             size: AtomicU64::new(0),
             controls: Mutex::new(ControlsState::default()),
+            focused: Mutex::new(None),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
             opaque: AtomicBool::new(false),
@@ -199,7 +201,18 @@ impl VideoSurface for Surface {
     }
 
     fn controls(&self) -> ControlsState {
-        *self.0.controls.lock().unwrap_or_else(|e| e.into_inner())
+        ControlsState {
+            focused: *self.0.focused.lock().unwrap_or_else(|e| e.into_inner()),
+            ..*self.0.controls.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    fn set_focused_part(&self, part: Option<MediaPart>) {
+        let mut focused = self.0.focused.lock().unwrap_or_else(|e| e.into_inner());
+        if *focused != part {
+            *focused = part;
+            self.0.serial.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -248,6 +261,7 @@ mod tests {
             muted: false,
             position: 1.0,
             duration: 2.0,
+            ..ControlsState::default()
         };
         surface.0.set_controls(next);
         let after = surface.serial();

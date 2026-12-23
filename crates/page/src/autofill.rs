@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use lumen_common::address::Address;
 use lumen_common::autofill::{
     AutofillCommand, AutofillEvent, AutofillQuery, DatalistOption, Fill, LoginRole,
     SubmittedCredential, SubmittedForm, Trigger, is_sensitive_number,
@@ -26,6 +27,7 @@ use lumen_common::net::{
 use lumen_common::script::{DomEvent, EventDetail, EventTarget};
 use lumen_common::{Point, Url};
 
+use crate::address::{self, Put};
 use crate::engine::Engine;
 use crate::forms::{self, Kind};
 use crate::state::DocState;
@@ -140,6 +142,9 @@ pub(crate) struct AutofillUi {
     interacted: bool,
     /// `LoginForm` was reported for this document.
     login_reported: bool,
+    /// Fields drawing the preview of a suggestion, and whether they were
+    /// marked autofilled before it.
+    previewed: Vec<(NodeId, bool)>,
 }
 
 impl AutofillUi {
@@ -160,6 +165,7 @@ impl AutofillUi {
     /// A recycled node loses its state.
     pub fn purge(&mut self, node: NodeId) {
         self.gated.retain(|&(g, _)| g != node);
+        self.previewed.retain(|&(p, _)| p != node);
         if let Some(l) = self.script_login.as_mut()
             && l.password == Some(node)
         {
@@ -215,7 +221,7 @@ fn field_name(doc: &Document, el: NodeId) -> String {
 }
 
 /// The lowercased tokens of `autocomplete`.
-fn autocomplete_tokens(doc: &Document, el: NodeId) -> Vec<String> {
+pub(crate) fn autocomplete_tokens(doc: &Document, el: NodeId) -> Vec<String> {
     doc.element(el)
         .and_then(|e| e.attr("autocomplete"))
         .map(|v| {
@@ -232,7 +238,7 @@ fn has_token(doc: &Document, el: NodeId, token: &str) -> bool {
 
 /// `autocomplete=off` on the field, or on its form when the field has no
 /// `autocomplete` of its own.
-fn autocomplete_off(doc: &Document, el: NodeId) -> bool {
+pub(crate) fn autocomplete_off(doc: &Document, el: NodeId) -> bool {
     let off = |n: NodeId| {
         doc.element(n)
             .and_then(|e| e.attr("autocomplete"))
@@ -494,13 +500,19 @@ pub(crate) fn submitted(doc: &Document, form: NodeId, gesture: bool) -> Option<S
             new_password,
         })
     });
-    if entries.is_empty() && credential.is_none() {
+    let address = if gesture {
+        address::submitted(doc, form)
+    } else {
+        Address::default()
+    };
+    if entries.is_empty() && credential.is_none() && address.is_empty() {
         return None;
     }
     Some(SubmittedForm {
         origin: doc.origin().ascii_serialization(),
         entries,
         credential,
+        address,
     })
 }
 
@@ -550,6 +562,37 @@ impl DocState {
         if had || self.forms.autofill.gated.len() != count {
             self.doc
                 .set_element_state(element, ElementState::AUTOFILL, false);
+            self.invalidate_control(element);
+        }
+    }
+
+    /// Draw `value` in `element` until [`Self::end_preview`]; its real value
+    /// stays. (Fields holding a suggested credential show that already.)
+    fn preview_value(&mut self, element: NodeId, value: &str) {
+        if self
+            .doc
+            .control(element)
+            .is_some_and(|c| c.suggested.is_some())
+        {
+            return;
+        }
+        let had = self
+            .doc
+            .element_state(element)
+            .contains(ElementState::AUTOFILL);
+        self.doc.control_mut(element).suggested = Some(value.into());
+        self.doc
+            .set_element_state(element, ElementState::AUTOFILL, true);
+        self.forms.autofill.previewed.push((element, had));
+        self.invalidate_control(element);
+    }
+
+    /// Show the real values again.
+    pub(crate) fn end_preview(&mut self) {
+        for (element, had) in std::mem::take(&mut self.forms.autofill.previewed) {
+            self.doc.control_mut(element).suggested = None;
+            self.doc
+                .set_element_state(element, ElementState::AUTOFILL, had);
             self.invalidate_control(element);
         }
     }
@@ -618,6 +661,7 @@ impl DocState {
             .is_some_and(|s| Some(s.element) != focused)
         {
             ui.shown = None;
+            self.end_preview();
             self.out.emit(EngineEvent::Autofill(AutofillEvent::Hide));
         }
     }
@@ -703,7 +747,15 @@ impl DocState {
             && !autocomplete_off(&self.doc, el)
             && !has_token(&self.doc, el, "one-time-code");
         let datalist = datalist_options(&self.doc, el, full);
-        if !entries && datalist.is_empty() && login.is_none() {
+        let address = if t == InputType::Password {
+            None
+        } else {
+            address::fields(&self.doc, el)
+                .into_iter()
+                .find(|&(n, _)| n == el)
+                .map(|(_, f)| f)
+        };
+        if !entries && datalist.is_empty() && login.is_none() && address.is_none() {
             return None;
         }
         let anchor = self.border_box(el).unwrap_or(Rect::ZERO);
@@ -720,6 +772,7 @@ impl DocState {
             entries,
             datalist,
             login,
+            address,
             trigger,
         };
         self.forms.autofill.shown = Some(Shown {
@@ -1053,6 +1106,7 @@ impl Engine {
                     origin: login.origin,
                     entries: Vec::new(),
                     credential: Some(login.credential),
+                    address: Address::default(),
                 })
             };
             self.emit(EngineEvent::Autofill(event));
@@ -1067,6 +1121,11 @@ impl Engine {
                 value,
                 fill,
             } => self.autofill_accept(&origin, token, value, fill),
+            AutofillCommand::Preview {
+                origin,
+                token,
+                fill,
+            } => self.autofill_preview(&origin, token, fill),
             AutofillCommand::FillLogin {
                 origin,
                 username,
@@ -1079,54 +1138,110 @@ impl Engine {
     /// `origin`.
     fn autofill_accept(&mut self, origin: &str, token: u64, value: String, fill: Fill) {
         let Some(state) = self.state() else { return };
-        let targets: Vec<(NodeId, String, bool)> = {
+        let highlight = fill != Fill::Datalist;
+        let targets = {
             let mut st = state.borrow_mut();
-            if st.doc.origin().ascii_serialization() != origin {
-                return;
-            }
-            let Some((el, t)) = st.forms.autofill.session else {
+            st.end_preview();
+            let Some(targets) = st.fill_targets(origin, token, value, fill) else {
                 return;
             };
-            if t != token || st.doc.focused() != Some(el) || suggestion_type(&st.doc, el).is_none()
-            {
-                return;
-            }
             st.forms.autofill.shown = None;
-            match fill {
-                Fill::Datalist | Fill::Entry => {
-                    let doc = &st.doc;
-                    // `<input type=email multiple>`: the choice replaces the
-                    // address being typed (after the last comma).
-                    let multiple = forms::kind(doc, el) == Some(Kind::Input(InputType::Email))
-                        && doc.element(el).is_some_and(|e| e.has_attr("multiple"));
-                    let current = forms::raw_value(doc, el);
-                    let value = match current.rfind(',') {
-                        Some(i) if multiple => format!("{},{value}", &current[..i]),
-                        _ => value,
-                    };
-                    vec![(el, value, fill == Fill::Entry)]
-                }
-                Fill::Credential { password } => {
-                    let doc = &st.doc;
-                    let Some(form) = login_form(doc, &scope_inputs(doc, el)) else {
-                        return;
-                    };
-                    let mut out = Vec::new();
-                    if let Some(u) = form.username.filter(|&u| suggestion_type(doc, u).is_some()) {
-                        out.push((u, value, true));
-                    }
-                    if let Some(&p) = form.current.first() {
-                        out.push((p, password, true));
-                    }
-                    out
-                }
-            }
+            targets
         };
-        for (el, value, highlight) in targets {
-            self.fill_events(el, |st| st.autofill_store(el, &value, highlight));
+        for (el, put) in targets {
+            // An earlier field's handlers may have removed this one.
+            if !state.borrow().doc.is_connected(el) {
+                continue;
+            }
+            self.fill_events(el, |st| match put {
+                Put::Text(value) => st.autofill_store(el, &value, highlight),
+                Put::Option(option) => {
+                    st.select_options(el, &[option]);
+                    st.doc
+                        .set_element_state(el, ElementState::AUTOFILL, highlight);
+                }
+            });
         }
     }
 
+    /// Preview of a suggestion (`None`: end it): nothing a page can read
+    /// changes but the `:autofill` state, as in Chrome.
+    fn autofill_preview(&mut self, origin: &str, token: u64, fill: Option<(String, Fill)>) {
+        let Some(state) = self.state() else { return };
+        let mut st = state.borrow_mut();
+        st.end_preview();
+        let Some((value, fill)) = fill else { return };
+        for (el, put) in st
+            .fill_targets(origin, token, value, fill)
+            .unwrap_or_default()
+        {
+            if let Put::Text(value) = put {
+                st.preview_value(el, &value);
+            }
+        }
+    }
+}
+
+impl DocState {
+    /// The fields a suggestion for the field of query `token` of a document
+    /// of `origin` fills, with what each gets.
+    fn fill_targets(
+        &self,
+        origin: &str,
+        token: u64,
+        value: String,
+        fill: Fill,
+    ) -> Option<Vec<(NodeId, Put)>> {
+        let doc = &self.doc;
+        if doc.origin().ascii_serialization() != origin {
+            return None;
+        }
+        let (el, t) = self.forms.autofill.session?;
+        if t != token || doc.focused() != Some(el) || suggestion_type(doc, el).is_none() {
+            return None;
+        }
+        Some(match fill {
+            Fill::Datalist | Fill::Entry => {
+                // `<input type=email multiple>`: the choice replaces the
+                // address being typed (after the last comma).
+                let multiple = forms::kind(doc, el) == Some(Kind::Input(InputType::Email))
+                    && doc.element(el).is_some_and(|e| e.has_attr("multiple"));
+                let current = forms::raw_value(doc, el);
+                let value = match current.rfind(',') {
+                    Some(i) if multiple => format!("{},{value}", &current[..i]),
+                    _ => value,
+                };
+                vec![(el, Put::Text(value))]
+            }
+            // Only what the user can see is filled (a page cannot have
+            // hidden fields collect the rest of the address), and
+            // nothing they typed is replaced but the chosen field.
+            Fill::Address(address) => address::fields(doc, el)
+                .into_iter()
+                .filter(|&(n, _)| {
+                    n == el
+                        || (self.field_visible(n)
+                            && (forms::kind(doc, n) == Some(Kind::Select)
+                                || forms::raw_value(doc, n).is_empty()))
+                })
+                .filter_map(|(n, f)| Some((n, address::put(doc, n, f, &address)?)))
+                .collect(),
+            Fill::Credential { password } => {
+                let form = login_form(doc, &scope_inputs(doc, el))?;
+                let mut out = Vec::new();
+                if let Some(u) = form.username.filter(|&u| suggestion_type(doc, u).is_some()) {
+                    out.push((u, Put::Text(value)));
+                }
+                if let Some(&p) = form.current.first() {
+                    out.push((p, Put::Text(password)));
+                }
+                out
+            }
+        })
+    }
+}
+
+impl Engine {
     /// Chrome's fill on load with the one saved credential: before any user
     /// interaction the values stay hidden from script (no events); after
     /// it, a normal fill.

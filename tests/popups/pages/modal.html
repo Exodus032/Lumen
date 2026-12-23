@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>
+#backdrop{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:1000;display:none}
+#modal{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#fff;padding:24px;z-index:1001;display:none;width:320px}
+.open #backdrop,.open #modal{display:block}
+</style></head><body>
+<button id="openb">Open modal</button><button id="under" style="position:absolute;left:600px;top:340px">Underneath</button>
+<div id="backdrop"></div>
+<div id="modal"><p>Accept cookies?</p><button id="ok">Accept</button> <button id="no">Reject <svg width="12" height="12" id="ico"><circle cx="6" cy="6" r="5"/></svg></button></div>
+<script>
+openb.onclick=()=>{document.body.classList.add('open');L('APP open')};
+ok.onclick=()=>{document.body.classList.remove('open');L('APP ok')};
+no.onclick=()=>{document.body.classList.remove('open');L('APP no')};
+backdrop.onclick=()=>{document.body.classList.remove('open');L('APP backdrop')};
+under.onclick=()=>L('APP under (BAD if modal open)');
+window.__steps=[{click:'#openb'},{clickXY:[600+10,350]},{click:'#openb'},{click:'#ok'},{click:'#openb'},{click:'#ico'},{click:'#openb'},{click:'#modal',fx:0.95,fy:0.1},{clickXY:[30,600]},{click:'#under'}];
+</script></body></html>

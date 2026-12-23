@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use common::script::*;
 use common::*;
+use lumen_common::address::{Address, AddressField};
 use lumen_common::autofill::{
     AutofillCommand, AutofillEvent, AutofillQuery, Fill, LoginRole, SubmittedCredential, Trigger,
 };
@@ -716,5 +717,158 @@ fn a_press_on_the_datalist_indicator_lists_every_option() {
     let q = last_query(&h);
     assert_eq!(q.value, "zz");
     assert_eq!(q.datalist.len(), 4, "every option despite the typed text");
+    h.shutdown();
+}
+
+/// A contact form, its fields named in different ways, and a card field.
+fn address_page() -> Document {
+    page(|b| {
+        b.open("script", &[])
+            .text("log ready")
+            .close()
+            .open("form", &[("id", "f"), ("action", "/done")])
+            .open("input", &[("id", "n"), ("name", "fullname")])
+            .close()
+            .open("input", &[("id", "e"), ("type", "email"), ("name", "mail")])
+            .close()
+            .open("input", &[("id", "c"), ("autocomplete", "address-level2")])
+            .close()
+            .open("input", &[("id", "z"), ("placeholder", "ZIP code")])
+            .close()
+            .open("input", &[("id", "card"), ("name", "cc-number")])
+            .close()
+            .open("select", &[("id", "k"), ("name", "country")])
+            .open("option", &[("value", "")])
+            .text("Choose")
+            .close()
+            .open("option", &[("id", "gb"), ("value", "GB")])
+            .text("United Kingdom")
+            .close()
+            .close()
+            .open("button", &[("id", "go")])
+            .text("Go")
+            .close()
+            .close()
+    })
+}
+
+fn ada() -> Address {
+    let mut a = Address::default();
+    for (field, value) in [
+        (AddressField::FullName, "Ada Lovelace"),
+        (AddressField::City, "London"),
+        (AddressField::PostalCode, "EC1A 1BB"),
+        (AddressField::Email, "ada@example.org"),
+        (AddressField::Country, "United Kingdom"),
+    ] {
+        a.add(field, value.to_owned());
+    }
+    a
+}
+
+#[test]
+fn a_saved_address_previews_unseen_and_fills_the_form() {
+    let doc = address_page();
+    let [n, e, c, z, card, gb] = ["n", "e", "c", "z", "card", "gb"].map(|i| id(&doc, i));
+    let (h, shared, _) = with_js(doc);
+    // The user's own text stays.
+    click(&h, point_of(&h, c));
+    type_text(&h, "Paris");
+    click(&h, point_of(&h, n));
+    h.until(
+        |e| matches!(e, EngineEvent::Autofill(AutofillEvent::Query(q)) if q.name == "fullname"),
+    );
+    type_text(&h, "A");
+    let q = last_query(&h);
+    assert_eq!(q.address, Some(AddressField::FullName));
+    let fill = || ("Ada Lovelace".to_owned(), Fill::Address(ada()));
+    let preview = |fill| {
+        h.send(EngineCommand::Autofill(AutofillCommand::Preview {
+            origin: q.origin.clone(),
+            token: q.token,
+            fill,
+        }));
+        drain(&h, Duration::from_millis(150));
+        h.layout.last()
+    };
+    let before = shared.log().len();
+    let call = preview(Some(fill()));
+    let shown = |el| call.controls.get(&el).and_then(|c| c.suggested.clone());
+    assert_eq!(shown(n).as_deref(), Some("Ada Lovelace"));
+    assert_eq!(shown(e).as_deref(), Some("ada@example.org"));
+    assert_eq!(shown(z).as_deref(), Some("EC1A 1BB"));
+    assert_eq!(shown(c), None);
+    assert_eq!(shown(card), None);
+    let value = |call: &LayoutCall, el| {
+        let c = call.controls.get(&el);
+        c.and_then(|c| c.value.clone())
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!((value(&call, n), value(&call, e)), ("A".into(), "".into()));
+    assert_eq!(shared.log().len(), before, "no event tells the page");
+    let call = preview(None);
+    assert!(
+        [n, e, z]
+            .iter()
+            .all(|el| { call.controls.get(el).is_none_or(|c| c.suggested.is_none()) })
+    );
+
+    let (value_, fill) = fill();
+    h.send(EngineCommand::Autofill(AutofillCommand::Accept {
+        origin: q.origin.clone(),
+        token: q.token,
+        value: value_,
+        fill,
+    }));
+    drain(&h, Duration::from_millis(150));
+    let call = h.layout.last();
+    let got: Vec<String> = [n, e, c, z, card]
+        .iter()
+        .map(|&el| value(&call, el))
+        .collect();
+    assert_eq!(
+        got,
+        ["Ada Lovelace", "ada@example.org", "Paris", "EC1A 1BB", ""]
+    );
+    assert!(call.checked.contains(&gb), "the country is picked");
+    assert_eq!(
+        events_for(&shared, "#e"),
+        ["focus", "keydown", "input", "change", "keyup", "blur"]
+    );
+    h.shutdown();
+}
+
+#[test]
+fn a_submitted_address_is_reported_without_card_fields() {
+    let doc = address_page();
+    let ids = ["n", "e", "c", "card"].map(|i| id(&doc, i));
+    let go = id(&doc, "go");
+    let (h, _, _) = with_js(doc);
+    for (el, text) in ids
+        .into_iter()
+        .zip(["Ada", "a@b.org", "London", "4111111111111111"])
+    {
+        click(&h, point_of(&h, el));
+        type_text(&h, text);
+    }
+    click(&h, point_of(&h, go));
+    let events = h.until(|e| matches!(e, EngineEvent::OpenUrl { .. }));
+    let form = events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::Autofill(AutofillEvent::Submitted(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("a submission");
+    let saved: Vec<_> = form.address.iter().collect();
+    assert_eq!(
+        saved,
+        [
+            (AddressField::FullName, "Ada"),
+            (AddressField::Email, "a@b.org"),
+            (AddressField::City, "London"),
+        ]
+    );
     h.shutdown();
 }

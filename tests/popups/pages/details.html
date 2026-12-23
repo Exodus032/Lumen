@@ -1,0 +1,8 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>details.dd{position:relative;display:inline-block} details.dd>div{position:absolute;top:30px;left:0;background:#fff;border:1px solid;z-index:3;width:160px} details.dd>div button{display:block;width:100%}</style></head><body>
+<details class="dd" id="d1"><summary id="sum">Options <span id="caret">▾</span></summary><div id="dmenu"><button id="o1">Edit</button><button id="o2">Delete</button></div></details>
+<p id="out" style="margin-top:200px">outside</p>
+<script>
+document.addEventListener('click',e=>{if(d1.open&&!d1.contains(e.target)){d1.open=false;L('APP outside close')}});
+o1.onclick=()=>{L('APP o1');d1.open=false};o2.onclick=()=>L('APP o2');
+window.__steps=[{click:'#caret'},{eval:"d1.open"},{click:'#o2'},{eval:"d1.open"},{click:'#o1'},{eval:"d1.open"},{click:'#sum'},{click:'#out'},{eval:"d1.open"}];
+</script></body></html>

@@ -1674,7 +1674,7 @@ pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec
                 out.extend_from_slice(mime.as_bytes());
                 out.extend_from_slice(b"\r\n\r\n");
                 if let Some(f) = file
-                    && let Ok(bytes) = std::fs::read(&f.path)
+                    && let Ok(bytes) = f.read()
                 {
                     out.extend_from_slice(&bytes);
                 }
