@@ -23,13 +23,15 @@ use crate::mp4::{self, Codec, Kind};
 use crate::segment::{Container, SegmentParser};
 use crate::source::RangeLoader;
 use crate::surface::Surface;
+use crate::frame_queue::{Decoded, FrameQueue};
+use crate::idle::{Idle, Use};
 use crate::track_out::TrackOut;
 use crate::track_buffer::{AUDIO_QUOTA, TrackBuffer, VIDEO_QUOTA};
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
 const DECODE_AHEAD: f64 = 2.0;
-/// Decoded NV12 frames kept (the plan's RAM budget: 4 × 1.4 MB at 720p).
-const MAX_DECODED: usize = 4;
+/// How often a player that holds no decoder looks whether it needs one.
+const RESTING_WAIT: Duration = Duration::from_millis(50);
 /// A thread with nothing to do until the next call sleeps this long.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// Largest `moov` box read into memory.
@@ -41,8 +43,12 @@ const PCM_AHEAD: f64 = 0.5;
 /// Coded audio decoded in front of a start position (seconds): Opus and
 /// Vorbis need earlier packets to converge.
 const PREROLL: f64 = 0.1;
-/// Progressive read-ahead kept in the track buffers.
-const VIDEO_FETCH_AHEAD: usize = 8 << 20;
+/// Progressive read-ahead kept in the track buffers: so many bytes if they
+/// are enough seconds, else up to the most. A video that was never played
+/// needs little more than its first frame.
+const VIDEO_FETCH_AHEAD: (usize, f64) = (3 << 20, 4.0);
+const VIDEO_FETCH_UNTOUCHED: (usize, f64) = (1 << 20, 0.5);
+const VIDEO_FETCH_MOST: usize = 12 << 20;
 const AUDIO_FETCH_AHEAD: usize = 1 << 20;
 /// The same in seconds, for audio files above 1.6 Mbit/s (WAV, FLAC).
 const AUDIO_SECONDS_AHEAD: f64 = 5.0;
@@ -141,6 +147,10 @@ struct Shared {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// `captureStream()`: the pictures and the sound also go here.
     capture: Mutex<Capture>,
+    /// The element is on screen ([`MediaPlayer::set_visible`]).
+    visible: AtomicBool,
+    /// No decoder and no waiting frames (`idle.rs`).
+    resting: AtomicBool,
 }
 
 #[derive(Default)]
@@ -185,6 +195,8 @@ impl Shared {
             events: Mutex::new(Vec::new()),
             waker,
             capture: Mutex::default(),
+            visible: AtomicBool::new(true),
+            resting: AtomicBool::new(false),
         }
     }
 
@@ -337,6 +349,26 @@ impl Shared {
             volume: f64::from(self.volume()),
             focused: None,
         }
+    }
+
+    /// Enough coded video is ahead: `buffer` has it up to `end`.
+    fn video_full(&self, buffer: &TrackBuffer, end: f64) -> bool {
+        let (bytes, seconds) = if self.surface.untouched() {
+            VIDEO_FETCH_UNTOUCHED
+        } else {
+            VIDEO_FETCH_AHEAD
+        };
+        buffer.bytes >= VIDEO_FETCH_MOST
+            || (buffer.bytes >= bytes && end - self.clock() >= seconds)
+    }
+
+    /// The same for the reading threads.
+    fn video_read_enough(&self, tracks: &Tracks) -> bool {
+        let tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+        tracks.iter().any(|slot| {
+            let end = slot.buffer.samples.back().map_or(0.0, |s| s.pts + s.dur);
+            slot.kind == Kind::Video && self.video_full(&slot.buffer, end)
+        })
     }
 
     fn sync_controls(&self) {
@@ -500,6 +532,11 @@ impl Player {
         self.shared.has_audio.load(Ordering::Acquire)
     }
 
+    /// Whether the player let its decoder and its decoded frames go.
+    pub fn resting(&self) -> bool {
+        self.shared.resting.load(Ordering::Acquire)
+    }
+
     pub fn video_size(&self) -> Option<(u32, u32)> {
         self.shared.video_size()
     }
@@ -577,6 +614,7 @@ impl MediaPlayer for Player {
     }
 
     fn play(&mut self) {
+        self.shared.surface.0.touch();
         let duration = self.shared.duration_opt();
         if self.shared.ended.load(Ordering::Acquire)
             || duration.is_some_and(|d| self.shared.clock() + 0.001 >= d)
@@ -602,6 +640,7 @@ impl MediaPlayer for Player {
     }
 
     fn seek(&mut self, seconds: f64) {
+        self.shared.surface.0.touch();
         let target = {
             let duration = self.shared.duration_opt();
             match duration {
@@ -623,6 +662,11 @@ impl MediaPlayer for Player {
         self.shared.video_done.store(false, Ordering::Release);
         self.shared.sync_controls();
         self.shared.wake();
+        self.signal.notify();
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.shared.visible.store(visible, Ordering::Release);
         self.signal.notify();
     }
 
@@ -1054,6 +1098,16 @@ fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
     }
 }
 
+/// A picture was looked at this recently: it is on screen.
+const READ_MS: u64 = 300;
+
+/// Give a shown or skipped frame's memory back to the decoder.
+fn reuse(decoder: &mut Option<crate::decode::VideoDecoder>, frame: Option<Decoded>) {
+    if let (Some(decoder), Some(frame)) = (decoder, frame) {
+        decoder.recycle(frame.frame);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_decode(
     shared: Arc<Shared>,
@@ -1066,7 +1120,10 @@ fn run_decode(
     let mut decoder: Option<crate::decode::VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
     let mut opts = convert::Options::default();
-    let mut queue: VecDeque<Nv12Frame> = VecDeque::new();
+    let mut queue = FrameQueue::default();
+    let mut idle = Idle::default();
+    // No decoder and no frames: nobody looks.
+    let mut resting = false;
     let mut clock = shared.clock();
     let mut anchor_clock = clock;
     let mut anchor_wall = Instant::now();
@@ -1076,7 +1133,7 @@ fn run_decode(
     let mut drop_until = 0.0f64;
     // The last frame in front of `drop_until`: shown when the next one is
     // later than the position.
-    let mut skipped: Option<Nv12Frame> = None;
+    let mut skipped: Option<Decoded> = None;
     // A seek is done when there is something to show or hear.
     let mut seeking: Option<u64> = None;
     let mut eos_sent = false;
@@ -1097,11 +1154,19 @@ fn run_decode(
             anchor_wall = Instant::now();
             shared.started.store(false, Ordering::Release);
             shared.set_clock(target);
-            if let Some(decoder) = decoder.as_mut() {
-                decoder.flush();
+            match &mut decoder {
+                Some(crate::decode::VideoDecoder::H264(decoder)) => decoder.flush(),
+                // This one keeps its old frames next to the new ones (22 MB
+                // at 1080p, after each loop's first): start over.
+                _ => {
+                    decoder = None;
+                    decoder_codec = None;
+                }
             }
             queue.clear();
             skipped = None;
+            resting = false;
+            shared.resting.store(false, Ordering::Release);
             drop_until = target;
             eos_sent = false;
             drained = false;
@@ -1180,13 +1245,58 @@ fn run_decode(
         }
 
         if has_video {
+            let rests = idle.rests(
+                now,
+                Use {
+                    playing,
+                    visible: shared.visible.load(Ordering::Acquire),
+                    read: shared.surface.0.read_recently(READ_MS)
+                        || shared.captured(|c| &c.video).is_some(),
+                },
+            );
+            if resting != rests && (resting || (started && drop_until == 0.0)) {
+                let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                let slot = tracks.iter_mut().find(|s| s.kind == Kind::Video);
+                // The next decoder starts at the keyframe before the clock.
+                let ready = slot.is_some_and(|s| {
+                    !s.buffer.stale(generation) && s.buffer.can_replay(clock)
+                });
+                if resting {
+                    resting = false;
+                    drop_until = clock;
+                } else if ready {
+                    resting = true;
+                    decoder = None;
+                    decoder_codec = None;
+                    queue.clear();
+                    skipped = None;
+                    eos_sent = false;
+                    drained = false;
+                    shared.surface.0.pack();
+                }
+                shared.resting.store(resting, Ordering::Release);
+            }
+        }
+
+        if has_video && resting {
+            // The clock runs on alone; what it passes is not needed again.
+            let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = tracks.iter_mut().find(|s| s.kind == Kind::Video) {
+                slot.buffer.playhead = clock;
+                slot.buffer.replay(clock);
+                let end = slot.buffer.end_time().unwrap_or(0.0);
+                video_done = slot.buffer.eos && clock + 0.05 >= end;
+            }
+        } else if has_video {
             let (track_codec, track_eos, next_dts, buffered_end, buffered_any, full) = {
                 let tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 match tracks.iter().find(|s| s.kind == Kind::Video) {
                     Some(slot) if slot.buffer.stale(generation) => {
                         (decoder_codec.clone(), false, None, clock, false, false)
                     }
-                    Some(slot) => (
+                    Some(slot) => {
+                        let end = slot.buffer.end_time().unwrap_or(0.0);
+                        (
                         // The next sample's own configuration (a quality
                         // switch takes effect where its frames start).
                         slot.buffer
@@ -1197,12 +1307,13 @@ fn run_decode(
                             .cloned(),
                         slot.buffer.eos,
                         slot.buffer.peek().map(|s| s.dts),
-                        slot.buffer.end_time().unwrap_or(0.0),
+                        end,
                         // Samples still to decode (played ones stay
                         // buffered behind the cursor).
                         slot.buffer.peek().is_some(),
-                        slot.buffer.bytes >= VIDEO_FETCH_AHEAD,
-                    ),
+                        shared.video_full(&slot.buffer, end),
+                    )
+                    }
                     None => (None, false, None, 0.0, false, false),
                 }
             };
@@ -1251,19 +1362,25 @@ fn run_decode(
                 }
             }
             if decoder_codec.as_ref() != track_codec.as_ref() {
-                // `changeType` swapped codecs: the old decoder cannot continue.
-                decoder = None;
+                // `changeType` or another quality: the next samples need a new
+                // decoder. The frames the old one still has come first.
+                if let Some(mut old) = decoder.take() {
+                    let _ = old.signal_eos();
+                    while let Ok(Some(frame)) = old.pull() {
+                        shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
+                        queue.push(frame, opts);
+                    }
+                }
                 decoder_codec = None;
-                queue.clear();
             }
 
             // Drain decoder output into the frame queue.
             if let Some(decoder) = decoder.as_mut() {
-                while queue.len() < MAX_DECODED {
+                while !queue.full() {
                     match decoder.pull() {
                         Ok(Some(frame)) => {
                             shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                            queue.push_back(frame);
+                            queue.push(frame, opts);
                         }
                         Ok(None) => break,
                         Err(error) => {
@@ -1278,7 +1395,7 @@ fn run_decode(
             if let Some(decoder) = decoder.as_mut() {
                 let horizon = clock + DECODE_AHEAD;
                 let mut fed = 0;
-                while queue.len() < MAX_DECODED && fed < 16 {
+                while !queue.full() && fed < 16 {
                     let sample = {
                         let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                         let slot = tracks
@@ -1286,7 +1403,9 @@ fn run_decode(
                             .find(|s| s.kind == Kind::Video && !s.buffer.stale(generation));
                         match slot {
                             Some(slot) => match slot.buffer.peek() {
-                                Some(sample) if sample.dts <= horizon => slot.buffer.take(),
+                                Some(sample) if sample.dts <= horizon => {
+                                    slot.buffer.take_video(clock)
+                                }
                                 _ => None,
                             },
                             None => None,
@@ -1302,11 +1421,11 @@ fn run_decode(
                         shared.fail(MediaErrorCode::Decode, error.to_string());
                         return;
                     }
-                    while queue.len() < MAX_DECODED {
+                    while !queue.full() {
                         match decoder.pull() {
                             Ok(Some(frame)) => {
                                 shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                                queue.push_back(frame);
+                                queue.push(frame, opts);
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -1330,13 +1449,13 @@ fn run_decode(
                 && let Some(decoder) = decoder.as_mut()
             {
                 loop {
-                    if queue.len() >= MAX_DECODED {
+                    if queue.full() {
                         break;
                     }
                     match decoder.pull() {
                         Ok(Some(frame)) => {
                             shared.frames_decoded.fetch_add(1, Ordering::AcqRel);
-                            queue.push_back(frame);
+                            queue.push(frame, opts);
                         }
                         Ok(None) => {
                             drained = true;
@@ -1351,11 +1470,12 @@ fn run_decode(
             }
 
             // Present everything due, keeping only the newest.
-            let mut chosen: Option<Nv12Frame> = None;
+            let mut chosen: Option<Decoded> = None;
             let mut due = 0usize;
             while let Some(front) = queue.front() {
-                if front.pts <= clock + 0.002 {
-                    chosen = queue.pop_front();
+                if front.frame.pts <= clock + 0.002 {
+                    reuse(&mut decoder, chosen.take());
+                    chosen = queue.pop();
                     due += 1;
                 } else {
                     break;
@@ -1368,25 +1488,26 @@ fn run_decode(
                 && skipped.is_none()
                 && !shared.started.load(Ordering::Acquire)
             {
-                chosen = queue.pop_front();
+                chosen = queue.pop();
             }
-            if due > 1 {
+            // (Frames in front of a position are no dropped ones.)
+            if due > 1 && drop_until == 0.0 {
                 shared
                     .frames_dropped
                     .fetch_add((due - 1) as u32, Ordering::AcqRel);
             }
             if let Some(frame) = chosen {
-                if frame.pts + 0.002 < drop_until {
-                    shared.frames_dropped.fetch_add(1, Ordering::AcqRel);
-                    skipped = Some(frame);
+                if frame.frame.pts + 0.002 < drop_until {
+                    reuse(&mut decoder, skipped.replace(frame));
                 } else {
-                    skipped = None;
+                    reuse(&mut decoder, skipped.take());
                     if !shared.started.load(Ordering::Acquire) {
                         shared.started.store(true, Ordering::Release);
                         anchor_clock = clock;
                         anchor_wall = Instant::now();
                     }
-                    present(&shared, &frame, opts);
+                    present(&shared, &frame.frame, frame.opts);
+                    reuse(&mut decoder, Some(frame));
                     drop_until = 0.0;
                 }
             }
@@ -1397,7 +1518,8 @@ fn run_decode(
                 shared.started.store(true, Ordering::Release);
                 anchor_clock = clock;
                 anchor_wall = Instant::now();
-                present(&shared, &frame, opts);
+                present(&shared, &frame.frame, frame.opts);
+                reuse(&mut decoder, Some(frame));
                 drop_until = 0.0;
             }
 
@@ -1415,7 +1537,12 @@ fn run_decode(
             let to_the_end = shared
                 .duration_opt()
                 .is_some_and(|duration| clock + buffered_ahead + 0.1 >= duration);
-            if buffered_ahead > 0.0 && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS) {
+            // (A short film may be all in the decoder.)
+            let taken = eos_sent;
+            if taken
+                || (buffered_ahead > 0.0
+                    && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS))
+            {
                 shared.advance_ready(ReadyState::HaveEnoughData);
             }
         } else if shared.metadata_ready.load(Ordering::Acquire) {
@@ -1495,10 +1622,17 @@ fn run_decode(
         }
 
         // Paused with everything due shown: the next call wakes the thread.
-        let idle = !playing
+        let settled = !playing
             && shared.started.load(Ordering::Acquire)
             && shared.ready_state() == ReadyState::HaveEnoughData;
-        signal.wait(&mut woken, if idle { IDLE_WAIT } else { Duration::from_millis(5) });
+        let wait = if settled {
+            IDLE_WAIT
+        } else if resting {
+            RESTING_WAIT
+        } else {
+            Duration::from_millis(5)
+        };
+        signal.wait(&mut woken, wait);
     }
 }
 
@@ -2194,20 +2328,14 @@ fn fetch_loop(
         };
 
         // Bound the coded-sample buffers (the fetch thread waits here).
-        let used = {
-            let slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            slots
-                .iter()
-                .find(|s| s.kind == cursors[track_index].track.kind)
-                .map(|s| s.buffer.bytes)
-                .unwrap_or(0)
-        };
-        let limit = if cursors[track_index].track.kind == Kind::Video {
-            VIDEO_FETCH_AHEAD
+        let full = if cursors[track_index].track.kind == Kind::Video {
+            shared.video_read_enough(tracks)
         } else {
-            AUDIO_FETCH_AHEAD
+            let slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            let audio = slots.iter().find(|s| s.kind == Kind::Audio);
+            audio.is_some_and(|s| s.buffer.bytes >= AUDIO_FETCH_AHEAD)
         };
-        if used >= limit {
+        if full {
             signal.wait(&mut woken, Duration::from_millis(10));
             continue;
         }
@@ -2322,12 +2450,11 @@ fn fetch_fragments(
             continue;
         }
         let full = {
-            let slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let used = |kind| {
-                let slot = slots.iter().find(|s| s.kind == kind);
-                slot.map_or(0, |s| s.buffer.bytes)
-            };
-            used(Kind::Video) >= VIDEO_FETCH_AHEAD || used(Kind::Audio) >= AUDIO_FETCH_AHEAD
+            shared.video_read_enough(tracks) || {
+                let slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                let audio = slots.iter().find(|s| s.kind == Kind::Audio);
+                audio.is_some_and(|s| s.buffer.bytes >= AUDIO_FETCH_AHEAD)
+            }
         };
         if full {
             signal.wait(&mut woken, Duration::from_millis(10));
@@ -2602,21 +2729,12 @@ fn fetch_webm(
         }
 
         // Bounded coded-frame buffers (the fetch thread waits here).
-        let (video_used, audio_used) = {
+        let full = shared.video_read_enough(tracks) || {
             let slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
-            let video = slots
-                .iter()
-                .find(|slot| slot.kind == Kind::Video)
-                .map(|slot| slot.buffer.bytes)
-                .unwrap_or(0);
-            let audio = slots
-                .iter()
-                .find(|slot| slot.kind == Kind::Audio)
-                .map(|slot| slot.buffer.bytes)
-                .unwrap_or(0);
-            (video, audio)
+            let audio = slots.iter().find(|s| s.kind == Kind::Audio);
+            audio.is_some_and(|s| s.buffer.bytes >= AUDIO_FETCH_AHEAD)
         };
-        if video_used >= VIDEO_FETCH_AHEAD || audio_used >= AUDIO_FETCH_AHEAD {
+        if full {
             signal.wait(&mut woken, Duration::from_millis(10));
             continue;
         }

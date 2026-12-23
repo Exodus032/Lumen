@@ -14,7 +14,7 @@ fn bench_1080p() {
         height: h,
         stride,
         crop: Crop { x: 0, y: 0, width: 1920, height: 1080 },
-        data,
+        data: data.into(),
         pts: 0.0,
         dur: 0.0,
     };

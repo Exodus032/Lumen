@@ -33,6 +33,7 @@ fn add_player(sh: &Shared, player: Box<dyn MediaPlayer>, element: Option<NodeId>
                 player,
                 element,
                 surface: surface.clone(),
+                seen: true,
             },
         );
         id
@@ -66,6 +67,7 @@ fn ready_index(r: ReadyState) -> u8 {
 
 /// Build `M`.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
+    s.services.media.prepare();
     let m = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
@@ -149,6 +151,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         Ok(Nullable(
             player.ok().map(|p| add_player(&sh, p, Some(element))),
         ))
+    });
+    // The element came into the viewport, or left it.
+    def!("seen", |sh, id: u32, seen: bool| -> () {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.seen = seen;
+            slot.player.set_visible(seen && sh.visible.get());
+        }
     });
     // Whether script may read what the player plays.
     def!("readable", |sh, id: u32| -> bool {

@@ -1308,6 +1308,15 @@ class IntersectionObserver {
   disconnect() { foreignForget(this); this[KEY].targets.clear(); observing.delete(this); N.observing(observing.size + resizing.size > 0); }
   takeRecords() { return this[KEY].records.splice(0); }
 }
+// For the browser itself (videos play only on screen): `seen(element, bool)`
+// at first and on every change. Page script cannot get at the observer.
+{
+  const { observe, unobserve } = IntersectionObserver.prototype;
+  I.watchSeen = seen => {
+    const o = new IntersectionObserver(entries => { for (const e of entries) seen(e[KEY].target, e[KEY].isIntersecting); });
+    return { add: el => observe.call(o, el), remove: el => unobserve.call(o, el) };
+  };
+}
 function IntersectionObserverEntry() { throw new TypeError('Illegal constructor'); }
 I.getters(IntersectionObserverEntry.prototype, Object.fromEntries(
   ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'target'].map(k => [k, function () { return this[KEY][k]; }])));
@@ -1784,13 +1793,6 @@ const declOps = {
     const text = cssBlock.text(list);
     declMemo = { text, list };
     setAttr(k.id, 'style', text, true);
-    // Inline-style writes on elements with a filled animation (see the
-    // `wc` chunk's `restore`).
-    const w = I.styleWrites;
-    if (w && w.has(k.id)) {
-      w.set(k.id, w.get(k.id) + 1);
-      I.refill(k.id);
-    }
   },
   get(t, name) {
     const k = t[KEY];
@@ -1829,6 +1831,7 @@ defineProps(CSSStyleDeclaration.prototype, {
   },
   item(i) { const d = declOps.list(this)[i]; return d ? d[0] : ''; },
 });
+CSSStyleDeclaration.prototype[Symbol.iterator] = Array.prototype.values;
 // The properties `name in el.style` reports (Chrome's unprefixed list):
 // libraries probe support this way (gsap's CSSPlugin skips a property
 // that is not `in` the style; jQuery then tries vendor-prefixed names).
@@ -2513,8 +2516,8 @@ defineProps(Element.prototype, {
   scrollBy(a, b) { scrollApply(this, a, b, true); },
   // Shadow DOM, Web Animations: the `wc` chunk.
   attachShadow(init) { return wc().attachShadow(this, init); },
-  animate(keyframes, opts) { return wc().animate(this, keyframes, opts); },
-  getAnimations() { return I.WC ? I.WC.animationsOf(this) : []; },
+  animate(...args) { return wc().animate(this, ...args); },
+  getAnimations(options) { return wc().animationsOf(this, options); },
   // Pointer capture for the mouse (pointerId 1): while a button is held,
   // pointer events (and their compatibility mouse events) target the
   // capturing element; pointerup releases it (Pointer Events §10).
@@ -3565,41 +3568,88 @@ defineProps(Text.prototype, {
 });
 for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMMatrix, 'DOMMatrix'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [FontFace, 'FontFace'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, cssNamesOf, knownCss, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
-// CSS animation/transition events (`I.motion` in the prelude): rows
-// [node, name, transition, delay s, duration s, iterations]; `addTimer` is
-// the prelude's timer queue.
-const heard = el => {
-  for (let t = el; t; t = t === G ? null : t.parentNode || G) if (I.listens(t, 'animationiteration') || I.listens(t, 'webkitAnimationIteration')) return true;
-  return false;
-};
-I.motionEvents = (list, addTimer) => {
-  for (const [id, name, transition, delay, duration, iterations] of list) {
-    const el = wrap(id);
-    if (!el) continue;
-    const fire = (type, elapsed) => {
-      if (!el.isConnected) return;
-      const init = transition ? { propertyName: name } : { animationName: name };
-      const ev = new (transition ? I.TransitionEvent : I.AnimationEvent)(type, Object.assign(init, { elapsedTime: elapsed, bubbles: true }));
-      I.evs(ev).trusted = true;
-      dispatch(el, ev);
-    };
-    const running = () => el.isConnected && G.getComputedStyle(el).animationName.split(', ').includes(name);
-    const ms = s => Math.max(0, s * 1000);
-    if (transition) {
-      fire('transitionrun', 0);
-      addTimer(() => fire('transitionstart', 0), ms(delay), [], false);
-      addTimer(() => fire('transitionend', duration), ms(delay + duration), [], false);
-    } else {
-      addTimer(() => fire('animationstart', 0), ms(delay), [], false);
-      if (Number.isFinite(iterations)) addTimer(() => { if (running()) fire('animationend', duration * iterations); }, ms(delay + duration * iterations), [], false);
-      // (Counted only for who listens when the animation starts.)
-      if (iterations > 1 && duration > 0 && heard(el)) {
-        let n = 0;
-        const next = () => { if (++n < iterations && running()) { fire('animationiteration', duration * n); addTimer(next, ms(duration), [], false); } };
-        addTimer(next, ms(delay + duration), [], false);
-      }
+// CSS animations and transitions (`I.motion` in the prelude, and
+// `getAnimations()`): rows [change, node, name, transition, delay, duration,
+// iterations, paused], times in seconds. Each run fires its events from a
+// timer (`addTimer` is the prelude's queue).
+const cssRuns = new Map(); // node -> Map(key -> run)
+let runSeq = 0;
+I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) => {
+  const now = N.now(), fired = [];
+  const drop = run => {
+    clearTimer(run.timer);
+    const runs = cssRuns.get(run.node);
+    if (runs && runs.get(run.key) === run && runs.delete(run.key) && !runs.size) cssRuns.delete(run.node);
+  };
+  const event = (run, type, elapsed) => () => {
+    const init = run.transition ? { propertyName: run.name } : { animationName: run.name };
+    init.elapsedTime = Math.max(0, elapsed);
+    dispatch(run.el, makeTrusted(run.transition ? G.TransitionEvent : G.AnimationEvent, (run.transition ? 'transition' : 'animation') + type, true, false, init));
+  };
+  // The events due at `at` (milliseconds on the run's own clock), and the
+  // next time there are any.
+  const step = (run, at, out) => {
+    clearTimer(run.timer);
+    const active = run.duration * run.iterations || 0, done = at / 1000 - run.delay;
+    if (!run.started && done >= 0) { run.started = true; run.iteration = 0; out.push(event(run, 'start', Math.min(-run.delay, active))); }
+    if (run.started && done >= active) {
+      out.push(event(run, 'end', active));
+      run.over = true;
+      if (run.js) run.js.ended();
+      return drop(run);
+    }
+    // (Only listeners make a page wake up for every iteration.)
+    const counts = !run.transition && I.iterationEvents && run.duration > 0;
+    if (run.started && counts) {
+      const i = Math.floor(done / run.duration);
+      if (i > run.iteration) { run.iteration = i; out.push(event(run, 'iteration', i * run.duration)); }
+    }
+    if (run.paused !== null) return;
+    const next = !run.started ? run.delay : counts ? run.delay + Math.min((run.iteration + 1) * run.duration, active) : run.delay + active;
+    if (Number.isFinite(next)) run.timer = addTimer(() => { const due = []; run.step(run, run.time(), due); for (const f of due) f(); }, Math.max(0, next * 1000 - at), [], false);
+  };
+  const sorted = rows.filter(r => r[0] === 'start' && r[3]).map(r => r[2]).sort();
+  if (sorted.length > 1) {
+    // Transitions of one update come by name.
+    const order = r => (r[0] === 'cancel' ? -1 : r[3] ? sorted.indexOf(r[2]) : sorted.length);
+    rows = rows.map((r, i) => [r, i]).sort(([a, i], [b, j]) => order(a) - order(b) || i - j).map(([r]) => r);
+  }
+  for (const [change, node, name, transition, delay, duration, iterations, paused] of rows) {
+    const key = (transition ? 't ' : 'a ') + name;
+    let runs = cssRuns.get(node), run = runs && runs.get(key);
+    if (change === 'start') {
+      const el = wrap(node);
+      if (!el) continue;
+      if (run) drop(run);
+      run = { node, key, el, name, transition, delay, duration, iterations, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
+        time() { return this.paused === null ? N.now() - this.start : this.paused; } };
+      if (!(runs = cssRuns.get(node))) cssRuns.set(node, (runs = new Map()));
+      runs.set(key, run);
+      if (transition) fired.push(event(run, 'run', Math.min(-delay, duration)));
+      step(run, 0, fired);
+    } else if (run && change === 'cancel') {
+      const at = run.time() / 1000, done = at - run.delay;
+      drop(run);
+      run.over = true;
+      fired.push(event(run, 'cancel', run.started ? done : run.transition ? 0 : at));
+      if (run.js) run.js.canceled();
+    } else if (run) {
+      const at = run.time();
+      Object.assign(run, { delay, duration, iterations, paused: paused ? at : null, start: now - at });
+      step(run, at, fired);
+      if (run.js) run.js.retimed();
     }
   }
+  if (!fired.length) return;
+  if (later) addTimer(() => { for (const f of fired) f(); }, 0, [], false);
+  else for (const f of fired) f();
+};
+// The runs of one element, or of a whole document.
+I.cssRuns = node => {
+  const rows = N.takeMotion();
+  if (rows.length) I.motion(rows, true);
+  const of = m => [...m.values()];
+  return node === undefined ? [...cssRuns.values()].flatMap(of) : cssRuns.has(node) ? of(cssRuns.get(node)) : [];
 };
 I.loadChunk('util');
 I.loadChunk('elements');
@@ -3645,7 +3695,11 @@ function stateOf(el) {
       seeking: false, seekingTo: null, volume: 1, muted: null, rate: 1, defaultRate: 1,
       preservesPitch: true, playPromises: [], playing: false, select: null, startAt: 0,
       tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
-      stream: null, unwatch: null, captures: null, captured: null };
+      stream: null, unwatch: null, captures: null, captured: null,
+      // On screen (`undefined`: not known yet); observed; the player that knows.
+      seen: undefined, watched: false, told: 0,
+      // Played by `autoplay`, so only on screen; script or the user decided.
+      auto: false, decided: false };
     states.set(node, s);
   }
   return s;
@@ -3875,6 +3929,8 @@ function startLoad(el, force) {
   rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
   s.paused = true;
   s.playing = false;
+  s.auto = false;
+  s.decided = false;
   s.ended = false;
   s.seeking = false;
   s.seekingTo = null;
@@ -3968,9 +4024,7 @@ function setReady(el, s, r) {
     if (!s.paused) fire(el, 'waiting');
   }
   maybePlaying(el, s);
-  if (s.paused && has(el, 'autoplay') && (isMuted(el) || M.activated()) && s.networkState !== NET_EMPTY) {
-    play(el).then(undefined, report);
-  }
+  autoplay(el, s);
 }
 function onEnded(el, s) {
   if (has(el, 'loop')) {
@@ -3989,7 +4043,47 @@ function onEnded(el, s) {
   fire(el, 'timeupdate');
   fire(el, 'ended');
 }
+// Videos on screen (Chrome): a muted one that `autoplay` started plays only
+// there, and a player nobody sees lets its decoded frames go.
+let seenWatch = null;
+function track(el, s) {
+  if (!s.player || !isVideoNode(s.node)) return;
+  if (!N.connected(s.node)) onSeen(el, s, false);
+  else if (!s.watched) {
+    s.watched = true;
+    if (!seenWatch) { I.loadChunk('extra'); seenWatch = I.watchSeen((el, seen) => onSeen(el, stateOf(el), seen)); }
+    seenWatch.add(el);
+  }
+  if (s.seen === false && s.told !== s.player) tellSeen(s);
+}
+function tellSeen(s) {
+  s.told = s.player;
+  if (s.player) M.seen(s.player, s.seen !== false || s.vfc.length > 0);
+}
+function onSeen(el, s, seen) {
+  if (s.seen === seen) return;
+  s.seen = seen;
+  tellSeen(s);
+  if (!s.auto) return;
+  if (seen && s.paused) autoStart(el);
+  else if (!seen && !s.paused) pause(el);
+}
+const autoStart = el => { play(el).then(undefined, () => {}); };
+function autoplay(el, s) {
+  if (!s.paused || s.decided || s.networkState === NET_EMPTY || !has(el, 'autoplay')) return;
+  if (M.activated() || !isVideoNode(s.node)) { if (isMuted(el) || M.activated()) play(el).then(undefined, report); return; }
+  if (!isMuted(el)) return;
+  s.auto = true;
+  if (s.seen) autoStart(el);
+}
+// `play()` and `pause()` of script or the user.
+function decide(el) {
+  const s = stateOf(el);
+  s.auto = false;
+  s.decided = true;
+}
 function onPlayerEvents(el, s, events) {
+  track(el, s);
   for (const e of events) {
     const tag = e[0];
     if (tag === 'ready') setReady(el, s, e[1]);
@@ -4156,6 +4250,7 @@ class SourceBufferList extends EventTarget {
   constructor() { super(); this[KEY] = []; }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][toIndex(i)] || null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
 Object.defineProperty(SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
 class SourceBuffer extends EventTarget {
@@ -4491,8 +4586,8 @@ const mediaProto = p => {
     }],
   });
   defineProps(p, {
-    play() { return play(this); },
-    pause() { pause(this); },
+    play() { decide(this); return play(this); },
+    pause() { decide(this); pause(this); },
     // An explicit `load()` ignores `preload="none"` (Chrome's
     // `ignore_preload_none_`): Apple's hero video loads, then plays on
     // `canplay`.
@@ -4540,6 +4635,7 @@ const videoInit = p => {
       const id = s.vfcSeq++;
       s.vfc.push({ id, cb });
       startVfc(this, s);
+      tellSeen(s);
       return id;
     },
     cancelVideoFrameCallback(id) {
@@ -4588,9 +4684,16 @@ I.mediaPlayer = el => {
 // A media element left the document and is not back by the end of the task.
 I.mediaRemoved = id => {
   const s = states.get(id);
-  if (!s || s.paused) return;
+  if (!s || (s.paused && !s.watched)) return;
   const el = wrap(id);
-  setTimeout(() => { if (!N.connected(id)) pause(el); }, 0);
+  setTimeout(() => {
+    if (N.connected(id)) return;
+    pause(el);
+    if (!s.watched) return;
+    s.watched = false;
+    seenWatch.remove(el);
+    onSeen(el, s, false);
+  }, 0);
 };
 // Elements whose wrapper is gone, but not the tree they are in.
 const loose = new Set();
@@ -4633,6 +4736,7 @@ I.mediaInserted = id => {
   if (!el) return;
   const s = states.get(id);
   if (!s || s.networkState === NET_EMPTY) startLoad(el);
+  else track(el, s);
 };
 I.mediaEvents = (id, events) => {
   const node = byPlayer.get(id);
@@ -4647,6 +4751,7 @@ I.mediaControl = (id, kind, value) => {
   if (!el) return;
   const s = stateOf(el);
   if (kind === 0) {
+    decide(el);
     if (s.paused) play(el).then(undefined, report);
     else pause(el);
   } else if (kind === 1) {
@@ -5245,6 +5350,7 @@ defineProps(OPTIONS, { add(o, before) { this[KEY].add(o, before); }, remove(i) {
 htmlClass('HTMLSelectElement', ['select'], p => {
   reflect(p, [['name'], ['disabled', 'disabled', 'bool'], ['multiple', 'multiple', 'bool'], ['required', 'required', 'bool'], ['size', 'size', 'int', 0], ['autocomplete']]);
   controlCommon(p, true);
+  p[Symbol.iterator] = function () { return this.options[Symbol.iterator](); };
   getters(p, {
     value: [function () { return F.value(this[ID]) ?? ''; }, function (v) { F.setValue(this[ID], nstr(v)); }],
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
@@ -5295,6 +5401,7 @@ htmlClass('HTMLButtonElement', ['button'], p => {
 });
 htmlClass('HTMLFormElement', ['form'], p => {
   reflect(p, [['name'], ['target'], ['rel'], ['acceptCharset', 'accept-charset'], ['autocomplete'], ['noValidate', 'novalidate', 'bool'], ['enctype', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['encoding', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['method', 'method', 'enum', ['get', 'post', 'dialog'], 'get']]);
+  p[Symbol.iterator] = function () { return this.elements[Symbol.iterator](); };
   getters(p, {
     action: [function () { const v = N.getAttr(this[ID], 'action'); return v ? N.resolve(v) ?? v : N.docUrl(); }, function (v) { setAttr(this[ID], 'action', String(v)); }],
     elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => F.elements(id, false))); },
@@ -6715,7 +6822,9 @@ class Location {
   constructor() { illegal(); }
 }
 const location = Object.create(Location.prototype);
+Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
 for (const part of Object.keys(URLI)) {
+  if (part === 'username' || part === 'password') continue;
   Object.defineProperty(location, part, {
     get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
     set(v) {
@@ -6735,7 +6844,6 @@ defineProps(location, {
   toString() { return N.docUrl(); },
   valueOf() { return this; },
 });
-Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]) });
 let stateCache = { json: undefined, value: null };
 function historyState() {
   const json = N.historyState();
@@ -8003,6 +8111,7 @@ class MediaList {
   set mediaText(v) { this[KEY] = String(v).split(',').map(s => s.trim()).filter(Boolean); }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][i] ?? null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
   appendMedium(m) { if (!this[KEY].includes(String(m))) this[KEY].push(String(m)); }
   deleteMedium(m) { const i = this[KEY].indexOf(String(m)); if (i >= 0) this[KEY].splice(i, 1); }
   toString() { return this.mediaText; }
@@ -8170,6 +8279,7 @@ class CSSKeyframesRule extends CSSRule {
   set name(v) { this[KEY].cond = String(v); this[KEY].changed(); }
   get cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); }
   get length() { return this[KEY].rules.length; }
+  [Symbol.iterator]() { return this[KEY].rules[Symbol.iterator](); }
   appendRule(text) { const s = this[KEY]; s.rules.push(makeRule(String(text), s.sheet, this, s.changed, true)); s.changed(); }
   deleteRule(key) { const s = this[KEY]; const i = s.rules.findIndex(r => r.keyText === String(key)); if (i >= 0) { s.rules.splice(i, 1); s.changed(); } }
   findRule(key) { return this[KEY].rules.find(r => r.keyText === String(key)) || null; }
@@ -8286,9 +8396,29 @@ function deleteFrom(rules, index, changed, parent) {
 }
 let sheetSeq = 0;
 const dropped = new FinalizationRegistry(id => W.dropConstructed(id));
-const dirtySheets = new Set();
-I.flushSheets = () => { if (dirtySheets.size) flushSheets(); };
+// Changed rules reach the page before anything reads styles or layout, at
+// the latest after the script: a sheet built rule by rule is put together
+// once. Until then the reading natives are the ones of `flushFirst`.
+const dirtySheets = new Set(), dirtyAdopted = new Map();
+const STYLE_READS = ['hit', 'rects', 'textRects', 'caretAt', 'hitTest', 'docSize', 'cs', 'csAll', 'selectionText', 'modifySelection', 'scrollInfo', 'svgTransform', 'focusTarget', 'offsets', 'overflowSize', 'setScroll', 'scrollInto'];
+let direct = null;
+function rulesPending() {
+  if (direct) return;
+  direct = {};
+  for (const k of STYLE_READS) {
+    direct[k] = N[k];
+    N[k] = function flushFirst(...a) { flushSheets(); return N[k](...a); };
+  }
+  queueMicrotask(flushSheets);
+}
+I.flushSheets = () => flushSheets();
 function flushSheets() {
+  if (!direct) return;
+  Object.assign(N, direct);
+  direct = null;
+  const adopting = [...dirtyAdopted];
+  dirtyAdopted.clear();
+  for (const [id, arr] of adopting) pushAdopted(id, arr);
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
@@ -8340,7 +8470,7 @@ class StyleSheet {
 function newSheet(init) {
   const sheet = Object.create(CSSStyleSheet.prototype);
   const s = Object.assign({ sheet, rules: null, list: null, owner: null, kind: null, src: '', href: null, constructed: false, modified: false }, init);
-  s.changed = () => { if (!dirtySheets.size) queueMicrotask(flushSheets); dirtySheets.add(s); };
+  s.changed = () => { dirtySheets.add(s); rulesPending(); };
   sheet[KEY] = s;
   return sheet;
 }
@@ -8406,8 +8536,7 @@ function adopted(scope) {
   let p = adoptedOf.get(id);
   if (!p) {
     const arr = [];
-    let queued = false;
-    const sync = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; pushAdopted(id, arr); }); } };
+    const sync = () => { dirtyAdopted.set(id, arr); rulesPending(); };
     p = new Proxy(arr, {
       set(t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) checkAdoptable(v); t[k] = v; sync(); return true; },
       deleteProperty(t, k) { delete t[k]; sync(); return true; },
@@ -8445,200 +8574,519 @@ function setAdopted(scope, v) {
   const p = adopted(scope);
   p.length = 0;
   p.push(...list);
-  pushAdopted(nid(scope), list);
 }
 
-// --- Web Animations (minimal) ------------------------------------------------------
-// Animations are not rendered: they run on a timer and, when they finish,
-// apply the last keyframe if `fill` keeps it (forwards/both), fire
-// `finish` and resolve `finished`.
-const anims = new WeakMap(); // element → Set<Animation>
-class AnimationTimeline { get currentTime() { return performance.now(); } }
+// --- Web Animations ------------------------------------------------------------
+// The style engine animates (`N.animate`): it gets each animation's keyframes
+// and clock whenever script changes them. Here are the state machine, the
+// events and the objects of CSS animations and transitions.
+const anims = new Map(); // node -> Set<Animation> with an effect or not over
+const getComputedStyle = G.getComputedStyle;
+let animSeq = 0;
+const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
+class AnimationTimeline { get currentTime() { return N.now(); } get duration() { return null; } }
 class DocumentTimeline extends AnimationTimeline {}
 const timeline = new DocumentTimeline();
-class AnimationEffect {
-  getTiming() { return Object.assign({}, this[KEY].timing); }
-  getComputedTiming() { const t = this[KEY].timing; return Object.assign({ activeDuration: t.duration * t.iterations, endTime: t.delay + t.duration * t.iterations + t.endDelay, progress: null, currentIteration: null }, t); }
-  updateTiming(t) { Object.assign(this[KEY].timing, t); }
+const badAnim = (m, where = 'animate', on = 'Element') => new TypeError(`Failed to execute '${where}' on '${on}': ${m}`);
+const TIMING = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
+function easingOf(v, fail) {
+  const s = String(v).trim().toLowerCase();
+  if (/^(var|env)\(/.test(s) || !N.cssSupports(`(animation-timing-function: ${s})`) || (N.easing(s, 0) ?? null) === null) throw fail(`'${v}' is not a valid value for easing`);
+  return s;
 }
-class KeyframeEffect extends AnimationEffect {
-  constructor(target, keyframes, opts) {
-    super();
-    const o = typeof opts === 'number' ? { duration: opts } : Object(opts || {});
-    const dur = o.duration === 'auto' || o.duration === undefined ? 0 : Number(o.duration);
-    this[KEY] = { target, keyframes: normalizeKeyframes(keyframes), timing: { delay: +o.delay || 0, endDelay: +o.endDelay || 0, duration: dur, iterations: o.iterations === undefined ? 1 : Number(o.iterations), fill: o.fill || 'auto', easing: o.easing || 'linear', direction: o.direction || 'normal', iterationStart: 0 } };
+function readTiming(o, into, fail) {
+  const out = Object.assign({}, into);
+  if (o == null) return out;
+  if (typeof o !== 'object' && typeof o !== 'function') { o = { duration: o }; }
+  const finite = (v, name) => { v = Number(v); if (!Number.isFinite(v)) throw fail(`Failed to read the '${name}' property from 'OptionalEffectTiming': The provided double value is non-finite.`); return v; };
+  for (const k of ['delay', 'endDelay', 'iterationStart']) if (o[k] !== undefined) out[k] = finite(o[k], k);
+  if (out.iterationStart < 0) throw fail('iterationStart must be non-negative.');
+  if (o.iterations !== undefined) { out.iterations = Number(o.iterations); if (!(out.iterations >= 0)) throw fail('iterationCount must be non-negative.'); }
+  if (o.duration !== undefined) {
+    out.duration = typeof o.duration === 'string' && !/^[\d.+-]/.test(o.duration.trim()) ? o.duration : Number(o.duration);
+    if (out.duration !== 'auto' && !(out.duration >= 0)) throw fail('duration must be non-negative or auto');
   }
-  get target() { return this[KEY].target; }
-  getKeyframes() { return this[KEY].keyframes.map(k => Object.assign({}, k)); }
-  setKeyframes(k) { this[KEY].keyframes = normalizeKeyframes(k); }
-}
-function normalizeKeyframes(k) {
-  if (k == null) return [];
-  if (Array.isArray(k) || typeof k[Symbol.iterator] === 'function') return Array.from(k, f => Object.assign({}, f));
-  const out = [];
-  for (const [p, v] of Object.entries(k)) {
-    const vals = Array.isArray(v) ? v : [v];
-    vals.forEach((x, i) => { (out[i] || (out[i] = {}))[p] = x; });
+  for (const [k, words] of [['direction', ['normal', 'reverse', 'alternate', 'alternate-reverse']], ['fill', ['none', 'forwards', 'backwards', 'both', 'auto']]]) {
+    if (o[k] === undefined) continue;
+    out[k] = String(o[k]);
+    if (!words.includes(out[k])) throw fail(`Failed to read the '${k}' property from 'OptionalEffectTiming': The provided value '${out[k]}' is not a valid enum value of type ${k === 'fill' ? 'FillMode' : 'PlaybackDirection'}.`);
   }
+  if (o.easing !== undefined) out.easing = easingOf(o.easing, fail);
   return out;
 }
-const NOT_PROPS = new Set(['offset', 'easing', 'composite']);
-class Animation extends EventTarget {
-  constructor(effect, tl) {
-    super();
-    let resolve, reject;
-    const finished = new Promise((a, b) => { resolve = a; reject = b; });
-    finished.catch(() => {});
-    this[KEY] = { effect: effect || null, timeline: tl === undefined ? timeline : tl, state: 'idle', start: null, hold: 0, timer: 0, resolve, reject, finished, saved: null, id: '' };
+const COMPOSITE = ['replace', 'add', 'accumulate', 'auto'];
+const compositeOf = (v, fail) => { v = String(v); if (!COMPOSITE.includes(v)) throw fail(`The provided value '${v}' is not a valid enum value of type CompositeOperationOrAuto.`); return v; };
+const animProp = k => (k === 'cssOffset' ? 'offset' : k.startsWith('--') ? k : camelToProp(k));
+const NOT_PROPS = new Set(['offset', 'easing', 'composite', 'computedOffset']);
+// Script's keyframes: `[{ offset, easing, composite, css: [[key, value]…] }]`.
+function readKeyframes(k, fail) {
+  if (k == null) return [];
+  if (typeof k !== 'object' && typeof k !== 'function') throw fail("parameter 1 is not of type 'object'.");
+  const frames = [];
+  const offset = v => { if (v == null) return null; v = Number(v); if (!Number.isFinite(v)) throw fail('The provided double value is non-finite.'); return v; };
+  if (typeof k[Symbol.iterator] === 'function') {
+    for (const f of k) {
+      if (f != null && typeof f !== 'object') throw fail('Keyframes must be objects.');
+      const o = f || {};
+      frames.push({ offset: offset(o.offset), easing: o.easing === undefined ? 'linear' : easingOf(o.easing, fail), composite: o.composite === undefined ? 'auto' : compositeOf(o.composite, fail),
+        css: Object.keys(o).filter(p => !NOT_PROPS.has(p)).map(p => [p, String(o[p])]) });
+    }
+  } else {
+    // Every property has its own list, spread evenly.
+    const at = new Map();
+    for (const p of Object.keys(k)) {
+      if (NOT_PROPS.has(p)) continue;
+      const v = k[p], list = v != null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function' ? [...v] : [v];
+      list.forEach((x, i) => {
+        const o = list.length === 1 ? 1 : i / (list.length - 1);
+        if (!at.has(o)) at.set(o, []);
+        at.get(o).push([p, String(x)]);
+      });
+    }
+    const list = v => (v != null && typeof v === 'object' ? [...v] : [v]);
+    const offsets = k.offset === undefined ? [] : list(k.offset).map(offset);
+    const easings = k.easing === undefined ? ['linear'] : list(k.easing).map(e => easingOf(e, fail));
+    const composites = k.composite === undefined ? ['auto'] : list(k.composite).map(c => compositeOf(c, fail));
+    [...at.keys()].sort((a, b) => a - b).forEach((o, i) => frames.push({ offset: i < offsets.length ? offsets[i] : null, even: o, easing: easings[i % easings.length] ?? 'linear', composite: composites[i % composites.length] ?? 'auto', css: at.get(o) }));
   }
-  get effect() { return this[KEY].effect; }
-  set effect(v) { this[KEY].effect = v; }
-  get timeline() { return this[KEY].timeline; }
+  let last = 0;
+  for (const f of frames) {
+    if (f.offset === null) continue;
+    if (f.offset < 0 || f.offset > 1) throw fail('Offsets must be null or in the range [0,1].');
+    if (f.offset < last) throw fail('Offsets must be monotonically non-decreasing.');
+    last = f.offset;
+  }
+  // Frames without an offset spread between their neighbours.
+  const n = frames.length, computed = frames.map(f => f.offset);
+  if (n) {
+    if (computed[n - 1] === null) computed[n - 1] = 1;
+    if (computed[0] === null) computed[0] = 0;
+    for (let i = 1; i < n; i++) {
+      if (computed[i] !== null) continue;
+      let j = i;
+      while (computed[j] === null) j++;
+      for (let q = i; q < j; q++) computed[q] = computed[i - 1] + (computed[j] - computed[i - 1]) * (q - i + 1) / (j - i + 1);
+      i = j;
+    }
+  }
+  frames.forEach((f, i) => { f.computed = computed[i]; });
+  return frames;
+}
+const lengthOf = t => (t.duration === 'auto' ? 0 : t.duration);
+const activeOf = t => (lengthOf(t) && t.iterations ? lengthOf(t) * t.iterations : 0);
+const endOf = t => Math.max(0, t.delay + activeOf(t) + t.endDelay);
+class AnimationEffect {
+  constructor() { illegal(); }
+  getTiming() { return Object.assign({}, this[KEY].timing); }
+  getComputedTiming() {
+    const { timing: t, anim } = this[KEY], active = activeOf(t), local = anim ? anim.currentTime : null;
+    const out = Object.assign({}, t, { duration: lengthOf(t), fill: t.fill === 'auto' ? 'none' : t.fill, activeDuration: active, currentIteration: null, endTime: endOf(t), localTime: local, progress: null });
+    if (local === null) return out;
+    const back = anim.playbackRate < 0, at = local - t.delay;
+    const before = at < 0 || (back && at === 0), after = !before && (at > active || (!back && at === active));
+    if ((before && !/^(backwards|both)$/.test(out.fill)) || (after && !/^(forwards|both)$/.test(out.fill))) return out;
+    const time = before ? 0 : Math.min(at, active);
+    const all = t.iterationStart + (out.duration ? time / out.duration : before ? 0 : t.iterations);
+    const whole = after && all % 1 === 0 && time === active && t.iterations;
+    let i = after && t.iterations === Infinity ? Infinity : Math.floor(all), p = all === Infinity ? t.iterationStart % 1 : all % 1;
+    if (whole) { i -= 1; p = 1; }
+    const odd = i !== Infinity && i % 2 === 1;
+    if (t.direction === 'reverse' || (t.direction === 'alternate' && odd) || (t.direction === 'alternate-reverse' && !odd)) p = 1 - p;
+    out.currentIteration = i;
+    out.progress = N.easing(t.easing, p) ?? p;
+    return out;
+  }
+  updateTiming(o) {
+    const s = this[KEY];
+    s.timing = readTiming(o, s.timing, m => badAnim(m, 'updateTiming', 'AnimationEffect'));
+    if (s.anim) changed(s.anim, false);
+  }
+}
+class KeyframeEffect extends AnimationEffect {
+  constructor(target, keyframes, options) {
+    if (target instanceof KeyframeEffect) { const o = target[KEY]; return makeEffect(o.target, o.frames, Object.assign({}, o.timing), o.pseudo, o.composite); }
+    if (target != null && !(target instanceof G.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    return readEffect(target, keyframes, options, m => new TypeError(`Failed to construct 'KeyframeEffect': ${m}`));
+  }
+  get target() { return this[KEY].target; }
+  set target(v) { const s = this[KEY], a = s.anim; if (a) detach(a); s.target = v; if (a) changed(a, true); }
+  get pseudoElement() { return this[KEY].pseudo; }
+  set pseudoElement(v) { this[KEY].pseudo = v == null ? null : String(v); }
+  get composite() { return this[KEY].composite; }
+  set composite(v) { this[KEY].composite = compositeOf(v, m => new TypeError(m)); if (this[KEY].anim) changed(this[KEY].anim, true); }
+  getKeyframes() {
+    const s = this[KEY];
+    if (s.run) return cssFrames(s.run);
+    return s.frames.map(f => Object.assign({ offset: f.offset, easing: f.easing, composite: f.composite }, Object.fromEntries(f.css), { computedOffset: f.computed }));
+  }
+  setKeyframes(k) { const s = this[KEY]; s.frames = readKeyframes(k, m => badAnim(m, 'setKeyframes', 'KeyframeEffect')); if (s.anim) changed(s.anim, true); }
+}
+function makeEffect(target, frames, timing, pseudo = null, composite = 'replace') {
+  const e = Object.create(KeyframeEffect.prototype);
+  e[KEY] = { target: target ?? null, frames, timing, pseudo, composite, anim: null, run: null };
+  return e;
+}
+function readEffect(target, keyframes, options, fail) {
+  const frames = readKeyframes(keyframes, fail), o = typeof options === 'object' && options ? options : {};
+  return makeEffect(target, frames, readTiming(options, TIMING, fail), o.pseudoElement == null ? null : String(o.pseudoElement), o.composite === undefined ? 'replace' : compositeOf(o.composite, fail));
+}
+// Of a CSS animation or transition: only what the rule says.
+function cssFrames(run) {
+  if (run.transition) return [];
+  const find = rules => { for (const r of [...rules].reverse()) { if (r instanceof CSSKeyframesRule && r.name === run.name) return r; const inner = r.cssRules && !(r instanceof CSSKeyframesRule) && find(r.cssRules); if (inner) return inner; } return null; };
+  for (const sheet of [...styleSheets(document)].reverse()) {
+    let rule = null;
+    try { rule = find(sheet.cssRules); } catch (_) { continue; }
+    if (rule) return [...rule.cssRules].flatMap(r => r.keyText.split(',').map(t => { const at = parseFloat(t) / 100; return Object.assign({ offset: at, easing: 'ease', composite: 'auto' }, Object.fromEntries([...r.style].map(p => [cssName(p), r.style.getPropertyValue(p)])), { computedOffset: at }); })).sort((a, b) => a.offset - b.offset);
+  }
+  return [];
+}
+const cssName = p => (p.startsWith('--') ? p : p === 'float' ? 'cssFloat' : p === 'offset' ? 'cssOffset' : p.replace(/-([a-z])/g, (m, c) => c.toUpperCase()));
+
+function newPromise(s, name) {
+  let resolve, reject;
+  s[name] = new Promise((a, b) => { resolve = a; reject = b; });
+  s[name].catch(() => {});
+  s[name + 'Is'] = { resolve, reject, settled: false };
+}
+class Animation extends EventTarget {
+  constructor(effect = null, tl) {
+    super();
+    if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
+    const s = this[KEY] = { effect: null, timeline: tl === undefined ? timeline : tl, start: null, hold: null, rate: 1, nextRate: null, pending: null, timer: 0, seq: ++animSeq, id: '', replaced: 'active', shown: false, live: false };
+    newPromise(s, 'finished');
+    newPromise(s, 'ready');
+    s.readyIs.resolve(this);
+    if (effect) { const old = effect[KEY].anim; if (old) old.effect = null; s.effect = effect; effect[KEY].anim = this; }
+  }
   get id() { return this[KEY].id; }
   set id(v) { this[KEY].id = String(v); }
-  // (Over at once without a duration, although the event comes later.)
-  get playState() { const s = this[KEY]; return s.state === 'running' && s.effect && endTime(s) <= 0 ? 'finished' : s.state; }
-  get pending() { return false; }
-  get replaceState() { return 'active'; }
-  get playbackRate() { return 1; }
-  set playbackRate(_) {}
+  get effect() { return this[KEY].effect; }
+  set effect(v) {
+    const s = this[KEY];
+    if (v === s.effect) return;
+    detach(this);
+    if (s.effect) s.effect[KEY].anim = null;
+    if (v) { const old = v[KEY].anim; if (old) old.effect = null; v[KEY].anim = this; }
+    s.effect = v ?? null;
+    changed(this, true);
+  }
+  get timeline() { return this[KEY].timeline; }
+  set timeline(v) { this[KEY].timeline = v; changed(this, false); }
   get startTime() { return this[KEY].start; }
   set startTime(v) {
-    const s = this[KEY];
-    if (v == null) { if (s.state === 'running') this.pause(); s.start = null; return; }
-    s.start = +v;
-    if (s.state !== 'running') {
-      const t = s.effect && s.effect.target;
-      if (t) { let set = anims.get(t); if (!set) anims.set(t, (set = new Set())); set.add(this); }
-      s.state = 'running';
-    }
-    schedule(this);
+    const s = this[KEY], at = this.currentTime;
+    v = v == null ? null : Number(v);
+    applyRate(s);
+    s.start = v;
+    if (v === null) s.hold = at;
+    else if (s.rate !== 0) s.hold = null;
+    ready(this);
+    settle(this, true);
+    changed(this, false);
   }
-  get currentTime() { const s = this[KEY]; return s.state === 'running' ? Math.min(performance.now() - s.start, Math.max(endTime(s), 0)) : s.state === 'idle' ? null : s.hold; }
-  set currentTime(v) { const s = this[KEY]; s.hold = +v || 0; if (s.state === 'running') { s.start = performance.now() - s.hold; schedule(this); } }
-  get ready() { return Promise.resolve(this); }
+  get currentTime() {
+    const s = this[KEY];
+    return s.hold !== null ? s.hold : s.start === null || !s.timeline ? null : (N.now() - s.start) * s.rate;
+  }
+  set currentTime(v) {
+    const s = this[KEY];
+    if (v == null) { if (this.currentTime !== null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved"); return; }
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': The provided double value is non-finite.");
+    if (s.hold !== null || s.start === null || s.rate === 0) s.hold = v;
+    else s.start = N.now() - v / s.rate;
+    if (s.pending === 'pause') { s.start = null; s.hold = v; ready(this); }
+    settle(this, true);
+    changed(this, false);
+  }
+  get playbackRate() { return this[KEY].rate; }
+  set playbackRate(v) {
+    const s = this[KEY], at = this.currentTime;
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'playbackRate' property on 'Animation': The provided double value is non-finite.");
+    s.nextRate = null;
+    s.rate = v;
+    if (at !== null) this.currentTime = at;
+  }
+  get pending() { return this[KEY].pending !== null; }
+  get playState() {
+    const s = this[KEY], at = this.currentTime, rate = s.nextRate ?? s.rate;
+    if (at === null && !s.pending) return 'idle';
+    if (s.pending === 'pause' || (s.start === null && s.pending !== 'play')) return 'paused';
+    return at !== null && ((rate > 0 && at >= endOfAnim(s)) || (rate < 0 && at <= 0)) ? 'finished' : 'running';
+  }
+  get replaceState() { return this[KEY].replaced; }
+  get ready() { return this[KEY].ready; }
   get finished() { return this[KEY].finished; }
-  play() {
+  play() { play(this, true); }
+  pause() {
     const s = this[KEY];
-    if (s.state === 'running') return;
-    if (s.state === 'finished' || s.state === 'idle') s.hold = 0;
-    s.state = 'running';
-    s.start = performance.now() - s.hold;
-    const t = s.effect && s.effect.target;
-    if (t) { let set = anims.get(t); if (!set) anims.set(t, (set = new Set())); set.add(this); }
-    schedule(this);
+    if (s.pending === 'pause' || this.playState === 'paused') return;
+    let at = this.currentTime;
+    if (at === null) at = s.rate < 0 ? endOfAnim(s) : 0;
+    if (at === Infinity) throw domErr('InvalidStateError', "Failed to execute 'pause' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
+    s.hold = at;
+    applyRate(s);
+    s.start = null;
+    wait(this, 'pause');
+    settle(this, false);
+    changed(this, false);
   }
-  pause() { const s = this[KEY]; if (s.state !== 'running') return; s.hold = performance.now() - s.start; s.state = 'paused'; clearTimeout(s.timer); }
-  finish() { finishAnimation(this); }
+  finish() {
+    const s = this[KEY];
+    applyRate(s);
+    const end = endOfAnim(s);
+    if (s.rate === 0) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with a playbackRate of 0.");
+    if (s.rate > 0 && end === Infinity) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with an infinite target effect end.");
+    const to = s.rate > 0 ? end : 0;
+    s.hold = to;
+    s.start = N.now() - to / s.rate;
+    ready(this);
+    settle(this, true, true);
+    changed(this, false);
+  }
   cancel() {
     const s = this[KEY];
-    if (s.state === 'idle') return;
-    clearTimeout(s.timer);
-    restore(s);
-    s.state = 'idle';
-    s.start = null;
-    untrack(this);
-    s.reject(domErr('AbortError', 'The user aborted a request.'));
-    const f = new Promise((a, b) => { s.resolve = a; s.reject = b; });
-    f.catch(() => {});
-    s.finished = f;
-    dispatch(this, new AnimationPlaybackEvent('cancel', { timelineTime: performance.now() }));
+    if (this.playState !== 'idle') {
+      if (s.pending) { s.pending = null; I.clearTimer(s.readyTimer); if (!s.readyIs.settled) s.readyIs.reject(abort()); newPromise(s, 'ready'); s.readyIs.settled = true; s.readyIs.resolve(this); }
+      if (s.finishedIs.settled !== true) s.finishedIs.reject(abort());
+      newPromise(s, 'finished');
+      const e = new AnimationPlaybackEvent('cancel', { timelineTime: N.now() });
+      lateTimer(() => dispatch(this, e), 0);
+    }
+    s.hold = s.start = null;
+    I.clearTimer(s.timer);
+    detach(this);
   }
-  reverse() {}
-  updatePlaybackRate() {}
-  persist() {}
-  commitStyles() { applyEnd(this[KEY], false); }
+  reverse() {
+    const s = this[KEY], old = s.nextRate;
+    s.nextRate = -(s.nextRate ?? s.rate);
+    try { play(this, true); } catch (e) { s.nextRate = old; throw e; }
+  }
+  updatePlaybackRate(v) {
+    const s = this[KEY], at = this.currentTime, was = this.playState;
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to execute 'updatePlaybackRate' on 'Animation': The provided double value is non-finite.");
+    s.nextRate = v;
+    if (s.pending) return;
+    if (was === 'idle' || was === 'paused') applyRate(s);
+    else if (was === 'finished') { s.start = v === 0 ? null : N.now() - at / v; applyRate(s); settle(this, false); changed(this, false); }
+    else play(this, false);
+  }
+  persist() { this[KEY].replaced = 'persisted'; changed(this, false); }
+  commitStyles() {
+    const s = this[KEY], e = s.effect && s.effect[KEY], el = e && e.target;
+    if (!el) return;
+    if (e.pseudo || !el.style) throw domErr('NoModificationAllowedError', "Failed to execute 'commitStyles' on 'Animation': Animation not associated with a styled element");
+    if (!el.isConnected || !N.rects(nid(el)).length && getComputedStyle(el).display === 'none') throw domErr('InvalidStateError', "Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.");
+    const names = s.run ? (s.run.transition ? [s.run.name] : cssFrames(s.run).flatMap(f => Object.keys(f).filter(k => !NOT_PROPS.has(k)).map(animProp))) : e.frames.flatMap(f => f.css.map(([k]) => animProp(k)));
+    const now = getComputedStyle(el), values = [...new Set(names)].map(p => [p, now.getPropertyValue(p)]);
+    for (const [p, v] of values) if (v) el.style.setProperty(p, v);
+  }
 }
+const abort = () => domErr('AbortError', 'The user aborted a request.');
 getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
-function endTime(s) {
-  const t = s.effect ? s.effect[KEY].timing : null;
-  return t ? t.delay + t.duration * t.iterations + t.endDelay : 0;
+const endOfAnim = s => (s.run ? (s.run.delay + s.run.duration * s.run.iterations) * 1000 : s.effect ? endOf(s.effect[KEY].timing) : 0);
+function applyRate(s) { if (s.nextRate !== null) { s.rate = s.nextRate; s.nextRate = null; } }
+function play(a, rewind) {
+  const s = a[KEY], wasPausing = s.pending === 'pause';
+  const rate = s.nextRate ?? s.rate, end = endOfAnim(s), at = a.currentTime;
+  let hold = s.hold;
+  const stopped = s.start === null;
+  if (rewind && (at === null || (rate >= 0 && (at < 0 || at >= end)) || (rate < 0 && (at <= 0 || at > end)))) {
+    if (rate < 0 && end === Infinity) throw domErr('InvalidStateError', `Failed to execute '${s.nextRate === null ? 'play' : 'reverse'}' on 'Animation': Cannot play reversed Animation with infinite target effect end.`);
+    hold = rate >= 0 ? 0 : end;
+  } else if (at === null) hold = 0;
+  else if (s.nextRate !== null) hold = at;
+  if (hold === null && !wasPausing && !stopped && s.nextRate === null) return;
+  if (hold !== null) s.start = null;
+  s.hold = hold;
+  s.replaced = s.replaced === 'removed' ? 'active' : s.replaced;
+  wait(a, 'play');
+  settle(a, false);
+  changed(a, true);
 }
+// What `play()` and `pause()` asked for happens with the next frame.
+function wait(a, what) {
+  const s = a[KEY];
+  if (s.pending) I.clearTimer(s.readyTimer);
+  else newPromise(s, 'ready');
+  s.pending = what;
+  s.asked = N.now();
+  s.readyTimer = lateTimer(() => {
+    applyRate(s);
+    if (s.pending === 'play') {
+      if (s.hold !== null) { s.start = s.rate === 0 ? s.asked : s.asked - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
+    }
+    ready(a);
+    settle(a, false);
+    schedule(a);
+  }, 0);
+}
+function ready(a) {
+  const s = a[KEY];
+  if (!s.pending) return;
+  s.pending = null;
+  I.clearTimer(s.readyTimer);
+  s.readyIs.settled = true;
+  s.readyIs.resolve(a);
+}
+// "Update an animation's finished state".
+function settle(a, seeked, sync) {
+  const s = a[KEY], end = endOfAnim(s);
+  if (s.start !== null && !s.pending && s.rate !== 0) {
+    const at = seeked && s.hold !== null ? s.hold : (N.now() - s.start) * s.rate;
+    if (s.rate > 0 && at >= end) s.hold = seeked ? at : end;
+    else if (s.rate < 0 && at <= 0) s.hold = seeked ? at : 0;
+    else { if (seeked && s.hold !== null) s.start = N.now() - s.hold / s.rate; s.hold = null; }
+  }
+  const done = a.playState === 'finished';
+  if (done && !s.finishedIs.settled) {
+    s.finishedIs.settled = 'soon';
+    const go = () => {
+      if (s.finishedIs.settled !== 'soon') return;
+      if (a.playState !== 'finished') { s.finishedIs.settled = false; return; }
+      s.finishedIs.settled = true;
+      s.finishedIs.resolve(a);
+      const e = new AnimationPlaybackEvent('finish', { currentTime: a.currentTime, timelineTime: N.now() });
+      lateTimer(() => dispatch(a, e), 0);
+      if (!s.run) { if (!fills(s)) detach(a); else replaceOthers(a); }
+    };
+    if (sync) go(); else queueMicrotask(go);
+  } else if (!done && s.finishedIs.settled) {
+    if (s.finishedIs.settled === true) newPromise(s, 'finished');
+    s.finishedIs.settled = false;
+  }
+}
+const fills = s => { const t = s.effect && s.effect[KEY].timing; return !!t && (t.fill === 'both' || t.fill === (s.rate < 0 ? 'backwards' : 'forwards')); };
+// Wake up when it finishes.
 function schedule(a) {
   const s = a[KEY];
-  clearTimeout(s.timer);
-  const left = endTime(s) - (performance.now() - s.start);
-  if (left === Infinity || Number.isNaN(left)) return;
-  s.timer = setTimeout(() => finishAnimation(a), Math.max(0, left));
+  I.clearTimer(s.timer);
+  if (s.start === null || s.pending || s.rate === 0 || s.hold !== null) return;
+  const at = a.currentTime, left = s.rate > 0 ? (endOfAnim(s) - at) / s.rate : at / -s.rate;
+  if (Number.isFinite(left)) s.timer = lateTimer(() => { settle(a, false); schedule(a); }, Math.max(0, Math.ceil(left)));
 }
-function untrack(a) { const t = a[KEY].effect && a[KEY].effect.target; const set = t && anims.get(t); if (set) set.delete(a); }
-function applyEnd(s, save) {
-  const e = s.effect;
-  const t = e && e[KEY].target;
-  const frames = e ? e[KEY].keyframes : [];
-  if (!t || !frames.length || !t.style) return;
-  const last = frames[frames.length - 1];
-  for (const [k, v] of Object.entries(last)) {
-    if (NOT_PROPS.has(k)) continue;
-    const prop = k.startsWith('--') ? k : camelToProp(k);
-    const old = save ? t.style.getPropertyValue(prop) : '';
-    t.style.setProperty(prop, String(v));
-    if (save) (s.saved || (s.saved = [])).push([prop, old]);
-  }
-  if (save) (I.styleWrites || (I.styleWrites = new Map())).set(nid(t), 0);
-}
-// A finished animation that fills forwards still wins over inline style
-// (Framer Motion's render writes `opacity: 0` after its WAAPI fade-in
-// finished): after a page write, put the end values back and remember the
-// page's values for `restore`.
-let refilling = false;
-I.refill = id => {
-  const t = wrap(id), set = t && anims.get(t);
-  if (refilling || !set) return;
-  refilling = true;
-  try {
-    for (const a of set) {
-      const s = a[KEY];
-      if (s.state !== 'finished' || !s.saved) continue;
-      const frames = s.effect[KEY].keyframes, last = frames[frames.length - 1];
-      for (const [k, v] of Object.entries(last)) {
-        if (NOT_PROPS.has(k)) continue;
-        const prop = k.startsWith('--') ? k : camelToProp(k);
-        const page = t.style.getPropertyValue(prop), end = String(v);
-        if (page === end) continue;
-        // The page's own value comes back on cancel.
-        const saved = s.saved.find(e => e[0] === prop);
-        if (saved) { saved[1] = page; saved[2] = true; } else s.saved.push([prop, page, true]);
-        t.style.setProperty(prop, end);
-      }
-    }
-  } finally { refilling = false; }
-};
-// Undo `applyEnd` unless the page wrote inline style since: libraries
-// commit the final value to inline style themselves, then cancel.
-function restore(s) {
-  const t = s.effect && s.effect[KEY].target;
-  if (t && s.saved) {
-    const id = nid(t), w = I.styleWrites;
-    const untouched = !w || !w.has(id) || w.get(id) === 0;
-    if (w) w.delete(id);
-    for (const [p, old, page] of s.saved.reverse()) if (untouched || page) t.style.setProperty(p, old);
-  }
-  s.saved = null;
-}
-function finishAnimation(a) {
+// Tell the style engine about the animation as it is now.
+function changed(a, frames) {
   const s = a[KEY];
-  if (s.state === 'finished' || s.state === 'idle') return;
-  clearTimeout(s.timer);
-  s.state = 'finished';
-  s.hold = endTime(s);
-  const fill = s.effect ? s.effect[KEY].timing.fill : 'none';
-  if ((fill === 'forwards' || fill === 'both') && !s.saved) applyEnd(s, true);
-  if (fill !== 'forwards' && fill !== 'both') untrack(a);
-  s.resolve(a);
-  // (After the reactions to `finished`.)
-  queueMicrotask(() => { dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() })); });
+  if (s.run) return steer(a);
+  schedule(a);
+  const e = s.effect && s.effect[KEY], state = a.playState;
+  if (!e || !e.target || state === 'idle' || s.replaced === 'removed' || (state === 'finished' && !fills(s))) {
+    if (state === 'finished' && e && e.target && !s.finishedIs.settled) return;
+    return detach(a, state !== 'idle' && state !== 'finished');
+  }
+  const id = nid(e.target), t = e.timing;
+  if (s.live && s.live !== e.target) detach(a);
+  s.live = e.target;
+  let set = anims.get(id);
+  if (!set) anims.set(id, (set = new Set()));
+  set.add(a);
+  if (e.pseudo || !e.frames.length) return;
+  const css = f => f.css.map(([k, v]) => `${animProp(k)}:${v}`).join(';');
+  const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
+  const forever = v => (v === Infinity ? 3.2e7 : v / 1000);
+  const stands = s.start === null && s.pending !== 'play' || s.hold !== null && s.pending !== 'play';
+  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, a.currentTime / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
+  s.shown = true;
 }
-function animate(el, keyframes, opts) {
-  const a = new Animation(new KeyframeEffect(el, keyframes, opts), timeline);
-  if (opts && typeof opts === 'object' && opts.id != null) a.id = opts.id;
-  a.play();
+// It has no effect any more; `known`: `getAnimations()` still has it.
+function detach(a, known) {
+  const s = a[KEY], el = s.live;
+  if (!el || s.run) return;
+  const id = nid(el);
+  if (s.shown) { s.shown = false; N.animateStop(id, s.seq); }
+  if (known) return;
+  s.live = false;
+  const set = anims.get(id);
+  if (set && set.delete(a) && !set.size) anims.delete(id);
+}
+// A filled animation below another one that sets the same properties has
+// nothing left to show: browsers remove it.
+function replaceOthers(top) {
+  const s = top[KEY], set = anims.get(nid(s.effect[KEY].target));
+  if (!set) return;
+  const props = a => new Set(a[KEY].effect[KEY].frames.flatMap(f => f.css.map(([k]) => animProp(k))));
+  const over = new Set();
+  for (const a of [...set].sort((x, y) => y[KEY].seq - x[KEY].seq)) {
+    const o = a[KEY], own = props(a);
+    if (o.finishedIs.settled !== true) continue;
+    if (o.replaced === 'active' && own.size && [...own].every(p => over.has(p))) {
+      o.replaced = 'removed';
+      detach(a);
+      const e = new AnimationPlaybackEvent('remove', { currentTime: a.currentTime, timelineTime: N.now() });
+      lateTimer(() => dispatch(a, e), 0);
+    } else if (o.effect[KEY].composite === 'replace') for (const p of own) over.add(p);
+  }
+}
+function animate(el, keyframes, options) {
+  if (!arguments.length || arguments.length < 2) throw badAnim('1 argument required, but only 0 present.');
+  const effect = readEffect(el, keyframes, options, badAnim), o = typeof options === 'object' && options ? options : {};
+  const a = new Animation(effect, o.timeline === undefined ? timeline : o.timeline);
+  if (o.id != null) a.id = o.id;
+  play(a, true);
   return a;
 }
-const animationsOf = el => [...(anims.get(el) || [])].filter(a => a.playState !== 'idle');
-// `DocumentOrShadowRoot.getAnimations()` (Cloudflare's number widgets ask
-// their shadow roots).
-const subtreeAnimations = root => { const out = []; for (const id of N.byTag(nid(root), '*')) { const set = anims.get(wrap(id)); if (set) for (const a of set) if (a.playState !== 'idle') out.push(a); } return out; };
+
+// CSS animations and transitions: their run (`I.cssRuns`) keeps the time.
+class CSSAnimation extends Animation { constructor() { illegal(); } get animationName() { return this[KEY].run.name; } }
+class CSSTransition extends Animation { constructor() { illegal(); } get transitionProperty() { return this[KEY].run.name; } }
+function cssAnimation(run) {
+  if (run.js) return run.js.animation;
+  const a = new Animation(null), s = a[KEY];
+  const easing = getComputedStyle(run.el)[run.transition ? 'transitionTimingFunction' : 'animationTimingFunction'];
+  const frames = [], timing = Object.assign({}, TIMING, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations, fill: run.transition ? 'backwards' : getComputedStyle(run.el).animationFillMode.split(',')[0], easing: run.transition ? easing.split(/,(?![^(]*\))/)[0] : 'linear' });
+  s.effect = makeEffect(run.el, frames, timing);
+  s.effect[KEY].anim = a;
+  s.effect[KEY].run = s.run = run;
+  const sync = () => { const at = run.time(); if (run.paused === null) { s.start = run.start; s.hold = null; } else { s.start = null; s.hold = at; } };
+  sync();
+  run.js = {
+    animation: Object.setPrototypeOf(a, (run.transition ? CSSTransition : CSSAnimation).prototype),
+    ended() { s.hold = endOfAnim(s); settle(a, false); },
+    canceled() { if (s.finishedIs.settled !== true) { s.finishedIs.reject(abort()); newPromise(s, 'finished'); } s.start = s.hold = null; },
+    retimed() { Object.assign(timing, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations }); sync(); },
+  };
+  return a;
+}
+// Script changed the object of a run: take over its state.
+function steer(a) {
+  const s = a[KEY], run = s.run, id = nid(run.el);
+  if (run.over) return;
+  const tell = (what, to = 0) => N.motionControl(id, run.name, run.transition, what, to);
+  const state = a.playState, at = a.currentTime;
+  if (state === 'idle') return tell('cancel');
+  tell('seek', at / 1000);
+  const paused = state === 'paused';
+  if (paused !== (run.paused !== null)) tell(paused ? 'pause' : 'run');
+  run.start = N.now() - at;
+  run.paused = paused ? at : null;
+  const due = [];
+  run.step(run, at, due);
+  if (due.length) lateTimer(() => { for (const f of due) f(); }, 0);
+}
+const cancelScripted = Animation.prototype.cancel;
+defineProps(Animation.prototype, { cancel() {
+  const s = this[KEY];
+  if (s.run && !s.run.over) N.motionControl(nid(s.run.el), s.run.name, s.run.transition, 'cancel', 0);
+  cancelScripted.call(this);
+} });
+
+const running = a => a.playState !== 'idle' && a[KEY].replaced !== 'removed' && (a.playState !== 'finished' || fills(a[KEY]));
+const bySeq = (a, b) => a[KEY].seq - b[KEY].seq;
+const cssOf = node => I.cssRuns(node).sort((a, b) => b.transition - a.transition || a.seq - b.seq).map(cssAnimation);
+function animationsOf(el, options) {
+  const id = nid(el), out = [...cssOf(id), ...[...(anims.get(id) || [])].filter(running).sort(bySeq)];
+  if (options && options.subtree) for (const n of N.byTag(id, '*')) out.push(...animationsOf(wrap(n)));
+  return out;
+}
+// `DocumentOrShadowRoot.getAnimations()`.
+function subtreeAnimations(root) {
+  const inside = a => { const el = a.effect && a.effect.target; return !!el && el.getRootNode() === root; };
+  return [...cssOf(undefined), ...[...anims.values()].flatMap(s => [...s]).filter(running).sort(bySeq)].filter(inside);
+}
 defineProps(G.Document.prototype, { getAnimations() { return subtreeAnimations(this); } });
 defineProps(ShadowRoot.prototype, { getAnimations() { return subtreeAnimations(this); } });
 
@@ -9255,11 +9703,11 @@ I.WC = {
   W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
-for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
+for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
   ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
   CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
-  Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
+  Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
 }
 //# chunk intl
 'use strict';
@@ -10338,7 +10786,9 @@ function clientRects(r) {
   const out = [];
   for (const n of rectNodes(s)) {
     if (n.nodeType !== 1 && n.nodeType !== 3) continue;
-    const f = N.rects(n[ID]);
+    // Of a text node, only the part inside.
+    const from = n === s.sc ? s.so : 0, to = n === s.ec ? s.eo : Infinity;
+    const f = n.nodeType === 3 ? N.textRects(n[ID], from, Math.min(to, n.length)) : N.rects(n[ID]);
     for (let i = 0; i < f.length; i += 4) out.push(new G.DOMRect(f[i] - sp[0], f[i + 1] - sp[1], f[i + 2], f[i + 3]));
   }
   if (!I.rectList) I.loadChunk('dom');

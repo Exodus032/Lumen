@@ -113,6 +113,10 @@ impl VideoSurface for LiveSurface {
         self.shown.controls()
     }
 
+    fn untouched(&self) -> bool {
+        self.shown.untouched()
+    }
+
     fn set_focused_part(&self, part: Option<MediaPart>) {
         self.shown.set_focused_part(part);
     }
@@ -242,6 +246,14 @@ impl VideoSurface for SurfaceOf {
     fn controls(&self) -> ControlsState {
         self.0.surface.controls()
     }
+
+    fn untouched(&self) -> bool {
+        self.0.surface.untouched()
+    }
+
+    fn set_focused_part(&self, part: Option<MediaPart>) {
+        self.0.surface.set_focused_part(part);
+    }
 }
 
 impl LivePlayer {
@@ -288,6 +300,7 @@ impl MediaPlayer for LivePlayer {
     }
 
     fn play(&mut self) {
+        self.shared.surface.shown.0.touch();
         self.shared.change(|s| {
             s.playing = true;
             s.since.get_or_insert_with(Instant::now);

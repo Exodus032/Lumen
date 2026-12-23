@@ -184,7 +184,10 @@ fn pdf_navigations_open_the_viewer_and_attachments_download() {
     });
     h.navigate(PDF);
     let events = h.until_loaded();
-    assert_eq!(names(&events), ["LoadStarted", "Download", "LoadFailed"]);
+    // (The document shown so far still paints.)
+    let mut seen = names(&events);
+    seen.retain(|n| *n != "FrameReady");
+    assert_eq!(seen, ["LoadStarted", "Download", "LoadFailed"]);
     h.prefs.set(lumen_common::prefs::Prefs::default());
 
     // A body that is no PDF fails like a load error.

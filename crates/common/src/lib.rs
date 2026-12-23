@@ -53,6 +53,7 @@ pub mod csp;
 pub mod datetime;
 pub mod display;
 pub mod dom;
+pub mod envelope;
 pub mod error;
 pub mod fakes;
 pub mod fetch;
@@ -78,6 +79,7 @@ pub mod sha2;
 pub mod site;
 pub mod style;
 pub mod text;
+pub mod text_rects;
 pub mod timeline;
 pub mod tracks;
 

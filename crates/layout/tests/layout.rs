@@ -527,8 +527,8 @@ fn white_space_pre_keeps_newlines_and_spaces() {
     assert_eq!(lines, ["a  b", "line2", "\tx"]);
     let ys: Vec<f32> = t.iter().map(|(_, f)| f.rect.y).collect();
     assert_eq!(ys, [0.0, 20.0, 60.0]);
-    // Tab expands to 8 columns.
-    assert_near(text_of(t[2].1).glyphs[8].x, 64.0);
+    // The tab is one character, 8 columns wide.
+    assert_near(text_of(t[2].1).glyphs[1].x, 64.0);
     assert_near(frag(&tree, &doc, "pre").rect.height, 80.0);
 }
 

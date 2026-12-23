@@ -246,6 +246,7 @@ pub fn create(sh: &Realm, surface: u32, width: u32, height: u32, flags: u32) -> 
     };
     let mut store = sh.gl.borrow_mut();
     let tab = store.tab.get_or_insert_with(|| sh.host.tab());
+    sh.pace.borrow_mut().join(tab, sh.host.pace_notice());
     let (share, evicted) = tab.join(sh.host.eviction_notice());
     if evicted {
         sh.host
@@ -1050,6 +1051,9 @@ pub fn call<'js>(
     let ni = |i: usize| n(i) as i32;
     let s = |i: usize| strs.get(i).map(String::as_str).unwrap_or("");
     let webgl2 = ctx.webgl2;
+    if let op::DRAW | op::CLEAR | op::CLEAR_BUFFER | op::BLIT_FRAMEBUFFER = opcode {
+        sh.pace.borrow_mut().draw(ctx.surface);
+    }
     Ok(match opcode {
         op::CREATE => {
             let id = ctx.next_id();

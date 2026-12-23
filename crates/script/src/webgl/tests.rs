@@ -362,6 +362,43 @@ fn quads_give_screen_space_derivatives() {
     }
 }
 
+/// Processors without AVX2 give the same bits.
+#[test]
+fn vector_width_changes_no_result() {
+    let compiled = compile(
+        "#version 300 es\nprecision highp float; in vec2 v; out vec4 o;\n\
+         void main() { vec4 s = vec4(v, v.yx * 1.7); if (v.x > 3.0) s = -s;\n\
+         for (int i = 0; i < 5; i++) s = sin(s * 1.3) + pow(abs(s), s.yzwx) * exp(-s) - fract(s / v.y) * float(i);\n\
+         o = s + inversesqrt(abs(s)) + log(abs(s) + 0.1) + vec4(ivec4(s * 100.0) % 7) + dFdx(s); }",
+        Stage::Fragment,
+    );
+    let program = lane_program(&compiled);
+    let values = program.uniform_values(&[], [1.0; 2], 0);
+    let run = |wide: bool| {
+        let mut machine = Machine::new(&program, &[], &values, &[], true);
+        for (k, (_, reg)) in program.inputs.iter().enumerate() {
+            for l in 0..N {
+                machine.regs[*reg as usize].set(l, (l * 7 % N) as f32 * 0.37 - k as f32);
+            }
+        }
+        let alive = if wide {
+            machine.run(ALL)
+        } else {
+            machine.run_blocks(ALL)
+        };
+        assert_eq!(alive, ALL);
+        program.colors[0].1.map(|r| {
+            machine
+                .reg(r)
+                .as_flat()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(run(true), run(false));
+}
+
 /// `out` and `inout` parameters (three.js lighting passes `inout
 /// ReflectedLight` and `out IncidentLight`) are copied back to the caller.
 #[test]

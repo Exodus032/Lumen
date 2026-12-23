@@ -9,6 +9,9 @@
 //!          ─▶ style ─▶ scripts (blocking, defer/module) ─▶ DOMContentLoaded
 //!          ─▶ layout ─▶ display list ─▶ FrameReady ─▶ async scripts
 //!          ─▶ <img> fetch + decode in the background ─▶ FrameReady ─▶ load ─▶ GC ─▶ LoadFinished
+//!          (The engine never waits for a fetch: `load.rs` goes on when it is done, and
+//!          input, timers and frames come in between. Frames start once the scripts in
+//!          `<head>` ran; until the commit the old page goes on.)
 //!          (CSS images — `background-image`/`mask-image` of displayed elements and
 //!          their pseudo-elements — are fetched once per URL after each restyle;
 //!          they repaint on arrival and do not delay `load`)
@@ -99,9 +102,11 @@ mod framing;
 mod images;
 mod ime;
 mod input;
+mod load;
 mod loader;
 mod media_controls;
 mod memory;
+mod lazy_images;
 mod motion;
 mod pdf;
 mod pipeline;

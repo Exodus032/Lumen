@@ -43,6 +43,7 @@ use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
 use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, InsertedBy, Loader, Payload, Target, Work};
+use crate::motion::Asked;
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
 use crate::vitals::Vitals;
@@ -255,7 +256,8 @@ pub(crate) struct DocState {
     /// The source URL chosen for each `<img>` (loaded or loading).
     image_srcs: HashMap<NodeId, ImageSource>,
     /// `<img>` elements whose source must be (re)selected.
-    image_checks: Vec<NodeId>,
+    pub(crate) image_checks: Vec<NodeId>,
+    pub(crate) lazy_images: crate::lazy_images::LazyImages,
     /// Disconnected `<img>`s whose source script set (`new Image()`
     /// preloads, see [`Self::check_detached_image`]): the source and its
     /// outcome. They fetch without being displayed; the decoded pixels are
@@ -274,6 +276,8 @@ pub(crate) struct DocState {
     /// `dirty_subtrees` and `dirty_controls` changed and `flush_layout`
     /// tries the incremental relayouts.
     full_layout: bool,
+    /// Who asked for it (`LUMEN_TRACE_ENGINE`).
+    full_layout_at: Option<&'static std::panic::Location<'static>>,
     /// Elements whose descendants changed (children, text, attributes,
     /// styles), for `relayout_subtrees`.
     dirty_subtrees: Vec<NodeId>,
@@ -297,9 +301,13 @@ pub(crate) struct DocState {
     /// Innermost scroll container of the last pointer press (or of the
     /// focused element): keyboard scrolling targets it first.
     pub scroll_focus: Option<NodeId>,
-    /// Animations/transitions started by style updates since the engine
-    /// last handed them to script.
-    pub motion: Vec<lumen_common::style::MotionStart>,
+    /// What style updates did to animations and transitions since the
+    /// engine last handed it to script.
+    pub motion: Vec<lumen_common::style::MotionEvent>,
+    /// Some of it came since the last rendering turn.
+    pub(crate) motion_waits: bool,
+    /// Elements whose animations script changed since the last style update.
+    animated: Vec<NodeId>,
     /// The running CSS animations/transitions and which of them need frames.
     pub(crate) motion_plan: crate::motion::MotionPlan,
     /// Scrolling drives some animation: it needs a rendering update.
@@ -338,6 +346,8 @@ pub(crate) struct DocState {
     /// only when their `href` changes).
     links: HashSet<NodeId>,
     pub tasks: VecDeque<Task>,
+    /// Tasks for elements behind a script the parser waits for.
+    pub(crate) unreached_tasks: Vec<Task>,
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
@@ -570,11 +580,13 @@ impl DocState {
             content_image_urls: HashSet::new(),
             css_scan: true,
             image_checks,
+            lazy_images: Default::default(),
             detached_images: HashMap::new(),
             failed_images: HashSet::new(),
             preloaded: Vec::new(),
             layout_dirty: true,
             full_layout: true,
+            full_layout_at: None,
             dirty_subtrees: Vec::new(),
             inserted_elements: Vec::new(),
             dirty_controls: Vec::new(),
@@ -584,6 +596,8 @@ impl DocState {
             scroll_ended: Vec::new(),
             scroll_focus: None,
             motion: Vec::new(),
+            motion_waits: false,
+            animated: Vec::new(),
             motion_plan: Default::default(),
             scroll_driven: false,
             link_events: HashSet::new(),
@@ -601,6 +615,7 @@ impl DocState {
             started: HashSet::new(),
             links,
             tasks: VecDeque::new(),
+            unreached_tasks: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
             entry: SessionEntry::default(),
@@ -672,6 +687,8 @@ impl DocState {
             || !self.svg_checks.is_empty()
             || self.doc.has_changes()
             || self.sheets_changed
+            || !self.animated.is_empty()
+            || self.motion_waits
     }
 
     /// New media (viewport, scale, color scheme): full restyle, and
@@ -704,7 +721,7 @@ impl DocState {
     /// style computation after sheet/media changes or log overflow), then
     /// image source selection and the title.
     pub fn update_style(&mut self) {
-        self.restyle(true);
+        self.restyle(None);
         self.check_images();
         self.check_css_images();
         self.check_svgs();
@@ -721,23 +738,44 @@ impl DocState {
     /// from the last frame (they advance once per frame, as in the HTML
     /// event loop's "update animations" step).
     pub fn update_style_query(&mut self) {
-        self.restyle(false);
+        self.restyle(Some(Asked::Boxes));
     }
 
-    fn restyle(&mut self, frame: bool) {
+    /// [`Self::update_style_query`] for a question about one node.
+    fn update_node_style(&mut self, node: NodeId) {
+        self.restyle(Some(Asked::Node(node)));
+    }
+
+    /// `asked`: for a question from script instead of a frame.
+    fn restyle(&mut self, asked: Option<Asked>) {
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
-        self.restyle_inner(frame);
-        if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
+        let why = (*crate::engine::TRACE_ENGINE).then(|| {
+            self.collect_changes();
+            let mut why = format!(
+                "sheets {} containers {} changes {}:",
+                self.sheets_changed,
+                self.containers_changed,
+                self.pending.changes.len()
+            );
+            for change in self.pending.changes.iter().take(6) {
+                why.push_str(&format!(" {change:?}"));
+            }
+            why
+        });
+        self.restyle_inner(asked);
+        if let Some(why) = why
+            && started.elapsed().as_millis() >= 20
+        {
             eprintln!(
-                "lumen-engine: style {} {} ms",
+                "lumen-engine: style {} {} ms ({why})",
                 if full { "full" } else { "incremental" },
                 started.elapsed().as_millis()
             );
         }
     }
 
-    fn restyle_inner(&mut self, frame: bool) {
+    fn restyle_inner(&mut self, asked: Option<Asked>) {
         self.collect_changes();
         if std::mem::take(&mut self.sheets_dirty) {
             self.rebuild_sheets();
@@ -760,7 +798,7 @@ impl DocState {
                 scroll,
                 ..LayoutTree::default()
             };
-            self.styles = StyleMap::new(0);
+            let old = std::mem::replace(&mut self.styles, StyleMap::new(0));
             let input = StyleInput {
                 document: &self.doc,
                 author_sheets: &self.sheets,
@@ -769,7 +807,8 @@ impl DocState {
                 media: &self.media,
                 text: self.services.text.as_ref(),
             };
-            self.styles = self.services.style.compute_styles(&input);
+            // (Which keeps of `old` only what runs.)
+            self.styles = self.services.style.recompute_styles(&input, old);
             self.check_restyled_svgs();
             self.invalidate_layout();
             self.css_scan = true;
@@ -800,37 +839,39 @@ impl DocState {
         let started = self.styles.take_motion();
         // New ones show their first value at once.
         let mut nodes: Vec<NodeId> = started.iter().map(|m| m.node).collect();
+        nodes.append(&mut self.animated);
         // Bounded: a page that never runs script must not accumulate.
+        self.motion_waits |= !started.is_empty();
         if self.motion.len() < MOTION_LIMIT {
             self.motion.extend(started);
         }
         self.motion_plan.stale |= !nodes.is_empty();
         // Running CSS animations and transitions advance once per frame; the
-        // ones nobody sees when script asks for a value (once per task, as
-        // Chrome's timeline stands still inside one: a read/write loop must
-        // not re-cascade each time).
-        if !frame && self.motion_plan.behind(now, self.viewport.visible) {
-            // What shows keeps the values of the last frame.
-            nodes.extend(self.motion_plan.hidden());
+        // ones nobody sees when script asks for a value that depends on them
+        // (once per task, as Chrome's timeline stands still inside one: a
+        // read/write loop must not re-cascade each time).
+        let visible = self.viewport.visible;
+        if asked.is_some() && !visible && self.motion_plan.behind(now) {
+            self.motion_plan.settle(now);
+            self.tick_motion(None);
+            self.motion_plan.ticked(now, false);
+            return;
+        }
+        if let Some(asked) = asked {
             nodes.extend(self.motion_plan.settle(now));
+            if visible {
+                // What shows keeps the values of the last frame.
+                nodes.extend(self.motion_plan.take_behind(asked, &self.doc, now));
+            }
+        } else if visible {
+            nodes.extend(self.motion_plan.due(now));
+        }
+        if !nodes.is_empty() {
             nodes.sort_unstable();
             nodes.dedup();
-            let only = self.viewport.visible.then_some(&nodes[..]);
-            self.tick_motion(only);
-            self.motion_plan.ticked(now, false);
-        } else {
-            if !frame {
-                nodes.extend(self.motion_plan.settle(now));
-            } else if self.viewport.visible {
-                nodes.extend(self.motion_plan.due(now));
-            }
-            if !nodes.is_empty() {
-                nodes.sort_unstable();
-                nodes.dedup();
-                self.tick_motion(Some(&nodes));
-                if frame {
-                    self.motion_plan.ticked(now, true);
-                }
+            self.tick_motion(Some(&nodes));
+            if asked.is_none() {
+                self.motion_plan.ticked(now, true);
             }
         }
     }
@@ -850,6 +891,12 @@ impl DocState {
             .services
             .style
             .tick_motion(&input, &mut self.styles, nodes);
+        // (It may be the pass that sees a changed attribute.)
+        let events = self.styles.take_motion();
+        self.motion_waits |= !events.is_empty();
+        if self.motion.len() < MOTION_LIMIT {
+            self.motion.extend(events);
+        }
         self.apply_style_damage(damage);
     }
 
@@ -881,6 +928,20 @@ impl DocState {
             return;
         }
         self.refresh_fragments(&changes);
+        for c in &changes {
+            // The text and parts inside a control have styles derived from
+            // the control's by layout.
+            let differs = match c.pseudo {
+                None => content_paint_differs(c.old.as_deref(), self.styles.get(c.node)),
+                Some(_) => true,
+            };
+            if differs
+                && !matches!(c.damage, StyleDamage::None | StyleDamage::Relayout)
+                && draws_its_content(&self.doc, c.node)
+            {
+                self.invalidate_control(c.node);
+            }
+        }
         if changes.iter().any(|c| c.damage == StyleDamage::Transform) {
             self.layout.resolve_transforms();
             // Transformed boxes count towards the overflow around them.
@@ -1046,11 +1107,26 @@ impl DocState {
     /// One layout computation, incrementally when possible.
     fn layout_pass(&mut self) {
         let started = std::time::Instant::now();
+        let why = (*crate::engine::TRACE_ENGINE).then(|| {
+            if let (true, Some(at)) = (self.full_layout, self.full_layout_at) {
+                return format!("asked for in {}:{}", at.file(), at.line());
+            }
+            let name = |&n: &NodeId| {
+                let e = self.doc.element(n);
+                e.map_or(String::new(), |e| {
+                    format!("{}.{}", e.name, e.attr("class").unwrap_or(""))
+                })
+            };
+            let roots: Vec<String> = self.dirty_subtrees.iter().map(name).collect();
+            format!("roots {roots:?} controls {}", self.dirty_controls.len())
+        });
         let patched = self.layout_pass_inner();
         self.layout_epoch += 1;
-        if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
+        if let Some(why) = why
+            && started.elapsed().as_millis() >= 10
+        {
             eprintln!(
-                "lumen-engine: layout {} {} ms ({} fragments)",
+                "lumen-engine: layout {} {} ms ({} fragments, {why})",
                 if patched { "patch" } else { "full" },
                 started.elapsed().as_millis(),
                 self.layout.fragments.len()
@@ -1201,7 +1277,11 @@ impl DocState {
 
     /// Something beyond confined subtree and text-control changes: full
     /// layout.
+    #[track_caller]
     pub fn invalidate_layout(&mut self) {
+        if !self.needs_full_layout() {
+            self.full_layout_at = Some(std::panic::Location::caller());
+        }
         self.layout_dirty = true;
         self.full_layout = true;
         self.dirty_subtrees.clear();
@@ -1234,6 +1314,14 @@ impl DocState {
         } else {
             self.layout_dirty = true;
             self.dirty_subtrees.push(element);
+        }
+    }
+
+    /// The size or content of `element`'s own box may have changed.
+    fn invalidate_box(&mut self, element: NodeId) {
+        match self.doc.node(element).parent() {
+            Some(parent) => self.invalidate_subtree(parent),
+            None => self.invalidate_layout(),
         }
     }
 
@@ -1297,10 +1385,10 @@ impl DocState {
 
     /// Only text control `element`'s value, selection, scroll, focus or
     /// flags changed: its fragments can be relaid out alone, unless a full
-    /// layout is pending anyway. Other controls relayout fully.
+    /// layout is pending anyway. Other controls relayout with their parent.
     pub fn invalidate_control(&mut self, element: NodeId) {
         if !forms::is_text_control(&self.doc, element) {
-            self.invalidate_layout();
+            self.invalidate_box(element);
         } else if !self.needs_full_layout() && !self.dirty_controls.contains(&element) {
             self.layout_dirty = true;
             self.dirty_controls.push(element);
@@ -1576,9 +1664,8 @@ impl DocState {
             return;
         }
         match (el.name.as_str(), name) {
-            ("img", "src" | "srcset" | "sizes" | "crossorigin") | ("video", "poster") => {
-                self.image_checks.push(element)
-            }
+            ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
+            | ("video", "poster") => self.image_checks.push(element),
             ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
                 if let Some(parent) = self.doc.node(element).parent() {
                     self.check_picture(parent);
@@ -1658,6 +1745,7 @@ impl DocState {
         self.failed_images.remove(&node);
         self.detached_images.remove(&node);
         self.image_checks.retain(|&n| n != node);
+        self.lazy_images.forget(node);
         self.svgs.remove(&node);
         self.svg_checks.retain(|&n| n != node);
         self.sheet_overrides.remove(&node);
@@ -1966,11 +2054,7 @@ impl DocState {
                                 "error"
                             }
                         };
-                        // The image's size only affects its parent's subtree.
-                        match self.doc.node(node).parent() {
-                            Some(parent) => self.invalidate_subtree(parent),
-                            None => self.invalidate_layout(),
-                        }
+                        self.invalidate_box(node);
                         // A poster is not the `<video>`'s resource: no event.
                         if self.doc.element(node).is_some_and(|e| e.is("img")) {
                             self.tasks.push_back(Task::Event(
@@ -2130,6 +2214,10 @@ impl DocState {
                 continue;
             };
             let is_img = el.is("img");
+            let lazy = is_img
+                && el
+                    .attr("loading")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
             if !self.doc.is_connected(img) {
                 if is_img {
                     self.check_detached_image(img);
@@ -2150,16 +2238,19 @@ impl DocState {
             if self.image_srcs.get(&img) == Some(&source) {
                 continue;
             }
-            self.image_srcs.insert(img, source.clone());
-            self.failed_images.remove(&img);
             let shared = self
                 .image_srcs
                 .iter()
                 .find(|(n, s)| **n != img && **s == source && self.images.contains_key(n))
                 .and_then(|(n, _)| self.images.get(n).cloned());
+            if lazy && shared.is_none() && self.defer_image(img) {
+                continue;
+            }
+            self.image_srcs.insert(img, source.clone());
+            self.failed_images.remove(&img);
             if let Some(image) = shared {
                 self.images.insert(img, image);
-                self.invalidate_layout();
+                self.invalidate_box(img);
                 if is_img {
                     self.tasks.push_back(Task::Event(
                         EventTarget::Node(img),
@@ -2794,6 +2885,10 @@ impl DocState {
     /// Inner-scroll geometry of `element` (flush first); `None` when it is
     /// not an inner scroll container.
     pub fn scroll_info(&mut self, element: NodeId) -> Option<ElementScroll> {
+        // Most elements asked about do not scroll, whatever moves inside.
+        self.update_node_style(element);
+        self.flush_layout();
+        self.layout.scroll_extent(element)?;
         self.update_style_query();
         self.flush_layout();
         let (scroll, client) = self.layout.scroll_extent(element)?;
@@ -3098,6 +3193,10 @@ impl ScriptHost for DocState {
         &mut self.doc
     }
 
+    fn parser_script(&self) -> bool {
+        lock(&self.marks).write_context.is_some()
+    }
+
     fn detached_image_changed(&mut self, element: NodeId) {
         if self.doc.element(element).is_some_and(|e| e.is("img")) {
             self.image_checks.push(element);
@@ -3210,7 +3309,7 @@ impl ScriptHost for DocState {
             }
         }
         // The replaced box's intrinsic size (or the frame) may have changed.
-        self.invalidate_layout();
+        self.invalidate_box(element);
     }
 
     fn computed_style(
@@ -3218,7 +3317,7 @@ impl ScriptHost for DocState {
         element: NodeId,
         pseudo: Option<PseudoElement>,
     ) -> Option<Arc<ComputedStyle>> {
-        self.update_style_query();
+        self.update_node_style(element);
         if !self.doc.is_connected(element) {
             return None;
         }
@@ -3245,7 +3344,7 @@ impl ScriptHost for DocState {
     }
 
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let rects = self.layout.document_rects_in(
             node,
@@ -3256,24 +3355,31 @@ impl ScriptHost for DocState {
         self.with_block_in_inline_boxes(node, rects)
     }
 
+    fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
+        self.update_node_style(node);
+        self.flush_layout();
+        self.layout
+            .document_text_rects(node, bytes, self.viewport.scroll, &self.geometry)
+    }
+
     fn layout_edges(
         &mut self,
         node: NodeId,
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.used_edges(node, self.styles.get(node))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let i = self.layout.own_fragment(node, self.styles.get(node))?;
         Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         let found = self.layout.own_fragment(node, self.styles.get(node));
         let is_inline = found.is_none_or(|i| {
@@ -3348,8 +3454,45 @@ impl ScriptHost for DocState {
         crate::input::focus_target(&self.doc, &self.styles, node, kind)
     }
 
-    fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {
+    fn set_animation(&mut self, animation: lumen_common::style::ScriptAnimation) {
+        if self.styles.engine_data_ref().is_none() {
+            // Nothing was styled yet.
+            self.update_style_query();
+        }
+        self.animated.push(animation.node);
+        let base = self.doc.base_url();
+        self.services
+            .style
+            .set_animation(&mut self.styles, &base, animation);
+    }
+
+    fn remove_animation(&mut self, node: NodeId, id: u32) {
+        self.animated.push(node);
+        self.services
+            .style
+            .remove_animation(&mut self.styles, node, id);
+    }
+
+    fn control_motion(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: lumen_common::style::MotionControl,
+    ) {
+        self.animated.push(node);
+        self.services
+            .style
+            .control_motion(&mut self.styles, node, name, transition, control);
+    }
+
+    fn take_motion(&mut self) -> Vec<lumen_common::style::MotionEvent> {
         self.update_style_query();
+        std::mem::take(&mut self.motion)
+    }
+
+    fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {
+        self.update_node_style(node);
         self.flush_layout();
         let svg = svg::outermost_svg_of(&self.doc, node).filter(|&s| s != node)?;
         let size = unscaled_svg_size(&self.doc, &self.layout, svg);
@@ -3357,7 +3500,7 @@ impl ScriptHost for DocState {
     }
 
     fn layout_insets(&mut self, node: NodeId) -> Option<lumen_common::geom::Edges<Option<f32>>> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.resolved_insets(node)
     }
@@ -3428,7 +3571,7 @@ impl ScriptHost for DocState {
     }
 
     fn grid_tracks(&mut self, node: NodeId) -> Option<lumen_common::layout::GridTracks> {
-        self.update_style_query();
+        self.update_node_style(node);
         self.flush_layout();
         self.layout.grid_tracks.get(&node).cloned()
     }
@@ -3522,7 +3665,7 @@ impl ScriptHost for DocState {
     }
 
     fn custom_property(&mut self, element: NodeId, name: &str) -> Option<String> {
-        self.update_style_query();
+        self.update_node_style(element);
         if !self.doc.is_connected(element) {
             return None;
         }
@@ -3713,7 +3856,7 @@ impl ScriptHost for DocState {
     fn set_checked(&mut self, element: NodeId, checked: bool) {
         self.sync_forms_around(element);
         forms::set_checked(&mut self.doc, element, checked);
-        self.sync_forms();
+        self.sync_forms_flags();
     }
 
     fn selection(&mut self, element: NodeId) -> Option<TextSelection> {
@@ -3768,7 +3911,7 @@ impl ScriptHost for DocState {
         element: NodeId,
         files: Vec<lumen_common::forms::SelectedFile>,
     ) {
-        if forms::kind(&self.doc, element) == Some(forms::Kind::Input(InputType::File)) {
+        if forms::kind(&self.doc, element) == Some(Kind::Input(InputType::File)) {
             forms::set_files(&mut self.doc, element, files);
             self.sync_control(element);
         }
@@ -4268,6 +4411,36 @@ fn refresh_fragments(
         }
     }
     (painted, everywhere)
+}
+
+/// `node` is a form control whose text or parts layout makes from its
+/// value, not from child elements.
+fn draws_its_content(doc: &Document, node: NodeId) -> bool {
+    matches!(
+        forms::kind(doc, node),
+        Some(
+            Kind::Input(_)
+                | Kind::Textarea
+                | Kind::Select
+                | Kind::OptionEl
+                | Kind::Optgroup
+                | Kind::Progress
+        )
+    )
+}
+
+/// The styles differ in how the text and parts inside a control paint.
+fn content_paint_differs(old: Option<&ComputedStyle>, new: Option<&Arc<ComputedStyle>>) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    old.color != new.color
+        || old.text_fill_color != new.text_fill_color
+        || old.text_shadow != new.text_shadow
+        || old.visibility != new.visibility
+        || old.decorations != new.decorations
+        || old.color_scheme != new.color_scheme
+        || old.accent_color != new.accent_color
 }
 
 /// The styles differ only in the colors, shadows and outline the element's

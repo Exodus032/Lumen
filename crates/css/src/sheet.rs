@@ -1692,7 +1692,7 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 self.keyframes.push(Arc::new(crate::keyframes::Keyframes {
                     name,
                     media: self.media.clone(),
-                    frames,
+                    frames: frames.into(),
                 }));
             }
             AtPrelude::PositionTry(name) => {

@@ -394,6 +394,12 @@ pub trait ScriptHost {
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
 
+    /// [`Self::layout_rects`] of the bytes `bytes` of a text node.
+    fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
+        let _ = bytes;
+        self.layout_rects(node)
+    }
+
     /// Used margins and padding (px) of `node`'s first fragment, for the
     /// resolved values of `margin-*`/`padding-*` (`getComputedStyle` gives
     /// `auto` and percentages as px); `None` when not rendered.
@@ -437,6 +443,33 @@ pub trait ScriptHost {
     fn overflow_size(&mut self, node: NodeId) -> Option<Size> {
         let _ = node;
         None
+    }
+
+    /// `Element.animate()`: run or change an animation.
+    fn set_animation(&mut self, animation: crate::style::ScriptAnimation) {
+        let _ = animation;
+    }
+
+    /// Animation `id` of `node` has no effect any more.
+    fn remove_animation(&mut self, node: NodeId, id: u32) {
+        let _ = (node, id);
+    }
+
+    /// Change a running CSS animation or transition of `node`.
+    fn control_motion(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: crate::style::MotionControl,
+    ) {
+        let _ = (node, name, transition, control);
+    }
+
+    /// Bring styles up to date and return what that did to CSS animations
+    /// and transitions, as [`ScriptContext::motion`] gets it otherwise.
+    fn take_motion(&mut self) -> Vec<crate::style::MotionEvent> {
+        Vec::new()
     }
 
     /// The CSS `transform` of the SVG element `node` (inside an image) as a
@@ -730,6 +763,14 @@ pub trait ScriptHost {
     fn print(&mut self, step: PrintStep) -> bool {
         let _ = step;
         false
+    }
+
+    /// The script about to run is the parser's own: its `document.write`
+    /// output goes into the document right after it. Scripts inserted by
+    /// other scripts cannot write (browsers ignore them, too), although the
+    /// parser may still be waiting for one of its own when they run.
+    fn parser_script(&self) -> bool {
+        true
     }
 
     /// `src`, `srcset` or `sizes` of the disconnected `<img>` `element` was
@@ -1374,8 +1415,29 @@ pub trait ScriptContext {
     /// in flight. `None` = nothing scheduled.
     fn next_wakeup(&self) -> Option<Instant>;
 
-    /// `requestAnimationFrame` callbacks are registered.
+    /// `requestAnimationFrame` callbacks are registered and may run now.
     fn wants_animation_frame(&self) -> bool;
+
+    /// When they may run (`None`: there are none). Loops that draw WebGL
+    /// are held back while nobody sees them or uses the page.
+    fn animation_frame_due(&self) -> Option<Instant> {
+        self.wants_animation_frame().then(Instant::now)
+    }
+
+    /// The tab has WebGL canvases: [`Self::canvas_views`] and
+    /// [`Self::user_input`] matter.
+    fn paces_canvases(&self) -> bool {
+        false
+    }
+
+    /// Whether the tab is visible, and which canvases (by surface) are in
+    /// view; `None`: it is not in the document.
+    fn canvas_views(&mut self, visible: bool, views: &[(u32, Option<bool>)]) {
+        let _ = (visible, views);
+    }
+
+    /// The user moved, clicked, scrolled or typed in the page.
+    fn user_input(&mut self) {}
 
     /// Run an editing command in the focused `contenteditable` host at the
     /// current selection (`command` is an `InputEvent.inputType` such as
@@ -1452,11 +1514,11 @@ pub trait ScriptContext {
         let _ = (first_paint, first_contentful);
     }
 
-    /// CSS animations/transitions started by the last style update: fire
-    /// their `animation*`/`transition*` events (start now, end after the
-    /// delay and duration).
-    fn motion(&mut self, starts: &[crate::style::MotionStart]) {
-        let _ = starts;
+    /// What the last style updates did to CSS animations and transitions:
+    /// fire their `animation*`/`transition*` events, now and when the rest
+    /// of each run comes to them.
+    fn motion(&mut self, events: &[crate::style::MotionEvent]) {
+        let _ = events;
     }
 
     /// Run the registered animation frame callbacks with
@@ -1469,6 +1531,13 @@ pub trait ScriptContext {
 
     /// Run a full garbage collection (tab hidden, memory pressure).
     fn collect_garbage(&mut self);
+
+    /// Collect what loading the page left behind, unless the heap is so
+    /// large that this stalls the page (it was collected while it grew, and
+    /// the engine collects again a little later).
+    fn collect_load_garbage(&mut self) {
+        self.collect_garbage();
+    }
 
     /// Bytes currently allocated by the JS heap (for budgets and MEMORY.md).
     fn heap_bytes(&self) -> usize;

@@ -79,17 +79,18 @@ impl VideoDecoder {
         }
     }
 
+    /// A frame the caller is done with: its memory serves the next one.
+    pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
+        match self {
+            VideoDecoder::H264(decoder) => decoder.recycle(frame),
+            VideoDecoder::Vpx(decoder) => decoder.recycle(frame),
+        }
+    }
+
     pub fn signal_eos(&mut self) -> Result<(), Error> {
         match self {
             VideoDecoder::H264(decoder) => decoder.signal_eos(),
             VideoDecoder::Vpx(decoder) => decoder.signal_eos(),
-        }
-    }
-
-    pub fn flush(&mut self) {
-        match self {
-            VideoDecoder::H264(decoder) => decoder.flush(),
-            VideoDecoder::Vpx(decoder) => decoder.flush(),
         }
     }
 }
@@ -137,9 +138,7 @@ impl AudioDecoder {
             } => match Layout::parse(codec_private) {
                 Some(layout) => MultistreamDecoder::new(layout, codec_private)
                     .map(|decoder| AudioDecoder::OpusSurround(decoder, None)),
-                None => {
-                    OpusDecoder::new(codec_private, *rate, *channels).map(AudioDecoder::Opus)
-                }
+                None => OpusDecoder::new(codec_private, *rate, *channels).map(AudioDecoder::Opus),
             },
             Codec::Flac {
                 rate,

@@ -150,7 +150,7 @@ pub(super) fn align_and_position_item(
     let size_style = style.size();
     let inherent_size = size_style
         .maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
+        .apply_aspect_ratio_within(aspect_ratio, || (style.min_size().maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis)), style.max_size().maybe_resolve(containing_block_size, |val, basis| tree.calc(val, basis))))
         .maybe_add(box_sizing_adjustment);
     let min_size = style
         .min_size()

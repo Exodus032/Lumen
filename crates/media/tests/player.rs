@@ -175,6 +175,60 @@ fn moov_at_end_progressive_playback_reaches_ended() {
     play_to_end("tiny-moov-end.mp4");
 }
 
+/// Paused off screen a player keeps no decoder, but its picture, and goes on
+/// from there; also from a place in the middle of a group of pictures.
+#[test]
+fn a_player_nobody_sees_rests_and_goes_on() {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    for name in ["tiny.mp4", "tiny-vp9-opus.webm"] {
+        let fetcher = Arc::new(FixtureFetcher {
+            data: fixture(name),
+            calls: Mutex::new(0),
+        });
+        let url = lumen_common::Url::parse("http://127.0.0.1:8137/film").expect("url");
+        let request = Request {
+            cache: CacheMode::NoStore,
+            credentials: Credentials::Omit,
+            ..Request::from_browser(url, Destination::Other)
+        };
+        let mut player = Player::open(request, fetcher, true, None);
+        player.set_volume(0.0, true);
+        player.play();
+        let mut progress = Progress::new();
+        while player.current_time() < 0.3 {
+            progress.check(&player);
+            let _ = player.surface().current_frame();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        player.pause();
+        player.set_visible(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !player.resting() {
+            assert!(Instant::now() < deadline, "{name} still decodes");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let time = player.current_time();
+        let picture = player.surface().current_frame().expect("its picture");
+        assert_eq!(Some((picture.width, picture.height)), player.video_size());
+        assert!(picture.origin_clean);
+        let before = player.state().frames_presented;
+
+        player.set_visible(true);
+        player.play();
+        let mut progress = Progress::new();
+        let mut events = Vec::new();
+        while !events.contains(&PlayerEvent::Ended) {
+            progress.check(&player);
+            events.extend(player.take_events());
+            let _ = player.surface().current_frame();
+            assert!(player.current_time() >= time, "{name} jumped back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!player.resting());
+        assert!(player.state().frames_presented > before + 2, "{name}");
+    }
+}
+
 /// A recording whose first picture comes 57 ms after its first sound.
 #[test]
 fn a_video_track_that_starts_late_plays() {

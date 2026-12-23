@@ -76,7 +76,9 @@ pub enum DisplayItem {
     /// frame's own size at draw time, so a resolution switch needs no
     /// relayout. `opacity` as for [`DisplayItem::Image`]; `controls` draws the
     /// native bar from [`crate::media::controls_layout`]. A `Video` item draws
-    /// nothing while the surface has no frame and there is no poster.
+    /// nothing while the surface has no frame and there is no poster. The
+    /// poster covers the frames of an untouched surface
+    /// ([`VideoSurface::untouched`](crate::media::VideoSurface::untouched)).
     Video {
         rect: Rect,
         surface: VideoSurfaceRef,

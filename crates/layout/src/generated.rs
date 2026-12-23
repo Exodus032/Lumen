@@ -27,12 +27,9 @@ pub(crate) struct Generated {
     /// Instances in scope, outermost first (a stack: scopes nest in tree order).
     counters: Vec<Counter>,
     quote_depth: u32,
-    /// Some `content` used a quote (`open-quote`, `no-close-quote`, …):
-    /// quote depth then carries across boxes ([`crate::memo`]).
-    pub quotes_used: bool,
     /// Element boxes being built, outermost first: the instance count when
     /// the box was entered and whether its subtree read or changed an
-    /// instance created before that ([`Self::open_box`]).
+    /// instance created before that, or a quote ([`Self::open_box`]).
     frames: Vec<(usize, bool)>,
     /// An operation found no instance of its counter (or read every
     /// instance of one: `counters()`). In a box built on its own an outer
@@ -61,10 +58,19 @@ impl Generated {
     /// The element box opened last ends (after [`Self::leave`]): whether
     /// counters cross its edge — its subtree read or changed an instance
     /// created before it, or an instance it created stays in scope after
-    /// it (for its following siblings).
+    /// it (for its following siblings) — or quotes do: it has some, whose
+    /// marks depend on the depth outside.
     pub fn close_box(&mut self) -> bool {
         let (len, touched) = self.frames.pop().expect("open box");
         touched || self.counters.len() > len
+    }
+
+    /// A quote (`open-quote`, `no-close-quote`, …) is used: every open box
+    /// depends on the quote depth it is entered with.
+    fn quoted(&mut self) {
+        for f in &mut self.frames {
+            f.1 = true;
+        }
     }
 
     /// Instance `i` is read or changed: every open box entered after it
@@ -272,23 +278,23 @@ impl Generated {
                     }
                 }
                 ContentItem::OpenQuote => {
-                    self.quotes_used = true;
+                    self.quoted();
                     out.push_str(quote(self.quote_depth, true));
                     self.quote_depth += 1;
                 }
                 ContentItem::CloseQuote => {
-                    self.quotes_used = true;
+                    self.quoted();
                     if self.quote_depth > 0 {
                         self.quote_depth -= 1;
                         out.push_str(quote(self.quote_depth, false));
                     }
                 }
                 ContentItem::NoOpenQuote => {
-                    self.quotes_used = true;
+                    self.quoted();
                     self.quote_depth += 1;
                 }
                 ContentItem::NoCloseQuote => {
-                    self.quotes_used = true;
+                    self.quoted();
                     self.quote_depth = self.quote_depth.saturating_sub(1);
                 }
                 // Images are boxes, not text (see `Builder::content_box`).

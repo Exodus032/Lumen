@@ -299,6 +299,11 @@ impl crate::webgl::Host for Rc<Shared> {
         self.hub.eviction_notice(self.hub_realm())
     }
 
+    fn pace_notice(&self) -> Box<dyn Fn() -> crate::webgl::pace::Notify> {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.pace_notice(realm))
+    }
+
     fn warn(&self, text: &str) {
         self.console(ConsoleLevel::Warn, text, None);
     }
@@ -507,6 +512,8 @@ pub(crate) struct MediaSlot {
     pub player: Box<dyn MediaPlayer>,
     pub element: Option<NodeId>,
     pub surface: VideoSurfaceRef,
+    /// The element is in the viewport (as far as known).
+    pub seen: bool,
 }
 
 /// Media players of one context, by id handed to script (`M.create`).
@@ -633,6 +640,10 @@ pub(crate) struct Shared {
     pub last_pending: Cell<Option<Instant>>,
     pub time_origin: Instant,
     pub raf_wanted: Cell<bool>,
+    /// The animation frame loops that draw WebGL.
+    pub gl_pace: crate::webgl::pace::Pace,
+    /// The document has a fullscreen element.
+    pub fullscreen: Cell<bool>,
     /// Intersection/resize observers have targets (layout changes then
     /// request an animation frame so they re-check).
     pub observers_active: Cell<bool>,
@@ -665,6 +676,10 @@ pub(crate) struct Shared {
     pub current_script: Cell<Option<NodeId>>,
     /// `document.write` output of the running parser-inserted script.
     pub write_buffer: RefCell<Option<String>>,
+    /// The last node the running script wrote, and the last one any script
+    /// in `<head>` wrote into the body.
+    pub written: Cell<Option<NodeId>>,
+    pub written_to_body: Cell<Option<NodeId>>,
     /// The script-created parser of `document.open()` on a frame document
     /// whose own parse finished (see `docwrite.rs`).
     pub script_parser: RefCell<Option<crate::docwrite::ScriptParser>>,
@@ -870,6 +885,8 @@ impl Shared {
             last_pending: Cell::new(None),
             time_origin,
             raf_wanted: Cell::new(false),
+            gl_pace: Default::default(),
+            fullscreen: Cell::new(false),
             observers_active: Cell::new(false),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
@@ -885,6 +902,8 @@ impl Shared {
             perf_win_loaded: Cell::new(false),
             current_script: Cell::new(None),
             write_buffer: RefCell::new(None),
+            written: Cell::new(None),
+            written_to_body: Cell::new(None),
             script_parser: RefCell::new(None),
             user_activation: Cell::new(false),
             host_files: RefCell::new(Vec::new()),

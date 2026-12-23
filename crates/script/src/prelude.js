@@ -414,11 +414,15 @@ function evs(e) {
   if (!s) throw new TypeError('Illegal invocation');
   return s;
 }
+const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs(this).trusted; } }, 'isTrusted');
+isTrusted.configurable = false;
 class Event {
   constructor(type, init) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
     init = init || {};
     this[EV] = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, path: null, rawPath: null };
+    // (An own property of every event, as WebIDL's `LegacyUnforgeable`.)
+    Object.defineProperty(this, 'isTrusted', isTrusted);
   }
   get type() { return evs(this).type; }
   get target() { return evs(this).target; }
@@ -429,7 +433,6 @@ class Event {
   get cancelable() { return evs(this).cancelable; }
   get composed() { return evs(this).composed; }
   get defaultPrevented() { return evs(this).canceled; }
-  get isTrusted() { return evs(this).trusted; }
   get timeStamp() { return evs(this).time; }
   get returnValue() { return !evs(this).canceled; }
   set returnValue(v) { if (!v) this.preventDefault(); }
@@ -530,6 +533,7 @@ class EventTarget {
     }
     type = String(type);
     if (type === 'storage' && t === G) N.storage(0, 7, '', '');
+    if (type === 'animationiteration' || type === 'webkitAnimationIteration') I.iterationEvents = true;
     if (type === 'devicechange' && I.perm) I.perm.watchDevices(t);
     let list = map.get(type);
     if (!list) map.set(type, (list = []));
@@ -659,6 +663,7 @@ function getHandler(t, type) {
   return h ? h.fn : null;
 }
 function setHandler(t, type, v) {
+  if (type === 'animationiteration') I.iterationEvents = true;
   const h = handlerEntry(t, type, true);
   if (isElement(t)) h.attr = N.getAttr(t[ID], 'on' + type);
   else if (t === G && windowReflected(type)) { const b = N.body(); h.attr = b == null ? null : N.getAttr(b, 'on' + type); }
@@ -1272,7 +1277,8 @@ defineProps(Document.prototype, Object.assign({
   // A loaded frame document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
-    if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
+    if (r === 4) { epoch++; sweepDirty = true; if (/\b(id|name)\s*=/i.test(s)) I.syncNamedElements(); }
+    else if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
   },
   writeln(...parts) { this.write(parts.join('') + '\n'); },
   open() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docOpen(); } return this; },
@@ -1343,7 +1349,7 @@ I.docFrames = () => N.frameList().filter(e => {
 // remove closing dialogs and toasts). Rows: [node, name, transition,
 // delay s, duration s, iterations].
 // (The `dom` chunk dispatches them.)
-I.motion = list => { loadChunk('dom'); I.motionEvents(list, addTimer); };
+I.motion = (rows, later) => { loadChunk('dom'); I.motionEvents(rows, { addTimer, clearTimer, makeTrusted, dispatch }, later); };
 I.userSelection = (a, ao, f, fo) => { loadChunk('range'); I.setUserSelection(a, ao, f, fo); };
 I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(command, data, caret); };
 I.print = () => { loadChunk('win'); I.printNow(); };
@@ -1429,13 +1435,30 @@ I.runTimer = id => {
 };
 const rafs = new Map();
 let rafSeq = 0;
+// Callbacks that callbacks drawing WebGL asked for, with the loop they are
+// (`I.glLoop` paces it).
+const drawing = new Map();
+const undraw = id => {
+  const loop = drawing.get(id);
+  if (drawing.delete(id) && ![...drawing.values()].includes(loop)) I.glLoop.end(loop);
+};
 I.runFrame = ts => {
-  const list = [...rafs];
-  rafs.clear();
+  const list = [...rafs].filter(([id]) => !drawing.has(id) || !(I.glLoop.wait(drawing.get(id)) > 0));
+  for (const [id] of list) rafs.delete(id);
   N.rafWanted(false);
-  for (const [, cb] of list) {
+  for (const [id, cb] of list) {
+    const before = rafSeq, loop = drawing.get(id) || 0, gl = I.glLoop;
+    drawing.delete(id);
+    if (gl) gl.start();
     try { cb(ts); } catch (e) { report(e); }
+    const next = gl ? gl.finish(loop) : 0;
+    if (!next) continue;
+    let waits = false;
+    for (let n = before + 1; n <= rafSeq; n++) if (rafs.has(n)) { drawing.set(n, next); waits = true; }
+    if (!waits) gl.end(next);
   }
+  // (Those have their own time.)
+  if (drawing.size && drawing.size === rafs.size) N.rafWanted(false);
   // Intersection observers (`extra` chunk) after the callbacks.
   if (I.ioUpdate) I.ioUpdate();
 };
@@ -1500,7 +1523,11 @@ const windowFns = {
   clearInterval(id) { clearTimer(id); },
   requestAnimationFrame(cb) { if (typeof cb !== 'function') throw new TypeError('callback is not a function'); const id = ++rafSeq; rafs.set(id, cb); N.rafWanted(true); return id; },
   // (Observers may still want the frame: running it with no callbacks is harmless.)
-  cancelAnimationFrame(id) { rafs.delete(+id); if (!rafs.size && !I.ioUpdate) N.rafWanted(false); },
+  cancelAnimationFrame(id) {
+    rafs.delete(+id);
+    undraw(+id);
+    if (!rafs.size && !I.ioUpdate) N.rafWanted(false);
+  },
   requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => { loadChunk('win'); cb(I.idleDeadline(start)); }, 1, [], false); },
   cancelIdleCallback(id) { clearTimer(id); },
   queueMicrotask: typeof G.queueMicrotask === 'function' ? G.queueMicrotask : cb => { Promise.resolve().then(cb); },
@@ -1624,7 +1651,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
-  + 'wc customElements ShadowRoot CSSStyleSheet Animation CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
+  + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
@@ -1779,7 +1806,7 @@ lazyLayer(Document.prototype, 'dom');
 lazyLayer(Node.prototype, 'dom');
 lazyLayer(SVGElement.prototype, 'svg');
 Object.assign(I, {
-  assign: Object.assign,
+  assign: Object.assign, addTimer, clearTimer,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,

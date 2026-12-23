@@ -286,7 +286,7 @@ pub fn compute_flexbox_layout(
         style
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
+            .apply_aspect_ratio_within(aspect_ratio, || (style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)), style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))))
             .maybe_add(box_sizing_adjustment)
             .maybe_clamp(min_size, max_size)
     } else {
@@ -878,7 +878,7 @@ fn generate_anonymous_flex_items(
                 size: child_style
                     .size()
                     .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
+                    .apply_aspect_ratio_within(aspect_ratio, || (child_style.min_size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis)), child_style.max_size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))))
                     .maybe_add(box_sizing_adjustment),
                 size_style: child_style.size(),
                 min_size: child_style

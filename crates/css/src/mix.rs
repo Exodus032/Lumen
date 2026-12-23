@@ -1,0 +1,304 @@
+//! Where an animation is in its keyframes, and specified values between two
+//! others.
+//!
+//! [`MotionProp`]s interpolate as computed values. All other properties mix
+//! here, before the cascade computes them: lengths become `calc()`, so units
+//! keep their meaning.
+//!
+//! [`MotionProp`]: crate::motion::MotionProp
+
+use std::sync::Arc;
+
+use lumen_common::style::{Color, ColorScheme, TimingFunction};
+
+use crate::keyframes::Keyframe;
+use crate::layers::{PosSpec, SizeSpec};
+use crate::motion::{idle_filter, lerp, lerp_color, lerp_filter};
+use crate::properties::{
+    ClipPathSpec, FilterSpec, LineHeightSpec, PaintSpec, Prop, RadiusSpec, ShadowSpec, Value,
+    WeightSpec,
+};
+use crate::values::{Calc, ColorSpec, Len, LenSpec, Unit};
+
+/// The keyframes of one property around the current one. `None`: the
+/// element's own value (there is no keyframe at 0 or 1); else the value and
+/// whether it adds to the element's own.
+pub(crate) struct Step<'k> {
+    pub from: Option<(&'k Value, bool)>,
+    pub to: Option<(&'k Value, bool)>,
+    /// How far between the two, eased (easings may leave `0..=1`).
+    pub t: f32,
+}
+
+/// Where `prop` is at `p` of `frames`. In CSS a later keyframe replaces an
+/// earlier one at the same offset; script's two are a jump.
+pub(crate) fn step<'k>(
+    frames: &'k [Keyframe],
+    prop: Prop,
+    p: f32,
+    easing: TimingFunction,
+    css: bool,
+) -> Option<Step<'k>> {
+    type Stop<'k> = (f32, TimingFunction, Option<(&'k Value, bool)>);
+    let mut stops: Vec<Stop<'k>> = frames
+        .iter()
+        .filter_map(|f| {
+            let d = f.block.decls.iter().rev().find(|d| d.prop == prop)?;
+            Some((
+                f.offset,
+                f.easing.unwrap_or(easing),
+                Some((&d.value, f.add)),
+            ))
+        })
+        .collect();
+    // (Stable: keyframes of one offset keep their order.)
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if css {
+        stops.reverse();
+        stops.dedup_by_key(|s| s.0);
+        stops.reverse();
+    }
+    if stops.first()?.0 > 0.0 {
+        stops.insert(0, (0.0, easing, None));
+    }
+    if stops.last()?.0 < 1.0 {
+        stops.push((1.0, easing, None));
+    }
+    let hi = stops
+        .iter()
+        .position(|s| s.0 > p)
+        .unwrap_or(stops.len() - 1)
+        .max(1);
+    let (from, to) = (stops.get(hi - 1)?, stops.get(hi)?);
+    let width = to.0 - from.0;
+    let t = if width > 0.0 {
+        (p - from.0) / width
+    } else if p < from.0 {
+        0.0
+    } else {
+        1.0
+    };
+    Some(Step {
+        from: from.2,
+        to: to.2,
+        t: if (0.0..=1.0).contains(&t) {
+            from.1.eval(t)
+        } else {
+            t
+        },
+    })
+}
+
+/// The longhands `frames` declare.
+pub(crate) fn declared(frames: &[Keyframe]) -> Vec<Prop> {
+    let mut props = Vec::new();
+    for d in frames.iter().flat_map(|f| &f.block.decls) {
+        if !props.contains(&d.prop) {
+            props.push(d.prop);
+        }
+    }
+    props
+}
+
+/// The value `t` of the way from `a` to `b`; `None` when there is none
+/// between them. `current` stands for `currentColor`.
+pub(crate) fn mix(
+    a: &Value,
+    b: &Value,
+    t: f32,
+    current: Color,
+    scheme: ColorScheme,
+) -> Option<Value> {
+    use Value as V;
+    let len = |a: &LenSpec, b: &LenSpec| mix_len(a, b, t);
+    let num = |a: f32, b: f32| lerp(a, b, t);
+    let pos = |a: &PosSpec, b: &PosSpec| mix_pos(a, b, t);
+    let color = |a: &ColorSpec, b: &ColorSpec| {
+        let (a, b) = (a.resolve(current, scheme), b.resolve(current, scheme));
+        ColorSpec::Rgba(lerp_color(a, b, t))
+    };
+    let shadow = |a: &ShadowSpec, b: &ShadowSpec| -> Option<ShadowSpec> {
+        let of = |s: &ShadowSpec| s.color.unwrap_or(ColorSpec::CurrentColor);
+        (a.inset == b.inset).then_some(())?;
+        Some(ShadowSpec {
+            inset: a.inset,
+            offset_x: len(&a.offset_x, &b.offset_x)?,
+            offset_y: len(&a.offset_y, &b.offset_y)?,
+            blur: len(&a.blur, &b.blur)?,
+            spread: len(&a.spread, &b.spread)?,
+            color: Some(color(&of(a), &of(b))),
+        })
+    };
+    let no_shadow = |like: &ShadowSpec| ShadowSpec {
+        inset: like.inset,
+        offset_x: LenSpec::ZERO,
+        offset_y: LenSpec::ZERO,
+        blur: LenSpec::ZERO,
+        spread: LenSpec::ZERO,
+        color: Some(ColorSpec::Rgba(Color::TRANSPARENT)),
+    };
+    let radius = |a: &RadiusSpec, b: &RadiusSpec| match (a, b) {
+        (RadiusSpec::Length(a), RadiusSpec::Length(b)) => Some(RadiusSpec::Length(len(a, b)?)),
+        (a, b) => (a == b).then(|| a.clone()),
+    };
+    let edges = |a: &[LenSpec; 4], b: &[LenSpec; 4]| -> Option<[LenSpec; 4]> {
+        let all: Option<Vec<LenSpec>> = a.iter().zip(b).map(|(a, b)| len(a, b)).collect();
+        all?.try_into().ok()
+    };
+    Some(match (a, b) {
+        (V::WithText(a, _), b) => return mix(a, b, t, current, scheme),
+        (a, V::WithText(b, _)) => return mix(a, b, t, current, scheme),
+        (a, b) if a == b => a.clone(),
+        (V::Length(a), V::Length(b)) => V::Length(len(a, b)?),
+        (V::Number(a), V::Number(b)) => V::Number(num(*a, *b)),
+        (V::Integer(a), V::Integer(b)) => V::Integer(num(*a as f32, *b as f32).round() as i32),
+        (V::ZIndex(Some(a)), V::ZIndex(Some(b))) => {
+            V::ZIndex(Some(num(*a as f32, *b as f32).round() as i32))
+        }
+        (V::AspectRatio(Some(a)), V::AspectRatio(Some(b))) if *a > 0.0 && *b > 0.0 => {
+            V::AspectRatio(Some(num(a.ln(), b.ln()).exp()))
+        }
+        (V::Color(a), V::Color(b)) => V::Color(color(a, b)),
+        (V::AutoColor(Some(a)), V::AutoColor(Some(b))) => V::AutoColor(Some(color(a, b))),
+        (V::Paint(PaintSpec::Color(a)), V::Paint(PaintSpec::Color(b))) => {
+            V::Paint(PaintSpec::Color(color(a, b)))
+        }
+        (V::Radius(a, x), V::Radius(b, y)) => V::Radius(len(a, b)?, len(x, y)?),
+        (V::Spacing(a, x), V::Spacing(b, y)) => V::Spacing(len(a, b)?, len(x, y)?),
+        (V::Origin(x, y, z), V::Origin(x1, y1, z1)) => {
+            V::Origin(len(x, x1)?, len(y, y1)?, len(z, z1)?)
+        }
+        (V::Thickness(Some(a)), V::Thickness(Some(b))) => V::Thickness(Some(len(a, b)?)),
+        (V::Pos(a), V::Pos(b)) => V::Pos(pos(a, b)?),
+        (V::ObjectPos(a, x), V::ObjectPos(b, y)) => V::ObjectPos(pos(a, b)?, pos(x, y)?),
+        (V::LayerSize(SizeSpec::Explicit(a, x)), V::LayerSize(SizeSpec::Explicit(b, y))) => {
+            V::LayerSize(SizeSpec::Explicit(len(a, b)?, len(x, y)?))
+        }
+        (V::Layers(a), V::Layers(b)) if a.len() == b.len() => V::Layers(
+            a.iter()
+                .zip(b.iter())
+                .map(|(a, b)| mix(a, b, t, current, scheme))
+                .collect::<Option<_>>()?,
+        ),
+        (V::FontWeight(WeightSpec::Abs(a)), V::FontWeight(WeightSpec::Abs(b))) => {
+            let weight = num(f32::from(*a), f32::from(*b)).round();
+            V::FontWeight(WeightSpec::Abs(weight.clamp(1.0, 1000.0) as u16))
+        }
+        (V::LineHeight(LineHeightSpec::Number(a)), V::LineHeight(LineHeightSpec::Number(b))) => {
+            V::LineHeight(LineHeightSpec::Number(num(*a, *b).max(0.0)))
+        }
+        (V::LineHeight(LineHeightSpec::Len(a)), V::LineHeight(LineHeightSpec::Len(b))) => {
+            V::LineHeight(LineHeightSpec::Len(len(a, b)?))
+        }
+        (V::Shadows(a), V::Shadows(b)) => V::Shadows(
+            (0..a.len().max(b.len()))
+                .map(|i| {
+                    let x = a.get(i).cloned().or_else(|| b.get(i).map(no_shadow))?;
+                    let y = b.get(i).cloned().or_else(|| a.get(i).map(no_shadow))?;
+                    shadow(&x, &y)
+                })
+                .collect::<Option<_>>()?,
+        ),
+        (V::Filter(a), V::Filter(b)) => {
+            let idle = |f: &FilterSpec| {
+                Some(match f {
+                    FilterSpec::Op(op) => FilterSpec::Op(idle_filter(op)?),
+                    FilterSpec::Blur(_) => FilterSpec::Blur(LenSpec::ZERO),
+                    FilterSpec::DropShadow(s) => FilterSpec::DropShadow(no_shadow(s)),
+                    FilterSpec::Url(_) => return None,
+                })
+            };
+            V::Filter(
+                (0..a.len().max(b.len()))
+                    .map(|i| {
+                        let x = a.get(i).cloned().or_else(|| idle(b.get(i)?))?;
+                        let y = b.get(i).cloned().or_else(|| idle(a.get(i)?))?;
+                        Some(match (&x, &y) {
+                            (FilterSpec::Op(a), FilterSpec::Op(b)) => {
+                                FilterSpec::Op(lerp_filter(a, b, t)?)
+                            }
+                            (FilterSpec::Blur(a), FilterSpec::Blur(b)) => {
+                                FilterSpec::Blur(len(a, b)?)
+                            }
+                            (FilterSpec::DropShadow(a), FilterSpec::DropShadow(b)) => {
+                                FilterSpec::DropShadow(shadow(a, b)?)
+                            }
+                            _ => return None,
+                        })
+                    })
+                    .collect::<Option<_>>()?,
+            )
+        }
+        (V::ClipPath(Some(a)), V::ClipPath(Some(b))) => {
+            use ClipPathSpec as C;
+            V::ClipPath(Some(Arc::new(match (&**a, &**b) {
+                (
+                    C::Inset { insets, radii },
+                    C::Inset {
+                        insets: insets1,
+                        radii: radii1,
+                    },
+                ) => C::Inset {
+                    insets: edges(insets, insets1)?,
+                    radii: edges(radii, radii1)?,
+                },
+                (C::Circle(r, x, y), C::Circle(r1, x1, y1)) => {
+                    C::Circle(radius(r, r1)?, pos(x, x1)?, pos(y, y1)?)
+                }
+                (C::Ellipse(a, b, x, y), C::Ellipse(a1, b1, x1, y1)) => {
+                    C::Ellipse(radius(a, a1)?, radius(b, b1)?, pos(x, x1)?, pos(y, y1)?)
+                }
+                (C::Polygon(a), C::Polygon(b)) if a.len() == b.len() => C::Polygon(
+                    a.iter()
+                        .zip(b)
+                        .map(|((x, y), (x1, y1))| Some((len(x, x1)?, len(y, y1)?)))
+                        .collect::<Option<_>>()?,
+                ),
+                _ => return None,
+            })))
+        }
+        _ => return None,
+    })
+}
+
+/// `None` next to keywords.
+fn mix_len(a: &LenSpec, b: &LenSpec, t: f32) -> Option<LenSpec> {
+    if a == b {
+        return Some(a.clone());
+    }
+    // (Zero is zero in every unit.)
+    let unit = |a: &Len, b: &Len| {
+        let zero = |l: &Len| l.v == 0.0 && l.unit != Unit::Percent;
+        if a.unit == b.unit || zero(b) {
+            Some(a.unit)
+        } else {
+            zero(a).then_some(b.unit)
+        }
+    };
+    if let (LenSpec::Len(a), LenSpec::Len(b)) = (a, b)
+        && let Some(unit) = unit(a, b)
+    {
+        let v = lerp(a.v, b.v, t);
+        return Some(LenSpec::Len(Len { v, unit }));
+    }
+    let term = |l: &LenSpec, share: f32| {
+        let l = match l {
+            LenSpec::Len(l) => Calc::Len(*l),
+            LenSpec::Calc(c) => (**c).clone(),
+            _ => return None,
+        };
+        Some(Box::new(Calc::Mul(Box::new(l), Box::new(Calc::Num(share)))))
+    };
+    Some(LenSpec::Calc(Arc::new(Calc::Add(
+        term(a, 1.0 - t)?,
+        term(b, t)?,
+    ))))
+}
+
+fn mix_pos(a: &PosSpec, b: &PosSpec, t: f32) -> Option<PosSpec> {
+    (a.from_end == b.from_end).then_some(())?;
+    Some(PosSpec {
+        from_end: a.from_end,
+        len: mix_len(&a.len, &b.len, t)?,
+    })
+}

@@ -17,8 +17,8 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
 };
 use lumen_common::net::{
-    CacheMode, Client, Destination, Initiator, Method, Request, Response, Source, Tainting,
-    is_internal_page,
+    CacheMode, Client, Destination, FetchTiming, Initiator, Method, Request, Response, Source,
+    Tainting, is_internal_page,
 };
 use lumen_common::script::{DomEvent, EventTarget, NavigationTiming};
 use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
@@ -29,14 +29,79 @@ use lumen_common::{Error, Origin, Url};
 
 use crate::css::{self, SheetDecl};
 use crate::docs;
-use crate::engine::{Cancelled, Engine};
+use crate::engine::Engine;
 use crate::forms;
 use crate::frames::FrameMessage;
 use crate::framing;
+use crate::load::{Jobs, Load};
 use crate::loader::{Asker, FetchCx};
 use crate::scripts::{self, FragmentMarks};
 use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource};
+
+/// A navigation whose response is awaited.
+pub(crate) struct Navigation {
+    url: Url,
+    initiator: Initiator,
+    entry: SessionEntry,
+    /// The entry comes back as the user left it.
+    restored: bool,
+    /// For the subresources.
+    cache: CacheMode,
+    /// `view-source:`: the URL whose source is shown.
+    view_source: Option<Url>,
+    /// The page started this while it was loading itself (a redirect by
+    /// script): nobody will use what it still does.
+    pub(crate) redirect: bool,
+    kind: LoadKind,
+}
+
+/// The answer to a document request, when it was here, and how it came.
+pub(crate) type Fetched = (lumen_common::Result<Response>, Instant, Option<FetchTiming>);
+
+/// One style sheet fetch of a load, with its import tree.
+pub(crate) enum SheetJob {
+    Tree(Asker, Url, Vec<String>),
+    Imports(Arc<dyn Stylesheet>, Vec<String>),
+}
+
+/// A parsed document whose style sheets are being fetched.
+pub(crate) struct Unstyled {
+    doc: Document,
+    images: ImageMap,
+    title: Option<String>,
+    html: bool,
+    script_lines: HashMap<NodeId, u32>,
+    pdf: Option<Box<crate::pdf::PdfView>>,
+    scripting: bool,
+    encoding: &'static Encoding,
+    cx: FetchCx,
+    pattern_misses: Vec<forms::PatternMiss>,
+    /// The sheets in document order, as far as they are here.
+    sources: Vec<SheetSource>,
+    /// Sheets not here yet.
+    missing: usize,
+    refresh_header: Option<String>,
+    restored: bool,
+    entry: SessionEntry,
+    timing: NavigationTiming,
+}
+
+impl Unstyled {
+    pub(crate) fn waiting(&self) -> bool {
+        self.missing > 0
+    }
+
+    /// The fetch for `sources[index]` ended: a link's sheets, or what a
+    /// `<style>` sheet imports (which comes before it).
+    pub(crate) fn sheet_arrived(&mut self, index: usize, sheets: Vec<Arc<dyn Stylesheet>>) {
+        self.missing -= 1;
+        let source = &mut self.sources[index];
+        let own = std::mem::replace(&mut source.sheets, sheets);
+        source.sheets.extend(own);
+        source.failed = source.sheets.is_empty();
+    }
+}
 
 /// A freshly built document before styling.
 struct Built {
@@ -91,6 +156,11 @@ impl Engine {
             });
             return;
         }
+        // The shell counts on the latest navigation only: one that has not
+        // committed yet is over, also when this one stays in the document.
+        if matches!(self.load, Some(Load::Document(..))) {
+            self.abort_load();
+        }
         // A POST is never a same-document navigation.
         let same_document = post.is_none()
             && match kind {
@@ -116,18 +186,19 @@ impl Engine {
             });
             return;
         }
+        let redirect = self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });
         self.loading = Some(url.clone());
         self.navigation_start = Instant::now();
-        if self.load(url, kind, post, initiator, entry).is_err() {
-            self.abort_load();
-        }
+        self.start_load(url, kind, post, initiator, entry, redirect);
+        self.advance_load();
     }
 
     /// End the load in flight as cancelled (Stop, superseding Navigate):
     /// pending background fetches are dropped, the shell keeps its frame.
     pub(crate) fn abort_load(&mut self) {
+        self.load = None;
         let Some(url) = self.loading.take() else {
             return;
         };
@@ -277,17 +348,18 @@ impl Engine {
         }
     }
 
-    /// The whole pipeline for one navigation, up to the first frame and the
-    /// start of the image fetches (the loop finishes the load when they are
-    /// done). Emits everything except the cancellation report.
-    fn load(
+    /// Request the document of a navigation; [`Self::advance_load`] takes it
+    /// from there: document → style sheets → parser scripts → first frame.
+    /// The loop finishes the load when the images are done.
+    fn start_load(
         &mut self,
         url: Url,
         kind: LoadKind,
         post: Option<Arc<PostData>>,
         initiator: Initiator,
         mut entry: SessionEntry,
-    ) -> Result<(), Cancelled> {
+        redirect: bool,
+    ) {
         if kind == LoadKind::Normal {
             // A new entry's.
             entry.state = None;
@@ -318,7 +390,7 @@ impl Engine {
                 Error::Network("Invalid view-source URL".to_owned()),
                 initiator,
             );
-            return Ok(());
+            return;
         }
         let mut fetch_url = view_source.clone().unwrap_or_else(|| url.clone());
         let checks = self.navigation_checks(&mut fetch_url, kind, &initiator);
@@ -355,19 +427,28 @@ impl Engine {
                 request.referrer = Some(referrer.clone());
             }
         }
-        let fetcher = self.services.fetcher.clone();
-        let response = if url.scheme() == "about"
-            && matches!(url.path(), "srcdoc" | "blank")
+        let nav = Navigation {
+            url,
+            initiator,
+            entry,
+            restored,
+            cache,
+            view_source,
+            redirect,
+            kind,
+        };
+        if nav.url.scheme() == "about"
+            && matches!(nav.url.path(), "srcdoc" | "blank")
             && self.frame_srcdoc.is_some()
         {
             // (`about:blank` starts with what the page wrote into it.)
-            let body = match url.path() {
+            let body = match nav.url.path() {
                 "blank" => self.frame_srcdoc.take(),
                 _ => self.frame_srcdoc.clone(),
             }
             .unwrap_or_default();
-            Ok(Response {
-                url: url.clone(),
+            let response = Response {
+                url: nav.url.clone(),
                 status: 200,
                 headers: vec![(
                     "Content-Type".to_owned(),
@@ -375,19 +456,36 @@ impl Engine {
                 )],
                 body: body.as_bytes().to_vec(),
                 tainting: Tainting::Basic,
-            })
-        } else {
-            self.parallel(1, |_| fetcher.fetch(&request))?
-                .pop()
-                .expect("one job, one result")
-        };
+            };
+            self.document_arrived(nav, (Ok(response), Instant::now(), None));
+            return;
+        }
+        let fetcher = self.services.fetcher.clone();
+        let jobs = Jobs::new(self.wake.clone(), move |()| {
+            let response = fetcher.fetch(&request);
+            (response, Instant::now(), fetcher.timing(&request))
+        });
+        jobs.push(0, ());
+        self.load = Some(Load::Document(jobs, Box::new(nav)));
+    }
+
+    /// The document's response is here: commit, parse, ask for its sheets.
+    pub(crate) fn document_arrived(&mut self, nav: Navigation, (response, end, timing): Fetched) {
+        let Navigation {
+            url,
+            initiator,
+            mut entry,
+            restored,
+            cache,
+            view_source,
+            redirect: _,
+            kind,
+        } = nav;
         let timing = NavigationTiming {
             kind,
             start: self.navigation_start,
-            end: Instant::now(),
-            fetch: fetcher
-                .timing(&request)
-                .filter(|t| t.response >= self.navigation_start),
+            end,
+            fetch: timing.filter(|t| t.response >= self.navigation_start),
             status: response.as_ref().map_or(0, |r| r.status),
             body_size: response.as_ref().map_or(0, |r| r.body.len() as u64),
         };
@@ -395,14 +493,14 @@ impl Engine {
             Ok(response) => response,
             Err(error) => {
                 self.fail(url, error, initiator);
-                return Ok(());
+                return;
             }
         };
         // Clickjacking protection, before anything of the response is used.
         if let Err(why) = framing::check(&response.headers, &response.url, &self.frame_ancestors) {
             self.console_error(why.clone());
             self.fail(url, Error::Blocked(why), initiator);
-            return Ok(());
+            return;
         }
         let response = match &view_source {
             // The source as a generated document (no scripts, colored HTML).
@@ -432,7 +530,7 @@ impl Engine {
             Some(Ok(opened)) => Some(opened),
             Some(Err(error)) => {
                 self.fail(url, error, initiator);
-                return Ok(());
+                return;
             }
             None => None,
         };
@@ -464,7 +562,7 @@ impl Engine {
                 url,
                 error: Error::Cancelled,
             });
-            return Ok(());
+            return;
         }
 
         // Fragments survive redirects.
@@ -491,7 +589,6 @@ impl Engine {
         }
         self.document_initiator = Some(initiator.clone());
         self.commit(&final_url, &security.origin);
-        self.checkpoint()?;
 
         // JavaScript is decided once per navigation; the document keeps it
         // (the PDF viewer never runs script).
@@ -507,7 +604,7 @@ impl Engine {
             Ok(built) => built,
             Err(error) => {
                 self.fail(final_url, error, initiator);
-                return Ok(());
+                return;
             }
         };
         let Built {
@@ -531,7 +628,6 @@ impl Engine {
         if let Some(title) = &title {
             self.emit(EngineEvent::TitleChanged(title.clone()));
         }
-        self.checkpoint()?;
 
         // Step 2: element state the first style can already see, sheets, style.
         let encoding = if html {
@@ -546,7 +642,62 @@ impl Engine {
         let pattern_misses = forms::sync(&mut doc, &forms::Patterns::default());
         let target = fragment_element(&doc);
         doc.set_target(target);
-        let sources = self.load_stylesheets(&doc, &cx, encoding)?;
+        let (sources, wanted) = stylesheets(&doc, &cx);
+        let fetch = cx.clone();
+        let jobs = Jobs::new(self.wake.clone(), move |job| match job {
+            SheetJob::Tree(asker, url, media) => {
+                css::fetch_link(&fetch, &asker, &url, &media, encoding)
+            }
+            SheetJob::Imports(sheet, media) => {
+                css::imports_of(&fetch, &sheet, &media, encoding, &mut Vec::new(), 0)
+            }
+        });
+        let missing = wanted.len();
+        for (index, job) in wanted {
+            jobs.push(index, job);
+        }
+        let page = Unstyled {
+            doc,
+            images,
+            title,
+            html,
+            script_lines,
+            pdf,
+            scripting,
+            encoding,
+            cx,
+            pattern_misses,
+            sources,
+            missing,
+            refresh_header,
+            restored,
+            entry,
+            timing,
+        };
+        self.load = Some(Load::Styles(jobs, Box::new(page)));
+    }
+
+    /// The style sheets are here: style and install the document, then
+    /// collect its scripts.
+    pub(crate) fn styles_arrived(&mut self, page: Unstyled) {
+        let Unstyled {
+            mut doc,
+            images,
+            title,
+            html,
+            script_lines,
+            pdf,
+            scripting,
+            encoding,
+            cx,
+            pattern_misses,
+            sources,
+            missing: _,
+            refresh_header,
+            restored,
+            mut entry,
+            timing,
+        } = page;
         let media = MediaContext {
             scripting,
             ..self.media()
@@ -568,7 +719,6 @@ impl Engine {
             text: self.services.text.as_ref(),
         });
         drop((sheets, scoped));
-        self.checkpoint()?;
         let marks = Arc::new(Mutex::new(FragmentMarks::default()));
         let parts = self.doc_parts(cx.clone(), marks.clone(), encoding, false, scripting, title);
         self.install(
@@ -588,33 +738,38 @@ impl Engine {
             st.entry = entry;
         }
 
+        self.load_fragment = !restored;
         // Steps 3–6, first frame, step 7.
-        let async_scripts = if html && scripting {
-            self.run_parser_scripts(&cx, encoding, &script_lines)?
-        } else {
-            Vec::new()
-        };
+        let run = self.parser_scripts(cx, encoding, &script_lines, html && scripting);
+        self.load = Some(Load::Scripts(Box::new(run)));
+    }
+
+    /// The parser scripts ran (`DOMContentLoaded`): focus, the first frame
+    /// if there was none yet, and the URL's fragment.
+    pub(crate) fn document_ready(&mut self) {
         self.autofocus();
         self.autofill_login_check();
-        self.frame_dirty = true;
+        self.frame_dirty |= !self.painted;
         self.render(true);
-        self.load_fragment = !restored;
         if self.load_fragment {
             self.focus_fragment();
         }
         self.load_scrolled = self.scroll_to_fragment(None);
         self.pdf_installed();
-        self.run_async_scripts(async_scripts)?;
+    }
+
+    /// Every parser script ran: the load only waits for images and frames.
+    pub(crate) fn scripts_done(&mut self) {
         if let Some(state) = self.state() {
             state.borrow_mut().queue_parser_link_events();
         }
 
         // Step 8: images were queued by the first rendering update; frames
         // start now so the window `load` can wait for theirs.
+        self.wake_lazy_images();
         self.awaiting_images = true;
         self.sync_frames();
         self.maybe_finish_load();
-        Ok(())
     }
 
     /// Once the load's images are in: final frame, `load` events,
@@ -657,7 +812,7 @@ impl Engine {
         if let crate::engine::Content::Page(page) = &mut self.content
             && let Some(script) = page.script.as_ref()
         {
-            script.borrow_mut().collect_garbage();
+            script.borrow_mut().collect_load_garbage();
         }
         if self.loading.take().is_some() {
             self.emit(EngineEvent::LoadFinished);
@@ -717,6 +872,7 @@ impl Engine {
     /// `LoadFailed`, then an error page (and its title) in place of the
     /// document. Its "Try again" link repeats the request of `initiator`.
     fn fail(&mut self, url: Url, error: Error, initiator: Initiator) {
+        self.load = None;
         self.loading = None;
         self.awaiting_images = false;
         self.frames_deadline = None;
@@ -847,6 +1003,7 @@ impl Engine {
             timings: self.resource_timings.clone(),
             notes: self.resource_notes.clone(),
             script: self.services.script.clone(),
+            media: self.services.media.clone(),
         }
     }
 
@@ -1026,77 +1183,6 @@ impl Engine {
         })
     }
 
-    /// Author stylesheets in document order, each preceded by its nested
-    /// `@import`s. Links and the imports of `<style>` sheets load ≤ 6 at a
-    /// time (each job follows its own import tree).
-    fn load_stylesheets(
-        &mut self,
-        doc: &Document,
-        cx: &FetchCx,
-        encoding: &'static Encoding,
-    ) -> Result<Vec<SheetSource>, Cancelled> {
-        enum Job {
-            Tree(Asker, Url, Vec<String>),
-            Imports(Arc<dyn Stylesheet>, Vec<String>),
-        }
-        let base = doc.base_url();
-        let mut sources = Vec::new();
-        let mut jobs: Vec<(usize, Job)> = Vec::new();
-        for decl in css::sheet_decls(doc, &HashMap::new(), true) {
-            let (element, key, scope) = (decl.element(), decl.key(), decl.scope());
-            let link = decl_link(&decl);
-            let sheets = match decl {
-                SheetDecl::Inline { css, media, .. } => {
-                    let sheet = cx.style.parse_stylesheet_quirks(
-                        &css,
-                        &base,
-                        &css::media_refs(&media),
-                        cx.quirks,
-                    );
-                    if !sheet.imports().is_empty() {
-                        jobs.push((sources.len(), Job::Imports(sheet.clone(), media)));
-                    }
-                    vec![sheet]
-                }
-                SheetDecl::Link {
-                    url, media, asker, ..
-                } => {
-                    jobs.push((sources.len(), Job::Tree(asker, url, media)));
-                    Vec::new()
-                }
-            };
-            sources.push(SheetSource {
-                element,
-                scope,
-                key,
-                link,
-                sheets,
-                failed: false,
-            });
-        }
-        let loaded = self.parallel(jobs.len(), |i| match &jobs[i].1 {
-            Job::Tree(asker, url, media) => css::fetch_link(cx, asker, url, media, encoding),
-            Job::Imports(sheet, media) => {
-                css::imports_of(cx, sheet, media, encoding, &mut Vec::new(), 0)
-            }
-        })?;
-        for ((index, job), sheets) in jobs.into_iter().zip(loaded) {
-            let source = &mut sources[index];
-            match job {
-                Job::Tree(..) => {
-                    source.failed = sheets.is_empty();
-                    source.sheets = sheets;
-                }
-                Job::Imports(..) => {
-                    let own = source.sheets.pop();
-                    source.sheets = sheets;
-                    source.sheets.extend(own);
-                }
-            }
-        }
-        Ok(sources)
-    }
-
     /// After a load: scroll to the committed URL's fragment target, unless
     /// it is where we already scrolled (`previous`) or the load restores a
     /// session-history entry.
@@ -1117,6 +1203,47 @@ impl Engine {
         }
         target
     }
+}
+
+/// The author style sheets of `doc` in document order and the fetches they
+/// need, each with its index: links, and what `<style>` sheets import.
+fn stylesheets(doc: &Document, cx: &FetchCx) -> (Vec<SheetSource>, Vec<(usize, SheetJob)>) {
+    let base = doc.base_url();
+    let mut sources = Vec::new();
+    let mut jobs = Vec::new();
+    for decl in css::sheet_decls(doc, &HashMap::new(), true) {
+        let (element, key, scope) = (decl.element(), decl.key(), decl.scope());
+        let link = decl_link(&decl);
+        let sheets = match decl {
+            SheetDecl::Inline { css, media, .. } => {
+                let sheet = cx.style.parse_stylesheet_quirks(
+                    &css,
+                    &base,
+                    &css::media_refs(&media),
+                    cx.quirks,
+                );
+                if !sheet.imports().is_empty() {
+                    jobs.push((sources.len(), SheetJob::Imports(sheet.clone(), media)));
+                }
+                vec![sheet]
+            }
+            SheetDecl::Link {
+                url, media, asker, ..
+            } => {
+                jobs.push((sources.len(), SheetJob::Tree(asker, url, media)));
+                Vec::new()
+            }
+        };
+        sources.push(SheetSource {
+            element,
+            scope,
+            key,
+            link,
+            sheets,
+            failed: false,
+        });
+    }
+    (sources, jobs)
 }
 
 /// Whether a frame's document at `url`, navigated to by `initiator`, may

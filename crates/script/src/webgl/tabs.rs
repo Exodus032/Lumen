@@ -37,11 +37,31 @@ impl Tabs {
         tabs.insert(id, Arc::downgrade(&tab));
         tab
     }
+
+    /// The tab if it has contexts.
+    pub fn find(&self, id: TabId) -> Option<Arc<Tab>> {
+        lock(&self.tabs).get(&id)?.upgrade()
+    }
+
+    /// A document is gone.
+    pub fn leave(&self, realm: u64) {
+        let tabs: Vec<_> = lock(&self.tabs)
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for tab in tabs {
+            tab.watch.leave(realm);
+        }
+    }
 }
 
-/// The contexts of one tab, oldest first.
 #[derive(Default)]
-pub(crate) struct Tab(Mutex<Vec<Member>>);
+pub(crate) struct Tab {
+    /// The contexts, oldest first.
+    members: Mutex<Vec<Member>>,
+    /// What decides how often they draw.
+    pub watch: super::pace::Watch,
+}
 
 struct Member {
     id: u64,
@@ -65,7 +85,7 @@ impl Tab {
     pub fn join(self: &Arc<Tab>, notify: impl Fn() + Send + 'static) -> (Share, bool) {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut members = lock(&self.0);
+        let mut members = lock(&self.members);
         let full = members.iter().filter(|m| !m.evicted).count() >= MAX_LIVE;
         if full && let Some(oldest) = members.iter_mut().find(|m| !m.evicted) {
             oldest.evicted = true;
@@ -87,21 +107,21 @@ impl Tab {
 
 impl Share {
     pub fn evicted(&self) -> bool {
-        lock(&self.tab.0)
+        lock(&self.tab.members)
             .iter()
             .any(|m| m.id == self.id && m.evicted)
     }
 
     /// Record that the context holds `bytes`.
     pub fn set(&self, bytes: u64) {
-        if let Some(m) = lock(&self.tab.0).iter_mut().find(|m| m.id == self.id) {
+        if let Some(m) = lock(&self.tab.members).iter_mut().find(|m| m.id == self.id) {
             m.bytes = bytes;
         }
     }
 
     /// The same if the tab's contexts stay within the budget with it.
     pub fn claim(&self, bytes: u64) -> bool {
-        let mut members = lock(&self.tab.0);
+        let mut members = lock(&self.tab.members);
         let others = members.iter().filter(|m| m.id != self.id).map(|m| m.bytes);
         let total = others.fold(bytes, u64::saturating_add);
         if total > MAX_BYTES {
@@ -116,7 +136,7 @@ impl Share {
 
 impl Drop for Share {
     fn drop(&mut self) {
-        lock(&self.tab.0).retain(|m| m.id != self.id);
+        lock(&self.tab.members).retain(|m| m.id != self.id);
     }
 }
 
