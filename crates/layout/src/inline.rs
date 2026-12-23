@@ -1442,6 +1442,17 @@ fn box_offsets(ic: &InlineContent, content_w: f32, content_h: Option<f32>) -> Ve
     out
 }
 
+/// What `text-box-trim: trim-start` removes above `line`.
+pub(crate) fn over_trim(ic: &InlineContent, line: &LineOut) -> f32 {
+    let strut = ic.strut;
+    let over = match ic.text_box_edge.unwrap_or_default().0 {
+        TextEdgeOver::Text => strut.ascent,
+        TextEdgeOver::Cap => strut.cap_height,
+        TextEdgeOver::Ex => strut.x_height,
+    };
+    line.baseline - over - line.top
+}
+
 /// The `text-box-trim` amounts above the first and below the last line of
 /// these lines: from the line box edge to the root inline
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
@@ -1451,18 +1462,9 @@ fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
     else {
         return (0.0, 0.0);
     };
-    let (over, under) = ic.text_box_edge.unwrap_or_default();
+    let (_, under) = ic.text_box_edge.unwrap_or_default();
     let strut = ic.strut;
-    let start = if ic.trim.0 {
-        let o = match over {
-            TextEdgeOver::Text => strut.ascent,
-            TextEdgeOver::Cap => strut.cap_height,
-            TextEdgeOver::Ex => strut.x_height,
-        };
-        first.baseline - o - first.top
-    } else {
-        0.0
-    };
+    let start = if ic.trim.0 { over_trim(ic, first) } else { 0.0 };
     let end = if ic.trim.1 {
         let u = match under {
             TextEdgeUnder::Text => strut.descent,
@@ -1724,6 +1726,8 @@ fn layout_lines(
         let mut extra = 0.0;
         let start_offset = if rtl { free } else { 0.0 };
         let offset = match ic.text_align {
+            // Content that does not fit sticks out at the end of the line.
+            _ if rtl && used > avail => avail - used,
             TextAlign::Left | TextAlign::WebkitLeft => 0.0,
             TextAlign::Right | TextAlign::WebkitRight => free,
             TextAlign::Start => start_offset,

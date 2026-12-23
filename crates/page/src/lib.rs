@@ -117,6 +117,7 @@ mod session;
 mod state;
 mod svg;
 mod targets;
+mod timelines;
 mod view_source;
 
 use std::sync::Arc;

@@ -82,6 +82,7 @@ mod subgrid;
 mod subtree;
 mod table;
 mod tree;
+mod turn;
 
 use lumen_common::dom::NodeId;
 use lumen_common::geom::Size;
@@ -106,6 +107,7 @@ impl LayoutEngine for TaffyLayout {
             input.images,
             input.css_images,
             input.videos,
+            input.viewport.height,
         );
         let Some(root) = builder.build_root() else {
             return LayoutTree {
@@ -131,6 +133,15 @@ impl LayoutEngine for TaffyLayout {
                 .filter_map(|(b, a)| Some((tree.node(b).dom?, a)))
                 .collect()
         });
+        // `position-visibility: no-overflow`.
+        let overflowing: Vec<NodeId> = anchor::Anchors::overflowing(&tree)
+            .filter(|&n| {
+                let style = input.styles.get(n);
+                style
+                    .and_then(|s| s.property_text("position-visibility"))
+                    .is_some_and(|t| &**t == "no-overflow")
+            })
+            .collect();
         let pos = emit::absolute_positions(&tree, root, tree.node(root).layout.location);
         let position_areas: Vec<(NodeId, lumen_common::geom::Rect)> =
             tree.anchors.as_ref().map_or_else(Vec::new, |st| {
@@ -151,6 +162,7 @@ impl LayoutEngine for TaffyLayout {
         let root_fragment = emitter.emit_box(root, None);
         let mut out = emitter.finish(Some(root_fragment), input.viewport);
         out.anchored = anchored;
+        out.unfit = overflowing;
         out.position_areas = position_areas;
         memo::Memo::attach(&mut out, records, anchors_used);
         out

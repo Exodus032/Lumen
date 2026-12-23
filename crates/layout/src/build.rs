@@ -16,9 +16,11 @@
 
 use std::sync::Arc;
 
+use crate::turn::{Turned, TurnedStyles};
 use lumen_common::dom::{
     Document, ElementData, ElementState, Namespace, NodeData, NodeId as DomId,
 };
+use lumen_common::flow::WritingMode;
 use lumen_common::forms::InputType;
 use lumen_common::layout::{CssImageMap, ImageMap};
 use lumen_common::media::VideoMap;
@@ -73,6 +75,12 @@ pub(crate) struct Builder<'a> {
     next_token: u32,
     /// Average character widths for control sizing (this layout only).
     avg: AvgCharCache,
+    /// The writing mode the tree is laid out in: `styles` are turned from
+    /// it to horizontal text ([`crate::turn`]).
+    mode: WritingMode,
+    /// The styles as computed.
+    physical: &'a StyleMap,
+    viewport_height: f32,
     /// Top-layer elements in top-layer order: their boxes are children of
     /// the root box, not of their parent's (CSS Positioned Layout 4 §3), so
     /// positioned, transformed or clipping ancestors do not affect them.
@@ -279,6 +287,7 @@ impl<'a> Builder<'a> {
         images: &'a ImageMap,
         css_images: Option<&'a CssImageMap>,
         videos: &'a VideoMap,
+        viewport_height: f32,
     ) -> Builder<'a> {
         Builder {
             doc,
@@ -293,6 +302,9 @@ impl<'a> Builder<'a> {
             first_letter: None,
             next_token: 0,
             avg: AvgCharCache::default(),
+            mode: WritingMode::HorizontalTb,
+            physical: styles,
+            viewport_height,
             hoisted: Vec::new(),
         }
     }
@@ -652,6 +664,13 @@ impl<'a> Builder<'a> {
         // before the descendants are built).
         let named = style.anchor.as_ref().and_then(|a| {
             let st = self.tree.anchors.get_or_insert_default();
+            if st.invokers.is_empty() {
+                st.invokers.extend(
+                    doc.top_layer()
+                        .iter()
+                        .filter_map(|e| Some((e.node, e.invoker?))),
+                );
+            }
             (!a.names.is_empty()).then(|| {
                 st.named.push(Named::Box(NodeId::from(usize::MAX)));
                 st.named.len() - 1
@@ -684,6 +703,79 @@ impl<'a> Builder<'a> {
         node
     }
 
+    /// Build `id` as text in `mode` in a tree of its own ([`crate::turn`]).
+    fn build_turned(
+        &mut self,
+        id: DomId,
+        e: &ElementData,
+        style: &Arc<ComputedStyle>,
+        parent: ParentKind,
+        mode: WritingMode,
+    ) -> NodeId {
+        let styles = TurnedStyles::new(self.doc, self.physical, id, mode);
+        let own = styles.map.get(id).cloned();
+        let mut inner = Builder {
+            mode,
+            physical: self.physical,
+            counters: std::mem::take(&mut self.counters),
+            ..Builder::new(
+                self.doc,
+                &styles.map,
+                self.text,
+                self.images,
+                self.css_images,
+                self.videos,
+                self.viewport_height,
+            )
+        };
+        let root = inner.build_box_inner(id, e, own.as_ref().unwrap_or(style), ParentKind::Item);
+        self.counters = std::mem::take(&mut inner.counters);
+        self.hoisted.append(&mut inner.hoisted);
+        let mut tree = inner.tree;
+        tree.holds_all = Some(root);
+        let ts = &mut tree.node_mut(root).taffy;
+        ts.position = taffy::Position::Relative;
+        ts.float = taffy::Float::None;
+        ts.inset = taffy::Rect::auto();
+        ts.margin = taffy::Rect::zero();
+        let turned = Turned::new(tree, root, styles, mode, self.mode, self.viewport_height);
+        let role = Role {
+            in_flow_parent: parent == ParentKind::Flow,
+            replaced: false,
+        };
+        let mut ts = self.taffy_style(style, Inner::Flow, role);
+        if self.doc.document_element() == Some(id) {
+            ts.min_size.width = taffy::LengthPercentageAuto::percent(1.0);
+        }
+        if role.in_flow_parent && style.width == LengthPercentageAuto::Auto {
+            // Its width is its block size: as much as the lines take.
+            ts.size.width = taffy::Dimension::fit_content();
+        }
+        self.tree.push(BoxNode::new(
+            BoxKind::Turned(Box::new(turned)),
+            Some(id),
+            style.clone(),
+            ts,
+        ))
+    }
+
+    /// The writing mode of `id`'s contents: the root's comes from the body
+    /// (CSS Writing Modes 4 §8.1).
+    fn mode_of(&self, id: DomId, e: &ElementData, style: &ComputedStyle) -> WritingMode {
+        if style.writing_mode.is_vertical() || !e.is("html") {
+            return style.writing_mode;
+        }
+        let doc = self.doc;
+        let body = doc
+            .flat_children(id)
+            .find(|&c| doc.element(c).is_some_and(|e| e.is("body")))
+            .filter(|_| doc.document_element() == Some(id));
+        let mode = body
+            .and_then(|b| self.physical.get(b))
+            .map(|s| s.writing_mode);
+        mode.unwrap_or(style.writing_mode)
+    }
+
     fn build_box_inner(
         &mut self,
         id: DomId,
@@ -691,6 +783,12 @@ impl<'a> Builder<'a> {
         style: &Arc<ComputedStyle>,
         parent: ParentKind,
     ) -> NodeId {
+        let mode = self.mode_of(id, e, style);
+        if mode != self.mode {
+            self.first_line = None;
+            self.first_letter = None;
+            return self.build_turned(id, e, style, parent, mode);
+        }
         if let Some(kind) = control::control_kind(id, e, self.images) {
             self.first_line = None;
             self.first_letter = None;
@@ -708,7 +806,11 @@ impl<'a> Builder<'a> {
             };
             return control::build(&mut cx, id, e, style, kind, ts);
         }
-        if let Some(rep) = self.replaced(id, e, style) {
+        if let Some(mut rep) = self.replaced(id, e, style) {
+            if self.mode.is_vertical() {
+                rep.natural = rep.natural.map(|(w, h)| (h, w));
+                rep.ratio = rep.ratio.map(|r| 1.0 / r);
+            }
             self.first_line = None;
             self.first_letter = None;
             let role = Role {
@@ -1108,6 +1210,7 @@ impl<'a> Builder<'a> {
         data.groups.push(crate::columns::ColumnGroup {
             wrapper,
             breaks: vec![0.0],
+            lifts: vec![0.0],
             height: 0.0,
         });
         boxes.push(wrapper);

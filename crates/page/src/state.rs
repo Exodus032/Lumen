@@ -299,6 +299,8 @@ pub(crate) struct DocState {
     pub motion: Vec<lumen_common::style::MotionStart>,
     /// The running CSS animations/transitions and which of them need frames.
     pub(crate) motion_plan: crate::motion::MotionPlan,
+    /// Scrolling drives some animation: it needs a rendering update.
+    pub(crate) scroll_driven: bool,
     /// `<link rel=preload|modulepreload|prefetch>`s that got their `load`.
     link_events: HashSet<NodeId>,
     /// The parser's stylesheet `<link>`s (fetched before scripts ran) and
@@ -569,6 +571,7 @@ impl DocState {
             scroll_focus: None,
             motion: Vec::new(),
             motion_plan: Default::default(),
+            scroll_driven: false,
             link_events: HashSet::new(),
             parser_links,
             patch_roots: None,
@@ -828,7 +831,7 @@ impl DocState {
     }
 
     /// Advance the animations of `nodes` (ascending; `None`: all).
-    fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
+    pub(crate) fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
         let input = StyleInput {
             document: &self.doc,
             author_sheets: &self.sheets,
@@ -2830,6 +2833,7 @@ impl DocState {
         if to == current {
             return Some(to);
         }
+        self.paint_dirty |= self.scroll_driven;
         Arc::make_mut(&mut self.layout.scroll)
             .offsets
             .insert(element, to);
@@ -2839,14 +2843,6 @@ impl DocState {
             self.scroll_events.push(element);
         }
         Some(to)
-    }
-
-    /// The first box of `element` itself, not of its pseudo-elements.
-    fn own_fragment(&self, element: NodeId) -> Option<&lumen_common::layout::Fragment> {
-        let i = self
-            .layout
-            .own_fragment(element, self.styles.get(element))?;
-        self.layout.fragments.get(i)
     }
 
     /// The raw (unscrolled, untransformed) border box of `element`'s
@@ -3282,7 +3278,7 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_style_query();
         self.flush_layout();
-        self.own_fragment(node).map(|f| (f.margin, f.padding))
+        self.layout.used_edges(node, self.styles.get(node))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
@@ -3303,6 +3299,9 @@ impl ScriptHost for DocState {
         // An inline element is all its boxes, block-level children included.
         let boxes = if is_inline {
             self.layout_rects(node)
+                .into_iter()
+                .map(|r| r.snapped())
+                .collect()
         } else {
             Vec::new()
         };
@@ -3313,7 +3312,7 @@ impl ScriptHost for DocState {
             return Some((rect, rect));
         };
         let f = &self.layout.fragments[first];
-        let mut rect = self.layout.element_rect(first);
+        let mut rect = self.layout.element_rect(first).snapped();
         let mut padding = rect.deflate(&f.border);
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
@@ -4278,6 +4277,7 @@ fn stacks(s: &ComputedStyle) -> bool {
     s.opacity < 1.0
         || !s.mask_image.is_none()
         || s.transform.is_some()
+        || s.space.is_some()
         || !s.filter.is_empty()
         || s.clip_path.is_some()
         || s.isolate
@@ -4366,6 +4366,7 @@ mod tests {
             padding: EdgeSizes::ZERO,
             kind: FragmentKind::Box,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         }
     }
