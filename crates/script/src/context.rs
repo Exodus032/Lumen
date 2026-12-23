@@ -1043,6 +1043,10 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
     }
 }
 
+/// Heaps beyond 2/3 of this are not collected at the end of a load: that
+/// takes 100 ms and more.
+const LOAD_GC_MAX_THRESHOLD: rquickjs::qjs::size_t = 36 << 20;
+
 /// Worker, port and channel events run per loop turn at most this long.
 const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
 
@@ -1723,6 +1727,20 @@ impl ScriptContext for JsContext {
             self.runtime.run_gc();
         }
         collected.set(Some((realm, Instant::now())));
+    }
+
+    fn collect_load_garbage(&mut self) {
+        // QuickJS sets the threshold to 1.5 times what its last own
+        // collection left. (Measuring the heap costs as much as collecting.)
+        // SAFETY: the context and its runtime are alive.
+        #[allow(unsafe_code)]
+        let threshold = unsafe {
+            let raw = self.context.as_raw().as_ptr();
+            rquickjs::qjs::JS_GetGCThreshold(rquickjs::qjs::JS_GetRuntime(raw))
+        };
+        if threshold < LOAD_GC_MAX_THRESHOLD {
+            self.collect_garbage();
+        }
     }
 
     fn heap_bytes(&self) -> usize {

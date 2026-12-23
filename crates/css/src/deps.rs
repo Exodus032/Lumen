@@ -10,10 +10,12 @@
 //! [`Targets`] ("invalidation sets"): the selectors concerned, bucketed by
 //! a necessary feature (id, class, tag or attribute name) of their subject,
 //! so a `class` change on `<html>` used by `.client-js .toc` looks only at
-//! the `.toc` elements, not the whole document. For `class`/`id` changes a
-//! candidate is marked only if the selector, with every top-level simple
-//! selector mentioning the changed name dropped, matches it now (necessary
-//! for it to have matched before or to match after the change). Subjects
+//! the `.toc` elements, not the whole document. For `class`/`id`/state
+//! changes a candidate is marked only if the selector, with every top-level
+//! simple selector mentioning a name or state that changed anywhere in the
+//! document dropped, matches it now, and its compound with the dependency
+//! matches the changed element (both are necessary for the candidate to
+//! have matched before or to match after the changes). Subjects
 //! without a feature are checked on every element of the subtree, or (when
 //! no such check is possible) mark the whole subtree.
 //!
@@ -101,55 +103,146 @@ fn subject_features(compound: &[Simple]) -> Option<Vec<(u64, bool)>> {
     })
 }
 
-/// Whether `sel` uses `:visited` anywhere (its visited-mode matches cannot
-/// be checked against the normal-mode relaxation).
-fn uses_visited(sel: &Selector) -> bool {
-    sel.compounds.iter().flatten().any(|s| match s {
-        Simple::Visited => true,
-        Simple::Not(l) | Simple::Is(l) | Simple::Has(l) => l.iter().any(uses_visited),
-        Simple::Nth(n) => n.of.as_ref().is_some_and(|l| l.iter().any(uses_visited)),
-        _ => false,
-    })
+/// Whether matches of `sel` can be checked by matching a relaxation of it:
+/// not with `:visited` (its visited-mode matches differ), nor when it looks
+/// at a shadow host or its content (matched within a shadow tree only).
+fn checkable(sel: &Selector) -> bool {
+    fn unusual(s: &Simple) -> bool {
+        let in_list =
+            |l: &[Selector]| l.iter().any(|x| x.compounds.iter().flatten().any(unusual));
+        match s {
+            Simple::Visited | Simple::Host(_) | Simple::HostContext(_) => true,
+            Simple::Not(l) | Simple::Is(l) | Simple::Has(l) => in_list(l),
+            Simple::Nth(n) => n.of.as_deref().is_some_and(in_list),
+            _ => false,
+        }
+    }
+    sel.shadow.is_none() && !sel.compounds.iter().flatten().any(unusual)
 }
 
-/// A changed `class` name or `id` (ASCII-lowercased).
-#[derive(Clone, Debug)]
-enum Relax {
-    Class(Box<str>),
-    Id(Box<str>),
+/// The `class` names and ids (ASCII-lowercased) that came or went, the
+/// (lowercase) attributes that were written and the states that flipped, on
+/// any element of a change log.
+#[derive(Debug, Default)]
+struct Changed {
+    classes: HashSet<Box<str>>,
+    ids: HashSet<Box<str>>,
+    attrs: HashSet<Box<str>>,
+    states: ElementState,
+    /// Children or text did: `:empty` may have flipped.
+    content: bool,
 }
 
-/// Whether simple selector `s` (recursively) tests the changed name.
-fn mentions(s: &Simple, key: &Relax) -> bool {
-    let in_list = |l: &[Selector]| {
-        l.iter()
-            .any(|x| x.compounds.iter().flatten().any(|y| mentions(y, key)))
-    };
-    match (s, key) {
-        (Simple::Class(c), Relax::Class(k)) => c.eq_ignore_ascii_case(k),
-        (Simple::Id(v), Relax::Id(k)) => v.eq_ignore_ascii_case(k),
-        (Simple::Not(l) | Simple::Is(l) | Simple::Has(l), _) => in_list(l),
-        (Simple::Nth(n), _) => n.of.as_deref().is_some_and(in_list),
+impl Changed {
+    fn of(doc: &Document, changes: &ChangeLog) -> Changed {
+        let mut all = Changed::default();
+        for change in &changes.changes {
+            match change {
+                DomChange::Attribute { element, name, old } => {
+                    let Some(el) = doc.element(*element) else {
+                        continue;
+                    };
+                    let name = name.to_ascii_lowercase();
+                    let names = changed_names(&name, el, old.as_deref());
+                    match name.as_str() {
+                        "class" => all.classes.extend(names),
+                        _ => all.ids.extend(names),
+                    }
+                    all.attrs.insert(name.into());
+                }
+                DomChange::State { changed, .. } => all.states = all.states | *changed,
+                DomChange::Children { .. } | DomChange::Text { .. } => all.content = true,
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// Whether simple selector `s` (recursively) tests one of them.
+    fn tested_by(&self, s: &Simple) -> bool {
+        let in_list = |l: &[Selector]| {
+            l.iter()
+                .any(|x| x.compounds.iter().flatten().any(|y| self.tested_by(y)))
+        };
+        match s {
+            Simple::Class(c) => Self::has(&self.classes, c),
+            Simple::Id(v) => Self::has(&self.ids, v),
+            // (Other attributes mark all their candidates.)
+            Simple::Attr(a) => {
+                matches!(&*a.name, "class" | "id") && Self::has(&self.attrs, &a.name)
+            }
+            Simple::Empty => self.content,
+            Simple::State(f) => self.states.intersects(*f),
+            Simple::Enabled => self.states.intersects(ElementState::DISABLED),
+            Simple::ReadOnly => self.states.intersects(ElementState::READ_WRITE),
+            Simple::Defined => self.states.intersects(ElementState::DEFINED),
+            Simple::Link | Simple::Visited => self.states.intersects(ElementState::VISITED),
+            Simple::Not(l) | Simple::Is(l) | Simple::Has(l) => in_list(l),
+            Simple::Nth(n) => n.of.as_deref().is_some_and(in_list),
+            _ => false,
+        }
+    }
+
+    fn has(all: &HashSet<Box<str>>, name: &str) -> bool {
+        !all.is_empty() && all.contains(&*name.to_ascii_lowercase())
+    }
+
+    /// `sel` without the top-level simple selectors testing one of them: it
+    /// matches (in the current tree) every element `sel` matched before or
+    /// matches after the changes.
+    fn relax(&self, sel: &Selector) -> Selector {
+        let mut s = sel.clone();
+        s.compounds = sel
+            .compounds
+            .iter()
+            .map(|c| c.iter().filter(|x| !self.tested_by(x)).cloned().collect())
+            .collect();
+        s
+    }
+}
+
+/// The names of attribute `name` (`class` or `id`) of `el` that came or
+/// went, ASCII-lowercased; it was `old` before.
+fn changed_names(name: &str, el: &ElementData, old: Option<&str>) -> Vec<Box<str>> {
+    let new = el.attr(name).unwrap_or("");
+    let old = old.unwrap_or("");
+    if name.eq_ignore_ascii_case("class") {
+        let (o, n): (Vec<&str>, Vec<&str>) = (
+            old.split_ascii_whitespace().collect(),
+            new.split_ascii_whitespace().collect(),
+        );
+        o.iter()
+            .filter(|c| !n.contains(c))
+            .chain(n.iter().filter(|c| !o.contains(c)))
+            .map(|c| c.to_ascii_lowercase().into())
+            .collect()
+    } else if name.eq_ignore_ascii_case("id") && old != new {
+        [old, new]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase().into())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether simple selector `s` looks at the siblings or children of an
+/// element, which a child list change changes.
+fn structural(s: &Simple) -> bool {
+    match s {
+        Simple::Nth(_) | Simple::Empty | Simple::Has(_) => true,
+        Simple::Not(l) | Simple::Is(l) => l.iter().any(|x| {
+            x.combinators.iter().any(|c| c.is_sibling())
+                || x.compounds.iter().flatten().any(structural)
+        }),
         _ => false,
     }
 }
 
-/// `sel` without the top-level simple selectors mentioning `key`: it
-/// matches (in the current tree) every element `sel` matched before or
-/// matches after a change of `key` on one element.
-fn relax(sel: &Selector, key: &Relax) -> Selector {
-    let mut s = sel.clone();
-    s.compounds = sel
-        .compounds
-        .iter()
-        .map(|c| c.iter().filter(|x| !mentions(x, key)).cloned().collect())
-        .collect();
-    s
-}
-
-/// `sel` without its `:nth-*` (`:first-child`/`:last-child`/…) simple
+/// `sel` without its [`structural`] (`:first-child`, …) simple
 /// selectors, or `None` when it has a sibling combinator: a child list
-/// change only moves siblings, so every non-`:nth-*` simple selector of
+/// change only moves siblings, so every other simple selector of
 /// `sel` matched the same before and after, and an element `sel` matched
 /// before or matches after matches the result. `None` (with sibling
 /// combinators, whose relation may itself have changed) keeps the
@@ -162,12 +255,7 @@ fn relax_structural(sel: &Selector) -> Option<Selector> {
     s.compounds = sel
         .compounds
         .iter()
-        .map(|c| {
-            c.iter()
-                .filter(|x| !matches!(x, Simple::Nth(_)))
-                .cloned()
-                .collect()
-        })
+        .map(|c| c.iter().filter(|x| !structural(x)).cloned().collect())
         .collect();
     Some(s)
 }
@@ -177,10 +265,13 @@ fn relax_structural(sel: &Selector) -> Option<Selector> {
 struct SelRef {
     rule: u32,
     sel: u32,
-    /// The relaxed selector can be checked (a `class`/`id` dependency of a
-    /// selector without `:visited`); else every candidate is marked.
+    /// The relaxed selector can be checked (a `class`, `id` or state
+    /// dependency of a [`checkable`] selector); else every candidate is
+    /// marked.
     exact: bool,
-    /// The compound holding the `:has()` ([`pos::HASANC`] references only).
+    /// The compound that tests the changed key, and so has to match the
+    /// changed element ([`pos::HASANC`] references: the one holding the
+    /// `:has()`); [`SelRef::ANY`]: unknown.
     compound: u32,
     /// The `:has()`'s inner selector starts with `+`/`~`, so the changed
     /// element can be a following sibling of the anchor (not only below it).
@@ -189,6 +280,10 @@ struct SelRef {
     /// featureless subject: candidates are checked against the selector
     /// with its `:nth-*` simple selectors dropped (see [`relax_structural`]).
     struct_check: bool,
+}
+
+impl SelRef {
+    const ANY: u32 = u32::MAX;
 }
 
 /// The selector subjects a change can affect below or after the changed
@@ -213,12 +308,13 @@ fn push_once(v: &mut Vec<SelRef>, r: SelRef) {
 }
 
 impl Targets {
-    fn add(&mut self, subject: Subject<'_>, exact: bool) {
+    /// `compound`: see [`SelRef::compound`].
+    fn add(&mut self, subject: Subject<'_>, exact: bool, compound: u32) {
         let r = SelRef {
             rule: subject.rule,
             sel: subject.sel,
             exact,
-            compound: 0,
+            compound,
             sibling: false,
             struct_check: false,
         };
@@ -242,7 +338,7 @@ impl Targets {
             rule: subject.rule,
             sel: subject.sel,
             exact: false,
-            compound: 0,
+            compound: SelRef::ANY,
             sibling: false,
             struct_check: narrow,
         };
@@ -270,8 +366,12 @@ struct Subject<'s> {
     feats: Option<&'s [(u64, bool)]>,
     rule: u32,
     sel: u32,
-    /// `class`/`id` dependencies may be checked exactly (no `:visited`).
+    /// `class`, `id` and state dependencies may be checked exactly
+    /// ([`checkable`]).
     exact: bool,
+    /// The selector being walked is the outermost one itself, not one
+    /// inside its `:is()`, `:not()`, ….
+    outermost: bool,
     /// The compound holding the `:has()` this subject is inside of (a
     /// dependency of its inner selector), if any.
     anc: Option<u32>,
@@ -324,8 +424,12 @@ impl Filter {
         for s in compound {
             match s {
                 Simple::Tag { lower, .. } => f.tag = Some(lower.clone()),
-                Simple::Id(v) if !matches!(key, Key::Id) => f.id = Some(v.clone()),
-                Simple::Class(c) if !matches!(key, Key::Class) => classes.push(c.clone()),
+                Simple::Id(v) if !matches!(key, Key::Id | Key::Attr("id")) => {
+                    f.id = Some(v.clone())
+                }
+                Simple::Class(c) if !matches!(key, Key::Class | Key::Attr("class")) => {
+                    classes.push(c.clone())
+                }
                 Simple::Attr(a) if !matches!(key, Key::Attr(n) if n == &*a.name) => {
                     attrs.push(a.name.clone())
                 }
@@ -337,7 +441,8 @@ impl Filter {
         f
     }
 
-    fn matches(&self, el: &ElementData, quirks: bool) -> bool {
+    /// Whether `el` passes, or did before the changes `all`.
+    fn matches(&self, el: &ElementData, quirks: bool, all: &Changed) -> bool {
         let eq = |a: &str, b: &str| {
             if quirks {
                 a.eq_ignore_ascii_case(b)
@@ -348,15 +453,17 @@ impl Filter {
         self.tag
             .as_ref()
             .is_none_or(|t| el.name.eq_ignore_ascii_case(t))
+            && self.id.as_ref().is_none_or(|i| {
+                el.id().is_some_and(|v| eq(v, i)) || Changed::has(&all.ids, i)
+            })
             && self
-                .id
-                .as_ref()
-                .is_none_or(|i| el.id().is_some_and(|v| eq(v, i)))
-            && self.classes.iter().all(|c| el.classes().any(|x| eq(x, c)))
-            && self
-                .attrs
+                .classes
                 .iter()
-                .all(|a| el.attrs.iter().any(|x| x.name.eq_ignore_ascii_case(a)))
+                .all(|c| el.classes().any(|x| eq(x, c)) || Changed::has(&all.classes, c))
+            && self.attrs.iter().all(|a| {
+                el.attrs.iter().any(|x| x.name.eq_ignore_ascii_case(a))
+                    || Changed::has(&all.attrs, a)
+            })
     }
 }
 
@@ -376,7 +483,8 @@ struct KeyEntry {
 pub(crate) struct KeyDeps(HashMap<Filter, KeyEntry>);
 
 impl KeyDeps {
-    fn add(&mut self, p: u8, f: Filter, subject: Subject<'_>, exact: bool) {
+    /// `ci`: the compound of the selector being walked that has the key.
+    fn add(&mut self, p: u8, f: Filter, subject: Subject<'_>, exact: bool, ci: u32) {
         let e = self.0.entry(f).or_default();
         if let Some(compound) = subject.anc {
             // A dependency of a `:has()` inner selector: only the anchor
@@ -400,7 +508,8 @@ impl KeyDeps {
         }
         e.pos |= p;
         if p & (pos::DESC | pos::SIBL) != 0 {
-            e.targets.add(subject, exact);
+            let compound = if subject.outermost { ci } else { SelRef::ANY };
+            e.targets.add(subject, exact, compound);
         }
     }
 
@@ -408,24 +517,22 @@ impl KeyDeps {
         self.0.is_empty()
     }
 
-    /// Add the positions (and targets) that apply to a change on `el`;
-    /// `relax` is the changed name for `class`/`id` maps.
+    /// Add the positions (and targets) that apply to a change on `el`.
     fn collect<'d>(
         &'d self,
         sheet: &'d Sheet,
         el: &ElementData,
         quirks: bool,
-        relax: Option<&Relax>,
+        all: &Changed,
         hit: &mut Hit<'d>,
     ) {
         for (f, e) in &self.0 {
-            if f.matches(el, quirks) {
+            if f.matches(el, quirks, all) {
                 hit.pos |= e.pos;
                 if !e.has_anc.is_empty() {
                     hit.has_anc.push(HasAnc {
                         sheet,
                         refs: &e.has_anc,
-                        relax: relax.cloned(),
                     });
                 }
                 if e.pos & (pos::DESC | pos::SIBL) != 0 && !e.targets.is_empty() {
@@ -433,7 +540,6 @@ impl KeyDeps {
                     hit.targets.push(Target {
                         sheet,
                         targets: &e.targets,
-                        relax: relax.cloned(),
                     });
                 }
             }
@@ -445,9 +551,6 @@ impl KeyDeps {
 struct Target<'d> {
     sheet: &'d Sheet,
     targets: &'d Targets,
-    /// The changed `class`/`id` name: exact [`SelRef`]s are checked with
-    /// [`relax`]ed selectors; `None`: every candidate is marked.
-    relax: Option<Relax>,
 }
 
 /// `:has()`-in-an-ancestor-compound dependencies hit by a change: the
@@ -455,8 +558,6 @@ struct Target<'d> {
 struct HasAnc<'d> {
     sheet: &'d Sheet,
     refs: &'d [SelRef],
-    /// The changed `class`/`id` name (see [`Target::relax`]).
-    relax: Option<Relax>,
 }
 
 /// What one change affects: positions and, for descendants/siblings, the
@@ -472,9 +573,38 @@ struct Hit<'d> {
     has_anc: Vec<HasAnc<'d>>,
 }
 
-/// Relaxed selectors built during one [`Marker::apply`], by target index
-/// and selector.
-type RelaxCache = HashMap<(usize, u32, u32), Selector>;
+/// What checking [`SelRef`]s built, by the address of the sheet, rule and
+/// selector.
+#[derive(Default)]
+struct RelaxCache {
+    /// Relaxed selectors (`true`: [`relax_structural`] as well; `None`:
+    /// that says nothing).
+    selectors: HashMap<(usize, u32, u32, bool), Option<Selector>>,
+    /// Whether a compound of one matches the changed element
+    /// ([`Marker::changed_at`]).
+    anchors: HashMap<(usize, u32, u32, u32), bool>,
+}
+
+impl RelaxCache {
+    fn relaxed(
+        &mut self,
+        sheet: &Sheet,
+        r: &SelRef,
+        structural: bool,
+        all: &Changed,
+    ) -> Option<&Selector> {
+        let key = (std::ptr::from_ref(sheet) as usize, r.rule, r.sel, structural);
+        let relaxed = self.selectors.entry(key).or_insert_with(|| {
+            let sel = all.relax(&sheet.rules[r.rule as usize].selectors[r.sel as usize]);
+            if structural {
+                relax_structural(&sel)
+            } else {
+                Some(sel)
+            }
+        });
+        relaxed.as_ref()
+    }
+}
 
 /// The invalidation map of one sheet.
 #[derive(Debug, Default)]
@@ -495,8 +625,8 @@ pub(crate) struct Deps {
     attr_tests: HashMap<Box<str>, Option<Vec<AttrSel>>>,
     /// Per [`ElementState`] bit.
     pub states: [KeyDeps; ElementState::COUNT],
-    /// `:empty` is used (child list / text changes affect the parent).
-    pub empty: bool,
+    /// `:empty`: depends on the child list and text of its element.
+    pub empty: KeyDeps,
     /// `:has()` is used (child list changes affect ancestors).
     pub has: bool,
     /// `:dir()` is used (`dir=auto` resolution affects descendants).
@@ -521,10 +651,9 @@ pub(crate) struct Deps {
     /// Subjects of selectors with [`pos::SELF`] structural dependencies:
     /// the children of a changed parent that may be affected.
     pub structural_self_targets: Targets,
-    /// Structural dependencies inside a `:has()` of a non-subject compound
-    /// (`.a:has(+ * .b) > :first-child`): a child list change re-checks
-    /// the possible anchors and marks their subjects (see
-    /// `Marker::mark_has_anc`) instead of every subtree of the parent.
+    /// The `:has()`s of non-subject compounds (`.a:has(.b) > p`): a child
+    /// list change re-checks the possible anchors and marks their subjects
+    /// (see `Marker::mark_has_anc`) instead of every subtree of the parent.
     structural_has_anc: Vec<SelRef>,
     /// Subjects of selectors with `:has()` in their subject compound (the
     /// possible anchors).
@@ -541,14 +670,15 @@ impl Deps {
                     feats: feats.as_deref(),
                     rule: ri as u32,
                     sel: si as u32,
-                    exact: !uses_visited(s),
+                    exact: checkable(s),
+                    outermost: true,
                     anc: None,
                     anc_sibling: false,
                 };
                 d.walk(s, pos::SELF, subject, Entry::Subject);
                 // `::placeholder` styles exist only with a non-empty attribute.
                 if s.pseudo == Some(PseudoElement::Placeholder) {
-                    d.attr("placeholder", None, pos::SELF, &s.compounds[0], subject);
+                    d.attr("placeholder", None, pos::SELF, &s.compounds[0], subject, 0);
                 }
             }
             d.declares_customs |= !r.block.customs.is_empty();
@@ -566,10 +696,12 @@ impl Deps {
                                     rule: ri as u32,
                                     sel: 0,
                                     exact: false,
+                                    outermost: true,
                                     anc: None,
                                     anc_sibling: false,
                                 },
                                 false,
+                                0,
                             );
                         }
                     }
@@ -612,6 +744,7 @@ impl Deps {
         p: u8,
         compound: &[Simple],
         subject: Subject<'_>,
+        ci: u32,
     ) {
         let tests = self
             .attr_tests
@@ -627,6 +760,7 @@ impl Deps {
             Filter::new(compound, Key::Attr(name)),
             subject,
             false,
+            ci,
         );
     }
 
@@ -650,10 +784,16 @@ impl Deps {
             } else {
                 pos::DESC
             };
+            // What lies right of this compound: below its element, or in
+            // the following siblings and their subtrees (`.open + p span`).
+            let reach = match i.checked_sub(1) {
+                Some(right) if sel.combinators[right].is_sibling() => pos::SIBL,
+                _ => pos::DESC,
+            };
             let p = if outer & (pos::HAS | pos::HASANC) != 0 || inner == pos::SELF {
                 outer
             } else {
-                inner | (outer & pos::ALLSIB)
+                reach | (outer & pos::ALLSIB)
             };
             // Sibling relations of this compound's element: a child list
             // change of its parent affects it (and the subject).
@@ -739,38 +879,47 @@ impl Deps {
         ci: u32,
         entry: Entry<'_>,
     ) {
+        let outer = subject;
+        // Of the selectors inside `s`.
+        let subject = Subject {
+            outermost: false,
+            ..outer
+        };
         match s {
             Simple::Id(v) => self
                 .ids
                 .entry(v.to_ascii_lowercase().into())
                 .or_default()
-                .add(p, Filter::new(compound, Key::Id), subject, subject.exact),
+                .add(p, Filter::new(compound, Key::Id), outer, outer.exact, ci),
             Simple::Class(c) => self
                 .classes
                 .entry(c.to_ascii_lowercase().into())
                 .or_default()
-                .add(p, Filter::new(compound, Key::Class), subject, subject.exact),
-            Simple::Attr(a) => self.attr(&a.name, Some(a), p, compound, subject),
-            Simple::State(f) => self.state(*f, p, compound, subject),
+                .add(p, Filter::new(compound, Key::Class), outer, outer.exact, ci),
+            Simple::Attr(a) => self.attr(&a.name, Some(a), p, compound, outer, ci),
+            Simple::State(f) => self.state(*f, p, compound, outer, ci),
             Simple::Link | Simple::Visited => {
-                self.state(ElementState::VISITED, p, compound, subject);
-                self.attr("href", None, p, compound, subject);
+                self.state(ElementState::VISITED, p, compound, outer, ci);
+                self.attr("href", None, p, compound, outer, ci);
             }
-            Simple::AnyLink => self.attr("href", None, p, compound, subject),
-            Simple::Enabled => self.state(ElementState::DISABLED, p, compound, subject),
-            Simple::ReadOnly => self.state(ElementState::READ_WRITE, p, compound, subject),
+            Simple::AnyLink => self.attr("href", None, p, compound, outer, ci),
+            Simple::Enabled => self.state(ElementState::DISABLED, p, compound, outer, ci),
+            Simple::ReadOnly => self.state(ElementState::READ_WRITE, p, compound, outer, ci),
             Simple::Required | Simple::Optional => {
-                self.attr("required", None, p, compound, subject)
+                self.attr("required", None, p, compound, outer, ci)
             }
-            Simple::Open => self.attr("open", None, p, compound, subject),
-            Simple::Defined => self.state(ElementState::DEFINED, p, compound, subject),
+            Simple::Open => self.attr("open", None, p, compound, outer, ci),
+            Simple::Defined => self.state(ElementState::DEFINED, p, compound, outer, ci),
             // `lang`/`dir` on any ancestor matter: no compound filter.
-            Simple::Lang(_) => self.attr("lang", None, p | pos::DESC, &[], subject),
+            Simple::Lang(_) => self.attr("lang", None, p | pos::DESC, &[], outer, ci),
             Simple::Dir(_) => {
                 self.dir_pseudo = true;
-                self.attr("dir", None, p | pos::DESC, &[], subject);
+                self.attr("dir", None, p | pos::DESC, &[], outer, ci);
             }
-            Simple::Empty => self.empty = true,
+            Simple::Empty => {
+                let filter = Filter::new(compound, Key::State);
+                self.empty.add(p, filter, outer, outer.exact, ci);
+            }
             Simple::Nth(n) => {
                 if let Some(of) = &n.of {
                     let all = if p == pos::SELF {
@@ -802,7 +951,7 @@ impl Deps {
             Simple::Has(list) => {
                 self.has = true;
                 if p == pos::SELF {
-                    self.has_subjects.add(subject, false);
+                    self.has_subjects.add(subject, false, SelRef::ANY);
                     for s in list.iter() {
                         self.walk(s, pos::HAS, subject, Entry::Unknown);
                     }
@@ -810,14 +959,27 @@ impl Deps {
                     // `:has()` in an ancestor/sibling compound: a change
                     // inside it can turn the match on or off for the
                     // anchor's subjects (see `Marker::mark_has_anc`).
+                    let compound = if outer.outermost { ci } else { SelRef::ANY };
                     for s in list.iter() {
                         let lead = s.compounds.len().saturating_sub(2);
                         let sub = Subject {
-                            anc: Some(ci),
+                            anc: Some(compound),
                             anc_sibling: s.combinators.get(lead).is_some_and(|c| c.is_sibling()),
                             ..subject
                         };
                         self.walk(s, pos::HASANC, sub, Entry::Unknown);
+                        // So can an element inserted or removed there.
+                        push_once(
+                            &mut self.structural_has_anc,
+                            SelRef {
+                                rule: subject.rule,
+                                sel: subject.sel,
+                                exact: false,
+                                compound,
+                                sibling: sub.anc_sibling,
+                                struct_check: false,
+                            },
+                        );
                     }
                 }
             }
@@ -829,10 +991,18 @@ impl Deps {
         }
     }
 
-    fn state(&mut self, f: ElementState, p: u8, compound: &[Simple], subject: Subject<'_>) {
+    fn state(
+        &mut self,
+        f: ElementState,
+        p: u8,
+        compound: &[Simple],
+        subject: Subject<'_>,
+        ci: u32,
+    ) {
         for bit in 0..ElementState::COUNT {
             if f.bits() & (1 << bit) != 0 {
-                self.states[bit].add(p, Filter::new(compound, Key::State), subject, false);
+                let filter = Filter::new(compound, Key::State);
+                self.states[bit].add(p, filter, subject, subject.exact, ci);
             }
         }
     }
@@ -871,12 +1041,21 @@ struct Marker<'a> {
     mctx: MatchCtx<'a>,
     /// The possible `:has()` anchors of all sheets.
     anchors: Hit<'a>,
+    /// Everything that changed.
+    changed: Changed,
+    /// The element whose `class`, `id` or state change is being applied.
+    changed_at: Option<NodeId>,
+    /// Relaxed selectors of the changes applied so far.
+    cache: RelaxCache,
+    /// Selectors with a `:has()` (sheet, rule, selector, compound) and the
+    /// anchors whose subjects are marked already.
+    expanded: HashSet<(usize, u32, u32, u32, NodeId)>,
     marks: Vec<u8>,
     any: bool,
 }
 
 impl<'a> Marker<'a> {
-    fn new(doc: &'a Document, sheets: &'a [&'a Sheet]) -> Marker<'a> {
+    fn new(doc: &'a Document, sheets: &'a [&'a Sheet], changed: Changed) -> Marker<'a> {
         let quirks = doc.quirks_mode == lumen_common::dom::QuirksMode::Quirks;
         let anchors = Hit {
             pos: pos::SELF,
@@ -887,7 +1066,6 @@ impl<'a> Marker<'a> {
                 .map(|&s| Target {
                     sheet: s,
                     targets: &s.deps.has_subjects,
-                    relax: None,
                 })
                 .collect(),
             active: Vec::new(),
@@ -898,6 +1076,10 @@ impl<'a> Marker<'a> {
             sheets,
             mctx: MatchCtx::new(doc, quirks),
             anchors,
+            changed,
+            changed_at: None,
+            cache: RelaxCache::default(),
+            expanded: HashSet::new(),
             marks: vec![0; doc.len()],
             any: false,
         }
@@ -931,24 +1113,40 @@ impl<'a> Marker<'a> {
             }
             let mut check = |r: &SelRef| {
                 if r.struct_check {
-                    let sel = cache.entry((ti, r.rule, r.sel)).or_insert_with(|| {
-                        let s = &t.sheet.rules[r.rule as usize].selectors[r.sel as usize];
-                        relax_structural(s).unwrap_or_else(|| s.clone())
-                    });
-                    return self.mctx.matches(sel, n);
+                    let sel = cache.relaxed(t.sheet, r, true, &self.changed);
+                    return sel.is_none_or(|sel| self.mctx.matches(sel, n));
                 }
-                match &t.relax {
-                    Some(key) if r.exact => {
-                        let sel = cache.entry((ti, r.rule, r.sel)).or_insert_with(|| {
-                            relax(
-                                &t.sheet.rules[r.rule as usize].selectors[r.sel as usize],
-                                key,
-                            )
-                        });
-                        self.mctx.matches(sel, n)
+                if !r.exact {
+                    return true;
+                }
+                if r.compound != SelRef::ANY
+                    && let Some(at) = self.changed_at
+                {
+                    let key = (
+                        std::ptr::from_ref(t.sheet) as usize,
+                        r.rule,
+                        r.sel,
+                        r.compound,
+                    );
+                    let anchored = match cache.anchors.get(&key) {
+                        Some(&known) => known,
+                        None => {
+                            let sel = cache.relaxed(t.sheet, r, false, &self.changed);
+                            let matches = sel.is_none_or(|sel| {
+                                let compound = &sel.compounds[r.compound as usize];
+                                self.mctx.match_compound_relaxed(compound, at)
+                            });
+                            cache.anchors.insert(key, matches);
+                            matches
+                        }
+                    };
+                    if !anchored {
+                        return false;
                     }
-                    _ => true,
                 }
+                cache
+                    .relaxed(t.sheet, r, false, &self.changed)
+                    .is_none_or(|sel| self.mctx.matches(sel, n))
             };
             let mut bucket = |f: u64| {
                 t.targets
@@ -1004,7 +1202,9 @@ impl<'a> Marker<'a> {
     /// Apply `hit` for a change on `e`; `false` = full restyle.
     fn apply(&mut self, e: NodeId, hit: &Hit<'_>) -> bool {
         let p = hit.pos;
-        let mut cache = RelaxCache::new();
+        self.changed_at = Some(e);
+        let mut cache = std::mem::take(&mut self.cache);
+        cache.anchors.clear();
         if p & pos::SELF != 0 {
             self.mark(e, D_SELF);
         }
@@ -1045,6 +1245,8 @@ impl<'a> Marker<'a> {
                 }
             }
         }
+        self.cache = cache;
+        self.changed_at = None;
         true
     }
 
@@ -1066,24 +1268,36 @@ impl<'a> Marker<'a> {
     /// selector's subject compound.
     fn mark_has_anc(&mut self, e: NodeId, h: &HasAnc<'_>, r: &SelRef, cache: &mut RelaxCache) {
         let doc = self.doc;
-        let sel = &h.sheet.rules[r.rule as usize].selectors[r.sel as usize];
-        let relaxed;
-        let sel = match &h.relax {
-            Some(key) => {
-                relaxed = cache
-                    .entry((usize::MAX, r.rule, r.sel))
-                    .or_insert_with(|| relax(sel, key));
-                &*relaxed
-            }
-            None => sel,
-        };
-        let ci = r.compound as usize;
-        let Some(anchor) = sel.compounds.get(ci) else {
+        let Some(sel) = cache.relaxed(h.sheet, r, false, &self.changed) else {
             return;
+        };
+        // The tree may have changed as well.
+        let settled = |compound: &[Simple]| -> Vec<Simple> {
+            compound
+                .iter()
+                .filter(|s| !structural(s))
+                .cloned()
+                .collect()
         };
         // Selectors are right-to-left: `compounds[0]` is the subject and
         // `combinators[ci - 1]` connects the anchor to its immediate right.
-        let subject = &sel.compounds[0][..];
+        let subject = &settled(&sel.compounds[0])[..];
+        let sheet = std::ptr::from_ref(h.sheet) as usize;
+        let ci = r.compound as usize;
+        let Some(anchor) = sel.compounds.get(ci) else {
+            // Inside an `:is()`: the anchor may be anywhere.
+            if self
+                .expanded
+                .insert((sheet, r.rule, r.sel, r.compound, NodeId::ROOT))
+            {
+                let all: Vec<NodeId> = doc.descendants(doc.root()).collect();
+                for n in all {
+                    self.mark_subject(n, subject);
+                }
+            }
+            return;
+        };
+        let anchor = &settled(anchor)[..];
         let comb = ci
             .checked_sub(1)
             .and_then(|i| sel.combinators.get(i))
@@ -1108,7 +1322,12 @@ impl<'a> Marker<'a> {
             }
         }
         for a in anchors {
-            if !doc.node(a).is_element() || !self.mctx.match_compound_relaxed(anchor, a) {
+            if !doc.node(a).is_element()
+                || !self
+                    .expanded
+                    .insert((sheet, r.rule, r.sel, r.compound, a))
+                || !self.mctx.match_compound(anchor, a)
+            {
                 continue;
             }
             if direct_child {
@@ -1140,7 +1359,7 @@ impl<'a> Marker<'a> {
     /// subject.
     fn has_anchors(&mut self, e: NodeId) {
         let doc = self.doc;
-        let mut cache = RelaxCache::new();
+        let mut cache = RelaxCache::default();
         let mut anchor = |m: &mut Self, a: NodeId| {
             if let Some(el) = doc.element(a)
                 && m.marks[a.index()] & D_SELF == 0
@@ -1191,48 +1410,42 @@ impl<'a> Marker<'a> {
         let q = self.quirks();
         // `old` is the value before the change only for `class`/`id`.
         let values = matches!(name, "class" | "id").then(|| (old, el.attr(name)));
-        let new = el.attr(name).unwrap_or("");
-        let old = old.unwrap_or("");
         // The names that came or went (only they can change matching).
-        let changed: Vec<String> = match name {
-            "class" => {
-                let (o, n): (Vec<&str>, Vec<&str>) = (
-                    old.split_ascii_whitespace().collect(),
-                    new.split_ascii_whitespace().collect(),
-                );
-                o.iter()
-                    .filter(|c| !n.contains(c))
-                    .chain(n.iter().filter(|c| !o.contains(c)))
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect()
-            }
-            "id" if old != new => [old, new]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect(),
-            _ => Vec::new(),
-        };
+        let changed = changed_names(name, el, old);
         let mut hit = Hit::default();
         for &s in self.sheets {
             let d = &s.deps;
             if let Some(k) = d.attrs.get(name)
                 && !values.is_some_and(|(old, new)| d.attr_tests_agree(name, el, old, new))
             {
-                k.collect(s, el, q, None, &mut hit);
+                k.collect(s, el, q, &self.changed, &mut hit);
             }
-            let (by_name, wrap): (_, fn(Box<str>) -> Relax) = match name {
-                "id" => (&d.ids, Relax::Id),
-                "class" => (&d.classes, Relax::Class),
+            let by_name = match name {
+                "id" => &d.ids,
+                "class" => &d.classes,
                 _ => continue,
             };
             for c in &changed {
-                if let Some(k) = by_name.get(c.as_str()) {
-                    k.collect(s, el, q, Some(&wrap(c.as_str().into())), &mut hit);
+                if let Some(k) = by_name.get(c) {
+                    k.collect(s, el, q, &self.changed, &mut hit);
                 }
             }
         }
         hit
+    }
+
+    /// The children or the text of `p` changed: it may be `:empty` now, or
+    /// no longer.
+    fn emptied(&mut self, p: NodeId) {
+        let q = self.quirks();
+        let Some(el) = self.doc.element(p) else {
+            return;
+        };
+        let mut hit = Hit::default();
+        for &s in self.sheets {
+            s.deps.empty.collect(s, el, q, &self.changed, &mut hit);
+        }
+        self.apply(p, &hit);
     }
 
     fn state_hit(&self, changed: ElementState, el: &ElementData) -> Hit<'a> {
@@ -1241,7 +1454,7 @@ impl<'a> Marker<'a> {
         for bit in 0..ElementState::COUNT {
             if changed.bits() & (1 << bit) != 0 {
                 for &s in self.sheets {
-                    s.deps.states[bit].collect(s, el, q, None, &mut hit);
+                    s.deps.states[bit].collect(s, el, q, &self.changed, &mut hit);
                 }
             }
         }
@@ -1263,8 +1476,8 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
         inv: Invalidation::Full,
         head,
     };
-    let mut m = Marker::new(doc, sheets);
-    let empty = m.any_sheet(|d| d.empty);
+    let mut m = Marker::new(doc, sheets, Changed::of(doc, changes));
+    let empty = m.any_sheet(|d| !d.empty.is_empty());
     let has = m.any_sheet(|d| d.has);
     let dir_pseudo = m.any_sheet(|d| d.dir_pseudo);
     // Sibling-relation dependencies: other children of a changed parent
@@ -1278,7 +1491,6 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
             .map(|&s| Target {
                 sheet: s,
                 targets: &s.deps.structural_self_targets,
-                relax: None,
             })
             .collect(),
         active: Vec::new(),
@@ -1300,7 +1512,6 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
             sibling_desc.targets.push(Target {
                 sheet: s,
                 targets: t,
-                relax: None,
             });
         }
     }
@@ -1311,10 +1522,10 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
         .map(|&s| HasAnc {
             sheet: s,
             refs: &s.deps.structural_has_anc,
-            relax: None,
         })
         .collect();
     let mut parents_done: HashSet<NodeId> = HashSet::new();
+    let mut emptied: HashSet<NodeId> = HashSet::new();
     // The tree shape changed: removed or recycled nodes must be swept.
     let mut sweep = false;
     for change in &changes.changes {
@@ -1331,8 +1542,8 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                 }
                 // `<meta name=color-scheme>`, `<base href>` live in the head.
                 head |= pe.is_some_and(|e| e.is("head"));
-                if empty {
-                    m.mark(p, D_SELF);
+                if empty && emptied.insert(p) {
+                    m.emptied(p);
                 }
                 if has {
                     m.has_anchors(p);
@@ -1344,14 +1555,13 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                         .children(p)
                         .filter(|&c| doc.node(c).is_element())
                         .collect();
-                    let mut cache = RelaxCache::new();
-                    let mut desc_cache = RelaxCache::new();
+                    let mut cache = RelaxCache::default();
                     for c in children {
                         let Some(ce) = doc.element(c) else { continue };
                         sibling_desc.active.clear();
                         sibling_desc
                             .active
-                            .extend(desc_filters.iter().map(|f| f.matches(ce, quirks)));
+                            .extend(desc_filters.iter().map(|f| f.matches(ce, quirks, &m.changed)));
                         let active = |i: usize| sibling_desc.active[i];
                         if sibling_desc
                             .targets
@@ -1368,7 +1578,7 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                             m.mark_self_target(c, &sibling_self, &mut cache);
                         }
                         if sibling_desc.active.contains(&true) {
-                            m.mark_targets(c, false, &sibling_desc, &mut desc_cache);
+                            m.mark_targets(c, false, &sibling_desc, &mut cache);
                         }
                     }
                 }
@@ -1380,7 +1590,7 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                         .filter(|&c| doc.node(c).is_element())
                         .last()
                         .unwrap_or(p);
-                    let mut cache = RelaxCache::new();
+                    let mut cache = RelaxCache::default();
                     for h in &has_anc_struct {
                         for r in h.refs {
                             m.mark_has_anc(last, h, r, &mut cache);
@@ -1398,8 +1608,8 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
             }
             DomChange::Text { node } => {
                 if let Some(p) = doc.node(*node).parent() {
-                    if empty {
-                        m.mark(p, D_SELF);
+                    if empty && emptied.insert(p) {
+                        m.emptied(p);
                     }
                     m.dir_auto_ancestors(p, dir_pseudo);
                 }
@@ -1503,12 +1713,19 @@ mod tests {
 
     #[test]
     fn relaxation_drops_every_top_level_mention() {
-        let key = Relax::Class("a".into());
-        let r = relax(&parse(".a.x .A :not(.a) :is(.b, .a) .c"), &key);
+        let mut all = Changed::default();
+        all.classes.insert("a".into());
+        let r = all.relax(&parse(".a.x .A :not(.a) :is(.b, .a) .c"));
         assert_eq!(r.compounds, parse(".x * * * .c").compounds);
-        let r = relax(&parse("#a .a"), &Relax::Id("a".into()));
+        all.states = ElementState::HOVER;
+        let r = all.relax(&parse(".x:hover .a :not(:hover) :focus .c"));
+        assert_eq!(r.compounds, parse(".x * * :focus .c").compounds);
+        let mut all = Changed::default();
+        all.ids.insert("a".into());
+        let r = all.relax(&parse("#a .a"));
         assert_eq!(r.compounds, parse("* .a").compounds);
-        assert!(uses_visited(&parse(".a :is(:visited) b")));
-        assert!(!uses_visited(&parse(".a :link b")));
+        assert!(!checkable(&parse(".a :is(:visited) b")));
+        assert!(!checkable(&parse(":host(.a) b")));
+        assert!(checkable(&parse(".a :link b")));
     }
 }

@@ -363,6 +363,8 @@ typedef struct JSClass {
     const JSClassExoticMethods *exotic;
 } JSClass;
 
+#define GC_QUEUE_SIZE 32 /* gc_defer() */
+
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
@@ -395,6 +397,10 @@ struct JSRuntime {
     /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
     struct list_head gc_zero_ref_count_list;
     struct list_head tmp_obj_list; /* used during GC */
+    /* Lumen patch: marked children whose reference counts are on their way
+       into the cache (gc_defer()) */
+    JSGCObjectHeader *gc_queue[GC_QUEUE_SIZE];
+    uint32_t gc_queue_pos;
     JSGCPhaseEnum gc_phase : 8;
     size_t malloc_gc_threshold;
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -7736,7 +7742,51 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
     }
 }
 
-static void gc_decref_child(JSRuntime *rt, JSGCObjectHeader *p)
+/* Lumen patch: nearly all time of a collection was spent waiting for the
+   memory of the reference counts, one after the other. Each count is
+   prefetched when the reference to it is found and changed GC_QUEUE_SIZE
+   references later, so many are fetched at the same time. The order of the
+   changes does not matter to the passes below; each ends by taking care of
+   what is left in the queue (gc_flush()). */
+static force_inline JSGCObjectHeader *gc_defer(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    JSGCObjectHeader **slot = &rt->gc_queue[rt->gc_queue_pos++ % GC_QUEUE_SIZE];
+    JSGCObjectHeader *ready = *slot;
+    __builtin_prefetch(js_rc(p), 1);
+    *slot = p;
+    return ready;
+}
+
+/* returns false if the queue was empty */
+static bool gc_flush(JSRuntime *rt, void (*apply)(JSRuntime *rt, JSGCObjectHeader *p))
+{
+    bool any = false;
+    for (int i = 0; i < GC_QUEUE_SIZE; i++) {
+        JSGCObjectHeader *p = rt->gc_queue[i];
+        if (p) {
+            rt->gc_queue[i] = NULL;
+            apply(rt, p);
+            any = true;
+        }
+    }
+    return any;
+}
+
+/* the object after the one being marked */
+static force_inline void gc_prefetch(struct list_head *el, struct list_head *head)
+{
+    JSObject *p;
+    if (el == head)
+        return;
+    __builtin_prefetch(el->next);
+    p = (JSObject *)list_entry(el, JSGCObjectHeader, link);
+    if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+        __builtin_prefetch(p->shape);
+        __builtin_prefetch(p->prop);
+    }
+}
+
+static void gc_decref_apply(JSRuntime *rt, JSGCObjectHeader *p)
 {
     assert(JS_REF_COUNT(p) > 0);
     JS_REF_COUNT(p)--;
@@ -7744,6 +7794,13 @@ static void gc_decref_child(JSRuntime *rt, JSGCObjectHeader *p)
         list_del(&p->link);
         list_add_tail(&p->link, &rt->tmp_obj_list);
     }
+}
+
+static void gc_decref_child(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    p = gc_defer(rt, p);
+    if (p)
+        gc_decref_apply(rt, p);
 }
 
 static void gc_decref(JSRuntime *rt)
@@ -7759,6 +7816,7 @@ static void gc_decref(JSRuntime *rt)
     list_for_each_safe(el, el1, &rt->gc_obj_list) {
         p = list_entry(el, JSGCObjectHeader, link);
         assert(JS_GC_MARK(p) == 0);
+        gc_prefetch(el1, &rt->gc_obj_list);
         mark_children(rt, p, gc_decref_child);
         JS_GC_MARK(p) = 1;
         if (JS_REF_COUNT(p) == 0) {
@@ -7766,9 +7824,10 @@ static void gc_decref(JSRuntime *rt)
             list_add_tail(&p->link, &rt->tmp_obj_list);
         }
     }
+    gc_flush(rt, gc_decref_apply);
 }
 
-static void gc_scan_incref_child(JSRuntime *rt, JSGCObjectHeader *p)
+static void gc_scan_incref_apply(JSRuntime *rt, JSGCObjectHeader *p)
 {
     JS_REF_COUNT(p)++;
     if (JS_REF_COUNT(p) == 1) {
@@ -7780,29 +7839,51 @@ static void gc_scan_incref_child(JSRuntime *rt, JSGCObjectHeader *p)
     }
 }
 
-static void gc_scan_incref_child2(JSRuntime *rt, JSGCObjectHeader *p)
+static void gc_scan_incref_child(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    p = gc_defer(rt, p);
+    if (p)
+        gc_scan_incref_apply(rt, p);
+}
+
+static void gc_scan_incref_apply2(JSRuntime *rt, JSGCObjectHeader *p)
 {
     JS_REF_COUNT(p)++;
 }
 
+static void gc_scan_incref_child2(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    p = gc_defer(rt, p);
+    if (p)
+        gc_scan_incref_apply2(rt, p);
+}
+
 static void gc_scan(JSRuntime *rt)
 {
-    struct list_head *el;
+    struct list_head *el, *last;
     JSGCObjectHeader *p;
 
-    /* keep the objects with a refcount > 0 and their children. */
-    list_for_each(el, &rt->gc_obj_list) {
-        p = list_entry(el, JSGCObjectHeader, link);
-        assert(JS_REF_COUNT(p) > 0);
-        JS_GC_MARK(p) = 0; /* reset the mark for the next GC call */
-        mark_children(rt, p, gc_scan_incref_child);
-    }
+    /* keep the objects with a refcount > 0 and their children (which are
+       appended to the list, also by the flush at its end). */
+    last = &rt->gc_obj_list;
+    do {
+        while ((el = last->next) != &rt->gc_obj_list) {
+            last = el;
+            p = list_entry(el, JSGCObjectHeader, link);
+            assert(JS_REF_COUNT(p) > 0);
+            JS_GC_MARK(p) = 0; /* reset the mark for the next GC call */
+            gc_prefetch(el->next, &rt->gc_obj_list);
+            mark_children(rt, p, gc_scan_incref_child);
+        }
+    } while (gc_flush(rt, gc_scan_incref_apply));
 
     /* restore the refcount of the objects to be deleted. */
     list_for_each(el, &rt->tmp_obj_list) {
         p = list_entry(el, JSGCObjectHeader, link);
+        gc_prefetch(el->next, &rt->tmp_obj_list);
         mark_children(rt, p, gc_scan_incref_child2);
     }
+    gc_flush(rt, gc_scan_incref_apply2);
 }
 
 static void gc_free_cycles(JSRuntime *rt)

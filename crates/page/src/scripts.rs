@@ -574,7 +574,7 @@ impl Engine {
                 || (!self.painted
                     && !run.blocks_rendering()
                     && run.started.elapsed() > FIRST_FRAME_DELAY)
-                || self.cmds.queued()
+                || self.yields(turn)
             {
                 break;
             }

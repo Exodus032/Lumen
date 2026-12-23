@@ -71,6 +71,14 @@ const COMMAND_BUDGET: Duration = Duration::from_millis(16);
 /// Page tasks run per turn at most this long (a single long task still
 /// runs to completion).
 const TASK_BUDGET: Duration = Duration::from_millis(50);
+/// Work that took this long gives way to waiting commands (a frame of
+/// 60 Hz with something to spare).
+const INPUT_BUDGET: Duration = Duration::from_millis(12);
+
+/// The steps of a loop turn, in order (names as in the trace).
+const TURN_STEPS: [&str; 8] = [
+    "frames", "load", "tasks", "script", "gc", "raf", "render", "finish",
+];
 
 /// User input makes page script allocate in bursts (typeahead requests and
 /// their JSON, rebuilt menus); QuickJS only collects cycles once the heap
@@ -379,6 +387,9 @@ pub(crate) struct Engine {
     pub(crate) wake: Waker,
     /// A `Wake` arrived since the last turn.
     wake_pending: bool,
+    /// The step of [`TURN_STEPS`] the next turn starts with: not the first
+    /// when the last turn stopped for a command.
+    next_step: usize,
     /// The script waker's `Wake` is in the channel and not yet handled:
     /// further completions send none (a page retrying a failing request
     /// hundreds of times a second must not bury input behind wakes).
@@ -514,6 +525,7 @@ impl Engine {
             out: Outbox { sink, tab },
             wake: port.wake,
             wake_pending: false,
+            next_step: 0,
             script_wake_queued: Arc::new(AtomicBool::new(false)),
             cmds: Rc::new(Commands {
                 rx: port.rx,
@@ -683,8 +695,11 @@ impl Engine {
         // While a load holds frames back, the load itself brings the next
         // turn: `load_ready`, or the fetch it waits for wakes the engine.
         let animates = self.visible && !self.render_blocked();
-        if self.load_ready() {
+        if self.load_ready() || self.next_step != 0 {
             at(now);
+        }
+        if self.redirecting() {
+            return next;
         }
         match &self.content {
             Content::Blank => {}
@@ -1278,66 +1293,111 @@ impl Engine {
 
     /// Everything due without a command: fetch completions, tasks, timers,
     /// the animation frame and the rendering update.
+    ///
+    /// A turn that already took a while stops for commands that wait (each
+    /// step may be a long script); the next one goes on where it stopped,
+    /// so that no step starves.
     fn turn(&mut self) {
+        if self.redirecting() {
+            self.poll_frame_inbox();
+            self.advance_load();
+            return;
+        }
         let mut trace = TurnTrace::start();
-        self.poll_frame_inbox();
-        self.poll_frames();
-        trace.mark("frames");
-        self.advance_load();
-        self.release_held();
-        trace.mark("load");
-        if let Some(state) = self.state() {
-            state.borrow_mut().poll_loader();
-            self.pdf_poll();
-            self.deliver_resource_timings();
-            trace.mark("loader");
-            self.run_tasks();
-            trace.mark("tasks");
-            let now = Instant::now();
-            let woke = std::mem::take(&mut self.wake_pending);
-            if let Content::Page(page) = &mut self.content
-                && let Some(script) = page.script.as_ref()
-            {
-                let mut ctx = script.borrow_mut();
-                if woke || ctx.next_wakeup().is_some_and(|t| t <= now) {
-                    ctx.run_pending(now);
+        let started = Instant::now();
+        for step in std::mem::take(&mut self.next_step)..TURN_STEPS.len() {
+            self.turn_step(TURN_STEPS[step]);
+            trace.mark(TURN_STEPS[step]);
+            if step + 1 < TURN_STEPS.len() && self.yields(started) {
+                self.next_step = step + 1;
+                break;
+            }
+        }
+        trace.report("turn");
+    }
+
+    /// The user did something with the current document.
+    pub(crate) fn touched(&self) -> bool {
+        self.last_input.is_some_and(|t| t > self.time_origin)
+    }
+
+    /// The work that began at `started` has to stop: it took a while and
+    /// commands (input) are waiting.
+    pub(crate) fn yields(&self, started: Instant) -> bool {
+        started.elapsed() >= INPUT_BUDGET && self.cmds.queued()
+    }
+
+    fn turn_step(&mut self, step: &str) {
+        let now = Instant::now();
+        match step {
+            "frames" => {
+                self.poll_frame_inbox();
+                self.poll_frames();
+            }
+            "load" => {
+                self.advance_load();
+                self.release_held();
+            }
+            "tasks" => {
+                if let Some(state) = self.state() {
+                    state.borrow_mut().poll_loader();
+                    self.pdf_poll();
+                    self.deliver_resource_timings();
+                    self.run_tasks();
                 }
             }
-            trace.mark("script");
-            // A collection (hundreds of ms on app-sized heaps) never runs
-            // while the user is moving, scrolling or typing.
-            if let (Some(at), Some(input)) = (self.gc_at, self.last_input)
-                && at <= now
-                && now < input + GC_INPUT_QUIET
-            {
-                self.gc_at = Some(input + GC_INPUT_QUIET);
-            }
-            if self.gc_at.is_some_and(|t| t <= now) {
-                self.gc_at = None;
+            "script" => {
+                let woke = std::mem::take(&mut self.wake_pending);
                 if let Content::Page(page) = &mut self.content
                     && let Some(script) = page.script.as_ref()
                 {
-                    let start = Instant::now();
-                    script.borrow_mut().collect_garbage();
-                    self.gc_cost = start.elapsed();
+                    let mut ctx = script.borrow_mut();
+                    if woke || ctx.next_wakeup().is_some_and(|t| t <= now) {
+                        ctx.run_pending(now);
+                    }
                 }
             }
-            trace.mark("gc");
-            self.animation_frame(now);
-            trace.mark("raf");
-            self.reconcile_focus_events();
-            self.declarative_refresh(now);
+            "gc" => self.scheduled_collection(now),
+            "raf" => {
+                if self.state().is_some() {
+                    self.animation_frame(now);
+                    self.reconcile_focus_events();
+                    self.declarative_refresh(now);
+                }
+            }
+            "render" => {
+                if !self.frame_held() {
+                    self.render(false);
+                }
+            }
+            _ => {
+                self.autofill_script_login_check();
+                self.sync_frames();
+                self.maybe_finish_load();
+                self.local_due = self.frames_due();
+            }
         }
-        if !self.frame_held() {
-            self.render(false);
+    }
+
+    fn scheduled_collection(&mut self, now: Instant) {
+        // A collection (hundreds of ms on app-sized heaps) never runs
+        // while the user is moving, scrolling or typing.
+        if let (Some(at), Some(input)) = (self.gc_at, self.last_input)
+            && at <= now
+            && now < input + GC_INPUT_QUIET
+        {
+            self.gc_at = Some(input + GC_INPUT_QUIET);
         }
-        trace.mark("render");
-        self.autofill_script_login_check();
-        self.sync_frames();
-        self.maybe_finish_load();
-        self.local_due = self.frames_due();
-        trace.mark("finish");
-        trace.report("turn");
+        if self.gc_at.is_some_and(|t| t <= now) {
+            self.gc_at = None;
+            if let Content::Page(page) = &mut self.content
+                && let Some(script) = page.script.as_ref()
+            {
+                let start = Instant::now();
+                script.borrow_mut().collect_garbage();
+                self.gc_cost = start.elapsed();
+            }
+        }
     }
 
     /// A due declarative refresh navigates, replacing the session-history
@@ -1362,7 +1422,7 @@ impl Engine {
         let started = Instant::now();
         for _ in 0..TASKS_PER_TURN {
             // The rest next turn, after input and a rendering update.
-            if started.elapsed() >= TASK_BUDGET {
+            if started.elapsed() >= TASK_BUDGET || self.yields(started) {
                 return;
             }
             let Some(state) = self.state() else { return };

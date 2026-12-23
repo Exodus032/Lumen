@@ -255,7 +255,7 @@ pub(crate) fn hit_offset(g: &TextControlGeometry, pos: Point) -> Option<u32> {
 impl DocState {
     // --- flag sync ------------------------------------------------------------------
 
-    /// Full form sync now (after the page's own control mutations).
+    /// Full form sync now, after the values of several controls changed.
     pub fn sync_forms(&mut self) {
         self.sync_forms_flags();
         self.invalidate_layout();
@@ -268,7 +268,9 @@ impl DocState {
         self.invalidate_control(element);
     }
 
-    fn sync_forms_flags(&mut self) {
+    /// Form sync after a change that shows only through the flags of the
+    /// controls (`:checked`, `:invalid`, …), which log themselves.
+    pub(crate) fn sync_forms_flags(&mut self) {
         let misses = forms::sync(&mut self.doc, &self.forms.patterns);
         self.forms.pattern_misses.extend(misses);
         self.mark_log_seen();
@@ -505,7 +507,7 @@ impl DocState {
         if self.doc.control(element).is_some_and(|c| c.is_default()) {
             self.doc.remove_control(element);
         }
-        self.sync_forms();
+        self.sync_forms_flags();
     }
 
     // --- submission and reset ------------------------------------------------------

@@ -171,6 +171,12 @@ impl Engine {
         }
     }
 
+    /// The page is redirecting itself elsewhere: it stands still until the
+    /// next document is here (or turns out not to be one).
+    pub(crate) fn redirecting(&self) -> bool {
+        matches!(&self.load, Some(Load::Document(_, nav)) if nav.redirect)
+    }
+
     /// The document has scripts in `<head>` to run before anything of it
     /// may show (browsers parse the body only after them).
     pub(crate) fn render_blocked(&self) -> bool {

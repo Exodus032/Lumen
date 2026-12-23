@@ -114,7 +114,6 @@ impl LayoutEngine for TaffyLayout {
                 ..LayoutTree::default()
             };
         };
-        let quotes = builder.quotes_used();
         let mut tree = builder.tree;
         taffy::compute_root_layout(
             &mut tree,
@@ -152,7 +151,7 @@ impl LayoutEngine for TaffyLayout {
         let mut out = emitter.finish(Some(root_fragment), input.viewport);
         out.anchored = anchored;
         out.position_areas = position_areas;
-        memo::Memo::attach(&mut out, records, quotes, anchors_used);
+        memo::Memo::attach(&mut out, records, anchors_used);
         out
     }
 

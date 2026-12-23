@@ -696,15 +696,11 @@ fn dialog_blocks_until_reply_and_queues_commands() {
     }));
     let events = h.until_loaded();
     assert_eq!(consoles(&events), ["reply:true", "after"]);
-    assert_eq!(
-        frames(&events)[0].document_size.width,
-        800.0,
-        "Resize applied after the script"
-    );
-    let EngineEvent::FrameReady(frame) = h.next() else {
-        panic!("expected the resize frame")
-    };
-    assert_eq!(frame.document_size.width, 640.0);
+    // The queued resize applied after the script.
+    let resized = |e: &EngineEvent| matches!(e, EngineEvent::FrameReady(f) if f.document_size.width == 640.0);
+    if !events.iter().any(resized) {
+        h.until(resized);
+    }
     h.shutdown();
 }
 

@@ -22,8 +22,8 @@
 //! box, moved its baseline, …) the next recorded ancestor is tried.
 //!
 //! What else could cross the box's edge is excluded: counters and quotes
-//! (no counter instance used across its edge, before or after the change;
-//! no quote in the document), a pending
+//! (no counter instance used across its edge and no quote inside, before or
+//! after the change), a pending
 //! `::first-line`/`::first-letter` of an ancestor, multi-column
 //! fragmentation, table structure, the top layer and the focused text
 //! control. Scrollable overflow is not compared: nothing in layout depends
@@ -98,9 +98,6 @@ pub(crate) struct Memo {
     /// `calls.len()` after the last compaction: patches append the calls
     /// of their records and orphan the replaced ones.
     compacted: usize,
-    /// Some generated content used a quote: quote depth carries across
-    /// every box, so no box is relaid out on its own.
-    pub quotes: bool,
     /// Some box is trimmed by an ancestor's `text-box-trim`, or
     /// uses anchor positioning: anchors and the boxes placed
     /// against them can be anywhere, so nothing (not even a layout
@@ -113,7 +110,7 @@ impl Memo {
     /// boundaries laid out on their own (`out.memo`), which replace main
     /// pass records of the same elements (those subtrees were emitted from
     /// their own pass).
-    pub fn attach(out: &mut LayoutTree, mut main: Records, quotes: bool, anchors: bool) {
+    pub fn attach(out: &mut LayoutTree, mut main: Records, anchors: bool) {
         if let Some(extra) = out.memo.take::<Records>() {
             main.absorb(extra);
         }
@@ -123,7 +120,6 @@ impl Memo {
             calls: main.calls,
             records,
             compacted: 0,
-            quotes,
             anchors,
         };
         // Keep only the recorded boxes' calls.
@@ -355,7 +351,7 @@ pub(crate) fn replay(
     el: DomId,
     boundaries: Option<&Boundaries<'_>>,
 ) -> Option<Replayed> {
-    if memo.quotes || memo.anchors {
+    if memo.anchors {
         return None;
     }
     let item_of = eligible(input.document, input.styles, el)?;
@@ -371,7 +367,7 @@ pub(crate) fn replay(
     );
     let node = builder.build_element(el, &style, item_of);
     // Built on its own, every instance its counters use must be its own.
-    if builder.quotes_used() || builder.counters_missed() {
+    if builder.counters_missed() {
         return None;
     }
     let mut tree = builder.tree;

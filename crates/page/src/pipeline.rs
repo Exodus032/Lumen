@@ -49,6 +49,9 @@ pub(crate) struct Navigation {
     cache: CacheMode,
     /// `view-source:`: the URL whose source is shown.
     view_source: Option<Url>,
+    /// The page started this while it was loading itself (a redirect by
+    /// script): nobody will use what it still does.
+    pub(crate) redirect: bool,
 }
 
 /// One style sheet fetch of a load, with its import tree.
@@ -163,10 +166,12 @@ impl Engine {
             });
             return;
         }
+        let redirect =
+            self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });
         self.loading = Some(url.clone());
-        self.start_load(url, kind, post, initiator, entry);
+        self.start_load(url, kind, post, initiator, entry, redirect);
         self.advance_load();
     }
 
@@ -263,6 +268,7 @@ impl Engine {
         post: Option<Arc<PostData>>,
         initiator: Initiator,
         mut entry: SessionEntry,
+        redirect: bool,
     ) {
         if kind == LoadKind::Normal {
             // A new entry's.
@@ -332,6 +338,7 @@ impl Engine {
             restored,
             cache,
             view_source,
+            redirect,
         };
         if nav.url.scheme() == "about"
             && matches!(nav.url.path(), "srcdoc" | "blank")
@@ -370,6 +377,7 @@ impl Engine {
             restored,
             cache,
             view_source,
+            redirect: _,
         } = nav;
         let response = match response {
             Ok(response) => response,
@@ -666,7 +674,7 @@ impl Engine {
         if let crate::engine::Content::Page(page) = &mut self.content
             && let Some(script) = page.script.as_ref()
         {
-            script.borrow_mut().collect_garbage();
+            script.borrow_mut().collect_load_garbage();
         }
         if self.loading.take().is_some() {
             self.emit(EngineEvent::LoadFinished);

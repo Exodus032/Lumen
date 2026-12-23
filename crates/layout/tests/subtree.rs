@@ -269,12 +269,6 @@ fn nested_boundaries_relayout_the_outermost() {
 
 #[test]
 fn refuses_changes_that_can_reach_outside() {
-    let mut page = Page::load(SEARCH);
-    // Not inside any boundary, and the document uses quotes (their depth
-    // carries across every box, so none is relaid out on its own).
-    let p = page.el("before");
-    assert!(!page.change(&["before"], |doc| doc.append_text(p, " more")));
-
     let refused = |css: &str, body: &str| {
         let mut page = Page::load(&format!(
             "<!doctype html><style>{css}</style>{body}<p>After</p>"
@@ -491,11 +485,17 @@ fn in_flow_relayout_refuses_what_crosses_the_box() {
         ".c::before { content: counter(n) } body { counter-reset: n 4 }",
         r#"<div class="f"><div><span id="t">text</span><span class="c"></span></div></div>"#,
     );
-    // Quote depth crosses every box.
+    // Quotes inside depend on the depth outside; quotes elsewhere in the
+    // document do not matter.
     refused(
         "q::before { content: open-quote }",
-        &format!("<q>x</q>{item}"),
+        r#"<q>x</q><div class="f"><div><span id="t">text</span><q>y</q></div></div>"#,
     );
+    let mut page = Page::load(&format!(
+        "<!doctype html><style>.f {{ display: flex }} .f > div {{ width: 100.5px }}</style><q>x</q>{item}<q>y</q>"
+    ));
+    let t = page.el("t");
+    assert!(page.change(&["t"], |doc| doc.append_text(t, "!")));
     // An ancestor's pending ::first-line.
     refused(
         "div::first-line { color: red }",
