@@ -1040,6 +1040,29 @@ pub(crate) struct Invalidated {
     pub head: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Nodes looked at by [`Marker::mark_below`].
+    pub(crate) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The sheet (address), rule, selector and compound of a `:has()` in a
+/// non-subject compound.
+type HasAncKey = (usize, u32, u32, u32);
+
+/// What such a selector says whatever changed, and where its subjects are.
+struct HasAncSel {
+    subject: Vec<Simple>,
+    /// The compound of the anchors; `None`: inside an `:is()`, so the
+    /// anchor may be anywhere.
+    anchor: Option<Vec<Simple>>,
+    /// The combinator right of the anchor, and whether the subject is next.
+    combinator: Option<Combinator>,
+    direct: bool,
+    /// Subjects can be anywhere below these.
+    below: Vec<NodeId>,
+}
+
 struct Marker<'a> {
     doc: &'a Document,
     sheets: &'a [&'a Sheet],
@@ -1054,7 +1077,10 @@ struct Marker<'a> {
     cache: RelaxCache,
     /// Selectors with a `:has()` (sheet, rule, selector, compound) and the
     /// anchors whose subjects are marked already.
-    expanded: HashSet<(usize, u32, u32, u32, NodeId)>,
+    expanded: HashSet<(HasAncKey, NodeId)>,
+    /// Those selectors, prepared, and the subtrees to search for their
+    /// subjects ([`Marker::mark_below`]).
+    has_ancs: HashMap<HasAncKey, HasAncSel>,
     marks: Vec<u8>,
     any: bool,
 }
@@ -1085,6 +1111,7 @@ impl<'a> Marker<'a> {
             changed_at: None,
             cache: RelaxCache::default(),
             expanded: HashSet::new(),
+            has_ancs: HashMap::new(),
             marks: vec![0; doc.len()],
             any: false,
         }
@@ -1273,85 +1300,140 @@ impl<'a> Marker<'a> {
     /// selector's subject compound.
     fn mark_has_anc(&mut self, e: NodeId, h: &HasAnc<'_>, r: &SelRef, cache: &mut RelaxCache) {
         let doc = self.doc;
-        let Some(sel) = cache.relaxed(h.sheet, r, false, &self.changed) else {
-            return;
-        };
-        // The tree may have changed as well.
-        let settled = |compound: &[Simple]| -> Vec<Simple> {
-            compound
-                .iter()
-                .filter(|s| !structural(s))
-                .cloned()
-                .collect()
-        };
-        // Selectors are right-to-left: `compounds[0]` is the subject and
-        // `combinators[ci - 1]` connects the anchor to its immediate right.
-        let subject = &settled(&sel.compounds[0])[..];
-        let sheet = std::ptr::from_ref(h.sheet) as usize;
-        let ci = r.compound as usize;
-        let Some(anchor) = sel.compounds.get(ci) else {
-            // Inside an `:is()`: the anchor may be anywhere.
-            if self
-                .expanded
-                .insert((sheet, r.rule, r.sel, r.compound, NodeId::ROOT))
-            {
-                let all: Vec<NodeId> = doc.descendants(doc.root()).collect();
-                for n in all {
-                    self.mark_subject(n, subject);
-                }
-            }
-            return;
-        };
-        let anchor = &settled(anchor)[..];
-        let comb = ci
-            .checked_sub(1)
-            .and_then(|i| sel.combinators.get(i))
-            .copied();
-        let direct_child = comb == Some(Combinator::Child) && ci == 1;
-        let sibling = matches!(
-            comb,
-            Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+        let key = (
+            std::ptr::from_ref(h.sheet) as usize,
+            r.rule,
+            r.sel,
+            r.compound,
         );
-        let mut anchors: Vec<NodeId> = Vec::new();
-        for a in std::iter::once(e).chain(doc.ancestors(e)) {
-            anchors.push(a);
-            // A `:has(+ …)`/`:has(~ …)` inner selector can also anchor on a
-            // preceding sibling of an ancestor; a descendant one only on
-            // the ancestors themselves.
-            if r.sibling {
-                let mut cur = doc.node(a).prev_sibling();
-                while let Some(s) = cur {
-                    anchors.push(s);
-                    cur = doc.node(s).prev_sibling();
+        if !self.has_ancs.contains_key(&key) {
+            let Some(sel) = cache.relaxed(h.sheet, r, false, &self.changed) else {
+                return;
+            };
+            // The tree may have changed as well.
+            let settled = |compound: &[Simple]| -> Vec<Simple> {
+                let kept = compound.iter().filter(|s| !structural(s));
+                kept.cloned().collect()
+            };
+            // Selectors are right-to-left: `compounds[0]` is the subject and
+            // `combinators[ci - 1]` connects the anchor to its right.
+            let ci = r.compound as usize;
+            let combinator = ci.checked_sub(1).and_then(|i| sel.combinators.get(i));
+            let prepared = HasAncSel {
+                subject: settled(&sel.compounds[0]),
+                anchor: sel.compounds.get(ci).map(|c| settled(c)),
+                combinator: combinator.copied(),
+                direct: ci == 1,
+                below: Vec::new(),
+            };
+            self.has_ancs.insert(key, prepared);
+        }
+        let Some(mut sel) = self.has_ancs.remove(&key) else {
+            return;
+        };
+        if sel.anchor.is_none() {
+            if self.expanded.insert((key, NodeId::ROOT)) {
+                sel.below.push(NodeId::ROOT);
+            }
+        } else {
+            // An anchor met before was followed by all that come after it
+            // here: its ancestors and what precedes them.
+            for a in std::iter::once(e).chain(doc.ancestors(e)) {
+                if !self.expanded.insert((key, a)) {
+                    break;
+                }
+                self.has_anc_anchor(a, &mut sel);
+                // A `:has(+ …)`/`:has(~ …)` inner selector can also anchor
+                // on a preceding sibling of an ancestor; a descendant one
+                // only on the ancestors themselves.
+                let mut before = doc.node(a).prev_sibling().filter(|_| r.sibling);
+                while let Some(b) = before {
+                    if !self.expanded.insert((key, b)) {
+                        break;
+                    }
+                    self.has_anc_anchor(b, &mut sel);
+                    before = doc.node(b).prev_sibling();
                 }
             }
         }
-        for a in anchors {
-            if !doc.node(a).is_element()
-                || !self.expanded.insert((sheet, r.rule, r.sel, r.compound, a))
-                || !self.mctx.match_compound(anchor, a)
-            {
-                continue;
-            }
-            if direct_child {
-                let children: Vec<NodeId> = doc.children(a).collect();
-                for c in children {
-                    self.mark_subject(c, subject);
+        self.has_ancs.insert(key, sel);
+    }
+
+    /// Mark the subjects next to `a`, if it can be an anchor of `sel`, and
+    /// note where others are.
+    fn has_anc_anchor(&mut self, a: NodeId, sel: &mut HasAncSel) {
+        let doc = self.doc;
+        if !doc.node(a).is_element()
+            || !(sel.anchor.as_ref()).is_some_and(|c| self.mctx.match_compound(c, a))
+        {
+            return;
+        }
+        match sel.combinator {
+            Some(Combinator::Child) if sel.direct => {
+                for c in doc.children(a) {
+                    self.mark_subject(c, &sel.subject);
                 }
-            } else if sibling {
+            }
+            Some(Combinator::NextSibling | Combinator::SubsequentSibling) => {
                 let mut cur = doc.node(a).next_sibling();
                 while let Some(s) = cur {
-                    self.mark_subject(s, subject);
-                    let below: Vec<NodeId> = doc.descendants(s).collect();
-                    for n in below {
-                        self.mark_subject(n, subject);
-                    }
+                    self.mark_subject(s, &sel.subject);
+                    sel.below.push(s);
                     cur = doc.node(s).next_sibling();
                 }
-            } else {
-                let below: Vec<NodeId> = doc.descendants(a).collect();
-                for n in below {
-                    self.mark_subject(n, subject);
+            }
+            _ => sel.below.push(a),
+        }
+    }
+
+    /// Mark the subjects below the anchors that [`Self::mark_has_anc`]
+    /// found: one walk for all selectors with the same outermost anchor.
+    fn mark_below(&mut self) {
+        let doc = self.doc;
+        let sels: Vec<HasAncSel> = std::mem::take(&mut self.has_ancs).into_values().collect();
+        let mut roots: HashMap<NodeId, Vec<&[Simple]>> = HashMap::new();
+        for sel in &sels {
+            let all: HashSet<NodeId> = sel.below.iter().copied().collect();
+            for &root in &all {
+                if !doc.ancestors(root).any(|a| all.contains(&a)) {
+                    roots.entry(root).or_default().push(&sel.subject);
+                }
+            }
+        }
+        for (root, subjects) in roots {
+            // By a feature the subjects need.
+            let mut keys: HashMap<u64, Vec<&[Simple]>, BuildHasherDefault<PreHashed>> =
+                HashMap::default();
+            let mut anywhere: Vec<&[Simple]> = Vec::new();
+            let mut attrs = false;
+            for subject in subjects {
+                match subject_features(subject) {
+                    Some(features) => {
+                        for (f, attr) in features {
+                            attrs |= attr;
+                            keys.entry(f).or_default().push(subject);
+                        }
+                    }
+                    None => anywhere.push(subject),
+                }
+            }
+            for n in doc.descendants(root) {
+                #[cfg(test)]
+                WALKED.with(|w| w.set(w.get() + 1));
+                let Some(el) = doc.element(n) else { continue };
+                if self.marks[n.index()] & D_SELF != 0 {
+                    continue;
+                }
+                let is = |s: &&[Simple]| self.mctx.match_compound(s, n);
+                let bucket = |f: u64| keys.get(&f).is_some_and(|v| v.iter().any(is));
+                if bucket(feature(F_TAG, &el.name))
+                    || el.id().is_some_and(|i| bucket(feature(F_ID, i)))
+                    || el.classes().any(|c| bucket(feature(F_CLASS, c)))
+                    || attrs && el.attrs.iter().any(|a| bucket(feature(F_ATTR, &a.name)))
+                    || anywhere.iter().any(is)
+                {
+                    self.marks[n.index()] |= D_SELF;
+                    self.any = true;
                 }
             }
         }
@@ -1595,12 +1677,13 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                         .filter(|&c| doc.node(c).is_element())
                         .last()
                         .unwrap_or(p);
-                    let mut cache = RelaxCache::default();
+                    let mut cache = std::mem::take(&mut m.cache);
                     for h in &has_anc_struct {
                         for r in h.refs {
                             m.mark_has_anc(last, h, r, &mut cache);
                         }
                     }
+                    m.cache = cache;
                 }
                 m.dir_auto_ancestors(p, dir_pseudo);
             }
@@ -1657,6 +1740,7 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
             DomChange::Recycled { .. } => sweep = true,
         }
     }
+    m.mark_below();
     let inv = if !m.any && !sweep {
         Invalidation::None
     } else {

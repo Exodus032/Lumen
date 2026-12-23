@@ -5986,6 +5986,31 @@ mod tests {
         f.assert_fresh(&map);
     }
 
+    /// Many rules with `:has()` in front of their subject look through the
+    /// document together, not each on its own (CNN has hundreds).
+    #[test]
+    fn has_rules_search_their_subjects_together() {
+        let mut f = Fixture::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let css: String = (0..100)
+            .map(|i| format!("body:has(.a{i}) .b{i} {{ color: red }} "))
+            .collect();
+        f.sheets = vec![f.engine.parse_stylesheet(&css, &base, &[])];
+        let spans = f.spans();
+        f.doc.set_attribute(spans[7], "class", "b7");
+        f.doc.take_changes();
+        let mut map = f.compute();
+        let new = f
+            .doc
+            .create_element("i", vec![lumen_common::dom::Attribute::new("class", "a7")]);
+        f.doc.append_child(spans[3], new);
+        crate::deps::WALKED.take();
+        f.restyle(&mut map);
+        let walked = crate::deps::WALKED.take();
+        assert!(walked <= 2 * f.doc.len(), "{walked} of {}", f.doc.len());
+        f.assert_fresh(&map);
+    }
+
     #[test]
     fn cascade_layers_lose_to_unlayered_and_reverse_for_important() {
         let engine = CssEngine::new();
