@@ -607,6 +607,9 @@ impl<'a> Builder<'a> {
         // before the descendants are built).
         let named = style.anchor.as_ref().and_then(|a| {
             let st = self.tree.anchors.get_or_insert_default();
+            if st.invokers.is_empty() {
+                st.invokers.extend_from_slice(doc.popover_invokers());
+            }
             (!a.names.is_empty()).then(|| {
                 st.named.push(Named::Box(NodeId::from(usize::MAX)));
                 st.named.len() - 1

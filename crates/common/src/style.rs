@@ -4127,18 +4127,28 @@ pub struct AnchorStyle {
     pub size: [Option<AnchorLength>; 6],
     /// `margin-top`, `-right`, `-bottom`, `-left` using `anchor-size()`.
     pub margin: [Option<AnchorLength>; 4],
+    /// The box's style under each `@position-try` rule that
+    /// `try_fallbacks` names.
+    pub rules: Arc<[(Arc<str>, Arc<ComputedStyle>)]>,
 }
 
 impl AnchorStyle {
+    /// Whether the box is placed or sized by an anchor, not only offered one.
+    pub fn uses_anchor(&self) -> bool {
+        self.area.is_some()
+            || self.inset.iter().any(Option::is_some)
+            || self.size.iter().any(Option::is_some)
+            || self.margin.iter().any(Option::is_some)
+    }
+
     /// Whether an absolutely positioned box with this style is placed
     /// against an anchor: a default anchor, a position area or an anchor
     /// function in its insets, sizes or margins.
     pub fn positions(&self) -> bool {
-        matches!(self.position_anchor, PositionAnchor::Name(_))
-            || self.area.is_some()
-            || self.inset.iter().any(Option::is_some)
-            || self.size.iter().any(Option::is_some)
-            || self.margin.iter().any(Option::is_some)
+        matches!(
+            self.position_anchor,
+            PositionAnchor::Name(_) | PositionAnchor::Auto
+        ) || self.uses_anchor()
     }
 }
 

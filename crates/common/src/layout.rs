@@ -416,6 +416,9 @@ pub struct LayoutTree {
     /// scroll offsets that move its anchor but not itself, as Chrome does.
     /// Empty without anchor positioning.
     pub anchored: Vec<(NodeId, NodeId)>,
+    /// Boxes with `position-visibility: no-overflow` that no position
+    /// option keeps inside their containing block: not shown.
+    pub unfit: Vec<NodeId>,
     /// Elements laid out in a `position-area`, with that area (absolute
     /// layout px): it is their containing block for the resolved values of
     /// their insets ([`LayoutTree::resolved_insets`]).
@@ -525,6 +528,60 @@ impl LayoutTree {
             acc.push(plane_transform(i, p, own, &base, shifts));
         }
         Some(acc)
+    }
+
+    /// The fragments hidden with their subtrees by `position-visibility`:
+    /// boxes whose default anchor is invisible or scrolled out of sight by
+    /// a box that does not hold them too, and [`Self::unfit`] ones.
+    pub fn hidden_by_anchor(&self, geometry: &GeometryTables) -> Vec<u32> {
+        if self.anchored.is_empty() && self.unfit.is_empty() {
+            return Vec::new();
+        }
+        let box_of = |node: NodeId| {
+            self.fragments
+                .iter()
+                .position(|f| f.node == Some(node) && !matches!(f.kind, FragmentKind::Text(_)))
+        };
+        let mut out: Vec<u32> = self
+            .unfit
+            .iter()
+            .filter_map(|&n| Some(box_of(n)? as u32))
+            .collect();
+        let mut parent = Vec::new();
+        self.paint_parents(&mut parent);
+        for &(el, anchor) in &self.anchored {
+            let (Some(p), Some(a)) = (box_of(el), box_of(anchor)) else {
+                continue;
+            };
+            let f = &self.fragments[p];
+            let mode = f.style.property_text("position-visibility");
+            if mode.is_some_and(|t| &**t != "anchor-visible") {
+                continue;
+            }
+            let mut hidden = self.fragments[a].style.visibility != Visibility::Visible;
+            let shown = self.painted_rect_in(a, geometry);
+            let mut route = ClipRoute::of(&self.fragments[a].style);
+            let mut q = parent[a];
+            while q != NO_PARENT && !hidden {
+                let i = q as usize;
+                if (i..self.subtree_end(i)).contains(&p) {
+                    break;
+                }
+                let clip = &self.fragments[i];
+                let clips = self.clips_overflow_at(i) && route.clips(&clip.style);
+                hidden = clips
+                    && !self
+                        .painted_in(i, &clip.padding_box(), geometry)
+                        .intersects(&shown);
+                route = ClipRoute::of(&clip.style);
+                q = parent[i];
+            }
+            if hidden {
+                out.push(p as u32);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The border boxes of `node`'s fragments as painted (transformed).
@@ -815,12 +872,14 @@ impl LayoutTree {
             self.paint_parents(parent);
             let axis = self.plane_transforms(parent, scroll_shifts);
             let planes = Planes::new(self, parent, axis.as_deref(), scroll_shifts);
+            let hidden = self.hidden_by_anchor(&GeometryTables::default());
             let maps = PointMaps {
                 scroll,
                 fixed: fixed.as_deref(),
                 axis: axis.as_deref(),
                 shifts: scroll_shifts,
                 planes: planes.as_ref(),
+                hidden: &hidden,
             };
             // Fragments in painting order (bottom to top), duplicates allowed:
             // a fragment's own box, content or widget is tested where it is
@@ -891,7 +950,7 @@ impl LayoutTree {
         {
             return None;
         }
-        if maps.planes.is_some_and(|p| p.is_hidden(i as u32)) {
+        if maps.planes.is_some_and(|p| p.is_hidden(i as u32)) || maps.hidden.contains(&(i as u32)) {
             return None;
         }
         let local = maps.local(i, point)?;
@@ -914,6 +973,9 @@ impl LayoutTree {
             let Some(af) = self.fragments.get(ai) else {
                 break;
             };
+            if maps.hidden.contains(&a) {
+                return None;
+            }
             // The back of a flat box hides what is inside it.
             if maps.planes.is_some_and(|p| p.is_hidden(a) && p.scene_of(a).is_none()) {
                 return None;
@@ -1935,6 +1997,8 @@ struct PointMaps<'a> {
     /// [`LayoutTree::scroll_shifts`].
     shifts: Option<&'a [Point]>,
     planes: Option<&'a Planes>,
+    /// [`LayoutTree::hidden_by_anchor`].
+    hidden: &'a [u32],
 }
 
 impl PointMaps<'_> {

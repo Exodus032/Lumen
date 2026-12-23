@@ -57,6 +57,73 @@ fn styles(css: &str) -> (Arc<ComputedStyle>, Arc<ComputedStyle>) {
     (get("p"), get("x"))
 }
 
+/// `style()` container queries ask the parent's custom properties.
+#[test]
+fn style_queries() {
+    let rule = |q: &str| {
+        styles(&format!(
+            "#p {{ --theme: dark; --on: 1 }} #x {{ color: red }}
+             @container {q} {{ #x {{ color: blue }} }}"
+        ))
+        .1
+        .color
+            == Color::rgb(0, 0, 255)
+    };
+    assert!(rule("style(--theme: dark)"));
+    assert!(rule("style(--theme:dark) and style(--on)"));
+    assert!(!rule("style(--theme: light)"));
+    assert!(!rule("style(--none)"));
+    assert!(rule("not style(--none)"));
+    assert!(rule("style(--none) or style(--on: 1)"));
+    assert!(rule("style((--theme: dark) and (not (--on: 2)))"));
+    // A query that is not understood matches neither way.
+    assert!(!rule("not foo(--x)"));
+}
+
+/// An element shown for the first time starts its transitions from
+/// `@starting-style`, nested or not; its style is the final one.
+#[test]
+fn starting_style_starts_transitions() {
+    let starts = |css: &str| {
+        let doc = DocBuilder::new("https://example.com/")
+            .open("html", &[])
+            .open("div", &[("id", "x")])
+            .close()
+            .close()
+            .finish();
+        let engine = CssEngine::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+        let mut map = engine.compute_styles(&StyleInput {
+            document: &doc,
+            author_sheets: &sheets,
+            scoped_sheets: &[],
+            container_sizes: &NO_SIZES,
+            media: &MediaContext {
+                viewport: Size::new(800.0, 600.0),
+                device_pixel_ratio: 1.0,
+                color_scheme: ColorScheme::Light,
+                scripting: false,
+                print: false,
+            },
+            text: &FixedWidthText,
+        });
+        map.take_motion()
+            .iter()
+            .filter(|m| m.transition)
+            .map(|m| m.name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let from = "#x { opacity: 1; transition: opacity 1s, color 1s }";
+    assert_eq!(starts(from), Vec::<String>::new());
+    let sheet = format!("{from} @starting-style {{ #x {{ opacity: 0 }} }}");
+    assert_eq!(starts(&sheet), ["opacity"]);
+    let nested = "#x { transition: opacity 1s; @starting-style { opacity: 0 } }";
+    assert_eq!(starts(nested), ["opacity"]);
+    let hidden = "#x { display: none; transition: opacity 1s; @starting-style { opacity: 0 } }";
+    assert_eq!(starts(hidden), Vec::<String>::new());
+}
+
 fn one(decl: &str) -> Arc<ComputedStyle> {
     styles(&format!("#x {{ {decl} }}")).1
 }
@@ -260,7 +327,6 @@ fn unmodelled_grammar_gates_supports() {
         "transition-duration: -1s",
         // Claiming these would hide the pages' own fallbacks.
         "animation-timeline: scroll()",
-        "field-sizing: content",
     ] {
         assert!(!supports(bad), "{bad}");
     }

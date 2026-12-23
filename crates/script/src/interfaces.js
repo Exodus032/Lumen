@@ -1135,8 +1135,8 @@ I.runCommand = button => {
   if (builtin && !(command.endsWith('-popover') ? popover : dialog)) return true;
   if (!dispatch(target, new CommandEvent('command', { command, source: button, cancelable: true })) || !builtin) return true;
   switch (command) {
-    case 'toggle-popover': A.setPopover(target, !A.popoverOpen(target), false); break;
-    case 'show-popover': A.setPopover(target, true, false); break;
+    case 'toggle-popover': A.setPopover(target, !A.popoverOpen(target), false, button); break;
+    case 'show-popover': A.setPopover(target, true, false, button); break;
     case 'hide-popover': A.setPopover(target, false, false); break;
     case 'show-modal': if (!target.open) A.openDialog(target, true); break;
     case 'close': A.closeDialog(target, button.hasAttribute('value') ? button.value : undefined); break;

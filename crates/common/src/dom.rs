@@ -544,6 +544,8 @@ pub struct Document {
     template_hosts: HashMap<NodeId, NodeId>,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
     xml: Option<Box<xml::XmlTables>>,
+    /// Open popovers and the elements that opened them.
+    popover_invokers: Vec<(NodeId, NodeId)>,
     /// See [`Self::tree_version`].
     tree_version: u64,
     /// A `<base>` element was created here (attached or not): without one,
@@ -552,6 +554,18 @@ pub struct Document {
 }
 
 impl Document {
+    /// Open popovers with the elements that opened them: the implicit
+    /// anchors of anchor positioning.
+    pub fn popover_invokers(&self) -> &[(NodeId, NodeId)] {
+        &self.popover_invokers
+    }
+
+    /// Record what opened `popover` (`None`: it closed, or no element did).
+    pub fn set_popover_invoker(&mut self, popover: NodeId, by: Option<NodeId>) {
+        self.popover_invokers.retain(|(p, _)| *p != popover);
+        self.popover_invokers.extend(by.map(|b| (popover, b)));
+    }
+
     /// An empty document containing only the document node.
     pub fn new(url: Url) -> Document {
         Document {
@@ -579,6 +593,7 @@ impl Document {
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
             has_base: false,
+            popover_invokers: Vec::new(),
         }
     }
 
@@ -1104,6 +1119,7 @@ impl Document {
                 }
             }
             self.controls.remove(&n);
+            self.popover_invokers.retain(|&(p, by)| p != n && by != n);
             if let Some(x) = &mut self.xml {
                 x.forget(n);
             }

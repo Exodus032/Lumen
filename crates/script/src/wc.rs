@@ -321,11 +321,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("popover", |sh,
                      ctx: Ctx<'js>,
                      raw: u32,
-                     open: i32|
+                     open: i32,
+                     by: i32|
      -> Result<bool> {
         sh.with_doc_mut(|d| {
             let id = node(&ctx, d, raw)?;
             if open >= 0 {
+                // What opened it is its implicit anchor.
+                let by = u32::try_from(by).ok().filter(|_| open > 0);
+                let by = by.map(|b| node(&ctx, d, b)).transpose()?;
+                d.set_popover_invoker(id, by);
                 d.set_element_state(id, ElementState::POPOVER_OPEN, open > 0);
             }
             Ok(d.element_state(id).contains(ElementState::POPOVER_OPEN))

@@ -2480,7 +2480,7 @@ const ToggleEvent = I.evClass(Event, 'ToggleEvent', { oldState: '', newState: ''
 I.ToggleEvent = ToggleEvent;
 I.toggleInit = id => { const open = N.getAttr(id, 'open') !== null; return { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' }; };
 const popN = () => I.wcN || (I.wcN = N.wc());
-const popoverOpen = el => popN().popover(el[ID], -1);
+const popoverOpen = el => popN().popover(el[ID], -1, -1);
 const popoverKind = el => {
   const v = el.getAttribute('popover');
   if (v === null) return null;
@@ -2488,7 +2488,7 @@ const popoverKind = el => {
   return l === '' || l === 'auto' ? 'auto' : l === 'hint' ? 'hint' : 'manual';
 };
 const autoStack = [];
-function setPopover(el, open, strict) {
+function setPopover(el, open, strict, by) {
   if (popoverKind(el) === null) {
     if (strict) throw domErr('NotSupportedError', "Not supported on elements that do not have a valid value for the 'popover' attribute.");
     return;
@@ -2507,7 +2507,7 @@ function setPopover(el, open, strict) {
     const i = autoStack.indexOf(el);
     if (i >= 0) for (const p of autoStack.splice(i).reverse()) if (p !== el) setPopover(p, false, false);
   }
-  popN().popover(el[ID], open ? 1 : 0);
+  popN().popover(el[ID], open ? 1 : 0, by && by[ID] !== undefined ? by[ID] : -1);
   // Hiding a popover that holds focus returns it to the element focused
   // when it opened (the invoker, usually).
   const st = ownState(el);
@@ -2532,7 +2532,7 @@ document.addEventListener('click', e => {
     if (target && popoverKind(target) !== null) {
       const action = (inv.getAttribute('popovertargetaction') || '').toLowerCase();
       const open = popoverOpen(target);
-      if (action === 'show' ? !open : action === 'hide' ? open : true) setPopover(target, !open, false);
+      if (action === 'show' ? !open : action === 'hide' ? open : true) setPopover(target, !open, false, inv);
       return;
     }
   }
@@ -2566,13 +2566,14 @@ defineProps(HTMLElement.prototype, {
       clicking.delete(id);
     }
   },
-  showPopover() { setPopover(this, true, true); },
+  showPopover(options) { setPopover(this, true, true, options && options.source); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
-    if (force !== null && typeof force === 'object') force = 'force' in force ? !!force.force : undefined;
+    let by;
+    if (force !== null && typeof force === 'object') { by = force.source; force = 'force' in force ? !!force.force : undefined; }
     const open = popoverOpen(this);
     const want = force === undefined ? !open : !!force;
-    if (want !== open) setPopover(this, want, true);
+    if (want !== open) setPopover(this, want, true, by);
     return popoverOpen(this);
   },
 });

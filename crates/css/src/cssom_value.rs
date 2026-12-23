@@ -1893,7 +1893,7 @@ fn post(prop: &str, s: String) -> String {
             words.join(" ")
         }
         "position-area" => crate::properties::position_area_text(&s).unwrap_or(s),
-        "scroll-timeline" | "view-timeline" => s,
+        "position-visibility" if s == "anchors-visible" => "anchor-visible".into(),
         "text-box-edge" if s == "text text" => "text".into(),
         "text-box" if s != "normal" => {
             let (mut trim, mut edge) = ("trim-both", Vec::new());

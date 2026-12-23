@@ -59,7 +59,7 @@ use crate::properties::{
 };
 use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
 use crate::sheet::{
-    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext, RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
@@ -652,6 +652,17 @@ pub(crate) fn run(
             }
         }
     }
+    let mut tries: HashMap<&str, &Arc<DeclBlock>> = HashMap::new();
+    for sheet in sheets
+        .iter()
+        .filter(|s| !s.tries.is_empty() && s.applies(input.media))
+    {
+        for t in &sheet.tries {
+            if t.media.as_ref().is_none_or(|m| m.matches(input.media)) {
+                tries.insert(&t.name, &t.block);
+            }
+        }
+    }
     // `@property` registrations (the last one per name wins): the root
     // starts from every initial value; non-inherited ones reset per element.
     let mut registered: HashMap<&str, &crate::sheet::PropertyRule> = HashMap::new();
@@ -706,13 +717,17 @@ pub(crate) fn run(
         has_cq: Cell::new(false),
         ancestors: Cell::new(None),
         empty: Aux {
-            customs: empty_customs,
+            customs: empty_customs.clone(),
             grid: None,
         },
         keyframes: &keyframes,
         reset_customs: &reset_customs,
         typed_customs: &typed_customs,
         motion: &motion,
+        query_customs: RefCell::new(empty_customs),
+        starting: Cell::new(false),
+        has_starting: Cell::new(false),
+        tries: &tries,
     };
     if incremental
         && let Some(r) = doc.document_element()
@@ -1286,6 +1301,27 @@ impl<'a> Traversal<'a> {
                     self.ctx.root_line_height.set(lh);
                 }
                 aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux_changed);
+                // Shown for the first time: transitions start from its
+                // `@starting-style`.
+                let appears = old.as_ref().is_none_or(|o| o.display == Display::None);
+                if self.ctx.has_starting.get()
+                    && appears
+                    && new.display != Display::None
+                    && new.transitions.is_some()
+                {
+                    self.ctx.starting.set(true);
+                    let (before, _) = self.ctx.style_element(
+                        id,
+                        styles,
+                        el,
+                        f.tree,
+                        parent_style.as_ref(),
+                        &paux,
+                        visited,
+                    );
+                    self.ctx.starting.set(false);
+                    transition_starts(id, &before, &new, styles, &mut motion.borrow_mut());
+                }
                 let style = match old {
                     Some(o) if Arc::ptr_eq(&o, &new) || *o == *new => o,
                     Some(o) => {
@@ -1525,12 +1561,22 @@ fn motion_starts(
         }
         None => motion.retain_anims(id, |_| false),
     }
-    let (Some(items), Some(old)) = (&new.transitions, old) else {
+    if let Some(old) = old.filter(|o| o.display != Display::None) {
+        transition_starts(id, old, new, styles, motion);
+    }
+}
+
+/// The transitions that start when `id`'s style goes from `old` to `new`.
+fn transition_starts(
+    id: NodeId,
+    old: &ComputedStyle,
+    new: &ComputedStyle,
+    styles: &mut StyleMap,
+    motion: &mut Motion,
+) {
+    let Some(items) = &new.transitions else {
         return;
     };
-    if old.display == Display::None {
-        return;
-    }
     for (name, changed) in TRANSITIONABLE {
         if !changed(old, new) {
             continue;
@@ -1914,7 +1960,14 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     t.text_underline_position = old.text_underline_position;
     t.text_decoration_ink = old.text_decoration_ink;
     t.decorations.clone_from(&old.decorations);
-    t.texts.clone_from(&old.texts);
+    if t.texts != old.texts {
+        // The ones layout reads.
+        let same = |name: &str| t.property_text(name) == old.property_text(name);
+        if !LAYOUT_TEXTS.iter().all(|name| same(name)) {
+            return StyleDamage::Relayout;
+        }
+        t.texts.clone_from(&old.texts);
+    }
     t.color_scheme = old.color_scheme;
     t.accent_color = old.accent_color;
     t.caret_color = old.caret_color;
@@ -1953,6 +2006,9 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     }
     StyleDamage::Relayout
 }
+
+/// Unmodelled properties ([`crate::other`]) that layout reads.
+const LAYOUT_TEXTS: [&str; 3] = ["anchor-scope", "field-sizing", "position-visibility"];
 
 struct Ctx<'a> {
     doc: &'a Document,
@@ -2004,6 +2060,15 @@ struct Ctx<'a> {
     /// Running animations and transitions (`crate::motion`).
     motion: &'a RefCell<Motion>,
     empty: Aux,
+    /// Custom properties of the container that `style()` queries ask: the
+    /// parent's (for a pseudo-element its element's).
+    query_customs: RefCell<Arc<CustomMap>>,
+    /// Match `@starting-style` rules too.
+    starting: Cell<bool>,
+    /// The element matched last has some.
+    has_starting: Cell<bool>,
+    /// `@position-try` blocks by name.
+    tries: &'a HashMap<&'a str, &'a Arc<DeclBlock>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -2026,26 +2091,35 @@ impl<'a> Ctx<'a> {
         if rule.container.is_empty() {
             return true;
         }
-        self.has_cq.set(true);
         for q in &rule.container {
-            let mut found = None;
-            for a in self.doc.ancestors(id) {
-                let Some(st) = styles.get(a) else { continue };
-                if st.container_type == ContainerType::Normal {
-                    continue;
+            let mut size = None;
+            if q.needs_size() {
+                self.has_cq.set(true);
+                let container = self.doc.ancestors(id).find(|&a| {
+                    styles.get(a).is_some_and(|s| {
+                        let named = |name| s.container_name.iter().any(|n| n == name);
+                        s.container_type != ContainerType::Normal
+                            && q.name.as_ref().is_none_or(named)
+                    })
+                });
+                size = container.and_then(|a| self.container_sizes.get(&a)).copied();
+                if size.is_none() {
+                    return false;
                 }
-                if let Some(name) = &q.name
-                    && !st.container_name.iter().any(|n| n == name)
-                {
-                    continue;
-                }
-                found = Some(a);
-                break;
             }
-            let Some(size) = found.and_then(|a| self.container_sizes.get(&a)) else {
-                return false;
+            if q.needs_style() {
+                // Whether it matches depends on what the parent passes on.
+                self.aux_dep.set(true);
+            }
+            let customs = self.query_customs.borrow();
+            let custom = |name: &str| customs.get(name).cloned();
+            let ctx = QueryContext {
+                size,
+                custom: &custom,
+                media: self.media,
+                root_font: self.root_font.get(),
             };
-            if !q.matches(*size, self.media, self.root_font.get()) {
+            if !q.matches(&ctx) {
                 return false;
             }
         }
@@ -2233,6 +2307,12 @@ impl<'a> Ctx<'a> {
     ) -> Vec<(u32, u32)> {
         let mut buf = Vec::new();
         self.for_matches(mctx, styles, id, el, tree, false, |r, _, s| {
+            if self.rules[r as usize].rule.starting {
+                self.has_starting.set(true);
+                if !self.starting.get() {
+                    return;
+                }
+            }
             buf.push((r, s))
         });
         sort_matches(&mut buf, self.rules);
@@ -2295,6 +2375,34 @@ impl<'a> Ctx<'a> {
         matched
     }
 
+    /// The styles of the `@position-try` options `style` names: `with`
+    /// computes the element's style with a rule's block on top.
+    fn position_tries(
+        &self,
+        style: &mut ComputedStyle,
+        with: impl Fn(&'a DeclBlock) -> ComputedStyle,
+    ) {
+        use lumen_common::style::TryOption;
+        let Some(a) = style.anchor.as_mut().filter(|_| !self.tries.is_empty()) else {
+            return;
+        };
+        let rules: Vec<(Arc<str>, Arc<ComputedStyle>)> = a
+            .try_fallbacks
+            .iter()
+            .filter_map(|o| match o {
+                TryOption::Tactics { rule, .. } => rule.clone(),
+                TryOption::Area(_) => None,
+            })
+            .filter_map(|name| {
+                let block = self.tries.get(&*name)?;
+                Some((name, Arc::new(with(block))))
+            })
+            .collect();
+        if !rules.is_empty() {
+            Arc::make_mut(a).rules = rules.into();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn style_element(
         &mut self,
@@ -2308,6 +2416,10 @@ impl<'a> Ctx<'a> {
     ) -> (Arc<ComputedStyle>, Aux) {
         #[cfg(test)]
         STYLED.with(|c| c.set(c.get() + 1));
+        self.has_starting.set(false);
+        if !Arc::ptr_eq(&self.query_customs.borrow(), &paux.customs) {
+            *self.query_customs.borrow_mut() = paux.customs.clone();
+        }
         let buf = self.match_rules(self.mctx, styles, id, el, tree);
         let visited_buf = (visited && self.has_link_deps)
             .then(|| self.match_rules(self.vctx, styles, id, el, tree))
@@ -2364,6 +2476,26 @@ impl<'a> Ctx<'a> {
             cq,
         )
         .build(&matched);
+        self.position_tries(&mut style, |block| {
+            let mut matched = self.matched(&buf, hints.as_ref(), inline_block.as_ref());
+            matched.push(Matched {
+                block,
+                origin: AUTHOR,
+                rank: 0,
+            });
+            let b = Builder::new(
+                parent_style,
+                is_root,
+                self,
+                &customs,
+                id,
+                el,
+                None,
+                grid_parent,
+                cq,
+            );
+            b.build(&matched).0
+        });
         let mut customs = customs;
         if !self.typed_customs.is_empty() {
             self.compute_registered(&mut customs, &paux.customs, &style, is_root, cq);
@@ -2438,10 +2570,11 @@ impl<'a> Ctx<'a> {
         style: &Arc<ComputedStyle>,
         aux: &Aux,
     ) -> Vec<(PseudoElement, Arc<ComputedStyle>)> {
+        *self.query_customs.borrow_mut() = aux.customs.clone();
         let rules = self.rules;
         let mut found: Vec<(PseudoElement, u32, u32)> = Vec::new();
         self.for_matches(self.mctx, styles, id, el, tree, true, |r, sel, s| {
-            if let Some(p) = sel.pseudo {
+            if let Some(p) = sel.pseudo.filter(|_| !rules[r as usize].rule.starting) {
                 found.push((p, r, s));
             }
         });
@@ -5738,9 +5871,6 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .map(|s| Arc::new(self.gradient_layer(s)))
                 .collect();
         }
-        for (k, _) in self.f.stretch.iter().enumerate().filter(|(_, on)| **on) {
-            stretch_size(&mut self.s, k);
-        }
         let s = &mut self.s;
 
         // CSS Overflow 3 §3 (as Chrome computes it): `visible` beside an
@@ -5842,6 +5972,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             } else if *w > 0.0 {
                 *w = ((*w * dpr).floor() / dpr).max(1.0 / dpr);
             }
+        }
+        for (k, _) in self.f.stretch.iter().enumerate().filter(|(_, on)| **on) {
+            stretch_size(s, k);
         }
 
         if self.f.outline_color_current {

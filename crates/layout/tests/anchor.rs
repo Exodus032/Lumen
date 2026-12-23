@@ -324,3 +324,101 @@ fn anchored_boxes_follow_their_anchor_when_it_scrolls() {
         .document_rects(page.el("ftip"), Point::new(0.0, 300.0));
     assert_eq!((rects[0].x, rects[0].y), (100.0, 870.0));
 }
+
+const TRY_PAGE: &str = r#"<!doctype html><style>
+* { margin: 0 } body { height: 760px }
+#a { position: absolute; left: 100px; top: 700px; width: 80px; height: 40px; anchor-name: --a }
+.t { position: absolute; position-anchor: --a; position-area: bottom; width: 50px; height: 60px }
+#t1 { position-try-fallbacks: --none, --side }
+@position-try --side { position-area: right; width: 70px; margin-left: 10px; color: red }
+#t2 { position-try-fallbacks: --above }
+@position-try --above { position-area: none; top: auto; bottom: anchor(top); left: anchor(left); height: 30px }
+#t3 { position-try-fallbacks: --beside flip-inline }
+@position-try --beside { position-area: right; width: 60px; margin-left: 12px }
+#no { position: absolute; position-anchor: --a; position-area: bottom; width: 30px; height: 300px;
+      position-visibility: no-overflow }
+</style><div id=a></div><div id=t1 class=t></div><div id=t2 class=t></div><div id=t3 class=t></div><div id=no></div>"#;
+
+#[test]
+fn position_try_rules_are_options() {
+    let page = load(TRY_PAGE);
+    page.at("t1", 190.0, 690.0, 70.0, 60.0);
+    page.at("t2", 100.0, 670.0, 50.0, 30.0);
+    page.at("t3", 28.0, 690.0, 60.0, 60.0);
+}
+
+/// Boxes that overflow every option, or whose anchor is scrolled or clipped
+/// away, are laid out but neither shown nor hit.
+#[test]
+fn position_visibility_hides_boxes() {
+    let page = load(TRY_PAGE);
+    page.at("no", 125.0, 740.0, 30.0, 300.0);
+    assert_ne!(page.tree.hit_test(Point::new(140.0, 750.0)), Some(page.el("no")));
+
+    let clipped = |top: u32, more: &str| {
+        load(&format!(
+            r#"<!doctype html><style>* {{ margin: 0 }}
+#clip {{ position: absolute; left: 600px; top: 10px; width: 100px; height: 50px; overflow: hidden }}
+#ca {{ position: absolute; top: {top}px; width: 20px; height: 20px; anchor-name: --c }}
+#cb {{ position: absolute; position-anchor: --c; position-area: bottom right; width: 30px; height: 30px; {more} }}
+</style><div id=clip><div id=ca></div></div><div id=cb></div>"#
+        ))
+    };
+    let shown = |page: &Page| {
+        let r = page.rect("cb");
+        page.tree.hit_test(Point::new(r.x + 5.0, r.y + 5.0)) == Some(page.el("cb"))
+    };
+    let page = clipped(200, "");
+    page.at("cb", 620.0, 230.0, 30.0, 30.0);
+    assert!(!shown(&page));
+    assert!(shown(&clipped(30, "")));
+    assert!(shown(&clipped(200, "position-visibility: always")));
+}
+
+#[test]
+fn anchor_scope_limits_names_to_a_subtree() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 }
+.li { position: absolute; left: 400px; width: 60px; height: 20px; anchor-scope: --n }
+.li i { position: absolute; left: 5px; top: 3px; width: 10px; height: 10px; anchor-name: --n }
+.li b { position: absolute; position-anchor: --n; left: anchor(right); top: anchor(bottom); width: 20px; height: 5px }
+</style><div class=li style="top: 10px"><i></i><b id=s1></b></div>
+<div class=li style="top: 60px"><i></i><b id=s2></b></div>"#,
+    );
+    page.at("s1", 415.0, 23.0, 20.0, 5.0);
+    page.at("s2", 415.0, 73.0, 20.0, 5.0);
+}
+
+/// `field-sizing: content`: controls are as large as what they show.
+#[test]
+fn field_sizing_fits_the_content() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font-size: 16px }
+input, textarea, select { field-sizing: content; font: inherit; border: 0; padding: 0; display: block }
+</style><input id=a value="Hello"><input id=b placeholder="Search here"><input id=c>
+<input id=d value="Hello" style="min-width: 100px"><textarea id=e></textarea>
+<textarea id=f>one
+three</textarea><div style="width: 80px"><textarea id=g>one two three four</textarea></div>"#,
+    );
+    let size = |id: &str| (page.rect(id).width, page.rect(id).height);
+    let (w, line) = (size("a").0 / 5.0, size("a").1);
+    assert_eq!(size("b"), (11.0 * w, line));
+    assert_eq!(size("c"), (1.0, line));
+    assert_eq!(size("d"), (100.0, line));
+    assert_eq!(size("e"), (1.0, line));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+    assert!(size("f").0 == 5.0 * w && near(size("f").1, 2.0 * line));
+    // Wrapped at the width it is given.
+    assert_eq!(size("g").0, 80.0);
+    assert!(near(size("g").1, 2.0 * line));
+}
+
+/// A textarea sits on the line with its bottom margin edge.
+#[test]
+fn textareas_align_by_their_bottom_edge() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 }</style>
+<div id=line><textarea id=t style="height: 60px; border: 0; padding: 0">x</textarea></div>"#,
+    );
+    assert!(page.rect("line").height > page.rect("t").height);
+}

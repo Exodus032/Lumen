@@ -282,6 +282,8 @@ struct Builder<'a> {
     transforms: Option<Vec<AxisTransform>>,
     /// The layers drawn through a map.
     planes: Option<Planes>,
+    /// Fragments hidden by `position-visibility`.
+    out_of_sight: Vec<u32>,
     /// Inside a 3D scene, whose parts are not recorded one by one.
     in_scene: bool,
     /// Scenes painted so far.
@@ -339,6 +341,7 @@ impl<'a> Builder<'a> {
             active: Vec::new(),
             chain: Vec::new(),
             transforms: (!tree.transforms.is_empty()).then(|| vec![AxisTransform::IDENTITY; n]),
+            out_of_sight: tree.hidden_by_anchor(&GeometryTables::default()),
             planes: GeometryTables::default().into_planes(tree),
             in_scene: false,
             scenes: 0,
@@ -436,7 +439,7 @@ impl<'a> Builder<'a> {
         };
         let frag = i as u32;
         let planes = self.planes.as_ref();
-        if planes.is_some_and(|t| t.is_hidden(frag)) {
+        if planes.is_some_and(|t| t.is_hidden(frag)) || self.out_of_sight.contains(&frag) {
             self.opacity[i] = 0.0;
         }
         let xf = match &mut self.transforms {

@@ -133,6 +133,9 @@ pub(crate) struct StyleRule {
     /// The block uses `var()` or named grid lines, i.e. depends on the
     /// custom properties / grid line names the element inherits.
     pub uses_aux: bool,
+    /// Inside `@starting-style`: only for the style an element has before
+    /// its first one.
+    pub starting: bool,
 }
 
 /// A parsed stylesheet (the engine's [`Stylesheet`] implementation).
@@ -154,11 +157,21 @@ pub(crate) struct Sheet {
     pub layer_decls: Vec<Box<str>>,
     /// `@keyframes` rules (also those in conditional blocks), in order.
     pub keyframes: Vec<Arc<crate::keyframes::Keyframes>>,
+    /// `@position-try` rules, in order.
+    pub tries: Vec<PositionTryRule>,
     /// `@property` registrations, in order.
     pub properties: Vec<PropertyRule>,
     /// `@page` rules without a page selector (also in conditional
     /// blocks), in order.
     pub pages: Vec<PageRule>,
+}
+
+/// `@position-try <name> { … }`.
+#[derive(Clone, Debug)]
+pub(crate) struct PositionTryRule {
+    pub name: Arc<str>,
+    pub media: Option<Arc<MediaChain>>,
+    pub block: Arc<DeclBlock>,
 }
 
 /// A length in an `@page` rule: px, or a percentage of the page width.
@@ -255,6 +268,7 @@ impl Stylesheet for Sheet {
                 container: r.container.clone(),
                 has_content: r.has_content,
                 uses_aux: r.uses_aux,
+                starting: r.starting,
             })
             .collect();
         let imports: Vec<StyleImport> = self
@@ -284,6 +298,7 @@ impl Stylesheet for Sheet {
             font_faces: self.font_faces.clone(),
             layer_decls,
             keyframes: self.keyframes.clone(),
+            tries: self.tries.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
         }))
@@ -301,6 +316,7 @@ impl Stylesheet for Sheet {
                 container: r.container.clone(),
                 has_content: r.has_content,
                 uses_aux: r.uses_aux,
+                starting: r.starting,
             })
             .collect();
         let deps = Deps::build(&rules);
@@ -313,6 +329,7 @@ impl Stylesheet for Sheet {
             font_faces: self.font_faces.clone(),
             layer_decls: self.layer_decls.clone(),
             keyframes: self.keyframes.clone(),
+            tries: self.tries.clone(),
             properties: self.properties.clone(),
             pages: self.pages.clone(),
         }))
@@ -334,6 +351,7 @@ pub(crate) fn parse_sheet(
     let mut imports = Vec::new();
     let mut font_faces = Vec::new();
     let mut keyframes = Vec::new();
+    let mut tries = Vec::new();
     let mut properties = Vec::new();
     let mut pages = Vec::new();
     let mut layer_decls: Vec<Box<str>> = Vec::new();
@@ -346,6 +364,7 @@ pub(crate) fn parse_sheet(
             imports: &mut imports,
             font_faces: &mut font_faces,
             keyframes: &mut keyframes,
+            tries: &mut tries,
             properties: &mut properties,
             pages: &mut pages,
             media: None,
@@ -356,6 +375,7 @@ pub(crate) fn parse_sheet(
             seen_rule: false,
             quirks,
             scope: None,
+            starting: false,
         };
         for _ in StyleSheetParser::new(&mut input, &mut p) {}
     }
@@ -372,6 +392,7 @@ pub(crate) fn parse_sheet(
         font_faces,
         layer_decls,
         keyframes,
+        tries,
         properties,
         pages,
     }
@@ -823,6 +844,7 @@ struct SheetParser<'a> {
     imports: &'a mut Vec<StyleImport>,
     font_faces: &'a mut Vec<FontFace>,
     keyframes: &'a mut Vec<Arc<crate::keyframes::Keyframes>>,
+    tries: &'a mut Vec<PositionTryRule>,
     properties: &'a mut Vec<PropertyRule>,
     pages: &'a mut Vec<PageRule>,
     media: Option<Arc<MediaChain>>,
@@ -840,6 +862,8 @@ struct SheetParser<'a> {
     quirks: bool,
     /// The enclosing `@scope` rule.
     scope: Option<Arc<ScopeSpec>>,
+    /// Inside `@starting-style`.
+    starting: bool,
 }
 
 /// `@scope (<roots>) to (<limits>)`.
@@ -863,10 +887,14 @@ enum AtPrelude {
     FontFace,
     /// `@keyframes <name>`.
     Keyframes(Box<str>),
+    /// `@position-try <dashed-ident>`.
+    PositionTry(Arc<str>),
     /// `@property <custom-property-name>`.
     Property(Arc<str>),
     /// `@scope (<root>) [to (<limit>)]`.
     Scope(ScopeSpec),
+    /// `@starting-style`.
+    Starting,
     /// `@page` (`false`: with a page selector such as `:first`, ignored).
     Page(bool),
 }
@@ -883,6 +911,10 @@ fn parse_group_prelude(name: &str, input: &mut Parser<'_>) -> PResult<AtPrelude>
             Ok(AtPrelude::Layer(input.slice_from(start).trim().into()))
         }
         "container" => Ok(AtPrelude::Container(parse_container_prelude(input)?)),
+        "starting-style" => {
+            input.expect_exhausted()?;
+            Ok(AtPrelude::Starting)
+        }
         _ => fail(),
     }
 }
@@ -962,6 +994,14 @@ pub(crate) enum QueryFeature {
         comparisons: Vec<Comparison>,
     },
     Orientation(Orientation),
+    /// `style(--name)` or `style(--name: value)`.
+    Style {
+        name: Arc<str>,
+        value: Option<Arc<str>>,
+    },
+    /// Valid syntax this engine cannot answer: never matches, negated or
+    /// not.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1001,37 +1041,91 @@ pub(crate) enum QueryValue {
     Num(f32),
 }
 
+/// What a container query is answered from.
+pub(crate) struct QueryContext<'a> {
+    /// The queried container's size (`None`: not measured yet, or no size
+    /// container).
+    pub size: Option<ContainerSize>,
+    /// A custom property of the queried container.
+    pub custom: &'a dyn Fn(&str) -> Option<Arc<str>>,
+    pub media: &'a MediaContext,
+    pub root_font: f32,
+}
+
 impl ContainerQuery {
-    /// Whether the condition holds for a container of `size`. Missing sizes
-    /// (first style pass) are handled by the caller as `false`.
-    pub(crate) fn matches(
-        &self,
-        size: ContainerSize,
-        media: &MediaContext,
-        root_font: f32,
-    ) -> bool {
-        self.condition.matches(size, media, root_font)
+    /// Whether the condition holds.
+    pub(crate) fn matches(&self, ctx: &QueryContext<'_>) -> bool {
+        self.condition.matches(ctx) == Some(true)
+    }
+
+    /// The condition asks for the container's size.
+    pub(crate) fn needs_size(&self) -> bool {
+        self.condition
+            .any(&|f| matches!(f, QueryFeature::Size { .. } | QueryFeature::Orientation(_)))
+    }
+
+    /// The condition asks for custom properties of the container.
+    pub(crate) fn needs_style(&self) -> bool {
+        self.condition
+            .any(&|f| matches!(f, QueryFeature::Style { .. }))
     }
 }
 
 impl QueryCondition {
-    fn matches(&self, size: ContainerSize, media: &MediaContext, root_font: f32) -> bool {
+    fn any(&self, f: &dyn Fn(&QueryFeature) -> bool) -> bool {
         match self {
-            QueryCondition::Feature(f) => f.matches(size, media, root_font),
-            QueryCondition::And(list) => list.iter().all(|c| c.matches(size, media, root_font)),
-            QueryCondition::Or(list) => list.iter().any(|c| c.matches(size, media, root_font)),
-            QueryCondition::Not(c) => !c.matches(size, media, root_font),
+            QueryCondition::Feature(q) => f(q),
+            QueryCondition::And(list) | QueryCondition::Or(list) => list.iter().any(|c| c.any(f)),
+            QueryCondition::Not(c) => c.any(f),
+        }
+    }
+
+    /// `None` = unknown (Kleene logic, CSS Conditional 5).
+    fn matches(&self, ctx: &QueryContext<'_>) -> Option<bool> {
+        match self {
+            QueryCondition::Feature(f) => f.matches(ctx),
+            QueryCondition::And(list) => {
+                let all: Vec<_> = list.iter().map(|c| c.matches(ctx)).collect();
+                if all.contains(&Some(false)) {
+                    Some(false)
+                } else {
+                    (!all.contains(&None)).then_some(true)
+                }
+            }
+            QueryCondition::Or(list) => {
+                let all: Vec<_> = list.iter().map(|c| c.matches(ctx)).collect();
+                if all.contains(&Some(true)) {
+                    Some(true)
+                } else {
+                    (!all.contains(&None)).then_some(false)
+                }
+            }
+            QueryCondition::Not(c) => c.matches(ctx).map(|m| !m),
         }
     }
 }
 
 impl QueryFeature {
-    fn matches(&self, size: ContainerSize, media: &MediaContext, root_font: f32) -> bool {
-        match self {
+    fn matches(&self, ctx: &QueryContext<'_>) -> Option<bool> {
+        Some(match self {
+            QueryFeature::Unknown => return None,
+            QueryFeature::Style { name, value } => {
+                let own = (ctx.custom)(name);
+                match value {
+                    // Set to something else than its initial value.
+                    None => own.is_some(),
+                    Some(v) => {
+                        let same = |a: &str| crate::cssom_value::canon_generic(a);
+                        own.is_some_and(|o| same(&o) == same(v))
+                    }
+                }
+            }
             QueryFeature::Orientation(o) => {
+                let size = ctx.size?;
                 (*o == Orientation::Landscape) == (size.width >= size.height)
             }
             QueryFeature::Size { axis, comparisons } => {
+                let size = ctx.size?;
                 let v = match axis {
                     SizeAxis::Width | SizeAxis::InlineSize => size.width,
                     SizeAxis::Height | SizeAxis::BlockSize => size.height,
@@ -1044,12 +1138,12 @@ impl QueryFeature {
                     }
                 };
                 if comparisons.is_empty() {
-                    return v > 0.0;
+                    return Some(v > 0.0);
                 }
                 comparisons.iter().all(|c| {
                     let rhs = match &c.value {
                         QueryValue::Num(n) => *n,
-                        QueryValue::Len(l) => l.px(&query_len_ctx(media, root_font), 0.0),
+                        QueryValue::Len(l) => l.px(&query_len_ctx(ctx.media, ctx.root_font), 0.0),
                     };
                     match c.op {
                         CompareOp::Lt => v < rhs,
@@ -1060,7 +1154,7 @@ impl QueryFeature {
                     }
                 })
             }
-        }
+        })
     }
 }
 
@@ -1132,6 +1226,25 @@ fn parse_query_in_parens(input: &mut Parser<'_>) -> PResult<QueryCondition> {
     if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
         return Ok(QueryCondition::Not(Box::new(parse_query_in_parens(input)?)));
     }
+    if let Ok(name) = input.try_parse(|i| -> PResult<String> {
+        match i.next()? {
+            Token::Function(name) => Ok(name.to_ascii_lowercase()),
+            _ => fail(),
+        }
+    }) {
+        let feature = input.parse_nested_block(|i| {
+            let text = {
+                let start = i.position();
+                while i.next().is_ok() {}
+                i.slice_from(start).trim().to_owned()
+            };
+            Ok::<_, ParseError<()>>(match name.as_str() {
+                "style" => parse_style_query(&mut Parser::new(&text)),
+                _ => Ok(QueryCondition::Feature(QueryFeature::Unknown)),
+            })
+        })?;
+        return feature;
+    }
     input.expect_parenthesis_block()?;
     input.parse_nested_block(|i| {
         if let Ok(cond) = i.try_parse(parse_query_condition) {
@@ -1139,6 +1252,67 @@ fn parse_query_in_parens(input: &mut Parser<'_>) -> PResult<QueryCondition> {
         }
         parse_query_feature(i).map(QueryCondition::Feature)
     })
+}
+
+/// Inside `style(…)`: a declaration or a custom property's name, combined
+/// with `not`, `and` and `or`.
+fn parse_style_query(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+    fn part(input: &mut Parser<'_>) -> PResult<QueryCondition> {
+        if input.try_parse(|i| i.expect_ident_matching("not")).is_ok() {
+            return Ok(QueryCondition::Not(Box::new(part(input)?)));
+        }
+        input.expect_parenthesis_block()?;
+        input.parse_nested_block(parse_style_query)
+    }
+    let name = input.try_parse(|i| {
+        let name = i.expect_ident()?.to_string();
+        if name.eq_ignore_ascii_case("not") {
+            return fail();
+        }
+        PResult::Ok(name)
+    });
+    if let Ok(name) = name {
+        let value = if input.try_parse(|i| i.expect_colon()).is_ok() {
+            let start = input.position();
+            while input.next().is_ok() {}
+            Some(Arc::from(input.slice_from(start).trim()))
+        } else {
+            None
+        };
+        input.expect_exhausted()?;
+        // Chrome answers custom properties only.
+        return Ok(QueryCondition::Feature(if name.starts_with("--") {
+            QueryFeature::Style {
+                name: name.into(),
+                value,
+            }
+        } else {
+            QueryFeature::Unknown
+        }));
+    }
+    let mut list = vec![part(input)?];
+    let mut or = None;
+    while !input.is_exhausted() {
+        let word = ident_word(input)?;
+        let is_or = match word.as_str() {
+            "or" => true,
+            "and" => false,
+            _ => return fail(),
+        };
+        if *or.get_or_insert(is_or) != is_or {
+            return fail();
+        }
+        list.push(part(input)?);
+    }
+    Ok(match or {
+        None => list.remove(0),
+        Some(true) => QueryCondition::Or(list),
+        Some(false) => QueryCondition::And(list),
+    })
+}
+
+fn ident_word(input: &mut Parser<'_>) -> PResult<String> {
+    Ok(input.expect_ident()?.to_ascii_lowercase())
 }
 
 enum QToken {
@@ -1327,6 +1501,7 @@ impl SheetParser<'_> {
             imports: self.imports,
             font_faces: self.font_faces,
             keyframes: self.keyframes,
+            tries: self.tries,
             properties: self.properties,
             pages: self.pages,
             media,
@@ -1337,6 +1512,7 @@ impl SheetParser<'_> {
             seen_rule: true,
             quirks: self.quirks,
             scope: self.scope.clone(),
+            starting: self.starting,
         };
         for _ in StyleSheetParser::new(input, &mut nested) {}
     }
@@ -1391,6 +1567,13 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 crate::keyframes::parse_name(input).map(AtPrelude::Keyframes)
             }
             "container" => parse_container_prelude(input).map(AtPrelude::Container),
+            "position-try" => {
+                let name = input.expect_ident()?.clone();
+                if !name.starts_with("--") {
+                    return fail();
+                }
+                Ok(AtPrelude::PositionTry(Arc::from(&*name)))
+            }
             "property" => {
                 let name = input.expect_ident()?.clone();
                 if !name.starts_with("--") {
@@ -1429,9 +1612,9 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 Ok(())
             }
             AtPrelude::Media(_) | AtPrelude::Supports(_) | AtPrelude::FontFace => Err(()),
-            AtPrelude::Keyframes(_) => Err(()),
+            AtPrelude::Keyframes(_) | AtPrelude::PositionTry(_) => Err(()),
             AtPrelude::Container(_) | AtPrelude::Property(_) | AtPrelude::Scope(_) => Err(()),
-            AtPrelude::Page(_) => Err(()),
+            AtPrelude::Page(_) | AtPrelude::Starting => Err(()),
         }
     }
 
@@ -1474,6 +1657,13 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 let layer = self.layer.clone();
                 self.parse_nested_rules(input, media, layer, containers);
             }
+            AtPrelude::Starting => {
+                let outer = std::mem::replace(&mut self.starting, true);
+                let (media, layer) = (self.media.clone(), self.layer.clone());
+                let containers = self.containers.clone();
+                self.parse_nested_rules(input, media, layer, containers);
+                self.starting = outer;
+            }
             AtPrelude::Supports(false) => while input.next().is_ok() {},
             AtPrelude::Import(_) => return fail(),
             AtPrelude::Keyframes(name) => {
@@ -1483,6 +1673,21 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                     media: self.media.clone(),
                     frames,
                 }));
+            }
+            AtPrelude::PositionTry(name) => {
+                let start = input.position();
+                while input.next().is_ok() {}
+                let text = input.slice_from(start);
+                let mut block = parse_declaration_list(text, Some(self.base), self.quirks);
+                // Only what places a box, and nothing important.
+                block.decls.retain(|d| !d.important && places(d.prop));
+                block.others.clear();
+                block.customs.clear();
+                self.tries.push(PositionTryRule {
+                    name,
+                    media: self.media.clone(),
+                    block: Arc::new(block),
+                });
             }
             AtPrelude::FontFace => {
                 self.font_faces
@@ -1512,6 +1717,33 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether `@position-try` rules may set `prop` (CSS Anchor Positioning
+/// §5.2): insets, margins, sizes, self-alignment and the default anchor.
+fn places(prop: Prop) -> bool {
+    use Prop as P;
+    matches!(
+        prop,
+        P::Top
+            | P::Right
+            | P::Bottom
+            | P::Left
+            | P::MarginTop
+            | P::MarginRight
+            | P::MarginBottom
+            | P::MarginLeft
+            | P::Width
+            | P::Height
+            | P::MinWidth
+            | P::MinHeight
+            | P::MaxWidth
+            | P::MaxHeight
+            | P::AlignSelf
+            | P::JustifySelf
+            | P::PositionAnchor
+            | P::PositionArea
+    )
 }
 
 /// `@scope (<selector-list>) [to (<selector-list>)]`: the root list as
@@ -1750,6 +1982,7 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
             self.layer.clone(),
             self.containers.clone(),
             self.quirks,
+            self.starting,
         );
         Ok(())
     }
@@ -1769,6 +2002,7 @@ fn parse_style_body(
     layer: Option<Arc<str>>,
     containers: Vec<Arc<ContainerQuery>>,
     quirks: bool,
+    starting: bool,
 ) {
     let mut p = NestedParser {
         base,
@@ -1779,6 +2013,7 @@ fn parse_style_body(
         containers,
         block: DeclBlock::default(),
         quirks,
+        starting,
     };
     for _ in RuleBodyParser::new(input, &mut p) {}
     p.flush();
@@ -1808,6 +2043,8 @@ struct NestedParser<'a, 'r> {
     block: DeclBlock,
     /// The document is in quirks mode (unitless lengths are pixels).
     quirks: bool,
+    /// Inside `@starting-style`.
+    starting: bool,
 }
 
 impl NestedParser<'_, '_> {
@@ -1843,6 +2080,7 @@ impl NestedParser<'_, '_> {
                 container: self.containers.clone(),
                 has_content: false,
                 uses_aux: false,
+                starting: self.starting,
             });
         }
         let selectors: Box<[Selector]> = selectors.into();
@@ -1858,7 +2096,8 @@ impl NestedParser<'_, '_> {
                 d.value,
                 Value::Unparsed(_) | Value::GridLine(crate::grid::GridLineSpec::Named { .. })
             )
-        }) || block
+        }) || self.containers.iter().any(|c| c.needs_style())
+            || block
             .others
             .iter()
             .any(|d| matches!(d.value, OtherValue::Unparsed(..)));
@@ -1870,6 +2109,7 @@ impl NestedParser<'_, '_> {
             container: self.containers.clone(),
             has_content,
             uses_aux,
+            starting: self.starting,
         });
     }
 }
@@ -1907,33 +2147,30 @@ impl<'i> AtRuleParser<'i> for NestedParser<'_, '_> {
         _start: &ParserState,
         input: &mut Parser<'i>,
     ) -> Result<(), ParseError<()>> {
-        let media = match prelude {
-            AtPrelude::Media(list) => chain(list, &self.media),
-            AtPrelude::Supports(true) => self.media.clone(),
-            // `@layer` is not allowed inside a style rule.
-            AtPrelude::Layer(_) => {
-                while input.next().is_ok() {}
-                return Ok(());
-            }
-            AtPrelude::Supports(false)
+        let mut media = self.media.clone();
+        let mut containers = self.containers.clone();
+        let mut starting = self.starting;
+        match prelude {
+            AtPrelude::Media(list) => media = chain(list, &self.media),
+            AtPrelude::Supports(true) => {}
+            AtPrelude::Container(query) => containers.push(Arc::new(query)),
+            AtPrelude::Starting => starting = true,
+            // `@layer` inside a style rule is not supported.
+            AtPrelude::Layer(_)
+            | AtPrelude::Supports(false)
             | AtPrelude::Import(_)
             | AtPrelude::FontFace
             | AtPrelude::Keyframes(_)
             | AtPrelude::Property(_)
             | AtPrelude::Scope(_)
+            | AtPrelude::PositionTry(_)
             | AtPrelude::Page(_) => {
                 while input.next().is_ok() {}
                 return Ok(());
             }
-            // Nested `@container` inside a style rule is invalid.
-            AtPrelude::Container(_) => {
-                while input.next().is_ok() {}
-                return Ok(());
-            }
-        };
+        }
         self.flush();
         let layer = self.layer.clone();
-        let containers = self.containers.clone();
         parse_style_body(
             input,
             self.base,
@@ -1943,6 +2180,7 @@ impl<'i> AtRuleParser<'i> for NestedParser<'_, '_> {
             layer,
             containers,
             self.quirks,
+            starting,
         );
         Ok(())
     }
@@ -1976,6 +2214,7 @@ impl<'i> QualifiedRuleParser<'i> for NestedParser<'_, '_> {
             layer,
             containers,
             self.quirks,
+            self.starting,
         );
         Ok(())
     }
@@ -2003,6 +2242,15 @@ mod tests {
             &[],
             false,
         )
+    }
+
+    fn in_size(q: &ContainerQuery, size: ContainerSize, media: &MediaContext, em: f32) -> bool {
+        q.matches(&QueryContext {
+            size: Some(size),
+            custom: &|_| None,
+            media,
+            root_font: em,
+        })
     }
 
     #[test]
@@ -2126,55 +2374,37 @@ mod tests {
         assert_eq!(s.rules[0].container.len(), 1);
         assert_eq!(s.rules[0].container[0].name.as_deref(), Some("card"));
         let q = &s.rules[0].container[0];
-        assert!(q.matches(
-            ContainerSize {
+        assert!(in_size(&q, ContainerSize {
                 width: 600.0,
                 height: 400.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
-        assert!(!q.matches(
-            ContainerSize {
+        assert!(!in_size(&q, ContainerSize {
                 width: 400.0,
                 height: 500.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
         let q = &s.rules[1].container[0];
-        assert!(q.matches(
-            ContainerSize {
+        assert!(in_size(&q, ContainerSize {
                 width: 500.0,
                 height: 100.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
-        assert!(!q.matches(
-            ContainerSize {
+        assert!(!in_size(&q, ContainerSize {
                 width: 800.0,
                 height: 100.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
         let q = &s.rules[2].container[0];
-        assert!(q.matches(
-            ContainerSize {
+        assert!(in_size(&q, ContainerSize {
                 width: 150.0,
                 height: 10.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
-        assert!(!q.matches(
-            ContainerSize {
+        assert!(!in_size(&q, ContainerSize {
                 width: 50.0,
                 height: 10.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
     }
 
@@ -2189,29 +2419,20 @@ mod tests {
         };
         let s = sheet("@container (min-width: 100px) and (max-height: 50px) { a { color: red } }");
         let q = &s.rules[0].container[0];
-        assert!(q.matches(
-            ContainerSize {
+        assert!(in_size(&q, ContainerSize {
                 width: 150.0,
                 height: 40.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
-        assert!(!q.matches(
-            ContainerSize {
+        assert!(!in_size(&q, ContainerSize {
                 width: 90.0,
                 height: 40.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
-        assert!(!q.matches(
-            ContainerSize {
+        assert!(!in_size(&q, ContainerSize {
                 width: 150.0,
                 height: 60.0
-            },
-            &media,
-            16.0
+            }, &media, 16.0
         ));
     }
 

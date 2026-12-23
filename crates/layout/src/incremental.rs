@@ -80,7 +80,8 @@ fn rebuild(input: &LayoutInput<'_>, tree: &LayoutTree, id: DomId) -> Option<Patc
         return None;
     }
     let style = input.styles.get(id)?;
-    if !style.is_displayed() {
+    // Its size follows the text.
+    if !style.is_displayed() || control::fits_content(style) {
         return None;
     }
     // Pre-order: the element's first fragment is its control box; text

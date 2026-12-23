@@ -2532,7 +2532,7 @@ fn turned(deg: f32, space: bool, style: ComputedStyle) -> ComputedStyle {
 fn back_facing_hidden_faces_are_not_painted() {
     let mut tb = TreeBuilder::new();
     let html = root(&mut tb);
-    let flipper = turned(180.0, true, ComputedStyle::default());
+    let flipper = turned(180.0, true, bg(Color::TRANSPARENT));
     let card = tb.block(Some(html), flipper, r(0.0, 0.0, 100.0, 50.0));
     let face = |c| ComputedStyle {
         backface_hidden: true,
@@ -2562,7 +2562,7 @@ fn scenes_paint_by_depth() {
         let html = root(&mut tb);
         let scene = tb.block(
             Some(html),
-            turned(10.0, preserve, ComputedStyle::default()),
+            turned(10.0, preserve, bg(Color::TRANSPARENT)),
             r(0.0, 0.0, 100.0, 100.0),
         );
         let at = |z: f32, inner: bool, c| ComputedStyle {

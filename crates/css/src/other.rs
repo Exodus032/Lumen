@@ -7,9 +7,8 @@
 //! Left out on purpose, so that pages take their own fallback: properties
 //! whose support switches a page to a rendering path Lumen lacks
 //! (`animation-timeline` and the other scroll-driven animation properties,
-//! `initial-letter`, `field-sizing`, `interpolate-size`, `corner-shape`,
-//! `reading-flow`, `interactivity`, `margin-trim`, `anchor-scope`,
-//! `position-visibility`).
+//! `initial-letter`, `interpolate-size`, `corner-shape`, `reading-flow`,
+//! `margin-trim`).
 //!
 //! Grammars are written in the CSS value definition syntax and compiled on
 //! first use.
@@ -90,6 +89,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "auto | baseline | before-edge | text-before-edge | middle | central | after-edge | \
          text-after-edge | ideographic | alphabetic | hanging | mathematical",
     ),
+    own("anchor-scope", "none | all | <dashed-ident>#"),
     own("animation-composition", "[ replace | add | accumulate ]#"),
     own("animation-play-state", "[ running | paused ]#"),
     own("app-region", "none | drag | no-drag"),
@@ -128,6 +128,7 @@ pub(crate) const OTHERS: &[Other] = &[
          ideographic | hanging | mathematical | use-script | no-change | reset-size",
     ),
     inh("empty-cells", "show | hide"),
+    own("field-sizing", "fixed | content"),
     inh("fill-opacity", ALPHA),
     inh("fill-rule", "nonzero | evenodd"),
     own("flood-color", "<color>"),
@@ -194,6 +195,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "image-rendering",
         "auto | pixelated | crisp-edges | -webkit-optimize-contrast",
     ),
+    inh("interactivity", "auto | inert"),
     own("lighting-color", "<color>"),
     inh("line-break", "auto | loose | normal | strict | anywhere"),
     inh("list-style-image", "none | <image>"),
@@ -236,6 +238,10 @@ pub(crate) const OTHERS: &[Other] = &[
     inh("paint-order", "normal | [ fill || stroke || markers ]"),
     own("perspective", "none | <length[0]>"),
     own("perspective-origin", "<position>"),
+    own(
+        "position-visibility",
+        "always | anchors-visible | anchor-visible | no-overflow",
+    ),
     inh("quotes", "auto | none | [ <string> <string> ]+"),
     own("r", "<length-percentage[0]>"),
     own(

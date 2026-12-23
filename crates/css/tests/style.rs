@@ -2038,14 +2038,15 @@ fn transform_functions_beyond_scale_and_translate() {
         let s = one("div", &[], &format!("#x {{ transform: {css} }}"));
         assert_eq!(s.get("x").transform, want, "{css}");
     }
-    // Negative scales (mirroring) are not supported.
-    for css in ["scaleX(-1)", "scale(2, -1)"] {
+    // Mirroring is part of the matrix; the box keeps its size.
+    for (css, sx) in [("scaleX(-1)", 1.0), ("scale(2, -1)", 2.0)] {
         let s = one(
             "div",
             &[],
             &format!("#x {{ transform: scale(3) }} #x {{ transform: {css} }}"),
         );
-        assert_eq!(s.get("x").transform, None, "{css}");
+        assert_eq!(s.get("x").transform, tf(sx, 1.0, Px(0.0), Px(0.0)), "{css}");
+        assert!(s.get("x").transform_matrix.is_some(), "{css}");
     }
     // Invalid syntax drops the declaration: the earlier one stays.
     for css in [
