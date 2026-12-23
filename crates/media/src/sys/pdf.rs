@@ -141,7 +141,7 @@ impl Canvas {
                 None.into(),
                 D3D_DRIVER_TYPE_WARP,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 as u32,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
                 std::ptr::null(),
                 0,
                 D3D11_SDK_VERSION,
