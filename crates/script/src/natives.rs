@@ -71,7 +71,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "webgl" => WEBGL,
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
-        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
+        "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -1429,6 +1429,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     n.set(
         "docId",
         Function::new(ctx.clone(), move || -> u32 { sh.doc_id })?,
+    )?;
+    let sh = s.clone();
+    n.set(
+        "realmHook",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, owner: Value<'js>, hook: Value<'js>| {
+                crate::realm::set_hook(&ctx, sh.doc_id, &owner, &hook)
+            },
+        )?,
     )?;
     // The chunk of a lazy global (eager: undeclared names ask it before any
     // other native runs).
@@ -4232,14 +4242,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
 
     // Nodes keep the prototypes of the realm that made them when another
-    // realm's document adopts them (`realm.rs`).
-    def!("realmHook", |sh,
-                       ctx: Ctx<'js>,
-                       owner: Value<'js>,
-                       hook: Value<'js>|
-     -> Result<()> {
-        crate::realm::set_hook(&ctx, sh.doc_id, &owner, &hook)
-    });
+    // realm's document adopts them (`realm.rs`; `realmHook` is eager).
     def!("markAdopted", |_sh, node: Value<'js>| {
         crate::realm::mark_adopted(&node)
     });

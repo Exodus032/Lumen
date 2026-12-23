@@ -3111,7 +3111,8 @@ impl ScriptHost for DocState {
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
         self.update_style_query();
         self.flush_layout();
-        self.own_fragment(node).map(|f| f.rect)
+        let i = self.layout.own_fragment(node, self.styles.get(node))?;
+        Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
@@ -3135,11 +3136,12 @@ impl ScriptHost for DocState {
             return Some((rect, rect));
         };
         let f = &self.layout.fragments[first];
-        let mut rect = f.rect;
+        let mut rect = self.layout.element_rect(first);
+        let mut padding = rect.deflate(&f.border);
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
         }
-        let mut padding = f.padding_box();
+
         if self.layout.has_sticky()
             && let Some(shifts) = self.layout.sticky_shifts()
         {

@@ -881,6 +881,7 @@ fn inline_size_container_has_no_intrinsic_width() {
                 s.padding.left = LengthPercentage::Px(5.0);
                 if contain {
                     s.container_type = lumen_common::style::ContainerType::InlineSize;
+                    s.containment.inline_size = true;
                 }
             }
             "wide" => {
@@ -2159,7 +2160,10 @@ fn size_containers_stretch_in_grid_areas() {
             ];
         }
         "side" => s.height = px(300.0),
-        "main" | "flow" => s.container_type = lumen_common::style::ContainerType::Size,
+        "main" | "flow" => {
+            s.container_type = lumen_common::style::ContainerType::Size;
+            s.containment.size = true;
+        }
         "kid" => s.height = px(40.0),
         _ => {}
     });

@@ -36,6 +36,7 @@ fn desc(family: &str, scope: FontScope) -> FontDescriptor {
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
         scope,
+        script: Default::default(),
     }
 }
 

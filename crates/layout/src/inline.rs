@@ -161,9 +161,21 @@ pub(crate) struct TextRun {
     /// Prefix sums of spaced glyph advances (`len = glyphs + 1`).
     pub prefix: Box<[f32]>,
     pub metrics: FontMetrics,
+    /// Processed bytes in fallback fonts, with the extents of those fonts
+    /// around the baseline: they widen lines of `line-height: normal`.
+    pub fallbacks: Box<[Fallback]>,
     pub segs: Box<[Seg]>,
     /// UAX #9 embedding level (odd = right-to-left).
     pub level: u8,
+}
+
+/// See [`TextRun::fallbacks`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fallback {
+    pub start: u32,
+    pub end: u32,
+    pub above: f32,
+    pub below: f32,
 }
 
 impl TextRun {
@@ -1309,10 +1321,18 @@ fn line_extent(
             include(bx.edge_root, bx.shift, bx.font.above(), bx.font.below());
         }
         match p.kind {
-            PieceKind::Text { run, .. } => {
+            PieceKind::Text { run, seg } => {
                 let r = &texts[run as usize];
                 let f = r.font();
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
+                if !r.fallbacks.is_empty() {
+                    let seg = r.segs[seg as usize];
+                    for f in &r.fallbacks {
+                        if f.start < seg.end && f.end > seg.start {
+                            include(ic.edge_root(r.parent), r.shift, f.above, f.below);
+                        }
+                    }
+                }
             }
             PieceKind::Atomic(a) => {
                 let atom = &atoms[a as usize];

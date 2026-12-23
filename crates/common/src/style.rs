@@ -2326,6 +2326,8 @@ pub struct ComputedStyle {
     /// from the root, so [`crate::text::FontDescriptor::from_style`] picks
     /// it up.
     pub font_scope: crate::text::FontScope,
+    /// Of the closest `lang` attribute.
+    pub font_script: crate::text::FontScript,
     pub line_height: LineHeight,
     /// px; `normal` = 0.
     pub letter_spacing: f32,
@@ -2591,6 +2593,7 @@ impl Default for ComputedStyle {
             font_weight: FontWeight::NORMAL,
             font_style: FontStyle::Normal,
             font_scope: crate::text::FontScope::NONE,
+            font_script: crate::text::FontScript::Common,
             line_height: LineHeight::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -2730,6 +2733,7 @@ impl ComputedStyle {
             font_weight: parent.font_weight,
             font_style: parent.font_style,
             font_scope: parent.font_scope,
+            font_script: parent.font_script,
             fill: parent.fill,
             stroke: parent.stroke,
             stroke_width: parent.stroke_width,

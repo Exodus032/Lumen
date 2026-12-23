@@ -249,6 +249,10 @@ impl ScrollState {
     }
 }
 
+fn is_table(style: &ComputedStyle) -> bool {
+    matches!(style.display, Display::Table | Display::InlineTable)
+}
+
 /// The layout result for a whole document.
 /// A top-layer element's `::backdrop` box ([`LayoutTree::backdrops`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -517,7 +521,7 @@ impl LayoutTree {
             .enumerate()
             .filter(|(_, f)| f.node == Some(node) && Arc::ptr_eq(&f.style, style))
             .map(|(i, f)| {
-                let rect = shift_rect(&f.rect, shifts.as_ref().and_then(|s| s.get(i)));
+                let rect = shift_rect(&self.element_rect(i), shifts.as_ref().and_then(|s| s.get(i)));
                 acc.as_ref().map_or(rect, |a| a[i].apply_rect(&rect))
             })
             .collect()
@@ -570,6 +574,28 @@ impl LayoutTree {
         self.document_rects_in(node, None, scroll, &GeometryTables::default())
     }
 
+    /// The border box of the element whose own fragment is `i`: a table's
+    /// includes its captions.
+    pub fn element_rect(&self, i: usize) -> Rect {
+        let f = &self.fragments[i];
+        if is_table(&f.style) {
+            // (The anonymous wrapper comes right before the grid and its
+            // captions.)
+            let id = FragmentId(i as u32);
+            let wrapper = self.fragments[..i]
+                .iter()
+                .rev()
+                .find(|w| w.children.contains(&id));
+            if let Some(w) = wrapper
+                && w.node.is_none()
+                && is_table(&w.style)
+            {
+                return w.rect;
+            }
+        }
+        f.rect
+    }
+
     /// The first box of `node` itself: with its computed style `style`.
     /// `::before`/`::after` and marker boxes carry the node too, but their own
     /// style (an inline element's absolutely positioned `::before` comes before
@@ -583,7 +609,10 @@ impl LayoutTree {
             }
             match style {
                 Some(style) if !Arc::ptr_eq(&f.style, style) => {
-                    if f.style.position == style.position {
+                    // (A table's grid box is not positioned: its wrapper is.)
+                    if f.style.position == style.position
+                        || is_table(style) && is_table(&f.style)
+                    {
                         first.get_or_insert(i);
                     }
                 }

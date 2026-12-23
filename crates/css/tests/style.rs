@@ -959,7 +959,7 @@ fn font_weight_and_families() {
     let s = style(
         doc,
         &[
-            ".l { font-weight: lighter; font-family: 'Helvetica Neue', Open Sans, ui-monospace, sans-serif; font-style: oblique 10deg }",
+            ".l { font-weight: lighter; font-family: 'Helvetica Neue', Open Sans, monospace, sans-serif; font-style: oblique 10deg }",
         ],
     );
     assert_eq!(s.get("b").font_weight, FontWeight::BOLD);

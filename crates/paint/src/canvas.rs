@@ -883,6 +883,7 @@ impl FontSpec {
             weight: self.weight,
             style: self.style,
             scope: FontScope::NONE,
+            script: Default::default(),
         }
     }
 }
@@ -948,9 +949,9 @@ fn push_family(out: &mut Vec<FontFamily>, name: &str) {
     }
     let lower = name.to_ascii_lowercase();
     let family = match lower.as_str() {
-        "serif" | "ui-serif" => FontFamily::Serif,
-        "sans-serif" | "ui-sans-serif" => FontFamily::SansSerif,
-        "monospace" | "ui-monospace" => FontFamily::Monospace,
+        "serif" => FontFamily::Serif,
+        "sans-serif" => FontFamily::SansSerif,
+        "monospace" => FontFamily::Monospace,
         "cursive" => FontFamily::Cursive,
         "fantasy" => FontFamily::Fantasy,
         "system-ui" => FontFamily::SystemUi,

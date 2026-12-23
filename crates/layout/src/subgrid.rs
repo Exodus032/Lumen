@@ -10,10 +10,11 @@
 use lumen_common::style::ComputedStyle;
 use taffy::{
     AvailableSpace, DetailedLayoutInfo, GridTemplateComponent, LayoutOutput, Line, MaybeResolve,
-    NodeId, ResolveOrZero, RunMode, style_helpers,
+    NodeId, ResolveOrZero, RunMode, compute_grid_layout,
+    style_helpers,
 };
 
-use crate::tree::{BoxKind, BoxNode, BoxTree, TaffyInput, fit_grid, is_out_of_flow};
+use crate::tree::{BoxKind, BoxNode, BoxTree, TaffyInput, fit_content, is_out_of_flow};
 
 /// Which axes of a grid box are subgridded.
 #[derive(Clone, Copy, PartialEq)]
@@ -58,7 +59,7 @@ struct Area {
 /// subgrids here do not support.
 fn measure(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> Option<Measured> {
     inputs.run_mode = RunMode::PerformLayout;
-    let out = fit_grid(tree, id, inputs);
+    let out = fit_content(tree, id, inputs, compute_grid_layout);
     let Some(DetailedLayoutInfo::Grid(info)) = tree.grids.get(&id) else {
         return None;
     };
@@ -128,7 +129,12 @@ fn expand(
 ) {
     let own = subgridded(tree, id);
     let (nc, nr) = (area.columns.1 - area.columns.0, area.rows.1 - area.rows.0);
-    // (Its own template for an axis that is not subgridded.)
+    // (Its own template for an axis that is not subgridded. The other one may
+    // have its tracks already.)
+    let template = {
+        let s = &tree.node(id).taffy;
+        (s.grid_template_columns.clone(), s.grid_template_rows.clone())
+    };
     if own.columns {
         tree.node_mut(id).taffy.grid_template_columns = auto_tracks(nc);
     }
@@ -141,7 +147,10 @@ fn expand(
         width: AvailableSpace::MaxContent,
         height: AvailableSpace::MaxContent,
     };
-    let Some(m) = measure(tree, id, free) else {
+    let measured = measure(tree, id, free);
+    let s = &mut tree.node_mut(id).taffy;
+    (s.grid_template_columns, s.grid_template_rows) = template;
+    let Some(m) = measured else {
         return;
     };
     let e = edges(tree, id, inputs.parent_size.width);
@@ -342,7 +351,7 @@ pub(crate) fn compute(
             s.grid_template_columns = fixed(tracks);
         }
     }
-    let out = fit_grid(tree, id, inputs);
+    let out = fit_content(tree, id, inputs, compute_grid_layout);
     let s = &mut tree.node_mut(id).taffy;
     (s.grid_template_columns, s.grid_template_rows) = template;
     Some(out)

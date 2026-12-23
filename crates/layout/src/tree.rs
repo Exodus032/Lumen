@@ -303,7 +303,7 @@ impl BoxTree {
             let idx = usize::from(id);
             let mut output = match &tree.nodes[idx].kind {
                 BoxKind::Block | BoxKind::TablePart => compute_block_layout(tree, id, inputs, ctx),
-                BoxKind::Flex => compute_flexbox_layout(tree, id, inputs),
+                BoxKind::Flex => fit_content(tree, id, inputs, compute_flexbox_layout),
                 BoxKind::Grid => compute_grid(tree, id, inputs),
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
@@ -517,19 +517,24 @@ pub(crate) fn replaced_size(
     })
 }
 
-/// Grid layout with the shrink-to-fit width CSS asks for: taffy gives a grid
-/// without a width its max-content one (which `fr` tracks can make far wider
-/// than any item), however little space is available.
 fn compute_grid(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
     if let Some(out) = crate::subgrid::compute(tree, id, inputs) {
         return out;
     }
-    fit_grid(tree, id, inputs)
+    fit_content(tree, id, inputs, compute_grid_layout)
 }
 
-/// [`compute_grid`] without subgrids.
-pub(crate) fn fit_grid(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> LayoutOutput {
-    let out = compute_grid_layout(tree, id, inputs);
+/// `layout` of a flex or grid container with the shrink-to-fit width CSS asks
+/// for: taffy gives one without a width its max-content one (which `fr`
+/// tracks can make far wider than any item), however little space is
+/// available.
+pub(crate) fn fit_content(
+    tree: &mut BoxTree,
+    id: NodeId,
+    mut inputs: TaffyInput,
+    layout: fn(&mut BoxTree, NodeId, TaffyInput) -> LayoutOutput,
+) -> LayoutOutput {
+    let out = layout(tree, id, inputs);
     let AvailableSpace::Definite(available) = inputs.available_space.width else {
         return out;
     };
@@ -542,13 +547,13 @@ pub(crate) fn fit_grid(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -
     let mut narrow = inputs;
     narrow.run_mode = RunMode::ComputeSize;
     narrow.available_space.width = AvailableSpace::MinContent;
-    let min = compute_grid_layout(tree, id, narrow).size.width;
+    let min = layout(tree, id, narrow).size.width;
     let width = available.max(min);
     if width >= out.size.width {
         return out;
     }
     inputs.known_dimensions.width = Some(width);
-    compute_grid_layout(tree, id, inputs)
+    layout(tree, id, inputs)
 }
 
 // --- taffy trait plumbing ----------------------------------------------------

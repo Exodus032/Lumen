@@ -127,94 +127,10 @@ function wrap(id) {
   const w = Object.create(proto);
   return adopt(id, kind === 1 && info[2] === 'form' && info[3] === 0 ? new Proxy(w, formHandler) : w, info[1]);
 }
-// Cross-document move (adoptNode / appendChild of a node from another
-// same-origin realm): clone into this document, detach the source subtree,
-// then re-key every existing wrapper. Identity and prototypes are kept, as in
-// Chrome; the prototypes' functions belong to the realm that made the node
-// and are replaced per call by this realm's (`twinOf`, patched QuickJS).
-function reown(w, newId) {
-  const old = w[ID];
-  w[ID] = newId;
-  w[OWNER] = DOCID;
-  // `old` numbers a node of the other document: this table's entry under
-  // it (if any) is another node's unless it is this wrapper.
-  const e = table.get(old);
-  if (e && (e.s || e.r.deref()) === w) table.delete(old);
-  // Registered like `adopt` (the page must know the node is wrapped, or
-  // a detached subtree holding it could be recycled under the wrapper).
-  const t = { id: newId };
-  registry.register(w, t);
-  N.wrap(newId);
-  table.set(newId, { s: w, r: new WeakRef(w), t });
-  sweepDirty = true;
-  if (w[LS]) listenerIds.add(newId);
-  N.markAdopted(w);
-}
-function adoptForeign(node) {
-  if (node == null || typeof node !== 'object') return node;
-  const owner = node[OWNER];
-  if (owner == null || owner === DOCID) return node;
-  const pairs = N.adopt(owner, node[ID]);
-  const wrappers = N.askRealm(owner, pairs.map(p => p[0]));
-  if (wrappers) for (let i = 0; i < pairs.length; i++) if (wrappers[i]) reown(wrappers[i], pairs[i][1]);
-  return node;
-}
-// The wrappers of this realm's nodes `ids`, which another realm adopts (made
-// now if need be: with this realm's prototypes).
-function handOver(ids) {
-  epoch++;
-  return ids.map(id => {
-    const w = wrap(id);
-    table.delete(id);
-    weakIds.delete(id);
-    listenerIds.delete(id);
-    if (!w || w[OWNER] !== DOCID) return null;
-    // Objects made for the old id (`childNodes`, `style`, …).
-    delete w[CACHE];
-    return w;
-  });
-}
-// Another realm posts `q.item`: if this one made it, what the message takes of
-// it (`I.offer` in `messaging.js`).
-function offerForeign(q) {
-  const v = q.item, S = I.streams;
-  const mine = (I.ImageBitmap && v instanceof I.ImageBitmap) || (I.ocState && I.ocState(v)) || (S && (v instanceof S.ReadableStream || v instanceof S.WritableStream || v instanceof S.TransformStream));
-  if (!mine) return undefined;
-  loadChunk('worker');
-  return I.offer(q);
-}
-// This realm's counterpart of `fn`, a function another realm's browser code
-// has on the prototypes of `w`, a node of this document.
-const twins = new WeakMap();
-function twinOf(fn, w) {
-  if (typeof fn !== 'function') return Array.isArray(fn) ? handOver(fn) : offerForeign(fn);
-  let twin = twins.get(fn);
-  if (twin === undefined) {
-    const d = Object.getOwnPropertyDescriptor(fn, 'name'), name = d ? String(d.value) : '';
-    const kind = name.startsWith('get ') ? 'get' : name.startsWith('set ') ? 'set' : 'value';
-    const key = kind === 'value' ? name : name.slice(4);
-    twin = null;
-    if (key in NODE_TRAPS) twin = NODE_TRAPS[key];
-    else if (key) {
-      const id = w[ID], k = N.kind(id);
-      const top = k === 1 ? elementProto(N.name(id), N.ns(id)) : k === 3 ? Text.prototype : k === 8 ? Comment.prototype : k === 11 ? DocumentFragment.prototype : Node.prototype;
-      // (`in` loads the chunk that defines it.)
-      if (key in top) for (let p = top; p && !twin; p = Object.getPrototypeOf(p)) {
-        const own = Object.getOwnPropertyDescriptor(p, key);
-        if (own && typeof own[kind] === 'function') twin = own[kind];
-      }
-    }
-    twins.set(fn, twin);
-  }
-  return twin === null || twin === fn ? undefined : twin;
-}
-N.realmHook(OWNER, twinOf);
-function importForeign(node) {
-  const owner = node[OWNER];
-  if (owner == null || owner === DOCID) return node;
-  const id = N.importForeign(owner, node[ID]);
-  return id ? wrap(id) : null;
-}
+// Nodes of other same-origin realms: the `realms` chunk moves them here.
+const foreign = n => n != null && n[OWNER] != null && n[OWNER] !== DOCID && loadChunk('realms') === undefined;
+const adoptForeign = n => foreign(n) ? I.adoptOther(n) : n;
+N.realmHook(OWNER, (fn, w) => { loadChunk('realms'); return I.twinOf(fn, w); });
 // `<form>` wrappers expose their controls by index and by name/id, over
 // their own members (LegacyOverrideBuiltIns): `form.q`, `form[0]`.
 function formNamed(k) { loadChunk('forms'); return I.formNamed(this, k); }
@@ -327,13 +243,7 @@ I.disconnect = mo => {
 // An `about:blank` frame the insertion started fires `load` (inside it).
 const frameLoaded = id => { I.dispatchTrusted(id, 'load', false, false, 'plain'); };
 function insertNode(parent, node, ref) {
-  if (node != null && node[OWNER] != null && node[OWNER] !== DOCID && node.nodeType === 11) {
-    // A fragment of another realm stays there; its children move.
-    const own = document.createDocumentFragment();
-    for (const c of [...node.childNodes]) insertNode(own, c, null);
-    insertNode(parent, own, ref);
-    return node;
-  }
+  if (foreign(node) && node.nodeType === 11) return I.insertForeignFragment(parent, node, ref);
   node = I.adoptForeign(node);
   ref = I.adoptForeign(ref);
   const pid = idOf(parent), nid = idOf(node, 'node');
@@ -1725,7 +1635,10 @@ function loadChunk(name) {
   // chunk may have defined the same name. Platform code keeps its own
   // references, and the lazy getters return whatever the page holds.
   for (const k of Object.keys(exports)) {
-    if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: exports[k] });
+    const v = exports[k], proto = typeof v === 'function' && /^[A-Z]/.test(k) ? v.prototype : null;
+    // An interface's instances are `[object Name]`.
+    if (proto && !Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) Object.defineProperty(proto, Symbol.toStringTag, { value: v.name, configurable: true });
+    if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: v });
   }
   for (const [upper, lower, chunk] of layers) if (chunk === name) Object.setPrototypeOf(upper, lower);
   if (name !== 'util') { loadChunk('util'); I.fixShapes(); }
@@ -1810,12 +1723,12 @@ Object.assign(I, {
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
   DocumentFragment, Document, HTML_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
-  adoptForeign, importForeign, DOCID, OWNER,
+  adoptForeign, foreign, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
-  handlerProxy,
+  handlerProxy, elementProto, NODE_TRAPS, Comment,
   loadChunk,
   watch(p) { p.then(null, report); },
 });

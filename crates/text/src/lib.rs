@@ -232,6 +232,7 @@ fn shape_hash(text: &str, font: &FontDescriptor, direction: Direction) -> u64 {
     font.weight.hash(&mut hasher);
     font.style.hash(&mut hasher);
     font.scope.hash(&mut hasher);
+    font.script.hash(&mut hasher);
     direction.hash(&mut hasher);
     hasher.finish()
 }
@@ -312,6 +313,10 @@ impl TextSystem for LumenTextSystem {
     fn font_metrics(&self, font: &FontDescriptor) -> FontMetrics {
         let font = self.shared.effective(font);
         self.shared.fonts().font_metrics(&font)
+    }
+
+    fn face_metrics(&self, key: FontKey, size: f32) -> Option<FontMetrics> {
+        Some(self.shared.fonts().metrics_of(key, size))
     }
 
     fn control_char_widths(&self, font: &FontDescriptor) -> ControlCharWidths {

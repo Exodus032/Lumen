@@ -35,6 +35,51 @@ impl FontScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FontKey(pub u32);
 
+/// The scripts whose languages (`lang`) have their own platform fonts for the
+/// generic families, and for the ideographs they share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontScript {
+    #[default]
+    Common,
+    Japanese,
+    Korean,
+    SimplifiedHan,
+    TraditionalHan,
+    /// Cyrillic and Greek.
+    Cyrillic,
+    Arabic,
+    Devanagari,
+}
+
+impl FontScript {
+    /// The script of a language tag (`zh-Hant-TW`).
+    pub fn of_lang(tag: &str) -> FontScript {
+        let mut parts = tag.trim().split(['-', '_']);
+        let language = parts.next().unwrap_or_default().to_ascii_lowercase();
+        match language.as_str() {
+            "ja" => FontScript::Japanese,
+            "ko" => FontScript::Korean,
+            "zh" => {
+                let traditional = |p: &str| {
+                    ["hant", "tw", "hk", "mo"]
+                        .iter()
+                        .any(|t| p.eq_ignore_ascii_case(t))
+                };
+                match parts.next() {
+                    Some(p) if traditional(p) => FontScript::TraditionalHan,
+                    _ => FontScript::SimplifiedHan,
+                }
+            }
+            "ru" | "uk" | "be" | "bg" | "mk" | "sr" | "kk" | "ky" | "mn" | "tg" | "tt" | "el" => {
+                FontScript::Cyrillic
+            }
+            "ar" | "fa" | "ur" | "ps" => FontScript::Arabic,
+            "hi" | "mr" | "ne" => FontScript::Devanagari,
+            _ => FontScript::Common,
+        }
+    }
+}
+
 /// What font to use: the CSS font properties relevant for matching.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontDescriptor {
@@ -46,6 +91,8 @@ pub struct FontDescriptor {
     pub style: FontStyle,
     /// Whose web fonts may match (see [`FontScope`]).
     pub scope: FontScope,
+    /// Which platform fonts the generic families are.
+    pub script: FontScript,
 }
 
 impl FontDescriptor {
@@ -56,6 +103,7 @@ impl FontDescriptor {
             weight: style.font_weight,
             style: style.font_style,
             scope: style.font_scope,
+            script: style.font_script,
         }
     }
 }
@@ -211,6 +259,12 @@ pub struct ControlCharWidths {
 pub trait TextSystem: Send + Sync {
     /// Metrics of the primary font matched by `font`.
     fn font_metrics(&self, font: &FontDescriptor) -> FontMetrics;
+
+    /// Metrics of the font `key` of a glyph at `size` px (fallback fonts
+    /// widen a line of `line-height: normal`).
+    fn face_metrics(&self, _key: FontKey, _size: f32) -> Option<FontMetrics> {
+        None
+    }
 
     /// Shape `text` (already whitespace-processed by layout, and a single
     /// bidi level: layout splits paragraphs into level runs with UAX #9

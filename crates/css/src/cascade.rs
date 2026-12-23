@@ -369,6 +369,7 @@ struct MetricsKey {
     size: u32,
     weight: u16,
     style: FontStyle,
+    script: lumen_common::text::FontScript,
 }
 
 /// Elements an `appearance` applies to (Chrome's effective appearance;
@@ -2312,7 +2313,8 @@ impl<'a> Ctx<'a> {
         }
         let hints = presentational_hints(self.doc, id, el, self.base);
         let cq = self.cq_ref(styles, id);
-        let key = (hints.is_none() && !el.has_attr("inert")).then(|| ShareKey {
+        let own = el.has_attr("inert") || el.has_attr("lang");
+        let key = (hints.is_none() && !own).then(|| ShareKey {
             parent: parent.map_or(0, ptr),
             parent_customs: ptr(&paux.customs),
             parent_grid: paux.grid.as_ref().map_or(0, ptr),
@@ -2562,6 +2564,7 @@ impl<'a> Ctx<'a> {
             size: style.font_size.to_bits(),
             weight: style.font_weight.0,
             style: style.font_style,
+            script: style.font_script,
         };
         if let Some(&m) = self.metrics.borrow().get(&key) {
             return m;
@@ -3654,6 +3657,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut s = ComputedStyle::inherit_from(parent);
         s.border_width = Edges::all(3.0);
         s.inert |= el.has_attr("inert");
+        if let Some(lang) = el.attr("lang") {
+            s.font_script = lumen_common::text::FontScript::of_lang(lang);
+        }
         if is_root {
             // Inherited from here by every element (web fonts).
             s.font_scope = ctx.doc.font_scope;

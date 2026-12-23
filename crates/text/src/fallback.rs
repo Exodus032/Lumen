@@ -4,6 +4,7 @@
 //! follow so development machines still resolve something sensible.
 
 use lumen_common::style::FontFamily;
+use lumen_common::text::FontScript;
 use unicode_linebreak::{BreakClass, break_property};
 
 /// Family used when no family in a descriptor resolves (browser default).
@@ -46,14 +47,38 @@ pub(crate) fn generic_names(family: &FontFamily) -> Option<&'static [&'static st
     }
 }
 
+/// The fonts Chrome on Windows gives a generic family in documents of
+/// `script`; empty when they are [`generic_names`].
+pub(crate) fn script_names(family: &FontFamily, script: FontScript) -> &'static [&'static str] {
+    use FontFamily::{Cursive, Monospace, SansSerif, Serif};
+    match (script, family) {
+        (FontScript::Japanese, SansSerif | Serif) => &["Yu Gothic", "Meiryo"],
+        (FontScript::Japanese, Monospace) => &["MS Gothic"],
+        (FontScript::Korean, SansSerif | Serif | Monospace | Cursive) => &["Malgun Gothic"],
+        (FontScript::SimplifiedHan, SansSerif) => &["Noto Sans SC", "Microsoft YaHei"],
+        (FontScript::SimplifiedHan, Serif) => &["Noto Serif SC", "SimSun"],
+        (FontScript::SimplifiedHan, Monospace) => &["NSimSun"],
+        (FontScript::SimplifiedHan, Cursive) => &["KaiTi"],
+        (FontScript::TraditionalHan, SansSerif | Serif | Monospace | Cursive) => {
+            &["Microsoft JhengHei"]
+        }
+        (FontScript::Cyrillic | FontScript::Arabic, Monospace) => &["Courier New"],
+        (FontScript::Arabic, SansSerif) => &["Segoe UI"],
+        (FontScript::Devanagari, SansSerif | Serif) => &["Nirmala UI"],
+        _ => &[],
+    }
+}
+
 /// Well-known family names missing on Windows, mapped like browsers do
 /// there (e.g. `Helvetica` → Arial). `lower` must be lowercase.
 pub(crate) fn alias_names(lower: &str) -> Option<&'static [&'static str]> {
     match lower {
-        "helvetica" | "helvetica neue" | "ui-sans-serif" => Some(SANS_SERIF),
-        "times" | "ui-serif" => Some(SERIF),
-        "courier" | "monaco" | "menlo" | "ui-monospace" => Some(MONOSPACE),
-        "-apple-system" | "blinkmacsystemfont" | "system-ui" => Some(SYSTEM_UI),
+        "helvetica" => Some(SANS_SERIF),
+        "times" | "ms serif" => Some(SERIF),
+        "courier" => Some(&["Courier New"]),
+        "ms sans serif" => Some(&["Microsoft Sans Serif"]),
+        "math" => Some(&["Cambria Math"]),
+        "system-ui" => Some(SYSTEM_UI),
         _ => None,
     }
 }
@@ -77,6 +102,7 @@ const CHINESE: &[&str] = &[
     "Malgun Gothic",
     "Noto Sans CJK SC",
 ];
+const TRADITIONAL_CHINESE: &[&str] = &["Microsoft JhengHei", "Microsoft YaHei", "SimSun"];
 const THAI_LAO: &[&str] = &["Leelawadee UI", "Tahoma", "Noto Sans Thai"];
 const INDIC: &[&str] = &["Nirmala UI", "Noto Sans Devanagari"];
 const MIDDLE_EASTERN: &[&str] = &[
@@ -93,9 +119,15 @@ const MYANMAR: &[&str] = &["Myanmar Text"];
 const KHMER: &[&str] = &["Leelawadee UI", "Khmer UI"];
 const SYMBOLS: &[&str] = &["Segoe UI Symbol", "Cambria Math", "DejaVu Sans"];
 
-/// Script-specific fallback families for `c`, tried after the descriptor's
-/// own families.
-pub(crate) fn script_fallback(c: char) -> &'static [&'static str] {
+/// Script-specific fallback families for `c` in text of `script`, tried
+/// after the descriptor's own families.
+pub(crate) fn script_fallback(c: char, script: FontScript) -> &'static [&'static str] {
+    let chinese = match script {
+        FontScript::Japanese => JAPANESE,
+        FontScript::Korean => KOREAN,
+        FontScript::TraditionalHan => TRADITIONAL_CHINESE,
+        _ => CHINESE,
+    };
     match c as u32 {
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => JAPANESE,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => KOREAN,
@@ -107,7 +139,7 @@ pub(crate) fn script_fallback(c: char) -> &'static [&'static str] {
         | 0xF900..=0xFAFF
         | 0xFE30..=0xFE4F
         | 0xFF00..=0xFFEF
-        | 0x20000..=0x3FFFF => CHINESE,
+        | 0x20000..=0x3FFFF => chinese,
         0x0E00..=0x0EFF => THAI_LAO,
         0x0900..=0x0DFF => INDIC,
         0x0590..=0x08FF => MIDDLE_EASTERN,
@@ -180,9 +212,9 @@ mod tests {
         assert!(skip_fallback('\n'));
         assert!(skip_fallback('\u{E000}'));
         assert!(!skip_fallback('a'));
-        assert_eq!(script_fallback('你'), CHINESE);
-        assert_eq!(script_fallback('あ'), JAPANESE);
-        assert_eq!(script_fallback('한'), KOREAN);
+        assert_eq!(script_fallback('你', FontScript::Common), CHINESE);
+        assert_eq!(script_fallback('あ', FontScript::Common), JAPANESE);
+        assert_eq!(script_fallback('한', FontScript::Common), KOREAN);
         assert!(script_fallback('a').is_empty());
         assert_eq!(generic_names(&FontFamily::SansSerif).unwrap()[0], "Arial");
         assert_eq!(

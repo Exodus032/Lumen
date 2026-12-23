@@ -247,6 +247,7 @@ pub(crate) fn crash_list(text: &dyn TextSystem, viewport: Size, message: &str) -
             weight,
             style: FontStyle::Normal,
             scope: lumen_common::text::FontScope::NONE,
+            script: Default::default(),
         };
         let shaped = text.shape(line, &font);
         let mut pen = CRASH_MARGIN;

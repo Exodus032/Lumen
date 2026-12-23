@@ -2083,6 +2083,14 @@ function scrollApply(el, a, b, relative) {
   else N.setScroll(el[ID], x, y);
 }
 function px(v) { return parseFloat(v) || 0; }
+// Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
+// includes them (`tables`).
+function clientSize(el, at, from, to, tables) {
+  const o = N.offsets(nid(el)), css = p => N.cs(el[ID], null, p), display = css('display');
+  if (!o.length || display === 'inline') return 0;
+  if (tables && /table$/.test(display)) return Math.round(o[at]);
+  return Math.round(o[at] - px(css(`border-${from}-width`)) - px(css(`border-${to}-width`)));
+}
 // `offsetX`/`Y`: from the border box of the nearest box at or above the
 // target (an SVG image counts as one, an inline element not), less the
 // target's own border, in that box's units.
@@ -2258,28 +2266,22 @@ getters(Element.prototype, {
   scrollWidth() {
     if (isRootish(this)) return Math.round(N.docSize()[0]);
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[2]) : Math.max(this.clientWidth, N.overflowSize(this[ID])[0] || 0);
+    return s ? Math.round(s[2]) : Math.max(clientSize(this, 3, 'left', 'right'), N.overflowSize(this[ID])[0] || 0);
   },
   scrollHeight() {
     if (isRootish(this)) return Math.round(N.docSize()[1]);
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[3]) : Math.max(this.clientHeight, N.overflowSize(this[ID])[1] || 0);
+    return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
   clientWidth() {
     if (this === document.documentElement) return N.viewport()[0];
     const s = scrollInfoOf(this);
-    if (s) return Math.round(s[4]);
-    const o = N.offsets(nid(this));
-    if (!o.length || N.cs(this[ID], null, 'display') === 'inline') return 0;
-    return Math.round(o[3] - px(N.cs(this[ID], null, 'border-left-width')) - px(N.cs(this[ID], null, 'border-right-width')));
+    return s ? Math.round(s[4]) : clientSize(this, 3, 'left', 'right', true);
   },
   clientHeight() {
     if (this === document.documentElement) return N.viewport()[1];
     const s = scrollInfoOf(this);
-    if (s) return Math.round(s[5]);
-    const o = N.offsets(nid(this));
-    if (!o.length || N.cs(this[ID], null, 'display') === 'inline') return 0;
-    return Math.round(o[4] - px(N.cs(this[ID], null, 'border-top-width')) - px(N.cs(this[ID], null, 'border-bottom-width')));
+    return s ? Math.round(s[5]) : clientSize(this, 4, 'top', 'bottom', true);
   },
   clientTop() { return rectsOf(nid(this)).length ? Math.round(px(N.cs(this[ID], null, 'border-top-width'))) : 0; },
   clientLeft() { return rectsOf(nid(this)).length ? Math.round(px(N.cs(this[ID], null, 'border-left-width'))) : 0; },
@@ -3250,7 +3252,7 @@ defineProps(Document.prototype, {
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
   createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return nodeIterator(root, whatToShow, filter); },
   importNode(n, deep) {
-    if (n[I.OWNER] != null && n[I.OWNER] !== I.DOCID) return I.importForeign(n);
+    if (I.foreign(n)) return I.importForeign(n);
     const c = wrap(N.clone(nid(n), !!deep));
     I.mediaCloned(c[ID]);
     if (I.ceUpgrade && this === document) I.ceUpgrade(c[ID]);
