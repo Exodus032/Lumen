@@ -1020,12 +1020,8 @@ impl DocState {
         // Inner scroll offsets survive relayout (and are clamped to the new
         // ranges below).
         let scroll_state = Arc::clone(&self.layout.scroll);
-        // A removed media element keeps its surface until script drops the
-        // player; layout only needs connected elements.
-        if !self.videos.is_empty() {
-            let doc = &self.doc;
-            self.videos.retain(|&node, _| doc.is_connected(node));
-        }
+        // (Detached videos keep their surface until script drops the player:
+        // canvases draw them, and they may be inserted again.)
         let subtrees = std::mem::take(&mut self.dirty_subtrees);
         let mut controls = std::mem::take(&mut self.dirty_controls);
         let input = LayoutInput {
