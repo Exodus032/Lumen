@@ -195,11 +195,13 @@ impl Engine {
             checks.push(check);
         }
         if let Initiator::Origin(source) = initiator
-            && source.form
+            && let Some(document) = &source.form
             && kind == LoadKind::Normal
             && let Some(csp) = &source.csp
         {
-            checks.push(FetchCheck::new(csp.clone(), Directive::FormAction));
+            let mut check = FetchCheck::new(csp.clone(), Directive::FormAction);
+            check.source.0 = document.to_string();
+            checks.push(check);
         }
         checks
     }

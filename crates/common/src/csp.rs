@@ -1166,10 +1166,10 @@ impl Csp {
             }
             allowed &= policy.report_only;
             // The browser process checks navigations: it shows less.
-            let shown = if directive == Directive::FrameSrc {
-                exposed_frame(url, &policy.own)
-            } else {
-                url.to_string()
+            let shown = match directive {
+                Directive::FrameSrc => exposed_frame(url, &policy.own),
+                Directive::FormAction => from.unwrap_or(url).to_string(),
+                _ => url.to_string(),
             };
             let mut message = format!(
                 "{} '{shown}' violates the following Content Security Policy directive: \"{}\".",
@@ -1204,7 +1204,11 @@ impl Csp {
                     _ => blocked_url(from.unwrap_or(url), directive, &policy.own),
                 },
                 sample: String::new(),
-                source: check.source.clone(),
+                // (Script's place is forgotten once the request is out.)
+                source: match from {
+                    Some(_) if !navigation => Default::default(),
+                    _ => check.source.clone(),
+                },
                 element: None,
                 message: Some(message),
             });
@@ -1478,17 +1482,7 @@ impl Csp {
         });
     }
 
-    fn violate(&self, mut violation: Violation) {
-        // ("Strip URL for use in reports": other schemes name only
-        // themselves.)
-        let file = &mut violation.source.0;
-        if let Some((scheme, _)) = file.split_once(':')
-            && !matches!(scheme, "http" | "https")
-        {
-            file.truncate(scheme.len());
-        } else if let Some(fragment) = file.find('#') {
-            file.truncate(fragment);
-        }
+    fn violate(&self, violation: Violation) {
         {
             let mut queue = lock(&self.violations);
             if queue.len() < MAX_QUEUED {
@@ -1718,8 +1712,8 @@ fn exposed_frame(url: &Url, own: &Own) -> String {
     }
 }
 
-/// A URL in a report: no fragment, only the scheme of a local one.
-fn report_url(url: &str) -> String {
+/// A URL in a violation: no fragment, only the scheme of a local one.
+pub fn report_url(url: &str) -> String {
     match Url::parse(url) {
         Ok(mut u) if is_http(u.scheme()) => {
             u.set_fragment(None);

@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use lumen_common::csp::{Csp, Inline, Violation};
+use lumen_common::csp::{Csp, Inline, Violation, report_url};
 use lumen_common::dom::NodeId;
 use rquickjs::function::Constructor;
 use rquickjs::{Ctx, Exception, Function, Object, Persistent, Result, Value, qjs};
@@ -108,7 +108,7 @@ fn source<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
     let csp = gate.csp.borrow().clone();
     if let Some(csp) = csp.filter(|csp| csp.watches_eval()) {
         let text: String = value.get()?;
-        if let Err(message) = csp.check_eval(&text, &caller(ctx), true) {
+        if let Err(message) = csp.check_eval(&text, &gate.caller(ctx), true) {
             let error = gate.error.borrow().clone();
             return Err(match error {
                 Some(error) => ctx.throw(error.restore(ctx)?.construct((message,))?),
@@ -124,6 +124,10 @@ impl Gate {
     /// they have a say in it.
     pub fn set_policies(self: &Rc<Self>, ctx: &Ctx<'_>, csp: Option<Arc<Csp>>) {
         let watches = csp.as_ref().is_some_and(|csp| csp.watches_eval());
+        if csp.is_some() && self.error.borrow().is_none() {
+            let error = ctx.globals().get::<_, Constructor>("EvalError").ok();
+            *self.error.borrow_mut() = error.map(|e| Persistent::save(ctx, e));
+        }
         *self.csp.borrow_mut() = csp;
         if watches {
             self.hook(ctx, true);
@@ -141,10 +145,6 @@ impl Gate {
         if self.hooked.get() == Some(strings) {
             return;
         }
-        if self.error.borrow().is_none() {
-            let error = ctx.globals().get::<_, Constructor>("EvalError").ok();
-            *self.error.borrow_mut() = error.map(|e| Persistent::save(ctx, e));
-        }
         GATES.with_borrow_mut(|g| g.insert(address(ctx), Rc::downgrade(self)));
         hook::install(ctx.as_raw(), strings);
         self.hooked.set(Some(strings));
@@ -160,6 +160,17 @@ impl Gate {
             });
             hook::install(fresh, strings);
         }
+    }
+
+    /// Where the running script called the platform: file, line and column of
+    /// its innermost frame.
+    pub fn caller(&self, ctx: &Ctx<'_>) -> (String, u32, u32) {
+        // (Throwing records no stack when a native without a frame is on
+        // top; the constructor always does.)
+        let error = self.error.borrow().clone();
+        error
+            .and_then(|e| e.restore(ctx).ok()?.construct::<_, Value>(("",)).ok())
+            .map_or_else(Default::default, |e| place_of(&e))
     }
 
     /// Whether the policies of another document are in force here.
@@ -188,12 +199,8 @@ impl Gate {
     }
 }
 
-/// Where the running script called the platform: file, line and column of
-/// its innermost frame.
-pub(crate) fn caller(ctx: &Ctx<'_>) -> (String, u32, u32) {
-    // (QuickJS records the stack when it throws.)
-    let _ = Exception::throw_type(ctx, "");
-    let error = ctx.catch();
+/// The innermost place in the page's own script on the stack of `error`.
+fn place_of(error: &Value<'_>) -> (String, u32, u32) {
     let stack = error
         .as_object()
         .and_then(|e| e.get::<_, String>("stack").ok())
@@ -232,13 +239,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, n: &Object<'js>, gate: &Rc<Gate>) -> 
     // Whether a timer may run the string `text`.
     def!("cspTimer", |gate, ctx, text: String| -> bool {
         gate.csp()
-            .is_none_or(|csp| csp.check_eval(&text, &caller(&ctx), false).is_ok())
+            .is_none_or(|csp| csp.check_eval(&text, &gate.caller(&ctx), false).is_ok())
     });
     // Why WebAssembly may not be compiled, or null.
     def!("cspWasm", |gate, ctx| -> Nullable<String> {
         let refused = gate
             .csp()
-            .and_then(|csp| csp.check_wasm(&caller(&ctx)).err());
+            .and_then(|csp| csp.check_wasm(&gate.caller(&ctx)).err());
         Nullable(refused)
     });
     Ok(())
@@ -308,7 +315,7 @@ pub(crate) fn install_document<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<Shar
             return;
         };
         let node = raw.map(|raw| NodeId::from_index(raw as usize));
-        crate::trusted::report(&csp, &policy, &kind, sample, &name, caller(&ctx), node);
+        crate::trusted::report(&csp, &policy, &kind, sample, &name, sh.gate.caller(&ctx), node);
     });
     Ok(())
 }
@@ -324,13 +331,13 @@ pub(crate) fn event_init<'js>(
     let init = Object::new(ctx.clone())?;
     init.set("bubbles", true)?;
     init.set("composed", true)?;
-    init.set("documentURI", document)?;
+    init.set("documentURI", report_url(document))?;
     init.set("blockedURI", violation.blocked.as_str())?;
     init.set("violatedDirective", violation.directive)?;
     init.set("effectiveDirective", violation.directive)?;
     init.set("originalPolicy", violation.policy.text.as_str())?;
     init.set("disposition", violation.disposition())?;
-    init.set("sourceFile", violation.source.0.as_str())?;
+    init.set("sourceFile", report_url(&violation.source.0))?;
     init.set("lineNumber", violation.source.1)?;
     init.set("columnNumber", violation.source.2)?;
     init.set("statusCode", status)?;

@@ -1288,6 +1288,7 @@ impl DocState {
             if !self.doc.has_changes() {
                 break;
             }
+            self.sync_policies();
             let log = self.doc.take_changes();
             self.forms.log_drained();
             self.process(&log);
@@ -2143,6 +2144,7 @@ impl DocState {
     /// usable source fires `error`, a source already fetched for this
     /// element fires its outcome again, one still loading fires on arrival.
     fn check_detached_image(&mut self, img: NodeId) {
+        self.sync_policies();
         let source =
             images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
         let known = self
@@ -2490,10 +2492,26 @@ impl DocState {
     /// A `<meta>` script inserted or changed may carry a content security
     /// policy.
     fn meta_policy(&mut self, meta: NodeId) {
-        if !self.error_page && self.doc.declare_meta_policy(meta, false) {
-            self.policies_changed();
+        if !self.error_page {
+            self.doc.declare_meta_policy(meta, false);
+            self.sync_policies();
         }
-        self.watch_policies();
+    }
+
+    /// The document has the policies of new `<meta>`s, which script may have
+    /// inserted since the last look: the loader's requests obey them.
+    fn sync_policies(&mut self) {
+        let own = self.doc.csp.as_ref();
+        let known = self.loader.cx().client.csp.as_ref();
+        let same = match (own, known) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            self.policies_changed();
+            self.watch_policies();
+        }
     }
 
     /// A violation wakes the event loop, whoever found it.

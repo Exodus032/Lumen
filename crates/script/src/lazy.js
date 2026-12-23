@@ -2832,6 +2832,7 @@ async function loadFace(face) {
     let data = k.bytes;
     if (!data) {
       const urls = N.fontFaceUrls(faceBody(k));
+      I.loadChunk('net');
       if (!urls.length) throw domErr('SyntaxError', 'Could not parse the font source.');
       for (const u of urls) {
         try { const r = await I.fetchFont(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}

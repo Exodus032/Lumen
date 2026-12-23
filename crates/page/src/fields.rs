@@ -566,7 +566,7 @@ impl DocState {
                 }
                 let mut initiator = self.client().initiator;
                 if let Initiator::Origin(source) = &mut initiator {
-                    source.form = true;
+                    source.form = Some(self.doc.url.clone());
                 }
                 let rel = self.doc.element(form).and_then(|e| e.attr("rel"));
                 self.open(Opening {

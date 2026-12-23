@@ -3282,7 +3282,9 @@ pub(crate) fn install_net<'js, R: NetRealm>(
             let fetcher = sh.services().fetcher.clone();
             sh.paused(|| net::execute(&*fetcher, &plan))
         });
-        if let Err(e) = &result {
+        if let Err(e) = &result
+            && e != lumen_common::net::POLICY_REFUSAL
+        {
             sh.console_error(e);
         }
         net_result(&ctx, &*sh, result)

@@ -674,18 +674,14 @@ impl Document {
         fallback.join(href.trim()).ok()
     }
 
-    /// `(content, report-only)` of a `<meta>` with a policy.
-    fn meta_policy(&self, id: NodeId) -> Option<(&str, bool)> {
+    /// `content` of a `<meta>` with a policy. (Report-only ones come in
+    /// headers only.)
+    fn meta_policy(&self, id: NodeId) -> Option<&str> {
         let e = self.element(id).filter(|e| e.is("meta"))?;
         let kind = e.attr("http-equiv")?.trim();
-        let report_only = if kind.eq_ignore_ascii_case("content-security-policy") {
-            false
-        } else if kind.eq_ignore_ascii_case("content-security-policy-report-only") {
-            true
-        } else {
-            return None;
-        };
-        Some((e.attr("content")?.trim(), report_only))
+        kind.eq_ignore_ascii_case("content-security-policy")
+            .then(|| e.attr("content"))?
+            .map(str::trim)
     }
 
     /// Put the policy of the connected element `id` in force if it is a
@@ -693,9 +689,9 @@ impl Document {
     /// was a new one. `parsed`: the parser inserted it, what comes before it
     /// is not subject to it.
     pub fn declare_meta_policy(&mut self, id: NodeId, parsed: bool) -> bool {
-        let Some((content, report_only)) = self
+        let Some(content) = self
             .meta_policy(id)
-            .filter(|(content, _)| !content.is_empty())
+            .filter(|content| !content.is_empty())
         else {
             return false;
         };
@@ -705,10 +701,6 @@ impl Document {
         let csp = self
             .csp
             .get_or_insert_with(|| Arc::new(Csp::of_document(&self.url, self.status)));
-        if report_only {
-            csp.note(format!("The report-only Content Security Policy '{content}' was delivered via a <meta> element, which is disallowed. The policy has been ignored."));
-            return false;
-        }
         if !in_head {
             csp.note(format!("The Content Security Policy '{content}' was delivered via a <meta> element outside the document's <head>, which is disallowed. The policy has been ignored."));
             return false;

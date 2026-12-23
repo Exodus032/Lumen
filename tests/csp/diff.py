@@ -97,7 +97,7 @@ def comparable(r):
         "lines": sorted(map(text, r["lines"] or [])),
         "console": sorted(map(text, console)),
         "requests": [text(q) for q in r["requests"]],
-        "url": [r["url"]],
+        "url": [r["url"] or ""],
     }
 
 

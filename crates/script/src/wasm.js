@@ -37,8 +37,12 @@ class Module {
   customSections(name) { return W.customSections(this.__id, String(name)); }
 }
 
-const compiled = (bytes, member) => {
-  permit(member);
+// (The policies answer before the promise's job runs.)
+const later = (member, then) => {
+  try { permit(member); } catch (e) { return Promise.reject(e); }
+  return Promise.resolve().then(then);
+};
+const compiled = bytes => {
   const m = Object.create(Module.prototype);
   m.__id = W.compile(bytesOf(bytes));
   return m;
@@ -150,19 +154,19 @@ const responseOf = async source => {
 };
 
 const WebAssembly = {
-  compile(bytes) { return Promise.resolve().then(() => compiled(bytes, 'compile')); },
+  compile(bytes) { return later('compile', () => compiled(bytes)); },
   validate(bytes) { try { return W.validate(bytesOf(bytes)); } catch (e) { return false; } },
   instantiate(source, imports) {
-    return Promise.resolve().then(() => {
-      const module = source instanceof Module ? source : compiled(source, 'instantiate');
-      const instance = new Instance(module, imports);
-      return source instanceof Module ? instance : { module, instance };
+    if (source instanceof Module) return Promise.resolve().then(() => new Instance(source, imports));
+    return later('instantiate', () => {
+      const module = compiled(source);
+      return { module, instance: new Instance(module, imports) };
     });
   },
-  compileStreaming(source) { return responseOf(source).then(bytes => compiled(bytes, 'compileStreaming')); },
+  compileStreaming(source) { return later('compileStreaming', () => responseOf(source)).then(compiled); },
   instantiateStreaming(source, imports) {
-    return responseOf(source).then(bytes => {
-      const module = compiled(bytes, 'instantiateStreaming');
+    return later('instantiateStreaming', () => responseOf(source)).then(bytes => {
+      const module = compiled(bytes);
       return { module, instance: new Instance(module, imports) };
     });
   },

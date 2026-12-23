@@ -290,8 +290,9 @@ pub struct Source {
     /// The document's policies, for a document it opens that has no
     /// response of its own (`about:blank`, `blob:`, `data:`).
     pub csp: Option<Arc<Csp>>,
-    /// The navigation submits a form: `form-action` applies on every hop.
-    pub form: bool,
+    /// The navigation submits a form of the document at this URL:
+    /// `form-action` applies on every hop.
+    pub form: Option<Url>,
 }
 
 impl From<Origin> for Source {
@@ -299,7 +300,7 @@ impl From<Origin> for Source {
         Source {
             origin,
             csp: None,
-            form: false,
+            form: None,
         }
     }
 }

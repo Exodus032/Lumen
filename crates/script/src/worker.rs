@@ -1954,7 +1954,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                 ctx.clone(),
                 move |ctx: Ctx<'js>, policy: String, kind: String, sample: String, name: String| {
                     if let Some(csp) = &sh.client.csp {
-                        let at = crate::csp::caller(&ctx);
+                        let at = sh.gate.caller(&ctx);
                         crate::trusted::report(csp, &policy, &kind, sample, &name, at, None);
                     }
                 },
