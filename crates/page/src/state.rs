@@ -2672,6 +2672,10 @@ impl DocState {
     /// Inner-scroll geometry of `element` (flush first); `None` when it is
     /// not an inner scroll container.
     pub fn scroll_info(&mut self, element: NodeId) -> Option<ElementScroll> {
+        // Most elements asked about do not scroll, whatever moves inside.
+        self.update_node_style(element);
+        self.flush_layout();
+        self.layout.scroll_extent(element)?;
         self.update_style_query();
         self.flush_layout();
         let (scroll, client) = self.layout.scroll_extent(element)?;

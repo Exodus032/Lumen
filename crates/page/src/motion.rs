@@ -27,9 +27,11 @@ use crate::state::DocState;
 /// Animations advance at most this often: once per frame, whose deadline
 /// may come a little early.
 const TICK_INTERVAL: Duration = Duration::from_millis(12);
-/// After this many style updates for single elements, a task's next one
-/// advances every animation that is behind.
-const MAX_SINGLES: u32 = 4;
+/// A task's style updates for single elements before one advances every
+/// animation that is behind: this many, and one more per so many
+/// animations (what an update costs apart from its elements).
+const MAX_SINGLES: usize = 4;
+const PER_SINGLE: usize = 16;
 /// How far outside the viewport an animation still runs, so that one
 /// scrolled into view shows no stale frame.
 const NEARBY: f32 = 200.0;
@@ -70,7 +72,7 @@ pub(crate) struct MotionPlan {
     task: u64,
     answered: bool,
     /// Style updates of the running task for single elements.
-    singles: u32,
+    singles: usize,
     /// Runs that ended before this have settled for script.
     settled: Option<Instant>,
 }
@@ -116,7 +118,7 @@ impl MotionPlan {
         };
         let nodes: Vec<NodeId> = if self.targets.is_empty() {
             return Vec::new();
-        } else if self.singles >= MAX_SINGLES {
+        } else if self.singles >= MAX_SINGLES + self.targets.len() / PER_SINGLE {
             // A loop over many elements: all at once is cheaper.
             self.targets.iter_mut().filter_map(advance).collect()
         } else if let Asked::Node(node) = asked {
@@ -134,7 +136,7 @@ impl MotionPlan {
             targets.filter_map(advance).collect()
         };
         self.stale |= stale;
-        self.singles += u32::from(!nodes.is_empty());
+        self.singles += usize::from(!nodes.is_empty());
         nodes
     }
 

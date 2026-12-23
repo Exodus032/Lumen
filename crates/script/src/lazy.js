@@ -7886,8 +7886,28 @@ function deleteFrom(rules, index, changed) {
 }
 let sheetSeq = 0;
 const dropped = new FinalizationRegistry(id => W.dropConstructed(id));
-const dirtySheets = new Set();
+// Changed rules reach the page before anything reads styles or layout, at
+// the latest after the script: a sheet built rule by rule is put together
+// once. Until then the reading natives are the ones of `flushFirst`.
+const dirtySheets = new Set(), dirtyAdopted = new Map();
+const STYLE_READS = ['hit', 'rects', 'textRects', 'caretAt', 'hitTest', 'docSize', 'cs', 'csAll', 'selectionText', 'modifySelection', 'scrollInfo', 'svgTransform', 'focusTarget', 'offsets', 'overflowSize', 'setScroll', 'scrollInto'];
+let direct = null;
+function sheetsPending() {
+  if (direct) return;
+  direct = {};
+  for (const k of STYLE_READS) {
+    direct[k] = N[k];
+    N[k] = function flushFirst(...a) { flushSheets(); return N[k](...a); };
+  }
+  queueMicrotask(flushSheets);
+}
 function flushSheets() {
+  if (!direct) return;
+  Object.assign(N, direct);
+  direct = null;
+  const adopting = [...dirtyAdopted];
+  dirtyAdopted.clear();
+  for (const [id, arr] of adopting) pushAdopted(id, arr);
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
@@ -7927,7 +7947,7 @@ class StyleSheet {
 function newSheet(init) {
   const sheet = Object.create(CSSStyleSheet.prototype);
   const s = Object.assign({ sheet, rules: null, list: null, owner: null, kind: null, src: '', href: null, constructed: false, modified: false }, init);
-  s.changed = () => { if (!dirtySheets.size) queueMicrotask(flushSheets); dirtySheets.add(s); };
+  s.changed = () => { dirtySheets.add(s); sheetsPending(); };
   sheet[KEY] = s;
   return sheet;
 }
@@ -7992,8 +8012,7 @@ function adopted(scope) {
   let p = adoptedOf.get(id);
   if (!p) {
     const arr = [];
-    let queued = false;
-    const sync = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; pushAdopted(id, arr); }); } };
+    const sync = () => { dirtyAdopted.set(id, arr); sheetsPending(); };
     p = new Proxy(arr, {
       set(t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) checkAdoptable(v); t[k] = v; sync(); return true; },
       deleteProperty(t, k) { delete t[k]; sync(); return true; },
@@ -8031,7 +8050,6 @@ function setAdopted(scope, v) {
   const p = adopted(scope);
   p.length = 0;
   p.push(...list);
-  pushAdopted(nid(scope), list);
 }
 
 // --- Web Animations (minimal) ------------------------------------------------------
