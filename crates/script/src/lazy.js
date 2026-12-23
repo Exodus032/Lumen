@@ -3644,9 +3644,16 @@ I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) 
   };
   const sorted = rows.filter(r => r[0] === 'start' && r[3]).map(r => r[2]).sort();
   if (sorted.length > 1) {
-    // Transitions of one update come by name.
+    // Transitions of one update come by name, after what it canceled; one
+    // canceled here that started here ends the update.
     const order = r => (r[0] === 'cancel' ? -1 : r[3] ? sorted.indexOf(r[2]) : sorted.length);
-    rows = rows.map((r, i) => [r, i]).sort(([a, i], [b, j]) => order(a) - order(b) || i - j).map(([r]) => r);
+    let update = 0, begun = new Set();
+    rows = rows.map((r, i) => {
+      const key = r[1] + (r[3] ? ' t ' : ' a ') + r[2];
+      if (r[0] === 'start') begun.add(key);
+      else if (begun.has(key)) { update++; begun = new Set(); }
+      return [r, i, update];
+    }).sort(([a, i, u], [b, j, v]) => u - v || order(a) - order(b) || i - j).map(([r]) => r);
   }
   for (const [change, node, name, transition, delay, duration, iterations, paused] of rows) {
     const key = (transition ? 't ' : 'a ') + name;

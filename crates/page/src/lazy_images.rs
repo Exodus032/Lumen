@@ -1,6 +1,7 @@
 //! `<img loading=lazy>`: fetched once it comes near the viewport.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect, Size};
@@ -12,6 +13,8 @@ use crate::state::DocState;
 /// How far from the viewport they load: Chrome's distance on a fast
 /// connection.
 const MARGIN: f32 = 1250.0;
+/// How long a print waits for images.
+const PRINT_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) struct LazyImages {
@@ -39,6 +42,23 @@ impl DocState {
         }
         self.lazy_images.waiting.insert(img);
         true
+    }
+
+    /// Brings the style up to date and waits for the images: paper shows
+    /// the lazy ones too, wherever they are.
+    pub(crate) fn load_images_for_print(&mut self) {
+        let waiting = std::mem::take(&mut self.lazy_images.waiting);
+        self.image_checks.extend(waiting);
+        self.update_style();
+        let started = Instant::now();
+        while self.loader.pending_images() > 0
+            && !self.cmds.cancel_pending()
+            && started.elapsed() < PRINT_WAIT
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            self.poll_loader();
+        }
+        self.update_style();
     }
 
     /// Let the images near the viewport load. Whether there are any.
