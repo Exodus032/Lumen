@@ -1109,7 +1109,7 @@ defineProps(P, {
     flushAll();
     const info = sourceInfo(image);
     usable(image, info, 'createPattern');
-    if (!info || !info.id || !(info.w > 0)) return null;
+    if (!info || !info.id) return null;
     let clean, id = info.id;
     if (info.kind === 1) {
       clean = C.clean(id);
@@ -1117,7 +1117,11 @@ defineProps(P, {
       id = C.copy(id);
       if (!id) return null;
     }
-    else { const e = C.elementInfo(info.id); clean = !e || !!e[2]; }
+    else {
+      const e = C.elementInfo(info.id);
+      if (!e && !(info.w > 0)) return null;
+      clean = !e || !!e[2];
+    }
     const p = Object.create(CanvasPattern.prototype);
     Object.defineProperty(p, KEY, { value: { kind: info.kind === 1 ? 'surface' : 'node', id, repeat: code, m: null, clean }, configurable: true });
     if (info.kind === 1) keep(p, id);
