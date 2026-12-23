@@ -871,7 +871,7 @@ fn vet_attribute(d: &mut Document, id: NodeId, name: &str, value: &str, cssom: b
     if name == "style" {
         let refused = !cssom && !ask(Inline::StyleAttribute, d);
         d.set_element_state(id, ElementState::STYLE_REFUSED, refused);
-    } else if is_handler_attribute(name) {
+    } else if is_handler_attribute(name) && !d.is_inert(id) {
         ask(Inline::Handler, d);
     }
 }

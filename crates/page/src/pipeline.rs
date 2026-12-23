@@ -483,7 +483,7 @@ impl Engine {
             doc.status = status;
             doc.csp = csp.map(Arc::new);
             doc.declare_meta_policies();
-            doc.vet_parsed(&[NodeId::ROOT], false);
+            doc.vet_parsed(&[NodeId::ROOT], None);
             doc.vet_base();
         }
         let title = title.or_else(|| doc.title());

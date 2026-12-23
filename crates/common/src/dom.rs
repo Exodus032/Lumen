@@ -618,10 +618,21 @@ impl Document {
     /// Ask the policies about the inline styles and event handlers of the
     /// elements the parser just made at and below `roots`, and hide their
     /// nonces. (Scripts and `<style>`s are asked about when they are used,
-    /// handlers again when they are compiled.) `fragment`: script had the
-    /// markup parsed.
-    pub fn vet_parsed(&mut self, roots: &[NodeId], fragment: bool) {
+    /// handlers again when they are compiled.) `context`: script had the
+    /// markup parsed as the content of this element.
+    pub fn vet_parsed(&mut self, roots: &[NodeId], context: Option<NodeId>) {
         let Some(csp) = self.csp.clone() else { return };
+        let of = |tag: &str| {
+            context
+                .and_then(|c| self.element(c))
+                .is_some_and(|e| e.is(tag))
+        };
+        let inert = of("template") || context.is_some_and(|c| self.is_inert(c));
+        // (`DOMParser` fills the root element of a new document, which has no
+        // policies.)
+        if inert && of("html") {
+            return;
+        }
         let nodes: Vec<NodeId> = roots
             .iter()
             .flat_map(|&r| std::iter::once(r).chain(self.shadow_including_descendants(r)))
@@ -638,8 +649,8 @@ impl Document {
                         Some(id),
                         self.url.as_str(),
                     );
-                } else if a.name.starts_with("on") && is_handler_attribute(&a.name) {
-                    let file = if fragment { self.url.as_str() } else { "" };
+                } else if !inert && a.name.starts_with("on") && is_handler_attribute(&a.name) {
+                    let file = context.map_or("", |_| self.url.as_str());
                     csp.allows_inline(Inline::Handler, &a.value, "", Some(id), file);
                 }
             }
@@ -650,6 +661,13 @@ impl Document {
                 self.hide_nonce(id);
             }
         }
+    }
+
+    /// Element `id` is in the content of a template or in a document script
+    /// made, where no event handler ever runs.
+    pub fn is_inert(&self, id: NodeId) -> bool {
+        let root = self.ancestors(id).last().unwrap_or(id);
+        self.template_host(root).is_some() || self.element(root).is_some_and(|e| e.has_attr("#doc"))
     }
 
     /// Report the document's `<base>` if the policies refuse it
