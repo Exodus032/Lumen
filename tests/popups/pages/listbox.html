@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="b">before</button>
+<select id="lb" size="4"><option>one</option><option>two</option><option disabled>three</option><option>four</option><option>five</option><option>six</option></select>
+<select id="mu" multiple size="4"><option>one</option><option>two</option><option>three</option><option>four</option><option>five</option></select>
+<script>
+for(const e of [lb,mu]){e.addEventListener('input',()=>L('input@'+e.id+' '+[...e.selectedOptions].map(o=>o.text)));for(const t of ['keydown','keypress','keyup'])e.addEventListener(t,v=>L(t+' '+v.key));}
+const at={eval:"document.activeElement.id+' '+[lb,mu].map(e=>[...e.selectedOptions].map(o=>o.text)).join('|')"};
+window.__steps=[{click:'#b'},{key:'Tab'},at];
+const keys=(...ks)=>{for(const k of ks)__steps.push({key:k},at)};
+keys('ArrowDown','ArrowDown','ArrowDown','ArrowRight','ArrowUp','ArrowLeft','End','Home','PageDown','f','Space','Enter');__steps.push({wait:1200});keys('Shift+ArrowDown','Tab');
+keys('ArrowDown','Shift+ArrowDown','Shift+ArrowDown','Shift+ArrowUp','Ctrl+ArrowDown','Ctrl+Space','End','Shift+Home','Ctrl+a','ArrowUp','Space');
+__steps.push({click:'#lb',fy:.4},at,{click:'#mu',fy:.1},at,{down:'#mu',fy:.1},{move:'#mu',fy:.4},at,{move:'#mu',fy:.6},at,{up:'#mu',fy:.6},at,{down:'#lb',fy:.1},at,{move:'#lb',fy:.4},at,{up:'#lb',fy:.4},at);
+</script></body></html>

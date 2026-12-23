@@ -79,6 +79,14 @@ impl DisplayListBuilder for Painter {
         builder::build(tree, capacity.min(tree.fragments.len() * 8 + 64))
     }
 
+    fn build_subset(
+        &self,
+        tree: &LayoutTree,
+        inside: &dyn Fn(NodeId) -> bool,
+    ) -> Option<(DisplayList, Rect)> {
+        builder::build_subset(tree, inside)
+    }
+
     /// Re-paints only the subtrees the incremental relayout replaced, using
     /// what this thread remembers of the last list it built or patched (see
     /// `builder/patch.rs`); declines whenever the result could differ from

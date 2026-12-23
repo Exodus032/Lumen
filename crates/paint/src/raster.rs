@@ -33,7 +33,7 @@ use std::time::Instant;
 use crate::codec::fit_vector_size;
 use lumen_common::image::{ImageRef, VectorImage};
 use lumen_common::layout::PositionedGlyph;
-use lumen_common::media::{ControlsState, VideoSurfaceRef};
+use lumen_common::media::{ControlsBar, ControlsState, MediaPart, VideoSurfaceRef};
 use lumen_common::style::{
     BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer,
     LayerSize, LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape,
@@ -2522,7 +2522,7 @@ impl Ctx<'_> {
         fit: ObjectFit,
         position: (LengthPercentage, LengthPercentage),
         opacity: f32,
-        controls: bool,
+        controls: ControlsBar,
     ) {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
@@ -2546,16 +2546,24 @@ impl Ctx<'_> {
             };
             self.tiled_image(clip, &image, &tiling, opacity);
         }
-        if controls {
-            self.video_controls(clip, rect, &surface.controls(), opacity);
+        if controls != ControlsBar::None {
+            self.video_controls(clip, rect, controls, &surface.controls(), opacity);
         }
     }
 
     /// The native controls bar of a media element: a translucent bar with a
-    /// play/pause button, the progress track and a mute button (geometry from
+    /// play/pause button, the progress track, a volume slider, a mute and a
+    /// fullscreen button (geometry from
     /// [`lumen_common::media::controls_layout`]).
-    fn video_controls(&mut self, clip: Clip, content: &Rect, state: &ControlsState, opacity: f32) {
-        let l = lumen_common::media::controls_layout(*content);
+    fn video_controls(
+        &mut self,
+        clip: Clip,
+        content: &Rect,
+        bar: ControlsBar,
+        state: &ControlsState,
+        opacity: f32,
+    ) {
+        let l = lumen_common::media::controls_layout(*content, bar);
         if l.bar.is_empty() {
             return;
         }
@@ -2569,22 +2577,55 @@ impl Ctx<'_> {
         );
         let white = Color::rgba(255, 255, 255, alpha(235.0));
         let dim = Color::rgba(255, 255, 255, alpha(110.0));
-        // Progress track and the played part.
-        let cy = l.track.y + l.track.height * 0.5;
-        let track = Rect::new(l.track.x, cy - 1.5, l.track.width, 3.0);
-        if track.width > 0.0 {
+        // The progress and volume sliders, filled up to their value.
+        let played = if state.duration.is_finite() && state.duration > 0.0 {
+            (state.position / state.duration).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let loud = if state.muted {
+            0.0
+        } else {
+            state.volume.clamp(0.0, 1.0) as f32
+        };
+        for (slider, fraction) in [(l.track, played), (l.volume, loud)] {
+            let cy = slider.y + slider.height * 0.5;
+            let track = Rect::new(slider.x, cy - 1.5, slider.width, 3.0);
+            if track.width <= 0.0 {
+                continue;
+            }
             self.rect(clip, &track, dim, &CornerRadii::ZERO);
-            let fraction = if state.duration.is_finite() && state.duration > 0.0 {
-                (state.position / state.duration).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let played = Rect::new(track.x, track.y, track.width * fraction, track.height);
-            if played.width > 0.0 {
-                self.rect(clip, &played, white, &CornerRadii::ZERO);
+            let filled = Rect::new(track.x, track.y, track.width * fraction, track.height);
+            if filled.width > 0.0 {
+                self.rect(clip, &filled, white, &CornerRadii::ZERO);
             }
             let knob = Rect::new(track.x + track.width * fraction - 3.0, cy - 3.0, 6.0, 6.0);
             self.rect(clip, &knob, white, &CornerRadii::uniform(3.0));
+        }
+        // Fullscreen glyph: the four corners of a frame.
+        if !l.fullscreen.is_empty() {
+            let r = l.fullscreen;
+            let (arm, thick, half) = (4.0, 2.0, 7.0);
+            let (cx, cy) = (r.x + r.width * 0.5, r.y + r.height * 0.5);
+            for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let edge = |c: f32, s: f32, len: f32| if s < 0.0 { c - half } else { c + half - len };
+                let across = Rect::new(edge(cx, sx, arm), edge(cy, sy, thick), arm, thick);
+                let down = Rect::new(edge(cx, sx, thick), edge(cy, sy, arm), thick, arm);
+                self.rect(clip, &across, white, &CornerRadii::ZERO);
+                self.rect(clip, &down, white, &CornerRadii::ZERO);
+            }
+        }
+        // The control with the keyboard focus.
+        if let Some(r) = state.focused.map(|p: MediaPart| l.part(p)).filter(|r| !r.is_empty()) {
+            let r = Rect::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
+            for side in [
+                Rect::new(r.x, r.y, r.width, 2.0),
+                Rect::new(r.x, r.max_y() - 2.0, r.width, 2.0),
+                Rect::new(r.x, r.y + 2.0, 2.0, r.height - 4.0),
+                Rect::new(r.max_x() - 2.0, r.y + 2.0, 2.0, r.height - 4.0),
+            ] {
+                self.rect(clip, &side, white, &CornerRadii::ZERO);
+            }
         }
         // Play/pause glyph.
         let p = self.map(&l.play);

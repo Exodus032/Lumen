@@ -2320,7 +2320,7 @@ fn video_fragment_emits_a_video_item() {
         FragmentKind::Video(VideoFragment {
             surface: surface.clone(),
             poster: Some(poster.clone()),
-            controls: true,
+            controls: lumen_common::media::ControlsBar::Video,
         }),
     );
     let list = tb.build();

@@ -10,14 +10,17 @@
 //! `change` around them.
 
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use lumen_common::dom::{Document, ElementState, Namespace, NodeId};
-use lumen_common::forms::{EntryValue, InputType, SelectedFile, TextSelection};
-use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
+use lumen_common::forms::{EntryValue, FileData, InputType, SelectedFile, TextSelection};
+use lumen_common::geom::Point;
+use lumen_common::msg::{ConsoleLevel, ConsoleMessage, DragData, EngineEvent};
+use lumen_common::script::DragOperation;
 use lumen_common::security::Sandbox;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
 
-use crate::natives::{Nullable, ids, node, opt};
+use crate::natives::{Nullable, ids, js_bytes, node, opt};
 use crate::shared::Shared;
 
 /// UTF-16 offset of UTF-8 byte offset `byte` in `s` (clamped to the length;
@@ -44,14 +47,45 @@ pub(crate) fn byte_offset(s: &str, unit: u32) -> u32 {
     s.len() as u32
 }
 
+/// A file script knows by its handle. The contents of a script-made one
+/// belong to the inputs it was assigned to.
+pub struct HostFile {
+    /// (Without its `data`.)
+    file: SelectedFile,
+    data: Option<Weak<[u8]>>,
+}
+
+impl HostFile {
+    fn is(&self, other: &SelectedFile) -> bool {
+        match (&self.data, &other.data) {
+            (None, None) => self.file == *other,
+            (Some(a), Some(b)) => a.ptr_eq(&Arc::downgrade(&b.0)),
+            _ => false,
+        }
+    }
+
+    /// The file, unless its contents are gone.
+    fn get(&self) -> Option<SelectedFile> {
+        let data = match &self.data {
+            Some(data) => Some(FileData(data.upgrade()?)),
+            None => None,
+        };
+        Some(SelectedFile {
+            data,
+            ..self.file.clone()
+        })
+    }
+}
+
 /// The handle of `file` in [`Shared::host_files`] (an equal snapshot
 /// reuses its handle).
-fn file_handle(sh: &Shared, file: SelectedFile) -> u32 {
+fn file_handle(sh: &Shared, mut file: SelectedFile) -> u32 {
     let mut files = sh.host_files.borrow_mut();
-    let index = match files.iter().position(|f| *f == file) {
+    let index = match files.iter().position(|f| f.is(&file)) {
         Some(i) => i,
         None => {
-            files.push(file);
+            let data = file.data.take().map(|d| Arc::downgrade(&d.0));
+            files.push(HostFile { file, data });
             files.len() - 1
         }
     };
@@ -359,22 +393,39 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let files = sh.host.borrow_mut().selected_files(el);
         Ok(files.into_iter().map(|f| file_handle(&sh, f)).collect())
     });
-    // `input.files = list` (handles of host files).
-    def!("setFiles", |sh,
+    // `input.files = files` (what the `File`s hold): those script made get
+    // a handle too. Returns the handles.
+    def!("addFiles", |sh,
                       ctx: Ctx<'js>,
                       raw: u32,
-                      handles: Vec<u32>|
-     -> Result<()> {
+                      files: Vec<Object<'js>>|
+     -> Result<Vec<u32>> {
         let el = id(&ctx, &sh, raw)?;
-        let files: Vec<SelectedFile> = {
-            let known = sh.host_files.borrow();
-            handles
-                .iter()
-                .filter_map(|&h| known.get(h as usize).cloned())
-                .collect()
-        };
-        sh.host.borrow_mut().set_selected_files(el, files);
-        Ok(())
+        let mut chosen = Vec::with_capacity(files.len());
+        for f in files {
+            let handle: Option<u32> = f.get("handle")?;
+            let known = handle.and_then(|h| sh.host_files.borrow().get(h as usize)?.get());
+            chosen.push(match known {
+                Some(file) => file,
+                None => {
+                    let bytes = js_bytes(f.get("bytes")?).unwrap_or_default();
+                    SelectedFile {
+                        name: f.get("name")?,
+                        mime: f.get("type")?,
+                        size: bytes.len() as u64,
+                        data: Some(FileData(bytes.into())),
+                        last_modified: f.get("lastModified")?,
+                        ..SelectedFile::default()
+                    }
+                }
+            });
+        }
+        let handles = chosen
+            .iter()
+            .map(|f| file_handle(&sh, f.clone()))
+            .collect();
+        sh.host.borrow_mut().set_selected_files(el, chosen);
+        Ok(handles)
     });
     // `click()`/`showPicker()` on a file input: the chooser opens only
     // during user activation (Chrome warns otherwise).
@@ -412,9 +463,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                       handle: u32|
      -> Result<Array<'js>> {
         let files = sh.host_files.borrow();
-        let f = files
+        let f = &files
             .get(handle as usize)
-            .ok_or_else(|| Exception::throw_type(&ctx, "invalid file"))?;
+            .ok_or_else(|| Exception::throw_type(&ctx, "invalid file"))?
+            .file;
         let a = Array::new(ctx.clone())?;
         a.set(0, f.name.as_str())?;
         a.set(1, f.mime.as_str())?;
@@ -428,15 +480,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                        ctx: Ctx<'js>,
                        handle: u32|
      -> Result<ArrayBuffer<'js>> {
-        let path = sh
+        let file = sh
             .host_files
             .borrow()
             .get(handle as usize)
-            .map(|f| f.path.clone())
-            .ok_or_else(|| Exception::throw_type(&ctx, "invalid file"))?;
-        match std::fs::read(&path) {
-            Ok(bytes) => ArrayBuffer::new(ctx, bytes),
-            Err(_) => Err(Exception::throw_dom(
+            .ok_or_else(|| Exception::throw_type(&ctx, "invalid file"))?
+            .get();
+        match file.map(|f| f.read()) {
+            Some(Ok(bytes)) => ArrayBuffer::new(ctx, bytes),
+            _ => Err(Exception::throw_dom(
                 &ctx,
                 "NotReadableError",
                 "The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.",
@@ -447,6 +499,49 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("dragFiles", |sh| -> Result<Vec<u32>> {
         let files = sh.host.borrow().drag_files();
         Ok(files.into_iter().map(|f| file_handle(&sh, f)).collect())
+    });
+    // `[effectAllowed, format, value, …]` of the drag from a document
+    // around this frame (empty: files from the OS).
+    def!("dragItems", |sh| -> Result<Vec<String>> {
+        let data = sh.host.borrow().drag_data();
+        Ok(data.map_or(Vec::new(), |d| {
+            std::iter::once(d.effect_allowed.clone())
+                .chain(d.items.iter().flat_map(|(f, v)| [f.clone(), v.clone()]))
+                .collect()
+        }))
+    });
+    // The same list for the drag a `dragstart` here began.
+    def!("dragStart", |sh, list: Vec<String>| -> Result<()> {
+        let mut list = list.into_iter();
+        let effect_allowed = list.next().unwrap_or_default();
+        let mut items = Vec::new();
+        while let (Some(format), Some(value)) = (list.next(), list.next()) {
+            items.push((format, value));
+        }
+        sh.host.borrow_mut().set_drag_data(DragData {
+            items,
+            effect_allowed,
+        });
+        Ok(())
+    });
+    def!("dragImage", |sh,
+                       ctx: Ctx<'js>,
+                       raw: u32,
+                       x: f32,
+                       y: f32|
+     -> Result<()> {
+        let el = id(&ctx, &sh, raw)?;
+        sh.host.borrow_mut().set_drag_image(el, Point::new(x, y));
+        Ok(())
+    });
+    def!("dragOperation", |sh, effect: String| -> Result<()> {
+        let operation = DragOperation::parse(&effect);
+        sh.host.borrow_mut().set_drag_operation(operation);
+        Ok(())
+    });
+    def!("takesText", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+        let el = id(&ctx, &sh, raw)?;
+        Ok(sh.host.borrow_mut().takes_dropped_text(el))
     });
     // Whether `submit` does nothing but say so: no validation, no events.
     def!("submitBlocked", |sh| -> Result<bool> {

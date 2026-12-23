@@ -587,6 +587,7 @@ impl ScriptContext for FakeCtx {
                 MediaControl::TogglePlay => player.play(),
                 MediaControl::ToggleMute => player.set_volume(1.0, true),
                 MediaControl::Seek(fraction) => player.seek(fraction * 10.0),
+                _ => {}
             }
         }
     }

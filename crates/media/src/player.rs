@@ -309,6 +309,8 @@ impl Shared {
             muted: self.muted.load(Ordering::Acquire),
             position: self.clock(),
             duration: self.duration(),
+            volume: f64::from(self.volume()),
+            focused: None,
         }
     }
 

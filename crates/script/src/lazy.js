@@ -96,13 +96,24 @@ class File extends Blob {
 }
 // A `File` over a file the user chose or dropped (an `F` handle): the
 // metadata snapshot now, the bytes read from disk on first use.
+const hostFiles = new Map();
 I.hostFile = h => {
+  const known = hostFiles.get(h)?.deref();
+  if (known) return known;
   const F = I.F || (I.F = N.forms());
   const [name, type, size, lastModified, rel] = F.fileInfo(h);
   const f = Object.create(File.prototype);
   let bytes = null;
   f[KEY] = { get bytes() { return bytes || (bytes = new Uint8Array(F.fileBytes(h))); }, size, type, blob: true, name, lastModified, rel, handle: h };
+  hostFiles.set(h, new WeakRef(f));
   return f;
+};
+// `input.files = files`: files script made become the input's too. Returns
+// the handles.
+I.assignFiles = (id, files) => {
+  const hs = I.F.addFiles(id, files.map(f => f[KEY]));
+  files.forEach((f, i) => { if (f[KEY].handle !== hs[i]) { f[KEY].handle = hs[i]; hostFiles.set(hs[i], new WeakRef(f)); } });
+  return hs;
 };
 // FileList: an array-like snapshot (`input.files`, `DataTransfer.files`).
 class FileList {
@@ -2122,6 +2133,7 @@ function focusable(el) {
   if (control && name !== 'iframe' && formDisabled(el[ID])) return false;
   if (!isNaN(parseInt(N.getAttr(el[ID], 'tabindex'), 10)) || control) return name !== 'input' || !/^\s*hidden\s*$/i.test(N.getAttr(el[ID], 'type'));
   if (name === 'a' || name === 'area') return el.hasAttribute('href') || el.hasAttribute('xlink:href');
+  if ((name === 'video' || name === 'audio') && el.hasAttribute('controls')) return true;
   const edit = N.getAttr(el[ID], 'contenteditable');
   return edit !== null ? !/^false$/i.test(edit) : firstSummary(el);
 }
@@ -2488,7 +2500,15 @@ const popoverKind = el => {
   return l === '' || l === 'auto' ? 'auto' : l === 'hint' ? 'hint' : 'manual';
 };
 const autoStack = [];
-function setPopover(el, open, strict) {
+// The `toggle` event of a popover or dialog; opening and closing in one task
+// makes one event, from the first state to the last.
+function queueToggle(el, oldState, newState) {
+  const st = ownState(el);
+  if (st.toggle) clearTimeout(st.toggle.id);
+  const t = st.toggle = { oldState: st.toggle ? st.toggle.oldState : oldState };
+  t.id = setTimeout(() => { st.toggle = null; dispatch(el, new ToggleEvent('toggle', { oldState: t.oldState, newState })); }, 0);
+}
+function setPopover(el, open, strict, invoker) {
   if (popoverKind(el) === null) {
     if (strict) throw domErr('NotSupportedError', "Not supported on elements that do not have a valid value for the 'popover' attribute.");
     return;
@@ -2507,12 +2527,15 @@ function setPopover(el, open, strict) {
     const i = autoStack.indexOf(el);
     if (i >= 0) for (const p of autoStack.splice(i).reverse()) if (p !== el) setPopover(p, false, false);
   }
-  popN().popover(el[ID], open ? 1 : 0);
+  popN().popover(el[ID], open ? 1 : 0, invoker ? invoker[ID] : undefined);
   // Hiding a popover that holds focus returns it to the element focused
   // when it opened (the invoker, usually).
   const st = ownState(el);
-  if (open) st.popPrev = N.focused();
-  else {
+  if (open) {
+    st.popPrev = N.focused();
+    const auto = el.hasAttribute('autofocus') ? el : el.querySelector('[autofocus]');
+    if (auto) focusElement(auto);
+  } else {
     const f = N.focused();
     if (f != null && el.contains(wrap(f))) {
       const prev = st.popPrev != null ? wrap(st.popPrev) : null;
@@ -2520,7 +2543,7 @@ function setPopover(el, open, strict) {
     }
     st.popPrev = null;
   }
-  setTimeout(() => dispatch(el, new ToggleEvent('toggle', { oldState, newState })), 0);
+  queueToggle(el, oldState, newState);
 }
 document.addEventListener('click', e => {
   if (e.defaultPrevented) return;
@@ -2532,7 +2555,7 @@ document.addEventListener('click', e => {
     if (target && popoverKind(target) !== null) {
       const action = (inv.getAttribute('popovertargetaction') || '').toLowerCase();
       const open = popoverOpen(target);
-      if (action === 'show' ? !open : action === 'hide' ? open : true) setPopover(target, !open, false);
+      if (action === 'show' ? !open : action === 'hide' ? open : true) setPopover(target, !open, false, inv);
       return;
     }
   }
@@ -2566,7 +2589,7 @@ defineProps(HTMLElement.prototype, {
       clicking.delete(id);
     }
   },
-  showPopover() { setPopover(this, true, true); },
+  showPopover(options) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
     if (force !== null && typeof force === 'object') force = 'force' in force ? !!force.force : undefined;
@@ -2734,7 +2757,7 @@ function openDialog(dlg, modal) {
       });
     }
   }
-  setTimeout(() => dispatch(dlg, new ToggleEvent('toggle', { oldState: 'closed', newState: 'open' })), 0);
+  queueToggle(dlg, 'closed', 'open');
   dialogFocus(dlg);
 }
 function closeDialog(dlg, rv) {
@@ -2755,10 +2778,8 @@ function closeDialog(dlg, rv) {
     if (prev && prev.isConnected && prev !== dlg && !dlg.contains(prev)) moveFocus(prev);
     else moveFocus(null);
   }
-  setTimeout(() => {
-    dispatch(dlg, new Event('close'));
-    dispatch(dlg, new ToggleEvent('toggle', { oldState: 'open', newState: 'closed' }));
-  }, 0);
+  setTimeout(() => dispatch(dlg, new Event('close')), 0);
+  queueToggle(dlg, 'open', 'closed');
 }
 function requestDialogClose(dlg, rv) {
   if (!dlg.hasAttribute('open')) return;
@@ -3474,13 +3495,15 @@ function stateOf(el) {
     s = { node, player: 0, ms: null, currentSrc: '',
       networkState: NET_EMPTY, readyState: HAVE_NOTHING, duration: NaN,
       videoWidth: 0, videoHeight: 0, paused: true, ended: false,
-      seeking: false, seekingTo: null, volume: 1, rate: 1, defaultRate: 1,
+      // (`muted: null`: script has not set it, the attribute counts.)
+      seeking: false, seekingTo: null, volume: 1, muted: null, rate: 1, defaultRate: 1,
       preservesPitch: true, playPromises: [], playing: false, select: null, startAt: 0,
       tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false };
     states.set(node, s);
   }
   return s;
 }
+const isMuted = el => stateOf(el).muted ?? has(el, 'muted');
 // An element outside the document lives as long as script can reach it, or as
 // long as it has something to do: play, or report how loading goes.
 const busy = new Map();
@@ -3640,7 +3663,7 @@ function attachMse(el, s, ms) {
   s.player = k.player;
   byPlayer.set(k.player, s.node);
   M.attachElement(k.player, s.node);
-  M.volume(k.player, s.volume, has(el, 'muted'));
+  M.volume(k.player, s.volume, isMuted(el));
   if (!isNaN(k.duration)) setDuration(el, s, k.duration);
   const opened = k.readyState !== 'open';
   k.readyState = 'open';
@@ -3709,7 +3732,7 @@ function openSource(el, s, pick) {
   if (!id) { fail(el, s, 4, 'The media type is not supported: ' + pick.url); return; }
   s.player = id;
   byPlayer.set(id, s.node);
-  M.volume(id, s.volume, has(el, 'muted'));
+  M.volume(id, s.volume, isMuted(el));
   M.rate(id, s.rate);
 }
 // --- players' events -------------------------------------------------------
@@ -3737,7 +3760,7 @@ function setReady(el, s, r) {
     if (!s.paused) fire(el, 'waiting');
   }
   maybePlaying(el, s);
-  if (s.paused && has(el, 'autoplay') && (has(el, 'muted') || M.activated()) && s.networkState !== NET_EMPTY) {
+  if (s.paused && has(el, 'autoplay') && (isMuted(el) || M.activated()) && s.networkState !== NET_EMPTY) {
     play(el).then(undefined, report);
   }
 }
@@ -3793,7 +3816,7 @@ function play(el) {
   if (!s.player) {
     return Promise.reject(domErr('NotSupportedError', s.error ? s.error.message : 'The element has no supported sources.'));
   }
-  if (!has(el, 'muted') && s.volume > 0 && !M.activated()) {
+  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
     s.paused = true;
     return Promise.reject(domErr('NotAllowedError', 'play() failed because the user did not interact with the document first.'));
   }
@@ -4182,9 +4205,14 @@ for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
 // --- element members -------------------------------------------------------
-function syncVolume(el) {
+function setVolume(el, volume, muted) {
   const s = stateOf(el);
-  if (s.player) M.volume(s.player, s.volume, has(el, 'muted'));
+  if (volume === s.volume && muted === isMuted(el)) return;
+  s.volume = volume;
+  s.muted = muted;
+  if (s.player) M.volume(s.player, volume, muted);
+  keep(el, s);
+  setTimeout(() => fire(el, 'volumechange'), 0);
 }
 const mediaProto = p => {
   reflect(p, [['src', 'src', 'url'], ['autoplay', 'autoplay', 'bool'], ['loop', 'loop', 'bool'], ['controls', 'controls', 'bool'], ['crossOrigin', 'crossorigin', 'cors'], ['preload']]);
@@ -4199,21 +4227,18 @@ const mediaProto = p => {
     error() { return stateOf(this).error; },
     currentSrc() { return stateOf(this).currentSrc; },
     volume: [function () { return stateOf(this).volume; }, function (v) {
-      const s = stateOf(this);
-      let n = Number(v);
-      if (!isFinite(n)) throw new TypeError('The provided double value is non-finite.');
-      s.volume = Math.min(1, Math.max(0, n));
-      syncVolume(this);
+      const n = Number(v);
+      if (!isFinite(n)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
+      if (n < 0 || n > 1) throw domErr('IndexSizeError', `Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${n}) is outside the range [0, 1].`);
+      setVolume(this, n, isMuted(this));
     }],
-    muted: [function () { return has(this, 'muted'); }, function (v) {
-      if (v) setAttr(nid(this), 'muted', '');
-      else removeAttr(nid(this), 'muted');
-      syncVolume(this);
-    }],
+    muted: [function () { return isMuted(this); }, function (v) { setVolume(this, stateOf(this).volume, !!v); }],
     defaultMuted: [function () { return has(this, 'muted'); }, function (v) {
+      // Only the default: it does not change what is muted now.
+      const s = stateOf(this);
+      s.muted ??= has(this, 'muted');
       if (v) setAttr(nid(this), 'muted', '');
       else removeAttr(nid(this), 'muted');
-      syncVolume(this);
     }],
     playbackRate: [function () { return stateOf(this).rate; }, function (v) {
       const s = stateOf(this);
@@ -4405,9 +4430,23 @@ I.mediaControl = (id, kind, value) => {
     else pause(el);
   } else if (kind === 1) {
     el.muted = !el.muted;
-  } else if (kind === 2) {
-    const d = s.duration;
-    setCurrentTime(el, s, isFinite(d) ? value * d : 0);
+  } else if (kind === 6) {
+    (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).then(undefined, () => {});
+  } else {
+    // The sliders' `input` events come out of the controls (Chrome).
+    const moved = () => { const e = new Event('input', { bubbles: true, composed: true }); e[I.EV].trusted = true; dispatch(el, e); };
+    if (kind <= 3) {
+      const d = isFinite(s.duration) ? s.duration : 0, now = currentTimeOf(s);
+      const t = Math.min(d, Math.max(0, kind === 2 ? value * d : now + value * d));
+      if (t === now) return;
+      moved();
+      setCurrentTime(el, s, t);
+    } else {
+      const v = Math.min(1, Math.max(0, kind === 4 ? value : s.volume + value));
+      if (v === s.volume) return;
+      moved();
+      setVolume(el, v, isMuted(el));
+    }
   }
 };
 // `navigator.mediaCapabilities` (Media Capabilities §3).
@@ -4903,9 +4942,8 @@ htmlClass('HTMLInputElement', ['input'], p => {
       const id = this[ID];
       if (v == null || inputType(id) !== 'file') return;
       I.loadChunk('net');
-      if (!(v instanceof I.FileList)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': The provided value is not of type 'FileList'.");
-      const hs = [...v].map(f => f[KEY].handle).filter(h => h !== undefined);
-      F.setFiles(id, hs);
+      if (!(v instanceof I.FileList)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.");
+      const hs = I.assignFiles(id, [...v]);
       const m = memo(this, 'files', () => ({ key: null, list: null }));
       m.key = hs.join();
       m.list = v;
@@ -5122,7 +5160,7 @@ const TransitionEvent = evClass(Event, 'TransitionEvent', { propertyName: '', el
 // (the chunk loads before any of them is dispatched or constructed).
 const UIEvent = I.UIEvent;
 const FocusEvent = evClass(UIEvent, 'FocusEvent', { relatedTarget: null });
-const InputEvent = evClass(UIEvent, 'InputEvent', { data: null, inputType: '', isComposing: false });
+const InputEvent = evClass(UIEvent, 'InputEvent', { data: null, inputType: '', isComposing: false, dataTransfer: null });
 const ErrorEvent = evClass(Event, 'ErrorEvent', { message: '', filename: '', lineno: 0, colno: 0, error: null });
 const PromiseRejectionEvent = evClass(Event, 'PromiseRejectionEvent', { promise: null, reason: undefined });
 const PopStateEvent = evClass(Event, 'PopStateEvent', { state: null });
@@ -5140,58 +5178,88 @@ const clipFormat = f => { f = String(f).toLowerCase(); return f === 'text' ? 'te
 // `dropEffect` of the last accepting `dragover`.
 const EFFECTS = ['none', 'copy', 'link', 'move'];
 const ALLOWED = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
-const effectFor = a => (a === 'none' ? 'none' : a === 'link' || a === 'linkMove' ? 'link' : a === 'move' ? 'move' : 'copy');
+// Blink's default: a move if that is allowed, unless everything is.
+const effectFor = a => (a === 'none' ? 'none' : a === 'all' || a === 'uninitialized' ? 'copy' : /move/i.test(a) ? 'move' : a.startsWith('copy') ? 'copy' : 'link');
 const effectAllowedBy = (a, e) => e !== 'none' && (a === 'all' || a === 'uninitialized' || a.toLowerCase().includes(e));
 let dragStore = null;
-// `fileDrag`: the number of an OS file drag (0 for an in-page drag); its
-// store holds the dropped files (`files` readable in `drop` only).
+// The markup of a dragged link or image, its URLs absolute.
+function dragMarkup(el) {
+  const copy = el.cloneNode(true);
+  const all = [[copy, el]];
+  copy.querySelectorAll('[href],[src]').forEach((c, i) => all.push([c, el.querySelectorAll('[href],[src]')[i]]));
+  for (const [c, from] of all) for (const a of ['href', 'src']) if (c.hasAttribute(a) && typeof from[a] === 'string') c.setAttribute(a, from[a]);
+  return copy.outerHTML;
+}
+// What targets see comes through the platform: its formats first, in its
+// order (Chrome on Windows).
+const PLATFORM = ['text/plain', 'text/uri-list', 'text/html'];
+const targetTypes = items => { const own = [...items.keys()]; return [...PLATFORM.filter(t => items.has(t)), ...own.filter(t => !PLATFORM.includes(t))]; };
+// `fileDrag`: the number of a drag from elsewhere (0 for one of this
+// document): files of the OS (readable in `drop` only), or what a document
+// around this frame lets go over it.
 I.dragData = (type, targetId, fileDrag) => {
   if (fileDrag) {
     if (!dragStore || dragStore.fileDrag !== fileDrag) {
       I.loadChunk('net');
-      dragStore = { items: new Map(), effectAllowed: 'all', op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
+      const [allowed = 'all', ...flat] = forms().dragItems(), items = new Map();
+      for (let i = 0; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]);
+      dragStore = { items, effectAllowed: allowed, op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
     }
   } else if (type === 'dragstart' || !dragStore) {
     dragStore = { items: new Map(), effectAllowed: 'uninitialized', op: 'none' };
-    // Links and images carry their URL (Chrome).
+    // Links and images carry their URL and markup (Chrome).
     const src = type === 'dragstart' && targetId >= 0 ? I.wrap(targetId) : null;
-    const url = src && (src.localName === 'a' ? src.href : src.localName === 'img' ? src.currentSrc || src.src : '');
-    if (url) { dragStore.items.set('text/uri-list', url); dragStore.items.set('text/plain', url); }
+    const link = src && src.localName === 'a';
+    const url = link ? src.href : src && src.localName === 'img' ? src.currentSrc || src.src : '';
+    if (url) {
+      dragStore.items.set('text/uri-list', url);
+      if (link) dragStore.items.set('text/plain', url);
+      dragStore.items.set('text/html', dragMarkup(src));
+    }
   }
   const d = new DataTransfer();
   const k = d[KEY];
   k.items = dragStore.items;
   k.drag = dragStore;
+  k.target = type !== 'dragstart' && type !== 'drag' && type !== 'dragend';
   k.mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'protected';
   k.dropEffect = type === 'dragenter' || type === 'dragover' ? effectFor(dragStore.effectAllowed) : type === 'drop' || type === 'dragend' ? dragStore.op : 'none';
   return d;
 };
 // After a drag event: the answer the page gets (`dragover`: the drop is
 // accepted; others: canceled).
-I.dragDone = (type, ev, canceled) => {
+I.dragDone = (type, ev, canceled, targetId) => {
   const store = dragStore;
   if (!store) return canceled;
+  if (type === 'dragstart' && !canceled) forms().dragStart([store.effectAllowed, ...[...store.items].flat()]);
   if (type === 'dragover') {
     const e = ev.dataTransfer[KEY].dropEffect;
-    store.op = canceled && effectAllowedBy(store.effectAllowed, e) ? e : 'none';
+    if (canceled) store.op = effectAllowedBy(store.effectAllowed, e) ? e : 'none';
+    // Fields take text by themselves.
+    else store.op = store.effectAllowed !== 'none' && (store.items.has('text/plain') || store.items.has('text/uri-list')) && forms().takesText(targetId) ? 'copy' : 'none';
+    forms().dragOperation(store.op);
     return store.op !== 'none';
   }
   if (type === 'dragend') dragStore = null;
   return canceled;
 };
-I.dragEnded = () => { if (dragStore) dragStore.op = 'none'; };
+I.dragOp = op => { if (dragStore) dragStore.op = op; };
 getters(DataTransfer.prototype, {
-  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : k.drag && k.drag.fileDrag ? ['Files'] : [...k.items.keys(), ...(k.files && k.files.length ? ['Files'] : [])]); },
+  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...((k.drag && k.drag.files) || k.files || []).length ? ['Files'] : []]); },
   files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.drag && k.drag.fileDrag ? (k.mode === 'ro' ? k.drag.files : []) : k.files || []); },
   items() { I.loadChunk('misc'); return I.transferItems(this); },
   dropEffect: [function () { return this[KEY].dropEffect ?? 'none'; }, function (v) { if (EFFECTS.includes(v)) this[KEY].dropEffect = v; }],
-  effectAllowed: [function () { const k = this[KEY]; return k.drag ? k.drag.effectAllowed : 'none'; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],
+  effectAllowed: [function () { const k = this[KEY], a = k.drag ? k.drag.effectAllowed : 'none'; return a === 'uninitialized' && k.target && k.mode !== 'ro' ? 'all' : a; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],
 });
 defineProps(DataTransfer.prototype, {
   getData(f) { const k = this[KEY]; f = clipFormat(f); if (k.paste) return f === 'text/plain' ? forms().clipboardText() ?? '' : ''; return k.mode === 'protected' ? '' : k.items.get(f) ?? ''; },
   setData(f, v) { const k = this[KEY]; if (!k.paste && (!k.drag || k.mode === 'rw')) k.items.set(clipFormat(f), String(v)); },
   clearData(f) { const k = this[KEY]; if (k.paste || (k.drag && k.mode !== 'rw')) return; if (f === undefined) k.items.clear(); else k.items.delete(clipFormat(f)); },
-  setDragImage() {},
+  setDragImage(image, x, y) {
+    const k = this[KEY];
+    if (!(image instanceof G.Element)) throw new TypeError("Failed to execute 'setDragImage' on 'DataTransfer': parameter 1 is not of type 'Element'.");
+    if (k.drag && k.mode === 'rw') forms().dragImage(I.idOf(image), Math.trunc(+x) || 0, Math.trunc(+y) || 0);
+  },
 });
 const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
 const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
@@ -6116,7 +6184,7 @@ I.winOpen = (url, target, features) => {
 // `dispatchTrusted`) other than mouse/key.
 I.trustedInit = (kind, type, d, targetId, sp) => {
   if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
-  if (kind === 'drag' && type === 'dragend' && !d.dropped) I.dragEnded();
+  if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
   if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
   if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
   if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
@@ -13102,7 +13170,10 @@ function caret(node, offset) { sel().collapse(node, offset); }
 function fire(host, type, inputType, data, ranges) {
   // IME composition updates cannot be canceled (Chrome).
   const composing = inputType === 'insertCompositionText';
-  const ev = new G.InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput' && !composing, composed: true, inputType, data: data ?? null, isComposing: composing });
+  // What comes from a clipboard or a drag is in `dataTransfer`, not `data`.
+  let dataTransfer = null;
+  if (/^insertFrom(Paste|Drop)$/.test(inputType)) { dataTransfer = new G.DataTransfer(); dataTransfer.setData('text/plain', data ?? ''); data = null; }
+  const ev = new G.InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput' && !composing, composed: true, inputType, data: data ?? null, isComposing: composing, dataTransfer });
   ev[EV].trusted = true;
   if (ranges) {
     const statics = ranges.map(r => new G.StaticRange({ startContainer: r.startContainer, startOffset: r.startOffset, endContainer: r.endContainer, endOffset: r.endOffset }));
@@ -13425,12 +13496,12 @@ I.editCommand = (command, data, at) => {
   if (!fire(host, 'beforeinput', command, data, [target])) return true;
   if (!command.startsWith('history')) record(host, command);
   switch (command) {
-    case 'insertText': case 'insertReplacementText': case 'insertFromPaste': {
+    case 'insertText': case 'insertReplacementText': case 'insertFromPaste': case 'insertFromDrop': {
       const lines = String(data ?? '').replace(/\r\n?/g, '\n').split('\n');
       let cur = range();
       lines.forEach((line, k) => {
         if (k) { insertParagraph(cur, host); cur = range(); }
-        if (line) { for (const ch of command === 'insertFromPaste' ? [line] : [line]) insertText(cur, host, ch); cur = range(); }
+        if (line) { insertText(cur, host, line); cur = range(); }
       });
       break;
     }
@@ -13458,7 +13529,7 @@ I.editCommand = (command, data, at) => {
       if (TAGS[command]) { if (!format(r, host, TAGS[command])) return true; break; }
       return false;
   }
-  fire(host, 'input', command, command === 'insertText' || command === 'insertFromPaste' || command === 'insertReplacementText' || command === 'insertCompositionText' ? data || null : null);
+  fire(host, 'input', command, /^insert(Text|FromPaste|FromDrop|ReplacementText|CompositionText)$/.test(command) ? data || null : null);
   return true;
 };
 const EXEC = { undo: 'historyUndo', redo: 'historyRedo', inserttext: 'insertText', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', insertparagraph: 'insertParagraph', insertlinebreak: 'insertLineBreak', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', selectall: 'selectAll' };

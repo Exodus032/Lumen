@@ -85,6 +85,7 @@ use lumen_common::display::{
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
+use lumen_common::media::ControlsBar;
 use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
@@ -123,6 +124,46 @@ pub(crate) fn build(tree: &LayoutTree, capacity: usize) -> DisplayList {
     builder.paint_stacking_context(root.0);
     builder.paint_top_layer();
     builder.finish_recorded()
+}
+
+/// What the nodes accepted by `inside` paint, on a transparent canvas, and
+/// the extent of their boxes. Leaves this thread's [`patch`] record alone.
+pub(crate) fn build_subset(
+    tree: &LayoutTree,
+    inside: &dyn Fn(NodeId) -> bool,
+) -> Option<(DisplayList, Rect)> {
+    let root = tree.root.filter(|r| r.index() < tree.fragments.len())?;
+    let mut b = Builder::new(tree, root);
+    b.init_all();
+    // Viewport-fixed content is painted where layout put it, like the rest.
+    b.fixed = None;
+    b.canvas_source = NONE;
+    b.list.background = Color::TRANSPARENT;
+    let mut covered = vec![false; tree.fragments.len()];
+    let mut extent: Option<Rect> = None;
+    for (i, f) in tree.fragments.iter().enumerate() {
+        let p = b.parent[i];
+        covered[i] = p != NONE && covered[p as usize];
+        if covered[i] || !f.node.is_some_and(inside) {
+            continue;
+        }
+        covered[i] = true;
+        let i = i as u32;
+        if matches!(f.kind, FragmentKind::Text(_)) {
+            b.paint_text(i);
+        } else {
+            b.paint_stacking_context(i);
+        }
+        let shift = b.frag_shift(i);
+        let xf = b.transforms.as_ref().map_or(AxisTransform::IDENTITY, |t| t[i as usize]);
+        let r = xf.apply_rect(&f.rect);
+        let r = Rect::new(r.x + shift.x, r.y + shift.y, r.width, r.height);
+        extent = Some(extent.map_or(r, |e| e.union(&r)));
+    }
+    for _ in b.active.drain(..) {
+        b.list.push(DisplayItem::PopClip);
+    }
+    Some((b.list, extent.filter(|e| !e.is_empty())?))
 }
 
 /// Clip-node key slots: a node's key is `fragment * SLOTS + slot`, the same
@@ -1632,7 +1673,7 @@ impl<'a> Builder<'a> {
         if rect.is_empty() {
             return;
         }
-        if video.surface.current_frame().is_none() && video.poster.is_none() && !video.controls {
+        if video.surface.current_frame().is_none() && video.poster.is_none() && video.controls == ControlsBar::None {
             return;
         }
         let mut clip = self.self_clip[i as usize];

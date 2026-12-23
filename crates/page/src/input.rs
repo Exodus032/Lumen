@@ -4,7 +4,6 @@
 //! mousedown, Tab navigation, Enter on links, `KeyUnhandled` for keys the
 //! page does not consume, plus the link status bubble and cursor.
 
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use lumen_common::Url;
@@ -50,6 +49,10 @@ pub(crate) struct Pointer {
     pub drag_press: Option<(NodeId, Point)>,
     /// The HTML drag in progress.
     pub drag: Option<crate::dnd::DragSession>,
+    pub drag_image: Option<crate::dnd::DragImage>,
+    /// The frame a primary press went to: it gets the moves and the
+    /// release, wherever they happen.
+    pub press_frame: Option<NodeId>,
 }
 
 impl Default for Pointer {
@@ -67,6 +70,8 @@ impl Default for Pointer {
             last_press: None,
             drag_press: None,
             drag: None,
+            drag_image: None,
+            press_frame: None,
         }
     }
 }
@@ -85,7 +90,7 @@ struct Link {
     blank: bool,
 }
 
-fn button_bit(button: MouseButton) -> u16 {
+pub(crate) fn button_bit(button: MouseButton) -> u16 {
     match button {
         MouseButton::Left => 1,
         MouseButton::Right => 2,
@@ -101,7 +106,7 @@ impl Engine {
             return;
         }
         if matches!(event, InputEvent::MouseDown { .. }) {
-            self.focus_frame = None;
+            self.leave_frame();
         }
         if matches!(event, InputEvent::MouseDown { .. } | InputEvent::KeyDown(_)) {
             self.autofill_gesture();
@@ -127,8 +132,18 @@ impl Engine {
             InputEvent::KeyDown(key) => self.key_down(key),
             InputEvent::KeyUp(key) => {
                 self.text_suppressed = false;
-                if let Some(target) = self.key_target() {
-                    self.dispatch(target, key_event("keyup", key));
+                // Keys of the select's list and of the media controls are
+                // theirs, not the page's.
+                let taken = self.state().is_some_and(|s| {
+                    let st = s.borrow();
+                    st.forms.popup.is_some() || st.forms.media.is_some()
+                });
+                let canceled = !taken
+                    && self
+                        .key_target()
+                        .is_some_and(|target| self.dispatch(target, key_event("keyup", key)));
+                if key.key == Key::Character(' ') {
+                    self.release_space(canceled);
                 }
             }
             InputEvent::Text(ch) => self.text_input(ch),
@@ -183,7 +198,9 @@ impl Engine {
         if let Some(node) = hit
             && let Some(state) = self.state()
         {
-            let (ux, uy) = state.borrow_mut().scroll_chain(node, rx, ry);
+            let mut st = state.borrow_mut();
+            ry = st.scroll_listbox(node, ry);
+            let (ux, uy) = st.scroll_chain(node, rx, ry);
             rx = ux;
             ry = uy;
         }
@@ -217,24 +234,22 @@ impl Engine {
         }
     }
 
-    /// The scroll container keyboard scrolling targets: the last pressed
-    /// scroll container, else the focused element's nearest scroll-container
-    /// ancestor.
+    /// The scroll container keyboard scrolling targets: the focused
+    /// element's nearest inclusive scroll-container ancestor, else the last
+    /// pressed scroll container.
     fn scroll_key_target(&mut self) -> Option<NodeId> {
         let state = self.state()?;
         let mut st = state.borrow_mut();
         st.update_style();
         st.flush_layout();
-        if let Some(n) = st.scroll_focus
-            && st.doc.is_connected(n)
-            && st.layout.scroll_overflow.contains_key(&n)
-        {
-            return Some(n);
-        }
-        let focused = st.doc.focused()?;
-        event_path(&st.doc, focused)
-            .filter(|&n| st.doc.node(n).is_element())
-            .find(|&n| st.layout.scroll_overflow.contains_key(&n))
+        let around_focus = st.doc.focused().and_then(|focused| {
+            event_path(&st.doc, focused)
+                .filter(|&n| st.doc.node(n).is_element())
+                .find(|&n| st.layout.scroll_overflow.contains_key(&n))
+        });
+        around_focus.or(st.scroll_focus.filter(|&n| {
+            st.doc.is_connected(n) && st.layout.scroll_overflow.contains_key(&n)
+        }))
     }
 
     /// Default scrolling for an unconsumed key: arrows/Page/Space scroll the
@@ -389,7 +404,7 @@ impl Engine {
         self.pointer.inside = true;
         self.pointer.pos_scroll = self.scroll;
         if self.pointer.buttons & button_bit(MouseButton::Left) != 0 {
-            if self.drag_mouse_move(pos) {
+            if self.media_mouse_move(pos) || self.drag_mouse_move(pos) {
                 return;
             }
             self.control_mouse_move(pos);
@@ -456,6 +471,10 @@ impl Engine {
             self.set_link_hover(hit.link.map(|l| l.url), hit.cursor);
             return;
         };
+        if button == MouseButton::Left && self.media_mouse_down(element, pos) {
+            self.pointer.down = None;
+            return;
+        }
         let now = Instant::now();
         self.pointer.count = match self.pointer.last_press {
             Some((node, b, at))
@@ -533,6 +552,9 @@ impl Engine {
             return;
         };
         self.update_hover(hit.element, modifiers);
+        if button == MouseButton::Left && self.media_mouse_up(hit.element, pos) {
+            return;
+        }
         let state = self.state();
         if let Some(element) = hit.element {
             let detail = self.press(button, modifiers);
@@ -644,12 +666,15 @@ impl Engine {
         self.emit(EngineEvent::ContextMenu(Box::new(request)));
     }
 
-    /// Clicks inside disabled form controls are not dispatched.
+    /// Clicks inside disabled form controls (and options) are not
+    /// dispatched.
     fn click_blocked(&self, target: NodeId) -> bool {
         self.state().is_some_and(|s| {
             let st = s.borrow();
             event_path(&st.doc, target).any(|n| {
-                matches!(
+                (st.doc.element(n).is_some_and(|e| e.is("option"))
+                    && crate::forms::is_disabled(&st.doc, n))
+                    || matches!(
                     crate::forms::kind(&st.doc, n),
                     Some(
                         crate::forms::Kind::Input(_)
@@ -805,6 +830,10 @@ impl Engine {
             self.drag_cancel();
             return;
         }
+        if let Some((element, part)) = self.media_part() {
+            self.media_part_key(element, part, key);
+            return;
+        }
         let Some(target) = self.key_target() else {
             self.emit(EngineEvent::KeyUnhandled(key));
             return;
@@ -825,6 +854,9 @@ impl Engine {
                 return consumed;
             }
             if let Some(consumed) = engine.control_key(key) {
+                return consumed;
+            }
+            if let Some(consumed) = engine.media_key(key).or_else(|| engine.summary_key(key)) {
                 return consumed;
             }
             if let Some(consumed) = engine.rich_key(key) {
@@ -853,10 +885,10 @@ impl Engine {
                     return engine.focus_step(!key.modifiers.shift);
                 }
                 Key::Named(NamedKey::Enter) => {
-                    if engine.dispatch(target, key_event("keypress", key)) {
-                        return true;
-                    }
-                    if engine.enter_activation(key.modifiers) {
+                    // (A link acts on `keydown`: no `keypress`.)
+                    if engine.enter_activation(key.modifiers)
+                        || engine.dispatch(target, key_event("keypress", key))
+                    {
                         return true;
                     }
                 }
@@ -927,37 +959,6 @@ impl Engine {
         true
     }
 
-    /// Sequential focus navigation from the focused element, or from where
-    /// focus last was ([`Document::focus_start`]). Returns `false` when it
-    /// ran off either end (focus is cleared; the shell may move focus to
-    /// its chrome).
-    fn focus_step(&mut self, forward: bool) -> bool {
-        let Some(state) = self.state() else {
-            return false;
-        };
-        let next = {
-            let st = state.borrow();
-            let start = st.doc.focused().or(st.doc.focus_start);
-            let (order, at) = tab_order(&st.doc, &st.styles, start);
-            match (at, forward) {
-                (None, true) => order.first().copied(),
-                (None, false) => order.last().copied(),
-                (Some(at), true) => order.get(at.end).copied(),
-                (Some(at), false) => at.start.checked_sub(1).map(|i| order[i]),
-            }
-        };
-        self.move_focus(next, true);
-        self.date_focus_entered(next, forward);
-        match next {
-            Some(next) => self.scroll_to_focus(next),
-            // Coming back from the shell starts at the page's edge.
-            None => state.borrow_mut().doc.focus_start = None,
-        }
-        next.is_some()
-    }
-
-    /// Move focus with `blur`/`focusout` → `focus`/`focusin`; keyboard focus
-    /// also sets `:focus-visible`.
     /// HTML "focus fixup": a focused element that was removed, hidden
     /// (`display: none` on it or an ancestor, not `visibility: visible`) or
     /// disabled loses focus, with `blur`/`focusout` (Chrome) — a popup's
@@ -974,9 +975,19 @@ impl Engine {
         }
     }
 
+    /// Move focus with `blur`/`focusout` → `focus`/`focusin`; keyboard focus
+    /// also sets `:focus-visible`. A focused frame's element gets no events
+    /// (the windows do, see [`Self::enter_frame`]).
     pub(crate) fn move_focus(&mut self, new: Option<NodeId>, keyboard: bool) {
         let Some(state) = self.state() else { return };
         let old = state.borrow().doc.focused();
+        let is_frame = |n: NodeId| {
+            state
+                .borrow()
+                .doc
+                .element(n)
+                .is_some_and(|e| e.is("iframe"))
+        };
         if old == new {
             if let Some(n) = new
                 && keyboard
@@ -1011,8 +1022,10 @@ impl Engine {
             // Nothing has focus while these run, and a handler that focuses
             // something else wins (Chrome).
             state.borrow_mut().doc.set_focus(None);
-            self.dispatch(EventTarget::Node(o), focus("blur", false, new));
-            self.dispatch(EventTarget::Node(o), focus("focusout", true, new));
+            if !is_frame(o) {
+                self.dispatch(EventTarget::Node(o), focus("blur", false, new));
+                self.dispatch(EventTarget::Node(o), focus("focusout", true, new));
+            }
             if state.borrow().doc.focused().is_some() {
                 self.reconcile_focus_events();
                 return;
@@ -1035,7 +1048,7 @@ impl Engine {
             // Begin the new control's session, close a stale popup.
             let _ = st.reconcile_focus();
         }
-        if let Some(n) = new {
+        if let Some(n) = new.filter(|&n| !is_frame(n)) {
             self.dispatch(EventTarget::Node(n), focus("focus", false, old));
             self.dispatch(EventTarget::Node(n), focus("focusin", true, old));
         }
@@ -1058,6 +1071,9 @@ fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
     let Some(style) = styles.get(f) else {
         return false;
     };
+    if crate::focus::behind_modal(doc, f) {
+        return false;
+    }
     let shown = style.is_displayed() && style.display != Display::Contents;
     if style.inert || style.visibility != Visibility::Visible {
         return false;
@@ -1162,7 +1178,7 @@ fn is_open_dialog(el: &ElementData) -> bool {
 }
 
 /// A `tabindex` value (HTML's rules for parsing integers: `1a` is 1).
-fn tab_index(text: &str) -> Option<i32> {
+pub(crate) fn tab_index(text: &str) -> Option<i32> {
     let t = text.trim_start();
     let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
     let len = digits
@@ -1192,6 +1208,7 @@ pub(crate) fn is_focusable(el: &ElementData) -> bool {
         "a" | "area" => el.has_attr("href"),
         // A `<details>` summary is a focus stop (Chrome focuses it on click).
         "summary" => true,
+        "video" | "audio" => el.has_attr("controls"),
         "button" | "select" | "textarea" => !disabled,
         "input" => {
             !disabled
@@ -1231,7 +1248,7 @@ fn is_editable(el: &ElementData) -> bool {
 /// a `<slot>`'s assigned nodes (its fallback children when none are assigned)
 /// and the ordinary children otherwise. Sequential focus navigation follows
 /// this order, so Polymer components' controls are reachable by Tab.
-fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
+pub(crate) fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
     if doc.is_shadow_root(node) {
         return doc.children(node).collect();
     }
@@ -1249,53 +1266,6 @@ fn flat_children(doc: &Document, node: NodeId) -> Vec<NodeId> {
         }
     }
     doc.children(node).collect()
-}
-
-/// Rendered, focusable elements with `tabindex ≥ 0`, in sequential
-/// navigation order: positive `tabindex` ascending, then flat-tree order.
-/// Also `start`'s place in it (its index as a range; empty where it would be
-/// among the elements without a positive `tabindex` when it is not itself
-/// in the order).
-fn tab_order(
-    doc: &Document,
-    styles: &StyleMap,
-    start: Option<NodeId>,
-) -> (Vec<NodeId>, Option<Range<usize>>) {
-    let mut order: Vec<(i32, NodeId)> = Vec::new();
-    let mut before = None;
-    // (Not recursive: the depth of the tree is the page's choice.)
-    let mut stack = flat_children(doc, NodeId::ROOT);
-    stack.reverse();
-    while let Some(node) = stack.pop() {
-        if Some(node) == start {
-            before = Some(order.len());
-        }
-        if let Some(el) = doc.element(node)
-            && is_focusable(el)
-            && let Some(style) = styles.get(node)
-            && !style.inert
-            && style.is_displayed()
-            && style.visibility == Visibility::Visible
-        {
-            let index = el.attr("tabindex").and_then(tab_index).unwrap_or(0);
-            if index >= 0 {
-                order.push((if index > 0 { index } else { i32::MAX }, node));
-            }
-        }
-        stack.extend(flat_children(doc, node).into_iter().rev());
-    }
-    let gap = before.map(|n| {
-        // Those with a positive index all come first.
-        let positive = order[n..].iter().filter(|(i, _)| *i != i32::MAX).count();
-        n + positive
-    });
-    order.sort_by_key(|&(index, _)| index);
-    let order: Vec<NodeId> = order.into_iter().map(|(_, id)| id).collect();
-    let at = match order.iter().position(|&n| Some(n) == start) {
-        Some(i) => Some(i..i + 1),
-        None => gap.map(|i| i..i),
-    };
-    (order, at)
 }
 
 /// The nearest `<a href>`/`<area href>` at or above `node`, resolved.

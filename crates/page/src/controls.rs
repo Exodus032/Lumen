@@ -8,7 +8,6 @@
 //! The document state is never borrowed across a dispatch.
 
 use std::ops::Range;
-use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
 use lumen_common::forms::{InputType, TextSelection};
@@ -24,9 +23,6 @@ use crate::fields::{self, Drag};
 use crate::forms::{self, ButtonType, Kind};
 use crate::input::{browser_chord, is_focusable, key_event};
 use crate::state::DocState;
-
-/// Type-ahead in a select restarts after this pause.
-const TYPEAHEAD_RESET: Duration = Duration::from_secs(1);
 
 /// Computes the replaced range and the inserted text from the current
 /// value and selection (`None`: nothing to do).
@@ -302,12 +298,11 @@ impl Engine {
             }
             k if forms::is_button(k) || k == Kind::Input(InputType::File) => match key.key {
                 Key::Character(' ') | Key::Named(NamedKey::Enter) => {
-                    if key.key == Key::Named(NamedKey::Enter)
-                        && self.dispatch(EventTarget::Node(el), key_event("keypress", key))
-                    {
-                        return Some(true);
+                    if key.key == Key::Character(' ') {
+                        self.press_space(el);
+                    } else if !self.dispatch(EventTarget::Node(el), key_event("keypress", key)) {
+                        self.synthetic_click(el, key.modifiers);
                     }
-                    self.synthetic_click(el, key.modifiers);
                     Some(true)
                 }
                 _ => None,
@@ -442,7 +437,7 @@ impl Engine {
                 true,
             );
         } else if kind == Kind::Select {
-            self.typeahead(el, ch);
+            self.select_char(el, ch);
         }
     }
 
@@ -835,7 +830,11 @@ impl Engine {
             self.date_mouse_down(control, pos);
         } else if kind == Kind::Select {
             let dropdown = forms::is_dropdown(&state.borrow().doc, control);
-            if dropdown {
+            let open = state.borrow().forms.popup.as_ref().map(|p| p.select);
+            if dropdown && open == Some(control) {
+                // The shell answers with where the keyboard went in it.
+                self.emit(EngineEvent::SelectPopup(None));
+            } else if dropdown {
                 self.open_popup(control);
             } else {
                 let option = {
@@ -846,7 +845,7 @@ impl Engine {
                         .find(|&n| st.doc.element(n).is_some_and(|e| e.is("option")))
                 };
                 if let Some(option) = option {
-                    self.listbox_click(control, option, modifiers);
+                    self.listbox_press(control, option, modifiers);
                 }
             }
         } else if kind == Kind::Input(InputType::Range) {
@@ -899,7 +898,7 @@ impl Engine {
     /// (layout keeps the focus end in view) or drag a range thumb.
     pub(crate) fn control_mouse_move(&mut self, pos: Point) {
         let Some(state) = self.state() else { return };
-        let range = {
+        let slider = {
             let mut st = state.borrow_mut();
             match &st.forms.drag {
                 Some(Drag::Text {
@@ -916,10 +915,16 @@ impl Engine {
                     None
                 }
                 Some(Drag::Range { element, .. }) => Some(*element),
+                Some(Drag::ListBox { select, .. }) => {
+                    let select = *select;
+                    drop(st);
+                    self.listbox_drag(select, pos);
+                    None
+                }
                 None => None,
             }
         };
-        if let Some(el) = range {
+        if let Some(el) = slider {
             self.range_from_pos(el, pos);
         }
     }
@@ -945,6 +950,7 @@ impl Engine {
                     self.fire_change(element);
                 }
             }
+            Some(Drag::ListBox { select, before }) => self.listbox_release(select, &before),
             None => {}
         }
     }
@@ -1018,208 +1024,64 @@ impl Engine {
         Some(true)
     }
 
-    // --- selects ------------------------------------------------------------------------------
+    // --- checkboxes, radios, buttons ------------------------------------------------------
 
-    /// Make exactly `chosen` selected (dirty); `true` if selectedness changed.
-    fn choose_options(&mut self, select: NodeId, chosen: &[NodeId]) -> bool {
-        let Some(state) = self.state() else {
-            return false;
+    /// Space went down at `el`: it acts on release (Chrome).
+    pub(crate) fn press_space(&mut self, el: NodeId) {
+        self.space_press = Some(el);
+        if let Some(state) = self.state() {
+            state.borrow_mut().doc.set_active(Some(el));
+        }
+    }
+
+    /// Space was released; `canceled`: a `keyup` listener prevented it.
+    pub(crate) fn release_space(&mut self, canceled: bool) {
+        let Some(el) = self.space_press.take() else {
+            return;
         };
-        let mut st = state.borrow_mut();
-        let opts = forms::options(&st.doc, select);
-        let before: Vec<bool> = opts
-            .iter()
-            .map(|&o| forms::is_selected(&st.doc, o))
-            .collect();
-        st.doc.control_mut(select).dirty_checked = true;
-        for &o in &opts {
-            st.doc.set_element_state(
-                o,
-                lumen_common::dom::ElementState::CHECKED,
-                chosen.contains(&o),
-            );
-        }
-        st.sync_forms();
-        let after: Vec<bool> = opts
-            .iter()
-            .map(|&o| forms::is_selected(&st.doc, o))
-            .collect();
-        before != after
-    }
-
-    fn open_popup(&mut self, select: NodeId) {
         let Some(state) = self.state() else { return };
-        let popup = state.borrow_mut().open_popup(select);
-        if let Some(popup) = popup {
-            self.emit(EngineEvent::SelectPopup(Some(popup)));
-        }
-    }
-
-    /// `EngineCommand::SelectPopupReply`: stale replies (select gone,
-    /// options changed) are ignored.
-    pub(crate) fn popup_reply(&mut self, index: Option<usize>) {
-        let Some(state) = self.state() else { return };
-        let chosen = {
+        let still = {
             let mut st = state.borrow_mut();
-            let Some(popup) = st.forms.popup.take() else {
-                return;
-            };
-            let Some(index) = index else { return };
-            if !st.doc.is_connected(popup.select) || st.popup_items(popup.select).1 != popup.items {
-                return;
+            if st.doc.active() == Some(el) {
+                st.doc.set_active(None);
             }
-            match popup.items.get(index) {
-                Some(Some(option)) if !forms::is_disabled(&st.doc, *option) => {
-                    (popup.select, *option)
-                }
-                _ => return,
-            }
+            st.doc.focused() == Some(el)
         };
-        if self.choose_options(chosen.0, &[chosen.1]) {
-            self.fire_input_change(chosen.0);
+        if !still || canceled || self.media_space(el) {
+            return;
         }
+        self.with_activation(|engine| engine.synthetic_click(el, Modifiers::default()));
     }
 
-    fn select_key(&mut self, el: NodeId, key: KeyEvent) -> Option<bool> {
-        let state = self.state()?;
-        let dropdown = forms::is_dropdown(&state.borrow().doc, el);
-        let open = match key.key {
-            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => dropdown && key.modifiers.alt,
-            Key::Named(NamedKey::F(4)) | Key::Character(' ') => dropdown,
-            _ => false,
-        };
-        if open {
-            if key.key == Key::Character(' ') {
-                self.text_suppressed = true;
-            }
-            self.open_popup(el);
-            return Some(true);
+    /// Enter and Space on a focused `<summary>`.
+    pub(crate) fn summary_key(&mut self, key: KeyEvent) -> Option<bool> {
+        let m = key.modifiers;
+        if m.ctrl || m.alt || m.meta {
+            return None;
         }
-        let target = {
+        let el = {
+            let state = self.state()?;
             let st = state.borrow();
-            let enabled: Vec<NodeId> = forms::options(&st.doc, el)
-                .into_iter()
-                .filter(|&o| !forms::is_disabled(&st.doc, o))
-                .collect();
-            if enabled.is_empty() {
-                return match key.key {
-                    Key::Named(NamedKey::Tab) => None,
-                    _ => Some(false),
-                };
-            }
-            let current = enabled
-                .iter()
-                .rposition(|&o| forms::is_selected(&st.doc, o));
-            let size = forms::display_size(&st.doc, el).max(1) as usize;
-            let last = enabled.len() - 1;
-            let index = match key.key {
-                Key::Named(NamedKey::ArrowDown) => current.map_or(0, |c| (c + 1).min(last)),
-                Key::Named(NamedKey::ArrowUp) => current.map_or(0, |c| c.saturating_sub(1)),
-                Key::Named(NamedKey::Home) => 0,
-                Key::Named(NamedKey::End) => last,
-                Key::Named(NamedKey::PageDown) => current.map_or(0, |c| (c + size).min(last)),
-                Key::Named(NamedKey::PageUp) => current.map_or(0, |c| c.saturating_sub(size)),
-                Key::Named(NamedKey::Tab) => return None,
-                _ => return Some(false),
-            };
-            enabled[index]
+            st.doc
+                .focused()
+                .filter(|&f| details_of_summary(&st, f).is_some())?
         };
-        state.borrow_mut().forms.listbox_anchor = Some(target);
-        if self.choose_options(el, &[target]) {
-            self.fire_input_change(el);
+        match key.key {
+            Key::Character(' ') => self.press_space(el),
+            Key::Named(NamedKey::Enter) => {
+                if !self.dispatch(EventTarget::Node(el), key_event("keypress", key)) {
+                    self.synthetic_click(el, m);
+                }
+            }
+            _ => return None,
         }
         Some(true)
     }
 
-    /// Type-ahead on a focused select: select the next option whose label
-    /// starts with the typed prefix.
-    fn typeahead(&mut self, el: NodeId, ch: char) {
-        let Some(state) = self.state() else { return };
-        let target = {
-            let mut st = state.borrow_mut();
-            let now = Instant::now();
-            let mut buffer = match st.forms.typeahead.take() {
-                Some((b, at)) if now.duration_since(at) < TYPEAHEAD_RESET => b,
-                _ => String::new(),
-            };
-            buffer.extend(ch.to_lowercase());
-            st.forms.typeahead = Some((buffer.clone(), now));
-            let opts: Vec<NodeId> = forms::options(&st.doc, el)
-                .into_iter()
-                .filter(|&o| !forms::is_disabled(&st.doc, o))
-                .collect();
-            if opts.is_empty() {
-                return;
-            }
-            let current = opts.iter().position(|&o| forms::is_selected(&st.doc, o));
-            let start = match current {
-                Some(c) if buffer.chars().count() == 1 => c + 1,
-                Some(c) => c,
-                None => 0,
-            };
-            (0..opts.len())
-                .map(|i| opts[(start + i) % opts.len()])
-                .find(|&o| {
-                    forms::option_label(&st.doc, o)
-                        .to_lowercase()
-                        .starts_with(&buffer)
-                })
-        };
-        if let Some(option) = target
-            && self.choose_options(el, &[option])
-        {
-            self.fire_input_change(el);
-        }
-    }
-
-    fn listbox_click(&mut self, select: NodeId, option: NodeId, modifiers: Modifiers) {
-        let Some(state) = self.state() else { return };
-        let chosen = {
-            let mut st = state.borrow_mut();
-            if forms::is_disabled(&st.doc, option) {
-                return;
-            }
-            let opts = forms::options(&st.doc, select);
-            let multiple = forms::is_multiple(&st.doc, select);
-            let ctrl = modifiers.ctrl || modifiers.meta;
-            let chosen: Vec<NodeId> = if multiple && ctrl {
-                opts.iter()
-                    .copied()
-                    .filter(|&o| forms::is_selected(&st.doc, o) != (o == option))
-                    .collect()
-            } else if multiple && modifiers.shift && st.forms.listbox_anchor.is_some() {
-                let anchor = st
-                    .forms
-                    .listbox_anchor
-                    .and_then(|a| opts.iter().position(|&o| o == a));
-                let at = opts.iter().position(|&o| o == option);
-                match (anchor, at) {
-                    (Some(a), Some(b)) => opts[a.min(b)..=a.max(b)]
-                        .iter()
-                        .copied()
-                        .filter(|&o| !forms::is_disabled(&st.doc, o))
-                        .collect(),
-                    _ => vec![option],
-                }
-            } else {
-                vec![option]
-            };
-            if !modifiers.shift {
-                st.forms.listbox_anchor = Some(option);
-            }
-            chosen
-        };
-        if self.choose_options(select, &chosen) {
-            self.fire_input_change(select);
-        }
-    }
-
-    // --- checkboxes, radios, buttons ------------------------------------------------------
-
     fn checkable_key(&mut self, el: NodeId, kind: Kind, key: KeyEvent) -> Option<bool> {
         match key.key {
             Key::Character(' ') => {
-                self.synthetic_click(el, key.modifiers);
+                self.press_space(el);
                 Some(true)
             }
             Key::Named(NamedKey::Enter) => {
@@ -1329,8 +1191,8 @@ impl Engine {
             _ => Pre::None,
         };
         let prevented = self.dispatch_mouse(target, "click", true, detail);
-        if let Some((element, action)) = self.media_control_click(target, pos) {
-            self.with_script(|ctx| ctx.media_control(element, action));
+        if !prevented && let Some(video) = pos.and_then(|p| self.media_picture_click(target, p)) {
+            self.with_script(|ctx| ctx.media_control(video, MediaControl::TogglePlay));
         }
         let Some(act) = act else {
             return prevented;
@@ -1434,45 +1296,6 @@ impl Engine {
             _ => {}
         }
         false
-    }
-
-    /// Native-controls action for a click inside a `<video controls>` or
-    /// `<audio controls>` (play/pause, mute, seek); `None` elsewhere.
-    fn media_control_click(
-        &mut self,
-        target: NodeId,
-        pos: Option<Point>,
-    ) -> Option<(NodeId, MediaControl)> {
-        let pos = pos?;
-        let state = self.state()?;
-        let (element, content) = {
-            let mut st = state.borrow_mut();
-            st.update_style();
-            st.flush_layout();
-            let element = crate::input::event_path(&st.doc, target).find(|&n| {
-                st.doc
-                    .element(n)
-                    .is_some_and(|e| (e.is("video") || e.is("audio")) && e.has_attr("controls"))
-            })?;
-            let content = st.layout.first_fragment_for(element)?.content_box();
-            (element, content)
-        };
-        let layout = lumen_common::media::controls_layout(content);
-        let action = if layout.play.contains(pos) {
-            MediaControl::TogglePlay
-        } else if layout.mute.contains(pos) {
-            MediaControl::ToggleMute
-        } else if layout.track.contains(pos) {
-            let width = layout.track.width.max(1.0);
-            MediaControl::Seek(f64::from(
-                (pos.x - layout.track.x).clamp(0.0, width) / width,
-            ))
-        } else if content.contains(pos) {
-            MediaControl::TogglePlay
-        } else {
-            return None;
-        };
-        Some((element, action))
     }
 
     /// A click on a `<label>` (not on interactive content inside it, nor on

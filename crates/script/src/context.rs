@@ -1189,10 +1189,12 @@ fn detail_object<'js>(
             d.set("related", related(m.related))?;
             d.set("detail", m.click_count)?;
             if let EventDetail::Drag {
-                dropped, file_drag, ..
+                operation,
+                file_drag,
+                ..
             } = event.detail
             {
-                d.set("dropped", dropped)?;
+                d.set("operation", operation.as_str())?;
                 d.set("fileDrag", file_drag)?;
                 "drag"
             } else {
@@ -1225,7 +1227,9 @@ fn detail_object<'js>(
         }
         EventDetail::Input { kind, data } => {
             let data = match kind {
-                InputKind::InsertFromPaste => s.host.borrow().clipboard_text(),
+                InputKind::InsertFromPaste | InputKind::InsertFromDrop => {
+                    s.host.borrow().clipboard_text()
+                }
                 InputKind::InsertCompositionText => s.host.borrow().event_text(),
                 InputKind::InsertText if data.is_none() => s.host.borrow().event_text(),
                 _ => data.map(String::from),
@@ -1733,6 +1737,10 @@ impl ScriptContext for JsContext {
             MediaControl::TogglePlay => (0u8, 0.0),
             MediaControl::ToggleMute => (1u8, 0.0),
             MediaControl::Seek(fraction) => (2u8, fraction.clamp(0.0, 1.0)),
+            MediaControl::SeekBy(fraction) => (3u8, fraction),
+            MediaControl::Volume(volume) => (4u8, volume),
+            MediaControl::VolumeBy(change) => (5u8, change),
+            MediaControl::ToggleFullscreen => (6u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {

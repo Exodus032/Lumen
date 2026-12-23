@@ -39,7 +39,7 @@ pub(crate) struct Replaced {
     /// attached one; its frame fills the content box.
     pub video: Option<VideoSurfaceRef>,
     /// The element has the `controls` attribute (native bar is drawn).
-    pub controls: bool,
+    pub controls: lumen_common::media::ControlsBar,
 }
 
 /// An outside list marker, positioned beside the list item's first line.

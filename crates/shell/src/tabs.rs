@@ -339,6 +339,19 @@ impl Tab {
         self.session.can_go_forward()
     }
 
+    /// Close the select's list without a pick; the select still takes the
+    /// item the keyboard moved to. Returns whether a list was open.
+    fn close_popup(&mut self) -> bool {
+        let Some(popup) = self.popup.take() else {
+            return false;
+        };
+        self.send(EngineCommand::SelectPopupReply {
+            index: popup.moved_to(),
+            click: false,
+        });
+        true
+    }
+
     fn send(&mut self, cmd: EngineCommand) {
         if let Some(tx) = &self.engine
             && tx.send(cmd).is_err()
@@ -679,9 +692,7 @@ impl TabManager {
             return;
         };
         t.session.current_mut().scroll = t.scroll;
-        if t.popup.take().is_some() {
-            t.send(EngineCommand::SelectPopupReply(None));
-        }
+        t.close_popup();
         t.bubble = None;
         t.send(EngineCommand::SetVisible(false));
         if t.sent_focus == Some(true) {
@@ -819,9 +830,7 @@ impl TabManager {
         }
         t.dialog = Some(Dialog::resend_form());
         t.resend = Some(resend);
-        if t.popup.take().is_some() {
-            t.send(EngineCommand::SelectPopupReply(None));
-        }
+        t.close_popup();
         t.bubble = None;
     }
 
@@ -893,17 +902,21 @@ impl TabManager {
             .and_then(|t| t.popup.as_mut())
     }
 
-    /// Close the active tab's list, answering the page with `reply` (`None`:
-    /// dismissed). Returns whether a list was open.
-    pub fn answer_popup(&mut self, reply: Option<usize>) -> bool {
-        let Some(t) = self.tabs.get_mut(self.active) else {
-            return false;
-        };
-        if t.popup.take().is_none() {
-            return false;
+    /// Close the active tab's list: the user picked `index` in it.
+    pub fn answer_popup(&mut self, index: Option<usize>) {
+        if let Some(t) = self.tabs.get_mut(self.active)
+            && t.popup.take().is_some()
+        {
+            t.send(EngineCommand::SelectPopupReply { index, click: true });
         }
-        t.send(EngineCommand::SelectPopupReply(reply));
-        true
+    }
+
+    /// Close the active tab's list without a pick. Returns whether a list
+    /// was open.
+    pub fn close_popup(&mut self) -> bool {
+        self.tabs
+            .get_mut(self.active)
+            .is_some_and(|t| t.close_popup())
     }
 
     /// The active tab's validation bubble.
@@ -1406,9 +1419,7 @@ impl TabManager {
         let moved = p != t.scroll;
         t.scroll = p;
         if moved {
-            if t.popup.take().is_some() {
-                t.send(EngineCommand::SelectPopupReply(None));
-            }
+            t.close_popup();
             t.bubble = None;
         }
         moved
@@ -1862,9 +1873,7 @@ impl TabManager {
                 // (the user can reload again).
                 t.resend = None;
                 t.dialog = Some(Dialog::new(request, origin));
-                if t.popup.take().is_some() {
-                    t.send(EngineCommand::SelectPopupReply(None));
-                }
+                t.close_popup();
                 visible
             }
             EngineEvent::TextInput(state) => {
@@ -1876,11 +1885,14 @@ impl TabManager {
                     t.popup = Some(Popup::new(popup));
                 } else {
                     // Hidden tabs and tab-modal dialogs: dismissed at once.
-                    t.send(EngineCommand::SelectPopupReply(None));
+                    t.send(EngineCommand::SelectPopupReply {
+                        index: None,
+                        click: false,
+                    });
                 }
                 visible
             }
-            EngineEvent::SelectPopup(None) => t.popup.take().is_some() && visible,
+            EngineEvent::SelectPopup(None) => t.close_popup() && visible,
             // The window's autofill glue (`app_autofill`) consumes these.
             EngineEvent::Autofill(_) => false,
             // … and the picker glue (`app_picker`) these.
@@ -3890,28 +3902,33 @@ mod tests {
         let a = h.active_id();
         assert!(h.inject(select_popup()));
         assert_eq!(h.mgr.popup().unwrap().highlighted(), Some(0));
-        assert!(h.mgr.answer_popup(Some(1)));
-        assert!(h.saw(a, &EngineCommand::SelectPopupReply(Some(1))));
+        h.mgr.answer_popup(Some(1));
+        let picked = EngineCommand::SelectPopupReply {
+            index: Some(1),
+            click: true,
+        };
+        assert!(h.saw(a, &picked));
         assert!(h.mgr.popup().is_none());
-        assert!(!h.mgr.answer_popup(None), "nothing open");
+        assert!(!h.mgr.close_popup(), "nothing open");
         // The page closes it.
         h.inject(select_popup());
         assert!(h.inject(EngineEvent::SelectPopup(None)));
         assert!(h.mgr.popup().is_none());
-        // A user scroll and a tab switch dismiss it (answered `None`).
+        // A user scroll and a tab switch dismiss it.
+        let closed = EngineCommand::SelectPopupReply {
+            index: None,
+            click: false,
+        };
+        let before = h.commands(a).iter().filter(|c| **c == closed).count();
         h.inject(select_popup());
         assert!(h.mgr.scroll_by(0.0, 100.0));
         assert!(h.mgr.popup().is_none());
-        assert!(h.saw(a, &EngineCommand::SelectPopupReply(None)));
+        assert!(h.saw(a, &closed));
         h.inject(select_popup());
         h.open("https://b.test/", OpenMode::Foreground);
         h.loaded();
-        let replies = h
-            .commands(a)
-            .iter()
-            .filter(|c| **c == EngineCommand::SelectPopupReply(None))
-            .count();
-        assert_eq!(replies, 2);
+        let replies = h.commands(a).iter().filter(|c| **c == closed).count();
+        assert_eq!(replies - before, 2);
         h.activate(0);
         assert!(h.mgr.popup().is_none(), "not reopened");
     }

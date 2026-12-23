@@ -348,6 +348,12 @@ pub(crate) struct DocState {
     pub selection_drag: Option<crate::selection::SelectionDrag>,
     /// Files dragged from the OS over this document.
     pub file_drag: Option<crate::dnd::FileDrag>,
+    /// What script said during `dragstart`: what the drag carries, and its
+    /// picture with the pointer's place in it.
+    pub drag_data: Option<Arc<lumen_common::msg::DragData>>,
+    pub drag_image: Option<(NodeId, Point)>,
+    /// The answer of the last `dragover`.
+    pub drag_operation: lumen_common::script::DragOperation,
     /// Find in page: query, matches and the active one (`None`: bar closed).
     pub find: Option<crate::find::FindState>,
     /// The IME composition in progress (`ime.rs`).
@@ -570,6 +576,9 @@ impl DocState {
             selection: None,
             selection_drag: None,
             file_drag: None,
+            drag_data: None,
+            drag_image: None,
+            drag_operation: Default::default(),
             find: None,
             ime: None,
             ime_text: None,
@@ -3147,6 +3156,18 @@ impl ScriptHost for DocState {
 
     fn focus_target(&mut self, node: NodeId, kind: bool) -> Option<NodeId> {
         self.update_style_query();
+        // Whatever the user can scroll takes focus (Chrome).
+        let kind = kind || {
+            let user = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+            let may = self
+                .styles
+                .get(node)
+                .is_some_and(|s| user(s.overflow_x) || user(s.overflow_y));
+            if may {
+                self.flush_layout();
+            }
+            may && self.is_scroller(node)
+        };
         crate::input::focus_target(&self.doc, &self.styles, node, kind)
     }
 
@@ -3491,6 +3512,26 @@ impl ScriptHost for DocState {
         self.file_drag
             .as_ref()
             .map_or_else(Vec::new, |d| d.files.clone())
+    }
+
+    fn drag_data(&self) -> Option<Arc<lumen_common::msg::DragData>> {
+        self.file_drag.as_ref()?.data.clone()
+    }
+
+    fn set_drag_data(&mut self, data: lumen_common::msg::DragData) {
+        self.drag_data = Some(Arc::new(data));
+    }
+
+    fn set_drag_image(&mut self, element: NodeId, hotspot: Point) {
+        self.drag_image = Some((element, hotspot));
+    }
+
+    fn set_drag_operation(&mut self, operation: lumen_common::script::DragOperation) {
+        self.drag_operation = operation;
+    }
+
+    fn takes_dropped_text(&mut self, element: NodeId) -> bool {
+        self.text_drop_target(element).is_some()
     }
 
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
