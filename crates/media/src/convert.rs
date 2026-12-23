@@ -161,6 +161,9 @@ fn convert_rows(
     let g_u = q(2.0 * (1.0 - kb) * kb / kg * c_scale);
     let g_v = q(2.0 * (1.0 - kr) * kr / kg * c_scale);
 
+    let data: &[u8] = &frame.data;
+    let mut parts = Row::new(if scale == 1 { out_w as usize } else { 0 });
+    let mut chroma_of = None;
     let stride = frame.stride;
     let chroma_base = stride.saturating_mul(frame.height as usize);
     let coded_w = frame.width as usize;
@@ -179,11 +182,11 @@ fn convert_rows(
             row.fill(0);
             continue;
         }
-        let y_row = &frame.data[sy * stride..sy * stride + coded_w];
+        let y_row = &data[sy * stride..sy * stride + coded_w];
         let chroma_row_base = chroma_base + (sy / 2) * stride;
         if scale == 2 {
             let y2 = if sy + 1 < coded_h {
-                Some(&frame.data[(sy + 1) * stride..(sy + 1) * stride + coded_w])
+                Some(&data[(sy + 1) * stride..(sy + 1) * stride + coded_w])
             } else {
                 None
             };
@@ -210,8 +213,8 @@ fn convert_rows(
                 paint_pixel(
                     pixel,
                     y as i32,
-                    frame.data[uv] as i32,
-                    frame.data[uv + 1] as i32,
+                    data[uv] as i32,
+                    data[uv + 1] as i32,
                     y_off,
                     y_scale,
                     r_v,
@@ -221,25 +224,85 @@ fn convert_rows(
                 );
             }
         } else {
-            for (ox, pixel) in row.chunks_exact_mut(4).enumerate() {
-                let sx = crop_x + ox;
-                let y = y_row[sx] as i32;
-                let cx = (sx / 2).min(coded_w.saturating_sub(1) / 2);
-                let cy = (sy / 2).min(coded_h.saturating_sub(2) / 2);
-                let uv = chroma_base + cy * stride + cx * 2;
-                paint_pixel(
-                    pixel,
-                    y,
-                    frame.data[uv] as i32,
-                    frame.data[uv + 1] as i32,
-                    y_off,
-                    y_scale,
-                    r_v,
-                    g_u,
-                    g_v,
-                    b_u,
-                );
+            // Two rows share their chroma: what it adds is worked out once.
+            let cy = (sy / 2).min(coded_h.saturating_sub(2) / 2);
+            if chroma_of != Some(cy) {
+                chroma_of = Some(cy);
+                let uv_row = &data[chroma_base + cy * stride..][..coded_w.next_multiple_of(2)];
+                let add = |u: i32, v: i32, half: i32| ((u + v + half) >> 8) as i16;
+                parts.r.add(uv_row, crop_x, |_, v| add(0, r_v * v, 128));
+                parts
+                    .g
+                    .add(uv_row, crop_x, |u, v| -add(g_u * u, g_v * v, 128));
+                parts.b.add(uv_row, crop_x, |u, _| add(b_u * u, 0, 128));
             }
+            let y_row = &y_row[crop_x..][..out_w_usize];
+            for (light, y) in parts.light.iter_mut().zip(y_row) {
+                *light = (((i32::from(*y) - y_off) * y_scale + 128) >> 8) as i16;
+            }
+            parts.write(row);
+        }
+    }
+}
+
+/// One of the colours of a row.
+struct Plane {
+    /// What the chroma adds, a value per pixel and one more.
+    add: Vec<i16>,
+    out: Vec<u8>,
+}
+
+impl Plane {
+    fn add(&mut self, uv: &[u8], crop_x: usize, add: impl Fn(i32, i32) -> i16) {
+        let uv = &uv[crop_x / 2 * 2..];
+        // (An odd crop starts with the second pixel of a pair.)
+        let odd = crop_x % 2;
+        if odd == 1 {
+            self.add[0] = add(i32::from(uv[0]) - 128, i32::from(uv[1]) - 128);
+        }
+        let pairs = self.add[odd..].chunks_exact_mut(2);
+        for (pair, c) in pairs.zip(uv[2 * odd..].chunks_exact(2)) {
+            pair.fill(add(i32::from(c[0]) - 128, i32::from(c[1]) - 128));
+        }
+    }
+
+    fn light(&mut self, light: &[i16]) {
+        for ((out, light), add) in self.out.iter_mut().zip(light).zip(&self.add) {
+            *out = (light + add).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// One row on its way to RGBA, step by step: each a loop the compiler turns
+/// into vector code.
+struct Row {
+    light: Vec<i16>,
+    r: Plane,
+    g: Plane,
+    b: Plane,
+}
+
+impl Row {
+    fn new(width: usize) -> Row {
+        let plane = || Plane {
+            add: vec![0; width + 2],
+            out: vec![0; width],
+        };
+        Row {
+            light: vec![0; width],
+            r: plane(),
+            g: plane(),
+            b: plane(),
+        }
+    }
+
+    fn write(&mut self, row: &mut [u8]) {
+        for plane in [&mut self.r, &mut self.g, &mut self.b] {
+            plane.light(&self.light);
+        }
+        let parts = self.r.out.iter().zip(&self.g.out).zip(&self.b.out);
+        for (pixel, ((r, g), b)) in row.chunks_exact_mut(4).zip(parts) {
+            pixel.copy_from_slice(&u32::from_le_bytes([*r, *g, *b, 255]).to_le_bytes());
         }
     }
 }
@@ -362,6 +425,55 @@ mod tests {
         let (r, g, b) = pixel(&out, 4, 0, 0);
         assert_eq!((r, b), (255, 0));
         assert!(g <= 16, "green {g}");
+    }
+
+    /// The fast rows give what the formula gives, pixel by pixel.
+    #[test]
+    fn rows_are_exact_for_every_crop() {
+        let (w, h) = (22usize, 6usize);
+        let mut data: Vec<u8> = Vec::new();
+        let mut seed = 7u32;
+        data.resize_with(w * h * 3 / 2, || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as u8
+        });
+        for (x, width) in [(0, 22), (1, 21), (3, 8), (4, 7), (21, 1)] {
+            let crop = Crop {
+                x,
+                y: 1,
+                width,
+                height: 5,
+            };
+            let frame = Nv12Frame {
+                width: w as u32,
+                height: h as u32,
+                stride: w,
+                crop,
+                data: data.clone().into(),
+                ..Nv12Frame::default()
+            };
+            let mut out = Vec::new();
+            convert(&frame, Options::default(), &mut out);
+            // BT.709, limited range, in 1/256.
+            for (i, got) in out.chunks_exact(4).enumerate() {
+                let (px, py) = (x as usize + i % width as usize, 1 + i / width as usize);
+                let uv = w * h + py / 2 * w + px / 2 * 2;
+                let mut expected = [0; 4];
+                paint_pixel(
+                    &mut expected,
+                    i32::from(data[py * w + px]),
+                    i32::from(data[uv]),
+                    i32::from(data[uv + 1]),
+                    16,
+                    298,
+                    459,
+                    55,
+                    136,
+                    541,
+                );
+                assert_eq!(got, expected, "{crop:?} pixel {i}");
+            }
+        }
     }
 
     #[test]
