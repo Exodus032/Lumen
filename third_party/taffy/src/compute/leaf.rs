@@ -51,7 +51,7 @@ where
             let style_size = style
                 .size()
                 .maybe_resolve(parent_size, &resolve_calc_value)
-                .maybe_apply_aspect_ratio(aspect_ratio)
+                .apply_aspect_ratio_within(aspect_ratio, || (style.min_size().maybe_resolve(parent_size, &resolve_calc_value), style.max_size().maybe_resolve(parent_size, &resolve_calc_value)))
                 .maybe_add(box_sizing_adjustment);
             let style_min_size = style
                 .min_size()

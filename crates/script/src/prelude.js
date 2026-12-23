@@ -467,11 +467,15 @@ const evClass = (Base, name, fields, extra) => {
     constructor(type, init) {
       super(type, init);
       init = init || {};
+      const s = this[EV], f = s.fields || (s.fields = { __proto__: null });
       // (Platform events pass `[KEY]`: their members are exact, so a message
       // whose data is `undefined` keeps it.)
-      for (const k of keys) Object.defineProperty(this, k, { value: init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k], enumerable: true, configurable: true });
+      for (const k of keys) f[k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
     }
   } }[name];
+  // On the prototype, as in browsers: `JSON.stringify(event)` does not see
+  // them (`view` is the whole window).
+  for (const k of keys) Object.defineProperty(C.prototype, k, { get() { return evs(this).fields[k]; }, enumerable: true, configurable: true });
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   Object.defineProperty(C, 'length', { value: 1 });
   if (extra) defineProps(C.prototype, extra);
@@ -500,7 +504,7 @@ getters(MouseEvent.prototype, {
 const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
 const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, { getModifierState: modState });
 const CustomEvent = evClass(Event, 'CustomEvent', { detail: null }, {
-  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); Object.defineProperty(this, 'detail', { value: detail, enumerable: true, configurable: true }); },
+  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); evs(this).fields.detail = detail; },
 });
 // The rarer event classes live in the `win` chunk (loaded before any use).
 

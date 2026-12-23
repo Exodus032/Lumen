@@ -1803,8 +1803,8 @@ defineProps(CSSStyleDeclaration.prototype, {
     return old;
   },
   item(i) { const d = declOps.list(this)[i]; return d ? d[0] : ''; },
-  [Symbol.iterator]: Array.prototype.values,
 });
+CSSStyleDeclaration.prototype[Symbol.iterator] = Array.prototype.values;
 // The properties `name in el.style` reports (Chrome's unprefixed list):
 // libraries probe support this way (gsap's CSSPlugin skips a property
 // that is not `in` the style; jQuery then tries vendor-prefixed names).
@@ -4022,6 +4022,7 @@ class SourceBufferList extends EventTarget {
   constructor() { super(); this[KEY] = []; }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][toIndex(i)] || null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
 Object.defineProperty(SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
 class SourceBuffer extends EventTarget {
@@ -5090,6 +5091,7 @@ defineProps(OPTIONS, { add(o, before) { this[KEY].add(o, before); }, remove(i) {
 htmlClass('HTMLSelectElement', ['select'], p => {
   reflect(p, [['name'], ['disabled', 'disabled', 'bool'], ['multiple', 'multiple', 'bool'], ['required', 'required', 'bool'], ['size', 'size', 'int', 0], ['autocomplete']]);
   controlCommon(p, true);
+  p[Symbol.iterator] = function () { return this.options[Symbol.iterator](); };
   getters(p, {
     value: [function () { return F.value(this[ID]) ?? ''; }, function (v) { F.setValue(this[ID], nstr(v)); }],
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
@@ -5139,6 +5141,7 @@ htmlClass('HTMLButtonElement', ['button'], p => {
 });
 htmlClass('HTMLFormElement', ['form'], p => {
   reflect(p, [['name'], ['target'], ['rel'], ['acceptCharset', 'accept-charset'], ['autocomplete'], ['noValidate', 'novalidate', 'bool'], ['enctype', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['encoding', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['method', 'method', 'enum', ['get', 'post', 'dialog'], 'get']]);
+  p[Symbol.iterator] = function () { return this.elements[Symbol.iterator](); };
   getters(p, {
     action: [function () { const v = N.getAttr(this[ID], 'action'); return v ? N.resolve(v) ?? v : N.docUrl(); }, function (v) { setAttr(this[ID], 'action', String(v)); }],
     elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => F.elements(id, false))); },
@@ -6508,7 +6511,9 @@ class Location {
   constructor() { illegal(); }
 }
 const location = Object.create(Location.prototype);
+Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
 for (const part of Object.keys(URLI)) {
+  if (part === 'username' || part === 'password') continue;
   Object.defineProperty(location, part, {
     get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
     set(v) {
@@ -6528,7 +6533,6 @@ defineProps(location, {
   toString() { return N.docUrl(); },
   valueOf() { return this; },
 });
-Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]) });
 let stateCache = { json: undefined, value: null };
 function historyState() {
   const json = N.historyState();
@@ -7710,6 +7714,7 @@ class MediaList {
   set mediaText(v) { this[KEY] = String(v).split(',').map(s => s.trim()).filter(Boolean); }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][i] ?? null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
   appendMedium(m) { if (!this[KEY].includes(String(m))) this[KEY].push(String(m)); }
   deleteMedium(m) { const i = this[KEY].indexOf(String(m)); if (i >= 0) this[KEY].splice(i, 1); }
   toString() { return this.mediaText; }
@@ -7816,6 +7821,7 @@ class CSSKeyframesRule extends CSSRule {
   set name(v) { this[KEY].cond = String(v); this[KEY].changed(); }
   get cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); }
   get length() { return this[KEY].rules.length; }
+  [Symbol.iterator]() { return this[KEY].rules[Symbol.iterator](); }
   appendRule(text) { const s = this[KEY]; s.rules.push(makeRule(String(text), s.sheet, this, s.changed, true)); s.changed(); }
   deleteRule(key) { const s = this[KEY]; const i = s.rules.findIndex(r => r.keyText === String(key)); if (i >= 0) { s.rules.splice(i, 1); s.changed(); } }
   findRule(key) { return this[KEY].rules.find(r => r.keyText === String(key)) || null; }

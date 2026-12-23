@@ -3,6 +3,7 @@
 use crate::CompactLength;
 use crate::util::sys::f32_max;
 use crate::{style::Dimension, util::sys::f32_min};
+use crate::util::MaybeMath;
 use core::ops::{Add, Sub};
 
 #[cfg(feature = "flexbox")]
@@ -633,6 +634,23 @@ impl Size<Option<f32>> {
             },
             None => self,
         }
+    }
+
+    /// Lumen patch: [`Self::maybe_apply_aspect_ratio`] of a preferred size
+    /// whose definite axis transfers what its own limits (`limits`: minimum
+    /// and maximum) leave of it: `width: 100%; max-width: 200px;
+    /// aspect-ratio: 1` is 200px tall.
+    pub fn apply_aspect_ratio_within(
+        self,
+        aspect_ratio: Option<f32>,
+        limits: impl FnOnce() -> (Size<Option<f32>>, Size<Option<f32>>),
+    ) -> Size<Option<f32>> {
+        if aspect_ratio.is_none() || self.width.is_some() == self.height.is_some() {
+            return self;
+        }
+        let (min, max) = limits();
+        let transferred = self.maybe_clamp(min, max).maybe_apply_aspect_ratio(aspect_ratio);
+        Size { width: self.width.or(transferred.width), height: self.height.or(transferred.height) }
     }
 
     /// A min or max size (`self`) with the other axis' limit transferred

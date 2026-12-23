@@ -1572,7 +1572,8 @@ fn parse_comp(input: &mut Parser<'_>) -> PResult<Comp> {
             input
                 .try_parse(parse_number)
                 .map(Comp::Num)
-                .or_else(|_| parse_percentage(input).map(Comp::Pct))
+                .or_else(|_| input.try_parse(parse_percentage).map(Comp::Pct))
+                .or_else(|_| parse_angle(input).map(Comp::Num))
         }
         _ => fail(),
     }
