@@ -100,6 +100,8 @@ const mediaTest = async () => {
   const audio = new AudioContext(), tone = audio.createOscillator(), out = audio.createMediaStreamDestination();
   tone.frequency.value = q.role === 'offer' ? 440 : 880;
   tone.connect(out); tone.start();
+  // (Sound needs a click in both browsers.)
+  addEventListener('mousedown', () => audio.resume());
   const stream = new MediaStream([...canvas.captureStream(30).getVideoTracks(), ...out.stream.getAudioTracks()]);
   const remote = {};
   pc.ontrack = e => { log('track', e.track.kind, e.streams.length, e.transceiver.mid, e.track.muted); remote[e.track.kind] = e; };
@@ -108,7 +110,8 @@ const mediaTest = async () => {
   await until('tracks', () => remote.audio && remote.video);
   const video = document.body.appendChild(document.createElement('video'));
   video.muted = true; video.autoplay = true;
-  video.srcObject = new MediaStream([remote.video.track]);
+  // (Chrome decodes remote sound only for a media element.)
+  video.srcObject = new MediaStream([remote.video.track, remote.audio.track]);
   video.play().catch(e => log('play', e.message));
   await until('picture', () => video.videoWidth > 0);
   const look = document.createElement('canvas');

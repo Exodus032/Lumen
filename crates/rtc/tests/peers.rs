@@ -486,6 +486,18 @@ fn pictures_and_sound_travel_both_ways() {
     });
     assert!(decoded, "{:?}", p.sides[1].log);
 
+    // The states are passed in the order pages expect.
+    let states: Vec<&str> = p.sides[0]
+        .log
+        .iter()
+        .filter_map(|e| match e {
+            Event::Ice(s) => Some(*s),
+            Event::Connection(s) => Some(*s),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states[..3], ["checking", "connecting", "connected"]);
+
     // Another camera without a new negotiation.
     let (other, _other_audio) = fake_tracks(40);
     p.sides[0]

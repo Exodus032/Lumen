@@ -981,6 +981,10 @@ impl Ice {
 
     fn set_state(&mut self, state: State) {
         if self.state != state {
+            if state == State::Completed && self.state != State::Connected {
+                // Pages wait for `connected`.
+                self.events.push_back(Event::State(State::Connected));
+            }
             self.state = state;
             self.events.push_back(Event::State(state));
         }

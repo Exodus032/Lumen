@@ -795,7 +795,7 @@ impl Agent {
         let state = match (ice, self.dtls_state) {
             (ice::State::Failed, _) | (_, "failed") => "failed",
             (ice::State::Disconnected, _) => "disconnected",
-            (ice::State::New, "new" | "closed") => "new",
+            (ice::State::New, _) => "new",
             (ice::State::Connected | ice::State::Completed, "connected" | "closed") => "connected",
             _ => "connecting",
         };

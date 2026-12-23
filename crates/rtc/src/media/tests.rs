@@ -275,6 +275,10 @@ fn feedback_controls_the_bitrate() {
     };
     let start = link.a.media.target;
     let now = link.now;
+    // Unused bandwidth says nothing about more of it.
+    link.a.media.on_reports(&[report(0)], now);
+    assert_eq!(link.a.media.target, start);
+    link.a.media.sending = start;
     link.a.media.on_reports(&[report(0)], now);
     assert!(link.a.media.target > start);
     link.a.media.on_reports(&[report(128)], now);
@@ -288,6 +292,11 @@ fn feedback_controls_the_bitrate() {
     link.a.media.rtcp(&remb, now);
     link.a.media.on_reports(&[report(0)], now);
     assert!(link.a.media.target < 110_001.0);
+    // A receiver that grants a little more than the little it gets does not
+    // hold a later, larger picture back.
+    link.a.media.sending = 50_000.0;
+    link.a.media.rtcp(&remb, now);
+    assert_eq!(link.a.media.limit, None);
     link.run(Duration::from_millis(10));
 }
 

@@ -294,6 +294,10 @@ pub(crate) struct Media {
     /// Send bitrate for everything, and the peer's own limit.
     target: f64,
     limit: Option<u64>,
+    /// Start and bytes of the current measurement, and the bitrate sent
+    /// during the one before.
+    sent: (Instant, u64),
+    sending: f64,
     rtt: Option<Duration>,
     estimate: Estimate,
 }
@@ -335,6 +339,8 @@ impl Media {
             own_ssrc: u32::from_be_bytes(random_array()).max(1),
             target: START_RATE.into(),
             limit: None,
+            sent: (now, 0),
+            sending: 0.0,
             rtt: None,
             estimate: Estimate::new(now),
         }
@@ -553,12 +559,16 @@ impl Media {
 
     pub fn poll_out(&mut self, now: Instant) -> Option<Out> {
         if let Some(out) = self.out.pop_front() {
+            if let Out::Rtp(packet) = &out {
+                self.count(packet.len(), now);
+            }
             return Some(out);
         }
         if self.next_paced > now {
             return None;
         }
         let packet = self.pace.pop_front()?;
+        self.count(packet.len(), now);
         // Two and a half times the target, so that a key frame does not
         // arrive as one burst (nor late).
         let rate = (self.target * 2.5).max(500_000.0);
@@ -567,6 +577,15 @@ impl Media {
         let floor = now.checked_sub(Duration::from_millis(10)).unwrap_or(now);
         self.next_paced = self.next_paced.max(floor) + takes;
         Some(Out::Rtp(packet))
+    }
+
+    fn count(&mut self, bytes: usize, now: Instant) {
+        self.sent.1 += bytes as u64;
+        let span = (now - self.sent.0).as_secs_f64();
+        if span >= 0.5 {
+            self.sending = self.sent.1 as f64 * 8.0 / span;
+            self.sent = (now, 0);
+        }
     }
 
     pub fn timeout(&self) -> Option<Instant> {
@@ -841,7 +860,8 @@ impl Media {
         }
         let Some(i) = &mut r.inbound else { return };
         let seq = widen(i.highest, p.seq);
-        i.received += 1;
+        // (Loss is about the stream itself, whatever was repaired.)
+        i.received += u64::from(!repair);
         i.bytes += p.payload.len() as u64;
         if !repair {
             let arrival = now_us() as f64 * f64::from(i.clock) / 1e6;
@@ -1017,7 +1037,11 @@ impl Media {
                     self.key_frame(media, now);
                 }
                 Rtcp::Remb { bitrate, .. } => {
-                    self.limit = Some(bitrate.max(MIN_RATE.into()));
+                    // Receivers do not grant much more than what arrives:
+                    // while there is little to send, that is no limit of
+                    // the network.
+                    self.limit = (bitrate as f64 <= self.sending * 1.2)
+                        .then_some(bitrate.max(MIN_RATE.into()));
                     self.share_rate();
                 }
                 Rtcp::Bye(list) => {
@@ -1119,7 +1143,7 @@ impl Media {
         if let Some(loss) = loss {
             if loss > 0.1 {
                 self.target *= 1.0 - 0.5 * loss;
-            } else if loss < 0.02 {
+            } else if loss < 0.02 && self.sending > self.target * 0.6 {
                 self.target = self.target * 1.05 + 1000.0;
             }
             let top = self
