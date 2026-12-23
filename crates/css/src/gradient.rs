@@ -2,13 +2,14 @@
 //! `repeating-` and legacy `-webkit-`/`-moz-` forms: specified values
 //! (computed by the cascade into [`lumen_common::style::Gradient`]).
 
-use cssparser::{Parser, Token};
+use cssparser::Parser;
 use lumen_common::style::{LinearDirection, RadialShape, RadialSize};
 
 use crate::color_fns::Interpolation;
 use crate::layers::{self, PosSpec};
 use crate::values::{
-    ColorSpec, LP, LP_NONNEG, Len, LenSpec, PResult, fail, lower, parse_color, parse_length,
+    ColorSpec, LP, LP_NONNEG, Len, LenSpec, PResult, fail, lower, parse_angle, parse_color,
+    parse_length,
 };
 
 /// Specified ending-shape size of a radial gradient.
@@ -163,23 +164,6 @@ fn parse_conic_head(input: &mut Parser<'_>, space: &mut Option<Interpolation>) -
         .unwrap_or_else(|_| default_conic())
 }
 
-/// `<angle>` in degrees (a unitless `0` too).
-pub(crate) fn parse_angle(input: &mut Parser<'_>) -> PResult<f32> {
-    match input.next()? {
-        Token::Dimension { value, unit, .. } => {
-            let v = *value;
-            Ok(match &*lower(unit) {
-                "deg" => v,
-                "grad" => v * 0.9,
-                "rad" => v.to_degrees(),
-                "turn" => v * 360.0,
-                _ => return fail(),
-            })
-        }
-        Token::Number { value, .. } if *value == 0.0 => Ok(0.0),
-        _ => fail(),
-    }
-}
 
 /// `<side-or-corner>`: 1–2 of `left|right` and `top|bottom`. `legacy`: the
 /// keywords name the start (the gradient runs away from them).
@@ -361,9 +345,11 @@ fn stop_position(input: &mut Parser<'_>, conic: bool) -> PResult<LenSpec> {
     if let Ok(deg) = input.try_parse(parse_angle) {
         return Ok(LenSpec::Len(Len::px(deg)));
     }
-    match input.next()? {
-        Token::Percentage { unit_value, .. } => Ok(LenSpec::Len(Len::pct(*unit_value))),
-        _ => fail(),
+    let position = parse_length(input, LP)?;
+    if position.is_percentage() {
+        Ok(position)
+    } else {
+        fail()
     }
 }
 

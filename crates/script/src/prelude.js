@@ -1235,7 +1235,8 @@ defineProps(Document.prototype, Object.assign({
   // A loaded frame document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
-    if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
+    if (r === 4) { epoch++; sweepDirty = true; }
+    else if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
   },
   writeln(...parts) { this.write(parts.join('') + '\n'); },
   open() { if (this === document && N.frameIsFrame()) { loadChunk('wc'); I.docOpen(); } return this; },

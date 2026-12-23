@@ -1803,6 +1803,7 @@ defineProps(CSSStyleDeclaration.prototype, {
     return old;
   },
   item(i) { const d = declOps.list(this)[i]; return d ? d[0] : ''; },
+  [Symbol.iterator]: Array.prototype.values,
 });
 // The properties `name in el.style` reports (Chrome's unprefixed list):
 // libraries probe support this way (gsap's CSSPlugin skips a property
@@ -9878,7 +9879,9 @@ function clientRects(r) {
   const out = [];
   for (const n of rectNodes(s)) {
     if (n.nodeType !== 1 && n.nodeType !== 3) continue;
-    const f = N.rects(n[ID]);
+    // Of a text node, only the part inside.
+    const from = n === s.sc ? s.so : 0, to = n === s.ec ? s.eo : Infinity;
+    const f = n.nodeType === 3 && (from || to < n.length) ? N.textRects(n[ID], from, Math.min(to, n.length)) : N.rects(n[ID]);
     for (let i = 0; i < f.length; i += 4) out.push(new G.DOMRect(f[i] - sp[0], f[i + 1] - sp[1], f[i + 2], f[i + 3]));
   }
   if (!I.rectList) I.loadChunk('dom');

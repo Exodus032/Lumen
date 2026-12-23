@@ -1273,12 +1273,19 @@ fn line_extent(
 ) -> (f32, f32) {
     // The line height quirk: inline boxes (the root one included) holding
     // no text or line break on this line, without vertical borders or
-    // padding, do not contribute to the line height.
+    // padding, do not contribute to the line height. A break directly in
+    // the root box only counts on a line of its own.
     let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
-    let root_counts = !ic.quirks
-        || pieces
+    let root_counts = !ic.quirks || {
+        let empty = !pieces
             .iter()
-            .any(|p| text_like(p) && p.kind.owner(ic, atoms).is_none());
+            .any(|p| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Atomic(_)));
+        pieces.iter().any(|p| {
+            text_like(p)
+                && p.kind.owner(ic, atoms).is_none()
+                && (empty || matches!(p.kind, PieceKind::Text { .. }))
+        })
+    };
     let (mut top, mut bottom) = if root_counts {
         (-strut.above(), strut.below())
     } else {

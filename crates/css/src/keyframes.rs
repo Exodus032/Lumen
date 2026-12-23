@@ -19,7 +19,7 @@ use lumen_common::Url;
 
 use crate::properties::{Expanded, Prop, Value};
 use crate::sheet::{DeclBlock, MediaChain, parse_declaration};
-use crate::values::{PResult, fail, ident_lower, parse_integer, parse_number};
+use crate::values::{PResult, fail, ident_lower, parse_integer, parse_number, parse_time};
 
 /// The longhands the `animation` shorthand sets, in item order.
 pub(crate) const ANIMATION_LONGHANDS: [Prop; 7] = [
@@ -204,16 +204,6 @@ fn fill_kw(s: &str) -> Option<&'static str> {
     })
 }
 
-fn time_seconds(value: f32, unit: &str) -> Option<f32> {
-    if unit.eq_ignore_ascii_case("s") {
-        Some(value)
-    } else if unit.eq_ignore_ascii_case("ms") {
-        Some(value / 1000.0)
-    } else {
-        None
-    }
-}
-
 /// The normalized text of a keyword timing function.
 fn timing_ident(s: &str) -> Option<&'static str> {
     Some(match s {
@@ -301,12 +291,17 @@ fn timing_call(name: &str, input: &mut Parser<'_>) -> PResult<Box<str>> {
 }
 
 fn part(input: &mut Parser<'_>) -> PResult<Part> {
+    if let Ok(t) = input.try_parse(parse_time) {
+        return Ok(Part::Time(t));
+    }
+    if let Ok(n) = input.try_parse(parse_number) {
+        return if n >= 0.0 {
+            Ok(Part::Count(n.to_string().into()))
+        } else {
+            fail()
+        };
+    }
     Ok(match input.next()?.clone() {
-        Token::Dimension { value, unit, .. } => match time_seconds(value, &unit) {
-            Some(t) => Part::Time(t),
-            None => return fail(),
-        },
-        Token::Number { value, .. } if value >= 0.0 => Part::Count(value.to_string().into()),
         Token::Ident(s) => {
             let l = s.to_ascii_lowercase();
             if l == "infinite" {
@@ -417,15 +412,16 @@ pub(crate) fn parse_transition_longhand(
     input: &mut Parser<'_>,
 ) -> PResult<Arc<[Box<str>]>> {
     let items = input.parse_comma_separated(|i| -> PResult<Box<str>> {
+        if matches!(prop, Prop::TransitionDuration | Prop::TransitionDelay) {
+            let t = parse_time(i)?;
+            return if t >= 0.0 || prop == Prop::TransitionDelay {
+                Ok(t.to_string().into())
+            } else {
+                fail()
+            };
+        }
         match (prop, i.next()?.clone()) {
             (Prop::TransitionProperty, Token::Ident(s)) => Ok(s.to_ascii_lowercase().into()),
-            (
-                Prop::TransitionDuration | Prop::TransitionDelay,
-                Token::Dimension { value, unit, .. },
-            ) => match time_seconds(value, &unit) {
-                Some(t) if t >= 0.0 || prop == Prop::TransitionDelay => Ok(t.to_string().into()),
-                _ => fail(),
-            },
             (Prop::TransitionTimingFunction, Token::Ident(s)) => {
                 timing_ident(&s.to_ascii_lowercase()).map_or_else(fail, |t| Ok(t.into()))
             }
@@ -450,13 +446,13 @@ pub(crate) fn parse_transition(input: &mut Parser<'_>) -> PResult<Expanded> {
         let mut times: Vec<f32> = Vec::new();
         let mut timing: Option<Box<str>> = None;
         while !i.is_exhausted() {
+            if times.len() < 2
+                && let Ok(t) = i.try_parse(parse_time)
+            {
+                times.push(t);
+                continue;
+            }
             match i.next()?.clone() {
-                Token::Dimension { value, unit, .. } if times.len() < 2 => {
-                    match time_seconds(value, &unit) {
-                        Some(t) => times.push(t),
-                        None => return fail(),
-                    }
-                }
                 Token::Number { value, .. } if value == 0.0 && times.len() < 2 => times.push(0.0),
                 Token::Ident(s) => {
                     let l = s.to_ascii_lowercase();

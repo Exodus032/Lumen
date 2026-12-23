@@ -34,7 +34,7 @@ use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
-    CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain,
+    ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, Contain,
     ContainerSize, ContainerType, Containment, Content, ContentItem, CornerRadius,
     DecorationThickness, Display, FilterOp, Float, FontStyle, FontWeight, Gradient,
     GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
@@ -1747,12 +1747,7 @@ fn lp_scale(l: LengthPercentage, k: f32) -> LengthPercentage {
     match l {
         LengthPercentage::Px(v) => LengthPercentage::Px(v * k),
         LengthPercentage::Percent(p) => LengthPercentage::Percent(p * k),
-        LengthPercentage::Calc(c) => LengthPercentage::Calc(CalcLength {
-            px: c.px * k,
-            percent: c.percent * k,
-            min_px: c.min_px,
-            max_px: c.max_px,
-        }),
+        LengthPercentage::Calc(c) => LengthPercentage::Calc(c.scale(k, k)),
     }
 }
 
@@ -3619,12 +3614,7 @@ fn used_scheme(spec: SchemeSpec, preferred: ColorScheme) -> ColorScheme {
 /// do not apply: a lone reference's fallback, else `auto`.
 fn plain_fallback(a: &AnchorLength) -> LengthPercentageAuto {
     a.plain_fallback().map_or(LengthPercentageAuto::Auto, |c| {
-        lin_to_lpa(Lin {
-            px: c.px,
-            pct: c.percent,
-            min: c.min_px,
-            max: c.max_px,
-        })
+        lin_to_lpa(c.into())
     })
 }
 
@@ -3641,6 +3631,9 @@ fn lin_to_lp(l: Lin) -> LengthPercentage {
 /// `Lin` → computed `<length-percentage> | auto` (clamps that can never bind
 /// for a non-negative basis are dropped).
 fn lin_to_lpa(mut l: Lin) -> LengthPercentageAuto {
+    if l.min.is_nan() {
+        return LengthPercentageAuto::Calc(l.calc());
+    }
     if l.pct >= 0.0 && l.min <= l.px {
         l.min = f32::NEG_INFINITY;
     }
@@ -3653,12 +3646,7 @@ fn lin_to_lpa(mut l: Lin) -> LengthPercentageAuto {
     if !l.is_clamped() && l.px == 0.0 {
         return LengthPercentageAuto::Percent(l.pct);
     }
-    LengthPercentageAuto::Calc(CalcLength {
-        px: l.px,
-        percent: l.pct,
-        min_px: l.min,
-        max_px: l.max,
-    })
+    LengthPercentageAuto::Calc(l.calc())
 }
 
 impl<'b, 'a> Builder<'b, 'a> {

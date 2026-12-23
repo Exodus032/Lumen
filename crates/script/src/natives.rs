@@ -1380,22 +1380,115 @@ fn media_context(s: &Shared) -> MediaContext {
     }
 }
 
-/// Insert the `document.write` output buffered while the parser-inserted
-/// script `script` ran, right after it.
+/// Whether written markup stands on its own, so that script finds its
+/// elements right after `document.write()`: every element is closed. Scripts
+/// wait for the end of the running one.
+fn is_complete_markup(markup: &str) -> bool {
+    const VOID: [&str; 13] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
+        "track", "wbr",
+    ];
+    let mut open: Vec<String> = Vec::new();
+    let mut rest = markup;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            let Some(end) = comment.find("-->") else {
+                return false;
+            };
+            rest = &comment[end + 3..];
+            continue;
+        }
+        let close = rest.starts_with('/');
+        let name: String = rest[usize::from(close)..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, '>' | '/' | '<'))
+            .flat_map(char::to_lowercase)
+            .collect();
+        let mut quote = None;
+        let end = rest.char_indices().find(|&(_, c)| match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                false
+            }
+            None => {
+                if matches!(c, '"' | '\'') {
+                    quote = Some(c);
+                }
+                c == '>'
+            }
+        });
+        let Some((end, _)) = end else {
+            return false;
+        };
+        rest = &rest[end + 1..];
+        if close {
+            if open.last().is_some_and(|o| *o == name) {
+                open.pop();
+            }
+        } else if name == "script" {
+            return false;
+        } else if name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !VOID.contains(&name.as_str())
+        {
+            open.push(name);
+        }
+    }
+    open.is_empty()
+}
+
+/// Insert `document.write` output of the parser-inserted script `script`
+/// right after it and what it wrote before. In `<head>`, the first element
+/// that does not belong there starts the body, as in the parser.
 pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
+    const HEAD: [&str; 8] = [
+        "base", "link", "meta", "noscript", "script", "style", "template", "title",
+    ];
     let html = s.services.html.clone();
     let mut host = s.host.borrow_mut();
     let doc = host.document_mut();
     let Some(parent) = doc.node(script).parent() else {
         return;
     };
-    let nodes = html.parse_fragment(doc, parent, markup);
-    let next = doc.node(script).next_sibling();
+    let in_head = doc.element(parent).is_some_and(|e| e.is("head"));
+    let body = doc.body().filter(|_| in_head);
+    let nodes = html.parse_fragment(doc, body.unwrap_or(parent), markup);
+    let tail = |cell: &std::cell::Cell<Option<NodeId>>, doc: &Document, parent| {
+        cell.get().filter(|&t| doc.node(t).parent() == Some(parent))
+    };
+    let mut last = tail(&s.written, doc, parent).unwrap_or(script);
+    let mut in_body = tail(&s.written_to_body, doc, body.unwrap_or(parent));
     for n in nodes {
-        match next {
-            Some(r) => doc.insert_before(parent, n, r),
-            None => doc.append_child(parent, n),
+        let fits = body.is_none()
+            || match doc.element(n) {
+                Some(e) => HEAD.contains(&e.name.as_str()),
+                None => doc.text(n).is_none_or(|t| t.trim().is_empty()),
+            };
+        if let (Some(body), true) = (body, !fits || in_body.is_some()) {
+            let next = match in_body {
+                Some(t) => doc.node(t).next_sibling(),
+                None => doc.node(body).first_child(),
+            };
+            insert_at(doc, body, n, next);
+            in_body = Some(n);
+        } else {
+            let next = doc.node(last).next_sibling();
+            insert_at(doc, parent, n, next);
+            last = n;
         }
+    }
+    s.written.set(Some(last));
+    if body.is_some() {
+        s.written_to_body.set(in_body);
+    }
+}
+
+fn insert_at(doc: &mut Document, parent: NodeId, node: NodeId, next: Option<NodeId>) {
+    match next {
+        Some(r) => doc.insert_before(parent, node, r),
+        None => doc.append_child(parent, node),
     }
 }
 
@@ -2191,6 +2284,29 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
             .collect())
     });
+    // `rects` of UTF-16 units `from..to` of a text node.
+    def!("textRects", |sh, ctx: Ctx<'js>, raw: u32, from: usize, to: usize| -> Result<Vec<f64>> {
+        let (id, bytes) = sh.with_doc(|d| -> Result<_> {
+            let id = node(&ctx, d, raw)?;
+            let text = d.text(id).unwrap_or("");
+            let byte = |units: usize| {
+                let mut seen = 0;
+                text.char_indices()
+                    .find(|(_, c)| {
+                        let found = seen >= units;
+                        seen += c.len_utf16();
+                        found
+                    })
+                    .map_or(text.len(), |(i, _)| i)
+            };
+            Ok((id, byte(from)..byte(to)))
+        })?;
+        let rects = sh.host.borrow_mut().text_rects(id, bytes);
+        Ok(rects
+            .into_iter()
+            .flat_map(|r| [r.x as f64, r.y as f64, r.width as f64, r.height as f64])
+            .collect())
+    });
     // The caret position under a client point: `[text node, UTF-16 offset]`.
     def!("caretAt", |sh, x: f64, y: f64| -> Nullable<Vec<u32>> {
         let scroll = sh.host.borrow().viewport().scroll;
@@ -2759,7 +2875,14 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         match buf.as_mut() {
             Some(b) if sh.ready_state.get() == ReadyState::Loading => {
                 b.push_str(&markup);
-                1
+                let script = sh.current_script.get();
+                let (Some(script), true) = (script, is_complete_markup(b)) else {
+                    return 1;
+                };
+                let markup = std::mem::take(b);
+                drop(buf);
+                flush_document_write(&sh, script, &markup);
+                4
             }
             _ if sh.is_frame.get()
                 && sh.ready_state.get() != ReadyState::Loading

@@ -51,6 +51,7 @@ pub mod capture_use;
 pub mod datetime;
 pub mod display;
 pub mod dom;
+pub mod envelope;
 pub mod error;
 pub mod fakes;
 pub mod fetch;
@@ -69,6 +70,7 @@ pub mod security;
 pub mod site;
 pub mod style;
 pub mod text;
+pub mod text_rects;
 pub mod tracks;
 
 use std::sync::Arc;

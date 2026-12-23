@@ -1346,6 +1346,7 @@ impl Engine {
             self.declarative_refresh(now);
         }
         self.render(false);
+        self.wake_lazy_images();
         trace.mark("render");
         self.autofill_script_login_check();
         self.sync_frames();

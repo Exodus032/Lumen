@@ -1336,6 +1336,7 @@ impl ScriptContext for JsContext {
         s.current_script.set(element);
         let buffering = element.is_some() && s.ready_state.get() == ReadyState::Loading;
         *s.write_buffer.borrow_mut() = buffering.then(String::new);
+        s.written.set(None);
         let strip = source.len() >= STRIP_SOURCE_MIN
             && element
                 .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));

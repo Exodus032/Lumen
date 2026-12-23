@@ -28,7 +28,7 @@ use lumen_common::style::{
 
 use crate::values::{
     AnchorFns, Calc, ColorSpec, L, L_NONNEG, LP, LP_NONNEG, Len, LenOpts, LenSpec, PResult, fail,
-    ident_lower, lower, parse_anchored, parse_color, parse_integer, parse_length, parse_number,
+    ident_lower, lower, parse_anchored, parse_angle, parse_color, parse_integer, parse_length, parse_number,
 };
 
 macro_rules! props {
@@ -281,6 +281,12 @@ pub(crate) enum Shorthand {
     BorderRadius,
     BorderBlock,
     BorderInline,
+    BorderBlockWidth,
+    BorderBlockStyle,
+    BorderBlockColor,
+    BorderInlineWidth,
+    BorderInlineStyle,
+    BorderInlineColor,
     MarginBlock,
     MarginInline,
     PaddingBlock,
@@ -399,6 +405,12 @@ impl Shorthand {
             "border-radius" => S::BorderRadius,
             "border-block" => S::BorderBlock,
             "border-inline" => S::BorderInline,
+            "border-block-width" => S::BorderBlockWidth,
+            "border-block-style" => S::BorderBlockStyle,
+            "border-block-color" => S::BorderBlockColor,
+            "border-inline-width" => S::BorderInlineWidth,
+            "border-inline-style" => S::BorderInlineStyle,
+            "border-inline-color" => S::BorderInlineColor,
             "margin-block" => S::MarginBlock,
             "margin-inline" => S::MarginInline,
             "padding-block" => S::PaddingBlock,
@@ -479,6 +491,12 @@ impl Shorthand {
                 P::BorderRightStyle,
                 P::BorderRightColor,
             ],
+            S::BorderBlockWidth => &[P::BorderTopWidth, P::BorderBottomWidth],
+            S::BorderBlockStyle => &[P::BorderTopStyle, P::BorderBottomStyle],
+            S::BorderBlockColor => &[P::BorderTopColor, P::BorderBottomColor],
+            S::BorderInlineWidth => &[P::BorderLeftWidth, P::BorderRightWidth],
+            S::BorderInlineStyle => &[P::BorderLeftStyle, P::BorderRightStyle],
+            S::BorderInlineColor => &[P::BorderLeftColor, P::BorderRightColor],
             S::MarginBlock => &[P::MarginTop, P::MarginBottom],
             S::MarginInline => &[P::MarginLeft, P::MarginRight],
             S::PaddingBlock => &[P::PaddingTop, P::PaddingBottom],
@@ -1450,7 +1468,7 @@ fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
                 "hue-rotate" => FilterOp::HueRotate(if i.is_exhausted() {
                     0.0
                 } else {
-                    crate::gradient::parse_angle(i)?
+                    parse_angle(i)?
                 })
                 .into(),
                 "blur" => FilterSpec::Blur(if i.is_exhausted() {
@@ -2028,7 +2046,7 @@ fn font_style(input: &mut Parser<'_>) -> PResult<FontStyle> {
     let s = match &*ident_lower(input)? {
         "normal" => FontStyle::Normal,
         "italic" => FontStyle::Italic,
-        "oblique" => match input.try_parse(angle_deg) {
+        "oblique" => match input.try_parse(parse_angle) {
             Ok(a) if !(-90.0..=90.0).contains(&a) => return fail(),
             Ok(0.0) => FontStyle::Normal,
             _ => FontStyle::Oblique,
@@ -3371,7 +3389,7 @@ fn rotate_property(input: &mut Parser<'_>) -> PResult<TransformFn> {
         Ok([parse_number(i)?, parse_number(i)?, parse_number(i)?])
     };
     let before = input.try_parse(axis).ok();
-    let deg = angle_deg(input)?;
+    let deg = parse_angle(input)?;
     let [x, y, z] = match before {
         Some(a) => a,
         None => input.try_parse(axis).unwrap_or([0.0, 0.0, 1.0]),
@@ -3483,11 +3501,11 @@ fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
                         fns.push(TransformFn::Linear([a, b, c, d]));
                     }
                 }
-                "rotate" | "rotatez" => fns.push(rotation(angle_deg(i)?)),
+                "rotate" | "rotatez" => fns.push(rotation(parse_angle(i)?)),
                 "skew" | "skewx" | "skewy" => {
-                    let x = angle_deg(i)?;
+                    let x = parse_angle(i)?;
                     let y = if name == "skew" && comma(i) {
-                        angle_deg(i)?
+                        parse_angle(i)?
                     } else {
                         0.0
                     };
@@ -3500,7 +3518,7 @@ fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
                 }
                 "perspective" => while i.next().is_ok() {},
                 "rotatex" | "rotatey" => {
-                    if half_turned(angle_deg(i)?) {
+                    if half_turned(parse_angle(i)?) {
                         fns.push(TransformFn::Flip);
                     }
                 }
@@ -3511,7 +3529,7 @@ fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
                     i.expect_comma()?;
                     let z = parse_number(i)?;
                     i.expect_comma()?;
-                    let deg = angle_deg(i)?;
+                    let deg = parse_angle(i)?;
                     if x == 0.0 && y == 0.0 && z != 0.0 {
                         fns.push(rotation(deg.copysign(z)));
                     } else if half_turned(deg) {
@@ -3529,20 +3547,6 @@ fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
     Ok(Some(fns.into()))
 }
 
-/// An `<angle>` (or unitless 0) in degrees.
-fn angle_deg(input: &mut Parser<'_>) -> PResult<f32> {
-    match input.next()?.clone() {
-        Token::Dimension { value, unit, .. } => match &*lower(&unit) {
-            "deg" => Ok(value),
-            "rad" => Ok(value.to_degrees()),
-            "grad" => Ok(value * 0.9),
-            "turn" => Ok(value * 360.0),
-            _ => fail(),
-        },
-        Token::Number { value: 0.0, .. } => Ok(0.0),
-        _ => fail(),
-    }
-}
 
 /// A rotation that leaves the back facing the viewer.
 fn half_turned(deg: f32) -> bool {
@@ -4108,6 +4112,16 @@ pub(crate) fn parse_shorthand(
                 out.push((p, v));
             }
             out
+        }
+        S::BorderBlockWidth | S::BorderInlineWidth => {
+            zip(sh.longhands(), two(input, border_width)?.map(Value::Length))
+        }
+        S::BorderBlockStyle | S::BorderInlineStyle => zip(
+            sh.longhands(),
+            two(input, |i| kw(i, border_style_kw))?.map(Value::BorderStyle),
+        ),
+        S::BorderBlockColor | S::BorderInlineColor => {
+            zip(sh.longhands(), two(input, parse_color)?.map(Value::Color))
         }
         S::MarginBlock | S::MarginInline => zip(sh.longhands(), two(input, margin_value)?),
         S::InsetBlock | S::InsetInline => zip(sh.longhands(), two(input, inset_value)?),

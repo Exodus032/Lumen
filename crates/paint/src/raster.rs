@@ -3128,12 +3128,7 @@ fn scaled(l: LengthPercentage, scale: f32) -> LengthPercentage {
     match l {
         LengthPercentage::Px(v) => LengthPercentage::Px(v * scale),
         LengthPercentage::Percent(p) => LengthPercentage::Percent(p),
-        LengthPercentage::Calc(mut c) => {
-            c.px *= scale;
-            c.min_px *= scale;
-            c.max_px *= scale;
-            LengthPercentage::Calc(c)
-        }
+        LengthPercentage::Calc(c) => LengthPercentage::Calc(c.scale(scale, 1.0)),
     }
 }
 

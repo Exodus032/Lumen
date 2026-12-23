@@ -248,7 +248,8 @@ pub(crate) struct DocState {
     /// The source URL chosen for each `<img>` (loaded or loading).
     image_srcs: HashMap<NodeId, ImageSource>,
     /// `<img>` elements whose source must be (re)selected.
-    image_checks: Vec<NodeId>,
+    pub(crate) image_checks: Vec<NodeId>,
+    pub(crate) lazy_images: crate::lazy_images::LazyImages,
     /// Disconnected `<img>`s whose source script set (`new Image()`
     /// preloads, see [`Self::check_detached_image`]): the source and its
     /// outcome. They fetch without being displayed; the decoded pixels are
@@ -539,6 +540,7 @@ impl DocState {
             content_image_urls: HashSet::new(),
             css_scan: true,
             image_checks,
+            lazy_images: Default::default(),
             detached_images: HashMap::new(),
             failed_images: HashSet::new(),
             preloaded: Vec::new(),
@@ -1530,7 +1532,8 @@ impl DocState {
             return;
         }
         match (el.name.as_str(), name) {
-            ("img", "src" | "srcset" | "sizes" | "crossorigin") | ("video", "poster") => {
+            ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
+            | ("video", "poster") => {
                 self.image_checks.push(element)
             }
             ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
@@ -1608,6 +1611,7 @@ impl DocState {
         self.failed_images.remove(&node);
         self.detached_images.remove(&node);
         self.image_checks.retain(|&n| n != node);
+        self.lazy_images.forget(node);
         self.svgs.remove(&node);
         self.svg_checks.retain(|&n| n != node);
         self.sheet_overrides.remove(&node);
@@ -2043,6 +2047,10 @@ impl DocState {
                 continue;
             };
             let is_img = el.is("img");
+            let lazy = is_img
+                && el
+                    .attr("loading")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("lazy"));
             if !self.doc.is_connected(img) {
                 if is_img {
                     self.check_detached_image(img);
@@ -2063,13 +2071,16 @@ impl DocState {
             if self.image_srcs.get(&img) == Some(&source) {
                 continue;
             }
-            self.image_srcs.insert(img, source.clone());
-            self.failed_images.remove(&img);
             let shared = self
                 .image_srcs
                 .iter()
                 .find(|(n, s)| **n != img && **s == source && self.images.contains_key(n))
                 .and_then(|(n, _)| self.images.get(n).cloned());
+            if lazy && shared.is_none() && self.defer_image(img) {
+                continue;
+            }
+            self.image_srcs.insert(img, source.clone());
+            self.failed_images.remove(&img);
             if let Some(image) = shared {
                 self.images.insert(img, image);
                 self.invalidate_layout();
@@ -3109,6 +3120,13 @@ impl ScriptHost for DocState {
             &self.geometry,
         );
         self.with_block_in_inline_boxes(node, rects)
+    }
+
+    fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
+        self.update_style_query();
+        self.flush_layout();
+        self.layout
+            .document_text_rects(node, bytes, self.viewport.scroll, &self.geometry)
     }
 
     fn layout_edges(

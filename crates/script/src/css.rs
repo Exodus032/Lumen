@@ -1,6 +1,7 @@
 //! Serialization of [`ComputedStyle`] for `getComputedStyle()`: resolved
 //! values as CSS text, keyed by property name.
 
+use lumen_common::envelope::Envelope;
 use lumen_common::geom::Rect;
 use lumen_common::style::{
     BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, ClipPath, Color,
@@ -197,11 +198,34 @@ fn color_prop(s: &ComputedStyle, slot: ColorSlot, c: Color) -> String {
     color_value(c, s.color_origin(slot))
 }
 
+/// A piecewise length as math functions (`top`: not inside another one).
+fn envelope(e: &Envelope, top: bool) -> String {
+    let list = |l: &[Envelope]| l.iter().map(|e| envelope(e, false)).collect::<Vec<_>>();
+    match e {
+        Envelope::Line { px: v, percent } if *percent == 0.0 => px(*v),
+        Envelope::Line { px: v, percent } => {
+            let percent = format!("{}%", num(percent * 100.0));
+            match *v {
+                0.0 => percent,
+                v if v < 0.0 => format!("{percent} - {}", px(-v)),
+                v => format!("{percent} + {}", px(v)),
+            }
+        }
+        Envelope::Min(l) => format!("min({})", list(l).join(", ")),
+        Envelope::Max(l) => format!("max({})", list(l).join(", ")),
+        Envelope::Sum(l) if top => format!("calc({})", list(l).join(" + ")),
+        Envelope::Sum(l) => list(l).join(" + "),
+    }
+}
+
 fn lp(v: LengthPercentage) -> String {
     match v {
         LengthPercentage::Px(p) => px(p),
         LengthPercentage::Percent(p) => format!("{}%", num(p * 100.0)),
         LengthPercentage::Calc(c) => {
+            if let Some(e) = c.envelope() {
+                return envelope(e, true);
+            }
             let percent = format!("{}%", num(c.percent * 100.0));
             let clamped = c.min_px.is_finite() || c.max_px.is_finite();
             let sum = if c.px == 0.0 && clamped {

@@ -102,6 +102,7 @@ mod input;
 mod loader;
 mod media_controls;
 mod memory;
+mod lazy_images;
 mod motion;
 mod pdf;
 mod pipeline;

@@ -17,6 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dom::{ChangeLog, Document, NodeId};
+use crate::envelope::Envelope;
 use crate::geom::{Affine, AxisTransform, Edges, Rect, Size};
 use crate::text::TextSystem;
 use crate::{Error, Result, Url};
@@ -241,20 +242,33 @@ pub enum Visibility {
 ///
 /// Covers `calc(100% - 2rem)`, `min(100%, 600px)` (`max_px = 600`),
 /// `max(50% - 20px, 0px)` (`min_px = 0`) and nestings of those. `min()`/
-/// `max()` whose arguments **all** contain percentages are not linear; the
-/// style engine approximates them by their first argument. Lengths without
-/// percentages are always reduced to plain px, so this only appears when a
-/// percentage is involved.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `max()` of different percentages name an [`Envelope`] instead
+/// ([`Self::envelope`]; `px` and `percent` are then those of their first
+/// argument). Lengths without percentages are always reduced to plain px, so
+/// this only appears when a percentage is involved.
+#[derive(Clone, Copy, Debug)]
 pub struct CalcLength {
     pub px: f32,
     /// Fraction of the basis (`50%` → `0.5`).
     pub percent: f32,
-    /// Lower clamp in px; `f32::NEG_INFINITY` when unbounded.
+    /// Lower clamp in px; `f32::NEG_INFINITY` when unbounded. A NaN carries
+    /// the index of an envelope.
     pub min_px: f32,
     /// Upper clamp in px; `f32::INFINITY` when unbounded.
     pub max_px: f32,
 }
+
+impl PartialEq for CalcLength {
+    fn eq(&self, o: &CalcLength) -> bool {
+        self.px == o.px
+            && self.percent == o.percent
+            && self.max_px == o.max_px
+            && (self.min_px == o.min_px || self.min_px.to_bits() == o.min_px.to_bits())
+    }
+}
+
+/// A quiet NaN; the index of an envelope, plus one, in the low bits.
+const ENVELOPE_TAG: u32 = 0x7fc0_0000;
 
 impl CalcLength {
     /// `px + percent × basis`, unclamped.
@@ -268,9 +282,117 @@ impl CalcLength {
     }
 
     pub fn resolve(self, basis: f32) -> f32 {
+        if let Some(e) = self.envelope() {
+            return e.resolve(basis);
+        }
         (self.px + self.percent * basis)
             .max(self.min_px)
             .min(self.max_px)
+    }
+
+    /// What the length is when it is no clamped line.
+    pub fn envelope(self) -> Option<&'static Envelope> {
+        let index = (self.min_px.to_bits() ^ ENVELOPE_TAG).checked_sub(1)?;
+        self.min_px.is_nan().then(|| Envelope::get(index))?
+    }
+
+    /// `e`, or this line when there are too many envelopes.
+    fn or_envelope(self, e: Envelope) -> CalcLength {
+        match e.intern() {
+            Some(i) => CalcLength {
+                min_px: f32::from_bits(ENVELOPE_TAG | (i + 1)),
+                max_px: f32::INFINITY,
+                ..self
+            },
+            None => self,
+        }
+    }
+
+    pub fn is_clamped(self) -> bool {
+        self.min_px != f32::NEG_INFINITY || self.max_px != f32::INFINITY
+    }
+
+    fn to_envelope(self) -> Envelope {
+        if let Some(e) = self.envelope() {
+            return e.clone();
+        }
+        let line = |px, percent| Envelope::Line { px, percent };
+        let mut e = line(self.px, self.percent);
+        if self.min_px.is_finite() {
+            e = Envelope::Max([line(self.min_px, 0.0), e].into());
+        }
+        if self.max_px.is_finite() {
+            e = Envelope::Min([line(self.max_px, 0.0), e].into());
+        }
+        e
+    }
+
+    /// Plus `k` px.
+    pub fn shift(self, k: f32) -> CalcLength {
+        let moved = CalcLength {
+            px: self.px + k,
+            percent: self.percent,
+            min_px: self.min_px + k,
+            max_px: self.max_px + k,
+        };
+        match self.envelope() {
+            Some(e) => CalcLength::linear(moved.px, moved.percent).or_envelope(e.shift(k)),
+            None => moved,
+        }
+    }
+
+    /// Px times `px` and percentages times `percent` (of the same sign).
+    pub fn scale(self, px: f32, percent: f32) -> CalcLength {
+        let line = CalcLength::linear(self.px * px, self.percent * percent);
+        if px == 0.0 {
+            return line;
+        }
+        if let Some(e) = self.envelope() {
+            return line.or_envelope(e.map(&|p, q| (p * px, q * percent), px < 0.0));
+        }
+        let (min_px, max_px) = if px > 0.0 {
+            (self.min_px * px, self.max_px * px)
+        } else {
+            (self.max_px * px, self.min_px * px)
+        };
+        CalcLength {
+            min_px,
+            max_px,
+            ..line
+        }
+    }
+
+    pub fn plus(self, o: CalcLength) -> CalcLength {
+        let sum = CalcLength::linear(self.px + o.px, self.percent + o.percent);
+        if self.is_clamped() || o.is_clamped() {
+            return sum.or_envelope(Envelope::Sum([self.to_envelope(), o.to_envelope()].into()));
+        }
+        sum
+    }
+
+    /// The smaller (`min`) or larger of two, for every basis from 0 up.
+    pub fn extremum(self, o: CalcLength, min: bool) -> CalcLength {
+        if !self.is_clamped() && !o.is_clamped() {
+            // One line may stay on its side of the other.
+            let below = |a: CalcLength, b: CalcLength| a.px <= b.px && a.percent <= b.percent;
+            if below(self, o) {
+                return if min { self } else { o };
+            }
+            if below(o, self) {
+                return if min { o } else { self };
+            }
+        }
+        let mut list = Vec::new();
+        for e in [self.to_envelope(), o.to_envelope()] {
+            match e {
+                Envelope::Min(l) if min => list.extend(l),
+                Envelope::Max(l) if !min => list.extend(l),
+                e => list.push(e),
+            }
+        }
+        let list = list.into();
+        let line = CalcLength::linear(self.px, self.percent);
+        line.or_envelope(if min { Envelope::Min(list) } else { Envelope::Max(list) })
     }
 }
 

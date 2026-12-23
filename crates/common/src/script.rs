@@ -263,6 +263,12 @@ pub trait ScriptHost {
     /// `offsetWidth`/`clientWidth` derive from the first rect.
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect>;
 
+    /// [`Self::layout_rects`] of the bytes `bytes` of a text node.
+    fn text_rects(&mut self, node: NodeId, bytes: std::ops::Range<usize>) -> Vec<Rect> {
+        let _ = bytes;
+        self.layout_rects(node)
+    }
+
     /// Used margins and padding (px) of `node`'s first fragment, for the
     /// resolved values of `margin-*`/`padding-*` (`getComputedStyle` gives
     /// `auto` and percentages as px); `None` when not rendered.
