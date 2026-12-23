@@ -11,8 +11,8 @@ use lumen_common::style::{
     Direction, FontFace, FontFamily, FontMetricOverrides, FontStyle, font_rank,
 };
 use lumen_common::text::{
-    ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript, GlyphImage,
-    GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
+    ControlCharWidths, FontAxes, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript,
+    GlyphImage, GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
 };
 use skrifa::font::Blob;
 use skrifa::font::glyph::outline::DrawOptions;
@@ -35,6 +35,9 @@ const MAX_CHAINS: usize = 256;
 const MAX_NAMED: usize = 1024;
 /// Memoized whole-database fallback scans (one per uncovered character).
 const MAX_LAST_RESORT: usize = 4096;
+/// Instances of variable fonts made for optical sizes and variation settings
+/// (script may animate those); past it, new ones are drawn without them.
+const MAX_VARIED_FACES: usize = 4096;
 /// Largest glyph size (device px) that is rasterized; larger → `None`.
 pub(crate) const MAX_GLYPH_SIZE: f32 = 2048.0;
 /// Skew of upright faces used for italic requests (tan 14°, as swash and
@@ -73,7 +76,7 @@ struct Face {
     /// Face lighter than 600 used for a bold (≥ 600) request: emboldened at
     /// raster time (Chrome's synthetic bold).
     fake_bold: bool,
-    /// The face at its instance location (variable `wght`). Owns its data
+    /// The face at its instance location. Owns its data
     /// (a memory map for system fonts); clones share it.
     font: Font,
     /// A web font's `unicode-range` (`None` = all characters).
@@ -82,31 +85,26 @@ struct Face {
     overrides: FontMetricOverrides,
     /// An installed font: DirectWrite's line metrics apply.
     installed: bool,
-    /// Set at the default optical size: [`FontState::chain`] picks an
-    /// instance for the font size instead (`font-optical-sizing: auto`).
-    optical: Option<Optical>,
+    /// A variable face at the weight asked for: [`FontState::chain`] picks an
+    /// instance for the font size and `font-variation-settings` instead.
+    variable: Option<FaceSpec>,
+    /// The `font-variation-settings` of its `@font-face` rule.
+    axes: Option<Arc<FontAxes>>,
     /// Memo of cmap lookups for U+0000..U+00FF (bit per code point).
     latin1_known: [u64; 4],
     latin1_has: [u64; 4],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FaceSpec {
     scope: FontScope,
     id: FaceId,
     weight: u16,
     fake_italic: bool,
     fake_bold: bool,
-    /// The optical size it is drawn at, in half px (0: the font's default).
-    optical: u16,
-}
-
-/// The optical size axis (`opsz`) of a variable face.
-#[derive(Clone, Copy)]
-struct Optical {
-    min: f32,
-    max: f32,
-    spec: FaceSpec,
+    /// Tags and values (`f32` bits) of the axes that are neither at `weight`
+    /// nor at their default, by tag.
+    axes: Vec<([u8; 4], u32)>,
 }
 
 type ChainKey = (Arc<[FontFamily]>, u16, FontStyle, FontScope, FontScript);
@@ -123,6 +121,8 @@ struct WebFace {
     /// The decoded file's first face at its default location.
     font: Font,
     overrides: FontMetricOverrides,
+    /// The rule's `font-variation-settings`.
+    axes: Option<Arc<FontAxes>>,
     /// From `src: local()`.
     installed: bool,
 }
@@ -141,8 +141,10 @@ pub(crate) struct FontState {
     /// Loaded system faces at their default location.
     bases: HashMap<fontdb::ID, Option<Font>>,
     faces: Vec<Face>,
+    /// Made by [`Self::varied`] and still alive.
+    varied_faces: usize,
     face_keys: HashMap<FaceSpec, FontKey>,
-    /// (With whether a face has optical sizes.)
+    /// (With whether a face is variable.)
     chains: HashMap<ChainKey, (Arc<[FontKey]>, bool)>,
     named: HashMap<(&'static str, u16, FontStyle), Option<FontKey>>,
     /// HarfBuzz shape plans per (face, script, direction), bounded.
@@ -180,6 +182,7 @@ impl FontState {
             maps: HashMap::new(),
             bases: HashMap::new(),
             faces: Vec::new(),
+            varied_faces: 0,
             face_keys: HashMap::new(),
             chains: HashMap::new(),
             named: HashMap::new(),
@@ -301,6 +304,7 @@ impl FontState {
             ranges: face.unicode_range.clone(),
             font,
             overrides: face.overrides,
+            axes: face.axes.clone(),
             installed,
         });
         self.chains.retain(|k, _| k.3 != scope);
@@ -321,6 +325,8 @@ impl FontState {
             self.web_faces.remove(&key.0);
         }
         self.face_keys.retain(|spec, _| spec.scope != scope);
+        let varied = self.face_keys.keys().filter(|spec| !spec.axes.is_empty());
+        self.varied_faces = varied.count();
         self.chains.retain(|k, _| k.3 != scope);
         self.plans.retain(|(k, ..)| !gone.contains(k));
         self.scalers.retain(|(k, ..)| !gone.contains(k));
@@ -347,7 +353,7 @@ impl FontState {
             return Vec::new();
         };
         /// Face, base font, weight within the rule's range, synthetic
-        /// italic, unicode ranges, metric overrides, installed.
+        /// italic, unicode ranges, metric overrides, axes, installed.
         type Pick = (
             FaceId,
             Font,
@@ -355,6 +361,7 @@ impl FontState {
             bool,
             Option<Arc<[(u32, u32)]>>,
             FontMetricOverrides,
+            Option<Arc<FontAxes>>,
             bool,
         );
         let picked: Vec<Pick> = faces
@@ -370,17 +377,18 @@ impl FontState {
                     style != FontStyle::Normal && f.style == FontStyle::Normal,
                     (!f.ranges.is_empty()).then(|| Arc::clone(&f.ranges)),
                     f.overrides,
+                    f.axes.clone(),
                     f.installed,
                 )
             })
             .collect();
         picked
             .into_iter()
-            .filter_map(|(id, base, w, fake, ranges, overrides, installed)| {
+            .filter_map(|(id, base, w, fake, ranges, overrides, axes, installed)| {
                 let own = base.default_attributes().weight.value().round() as u16;
                 let key = self.instance(scope, id, &base, own, w, weight, fake, ranges)?;
                 if let Some(face) = self.face_mut(key) {
-                    (face.overrides, face.installed) = (overrides, installed);
+                    (face.overrides, face.axes, face.installed) = (overrides, axes, installed);
                 }
                 Some(key)
             })
@@ -503,7 +511,7 @@ impl FontState {
             weight,
             fake_italic,
             fake_bold,
-            optical: 0,
+            axes: Vec::new(),
         };
         if let Some(&key) = self.face_keys.get(&spec) {
             return Some(key);
@@ -523,43 +531,74 @@ impl FontState {
             ranges,
             overrides: FontMetricOverrides::default(),
             installed: scope == FontScope::NONE,
-            optical: base
-                .axes()
-                .get_by_tag(Tag::new(b"opsz"))
-                .map(|axis| Optical {
-                    min: axis.min_value(),
-                    max: axis.max_value(),
-                    spec,
-                }),
+            variable: (!base.axes().is_empty()).then(|| spec.clone()),
+            axes: None,
             latin1_known: [0; 4],
             latin1_has: [0; 4],
         };
         self.add_face(spec, face)
     }
 
-    /// `key` at the optical size of text of `size` px.
-    fn at_optical_size(&mut self, key: FontKey, size: f32) -> FontKey {
+    /// `key` at the optical size of the font size and its
+    /// `font-variation-settings`, which win over it and the weight.
+    fn varied(&mut self, key: FontKey, font: &FontDescriptor) -> FontKey {
         let Some(face) = self.face(key) else {
             return key;
         };
-        let Some(Optical { min, max, spec }) = face.optical else {
+        let Some(spec) = &face.variable else {
             return key;
         };
-        let half_px = (size.clamp(min, max) * 2.0).round() as u16;
+        let mut axes = Vec::new();
+        for axis in face.font.axes().iter() {
+            let tag = axis.tag().to_be_bytes();
+            let set = [&font.axes, &face.axes]
+                .into_iter()
+                .flatten()
+                .find_map(|a| {
+                    let mut settings = a.settings.iter().rev();
+                    settings.find(|(t, _)| *t == tag)
+                });
+            let value = match set {
+                Some(&(_, bits)) => f32::from_bits(bits),
+                None if tag == *b"opsz"
+                    && !font.axes.as_ref().is_some_and(|a| a.no_optical_sizing) =>
+                {
+                    // Eighths of a px: a bounded number of instances.
+                    (sanitize_size(font.size) * 8.0).round() / 8.0
+                }
+                None => continue,
+            };
+            let value = value.clamp(axis.min_value(), axis.max_value());
+            let usual = if tag == *b"wght" {
+                f32::from(spec.weight)
+            } else {
+                axis.default_value()
+            };
+            if value != usual {
+                axes.push((tag, value.to_bits()));
+            }
+        }
+        if axes.is_empty() {
+            return key;
+        }
         let spec = FaceSpec {
-            optical: half_px,
-            ..spec
+            axes,
+            ..spec.clone()
         };
         if let Some(&sized) = self.face_keys.get(&spec) {
             return sized;
         }
+        if self.varied_faces >= MAX_VARIED_FACES {
+            return key;
+        }
+        // (The last of a tag applies.)
+        let weight = Variation::new(Tag::new(b"wght"), f32::from(spec.weight));
+        let set = spec.axes.iter();
+        let set = set.map(|(tag, bits)| Variation::new(Tag::new(tag), f32::from_bits(*bits)));
         let font = face
             .font
             .instance_builder()
-            .variations([
-                Variation::new(Tag::new(b"wght"), f32::from(spec.weight)),
-                Variation::new(Tag::new(b"opsz"), f32::from(half_px) / 2.0),
-            ])
+            .variations(std::iter::once(weight).chain(set))
             .build();
         let sized = Face {
             scope: face.scope,
@@ -569,10 +608,12 @@ impl FontState {
             ranges: face.ranges.clone(),
             overrides: face.overrides,
             installed: face.installed,
-            optical: None,
+            variable: None,
+            axes: None,
             latin1_known: face.latin1_known,
             latin1_has: face.latin1_has,
         };
+        self.varied_faces += 1;
         self.add_face(spec, sized).unwrap_or(key)
     }
 
@@ -628,17 +669,13 @@ impl FontState {
             .find_map(|name| self.named_face(name, weight, style))
     }
 
-    /// [`Self::base_chain`] at the optical size of the font size.
+    /// [`Self::base_chain`] at the optical size and variation settings.
     fn chain(&mut self, font: &FontDescriptor) -> Arc<[FontKey]> {
-        let (chain, optical) = self.base_chain(font);
-        if !optical {
+        let (chain, variable) = self.base_chain(font);
+        if !variable {
             return chain;
         }
-        let size = sanitize_size(font.size);
-        chain
-            .iter()
-            .map(|&key| self.at_optical_size(key, size))
-            .collect()
+        chain.iter().map(|&key| self.varied(key, font)).collect()
     }
 
     /// Faces for the descriptor's family list, in preference order, deduped.
@@ -709,10 +746,10 @@ impl FontState {
                 });
             chain.extend(any);
         }
-        let optical = chain
+        let variable = chain
             .iter()
-            .any(|&key| self.face(key).is_some_and(|f| f.optical.is_some()));
-        let chain = (Arc::from(chain), optical);
+            .any(|&key| self.face(key).is_some_and(|f| f.variable.is_some()));
+        let chain = (Arc::from(chain), variable);
         if self.chains.len() >= MAX_CHAINS {
             self.chains.clear();
         }

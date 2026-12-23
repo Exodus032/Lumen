@@ -373,6 +373,7 @@ struct MetricsKey {
     weight: u16,
     style: FontStyle,
     script: lumen_common::text::FontScript,
+    axes: Option<Arc<lumen_common::text::FontAxes>>,
 }
 
 /// Elements an `appearance` applies to (Chrome's effective appearance;
@@ -2574,6 +2575,7 @@ impl<'a> Ctx<'a> {
             weight: style.font_weight.0,
             style: style.font_style,
             script: style.font_script,
+            axes: style.font_axes.clone(),
         };
         if let Some(&m) = self.metrics.borrow().get(&key) {
             return m;
@@ -4032,6 +4034,13 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         };
         self.s.set_property_text(def.name, def.inherited, text);
+        if matches!(def.name, "font-variation-settings" | "font-optical-sizing") {
+            let text = |name| self.s.property_text(name).map(|t| &**t);
+            self.s.font_axes = lumen_common::text::FontAxes::parse(
+                text("font-variation-settings"),
+                text("font-optical-sizing"),
+            );
+        }
     }
 
     /// The computed form of the canonical specified `text` of `name`.

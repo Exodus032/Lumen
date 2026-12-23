@@ -29,6 +29,7 @@ fn new_returns_before_the_font_scan_and_first_users_share_it() {
         style: FontStyle::Normal,
         scope: lumen_common::text::FontScope::NONE,
         script: Default::default(),
+        axes: None,
     };
     let sample = "Lumen first shape";
     let results: Vec<_> = std::thread::scope(|scope| {
