@@ -748,6 +748,14 @@ pub trait ScriptHost {
         false
     }
 
+    /// The script about to run is the parser's own: its `document.write`
+    /// output goes into the document right after it. Scripts inserted by
+    /// other scripts cannot write (browsers ignore them, too), although the
+    /// parser may still be waiting for one of its own when they run.
+    fn parser_script(&self) -> bool {
+        true
+    }
+
     /// `src`, `srcset` or `sizes` of the disconnected `<img>` `element` was
     /// set or removed (`new Image()` preloads). The change log skips
     /// disconnected nodes, so script reports it here; the host fetches the
@@ -1484,6 +1492,13 @@ pub trait ScriptContext {
 
     /// Run a full garbage collection (tab hidden, memory pressure).
     fn collect_garbage(&mut self);
+
+    /// Collect what loading the page left behind, unless the heap is so
+    /// large that this stalls the page (it was collected while it grew, and
+    /// the engine collects again a little later).
+    fn collect_load_garbage(&mut self) {
+        self.collect_garbage();
+    }
 
     /// Bytes currently allocated by the JS heap (for budgets and MEMORY.md).
     fn heap_bytes(&self) -> usize;

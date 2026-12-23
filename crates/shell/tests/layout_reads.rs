@@ -32,8 +32,10 @@ let seed = SEED;
 const rnd = n => (seed = Math.imul(seed ^ seed >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0, (seed >>> 8) % n);
 const L = 'abcdefghijklmnopqrstuvwxyz', words = ['alpha', 'be', 'gamma delta', 'x', 'longer words here'];
 const main = document.getElementById('root');
+const controls = ['<input type=checkbox>', '<input type=radio name=r>', '<input type=range>', '<select><option>one<option>number two</select>', '<input value=text>', '<fieldset><legend>l</legend><input type=checkbox><textarea>a b</textarea></fieldset>'];
 function make(depth) {
-  const e = document.createElement(['div', 'div', 'span', 'p', 'button'][rnd(5)]);
+  if (!rnd(12)) { const t = document.createElement('template'); t.innerHTML = controls[rnd(6)]; return t.content.firstChild; }
+  const e = document.createElement(['div', 'div', 'span', 'p', 'button', 'q'][rnd(6)]);
   if (rnd(2)) e.className = L[rnd(26)];
   e.append(words[rnd(5)]);
   if (depth) for (let i = rnd(4); i--;) e.append(make(depth - 1), words[rnd(5)]);
@@ -44,7 +46,11 @@ const all = () => [...main.querySelectorAll('*')];
 function write() {
   const els = all(), e = els[rnd(els.length)];
   if (!e) { main.append(make(2)); return; }
-  switch (rnd(9)) {
+  const inputs = main.querySelectorAll('input,select,fieldset'), c = inputs.length && inputs[rnd(inputs.length)];
+  switch (rnd(12)) {
+    case 9: if (c) c.disabled = !c.disabled; break;
+    case 10: if (c && c.tagName === 'SELECT') c.selectedIndex = rnd(2); else if (c && c.type === 'range') c.value = rnd(100); else if (c) c.checked = !c.checked; break;
+    case 11: if (c && c.tagName === 'INPUT') { if (rnd(2)) c.indeterminate = !c.indeterminate; else if (c.type === 'text') c.value = words[rnd(5)]; } break;
     case 0: case 1: case 2: e.classList.toggle(L[rnd(26)]); break;
     case 3: e.classList.toggle('mnopqrsuvy'[rnd(10)]); break;
     case 4: e.firstChild ? e.firstChild.data = words[rnd(5)] : e.append('t'); break;

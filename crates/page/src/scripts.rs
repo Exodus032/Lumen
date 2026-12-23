@@ -3,13 +3,14 @@
 //! module scripts, `DOMContentLoaded`, then `async` scripts in
 //! fetch-completion order — plus `document.write` output and the HTML
 //! parser wrapper that marks fragment-parsed scripts "already started".
+//! Each script runs as soon as it and the ones before it are fetched; the
+//! engine's loop goes on in between (`load.rs`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::iter;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use encoding_rs::Encoding;
 use lumen_common::Url;
@@ -18,12 +19,9 @@ use lumen_common::dom::{Document, ElementData, HtmlParser, NodeId};
 use lumen_common::net::{Credentials, Destination, Mode};
 use lumen_common::script::{DomEvent, EventTarget, ScriptContext};
 
-use crate::engine::{Cancelled, Engine};
+use crate::engine::Engine;
+use crate::load::{FIRST_FRAME_DELAY, Jobs, Load, SCRIPT_BUDGET};
 use crate::loader::{Asker, FetchCx};
-
-/// If running parser scripts takes longer than this, a frame is emitted
-/// between two scripts so slow scripts never leave the tab blank.
-pub(crate) const FIRST_FRAME_DELAY: Duration = Duration::from_millis(200);
 
 /// Deepest nesting of `document.write` output that itself writes scripts.
 const MAX_WRITE_DEPTH: usize = 16;
@@ -228,6 +226,10 @@ pub(crate) fn fetch_script(
         .or_else(|| response.charset().and_then(label))
         .unwrap_or(fallback);
     let (text, _, _) = encoding.decode(&response.body);
+    // Video players ask which codecs there are as soon as they run.
+    if text.contains("isTypeSupported") {
+        cx.media.prepare();
+    }
     Some(ScriptSource {
         text: text.into_owned(),
         muted: response.tainting.is_opaque(),
@@ -308,8 +310,13 @@ pub(crate) struct ParserScript {
     fetch: ScriptFetch,
     /// Inline text, or the fetched source (`None`: fetch failed).
     source: Option<ScriptSource>,
-    /// Fetch completion order (external scripts).
-    seq: usize,
+    /// `source` is final: nothing (more) to fetch.
+    fetched: bool,
+    /// Inside `<head>`.
+    in_head: bool,
+    /// How many scripts wrote it (`document.write` output of a written
+    /// script).
+    depth: usize,
     /// File line of an inline script's first line (1 when unknown).
     line: u32,
 }
@@ -341,9 +348,13 @@ impl ParserScript {
             is_async: el.has_attr("async"),
             defer: el.has_attr("defer"),
             source,
+            fetched: !matches!(src, Some(Some(_))),
+            in_head: doc
+                .ancestors(node)
+                .any(|a| doc.element(a).is_some_and(|e| e.is("head"))),
             src,
             fetch: ScriptFetch::of(doc, node, kind, true)?,
-            seq: 0,
+            depth: 0,
             line: 1,
         })
     }
@@ -373,22 +384,163 @@ impl ParserScript {
     }
 }
 
+/// The fetch of an external script, or the compilation of an inline one.
+enum ScriptJob {
+    Fetch {
+        url: Url,
+        fetch: ScriptFetch,
+        classic: bool,
+    },
+    Compile(String),
+}
+
+/// The parser scripts of the document being loaded.
+pub(crate) struct ParserRun {
+    scripts: Vec<ParserScript>,
+    /// What runs in order (indices into `scripts`): blocking scripts, then
+    /// deferred ones; `document.write` output comes in front.
+    order: VecDeque<usize>,
+    /// Fetched `async` scripts in completion order.
+    arrived: VecDeque<usize>,
+    /// `async` scripts still being fetched.
+    awaited: usize,
+    /// How many nodes the parser made (in document order; scripts add more).
+    parsed: usize,
+    /// The blocking script of the document that ran last.
+    reached: Option<NodeId>,
+    jobs: Jobs<ScriptJob, Option<ScriptSource>>,
+    /// The document has a script context for them.
+    runs: bool,
+    /// `DOMContentLoaded` was dispatched (or there was nothing to run).
+    pub(crate) content_loaded: bool,
+    pub(crate) started: Instant,
+}
+
+impl ParserRun {
+    /// Queue what `scripts[index]` needs before it can run. Classic scripts
+    /// are compiled off the tab thread as soon as their text is known.
+    fn prepare(&self, index: usize) {
+        let script = &self.scripts[index];
+        let classic = script.kind == ScriptKind::Classic;
+        let job = match (&script.src, &script.source) {
+            (Some(Some(url)), _) => ScriptJob::Fetch {
+                url: url.clone(),
+                fetch: script.fetch.clone(),
+                classic,
+            },
+            (None, Some(source)) if classic => {
+                ScriptJob::Compile(at_line(&source.text, script.line).into_owned())
+            }
+            _ => return,
+        };
+        self.jobs.push(index, job);
+    }
+
+    /// Take over the fetches that ended.
+    fn collect(&mut self) {
+        while let Some((index, source)) = self.jobs.take() {
+            let script = &mut self.scripts[index];
+            if script.fetched {
+                continue; // an inline script was compiled
+            }
+            script.source = source;
+            script.fetched = true;
+            if script.runs_async() {
+                self.awaited -= 1;
+                self.arrived.push_back(index);
+            }
+        }
+    }
+
+    /// Something can be done without waiting.
+    pub(crate) fn ready(&self) -> bool {
+        self.jobs.ready()
+            || match self.order.front() {
+                Some(&next) => self.scripts[next].fetched,
+                None => !self.content_loaded || !self.arrived.is_empty() || self.awaited == 0,
+            }
+    }
+
+    /// The script an incremental parser would wait for now: it has not seen
+    /// what comes after.
+    fn parser_at(&self) -> Option<NodeId> {
+        let next = &self.scripts[*self.order.front()?];
+        match next.depth {
+            _ if !next.blocking() => None,
+            0 => Some(next.node),
+            _ => self.reached,
+        }
+    }
+
+    /// Whether the parser waits for a script before `node`.
+    pub(crate) fn before(&self, node: NodeId) -> bool {
+        node.index() < self.parsed && self.parser_at().is_some_and(|at| at < node)
+    }
+
+    /// Whether the parser waits for a script at all.
+    pub(crate) fn blocked(&self) -> bool {
+        self.parser_at().is_some()
+    }
+
+    /// The next script blocks the parser before `<body>`.
+    pub(crate) fn blocks_rendering(&self) -> bool {
+        self.order.front().is_some_and(|&next| {
+            let script = &self.scripts[next];
+            script.in_head && script.blocking()
+        })
+    }
+}
+
 impl Engine {
-    /// Steps 3–6 for a freshly installed document: collect and fetch the
-    /// parser scripts (≤ 6 in parallel), run blocking ones, then deferred
-    /// and module ones (a frame between two scripts once 200 ms passed),
-    /// then `readystatechange` + `DOMContentLoaded`. Returns the `async`
-    /// scripts in fetch-completion order (step 7, run after the first frame).
-    pub(crate) fn run_parser_scripts(
+    /// Steps 3–4 for a freshly installed document: collect its parser
+    /// scripts and start fetching them (≤ 6 in parallel; the `async` ones,
+    /// which nothing waits for, last).
+    pub(crate) fn parser_scripts(
         &mut self,
-        cx: &FetchCx,
+        cx: FetchCx,
         encoding: &'static Encoding,
         lines: &HashMap<NodeId, u32>,
-    ) -> Result<Vec<ParserScript>, Cancelled> {
-        let Some(state) = self.state() else {
-            return Ok(Vec::new());
+        scripting: bool,
+    ) -> ParserRun {
+        let service = cx.script.clone();
+        let state = self.state();
+        let doc_url = state
+            .as_ref()
+            .map_or_else(|| cx.client.url.clone(), |s| s.borrow().doc.url.clone());
+        let mut run = ParserRun {
+            scripts: Vec::new(),
+            order: VecDeque::new(),
+            arrived: VecDeque::new(),
+            awaited: 0,
+            parsed: state.as_ref().map_or(0, |s| s.borrow().doc.len()),
+            reached: None,
+            jobs: Jobs::new(self.wake.clone(), move |job| match job {
+                ScriptJob::Fetch {
+                    url,
+                    fetch,
+                    classic,
+                } => {
+                    let source = fetch_script(&cx, &url, &fetch, encoding);
+                    if classic && let (Some(source), Some(service)) = (&source, &service) {
+                        service.precompile_classic(&source.text, &url, true, false);
+                    }
+                    source
+                }
+                ScriptJob::Compile(text) => {
+                    if let Some(service) = &service {
+                        service.precompile_classic(&text, &doc_url, false, false);
+                    }
+                    None
+                }
+            }),
+            runs: false,
+            content_loaded: false,
+            started: Instant::now(),
         };
-        let mut scripts = {
+        let Some(state) = state.filter(|_| scripting) else {
+            return run;
+        };
+        let scripts = {
             let mut st = state.borrow_mut();
             let doc = &st.doc;
             let nodes: Vec<NodeId> = doc.elements_by_tag("script").collect();
@@ -406,86 +558,142 @@ impl Engine {
                 .collect::<Vec<_>>()
         };
         if scripts.is_empty() || !self.ensure_context() {
-            return Ok(Vec::new());
+            return run;
         }
-
-        // Classic scripts start compiling off this thread as soon as their
-        // text is known (external ones on arrival), while this thread runs
-        // the scripts before them.
-        let doc_url = state.borrow().doc.url.clone();
-        let completed = AtomicUsize::new(1);
-        let fetched = self.parallel(scripts.len(), |i| {
-            let script = &scripts[i];
-            let classic = script.kind == ScriptKind::Classic;
-            match &script.src {
-                Some(Some(url)) => {
-                    let source = fetch_script(cx, url, &script.fetch, encoding);
-                    let seq = completed.fetch_add(1, Ordering::Relaxed);
-                    if classic && let (Some(source), Some(service)) = (&source, &cx.script) {
-                        service.precompile_classic(&source.text, url, true, false);
-                    }
-                    (source, seq)
-                }
-                Some(None) => (None, 0),
-                None => {
-                    if classic && let (Some(text), Some(service)) = (&script.source, &cx.script) {
-                        let text = at_line(&text.text, script.line);
-                        service.precompile_classic(&text, &doc_url, false, false);
-                    }
-                    (None, 0)
-                }
-            }
-        })?;
-        for (script, (source, seq)) in scripts.iter_mut().zip(fetched) {
-            if script.external() {
-                script.source = source;
-                script.seq = seq;
+        run.runs = true;
+        run.scripts = scripts;
+        let all = 0..run.scripts.len();
+        let blocking = |&i: &usize| run.scripts[i].blocking();
+        let asynchronous = |&i: &usize| run.scripts[i].runs_async();
+        let mut order: Vec<usize> = all.clone().filter(blocking).collect();
+        order.extend(all.clone().filter(|i| !blocking(i) && !asynchronous(i)));
+        let last: Vec<usize> = all.filter(asynchronous).collect();
+        for &i in order.iter().chain(&last) {
+            run.prepare(i);
+        }
+        run.order = order.into();
+        for i in last {
+            if run.scripts[i].fetched {
+                run.arrived.push_back(i);
+            } else {
+                run.awaited += 1;
             }
         }
-
-        let mut last_frame = Instant::now();
-        let (blocking, rest): (Vec<_>, Vec<_>) =
-            scripts.into_iter().partition(ParserScript::blocking);
-        let (mut asynchronous, deferred): (Vec<_>, Vec<_>) =
-            rest.into_iter().partition(ParserScript::runs_async);
-        for script in blocking.iter().chain(&deferred) {
-            if last_frame.elapsed() > FIRST_FRAME_DELAY {
-                self.render(true);
-                last_frame = Instant::now();
-            }
-            self.run_parser_script(script, 0);
-            self.report_violations();
-            self.checkpoint()?;
-        }
-
-        let root = EventTarget::Node(NodeId::ROOT);
-        self.dispatch(root, DomEvent::simple("readystatechange", false, false));
-        self.dispatch(root, DomEvent::simple("DOMContentLoaded", true, false));
-        self.checkpoint()?;
-        asynchronous.sort_by_key(|s| s.seq);
-        Ok(asynchronous)
+        run
     }
 
-    /// Run one parser script (or report its failed fetch), then the scripts
-    /// its `document.write` output contained, in order.
-    pub(crate) fn run_parser_script(&mut self, script: &ParserScript, depth: usize) {
+    /// Steps 4–7: run the parser scripts that can run, in order and for at
+    /// most [`SCRIPT_BUDGET`]; `readystatechange`, `DOMContentLoaded` and
+    /// the first frame once the blocking and deferred ones are through; then
+    /// the `async` ones as they arrive. `true` when all of it is done, else
+    /// the engine keeps the rest for its next turn.
+    pub(crate) fn advance_scripts(&mut self, mut run: Box<ParserRun>) -> bool {
+        let turn = Instant::now();
+        loop {
+            run.collect();
+            self.new_task();
+            let next = match run.order.front() {
+                Some(&next) if !run.scripts[next].fetched => break,
+                Some(_) => run.order.pop_front(),
+                None if !run.content_loaded => {
+                    if run.runs {
+                        let root = EventTarget::Node(NodeId::ROOT);
+                        self.dispatch(root, DomEvent::simple("readystatechange", false, false));
+                        self.dispatch(root, DomEvent::simple("DOMContentLoaded", true, false));
+                    }
+                    self.document_ready();
+                    run.content_loaded = true;
+                    None
+                }
+                None => match run.arrived.pop_front() {
+                    None if run.awaited == 0 => {
+                        self.scripts_done();
+                        return true;
+                    }
+                    None => break,
+                    next => next,
+                },
+            };
+            if let Some(next) = next {
+                let script = &run.scripts[next];
+                if script.depth == 0 && script.blocking() {
+                    run.reached = Some(script.node);
+                }
+                let written = self.run_parser_script(&run.scripts[next]);
+                run.scripts[next].source = None;
+                self.report_violations();
+                self.queue_written(&mut run, next, written);
+            }
+            // Input, timers and frames in between.
+            if turn.elapsed() >= SCRIPT_BUDGET
+                || (!self.painted
+                    && !run.blocks_rendering()
+                    && run.started.elapsed() > FIRST_FRAME_DELAY)
+                || self.yields(turn)
+            {
+                break;
+            }
+        }
+        self.load = Some(Load::Scripts(run));
+        false
+    }
+
+    /// The scripts in the `document.write` output of script `writer` run
+    /// next, before the rest of the document's.
+    fn queue_written(&mut self, run: &mut ParserRun, writer: usize, written: Vec<NodeId>) {
         let Some(state) = self.state() else { return };
+        let depth = run.scripts[writer].depth + 1;
+        if depth > MAX_WRITE_DEPTH {
+            return;
+        }
+        let first = run.scripts.len();
+        for node in written {
+            let mut st = state.borrow_mut();
+            if !st.doc.is_connected(node) || !st.started.insert(node) {
+                continue;
+            }
+            if let Some(mut script) = ParserScript::new(&st.doc, node) {
+                script.depth = depth;
+                run.scripts.push(script);
+            }
+        }
+        for i in (first..run.scripts.len()).rev() {
+            let script = &run.scripts[i];
+            match (script.runs_async(), script.fetched) {
+                (false, _) => run.order.push_front(i),
+                (true, false) => run.awaited += 1,
+                (true, true) => run.arrived.push_back(i),
+            }
+        }
+        for i in first..run.scripts.len() {
+            if run.scripts[i].external() {
+                run.prepare(i);
+            }
+        }
+    }
+
+    /// Run one parser script (or report its failed fetch). Returns the
+    /// scripts its `document.write` output contained.
+    fn run_parser_script(&mut self, script: &ParserScript) -> Vec<NodeId> {
+        let Some(state) = self.state() else {
+            return Vec::new();
+        };
         let target = EventTarget::Node(script.node);
         let url = match &script.src {
             Some(Some(url)) => url.clone(),
             Some(None) => {
                 self.dispatch(target, DomEvent::simple("error", false, false));
-                return;
+                return Vec::new();
             }
             None => state.borrow().doc.url.clone(),
         };
         let Some(source) = &script.source else {
             self.dispatch(target, DomEvent::simple("error", false, false));
-            return;
+            return Vec::new();
         };
         let marks = match &self.content {
             crate::engine::Content::Page(page) => page.marks.clone(),
-            _ => return,
+            _ => return Vec::new(),
         };
         if script.kind == ScriptKind::Classic {
             lock(&marks).write_context = state.borrow().doc.node(script.node).parent();
@@ -508,39 +716,7 @@ impl Engine {
         if script.external() {
             self.dispatch(target, DomEvent::simple("load", false, false));
         }
-        for node in written {
-            if depth >= MAX_WRITE_DEPTH {
-                break;
-            }
-            let next = {
-                let mut st = state.borrow_mut();
-                if !st.doc.is_connected(node) || !st.started.insert(node) {
-                    continue;
-                }
-                let Some(mut next) = ParserScript::new(&st.doc, node) else {
-                    continue;
-                };
-                if let Some(Some(url)) = &next.src {
-                    // Written external scripts block like parser scripts.
-                    let cx = st.loader.cx().clone();
-                    next.source = fetch_script(&cx, url, &next.fetch, st.encoding);
-                }
-                next
-            };
-            self.run_parser_script(&next, depth + 1);
-        }
-    }
-
-    /// Step 7: `async` scripts in fetch-completion order.
-    pub(crate) fn run_async_scripts(
-        &mut self,
-        scripts: Vec<ParserScript>,
-    ) -> Result<(), Cancelled> {
-        for script in &scripts {
-            self.run_parser_script(script, 0);
-            self.checkpoint()?;
-        }
-        Ok(())
+        written
     }
 }
 

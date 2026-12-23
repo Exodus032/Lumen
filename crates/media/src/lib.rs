@@ -52,9 +52,9 @@ pub mod source;
 pub mod surface;
 pub mod track_buffer;
 mod track_out;
+pub mod webaudio;
 pub mod webm;
 pub mod yuv;
-pub mod webaudio;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -148,6 +148,11 @@ impl MediaService for MediaEngine {
     }
 
     #[cfg(windows)]
+    fn prepare(&self) {
+        crate::mime::prepare();
+    }
+
+    #[cfg(windows)]
     fn audio_engine(&self) -> Option<Arc<dyn AudioEngine>> {
         Some(self.web_audio())
     }
@@ -228,7 +233,10 @@ mod tests {
     fn unsupported_types_stay_no() {
         let engine = MediaEngine::new();
         assert_eq!(engine.can_play_type("audio/mpeg"), CanPlay::No);
-        assert_eq!(engine.can_play_type("video/mp4; codecs=\"av01\""), CanPlay::No);
+        assert_eq!(
+            engine.can_play_type("video/mp4; codecs=\"av01\""),
+            CanPlay::No
+        );
         // WebM containers are understood once Media Foundation is up; the
         // codec list decides (checked in the encode/decode path tests).
         let webm = if engine.media_foundation_available() {

@@ -1,0 +1,457 @@
+//! A page that is still loading works: it shows, takes input and runs
+//! timers while its scripts, or the next page, are on their way.
+use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use lumen_common::fakes::{ChannelSink, MapFetcher, NoMedia};
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId, TabSpawner,
+};
+use lumen_common::net::{Fetcher, Initiator, Request, Response};
+use lumen_common::{EngineServices, Point, Size, Url};
+
+struct Never;
+
+impl lumen_common::dom::VisitedLinks for Never {
+    fn is_visited(&self, _: &Url) -> bool {
+        false
+    }
+}
+
+/// Answers the closed URLs only once they are opened.
+struct Gates {
+    inner: MapFetcher,
+    closed: Mutex<HashSet<String>>,
+    opened: Condvar,
+}
+
+impl Fetcher for Gates {
+    fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        let closed = self.closed.lock().unwrap();
+        let wait = Duration::from_secs(30);
+        let is_closed = |c: &mut HashSet<String>| c.contains(request.url.as_str());
+        drop(
+            self.opened
+                .wait_timeout_while(closed, wait, is_closed)
+                .unwrap(),
+        );
+        self.inner.fetch(request)
+    }
+}
+
+struct Tab {
+    tx: Sender<EngineCommand>,
+    rx: Receiver<(TabId, EngineEvent)>,
+    gates: Arc<Gates>,
+    /// Everything received so far, shortened.
+    log: Vec<String>,
+}
+
+const HOME: &str = "https://a.test/";
+
+impl Tab {
+    /// A tab loading `pages[0]`; requests for `closed` hang until opened.
+    fn open(pages: &[(&str, &str, &str)], closed: &[&str]) -> Tab {
+        let inner = pages
+            .iter()
+            .fold(MapFetcher::new(), |f, (path, mime, body)| {
+                f.with(&format!("{HOME}{path}"), mime, *body)
+            });
+        let gates = Arc::new(Gates {
+            inner,
+            closed: Mutex::new(closed.iter().map(|p| format!("{HOME}{p}")).collect()),
+            opened: Condvar::new(),
+        });
+        let services = EngineServices {
+            fetcher: gates.clone(),
+            html: Arc::new(lumen_html::Html5everParser::new()),
+            style: Arc::new(lumen_css::CssEngine::new()),
+            text: Arc::new(lumen_text::LumenTextSystem::new()),
+            layout: Arc::new(lumen_layout::TaffyLayout::new()),
+            display: Arc::new(lumen_paint::Painter::new()),
+            images: Arc::new(lumen_paint::ImageCodec::new()),
+            script: Some(Arc::new(lumen_script::ScriptEngine::new())),
+            media: Arc::new(NoMedia),
+            canvas: Arc::new(lumen_paint::PaintCanvas::new()),
+            visited: Arc::new(Never),
+            prefs: Arc::default(),
+        };
+        let (sink, rx) = std::sync::mpsc::channel();
+        let tx =
+            lumen_page::PageSpawner::new(services).spawn(TabId(1), Arc::new(ChannelSink(sink)));
+        let tab = Tab {
+            tx,
+            rx,
+            gates,
+            log: Vec::new(),
+        };
+        tab.send(EngineCommand::Resize {
+            viewport: Size::new(800.0, 600.0),
+            scale: 1.0,
+        });
+        tab.navigate(pages[0].0);
+        tab
+    }
+
+    fn send(&self, command: EngineCommand) {
+        self.tx.send(command).unwrap();
+    }
+
+    fn navigate(&self, path: &str) {
+        self.send(EngineCommand::Navigate {
+            url: Url::parse(&format!("{HOME}{path}")).unwrap(),
+            kind: LoadKind::Normal,
+            post: None,
+            initiator: Initiator::Browser,
+        });
+    }
+
+    fn answer(&self, path: &str) {
+        let mut closed = self.gates.closed.lock().unwrap();
+        closed.remove(&format!("{HOME}{path}"));
+        self.gates.opened.notify_all();
+    }
+
+    fn click(&self) {
+        let (pos, button) = (Point::new(20.0, 20.0), MouseButton::Left);
+        let modifiers = Modifiers::default();
+        self.send(EngineCommand::Input(InputEvent::MouseDown {
+            pos,
+            button,
+            modifiers,
+        }));
+        self.send(EngineCommand::Input(InputEvent::MouseUp {
+            pos,
+            button,
+            modifiers,
+        }));
+    }
+
+    /// Wait for the event logged as `what`; everything before it is in
+    /// `log`.
+    fn until(&mut self, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok((_, event)) = self.rx.recv_timeout(left) else {
+                panic!("no {what:?} after {:?}", self.log);
+            };
+            let line = match event {
+                EngineEvent::Console(m) => m.text,
+                EngineEvent::FrameReady(_) => "frame".to_owned(),
+                EngineEvent::NavigationCommitted { url } => format!("commit {}", url.path()),
+                EngineEvent::LoadStarted { url } => format!("start {}", url.path()),
+                // The shell sends the tab where its page wants to go.
+                EngineEvent::OpenUrl { url, initiator, .. } => {
+                    self.send(EngineCommand::Navigate {
+                        url,
+                        kind: LoadKind::Normal,
+                        post: None,
+                        initiator,
+                    });
+                    continue;
+                }
+                EngineEvent::LoadFinished => "loaded".to_owned(),
+                EngineEvent::LoadFailed { url, .. } => format!("failed {}", url.path()),
+                EngineEvent::EvalResult(result) => format!("eval {}", result.unwrap()),
+                _ => continue,
+            };
+            self.log.push(line);
+            if self.log.last().unwrap() == what {
+                return;
+            }
+        }
+    }
+
+    fn saw(&self, what: &str) -> bool {
+        self.log.iter().any(|l| l == what)
+    }
+}
+
+/// While a parser script is on its way, the page is painted and its
+/// listeners and timers run; the script and `DOMContentLoaded` come after.
+#[test]
+fn a_page_works_while_its_scripts_are_fetched() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><button style='width:200px;height:100px'>b</button><script>
+                 document.querySelector('button').onclick = () => {
+                   console.log('clicked ' + document.readyState);
+                   setTimeout(() => console.log('timer'), 1);
+                 };
+                 document.addEventListener('DOMContentLoaded', () => console.log('ready'));
+                 </script><script src=slow.js></script><script>console.log('last')</script>",
+            ),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+        ],
+        &["slow.js"],
+    );
+    tab.until("frame");
+    tab.click();
+    tab.until("clicked loading");
+    tab.until("timer");
+    assert!(!tab.saw("last") && !tab.saw("ready"), "{:?}", tab.log);
+    tab.answer("slow.js");
+    tab.until("loaded");
+    let order: Vec<&str> = tab
+        .log
+        .iter()
+        .map(String::as_str)
+        .filter(|l| matches!(*l, "slow" | "last" | "ready" | "loaded"))
+        .collect();
+    assert_eq!(order, ["slow", "last", "ready", "loaded"]);
+}
+
+/// Nothing of a page shows before the scripts in its `<head>` ran.
+#[test]
+fn head_scripts_run_before_the_first_frame() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<head><script>requestAnimationFrame(() => console.log('raf'));
+                 setTimeout(() => console.log('timer'), 60)</script>
+                 <script src=slow.js></script></head><body>x",
+            ),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+        ],
+        &["slow.js"],
+    );
+    tab.until("timer");
+    assert!(!tab.saw("frame") && !tab.saw("raf"), "{:?}", tab.log);
+    tab.answer("slow.js");
+    tab.until("slow");
+    assert!(!tab.saw("frame") && !tab.saw("raf"), "{:?}", tab.log);
+    tab.until("raf");
+}
+
+/// The page being left goes on until the next one's response is here.
+#[test]
+fn the_old_page_works_until_the_next_one_commits() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body style='height:300px'><script>
+                 onclick = () => { document.body.append('new text'); console.log('clicked'); }
+                 </script>",
+            ),
+            ("next", "text/html", "<script>console.log('next')</script>"),
+        ],
+        &["next"],
+    );
+    tab.until("loaded");
+    tab.navigate("next");
+    tab.click();
+    tab.until("clicked");
+    tab.until("frame");
+    assert!(!tab.saw("commit /next"));
+    tab.answer("next");
+    tab.until("loaded");
+    assert!(tab.saw("next"));
+    // Input for a page that is gone reaches nobody.
+    assert_eq!(tab.log.iter().filter(|l| *l == "clicked").count(), 1);
+}
+
+/// A script another script inserted runs when it arrives, also before the
+/// parser's own next one, but its `document.write` is ignored; a written
+/// script runs before the parser's next one.
+#[test]
+fn inserted_scripts_do_not_write_and_written_ones_keep_their_place() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><script>
+                 const s = document.createElement('script');
+                 s.src = 'inserted.js';
+                 document.head.append(s);
+                 document.write('<script src=written.js><\\/script><script>console.log(\"inline\")<\\/script>');
+                 </script><script>console.log('parser')</script>",
+            ),
+            (
+                "inserted.js",
+                "text/javascript",
+                "document.write('<i>no</i>'); console.log('inserted')",
+            ),
+            ("written.js", "text/javascript", "console.log('written')"),
+        ],
+        &["written.js"],
+    );
+    tab.until("inserted");
+    assert!(!tab.saw("parser") && !tab.saw("inline"), "{:?}", tab.log);
+    tab.answer("written.js");
+    tab.until("loaded");
+    let order: Vec<&str> = tab
+        .log
+        .iter()
+        .map(String::as_str)
+        .filter(|l| matches!(*l, "written" | "inline" | "parser"))
+        .collect();
+    assert_eq!(order, ["written", "inline", "parser"]);
+    tab.send(EngineCommand::Eval {
+        source: "document.querySelectorAll('i').length".to_owned(),
+    });
+    tab.until("eval 0");
+}
+
+/// A message sent to a window that is loading waits for the scripts that
+/// listen to it.
+#[test]
+fn messages_wait_for_the_loading_documents_listeners() {
+    let mut tab = Tab::open(
+        &[
+            ("", "text/html", "<body>x<script src=slow.js></script>"),
+            (
+                "slow.js",
+                "text/javascript",
+                "onmessage = e => console.log('got ' + e.data)",
+            ),
+        ],
+        &["slow.js"],
+    );
+    tab.until("frame");
+    tab.send(EngineCommand::WindowMessage {
+        message: "\"hello\"".into(),
+        origin: "https://b.test".to_owned(),
+        from: None,
+        target: "*".to_owned(),
+    });
+    tab.click();
+    tab.answer("slow.js");
+    tab.until("got hello");
+}
+
+/// Stop during the wait keeps what is there and runs no further script.
+#[test]
+fn stop_drops_the_scripts_still_on_their_way() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body>x<script>onclick = () => console.log('clicked')</script>
+                 <script src=slow.js></script>",
+            ),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+        ],
+        &["slow.js"],
+    );
+    tab.until("frame");
+    tab.send(EngineCommand::Stop);
+    tab.until("failed /");
+    tab.answer("slow.js");
+    tab.click();
+    tab.until("clicked");
+    assert!(!tab.saw("slow") && !tab.saw("loaded"), "{:?}", tab.log);
+}
+
+/// Input that arrived during a long script is handled before the rest of
+/// what is due (here the animation frame).
+#[test]
+fn input_goes_before_the_rest_of_a_long_turn() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body>x<script>
+                 onmousedown = () => console.log('pressed');
+                 function work() {
+                   requestAnimationFrame(() => console.log('frame callback'));
+                   console.log('working');
+                   const r = new XMLHttpRequest();
+                   r.open('GET', 'slow.txt', false);
+                   r.send();
+                 }</script>",
+            ),
+            ("slow.txt", "text/plain", "x"),
+        ],
+        &["slow.txt"],
+    );
+    tab.until("loaded");
+    tab.send(EngineCommand::Eval {
+        source: "setTimeout(work, 50); 1".to_owned(),
+    });
+    tab.until("working");
+    tab.click();
+    // Longer than a frame: the animation frame is due and the turn long.
+    std::thread::sleep(Duration::from_millis(60));
+    tab.answer("slow.txt");
+    tab.until("frame callback");
+    assert!(tab.saw("pressed"), "{:?}", tab.log);
+}
+
+/// A page that sends itself elsewhere while it loads does no more work: it
+/// is about to go.
+#[test]
+fn a_redirecting_page_stands_still() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body>x<script>
+                 setInterval(() => console.log('tick'), 1);
+                 location.href = 'next.html';</script><script src=slow.js></script>",
+            ),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+            ("next.html", "text/html", "<body>next"),
+        ],
+        &["slow.js", "next.html"],
+    );
+    tab.until("start /next.html");
+    let before = tab.log.len();
+    std::thread::sleep(Duration::from_millis(200));
+    tab.answer("next.html");
+    tab.until("commit /next.html");
+    let during = &tab.log[before..];
+    assert!(!during.iter().any(|l| l == "tick"), "{during:?}");
+}
+
+/// A browser that parses while it loads has not seen what comes after a
+/// script it waits for: frames there start later, and images tell script
+/// later, than what that script and the ones before it do.
+#[test]
+fn what_follows_a_pending_script_waits_for_it() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><img src=early.png onerror=\"console.log('early image')\"><script>
+                 const i = new Image();
+                 i.onerror = () => { console.log('own image'); setTimeout(() => console.log('later'), 100); };
+                 i.src = 'own.png'</script>
+                 <script src=slow.js></script>
+                 <img src=late.png onerror='log(\"late image\")'>
+                 <iframe srcdoc=\"<script>parent.log('child ran')</script>\"></iframe>",
+            ),
+            (
+                "slow.js",
+                "text/javascript",
+                "function log(s) { console.log(s) } console.log('slow')",
+            ),
+        ],
+        &["slow.js"],
+    );
+    tab.until("later");
+    assert!(tab.saw("early image"), "{:?}", tab.log);
+    assert!(
+        !tab.saw("late image") && !tab.saw("child ran"),
+        "{:?}",
+        tab.log
+    );
+    tab.answer("slow.js");
+    tab.until("loaded");
+    assert!(tab.saw("late image"), "{:?}", tab.log);
+    assert!(tab.saw("child ran"), "{:?}", tab.log);
+}

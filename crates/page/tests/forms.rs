@@ -577,6 +577,30 @@ fn layout_affecting_changes_relayout_the_parent() {
 // --- activation ------------------------------------------------------------------------
 
 #[test]
+fn toggling_a_checkbox_relayouts_only_it() {
+    let doc = page(|b| {
+        b.open("p", &[])
+            .text("before")
+            .close()
+            .open("input", &[("id", "c"), ("type", "checkbox")])
+            .close()
+            .open("input", &[("id", "t")])
+            .close()
+    });
+    let c = id(&doc, "c");
+    let h = plain(doc);
+    h.layout
+        .incremental
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let full = layouts(&h);
+    click(&h, point_of(&h, c));
+    drain(&h, Duration::from_millis(150));
+    assert_eq!(layouts(&h), full, "no full layout");
+    assert!(!h.layout.subtrees.lock().unwrap().is_empty());
+    h.shutdown();
+}
+
+#[test]
 fn checkbox_toggle_relayouts_without_style_rules() {
     let doc = page(|b| {
         b.open("input", &[("id", "c"), ("type", "checkbox")])
