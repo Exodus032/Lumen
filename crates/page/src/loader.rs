@@ -87,6 +87,7 @@ impl FetchCx {
                 transfer_size: size,
                 encoded_body_size: size,
                 decoded_body_size: size,
+                fetch: self.fetcher.timing(url).filter(|t| t.response >= start),
             });
         }
     }

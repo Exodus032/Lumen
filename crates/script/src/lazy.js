@@ -1350,11 +1350,13 @@ I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
 // --- PerformanceObserver ---------------------------------------------------
 // Entries are queued and the callback runs in a microtask (Chrome delivers
 // them after the task that recorded the entry).
-// Chrome's supported entry types. We deliver the five this engine records;
-// the others are accepted (buffered observers of them simply stay empty).
+// Chrome's supported entry types. `element` and `long-animation-frame` are
+// accepted, but never recorded.
+I.observeVitals = types => { I.loadChunk('vitals'); I.observeVitals(types); };
 //# part observer
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
+const VITAL_TYPES = ['event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
 const OBS = Symbol('perf-observer');
 const observerStates = new Set();
 let observerScheduled = false;
@@ -1373,7 +1375,7 @@ I.perfNotify = entry => {
   let any = false;
   for (const o of observerStates) {
     const s = o[OBS];
-    if (s.types.includes(entry.entryType)) { s.records.push(entry); any = true; }
+    if (s.types.includes(entry.entryType) && !(entry.entryType === 'event' && entry.duration < (s.threshold || 104))) { s.records.push(entry); any = true; }
   }
   if (any) scheduleObservers();
 };
@@ -1406,16 +1408,21 @@ class PerformanceObserver {
     }
     types = types.filter(t => t !== null);
     if (!types.length) return;
-    s.types = types;
+    // (`type` adds to what is observed; `entryTypes` replaces it.)
+    s.types = opts.type !== undefined ? [...new Set([...s.types, ...types])] : types;
+    const threshold = Number(opts.durationThreshold);
+    if (opts.type === 'event') s.threshold = Math.max(16, opts.durationThreshold === undefined ? 104 : threshold || 0);
     observerStates.add(this);
-    if (opts.buffered) {
+    const vital = types.some(t => VITAL_TYPES.includes(t)) && 'observeVitals' in I;
+    if (vital) I.observeVitals(types);
+    if (opts.buffered && opts.type !== undefined) {
       const buffered = [];
-      for (const t of types) for (const e of I.performance.getEntriesByType(t)) buffered.push(e);
+      for (const e of vital ? I.vitalEntries(types[0]) : I.performance.getEntriesByType(types[0])) buffered.push(e);
       s.records = s.records.concat(buffered.filter(e => !s.records.includes(e)));
       if (s.records.length) scheduleObservers();
     }
   }
-  disconnect() { observerStates.delete(this); this[OBS].records = []; }
+  disconnect() { observerStates.delete(this); this[OBS].records = []; this[OBS].types = []; }
   takeRecords() { const r = this[OBS].records; this[OBS].records = []; return r; }
   static get supportedEntryTypes() { return PERF_TYPES.slice(); }
 }
@@ -2675,7 +2682,7 @@ Object.defineProperty(G, 'Option', { value: function Option(text, value, default
   if (text !== undefined) o.text = text;
   if (value !== undefined) o.value = value;
   if (defaultSelected) o.defaultSelected = true;
-  if (selected) o.selected = true;
+  if (defaultSelected || selected) o.selected = !!selected;
   return o;
 }, writable: true, configurable: true });
 htmlClass('HTMLIFrameElement', ['iframe'], p => {
@@ -3113,7 +3120,8 @@ I.TreeWalker = TreeWalker;
 I.NodeIterator = NodeIterator;
 function treeWalker(root, whatToShow, filter) { return walkState(TreeWalker, root, whatToShow, filter); }
 function nodeIterator(root, whatToShow, filter) { return walkState(NodeIterator, root, whatToShow, filter); }
-const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 };
+function NodeFilter() { throw new TypeError("Illegal constructor"); }
+for (const [k, value] of Object.entries({ FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 })) Object.defineProperty(NodeFilter, k, { value, enumerable: true });
 
 // A document created by DOMImplementation/DOMParser: a detached fragment
 // holding <html><head><body>, presented through the Document interface.
@@ -3237,9 +3245,10 @@ const legacyInit = fields => function (type, bubbles, cancelable, ...args) {
   if (I.evs(this).dispatching) return;
   fields.forEach((k, i) => {
     const v = args[i], d = this[k];
-    Object.defineProperty(this, k, { value: typeof d === 'boolean' ? !!v : typeof d === 'number' ? +v || 0 : typeof d === 'string' ? (v === undefined ? '' : String(v)) : v ?? null, enumerable: true, configurable: true });
+    I.evs(this)['$' + k] = typeof d === 'boolean' ? !!v : typeof d === 'number' ? +v || 0 : typeof d === 'string' ? (v === undefined ? '' : String(v)) : v ?? null;
   });
 };
+I.legacyInit = legacyInit;
 defineProps(UIEvent.prototype, { initUIEvent: legacyInit(['view', 'detail']) });
 defineProps(MouseEvent.prototype, { initMouseEvent: legacyInit(['view', 'detail', 'screenX', 'screenY', 'clientX', 'clientY', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey', 'button', 'relatedTarget']) });
 defineProps(KeyboardEvent.prototype, { initKeyboardEvent: legacyInit(['view', 'key', 'location', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey']) });
@@ -3254,6 +3263,7 @@ defineProps(Document.prototype, {
   createEvent(kind) {
     const k = String(kind).toLowerCase().replace(/s$/, '');
     const C = { event: Event, htmlevent: Event, uievent: UIEvent, mouseevent: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, errorevent: ErrorEvent, popstateevent: PopStateEvent, hashchangeevent: HashChangeEvent, pointerevent: PointerEvent, inputevent: InputEvent, progressevent: ProgressEvent, wheelevent: WheelEvent }[k];
+    if (k === 'textevent') return new G.TextEvent('', { [KEY]: 1 });
     if (!C) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
     return new C('');
   },
@@ -3426,6 +3436,10 @@ I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName,
 // CSS animation/transition events (`I.motion` in the prelude): rows
 // [node, name, transition, delay s, duration s, iterations]; `addTimer` is
 // the prelude's timer queue.
+const heard = el => {
+  for (let t = el; t; t = t === G ? null : t.parentNode || G) if (I.listens(t, 'animationiteration') || I.listens(t, 'webkitAnimationIteration')) return true;
+  return false;
+};
 I.motionEvents = (list, addTimer) => {
   for (const [id, name, transition, delay, duration, iterations] of list) {
     const el = wrap(id);
@@ -3433,8 +3447,11 @@ I.motionEvents = (list, addTimer) => {
     const fire = (type, elapsed) => {
       if (!el.isConnected) return;
       const init = transition ? { propertyName: name } : { animationName: name };
-      el.dispatchEvent(new (transition ? G.TransitionEvent : G.AnimationEvent)(type, Object.assign(init, { elapsedTime: elapsed, bubbles: true })));
+      const ev = new (transition ? I.TransitionEvent : I.AnimationEvent)(type, Object.assign(init, { elapsedTime: elapsed, bubbles: true }));
+      I.evs(ev).trusted = true;
+      dispatch(el, ev);
     };
+    const running = () => el.isConnected && G.getComputedStyle(el).animationName.split(', ').includes(name);
     const ms = s => Math.max(0, s * 1000);
     if (transition) {
       fire('transitionrun', 0);
@@ -3442,7 +3459,13 @@ I.motionEvents = (list, addTimer) => {
       addTimer(() => fire('transitionend', duration), ms(delay + duration), [], false);
     } else {
       addTimer(() => fire('animationstart', 0), ms(delay), [], false);
-      if (Number.isFinite(iterations)) addTimer(() => fire('animationend', duration * iterations), ms(delay + duration * iterations), [], false);
+      if (Number.isFinite(iterations)) addTimer(() => { if (running()) fire('animationend', duration * iterations); }, ms(delay + duration * iterations), [], false);
+      // (Counted only for who listens when the animation starts.)
+      if (iterations > 1 && duration > 0 && heard(el)) {
+        let n = 0;
+        const next = () => { if (++n < iterations && running()) { fire('animationiteration', duration * n); addTimer(next, ms(duration), [], false); } };
+        addTimer(next, ms(delay + duration), [], false);
+      }
     }
   }
 };
@@ -5148,8 +5171,6 @@ const ProgressEvent = evClass(Event, 'ProgressEvent', { lengthComputable: false,
 const MessageEvent = evClass(Event, 'MessageEvent', { data: null, origin: '', lastEventId: '', source: null, ports: [] });
 const SubmitEvent = evClass(Event, 'SubmitEvent', { submitter: null });
 const StorageEvent = evClass(Event, 'StorageEvent', { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
-// Never fired (no CSS animations/transitions); constructible for
-// frameworks that create or `instanceof`-test them (Polymer on YouTube).
 const AnimationEvent = evClass(Event, 'AnimationEvent', { animationName: '', elapsedTime: 0, pseudoElement: '' });
 const TransitionEvent = evClass(Event, 'TransitionEvent', { propertyName: '', elapsedTime: 0, pseudoElement: '' });
 // Rarely constructed events: kept out of the prelude's heap, installed here
@@ -5230,10 +5251,54 @@ defineProps(DataTransfer.prototype, {
 const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
 const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
 const DragEvent = evClass(MouseEvent, 'DragEvent', { dataTransfer: null });
-const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', { returnValue: '' });
+const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', {});
+getters(BeforeUnloadEvent.prototype, { returnValue: [function () { return I.evs(this).$returnValue ?? ''; }, function (v) { I.evs(this).$returnValue = String(v); }] });
 const FormDataEvent = evClass(Event, 'FormDataEvent', { formData: null });
 const MediaQueryListEvent = evClass(Event, 'MediaQueryListEvent', { media: '', matches: false });
 const SecurityPolicyViolationEvent = evClass(Event, 'SecurityPolicyViolationEvent', { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+// Members that are not plain fields.
+const constantsOf = (C, values) => { for (const o of [C, C.prototype]) for (const [k, value] of Object.entries(values)) Object.defineProperty(o, k, { value, enumerable: true }); };
+constantsOf(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
+const init = fields => function (...a) { I.loadChunk('dom'); return I.legacyInit(fields).apply(this, a); };
+// (Made by `createEvent` and the browser only.)
+const TextEvent = new Proxy(evClass(UIEvent, 'TextEvent', { data: '' }), { construct(t, args, target) {
+  if (!args[1] || !(KEY in args[1])) illegal('TextEvent');
+  return Reflect.construct(t, args, target);
+} });
+TextEvent.prototype.constructor = TextEvent;
+defineProps(TextEvent.prototype, { initTextEvent: init(['view', 'data']) });
+I.textInput = (target, data) => {
+  const ev = new TextEvent('textInput', { [KEY]: 1, bubbles: true, cancelable: true, composed: true, view: G, data });
+  I.evs(ev).trusted = true;
+  return dispatch(target, ev);
+};
+defineProps(CompositionEvent.prototype, { initCompositionEvent: init(['view', 'data']) });
+defineProps(StorageEvent.prototype, { initStorageEvent: init(['key', 'oldValue', 'newValue', 'url', 'storageArea']) });
+defineProps(MessageEvent.prototype, { initMessageEvent: init(['data', 'origin', 'lastEventId', 'source', 'ports']) });
+getters(MessageEvent.prototype, { userActivation() { I.evs(this); return null; } });
+getters(PopStateEvent.prototype, { hasUAVisualTransition() { I.evs(this); return false; } });
+// (Chrome gives no `dataTransfer` to edits of plain fields.)
+getters(InputEvent.prototype, { dataTransfer() { return I.evs(this).$dataTransfer ?? null; } });
+defineProps(InputEvent.prototype, { getTargetRanges() { return (I.evs(this).ranges || []).slice(); } });
+class InputDeviceCapabilities {
+  constructor(o) { this[KEY] = !!(o && o.firesTouchEvents); }
+  get firesTouchEvents() { return this[KEY]; }
+}
+Object.defineProperty(InputDeviceCapabilities.prototype, Symbol.toStringTag, { value: 'InputDeviceCapabilities', configurable: true });
+const mouseDevice = new InputDeviceCapabilities();
+getters(UIEvent.prototype, { sourceCapabilities() { return I.evs(this).trusted ? mouseDevice : null; } });
+const boundary = to => function () { const over = /^(mouse|pointer)(over|enter)$/.test(this.type); return over === to ? this.target : this.relatedTarget; };
+getters(I.MouseEvent.prototype, { fromElement: boundary(false), toElement: boundary(true) });
+{
+  // A pen's or finger's angles are not known; samples between frames are
+  // not kept: one event is its only sample.
+  const P = I.PointerEvent.prototype;
+  getters(P, { altitudeAngle() { I.evs(this); return Math.PI / 2; }, azimuthAngle() { I.evs(this); return 0; }, persistentDeviceId() { I.evs(this); return 0; } });
+  defineProps(P, {
+    getCoalescedEvents() { return I.evs(this).trusted && /^pointer(move|rawupdate)$/.test(this.type) ? [this] : []; },
+    getPredictedEvents() { I.evs(this); return []; },
+  });
+}
 // Permissions, media devices, notifications and geolocation live in the
 // `perm` chunk.
 const permChunk = () => (I.loadChunk('perm'), I.perm);
@@ -6649,6 +6714,7 @@ class PerformanceEntry {
   get duration() { return this[KEY].duration; }
   toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }
 }
+I.perfBase = { PE, PerformanceEntry };
 const cloneDetail = d => d === undefined || d === null ? null : G.structuredClone(d);
 class PerformanceMark extends PerformanceEntry {
   constructor(name, opts) {
@@ -6666,52 +6732,49 @@ class PerformanceMeasure extends PerformanceEntry {
 }
 const TIMING_ATTRIBUTES = ['connectStart', 'connectEnd', 'domainLookupStart', 'domainLookupEnd', 'fetchStart',
   'redirectStart', 'redirectEnd', 'requestStart', 'responseStart', 'responseEnd', 'secureConnectionStart',
-  'unloadEventStart', 'unloadEventEnd', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
-  'loadEventStart', 'loadEventEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'workerStart'];
+  'transferSize', 'encodedBodySize', 'decodedBodySize', 'workerStart'];
+const RESPONSE_ATTRIBUTES = ['responseStatus', 'contentType', 'deliveryType', 'renderBlockingStatus', 'finalResponseHeadersStart', 'firstInterimResponseStart', 'contentEncoding'];
+const NAVIGATION_ATTRIBUTES = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
+  'domComplete', 'loadEventStart', 'loadEventEnd', 'activationStart', 'criticalCHRestart', 'notRestoredReasons'];
 // Navigation/resource timing attributes: IDL accessors over the entry's row.
 const timingGetters = (C, extra, fields) => {
   for (const k of fields) Object.defineProperty(C.prototype, k, { get() { return this[KEY][k]; }, enumerable: true, configurable: true });
   for (const k of extra) Object.defineProperty(C.prototype, k, { get() { return this[KEY][k]; }, enumerable: true, configurable: true });
 };
-class PerformanceNavigationTiming extends PerformanceEntry {
-  constructor(token, t) {
-    if (token !== PE) illegal();
-    const loadEnd = t[3];
-    super(PE, N.docUrl(), 'navigation', 0, loadEnd > 0 ? loadEnd : 0, null);
-    Object.assign(this[KEY], {
-      initiatorType: 'navigation', nextHopProtocol: '', redirectCount: 0, navigationType: 'navigate',
-      workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: 0, domainLookupStart: 0,
-      domainLookupEnd: 0, connectStart: 0, connectEnd: 0, secureConnectionStart: 0,
-      requestStart: 0, responseStart: 0, responseEnd: 0, transferSize: 0, encodedBodySize: 0,
-      decodedBodySize: 0, unloadEventStart: 0, unloadEventEnd: 0,
-      domContentLoadedEventStart: t[0], domContentLoadedEventEnd: t[1],
-      loadEventStart: t[2], loadEventEnd: loadEnd,
-    });
-  }
-  toJSON() {
-    const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
-    for (const k of TIMING_ATTRIBUTES) o[k] = this[k];
-    Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, redirectCount: this.redirectCount, type: this.type });
-    return o;
-  }
-}
+// The steps of one request (`vitals::fetch_row`). Name lookup and
+// connecting are not told apart from waiting.
+const fetchFields = (fetch, sent, response) => ({
+  nextHopProtocol: fetch ? fetch[0] : '', workerStart: 0, redirectStart: 0, redirectEnd: 0,
+  domainLookupStart: sent, domainLookupEnd: sent, connectStart: sent, connectEnd: sent, secureConnectionStart: 0,
+  requestStart: sent, responseStart: response, finalResponseHeadersStart: response, firstInterimResponseStart: 0,
+  responseStatus: fetch ? fetch[3] : 0, contentType: fetch ? fetch[4] : '', serverTiming: serverTiming(fetch && fetch[5]),
+  deliveryType: '', renderBlockingStatus: 'non-blocking', contentEncoding: '',
+});
 class PerformanceResourceTiming extends PerformanceEntry {
   constructor(token, row) {
     if (token !== PE) illegal();
-    const [id, url, initiator, start, duration, transfer, encoded, decoded] = row;
+    const [id, url, initiator, start, duration, transfer, encoded, decoded, fetch, allowed] = row;
     super(PE, url, 'resource', start, duration, null);
-    Object.assign(this[KEY], {
-      id, initiatorType: initiator, nextHopProtocol: '', workerStart: 0,
-      redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: start,
-      domainLookupEnd: start, connectStart: start, connectEnd: start, secureConnectionStart: 0,
-      requestStart: start, responseStart: start + duration, responseEnd: start + duration,
-      transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded, serverTiming: [],
+    // (Another origin's resource shows only when it started and ended.)
+    const sent = allowed ? fetch ? fetch[1] : start : 0;
+    Object.assign(this[KEY], fetchFields(fetch, sent, allowed ? fetch ? fetch[2] : start + duration : 0), {
+      id, initiatorType: initiator, fetchStart: start, responseEnd: start + duration,
+      transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded,
     });
   }
   toJSON() {
     const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
-    for (const k of TIMING_ATTRIBUTES) o[k] = this[k];
+    for (const k of [...TIMING_ATTRIBUTES, ...RESPONSE_ATTRIBUTES]) o[k] = this[k];
     Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, serverTiming: this.serverTiming });
+    return o;
+  }
+}
+class PerformanceNavigationTiming extends PerformanceResourceTiming {
+  constructor() { illegal(); }
+  toJSON() {
+    const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+    for (const k of [...TIMING_ATTRIBUTES, ...RESPONSE_ATTRIBUTES, ...NAVIGATION_ATTRIBUTES]) o[k] = this[k];
+    Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, serverTiming: this.serverTiming, redirectCount: this.redirectCount, type: this.type });
     return o;
   }
 }
@@ -6721,22 +6784,39 @@ class PerformancePaintTiming extends PerformanceEntry {
     super(PE, name, 'paint', start, 0, null);
   }
 }
-// Entry types Chrome exposes that this engine never records (observers of
-// them stay empty); pages test `instanceof` or feature-detect them
-// (Expedia: "PerformanceEventTiming is not defined").
-class PerformanceEventTiming extends PerformanceEntry { constructor() { illegal(); } }
-class LargestContentfulPaint extends PerformanceEntry { constructor() { illegal(); } }
-class LayoutShift extends PerformanceEntry { constructor() { illegal(); } }
-class PerformanceLongTaskTiming extends PerformanceEntry { constructor() { illegal(); } }
+class PerformanceServerTiming {
+  constructor() { illegal(); }
+  toJSON() { return { name: this.name, duration: this.duration, description: this.description }; }
+}
+getters(PerformanceServerTiming.prototype, { name() { return this[KEY][0]; }, duration() { return this[KEY][1]; }, description() { return this[KEY][2]; } });
+Object.defineProperty(PerformanceServerTiming.prototype, Symbol.toStringTag, { value: 'PerformanceServerTiming', configurable: true });
+// `Server-Timing: a;dur=5;desc="x y", b`.
+const serverTiming = header => Object.freeze((header ? header.match(/(?:[^,"]|"(?:[^"\\]|\\.)*")+/g) || [] : []).map(part => {
+  const [name, ...params] = part.match(/(?:[^;"]|"(?:[^"\\]|\\.)*")+/g) || [''];
+  const t = [name.trim(), 0, ''], seen = new Set();
+  for (const p of params) {
+    const i = p.indexOf('='), k = (i < 0 ? p : p.slice(0, i)).trim().toLowerCase();
+    let v = i < 0 ? '' : p.slice(i + 1).trim();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    if (v[0] === '"') v = v.slice(1).replace(/"[^"]*$/, '').replace(/\\(.)/g, '$1');
+    if (k === 'dur') t[1] = parseFloat(v) || 0;
+    else if (k === 'desc') t[2] = v;
+  }
+  const o = Object.create(PerformanceServerTiming.prototype);
+  o[KEY] = t;
+  return o;
+}).filter(o => o.name));
+// An entry type this engine never records (`elementtiming` is not
+// supported): pages test `instanceof` or feature-detect it.
 class PerformanceElementTiming extends PerformanceEntry { constructor() { illegal(); } }
 for (const [C, tag] of [[PerformanceEntry, 'PerformanceEntry'], [PerformanceMark, 'PerformanceMark'], [PerformanceMeasure, 'PerformanceMeasure'],
   [PerformanceNavigationTiming, 'PerformanceNavigationTiming'], [PerformanceResourceTiming, 'PerformanceResourceTiming'], [PerformancePaintTiming, 'PerformancePaintTiming'],
-  [PerformanceEventTiming, 'PerformanceEventTiming'], [LargestContentfulPaint, 'LargestContentfulPaint'], [LayoutShift, 'LayoutShift'],
-  [PerformanceLongTaskTiming, 'PerformanceLongTaskTiming'], [PerformanceElementTiming, 'PerformanceElementTiming']]) {
+  [PerformanceElementTiming, 'PerformanceElementTiming']]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
-timingGetters(PerformanceNavigationTiming, ['initiatorType', 'nextHopProtocol', 'redirectCount'], TIMING_ATTRIBUTES);
-timingGetters(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming'], TIMING_ATTRIBUTES);
+timingGetters(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming', ...RESPONSE_ATTRIBUTES], TIMING_ATTRIBUTES);
+timingGetters(PerformanceNavigationTiming, ['redirectCount'], NAVIGATION_ATTRIBUTES);
 Object.defineProperty(PerformanceNavigationTiming.prototype, 'type', {
   get() { return this[KEY].navigationType; }, enumerable: true, configurable: true,
 });
@@ -6759,7 +6839,22 @@ const byStart = list => list.sort((a, b) => a[KEY].start - b[KEY].start);
 // kept); this map mirrors them for observer delivery.
 const paintEntries = [];
 const resourceEntries = new Map();
-const navigationEntry = () => new PerformanceNavigationTiming(PE, N.navTiming());
+const navigationEntry = () => {
+  const t = N.navTiming();
+  const [type, end, status, transfer, encoded, decoded, fetch] = N.navInfo() || ['navigate', 0, 0, 0, 0, 0, null];
+  const sent = fetch ? fetch[1] : 0;
+  const e = Object.create(PerformanceNavigationTiming.prototype);
+  e[KEY] = Object.assign(fetchFields(fetch, sent, fetch ? fetch[2] : end), {
+    name: N.docUrl(), type: 'navigation', start: 0, duration: t[3], detail: null,
+    initiatorType: 'navigation', redirectCount: fetch ? fetch[6] : 0, navigationType: type,
+    fetchStart: 0, responseEnd: end, responseStatus: status, transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded,
+    unloadEventStart: 0, unloadEventEnd: 0, activationStart: 0, criticalCHRestart: 0, notRestoredReasons: null,
+    domInteractive: t[4], domComplete: t[5],
+    domContentLoadedEventStart: t[0], domContentLoadedEventEnd: t[1],
+    loadEventStart: t[2], loadEventEnd: t[3],
+  });
+  return e;
+};
 const makePaintEntry = (name, start) => new PerformancePaintTiming(PE, name, start);
 function syncPaint() {
   const t = N.perfPaintTimes();
@@ -6791,6 +6886,7 @@ function allEntries() {
   if (N.navTiming) out.push(navigationEntry());
   for (const e of resourceEntries.values()) out.push(e);
   for (const e of paintEntries) out.push(e);
+  if (N.navTiming) { I.loadChunk('vitals'); out.push(...I.visibilityEntries()); }
   return byStart(out);
 }
 // Paint entries are read from the engine, which records them during render.
@@ -6841,7 +6937,8 @@ const performanceMembers = {
   getEntriesByType(type) { const t = String(type); return allEntries().filter(e => e[KEY].type === t); },
   get timing() { return perfTiming; },
   get navigation() { return perfNavigation; },
-  get eventCounts() { return perfEventCounts; },
+  get eventCounts() { return I.eventTiming.counts; },
+  get interactionCount() { return I.eventTiming.interactions; },
   // Chrome's non-standard `MemoryInfo` (a heap well under its limit).
   get memory() { return perfMemory; },
   toJSON() { return { timeOrigin: this.timeOrigin }; },
@@ -6855,7 +6952,6 @@ for (const [k, v] of [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORW
 }
 Object.defineProperty(PerformanceNavigation.prototype, Symbol.toStringTag, { value: 'PerformanceNavigation', configurable: true });
 const perfNavigation = Object.create(PerformanceNavigation.prototype);
-const perfEventCounts = new Map();
 const perfMemory = { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 33554432, usedJSHeapSize: 25165824 };
 for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(performanceMembers))) {
   Object.defineProperty(Performance.prototype, k, Object.assign(d, { enumerable: true }));
@@ -6875,7 +6971,7 @@ const TIMING_FIELDS = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 
   const g = {};
   for (const k of TIMING_FIELDS) g[k] = origin;
   for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) g[k] = zero;
-  Object.assign(g, { domInteractive: mark(0), domContentLoadedEventStart: mark(0), domContentLoadedEventEnd: mark(1), domComplete: mark(2), loadEventStart: mark(2), loadEventEnd: mark(3) });
+  Object.assign(g, { domInteractive: mark(4), domContentLoadedEventStart: mark(0), domContentLoadedEventEnd: mark(1), domComplete: mark(5), loadEventStart: mark(2), loadEventEnd: mark(3) });
   getters(PerformanceTiming.prototype, g);
 }
 Object.defineProperty(PerformanceTiming.prototype, Symbol.toStringTag, { value: 'PerformanceTiming', configurable: true });
@@ -6887,6 +6983,63 @@ function clearEntries(type, name) {
   }
 }
 //# end part
+// Event timing: how long trusted events took until the next frame. Entries
+// are made (`vitals` chunk) only for slow events, the first input and
+// observers; counting them costs one map update.
+class EventCounts { constructor() { illegal('EventCounts'); } }
+const COUNTED = 'auxclick click contextmenu dblclick mousedown mouseenter mouseleave mouseout mouseover mouseup pointerover pointerenter pointerdown pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchcancel keydown keypress keyup beforeinput input compositionstart compositionupdate compositionend dragstart dragend dragenter dragleave dragover drop'.split(' ');
+{
+  const counts = new Map(COUNTED.map(t => [t, 0]));
+  const eventCounts = Object.create(EventCounts.prototype);
+  getters(EventCounts.prototype, { size() { return counts.size; } });
+  defineProps(EventCounts.prototype, {
+    entries() { return counts.entries(); }, keys() { return counts.keys(); }, values() { return counts.values(); },
+    get(k) { needArgs(arguments.length, 1, 'get', 'EventCounts'); return counts.get(String(k)); }, has(k) { needArgs(arguments.length, 1, 'has', 'EventCounts'); return counts.has(String(k)); },
+    forEach(f, self) { counts.forEach((v, k) => f.call(self, v, k, this)); },
+  });
+  Object.defineProperty(EventCounts.prototype, Symbol.iterator, { value: EventCounts.prototype.entries, writable: true, configurable: true });
+  Object.defineProperty(EventCounts.prototype, Symbol.toStringTag, { value: 'EventCounts', configurable: true });
+  const T = I.eventTiming = { counts: eventCounts, first: null, slow: [], interactions: 0, notify: null, lastInput: 0, entry: null };
+  const FIRST = /^(pointerdown|mousedown|click|keydown)$/;
+  const POINTERS = { mousedown: 'pointerdown', mouseup: 'pointerup', mouseover: 'pointerover', mouseout: 'pointerout', mouseenter: 'pointerenter', mouseleave: 'pointerleave' };
+  // Ids of one press share a number; it grows by 7, as in Chrome.
+  let id = 100 + Math.floor(Math.random() * 9900), waiting = [];
+  const interaction = name => {
+    if (name === 'pointerdown' || name === 'keydown') { T.interactions++; return id += 7; }
+    return name === 'pointerup' || name === 'click' || name === 'keyup' ? T.interactions ? id : 0 : 0;
+  };
+  // Durations end with the frame that shows the result, or with the
+  // handlers when nothing changed; in steps of 8 ms.
+  const finish = shown => {
+    const list = waiting;
+    waiting = [];
+    for (const r of list) {
+      r.duration = Math.round(Math.max(0, (shown || r.end) - r.start) / 8) * 8;
+      const slow = r.duration >= 104 && T.slow.length < 150;
+      if (slow) T.slow.push(r);
+      if ((slow || T.notify && r.duration >= 16) && T.notify) T.notify(T.entry(r));
+      if (!T.first && FIRST.test(r.name)) {
+        T.first = { ...r, type: 'first-input', entry: null };
+        if (T.notify) T.notify(T.entry(T.first));
+      }
+    }
+  };
+  I.frameSent = () => finish(N.now());
+  const dispatchTrusted = I.dispatchTrusted;
+  I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+    if (!counts.has(type)) return dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    const start = N.now(), target = targetId < 0 ? null : I.wrap(targetId);
+    const result = dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    const end = N.now();
+    if (type === 'mousedown' || type === 'keydown') T.lastInput = start;
+    if (!waiting.length) { N.frameWant(); I.addTimer(() => finish(0), 50, [], false); }
+    for (const name of POINTERS[type] ? [POINTERS[type], type] : [type]) {
+      counts.set(name, counts.get(name) + 1);
+      if (waiting.length < 200) waiting.push({ name, type: 'event', start, begin: start, end, duration: 0, cancelable, target, interactionId: interaction(name), entry: null });
+    }
+    return result;
+  };
+}
 // Chrome keeps the singletons' members on their interface prototypes
 // (`Object.getOwnPropertyNames(screen)` is empty; scripts read
 // `Screen.prototype.width`).
@@ -6902,11 +7055,11 @@ toProto(crypto, Crypto.prototype);
 toProto(history, History.prototype);
 I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: performanceObj });
 
-I.assign(I, { checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
+I.assign(I, { AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
   FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
 ({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, webkitRequestAnimationFrame: G.requestAnimationFrame, webkitCancelAnimationFrame: G.cancelAnimationFrame, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
-  PerformanceEventTiming, LargestContentfulPaint, LayoutShift, PerformanceLongTaskTiming, PerformanceElementTiming, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
+  EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
   NetworkInformation, MediaMetadata, MediaSession, Lock, LockManager, UserActivation, BatteryManager, CredentialsContainer, MediaCapabilities, WakeLock, Scheduling });
@@ -13082,9 +13235,9 @@ function fire(host, type, inputType, data, ranges) {
   ev[EV].trusted = true;
   if (ranges) {
     const statics = ranges.map(r => new G.StaticRange({ startContainer: r.startContainer, startOffset: r.startOffset, endContainer: r.endContainer, endOffset: r.endOffset }));
-    Object.defineProperty(ev, 'getTargetRanges', { value: () => statics.slice(), configurable: true });
+    I.evs(ev).ranges = statics;
   }
-  return host.dispatchEvent(ev);
+  return I.dispatch(host, ev) && (type !== 'beforeinput' || !data || composing || I.textInput(host, data));
 }
 // Text nodes of `host` in tree order.
 function texts(host) {

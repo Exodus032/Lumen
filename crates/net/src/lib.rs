@@ -68,7 +68,7 @@ pub use lumen_common::fetch::MAX_REDIRECTS;
 use lumen_common::fetch::{Walk, method_name};
 use lumen_common::net::{
     CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
-    FetchStream, Fetcher, Method, Mode, Request, Response, ResponseHead, SameSite, Tainting,
+    FetchStream, FetchTiming, Fetcher, Method, Mode, Request, Response, ResponseHead, SameSite, Tainting,
     WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
 };
 use lumen_common::prefs::{EnginePrefs, Prefs};
@@ -116,7 +116,12 @@ pub struct NetFetcher {
     alt_svc: Mutex<alt_svc::AltSvcCache>,
     /// `altsvc.tsv` next to the cookie file, when persistence is enabled.
     alt_svc_file: Option<PathBuf>,
+    /// How the last responses came, by requested URL (newest last).
+    timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
 }
+
+/// Responses [`NetFetcher::timings`] remembers: what one page waits for.
+const MAX_TIMINGS: usize = 256;
 
 impl std::fmt::Debug for NetFetcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -150,6 +155,7 @@ impl NetFetcher {
             blobs: Mutex::default(),
             alt_svc: Mutex::default(),
             alt_svc_file: None,
+            timings: Mutex::default(),
         }
     }
 
@@ -367,6 +373,7 @@ impl NetFetcher {
         buffered: bool,
     ) -> Result<(Walk<'a>, Hop)> {
         let prefs = self.prefs.get();
+        let mut redirects = Some(0);
         loop {
             if let Some(names) = walk.preflight() {
                 let hop = self.send(
@@ -396,6 +403,7 @@ impl NetFetcher {
                     headers.push(("cookie".to_owned(), cookies));
                 }
             }
+            let sent = Instant::now();
             let hop = self.send(
                 &Exchange {
                     url: &walk.url,
@@ -426,9 +434,41 @@ impl NetFetcher {
             );
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {
+                self.remember_timing(request, &hop, sent, redirects.unwrap_or(0));
                 return Ok((walk, hop));
             }
+            // (Only a chain within one origin is told.)
+            redirects = match redirects {
+                Some(n) if walk.url.origin() == request.url.origin() => Some(n + 1),
+                _ => None,
+            };
         }
+    }
+
+    fn remember_timing(&self, request: &Request, hop: &Hop, sent: Instant, redirects: u16) {
+        let text = |name: &str| hop.header(name).map(str::to_owned);
+        let timing = FetchTiming {
+            protocol: match hop.body {
+                HopBody::H1(_) | HopBody::H1Coded(..) => "http/1.1",
+                HopBody::H2(_) => "h2",
+                HopBody::H3(_) => "h3",
+            },
+            request: sent,
+            response: Instant::now(),
+            redirects,
+            status: hop.status,
+            content_type: text("content-type"),
+            server_timing: text("server-timing"),
+            allow_origin: text("timing-allow-origin"),
+            encoded: hop.header("content-length").and_then(|v| v.parse().ok()),
+        };
+        let mut timings = self.timings.lock().unwrap_or_else(PoisonError::into_inner);
+        let url = without_fragment(&request.url);
+        timings.retain(|(u, _)| u != url);
+        if timings.len() >= MAX_TIMINGS {
+            timings.pop_front();
+        }
+        timings.push_back((url.to_string(), timing));
     }
 
     /// One HTTP exchange (no redirect following): over HTTP/3 when the
@@ -990,6 +1030,15 @@ impl Fetcher for NetFetcher {
         }?;
         response.tainting = tainting;
         Ok(response)
+    }
+
+    fn timing(&self, url: &Url) -> Option<FetchTiming> {
+        let url = without_fragment(url);
+        let timings = self.timings.lock().unwrap_or_else(PoisonError::into_inner);
+        timings
+            .iter()
+            .rfind(|(u, _)| u == url)
+            .map(|(_, t)| t.clone())
     }
 
     fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {

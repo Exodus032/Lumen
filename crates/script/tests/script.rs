@@ -1460,6 +1460,7 @@ fn performance_observer_delivers_entries() {
             transfer_size: 42,
             encoded_body_size: 42,
             decoded_body_size: 42,
+            fetch: None,
         });
     f.ctx.run_pending(Instant::now());
     // The mark was delivered when its task ended; the resource row recorded
@@ -1519,6 +1520,7 @@ fn performance_navigation_and_resource_timing() {
             transfer_size: 900,
             encoded_body_size: 800,
             decoded_body_size: 1000,
+            fetch: None,
         });
     f.ctx.dispatch_event(
         EventTarget::Node(NodeId::ROOT),
@@ -1563,6 +1565,7 @@ fn performance_navigation_and_resource_timing() {
                 transfer_size: 10,
                 encoded_body_size: 10,
                 decoded_body_size: 10,
+                fetch: None,
             });
     }
     assert_eq!(

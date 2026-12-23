@@ -26,9 +26,9 @@ class NavigationHistoryEntry extends EventTarget {
   getState() { const k = this[KEY]; return k.gone || k.state === null ? undefined : JSON.parse(k.state); }
 }
 getters(NavigationHistoryEntry.prototype, {
-  url() { const k = this[KEY]; return k.gone ? null : k.url; },
-  key() { const k = this[KEY]; return k.gone ? '' : k.key; },
-  id() { const k = this[KEY]; return k.gone ? '' : k.id; },
+  url() { return this[KEY].url; },
+  key() { return this[KEY].key; },
+  id() { return this[KEY].id; },
   index() { const k = this[KEY]; return k.gone ? -1 : k.index; },
   sameDocument() { const k = this[KEY]; return !k.gone && k.same; },
 });
@@ -394,4 +394,109 @@ N.navUse();
 sync();
 const first = list[current] || null;
 ({ navigation, Navigation, NavigateEvent, NavigationActivation, NavigationCurrentEntryChangeEvent, NavigationDestination, NavigationHistoryEntry, NavigationPrecommitController, NavigationTransition });
+}
+//# chunk vitals
+'use strict';
+{
+const { I, N } = this;
+I.loadChunk('win');
+// What `PerformanceObserver` reports beyond the timeline: event timing (the
+// `win` chunk records it), the largest paint, layout shifts and long tasks
+// (`page/src/vitals.rs`).
+const { KEY, getters, wrap, illegal } = I;
+const { PE, PerformanceEntry } = I.perfBase;
+const make = (C, name, type, start, duration, more) => {
+  const e = Object.create(C.prototype);
+  e[KEY] = Object.assign({ name, type, start, duration, detail: null }, more);
+  return e;
+};
+const define = (C, fields, json) => {
+  getters(C.prototype, Object.fromEntries(fields.map(k => [k, function () { return this[KEY][k]; }])));
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  if (json) I.defineProps(C.prototype, { toJSON() { const o = super_(this); for (const k of json) o[k] = this[k]; return o; } });
+};
+const super_ = e => PerformanceEntry.prototype.toJSON.call(e);
+class PerformanceEventTiming extends PerformanceEntry { constructor() { illegal('PerformanceEventTiming'); } }
+class LargestContentfulPaint extends PerformanceEntry { constructor() { illegal('LargestContentfulPaint'); } }
+class LayoutShift extends PerformanceEntry { constructor() { illegal('LayoutShift'); } }
+class LayoutShiftAttribution { constructor() { illegal('LayoutShiftAttribution'); } }
+class PerformanceLongTaskTiming extends PerformanceEntry { constructor() { illegal('PerformanceLongTaskTiming'); } }
+class TaskAttributionTiming extends PerformanceEntry { constructor() { illegal('TaskAttributionTiming'); } }
+class VisibilityStateEntry extends PerformanceEntry { constructor() { illegal('VisibilityStateEntry'); } }
+// (An element removed from the document is not told.)
+const shown = id => { const n = wrap(id); return n && n.isConnected ? n : null; };
+define(PerformanceEventTiming, ['processingStart', 'processingEnd', 'cancelable', 'interactionId'], ['processingStart', 'processingEnd', 'cancelable']);
+getters(PerformanceEventTiming.prototype, { target() { const t = this[KEY].target; return t && t.isConnected ? t : null; } });
+define(LargestContentfulPaint, ['renderTime', 'loadTime', 'size', 'id', 'url', 'paintTime', 'presentationTime'], ['paintTime', 'presentationTime', 'size', 'renderTime', 'loadTime', 'id', 'url']);
+getters(LargestContentfulPaint.prototype, { element() { return shown(this[KEY].node); } });
+define(LayoutShift, ['value', 'hadRecentInput', 'lastInputTime', 'sources'], ['value', 'hadRecentInput', 'lastInputTime', 'sources']);
+define(LayoutShiftAttribution, ['previousRect', 'currentRect']);
+getters(LayoutShiftAttribution.prototype, { node() { return shown(this[KEY].node); } });
+define(PerformanceLongTaskTiming, ['attribution'], ['attribution']);
+define(TaskAttributionTiming, ['containerType', 'containerSrc', 'containerId', 'containerName'], ['containerType', 'containerSrc', 'containerId', 'containerName']);
+define(VisibilityStateEntry, []);
+
+const round = t => Math.round(t * 10) / 10;
+const entryOf = row => {
+  const [, kind, at] = row;
+  if (kind === 1) {
+    const [node, size, image] = row.slice(3), el = wrap(node);
+    const url = image && el ? String(el.currentSrc || el.src || '') : '';
+    let loadTime = 0;
+    if (url) { const r = I.performance.getEntriesByName(url, 'resource')[0]; if (r) loadTime = r.responseEnd; }
+    return make(LargestContentfulPaint, '', 'largest-contentful-paint', at, 0, { renderTime: at, paintTime: at, presentationTime: at, loadTime, size, id: el ? el.id : '', url, node });
+  }
+  if (kind === 2) {
+    const [value, hadRecentInput, moved] = row.slice(3);
+    const sources = moved.map(m => {
+      const s = Object.create(LayoutShiftAttribution.prototype);
+      s[KEY] = { node: m[0], previousRect: new I.geometry.DOMRectReadOnly(m[1], m[2], m[3], m[4]), currentRect: new I.geometry.DOMRectReadOnly(m[5], m[6], m[7], m[8]) };
+      return s;
+    });
+    return make(LayoutShift, '', 'layout-shift', at, 0, { value, hadRecentInput, lastInputTime: I.eventTiming.lastInput, sources: Object.freeze(sources) });
+  }
+  const container = { containerType: 'window', containerSrc: '', containerId: '', containerName: '' };
+  const attribution = Object.freeze([make(TaskAttributionTiming, 'unknown', 'taskattribution', 0, 0, container)]);
+  return make(PerformanceLongTaskTiming, 'self', 'longtask', round(row[3]), Math.round(row[4]), { attribution });
+};
+let last = 0;
+const kept = { 'largest-contentful-paint': [], 'layout-shift': [], longtask: [] };
+const poll = notify => {
+  for (const row of N.vitals(last)) {
+    last = row[0];
+    const e = entryOf(row), list = kept[e.entryType];
+    if (list.length < 200) list.push(e);
+    if (notify) I.perfNotify(e);
+  }
+};
+I.vitalsReady = () => poll(true);
+const timing = r => make(PerformanceEventTiming, r.name, r.type, r.start, r.duration,
+  { processingStart: r.begin, processingEnd: r.end, cancelable: r.cancelable, target: r.target, interactionId: r.interactionId });
+const T = I.eventTiming;
+T.entry = r => r.entry || (r.entry = timing(r));
+// The entries `observe({ type, buffered: true })` starts with, and from now
+// on notifications of `type`.
+const KINDS = { 'largest-contentful-paint': 1, 'layout-shift': 2, longtask: 4 };
+I.observeVitals = types => {
+  let kinds = 0;
+  for (const t of types) kinds |= KINDS[t] || 0;
+  if (kinds) { poll(true); N.vitalsWant(kinds); }
+  if (types.includes('event') || types.includes('first-input')) T.notify = I.perfNotify;
+};
+I.vitalEntries = type => {
+  if (type === 'event') return T.slow.map(T.entry);
+  if (type === 'first-input') return T.first ? [T.entry(T.first)] : [];
+  if (type === 'visibility-state') return visibility.slice();
+  if (KINDS[type]) { poll(false); return kept[type].slice(); }
+  return [];
+};
+// `document.visibilityState` over time: the first state, then changes.
+const visibility = [make(VisibilityStateEntry, document.visibilityState, 'visibility-state', 0, 0)];
+I.visibilityEntries = () => visibility.slice();
+document.addEventListener('visibilitychange', () => {
+  const e = make(VisibilityStateEntry, document.visibilityState, 'visibility-state', N.now(), 0);
+  if (visibility.length < 50) visibility.push(e);
+  if (I.perfNotify) I.perfNotify(e);
+});
+({ PerformanceEventTiming, LargestContentfulPaint, LayoutShift, LayoutShiftAttribution, PerformanceLongTaskTiming, TaskAttributionTiming, VisibilityStateEntry });
 }

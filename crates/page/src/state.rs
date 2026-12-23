@@ -24,7 +24,7 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
+    NavigationTiming,    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
     ViewportInfo,
 };
 use lumen_common::security::Sandbox;
@@ -45,6 +45,7 @@ use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, Loader, Payload, Target, Work};
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
+use crate::vitals::Vitals;
 
 /// Layout/style passes for `@container` feedback (CSS Containment §4: the
 /// first pass assumes false, then layout-measured sizes are fed back; a
@@ -331,6 +332,9 @@ pub(crate) struct DocState {
     /// only when their `href` changes).
     links: HashSet<NodeId>,
     pub tasks: VecDeque<Task>,
+    /// How the document came, and what performance observers want to know.
+    pub navigation_timing: Option<NavigationTiming>,
+    pub vitals: Vitals,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
     /// A traversal or the load restored a scroll offset in this document.
@@ -564,6 +568,8 @@ impl DocState {
             started: HashSet::new(),
             links,
             tasks: VecDeque::new(),
+            navigation_timing: None,
+            vitals: Vitals::default(),
             entry: SessionEntry::default(),
             scroll_restored: false,
             hash_change: None,
@@ -3279,6 +3285,14 @@ impl ScriptHost for DocState {
         inline: ScrollAlignment,
     ) -> Option<Point> {
         self.scroll_into_view_all(element, block, inline)
+    }
+
+    fn navigation_timing(&self) -> Option<NavigationTiming> {
+        self.navigation_timing.clone()
+    }
+
+    fn observe_layout_shifts(&mut self) {
+        self.vitals.shifts = true;
     }
 
     fn session_entry(&self) -> SessionEntry {

@@ -77,7 +77,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
         "elements" | "svgparts" | "internals" => ELEMENTS,
-        "navigation" => WEBAPIS,
+        "navigation" | "vitals" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -3004,21 +3004,20 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
     });
-    // Resource timing rows `[id, url, initiator, start, duration, transfer,
-    // encodedBodySize, decodedBodySize]`, oldest first. The JS `performance`
+    def!("navInfo", |sh, ctx: Ctx<'js>| crate::vitals::navigation_row(
+        &ctx, &sh
+    ));
+    def!("vitals", |sh, ctx: Ctx<'js>, after: f64| crate::vitals::rows(
+        &ctx, &sh, after
+    ));
+    def!("vitalsWant", |sh, kinds: u8| crate::vitals::want(&sh, kinds));
+    def!("frameWant", |sh| sh.frame_wanted.set(true));
+    // Resource timing rows (`vitals::resource_row`), oldest first. The JS `performance`
     // implementation mirrors them into PerformanceResourceTiming entries.
     def!("perfResources", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
         let out = Array::new(ctx.clone())?;
         for (i, r) in sh.perf_resources.borrow().iter().enumerate() {
-            let row = Array::new(ctx.clone())?;
-            row.set(0, r.id as f64)?;
-            row.set(1, &*r.url)?;
-            row.set(2, &*r.initiator)?;
-            row.set(3, r.start)?;
-            row.set(4, r.duration)?;
-            row.set(5, r.transfer_size as f64)?;
-            row.set(6, r.encoded_body_size as f64)?;
-            row.set(7, r.decoded_body_size as f64)?;
+            let row = crate::vitals::resource_row(&ctx, &sh, r)?;
             out.set(i, row)?;
         }
         Ok(out)

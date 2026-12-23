@@ -28,7 +28,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A finished subresource fetch, as `PerformanceResourceTiming` reports it.
 /// `start`/`end` are Instant values (the script engine converts them to
@@ -44,6 +44,48 @@ pub struct ResourceTiming {
     pub transfer_size: u64,
     pub encoded_body_size: u64,
     pub decoded_body_size: u64,
+    /// What the network layer knows (`None`: cached or not from the network).
+    pub fetch: Option<crate::net::FetchTiming>,
+}
+
+/// How the document came (`PerformanceNavigationTiming`).
+#[derive(Clone, Debug)]
+pub struct NavigationTiming {
+    pub kind: crate::msg::LoadKind,
+    /// When the navigation started: the document's time origin.
+    pub start: Instant,
+    /// When the document's bytes were there.
+    pub end: Instant,
+    pub fetch: Option<crate::net::FetchTiming>,
+    pub status: u16,
+    pub body_size: u64,
+}
+
+/// Something `PerformanceObserver` reports that only the page engine sees.
+#[derive(Clone, Debug)]
+pub enum Vital {
+    /// A larger paint of text or an image than any before.
+    LargestPaint {
+        element: NodeId,
+        size: f64,
+        image: bool,
+    },
+    LayoutShift {
+        value: f64,
+        recent_input: bool,
+        sources: Vec<ShiftSource>,
+    },
+    /// The engine was busy without a break.
+    LongTask { start: Instant, duration: Duration },
+}
+
+/// A box a layout shift moved: its visible part before and after, relative
+/// to the viewport.
+#[derive(Clone, Debug)]
+pub struct ShiftSource {
+    pub node: NodeId,
+    pub before: Rect,
+    pub after: Rect,
 }
 
 impl ResourceTiming {
@@ -63,6 +105,7 @@ impl ResourceTiming {
             transfer_size: encoded_body_size,
             encoded_body_size,
             decoded_body_size: encoded_body_size,
+            fetch: None,
         }
     }
 }
@@ -564,6 +607,14 @@ pub trait ScriptHost {
     }
 
     fn viewport(&self) -> ViewportInfo;
+
+    /// How this document came; `None` in hosts that do not load it.
+    fn navigation_timing(&self) -> Option<NavigationTiming> {
+        None
+    }
+
+    /// A page observes layout shifts from now on.
+    fn observe_layout_shifts(&mut self) {}
 
     /// Whether an [`crate::msg::EngineEvent::PermissionPrompt`] reaches
     /// someone who answers it (the shell). Hosts that cannot show prompts
@@ -1213,6 +1264,14 @@ pub trait ScriptContext {
     /// check their targets in the next animation frame (sizes also change
     /// without script, e.g. when a stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// Entries for performance observers (the host is not borrowed).
+    fn vitals(&mut self, entries: Vec<Vital>) {
+        let _ = entries;
+    }
+
+    /// A frame was handed to the shell: pending event timings end here.
+    fn frame_sent(&mut self) {}
 
     /// The `navigate` event of a navigation the page or the shell carries
     /// out. Does nothing for pages that do not use the Navigation API.

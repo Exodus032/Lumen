@@ -300,9 +300,11 @@ pub(crate) fn form_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     {
         return Some(form);
     }
-    doc.ancestors(id)
-        .take_while(|&a| a != root)
-        .find(|&a| is_el(doc, a, "form"))
+    // (A form outside the document is its tree's root itself.)
+    let within = doc.ancestors(id).take_while(|&a| a != root);
+    within
+        .chain(std::iter::once(root))
+        .find(|&a| a != id && is_el(doc, a, "form"))
 }
 
 /// The form's listed elements in tree order (`form.elements`, which leaves

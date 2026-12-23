@@ -5,6 +5,8 @@
 //! futures state); tab threads may use `std::thread::scope` to fetch several
 //! subresources concurrently.
 
+use std::time::Instant;
+
 use crate::{Error, Origin, Result, Url};
 
 /// Lumen's own `User-Agent`: a plain Lumen token, because a Chrome-shaped UA
@@ -520,6 +522,25 @@ pub struct ResponseHead {
     pub tainting: Tainting,
 }
 
+/// How the last response from a URL came (`PerformanceResourceTiming`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchTiming {
+    /// ALPN name: `http/1.1`, `h2` or `h3`.
+    pub protocol: &'static str,
+    /// When the final request was sent and its response headers came.
+    pub request: Instant,
+    pub response: Instant,
+    pub redirects: u16,
+    pub status: u16,
+    /// Header values, as received.
+    pub content_type: Option<String>,
+    pub server_timing: Option<String>,
+    /// `Timing-Allow-Origin`: who else may see all of this.
+    pub allow_origin: Option<String>,
+    /// `Content-Length` of a coded body.
+    pub encoded: Option<u64>,
+}
+
 /// Sink for a response body delivered as it arrives. Returning `false` from
 /// [`Self::head`]/[`Self::chunk`] stops the transfer (the consumer
 /// cancelled); the body is then released.
@@ -619,6 +640,13 @@ pub trait Fetcher: Send + Sync {
     /// Perform the request, following redirects (max 10). Must enforce a body
     /// size limit (→ [`crate::Error::TooLarge`]) and a timeout (→ [`crate::Error::Timeout`]).
     fn fetch(&self, request: &Request) -> Result<Response>;
+
+    /// How the last response from `url` (the one requested, before
+    /// redirects) came, if it came from the network lately.
+    fn timing(&self, url: &Url) -> Option<FetchTiming> {
+        let _ = url;
+        None
+    }
 
     /// Perform the request, delivering the headers first and then the body
     /// in chunks as they arrive (the default buffers the whole response and

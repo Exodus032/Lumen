@@ -476,6 +476,10 @@ impl Pages {
 }
 
 impl Fetcher for Pages {
+    fn timing(&self, url: &Url) -> Option<lumen_common::net::FetchTiming> {
+        self.inner.timing(url)
+    }
+
     fn fetch(&self, request: &Request) -> Result<Response> {
         // Only the user and the browser's own pages open these.
         if request.destination == Destination::Document

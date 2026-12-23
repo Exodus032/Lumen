@@ -9,6 +9,7 @@ const { I, N } = this;
 const G = globalThis;
 const { ID, KEY, getters, defineProps, memo, domErr, setAttr, removeAttr, nid, wrap, liveElements, insertNode, removeNode, document, HTML_CLASSES, htmlInits, HTMLElement, tokenList } = I;
 const attrOf = (el, a) => N.getAttr(nid(el), a);
+const constants = I.constants = (C, prefix, names, from = 0) => names.split(' ').forEach((k, i) => { for (const o of [C, C.prototype]) Object.defineProperty(o, prefix + k, { value: i + from, enumerable: true, configurable: true }); });
 const setterError = (C, k, why) => `Failed to set the '${k}' property on '${C}': ${why}`;
 
 // --- reflection -------------------------------------------------------------
@@ -311,6 +312,8 @@ EXTRA.HTMLProgressElement = p => {
 // --- others -----------------------------------------------------------------
 EXTRA.HTMLDataListElement = p => getters(p, { options() { const id = nid(this); return memo(this, 'options', () => liveElements(() => N.byTag(id, 'option'))); } });
 EXTRA.HTMLMediaElement = p => {
+  constants(G.HTMLMediaElement, 'NETWORK_', 'EMPTY IDLE LOADING NO_SOURCE');
+  constants(G.HTMLMediaElement, 'HAVE_', 'NOTHING METADATA CURRENT_DATA FUTURE_DATA ENOUGH_DATA');
   const { get, set } = Object.getOwnPropertyDescriptor(p, 'preload');
   getters(p, { preload: [function () { return attrOf(this, 'preload') === '' ? 'auto' : get.call(this); }, set] });
 };
@@ -455,7 +458,7 @@ const make = name => {
   return C;
 };
 const object = (C, state) => { const o = Object.create(C.prototype); o[KEY] = state; return o; };
-const constants = (C, prefix, names, from = 0) => names.split(' ').forEach((k, i) => { for (const o of [C, C.prototype]) Object.defineProperty(o, prefix + k, { value: i + from, enumerable: true, configurable: true }); });
+const constants = I.constants;
 const attr = (el, a) => N.getAttr(nid(el), a);
 const words = (text, list, invalid) => (text === null ? list[0] : list.includes(text) ? text : invalid);
 

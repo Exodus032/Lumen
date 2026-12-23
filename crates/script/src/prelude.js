@@ -72,7 +72,7 @@ const getters = (proto, map) => {
     }
   }
 };
-const illegal = () => { throw new TypeError('Illegal constructor'); };
+const illegal = name => { throw new TypeError(name ? `Failed to construct '${name}': Illegal constructor` : 'Illegal constructor'); };
 const domErr = (name, msg) => name === 'QuotaExceededError' ? (loadChunk('misc'), new I.QuotaExceededError(msg)) : new DOMException(msg || name, name);
 const str = v => (v === null ? 'null' : String(v));
 const nstr = v => (v == null ? '' : String(v));
@@ -506,8 +506,8 @@ class Event {
   }
 }
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) { Event[n] = i; Event.prototype[n] = i; }
-// Event subclasses keep their fields as own read-only properties (no
-// per-field getter functions on the prototypes).
+// Event subclasses keep their fields in the event's private state, as `$name`,
+// behind getters on the prototype (`'key' in KeyboardEvent.prototype`).
 const evClass = (Base, name, fields, extra) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
@@ -516,9 +516,11 @@ const evClass = (Base, name, fields, extra) => {
       init = init || {};
       // (Platform events pass `[KEY]`: their members are exact, so a message
       // whose data is `undefined` keeps it.)
-      for (const k of keys) Object.defineProperty(this, k, { value: init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k], enumerable: true, configurable: true });
+      const s = this[EV];
+      for (const k of keys) s['$' + k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
     }
   } }[name];
+  for (const k of keys) { const f = '$' + k; getters(C.prototype, { [k]() { return evs(this)[f]; } }); }
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   Object.defineProperty(C, 'length', { value: 1 });
   if (extra) defineProps(C.prototype, extra);
@@ -547,8 +549,9 @@ getters(MouseEvent.prototype, {
 const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
 const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, { getModifierState: modState });
 const CustomEvent = evClass(Event, 'CustomEvent', { detail: null }, {
-  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); Object.defineProperty(this, 'detail', { value: detail, enumerable: true, configurable: true }); },
+  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); evs(this).$detail = detail; },
 });
+for (const [i, k] of ['STANDARD', 'LEFT', 'RIGHT', 'NUMPAD'].entries()) for (const o of [KeyboardEvent, KeyboardEvent.prototype]) Object.defineProperty(o, 'DOM_KEY_LOCATION_' + k, { value: i, enumerable: true });
 // The rarer event classes live in the `win` chunk (loaded before any use).
 
 function flatten(opts) { return typeof opts === 'boolean' ? { capture: opts } : opts || {}; }
@@ -596,9 +599,13 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' abort afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
+const HANDLER_EVENTS = ' abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
 const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
+// The old names a trusted event reaches listeners by that have none for the
+// real one: `webkitAnimationEnd` & co.
+const LEGACY_EVENTS = ['webkitAnimationEnd', 'webkitAnimationIteration', 'webkitAnimationStart', 'webkitTransitionEnd'];
+const legacyEvent = type => (type.startsWith('animation') || type === 'transitionend') && LEGACY_EVENTS.find(e => e.slice(6).toLowerCase() === type);
 function handlerEntry(t, type, create) {
   let hs = t[HS];
   if (!hs) {
@@ -612,8 +619,9 @@ function handlerEntry(t, type, create) {
     const target = t;
     h.l = { cb(ev) { return callHandler(target, h, ev); }, capture: false, once: false, passive: false, removed: false, handler: true };
     hs.set(type, h);
-    EventTarget.prototype.addEventListener.call(t, type, h.l.cb);
-    const list = t[LS].get(type);
+    const event = type.startsWith('webkit') && LEGACY_EVENTS.find(e => e.toLowerCase() === type) || type;
+    EventTarget.prototype.addEventListener.call(t, event, h.l.cb);
+    const list = t[LS].get(event);
     list[list.length - 1] = h.l;
   }
   return h;
@@ -720,8 +728,14 @@ function eventPath(target, type, ids) {
 function invoke(t, ev, phase, wantCapture) {
   const s = ev[EV];
   syncAttrHandler(t, s.type);
-  const list = t[LS] && t[LS].get(s.type);
-  if (!list || !list.length) return;
+  if (!t[LS]) return;
+  const type = s.type;
+  let list = t[LS].get(type);
+  if (!list || !list.length) {
+    const old = s.trusted && legacyEvent(type);
+    if (!old || !(list = t[LS].get(old)) || !list.length) return;
+    s.type = old;
+  }
   s.current = t;
   s.phase = phase;
   for (const l of list.slice()) {
@@ -738,7 +752,9 @@ function invoke(t, ev, phase, wantCapture) {
     s.passive = false;
     if (s.stopImm) break;
   }
+  s.type = type;
 }
+I.listens = (t, type) => { syncAttrHandler(t, type); const list = t[LS] && t[LS].get(type); return !!list && list.length > 0; };
 function dispatch(target, ev) {
   const s = ev[EV];
   s.dispatching = true;
@@ -820,6 +836,8 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); loadChunk('forms'); ok = I.formDataStep(target, d.submitter); }
   if (ok && type === 'reset' && I.formReset) I.formReset(target);
   if ((type === 'load' || type === 'error') && targetId >= 0) loadingImgs.delete(targetId);
+  // (The legacy event after `beforeinput`; React listens to it.)
+  if (ok && type === 'beforeinput' && d.data && I.textInput) ok = I.textInput(target, d.data);
   if (type === 'resize' && I.checkMediaLists) I.checkMediaLists();
   if (I.ioEvent) I.ioEvent(type);
   if (!ok && kind === 'clipboard' && type !== 'paste') I.clipboardCommit(ev);
@@ -1660,6 +1678,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
   + 'internals ElementInternals CustomStateSet;'
   + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
+  + 'vitals PerformanceEventTiming LargestContentfulPaint LayoutShift LayoutShiftAttribution PerformanceLongTaskTiming TaskAttributionTiming VisibilityStateEntry;'
+  + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;' +

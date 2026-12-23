@@ -21,11 +21,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["reflect", "elements", "navigation", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "elements", "internals", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
 # Tables that list what each browser has, compared as sets.
 LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}
-HEADERS = {"trusted": POLICY, "violations": POLICY}
+HEADERS = {"trusted": POLICY, "violations": POLICY, "timed": {"Server-Timing": 'db;dur=5.5;desc="a \\"b\\", c", cache;desc=hit;dur=x, , miss'}}
 FIXTURE = """<!doctype html><html><head><title>case</title></head><body>
 <div id="main" class="box wide"><p class="lead">Hello <b>big</b> world</p><p>second</p><!--note-->
 <ul id="list"><li>one</li><li class="on">two</li><li>three</li><li>4</li></ul>
@@ -51,6 +51,8 @@ class Handler(BaseHTTPRequestHandler):
         elif name in CASES or name in LISTS:
             script = f'<script src="/known.js"></script><script src="/harness.js"></script><script src="/{name.removesuffix("-open")}.js"></script><script src="/start.js"></script>'
             body, kind = FIXTURE.replace("</body>", script + "</body>").encode(), "text/html; charset=utf-8"
+        elif name == "timed":
+            body, kind = b"timed response", "text/plain; charset=utf-8"
         else:
             self.send_response(404)
             self.end_headers()
@@ -58,7 +60,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        if kind.startswith("text/html"):
+        if kind.startswith("text/html") or name == "timed":
             for k, v in HEADERS.get(name, {}).items():
                 self.send_header(k, v)
         self.end_headers()
