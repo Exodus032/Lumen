@@ -188,6 +188,12 @@ const normName = n => {
   if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(n)) throw new TypeError(`Invalid name: '${n}'`);
   return n.toLowerCase();
 };
+// HTTP whitespace around a value does not count; line breaks and NUL never pass.
+const headerValue = v => {
+  v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+  if (/[\0\r\n]/.test(v)) throw new TypeError(`Invalid value: '${v}'`);
+  return v;
+};
 class Headers {
   constructor(init) {
     this[KEY] = [];
@@ -196,8 +202,8 @@ class Headers {
     if (typeof init[Symbol.iterator] === 'function') { for (const p of init) { const a = [...p]; if (a.length !== 2) throw new TypeError('Invalid header pair'); this.append(a[0], a[1]); } return; }
     for (const k of Object.keys(init)) this.append(k, init[k]);
   }
-  append(k, v) { this[KEY].push([normName(k), String(v).trim()]); }
-  set(k, v) { k = normName(k); this.delete(k); this[KEY].push([k, String(v).trim()]); }
+  append(k, v) { this[KEY].push([normName(k), headerValue(v)]); }
+  set(k, v) { k = normName(k); v = headerValue(v); this.delete(k); this[KEY].push([k, v]); }
   get(k) { k = normName(k); const l = this[KEY].filter(e => e[0] === k).map(e => e[1]); return l.length ? l.join(', ') : null; }
   getSetCookie() { return []; }
   has(k) { k = normName(k); return this[KEY].some(e => e[0] === k); }
@@ -622,7 +628,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     needArgs(arguments.length, 2, 'setRequestHeader', 'XMLHttpRequest');
     const k = this[KEY];
     if (k.state !== 1 || k.send) throw domErr('InvalidStateError', "The object's state must be OPENED.");
-    k.headers.append(name, value);
+    try { k.headers.append(name, value); }
+    catch (e) { throw domErr('SyntaxError', `Failed to execute 'setRequestHeader' on 'XMLHttpRequest': ${e.message}`); }
   }
   overrideMimeType(m) { this[KEY].mime = String(m); }
   getResponseHeader(name) { const k = this[KEY]; if (!k.res || k.error) return null; return headersFrom(k.res.headers).get(name); }

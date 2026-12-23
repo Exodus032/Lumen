@@ -1,0 +1,24 @@
+[package]
+edition = "2018"
+name = "ruzstd"
+version = "0.7.3"
+authors = ["Moritz Borcherding <moritz.borcherding@web.de>"]
+description = "A decoder for the zstd compression format"
+homepage = "https://github.com/KillingSpark/zstd-rs"
+license = "MIT"
+repository = "https://github.com/KillingSpark/zstd-rs"
+
+[lib]
+name = "ruzstd"
+path = "src/lib.rs"
+
+[dependencies.twox-hash]
+version = "1.6"
+optional = true
+default-features = false
+
+[features]
+default = ["hash", "std"]
+hash = ["dep:twox-hash"]
+rustc-dep-of-std = []
+std = []

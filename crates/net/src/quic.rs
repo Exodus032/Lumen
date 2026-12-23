@@ -8,14 +8,16 @@
 //! per connection; no migration, no key update, no 0-RTT.
 //!
 //! Memory is bounded: the response body by [`BODY_LIMIT`], the send/receive
-//! buffers by the advertised flow-control windows, and every queue by the
-//! connection deadline.
+//! buffers by the advertised flow-control windows (which never let a server
+//! send more than [`MAX_RECEIVED`]), handshake data that arrives out of order
+//! by [`MAX_CRYPTO_GAP`].
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rustls::Side;
 use rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
 use rustls::pki_types::ServerName;
@@ -34,6 +36,21 @@ pub(crate) const BODY_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_DATAGRAM: usize = 1350;
 /// A client Initial datagram must be at least 1200 bytes (RFC 9000 §14.1).
 const MIN_INITIAL: usize = 1200;
+/// Our receive windows, as Chromium's (transport parameters 0x04 to 0x07).
+const CONN_WINDOW: u64 = 15 * 1024 * 1024;
+const STREAM_WINDOW: u64 = 6 * 1024 * 1024;
+/// Most stream bytes a server may send on one connection: the largest body
+/// and room for headers and framing.
+const MAX_RECEIVED: u64 = BODY_LIMIT as u64 + (2 << 20);
+/// Unidirectional streams the server may open (transport parameter 0x09).
+const MAX_SERVER_STREAMS: u64 = 103;
+/// How far ahead of the contiguous part handshake data may arrive.
+const MAX_CRYPTO_GAP: u64 = 64 * 1024;
+/// Pieces of one stream waiting for a gap to be filled.
+const MAX_PIECES: usize = 16 * 1024;
+/// Ranges of received packet numbers remembered; older numbers count as
+/// received.
+const MAX_ACK_RANGES: usize = 64;
 /// AEAD tag length for all TLS 1.3 suites.
 const TAG_LEN: usize = 16;
 /// Header-protection sample length (AES-128/ChaCha20 QUIC).
@@ -131,11 +148,13 @@ fn decode_pn(largest: Option<u64>, truncated: u64, len: usize) -> u64 {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct AckRanges {
     ranges: Vec<(u64, u64)>,
+    /// Everything below is taken as received (a range was forgotten).
+    floor: u64,
 }
 
 impl AckRanges {
     pub fn contains(&self, pn: u64) -> bool {
-        self.ranges.iter().any(|&(lo, hi)| pn >= lo && pn <= hi)
+        pn < self.floor || self.ranges.iter().any(|&(lo, hi)| pn >= lo && pn <= hi)
     }
 
     /// Record `pn`, merging it into a neighbour when adjacent/overlapping.
@@ -158,6 +177,10 @@ impl AckRanges {
             }
             merged.push((lo, hi));
         }
+        if merged.len() > MAX_ACK_RANGES {
+            merged.truncate(MAX_ACK_RANGES);
+            self.floor = merged[MAX_ACK_RANGES - 1].0;
+        }
         self.ranges = merged;
     }
 
@@ -177,13 +200,20 @@ impl AckRanges {
 /// the peer has sent so far (RFC 9000 §4.1 counts the largest offset).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RecvFlow {
-    pub limit: u64,
-    pub used: u64,
+    /// What the peer may send in all, as advertised.
+    limit: u64,
+    used: u64,
+    window: u64,
 }
 
 impl RecvFlow {
-    pub fn new(limit: u64) -> RecvFlow {
-        RecvFlow { limit, used: 0 }
+    /// `window`: what the transport parameters advertised.
+    pub fn new(window: u64) -> RecvFlow {
+        RecvFlow {
+            limit: window,
+            used: 0,
+            window,
+        }
     }
 
     /// Record a stream's new highest offset. Fails when the peer exceeds the
@@ -200,13 +230,15 @@ impl RecvFlow {
         Ok(growth)
     }
 
-    pub fn update_limit(&mut self, limit: u64) {
+    /// The new limit to advertise once more than half of the window is used,
+    /// never above [`MAX_RECEIVED`].
+    pub fn grant(&mut self) -> Option<u64> {
+        let limit = (self.used + self.window).min(MAX_RECEIVED);
+        if (self.limit - self.used) * 2 >= self.window || limit <= self.limit {
+            return None;
+        }
         self.limit = limit;
-    }
-
-    /// Whether a window extension is worth sending (over half consumed).
-    pub fn should_extend(&self) -> bool {
-        self.used * 2 > self.limit
+        Some(limit)
     }
 }
 
@@ -685,7 +717,7 @@ impl Congestion {
 // ------------------------------------------------------- handshake helpers
 
 /// The QUIC key suite: TLS_AES_128_GCM_SHA256 with ring's QUIC AEAD/HP.
-fn quic_suite() -> quic::Suite {
+pub(crate) fn quic_suite() -> quic::Suite {
     let tls13 = TLS13_AES_128_GCM_SHA256
         .tls13()
         .expect("TLS 1.3 cipher suite");
@@ -695,27 +727,20 @@ fn quic_suite() -> quic::Suite {
     }
 }
 
-/// Build the TLS client config for QUIC: webpki roots (the same trust store
-/// as the HTTP/1.1 path) and ALPN `h3`.
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    use std::sync::LazyLock;
-    static CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
-        rustls::client::set_chrome_hello_hosts(lumen_common::net::is_chrome_ua_host);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = rustls::ClientConfig::builder_with_provider(provider)
-            // Chrome sends an ECH GREASE extension on every ClientHello;
-            // `with_ech` also selects TLS 1.3 only, which is all QUIC uses.
-            .with_ech(rustls::crypto::ring::hpke::grease_mode())
-            .expect("ECH GREASE setup")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h3".to_vec()];
-        config.cert_decompressors = crate::tcp::cert_decompressors();
-        Arc::new(config)
-    });
-    CONFIG.clone()
+/// The TLS client config for QUIC: `roots` (the same trust store as the
+/// HTTP/1.1 path) and ALPN `h3`.
+pub(crate) fn tls_config(roots: Arc<rustls::RootCertStore>) -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        // Chrome sends an ECH GREASE extension on every ClientHello;
+        // `with_ech` also selects TLS 1.3 only, which is all QUIC uses.
+        .with_ech(rustls::crypto::ring::hpke::grease_mode())
+        .expect("ECH GREASE setup")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    config.cert_decompressors = crate::tcp::cert_decompressors();
+    config
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
@@ -723,6 +748,31 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     let provider = rustls::crypto::ring::default_provider();
     provider.secure_random.fill(&mut out).expect("system RNG");
     out
+}
+
+/// The integrity tag of a Retry packet (RFC 9001 §5.8): `packet` without its
+/// tag, in answer to an Initial packet to `original_dcid`.
+pub(crate) fn retry_tag(original_dcid: &[u8], packet: &[u8]) -> [u8; TAG_LEN] {
+    const KEY: [u8; 16] = [
+        0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8,
+        0x4e,
+    ];
+    const NONCE: [u8; 12] = [
+        0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
+    ];
+    let mut pseudo = Vec::with_capacity(1 + original_dcid.len() + packet.len());
+    pseudo.push(original_dcid.len() as u8);
+    pseudo.extend_from_slice(original_dcid);
+    pseudo.extend_from_slice(packet);
+    let key = UnboundKey::new(&AES_128_GCM, &KEY).expect("key length");
+    let tag = LessSafeKey::new(key)
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(NONCE),
+            Aad::from(pseudo),
+            &mut [],
+        )
+        .expect("tag of an empty plaintext");
+    tag.as_ref().try_into().expect("tag length")
 }
 
 /// Encode the transport parameters we send. This mirrors Chromium's client
@@ -745,12 +795,12 @@ fn encode_transport_params(scid: &[u8]) -> Vec<u8> {
     }
     tp(&mut out, 0x01, &int(30_000)); // max_idle_timeout
     tp(&mut out, 0x03, &int(1472)); // max_udp_payload_size
-    tp(&mut out, 0x04, &int(15 * 1024 * 1024)); // initial_max_data
-    tp(&mut out, 0x05, &int(6 * 1024 * 1024)); // initial_max_stream_data_bidi_local
-    tp(&mut out, 0x06, &int(6 * 1024 * 1024)); // initial_max_stream_data_bidi_remote
-    tp(&mut out, 0x07, &int(6 * 1024 * 1024)); // initial_max_stream_data_uni
+    tp(&mut out, 0x04, &int(CONN_WINDOW)); // initial_max_data
+    tp(&mut out, 0x05, &int(STREAM_WINDOW)); // initial_max_stream_data_bidi_local
+    tp(&mut out, 0x06, &int(STREAM_WINDOW)); // initial_max_stream_data_bidi_remote
+    tp(&mut out, 0x07, &int(STREAM_WINDOW)); // initial_max_stream_data_uni
     tp(&mut out, 0x08, &int(100)); // initial_max_streams_bidi
-    tp(&mut out, 0x09, &int(103)); // initial_max_streams_uni
+    tp(&mut out, 0x09, &int(MAX_SERVER_STREAMS)); // initial_max_streams_uni
     tp(&mut out, 0x0f, scid); // initial_source_connection_id
     tp(&mut out, 0x20, &int(65_536)); // max_datagram_frame_size
     // Chromium's Google-only parameters (quiche constants 0x3127/0x3128).
@@ -760,8 +810,14 @@ fn encode_transport_params(scid: &[u8]) -> Vec<u8> {
 }
 
 /// The peer's transport parameters we need.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PeerParams {
+    /// The connection IDs the server saw and chose, which only it can vouch
+    /// for: `original_destination_connection_id`,
+    /// `initial_source_connection_id`, `retry_source_connection_id`.
+    original_dcid: Option<Vec<u8>>,
+    initial_scid: Option<Vec<u8>>,
+    retry_scid: Option<Vec<u8>>,
     max_data: u64,
     max_stream_bidi: u64,
     max_stream_uni: u64,
@@ -773,6 +829,9 @@ struct PeerParams {
 impl PeerParams {
     fn parse(bytes: &[u8]) -> Result<PeerParams> {
         let mut params = PeerParams {
+            original_dcid: None,
+            initial_scid: None,
+            retry_scid: None,
             max_data: 0,
             max_stream_bidi: 0,
             max_stream_uni: 0,
@@ -794,6 +853,9 @@ impl PeerParams {
                 read_varint(value, &mut p)
             };
             match id {
+                0x00 => params.original_dcid = Some(value.to_vec()),
+                0x0f => params.initial_scid = Some(value.to_vec()),
+                0x10 => params.retry_scid = Some(value.to_vec()),
                 0x04 => params.max_data = number().unwrap_or(0),
                 0x06 => params.max_stream_bidi = number().unwrap_or(0),
                 0x07 => params.max_stream_uni = number().unwrap_or(0),
@@ -809,50 +871,57 @@ impl PeerParams {
     }
 }
 
-/// TLS handshake bytes reassembled in order, tolerating reordering/overlap.
+/// Handshake or stream bytes reassembled in order, tolerating reordering and
+/// overlap.
 #[derive(Debug, Default)]
-struct Reasm {
-    next: u64,
+pub(crate) struct Reasm {
+    /// Everything below was returned.
+    pub next: u64,
+    /// Pieces after a gap, which do not overlap.
     pending: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Reasm {
     /// Insert a chunk; returns the newly contiguous bytes in order.
-    fn insert(&mut self, offset: u64, data: &[u8]) -> Vec<u8> {
-        if data.is_empty() {
-            return Vec::new();
+    pub fn insert(&mut self, offset: u64, data: &[u8]) -> Vec<u8> {
+        let skip = self.next.saturating_sub(offset).min(data.len() as u64);
+        let mut data = &data[skip as usize..];
+        let mut at = offset + skip;
+        if self.pending.is_empty() && at == self.next {
+            self.next += data.len() as u64;
+            return data.to_vec();
         }
-        let end = offset + data.len() as u64;
-        if end <= self.next {
-            return Vec::new();
-        }
-        if offset <= self.next {
-            let skip = (self.next - offset) as usize;
-            let fresh = &data[skip..];
-            let mut out = fresh.to_vec();
-            self.next += fresh.len() as u64;
-            // Absorb anything that has become contiguous from the pending map.
-            while let Some((&at, _)) = self.pending.first_key_value() {
-                if at > self.next {
-                    break;
-                }
-                let chunk = self.pending.remove(&at).expect("present");
-                if at + chunk.len() as u64 <= self.next {
-                    continue;
-                }
-                let skip = (self.next - at) as usize;
-                out.extend_from_slice(&chunk[skip..]);
-                self.next += (chunk.len() - skip) as u64;
+        // Keep only what no other piece holds.
+        while !data.is_empty() {
+            let known = match self.pending.range(..=at).next_back() {
+                Some((start, piece)) => (start + piece.len() as u64).saturating_sub(at),
+                None => 0,
+            };
+            if known > 0 {
+                let n = known.min(data.len() as u64);
+                data = &data[n as usize..];
+                at += n;
+                continue;
             }
-            out
-        } else {
-            let entry = self.pending.entry(offset).or_default();
-            if end > offset + entry.len() as u64 {
-                let skip = entry.len();
-                entry.extend_from_slice(&data[skip..]);
-            }
-            Vec::new()
+            let gap = match self.pending.range(at..).next() {
+                Some((start, _)) => start - at,
+                None => u64::MAX,
+            };
+            let n = gap.min(data.len() as u64);
+            self.pending.insert(at, data[..n as usize].to_vec());
+            data = &data[n as usize..];
+            at += n;
         }
+        let mut out = Vec::new();
+        while let Some(piece) = self.pending.remove(&self.next) {
+            self.next += piece.len() as u64;
+            if out.is_empty() {
+                out = piece;
+            } else {
+                out.extend_from_slice(&piece);
+            }
+        }
+        out
     }
 }
 
@@ -906,18 +975,53 @@ struct RecvStream {
     fin_at: Option<u64>,
     kind: Option<StreamKind>,
     flow: RecvFlow,
-    headers_seen: bool,
+    /// The HTTP/3 frame whose payload is arriving, and how much is missing.
+    frame: Option<(u64, u64)>,
     /// A HEADERS block referenced dynamic QPACK entries that had not arrived
     /// yet; the block is still at the front of `buffer`.
     blocked: bool,
 }
 
 impl RecvStream {
-    fn new(flow_limit: u64) -> RecvStream {
+    fn new() -> RecvStream {
         RecvStream {
-            flow: RecvFlow::new(flow_limit),
+            flow: RecvFlow::new(STREAM_WINDOW),
             ..RecvStream::default()
         }
+    }
+
+    /// Read frame headers and hand the payload of every frame but HEADERS to
+    /// `payload` as it arrives, without waiting for the whole frame. Stops at
+    /// a HEADERS frame (`true`) or for lack of bytes.
+    fn frames(&mut self, mut payload: impl FnMut(u64, &[u8], u64) -> Result<()>) -> Result<bool> {
+        let mut pos = 0;
+        let headers = loop {
+            if let Some((kind, missing)) = &mut self.frame {
+                if *kind == h3::FRAME_HEADERS {
+                    break true;
+                }
+                let n =
+                    (self.buffer.len() - pos).min(usize::try_from(*missing).unwrap_or(usize::MAX));
+                payload(*kind, &self.buffer[pos..pos + n], *missing)?;
+                pos += n;
+                *missing -= n as u64;
+                if *missing > 0 {
+                    break false;
+                }
+                self.frame = None;
+            }
+            let mut at = pos;
+            let (Some(kind), Some(len)) = (
+                read_varint(&self.buffer, &mut at),
+                read_varint(&self.buffer, &mut at),
+            ) else {
+                break false;
+            };
+            pos = at;
+            self.frame = Some((kind, len));
+        };
+        self.buffer.drain(..pos);
+        Ok(headers)
     }
 
     /// Whether the whole stream has been received: FIN seen and all bytes
@@ -950,18 +1054,24 @@ pub(crate) struct H3Request {
     /// Regular fields (already includes cookies and `accept-encoding`).
     pub headers: Vec<(String, String)>,
     pub deadline: Instant,
+    pub tls: Arc<rustls::ClientConfig>,
 }
 
 /// One QUIC connection carrying one HTTP/3 request.
-struct Connection {
+pub(crate) struct Connection {
     socket: UdpSocket,
     tls: quic::ClientConnection,
     suite: quic::Suite,
-    name: ServerName<'static>,
     local_cid: Vec<u8>,
+    /// Where our packets go: a random ID, then the one a Retry packet named,
+    /// then the one of the server's first Initial packet.
     peer_cid: Vec<u8>,
+    /// The random one.
+    original_dcid: Vec<u8>,
+    retry_scid: Option<Vec<u8>>,
     token: Vec<u8>,
-    retried: bool,
+    /// A packet of the server was decrypted.
+    heard: bool,
     request: H3Request,
     spaces: [Space; 3],
     output_space: usize,
@@ -989,19 +1099,26 @@ impl Connection {
         let name = ServerName::try_from(request.sni.clone())
             .map_err(|e| Error::Network(format!("invalid server name: {e}")))?;
         let suite = quic_suite();
-        let tls = Self::make_tls(&name, &local_cid)?;
+        let tls = quic::ClientConnection::new(
+            Arc::clone(&request.tls),
+            quic::Version::V1,
+            name,
+            encode_transport_params(&local_cid),
+        )
+        .map_err(|e| Error::Network(format!("QUIC TLS setup failed: {e}")))?;
         let mut spaces = [Space::default(), Space::default(), Space::default()];
         spaces[0].keys = Some(suite.keys(&dcid, Side::Client, quic::Version::V1));
         let mut conn = Connection {
             socket,
             tls,
             suite,
-            name,
             local_cid,
-            peer_cid: dcid,
+            peer_cid: dcid.clone(),
+            original_dcid: dcid,
+            retry_scid: None,
             token: Vec::new(),
-            retried: false,
-            conn_recv: RecvFlow::new(BODY_LIMIT as u64 + (1 << 20)),
+            heard: false,
+            conn_recv: RecvFlow::new(CONN_WINDOW),
             conn_send: SendFlow::new(0),
             stream_send: SendFlow::new(0),
             uni_send: SendFlow::new(0),
@@ -1024,24 +1141,16 @@ impl Connection {
         Ok(conn)
     }
 
-    fn make_tls(name: &ServerName<'static>, scid: &[u8]) -> Result<quic::ClientConnection> {
-        quic::ClientConnection::new(
-            tls_config(),
-            quic::Version::V1,
-            name.clone(),
-            encode_transport_params(scid),
-        )
-        .map_err(|e| Error::Network(format!("QUIC TLS setup failed: {e}")))
+    fn max_ack_delay(&self, kind: usize) -> Duration {
+        match &self.params {
+            _ if kind != 2 => Duration::ZERO,
+            Some(params) => params.max_ack_delay,
+            None => Duration::from_millis(25),
+        }
     }
 
     fn pto(&self, kind: usize) -> Duration {
-        let max_ack_delay = if kind == 2 {
-            self.params
-                .map_or(Duration::from_millis(25), |p| p.max_ack_delay)
-        } else {
-            Duration::ZERO
-        };
-        let base = self.rtt.pto(max_ack_delay);
+        let base = self.rtt.pto(self.max_ack_delay(kind));
         let shift = self.spaces[kind].pto_count.min(10);
         base.saturating_mul(1 << shift)
     }
@@ -1066,7 +1175,16 @@ impl Connection {
             && let Some(raw) = self.tls.quic_transport_parameters().map(<[u8]>::to_vec)
         {
             let params = PeerParams::parse(&raw)?;
-            self.params = Some(params);
+            // RFC 9000 §7.3: whoever made up a connection ID on the way here
+            // cannot make up these.
+            if params.original_dcid.as_deref() != Some(&*self.original_dcid)
+                || params.initial_scid.as_deref() != Some(&*self.peer_cid)
+                || params.retry_scid != self.retry_scid
+            {
+                return Err(Error::Network(
+                    "QUIC connection IDs do not match the handshake".into(),
+                ));
+            }
             self.conn_send = SendFlow::new(params.max_data);
             self.stream_send = SendFlow::new(params.max_stream_bidi);
             self.uni_send = SendFlow::new(params.max_stream_uni);
@@ -1075,6 +1193,7 @@ impl Connection {
                     "peer allows no bidirectional streams".into(),
                 ));
             }
+            self.params = Some(params);
         }
         self.send_queued_crypto(0)?;
         self.send_queued_crypto(1)?;
@@ -1280,6 +1399,10 @@ impl Connection {
         self.socket
             .send(&packet)
             .map_err(|e| Error::Network(format!("QUIC send failed: {e}")))?;
+        if kind == 1 {
+            // RFC 9001 §4.9.1: the Initial keys are public.
+            self.discard(0);
+        }
         self.spaces[kind].next_pn += 1;
         if ack_eliciting {
             let now = Instant::now();
@@ -1298,21 +1421,23 @@ impl Connection {
                 },
             );
             if space.pto_deadline.is_none() {
-                let max_ack_delay = if kind == 2 {
-                    self.params
-                        .map_or(Duration::from_millis(25), |p| p.max_ack_delay)
-                } else {
-                    Duration::ZERO
-                };
-                space.pto_deadline = Some(now + self.rtt.pto(max_ack_delay));
+                self.spaces[kind].pto_deadline = Some(now + self.rtt.pto(self.max_ack_delay(kind)));
             }
             self.cc.on_sent(size);
         }
         Ok(true)
     }
 
+    /// Forget a packet number space: its packets are neither read, sent nor
+    /// missed any more.
+    fn discard(&mut self, kind: usize) {
+        let space = std::mem::take(&mut self.spaces[kind]);
+        let in_flight: u64 = space.sent.values().map(|sent| sent.size).sum();
+        self.cc.bytes_in_flight = self.cc.bytes_in_flight.saturating_sub(in_flight);
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn build_packet(
+    pub(crate) fn build_packet(
         keys: &Keys,
         kind: usize,
         pn: u64,
@@ -1407,7 +1532,7 @@ impl Connection {
 
     /// Remove header protection and decrypt one packet. Returns the packet
     /// number and plaintext frames, or `None` if it does not authenticate.
-    fn open_packet(
+    pub(crate) fn open_packet(
         keys: &Keys,
         packet: &mut [u8],
         pn_offset: usize,
@@ -1463,42 +1588,33 @@ impl Connection {
                     data[pos + 4],
                 ]);
                 let mut at = pos + 5;
-                let Some(dcid_len) = data.get(at).copied().map(usize::from) else {
+                let Some(dcid) = read_cid(data, &mut at) else {
                     break;
                 };
-                at += 1;
-                if at + dcid_len > data.len() {
-                    break;
-                }
-                at += dcid_len;
-                let Some(scid_len) = data.get(at).copied().map(usize::from) else {
+                let Some(scid) = read_cid(data, &mut at) else {
                     break;
                 };
-                at += 1;
-                if at + scid_len > data.len() {
+                if dcid != self.local_cid {
                     break;
                 }
-                let scid = &data[at..at + scid_len];
-                at += scid_len;
-                if version == 0 {
+                if version == 0 && !self.heard {
                     return Err(Error::Network(
                         "QUIC version negotiation (no version 1)".into(),
                     ));
                 }
                 if version != QUIC_VERSION {
-                    return Err(Error::Network(format!(
-                        "unsupported QUIC version {version}"
-                    )));
+                    break;
                 }
                 let kind_bits = (first >> 4) & 0x03;
                 if kind_bits == 3 {
                     // Retry: everything up to the 16-byte integrity tag is
                     // the token.
-                    if at + 16 > data.len() {
-                        break;
+                    if at + TAG_LEN < data.len() {
+                        let (packet, tag) = data[pos..].split_at(data.len() - pos - TAG_LEN);
+                        if retry_tag(&self.peer_cid, packet) == *tag {
+                            self.on_retry(scid, packet[at - pos..].to_vec())?;
+                        }
                     }
-                    let token = data[at..data.len() - 16].to_vec();
-                    self.on_retry(scid.to_vec(), token)?;
                     return Ok(());
                 }
                 let kind = match kind_bits {
@@ -1522,10 +1638,11 @@ impl Connection {
                 if packet_end > data.len() {
                     break;
                 }
-                if kind == 0 && !scid.is_empty() {
-                    // The server's source connection ID becomes our
-                    // destination connection ID.
-                    self.peer_cid = scid.to_vec();
+                // The server's first source connection ID becomes our
+                // destination connection ID, and it keeps it.
+                if self.heard && scid != self.peer_cid {
+                    pos = packet_end;
+                    continue;
                 }
                 let mut packet = data[pos..packet_end].to_vec();
                 let pn_offset = at - pos;
@@ -1536,12 +1653,16 @@ impl Connection {
                     })
                 };
                 if let Some((pn, plain)) = opened {
+                    if !self.heard {
+                        self.heard = true;
+                        self.peer_cid = scid.to_vec();
+                    }
                     self.on_packet(kind, pn, &plain, now)?;
                 }
                 pos = packet_end;
             } else {
                 let pn_offset = 1 + self.local_cid.len();
-                if pn_offset > data.len() {
+                if data[pos + 1..].get(..self.local_cid.len()) != Some(&*self.local_cid) {
                     break;
                 }
                 let mut packet = data[pos..].to_vec();
@@ -1633,7 +1754,10 @@ impl Connection {
                     params.max_streams_uni = max;
                 }
             }
-            Frame::HandshakeDone => self.handshake_done = true,
+            Frame::HandshakeDone => {
+                self.handshake_done = true;
+                self.discard(1);
+            }
             Frame::PathChallenge(data) => {
                 let _ = self.send_frames(2, vec![Frame::PathResponse(data)], false);
             }
@@ -1663,10 +1787,14 @@ impl Connection {
     }
 
     fn on_crypto(&mut self, kind: usize, offset: u64, data: &[u8]) -> Result<()> {
-        let delta = {
-            let space = &mut self.spaces[kind];
-            space.recv_crypto.insert(offset, data)
-        };
+        let reasm = &mut self.spaces[kind].recv_crypto;
+        let end = offset.saturating_add(data.len() as u64);
+        if end.saturating_sub(reasm.next) > MAX_CRYPTO_GAP || reasm.pending.len() > MAX_PIECES {
+            return Err(Error::Network(
+                "QUIC handshake data exceeds the buffer".into(),
+            ));
+        }
+        let delta = reasm.insert(offset, data);
         if delta.is_empty() {
             return Ok(());
         }
@@ -1699,6 +1827,9 @@ impl Connection {
             return Ok(());
         }
         let largest = ack.ranges[0].1;
+        if largest >= self.spaces[kind].next_pn {
+            return Err(Error::Network("peer acknowledged an unsent packet".into()));
+        }
         let mut rtt_sample = None;
         let mut acked_bytes = 0u64;
         let mut lost_frames = Vec::new();
@@ -1826,14 +1957,12 @@ impl Connection {
         if id != 0 && !uni {
             return Ok(());
         }
+        if uni && id >> 2 >= MAX_SERVER_STREAMS {
+            return Err(Error::Network("peer opened too many streams".into()));
+        }
         let highest = offset + data.len() as u64;
-        let flow_limit = if id == 0 {
-            BODY_LIMIT as u64 + (1 << 16)
-        } else {
-            1 << 16
-        };
         let mut stream = self.streams.remove(&id).unwrap_or_else(|| {
-            let mut stream = RecvStream::new(flow_limit);
+            let mut stream = RecvStream::new();
             if uni {
                 stream.kind = Some(StreamKind::Unknown);
             } else {
@@ -1863,15 +1992,11 @@ impl Connection {
         // Extend the receive windows once they are more than half consumed,
         // so a long response is never blocked by our own flow control.
         let mut updates = Vec::new();
-        if self.conn_recv.should_extend() {
-            let limit = self.conn_recv.used + (8 << 20);
-            self.conn_recv.update_limit(limit);
-            updates.push(Frame::MaxData(limit));
-        }
-        if stream.flow.should_extend() {
-            let limit = stream.flow.used + (8 << 20);
-            stream.flow.update_limit(limit);
-            updates.push(Frame::MaxStreamData { id, max: limit });
+        updates.extend(self.conn_recv.grant().map(Frame::MaxData));
+        let grant = stream.flow.grant();
+        updates.extend(grant.map(|max| Frame::MaxStreamData { id, max }));
+        if stream.reasm.pending.len() > MAX_PIECES {
+            return Err(Error::Network("stream in too many pieces".into()));
         }
         let fresh = stream.reasm.insert(offset, data);
         let had_fresh = !fresh.is_empty();
@@ -1906,19 +2031,12 @@ impl Connection {
         }
         match stream.kind {
             Some(StreamKind::Request) => self.parse_request_stream(stream, id),
-            Some(StreamKind::Control) => {
-                let mut pos = 0;
-                // SETTINGS/GOAWAY and other control frames: read and ignore.
-                while let Some((frame, used)) = h3::read_frame(&stream.buffer[pos..]) {
-                    if let h3::H3Frame::GoAway(_) = frame {
-                        // Server will not accept new requests; the current one
-                        // may still complete.
-                    }
-                    pos += used;
-                }
-                stream.buffer.drain(..pos);
-                Ok(())
-            }
+            // SETTINGS/GOAWAY and other control frames: read and ignore (the
+            // current request may complete after a GOAWAY).
+            Some(StreamKind::Control) => match stream.frames(|_, _, _| Ok(()))? {
+                false => Ok(()),
+                true => Err(Error::Network("HEADERS on the control stream".into())),
+            },
             Some(StreamKind::QpackEncoder) => {
                 if self.qpack.feed_encoder(&mut stream.buffer).is_err() {
                     return Err(Error::Network("bad QPACK encoder stream".into()));
@@ -1955,49 +2073,53 @@ impl Connection {
     }
 
     fn parse_request_stream(&mut self, stream: &mut RecvStream, id: u64) -> Result<()> {
-        let mut pos = 0;
-        while pos < stream.buffer.len() {
-            let Some((frame, used)) = h3::read_frame(&stream.buffer[pos..]) else {
+        let body = &mut self.body;
+        while stream.frames(|kind, payload, missing| {
+            if kind == h3::FRAME_DATA {
+                if missing > (BODY_LIMIT - body.len()) as u64 {
+                    return Err(Error::TooLarge);
+                }
+                body.extend_from_slice(payload);
+            }
+            Ok(())
+        })? {
+            // The HEADERS frame is kept at the front of the buffer until it is
+            // whole and the encoder stream has inserted what it references.
+            let len = stream.frame.map_or(0, |(_, len)| len);
+            if len > h3::MAX_FIELD_SECTION as u64 {
+                return Err(Error::Network("response headers too large".into()));
+            }
+            let Some(payload) = stream.buffer.get(..len as usize) else {
                 break;
             };
-            pos += used;
-            match frame {
-                h3::H3Frame::Headers(payload) => {
-                    let section = match self.qpack.decode(payload) {
-                        Ok(h3::Section::Decoded(section)) => section,
-                        Ok(h3::Section::Blocked) => {
-                            // Keep this HEADERS frame at the front of the
-                            // buffer and retry when the encoder stream inserts
-                            // the referenced entries.
-                            stream.blocked = true;
-                            stream.buffer.drain(..pos);
-                            return Ok(());
-                        }
-                        Err(()) => {
-                            return Err(Error::Network("bad QPACK header block".into()));
-                        }
-                    };
-                    stream.blocked = false;
-                    let status = section
-                        .status()
-                        .ok_or_else(|| Error::Network("response has no :status".into()))?;
+            let section = match self.qpack.decode(payload) {
+                Ok(h3::Section::Decoded(section)) => section,
+                Ok(h3::Section::Blocked) => {
+                    stream.blocked = true;
+                    return Ok(());
+                }
+                Err(()) => {
+                    return Err(Error::Network("bad QPACK header block".into()));
+                }
+            };
+            stream.blocked = false;
+            stream.frame = None;
+            stream.buffer.drain(..len as usize);
+            let got_final = matches!(self.response_headers, Some((200.., _)));
+            match section.status() {
+                // (Informational responses come before the final one.)
+                Some(status) if !got_final => {
                     let headers = section
                         .headers()
                         .map(|(name, value)| (name.clone(), value.clone()))
                         .collect();
                     self.response_headers = Some((status, headers));
-                    stream.headers_seen = true;
                 }
-                h3::H3Frame::Data(payload) => {
-                    if self.body.len() + payload.len() > BODY_LIMIT {
-                        return Err(Error::TooLarge);
-                    }
-                    self.body.extend_from_slice(payload);
-                }
-                _ => {}
+                // Trailers.
+                None if got_final => {}
+                _ => return Err(Error::Network("unexpected response headers".into())),
             }
         }
-        stream.buffer.drain(..pos);
         if stream.complete() && !stream.blocked && self.response.is_none() {
             let Some((status, headers)) = self.response_headers.take() else {
                 return Err(Error::Network(
@@ -2014,22 +2136,27 @@ impl Connection {
         Ok(())
     }
 
-    fn on_retry(&mut self, new_dcid: Vec<u8>, token: Vec<u8>) -> Result<()> {
-        if self.retried || new_dcid.is_empty() {
+    /// An authentic Retry packet: start over with its token, unless the
+    /// server already answered or asked before (RFC 9000 §17.2.5.2). Nothing
+    /// was received then, so the first space is all there is to rebuild; the
+    /// ClientHello and the packet numbers go on.
+    fn on_retry(&mut self, scid: &[u8], token: Vec<u8>) -> Result<()> {
+        if self.heard || self.retry_scid.is_some() || scid == self.peer_cid {
             return Ok(());
         }
-        self.retried = true;
         self.token = token;
-        self.peer_cid = new_dcid.clone();
-        self.tls = Self::make_tls(&self.name, &self.local_cid)?;
-        self.spaces = [Space::default(), Space::default(), Space::default()];
-        self.spaces[0].keys = Some(self.suite.keys(&new_dcid, Side::Client, quic::Version::V1));
-        self.output_space = 0;
-        self.params = None;
-        self.request_sent = false;
-        self.handshake_done = false;
-        self.pump()?;
-        Ok(())
+        self.peer_cid = scid.to_vec();
+        self.retry_scid = Some(scid.to_vec());
+        self.cc = Congestion::new();
+        self.rtt = Rtt::default();
+        let old = std::mem::take(&mut self.spaces[0]);
+        self.spaces[0] = Space {
+            keys: Some(self.suite.keys(scid, Side::Client, quic::Version::V1)),
+            next_pn: old.next_pn,
+            crypto_out: old.crypto_out,
+            ..Space::default()
+        };
+        self.pump()
     }
 
     fn advance(&mut self, deadline: Instant) -> Result<()> {
@@ -2038,7 +2165,7 @@ impl Connection {
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(Error::Timeout);
+                return Err(self.timed_out());
             }
             self.pump()?;
             if self.response.is_some() {
@@ -2061,7 +2188,7 @@ impl Connection {
                 let frames = {
                     let space = &self.spaces[kind];
                     if space.pto_count > MAX_PTO_COUNT {
-                        return Err(Error::Timeout);
+                        return Err(self.timed_out());
                     }
                     space
                         .sent
@@ -2097,6 +2224,16 @@ impl Connection {
         }
     }
 
+    /// [`Error::Timeout`] when the server never answered: UDP may not get
+    /// through. Otherwise it is this server that is slow.
+    fn timed_out(&self) -> Error {
+        if self.heard {
+            Error::Network("the QUIC connection timed out".into())
+        } else {
+            Error::Timeout
+        }
+    }
+
     fn close(&mut self) {
         if self.close_sent {
             return;
@@ -2118,6 +2255,13 @@ impl SendFlow {
     fn update(&mut self, limit: u64) {
         self.limit = self.limit.max(limit);
     }
+}
+
+/// A connection ID behind its length, at most 20 bytes (RFC 9000 §17.2).
+fn read_cid<'a>(data: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::from(*data.get(*at)?);
+    *at += 1;
+    read_bytes(data, at, len).filter(|cid| cid.len() <= 20)
 }
 
 // ------------------------------------------------------------- entry point
@@ -2279,6 +2423,194 @@ mod tests {
         assert_eq!(pos, buf.len());
     }
 
+    /// A connection that has sent its first packet to the socket returned.
+    fn connection() -> (Connection, UdpSocket) {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(peer.local_addr().unwrap()).unwrap();
+        let request = H3Request {
+            connect_host: "127.0.0.1".into(),
+            sni: "bank.example".into(),
+            port: 443,
+            authority: "bank.example".into(),
+            method: "GET".into(),
+            path: "/".into(),
+            headers: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            tls: Arc::new(tls_config(Arc::new(rustls::RootCertStore::empty()))),
+        };
+        (Connection::new(socket, request).unwrap(), peer)
+    }
+
+    /// An Initial packet anyone who sees `conn`'s first one can make.
+    fn initial(conn: &Connection, scid: &[u8], pn: u64, frame: Frame) -> Vec<u8> {
+        let keys = quic_suite().keys(&conn.original_dcid, Side::Server, quic::Version::V1);
+        let to = &conn.local_cid;
+        Connection::build_packet(&keys, 0, pn, scid, to, &[], None, &[frame], true).unwrap()
+    }
+
+    #[test]
+    fn retry_integrity_tag() {
+        // RFC 9001 Appendix A.4.
+        let packet = b"\xff\x00\x00\x00\x01\x00\x08\xf0\x67\xa5\x50\x2a\x42\x62\xb5token";
+        let tag = [
+            0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d, 0x82, 0x90, 0x58, 0xfb, 0x3f, 0x0f, 0x24,
+            0x96, 0xba,
+        ];
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        assert_eq!(retry_tag(&dcid, packet), tag);
+    }
+
+    /// Only an authentic Retry, and only as the first answer, changes
+    /// anything; connection IDs come from packets that decrypt.
+    #[test]
+    fn injected_packets_do_not_redirect_the_connection() {
+        let retry = |conn: &Connection, scid: &[u8], dcid: &[u8]| {
+            let mut packet = vec![0xf0, 0, 0, 0, 1, conn.local_cid.len() as u8];
+            packet.extend_from_slice(&conn.local_cid);
+            packet.push(scid.len() as u8);
+            packet.extend_from_slice(scid);
+            packet.extend_from_slice(b"token");
+            let tag = retry_tag(dcid, &packet);
+            packet.extend_from_slice(&tag);
+            packet
+        };
+        let now = Instant::now();
+        let (mut conn, _peer) = connection();
+        let first = conn.peer_cid.clone();
+        let forged = retry(&conn, b"evil", b"guessed!");
+        conn.handle_datagram(&forged, now).unwrap();
+        assert_eq!((&conn.peer_cid, conn.token.len()), (&first, 0));
+        let mut broken = initial(&conn, b"evil", 0, Frame::Ping);
+        *broken.last_mut().unwrap() ^= 1;
+        conn.handle_datagram(&broken, now).unwrap();
+        assert_eq!(conn.peer_cid, first);
+
+        // The first Retry counts: same ClientHello, next packet number.
+        let hello = conn.spaces[0].crypto_out.clone();
+        let sent = conn.spaces[0].next_pn;
+        let authentic = retry(&conn, b"next", &first);
+        conn.handle_datagram(&authentic, now).unwrap();
+        assert_eq!(conn.peer_cid, b"next");
+        assert_eq!(conn.token, b"token");
+        assert_eq!(conn.spaces[0].crypto_out, hello);
+        assert!(conn.spaces[0].next_pn > sent);
+        let second = retry(&conn, b"evil", b"next");
+        conn.handle_datagram(&second, now).unwrap();
+        assert_eq!(conn.peer_cid, b"next");
+
+        // After any answer of the server a Retry is too late, and so is
+        // another connection ID.
+        let (mut conn, _peer) = connection();
+        assert_eq!(conn.timed_out(), Error::Timeout);
+        let answer = initial(&conn, b"server", 0, Frame::Ping);
+        conn.handle_datagram(&answer, now).unwrap();
+        assert_eq!(conn.peer_cid, b"server");
+        assert_ne!(conn.timed_out(), Error::Timeout);
+        let late = retry(&conn, b"evil", b"server");
+        conn.handle_datagram(&late, now).unwrap();
+        let other = initial(&conn, b"evil", 1, Frame::Ping);
+        conn.handle_datagram(&other, now).unwrap();
+        assert_eq!(conn.peer_cid, b"server");
+        assert!(!conn.spaces[0].ack.contains(1));
+    }
+
+    #[test]
+    fn handshake_data_far_ahead_is_refused() {
+        let crypto = |offset| Frame::Crypto {
+            offset,
+            data: vec![0; 100],
+        };
+        let (mut conn, _peer) = connection();
+        let near = initial(&conn, b"server", 0, crypto(MAX_CRYPTO_GAP - 100));
+        conn.handle_datagram(&near, Instant::now()).unwrap();
+        let far = initial(&conn, b"server", 1, crypto(MAX_CRYPTO_GAP - 99));
+        assert!(conn.handle_datagram(&far, Instant::now()).is_err());
+    }
+
+    #[test]
+    fn overlapping_pieces_are_stored_once() {
+        let mut reasm = Reasm::default();
+        let data: Vec<u8> = (0..=255).collect();
+        for start in (1..200).rev() {
+            assert!(reasm.insert(start, &data[start as usize..]).is_empty());
+        }
+        let stored: usize = reasm.pending.values().map(Vec::len).sum();
+        assert_eq!(stored, 255);
+        assert_eq!(reasm.insert(0, &data[..3]), data);
+        assert!(reasm.pending.is_empty());
+    }
+
+    #[test]
+    fn forgotten_packet_numbers_count_as_received() {
+        let mut ranges = AckRanges::default();
+        for i in 0..1000 {
+            ranges.insert(i * 2);
+        }
+        assert_eq!(ranges.ranges().len(), MAX_ACK_RANGES);
+        assert_eq!(ranges.ranges()[0], (1998, 1998));
+        assert!(ranges.contains(1) && !ranges.contains(1997));
+    }
+
+    #[test]
+    fn servers_open_only_the_streams_allowed() {
+        let (mut conn, _peer) = connection();
+        let id = |n: u64| n << 2 | 3;
+        assert!(conn.on_stream(id(102), 0, &[0x21], false).is_ok());
+        assert!(conn.on_stream(id(103), 0, &[0x21], false).is_err());
+    }
+
+    /// Frames are used as they arrive: what is not needed takes no memory,
+    /// and a body over the limit is refused by its length.
+    #[test]
+    fn frames_are_not_collected() {
+        let (mut conn, _peer) = connection();
+        let mut head = vec![0x01, 0x03, 0x00, 0x00, 0xd9];
+        write_varint(0x21, &mut head);
+        write_varint(1 << 40, &mut head);
+        conn.on_stream(0, 0, &head, false).unwrap();
+        let mut offset = head.len() as u64;
+        for _ in 0..100 {
+            conn.on_stream(0, offset, &[7; 1000], false).unwrap();
+            offset += 1000;
+            assert!(conn.streams[&0].buffer.is_empty());
+        }
+        let (mut conn, _peer) = connection();
+        let mut head = vec![0x01, 0x03, 0x00, 0x00, 0xd9, 0x00];
+        write_varint(BODY_LIMIT as u64 + 1, &mut head);
+        assert_eq!(conn.on_stream(0, 0, &head, false), Err(Error::TooLarge));
+        // HEADERS are needed whole, so their length is limited.
+        let (mut conn, _peer) = connection();
+        let mut head = vec![0x01];
+        write_varint(h3::MAX_FIELD_SECTION as u64 + 1, &mut head);
+        assert!(conn.on_stream(0, 0, &head, false).is_err());
+    }
+
+    /// The largest body fits the windows, which follow it only so far.
+    #[test]
+    fn windows_admit_the_largest_body_and_no_more() {
+        let (mut conn, _peer) = connection();
+        let mut head = vec![0x01, 0x03, 0x00, 0x00, 0xd9, 0x00];
+        write_varint(BODY_LIMIT as u64, &mut head);
+        conn.on_stream(0, 0, &head, false).unwrap();
+        let mut offset = head.len() as u64;
+        let chunk = vec![1; 1 << 20];
+        for i in 1..=BODY_LIMIT >> 20 {
+            let fin = i == BODY_LIMIT >> 20;
+            conn.on_stream(0, offset, &chunk, fin).unwrap();
+            offset += chunk.len() as u64;
+        }
+        assert_eq!(
+            conn.response.as_ref().map(|r| r.body.len()),
+            Some(BODY_LIMIT)
+        );
+        assert_eq!(conn.conn_recv.limit, MAX_RECEIVED);
+        for i in 0..2 {
+            let more = conn.on_stream(3, i << 20, &chunk, false);
+            assert_eq!(more.is_ok(), i == 0);
+        }
+    }
+
     /// Someone on the path knows the Initial keys (they derive from the
     /// connection ID, sent in clear) and can complete a key exchange, but has
     /// no certificate: a response in those packets must never be accepted.
@@ -2288,23 +2620,7 @@ mod tests {
         forged.extend_from_slice(&[0x00, 0x06]); // DATA
         forged.extend_from_slice(b"forged");
         for kind in [0, 1] {
-            let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-            socket.connect(attacker.local_addr().unwrap()).unwrap();
-            let mut conn = Connection::new(
-                socket,
-                H3Request {
-                    connect_host: "127.0.0.1".into(),
-                    sni: "bank.example".into(),
-                    port: 443,
-                    authority: "bank.example".into(),
-                    method: "GET".into(),
-                    path: "/".into(),
-                    headers: Vec::new(),
-                    deadline: Instant::now() + Duration::from_secs(60),
-                },
-            )
-            .unwrap();
+            let (mut conn, _attacker) = connection();
             let secret = conn.peer_cid.clone();
             if kind == 1 {
                 conn.spaces[1].keys =
@@ -2344,8 +2660,8 @@ mod tests {
         assert_eq!(flow.extend(60), Ok(50));
         assert_eq!(flow.extend(101), Err(()));
         assert_eq!(flow.used, 60);
-        assert!(flow.should_extend());
-        flow.update_limit(200);
+        assert_eq!(flow.grant(), Some(160));
+        assert_eq!(flow.grant(), None, "one update per half window");
         assert_eq!(flow.extend(150), Ok(90));
         assert_eq!(flow.used, 150);
     }
@@ -2375,7 +2691,7 @@ mod tests {
 
     #[test]
     fn stream_with_fin_waits_for_the_gap() {
-        let mut stream = RecvStream::new(1 << 16);
+        let mut stream = RecvStream::new();
         // "world" arrives first in a FIN-carrying frame: the stream ends at
         // offset 10, but only a suffix is contiguous, so it is not complete.
         stream.fin_at = Some(10);
