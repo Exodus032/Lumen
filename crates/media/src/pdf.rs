@@ -87,7 +87,7 @@ pub(crate) fn open(source: PdfSource) -> Result<Arc<dyn PdfDocument>> {
                 let (width, height) = job.request.size();
                 let pixels = u64::from(width) * u64::from(height);
                 let out = (width > 0 && height > 0 && pixels <= MAX_RENDER_PIXELS)
-                    .then(|| bmp_to_rgba(&pdf.render_bmp(&job.request).ok()?, width, height))
+                    .then(|| pdf.render(&job.request).ok())
                     .flatten();
                 (job.done)(out);
             }
@@ -105,88 +105,9 @@ pub(crate) fn open(source: PdfSource) -> Result<Arc<dyn PdfDocument>> {
     }))
 }
 
-/// An uncompressed 24/32-bit BMP of exactly `width × height` as opaque RGBA
-/// (rows top-down). `None` for anything else.
-fn bmp_to_rgba(bmp: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let u16_at = |o: usize| Some(u16::from_le_bytes(bmp.get(o..o + 2)?.try_into().ok()?));
-    let u32_at = |o: usize| Some(u32::from_le_bytes(bmp.get(o..o + 4)?.try_into().ok()?));
-    if bmp.get(..2)? != b"BM" {
-        return None;
-    }
-    let offset = u32_at(10)? as usize;
-    let w = u32_at(18)? as i32;
-    let h = u32_at(22)? as i32;
-    let bits = u16_at(28)?;
-    let compression = u32_at(30)?;
-    // BI_RGB, or BI_BITFIELDS with the standard BGRA masks.
-    let standard = compression == 0
-        || (compression == 3
-            && bits == 32
-            && u32_at(54)? == 0x00FF_0000
-            && u32_at(58)? == 0x0000_FF00
-            && u32_at(62)? == 0x0000_00FF);
-    if !standard || w != width as i32 || h.unsigned_abs() != height || !matches!(bits, 24 | 32) {
-        return None;
-    }
-    let bpp = usize::from(bits / 8);
-    let (w, rows) = (width as usize, height as usize);
-    let stride = (w * bpp).div_ceil(4) * 4;
-    let data = bmp.get(offset..offset.checked_add(stride.checked_mul(rows)?)?)?;
-    let mut out = vec![0; w * rows * 4];
-    for (y, row) in out.chunks_exact_mut(w * 4).enumerate() {
-        let src_row = if h > 0 { rows - 1 - y } else { y };
-        let src = &data[src_row * stride..src_row * stride + w * bpp];
-        for (px, s) in row.chunks_exact_mut(4).zip(src.chunks_exact(bpp)) {
-            px.copy_from_slice(&[s[2], s[1], s[0], 255]);
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A bottom-up 32-bit BI_RGB BMP of 2×2 pixels.
-    fn bmp32(pixels_bottom_up: [[u8; 4]; 4]) -> Vec<u8> {
-        let mut b = Vec::new();
-        b.extend_from_slice(b"BM");
-        b.extend_from_slice(&(54u32 + 16).to_le_bytes());
-        b.extend_from_slice(&[0; 4]);
-        b.extend_from_slice(&54u32.to_le_bytes());
-        b.extend_from_slice(&40u32.to_le_bytes());
-        b.extend_from_slice(&2i32.to_le_bytes());
-        b.extend_from_slice(&2i32.to_le_bytes());
-        b.extend_from_slice(&1u16.to_le_bytes());
-        b.extend_from_slice(&32u16.to_le_bytes());
-        b.extend_from_slice(&[0; 24]);
-        for p in pixels_bottom_up {
-            b.extend_from_slice(&p);
-        }
-        b
-    }
-
-    #[test]
-    fn bmp_rows_flip_and_channels_swap() {
-        // BGRA: bottom row red, green; top row blue, white.
-        let bmp = bmp32([
-            [0, 0, 255, 0],
-            [0, 255, 0, 0],
-            [255, 0, 0, 0],
-            [255, 255, 255, 0],
-        ]);
-        let rgba = bmp_to_rgba(&bmp, 2, 2).unwrap();
-        assert_eq!(
-            rgba,
-            [
-                0, 0, 255, 255, 255, 255, 255, 255, // top: blue, white
-                255, 0, 0, 255, 0, 255, 0, 255, // bottom: red, green
-            ]
-        );
-        // The size must be what was asked for.
-        assert_eq!(bmp_to_rgba(&bmp, 3, 2), None);
-        assert_eq!(bmp_to_rgba(&bmp[..60], 2, 2), None);
-    }
 
     #[cfg(windows)]
     #[test]

@@ -29,6 +29,11 @@ use super::state::{
 };
 use super::tex::{self, Format, Kind, Sampler};
 
+mod msaa;
+
+pub use msaa::MAX as MAX_SAMPLES;
+use msaa::Samples;
+
 pub enum TargetData<'a> {
     U8(&'a mut [u8]),
     F32(&'a mut [f32]),
@@ -47,6 +52,8 @@ pub struct Targets<'a> {
     pub stencil: Option<&'a mut [u8]>,
     pub width: u32,
     pub height: u32,
+    /// Texels per pixel of every plane (see [`tex::Image::samples`]).
+    pub samples: u32,
 }
 
 /// What transform feedback captures of every vertex.
@@ -634,17 +641,36 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
     // cache): meshes share each vertex between ~6 triangles.
     let mut slots: Vec<u32> = Vec::new();
     let mut fetch: Vec<u32> = Vec::new();
-    if let Some(list) = &indices {
-        let max = list
-            .iter()
-            .copied()
-            .filter(|v| Some(*v) != restart_value)
-            .max()
-            .unwrap_or(0) as usize;
-        slots.reserve(list.len());
-        if max < list.len() * 4 + 4096 {
+    // The vertices are those from `range.start` on.
+    let mut range = 0..0;
+    let mut restarts = false;
+    let indexed = indices.is_some();
+    if let Some(mut list) = indices {
+        let (mut min, mut max) = (u32::MAX, 0);
+        for &index in &list {
+            if Some(index) == restart_value {
+                restarts = true;
+            } else {
+                (min, max) = (min.min(index), max.max(index));
+            }
+        }
+        let used = u64::from(max) + 1 - u64::from(min.min(max));
+        let max = max as usize;
+        if used <= list.len() as u64 {
+            // Meshes usually use all vertices of a range.
+            for index in &mut list {
+                *index = if Some(*index) == restart_value {
+                    u32::MAX
+                } else {
+                    *index - min
+                };
+            }
+            slots = list;
+            range = min..max as u32 + 1;
+        } else if max < list.len() * 4 + 4096 {
+            slots.reserve(list.len());
             let mut remap = vec![u32::MAX; max + 1];
-            for &index in list {
+            for &index in &list {
                 if Some(index) == restart_value {
                     slots.push(u32::MAX);
                     continue;
@@ -657,8 +683,9 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
                 slots.push(*slot);
             }
         } else {
+            slots.reserve(list.len());
             let mut remap = HashMap::with_capacity(list.len());
-            for &index in list {
+            for &index in &list {
                 if Some(index) == restart_value {
                     slots.push(u32::MAX);
                     continue;
@@ -671,8 +698,13 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
             }
         }
     }
-    let indexed = indices.is_some();
-    let per_instance = if indexed { fetch.len() } else { vertex_count };
+    let per_instance = if !indexed {
+        vertex_count
+    } else if range.is_empty() {
+        fetch.len()
+    } else {
+        range.len()
+    };
     let instances = call.instances as usize;
     let shade_count = per_instance * instances;
     if shade_count == 0 || shade_count > 32_000_000 {
@@ -683,22 +715,26 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         result.out_of_memory = true;
         return result;
     }
-    let first = call.first.max(0) as u32;
+    let first = if indexed {
+        range.start
+    } else {
+        call.first.max(0) as u32
+    };
     let vertices = shade_vertices(
         req,
         &program.vs,
         call.draw_id,
         shade_count,
         per_instance,
-        |k| if indexed { fetch[k] } else { first + k as u32 },
+        |k| fetch.get(k).copied().unwrap_or(first + k as u32),
     );
     // Primitive assembly: segments split at restart indices.
     let mut segments: Vec<Range<usize>> = Vec::new();
     {
         let mut start = 0;
         #[allow(clippy::needless_range_loop)] // `slots` is empty when not indexed
-        for i in 0..vertex_count {
-            if indexed && slots[i] == u32::MAX {
+        for i in 0..if restarts { vertex_count } else { 0 } {
+            if slots[i] == u32::MAX {
                 segments.push(start..i);
                 start = i + 1;
             }
@@ -711,7 +747,7 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         call.draw_id,
     );
     let mut assembly = Assembly {
-        ctx: FragCtx::new(req, program, &values, targets.width, targets.height),
+        ctx: FragCtx::new(req, program, &values, targets),
         tf: req.tf,
         shaded: vertices.clip.len(),
         vertices,
@@ -722,9 +758,13 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         projected: Vec::new(),
         result,
     };
+    if call.mode == g::TRIANGLES {
+        let count = vertex_count / 3 * instances;
+        assembly.tris.reserve_exact(count.min(CHUNK));
+    }
     for inst in 0..instances {
-        let base = inst * per_instance;
-        let at = |i: usize| base + if indexed { slots[i] as usize } else { i };
+        let base = (inst * per_instance) as u32;
+        let at = |i: usize| base + if indexed { slots[i] } else { i as u32 };
         for seg in &segments {
             let (s, n) = (seg.start, seg.len());
             match call.mode {
@@ -775,6 +815,8 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
 
 /// Primitives a draw collects before it clips and shades them.
 const CHUNK: usize = 1 << 16;
+/// Visible triangles shaded at a time.
+const VISIBLE: usize = 1 << 14;
 /// Memory for the shaded vertices of a draw.
 const MAX_VERTEX_BYTES: usize = 1 << 30;
 /// Vertices of all instances of a draw.
@@ -788,30 +830,30 @@ struct Assembly<'a, 't, 'd> {
     /// Vertices the vertex shader made; clipping appends more.
     shaded: usize,
     targets: &'t mut Targets<'d>,
-    tris: Vec<[usize; 3]>,
-    lines: Vec<[usize; 2]>,
-    points: Vec<usize>,
+    tris: Vec<[u32; 3]>,
+    lines: Vec<[u32; 2]>,
+    points: Vec<u32>,
     /// The vertices in window space (as far as they are needed).
     projected: Vec<Projected>,
     result: DrawResult,
 }
 
 impl Assembly<'_, '_, '_> {
-    fn triangle(&mut self, v: [usize; 3]) {
+    fn triangle(&mut self, v: [u32; 3]) {
         self.tris.push(v);
         if self.tris.len() == CHUNK {
             self.flush();
         }
     }
 
-    fn line(&mut self, v: [usize; 2]) {
+    fn line(&mut self, v: [u32; 2]) {
         self.lines.push(v);
         if self.lines.len() == CHUNK {
             self.flush();
         }
     }
 
-    fn point(&mut self, v: usize) {
+    fn point(&mut self, v: u32) {
         self.points.push(v);
         if self.points.len() == CHUNK {
             self.flush();
@@ -846,9 +888,13 @@ impl Assembly<'_, '_, '_> {
             projected.extend(vertices.clip.iter().map(|clip| ctx.window(*clip)));
         }
         // Clip and set up triangles.
-        let mut geoms: Vec<TriGeom> = Vec::with_capacity(tris.len());
+        let mut geoms: Vec<Triangle> = Vec::new();
         for tri in tris.iter() {
             clip_triangle(ctx, vertices, projected, *tri, &mut geoms);
+            if geoms.len() >= VISIBLE {
+                result.samples += shade_triangles(ctx, targets, vertices, &geoms);
+                geoms.clear();
+            }
         }
         if !geoms.is_empty() {
             result.samples += shade_triangles(ctx, targets, vertices, &geoms);
@@ -856,7 +902,7 @@ impl Assembly<'_, '_, '_> {
         if !lines.is_empty() || !points.is_empty() {
             let segments: Vec<Segment> = lines
                 .iter()
-                .filter_map(|[a, b]| clip_line(ctx, vertices, *a, *b))
+                .filter_map(|[a, b]| clip_line(ctx, vertices, *a as usize, *b as usize))
                 .collect();
             let mut band = Band::whole(targets);
             let mut shader = FragShader::new(ctx, vertices, &geoms, false);
@@ -864,7 +910,7 @@ impl Assembly<'_, '_, '_> {
                 shader.line(&mut band, s);
             }
             for p in points.iter() {
-                shader.point(&mut band, *p);
+                shader.point(&mut band, *p as usize);
             }
             shader.flush(&mut band);
             result.samples += shader.samples;
@@ -882,14 +928,14 @@ impl Assembly<'_, '_, '_> {
             .flatten()
             .chain(self.lines.iter().flatten())
             .chain(&self.points);
-        for v in order {
+        for v in order.map(|v| *v as usize) {
             let captured = &mut self.result.captured;
             for item in &tf.items {
                 match *item {
-                    TfItem::Position => captured.extend(self.vertices.clip[*v]),
-                    TfItem::PointSize => captured.push(self.vertices.point_size[*v]),
+                    TfItem::Position => captured.extend(self.vertices.clip[v]),
+                    TfItem::PointSize => captured.push(self.vertices.point_size[v]),
                     TfItem::Varying(off, n) => {
-                        let vary = self.vertices.vary(*v);
+                        let vary = self.vertices.vary(v);
                         for slot in off..off + n {
                             let at = program.vs.varyings.iter().position(|(s, _)| *s == slot);
                             captured.push(at.map_or(0.0, |i| vary[i]));
@@ -921,6 +967,10 @@ struct FragCtx<'a> {
     reorders: bool,
     /// Pixels fragments may touch (viewport ∩ scissor ∩ target), inclusive.
     bounds: (i32, i32, i32, i32),
+    /// Where the samples of a pixel are, from its centre (×256).
+    offsets: &'static [[i64; 2]],
+    /// The farthest of them along an axis.
+    reach: i64,
 }
 
 impl<'a> FragCtx<'a> {
@@ -928,16 +978,21 @@ impl<'a> FragCtx<'a> {
         req: &DrawRequest<'a>,
         program: &'a LinkedLanes,
         values: &'a [f32],
-        width: u32,
-        height: u32,
+        targets: &Targets<'_>,
     ) -> FragCtx<'a> {
         let state = req.state;
+        let offsets = msaa::offsets(targets.samples);
+        // Fragments can lose samples after the shader ran.
+        let masks = offsets.len() > 1 && (state.sample_alpha_to_coverage || state.sample_coverage);
         let fs = req.program.fs.as_ref().expect("linked program");
         let early = !fs.writes_frag_depth;
         let stencil_writes = state.stencil_test
             && state.stencil.iter().any(|f| {
+                // Replacing a value by the reference it equals keeps it.
+                let equal = f.func == g::EQUAL && f.write_mask & !f.value_mask & 0xFF == 0;
+                let keeps = |op: u32| op == g::KEEP || op == g::REPLACE && equal;
                 f.write_mask & 0xFF != 0
-                    && [f.fail, f.zfail, f.zpass].iter().any(|op| *op != g::KEEP)
+                    && (f.fail != g::KEEP || !keeps(f.zfail) || !keeps(f.zpass))
             });
         let v = &state.viewport;
         let (sx, sy) = (req.scale_x, req.scale_y);
@@ -962,7 +1017,7 @@ impl<'a> FragCtx<'a> {
             scale_y: sy,
             quads: req.quads,
             early,
-            discards: fs.has_discard,
+            discards: fs.has_discard || masks,
             stencil_writes,
             // LESS and its kind only reject more as the buffer fills.
             reorders: !early
@@ -971,9 +1026,11 @@ impl<'a> FragCtx<'a> {
             bounds: (
                 x0.max(0),
                 y0.max(0),
-                x1.min(width as i32 - 1),
-                y1.min(height as i32 - 1),
+                x1.min(targets.width as i32 - 1),
+                y1.min(targets.height as i32 - 1),
             ),
+            offsets,
+            reach: offsets.iter().flatten().map(|v| v.abs()).max().unwrap_or(0),
         }
     }
 
@@ -985,14 +1042,39 @@ impl<'a> FragCtx<'a> {
             z: 0.0,
             iw: 0.0,
         };
-        for (i, plane) in PLANES.iter().enumerate() {
-            let d = distance(plane, &clip);
-            out.code |= u8::from(d < 0.0 || d.is_nan()) << i;
+        // (`PLANES`; NaN is outside.)
+        let [x, y, z, w] = clip;
+        let inside = [
+            w >= -z,
+            w >= z,
+            GUARD * w >= -x,
+            GUARD * w >= x,
+            GUARD * w >= -y,
+            GUARD * w >= y,
+        ];
+        for (i, inside) in inside.into_iter().enumerate() {
+            out.code |= u16::from(!inside) << i;
         }
         match self.project(clip) {
             Some((p, z, iw)) => {
-                out.p = p.map(|v| (v * SUBPIXEL).round() as i64);
+                // (To the nearest: `f64` holds the sum exactly.)
+                // (Positions beyond `i32` are clipped.)
+                let p = p.map(|v| {
+                    let v = f64::from(v * SUBPIXEL);
+                    (v + 0.5f64.copysign(v)) as i64
+                });
+                out.p = p.map(|v| v as i32);
                 (out.z, out.iw) = (z, iw);
+                if iw > 0.0 {
+                    let (x0, y0, x1, y1) = self.bounds;
+                    // Before the first and behind the last sample.
+                    let low = |v: i32| i64::from(v) * 256 + 128 - self.reach;
+                    let high = |v: i32| i64::from(v) * 256 + 128 + self.reach;
+                    out.code |= u16::from(p[0] < low(x0)) << 7
+                        | u16::from(p[0] > high(x1)) << 8
+                        | u16::from(p[1] < low(y0)) << 9
+                        | u16::from(p[1] > high(y1)) << 10;
+                }
             }
             None => out.code |= UNPROJECTABLE,
         }
@@ -1039,22 +1121,42 @@ fn distance(plane: &[f32; 4], c: &[f32; 4]) -> f32 {
 }
 
 /// Bit of [`Projected::code`]: the position has no place in the window.
-const UNPROJECTABLE: u8 = 1 << 6;
+const UNPROJECTABLE: u16 = 1 << 6;
+/// Its bits that call for clipping; the ones above only say on which sides
+/// of the visible pixels the vertex is.
+const CLIPPED: u16 = 0x7F;
 
 /// A vertex in window space.
 #[derive(Clone, Copy)]
 struct Projected {
     /// The planes the vertex is outside of, one bit each.
-    code: u8,
+    code: u16,
     /// Fixed-point position (×256).
-    p: [i64; 2],
+    p: [i32; 2],
     z: f32,
     iw: f32,
 }
 
-#[derive(Clone, Copy)]
+/// A triangle that may cover pixels. (Draws have many: it is small.)
+struct Triangle {
+    /// Fixed-point window positions (×256), CCW (positive area). The guard
+    /// band keeps them small.
+    p: [[i32; 2]; 3],
+    z: [f32; 3],
+    iw: [f32; 3],
+    /// Vertex indices (into the draw's vertex list), in CCW order.
+    v: [u32; 3],
+    /// Flat varyings come from this vertex.
+    provoking: u32,
+    offset: f32,
+    /// First and last column and row (targets have at most 8192).
+    x: [i16; 2],
+    y: [i16; 2],
+    front: bool,
+}
+
+/// A [`Triangle`] with what walking its pixels needs.
 struct TriGeom {
-    /// Fixed-point window positions (×256), CCW (positive area).
     p: [[i64; 2]; 3],
     inv_area: f64,
     /// Change of each edge function per pixel to the right.
@@ -1062,16 +1164,9 @@ struct TriGeom {
     /// Top-left-rule ownership of each edge (pixels exactly on it).
     owns: [bool; 3],
     z: [f32; 3],
-    iw: [f32; 3],
     front: bool,
     min_x: i32,
     max_x: i32,
-    min_y: i32,
-    max_y: i32,
-    /// Vertex indices (into the draw's vertex list), in CCW order.
-    v: [usize; 3],
-    /// Flat varyings come from this vertex.
-    provoking: usize,
     offset: f32,
 }
 
@@ -1081,16 +1176,17 @@ fn clip_triangle(
     ctx: &FragCtx<'_>,
     verts: &mut Vertices,
     projected: &mut Vec<Projected>,
-    tri: [usize; 3],
-    out: &mut Vec<TriGeom>,
+    tri: [u32; 3],
+    out: &mut Vec<Triangle>,
 ) {
+    let tri = tri.map(|v| v as usize);
     let provoking = tri[2];
     let corners = tri.map(|v| projected[v]);
     let [a, b, c] = corners.map(|p| p.code);
     if a & b & c != 0 {
         return;
     }
-    if a | b | c == 0 {
+    if (a | b | c) & CLIPPED == 0 {
         out.extend(triangle_geom(ctx, corners, tri, provoking));
         return;
     }
@@ -1134,11 +1230,29 @@ fn triangle_geom(
     corners: [Projected; 3],
     v: [usize; 3],
     provoking: usize,
-) -> Option<TriGeom> {
+) -> Option<Triangle> {
     if corners.iter().any(|c| c.code & UNPROJECTABLE != 0) {
         return None;
     }
-    let mut p = corners.map(|c| c.p);
+    let mut p = corners.map(|c| c.p.map(i64::from));
+    let (bx0, by0, bx1, by1) = ctx.bounds;
+    // Pixels whose centre (or a sample) lies within the corners' box: most
+    // triangles of a fine mesh have none.
+    let reach = ctx.reach;
+    let range = |k: usize, low: i32, high: i32| {
+        let [a, b, c] = p.map(|p| p[k]);
+        let first = (a.min(b).min(c) + 127 - reach) >> 8;
+        let last = (a.max(b).max(c) - 128 + reach) >> 8;
+        (
+            first.max(i64::from(low)) as i32,
+            last.min(i64::from(high)) as i32,
+        )
+    };
+    let (min_x, max_x) = range(0, bx0, bx1);
+    let (min_y, max_y) = range(1, by0, by1);
+    if max_x < min_x || max_y < min_y {
+        return None;
+    }
     let mut z = corners.map(|c| c.z);
     let mut iw = corners.map(|c| c.iw);
     let mut v = v;
@@ -1164,28 +1278,15 @@ fn triangle_geom(
         iw.swap(1, 2);
         v.swap(1, 2);
     }
-    let area = area.abs();
-    // Edge i is opposite vertex i: (p1,p2), (p2,p0), (p0,p1).
-    let owns = [(1, 2), (2, 0), (0, 1)].map(|(a, b): (usize, usize)| {
-        let d = [p[b][0] - p[a][0], p[b][1] - p[a][1]];
-        // Left edges (going down) and top edges (horizontal, going left).
-        d[1] < 0 || (d[1] == 0 && d[0] < 0)
-    });
-    let (bx0, by0, bx1, by1) = ctx.bounds;
-    // Pixels whose centre lies within the corners' box.
-    let range = |k: usize, low: i32, high: i32| {
-        let [a, b, c] = p.map(|p| p[k]);
-        let first = (a.min(b).min(c) + 127) >> 8;
-        let last = (a.max(b).max(c) - 128) >> 8;
-        (
-            first.max(i64::from(low)) as i32,
-            last.min(i64::from(high)) as i32,
-        )
-    };
-    let (min_x, max_x) = range(0, bx0, bx1);
-    let (min_y, max_y) = range(1, by0, by1);
-    if max_x < min_x || max_y < min_y {
-        return None;
+    // A box of one pixel often misses the pixel's centre.
+    if reach == 0 && (min_x, min_y) == (max_x, max_y) {
+        let centre = [min_x, min_y].map(|v| i64::from(v) * 256 + 128);
+        let covers = [(1, 2), (2, 0), (0, 1)]
+            .into_iter()
+            .all(|(a, b)| edge_fx(p[a], p[b], centre) >= i64::from(!owns_edge(p[a], p[b])));
+        if !covers {
+            return None;
+        }
     }
     // Polygon offset: factor × max depth slope + units × 2⁻²⁴.
     let offset = if ctx.state.polygon_offset_fill {
@@ -1206,24 +1307,24 @@ fn triangle_geom(
     } else {
         0.0
     };
-    let mut geom = TriGeom {
-        p,
-        inv_area: 1.0 / area as f64,
-        step: [0.0; 3],
-        owns,
+    Some(Triangle {
+        p: p.map(|p| p.map(|v| v as i32)),
         z,
         iw,
-        front,
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        v,
-        provoking,
+        v: v.map(|v| v as u32),
+        provoking: provoking as u32,
         offset,
-    };
-    geom.step = geom.edge_steps().map(|s| s as f64);
-    Some(geom)
+        x: [min_x as i16, max_x as i16],
+        y: [min_y as i16, max_y as i16],
+        front,
+    })
+}
+
+/// Whether points on the edge from `a` to `b` belong to the triangle: left
+/// edges (going down) and top edges (horizontal, going left) do.
+#[inline]
+fn owns_edge(a: [i64; 2], b: [i64; 2]) -> bool {
+    b[1] < a[1] || (b[1] == a[1] && b[0] < a[0])
 }
 
 /// Shade `tris` in order. The rows are split into bands; each band walks
@@ -1232,22 +1333,23 @@ fn shade_triangles(
     ctx: &FragCtx<'_>,
     targets: &mut Targets<'_>,
     verts: &Vertices,
-    tris: &[TriGeom],
+    tris: &[Triangle],
 ) -> u64 {
-    let Some(mut min_y) = tris.iter().map(|t| t.min_y).min() else {
+    let Some(min_y) = tris.iter().map(|t| t.y[0]).min() else {
         return 0;
     };
-    let max_y = tris.iter().map(|t| t.max_y).max().unwrap_or(min_y);
+    let max_y = tris.iter().map(|t| t.y[1]).max().unwrap_or(min_y);
+    let (mut min_y, max_y) = (i32::from(min_y), i32::from(max_y));
     if ctx.quads {
         min_y &= !1;
     }
     let pixels: i64 = tris
         .iter()
-        .map(|t| (t.max_y - t.min_y + 1) as i64 * (t.max_x - t.min_x + 1) as i64 / 2)
+        .map(|t| i64::from(t.y[1] - t.y[0] + 1) * i64::from(t.x[1] - t.x[0] + 1) / 2)
         .sum();
     let rows = (max_y - min_y + 1) as usize;
     let per_pixel = f64::from(10.0 + ctx.program.fs.weight());
-    let threads = worker_count(pixels as f64 * per_pixel + tris.len() as f64 * 50.0);
+    let threads = worker_count(pixels as f64 * per_pixel + tris.len() as f64 * 120.0);
     if threads <= 1 || rows < 4 {
         let mut shader = FragShader::new(ctx, verts, tris, ctx.quads);
         for mut band in Band::split(targets, min_y, max_y, rows) {
@@ -1263,8 +1365,8 @@ fn shade_triangles(
     let bands = Band::split(targets, min_y, max_y, per);
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); bands.len()];
     for (i, t) in tris.iter().enumerate() {
-        let from = (t.min_y - min_y) as usize / per;
-        let to = (t.max_y - min_y) as usize / per;
+        let from = (i32::from(t.y[0]) - min_y) as usize / per;
+        let to = (i32::from(t.y[1]) - min_y) as usize / per;
         for list in &mut lists[from..=to] {
             list.push(i as u32);
         }
@@ -1293,7 +1395,9 @@ struct Band<'a> {
     stencil: Option<&'a mut [u8]>,
     first_row: i32,
     rows: i32,
+    /// Texels per row and per pixel.
     width: usize,
+    samples: usize,
 }
 
 fn split_rows<'a, T>(
@@ -1328,7 +1432,8 @@ impl<'a> Band<'a> {
         max_y: i32,
         per: usize,
     ) -> Vec<Band<'b>> {
-        let width = targets.width as usize;
+        let samples = targets.samples.max(1) as usize;
+        let width = targets.width as usize * samples;
         let min_y = min_y.max(0);
         let max_y = max_y.min(targets.height as i32 - 1);
         if max_y < min_y {
@@ -1393,6 +1498,7 @@ impl<'a> Band<'a> {
                 first_row: row,
                 rows: ranges[i] as i32,
                 width,
+                samples,
             });
             row += ranges[i] as i32;
         }
@@ -1403,8 +1509,9 @@ impl<'a> Band<'a> {
         y >= self.first_row && y < self.first_row + self.rows
     }
 
+    /// Of the pixel's first texel in the planes.
     fn index(&self, x: i32, y: i32) -> usize {
-        (y - self.first_row) as usize * self.width + x as usize
+        (y - self.first_row) as usize * self.width + x as usize * self.samples
     }
 }
 
@@ -1588,17 +1695,7 @@ fn write_colors(
         TargetData::U8(bytes) => {
             let mut out = [[0u8; N]; 4];
             for (k, (out, v)) in out.iter_mut().zip(&src).enumerate().take(c) {
-                let bits = format.bits[k];
-                if bits > 0 && bits < 8 {
-                    for (o, v) in out.iter_mut().zip(v.as_flat()) {
-                        *o = quantize(format, k, unorm(*v));
-                    }
-                } else {
-                    for (o, v) in out.iter_mut().zip(v.as_flat()) {
-                        // The integer ends up in the low mantissa bits.
-                        *o = (lanes::round(unorm(*v) * 255.0) + 8_388_608.0).to_bits() as u8;
-                    }
-                }
+                *out = quantize_lanes(format, k, v);
             }
             let all = state.color_mask[..c].iter().all(|m| *m);
             for l in bits(mask) {
@@ -1808,6 +1905,24 @@ fn quantize(format: Format, k: usize, v: f32) -> u8 {
     }
 }
 
+/// Component `k` of every lane as a byte.
+#[inline]
+fn quantize_lanes(format: Format, k: usize, v: &Lanes) -> [u8; N] {
+    let mut out = [0; N];
+    let bits = format.bits[k];
+    if bits > 0 && bits < 8 {
+        for (o, v) in out.iter_mut().zip(v.as_flat()) {
+            *o = quantize(format, k, unorm(*v));
+        }
+    } else {
+        for (o, v) in out.iter_mut().zip(v.as_flat()) {
+            // The integer ends up in the low mantissa bits.
+            *o = (lanes::round(unorm(*v) * 255.0) + 8_388_608.0).to_bits() as u8;
+        }
+    }
+    out
+}
+
 fn blend_colors(state: &GlState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
     let k = state.blend_color;
     let sf = blend_factor(state.blend_src_rgb, src, dst, k);
@@ -1891,7 +2006,7 @@ enum Source {
 struct FragShader<'a> {
     ctx: &'a FragCtx<'a>,
     verts: &'a Vertices,
-    tris: &'a [TriGeom],
+    tris: &'a [Triangle],
     machine: Machine<'a>,
     /// Lanes in use.
     n: usize,
@@ -1908,13 +2023,15 @@ struct FragShader<'a> {
     /// Points: `gl_PointCoord`.
     bary: [Lanes; 3],
     samples: u64,
+    /// The samples of the lanes (multisampled targets).
+    multi: Option<Box<Samples>>,
 }
 
 impl<'a> FragShader<'a> {
     fn new(
         ctx: &'a FragCtx<'a>,
         verts: &'a Vertices,
-        tris: &'a [TriGeom],
+        tris: &'a [Triangle],
         quads: bool,
     ) -> FragShader<'a> {
         FragShader {
@@ -1938,6 +2055,7 @@ impl<'a> FragShader<'a> {
             depth: Lanes::ZERO,
             bary: [Lanes::ZERO; 3],
             samples: 0,
+            multi: (ctx.offsets.len() > 1).then(Box::default),
         }
     }
 
@@ -1999,14 +2117,19 @@ impl<'a> FragShader<'a> {
 
     /// Add the fragments of triangle `i` that lie in `band`.
     fn triangle(&mut self, band: &mut Band<'_>, i: usize) {
-        let geom = &self.tris[i];
-        let first = geom.min_y.max(band.first_row);
-        let last = geom.max_y.min(band.first_row + band.rows - 1);
+        let tri = &self.tris[i];
+        let first = i32::from(tri.y[0]).max(band.first_row);
+        let last = i32::from(tri.y[1]).min(band.first_row + band.rows - 1);
         if first > last {
             return;
         }
+        let geom = &TriGeom::new(tri);
         self.begin(band, Source::Triangle(i as u32));
         let source = Source::Triangle(i as u32);
+        if self.multi.is_some() {
+            self.triangle_samples(band, geom, [first, last], source);
+            return;
+        }
         if self.machine.quads {
             let mut y = first & !1;
             while y <= last {
@@ -2100,7 +2223,11 @@ impl<'a> FragShader<'a> {
         }
         self.inputs(n);
         let alive = self.machine.run(lanes::first(n)) & cover;
-        self.finish(band, alive);
+        if self.multi.is_some() {
+            self.finish_samples(band, alive);
+        } else {
+            self.finish(band, alive);
+        }
         self.front = 0;
         self.runs.clear();
     }
@@ -2123,20 +2250,37 @@ impl<'a> FragShader<'a> {
             let sums = &mut over_w.as_flat_mut()[range.clone()];
             // Interpolate; the primitive's last vertex supplies `flat` ones.
             let provoking = match run.source {
+                // Meshes of small triangles: few fragments, so by fragment.
+                Source::Triangle(t) if range.len() <= 2 => {
+                    let tri = &self.tris[t as usize];
+                    let [a, b, c] = tri.v.map(|v| self.verts.vary(v as usize));
+                    for l in 0..range.len() {
+                        let w = [w0[l] * tri.iw[0], w1[l] * tri.iw[1], w2[l] * tri.iw[2]];
+                        let s = w[0] + w[1] + w[2];
+                        let s = if s.abs() < 1e-30 { 1e-30 } else { s };
+                        let w = w.map(|w| w / s);
+                        sums[l] = s;
+                        for (i, reg) in &program.smooth {
+                            let v = a[*i] * w[0] + b[*i] * w[1] + c[*i] * w[2];
+                            self.machine.regs[*reg as usize].set(range.start + l, v);
+                        }
+                    }
+                    tri.provoking as usize
+                }
                 Source::Triangle(t) => {
-                    let geom = &self.tris[t as usize];
+                    let tri = &self.tris[t as usize];
                     for (((w0, w1), w2), sum) in w0
                         .iter_mut()
                         .zip(w1.iter_mut())
                         .zip(w2.iter_mut())
                         .zip(sums.iter_mut())
                     {
-                        let (a, b, c) = (*w0 * geom.iw[0], *w1 * geom.iw[1], *w2 * geom.iw[2]);
+                        let (a, b, c) = (*w0 * tri.iw[0], *w1 * tri.iw[1], *w2 * tri.iw[2]);
                         let s = a + b + c;
                         let s = if s.abs() < 1e-30 { 1e-30 } else { s };
                         (*w0, *w1, *w2, *sum) = (a / s, b / s, c / s, s);
                     }
-                    let [a, b, c] = geom.v.map(|v| self.verts.vary(v));
+                    let [a, b, c] = tri.v.map(|v| self.verts.vary(v as usize));
                     for (i, reg) in &program.smooth {
                         let out = self.machine.regs[*reg as usize].as_flat_mut();
                         let (a, b, c) = (a[*i], b[*i], c[*i]);
@@ -2149,7 +2293,7 @@ impl<'a> FragShader<'a> {
                             *o = a * w0 + b * w1 + c * w2;
                         }
                     }
-                    geom.provoking
+                    tri.provoking as usize
                 }
                 Source::Line(a, b, provoking) => {
                     for ((w0, w1), sum) in w0.iter().zip(w1.iter()).zip(sums.iter_mut()) {
@@ -2277,6 +2421,10 @@ impl<'a> FragShader<'a> {
 
     /// Add the pixels of a line, stepping along its longer axis.
     fn line(&mut self, band: &mut Band<'_>, s: &Segment) {
+        if self.multi.is_some() {
+            self.line_samples(band, s);
+            return;
+        }
         let (bx0, by0, bx1, by1) = self.ctx.bounds;
         let source = Source::Line(s.a, s.b, s.provoking);
         let (dx, dy) = (s.to[0] - s.from[0], s.to[1] - s.from[1]);
@@ -2314,6 +2462,10 @@ impl<'a> FragShader<'a> {
         let half = size * 0.5;
         let left = center[0] - half;
         let bottom = center[1] - half;
+        if self.multi.is_some() {
+            self.point_samples(band, v, [left, bottom], size, depth);
+            return;
+        }
         let (bx0, by0, bx1, by1) = self.ctx.bounds;
         let x0 = (left.round() as i32).max(bx0);
         let y0 = (bottom.round() as i32).max(by0);
@@ -2400,6 +2552,24 @@ fn clip_line(ctx: &FragCtx<'_>, verts: &mut Vertices, a: usize, b: usize) -> Opt
 }
 
 impl TriGeom {
+    fn new(tri: &Triangle) -> TriGeom {
+        let p = tri.p.map(|p| p.map(i64::from));
+        // Edge i is opposite vertex i: (p1,p2), (p2,p0), (p0,p1).
+        let edges = [(1, 2), (2, 0), (0, 1)];
+        let mut geom = TriGeom {
+            p,
+            inv_area: 1.0 / edge_fx(p[0], p[1], p[2]) as f64,
+            step: [0.0; 3],
+            owns: edges.map(|(a, b): (usize, usize)| owns_edge(p[a], p[b])),
+            z: tri.z,
+            front: tri.front,
+            min_x: tri.x[0].into(),
+            max_x: tri.x[1].into(),
+            offset: tri.offset,
+        };
+        geom.step = geom.edge_steps().map(|s| s as f64);
+        geom
+    }
     /// Edge function values at the centre of pixel `(x, y)` (exact: they
     /// stay below 2⁵³).
     fn edges(&self, x: i32, y: i32) -> [f64; 3] {
@@ -2430,8 +2600,27 @@ impl TriGeom {
 
     /// First and last covered pixel of row `y` (empty: first > last).
     fn span(&self, y: i32) -> (i32, i32) {
+        self.span_from(self.edges(self.min_x, y))
+    }
+
+    /// [`Self::span`] of points one pixel apart, given the edge functions at
+    /// the one in column `min_x`.
+    #[inline]
+    fn span_from(&self, start: [f64; 3]) -> (i32, i32) {
         let (mut from, mut to) = (i64::from(self.min_x), i64::from(self.max_x));
-        let start = self.edges(self.min_x, y);
+        if to - from < 4 {
+            // Fewer pixels than divisions.
+            let inside = |x: &i32| {
+                let dx = f64::from(x - self.min_x);
+                let each = |k: usize| start[k] + self.step[k] * dx >= f64::from(!self.owns[k]);
+                each(0) && each(1) && each(2)
+            };
+            let mut columns = self.min_x..=self.max_x;
+            let Some(from) = columns.find(inside) else {
+                return (0, -1);
+            };
+            return (from, from + columns.take_while(inside).count() as i32);
+        }
         let steps = self.edge_steps();
         for k in 0..3 {
             // Pixels exactly on an edge belong to one of its triangles.

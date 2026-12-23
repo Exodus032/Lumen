@@ -191,7 +191,14 @@ impl SegmentParser {
             // ID avoids building a Codec per frame.
             if !matches!(
                 track.codec_id.as_str(),
-                "V_VP8" | "V_VP9" | "A_OPUS" | "A_VORBIS"
+                "V_VP8"
+                    | "V_VP9"
+                    | "V_MPEG4/ISO/AVC"
+                    | "A_OPUS"
+                    | "A_VORBIS"
+                    | "A_AAC"
+                    | "A_PCM/FLOAT/IEEE"
+                    | "A_PCM/INT/LIT"
             ) {
                 continue;
             }

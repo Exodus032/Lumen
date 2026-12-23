@@ -3,21 +3,28 @@
 //! compiler and CPU rasterizer, and the natives behind the `webgl` chunk.
 //!
 //! The 2D canvas plumbing is reused for compositing: a context renders into
-//! its own straight-RGBA buffer, which is premultiplied and copied into the
-//! canvas element's surface (via `CanvasService::put_image_data`) once per
-//! task, so the page's replaced-element snapshot path paints it unchanged.
-//! Large canvases render at a reduced internal resolution (at most
-//! [`state::MAX_INTERNAL_PIXELS`] pixels) and are upscaled on upload.
+//! its own drawing buffer, which is copied into the canvas's surface
+//! (`CanvasService::write`) once per task and whenever something else reads
+//! the canvas ([`state::GlContext::frame`]), so the page paints it like any
+//! other canvas. Large canvases render at a reduced internal resolution (at
+//! most [`state::MAX_INTERNAL_PIXELS`] pixels) and are upscaled on upload.
+//!
+//! Documents and workers use the same natives; [`Host`] is what differs.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
+use lumen_common::canvas::CanvasService;
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Result, Value};
 
+use crate::canvas::Handles;
 use crate::natives::Nullable;
-use crate::shared::Shared;
 
 pub(crate) mod api;
+mod bc;
 #[cfg(test)]
 mod difftests;
 pub(crate) mod exec;
@@ -41,6 +48,29 @@ pub struct Store {
     pub contexts: HashMap<u32, state::GlContext>,
     next: u32,
     tab: Option<Arc<tabs::Tab>>,
+}
+
+/// The document or worker contexts live in.
+pub(crate) trait Host {
+    /// Who shares the memory budget.
+    fn tab(&self) -> Arc<tabs::Tab>;
+    /// Something that tells the realm (from any thread) to take the contexts
+    /// it lost.
+    fn eviction_notice(&self) -> Box<dyn Fn() + Send>;
+    fn warn(&self, text: &str);
+    /// A frame reached a canvas surface.
+    fn painted(&self);
+}
+
+/// A realm as its WebGL natives see it.
+pub(crate) struct Realm {
+    pub gl: RefCell<Store>,
+    pub canvas: Arc<dyn CanvasService>,
+    /// The canvas surfaces script may name.
+    pub handles: Rc<RefCell<Handles>>,
+    /// Interrupt deadline of the running entry.
+    pub deadline: Rc<Cell<Option<Instant>>>,
+    pub host: Box<dyn Host>,
 }
 
 impl Store {
@@ -68,8 +98,8 @@ fn def<'js>(obj: &Object<'js>, name: &str, f: Function<'js>) -> Result<()> {
 /// the time spent here pushes the entry's interrupt deadline back: a scene
 /// that takes seconds to rasterize in software (three.js PMREM generation)
 /// is not mistaken for a runaway script.
-fn gpu_work<T>(sh: &Shared, f: impl FnOnce() -> T) -> T {
-    let start = std::time::Instant::now();
+fn gpu_work<T>(sh: &Realm, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
     let out = f();
     if let Some(deadline) = sh.deadline.get() {
         sh.deadline.set(Some(deadline + start.elapsed()));
@@ -79,7 +109,7 @@ fn gpu_work<T>(sh: &Shared, f: impl FnOnce() -> T) -> T {
 
 /// Run a native that may allocate or free memory of context `handle`: what
 /// it claimed beforehand becomes what the context really holds now.
-fn metered<T>(sh: &Shared, handle: u32, f: impl FnOnce() -> T) -> T {
+fn metered<T>(sh: &Realm, handle: u32, f: impl FnOnce() -> T) -> T {
     let out = f();
     if let Some(c) = sh.gl.borrow_mut().contexts.get_mut(&handle) {
         c.settle();
@@ -88,8 +118,9 @@ fn metered<T>(sh: &Shared, handle: u32, f: impl FnOnce() -> T) -> T {
 }
 
 /// Build the `GL` natives object the `webgl` chunk installs on first use.
-pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Object<'js>> {
+pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> {
     let c = crate::natives::private_object(ctx)?;
+    let s = Rc::new(realm);
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -101,26 +132,33 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Ob
         }};
     }
 
+    // `surface`: the canvas's (0: it has none yet).
     def!("create", |sh,
-                    ctx: Ctx<'js>,
-                    raw: u32,
+                    surface: u32,
                     width: u32,
                     height: u32,
                     flags: u32|
-     -> Result<Nullable<u32>> {
-        let handle = api::create(&sh, &ctx, raw, width, height, flags)?;
-        Ok(Nullable(handle))
+     -> u32 {
+        api::create(&sh, surface, width, height, flags)
     });
     def!("resize", |sh,
-                    ctx: Ctx<'js>,
                     handle: u32,
+                    surface: u32,
                     width: u32,
-                    height: u32|
-     -> Result<()> {
-        api::resize(&sh, &ctx, handle, width, height)
+                    height: u32| {
+        api::resize(&sh, handle, surface, width, height);
     });
     def!("upload", |sh, handle: u32| {
         api::upload(&sh, handle);
+    });
+    // Bring `surface`, the canvas's, up to date for a reader of the canvas;
+    // `false`: the drawing buffer was cleared after its frame was shown.
+    def!("frame", |sh, handle: u32, surface: u32| -> bool {
+        api::frame(&sh, handle, surface)
+    });
+    // `transferToImageBitmap`: the drawing buffer moves to `surface`.
+    def!("take", |sh, handle: u32, surface: u32| {
+        api::take(&sh, handle, surface);
     });
     // Handles of this realm's contexts lost to newer ones (gone natively).
     def!("evicted", |sh| -> Vec<u32> {
@@ -189,6 +227,16 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &std::rc::Rc<Shared>) -> Result<Ob
             })
         })
     });
+    def!(
+        "compressedTexData",
+        |sh, handle: u32, nums: Vec<f64>, data: Value<'js>| {
+            gpu_work(&sh, || {
+                metered(&sh, handle, || {
+                    api::compressed_tex_data(&sh, handle, &nums, data);
+                });
+            });
+        }
+    );
     def!("readPixels", |sh,
                         ctx: Ctx<'js>,
                         handle: u32,

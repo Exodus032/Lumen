@@ -1038,6 +1038,10 @@ impl Document {
             return None;
         }
         let new = self.create_node(data);
+        // What the user or script did to a form control moves along.
+        if let Some(state) = src.control(id) {
+            self.controls.insert(new, state.clone());
+        }
         self.copy_xml(src, id, new);
         Some(new)
     }

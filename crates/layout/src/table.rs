@@ -153,7 +153,13 @@ pub(crate) fn compute_wrapper(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput
     } else {
         (None, None, None)
     };
-    let tmin = intrinsic_width(tree, grid, AvailableSpace::MinContent);
+    let mut tmin = intrinsic_width(tree, grid, AvailableSpace::MinContent);
+    // A caption widens the table to its min-content width.
+    for &c in children.iter().filter(|&&c| c != grid) {
+        let (margin, ..) = resolved_edges(tree, c, None);
+        let w = intrinsic_width(tree, c, AvailableSpace::MinContent);
+        tmin = tmin.max(w + margin.left + margin.right);
+    }
     let width = match inputs.known_dimensions.width {
         Some(w) => w,
         None => {

@@ -1,0 +1,84 @@
+= a transceivers video//sendrecv//true/true/live/false audio//sendrecv//true/true/live/false
+= dup InvalidAccessError Failed to execute 'addTrack' on 'RTCPeerConnection': A sender already exists for the track.
+= notrack TypeError Failed to execute 'addTrack' on 'RTCPeerConnection': parameter 1 is not of type 'MediaStreamTrack'.
+= kind TypeError Failed to execute 'addTransceiver' on 'RTCPeerConnection': The argument provided as parameter 1 is not a valid MediaStreamTrack kind ('audio' or 'video').
+= noarg TypeError Failed to execute 'addTransceiver' on 'RTCPeerConnection': 1 argument required, but only 0 present.
+= params [["codecs","encodings","headerExtensions","rtcp","transactionId"],[{"active":true,"adaptivePtime":false,"networkPriority":"low","priority":"low"}],{"cname":"","reducedSize":false},[],[]]
+a negotiationneeded
+= setparams0 TypeError Failed to execute 'setParameters' on 'RTCRtpSender': Failed to read the 'codecs' property from 'RTCRtpParameters': Required member is undefined.
+= setparams1 InvalidModificationError Failed to execute 'setParameters' on 'RTCRtpSender': Read-only field modified in setParameters().
+= setparams2 InvalidModificationError Failed to execute 'setParameters' on 'RTCRtpSender': Read-only field modified in setParameters().
+= setparams3 [{"active":true,"adaptivePtime":false,"maxBitrate":200000,"networkPriority":"low","priority":"low","scaleResolutionDownBy":2}]
+= setparams4 RangeError Failed to execute 'setParameters' on 'RTCRtpSender': Attempted to set RtpParameters scale_resolution_down_by to an invalid value. scale_resolution_down_by must be >= 1.0
+a signaling have-local-offer
+b signaling have-remote-offer
+b addstream S 2
+b track video live S2 0 recvonly true true
+b track audio live S2 1 recvonly true true
+b signaling stable
+a signaling stable
+= a transceivers video/0/sendrecv/sendonly/true/true/live/false audio/1/sendrecv/sendonly/true/true/live/false
+= b transceivers video/0/recvonly/recvonly/false/true/live/false audio/1/recvonly/recvonly/false/true/live/false
+= senders [2,2,2,true,false,true,true,false,true]
+= replace undefined
+= replacekind TypeError Failed to execute 'replaceTrack' on 'RTCRtpSender': Track kind does not match Sender kind
+= replacenull null
+= replaceback undefined
+b negotiationneeded
+= b transceivers video/0/sendrecv/recvonly/true/true/live/false audio/1/recvonly/recvonly/false/true/live/false
+b signaling have-local-offer
+a signaling have-remote-offer
+a addstream S2 1
+a track video live S21 0 sendrecv true true
+a signaling stable
+b signaling stable
+= a transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/sendrecv/sendonly/true/true/live/false
+= b transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/recvonly/recvonly/false/true/live/false
+a negotiationneeded
+= a transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/recvonly/sendonly/false/true/live/false
+a signaling have-local-offer
+b signaling have-remote-offer
+b removetrack audio
+b signaling stable
+a signaling stable
+= a transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/recvonly/inactive/false/true/live/false
+= b transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/recvonly/inactive/false/true/live/false
+a negotiationneeded
+a signaling have-local-offer
+b signaling have-remote-offer
+b signaling stable
+a signaling stable
+= a transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false
+= b transceivers video/0/sendrecv/sendrecv/true/true/live/false audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false
+= dirbad recvonly
+= dirstopped TypeError Failed to set the 'direction' property on 'RTCRtpTransceiver': Invalid RTCRtpTransceiverDirection.
+a ended video
+a negotiationneeded
+= a transceivers video/0/stopped/sendrecv/true/true/ended/true audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false
+a signaling have-local-offer
+a track video ended S21 0 stopped true false
+b ended video
+b signaling have-remote-offer
+b removetrack video
+b signaling stable
+a signaling stable
+a removetrack video
+= a transceivers audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false
+= b transceivers audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false
+a negotiationneeded
+a signaling have-local-offer
+b signaling have-remote-offer
+b track video live  3 recvonly true 
+b signaling stable
+a signaling stable
+= a transceivers audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false video/3/sendrecv/sendonly/false/true/live/false
+= b transceivers audio/1/recvonly/inactive/false/true/live/false audio/2/recvonly/inactive/false/true/live/false video/3/recvonly/recvonly/false/true/live/false
+= mlines ["video9","audio9","audio9"]
+= pref InvalidModificationError Failed to execute 'setCodecPreferences' on 'RTCRtpTransceiver': Invalid codec preferences: Missing codec from codec capabilities.
+= caps [null,["codecs","headerExtensions"],{"channels":2,"clockRate":48000,"mimeType":"audio/opus","sdpFmtpLine":"minptime=10;useinbandfec=1"}]
+= trackevent TypeError Failed to construct 'RTCTrackEvent': Failed to read the 'receiver' property from 'RTCTrackEventInit': Required member is undefined.
+= statsnone InvalidAccessError Failed to execute 'getStats' on 'RTCPeerConnection': There is no sender or receiver for the track.
+= legacy ["recvonly","recvonly"]
+= closedadd InvalidStateError Failed to execute 'addTrack' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'.
+= closedtr InvalidStateError Failed to execute 'addTransceiver' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'.
+= a transceivers audio//stopped/stopped/false/true/live/true audio//stopped/stopped/false/true/live/true video//stopped/stopped/false/true/live/true

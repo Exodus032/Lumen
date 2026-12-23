@@ -197,9 +197,12 @@ impl Track {
 #[derive(Clone, Debug)]
 pub struct Movie {
     pub timescale: u32,
-    /// Seconds, from `mvhd` (0 when unknown, e.g. a fragmented init segment).
+    /// Seconds, from `mvhd` or `mehd` (0 when unknown, e.g. a fragmented init
+    /// segment).
     pub duration: f64,
     pub tracks: Vec<Track>,
+    /// Samples follow in fragments (`mvex`).
+    pub fragmented: bool,
 }
 
 impl Movie {
@@ -246,6 +249,8 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
     let mut tracks = Vec::new();
     let mut trex_defaults = Vec::new();
     let mut uniform_left = MAX_UNIFORM_SAMPLES;
+    let mut fragmented = false;
+    let mut whole = 0u64;
 
     for (header, body) in boxes::children(payload, 0, payload.len()) {
         match &header.kind {
@@ -270,7 +275,17 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
                 tracks.push(parse_trak(body, &mut uniform_left)?);
             }
             b"mvex" => {
+                fragmented = true;
                 for (mh, mbody) in boxes::children(body, 0, body.len()) {
+                    if &mh.kind == b"mehd" {
+                        let mut r = Reader::new(mbody);
+                        let version = r.u8().ok_or("mehd truncated")?;
+                        r.skip(3).ok_or("mehd truncated")?;
+                        whole = match version {
+                            1 => r.u64().ok_or("mehd truncated")?,
+                            _ => u64::from(r.u32().ok_or("mehd truncated")?),
+                        };
+                    }
                     if &mh.kind != b"trex" {
                         continue;
                     }
@@ -301,6 +316,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
         }
     }
 
+    let duration = if duration == 0 { whole } else { duration };
     let duration = if timescale > 0 {
         duration as f64 / timescale as f64
     } else {
@@ -310,6 +326,7 @@ fn parse_moov(payload: &[u8]) -> Result<Movie, String> {
         timescale,
         duration,
         tracks,
+        fragmented,
     })
 }
 
@@ -640,6 +657,11 @@ fn parse_avc1(entry: &[u8]) -> Result<Option<Codec>, String> {
     let Some(avcc) = boxes::child(entry, 78, entry.len(), b"avcC") else {
         return Ok(None);
     };
+    parse_avcc(avcc).map(Some)
+}
+
+/// An AVCDecoderConfigurationRecord (also Matroska's CodecPrivate).
+pub(crate) fn parse_avcc(avcc: &[u8]) -> Result<Codec, String> {
     if avcc.len() < 7 {
         return Err("avcC truncated".to_owned());
     }
@@ -676,7 +698,7 @@ fn parse_avc1(entry: &[u8]) -> Result<Option<Codec>, String> {
         );
         pos += len;
     }
-    Ok(Some(Codec::Avc { sps, pps, nal_len }))
+    Ok(Codec::Avc { sps, pps, nal_len })
 }
 
 fn parse_mp4a(entry: &[u8]) -> Result<Option<Codec>, String> {

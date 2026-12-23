@@ -113,6 +113,10 @@ impl Fetcher for CountingFetcher {
     ) -> lumen_common::Result<EventSourceConn> {
         Arc::clone(&self.inner).event_source(request)
     }
+
+    fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
+        self.inner.rtc()
+    }
 }
 
 /// The list the shell may be showing for the focused field.

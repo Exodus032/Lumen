@@ -552,6 +552,7 @@ fn form_fields_are_read_and_written() {
             [7, 8, 10, 11, 12, 13]
         );
         assert_eq!((f[1].field, f[1].x0, f[1].y1), (6, 32_768, 13_107));
+        assert_eq!((f[0].turned, f[1].turned), (false, true));
         // Defaults come from the form; the size fits the box.
         assert_eq!((f[0].style.color, f[0].style.align), ([0, 0, 255], 1));
         assert_eq!((f[0].style.size, f[4].style.size), (14.0, 6.0));
@@ -601,6 +602,19 @@ fn form_fields_are_read_and_written() {
             "{data}"
         );
     }
+}
+
+#[test]
+fn fields_of_turned_pages_are_turned() {
+    let mut objects = form();
+    let page = String::from_utf8(objects[3].clone()).unwrap();
+    objects[3] = page
+        .replace("/Type /Page ", "/Type /Page /Rotate 270 ")
+        .into_bytes();
+    let mut r = Reader::open(Arc::new(classic(&objects, "")), "").unwrap();
+    let turned: Vec<bool> = fields(&mut r).iter().map(|f| f.turned).collect();
+    // The second one's own rotation makes it upright.
+    assert_eq!(turned[..3], [true, false, true]);
 }
 
 #[test]

@@ -310,6 +310,7 @@ impl Registration {
             caches: Some(self.manager.clone()),
             limits: manager.limits,
             waker: None,
+            tab: None,
             hub: manager.hub.clone(),
             storage: manager.storage.clone(),
             shared: false,
@@ -1469,6 +1470,10 @@ impl Fetcher for ServiceWorkerFetcher {
         request: EventSourceRequest,
     ) -> lumen_common::Result<EventSourceConn> {
         self.inner.clone().event_source(request)
+    }
+
+    fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
+        self.inner.rtc()
     }
 }
 

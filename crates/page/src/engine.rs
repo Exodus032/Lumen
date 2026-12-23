@@ -633,6 +633,7 @@ impl Engine {
                 }
                 let mut trace = TurnTrace::start();
                 let name = trace.on().then(|| command_name(&cmd));
+                self.new_task();
                 self.guarded(|e| e.handle(cmd));
                 if let Some(name) = name {
                     trace.mark(name);
@@ -1339,10 +1340,12 @@ impl Engine {
             self.pdf_poll();
             self.deliver_resource_timings();
             trace.mark("loader");
+            self.new_task();
             self.run_tasks();
             trace.mark("tasks");
             let now = Instant::now();
             let woke = std::mem::take(&mut self.wake_pending);
+            self.new_task();
             if let Content::Page(page) = &mut self.content
                 && let Some(script) = page.script.as_ref()
             {
@@ -1372,6 +1375,7 @@ impl Engine {
             }
             trace.mark("gc");
             self.drag_repeat(now);
+            self.new_task();
             self.animation_frame(now);
             trace.mark("raf");
             self.reconcile_focus_events();
@@ -1388,6 +1392,13 @@ impl Engine {
         self.local_due = self.frames_due();
         trace.mark("finish");
         trace.report("turn");
+    }
+
+    /// Script runs next: animations it asks about move on to now.
+    fn new_task(&self) {
+        if let Some(state) = self.state() {
+            state.borrow_mut().motion_plan.new_task();
+        }
     }
 
     /// A due declarative refresh navigates, replacing the session-history

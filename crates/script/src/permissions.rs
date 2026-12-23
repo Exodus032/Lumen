@@ -26,10 +26,11 @@ use std::time::Duration;
 use lumen_common::Url;
 use lumen_common::msg::EngineEvent;
 use lumen_common::permissions::{
-    Answer, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction,
-    NotificationRequest, PermissionName, PermissionPrompt, PermissionState, PermissionStore,
-    Position, SiteEvent, next_id, origin_key,
+    Answer, CameraFormat, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction, NotificationRequest,
+    PermissionName, PermissionPrompt, PermissionState, PermissionStore, Position, SiteEvent,
+    next_id, origin_key,
 };
+use lumen_common::tracks::Track;
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 
 use crate::hub::{Hub, HubEvent, PERMISSION_CHANNEL};
@@ -81,6 +82,10 @@ impl Perms {
 pub(crate) enum PlatformAnswer {
     Position(std::result::Result<Position, GeoError>),
     Devices(Vec<MediaDevice>),
+    /// For `mstream.rs`: every device, a camera's formats, an opened device.
+    Known(Vec<MediaDevice>),
+    Formats(Vec<CameraFormat>),
+    Track(std::result::Result<Arc<Track>, String>),
     Clipboard(Option<String>),
 }
 
@@ -116,7 +121,7 @@ fn key(sh: &Shared, name: PermissionName) -> Option<String> {
     if allowed { site(sh) } else { None }
 }
 
-fn state_of(sh: &Shared, name: PermissionName) -> PermissionState {
+pub(crate) fn state_of(sh: &Shared, name: PermissionName) -> PermissionState {
     match key(sh, name) {
         Some(origin) => sh.perms.store.state(&origin, name),
         // (`persist()` refuses there; Chrome's query does not say so.)
@@ -128,18 +133,20 @@ fn state_of(sh: &Shared, name: PermissionName) -> PermissionState {
 }
 
 /// Subscribe the realm to its origin's permission channel (once).
-fn subscribe(sh: &Shared, origin: &str) {
-    if sh.perm_sub.get().is_none() {
+pub(crate) fn subscribe(sh: &Shared) {
+    if sh.perm_sub.get().is_none()
+        && let Some(origin) = site(sh)
+    {
         let realm = sh.hub_realm();
         let sub = sh
             .hub
-            .subscribe(realm, origin.to_owned(), PERMISSION_CHANNEL.to_owned());
+            .subscribe(realm, origin, PERMISSION_CHANNEL.to_owned());
         sh.perm_sub.set(Some(sub));
     }
 }
 
 /// Send a platform answer for `request` to this realm.
-fn reply(sh: &Shared, request: u32) -> impl FnOnce(PlatformAnswer) + Send + 'static {
+pub(crate) fn reply(sh: &Shared, request: u32) -> impl FnOnce(PlatformAnswer) + Send + 'static {
     let hub = sh.hub.clone();
     let realm = sh.hub_realm();
     move |answer| hub.send_to(realm, HubEvent::Platform { request, answer })
@@ -161,12 +168,22 @@ fn device_hash(sh: &Shared, origin: &str, salt: &str, id: &str) -> String {
         .collect()
 }
 
+/// The device and group ids script sees. (Those of the system's default
+/// devices are fixed words, as in Chrome.)
+pub(crate) fn device_ids(sh: &Shared, device: &MediaDevice) -> (String, String) {
+    // (Ids are the frame's own site's, not the page's.)
+    let origin = sh.origin().ascii_serialization();
+    let id = match device.id.as_str() {
+        alias @ ("default" | "communications") => alias.to_owned(),
+        id => device_hash(sh, &origin, "id", id),
+    };
+    (id, device_hash(sh, &origin, "group", &device.group))
+}
+
 /// The devices this realm may see: all of a kind once its capture permission
 /// is granted (speakers go with the microphone); before that one row without
 /// id and label per kind present, as Chrome lists them.
 fn visible_devices(sh: &Shared, list: Vec<MediaDevice>) -> Vec<[String; 4]> {
-    // (Ids are the frame's own site's, not the page's.)
-    let origin = sh.origin().ascii_serialization();
     let mut rows = Vec::new();
     for (kind, permission) in [
         (MediaKind::AudioInput, PermissionName::Microphone),
@@ -177,12 +194,8 @@ fn visible_devices(sh: &Shared, list: Vec<MediaDevice>) -> Vec<[String; 4]> {
         let mut devices = list.iter().filter(|d| d.kind == kind);
         if state_of(sh, permission) == PermissionState::Granted {
             rows.extend(devices.map(|d| {
-                [
-                    name(),
-                    device_hash(sh, &origin, "id", &d.id),
-                    d.label.clone(),
-                    device_hash(sh, &origin, "group", &d.id),
-                ]
+                let (id, group) = device_ids(sh, d);
+                [name(), id, d.label.clone(), group]
             }));
         } else if devices.next().is_some() {
             rows.push([name(), String::new(), String::new(), String::new()]);
@@ -229,6 +242,9 @@ pub(crate) fn answer_to_js<'js>(
             }
             rows.into_value()
         }
+        answer @ (PlatformAnswer::Known(_)
+        | PlatformAnswer::Formats(_)
+        | PlatformAnswer::Track(_)) => crate::mstream::answer_to_js(ctx, sh, answer)?,
         PlatformAnswer::Clipboard(text) => match text {
             Some(t) => rquickjs::String::from_str(ctx.clone(), &t)?.into_value(),
             None => Value::new_null(ctx.clone()),
@@ -251,9 +267,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     });
     // Subscribe to change events (a `PermissionStatus` exists).
     def!("watch", |sh| -> Result<()> {
-        if let Some(origin) = site(&sh) {
-            subscribe(&sh, &origin);
-        }
+        subscribe(&sh);
         Ok(())
     });
     // Request `names` (comma-separated): 0 = decided (read `state`), -1 =
@@ -270,7 +284,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         if states.contains(&PermissionState::Denied) || !states.contains(&PermissionState::Prompt) {
             return Ok(0.0);
         }
-        subscribe(&sh, &origin);
+        subscribe(&sh);
         if sh.perms.store.is_incognito() && names == [PermissionName::Notifications] {
             return Ok(-1.0);
         }
@@ -383,7 +397,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         {
             return Ok(0.0);
         }
-        subscribe(&sh, &origin);
+        subscribe(&sh);
         let id = next_id();
         sh.host
             .borrow_mut()

@@ -179,12 +179,13 @@ impl StyleEngine for FakeStyle {
                     family: family.into(),
                     sources: words
                         .filter_map(|u| base_url.join(u).ok())
-                        .map(|url| FontSource { url, format: None })
+                        .map(|url| FontSource::Url { url, format: None })
                         .collect(),
                     weight: None,
                     style: FontStyle::default(),
                     unicode_range: Arc::new([]),
                     display: Default::default(),
+                    overrides: Default::default(),
                 })
             })
             .collect();
@@ -1152,7 +1153,7 @@ impl MediaService for TestMedia {
     fn create_player(&self, source: PlayerSource, video: bool) -> Result<Box<dyn MediaPlayer>> {
         let request = match source {
             PlayerSource::Url { request, .. } => Some(request),
-            PlayerSource::MediaSource => None,
+            PlayerSource::MediaSource | PlayerSource::Stream => None,
         };
         self.created.lock().unwrap().push(match &request {
             Some(request) => format!("url {} video={video}", request.url),
