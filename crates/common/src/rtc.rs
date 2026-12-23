@@ -8,7 +8,9 @@
 //! there arrives as [`Event`]s.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::tracks::Track;
 
 /// Direction of a transceiver or media section.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +63,112 @@ impl Direction {
     pub fn reversed(self) -> Direction {
         Direction::new(self.receives(), self.sends())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
+impl MediaKind {
+    pub fn parse(s: &str) -> Option<MediaKind> {
+        match s {
+            "audio" => Some(MediaKind::Audio),
+            "video" => Some(MediaKind::Video),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Audio => "audio",
+            MediaKind::Video => "video",
+        }
+    }
+}
+
+/// An entry of `RTCRtpCapabilities.codecs` or `RTCRtpParameters.codecs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodecInfo {
+    /// `audio/opus`
+    pub mime: String,
+    pub payload: u8,
+    pub clock: u32,
+    /// 0: not given.
+    pub channels: u8,
+    /// `a=b;c=d`
+    pub params: String,
+}
+
+/// `RTCRtpEncodingParameters`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Encoding {
+    pub active: bool,
+    pub max_bitrate: Option<u32>,
+    pub max_rate: Option<u32>,
+    /// `scaleResolutionDownBy`, at least 1.
+    pub scale: f64,
+}
+
+impl Default for Encoding {
+    fn default() -> Encoding {
+        Encoding {
+            active: true,
+            max_bitrate: None,
+            max_rate: None,
+            scale: 1.0,
+        }
+    }
+}
+
+/// How a transceiver starts.
+#[derive(Clone, Debug, Default)]
+pub struct TransceiverInit {
+    pub direction: Direction,
+    /// The `MediaStreamTrack.id` and what stands behind it.
+    pub track: Option<(String, Arc<Track>)>,
+    pub streams: Vec<String>,
+    pub encoding: Encoding,
+    /// Made by `addTrack`.
+    pub by_track: bool,
+}
+
+/// What script sees of a transceiver.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transceiver {
+    pub id: u32,
+    pub kind: MediaKind,
+    pub mid: Option<String>,
+    pub direction: Direction,
+    pub current: Option<Direction>,
+    pub stopped: bool,
+    /// Id of the received track.
+    pub track_id: String,
+    /// Negotiated codecs and header extensions.
+    pub codecs: Vec<CodecInfo>,
+    pub extensions: Vec<(u8, String)>,
+    pub ssrc: u32,
+    pub rtx: u32,
+}
+
+/// The received track of a transceiver came or went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackChange {
+    pub transceiver: u32,
+    pub added: bool,
+    /// The streams the peer put it into.
+    pub streams: Vec<String>,
+}
+
+/// `RTCRtpSynchronizationSource`.
+#[derive(Clone, Debug)]
+pub struct SourceInfo {
+    pub ssrc: u32,
+    pub rtp_timestamp: u32,
+    /// Decibels below full scale.
+    pub level: Option<u8>,
+    pub at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +375,22 @@ pub trait Peer {
     fn close_channel(&mut self, channel: u32);
     /// Largest message the peer takes (0: no limit), once negotiated.
     fn max_message(&self) -> Option<u64>;
+    fn add_transceiver(&mut self, kind: MediaKind, init: TransceiverInit) -> Result<u32>;
+    /// All that are not stopped for good, in order.
+    fn transceivers(&self) -> Vec<Transceiver>;
+    /// The track a transceiver receives; it is muted until media arrives.
+    fn received_track(&self, transceiver: u32) -> Option<Arc<Track>>;
+    fn set_direction(&mut self, transceiver: u32, direction: Direction);
+    fn stop_transceiver(&mut self, transceiver: u32);
+    /// `replaceTrack`: no negotiation.
+    fn set_track(&mut self, transceiver: u32, track: Option<(String, Arc<Track>)>);
+    fn set_streams(&mut self, transceiver: u32, streams: Vec<String>);
+    fn set_encoding(&mut self, transceiver: u32, encoding: Encoding);
+    /// Codecs of [`RtcService::codecs`] by payload type; none: the default.
+    fn set_codecs(&mut self, transceiver: u32, payloads: Vec<u8>);
+    fn source_info(&self, transceiver: u32) -> Option<SourceInfo>;
+    /// What the last description changed about received tracks.
+    fn take_track_changes(&mut self) -> Vec<TrackChange>;
     fn request_stats(&mut self, request: u32);
     fn next_event(&mut self) -> Option<Event>;
     fn close(&mut self);
@@ -281,6 +405,12 @@ pub trait RtcService: Send + Sync {
         certificate: Option<Arc<dyn Certificate>>,
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Box<dyn Peer>;
+
+    /// What this side can send and receive, best first.
+    fn codecs(&self, kind: MediaKind) -> Vec<CodecInfo>;
+
+    /// URIs of the RTP header extensions.
+    fn header_extensions(&self, kind: MediaKind) -> Vec<String>;
 
     /// A new ECDSA P-256 certificate (`RTCPeerConnection.generateCertificate`).
     fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn Certificate>;

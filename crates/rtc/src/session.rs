@@ -9,7 +9,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use lumen_common::tracks::Track;
 use lumen_common::rtc::{
+    Direction, Encoding, MediaKind, SourceInfo, TrackChange, Transceiver as Info, TransceiverInit,
     ChannelInit, Configuration, Event, Peer, Result, RtcError, SdpKind, Shown, Which,
 };
 
@@ -20,7 +22,8 @@ use crate::dtls::Role;
 use crate::ice::Credentials;
 use crate::sctp::MAX_MESSAGE;
 use crate::sdp::{Description, Media, Setup, Transport, Writer, with_candidates};
-use crate::wire::random_array;
+use crate::transceiver::{self, Transceiver, kind_of};
+use crate::wire::{random_array, random_ice_chars};
 
 pub(crate) type Waker = Option<Arc<dyn Fn() + Send + Sync>>;
 
@@ -62,6 +65,7 @@ struct Applied {
 #[derive(Clone, Debug)]
 struct Section {
     mid: String,
+    /// The data channels' section; else a transceiver has its mid.
     data: bool,
     kind: String,
     protocol: String,
@@ -76,6 +80,7 @@ struct Stable {
     creds: Credentials,
     remote: Option<Transport>,
     role: Option<Role>,
+    transceivers: Vec<Transceiver>,
 }
 
 struct Channel {
@@ -112,6 +117,10 @@ pub(crate) struct Session {
     next_channel: u32,
     /// A data section is wanted.
     data: bool,
+    transceivers: Vec<Transceiver>,
+    next_transceiver: u32,
+    changes: Vec<TrackChange>,
+    cname: String,
     handle: Option<Handle>,
     /// Remote candidates that wait for the transport or for their credentials.
     waiting: Vec<(Remote, String)>,
@@ -157,6 +166,10 @@ impl Session {
             channels: HashMap::new(),
             next_channel: 0,
             data: false,
+            transceivers: Vec::new(),
+            next_transceiver: 0,
+            changes: Vec::new(),
+            cname: random_ice_chars(16),
             handle: None,
             waiting: Vec::new(),
             remote_done: false,
@@ -218,55 +231,106 @@ impl Session {
         }
     }
 
-    fn describe(&mut self, sections: &[Section], creds: &Credentials, setup: Setup) -> String {
+    /// Write a description of `sections`; `offer`: the one being answered.
+    fn describe(
+        &mut self,
+        sections: &[Section],
+        creds: &Credentials,
+        setup: Setup,
+        offer: Option<&Description>,
+    ) -> String {
         let bundle: Vec<&str> = sections
             .iter()
             .filter(|s| !s.rejected)
             .map(|s| s.mid.as_str())
             .collect();
         self.version += 1;
-        let mut w = Writer::new(self.id, self.version, &bundle, &[]);
+        let mut media = Vec::new();
+        let mut streams: Vec<String> = Vec::new();
+        let mut taken = Vec::new();
         for s in sections {
             if s.rejected {
-                w.media(&Self::rejected_section(s));
-            } else {
-                w.media(&self.data_section(s, creds, setup));
+                media.push(Self::rejected_section(s));
+                continue;
             }
+            let mut m = self.data_section(s, creds, setup);
+            let of = |t: &&Transceiver| {
+                t.mid.as_ref() == Some(&s.mid) || offer.is_none() && t.proposed.as_ref() == Some(&s.mid)
+            };
+            if let Some(t) = self.transceivers.iter().find(of).filter(|_| !s.data) {
+                match offer.and_then(|o| o.media.iter().find(|m| m.mid == s.mid)) {
+                    Some(theirs) => t.answer(&mut m, theirs, &self.cname),
+                    None => t.offer(&mut m, &self.cname, &mut taken),
+                }
+            }
+            for (stream, _) in &m.msids {
+                if stream != "-" && !streams.contains(stream) {
+                    streams.push(stream.clone());
+                }
+            }
+            media.push(m);
         }
+        let streams: Vec<&str> = streams.iter().map(String::as_str).collect();
+        let mut w = Writer::new(self.id, self.version, &bundle, &streams);
+        media.iter().for_each(|m| w.media(m));
         w.finish()
     }
 
-    /// The sections of the next offer.
-    fn offered(&self) -> Vec<Section> {
+    /// The sections of the next offer; new transceivers get their mids.
+    fn offered(&mut self) -> Vec<Section> {
         let mut sections = self.sections.clone();
-        if self.data && !sections.iter().any(|s| s.data && !s.rejected) {
-            let mut n = 0;
+        for t in self.transceivers.iter().filter(|t| t.stopping) {
+            if let Some(s) = sections.iter_mut().find(|s| Some(&s.mid) == t.mid.as_ref()) {
+                s.rejected = true;
+            }
+        }
+        let mut n = 0;
+        let mut add = |sections: &mut Vec<Section>, kind: &str, data: bool| {
             let mid = loop {
                 let mid = n.to_string();
+                n += 1;
                 if sections.iter().all(|s| s.mid != mid) {
                     break mid;
                 }
-                n += 1;
+            };
+            let (protocol, formats) = if data {
+                ("UDP/DTLS/SCTP", vec!["webrtc-datachannel".to_owned()])
+            } else {
+                ("UDP/TLS/RTP/SAVPF", vec!["0".to_owned()])
             };
             let section = Section {
-                mid,
-                data: true,
-                kind: "application".to_owned(),
-                protocol: "UDP/DTLS/SCTP".to_owned(),
-                formats: vec!["webrtc-datachannel".to_owned()],
+                mid: mid.clone(),
+                data,
+                kind: kind.to_owned(),
+                protocol: protocol.to_owned(),
+                formats,
                 rejected: false,
             };
-            // A rejected section is used again (RFC 9429 §5.2.2).
-            match sections.iter_mut().find(|s| s.rejected) {
+            // A rejected section is used again (RFC 9429 §5.2.2), once its
+            // transceiver is gone.
+            let negotiated = &self.sections;
+            let free = |s: &Section| {
+                s.rejected && negotiated.iter().any(|o| o.mid == s.mid && o.rejected)
+            };
+            match sections.iter_mut().find(|s| free(s)) {
                 Some(old) => *old = section,
                 None => sections.push(section),
             }
+            mid
+        };
+        for t in &mut self.transceivers {
+            if t.mid.is_none() && !t.stopping {
+                t.proposed = Some(add(&mut sections, t.kind.as_str(), false));
+            }
+        }
+        if self.data && !sections.iter().any(|s| s.data && !s.rejected) {
+            add(&mut sections, "application", true);
         }
         sections
     }
 
     /// The sections of an answer to `offer`.
-    fn answered(offer: &Description) -> Vec<Section> {
+    fn answered(&self, offer: &Description) -> Vec<Section> {
         // Only the group's transport is used; without a group it is the
         // first section's.
         let main = offer
@@ -283,9 +347,16 @@ impl Session {
                     || offer.bundled(m)
                         && main.is_some_and(|a| offer.bundle.iter().any(|b| b == a));
                 // (Inside a group a zero port only means "bundled".)
-                let open = m.port != 0 || m.transport.ufrag.is_empty() && offer.bundled(m);
-                let accept = acceptable(m) && bundled && open && !data;
-                data |= accept;
+                let open = m.port != 0 || offer.bundled(m);
+                let ours = if m.is_data() {
+                    !data
+                } else {
+                    self.transceivers
+                        .iter()
+                        .any(|t| t.mid.as_ref() == Some(&m.mid) && t.can_answer(m))
+                };
+                let accept = acceptable(m) && bundled && open && ours;
+                data |= accept && m.is_data();
                 Section {
                     mid: m.mid.clone(),
                     data: m.is_data(),
@@ -316,6 +387,7 @@ impl Session {
                 creds: self.creds.clone(),
                 remote: self.remote.clone(),
                 role: self.role,
+                transceivers: self.transceivers.clone(),
             });
         }
     }
@@ -328,6 +400,7 @@ impl Session {
             return;
         };
         self.sections = stable.sections;
+        self.restore(stable.transceivers);
         self.role = stable.role;
         let had = self.remote.take();
         self.remote = stable.remote;
@@ -370,6 +443,149 @@ impl Session {
         self.pending_remote = None;
         self.stable = None;
         self.signaling = Signaling::Stable;
+    }
+
+    /// Undo what the withdrawn description did to the transceivers; what the
+    /// page did to them stays.
+    fn restore(&mut self, old: Vec<Transceiver>) {
+        for mut t in std::mem::take(&mut self.transceivers) {
+            let was = old.iter().find(|o| o.id == t.id);
+            let announced = was.is_some_and(|o| o.announced);
+            if t.announced && !announced {
+                t.mute();
+                self.changes.push(TrackChange {
+                    transceiver: t.id,
+                    added: false,
+                    streams: std::mem::take(&mut t.remote_streams),
+                });
+            }
+            t.announced = announced;
+            match was {
+                Some(o) => {
+                    t.mid.clone_from(&o.mid);
+                    t.current = o.current;
+                    t.remote_streams.clone_from(&o.remote_streams);
+                    t.negotiate_like(o);
+                }
+                // Made by the withdrawn offer; one the page used stays.
+                None if !t.local && !t.by_track => {
+                    t.end();
+                    continue;
+                }
+                None => {
+                    t.mid = None;
+                    t.current = None;
+                }
+            }
+            self.transceivers.push(t);
+        }
+    }
+
+    fn transceiver(&mut self, id: u32) -> Option<&mut Transceiver> {
+        self.transceivers.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Tell the media engine what is to be sent and received.
+    fn configure_media(&self) {
+        let configs = self
+            .transceivers
+            .iter()
+            .filter_map(|t| t.config(&self.cname))
+            .collect();
+        self.command(Command::Media(configs));
+    }
+
+    /// Find or make the transceiver of each section of the peer's
+    /// description, and note which tracks come and go (W3C §4.4.1.5).
+    fn associate(&mut self, d: &Description, offer: bool) {
+        for m in &d.media {
+            let Some(kind) = kind_of(m) else { continue };
+            let known = self
+                .transceivers
+                .iter()
+                .position(|t| t.mid.as_ref() == Some(&m.mid));
+            let at = known.or_else(|| {
+                if !offer || m.port == 0 && !d.bundled(m) {
+                    return None;
+                }
+                let free = |t: &Transceiver| {
+                    t.mid.is_none()
+                        && t.kind == kind
+                        && t.by_track
+                        && !t.stopping
+                        && t.direction.sends()
+                };
+                // (Only a section that brings or takes media.)
+                self.transceivers.iter().position(free).or_else(|| {
+                    self.next_transceiver += 1;
+                    let init = TransceiverInit {
+                        direction: Direction::RecvOnly,
+                        ..TransceiverInit::default()
+                    };
+                    self.transceivers.push(Transceiver::new(
+                        self.next_transceiver,
+                        kind,
+                        init,
+                        false,
+                    ));
+                    Some(self.transceivers.len() - 1)
+                })
+            });
+            let Some(t) = at.map(|at| &mut self.transceivers[at]) else {
+                continue;
+            };
+            t.mid = Some(m.mid.clone());
+            t.adopt(m);
+            let rejected = m.port == 0 && !(offer && d.bundled(m));
+            let comes = !rejected && m.direction.sends();
+            let streams: Vec<String> = m
+                .msids
+                .iter()
+                .filter(|s| s.0 != "-")
+                .map(|s| s.0.clone())
+                .collect();
+            if comes != t.announced || comes && streams != t.remote_streams {
+                let gone = std::mem::replace(&mut t.remote_streams, streams.clone());
+                if !comes {
+                    t.mute();
+                }
+                self.changes.push(TrackChange {
+                    transceiver: t.id,
+                    added: comes,
+                    streams: if comes { streams } else { gone },
+                });
+                t.announced = comes;
+            }
+        }
+    }
+
+    /// The directions both descriptions agree on, and what was stopped.
+    fn settle(&mut self) {
+        let (Some(local), Some(remote)) = (&self.current_local, &self.current_remote) else {
+            return;
+        };
+        let (local, remote) = (Arc::clone(&local.parsed), Arc::clone(&remote.parsed));
+        self.transceivers.retain_mut(|t| {
+            let Some(mid) = &t.mid else { return !t.stopping };
+            let find = |d: &Description| d.media.iter().find(|m| m.mid == *mid).cloned();
+            let (Some(ours), Some(theirs)) = (find(&local), find(&remote)) else {
+                return true;
+            };
+            let open = !self
+                .sections
+                .iter()
+                .any(|s| s.mid == *mid && s.rejected);
+            if !open {
+                t.end();
+                return false;
+            }
+            t.current = Some(Direction::new(
+                ours.direction.sends() && theirs.direction.receives(),
+                ours.direction.receives() && theirs.direction.sends(),
+            ));
+            true
+        });
+        self.configure_media();
     }
 
     // ------------------------------------------------------------ transport
@@ -624,7 +840,7 @@ impl Session {
 
 /// A section this build can use.
 fn acceptable(m: &Media) -> bool {
-    m.is_data()
+    m.is_data() || transceiver::acceptable(m)
 }
 
 impl Peer for Session {
@@ -654,7 +870,7 @@ impl Peer for Session {
             self.creds.clone()
         };
         let sections = self.offered();
-        let sdp = self.describe(&sections, &creds, Setup::ActPass);
+        let sdp = self.describe(&sections, &creds, Setup::ActPass, None);
         self.last_offer.clone_from(&sdp);
         Ok(sdp)
     }
@@ -688,13 +904,13 @@ impl Peer for Session {
         } else {
             self.creds.clone()
         };
-        let sections = Self::answered(&offer);
+        let sections = self.answered(&offer);
         let theirs = self.remote.as_ref().and_then(|r| r.setup);
         let setup = match (self.role, theirs) {
             (_, Some(Setup::Active)) | (Some(Role::Server), _) => Setup::Passive,
             _ => Setup::Active,
         };
-        let sdp = self.describe(&sections, &creds, setup);
+        let sdp = self.describe(&sections, &creds, setup, Some(&offer));
         self.last_answer.clone_from(&sdp);
         Ok(sdp)
     }
@@ -802,6 +1018,16 @@ impl Peer for Session {
             self.apply_local(creds, offer, shown);
         }
         if offer {
+            for t in &mut self.transceivers {
+                let proposed = t.proposed.take();
+                if t.mid.is_none()
+                    && proposed.as_ref().is_some_and(|p| {
+                        applied.parsed.media.iter().any(|m| m.mid == *p)
+                    })
+                {
+                    t.mid = proposed;
+                }
+            }
             self.pending_local = Some(applied);
             self.signaling = Signaling::LocalOffer;
             return Ok(());
@@ -818,6 +1044,7 @@ impl Peer for Session {
         if kind == SdpKind::Answer {
             let remote = self.pending_remote.take();
             self.commit(Some(applied), remote);
+            self.settle();
         } else {
             self.pending_local = Some(applied);
             self.signaling = Signaling::LocalPranswer;
@@ -869,6 +1096,7 @@ impl Peer for Session {
             parsed: Arc::new(parsed),
         };
         let d = Arc::clone(&applied.parsed);
+        self.associate(&d, offer);
         if offer {
             self.last_answer.clear();
             self.pending_remote = Some(applied);
@@ -883,6 +1111,7 @@ impl Peer for Session {
         if kind == SdpKind::Answer {
             let local = self.pending_local.take();
             self.commit(local, Some(applied));
+            self.settle();
         } else {
             self.pending_remote = Some(applied);
             self.signaling = Signaling::RemotePranswer;
@@ -978,7 +1207,110 @@ impl Peer for Session {
     }
 
     fn needs_negotiation(&self) -> bool {
-        self.restart_wanted || self.data && !self.sections.iter().any(|s| s.data && !s.rejected)
+        if self.restart_wanted
+            || self.data && !self.sections.iter().any(|s| s.data && !s.rejected)
+        {
+            return true;
+        }
+        let find = |a: &'_ Option<Applied>, mid: &str| {
+            let a = a.as_ref()?;
+            a.parsed.media.iter().find(|m| m.mid == mid).cloned()
+        };
+        let offered = self
+            .current_local
+            .as_ref()
+            .is_some_and(|a| a.kind == SdpKind::Offer);
+        self.transceivers.iter().any(|t| {
+            let Some(mid) = &t.mid else { return true };
+            let Some(ours) = find(&self.current_local, mid) else {
+                return true;
+            };
+            t.stopping || t.differs(&ours, find(&self.current_remote, mid).as_ref(), offered)
+        })
+    }
+
+    fn add_transceiver(&mut self, kind: MediaKind, init: TransceiverInit) -> Result<u32> {
+        self.check_open()?;
+        if self.transceivers.len() >= 512 {
+            return error("OperationError", "Too many transceivers");
+        }
+        self.next_transceiver += 1;
+        let id = self.next_transceiver;
+        self.transceivers.push(Transceiver::new(id, kind, init, true));
+        Ok(id)
+    }
+
+    fn transceivers(&self) -> Vec<Info> {
+        self.transceivers.iter().map(Transceiver::info).collect()
+    }
+
+    fn received_track(&self, transceiver: u32) -> Option<Arc<Track>> {
+        let t = self.transceivers.iter().find(|t| t.id == transceiver)?;
+        Some(Arc::clone(&t.track))
+    }
+
+    fn set_direction(&mut self, transceiver: u32, direction: Direction) {
+        if let Some(t) = self.transceiver(transceiver) {
+            t.direction = direction;
+        }
+    }
+
+    fn stop_transceiver(&mut self, transceiver: u32) {
+        let Some(t) = self.transceiver(transceiver) else {
+            return;
+        };
+        t.stopping = true;
+        t.direction = Direction::Inactive;
+        t.current = t.mid.is_some().then_some(Direction::Inactive);
+        t.end();
+        self.transceivers.retain(|t| !t.stopping || t.mid.is_some());
+        self.configure_media();
+    }
+
+    fn set_track(&mut self, transceiver: u32, track: Option<(String, Arc<Track>)>) {
+        if let Some(t) = self.transceiver(transceiver) {
+            match track {
+                Some((id, track)) => {
+                    // The id was signalled once and stays (RFC 9429 §5.2.1).
+                    if t.mid.is_none() {
+                        t.sender_id = id;
+                    }
+                    t.sender_track = Some(track);
+                }
+                None => t.sender_track = None,
+            }
+            self.configure_media();
+        }
+    }
+
+    fn set_streams(&mut self, transceiver: u32, streams: Vec<String>) {
+        if let Some(t) = self.transceiver(transceiver) {
+            t.streams = streams;
+        }
+    }
+
+    fn set_encoding(&mut self, transceiver: u32, encoding: Encoding) {
+        if let Some(t) = self.transceiver(transceiver) {
+            t.encoding = encoding;
+            self.configure_media();
+        }
+    }
+
+    fn set_codecs(&mut self, transceiver: u32, payloads: Vec<u8>) {
+        if let Some(t) = self.transceiver(transceiver) {
+            t.prefer(payloads);
+        }
+    }
+
+    fn source_info(&self, transceiver: u32) -> Option<SourceInfo> {
+        self.transceivers
+            .iter()
+            .find(|t| t.id == transceiver)?
+            .source_info()
+    }
+
+    fn take_track_changes(&mut self) -> Vec<TrackChange> {
+        std::mem::take(&mut self.changes)
     }
 
     fn can_trickle(&self) -> Option<bool> {
@@ -1109,6 +1441,7 @@ impl Peer for Session {
     fn close(&mut self) {
         self.signaling = Signaling::Closed;
         self.handle = None;
+        self.transceivers.iter_mut().for_each(Transceiver::end);
         self.events.clear();
         self.channels.clear();
         self.waiting.clear();

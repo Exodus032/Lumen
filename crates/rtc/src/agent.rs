@@ -20,6 +20,9 @@ use crate::cert::{Certificate, Fingerprint, hex};
 use crate::dtls::{self, Dtls, Role};
 use crate::ice::{self, Credentials, Ice, PairState, RemoteCandidate, Transmit, Via};
 use crate::mdns;
+use crate::media::{Feed, Media, MediaConfig, Out};
+use crate::srtp::{self, Srtp};
+use crate::rtp;
 use crate::sctp::{self, Delivery, Sctp};
 use crate::servers::{self, ServerUrl};
 use crate::session::Waker;
@@ -65,6 +68,8 @@ pub(crate) enum Command {
         data: Vec<u8>,
     },
     CloseChannel(u32),
+    /// What to send and receive, all of it.
+    Media(Vec<MediaConfig>),
     /// The page caught up with received messages.
     Taken,
     Stats(u32),
@@ -81,6 +86,8 @@ enum Input {
     StreamUp(usize, SocketAddr, servers::Writer),
     StreamData(usize, Vec<u8>),
     StreamDown(usize, String),
+    /// A media thread's frame or request: transceiver and epoch.
+    Media(u32, u32, Feed),
 }
 
 pub(crate) struct Start {
@@ -301,6 +308,10 @@ struct Agent {
     dtls_state: &'static str,
     /// Handshake datagrams that came before the peer's description.
     early: Vec<Vec<u8>>,
+    media: Media,
+    media_wanted: Vec<MediaConfig>,
+    /// Keys of the media, once DTLS made them.
+    srtp: Option<Srtp>,
     sctp: Option<Sctp>,
     sctp_state: &'static str,
     channels: HashMap<u16, Channel>,
@@ -318,6 +329,9 @@ impl Agent {
     fn new(start: Start, tx: Sender<Input>, events: Sender<Event>) -> Agent {
         let now = Instant::now();
         let ufrag = start.creds.ufrag.clone();
+        let feed = tx.clone();
+        let feed = move |id, epoch, f| feed.send(Input::Media(id, epoch, f)).is_ok();
+        let media = Media::new(Arc::new(feed), now);
         let mut agent = Agent {
             ice: Ice::new(start.controlling, start.creds, start.config.relay_only, now),
             config: start.config,
@@ -338,6 +352,9 @@ impl Agent {
             dtls: None,
             dtls_state: "new",
             early: Vec::new(),
+            media,
+            media_wanted: Vec::new(),
+            srtp: None,
             sctp: None,
             sctp_state: "connecting",
             channels: HashMap::new(),
@@ -472,6 +489,7 @@ impl Agent {
                 self.input(input, now);
             }
             self.ice.on_timeout(now);
+            self.media.on_timeout(now);
             if let Some(dtls) = &mut self.dtls {
                 dtls.on_timeout(now);
             }
@@ -486,6 +504,7 @@ impl Agent {
             self.ice.timeout(),
             self.dtls.as_ref().and_then(Dtls::timeout),
             self.sctp.as_ref().and_then(Sctp::timeout),
+            self.srtp.as_ref().and_then(|_| self.media.timeout()),
         ]
         .into_iter()
         .flatten()
@@ -568,6 +587,12 @@ impl Agent {
                     up = self.ice.more(relay, now);
                 }
             }
+            Input::Media(id, epoch, feed) => {
+                // (Before there are keys nothing can be sent.)
+                if self.srtp.is_some() || matches!(feed, Feed::KeyWanted) {
+                    self.media.feed(id, epoch, feed, now);
+                }
+            }
             Input::StreamDown(number, why) => match self.streams.remove(&number) {
                 Some((relay, _)) => self.ice.turn_failed(relay, &why),
                 None => {
@@ -604,6 +629,7 @@ impl Agent {
                     // Another peer (or the first): a new DTLS connection.
                     self.remote = Some((fingerprints, role));
                     self.dtls = None;
+                    self.stop_media();
                     self.close_channels(Some("The peer changed."));
                     self.sctp = None;
                     self.start_dtls(now);
@@ -655,6 +681,12 @@ impl Agent {
                         }
                     }
                     ChannelState::Closing => {}
+                }
+            }
+            Command::Media(configs) => {
+                self.media_wanted = configs;
+                if self.srtp.is_some() {
+                    self.media.configure(self.media_wanted.clone());
                 }
             }
             Command::Taken => {
@@ -726,7 +758,7 @@ impl Agent {
             *role,
             Arc::clone(&self.cert),
             fingerprints.clone(),
-            &[],
+            srtp::PROFILES,
             now,
         );
         self.dtls = Some(dtls);
@@ -763,8 +795,21 @@ impl Agent {
     fn receive(&mut self, data: Vec<u8>, now: Instant) {
         self.packets.1 += 1;
         self.bytes.1 += data.len() as u64;
-        if !matches!(data.first(), Some(20..=63)) {
-            return;
+        match data.first() {
+            Some(20..=63) => {}
+            Some(128..=191) => {
+                if let Some(srtp) = &mut self.srtp {
+                    if rtp::is_rtcp(&data) {
+                        if let Some(plain) = srtp.unprotect_rtcp(&data) {
+                            self.media.rtcp(&plain, now);
+                        }
+                    } else if let Some(plain) = srtp.unprotect(&data) {
+                        self.media.rtp(&plain, now);
+                    }
+                }
+                return;
+            }
+            _ => return,
         }
         match &mut self.dtls {
             Some(dtls) => dtls.handle(&data, now),
@@ -788,6 +833,12 @@ impl Agent {
                         .map(|d| d.peer_certificate().to_vec())
                         .unwrap_or_default();
                     self.set_dtls("connected", cert);
+                    // Media starts with its keys.
+                    let keys = self.dtls.as_ref().and_then(Dtls::srtp_keys);
+                    self.srtp = keys.as_ref().and_then(Srtp::new);
+                    if self.srtp.is_some() {
+                        self.media.configure(self.media_wanted.clone());
+                    }
                     self.start_sctp(now);
                 }
                 dtls::Event::Data(data) => {
@@ -800,17 +851,24 @@ impl Agent {
                 }
                 dtls::Event::Closed => {
                     self.set_dtls("closed", Vec::new());
+                    self.stop_media();
                     self.close_channels(Some(ABORTED));
                     self.sctp = None;
                     self.set_sctp("closed");
                 }
                 dtls::Event::Failed(_) => {
                     self.set_dtls("failed", Vec::new());
+                    self.stop_media();
                     self.close_channels(Some("The transport failed."));
                     self.sctp = None;
                 }
             }
         }
+    }
+
+    fn stop_media(&mut self) {
+        self.srtp = None;
+        self.media.configure(Vec::new());
     }
 
     fn start_sctp(&mut self, now: Instant) {
@@ -1062,6 +1120,20 @@ impl Agent {
             while let Some(p) = self.sctp.as_mut().and_then(Sctp::poll_out) {
                 if let Some(dtls) = &mut self.dtls {
                     dtls.send(&p);
+                }
+            }
+            if let Some(srtp) = &mut self.srtp {
+                while let Some(out) = self.media.poll_out(now) {
+                    let sealed = match out {
+                        Out::Rtp(mut p) => srtp.protect(&mut p, false).map(|()| p),
+                        Out::Repeat(mut p) => srtp.protect(&mut p, true).map(|()| p),
+                        Out::Rtcp(mut p) => srtp.protect_rtcp(&mut p).map(|()| p),
+                    };
+                    if let Some(p) = sealed {
+                        self.packets.0 += 1;
+                        self.bytes.0 += p.len() as u64;
+                        self.ice.send(p);
+                    }
                 }
             }
             while let Some(d) = self.dtls.as_mut().and_then(Dtls::poll_out) {
@@ -1324,6 +1396,7 @@ impl Agent {
                 ],
             });
         }
+        self.media.stats(&mut out);
         out.push(Stat {
             id: "P".into(),
             kind: "peer-connection",

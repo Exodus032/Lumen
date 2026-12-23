@@ -1,5 +1,5 @@
 //! WebRTC for Lumen: SDP and JSEP, ICE with STUN and TURN, DTLS 1.2, SCTP
-//! data channels.
+//! data channels, and Opus and VP8 over SRTP.
 //!
 //! The protocol modules (`stun`, `turn`, `ice`, `dtls`, `sctp`) do no IO:
 //! packets and the time go in, packets and events come out, so tests run
@@ -18,6 +18,7 @@ mod dtls;
 mod hash;
 mod ice;
 mod mdns;
+mod media;
 mod rtp;
 mod sctp;
 mod sdp;
@@ -27,6 +28,7 @@ mod srtp;
 mod stun;
 #[cfg(windows)]
 mod sys;
+mod transceiver;
 mod turn;
 mod wire;
 
@@ -62,6 +64,14 @@ impl rtc::RtcService for Rtc {
     ) -> Box<dyn Peer> {
         let cert = certificate.and_then(|c| c.as_any().downcast().ok());
         Box::new(session::Session::new(configuration, cert, waker))
+    }
+
+    fn codecs(&self, kind: rtc::MediaKind) -> Vec<rtc::CodecInfo> {
+        transceiver::capabilities(kind)
+    }
+
+    fn header_extensions(&self, kind: rtc::MediaKind) -> Vec<String> {
+        transceiver::header_extensions(kind)
     }
 
     fn generate_certificate(&self, lifetime: Duration) -> Arc<dyn rtc::Certificate> {

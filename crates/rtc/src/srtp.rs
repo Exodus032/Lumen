@@ -270,18 +270,21 @@ impl Srtp {
         })
     }
 
-    /// Protect an RTP packet in place. Sequence numbers must not repeat.
-    pub fn protect(&mut self, p: &mut Vec<u8>) -> Option<()> {
+    /// Protect an RTP packet in place. Sequence numbers must not repeat,
+    /// unless `again`: the very same packet once more.
+    pub fn protect(&mut self, p: &mut Vec<u8>, again: bool) -> Option<()> {
         let at = header_len(p)?;
         let seq = u16::from_be_bytes([p[2], p[3]]);
         let ssrc = ssrc_of(p, 8);
         let window = self.sent.entry(ssrc).or_default();
         let index = window.index(seq);
         // The same nonce must never protect two packets.
-        if !window.fresh(index) {
+        if window.fresh(index) == again {
             return None;
         }
-        window.mark(index);
+        if !again {
+            window.mark(index);
+        }
         let roc = (index >> 16) as u32;
         match &self.out_rtp {
             Cipher::Gcm { key, salt } => {
@@ -503,9 +506,9 @@ mod tests {
                 }
                 let clear = packet(seq);
                 let mut p = clear.clone();
-                a.protect(&mut p).unwrap();
+                a.protect(&mut p, false).unwrap();
                 assert_ne!(p[20..40], clear[20..40]);
-                assert!(a.protect(&mut clear.clone()).is_none(), "reused number");
+                assert!(a.protect(&mut clear.clone(), false).is_none(), "reused number");
                 if n == 535 {
                     late = Some((p, clear)); // from before the rollover
                     continue;
@@ -532,7 +535,7 @@ mod tests {
         for profile in [GCM_128, CM_SHA1_80] {
             let (mut a, mut b) = pair(profile);
             let mut p = packet(7);
-            a.protect(&mut p).unwrap();
+            a.protect(&mut p, false).unwrap();
             let mut c = vec![0x80, 200, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8];
             a.protect_rtcp(&mut c).unwrap();
             for i in 0..p.len() {
