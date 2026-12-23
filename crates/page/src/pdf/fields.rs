@@ -82,13 +82,18 @@ impl PdfView {
             let style = self.control_style(c);
             if st.doc.element(c.node).and_then(|e| e.attr("style")) != Some(&style) {
                 st.doc.set_attribute(c.node, "style", style);
-                if self.how.rotation % 180 == 90 {
+                if self.sideways(&c.field) {
                     st.doc.set_attribute(c.node, "data-turned", "");
                 } else {
                     st.doc.remove_attribute(c.node, "data-turned");
                 }
             }
         }
+    }
+
+    /// The text of `field` runs up or down as shown.
+    fn sideways(&self, field: &Field) -> bool {
+        (self.how.rotation % 180 == 90) != field.turned
     }
 
     fn control_style(&self, c: &Control) -> String {
@@ -107,7 +112,7 @@ impl PdfView {
             r.width - 2.0 * inset,
             r.height - 2.0 * inset
         );
-        if self.how.rotation % 180 == 90 {
+        if self.sideways(f) {
             // Filled in upright, around the middle of the field: input and
             // carets do not follow rotated boxes.
             let (w, h) = (r.height - 2.0 * inset, r.width - 2.0 * inset);
@@ -349,7 +354,7 @@ mod tests {
             Arc::new(|| {}),
         );
         view.layout.pages = vec![Rect::new(0.0, 0.0, 655.35, 655.35)];
-        let control = Control {
+        let mut control = Control {
             page: 0,
             field: Field {
                 widget: 1,
@@ -358,6 +363,7 @@ mod tests {
                 x1: 30_000,
                 y0: 5_000,
                 y1: 7_000,
+                turned: false,
                 label: String::new(),
                 read_only: false,
                 style: Style {
@@ -395,5 +401,10 @@ mod tests {
             (198.0, 18.0)
         );
         assert!((px(&turned, "--top") - 446.35).abs() < 0.1);
+        // Turned by the file and turned back by the user.
+        control.field.turned = true;
+        assert!(!view.control_style(&control).contains("--"));
+        view.how.rotation = 0;
+        assert!(view.control_style(&control).contains("--width"));
     }
 }

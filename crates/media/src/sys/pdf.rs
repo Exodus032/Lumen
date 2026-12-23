@@ -247,3 +247,20 @@ fn function(library: PCWSTR, name: PCSTR) -> Result<Function> {
         GetProcAddress(module, name).ok_or_else(Error::from_thread)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No graphics driver comes into the process for a PDF.
+    #[test]
+    fn pages_are_drawn_without_the_graphics_card() {
+        let _com = crate::sys::com::ComGuard::new();
+        let canvas = Canvas::new().unwrap();
+        let dxgi: IDXGIDevice = canvas.device.cast().unwrap();
+        // SAFETY: plain queries of a live device.
+        let adapter = unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }.unwrap();
+        // Microsoft's software adapter.
+        assert_eq!(adapter.VendorId, 0x1414);
+    }
+}
