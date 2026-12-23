@@ -3707,6 +3707,8 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
 
 /// The `crypto.subtle` natives of a document or worker realm.
 pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<()> {
+    use crate::webcrypto::Sealed as Key;
+    type Sealed<'js> = rquickjs::Class<'js, Key>;
     // (Stateless: `def!` clones something.)
     let s = Rc::new(());
     define_natives!(ctx, n, s, $);
@@ -3714,6 +3716,25 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
     // Binary arguments/results travel as Latin-1 strings (`latin1`); the JS
     // chunk converts to/from typed arrays. All CNG work is synchronous here;
     // the JS side resolves the returned promise asynchronously.
+    def!("keySeal", |_sh,
+                     kind: String,
+                     extractable: bool,
+                     material: String|
+     -> Key {
+        Key::new(&kind, extractable, latin1(&material))
+    });
+    def!("keyType", |_sh, key: Sealed<'js>| -> &'static str {
+        key.borrow().kind
+    });
+    def!("keyExtractable", |_sh, key: Sealed<'js>| -> bool {
+        key.borrow().extractable
+    });
+    def!("keyMaterial", |_sh, key: Sealed<'js>| -> String {
+        latin1_string(&key.borrow().material)
+    });
+    def!("randomLatin", |_sh, len: u32| -> String {
+        latin1_string(&random_bytes(len.min(65536) as usize))
+    });
     def!("subtleDigest", |_sh,
                           ctx: Ctx<'js>,
                           alg: String,
@@ -3819,18 +3840,20 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
     // --- Web Crypto: asymmetric keys (RSA/ECDSA/ECDH) --------------------------------------
     def!("subtleRsaGenerate", |_sh,
                                ctx: Ctx<'js>,
-                               bits: u32|
-     -> Result<Vec<String>> {
+                               bits: u32,
+                               extractable: bool|
+     -> Result<Vec<Key>> {
         crate::webcrypto::rsa_generate(bits)
-            .map(|(p, s)| vec![latin1_string(&p), latin1_string(&s)])
+            .map(|pair| Key::pair(pair, extractable))
             .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
     def!("subtleEcGenerate", |_sh,
                               ctx: Ctx<'js>,
-                              curve: String|
-     -> Result<Vec<String>> {
+                              curve: String,
+                              extractable: bool|
+     -> Result<Vec<Key>> {
         crate::webcrypto::ec_generate(&curve)
-            .map(|(p, s)| vec![latin1_string(&p), latin1_string(&s)])
+            .map(|pair| Key::pair(pair, extractable))
             .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
     def!("subtleRsaSign", |_sh,
@@ -3924,6 +3947,16 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
      -> Result<String> {
         crate::webcrypto::ecdh(&latin1(&priv_der), &latin1(&pub_der), len as usize)
             .map(|v| latin1_string(&v))
+            .map_err(|m| dom_err(&ctx, "OperationError", &m))
+    });
+    // Only the modulus and the public exponent of a key of either kind.
+    def!("subtleRsaPublic", |_sh,
+                             ctx: Ctx<'js>,
+                             der: String,
+                             private: bool|
+     -> Result<Vec<String>> {
+        crate::webcrypto::rsa_parts(&latin1(&der), private)
+            .map(|parts| parts.iter().take(2).map(|v| latin1_string(v)).collect())
             .map_err(|m| dom_err(&ctx, "OperationError", &m))
     });
     def!("subtleRsaParts", |_sh,

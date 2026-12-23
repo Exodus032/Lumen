@@ -5835,24 +5835,31 @@ const hashName = a => {
   if (!HASH_LEN[n]) throw domErr('NotSupportedError', `Unrecognized algorithm name '${n}'.`);
   return n;
 };
+// `this[KEY]` has the algorithm, the usages and `key`: a native object with
+// the type, `extractable` and the key material, which only natives open. The
+// material goes from native to native as a string and never through the
+// page's builtins, unless the page may have it.
 class CryptoKey { constructor() { illegal(); } }
 getters(CryptoKey.prototype, {
-  type() { return this[KEY].type; },
-  extractable() { return this[KEY].extractable; },
+  type() { return N.keyType(this[KEY].key); },
+  extractable() { return N.keyExtractable(this[KEY].key); },
   algorithm() { return this[KEY].algorithm; },
   usages() { return this[KEY].usages.slice(); },
 });
 class SubtleCrypto { constructor() { illegal(); } }
 Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag, { value: 'SubtleCrypto', configurable: true });
 const newSubtle = () => Object.create(SubtleCrypto.prototype);
-const makeKey = (type, extractable, algorithm, usages, bytes) => {
+// A key with `material` (a Latin-1 string: raw bytes, SPKI or PKCS#8), or
+// with what natives sealed already.
+const keyWith = (key, algorithm, usages) => {
   const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { type, extractable: !!extractable, algorithm, usages: [...usages].map(String), bytes };
+  k[KEY] = { key, algorithm, usages: [...usages].map(String) };
   return k;
 };
-const keyBytes = key => {
+const makeKey = (type, extractable, algorithm, usages, material) => keyWith(N.keySeal(type, !!extractable, material), algorithm, usages);
+const materialOf = key => {
   if (!key || !(key instanceof CryptoKey)) throw new TypeError("The provided key is not a CryptoKey.");
-  return key[KEY].bytes;
+  return N.keyMaterial(key[KEY].key);
 };
 const checkUsages = (alg, usages) => {
   const allowed = alg === 'HMAC' ? ['sign', 'verify']
@@ -5869,20 +5876,15 @@ const checkUsages = (alg, usages) => {
 const isRsaName = n => n === 'RSASSA-PKCS1-v1_5' || n === 'RSA-PSS' || n === 'RSA-OAEP';
 const isEcName = n => n === 'ECDSA' || n === 'ECDH';
 const CURVE_BITS = { 'P-256': 256, 'P-384': 384, 'P-521': 521 };
-const makeAsym = (type, extractable, algorithm, usages, der) => {
-  const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { type, extractable: !!extractable, algorithm, usages: usages.map(String), der };
-  return k;
-};
 const derOf = key => {
-  if (!key || !(key instanceof CryptoKey)) throw new TypeError('The provided key is not a CryptoKey.');
-  if (!key[KEY].der) throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
-  return key[KEY].der;
+  const material = materialOf(key);
+  if (N.keyType(key[KEY].key) === 'secret') throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
+  return material;
 };
 const b64bytes = v => bytesOfLatin(N.atob(String(v).replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(v).length / 4) * 4, '=')));
 const syncHash = (h, data) => bytesOfLatin(N.subtleDigest(hashName(h), latinOf(toBytes(data))));
 const pointOf = (wrapped) => {
-  if (!(wrapped instanceof CryptoKey) || wrapped[KEY].type !== 'public') throw new TypeError('An ECDH public key is required.');
+  if (!(wrapped instanceof CryptoKey) || wrapped.type !== 'public') throw new TypeError('An ECDH public key is required.');
   return derOf(wrapped);
 };
 const rsaAlg = (name, modulusLength, publicExponent, hash) => ({ name, modulusLength, publicExponent: publicExponent || Uint8Array.of(1, 0, 1), hash: { name: hashName(hash) } });
@@ -5892,52 +5894,123 @@ const asymGenerate = (alg, extractable, usages) => {
   if (isRsaName(name)) {
     const bits = Number(alg.modulusLength);
     if (!(bits >= 512 && bits <= 16384)) throw domErr('OperationError', 'The modulus length is not supported.');
-    const [spki, pkcs8] = N.subtleRsaGenerate(bits).map(v => bytesOfLatin(v));
+    const pair = N.subtleRsaGenerate(bits, !!extractable);
     const algorithm = rsaAlg(name, bits, undefined, alg.hash);
     const pub = name === 'RSA-OAEP' ? usages.filter(u => u === 'encrypt' || u === 'wrapKey') : usages.filter(u => u === 'verify');
     const priv = name === 'RSA-OAEP' ? usages.filter(u => u === 'decrypt' || u === 'unwrapKey') : usages.filter(u => u === 'sign');
-    return { publicKey: makeAsym('public', extractable, algorithm, pub, spki), privateKey: makeAsym('private', extractable, algorithm, priv, pkcs8) };
+    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
   }
   if (isEcName(name)) {
     const curve = String(alg.namedCurve);
     if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
-    const [spki, pkcs8] = N.subtleEcGenerate(curve).map(v => bytesOfLatin(v));
+    const pair = N.subtleEcGenerate(curve, !!extractable);
     const algorithm = ecAlg(name, curve);
     const pub = name === 'ECDSA' ? usages.filter(u => u === 'verify') : [];
     const priv = name === 'ECDSA' ? usages.filter(u => u === 'sign') : [];
-    return { publicKey: makeAsym('public', extractable, algorithm, pub, spki), privateKey: makeAsym('private', extractable, algorithm, priv, pkcs8) };
+    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
   }
   return null;
 };
 const subtle = SubtleCrypto.prototype;
+const bufOf = latin => bytesOfLatin(latin).buffer;
 const async = fn => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); } };
 const b64url = bytes => N.btoa(latinOf(bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const exportRaw = key => {
-  const k = key[KEY];
-  if (!k.extractable) throw domErr('InvalidAccessError', 'The key is not extractable.');
-  return k.bytes.slice();
+const exportable = key => {
+  const material = materialOf(key);
+  if (!N.keyExtractable(key[KEY].key)) throw domErr('InvalidAccessError', 'The key is not extractable.');
+  return material;
 };
 const aesIv = alg => {
   if (!alg.iv) throw domErr('OperationError', 'A required parameter (iv) was missing.');
   return toBytes(alg.iv);
 };
+// (Data and result: Latin-1 strings.)
 const aesRun = (alg, op, key, data) => {
   const name = algName(alg);
   const keyAlg = key[KEY].algorithm.name;
   if (keyAlg !== name) throw domErr('InvalidAccessError', `The key algorithm ${keyAlg} does not match ${name}.`);
   if (!key[KEY].usages.includes(op)) throw domErr('InvalidAccessError', 'The key does not support this operation.');
   const encrypt = op === 'encrypt' || op === 'wrapKey';
-  if (name === 'AES-KW') return bytesOfLatin(N.subtleAesKw(encrypt, latinOf(keyBytes(key)), latinOf(data)));
+  if (name === 'AES-KW') return N.subtleAesKw(encrypt, materialOf(key), data);
   const iv = name === 'AES-CTR'
     ? (alg.counter ? toBytes(alg.counter) : (() => { throw domErr('OperationError', 'A required parameter (counter) was missing.'); })())
     : aesIv(alg);
   const aad = alg.additionalData ? toBytes(alg.additionalData) : new Uint8Array(0);
   if (name === 'AES-GCM' && alg.tagLength !== undefined && alg.tagLength !== 128) throw domErr('NotSupportedError', 'Only 128-bit AES-GCM tags are supported.');
-  return bytesOfLatin(N.subtleAes(name, encrypt, latinOf(keyBytes(key)), latinOf(iv), latinOf(data), latinOf(aad)));
+  return N.subtleAes(name, encrypt, materialOf(key), latinOf(iv), data, latinOf(aad));
+};
+// Key data as a Latin-1 string: a BufferSource, or what was unwrapped.
+const given = v => typeof v === 'string' ? v : latinOf(toBytes(v));
+const importKey = (format, keyData, alg, extractable, usages) => {
+  const name = algName(alg);
+  if (isRsaName(name)) {
+    const hash = { name: hashName(alg.hash) };
+    if (format === 'spki' || format === 'pkcs8') {
+      const privateKey = format === 'pkcs8';
+      const der = given(keyData);
+      const parts = N.subtleRsaPublic(der, privateKey);
+      const n = bytesOfLatin(parts[0]);
+      return makeKey(privateKey ? 'private' : 'public', extractable, { name, modulusLength: n.length * 8, publicExponent: bytesOfLatin(parts[1]), hash }, checkUsages(name, usages), der);
+    }
+    if (format === 'jwk') {
+      if (!keyData || keyData.kty !== 'RSA') throw domErr('DataError', 'The JWK is not an RSA key.');
+      const privateKey = keyData.d !== undefined;
+      const part = (k) => keyData[k] === undefined ? new Uint8Array(0) : b64bytes(keyData[k]);
+      const parts = [part('n'), part('e'), part('d'), part('p'), part('q'), part('dp'), part('dq'), part('qi')];
+      const der = N.subtleRsaFromParts(parts.map(latinOf), privateKey);
+      return makeKey(privateKey ? 'private' : 'public', extractable, { name, modulusLength: parts[0].length * 8, publicExponent: parts[1], hash }, checkUsages(name, usages), der);
+    }
+    throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
+  }
+  if (isEcName(name)) {
+    const curve = String(alg.namedCurve);
+    if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
+    const algorithm = { name, namedCurve: curve };
+    if (format === 'spki' || format === 'pkcs8') {
+      const privateKey = format === 'pkcs8';
+      return makeKey(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), given(keyData));
+    }
+    if (format === 'raw') {
+      const p = bytesOfLatin(given(keyData));
+      const cb = CURVE_BITS[curve] / 8;
+      if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
+      const der = N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), '');
+      return makeKey('public', extractable, algorithm, checkUsages(name, usages), der);
+    }
+    if (format === 'jwk') {
+      if (!keyData || keyData.kty !== 'EC' || keyData.crv !== curve) throw domErr('DataError', 'The JWK is not an EC key for this curve.');
+      const d = keyData.d === undefined ? '' : latinOf(b64bytes(keyData.d));
+      const der = N.subtleEcFromParts(curve, latinOf(b64bytes(keyData.x)), latinOf(b64bytes(keyData.y)), d);
+      return makeKey(d ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
+    }
+    throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
+  }
+  if (format === 'raw') {
+    const bytes = given(keyData);
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+      if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
+      return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
+    }
+    if (name === 'PBKDF2' || name === 'HKDF') return makeKey('secret', extractable, { name }, checkUsages(name, usages), bytes);
+    throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  }
+  if (format === 'jwk') {
+    if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
+    const bytes = latinOf(b64bytes(keyData.k));
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+      if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
+      return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
+    }
+    throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  }
+  // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
+  throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
 };
 defineProps(subtle, {
   digest(alg, data) {
-    return async(() => toBuf(bytesOfLatin(N.subtleDigest(hashName(alg), latinOf(toBytes(data))))));
+    return async(() => bufOf(N.subtleDigest(hashName(alg), latinOf(toBytes(data)))));
   },
   generateKey(alg, extractable, usages) {
     return async(() => {
@@ -5947,105 +6020,36 @@ defineProps(subtle, {
       usages = checkUsages(name, usages);
       if (name === 'HMAC') {
         const h = hashName(alg.hash);
-        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, new Uint8Array(N.random(HASH_LEN[h])));
+        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, N.randomLatin(HASH_LEN[h]));
       }
       if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
         const bits = Number(alg.length);
         if (![128, 192, 256].includes(bits)) throw domErr('OperationError', 'AES key length must be 128, 192 or 256 bits.');
-        return makeKey('secret', extractable, { name, length: bits }, usages, new Uint8Array(N.random(bits / 8)));
+        return makeKey('secret', extractable, { name, length: bits }, usages, N.randomLatin(bits / 8));
       }
       throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
     });
   },
-  importKey(format, keyData, alg, extractable, usages) {
-    return async(() => {
-      const name = algName(alg);
-      if (isRsaName(name)) {
-        const hash = { name: hashName(alg.hash) };
-        if (format === 'spki' || format === 'pkcs8') {
-          const privateKey = format === 'pkcs8';
-          const der = toBytes(keyData);
-          const parts = N.subtleRsaParts(latinOf(der), privateKey);
-          const n = bytesOfLatin(parts[0]);
-          return makeAsym(privateKey ? 'private' : 'public', extractable, { name, modulusLength: n.length * 8, publicExponent: bytesOfLatin(parts[1]), hash }, checkUsages(name, usages), der);
-        }
-        if (format === 'jwk') {
-          if (!keyData || keyData.kty !== 'RSA') throw domErr('DataError', 'The JWK is not an RSA key.');
-          const privateKey = keyData.d !== undefined;
-          const part = (k) => keyData[k] === undefined ? new Uint8Array(0) : b64bytes(keyData[k]);
-          const parts = [part('n'), part('e'), part('d'), part('p'), part('q'), part('dp'), part('dq'), part('qi')];
-          const der = bytesOfLatin(N.subtleRsaFromParts(parts.map(latinOf), privateKey));
-          return makeAsym(privateKey ? 'private' : 'public', extractable, { name, modulusLength: parts[0].length * 8, publicExponent: parts[1], hash }, checkUsages(name, usages), der);
-        }
-        throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
-      }
-      if (isEcName(name)) {
-        const curve = String(alg.namedCurve);
-        if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
-        const algorithm = { name, namedCurve: curve };
-        if (format === 'spki' || format === 'pkcs8') {
-          const privateKey = format === 'pkcs8';
-          return makeAsym(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), toBytes(keyData));
-        }
-        if (format === 'raw') {
-          const p = toBytes(keyData);
-          const cb = CURVE_BITS[curve] / 8;
-          if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
-          const der = bytesOfLatin(N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), ''));
-          return makeAsym('public', extractable, algorithm, checkUsages(name, usages), der);
-        }
-        if (format === 'jwk') {
-          if (!keyData || keyData.kty !== 'EC' || keyData.crv !== curve) throw domErr('DataError', 'The JWK is not an EC key for this curve.');
-          const d = keyData.d === undefined ? '' : latinOf(b64bytes(keyData.d));
-          const der = bytesOfLatin(N.subtleEcFromParts(curve, latinOf(b64bytes(keyData.x)), latinOf(b64bytes(keyData.y)), d));
-          return makeAsym(d ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
-        }
-        throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
-      }
-      if (format === 'raw') {
-        const bytes = toBytes(keyData);
-        if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
-        if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-          if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
-          return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
-        }
-        if (name === 'PBKDF2' || name === 'HKDF') return makeKey('secret', extractable, { name }, checkUsages(name, usages), bytes);
-        throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
-      }
-      if (format === 'jwk') {
-        if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
-        const bytes = bytesOfLatin(N.atob(keyData.k.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(keyData.k.length / 4) * 4, '=')));
-        if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
-        if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-          if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
-          return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
-        }
-        throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
-      }
-      // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
-      throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
-    });
-  },
+  importKey(format, keyData, alg, extractable, usages) { return async(() => importKey(format, typeof keyData === 'string' ? toBytes(keyData) : keyData, alg, extractable, usages)); },
   exportKey(format, key) {
     return async(() => {
-      const k = key[KEY];
-      if (!k.extractable) throw domErr('InvalidAccessError', 'The key is not extractable.');
-      if (k.der && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
+      const material = exportable(key), k = { type: key.type, extractable: true, algorithm: key[KEY].algorithm, usages: key[KEY].usages };
+      if (k.type !== 'secret' && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
         const rsa = isRsaName(k.algorithm.name);
         if (format === 'spki' || format === 'pkcs8' || (format === 'raw' && !rsa && k.type === 'public')) {
           if (format === 'spki' && k.type !== 'public') throw domErr('InvalidAccessError', 'SPKI export needs a public key.');
           if (format === 'pkcs8' && k.type !== 'private') throw domErr('InvalidAccessError', 'PKCS#8 export needs a private key.');
           if (format === 'raw') {
-            const parts = N.subtleEcParts(latinOf(k.der), false);
+            const parts = N.subtleEcParts(material, false);
             const x = bytesOfLatin(parts[1]); const y = bytesOfLatin(parts[2]);
             const out = new Uint8Array(1 + x.length + y.length); out[0] = 4; out.set(x, 1); out.set(y, 1 + x.length);
             return out.buffer;
           }
-          return toBuf(k.der);
+          return bufOf(material);
         }
         if (format === 'jwk') {
           if (rsa) {
-            const p = N.subtleRsaParts(latinOf(k.der), k.type === 'private').map(v => bytesOfLatin(v));
+            const p = N.subtleRsaParts(material, k.type === 'private').map(v => bytesOfLatin(v));
             const jwk = { kty: 'RSA', n: b64url(new Uint8Array(p[0])), e: b64url(new Uint8Array(p[1])), ext: k.extractable, key_ops: k.usages.slice() };
             if (k.type === 'private') {
               jwk.d = b64url(new Uint8Array(p[2])); jwk.p = b64url(new Uint8Array(p[3])); jwk.q = b64url(new Uint8Array(p[4]));
@@ -6053,17 +6057,17 @@ defineProps(subtle, {
             }
             return jwk;
           }
-          const p = N.subtleEcParts(latinOf(k.der), k.type === 'private').map(v => typeof v === 'string' ? v : '');
+          const p = N.subtleEcParts(material, k.type === 'private').map(v => typeof v === 'string' ? v : '');
           const jwk = { kty: 'EC', crv: p[0], x: b64url(bytesOfLatin(p[1])), y: b64url(bytesOfLatin(p[2])), ext: k.extractable, key_ops: k.usages.slice() };
           if (k.type === 'private') jwk.d = b64url(bytesOfLatin(p[3]));
           return jwk;
         }
         throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
       }
-      if (format === 'raw') return toBuf(k.bytes);
+      if (format === 'raw') return bufOf(material);
       if (format === 'jwk') {
         if (k.algorithm.name !== 'HMAC' && !k.algorithm.name.startsWith('AES')) throw domErr('NotSupportedError', 'Only secret keys can be exported as JWK.');
-        return { kty: 'oct', k: b64url(k.bytes), alg: k.algorithm.name === 'HMAC' ? `HS${HASH_LEN[k.algorithm.hash.name] * 8}` : undefined, ext: k.extractable, key_ops: k.usages.slice() };
+        return { kty: 'oct', k: b64url(bytesOfLatin(material)), alg: k.algorithm.name === 'HMAC' ? `HS${HASH_LEN[k.algorithm.hash.name] * 8}` : undefined, ext: k.extractable, key_ops: k.usages.slice() };
       }
       throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
     });
@@ -6075,16 +6079,16 @@ defineProps(subtle, {
         if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
         const h = syncHash(k.algorithm.hash.name, data);
         const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return toBuf(bytesOfLatin(N.subtleRsaSign(latinOf(k.der), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt)));
+        return bufOf(N.subtleRsaSign(materialOf(key), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt));
       }
       if (k.algorithm.name === 'ECDSA') {
         if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
         const h = syncHash(alg.hash, data);
-        return toBuf(bytesOfLatin(N.subtleEcSign(latinOf(k.der), latinOf(h))));
+        return bufOf(N.subtleEcSign(materialOf(key), latinOf(h)));
       }
-      if (k.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
+      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
       if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
-      return toBuf(bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, latinOf(k.bytes), latinOf(toBytes(data)))));
+      return bufOf(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
     });
   },
   verify(alg, key, signature, data) {
@@ -6094,16 +6098,16 @@ defineProps(subtle, {
         if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
         const h = syncHash(k.algorithm.hash.name, data);
         const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return N.subtleRsaVerify(latinOf(k.der), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
+        return N.subtleRsaVerify(materialOf(key), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
       }
       if (k.algorithm.name === 'ECDSA') {
         if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
         const h = syncHash(alg.hash, data);
-        return N.subtleEcVerify(latinOf(k.der), latinOf(h), latinOf(toBytes(signature)));
+        return N.subtleEcVerify(materialOf(key), latinOf(h), latinOf(toBytes(signature)));
       }
-      if (k.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
+      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
       if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
-      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, latinOf(k.bytes), latinOf(toBytes(data))));
+      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
       const b = toBytes(signature);
       if (a.length !== b.length) return false;
       let d = 0;
@@ -6117,9 +6121,9 @@ defineProps(subtle, {
       if (k.algorithm.name === 'RSA-OAEP') {
         if (!k.usages.includes('encrypt')) throw domErr('InvalidAccessError', 'The key does not support encryption.');
         const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return toBuf(bytesOfLatin(N.subtleRsaEncrypt(latinOf(k.der), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data)))));
+        return bufOf(N.subtleRsaEncrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
       }
-      return toBuf(aesRun(alg, 'encrypt', key, toBytes(data)));
+      return bufOf(aesRun(alg, 'encrypt', key, latinOf(toBytes(data))));
     });
   },
   decrypt(alg, key, data) {
@@ -6128,9 +6132,9 @@ defineProps(subtle, {
       if (k.algorithm.name === 'RSA-OAEP') {
         if (!k.usages.includes('decrypt')) throw domErr('InvalidAccessError', 'The key does not support decryption.');
         const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return toBuf(bytesOfLatin(N.subtleRsaDecrypt(latinOf(k.der), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data)))));
+        return bufOf(N.subtleRsaDecrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
       }
-      return toBuf(aesRun(alg, 'decrypt', key, toBytes(data)));
+      return bufOf(aesRun(alg, 'decrypt', key, latinOf(toBytes(data))));
     });
   },
   deriveBits(alg, baseKey, length) {
@@ -6140,19 +6144,19 @@ defineProps(subtle, {
         const curve = baseKey[KEY].algorithm.namedCurve;
         const bits = length == null ? CURVE_BITS[curve] : Number(length);
         if (!(bits > 0) || bits % 8 !== 0 || bits > CURVE_BITS[curve]) throw domErr('OperationError', 'Invalid ECDH derived length.');
-        return toBuf(bytesOfLatin(N.subtleEcdh(latinOf(derOf(baseKey)), latinOf(derOf(alg.public)), bits / 8)));
+        return bufOf(N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8));
       }
       const bits = Number(length);
       if (!(bits > 0) || bits % 8 !== 0) throw domErr('OperationError', 'The length must be a positive multiple of 8 bits.');
       const h = hashName(alg.hash);
-      const ikm = keyBytes(baseKey);
+      const ikm = materialOf(baseKey);
       if (name === 'PBKDF2') {
         const iter = Number(alg.iterations);
         if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-        return toBuf(bytesOfLatin(N.subtlePbkdf2(h, latinOf(ikm), latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8)));
+        return bufOf(N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
       }
       if (name === 'HKDF') {
-        return toBuf(bytesOfLatin(N.subtleHkdf(h, latinOf(ikm), latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8)));
+        return bufOf(N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
       }
       throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
     });
@@ -6175,37 +6179,35 @@ defineProps(subtle, {
         throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
       }
       // Compute the bits with the base algorithm, then wrap as a key.
-      const bytes = this._derive(alg, baseKey, bits);
+      const bytes = derive(alg, baseKey, bits);
       return makeKey('secret', extractable, algorithm, usages, bytes);
     });
   },
   wrapKey(format, key, wrappingKey, alg) {
     return async(() => {
-      if (!(key instanceof CryptoKey)) throw new TypeError('The provided key is not a CryptoKey.');
-      const raw = exportRaw(key);
-      return toBuf(aesRun(alg, 'wrapKey', wrappingKey, raw));
+      return bufOf(aesRun(alg, 'wrapKey', wrappingKey, exportable(key)));
     });
   },
   unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlg, unwrappedKeyAlg, extractable, usages) {
     return async(() => {
-      const raw = aesRun(unwrapAlg, 'unwrapKey', unwrappingKey, toBytes(wrappedKey));
-      return this.importKey(format, toBuf(raw), unwrappedKeyAlg, extractable, usages);
+      const raw = aesRun(unwrapAlg, 'unwrapKey', unwrappingKey, latinOf(toBytes(wrappedKey)));
+      return importKey(format, raw, unwrappedKeyAlg, extractable, usages);
     });
   },
 });
 // `deriveKey` needs synchronously computed bits from the base algorithm.
-subtle._derive = function (alg, baseKey, bits) {
+const derive = (alg, baseKey, bits) => {
   const name = algName(alg);
-  if (name === 'ECDH') return bytesOfLatin(N.subtleEcdh(latinOf(derOf(baseKey)), latinOf(derOf(alg.public)), bits / 8));
+  if (name === 'ECDH') return N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8);
   const h = hashName(alg.hash);
-  const ikm = keyBytes(baseKey);
+  const ikm = materialOf(baseKey);
   if (name === 'PBKDF2') {
     const iter = Number(alg.iterations);
     if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-    return bytesOfLatin(N.subtlePbkdf2(h, latinOf(ikm), latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
+    return N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8);
   }
   if (name === 'HKDF') {
-    return bytesOfLatin(N.subtleHkdf(h, latinOf(ikm), latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
+    return N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8);
   }
   throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
 };
