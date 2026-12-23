@@ -92,7 +92,7 @@ fn date(raw: &str) -> String {
 
 impl Reader {
     pub fn overview(&self) -> Overview {
-        self.file.begin();
+        self.begin();
         let info = self.file.resolve(&self.file.trailer().0.info);
         let empty = Dict::default();
         let info = info.dict().map_or(&empty, |d| d);
@@ -153,16 +153,17 @@ impl Reader {
             }
             let object = self.file.resolve(&node);
             let Some(item) = object.dict() else { continue };
-            if !self.file.charge(64) {
+            let title = self.file.value(item, "Title");
+            let title = title.string().map(clean).unwrap_or_default();
+            if !self.keep(64 + title.len()) {
                 break;
             }
             stack.push((item.get("Next").clone(), depth));
             if depth < MAX_DEPTH {
                 stack.push((item.get("First").clone(), depth + 1));
             }
-            let title = self.file.value(item, "Title");
             out.push(OutlineItem {
-                title: title.string().map(clean).unwrap_or_default(),
+                title,
                 depth,
                 target: self.target(item),
             });
@@ -201,7 +202,8 @@ impl Reader {
                         let name = self.file.value(d, key);
                         name.string().map(clean).filter(|n| !n.is_empty())
                     })
-                    .or_else(|| self.file.resolve(&pair[0]).string().map(clean));
+                    .or_else(|| self.file.resolve(&pair[0]).string().map(clean))
+                    .filter(|n| self.keep(n.len()));
                 out.push((name.unwrap_or_default(), spec));
             }
         }
@@ -212,7 +214,7 @@ impl Reader {
     /// Attached file `index` ([`Overview::files`]); `None` if it is not
     /// there or too large.
     pub fn attachment(&self, index: usize) -> Option<Vec<u8>> {
-        self.file.begin();
+        self.begin();
         let (_, spec) = self.files().into_iter().nth(index)?;
         let versions = self.file.value(spec.dict()?, "EF");
         let versions = versions.dict()?;

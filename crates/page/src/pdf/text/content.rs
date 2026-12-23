@@ -27,8 +27,12 @@ const MAX_SAVED: usize = 512;
 const MAX_FORMS: usize = 16;
 /// Open marked content.
 const MAX_MARKS: usize = 256;
-/// Fonts kept loaded.
+/// Fonts kept loaded, and their size in memory.
 const MAX_FONTS: usize = 128;
+const MAX_FONT_BYTES: usize = 32 << 20;
+/// Work a byte of a loaded font counts as: maps take many times the memory
+/// of the file they come from, and a page can show any number of fonts.
+const KEPT_WORK: usize = 8;
 
 /// `[a b c d e f]`: x' = a·x + c·y + e, y' = b·x + d·y + f.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,10 +77,17 @@ impl Matrix {
 #[derive(Default)]
 pub(super) struct Fonts {
     by_number: HashMap<u32, Rc<Font>>,
+    /// Size of those.
+    bytes: usize,
     fallback: Option<Rc<Font>>,
 }
 
 impl Fonts {
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     fn load(&mut self, file: &File, o: &Obj) -> Rc<Font> {
         if let Obj::Ref(n) = o
             && let Some(f) = self.by_number.get(n)
@@ -88,12 +99,18 @@ impl Fonts {
             return self.fallback();
         };
         let font = Rc::new(Font::load(file, dict));
+        // (A font cut short for lack of work is not for other pages.)
+        let sound = file.charge(0);
+        let bytes = font.bytes();
+        file.charge(bytes * KEPT_WORK);
         if let Obj::Ref(n) = o
-            && file.charge(0)
+            && sound
         {
-            if self.by_number.len() >= MAX_FONTS {
+            if self.by_number.len() >= MAX_FONTS || self.bytes + bytes > MAX_FONT_BYTES {
                 self.by_number.clear();
+                self.bytes = 0;
             }
+            self.bytes += bytes;
             self.by_number.insert(*n, font.clone());
         }
         font

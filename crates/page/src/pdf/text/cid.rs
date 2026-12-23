@@ -224,6 +224,11 @@ impl Codes {
         Some(Codes { lead, runs, ascii })
     }
 
+    /// Memory they take.
+    pub fn bytes(&self) -> usize {
+        size_of_val(&*self.runs)
+    }
+
     /// The first code of `s` and its length (see `Font::next_code`).
     pub fn next_code(&self, s: &[u8]) -> (u32, usize) {
         let Some(&first) = s.first() else {

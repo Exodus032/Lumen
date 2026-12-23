@@ -86,6 +86,15 @@ impl CMap {
         map
     }
 
+    /// Memory it takes.
+    pub fn bytes(&self) -> usize {
+        let text = |r: &(u32, u32, Target)| match &r.2 {
+            Target::Text(t) => t.len() + 16,
+            Target::Value(_) => 0,
+        };
+        size_of_val(&*self.ranges) + self.ranges.iter().map(text).sum::<usize>()
+    }
+
     fn codespaces(&mut self, lexer: &mut Lexer) {
         while let (Some(Obj::Str(low)), Some(Obj::Str(high))) = (lexer.object(), lexer.object()) {
             if (1..=4).contains(&low.len()) && self.spaces.len() < 256 {

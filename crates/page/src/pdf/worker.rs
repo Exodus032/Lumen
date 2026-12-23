@@ -307,12 +307,6 @@ impl TextWorker {
     }
 }
 
-fn text_bytes(text: &PageText) -> usize {
-    std::mem::size_of_val(&*text.chars)
-        + std::mem::size_of_val(&*text.links)
-        + std::mem::size_of_val(&*text.fields)
-}
-
 impl State {
     fn has_work(&self) -> bool {
         self.unlock.is_some()
@@ -334,7 +328,7 @@ impl State {
     /// Keep `text`: pages on screen push out others, the rest only fill
     /// what is free.
     fn keep(&mut self, page: usize, text: &Arc<PageText>, shown: bool) {
-        let size = text_bytes(text);
+        let size = text.bytes();
         if !shown && self.bytes + size > CACHE_BYTES {
             return;
         }
@@ -346,7 +340,7 @@ impl State {
                 break;
             };
             if let Some((text, _)) = self.pages.remove(&oldest) {
-                self.bytes -= text_bytes(&text);
+                self.bytes -= text.bytes();
             }
         }
     }
@@ -767,7 +761,7 @@ mod tests {
         assert!(st.cached(19).is_some() && st.cached(0).is_none());
         st.keep(30, &text, false);
         assert!(st.cached(30).is_none());
-        assert_eq!(st.bytes, st.pages.len() * text_bytes(&text));
+        assert_eq!(st.bytes, st.pages.len() * text.bytes());
     }
 
     #[test]
