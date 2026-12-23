@@ -22,7 +22,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use super::com::ComGuard;
-use super::nv12::{Geometry, select_output};
+use super::nv12::{Geometry, OutputBuffer, select_output};
 use crate::convert::Nv12Frame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +136,7 @@ pub struct VpxDecoder {
     #[allow(dead_code)]
     kind: VpxKind,
     pending: Option<IMFSample>,
+    output: OutputBuffer,
     started: bool,
     drained: bool,
     _com: ComGuard,
@@ -176,6 +177,7 @@ impl VpxDecoder {
             geometry,
             kind,
             pending: None,
+            output: OutputBuffer::default(),
             started: false,
             drained: false,
             _com: com,
@@ -255,16 +257,7 @@ impl VpxDecoder {
                 .info
                 .cbSize
                 .max(self.geometry.stride as u32 * self.geometry.height * 3 / 2);
-            let buffer = unsafe { MFCreateMemoryBuffer(size) }
-                .map_err(|e| Error::Decode(format!("MFCreateMemoryBuffer: {e}")))?;
-            let sample = unsafe { MFCreateSample() }
-                .map_err(|e| Error::Decode(format!("MFCreateSample: {e}")))?;
-            unsafe {
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|e| Error::Decode(format!("AddBuffer: {e}")))?;
-            }
-            Some(sample)
+            Some(self.output.sample(size)?)
         };
         let mut outputs = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
@@ -307,44 +300,12 @@ impl VpxDecoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        self.read_frame(&sample, pts, dur).map(Some)
+        self.output.read(&sample, &self.geometry, pts, dur).map(Some)
     }
 
-    fn read_frame(&self, sample: &IMFSample, pts: f64, dur: f64) -> Result<Nv12Frame, Error> {
-        // SAFETY: COM buffer access; the copy happens under the lock.
-        let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-            .map_err(|e| Error::Decode(format!("ConvertToContiguousBuffer: {e}")))?;
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut max = 0u32;
-        let mut current = 0u32;
-        // SAFETY: valid out-pointers; `Unlock` below always runs.
-        unsafe { buffer.Lock(&mut ptr, Some(&mut max), Some(&mut current)) }
-            .map_err(|e| Error::Decode(format!("media buffer lock: {e}")))?;
-        if ptr.is_null() {
-            let _ = unsafe { buffer.Unlock() };
-            return Err(Error::Decode("media buffer has no data".to_owned()));
-        }
-        let needed = self.geometry.stride * self.geometry.height as usize * 3 / 2;
-        let len = (current as usize).min(needed);
-        // SAFETY: the MFT promises `current` valid bytes at `ptr`.
-        let data = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        // SAFETY: matches the successful `Lock`.
-        let _ = unsafe { buffer.Unlock() };
-        if data.len() < needed {
-            return Err(Error::Decode(format!(
-                "short NV12 frame: {} < {needed}",
-                data.len()
-            )));
-        }
-        Ok(Nv12Frame {
-            width: self.geometry.width,
-            height: self.geometry.height,
-            stride: self.geometry.stride,
-            crop: self.geometry.crop,
-            data,
-            pts,
-            dur,
-        })
+    /// A frame the caller is done with: its memory serves the next one.
+    pub fn recycle(&mut self, frame: Nv12Frame) {
+        self.output.recycle(frame);
     }
 
     /// Signal end of stream; the caller drains with [`Self::pull`] until `None`.

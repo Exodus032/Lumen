@@ -79,6 +79,14 @@ impl VideoDecoder {
         }
     }
 
+    /// A frame the caller is done with: its memory serves the next one.
+    pub fn recycle(&mut self, frame: crate::convert::Nv12Frame) {
+        match self {
+            VideoDecoder::H264(decoder) => decoder.recycle(frame),
+            VideoDecoder::Vpx(decoder) => decoder.recycle(frame),
+        }
+    }
+
     pub fn signal_eos(&mut self) -> Result<(), Error> {
         match self {
             VideoDecoder::H264(decoder) => decoder.signal_eos(),

@@ -7,6 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::media::{ControlsState, MediaPart, VideoSurface};
+use lumen_common::tracks::{PixelFormat, VideoFrame};
+
+/// The matrix of a packed frame: any, as long as both ways use the same.
+const PACKED_BT709: bool = true;
 
 /// Milliseconds since the process started-ish (monotonic enough for the
 /// "was the surface read recently?" heuristic; wall-clock jumps only make
@@ -30,6 +34,8 @@ pub struct SharedSurface {
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
+    /// The current frame at half the memory while nobody looks at it.
+    packed: Mutex<Option<VideoFrame>>,
     /// Played or moved to a position: the poster is over.
     touched: AtomicBool,
     /// Part of the media came from another origin without CORS: script may
@@ -53,6 +59,7 @@ impl SharedSurface {
             focused: Mutex::new(None),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
+            packed: Mutex::new(None),
             touched: AtomicBool::new(false),
             opaque: AtomicBool::new(false),
         }
@@ -85,6 +92,7 @@ impl SharedSurface {
             return;
         }
         let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        self.packed.lock().unwrap_or_else(|e| e.into_inner()).take();
         let previous = slot.take();
         let mut image = match previous {
             Some(old) if Arc::strong_count(&old) == 1 => {
@@ -113,6 +121,50 @@ impl SharedSurface {
         *slot = Some(image);
         self.serial.fetch_add(1, Ordering::Release);
         self.presented.store(true, Ordering::Release);
+    }
+
+    /// Keep the current frame as NV12 until somebody looks at it.
+    pub fn pack(&self) {
+        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(image) = slot.as_ref() else {
+            return;
+        };
+        let (width, height) = (image.width, image.height);
+        if width % 2 != 0 || height % 2 != 0 {
+            return;
+        }
+        let rgba = VideoFrame {
+            width,
+            height,
+            format: PixelFormat::Rgba,
+            bt709: PACKED_BT709,
+            timestamp_us: 0,
+            data: match Arc::try_unwrap(slot.take().expect("checked")) {
+                Ok(image) => image.pixels,
+                Err(shared) => shared.pixels.clone(),
+            },
+        };
+        let mut data = Vec::new();
+        crate::yuv::to_nv12(&rgba, PACKED_BT709, &mut data);
+        *self.packed.lock().unwrap_or_else(|e| e.into_inner()) = Some(VideoFrame {
+            format: PixelFormat::Nv12,
+            data,
+            ..rgba
+        });
+    }
+
+    /// The current frame, unpacked.
+    fn frame(&self) -> Option<ImageRef> {
+        let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let packed = self.packed.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+            let mut pixels = Vec::new();
+            crate::yuv::to_rgba(&packed, &mut pixels);
+            let mut image = DecodedImage::raster(packed.width, packed.height, pixels);
+            image.origin_clean = !self.is_opaque();
+            *slot = Some(Arc::new(image));
+        }
+        slot.clone()
     }
 
     /// Drop the current frame (e.g. after a seek until the first new frame).
@@ -195,11 +247,7 @@ impl std::fmt::Debug for Surface {
 impl VideoSurface for Surface {
     fn current_frame(&self) -> Option<ImageRef> {
         self.0.last_read_ms.store(now_ms(), Ordering::Release);
-        self.0
-            .frame
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.0.frame()
     }
 
     fn serial(&self) -> u64 {

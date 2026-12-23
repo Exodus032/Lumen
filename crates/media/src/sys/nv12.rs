@@ -4,11 +4,11 @@
 
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFTransform, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+    IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFCreateMemoryBuffer, MFCreateSample, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
     MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFT_OUTPUT_STREAM_INFO, MFVideoFormat_NV12,
 };
 
-use crate::convert::Crop;
+use crate::convert::{Crop, Nv12Frame};
 
 /// Largest coded frame accepted from a decoder (guards against absurd
 /// streams; the 2:1 converter handles the rest).
@@ -20,6 +20,93 @@ pub struct Geometry {
     pub height: u32,
     pub stride: usize,
     pub crop: Crop,
+}
+
+/// Where a decoder writes its output, and frame memory for reuse: a stream
+/// allocates nothing once it runs.
+#[derive(Default)]
+pub struct OutputBuffer {
+    sample: Option<(u32, IMFSample, IMFMediaBuffer)>,
+    spare: Vec<Vec<u8>>,
+}
+
+impl OutputBuffer {
+    /// Frames kept for reuse.
+    const SPARE: usize = 1;
+
+    /// The sample for the decoder's next output of up to `size` bytes.
+    pub fn sample(&mut self, size: u32) -> Result<IMFSample, Error> {
+        let failed = |e| Error::Decode(format!("decoder output sample: {e}"));
+        if let Some((have, sample, buffer)) = &self.sample
+            && *have == size
+        {
+            // An empty one, as when new.
+            // SAFETY: valid buffer on this thread.
+            unsafe { buffer.SetCurrentLength(0) }.map_err(failed)?;
+            return Ok(sample.clone());
+        }
+        // SAFETY: Media Foundation buffer/sample creation on this thread.
+        let (sample, buffer) = unsafe {
+            let buffer = MFCreateMemoryBuffer(size).map_err(failed)?;
+            let sample = MFCreateSample().map_err(failed)?;
+            sample.AddBuffer(&buffer).map_err(failed)?;
+            (sample, buffer)
+        };
+        self.sample = Some((size, sample.clone(), buffer));
+        Ok(sample)
+    }
+
+    pub fn recycle(&mut self, frame: Nv12Frame) {
+        if self.spare.len() < Self::SPARE {
+            self.spare.push(frame.data);
+        }
+    }
+
+    /// Copy a decoded frame out of `sample`.
+    pub fn read(
+        &mut self,
+        sample: &IMFSample,
+        geometry: &Geometry,
+        pts: f64,
+        dur: f64,
+    ) -> Result<Nv12Frame, Error> {
+        // SAFETY: COM buffer access; the slice lives only inside the lock.
+        let buffer = unsafe { sample.ConvertToContiguousBuffer() }
+            .map_err(|e| Error::Decode(format!("ConvertToContiguousBuffer: {e}")))?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut max = 0u32;
+        let mut current = 0u32;
+        // SAFETY: valid out-pointers; `Unlock` below is always reached.
+        unsafe { buffer.Lock(&mut ptr, Some(&mut max), Some(&mut current)) }
+            .map_err(|e| Error::Decode(format!("media buffer lock: {e}")))?;
+        if ptr.is_null() {
+            let _ = unsafe { buffer.Unlock() };
+            return Err(Error::Decode("media buffer has no data".to_owned()));
+        }
+        let needed = geometry.stride * geometry.height as usize * 3 / 2;
+        let len = (current as usize).min(needed);
+        let mut data = self.spare.pop().unwrap_or_default();
+        data.clear();
+        // SAFETY: the MFT promises `current` valid bytes at `ptr`.
+        data.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
+        // SAFETY: matches the successful `Lock`.
+        let _ = unsafe { buffer.Unlock() };
+        if data.len() < needed {
+            return Err(Error::Decode(format!(
+                "short NV12 frame: {} < {needed}",
+                data.len()
+            )));
+        }
+        Ok(Nv12Frame {
+            width: geometry.width,
+            height: geometry.height,
+            stride: geometry.stride,
+            crop: geometry.crop,
+            data,
+            pts,
+            dur,
+        })
+    }
 }
 
 /// Pick an NV12 output type and read its geometry.

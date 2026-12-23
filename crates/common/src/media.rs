@@ -275,6 +275,9 @@ pub trait MediaPlayer {
     fn origin_clean(&self) -> bool {
         true
     }
+    /// Whether the element is on screen. A player nobody sees may let go of
+    /// what it decoded.
+    fn set_visible(&mut self, _visible: bool) {}
     /// `captureStream()`: also push what this player plays into these
     /// sources (`None` stops). Unreadable media is held back.
     fn set_capture(&mut self, _video: Option<Arc<TrackSource>>, _audio: Option<Arc<TrackSource>>) {}

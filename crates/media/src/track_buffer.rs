@@ -15,6 +15,9 @@ pub const VIDEO_QUOTA: usize = 24 << 20;
 pub const AUDIO_QUOTA: usize = 3 << 20;
 /// Samples older than this (behind the playhead) are evicted under pressure.
 pub const RETAIN_SECONDS: f64 = 10.0;
+/// Played coded video kept, to continue from its keyframe with a new decoder.
+/// A longer group of pictures is not kept (and its decoder stays).
+pub const REPLAY_BYTES: usize = 6 << 20;
 
 /// One coded frame or audio access unit.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,7 +44,10 @@ pub struct TrackBuffer {
     pub pos: usize,
     /// Last playback position, used for eviction.
     pub playhead: f64,
+    /// Bytes of the samples from `pos` on.
     pub bytes: usize,
+    /// Bytes of those before: a group of pictures under way.
+    pub played: usize,
     pub quota: usize,
     pub eos: bool,
     /// The seek the samples were read for; `None` when they are not refilled
@@ -58,6 +64,7 @@ impl TrackBuffer {
             pos: 0,
             playhead: 0.0,
             bytes: 0,
+            played: 0,
             quota,
             eos: false,
             generation: None,
@@ -85,7 +92,7 @@ impl TrackBuffer {
         let batch: Vec<Sample> = samples.into_iter().collect();
         let added: usize = batch.iter().map(|s| s.data.len()).sum();
         self.evict_older();
-        if self.bytes + added > self.quota {
+        if self.bytes + self.played + added > self.quota {
             return Err(AppendError::QuotaExceeded);
         }
         self.replace_overlapped(&batch);
@@ -159,6 +166,75 @@ impl TrackBuffer {
         lo
     }
 
+    fn pop_front(&mut self) {
+        let Some(front) = self.samples.pop_front() else {
+            return;
+        };
+        if self.pos > 0 {
+            self.pos -= 1;
+            self.played -= front.data.len();
+        } else {
+            self.bytes -= front.data.len();
+        }
+    }
+
+    /// `pos` moved or samples went: count again.
+    fn recount(&mut self) {
+        let size = |samples: &mut dyn Iterator<Item = &Sample>| samples.map(|s| s.data.len()).sum();
+        self.played = size(&mut self.samples.iter().take(self.pos));
+        self.bytes = size(&mut self.samples.iter().skip(self.pos));
+    }
+
+    /// The video keyframe decoding has to start at to show `t`, if it is
+    /// still here.
+    fn keyframe_for(&self, t: f64) -> Option<usize> {
+        self.samples.iter().rposition(|s| s.keyframe && s.pts <= t + 1e-3)
+    }
+
+    /// Whether a new decoder can show `t` ([`Self::replay`]).
+    pub fn can_replay(&self, t: f64) -> bool {
+        self.keyframe_for(t).is_some()
+    }
+
+    /// Hand out the samples again from the keyframe a new decoder needs to
+    /// show `t`; earlier ones go. (For a clock that runs on without a
+    /// decoder this also skips what is over.)
+    pub fn replay(&mut self, t: f64) -> bool {
+        let Some(index) = self.keyframe_for(t) else {
+            return false;
+        };
+        self.samples.drain(..index);
+        self.pos = 0;
+        self.recount();
+        true
+    }
+
+    /// Take the next video sample; those from the keyframe that `clock` needs
+    /// on stay for [`Self::replay`].
+    pub fn take_video(&mut self, clock: f64) -> Option<Sample> {
+        let sample = self.samples.get(self.pos)?.clone();
+        self.pos += 1;
+        self.bytes -= sample.data.len();
+        self.played += sample.data.len();
+        self.playhead = self.playhead.max(sample.pts + sample.dur);
+        let next = |samples: &VecDeque<Sample>, pos: usize| {
+            samples.iter().take(pos).skip(1).position(|s| s.keyframe).map(|at| at + 1)
+        };
+        while let Some(at) = next(&self.samples, self.pos)
+            && (self.samples[at].pts <= clock || !self.samples[0].keyframe)
+        {
+            for _ in 0..at {
+                self.pop_front();
+            }
+        }
+        if self.played > REPLAY_BYTES || !self.samples[0].keyframe {
+            while self.pos > 0 {
+                self.pop_front();
+            }
+        }
+        Some(sample)
+    }
+
     pub fn evict_older(&mut self) -> usize {
         let cutoff = self.playhead - RETAIN_SECONDS;
         let mut removed = 0;
@@ -166,11 +242,7 @@ impl TrackBuffer {
             if front.pts + front.dur > cutoff {
                 break;
             }
-            let front = self.samples.pop_front().expect("non-empty");
-            self.bytes = self.bytes.saturating_sub(front.data.len());
-            if self.pos > 0 {
-                self.pos -= 1;
-            }
+            self.pop_front();
             removed += 1;
         }
         removed
@@ -242,6 +314,7 @@ impl TrackBuffer {
         self.playhead = target;
         if self.samples.is_empty() {
             self.pos = 0;
+            self.recount();
             return;
         }
         let index = if self.kind == Kind::Video {
@@ -271,6 +344,7 @@ impl TrackBuffer {
                 .unwrap_or(0)
         };
         self.pos = index;
+        self.recount();
     }
 
     /// Remove samples overlapping `[start, end)`; returns the new ranges.
@@ -280,7 +354,6 @@ impl TrackBuffer {
         for (i, sample) in std::mem::take(&mut self.samples).into_iter().enumerate() {
             let overlaps = sample.pts < end && sample.pts + sample.dur.max(0.0) > start;
             if overlaps {
-                self.bytes = self.bytes.saturating_sub(sample.data.len());
                 if i < self.pos {
                     removed_before += 1;
                 }
@@ -290,6 +363,7 @@ impl TrackBuffer {
         }
         self.samples = kept;
         self.pos = self.pos.saturating_sub(removed_before);
+        self.recount();
         self.buffered()
     }
 
@@ -423,6 +497,46 @@ mod tests {
         assert_eq!(buffer.pos, 0);
         assert!((buffer.playhead - 0.1).abs() < 1e-9);
         assert_eq!(buffer.bytes, 200);
+    }
+
+    /// The group of pictures on screen stays until the clock is past the next
+    /// keyframe, so a new decoder can take over at any moment.
+    #[test]
+    fn played_video_can_be_decoded_again_from_its_keyframe() {
+        let mut buffer = TrackBuffer::new(Kind::Video, VIDEO_QUOTA);
+        buffer
+            .insert((0..90).map(|i| sample(i, 30.0, 10, i % 30 == 0)))
+            .unwrap();
+        // The decoder runs ahead of the clock, into the second group.
+        for _ in 0..35 {
+            buffer.take_video(0.9).expect("sample");
+        }
+        assert_eq!((buffer.bytes, buffer.played), (550, 350));
+        assert!(buffer.can_replay(0.9));
+        buffer.take_video(1.0).expect("sample");
+        assert_eq!((buffer.bytes, buffer.played), (540, 60), "the first is over");
+        assert!(!buffer.can_replay(0.9));
+        assert!(buffer.replay(1.1));
+        let next = buffer.peek().expect("sample");
+        assert!(next.keyframe && (next.pts - 1.0).abs() < 1e-9);
+        assert_eq!((buffer.bytes, buffer.played), (600, 0));
+        // Without a decoder the clock runs on: what is over goes.
+        assert!(buffer.replay(2.5));
+        assert_eq!(buffer.bytes, 300);
+    }
+
+    #[test]
+    fn an_endless_group_of_pictures_is_not_kept() {
+        let mut buffer = TrackBuffer::new(Kind::Video, VIDEO_QUOTA);
+        let size = REPLAY_BYTES / 8;
+        buffer
+            .insert((0..20).map(|i| sample(i, 30.0, size, i == 0)))
+            .unwrap();
+        for _ in 0..20 {
+            buffer.take_video(0.0).expect("sample");
+            assert!(buffer.played <= REPLAY_BYTES);
+        }
+        assert!(!buffer.can_replay(0.5));
     }
 
     /// B-frames: decode order I P B B (presentation 0, 3, 1, 2) is one

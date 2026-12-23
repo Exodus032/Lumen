@@ -491,6 +491,8 @@ pub(crate) struct MediaSlot {
     pub player: Box<dyn MediaPlayer>,
     pub element: Option<NodeId>,
     pub surface: VideoSurfaceRef,
+    /// The element is in the viewport (as far as known).
+    pub seen: bool,
 }
 
 /// Media players of one context, by id handed to script (`M.create`).

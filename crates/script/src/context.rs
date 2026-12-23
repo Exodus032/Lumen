@@ -1699,6 +1699,9 @@ impl ScriptContext for JsContext {
         if visible {
             self.shared.timers.borrow_mut().last_hidden_batch = None;
         }
+        for slot in self.shared.media.borrow_mut().players.values_mut() {
+            slot.player.set_visible(visible && slot.seen);
+        }
         self.dispatch_event(
             EventTarget::Node(NodeId::ROOT),
             &DomEvent::simple("visibilitychange", true, false),

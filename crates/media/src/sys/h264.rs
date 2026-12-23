@@ -5,7 +5,7 @@ use std::mem::ManuallyDrop;
 use lumen_common::Error;
 use windows::Win32::Media::MediaFoundation::{
     CMSH264DecoderMFT, CODECAPI_AVDecNumWorkerThreads, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_E_TRANSFORM_TYPE_NOT_SET,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::GUID;
 
 use super::com::ComGuard;
-use super::nv12::{Geometry, select_output};
+use super::nv12::{Geometry, OutputBuffer, select_output};
 use crate::convert::{Crop, Nv12Frame};
 
 /// Threads of one decoder, enough for 1080p at 60 frames per second. By
@@ -35,6 +35,7 @@ pub struct H264Decoder {
     nal_len: u8,
     /// Input the MFT rejected with `MF_E_NOTACCEPTING`.
     pending: Option<IMFSample>,
+    output: OutputBuffer,
     started: bool,
     drained: bool,
     _com: ComGuard,
@@ -53,6 +54,10 @@ impl H264Decoder {
         if let Ok(attributes) = unsafe { transform.GetAttributes() } {
             // An optimization: older decoders may refuse it.
             let _ = unsafe { attributes.SetUINT32(&CODECAPI_AVDecNumWorkerThreads, WORKERS) };
+            // The threads share each frame instead of decoding several ahead,
+            // which holds 20 frames: 30 MB instead of 79 at 1080p, and still
+            // more than 60 frames per second.
+            let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
 
         let input = unsafe { MFCreateMediaType() }
@@ -103,6 +108,7 @@ impl H264Decoder {
             pps: pps.to_vec(),
             nal_len: nal_len.clamp(1, 4),
             pending: None,
+            output: OutputBuffer::default(),
             started: false,
             drained: false,
             _com: com,
@@ -187,16 +193,7 @@ impl H264Decoder {
                 .info
                 .cbSize
                 .max(self.geometry.stride as u32 * self.geometry.height * 2);
-            let buffer = unsafe { MFCreateMemoryBuffer(size) }
-                .map_err(|e| Error::Decode(format!("MFCreateMemoryBuffer: {e}")))?;
-            let sample = unsafe { MFCreateSample() }
-                .map_err(|e| Error::Decode(format!("MFCreateSample: {e}")))?;
-            unsafe {
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|e| Error::Decode(format!("AddBuffer: {e}")))?;
-            }
-            Some(sample)
+            Some(self.output.sample(size)?)
         };
         let mut outputs = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
@@ -236,44 +233,12 @@ impl H264Decoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        self.read_frame(&sample, pts, dur).map(|frame| Some(Some(frame)))
+        self.output.read(&sample, &self.geometry, pts, dur).map(|frame| Some(Some(frame)))
     }
 
-    fn read_frame(&self, sample: &IMFSample, pts: f64, dur: f64) -> Result<Nv12Frame, Error> {
-        // SAFETY: COM buffer access; the slice lives only inside the lock.
-        let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-            .map_err(|e| Error::Decode(format!("ConvertToContiguousBuffer: {e}")))?;
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut max = 0u32;
-        let mut current = 0u32;
-        // SAFETY: valid out-pointers; `Unlock` below is always reached.
-        unsafe { buffer.Lock(&mut ptr, Some(&mut max), Some(&mut current)) }
-            .map_err(|e| Error::Decode(format!("media buffer lock: {e}")))?;
-        if ptr.is_null() {
-            let _ = unsafe { buffer.Unlock() };
-            return Err(Error::Decode("media buffer has no data".to_owned()));
-        }
-        let needed = self.geometry.stride * self.geometry.height as usize * 3 / 2;
-        let len = (current as usize).min(needed);
-        // SAFETY: the MFT promises `current` valid bytes at `ptr`.
-        let data = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        // SAFETY: matches the successful `Lock`.
-        let _ = unsafe { buffer.Unlock() };
-        if data.len() < needed {
-            return Err(Error::Decode(format!(
-                "short NV12 frame: {} < {needed}",
-                data.len()
-            )));
-        }
-        Ok(Nv12Frame {
-            width: self.geometry.width,
-            height: self.geometry.height,
-            stride: self.geometry.stride,
-            crop: self.geometry.crop,
-            data,
-            pts,
-            dur,
-        })
+    /// A frame the caller is done with: its memory serves the next one.
+    pub fn recycle(&mut self, frame: Nv12Frame) {
+        self.output.recycle(frame);
     }
 
     /// Signal end of stream; the caller drains with [`Self::pull`] until `None`.
