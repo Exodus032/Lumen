@@ -640,6 +640,27 @@ impl Motion {
         self.finished.len() != before
     }
 
+    /// The element's transition of `prop` is over: it `ended` in this
+    /// restyle (whose change to the target starts no other), or the element
+    /// no longer transitions the property.
+    pub(crate) fn end_trans(&mut self, node: NodeId, prop: MotionProp, ended: bool) {
+        if let Some(list) = self.trans.get_mut(&node) {
+            list.retain(|t| t.prop != prop);
+            if list.is_empty() {
+                self.trans.remove(&node);
+            }
+        }
+        if ended {
+            self.finished.push((node, prop));
+        }
+    }
+
+    /// After a restyle: what ended before it has had its last change.
+    pub(crate) fn settled(mut self) -> Motion {
+        self.finished.clear();
+        self
+    }
+
     /// Forget everything the element ran (removed, hidden).
     pub(crate) fn cancel(&mut self, node: NodeId) {
         self.anims.remove(&node);

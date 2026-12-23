@@ -885,7 +885,10 @@ impl DocState {
             // Visibility and opacity decide whether an animation shows.
             self.motion_plan.stale |= match (old, new) {
                 (Some(o), Some(n)) => {
-                    o.visibility != n.visibility || (o.opacity <= 0.0) != (n.opacity <= 0.0)
+                    o.visibility != n.visibility
+                        || (o.opacity <= 0.0) != (n.opacity <= 0.0)
+                        // May have canceled one that was running.
+                        || o.transitions != n.transitions
                 }
                 _ => true,
             };

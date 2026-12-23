@@ -36,11 +36,12 @@ use lumen_common::style::{
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
     CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
     ContainerType, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
-    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart, MotionTarget,
-    Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform,
-    TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
+    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer,
+    GridLineName, ImageLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
+    LineHeight, MediaContext, MotionStart, MotionTarget, Overflow, Position, PseudoElement,
+    RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap, StyleOrigin, Stylesheet, SvgPaint,
+    TimingFunction, TrackSize, Transform, TransformOp, TransformOrigin, TransitionItem,
+    VerticalAlign,
 };
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
@@ -60,7 +61,8 @@ use crate::properties::{
 };
 use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
 use crate::sheet::{
-    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, RegSyntax, Sheet,
+    StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
@@ -779,7 +781,7 @@ pub(crate) fn run(
         scheme,
         groups,
         scopes,
-        motion: motion.into_inner(),
+        motion: motion.into_inner().settled(),
         // A probe styles nothing: changed sizes stay pending.
         container_sizes: if probe.is_some() || container_sizes == *input.container_sizes {
             container_sizes
@@ -1536,15 +1538,7 @@ fn motion_starts(
         if !changed(old, new) {
             continue;
         }
-        // The last item naming the property (or `all`) applies.
-        let item = items.iter().rev().find(|t| {
-            &*t.property == "all"
-                || &*t.property == *name
-                || name.strip_prefix(&*t.property).is_some_and(|rest| rest.starts_with('-'))
-                // The individual transform properties compose into `transform`.
-                || (*name == "transform" && matches!(&*t.property, "translate" | "scale" | "rotate"))
-        });
-        if let Some(t) = item {
+        if let Some(t) = transition_item(items, name) {
             let prop = MotionProp::from_name(name);
             // The value a transition itself produced must not start
             // another one: while it runs, or in the restyle after it ends,
@@ -1572,6 +1566,20 @@ fn motion_starts(
             }
         }
     }
+}
+
+/// The item that applies to property `name`: the last one naming it (or
+/// `all`).
+fn transition_item<'t>(items: &'t [TransitionItem], name: &str) -> Option<&'t TransitionItem> {
+    items.iter().rev().find(|t| {
+        &*t.property == "all"
+            || &*t.property == name
+            || name
+                .strip_prefix(&*t.property)
+                .is_some_and(|rest| rest.starts_with('-'))
+            // The individual transform properties compose into `transform`.
+            || (name == "transform" && matches!(&*t.property, "translate" | "scale" | "rotate"))
+    })
 }
 
 /// Item `i` of a comma-separated list, repeating as the spec requires;
@@ -2861,10 +2869,19 @@ pub(crate) fn substitute(
 /// Environment variables every page has; on a desktop screen without
 /// cutouts or an on-screen keyboard they are all `0px`.
 fn is_zero_env(name: &str) -> bool {
-    ["safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"]
-        .iter()
-        .filter_map(|p| name.strip_prefix(p))
-        .any(|side| matches!(side, "top" | "right" | "bottom" | "left" | "width" | "height"))
+    [
+        "safe-area-inset-",
+        "safe-area-max-inset-",
+        "keyboard-inset-",
+    ]
+    .iter()
+    .filter_map(|p| name.strip_prefix(p))
+    .any(|side| {
+        matches!(
+            side,
+            "top" | "right" | "bottom" | "left" | "width" | "height"
+        )
+    })
 }
 
 fn subst_into(
@@ -3277,7 +3294,9 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::BoxOrient => dst.box_orient_vertical = src.box_orient_vertical,
         P::OverflowWrap => dst.overflow_wrap = src.overflow_wrap,
         P::WhiteSpaceCollapse => {
-            dst.white_space = dst.white_space.with_collapse(src.white_space.with_wrap(true));
+            dst.white_space = dst
+                .white_space
+                .with_collapse(src.white_space.with_wrap(true));
         }
         P::TextWrapMode => dst.white_space = dst.white_space.with_wrap(src.white_space.wraps()),
         P::VerticalAlign => dst.vertical_align = src.vertical_align,
@@ -3864,8 +3883,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     .map(|v| crate::keyframes::item_text(p, v))
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.s
-                    .set_property_text(p.name(), false, Some(text.into()));
+                self.s.set_property_text(p.name(), false, Some(text.into()));
             }
         }
     }
@@ -3899,10 +3917,13 @@ impl<'b, 'a> Builder<'b, 'a> {
             // the normal ones.
             let winner = (0..3)
                 .find_map(|origin| {
-                    important_order(matched, origin).into_iter().rev().find_map(|m| {
-                        let mut list = m.block.others.iter().rev().filter(|d| d.important);
-                        list.find(sets)
-                    })
+                    important_order(matched, origin)
+                        .into_iter()
+                        .rev()
+                        .find_map(|m| {
+                            let mut list = m.block.others.iter().rev().filter(|d| d.important);
+                            list.find(sets)
+                        })
                 })
                 .or_else(|| {
                     matched.iter().rev().find_map(|m| {
@@ -3991,7 +4012,11 @@ impl<'b, 'a> Builder<'b, 'a> {
             Some(if l.pct == 0.0 {
                 format!("{}px", num(f64::from(l.resolve(0.0))))
             } else {
-                let (sign, px) = if l.px < 0.0 { ('-', -l.px) } else { ('+', l.px) };
+                let (sign, px) = if l.px < 0.0 {
+                    ('-', -l.px)
+                } else {
+                    ('+', l.px)
+                };
                 format!(
                     "calc({}% {sign} {}px)",
                     num(f64::from(l.pct * 100.0)),
@@ -4032,10 +4057,27 @@ impl<'b, 'a> Builder<'b, 'a> {
         // (property, current value, new target) of transitions whose
         // underlying value changed mid-flight.
         let mut retargets: Vec<(MotionProp, MotionValue, MotionValue)> = Vec::new();
+        // Transitions that are over: whether each ran to its end (else the
+        // element no longer transitions the property, which cancels it).
+        let mut over: Vec<(MotionProp, bool)> = Vec::new();
         if let Some(list) = motion.trans.get(&self.id) {
             for t in list {
-                let Some(p) = t.progress(now) else { continue };
-                let Some(to) = computed_motion_value(&self.s, t.prop) else {
+                let items = self.s.transitions.as_deref().unwrap_or(&[]);
+                if !TRANSITIONABLE.iter().any(|(name, _)| {
+                    MotionProp::from_name(name) == Some(t.prop)
+                        && transition_item(items, name).is_some()
+                }) {
+                    over.push((t.prop, false));
+                    continue;
+                }
+                let to = computed_motion_value(&self.s, t.prop);
+                let Some(p) = t.progress(now) else {
+                    // Its time is up, though no tick has said so yet. A
+                    // change to anything but its target is a new one.
+                    over.push((t.prop, to.as_ref() == Some(&t.to)));
+                    continue;
+                };
+                let Some(to) = to else {
                     continue;
                 };
                 let current = t
@@ -4076,6 +4118,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         for (prop, from, to) in retargets {
             cell.borrow_mut().restart_trans(self.id, prop, from, to);
+        }
+        for (prop, ended) in over {
+            cell.borrow_mut().end_trans(self.id, prop, ended);
         }
     }
 
@@ -5649,7 +5694,11 @@ fn lp_text(v: LengthPercentage) -> String {
         LengthPercentage::Px(v) => format!("{}px", num(f64::from(v))),
         LengthPercentage::Percent(p) => format!("{}%", num(f64::from(p * 100.0))),
         LengthPercentage::Calc(c) => {
-            let (sign, px) = if c.px < 0.0 { ('-', -c.px) } else { ('+', c.px) };
+            let (sign, px) = if c.px < 0.0 {
+                ('-', -c.px)
+            } else {
+                ('+', c.px)
+            };
             format!(
                 "calc({}% {sign} {}px)",
                 num(f64::from(c.percent * 100.0)),
@@ -6518,7 +6567,10 @@ mod tests {
         };
         let input = motion_input(&doc, &sheets, &media);
         let mut map = engine.compute_styles(&input);
-        assert!(!engine.motion_targets(&map).is_empty(), "the animation just started");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "the animation just started"
+        );
         // The first tick puts it at progress ~0 (fill `both` holds 0).
         engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
@@ -6530,7 +6582,10 @@ mod tests {
         advance(300);
         engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0, "final keyframe");
-        assert!(engine.motion_targets(&map).is_empty(), "finished: idle again");
+        assert!(
+            engine.motion_targets(&map).is_empty(),
+            "finished: idle again"
+        );
     }
 
     #[test]
@@ -6568,7 +6623,10 @@ mod tests {
         );
         advance(100_000);
         engine.tick_motion(&input, &mut map, None);
-        assert!(!engine.motion_targets(&map).is_empty(), "infinite never finishes");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "infinite never finishes"
+        );
     }
 
     #[test]
@@ -6593,7 +6651,10 @@ mod tests {
         let changes = doc.take_changes();
         let input = motion_input(&doc, &sheets, &media);
         engine.restyle(&input, &mut map, &changes);
-        assert!(!engine.motion_targets(&map).is_empty(), "the transition started");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "the transition started"
+        );
         engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
         assert_eq!(start, 0.0, "holds the old value");
@@ -6612,6 +6673,54 @@ mod tests {
         engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0);
         assert_eq!(map.get(x).unwrap().background_color, Color::rgb(255, 51, 0));
+        assert!(engine.motion_targets(&map).is_empty());
+    }
+
+    /// A script may start the next transition before any tick has removed
+    /// the one that just ran out, and `transition: none` stops one at once.
+    #[test]
+    fn transitions_start_again_without_a_tick_and_stop_on_none() {
+        advance(0);
+        let (engine, mut doc, sheets, x) = motion_fixture(
+            "#x { opacity: 1 } #x.go { opacity: 0; transition: opacity .1s linear }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let mut map = engine.compute_styles(&motion_input(&doc, &sheets, &media));
+        let set = |doc: &mut Document, map: &mut StyleMap, class: &str| {
+            doc.set_attribute(x, "class", class);
+            let changes = doc.take_changes();
+            engine.restyle(&motion_input(doc, &sheets, &media), map, &changes);
+            (map.take_motion().len(), map.get(x).unwrap().opacity)
+        };
+        for round in 0..3 {
+            // (The page's tick then puts it at its first value.)
+            assert_eq!(set(&mut doc, &mut map, "go").0, 1, "round {round} starts");
+            advance(150);
+            assert_eq!(
+                set(&mut doc, &mut map, ""),
+                (0, 1.0),
+                "round {round} resets"
+            );
+        }
+        // The end itself starts nothing, with or without a tick.
+        assert_eq!(set(&mut doc, &mut map, "go").0, 1);
+        advance(150);
+        assert_eq!(set(&mut doc, &mut map, "go now"), (0, 0.0));
+        assert_eq!(set(&mut doc, &mut map, ""), (0, 1.0));
+        // In the middle of one.
+        assert_eq!(set(&mut doc, &mut map, "go").0, 1);
+        for _ in 0..3 {
+            advance(16);
+            engine.tick_motion(&motion_input(&doc, &sheets, &media), &mut map, None);
+        }
+        assert!((map.get(x).unwrap().opacity - 0.52).abs() < 1e-5);
+        assert_eq!(set(&mut doc, &mut map, ""), (0, 1.0), "canceled at once");
         assert!(engine.motion_targets(&map).is_empty());
     }
 }
