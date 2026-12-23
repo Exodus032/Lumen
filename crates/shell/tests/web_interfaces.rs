@@ -5,6 +5,9 @@ mod support;
 
 use std::time::Duration;
 
+use lumen_common::display::DisplayItem;
+use lumen_common::msg::EngineEvent;
+use lumen_common::style::Color;
 use support::Page;
 
 const BODY: &str = r#"<div id="main" class="box wide"><p class="lead">Hello <b>big</b> world</p><p>second</p><!--note-->
@@ -123,5 +126,42 @@ fn events_are_counted_and_timed() {
         page.eval("[performance.eventCounts.get('keydown'), performance.eventCounts.get('click'), performance.interactionCount].join()"),
         "1,0,1"
     );
+    page.close();
+}
+
+/// Frames until one paints (or does not) a highlight in these colors.
+fn painted(page: &Page, background: Color, text: Color, want: bool) {
+    page.until(|e| {
+        let EngineEvent::FrameReady(frame) = e else {
+            return false;
+        };
+        let items = &frame.display_list.items;
+        let rect = items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Rect { color, .. } if *color == background));
+        let glyphs = items
+            .iter()
+            .any(|i| matches!(i, DisplayItem::Glyphs { color, .. } if *color == text));
+        rect == want && glyphs == want
+    });
+}
+
+#[test]
+fn custom_highlights_paint_their_ranges() {
+    let page = Page::open(
+        "<!doctype html><style>::highlight(mark) { background-color: rgb(1, 2, 3); color: rgb(4, 5, 6) }</style><p id=p>one two three</p>",
+    );
+    let (back, text) = (Color::rgb(1, 2, 3), Color::rgb(4, 5, 6));
+    page.eval(
+        "range = new Range(); node = document.getElementById('p').firstChild; range.setStart(node, 4); range.setEnd(node, 7);\
+         CSS.highlights.set('mark', new Highlight(range)); 0",
+    );
+    painted(&page, back, text, true);
+    assert_eq!(
+        page.eval("[CSS.highlights.size, CSS.highlights.get('mark').has(range), getComputedStyle(p, '::highlight(mark)').color].join('|')"),
+        "1|true|rgb(4, 5, 6)"
+    );
+    page.eval("CSS.highlights.delete('mark'); 0");
+    painted(&page, back, text, false);
     page.close();
 }

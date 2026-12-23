@@ -12903,6 +12903,7 @@ const ScriptProcessorNode = defNode('ScriptProcessorNode', K_SCRIPT, 1, 1, funct
 });
 paramProps(ScriptProcessorNode, ['bufferSize']);
 handlers(ScriptProcessorNode, 'audioprocess');
+const OfflineAudioCompletionEvent = I.evClass(Event, 'OfflineAudioCompletionEvent', { renderedBuffer: null });
 const AudioProcessingEvent = I.evClass(Event, 'AudioProcessingEvent', { playbackTime: 0, inputBuffer: null, outputBuffer: null });
 const runScript = r => {
   const key = r[1] + ':' + r[2], entry = scriptNodes.get(key), node = entry && entry.weak.deref();
@@ -13322,8 +13323,7 @@ class OfflineAudioContext extends BaseAudioContext {
     return new Promise((resolve, reject) => {
       const finish = buffer => {
         setState(this, 'closed');
-        const ev = new Event('complete');
-        Object.defineProperty(ev, 'renderedBuffer', { value: buffer });
+        const ev = new OfflineAudioCompletionEvent('complete', { renderedBuffer: buffer });
         dispatch(this, ev);
         resolve(buffer);
       };
@@ -13393,7 +13393,7 @@ for (const [C, tag] of [[AudioParam, 'AudioParam'], [AudioNode, 'AudioNode'], [A
 }
 ({ AudioParam, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, PeriodicWave, AudioBuffer, BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext,
   GainNode, OscillatorNode, AudioBufferSourceNode, ConstantSourceNode, AnalyserNode, BiquadFilterNode, IIRFilterNode, DelayNode, DynamicsCompressorNode, StereoPannerNode, PannerNode, ConvolverNode, WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode, MediaStreamAudioSourceNode, MediaStreamAudioDestinationNode, ScriptProcessorNode, AudioWorkletNode,
-  AudioProcessingEvent, Worklet, AudioWorklet, AudioParamMap });
+  AudioProcessingEvent, OfflineAudioCompletionEvent, Worklet, AudioWorklet, AudioParamMap });
 }
 //# chunk audioworklet
 'use strict';

@@ -449,6 +449,7 @@ for (const name of new Set([...Object.keys(MEMBERS), ...Object.keys(EXTRA)])) {
 const { I, N } = this;
 const G = globalThis;
 I.loadChunk('dom');
+I.loadChunk('svg');
 const { ID, KEY, getters, defineProps, memo, domErr, nid, wrap } = I;
 const { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio } = I.svgKit;
 const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
