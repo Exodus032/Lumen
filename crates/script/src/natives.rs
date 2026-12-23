@@ -20,6 +20,7 @@ use lumen_common::net::{
     CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, Request, ResponseHead,
     Tainting,
 };
+use lumen_common::script::CustomHighlight;
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 use lumen_common::style::{Display, MediaContext, PseudoElement};
 use lumen_common::{Error, Url};
@@ -37,7 +38,7 @@ use crate::shared::{
 };
 use crate::storage::{Change, QuotaExceeded};
 use crate::{base64, css};
-use lumen_common::script::PostedMessage;
+use lumen_common::script::{PostedMessage, ScriptHost};
 
 /// Lazily evaluated prelude chunks (`lazy.js`, split at `//# chunk <name>`).
 const LAZY: &str = include_str!("lazy.js");
@@ -67,6 +68,10 @@ const MESSAGING: &str = include_str!("messaging.js");
 /// Rarely used interfaces, a chunk per feature: XML documents and XPath,
 /// Trusted Types, URLPattern and small ones.
 const INTERFACES: &str = include_str!("interfaces.js");
+/// APIs of modern Chrome that few pages use, a chunk per feature.
+const WEBAPIS: &str = include_str!("webapis.js");
+/// The rarer members of element interfaces.
+const ELEMENTS: &str = include_str!("elements.js");
 
 pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
     let src = match name {
@@ -80,6 +85,8 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
+        "elements" | "svgparts" | "internals" => ELEMENTS,
+        "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -635,7 +642,9 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "marker" => Some(PseudoElement::Marker),
         "first-line" => Some(PseudoElement::FirstLine),
         "first-letter" => Some(PseudoElement::FirstLetter),
-        _ => None,
+        name => {
+            PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim())
+        }
     }
 }
 
@@ -995,6 +1004,36 @@ pub(crate) fn is_proxy(value: &Value<'_>) -> bool {
 #[allow(unsafe_code)]
 fn mark_htmldda(ctx: &Ctx<'_>, value: &Value<'_>) {
     unsafe { rquickjs::qjs::JS_SetIsHTMLDDA(ctx.as_raw().as_ptr(), value.as_raw()) };
+}
+
+/// A Navigation API entry's `key` or `id`: a UUID.
+pub(crate) fn nav_name(n: u64) -> String {
+    let m = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (n >> 29);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        n >> 32,
+        (n >> 16) & 0xffff,
+        n & 0xfff,
+        0x8000 | ((n >> 12) & 0x3) << 12 | (m >> 48) & 0xfff,
+        m & 0xffff_ffff_ffff,
+    )
+}
+
+/// Tell the shell the names and state of the current entry, which this
+/// document made or changed (pages without the Navigation API never saw them).
+fn report_entry(sh: &Shared, host: &mut dyn ScriptHost) {
+    if !sh.navigation_api.get() {
+        return;
+    }
+    let entry = host.session_entry();
+    if let Some(e) = entry.nav.current() {
+        host.emit(EngineEvent::NavigationEntry {
+            index: entry.index,
+            key: e.key,
+            id: e.id,
+            state: e.state.clone(),
+        });
+    }
 }
 
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
@@ -2412,6 +2451,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             value
         })
     });
+    // The computed (not the used) value of a property.
+    def!("csComputed", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32,
+                        prop: String|
+     -> Result<String> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let mut host = sh.host.borrow_mut();
+        if prop.starts_with("--") {
+            return Ok(host.custom_property(id, &prop).unwrap_or_default());
+        }
+        let style = host.computed_style(id, None);
+        Ok(style
+            .and_then(|s| css::value(&s, &prop, None))
+            .unwrap_or_default())
+    });
     def!("csAll", |sh,
                    ctx: Ctx<'js>,
                    raw: u32,
@@ -3066,21 +3121,45 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
     });
-    // Resource timing rows `[id, url, initiator, start, duration, transfer,
-    // encodedBodySize, decodedBodySize]`, oldest first. The JS `performance`
+    // `CSS.highlights`, lowest first: names and flat ranges
+    // `[node, offset, node, offset, …]`.
+    def!("setHighlights", |sh,
+                           ctx: Ctx<'js>,
+                           names: Vec<String>,
+                           ranges: Vec<Vec<u32>>|
+     -> Result<()> {
+        let list = sh.with_doc(|d| {
+            let list = names.iter().zip(&ranges).filter_map(|(name, flat)| {
+                let which = PseudoElement::highlight(name)?;
+                let ranges = flat.chunks_exact(4).map(|r| {
+                    let (a, b) = (node(&ctx, d, r[0])?, node(&ctx, d, r[2])?);
+                    Ok((a, r[1], b, r[3]))
+                });
+                let ranges = ranges.collect::<Result<_>>();
+                Some(ranges.map(|ranges| CustomHighlight { which, ranges }))
+            });
+            list.collect::<Result<Vec<_>>>()
+        })?;
+        sh.host.borrow_mut().set_highlights(list);
+        Ok(())
+    });
+    def!(
+        "navInfo",
+        |sh, ctx: Ctx<'js>| crate::vitals::navigation_row(&ctx, &sh)
+    );
+    def!("vitals", |sh, ctx: Ctx<'js>, after: f64| {
+        crate::vitals::rows(&ctx, &sh, after)
+    });
+    def!("vitalsWant", |sh, kinds: u8| crate::vitals::want(
+        &sh, kinds
+    ));
+    def!("frameWant", |sh| sh.frame_wanted.set(true));
+    // Resource timing rows (`vitals::resource_row`), oldest first. The JS `performance`
     // implementation mirrors them into PerformanceResourceTiming entries.
     def!("perfResources", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
         let out = Array::new(ctx.clone())?;
         for (i, r) in sh.perf_resources.borrow().iter().enumerate() {
-            let row = Array::new(ctx.clone())?;
-            row.set(0, r.id as f64)?;
-            row.set(1, &*r.url)?;
-            row.set(2, &*r.initiator)?;
-            row.set(3, r.start)?;
-            row.set(4, r.duration)?;
-            row.set(5, r.transfer_size as f64)?;
-            row.set(6, r.encoded_body_size as f64)?;
-            row.set(7, r.decoded_body_size as f64)?;
+            let row = crate::vitals::resource_row(&ctx, &sh, r)?;
             out.set(i, row)?;
         }
         Ok(out)
@@ -3684,8 +3763,10 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let mut entry = host.session_entry();
         if replace {
             entry.state = state.clone();
+            entry.nav.replace(url.clone());
         } else {
             entry = entry.pushed(state.clone());
+            entry.nav.push(url.clone());
         }
         host.set_session_entry(entry);
         host.document_mut().url = url.clone();
@@ -3695,6 +3776,91 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             state,
         });
         Ok(())
+    });
+    // The Navigation API: `[index of the current entry, key, id, url,
+    // same document, state, …]`, the entries this document may see (a frame
+    // only its own: it has no place in the tab's list).
+    def!("navEntries", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
+        let host = sh.host.borrow();
+        let entry = host.session_entry();
+        let origin = host.document().origin();
+        let visible = match sh.is_frame.get() {
+            true if entry.nav.current().is_some() => entry.nav.at..entry.nav.at + 1,
+            true => 0..0,
+            false => entry.nav.visible(&origin),
+        };
+        let out = Array::new(ctx.clone())?;
+        out.set(0, entry.nav.at as i32 - visible.start as i32)?;
+        for (i, e) in entry.nav.entries[visible].iter().enumerate() {
+            out.set(5 * i + 1, nav_name(e.key))?;
+            out.set(5 * i + 2, nav_name(e.id))?;
+            out.set(5 * i + 3, e.url.as_str())?;
+            out.set(5 * i + 4, e.document == entry.document)?;
+            out.set(5 * i + 5, Nullable(e.state.as_deref()))?;
+        }
+        Ok(out)
+    });
+    def!("navReport", |sh| report_entry(
+        &sh,
+        &mut *sh.host.borrow_mut()
+    ));
+    // From now on `navigate` events are asked for, and the shell learns the
+    // names of the entries this document made.
+    def!("navUse", |sh| {
+        if !sh.navigation_api.replace(true) {
+            let mut host = sh.host.borrow_mut();
+            let entry = host.session_entry();
+            let start = entry.index as usize + 1 - (entry.nav.at + 1).min(entry.index as usize + 1);
+            for (i, e) in entry.nav.entries.iter().enumerate() {
+                host.emit(EngineEvent::NavigationEntry {
+                    index: (start + i) as u32,
+                    key: e.key,
+                    id: e.id,
+                    state: e.state.clone(),
+                });
+            }
+        }
+    });
+    // The state of the current entry, or of the one the next navigation makes.
+    def!("navState", |sh,
+                      ctx: Ctx<'js>,
+                      json: Option<String>,
+                      next: bool|
+     -> Result<()> {
+        if json
+            .as_ref()
+            .is_some_and(|j| j.len() > MAX_HISTORY_STATE_BYTES)
+        {
+            return Err(dom_err(
+                &ctx,
+                "DataCloneError",
+                "The navigation state object is larger than 64 KiB.",
+            ));
+        }
+        let state: Option<std::sync::Arc<str>> = json.map(Into::into);
+        let mut host = sh.host.borrow_mut();
+        if next {
+            if let Some(state) = state {
+                host.emit(EngineEvent::NavigationState(state));
+            }
+            return Ok(());
+        }
+        let mut entry = host.session_entry();
+        if let Some(e) = entry.nav.current_mut() {
+            e.state = state;
+        }
+        host.set_session_entry(entry);
+        report_entry(&sh, &mut *host);
+        Ok(())
+    });
+    // The offset the user left the current entry at (nothing: it is not
+    // restored).
+    def!("navScroll", |sh| {
+        let entry = sh.host.borrow().session_entry();
+        if entry.manual_scroll {
+            return Vec::new();
+        }
+        vec![f64::from(entry.scroll.x), f64::from(entry.scroll.y)]
     });
     def!("historyState", |sh| {
         let state = sh.host.borrow().session_entry().state;

@@ -24,8 +24,8 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
-    ViewportInfo,
+    CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
+    PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -45,6 +45,7 @@ use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, Loader, Payload, Target, Work};
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
+use crate::vitals::Vitals;
 
 /// Layout/style passes for `@container` feedback (CSS Containment §4: the
 /// first pass assumes false, then layout-measured sizes are fed back; a
@@ -193,6 +194,8 @@ pub(crate) struct DocState {
     /// CSSOM-modified `<style>` sheets: element → (its text when the
     /// override was set, the sheet's CSS). Used while the text is unchanged.
     sheet_overrides: HashMap<NodeId, (String, String)>,
+    /// Owners of sheets script disabled (`sheet.disabled`).
+    disabled_sheets: HashSet<NodeId>,
     /// Constructed sheets (`new CSSStyleSheet()`), parsed once each.
     constructed: HashMap<u32, Arc<dyn Stylesheet>>,
     /// `adoptedStyleSheets` per scope (document or shadow root).
@@ -333,6 +336,9 @@ pub(crate) struct DocState {
     /// only when their `href` changes).
     links: HashSet<NodeId>,
     pub tasks: VecDeque<Task>,
+    /// How the document came, and what performance observers want to know.
+    pub navigation_timing: Option<NavigationTiming>,
+    pub vitals: Vitals,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
     /// A traversal or the load restored a scroll offset in this document.
@@ -380,6 +386,8 @@ pub(crate) struct DocState {
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
     pub highlight_epoch: u64,
+    /// The page's custom highlights (`CSS.highlights`), lowest first.
+    pub custom_highlights: Vec<CustomHighlight>,
     pub highlights_key: Option<(u64, u64)>,
     marks: Arc<Mutex<FragmentMarks>>,
     pub loader: Loader,
@@ -528,6 +536,7 @@ impl DocState {
             scoped_sheets: Vec::new(),
             used_container_sizes: HashMap::new(),
             sheet_overrides: HashMap::new(),
+            disabled_sheets: HashSet::new(),
             constructed: HashMap::new(),
             adopted: HashMap::new(),
             svgs: HashMap::new(),
@@ -586,6 +595,8 @@ impl DocState {
             started: HashSet::new(),
             links,
             tasks: VecDeque::new(),
+            navigation_timing: None,
+            vitals: Vitals::default(),
             entry: SessionEntry::default(),
             scroll_restored: false,
             hash_change: None,
@@ -608,6 +619,7 @@ impl DocState {
             pdf: None,
             layout_epoch: 0,
             highlight_epoch: 0,
+            custom_highlights: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
             loader: Loader::new(parts.fetch),
@@ -1645,6 +1657,7 @@ impl DocState {
         self.svgs.remove(&node);
         self.svg_checks.retain(|&n| n != node);
         self.sheet_overrides.remove(&node);
+        self.disabled_sheets.remove(&node);
         if self.adopted.remove(&node).is_some() {
             self.adopted_dirty = true;
         }
@@ -1877,18 +1890,19 @@ impl DocState {
     /// Derive the cascade's sheet lists from `sources` and the adopted
     /// sheets; any difference from the current lists means `sheets_changed`.
     fn flatten_sheets(&mut self) {
-        let (sheets, scoped) = cascade_sheets(&self.doc, &self.sources, |scope| {
-            let registered = (scope == NodeId::ROOT)
-                .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
-                .flatten();
-            self.adopted
-                .get(&scope)
-                .into_iter()
-                .flatten()
-                .filter_map(|id| self.constructed.get(id).cloned())
-                .chain(registered)
-                .collect()
-        });
+        let (sheets, scoped) =
+            cascade_sheets(&self.doc, &self.sources, &self.disabled_sheets, |scope| {
+                let registered = (scope == NodeId::ROOT)
+                    .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
+                    .flatten();
+                self.adopted
+                    .get(&scope)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.constructed.get(id).cloned())
+                    .chain(registered)
+                    .collect()
+            });
         let same_list = |a: &[Arc<dyn Stylesheet>], b: &[Arc<dyn Stylesheet>]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
         };
@@ -3438,6 +3452,21 @@ impl ScriptHost for DocState {
         self.scroll_into_view_all(element, block, inline)
     }
 
+    fn navigation_timing(&self) -> Option<NavigationTiming> {
+        self.navigation_timing.clone()
+    }
+
+    fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
+        if self.custom_highlights != highlights {
+            self.custom_highlights = highlights;
+            self.highlights_changed();
+        }
+    }
+
+    fn observe_layout_shifts(&mut self) {
+        self.vitals.shifts = true;
+    }
+
     fn session_entry(&self) -> SessionEntry {
         self.entry.clone()
     }
@@ -3617,8 +3646,24 @@ impl ScriptHost for DocState {
         self.sync_forms_pending();
     }
 
+    fn internals_changed(&mut self) {
+        self.sync_forms_flags();
+    }
+
+    fn set_form_entries(
+        &mut self,
+        form: NodeId,
+        entries: Vec<(String, lumen_common::forms::EntryValue)>,
+    ) {
+        self.forms.entries = Some((form, entries));
+    }
+
+    fn form_sync_around(&mut self, element: NodeId) {
+        self.sync_forms_around(element);
+    }
+
     fn control_value(&mut self, element: NodeId) -> Option<String> {
-        self.sync_forms_pending();
+        self.sync_forms_around(element);
         forms::value(&self.doc, element)
     }
 
@@ -3627,7 +3672,7 @@ impl ScriptHost for DocState {
     }
 
     fn set_checked(&mut self, element: NodeId, checked: bool) {
-        self.sync_forms_pending();
+        self.sync_forms_around(element);
         forms::set_checked(&mut self.doc, element, checked);
         self.sync_forms();
     }
@@ -3643,7 +3688,7 @@ impl ScriptHost for DocState {
     }
 
     fn validity(&mut self, element: NodeId) -> Validity {
-        self.sync_forms_pending();
+        self.sync_forms_around(element);
         let mut misses = Vec::new();
         let validity = forms::validity(&self.doc, element, &self.forms.patterns, &mut misses);
         self.forms.pattern_misses.extend(misses);
@@ -3765,6 +3810,17 @@ impl ScriptHost for DocState {
         let text = self.doc.text_content(owner);
         self.sheet_overrides.insert(owner, (text, css.to_owned()));
         self.sheets_dirty = true;
+    }
+
+    fn set_sheet_disabled(&mut self, owner: NodeId, disabled: bool) {
+        let changed = if disabled {
+            self.disabled_sheets.insert(owner)
+        } else {
+            self.disabled_sheets.remove(&owner)
+        };
+        if changed {
+            self.flatten_sheets();
+        }
     }
 
     fn set_constructed_sheet(&mut self, sheet: u32, css: &str) {
@@ -3959,12 +4015,13 @@ const REGISTERED_PROPERTIES_SHEET: u32 = 0;
 pub(crate) fn cascade_sheets(
     doc: &Document,
     sources: &[SheetSource],
+    disabled: &HashSet<NodeId>,
     adopted: impl Fn(NodeId) -> Vec<Arc<dyn Stylesheet>>,
 ) -> (Vec<Arc<dyn Stylesheet>>, Vec<ScopedSheets>) {
     let list = |scope: NodeId| -> Vec<Arc<dyn Stylesheet>> {
         sources
             .iter()
-            .filter(|s| s.scope == scope)
+            .filter(|s| s.scope == scope && !disabled.contains(&s.element))
             .flat_map(|s| s.sheets.iter().cloned())
             .chain(adopted(scope))
             .collect()
@@ -4307,6 +4364,7 @@ mod tests {
             unicode_range: Vec::new().into(),
             display: Default::default(),
             overrides: Default::default(),
+            axes: None,
         };
         let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
         let faces: Vec<FontFace> = [300, 400, 700, 800]

@@ -387,7 +387,9 @@ fn interface_chunks_load_on_first_use() {
         f.ctx.heap_bytes()
     };
     let base = heap("1;");
-    let asked = heap("'URLPattern' in window; 'Touch' in window; 'XMLDocument' in window;");
+    let asked = heap(
+        "'URLPattern' in window; 'Touch' in window; 'XMLDocument' in window; 'Navigation' in window; 'CSSUnitValue' in window; 'Observable' in window;",
+    );
     assert!(
         asked < base + 2048,
         "asking for names loads nothing: {asked} {base}"
@@ -398,9 +400,54 @@ fn interface_chunks_load_on_first_use() {
         "trustedTypes",
         "Touch",
         "SVGPointList",
+        "Navigation",
+        "LayoutShift",
+        "Highlight",
+        "CSSUnitValue",
+        "Observable",
+        "ElementInternals",
+        "SVGLengthList",
     ] {
         let used = heap(&format!("{name}.x;")) - base;
         eprintln!("{name}: {used} bytes on first use");
         assert!(used > 16 * 1024, "{name}: {used}");
     }
+    // What the chunk itself adds on a page that already uses the DOM.
+    let page = "getComputedStyle(document.body).color; performance.now(); new Range();";
+    let base = heap(page);
+    for name in [
+        "Navigation",
+        "LayoutShift",
+        "Highlight",
+        "CSSUnitValue",
+        "Observable",
+        "ElementInternals",
+    ] {
+        let used = heap(&format!("{page} {name}.x;")) - base;
+        eprintln!("{name}: {used} bytes more on a page in use");
+    }
+}
+
+/// Interfaces of objects the page already gets have their names.
+#[test]
+fn audio_interfaces_are_named() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    check(
+        &mut f,
+        &[
+            (
+                "new OfflineAudioContext(1, 128, 8000).audioWorklet instanceof AudioWorklet && AudioWorklet.prototype instanceof Worklet",
+                "true",
+            ),
+            (
+                "['AudioProcessingEvent', 'OfflineAudioCompletionEvent', 'AudioParamMap'].map(k => typeof window[k]).join()",
+                "function,function,function",
+            ),
+            (
+                "['key' in KeyboardEvent.prototype, KeyboardEvent.DOM_KEY_LOCATION_NUMPAD, Object.keys(new KeyboardEvent('a', { key: 'b' })).length, new KeyboardEvent('a', { key: 'b' }).key].join()",
+                "true,3,0,b",
+            ),
+        ],
+    );
 }

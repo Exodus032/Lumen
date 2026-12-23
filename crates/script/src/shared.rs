@@ -50,6 +50,14 @@ pub(crate) struct PerfResource {
     pub transfer_size: u64,
     pub encoded_body_size: u64,
     pub decoded_body_size: u64,
+    pub fetch: Option<lumen_common::net::FetchTiming>,
+}
+
+/// A [`lumen_common::script::Vital`] at time `at` (ms since the origin).
+pub(crate) struct VitalRow {
+    pub id: u64,
+    pub at: f64,
+    pub vital: lumen_common::script::Vital,
 }
 
 /// One finished network request.
@@ -631,7 +639,16 @@ pub(crate) struct Shared {
     pub ready_state: Cell<ReadyState>,
     /// `performance.now()` at the start and end of `DOMContentLoaded` and
     /// window `load` dispatch (0 = not yet): `performance.timing`.
-    pub nav_timing: Cell<[f64; 4]>,
+    pub nav_timing: Cell<[f64; 6]>,
+    /// Largest paints, layout shifts and long tasks, oldest first, as
+    /// `[kind, …]` rows (see `context.rs`), and the kinds observers wait
+    /// for (bits).
+    pub vitals: RefCell<std::collections::VecDeque<VitalRow>>,
+    pub vitals_wanted: Cell<u8>,
+    /// Script wants to know when the next frame is out (event timing).
+    pub frame_wanted: Cell<bool>,
+    /// The page uses the Navigation API (`navigation` chunk).
+    pub navigation_api: Cell<bool>,
     /// Finished subresources (PerformanceResourceTiming), newest last:
     /// bounded by `perf_limit` (250 like browsers by default).
     pub perf_resources: RefCell<VecDeque<PerfResource>>,
@@ -760,6 +777,11 @@ impl Shared {
         }
     }
 
+    /// Milliseconds from the time origin to `at`.
+    pub fn since_origin(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.time_origin).as_secs_f64() * 1000.0
+    }
+
     /// Record a finished subresource and return its row id. Oldest rows are
     /// dropped beyond [`Shared::perf_limit`] (like the browser resource
     /// timing buffer).
@@ -786,6 +808,7 @@ impl Shared {
             transfer_size: resource.transfer_size,
             encoded_body_size: resource.encoded_body_size,
             decoded_body_size: resource.decoded_body_size,
+            fetch: resource.fetch.clone(),
         });
         let limit = self.perf_limit.get();
         while rows.len() > limit {
@@ -813,6 +836,10 @@ impl Shared {
         let realms = Rc::new(RealmRegistry::new());
         let doc_id = realms.register(host.clone());
         let (events_tx, events) = channel();
+        let time_origin = host
+            .borrow()
+            .navigation_timing()
+            .map_or_else(Instant::now, |t| t.start);
         Shared {
             host,
             services,
@@ -837,12 +864,16 @@ impl Shared {
             interrupted: Rc::new(Cell::new(false)),
             clock: Cell::new(None),
             last_pending: Cell::new(None),
-            time_origin: Instant::now(),
+            time_origin,
             raf_wanted: Cell::new(false),
             observers_active: Cell::new(false),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
-            nav_timing: Cell::new([0.0; 4]),
+            nav_timing: Cell::new([0.0; 6]),
+            vitals: RefCell::default(),
+            vitals_wanted: Cell::new(0),
+            frame_wanted: Cell::new(false),
+            navigation_api: Cell::new(false),
             perf_resources: RefCell::new(VecDeque::new()),
             perf_next_id: Cell::new(1),
             perf_limit: Cell::new(250),

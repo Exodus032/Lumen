@@ -100,6 +100,8 @@ pub(crate) enum Simple {
     /// `:indeterminate`, `:disabled`, `:read-write`, `:placeholder-shown`,
     /// `:default`, `:valid`, `:invalid`).
     State(ElementState),
+    /// `:state(x)`: a custom state of a custom element.
+    CustomState(Box<str>),
     /// `:enabled`: a disableable element without `DISABLED`.
     Enabled,
     /// `:read-only`: any element without `READ_WRITE`.
@@ -665,6 +667,13 @@ fn parse_shadow_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PRes
             }
             Ok(Pseudo::Shadow(ShadowPseudo::Part(names.into()), c))
         }
+        "highlight" => {
+            let name = input.expect_ident_cloned()?;
+            if !input.is_exhausted() {
+                return fail();
+            }
+            Ok(Pseudo::Element(PseudoElement::highlight(&name)))
+        }
         _ => {
             while input.next().is_ok() {}
             Ok(Pseudo::Element(None))
@@ -800,6 +809,10 @@ fn nth(b: i32, from_end: bool, of_type: bool) -> Simple {
 fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> PResult<Pseudo> {
     let class = |s: Simple, spec: Spec| Ok(Pseudo::Class(s, spec));
     match name {
+        "state" => {
+            let name = input.expect_ident()?.as_ref().into();
+            class(Simple::CustomState(name), B)
+        }
         "not" => {
             let list = parse_strict_list(input, ctx)?;
             let s = max_spec(&list);
@@ -884,7 +897,7 @@ fn parse_functional_pseudo(name: &str, input: &mut Parser<'_>, ctx: Ctx<'_>) -> 
             };
             class(simple, s)
         }
-        "state" | "current" | "past" | "future" => {
+        "current" | "past" | "future" => {
             while input.next().is_ok() {}
             class(Simple::Never, B)
         }
@@ -1118,6 +1131,10 @@ impl<'a> MatchCtx<'a> {
             }
             Simple::AnyLink => is_link(el),
             Simple::State(f) => el.state.contains(*f),
+            Simple::CustomState(name) => {
+                el.state.contains(ElementState::CUSTOM_STATES)
+                    && self.doc.custom_states(id).contains(name)
+            }
             Simple::Enabled => is_form_control(el) && !el.state.contains(ElementState::DISABLED),
             Simple::ReadOnly => !el.state.contains(ElementState::READ_WRITE),
             Simple::Required => is_input_like(el) && el.has_attr("required"),
@@ -1236,6 +1253,7 @@ fn is_form_control(el: &ElementData) -> bool {
             el.name.as_str(),
             "button" | "input" | "select" | "textarea" | "optgroup" | "option" | "fieldset"
         )
+        || el.state.contains(ElementState::FORM_ASSOCIATED)
 }
 
 fn is_input_like(el: &ElementData) -> bool {

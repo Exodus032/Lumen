@@ -75,7 +75,8 @@ pub use lumen_common::fetch::MAX_REDIRECTS;
 use lumen_common::fetch::{SiteContext, Walk, method_name};
 use lumen_common::net::{
     CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
-    FetchStream, Fetcher, Initiator, Method, Mode, Request, Response, ResponseHead, SameSite,
+    FetchStream, FetchTiming, Fetcher, Initiator, Method, Mode, Request, Response, ResponseHead,
+    SameSite,
     Tainting, WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
 };
 use lumen_common::prefs::{EnginePrefs, Prefs};
@@ -128,7 +129,12 @@ pub struct NetFetcher {
     alt_svc: Mutex<alt_svc::AltSvcCache>,
     /// `altsvc.tsv` next to the cookie file, when persistence is enabled.
     alt_svc_file: Option<PathBuf>,
+    /// How the last responses came, by requested URL (newest last).
+    timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
 }
+
+/// Responses [`NetFetcher::timings`] remembers: what one page waits for.
+const MAX_TIMINGS: usize = 256;
 
 impl std::fmt::Debug for NetFetcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -167,6 +173,7 @@ impl NetFetcher {
             blobs: Mutex::default(),
             alt_svc: Mutex::default(),
             alt_svc_file: None,
+            timings: Mutex::default(),
         }
     }
 
@@ -445,6 +452,7 @@ impl NetFetcher {
         buffered: bool,
     ) -> Result<(Walk<'a>, Hop, Headers)> {
         let prefs = self.prefs.get();
+        let mut redirects = Some(0);
         loop {
             let partition = partition(request, &walk);
             if let Some(names) = walk.preflight() {
@@ -472,6 +480,7 @@ impl NetFetcher {
                 anonymous: !with_cookies,
                 partition: &partition,
             };
+            let started = Instant::now();
             let hop = self.send(&exchange, buffered)?;
             let sent = exchange.headers;
             if with_cookies {
@@ -495,9 +504,41 @@ impl NetFetcher {
             );
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {
+                self.remember_timing(request, &hop, started, redirects.unwrap_or(0));
                 return Ok((walk, hop, sent));
             }
+            // (Only a chain within one origin is told.)
+            redirects = match redirects {
+                Some(n) if walk.url.origin() == request.url.origin() => Some(n + 1),
+                _ => None,
+            };
         }
+    }
+
+    fn remember_timing(&self, request: &Request, hop: &Hop, sent: Instant, redirects: u16) {
+        let text = |name: &str| hop.header(name).map(str::to_owned);
+        let timing = FetchTiming {
+            protocol: match hop.body {
+                HopBody::H1(_) | HopBody::H1Coded(..) => "http/1.1",
+                HopBody::H2(_) => "h2",
+                HopBody::H3(_) => "h3",
+            },
+            request: sent,
+            response: Instant::now(),
+            redirects,
+            status: hop.status,
+            content_type: text("content-type"),
+            server_timing: text("server-timing"),
+            allow_origin: text("timing-allow-origin"),
+            encoded: hop.header("content-length").and_then(|v| v.parse().ok()),
+        };
+        let mut timings = self.timings.lock().unwrap_or_else(PoisonError::into_inner);
+        let url = without_fragment(&request.url);
+        timings.retain(|(u, _)| u != url);
+        if timings.len() >= MAX_TIMINGS {
+            timings.pop_front();
+        }
+        timings.push_back((url.to_string(), timing));
     }
 
     /// One HTTP exchange (no redirect following): over HTTP/3 when the
@@ -1116,6 +1157,15 @@ impl Fetcher for NetFetcher {
         }?;
         response.tainting = tainting;
         Ok(response)
+    }
+
+    fn timing(&self, url: &Url) -> Option<FetchTiming> {
+        let url = without_fragment(url);
+        let timings = self.timings.lock().unwrap_or_else(PoisonError::into_inner);
+        timings
+            .iter()
+            .rfind(|(u, _)| u == url)
+            .map(|(_, t)| t.clone())
     }
 
     fn fetch_stream(&self, request: &Request, out: &mut dyn FetchStream) -> Result<()> {
