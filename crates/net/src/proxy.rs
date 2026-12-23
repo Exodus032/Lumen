@@ -420,12 +420,12 @@ mod tests {
             })
             .unwrap();
         let next = || conn.events.recv_timeout(TIMEOUT * 4).unwrap();
+        assert!(matches!(next(), WebSocketEvent::Open { .. }));
         let head = rx.recv().unwrap();
         assert!(
             head.starts_with("CONNECT server.invalid:80 HTTP/1.1\r\n"),
             "{head}"
         );
-        assert!(matches!(next(), WebSocketEvent::Open { .. }));
         assert!(matches!(next(), WebSocketEvent::Text(text) if text == "tunnelled"));
     }
 
