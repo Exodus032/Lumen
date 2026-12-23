@@ -26,6 +26,7 @@ use std::sync::{Arc, LazyLock};
 
 use cssparser::{ParseError, Parser, Token};
 use lumen_common::Url;
+use lumen_common::filter::SvgFilter;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
@@ -258,6 +259,8 @@ struct DocCache {
     /// [`StyleInput::container_sizes`] the styles were computed with: a
     /// restyle recomputes the subtrees of containers whose size changed.
     container_sizes: HashMap<NodeId, ContainerSize>,
+    /// Elements with a `filter: url()`.
+    svg_filters: Vec<NodeId>,
 }
 
 impl DocCache {
@@ -278,6 +281,7 @@ impl DocCache {
             scopes,
             motion: Motion::default(),
             container_sizes: input.container_sizes.clone(),
+            svg_filters: Vec::new(),
         }
     }
 
@@ -494,6 +498,7 @@ pub(crate) fn run(
                         }
                         *any |= mark_shadow(doc, ch, &old, &groups, &scopes, m);
                         *any |= mark_containers(doc, &old.container_sizes, input, m);
+                        *any |= mark_svg_filters(doc, styles, &old.svg_filters, m);
                     }
                     if same && marks.as_ref().is_some_and(|(_, any)| !any) {
                         old.groups = groups;
@@ -582,6 +587,7 @@ pub(crate) fn run(
         scopes,
         motion,
         container_sizes,
+        mut svg_filters,
     } = cache;
     if force_all {
         store.clear();
@@ -748,6 +754,7 @@ pub(crate) fn run(
         fingerprints: HashMap::new(),
         hidden: false,
         damage: StyleDamage::None,
+        svg_filters: Vec::new(),
     };
     if let Some((id, out)) = probe {
         out.set(t.probe(styles, id));
@@ -778,6 +785,12 @@ pub(crate) fn run(
     let store = std::mem::take(&mut t.store);
     let aux_deps = std::mem::take(&mut t.aux_deps);
     let damage = t.damage;
+    if probe.is_none() {
+        svg_filters.append(&mut t.svg_filters);
+        svg_filters.sort_unstable();
+        svg_filters.dedup();
+        svg_filters.retain(|&n| styles.get(n).is_some_and(|s| svg_filter_ops(s).next().is_some()));
+    }
     drop(t);
     drop(rules);
     *styles.engine_data() = Some(Box::new(DocCache {
@@ -800,8 +813,43 @@ pub(crate) fn run(
         } else {
             input.container_sizes.clone()
         },
+        svg_filters,
     }));
     damage
+}
+
+/// The SVG filters `s` refers to.
+fn svg_filter_ops(s: &ComputedStyle) -> impl Iterator<Item = &SvgFilter> {
+    s.filter
+        .iter()
+        .chain(s.backdrop_filter.iter())
+        .filter_map(|op| match op {
+            FilterOp::Svg(f) => Some(&**f),
+            _ => None,
+        })
+}
+
+/// Mark the elements of `users` whose SVG filters came, went or changed.
+fn mark_svg_filters(
+    doc: &Document,
+    styles: &StyleMap,
+    users: &[NodeId],
+    marks: &mut [u8],
+) -> bool {
+    let mut any = false;
+    for &id in users {
+        let changed = styles
+            .get(id)
+            .is_some_and(|s| svg_filter_ops(s).any(|f| *f != SvgFilter::find(doc, &f.url)));
+        if changed
+            && doc.element(id).is_some()
+            && let Some(m) = marks.get_mut(id.index())
+        {
+            *m |= D_SELF;
+            any = true;
+        }
+    }
+    any
 }
 
 /// Mark the subtrees of query containers whose size differs between `old`
@@ -1106,6 +1154,8 @@ struct Traversal<'a> {
     /// Some element became `display: none` (its descendants lose their
     /// styles).
     hidden: bool,
+    /// Elements styled with a `filter: url()`.
+    svg_filters: Vec<NodeId>,
     damage: StyleDamage,
 }
 
@@ -1301,6 +1351,9 @@ impl<'a> Traversal<'a> {
                     self.ctx.root_line_height.set(lh);
                 }
                 aux_changed = self.record_aux(id, &paux, &aux, f.parent_aux_changed);
+                if svg_filter_ops(&new).next().is_some() {
+                    self.svg_filters.push(id);
+                }
                 // Shown for the first time: transitions start from its
                 // `@starting-style`.
                 let appears = old.as_ref().is_none_or(|o| o.display == Display::None);
@@ -5183,8 +5236,18 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let ops: Arc<[FilterOp]> = list
                     .iter()
                     .map(|f| match f {
-                        FilterSpec::Op(op) => *op,
+                        FilterSpec::Op(op) => op.clone(),
                         FilterSpec::Blur(l) => FilterOp::Blur(self.px(l, 0.0).max(0.0)),
+                        FilterSpec::Url(url) => {
+                            let url = match url.starts_with('#') {
+                                true => url.clone(),
+                                false => match self.ctx.base.join(url) {
+                                    Ok(u) => Arc::from(u.as_str()),
+                                    Err(_) => url.clone(),
+                                },
+                            };
+                            FilterOp::Svg(Arc::new(SvgFilter::find(self.ctx.doc, &url)))
+                        }
                         FilterSpec::DropShadow(s) => {
                             let b = s.compute(|l| self.px(l, 0.0), current, scheme);
                             FilterOp::DropShadow {

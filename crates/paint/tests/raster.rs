@@ -343,6 +343,49 @@ fn projected_layers_shrink_with_distance() {
     assert!(filled(&buf, 20) == 0, "nothing on the other side");
 }
 
+/// An SVG filter draws in its region around the box, in the page's px at
+/// any scale; a missing one leaves the box as it is.
+#[test]
+fn svg_filters_run_on_layers() {
+    use lumen_common::dom::{Attribute, Document, ElementData, Namespace, NodeData};
+    use lumen_common::filter::SvgFilter;
+    use lumen_common::style::FilterOp;
+    let mut doc = Document::new(lumen_common::Url::parse("https://example.com/").unwrap());
+    let mut add = |parent, name: &str, attrs: &[(&str, &str)]| {
+        let attrs = attrs.iter().map(|&(n, v)| Attribute::new(n, v)).collect();
+        let mut e = ElementData::new(name, attrs);
+        e.namespace = Namespace::Svg;
+        let n = doc.create_node(NodeData::Element(e));
+        doc.append_child(parent, n);
+        n
+    };
+    let region = [("x", "0"), ("y", "0"), ("width", "1.5"), ("height", "1")];
+    let f = add(lumen_common::dom::NodeId::from_index(0), "filter", &[&[("id", "f")][..], &region].concat());
+    add(f, "feOffset", &[("dx", "15"), ("dy", "5")]);
+    let swap = "0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0";
+    add(f, "feColorMatrix", &[("values", swap)]);
+    let filter = |url: &str| SvgFilter::find(&doc, &url.into());
+    let area = Rect::new(10.0, 10.0, 20.0, 20.0);
+    assert!(filter("#g").place(&area, &area).is_none());
+
+    let (placed, drawn) = filter("#f").place(&area, &area).unwrap();
+    assert_eq!(drawn, Rect::new(10.0, 10.0, 30.0, 20.0));
+    let items = vec![
+        DisplayItem::PushFilter {
+            ops: vec![FilterOp::Svg(Arc::new(placed))].into(),
+            bounds: drawn,
+        },
+        rect(10.0, 10.0, 20.0, 20.0, Color::rgb(200, 0, 0)),
+        DisplayItem::PopClip,
+    ];
+    let buf = render(items, 50, 50);
+    // Moved by (15, 5), cut at the region's right and bottom edges.
+    for (x, y, on) in [(12, 12, false), (24, 20, false), (26, 14, false), (26, 16, true), (39, 29, true), (41, 20, false), (30, 31, false)] {
+        let want = if on { [0, 0, 200] } else { [255; 3] };
+        assert_close(buf.at(x, y), want, 1);
+    }
+}
+
 /// `blur()` spreads the content past its edge; `drop-shadow()` paints a
 /// tinted, offset copy of the content's alpha beneath it.
 #[test]

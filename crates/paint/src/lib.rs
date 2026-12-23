@@ -21,6 +21,7 @@ mod builder;
 pub mod canvas;
 mod codec;
 mod raster;
+mod svg_filter;
 
 use std::fmt;
 use std::sync::{Mutex, PoisonError};

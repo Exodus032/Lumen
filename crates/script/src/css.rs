@@ -1825,7 +1825,8 @@ fn filters(ops: &[FilterOp]) -> String {
     let parts: Vec<String> = ops
         .iter()
         .filter_map(|op| {
-            Some(match *op {
+            Some(match op.clone() {
+                FilterOp::Svg(f) => format!("url(\"{}\")", f.url),
                 FilterOp::Grayscale(v) => format!("grayscale({})", num(v)),
                 FilterOp::Sepia(v) => format!("sepia({})", num(v)),
                 FilterOp::Saturate(v) => format!("saturate({})", num(v)),

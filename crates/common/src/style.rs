@@ -1255,7 +1255,7 @@ impl ClipPath {
 
 /// One `filter` function (amounts as fractions, angles in degrees,
 /// lengths in px).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FilterOp {
     Grayscale(f32),
     Sepia(f32),
@@ -1272,6 +1272,8 @@ pub enum FilterOp {
     /// document coordinates; a `transform` that rotates, skews or leaves
     /// the plane; always the last op).
     Map(Projective),
+    /// A `<filter>` element of the document (`url(#id)`).
+    Svg(Arc<crate::filter::SvgFilter>),
     /// Gaussian blur; the value is the standard deviation.
     Blur(f32),
     DropShadow {

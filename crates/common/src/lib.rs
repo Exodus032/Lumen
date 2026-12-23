@@ -49,6 +49,7 @@ pub mod dom;
 pub mod error;
 pub mod fakes;
 pub mod fetch;
+pub mod filter;
 pub mod forms;
 pub mod geom;
 pub mod image;

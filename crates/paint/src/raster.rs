@@ -676,6 +676,8 @@ struct FilterLayer {
     /// The backdrop under `region`, rows of RGBA.
     saved: Vec<u8>,
     ops: Arc<[FilterOp]>,
+    /// The page's px at the region's corner.
+    at: (f32, f32),
 }
 
 struct Ctx<'a> {
@@ -912,6 +914,14 @@ impl Ctx<'_> {
         }
     }
 
+    /// The page's px at device pixel `(x, y)`.
+    fn page_at(&self, x: i32, y: i32) -> (f32, f32) {
+        (
+            (x as f32 - self.ox) / self.scale,
+            (y as f32 - self.oy) / self.scale,
+        )
+    }
+
     fn clip(&self) -> Clip {
         *self.clips.last().expect("clip stack never empty")
     }
@@ -1008,6 +1018,7 @@ impl Ctx<'_> {
             region,
             saved,
             ops: ops.clone(),
+            at: self.page_at(region.x0, region.y0),
         });
     }
 
@@ -1033,7 +1044,8 @@ impl Ctx<'_> {
                 buf.extend_from_slice(&data[y * stride + x0..y * stride + x0 + w * 4]);
             }
         }
-        apply_filters(&mut buf, w, h, ops, self.scale);
+        let at = self.page_at(region.x0, region.y0);
+        apply_filters(&mut buf, w, h, ops, self.scale, at);
         let shape =
             (!radii.is_zero()).then(|| RoundedShape::new(r, scaled_radii(radii, self.scale, &r)));
         // One mask row indexed by pixmap x (the shape's coordinates).
@@ -1075,6 +1087,7 @@ impl Ctx<'_> {
             region,
             mut saved,
             ops,
+            at,
             ..
         } = layer;
         let (w, h) = (
@@ -1088,7 +1101,7 @@ impl Ctx<'_> {
         for y in region.y0 as usize..region.y1 as usize {
             buf.extend_from_slice(&data[y * stride + x0..y * stride + x0 + w * 4]);
         }
-        apply_filters(&mut buf, w, h, &ops, self.scale);
+        apply_filters(&mut buf, w, h, &ops, self.scale, at);
         match ops.last() {
             Some(&FilterOp::Blend(BlendMode::PlusLighter)) => {
                 // Premultiplied saturating sum (Leaflet map tiles).
@@ -1237,7 +1250,7 @@ impl Ctx<'_> {
         };
         inner.draw_items(items);
         drop(inner);
-        apply_filters(&mut buf, w, h, ops, scale);
+        apply_filters(&mut buf, w, h, ops, scale, (x0 / scale, y0 / scale));
         let mode = ops.iter().find_map(|op| match op {
             FilterOp::Blend(mode) => Some(*mode),
             _ => None,
@@ -3897,10 +3910,19 @@ fn adjust_radii(radii: &Radii, d: f32) -> Radii {
 /// a Gaussian with standard deviation `sigma` (each box has radius
 /// `(sqrt(4·sigma² + 1) - 1) / 2`). Edges repeat the border value.
 /// Apply CSS filter functions in order to a premultiplied RGBA buffer
-/// (`w`×`h`); lengths are CSS px, scaled to device px by `scale`.
-fn apply_filters(buf: &mut [u8], w: usize, h: usize, ops: &[FilterOp], scale: f32) {
+/// (`w`×`h`) whose corner is `at` of the page; lengths are CSS px, scaled
+/// to device px by `scale`.
+fn apply_filters(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    ops: &[FilterOp],
+    scale: f32,
+    at: (f32, f32),
+) {
     for op in ops {
         match *op {
+            FilterOp::Svg(ref f) => crate::svg_filter::apply(buf, (w, h), f, at, scale),
             FilterOp::Blur(sigma) => {
                 if sigma * scale >= 0.5 {
                     blur_rgba(buf, w, h, sigma * scale);
@@ -3949,7 +3971,7 @@ fn apply_filters(buf: &mut [u8], w: usize, h: usize, ops: &[FilterOp], scale: f3
                     *v = div255(u32::from(*v) * a) as u8;
                 }
             }
-            op => {
+            ref op => {
                 let m = color_matrix(op);
                 for p in buf.chunks_exact_mut(4) {
                     let a = p[3];
@@ -4096,8 +4118,8 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
 
 /// RGB rows `[r, g, b, offset]` of a color-transform filter function
 /// (Filter Effects §13, on unpremultiplied colors).
-fn color_matrix(op: FilterOp) -> [[f32; 4]; 3] {
-    match op {
+fn color_matrix(op: &FilterOp) -> [[f32; 4]; 3] {
+    match *op {
         FilterOp::Grayscale(a) => {
             let a = 1.0 - a;
             [

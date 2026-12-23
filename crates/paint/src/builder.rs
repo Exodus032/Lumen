@@ -492,21 +492,21 @@ impl<'a> Builder<'a> {
             .then(|| {
                 let content = subtree_bounds(tree, i);
                 let reach = filter_reach(&style.filter);
+                let (placed, drawn) = place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));
                 let ops = if blend || map.is_some() {
                     // The blend mode and the map ride on the layer as its last ops.
-                    let mut ops = style.filter.to_vec();
+                    let mut ops = placed.to_vec();
                     if blend {
                         ops.push(FilterOp::Blend(style.mix_blend_mode));
                     }
                     ops.extend(map.map(FilterOp::Map));
                     ops.into()
                 } else {
-                    style.filter.clone()
+                    placed
                 };
-                (
-                    ops,
-                    xf.apply_rect(&content.inflate(&EdgeSizes::new(reach, reach, reach, reach))),
-                )
+                let bounds =
+                    xf.apply_rect(&content.inflate(&EdgeSizes::new(reach, reach, reach, reach)));
+                (ops, drawn.map_or(bounds, |d| bounds.union(&d)))
             });
         let clip_path =
             style
@@ -1246,7 +1246,7 @@ impl<'a> Builder<'a> {
                 DisplayItem::BackdropFilter {
                     rect: f.rect,
                     radii,
-                    ops: style.backdrop_filter.clone(),
+                    ops: place_filters(&style.backdrop_filter, &f.rect, &f.rect).0,
                 },
             );
         }
@@ -2484,6 +2484,31 @@ fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
         Some(tiling) => MaskLayer::Layer(image.clone(), tiling),
         None => MaskLayer::Hidden,
     }
+}
+
+/// `ops` for the box `border` painted at `painted`, and what their SVG
+/// filters draw in.
+fn place_filters(
+    ops: &Arc<[FilterOp]>,
+    border: &Rect,
+    painted: &Rect,
+) -> (Arc<[FilterOp]>, Option<Rect>) {
+    if !ops.iter().any(|op| matches!(op, FilterOp::Svg(_))) {
+        return (ops.clone(), None);
+    }
+    let mut drawn: Option<Rect> = None;
+    let ops = ops
+        .iter()
+        .filter_map(|op| match op {
+            FilterOp::Svg(f) => {
+                let (f, area) = f.place(border, painted)?;
+                drawn = Some(drawn.map_or(area, |d| d.union(&area)));
+                Some(FilterOp::Svg(Arc::new(f)))
+            }
+            op => Some(op.clone()),
+        })
+        .collect();
+    (ops, drawn)
 }
 
 /// How far `filter` can spread painting past the content (blur tails,

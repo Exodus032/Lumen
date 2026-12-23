@@ -1426,20 +1426,19 @@ pub(crate) enum FilterSpec {
     Op(FilterOp),
     Blur(LenSpec),
     DropShadow(ShadowSpec),
+    /// An SVG `<filter>`.
+    Url(Arc<str>),
 }
 
-/// `none | [ <filter-function> | <url> ]+`. A `url()` (SVG filter) is valid
-/// but not rendered: the other functions still apply, as in Chrome when the
-/// reference does not resolve.
+/// `none | [ <filter-function> | <url> ]+`.
 fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
     if try_kw(input, "none") {
         return Ok(Arc::from([]));
     }
     let mut out = Vec::new();
-    let mut urls = false;
     while !input.is_exhausted() {
-        if input.try_parse(|i| i.expect_url()).is_ok() {
-            urls = true;
+        if let Ok(url) = input.try_parse(|i| i.expect_url()) {
+            out.push(FilterSpec::Url(Arc::from(&*url)));
             continue;
         }
         let name = lower(&input.expect_function()?.clone()).to_string();
@@ -1486,7 +1485,7 @@ fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
         })?;
         out.push(f);
     }
-    if out.is_empty() && !urls {
+    if out.is_empty() {
         return fail();
     }
     Ok(out.into())

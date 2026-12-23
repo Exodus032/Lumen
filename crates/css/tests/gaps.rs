@@ -468,3 +468,78 @@ fn transition_defaults_and_linear_easing() {
     assert!(s.transitions.is_none());
     assert_eq!(text(&s, "transition-property"), "opacity, color");
 }
+
+/// `filter: url(#id)` refers to the document's `<filter>`, also one that
+/// comes or changes later, and restyles its users alone.
+#[test]
+fn svg_filters_are_found_and_followed() {
+    use lumen_common::style::FilterOp;
+    let mut doc = DocBuilder::new("https://example.com/")
+        .open("html", &[])
+        .open("div", &[("id", "x")])
+        .close()
+        .close()
+        .finish();
+    let by_id = |doc: &lumen_common::dom::Document, id: &str| doc.element_by_id(id).unwrap();
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let sheets = vec![engine.parse_stylesheet("#x { filter: url(#f) blur(2px) }", &base, &[])];
+    let media = MediaContext {
+        viewport: Size::new(800.0, 600.0),
+        device_pixel_ratio: 1.0,
+        color_scheme: ColorScheme::Light,
+        scripting: false,
+        print: false,
+    };
+    fn input<'a>(
+        document: &'a lumen_common::dom::Document,
+        (author_sheets, media): (&'a [Arc<dyn lumen_common::style::Stylesheet>], &'a MediaContext),
+    ) -> StyleInput<'a> {
+        StyleInput {
+            document,
+            author_sheets,
+            scoped_sheets: &[],
+            container_sizes: &NO_SIZES,
+            media,
+            text: &FixedWidthText,
+        }
+    }
+    let with = (&sheets[..], &media);
+    let mut map = engine.compute_styles(&input(&doc, with));
+    let x = by_id(&doc, "x");
+    let filter = |map: &lumen_common::style::StyleMap| match &map.get(x).unwrap().filter[..] {
+        [FilterOp::Svg(f), FilterOp::Blur(_)] => (**f).clone(),
+        ops => panic!("{ops:?}"),
+    };
+    let none = filter(&map);
+    assert_eq!(&*none.url, "#f");
+    let area = lumen_common::geom::Rect::new(10.0, 10.0, 100.0, 50.0);
+    assert!(none.place(&area, &area).is_none());
+
+    doc.set_change_tracking(true);
+    let _ = doc.take_changes();
+    let svg = |name: &str, attrs: Vec<lumen_common::dom::Attribute>| {
+        let mut e = lumen_common::dom::ElementData::new(name, attrs);
+        e.namespace = lumen_common::dom::Namespace::Svg;
+        lumen_common::dom::NodeData::Element(e)
+    };
+    let attr = lumen_common::dom::Attribute::new;
+    let f = doc.create_node(svg("filter", vec![attr("id", "f"), attr("width", "2")]));
+    let blur = doc.create_node(svg("feGaussianBlur", vec![attr("stdDeviation", "3")]));
+    doc.append_child(f, blur);
+    let root = doc.document_element().unwrap();
+    doc.append_child(root, f);
+    let log = doc.take_changes();
+    engine.restyle(&input(&doc, with), &mut map, &log);
+    let found = filter(&map);
+    let (placed, drawn) = found.place(&area, &area).expect("the filter exists");
+    // x and y default to -10%, height to 120%.
+    assert_eq!(drawn.snapped(), lumen_common::geom::Rect::new(0.0, 5.0, 200.0, 60.0));
+    let markup = placed.document((10, 10), (0.0, 0.0), 1.0, "img").unwrap();
+    assert!(markup.contains("<feGaussianBlur stdDeviation=\"3\"></feGaussianBlur>"), "{markup}");
+
+    doc.set_attribute(blur, "stdDeviation", "9");
+    let log = doc.take_changes();
+    engine.restyle(&input(&doc, with), &mut map, &log);
+    assert_ne!(filter(&map), found);
+}
