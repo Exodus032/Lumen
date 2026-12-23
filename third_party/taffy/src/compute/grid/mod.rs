@@ -130,7 +130,7 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
         style
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(style.aspect_ratio())
+            .apply_aspect_ratio_within(style.aspect_ratio(), || (style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)), style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))))
             .maybe_add(box_sizing_adjustment)
     } else {
         Size::NONE

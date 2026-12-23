@@ -1273,10 +1273,25 @@ fn line_extent(
 ) -> (f32, f32) {
     // The line height quirk: inline boxes (the root one included) holding
     // no text or line break on this line, without vertical borders or
-    // padding, do not contribute to the line height.
+    // padding, do not contribute to the line height. A break directly in
+    // the root box only counts on a line of its own, spaces that collapse
+    // at the end of a line do not count either.
+    let solid = |p: &Piece| match p.kind {
+        PieceKind::Text { run, seg } => {
+            let run = &texts[run as usize];
+            let seg = run.segs[seg as usize];
+            seg.ws_start > seg.start || !run.style.white_space.collapses_spaces()
+        }
+        PieceKind::Atomic(_) => true,
+        _ => false,
+    };
+    let counted = match ic.quirks {
+        true => pieces.iter().rposition(solid).map_or(pieces.len(), |i| i + 1),
+        false => pieces.len(),
+    };
     let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
     let root_counts = !ic.quirks
-        || pieces
+        || pieces[..counted]
             .iter()
             .any(|p| text_like(p) && p.kind.owner(ic, atoms).is_none());
     let (mut top, mut bottom) = if root_counts {
@@ -1303,7 +1318,7 @@ fn line_extent(
         }
     };
     let mut edge_aligned: Vec<u32> = Vec::new();
-    for p in pieces {
+    for (i, p) in pieces.iter().enumerate() {
         let counts = !ic.quirks || text_like(p);
         let mut b = p.kind.owner(ic, atoms);
         while let Some(x) = b {
@@ -1319,7 +1334,7 @@ fn line_extent(
             include(bx.edge_root, bx.shift, bx.font.above(), bx.font.below());
         }
         match p.kind {
-            PieceKind::Text { run, seg } => {
+            PieceKind::Text { run, seg } if i < counted => {
                 let r = &texts[run as usize];
                 let f = r.font();
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());

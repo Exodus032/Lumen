@@ -242,6 +242,19 @@ impl VectorImage for Svg {
         Some(pixmap.take())
     }
 
+    fn render_part(&self, width: u32, height: u32, part: [u32; 4]) -> Option<Vec<u8>> {
+        let [x, y, w, h] = part;
+        if u64::from(w) * u64::from(h) > MAX_SVG_PIXELS {
+            return None;
+        }
+        let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+        let transform = self
+            .viewport_transform(width as f32, height as f32)
+            .post_translate(-(x as f32), -(y as f32));
+        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
+        Some(pixmap.take())
+    }
+
     fn byte_size(&self) -> usize {
         self.source_len
     }
@@ -590,12 +603,8 @@ fn decode_gif(bytes: &[u8]) -> Result<DecodedImage> {
 /// leaves the caller with the settled still frame. A one-frame GIF decodes to
 /// a still image.
 fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
-    let mut options = gif::DecodeOptions::new();
-    options.set_color_output(gif::ColorOutput::RGBA);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
-        NonZeroU64::new(MAX_IMAGE_PIXELS * 4).expect("non-zero limit"),
-    ));
-    let mut decoder = options.read_info(bytes).map_err(|e| decode_err("GIF", e))?;
+    let header = GifHeader::of(bytes);
+    let mut decoder = header.decoder(bytes)?;
     let (screen_w, screen_h) = (u32::from(decoder.width()), u32::from(decoder.height()));
     if u64::from(screen_w) * u64::from(screen_h) > MAX_IMAGE_PIXELS {
         return Err(Error::TooLarge);
@@ -614,10 +623,7 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
     };
     check_dimensions(width, height)?;
 
-    let mut frame_buf = vec![0; decoder.buffer_size()];
-    decoder
-        .read_into_buffer(&mut frame_buf)
-        .map_err(|e| decode_err("GIF", e))?;
+    let mut frame_buf = header.read_frame(&mut decoder)?;
     let first_len = first.w as usize * first.h as usize * 4;
     if frame_buf.len() < first_len {
         return Err(Error::Decode("GIF: short frame".to_owned()));
@@ -656,10 +662,10 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
         if used + needed + 64 + 2 * canvas > MAX_ANIMATION_BYTES {
             return Ok(None);
         }
-        let mut buf = vec![0; decoder.buffer_size()];
-        if decoder.read_into_buffer(&mut buf).is_err() || buf.len() < needed {
-            return Ok(None);
-        }
+        let mut buf = match header.read_frame(&mut decoder) {
+            Ok(buf) if buf.len() >= needed => buf,
+            _ => return Ok(None),
+        };
         buf.truncate(needed);
         premultiply(&mut buf);
         used += needed + 64;
@@ -700,12 +706,8 @@ fn decode_gif_animation(bytes: &[u8]) -> Result<Option<DecodedImage>> {
 /// final frame, an endless one keeps its first frame. Used when playback does
 /// not fit the memory budget, exactly as before animations were played.
 fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
-    let mut options = gif::DecodeOptions::new();
-    options.set_color_output(gif::ColorOutput::RGBA);
-    options.set_memory_limit(gif::MemoryLimit::Bytes(
-        NonZeroU64::new(MAX_IMAGE_PIXELS * 4).expect("non-zero limit"),
-    ));
-    let mut decoder = options.read_info(bytes).map_err(|e| decode_err("GIF", e))?;
+    let header = GifHeader::of(bytes);
+    let mut decoder = header.decoder(bytes)?;
     let (screen_w, screen_h) = (u32::from(decoder.width()), u32::from(decoder.height()));
     if u64::from(screen_w) * u64::from(screen_h) > MAX_IMAGE_PIXELS {
         return Err(Error::TooLarge);
@@ -723,10 +725,7 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
     };
     check_dimensions(width, height)?;
 
-    let mut frame_buf = vec![0; decoder.buffer_size()];
-    decoder
-        .read_into_buffer(&mut frame_buf)
-        .map_err(|e| decode_err("GIF", e))?;
+    let frame_buf = header.read_frame(&mut decoder)?;
     if frame_buf.len() < first.w as usize * first.h as usize * 4 {
         return Err(Error::Decode("GIF: short frame".to_owned()));
     }
@@ -743,12 +742,11 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
                 break;
             }
             budget -= cost;
-            let mut buf = vec![0; decoder.buffer_size()];
-            if decoder.read_into_buffer(&mut buf).is_err()
-                || buf.len() < geom.w as usize * geom.h as usize * 4
-            {
-                break;
-            }
+            let needed = geom.w as usize * geom.h as usize * 4;
+            let buf = match header.read_frame(&mut decoder) {
+                Ok(buf) if buf.len() >= needed => buf,
+                _ => break,
+            };
             match last.dispose {
                 FrameDisposal::Background => last.clear(&mut canvas, width, height),
                 FrameDisposal::Previous => {
@@ -764,6 +762,59 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
         }
     }
     into_premultiplied_rgba(canvas, 4, width, height)
+}
+
+type GifDecoder<'b> = gif::Decoder<std::io::Chain<&'b [u8], &'b [u8]>>;
+
+/// The start of a GIF. Trackers send pixels without any color table, which
+/// browsers show as transparent and the decoder refuses: such a file gets a
+/// global table here, and frames that would use it are left empty.
+struct GifHeader {
+    bytes: Vec<u8>,
+    /// How many bytes of the file `bytes` replaces.
+    len: usize,
+    colorless: bool,
+}
+
+impl GifHeader {
+    fn of(file: &[u8]) -> GifHeader {
+        let len = file.len().min(13);
+        let mut bytes = file[..len].to_vec();
+        let colorless = len == 13 && bytes[10] & 0x80 == 0;
+        if colorless {
+            // Two colors.
+            bytes[10] = bytes[10] & 0x78 | 0x80;
+            bytes.extend([0; 6]);
+        }
+        GifHeader {
+            bytes,
+            len,
+            colorless,
+        }
+    }
+
+    fn decoder<'b>(&'b self, file: &'b [u8]) -> Result<GifDecoder<'b>> {
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        options.set_memory_limit(gif::MemoryLimit::Bytes(
+            NonZeroU64::new(MAX_IMAGE_PIXELS * 4).expect("non-zero limit"),
+        ));
+        let file = std::io::Read::chain(&self.bytes[..], &file[self.len..]);
+        options.read_info(file).map_err(|e| decode_err("GIF", e))
+    }
+
+    /// The RGBA pixels of the frame whose metadata was read last.
+    fn read_frame(&self, decoder: &mut GifDecoder<'_>) -> Result<Vec<u8>> {
+        let mut pixels = vec![0; decoder.buffer_size()];
+        decoder
+            .read_into_buffer(&mut pixels)
+            .map_err(|e| decode_err("GIF", e))?;
+        let own = |f: &gif::Frame<'_>| f.palette.is_some();
+        if self.colorless && !decoder.current_frame_info().is_some_and(own) {
+            pixels.fill(0);
+        }
+        Ok(pixels)
+    }
 }
 
 /// Placement, delay and disposal of one GIF frame.

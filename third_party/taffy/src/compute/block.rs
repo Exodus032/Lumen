@@ -457,7 +457,7 @@ pub fn compute_block_layout(
         style
             .size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
+            .apply_aspect_ratio_within(aspect_ratio, || (style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)), style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))))
             .maybe_add(box_sizing_adjustment)
             .maybe_clamp(min_size, max_size)
     } else {
@@ -565,7 +565,7 @@ fn compute_inner(
     let size = style
         .size()
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
+        .apply_aspect_ratio_within(aspect_ratio, || (style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)), style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))))
         .maybe_add(box_sizing_adjustment);
     let min_size = style
         .min_size()
@@ -999,7 +999,7 @@ fn generate_item_list(
                 size: child_style
                     .size()
                     .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
+                    .apply_aspect_ratio_within(aspect_ratio, || (child_style.min_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis)), child_style.max_size().maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))))
                     .maybe_add(box_sizing_adjustment),
                 min_size: child_style
                     .min_size()

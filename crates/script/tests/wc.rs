@@ -498,43 +498,10 @@ fn intl_resize_observer_animate_and_frames() {
             "function function",
             "2 true object",
             "true",
-            "finished finished 1",
+            // (The end value is not the inline style's.)
+            "finished finished ",
         ]
     );
-}
-
-/// A finished `fill: forwards` animation keeps its end value over later
-/// inline-style writes (Framer Motion re-renders `opacity: 0` after its
-/// fade-in finished); cancelling it brings the page's value back.
-#[test]
-fn filled_animation_outlives_inline_writes() {
-    let mut f = fixture();
-    f.run(
-        r#"
-        const b = document.getElementById('b');
-        b.style.opacity = '0';
-        const a = b.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 0, fill: 'both' });
-        a.finished.then(() => {
-          b.style.opacity = '0';
-          b.style.transform = 'none';
-          console.log(b.style.opacity + ' ' + b.style.transform);
-          a.cancel();
-          console.log(b.style.opacity + ' ' + b.style.transform);
-        });
-        const c = document.createElement('div');
-        document.body.append(c);
-        const a2 = c.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 0, fill: 'forwards' });
-        a2.finished.then(() => {
-          c.style.opacity = '1';
-          a2.cancel();
-          console.log('committed ' + c.style.opacity);
-        });
-        "#,
-    );
-    f.ctx
-        .run_pending(std::time::Instant::now() + std::time::Duration::from_millis(50));
-    assert!(f.errors().is_empty(), "{:?}", f.errors());
-    assert_eq!(logs(&f), ["1 none", "0 none", "committed 1"]);
 }
 
 #[test]

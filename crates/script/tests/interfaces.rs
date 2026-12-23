@@ -446,7 +446,8 @@ fn audio_interfaces_are_named() {
             ),
             (
                 "['key' in KeyboardEvent.prototype, KeyboardEvent.DOM_KEY_LOCATION_NUMPAD, Object.keys(new KeyboardEvent('a', { key: 'b' })).length, new KeyboardEvent('a', { key: 'b' }).key].join()",
-                "true,3,0,b",
+                // (Its own `isTrusted`.)
+                "true,3,1,b",
             ),
         ],
     );

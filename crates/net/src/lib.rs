@@ -1379,6 +1379,9 @@ fn request_headers(
     // A Chrome-shaped UA without Chrome's client hints and Fetch Metadata is
     // itself a bot signal (Google's anti-abuse checks look at both).
     let chrome = uses_chrome_ua(url);
+    // Fetch Metadata: every browser sends it to secure servers, and some
+    // refuse scripts without it (fandom.com).
+    let metadata = chrome || url.scheme() == "https";
     let destination = request.destination;
     let navigation = destination.is_navigation();
     let top_level_navigation = destination == Destination::Document;
@@ -1430,7 +1433,7 @@ fn request_headers(
             push("origin", origin);
         }
         push("user-agent", user_agent);
-        if chrome {
+        if metadata {
             push("sec-fetch-mode", "cors");
             push("sec-fetch-site", site);
             push("sec-fetch-dest", dest);
@@ -1453,7 +1456,7 @@ fn request_headers(
         push("upgrade-insecure-requests", "1");
         push("user-agent", user_agent);
         push("accept", &accept);
-        if chrome {
+        if metadata {
             push("sec-fetch-site", site);
             push("sec-fetch-mode", mode);
             if top_level_navigation {
@@ -1489,7 +1492,7 @@ fn request_headers(
         {
             push("origin", origin);
         }
-        if chrome {
+        if metadata {
             push("sec-fetch-site", site);
             push("sec-fetch-mode", mode);
             push("sec-fetch-dest", dest);
@@ -1830,7 +1833,8 @@ mod tests {
             ]
         );
 
-        // Other hosts keep Lumen's UA and send no client hints.
+        // Other hosts keep Lumen's UA and get no client hints, but Fetch
+        // Metadata when they are secure.
         let other = url("https://example.com/");
         let request = Request::from_browser(other.clone(), Destination::Document);
         let headers = request_headers(
@@ -1841,7 +1845,12 @@ mod tests {
         );
         let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
         assert!(!names.contains(&"sec-ch-ua"));
-        assert!(!names.iter().any(|n| n.starts_with("sec-fetch-")));
+        assert!(names.contains(&"sec-fetch-dest"));
+        let plain = url("http://example.com/");
+        let request = Request::from_browser(plain, Destination::Document);
+        let walk = Walk::new(&request).unwrap();
+        let sent = request_headers(Prefs::default(), &request, &walk, None);
+        assert!(!sent.iter().any(|(n, _)| n.starts_with("sec-fetch-")));
         assert_eq!(
             headers
                 .iter()

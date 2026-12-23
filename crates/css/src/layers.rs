@@ -44,9 +44,8 @@ pub(crate) fn computed_position(from_end: bool, v: LengthPercentage) -> LengthPe
         LengthPercentage::Px(0.0) => LengthPercentage::Percent(1.0),
         LengthPercentage::Px(px) => LengthPercentage::Calc(CalcLength::linear(-px, 1.0)),
         LengthPercentage::Percent(p) => LengthPercentage::Percent(1.0 - p),
-        // Clamps of a mirrored min()/max() are dropped (rare).
         LengthPercentage::Calc(c) => {
-            LengthPercentage::Calc(CalcLength::linear(-c.px, 1.0 - c.percent))
+            LengthPercentage::Calc(CalcLength::linear(0.0, 1.0).plus(c.scale(-1.0, -1.0)))
         }
     }
 }

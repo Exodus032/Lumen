@@ -1,11 +1,15 @@
 //! CSS animation/transition events through the real pipeline: the style
 //! engine reports starts, the page hands them to script, script fires the
 //! events after their delay and duration.
+mod support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
 use lumen_common::{EngineServices, Size, Url};
+
+use support::Page;
 
 struct Never;
 
@@ -100,4 +104,47 @@ fn animation_and_transition_events_fire() {
             "animationend:0.12 animationstart:f bubbled:b transitionend:opacity transitionrun:opacity"
         )
     );
+}
+
+/// Canceled and retargeted runs say so and do not end at the old time;
+/// `transitionend` comes from the new one (elapsed times are the runs'
+/// own).
+#[test]
+fn canceled_runs_do_not_end() {
+    let page = Page::open(
+        "<!doctype html><style>div{width:20px;height:20px}.t{transition:opacity .2s linear}\
+         @keyframes k{to{opacity:.2}}</style><div id=a class=t></div><div id=b class=t></div>\
+         <div id=c></div><div id=d class=t></div>",
+    );
+    page.eval(
+        "log = {}; for (const e of document.querySelectorAll('div')) { log[e.id] = []; \
+         for (const t of ['transitionrun', 'transitionend', 'transitioncancel', 'animationstart', \
+         'animationend', 'animationcancel']) e.addEventListener(t, v => log[e.id].push(t + \
+         (t === 'transitionend' ? ' ' + v.elapsedTime.toFixed(1) : ''))); } \
+         later = f => new Promise(r => setTimeout(() => { f(); r(); }, 60)); \
+         started = Promise.all([a, b, d].map(e => new Promise(r => e.addEventListener('transitionrun', \
+         r, { once: true }))).concat(new Promise(r => c.addEventListener('animationstart', r)))); \
+         getComputedStyle(a).opacity; a.style.opacity = b.style.opacity = d.style.opacity = 0; \
+         c.style.animation = 'k 9s'; \
+         started.then(() => later(() => { a.style.transition = 'none'; b.style.opacity = .5; \
+         c.style.animation = 'none'; d.remove(); })); \
+         done = false; b.addEventListener('transitionend', () => setTimeout(() => { done = true; }, 100)); 0",
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.eval("String(done)") != "true" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            page.eval("JSON.stringify(log)")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(page.eval("log.a.join()"), "transitionrun,transitioncancel");
+    assert_eq!(
+        page.eval("log.b.join()"),
+        "transitionrun,transitioncancel,transitionrun,transitionend 0.2"
+    );
+    assert_eq!(page.eval("log.c.join()"), "animationstart,animationcancel");
+    assert_eq!(page.eval("log.d.join()"), "transitionrun,transitioncancel");
+    page.close();
 }

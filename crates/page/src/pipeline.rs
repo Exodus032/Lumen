@@ -581,6 +581,7 @@ impl Engine {
 
         // Step 8: images were queued by the first rendering update; frames
         // start now so the window `load` can wait for theirs.
+        self.wake_lazy_images();
         self.awaiting_images = true;
         self.sync_frames();
         self.maybe_finish_load();
