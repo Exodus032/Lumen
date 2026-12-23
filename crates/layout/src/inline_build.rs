@@ -673,7 +673,11 @@ impl TextRun {
             let mut a = g.x_advance;
             if stacked {
                 let first = g.cluster != prev_cluster;
-                a = if first { metrics.ascent + metrics.descent } else { 0.0 };
+                a = if first {
+                    metrics.ascent + metrics.descent
+                } else {
+                    0.0
+                };
             }
             if g.cluster != prev_cluster {
                 a += style.letter_spacing;

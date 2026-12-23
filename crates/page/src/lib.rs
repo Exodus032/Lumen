@@ -100,7 +100,6 @@ mod input;
 mod loader;
 mod memory;
 mod motion;
-mod timelines;
 mod pdf;
 mod pipeline;
 mod print;
@@ -111,6 +110,7 @@ mod selection;
 mod session;
 mod state;
 mod svg;
+mod timelines;
 mod view_source;
 
 use std::sync::Arc;

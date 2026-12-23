@@ -284,8 +284,12 @@ fn prepare_with(
                     in_flow_parent: false,
                     replaced: base.item_is_replaced,
                 };
-                let own =
-                    crate::convert::taffy_style(s, crate::convert::Inner::Flow, role, &mut tree.calcs);
+                let own = crate::convert::taffy_style(
+                    s,
+                    crate::convert::Inner::Flow,
+                    role,
+                    &mut tree.calcs,
+                );
                 taffy::Style {
                     size: own.size,
                     min_size: own.min_size,

@@ -201,8 +201,12 @@ impl Projective {
     pub fn apply(&self, p: Point) -> Option<Point> {
         let (x, y) = (f64::from(p.x), f64::from(p.y));
         let w = self.row(2, x, y);
-        (w >= NEAR)
-            .then(|| Point::new((self.row(0, x, y) / w) as f32, (self.row(1, x, y) / w) as f32))
+        (w >= NEAR).then(|| {
+            Point::new(
+                (self.row(0, x, y) / w) as f32,
+                (self.row(1, x, y) / w) as f32,
+            )
+        })
     }
 
     /// `self` after `inner`.
@@ -250,8 +254,7 @@ impl Projective {
         let inv = self.invert()?;
         let (x, y) = (f64::from(p.x), f64::from(p.y));
         let w = inv.row(2, x, y);
-        (w > 0.0)
-            .then(|| Point::new((inv.row(0, x, y) / w) as f32, (inv.row(1, x, y) / w) as f32))
+        (w > 0.0).then(|| Point::new((inv.row(0, x, y) / w) as f32, (inv.row(1, x, y) / w) as f32))
     }
 
     /// The outline of the image of `r`, cut where it passes the viewer.
@@ -300,7 +303,11 @@ impl Projective {
             return 1.0;
         }
         let area = self.determinant().abs() / (w * w * w);
-        if area.is_finite() { area.sqrt() as f32 } else { 1.0 }
+        if area.is_finite() {
+            area.sqrt() as f32
+        } else {
+            1.0
+        }
     }
 }
 

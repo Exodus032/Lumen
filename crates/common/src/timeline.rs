@@ -184,12 +184,22 @@ impl Drive {
         if length <= 0.0 {
             return None;
         }
-        Some(between(offset, self.start.at.of(length), self.end.at.of(length)))
+        Some(between(
+            offset,
+            self.start.at.of(length),
+            self.end.at.of(length),
+        ))
     }
 
     /// The same for a subject from `start` to `end` in the scrolled content,
     /// seen through `view` px less the insets.
-    pub fn along_view(&self, offset: f32, (start, end): (f32, f32), view: f32, insets: Insets) -> f32 {
+    pub fn along_view(
+        &self,
+        offset: f32,
+        (start, end): (f32, f32),
+        view: f32,
+        insets: Insets,
+    ) -> f32 {
         let (near, far) = (insets[0].of(view), view - insets[1].of(view));
         // Offsets at which the subject's edges meet the scrollport's.
         let (enters, entered) = (start - far, end - far);
@@ -236,8 +246,14 @@ mod tests {
     fn timelines_parse() {
         let t = |s| Timeline::parse(s);
         assert_eq!(t("auto"), None);
-        assert_eq!(t("scroll()"), Some(Timeline::Scroll(Scroller::Nearest, Axis::Vertical)));
-        assert_eq!(t("scroll(inline root)"), Some(Timeline::Scroll(Scroller::Root, Axis::Horizontal)));
+        assert_eq!(
+            t("scroll()"),
+            Some(Timeline::Scroll(Scroller::Nearest, Axis::Vertical))
+        );
+        assert_eq!(
+            t("scroll(inline root)"),
+            Some(Timeline::Scroll(Scroller::Root, Axis::Horizontal))
+        );
         let Some(Timeline::View(Axis::Vertical, [a, b])) = t("view(10% 20px)") else {
             panic!()
         };
@@ -249,7 +265,12 @@ mod tests {
     #[test]
     fn view_ranges() {
         let at = |start, end, offset| {
-            drive("view()", start, end).along_view(offset, (1000.0, 1100.0), 500.0, Insets::default())
+            drive("view()", start, end).along_view(
+                offset,
+                (1000.0, 1100.0),
+                500.0,
+                Insets::default(),
+            )
         };
         assert_eq!(at("normal", "normal", 500.0), 0.0);
         assert_eq!(at("normal", "normal", 1100.0), 1.0);
@@ -258,7 +279,13 @@ mod tests {
         assert_eq!(at("contain", "contain", 800.0), 0.5);
         assert_eq!(at("entry 0%", "cover 50%", 650.0), 0.5);
         assert!(at("entry", "entry", 400.0) < 0.0 && at("entry", "entry", 700.0) > 1.0);
-        assert_eq!(drive("scroll()", "20%", "100%").along_scroll(60.0, 100.0), Some(0.5));
-        assert_eq!(drive("scroll()", "normal", "normal").along_scroll(0.0, 0.0), None);
+        assert_eq!(
+            drive("scroll()", "20%", "100%").along_scroll(60.0, 100.0),
+            Some(0.5)
+        );
+        assert_eq!(
+            drive("scroll()", "normal", "normal").along_scroll(0.0, 0.0),
+            None
+        );
     }
 }

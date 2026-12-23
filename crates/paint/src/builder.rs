@@ -78,12 +78,11 @@ pub(crate) use patch::patch;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use lumen_common::display::{MaskPaint, MaskSource};
-use lumen_common::style::LayerBox;
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, GlyphRun, Icon,
     ImageTiling,
 };
+use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
@@ -93,6 +92,7 @@ use lumen_common::layout::{
 };
 use lumen_common::matrix::Projective;
 use lumen_common::planes::Planes;
+use lumen_common::style::LayerBox;
 use lumen_common::style::{
     AppliedDecoration, BackgroundClip, BlendMode, BorderImageLength, BorderImageSource,
     BorderStyle, BoxShadow, ClipShape, Color, ColorScheme, ComputedStyle, DecorationThickness,
@@ -474,8 +474,16 @@ impl<'a> Builder<'a> {
         if let Some(root) = scene {
             let hidden = planes.is_some_and(|t| t.is_hidden(frag));
             let outer = self.parent[root as usize];
-            let around = if outer == NONE { 1.0 } else { self.opacity[outer as usize] };
-            self.opacity[i] = if hidden { 0.0 } else { around * style.opacity.clamp(0.0, 1.0) };
+            let around = if outer == NONE {
+                1.0
+            } else {
+                self.opacity[outer as usize]
+            };
+            self.opacity[i] = if hidden {
+                0.0
+            } else {
+                around * style.opacity.clamp(0.0, 1.0)
+            };
         }
         let mask = match is_box.then(|| mask_layer(tree, f)) {
             Some(MaskLayer::Layer(image, tiling)) => Some(ClipKind::Mask {
@@ -505,8 +513,7 @@ impl<'a> Builder<'a> {
         // sits inside the mask node.
         let blend = style.mix_blend_mode != BlendMode::Normal;
         let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
-        let filter = (map.is_some()
-            || is_box && (!style.filter.is_empty() || blend || isolate))
+        let filter = (map.is_some() || is_box && (!style.filter.is_empty() || blend || isolate))
             .then(|| {
                 if !is_box {
                     // Vertical text; glyphs may reach out of their line.
@@ -517,7 +524,8 @@ impl<'a> Builder<'a> {
                 }
                 let content = subtree_bounds(tree, i);
                 let reach = filter_reach(&style.filter);
-                let (placed, drawn) = place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));
+                let (placed, drawn) =
+                    place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));
                 let ops = if blend || map.is_some() {
                     // The blend mode and the map ride on the layer as its last ops.
                     let mut ops = placed.to_vec();
@@ -1885,12 +1893,7 @@ impl<'a> Builder<'a> {
                     self.emit(
                         clip,
                         DisplayItem::Rect {
-                            rect: Rect::new(
-                                span.x0,
-                                underline,
-                                span.x1 - span.x0,
-                                thickness,
-                            ),
+                            rect: Rect::new(span.x0, underline, span.x1 - span.x0, thickness),
                             color: span.color.with_opacity(op),
                             radii: CornerRadii::ZERO,
                         },
@@ -2607,7 +2610,12 @@ fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
         shadows.fold(f.rect, |a, s| {
             let reach = s.spread + 1.5 * s.blur;
             let r = f.rect.inflate(&EdgeSizes::all(reach));
-            a.union(&Rect::new(r.x + s.offset_x, r.y + s.offset_y, r.width, r.height))
+            a.union(&Rect::new(
+                r.x + s.offset_x,
+                r.y + s.offset_y,
+                r.width,
+                r.height,
+            ))
         })
     };
     let subtree = &tree.fragments[i..end];

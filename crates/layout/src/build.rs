@@ -17,10 +17,10 @@
 use std::sync::Arc;
 
 use crate::turn::{Turned, TurnedStyles};
-use lumen_common::flow::WritingMode;
 use lumen_common::dom::{
     Document, ElementData, ElementState, Namespace, NodeData, NodeId as DomId,
 };
+use lumen_common::flow::WritingMode;
 use lumen_common::forms::InputType;
 use lumen_common::layout::{CssImageMap, ImageMap};
 use lumen_common::media::VideoMap;
@@ -720,7 +720,9 @@ impl<'a> Builder<'a> {
             .flat_children(id)
             .find(|&c| doc.element(c).is_some_and(|e| e.is("body")))
             .filter(|_| doc.document_element() == Some(id));
-        let mode = body.and_then(|b| self.physical.get(b)).map(|s| s.writing_mode);
+        let mode = body
+            .and_then(|b| self.physical.get(b))
+            .map(|s| s.writing_mode);
         mode.unwrap_or(style.writing_mode)
     }
 
@@ -958,8 +960,8 @@ impl<'a> Builder<'a> {
         let pseudo = self.pseudo(id, PseudoElement::Marker);
         let ms = pseudo.clone().unwrap_or_else(|| style.clone());
         // An inline-level list item's marker is always inside.
-        let outside = style.list_style_position == ListStylePosition::Outside
-            && !style.inline_list_item;
+        let outside =
+            style.list_style_position == ListStylePosition::Outside && !style.inline_list_item;
         let generated = matches!(
             pseudo.as_ref().map(|p| &p.content),
             Some(Content::None | Content::Items(_))
@@ -1018,7 +1020,6 @@ impl<'a> Builder<'a> {
         .filter(|t| !t.is_empty())?;
         Some((text, ms))
     }
-
 
     fn build_flow_children(
         &mut self,

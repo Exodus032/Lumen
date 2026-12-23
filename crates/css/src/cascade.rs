@@ -26,25 +26,26 @@ use std::sync::{Arc, LazyLock};
 
 use cssparser::{ParseError, Parser, Token};
 use lumen_common::Url;
-use lumen_common::filter::SvgFilter;
-use lumen_common::flow::Flow;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
+use lumen_common::filter::SvgFilter;
+use lumen_common::flow::Flow;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::DrivenAnimation;
-use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
     CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
     ContainerType, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
-    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart, MotionTarget,
-    Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform,
-    TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
+    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer,
+    GridLineName, ImageLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
+    LineHeight, MediaContext, MotionStart, MotionTarget, Overflow, Position, PseudoElement,
+    RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap, StyleOrigin, Stylesheet, SvgPaint,
+    TimingFunction, TrackSize, Transform, TransformOp, TransformOrigin, TransitionItem,
+    VerticalAlign,
 };
+use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
 
@@ -63,7 +64,8 @@ use crate::properties::{
 };
 use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
 use crate::sheet::{
-    CustomDecl, CustomValue, Decl, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+    CustomDecl, CustomValue, Decl, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext,
+    RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
@@ -792,7 +794,11 @@ pub(crate) fn run(
         svg_filters.append(&mut t.svg_filters);
         svg_filters.sort_unstable();
         svg_filters.dedup();
-        svg_filters.retain(|&n| styles.get(n).is_some_and(|s| svg_filter_ops(s).next().is_some()));
+        svg_filters.retain(|&n| {
+            styles
+                .get(n)
+                .is_some_and(|s| svg_filter_ops(s).next().is_some())
+        });
     }
     drop(t);
     drop(rules);
@@ -833,12 +839,7 @@ fn svg_filter_ops(s: &ComputedStyle) -> impl Iterator<Item = &SvgFilter> {
 }
 
 /// Mark the elements of `users` whose SVG filters came, went or changed.
-fn mark_svg_filters(
-    doc: &Document,
-    styles: &StyleMap,
-    users: &[NodeId],
-    marks: &mut [u8],
-) -> bool {
+fn mark_svg_filters(doc: &Document, styles: &StyleMap, users: &[NodeId], marks: &mut [u8]) -> bool {
     let mut any = false;
     for &id in users {
         let changed = styles
@@ -1662,7 +1663,10 @@ fn transition_starts(
                 continue;
             }
             let ends = prop.and_then(|p| {
-                Some((computed_motion_value(old, p)?, computed_motion_value(new, p)?))
+                Some((
+                    computed_motion_value(old, p)?,
+                    computed_motion_value(new, p)?,
+                ))
             });
             if ends.as_ref().is_some_and(|(a, b)| !a.interpolates_to(b)) {
                 continue;
@@ -1945,7 +1949,9 @@ pub(crate) fn motion_targets(styles: &StyleMap) -> Vec<MotionTarget> {
 
 /// The running animations that scrolling drives.
 pub(crate) fn driven_animations(styles: &StyleMap) -> Vec<DrivenAnimation> {
-    let cache = styles.engine_data_ref().and_then(|d| d.downcast_ref::<DocCache>());
+    let cache = styles
+        .engine_data_ref()
+        .and_then(|d| d.downcast_ref::<DocCache>());
     let mut out: Vec<DrivenAnimation> = Vec::new();
     for (&node, runs) in cache.iter().flat_map(|c| &c.motion.anims) {
         out.extend(runs.iter().filter_map(|a| {
@@ -1967,8 +1973,13 @@ pub(crate) fn set_animation_positions(
     animations: &[DrivenAnimation],
     positions: &[Option<f32>],
 ) -> Vec<NodeId> {
-    let cache = styles.engine_data().as_mut().and_then(|d| d.downcast_mut::<DocCache>());
-    let Some(cache) = cache else { return Vec::new() };
+    let cache = styles
+        .engine_data()
+        .as_mut()
+        .and_then(|d| d.downcast_mut::<DocCache>());
+    let Some(cache) = cache else {
+        return Vec::new();
+    };
     let mut changed = Vec::new();
     for (d, &position) in animations.iter().zip(positions) {
         let runs = cache.motion.anims.get_mut(&d.node).into_iter().flatten();
@@ -2213,7 +2224,9 @@ impl<'a> Ctx<'a> {
                             && q.name.as_ref().is_none_or(named)
                     })
                 });
-                size = container.and_then(|a| self.container_sizes.get(&a)).copied();
+                size = container
+                    .and_then(|a| self.container_sizes.get(&a))
+                    .copied();
                 if size.is_none() {
                     return false;
                 }
@@ -3186,10 +3199,19 @@ pub(crate) fn substitute(
 /// Environment variables every page has; on a desktop screen without
 /// cutouts or an on-screen keyboard they are all `0px`.
 fn is_zero_env(name: &str) -> bool {
-    ["safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"]
-        .iter()
-        .filter_map(|p| name.strip_prefix(p))
-        .any(|side| matches!(side, "top" | "right" | "bottom" | "left" | "width" | "height"))
+    [
+        "safe-area-inset-",
+        "safe-area-max-inset-",
+        "keyboard-inset-",
+    ]
+    .iter()
+    .filter_map(|p| name.strip_prefix(p))
+    .any(|side| {
+        matches!(
+            side,
+            "top" | "right" | "bottom" | "left" | "width" | "height"
+        )
+    })
 }
 
 fn subst_into(
@@ -3614,7 +3636,9 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::BoxOrient => dst.box_orient_vertical = src.box_orient_vertical,
         P::OverflowWrap => dst.overflow_wrap = src.overflow_wrap,
         P::WhiteSpaceCollapse => {
-            dst.white_space = dst.white_space.with_collapse(src.white_space.with_wrap(true));
+            dst.white_space = dst
+                .white_space
+                .with_collapse(src.white_space.with_wrap(true));
         }
         P::TextWrapMode => dst.white_space = dst.white_space.with_wrap(src.white_space.wraps()),
         P::VerticalAlign => dst.vertical_align = src.vertical_align,
@@ -4223,9 +4247,10 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// What drives the animations with an `animation-timeline`.
     fn drive_animations(&mut self, w: &Winners<'_>) {
         use lumen_common::timeline::{Drive, Edge, Timeline};
-        let (Some(runs), Some(timelines)) =
-            (&self.s.animations, self.s.property_text("animation-timeline"))
-        else {
+        let (Some(runs), Some(timelines)) = (
+            &self.s.animations,
+            self.s.property_text("animation-timeline"),
+        ) else {
             return;
         };
         let list = |text: Option<&Arc<str>>| -> Vec<String> {
@@ -4378,8 +4403,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     .map(|v| crate::keyframes::item_text(p, v))
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.s
-                    .set_property_text(p.name(), false, Some(text.into()));
+                self.s.set_property_text(p.name(), false, Some(text.into()));
             }
         }
     }
@@ -4413,10 +4437,13 @@ impl<'b, 'a> Builder<'b, 'a> {
             // the normal ones.
             let winner = (0..3)
                 .find_map(|origin| {
-                    important_order(matched, origin).into_iter().rev().find_map(|m| {
-                        let mut list = m.block.others.iter().rev().filter(|d| d.important);
-                        list.find(sets)
-                    })
+                    important_order(matched, origin)
+                        .into_iter()
+                        .rev()
+                        .find_map(|m| {
+                            let mut list = m.block.others.iter().rev().filter(|d| d.important);
+                            list.find(sets)
+                        })
                 })
                 .or_else(|| {
                     matched.iter().rev().find_map(|m| {
@@ -4497,8 +4524,16 @@ impl<'b, 'a> Builder<'b, 'a> {
                         crate::gradient::parse_angle(&mut cssparser::Parser::new(w)).ok()
                     })
                     .sum::<f32>();
-                let turned = if words.contains(&"reverse") { 180.0 } else { 0.0 };
-                let auto = if turned > 0.0 || words.contains(&"auto") { "auto " } else { "" };
+                let turned = if words.contains(&"reverse") {
+                    180.0
+                } else {
+                    0.0
+                };
+                let auto = if turned > 0.0 || words.contains(&"auto") {
+                    "auto "
+                } else {
+                    ""
+                };
                 return format!("{auto}{}deg", num(f64::from(angle + turned))).into();
             }
             "offset-anchor" | "offset-position" | "perspective-origin"
@@ -4568,7 +4603,11 @@ impl<'b, 'a> Builder<'b, 'a> {
             Some(if l.pct == 0.0 {
                 format!("{}px", num(f64::from(l.resolve(0.0))))
             } else {
-                let (sign, px) = if l.px < 0.0 { ('-', -l.px) } else { ('+', l.px) };
+                let (sign, px) = if l.px < 0.0 {
+                    ('-', -l.px)
+                } else {
+                    ('+', l.px)
+                };
                 format!(
                     "calc({}% {sign} {}px)",
                     num(f64::from(l.pct * 100.0)),
@@ -4842,9 +4881,11 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
                 TransformFn::ScaleZ(s) => Some(MOp::ScaleZ(*s)),
                 TransformFn::RotateAxis(axis, deg) => Some(MOp::RotateAxis(*axis, *deg)),
-                TransformFn::Perspective(d) => Some(MOp::Perspective(d.as_ref().map_or(0.0, |d| {
-                    1.0 / self.lin(d).unwrap_or(zero).resolve(0.0).max(1.0)
-                }))),
+                TransformFn::Perspective(d) => {
+                    Some(MOp::Perspective(d.as_ref().map_or(0.0, |d| {
+                        1.0 / self.lin(d).unwrap_or(zero).resolve(0.0).max(1.0)
+                    })))
+                }
                 TransformFn::Matrix3d(m) => Some(MOp::Matrix3d(**m)),
             })
             .collect()
@@ -5283,8 +5324,10 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         let i = side(prop);
         let scheme = self.s.color_scheme;
-        if let (P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight, V::Length(l)) =
-            (prop, v)
+        if let (
+            P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight,
+            V::Length(l),
+        ) = (prop, v)
         {
             self.f.stretch[stretch_slot(prop)] = *l == LenSpec::Stretch;
         }
@@ -6122,10 +6165,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             crate::motion::lp_to_lin(origin.y),
         );
         let less = |a: Lin, b: Lin| a.add(b.scale(-1.0));
-        let to = MOp::Translate(
-            less(Lin::linear(x, 0.0), ox),
-            less(Lin::linear(y, 0.0), oy),
-        );
+        let to = MOp::Translate(less(Lin::linear(x, 0.0), ox), less(Lin::linear(y, 0.0), oy));
         let mut ops = vec![to, MOp::Rotate(turn)];
         let anchor = text("offset-anchor").and_then(|t| {
             let (x, y) = t.split_once(' ')?;
@@ -6144,10 +6184,8 @@ impl<'b, 'a> Builder<'b, 'a> {
         use lumen_common::style::{Contain as C, Space};
         let s = &mut self.s;
         let contain = s.contain.0 & (C::PAINT | C::LAYOUT | C::STRICT | C::CONTENT) != 0;
-        s.contains_fixed = contain
-            || self.f.will_contain
-            || !s.filter.is_empty()
-            || !s.backdrop_filter.is_empty();
+        s.contains_fixed =
+            contain || self.f.will_contain || !s.filter.is_empty() || !s.backdrop_filter.is_empty();
         if s.texts.is_none() {
             return;
         }
@@ -6234,7 +6272,10 @@ impl<'b, 'a> Builder<'b, 'a> {
 
         // Text in another writing mode is a box in its line (CSS Writing
         // Modes 4 §3.1).
-        if s.display == Display::Inline && s.writing_mode != self.parent.writing_mode && !self.is_root {
+        if s.display == Display::Inline
+            && s.writing_mode != self.parent.writing_mode
+            && !self.is_root
+        {
             s.display = Display::InlineBlock;
         }
 
@@ -6366,7 +6407,11 @@ fn lp_text(v: LengthPercentage) -> String {
         LengthPercentage::Px(v) => format!("{}px", num(f64::from(v))),
         LengthPercentage::Percent(p) => format!("{}%", num(f64::from(p * 100.0))),
         LengthPercentage::Calc(c) => {
-            let (sign, px) = if c.px < 0.0 { ('-', -c.px) } else { ('+', c.px) };
+            let (sign, px) = if c.px < 0.0 {
+                ('-', -c.px)
+            } else {
+                ('+', c.px)
+            };
             format!(
                 "calc({}% {sign} {}px)",
                 num(f64::from(c.percent * 100.0)),
@@ -7235,7 +7280,10 @@ mod tests {
         };
         let input = motion_input(&doc, &sheets, &media);
         let mut map = engine.compute_styles(&input);
-        assert!(!engine.motion_targets(&map).is_empty(), "the animation just started");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "the animation just started"
+        );
         // The first tick puts it at progress ~0 (fill `both` holds 0).
         engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
@@ -7247,7 +7295,10 @@ mod tests {
         advance(300);
         engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0, "final keyframe");
-        assert!(engine.motion_targets(&map).is_empty(), "finished: idle again");
+        assert!(
+            engine.motion_targets(&map).is_empty(),
+            "finished: idle again"
+        );
     }
 
     #[test]
@@ -7285,7 +7336,10 @@ mod tests {
         );
         advance(100_000);
         engine.tick_motion(&input, &mut map, None);
-        assert!(!engine.motion_targets(&map).is_empty(), "infinite never finishes");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "infinite never finishes"
+        );
     }
 
     #[test]
@@ -7310,7 +7364,10 @@ mod tests {
         let changes = doc.take_changes();
         let input = motion_input(&doc, &sheets, &media);
         engine.restyle(&input, &mut map, &changes);
-        assert!(!engine.motion_targets(&map).is_empty(), "the transition started");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "the transition started"
+        );
         engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
         assert_eq!(start, 0.0, "holds the old value");

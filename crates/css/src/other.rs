@@ -95,7 +95,10 @@ pub(crate) const OTHERS: &[Other] = &[
     own("animation-play-state", "[ running | paused ]#"),
     own("animation-range-end", RANGE_EDGES),
     own("animation-range-start", RANGE_EDGES),
-    own("animation-timeline", "[ auto | none | <dashed-ident> | <timeline()> ]#"),
+    own(
+        "animation-timeline",
+        "[ auto | none | <dashed-ident> | <timeline()> ]#",
+    ),
     own("app-region", "none | drag | no-drag"),
     own("background-attachment", "[ scroll | fixed | local ]#"),
     own(
@@ -155,10 +158,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "normal | ultra-condensed | extra-condensed | condensed | semi-condensed | \
          semi-expanded | expanded | extra-expanded | ultra-expanded | <percentage[0]>",
     ),
-    inh(
-        "font-synthesis",
-        "none | [ weight || style || small-caps ]",
-    ),
+    inh("font-synthesis", "none | [ weight || style || small-caps ]"),
     inh("font-synthesis-small-caps", "auto | none"),
     inh("font-synthesis-style", "auto | none"),
     inh("font-synthesis-weight", "auto | none"),
@@ -186,10 +186,7 @@ pub(crate) const OTHERS: &[Other] = &[
          [ diagonal-fractions | stacked-fractions ] || ordinal || slashed-zero ]",
     ),
     inh("font-variant-position", "normal | sub | super"),
-    inh(
-        "font-variation-settings",
-        "normal | [ <string> <number> ]#",
-    ),
+    inh("font-variation-settings", "normal | [ <string> <number> ]#"),
     inh("forced-color-adjust", "auto | none | preserve-parent-color"),
     inh("hyphenate-character", "auto | <string>"),
     inh("hyphenate-limit-chars", "[ auto | <integer[1]> ]{1,3}"),
@@ -276,10 +273,7 @@ pub(crate) const OTHERS: &[Other] = &[
     own("scroll-padding-left", SCROLL_PADDING),
     own("scroll-padding-right", SCROLL_PADDING),
     own("scroll-padding-top", SCROLL_PADDING),
-    own(
-        "scroll-snap-align",
-        "[ none | start | end | center ]{1,2}",
-    ),
+    own("scroll-snap-align", "[ none | start | end | center ]{1,2}"),
     own("scroll-snap-stop", "normal | always"),
     own(
         "scroll-snap-type",
@@ -300,7 +294,10 @@ pub(crate) const OTHERS: &[Other] = &[
         "shape-rendering",
         "auto | optimizespeed | crispedges | geometricprecision",
     ),
-    inh("speak", "none | normal | spell-out | digits | literal-punctuation | no-punctuation"),
+    inh(
+        "speak",
+        "none | normal | spell-out | digits | literal-punctuation | no-punctuation",
+    ),
     own("stop-color", "<color>"),
     own("stop-opacity", ALPHA),
     inh(
@@ -355,7 +352,10 @@ pub(crate) const OTHERS: &[Other] = &[
     own("transition-behavior", "[ normal | allow-discrete ]#"),
     own("vector-effect", "none | non-scaling-stroke"),
     own("view-timeline-axis", "[ block | inline | x | y ]#"),
-    own("view-timeline-inset", "[ [ auto | <length-percentage> ]{1,2} ]#"),
+    own(
+        "view-timeline-inset",
+        "[ [ auto | <length-percentage> ]{1,2} ]#",
+    ),
     own("view-timeline-name", "none | <dashed-ident>#"),
     own("view-transition-class", "none | <custom-ident>+"),
     own(
@@ -665,11 +665,13 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
         "basic-shape" => one(crate::properties::is_basic_shape(part)),
         "timeline()" => one(part.ends_with(')')
             && lumen_common::timeline::Timeline::parse(&part.to_ascii_lowercase()).is_some()),
-        "path()" => one(
-            crate::properties::is_basic_shape(part)
-                && part.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("path(")),
-        ),
-        "ray()" => one(part.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("ray("))),
+        "path()" => one(crate::properties::is_basic_shape(part)
+            && part
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("path("))),
+        "ray()" => one(part
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ray("))),
         "dashed-ident" => one(part.len() > 2 && part.starts_with("--") && is_ident(part)),
         "custom-ident" => one(is_ident(part)
             && !matches!(

@@ -2978,7 +2978,11 @@ impl ComputedStyle {
             .iter()
             .chain(self.background_layers.iter().map(|l| &l.url))
             .chain(self.mask_image.url())
-            .chain(self.mask_layers.iter().flat_map(|l| l.iter().filter_map(|l| l.image.url())))
+            .chain(
+                self.mask_layers
+                    .iter()
+                    .flat_map(|l| l.iter().filter_map(|l| l.image.url())),
+            )
             .chain(self.content_image())
             .chain(self.border_image_url())
     }

@@ -78,11 +78,7 @@ fn load(html: &str) -> Page {
         css_images: None,
         videos: lumen_common::media::empty_video_map(),
     });
-    Page {
-        doc,
-        styles,
-        tree,
-    }
+    Page { doc, styles, tree }
 }
 
 /// The acceptance case: a hidden sticky header moved up by its own height
@@ -193,7 +189,10 @@ fn rotated_and_projected_boxes_have_bounds_and_hits() {
         );
     };
     let half = 5.0 * std::f32::consts::SQRT_2;
-    close(page.rect("#r"), Rect::new(10.0 - half, 5.0 - half, 2.0 * half, 2.0 * half));
+    close(
+        page.rect("#r"),
+        Rect::new(10.0 - half, 5.0 - half, 2.0 * half, 2.0 * half),
+    );
     let hit = |x: f32, y: f32| page.tree.hit_test(Point::new(x, y));
     // The corner of the bounds is outside the diamond.
     assert_ne!(hit(4.0, 1.0), Some(page.el("#r")));

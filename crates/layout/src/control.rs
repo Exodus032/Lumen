@@ -691,7 +691,11 @@ pub(crate) fn build(
                 .iter()
                 .map(|r| r.indent + r.shaped.width + ROW_PADDING)
                 .fold(0.0, f32::max);
-            let rows = if fits { list.rows.len() } else { list_box_rows(e) as usize };
+            let rows = if fits {
+                list.rows.len()
+            } else {
+                list_box_rows(e) as usize
+            };
             cb.natural = (widest, rows as f32 * line);
             cb.list = Some(Box::new(list));
         }
@@ -699,7 +703,9 @@ pub(crate) fn build(
     if fits && matches!(kind, ControlKind::Text { .. } | ControlKind::TextArea) {
         // The caret takes a pixel.
         cb.natural = (1.0, line);
-        if e.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("number")) {
+        if e.attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("number"))
+        {
             cb.end_reserve = SPIN_BUTTON;
         }
         cb.fits_text = true;
@@ -1252,12 +1258,7 @@ pub(crate) fn compute_control(
 /// The size of the text `inner` of control `id` (`field-sizing: content`):
 /// its widest line within the available width, and as high as it gets in the
 /// width used.
-fn text_size(
-    tree: &mut BoxTree,
-    id: NodeId,
-    inputs: TaffyInput,
-    inner: NodeId,
-) -> (f32, f32) {
+fn text_size(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput, inner: NodeId) -> (f32, f32) {
     let measure = |tree: &mut BoxTree, width: AvailableSpace| {
         let known = match width {
             AvailableSpace::Definite(w) => Some(w),

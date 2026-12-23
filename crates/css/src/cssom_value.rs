@@ -932,19 +932,48 @@ fn path_args(inner: &str) -> String {
             S::LineTo { abs, x, y } => ('l', abs, vec![x, y]),
             S::HorizontalLineTo { abs, x } => ('h', abs, vec![x]),
             S::VerticalLineTo { abs, y } => ('v', abs, vec![y]),
-            S::CurveTo { abs, x1, y1, x2, y2, x, y } => ('c', abs, vec![x1, y1, x2, y2, x, y]),
+            S::CurveTo {
+                abs,
+                x1,
+                y1,
+                x2,
+                y2,
+                x,
+                y,
+            } => ('c', abs, vec![x1, y1, x2, y2, x, y]),
             S::SmoothCurveTo { abs, x2, y2, x, y } => ('s', abs, vec![x2, y2, x, y]),
             S::Quadratic { abs, x1, y1, x, y } => ('q', abs, vec![x1, y1, x, y]),
             S::SmoothQuadratic { abs, x, y } => ('t', abs, vec![x, y]),
-            S::EllipticalArc { abs, rx, ry, x_axis_rotation, large_arc, sweep, x, y } => (
+            S::EllipticalArc {
+                abs,
+                rx,
+                ry,
+                x_axis_rotation,
+                large_arc,
+                sweep,
+                x,
+                y,
+            } => (
                 'a',
                 abs,
-                vec![rx, ry, x_axis_rotation, f64::from(large_arc), f64::from(sweep), x, y],
+                vec![
+                    rx,
+                    ry,
+                    x_axis_rotation,
+                    f64::from(large_arc),
+                    f64::from(sweep),
+                    x,
+                    y,
+                ],
             ),
             S::ClosePath { abs } => ('z', abs, Vec::new()),
         };
         // `Z` and `z` are the same command.
-        let c = if abs || c == 'z' { c.to_ascii_uppercase() } else { c };
+        let c = if abs || c == 'z' {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        };
         out.push(c.to_string());
         out.extend(args.into_iter().map(num));
     }
@@ -1834,7 +1863,9 @@ fn post(prop: &str, s: String) -> String {
                 [a, axis @ ("x" | "y")] => format!("{axis} {a}"),
                 [x, y, z, a] | [a, x, y, z]
                     if a.ends_with(|c: char| c.is_ascii_alphabetic())
-                        && [x, y, z].iter().all(|v| v.trim_end_matches("deg").parse::<f64>().is_ok()) =>
+                        && [x, y, z]
+                            .iter()
+                            .all(|v| v.trim_end_matches("deg").parse::<f64>().is_ok()) =>
                 {
                     // A bare 0 among the axis numbers was read as an angle.
                     let n = |v: &str| v.trim_end_matches("deg").to_owned();

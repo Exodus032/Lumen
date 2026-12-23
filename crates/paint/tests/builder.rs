@@ -2571,10 +2571,22 @@ fn scenes_paint_by_depth() {
             transform_matrix: Some([TransformOp::TranslateZ(z)].into()),
             ..turned(0.0, inner, bg(c))
         };
-        let near = tb.block(Some(scene), at(40.0, preserve, RED), r(0.0, 0.0, 100.0, 100.0));
+        let near = tb.block(
+            Some(scene),
+            at(40.0, preserve, RED),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
         // 40 - 90 = -50: the farthest.
-        tb.block(Some(near), at(-90.0, false, GREEN), r(0.0, 0.0, 100.0, 100.0));
-        tb.block(Some(scene), at(-20.0, false, BLUE), r(0.0, 0.0, 100.0, 100.0));
+        tb.block(
+            Some(near),
+            at(-90.0, false, GREEN),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
+        tb.block(
+            Some(scene),
+            at(-20.0, false, BLUE),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
         tb.tree.resolve_transforms();
         let list = tb.build();
         ops(&list)

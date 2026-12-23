@@ -22,25 +22,25 @@
 //! and the (bilinearly sampled, tiled) alpha of every `mask-image` in
 //! effect, so nested rounded, rectangular and image clips intersect.
 
-use lumen_common::display::{MaskPaint, MaskSource};
-use lumen_common::style::MaskComposite;
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
     Icon, ImageTiling, RasterParams,
 };
+use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect};
+use lumen_common::style::MaskComposite;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::codec::fit_vector_size;
 use lumen_common::image::{ImageRef, VectorImage};
-use lumen_common::matrix::Projective;
 use lumen_common::layout::PositionedGlyph;
+use lumen_common::matrix::Projective;
 use lumen_common::media::{ControlsState, VideoSurfaceRef};
 use lumen_common::style::{
-    BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape,
-    RadialSize, TextDecorationStyle, UnderlinePosition,
+    BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer, LayerSize,
+    LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape, RadialSize,
+    TextDecorationStyle, UnderlinePosition,
 };
 use lumen_common::text::{GlyphFormat, GlyphImage, GlyphKey, TextSystem};
 use tiny_skia::{
@@ -1207,7 +1207,10 @@ impl Ctx<'_> {
         if area > most {
             scale *= (most / area).sqrt();
         }
-        let (x0, y0) = ((source.x * scale).floor() - 1.0, (source.y * scale).floor() - 1.0);
+        let (x0, y0) = (
+            (source.x * scale).floor() - 1.0,
+            (source.y * scale).floor() - 1.0,
+        );
         let w = (source.max_x() * scale - x0).ceil() + 1.0;
         let h = (source.max_y() * scale - y0).ceil() + 1.0;
         if !(w >= 1.0 && h >= 1.0 && w * h <= 2.0 * most + 1.0e6) {
@@ -2605,9 +2608,7 @@ impl Ctx<'_> {
         let solid = width.floor().max(1.0);
         let wavy = deco.style == TextDecorationStyle::Wavy;
         let gap = (width / 2.0).ceil().max(1.0);
-        let offset = deco
-            .underline_offset
-            .map(|o| o.resolve(deco.font_size) * s);
+        let offset = deco.underline_offset.map(|o| o.resolve(deco.font_size) * s);
         // The line's top edge, and where a double line's second one goes.
         let (y, second) = match run.line {
             DecorationLine::Underline => {
@@ -2627,10 +2628,9 @@ impl Ctx<'_> {
                 baseline - ascent - if wavy { width } else { solid },
                 -(width + 1.0),
             ),
-            DecorationLine::LineThrough => (
-                baseline - ascent / 3.0 - width / 2.0,
-                (width + 1.0).floor(),
-            ),
+            DecorationLine::LineThrough => {
+                (baseline - ascent / 3.0 - width / 2.0, (width + 1.0).floor())
+            }
         };
         let top = y.round();
         // Wave geometry: period, control point distance, axis.
@@ -3466,7 +3466,10 @@ fn from_zero(stops: Vec<Stop>, repeating: bool) -> Option<(Vec<GradientStop>, f3
         return Some((sk_stops(&[(0.0, last.1), (1.0, last.1)]), 1.0));
     }
     let turned = repeated(&stops, period);
-    Some((sk_stops(&window(&turned, 0.0, period, 1.0 / period)), period))
+    Some((
+        sk_stops(&window(&turned, 0.0, period, 1.0 / period)),
+        period,
+    ))
 }
 
 /// The stops of `stops` repeated every `period` to cover `0..=period`.
@@ -4021,14 +4024,7 @@ fn adjust_radii(radii: &Radii, d: f32) -> Radii {
 /// Apply CSS filter functions in order to a premultiplied RGBA buffer
 /// (`w`×`h`) whose corner is `at` of the page; lengths are CSS px, scaled
 /// to device px by `scale`.
-fn apply_filters(
-    buf: &mut [u8],
-    w: usize,
-    h: usize,
-    ops: &[FilterOp],
-    scale: f32,
-    at: (f32, f32),
-) {
+fn apply_filters(buf: &mut [u8], w: usize, h: usize, ops: &[FilterOp], scale: f32, at: (f32, f32)) {
     for op in ops {
         match *op {
             FilterOp::Svg(ref f) => crate::svg_filter::apply(buf, (w, h), f, at, scale),

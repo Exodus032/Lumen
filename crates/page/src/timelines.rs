@@ -42,7 +42,9 @@ impl DocState {
                 };
                 (source, *axis, None)
             }
-            Timeline::View(axis, insets) => (self.scroller_of(d.node), *axis, Some((d.node, *insets))),
+            Timeline::View(axis, insets) => {
+                (self.scroller_of(d.node), *axis, Some((d.node, *insets)))
+            }
             Timeline::Named(name) => self.named_timeline(d.node, name)?,
         };
         let along = |r: &Rect| match axis {
@@ -75,7 +77,10 @@ impl DocState {
         };
         let (start, end) = along(&self.raw_rect(subject)?);
         let (from, to) = along(&port);
-        Some(d.drive.along_view(offset, (start - from, end - from), to - from, insets))
+        Some(
+            d.drive
+                .along_view(offset, (start - from, end - from), to - from, insets),
+        )
     }
 
     /// The nearest scroll container around `el` (`None`: the viewport).
@@ -124,7 +129,9 @@ impl DocState {
             Some((self.scroller_of(n), axis, Some((n, insets))))
         };
         self.around(el).find_map(declared).or_else(|| {
-            let scope = self.around(el).find(|&n| index(n, "timeline-scope").is_some())?;
+            let scope = self
+                .around(el)
+                .find(|&n| index(n, "timeline-scope").is_some())?;
             self.doc
                 .descendants(scope)
                 .filter(|&n| self.doc.element(n).is_some())

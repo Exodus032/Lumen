@@ -33,7 +33,11 @@ const at = async (y, inner = 0) => {
 #[test]
 fn values_follow_the_scroll_offset() {
     let page = Page::open(PAGE);
-    let view = |f: &str| page.eval(&format!("({f})(innerHeight)")).parse::<f64>().unwrap();
+    let view = |f: &str| {
+        page.eval(&format!("({f})(innerHeight)"))
+            .parse::<f64>()
+            .unwrap()
+    };
     let at = |y: f64, inner: u32| {
         page.eval(&format!("window.R='';at({y},{inner}).then(r=>R=r);0"));
         loop {
@@ -49,7 +53,10 @@ fn values_follow_the_scroll_offset() {
     let half = at((enter + centered) / 2.0, 0);
     assert!(half.contains(",0.5,25,"), "{half}");
     let shown = at(centered + 10.0, 80);
-    assert!(shown.contains(",1,0,") && shown.ends_with("deg,1"), "{shown}");
+    assert!(
+        shown.contains(",1,0,") && shown.ends_with("deg,1"),
+        "{shown}"
+    );
     assert!(!shown.contains(",0deg"), "{shown}");
     let last = at(9999.0, 0);
     assert!(last.starts_with("400,1,0,1,0deg"), "{last}");

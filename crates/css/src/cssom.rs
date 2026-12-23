@@ -942,7 +942,10 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         // A baseline is no inline alignment: the second value is `start`.
         "place-content"
             if c.last().is_some_and(|x| x.g == "baseline")
-                && c.iter().filter(|x| !matches!(x.g.as_str(), "first" | "last")).count() == 1 =>
+                && c.iter()
+                    .filter(|x| !matches!(x.g.as_str(), "first" | "last"))
+                    .count()
+                    == 1 =>
         {
             Some(vec![Slot::Done(join(c)), Slot::Done("start".into())])
         }
@@ -1003,7 +1006,10 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
             if s.is_some() {
                 return None;
             }
-            Some(vec![or_implicit(w, "0px"), or_implicit(col, "currentcolor")])
+            Some(vec![
+                or_implicit(w, "0px"),
+                or_implicit(col, "currentcolor"),
+            ])
         }
         "border-radius" => border_radius(c),
         "border-image" => border_image(c),
@@ -1056,7 +1062,9 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
                     "row" | "row-reverse" | "column" | "column-reverse" if d.is_none() => {
                         d = Some(x.raw.to_owned())
                     }
-                    "nowrap" | "wrap" | "wrap-reverse" | "balance" if w.is_none() => w = Some(x.raw.to_owned()),
+                    "nowrap" | "wrap" | "wrap-reverse" | "balance" if w.is_none() => {
+                        w = Some(x.raw.to_owned())
+                    }
                     _ => return None,
                 }
             }
@@ -1067,9 +1075,10 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         "grid" => grid(c),
         "list-style" => list_style(c),
         "text-decoration" => text_decoration(c),
-        "marker" => plain(c).then_some(()).filter(|()| c.len() == 1).map(|()| {
-            vec![raw(&c[0]), raw(&c[0]), raw(&c[0])]
-        }),
+        "marker" => plain(c)
+            .then_some(())
+            .filter(|()| c.len() == 1)
+            .map(|()| vec![raw(&c[0]), raw(&c[0]), raw(&c[0])]),
         "transition" => transition(c),
         "animation" => animation(c),
         "animation-range" => animation_range(c),
@@ -1975,7 +1984,10 @@ fn animation_range(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         starts.push(text(start, "0%"));
         ends.push(text(end, "100%"));
     }
-    Some(vec![Slot::Done(starts.join(", ")), Slot::Done(ends.join(", "))])
+    Some(vec![
+        Slot::Done(starts.join(", ")),
+        Slot::Done(ends.join(", ")),
+    ])
 }
 
 /// `scroll-timeline` (`[ <name> <axis>? ]#`) and `view-timeline` (with an
@@ -1996,10 +2008,19 @@ fn named_timelines(c: &[Comp<'_>], view: bool) -> Option<Vec<Slot>> {
         }
         lists[0].push(name.raw.to_owned());
         lists[1].push(axis.unwrap_or_else(|| "block".into()));
-        lists[2].push(if inset.is_empty() { "auto".into() } else { inset.join(" ") });
+        lists[2].push(if inset.is_empty() {
+            "auto".into()
+        } else {
+            inset.join(" ")
+        });
     }
     let n = if view { 3 } else { 2 };
-    Some(lists[..n].iter().map(|l| Slot::Done(l.join(", "))).collect())
+    Some(
+        lists[..n]
+            .iter()
+            .map(|l| Slot::Done(l.join(", ")))
+            .collect(),
+    )
 }
 
 fn animation(c: &[Comp<'_>]) -> Option<Vec<Slot>> {

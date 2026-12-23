@@ -353,7 +353,10 @@ fn position_try_rules_are_options() {
 fn position_visibility_hides_boxes() {
     let page = load(TRY_PAGE);
     page.at("no", 125.0, 740.0, 30.0, 300.0);
-    assert_ne!(page.tree.hit_test(Point::new(140.0, 750.0)), Some(page.el("no")));
+    assert_ne!(
+        page.tree.hit_test(Point::new(140.0, 750.0)),
+        Some(page.el("no"))
+    );
 
     let clipped = |top: u32, more: &str| {
         load(&format!(
@@ -435,10 +438,24 @@ fn right_to_left_boxes() {
 <ol dir=rtl style="width: 300px"><li id=li>one</li></ol>
 <ol style="width: 300px"><li id=l2>one</li></ol>"#,
     );
-    let x = |id: &str| page.tree.visual_rects(page.el(id)).iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let x = |id: &str| {
+        page.tree
+            .visual_rects(page.el(id))
+            .iter()
+            .map(|r| r.x)
+            .fold(f32::MAX, f32::min)
+    };
     assert_eq!(x("a"), 160.0);
     assert_eq!(x("b"), 160.0);
-    assert_eq!(page.tree.visual_rects(page.el("li")), [Rect::new(0.0, page.rect("li").y, 300.0, page.rect("li").height)]);
+    assert_eq!(
+        page.tree.visual_rects(page.el("li")),
+        [Rect::new(
+            0.0,
+            page.rect("li").y,
+            300.0,
+            page.rect("li").height
+        )]
+    );
     assert_eq!((x("l2"), page.rect("l2").width), (40.0, 300.0));
 }
 

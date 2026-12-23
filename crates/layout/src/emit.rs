@@ -1520,7 +1520,9 @@ impl<'a> Emitter<'a> {
             } else {
                 (Rect::new(pen, slot.y, long, slot.height), baseline)
             };
-            let sources = part.iter().map(|&gi| r.source_offset(r.glyphs[gi].cluster as usize));
+            let sources = part
+                .iter()
+                .map(|&gi| r.source_offset(r.glyphs[gi].cluster as usize));
             let base = sources.clone().min().unwrap_or(0);
             let last = part.iter().map(|&gi| r.glyphs[gi].cluster as usize).max();
             let after = last.map_or(0, |at| {
@@ -1682,7 +1684,10 @@ pub(crate) fn scroll_overflow(
         .collect();
     let document = root.map_or(viewport, |r| {
         let a = areas[r.index()];
-        Size::new(viewport.width.max(a.max_x()), viewport.height.max(a.max_y()))
+        Size::new(
+            viewport.width.max(a.max_x()),
+            viewport.height.max(a.max_y()),
+        )
     });
     (document, containers)
 }

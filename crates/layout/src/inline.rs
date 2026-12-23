@@ -11,8 +11,7 @@ use std::sync::Arc;
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
     BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
-    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
-    VerticalAlign, WhiteSpace,
+    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
 };
 use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
 use taffy::{
@@ -1438,18 +1437,13 @@ pub(crate) fn over_trim(ic: &InlineContent, line: &LineOut) -> f32 {
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
 /// baseline; `text`/`auto`: its ascent/descent).
 fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
-    let (Some(first), Some(last), true) =
-        (lines.first(), lines.last(), ic.trim != (false, false))
+    let (Some(first), Some(last), true) = (lines.first(), lines.last(), ic.trim != (false, false))
     else {
         return (0.0, 0.0);
     };
     let (_, under) = ic.text_box_edge.unwrap_or_default();
     let strut = ic.strut;
-    let start = if ic.trim.0 {
-        over_trim(ic, first)
-    } else {
-        0.0
-    };
+    let start = if ic.trim.0 { over_trim(ic, first) } else { 0.0 };
     let end = if ic.trim.1 {
         let u = match under {
             TextEdgeUnder::Text => strut.descent,

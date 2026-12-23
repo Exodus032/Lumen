@@ -42,7 +42,10 @@ impl Sides {
     /// The sides in a tree of writing mode `outer`.
     fn within(self, outer: WritingMode) -> Sides {
         let outer = Sides::of(outer).0;
-        Sides(self.0.map(|side| outer.iter().position(|&o| o == side).unwrap_or(side)))
+        Sides(
+            self.0
+                .map(|side| outer.iter().position(|&o| o == side).unwrap_or(side)),
+        )
     }
 
     /// The axes are exchanged.
@@ -256,7 +259,11 @@ impl Turned {
             if let FragmentKind::Text(t) = &mut f.kind {
                 // Turned about its middle.
                 let shown = |odd: bool, r: &Rect| {
-                    let (w, h) = if odd { (r.height, r.width) } else { (r.width, r.height) };
+                    let (w, h) = if odd {
+                        (r.height, r.width)
+                    } else {
+                        (r.width, r.height)
+                    };
                     let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
                     Rect::new(cx - w / 2.0, cy - h / 2.0, w, h)
                 };
@@ -298,13 +305,13 @@ pub(crate) fn orientation(style: &ComputedStyle) -> Option<Orientation> {
     match style.writing_mode {
         WritingMode::HorizontalTb => None,
         WritingMode::SidewaysRl | WritingMode::SidewaysLr => Some(Orientation::Sideways),
-        WritingMode::VerticalRl | WritingMode::VerticalLr => {
-            Some(match style.property_text("text-orientation").map(|t| &**t) {
+        WritingMode::VerticalRl | WritingMode::VerticalLr => Some(
+            match style.property_text("text-orientation").map(|t| &**t) {
                 Some("upright") => Orientation::Upright,
                 Some("sideways" | "sideways-right") => Orientation::Sideways,
                 _ => Orientation::Mixed,
-            })
-        }
+            },
+        ),
     }
 }
 

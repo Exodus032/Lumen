@@ -144,7 +144,11 @@ impl Planes {
                 axis_of(p as usize)
             };
             if let Some(shifts) = shifts {
-                let outer = if p == NONE { Point::ZERO } else { shifts[p as usize] };
+                let outer = if p == NONE {
+                    Point::ZERO
+                } else {
+                    shifts[p as usize]
+                };
                 let (x, y) = (shifts[i].x - outer.x, shifts[i].y - outer.y);
                 own = Mat4::translate(f64::from(x), f64::from(y), 0.0).after(&own);
             }
@@ -302,11 +306,13 @@ impl Planes {
         // Repeatedly take the first part nothing left has to be behind of.
         let mut out = Vec::with_capacity(n);
         while out.len() < n {
-            let left = || rest.iter().enumerate().filter_map(|(k, r)| Some((k, r.as_ref()?.0)));
+            let left = || {
+                rest.iter()
+                    .enumerate()
+                    .filter_map(|(k, r)| Some((k, r.as_ref()?.0)))
+            };
             let next = left()
-                .find(|&(k, a)| {
-                    left().all(|(j, b)| j == k || before(b, a) != Ordering::Less)
-                })
+                .find(|&(k, a)| left().all(|(j, b)| j == k || before(b, a) != Ordering::Less))
                 .or_else(|| left().next())
                 .map(|(k, _)| k);
             match next.and_then(|k| rest[k].take()) {

@@ -678,7 +678,14 @@ impl Prop {
     /// The property a flow-relative declaration of `self` (what it sets in
     /// horizontal left-to-right text) sets in `flow`.
     pub fn in_flow(self, flow: Flow) -> Prop {
-        for group in [&MARGIN, &PADDING, &INSET, &BORDER_WIDTH, &BORDER_STYLE, &BORDER_COLOR] {
+        for group in [
+            &MARGIN,
+            &PADDING,
+            &INSET,
+            &BORDER_WIDTH,
+            &BORDER_STYLE,
+            &BORDER_COLOR,
+        ] {
             if let Some(k) = group.iter().position(|p| *p == self) {
                 return group[flow.sides()[k]];
             }
@@ -2103,13 +2110,11 @@ fn font_style(input: &mut Parser<'_>) -> PResult<FontStyle> {
     let s = match &*ident_lower(input)? {
         "normal" => FontStyle::Normal,
         "italic" => FontStyle::Italic,
-        "oblique" => {
-            match input.try_parse(angle_deg) {
-                Ok(a) if !(-90.0..=90.0).contains(&a) => return fail(),
-                Ok(0.0) => FontStyle::Normal,
-                _ => FontStyle::Oblique,
-            }
-        }
+        "oblique" => match input.try_parse(angle_deg) {
+            Ok(a) if !(-90.0..=90.0).contains(&a) => return fail(),
+            Ok(0.0) => FontStyle::Normal,
+            _ => FontStyle::Oblique,
+        },
         _ => return fail(),
     };
     Ok(s)
@@ -2562,9 +2567,9 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
     let fixed = |t: &str| {
         !t.contains("calc(")
             && t.split([' ', ',', '(', ')', '/']).all(|w| {
-                let unit = w.trim_start_matches(['+', '-', '.']).trim_start_matches(|c: char| {
-                    c.is_ascii_digit() || c == '.'
-                });
+                let unit = w
+                    .trim_start_matches(['+', '-', '.'])
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
                 unit.len() == w.len() || matches!(unit, "" | "px" | "%" | "deg" | "fr")
             })
     };
@@ -2604,7 +2609,8 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
                     || has("-webkit-linear-gradient(")
                     || has("url()")
                     || layers.iter().any(alone)
-                    || (has("linear-gradient(") && (has("(90deg") || has("(0deg") || has("(270deg")))
+                    || (has("linear-gradient(")
+                        && (has("(90deg") || has("(0deg") || has("(270deg")))
                     || has("url(#")
                     || has("url(\"#"))
         }
@@ -2620,11 +2626,7 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
             has("safe") || has("baseline") || one(&["left", "right"])
         }
         P::AlignItems | P::AlignSelf | P::JustifyItems | P::JustifySelf => {
-            has("safe")
-                || has("last")
-                || has("self-")
-                || has("legacy ")
-                || one(&["left", "right"])
+            has("safe") || has("last") || has("self-") || has("legacy ") || one(&["left", "right"])
         }
         P::Rotate | P::Scale => !one(&["none"]),
         P::Fill | P::Stroke => has("url(") || has("context-"),
@@ -2729,15 +2731,24 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
 /// Whether the lengths and colors of the images in `raw` need no element.
 fn fixed_images(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    !["calc(", "currentcolor", "light-dark(", "em", "rem", "vw", "vh", "var("]
-        .iter()
-        .any(|w| match *w {
-            // A unit follows a digit.
-            "em" | "rem" | "vw" | "vh" => lower
-                .match_indices(w)
-                .any(|(i, _)| i > 0 && lower.as_bytes()[i - 1].is_ascii_digit()),
-            w => lower.contains(w),
-        })
+    ![
+        "calc(",
+        "currentcolor",
+        "light-dark(",
+        "em",
+        "rem",
+        "vw",
+        "vh",
+        "var(",
+    ]
+    .iter()
+    .any(|w| match *w {
+        // A unit follows a digit.
+        "em" | "rem" | "vw" | "vh" => lower
+            .match_indices(w)
+            .any(|(i, _)| i > 0 && lower.as_bytes()[i - 1].is_ascii_digit()),
+        w => lower.contains(w),
+    })
 }
 
 /// Whether `text` is one valid `<basic-shape>`.
@@ -2757,9 +2768,13 @@ fn expand_block(
     let start = input.position();
     while input.next_including_whitespace().is_ok() {}
     let text = input.slice_from(start);
-    let Some(values) = crate::cssom::shorthand(name)
-        .and_then(|s| Some(s.longhands.iter().zip(crate::cssom::expand_shorthand(s, text)?)))
-    else {
+    let Some(values) = crate::cssom::shorthand(name).and_then(|s| {
+        Some(
+            s.longhands
+                .iter()
+                .zip(crate::cssom::expand_shorthand(s, text)?),
+        )
+    }) else {
         return fail();
     };
     let mut out = Vec::with_capacity(sh.longhands().len());
@@ -2892,9 +2907,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
         }
         P::OutlineStyle => V::BorderStyle(kw(input, outline_style_kw)?),
         P::OutlineOffset => V::Length(parse_length(input, L)?),
-        P::OutlineColor => {
-            V::Color(outline_color(input)?)
-        }
+        P::OutlineColor => V::Color(outline_color(input)?),
         P::BorderTopColor
         | P::BorderRightColor
         | P::BorderBottomColor
@@ -3307,9 +3320,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             match s {
                 "auto" | "column" | "avoid-column" => Some(BreakBetween::Auto),
                 "avoid" | "avoid-page" => Some(BreakBetween::Avoid),
-                "page" | "left" | "right" | "recto" | "verso" => {
-                    Some(BreakBetween::Page)
-                }
+                "page" | "left" | "right" | "recto" | "verso" => Some(BreakBetween::Page),
                 _ => None,
             }
         })?),
@@ -3386,10 +3397,24 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
         P::Appearance => V::Appearance(kw(input, |s| {
             Some(match s {
                 "none" => Appearance::None,
-                "auto" | "button" | "checkbox" | "inner-spin-button" | "listbox" | "menulist"
-                | "menulist-button" | "meter" | "progress-bar" | "push-button" | "radio"
-                | "searchfield" | "searchfield-cancel-button" | "slider-horizontal"
-                | "slider-vertical" | "square-button" | "textarea" | "textfield"
+                "auto"
+                | "button"
+                | "checkbox"
+                | "inner-spin-button"
+                | "listbox"
+                | "menulist"
+                | "menulist-button"
+                | "meter"
+                | "progress-bar"
+                | "push-button"
+                | "radio"
+                | "searchfield"
+                | "searchfield-cancel-button"
+                | "slider-horizontal"
+                | "slider-vertical"
+                | "square-button"
+                | "textarea"
+                | "textfield"
                 | "base-select" => Appearance::Auto,
                 _ => return None,
             })
@@ -3408,9 +3433,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             let (x, y) = layers::position(input)?;
             V::ObjectPos(x, y)
         }
-        P::TextOverflow => {
-            V::TextOverflow(text_overflow_kw(input)?)
-        }
+        P::TextOverflow => V::TextOverflow(text_overflow_kw(input)?),
         P::Fill | P::Stroke => V::Paint(svg_paint(input)?),
         P::StrokeWidth => match input.try_parse(|i| i.expect_number()) {
             Ok(n) if n >= 0.0 => V::Number(n),
@@ -3479,7 +3502,10 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             let x = scale_factor(input)?;
             let y = input.try_parse(scale_factor).unwrap_or(x);
             match input.try_parse(scale_factor) {
-                Ok(z) => Some(Arc::from([TransformFn::Scale(x, y), TransformFn::ScaleZ(z)])),
+                Ok(z) => Some(Arc::from([
+                    TransformFn::Scale(x, y),
+                    TransformFn::ScaleZ(z),
+                ])),
                 Err(_) => Some(Arc::from([TransformFn::Scale(x, y)])),
             }
         }),
@@ -3730,7 +3756,9 @@ fn transform_origin(input: &mut Parser<'_>) -> PResult<(LenSpec, LenSpec, LenSpe
     } else {
         (a, b)
     };
-    let z = input.try_parse(|i| parse_length(i, L)).unwrap_or(LenSpec::ZERO);
+    let z = input
+        .try_parse(|i| parse_length(i, L))
+        .unwrap_or(LenSpec::ZERO);
     Ok((x, y, z))
 }
 
@@ -4503,7 +4531,10 @@ pub(crate) fn parse_shorthand(
                     P::TextDecorationStyle,
                     Value::DecorationStyle(TextDecorationStyle::Solid),
                 ),
-                (P::TextDecorationColor, Value::Color(ColorSpec::CurrentColor)),
+                (
+                    P::TextDecorationColor,
+                    Value::Color(ColorSpec::CurrentColor),
+                ),
             ];
             let mut seen = [false; 4];
             while !input.is_exhausted() {

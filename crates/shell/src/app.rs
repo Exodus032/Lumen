@@ -5448,7 +5448,9 @@ fn scope_area(item: &DisplayItem) -> Rect {
             .unwrap_or(Rect::ZERO),
         DisplayItem::PushFilter { ops, bounds } => match ops.last() {
             // Drawn elsewhere than its items say.
-            Some(lumen_common::style::FilterOp::Map(map)) => bounds.union(&map.apply_bounds(bounds)),
+            Some(lumen_common::style::FilterOp::Map(map)) => {
+                bounds.union(&map.apply_bounds(bounds))
+            }
             _ => *bounds,
         },
         DisplayItem::PushClipPolygon { points } => points

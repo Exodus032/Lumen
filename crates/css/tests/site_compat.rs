@@ -8,8 +8,8 @@ use lumen_common::fakes::{DocBuilder, FixedWidthText};
 use lumen_common::geom::Size;
 use lumen_common::style::{
     BorderStyle, Color, ColorScheme, ComputedStyle, ContainerSize, Content, ContentItem,
-    FontWeight, GridLine, LengthPercentage, LengthPercentageAuto, MediaContext, PseudoElement, ScopedSheets,
-    StyleEngine, StyleInput, StyleMap, Stylesheet,
+    FontWeight, GridLine, LengthPercentage, LengthPercentageAuto, MediaContext, PseudoElement,
+    ScopedSheets, StyleEngine, StyleInput, StyleMap, Stylesheet,
 };
 use lumen_css::CssEngine;
 
@@ -1189,10 +1189,7 @@ fn outline_longhands_and_shorthand() {
     );
     // No style: nothing drawn, the width stays (Chrome).
     let q = s.get("q");
-    assert_eq!(
-        (q.outline_width, q.outline_style),
-        (5.0, BorderStyle::None)
-    );
+    assert_eq!((q.outline_width, q.outline_style), (5.0, BorderStyle::None));
 }
 
 #[test]

@@ -1091,9 +1091,7 @@ impl LenSpec {
             | LenSpec::MinContent
             | LenSpec::MaxContent
             | LenSpec::FitContent
-            | LenSpec::Stretch => {
-                false
-            }
+            | LenSpec::Stretch => false,
             LenSpec::Len(l) => needs_metrics(l.unit),
             LenSpec::Calc(c) => c.needs_metrics(),
         }
@@ -1106,9 +1104,7 @@ impl LenSpec {
             | LenSpec::MinContent
             | LenSpec::MaxContent
             | LenSpec::FitContent
-            | LenSpec::Stretch => {
-                false
-            }
+            | LenSpec::Stretch => false,
             LenSpec::Len(l) => matches!(l.unit, Unit::Lh | Unit::Rlh),
             LenSpec::Calc(c) => c.uses_lh_units(),
         }
@@ -1122,9 +1118,7 @@ impl LenSpec {
             | LenSpec::MinContent
             | LenSpec::MaxContent
             | LenSpec::FitContent
-            | LenSpec::Stretch => {
-                false
-            }
+            | LenSpec::Stretch => false,
             LenSpec::Len(l) => is_cq_unit(l.unit),
             LenSpec::Calc(c) => c.uses_cq_units(),
         }

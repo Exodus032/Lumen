@@ -239,7 +239,9 @@ fn write_subtree(
         match &doc.node(id).data {
             NodeData::Element(el) => {
                 let style = styles.get(id);
-                if !writable(el) || (renders(&el.name) && style.is_some_and(|s| s.display == Display::None)) {
+                if !writable(el)
+                    || (renders(&el.name) && style.is_some_and(|s| s.display == Display::None))
+                {
                     continue;
                 }
                 let start = out.len();
@@ -345,7 +347,11 @@ fn write_subtree(
                 }
                 if let Some(m) = transform {
                     let [a, b, c, d, e, f] = m.0;
-                    write_attr(out, "transform", &format!("matrix({a} {b} {c} {d} {e} {f})"));
+                    write_attr(
+                        out,
+                        "transform",
+                        &format!("matrix({a} {b} {c} {d} {e} {f})"),
+                    );
                 }
                 for name in GEOMETRY {
                     if let Some(v) = style.and_then(|s| s.property_text(name)) {
@@ -628,7 +634,10 @@ fn presentation(
         let sep = if out.is_empty() { "" } else { ";" };
         let _ = write!(out, "{sep}{name}:{value}");
     };
-    for (name, paint, parent) in [("fill", s.fill, from.fill), ("stroke", s.stroke, from.stroke)] {
+    for (name, paint, parent) in [
+        ("fill", s.fill, from.fill),
+        ("stroke", s.stroke, from.stroke),
+    ] {
         if (paint != parent || said(name))
             && let Some(v) = css_paint(paint)
         {
@@ -644,7 +653,10 @@ fn presentation(
     if !is_root && (s.color != from.color || said("color")) {
         let c = s.color;
         let alpha = f32::from(c.a) / 255.0;
-        put("color", &format_args!("rgba({},{},{},{alpha})", c.r, c.g, c.b));
+        put(
+            "color",
+            &format_args!("rgba({},{},{},{alpha})", c.r, c.g, c.b),
+        );
     }
     if !is_root && (s.opacity != 1.0 || said("opacity")) {
         put("opacity", &s.opacity);
@@ -729,7 +741,13 @@ pub(crate) fn own_transform(
     if s.transform.is_none() && s.transform_matrix.is_none() {
         return None;
     }
-    let number = |e: &ElementData, name: &str| e.attr(name)?.trim().trim_end_matches("px").parse::<f32>().ok();
+    let number = |e: &ElementData, name: &str| {
+        e.attr(name)?
+            .trim()
+            .trim_end_matches("px")
+            .parse::<f32>()
+            .ok()
+    };
     let el = doc.element(node)?;
     let fill_box = || {
         let at = |name| number(el, name).unwrap_or(0.0);
@@ -765,9 +783,12 @@ pub(crate) fn own_transform(
         };
         Some(Rect::new(0.0, 0.0, w, h))
     };
-    let on_fill_box = s
-        .property_text("transform-box")
-        .is_some_and(|b| matches!(&**b, "fill-box" | "content-box" | "stroke-box" | "border-box"));
+    let on_fill_box = s.property_text("transform-box").is_some_and(|b| {
+        matches!(
+            &**b,
+            "fill-box" | "content-box" | "stroke-box" | "border-box"
+        )
+    });
     let rect = (if on_fill_box { fill_box() } else { None })
         .or_else(view_box)
         .unwrap_or_default();
@@ -777,7 +798,6 @@ pub(crate) fn own_transform(
         (None, None) => return None,
     })
 }
-
 
 /// CSS text of a computed SVG paint; `None` for a paint server, whose
 /// `url(#id)` only the original attribute can name.
@@ -1243,7 +1263,14 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let m = markup(&doc, svg, Color::rgb(255, 255, 255), None, &styles, &no_vars);
+        let m = markup(
+            &doc,
+            svg,
+            Color::rgb(255, 255, 255),
+            None,
+            &styles,
+            &no_vars,
+        );
         assert!(
             m.text.contains("color=\"rgba(255,255,255,1)\"") && !m.text.contains("var("),
             "{}",
@@ -1308,7 +1335,8 @@ mod tests {
         assert_eq!(m.text.matches("style=").count(), 1, "{}", m.text);
         // The computed values follow the element's own and win.
         assert!(
-            m.text.contains("\"stroke-width:.89px;fill:rgb(4,5,6);stroke:none;"),
+            m.text
+                .contains("\"stroke-width:.89px;fill:rgb(4,5,6);stroke:none;"),
             "{}",
             m.text
         );

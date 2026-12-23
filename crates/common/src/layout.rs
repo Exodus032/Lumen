@@ -12,10 +12,10 @@ use std::sync::Arc;
 use crate::Url;
 use crate::dom::{Document, NodeId};
 use crate::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
-use crate::matrix::Projective;
-use crate::planes::{Planes, transformable};
 use crate::image::ImageRef;
+use crate::matrix::Projective;
 use crate::media::{VideoMap, VideoSurfaceRef};
+use crate::planes::{Planes, transformable};
 use crate::style::{
     BlendMode, ComputedStyle, Contain, ContainerSize, Display, Float, Overflow, PointerEvents,
     Position, StyleMap, Visibility, transform_mat4,
@@ -756,7 +756,11 @@ impl LayoutTree {
             .fragments
             .iter()
             .position(|f| f.node == Some(node) && Arc::ptr_eq(&f.style, style))?;
-        Some(self.painted_in(i, &self.fragments[i].exact_rect(), &GeometryTables::default()))
+        Some(self.painted_in(
+            i,
+            &self.fragments[i].exact_rect(),
+            &GeometryTables::default(),
+        ))
     }
 
     /// Used margins and paddings of `node`'s first box as
@@ -782,7 +786,11 @@ impl LayoutTree {
         let basis = [p.top, p.right, p.bottom, p.left]
             .into_iter()
             .any(relative)
-            .then(|| self.fragments[..i].iter().rposition(|a| a.children.iter().any(|c| c.index() == i)))
+            .then(|| {
+                self.fragments[..i]
+                    .iter()
+                    .rposition(|a| a.children.iter().any(|c| c.index() == i))
+            })
             .flatten()
             .map(|a| {
                 let a = &self.fragments[a];
@@ -796,7 +804,11 @@ impl LayoutTree {
                 (v, Some(b)) => layout_unit(v.resolve(b)),
                 _ => return used,
             };
-            if (exact - used).abs() < 1.01 { exact } else { used }
+            if (exact - used).abs() < 1.01 {
+                exact
+            } else {
+                used
+            }
         };
         let padding = Edges::new(
             padding(p.top, f.padding.top),
@@ -991,7 +1003,10 @@ impl LayoutTree {
                 return None;
             }
             // The back of a flat box hides what is inside it.
-            if maps.planes.is_some_and(|p| p.is_hidden(a) && p.scene_of(a).is_none()) {
+            if maps
+                .planes
+                .is_some_and(|p| p.is_hidden(a) && p.scene_of(a).is_none())
+            {
                 return None;
             }
             // Beside a 3D box, not on it: nothing of it clips.
@@ -1285,7 +1300,10 @@ impl LayoutTree {
             overflow_areas(&self.fragments, fixed.as_deref(), self.root)
         });
         let (area, padding) = (areas.get(i)?, self.fragments[i].padding_box());
-        Some(Size::new(area.max_x() - padding.x, area.max_y() - padding.y))
+        Some(Size::new(
+            area.max_x() - padding.x,
+            area.max_y() - padding.y,
+        ))
     }
 
     /// The scroll range of inner scroll-container `node`: the largest
@@ -2117,9 +2135,9 @@ pub fn overflow_areas(
     }
     let root = root.map(FragmentId::index);
     // The body's overflow is the viewport's unless the root has its own.
-    let propagates = root
-        .and_then(|r| frags.get(r))
-        .is_some_and(|f| f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible);
+    let propagates = root.and_then(|r| frags.get(r)).is_some_and(|f| {
+        f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible
+    });
     let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
     let transform_of = |f: &Fragment| {
         let inline = matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
@@ -2128,9 +2146,9 @@ pub fn overflow_areas(
         }
         match (&f.style.transform_matrix, f.style.transform) {
             (Some(ops), _) => Some(transform_mat4(ops, f.style.transform_origin, &f.rect).plane()),
-            (None, Some(t)) => {
-                Some(Projective::of_axis(&t.resolve(f.style.transform_origin, &f.rect)))
-            }
+            (None, Some(t)) => Some(Projective::of_axis(
+                &t.resolve(f.style.transform_origin, &f.rect),
+            )),
             (None, None) => None,
         }
     };
@@ -2146,7 +2164,8 @@ pub fn overflow_areas(
         let s = &f.style;
         let is_box = matches!(f.kind, FragmentKind::Box);
         let viewport = Some(i) == root || (propagates && root == Some(parent[i]));
-        let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let scrolls =
+            |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
         let paint = s.contain.0 & (Contain::PAINT | Contain::STRICT | Contain::CONTENT) != 0;
         let all = container || (is_box && paint) || matches!(f.kind, FragmentKind::Control(..));
@@ -2186,8 +2205,8 @@ pub fn overflow_areas(
         let Some(direct) = Some(parent[i]).filter(|&p| p != usize::MAX) else {
             continue;
         };
-        let out_of_flow =
-            !matches!(f.kind, FragmentKind::Text(_)) && matches!(s.position, Position::Absolute | Position::Fixed);
+        let out_of_flow = !matches!(f.kind, FragmentKind::Text(_))
+            && matches!(s.position, Position::Absolute | Position::Fixed);
         // An absolutely positioned box's overflow belongs to its containing
         // block: scroll containers between it and that block do not get it
         // (Wikipedia's suggestion footer, positioned against the menu, made

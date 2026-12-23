@@ -217,12 +217,9 @@ impl DocState {
         let crosses = |i: usize| {
             i < end && (i > root || layout.subtree_end(i) > root) && (i != root || reach.is_none())
         };
-        let rotated = layout.fragments[..end]
-            .iter()
-            .enumerate()
-            .any(|(i, f)| {
-                (f.style.transform_matrix.is_some() || f.style.space.is_some()) && crosses(i)
-            });
+        let rotated = layout.fragments[..end].iter().enumerate().any(|(i, f)| {
+            (f.style.transform_matrix.is_some() || f.style.space.is_some()) && crosses(i)
+        });
         // Bounds of what the subtree paints: as painted, or before its own
         // transform when that one animates.
         let mut bounds: Option<Rect> = None;
@@ -254,11 +251,12 @@ impl DocState {
                 base.y + origin.y.resolve(base.height),
             );
             let far = |a: f32, b: f32, o: f32| (a - o).abs().max((b - o).abs());
-            let distance = far(bounds.x, bounds.max_x(), origin.x)
-                .hypot(far(bounds.y, bounds.max_y(), origin.y));
-            let r = reach.scale * distance
-                + reach.px
-                + reach.percent * base.width.max(base.height);
+            let distance = far(bounds.x, bounds.max_x(), origin.x).hypot(far(
+                bounds.y,
+                bounds.max_y(),
+                origin.y,
+            ));
+            let r = reach.scale * distance + reach.px + reach.percent * base.width.max(base.height);
             bounds = Rect::new(origin.x - r, origin.y - r, 2.0 * r, 2.0 * r);
         }
         let view = &self.viewport;

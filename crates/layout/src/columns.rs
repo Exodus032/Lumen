@@ -166,7 +166,11 @@ fn collect_items(
                     out.push(Item {
                         top: t,
                         bottom: (t + line.height).min(end.max(t)),
-                        lift: if trim { crate::inline::over_trim(ic, line) } else { 0.0 },
+                        lift: if trim {
+                            crate::inline::over_trim(ic, line)
+                        } else {
+                            0.0
+                        },
                     });
                 }
             }

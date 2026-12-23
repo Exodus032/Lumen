@@ -168,15 +168,36 @@ mod tests {
         let name = |mode, direction, name| Flow { mode, direction }.physical_name(name).unwrap();
         use Direction::{Ltr, Rtl};
         use WritingMode::*;
-        assert_eq!(name(HorizontalTb, Ltr, "margin-inline-start"), "margin-left");
-        assert_eq!(name(HorizontalTb, Rtl, "margin-inline-start"), "margin-right");
+        assert_eq!(
+            name(HorizontalTb, Ltr, "margin-inline-start"),
+            "margin-left"
+        );
+        assert_eq!(
+            name(HorizontalTb, Rtl, "margin-inline-start"),
+            "margin-right"
+        );
         assert_eq!(name(VerticalRl, Ltr, "inset-block-start"), "right");
-        assert_eq!(name(VerticalRl, Rtl, "padding-inline-start"), "padding-bottom");
-        assert_eq!(name(SidewaysLr, Ltr, "border-inline-start-width"), "border-bottom-width");
+        assert_eq!(
+            name(VerticalRl, Rtl, "padding-inline-start"),
+            "padding-bottom"
+        );
+        assert_eq!(
+            name(SidewaysLr, Ltr, "border-inline-start-width"),
+            "border-bottom-width"
+        );
         assert_eq!(name(VerticalLr, Ltr, "max-inline-size"), "max-height");
-        assert_eq!(name(HorizontalTb, Rtl, "border-start-start-radius"), "border-top-right-radius");
-        assert_eq!(name(VerticalRl, Ltr, "border-start-start-radius"), "border-top-right-radius");
-        assert_eq!(name(VerticalRl, Ltr, "border-start-end-radius"), "border-bottom-right-radius");
+        assert_eq!(
+            name(HorizontalTb, Rtl, "border-start-start-radius"),
+            "border-top-right-radius"
+        );
+        assert_eq!(
+            name(VerticalRl, Ltr, "border-start-start-radius"),
+            "border-top-right-radius"
+        );
+        assert_eq!(
+            name(VerticalRl, Ltr, "border-start-end-radius"),
+            "border-bottom-right-radius"
+        );
         assert_eq!(name(VerticalLr, Ltr, "overflow-block"), "overflow-x");
         assert_eq!(Flow::default().physical_name("margin-left"), None);
     }

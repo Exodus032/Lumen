@@ -22,7 +22,8 @@ use lumen_common::style::{
 use crate::deps::Deps;
 use crate::media::{MediaList, parse_media_list, parse_media_str, parse_supports};
 use crate::properties::{
-    ALL_PROPS, Prop, PropName, Unparsed, Value, ValueCtx, Wide, is_flow_relative, lookup, parse_value_text,
+    ALL_PROPS, Prop, PropName, Unparsed, Value, ValueCtx, Wide, is_flow_relative, lookup,
+    parse_value_text,
 };
 use crate::selectors::{
     Selector, exclude_scope_limits, parse_nested_selector_list, parse_scoped_selector_list,
@@ -537,10 +538,7 @@ pub(crate) fn parse_declaration(
                 .get(..6)
                 .is_some_and(|t| t.eq_ignore_ascii_case("inline"));
     block.flow |= flow;
-    block.sets_flow |= matches!(
-        prop,
-        PropName::Long(Prop::Direction | Prop::WritingMode)
-    );
+    block.sets_flow |= matches!(prop, PropName::Long(Prop::Direction | Prop::WritingMode));
     if let PropName::Short(_) = prop
         && !crate::other::reset_by(name).is_empty()
     {
@@ -733,11 +731,7 @@ fn parse_declaration_quirky(
         return parse_declaration(name, input, base, block);
     }
     let start = input.state();
-    let (decls, customs, others) = (
-        block.decls.len(),
-        block.customs.len(),
-        block.others.len(),
-    );
+    let (decls, customs, others) = (block.decls.len(), block.customs.len(), block.others.len());
     if parse_declaration(name, input, base, block).is_ok() {
         return Ok(());
     }
@@ -2125,9 +2119,9 @@ impl NestedParser<'_, '_> {
             )
         }) || self.containers.iter().any(|c| c.needs_style())
             || block
-            .others
-            .iter()
-            .any(|d| matches!(d.value, OtherValue::Unparsed(..)));
+                .others
+                .iter()
+                .any(|d| matches!(d.value, OtherValue::Unparsed(..)));
         self.rules.push(StyleRule {
             selectors,
             block: Arc::new(block),
@@ -2401,37 +2395,61 @@ mod tests {
         assert_eq!(s.rules[0].container.len(), 1);
         assert_eq!(s.rules[0].container[0].name.as_deref(), Some("card"));
         let q = &s.rules[0].container[0];
-        assert!(in_size(&q, ContainerSize {
+        assert!(in_size(
+            &q,
+            ContainerSize {
                 width: 600.0,
                 height: 400.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
-        assert!(!in_size(&q, ContainerSize {
+        assert!(!in_size(
+            &q,
+            ContainerSize {
                 width: 400.0,
                 height: 500.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
         let q = &s.rules[1].container[0];
-        assert!(in_size(&q, ContainerSize {
+        assert!(in_size(
+            &q,
+            ContainerSize {
                 width: 500.0,
                 height: 100.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
-        assert!(!in_size(&q, ContainerSize {
+        assert!(!in_size(
+            &q,
+            ContainerSize {
                 width: 800.0,
                 height: 100.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
         let q = &s.rules[2].container[0];
-        assert!(in_size(&q, ContainerSize {
+        assert!(in_size(
+            &q,
+            ContainerSize {
                 width: 150.0,
                 height: 10.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
-        assert!(!in_size(&q, ContainerSize {
+        assert!(!in_size(
+            &q,
+            ContainerSize {
                 width: 50.0,
                 height: 10.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
     }
 
@@ -2446,20 +2464,32 @@ mod tests {
         };
         let s = sheet("@container (min-width: 100px) and (max-height: 50px) { a { color: red } }");
         let q = &s.rules[0].container[0];
-        assert!(in_size(&q, ContainerSize {
+        assert!(in_size(
+            &q,
+            ContainerSize {
                 width: 150.0,
                 height: 40.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
-        assert!(!in_size(&q, ContainerSize {
+        assert!(!in_size(
+            &q,
+            ContainerSize {
                 width: 90.0,
                 height: 40.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
-        assert!(!in_size(&q, ContainerSize {
+        assert!(!in_size(
+            &q,
+            ContainerSize {
                 width: 150.0,
                 height: 60.0
-            }, &media, 16.0
+            },
+            &media,
+            16.0
         ));
     }
 

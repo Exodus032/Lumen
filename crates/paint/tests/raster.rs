@@ -319,19 +319,33 @@ fn projected_layers_shrink_with_distance() {
                 ops: vec![FilterOp::Map(map)].into(),
                 bounds,
             },
-            rect(bounds.x, bounds.y, bounds.width, bounds.height, Color::rgb(0, 0, 200)),
+            rect(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                Color::rgb(0, 0, 200),
+            ),
             DisplayItem::PopClip,
         ];
         render(items, 100, 100)
     };
-    let filled = |buf: &Buf, x: u32| (0..100).filter(|&y| channels(buf.at(x, y))[0] < 128).count();
+    let filled = |buf: &Buf, x: u32| {
+        (0..100)
+            .filter(|&y| channels(buf.at(x, y))[0] < 128)
+            .count()
+    };
     let buf = draw(turn(45.0), Rect::new(20.0, 20.0, 60.0, 60.0));
     // The right edge at x = 30·cos 45° goes back: 60 / (1 + 0.212) tall.
     let left = filled(&buf, 25);
     let right = filled(&buf, 66);
     assert!((72..=77).contains(&left), "near side {left}");
     assert!((48..=52).contains(&right), "far side {right}");
-    assert_eq!(channels(buf.at(69, 50))[0], 255, "ends at 50 + 21.2 / 1.212");
+    assert_eq!(
+        channels(buf.at(69, 50))[0],
+        255,
+        "ends at 50 + 21.2 / 1.212"
+    );
     // Moved in from far outside the target.
     let far = Mat4::translate(-1000.0, 0.0, 0.0)
         .after(&Mat4::rotate([1.0, 0.0, 0.0], 0.0))
@@ -379,7 +393,9 @@ fn mask_layers_are_composited() {
         ];
         let buf = render(
             vec![
-                DisplayItem::PushMaskLayers { layers: layers.into() },
+                DisplayItem::PushMaskLayers {
+                    layers: layers.into(),
+                },
                 rect(0.0, 0.0, 50.0, 50.0, Color::rgb(200, 0, 0)),
                 DisplayItem::PopClip,
             ],
@@ -411,7 +427,11 @@ fn svg_filters_run_on_layers() {
         n
     };
     let region = [("x", "0"), ("y", "0"), ("width", "1.5"), ("height", "1")];
-    let f = add(lumen_common::dom::NodeId::from_index(0), "filter", &[&[("id", "f")][..], &region].concat());
+    let f = add(
+        lumen_common::dom::NodeId::from_index(0),
+        "filter",
+        &[&[("id", "f")][..], &region].concat(),
+    );
     add(f, "feOffset", &[("dx", "15"), ("dy", "5")]);
     let swap = "0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0";
     add(f, "feColorMatrix", &[("values", swap)]);
@@ -431,7 +451,15 @@ fn svg_filters_run_on_layers() {
     ];
     let buf = render(items, 50, 50);
     // Moved by (15, 5), cut at the region's right and bottom edges.
-    for (x, y, on) in [(12, 12, false), (24, 20, false), (26, 14, false), (26, 16, true), (39, 29, true), (41, 20, false), (30, 31, false)] {
+    for (x, y, on) in [
+        (12, 12, false),
+        (24, 20, false),
+        (26, 14, false),
+        (26, 16, true),
+        (39, 29, true),
+        (41, 20, false),
+        (30, 31, false),
+    ] {
         let want = if on { [0, 0, 200] } else { [255; 3] };
         assert_close(buf.at(x, y), want, 1);
     }

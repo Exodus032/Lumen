@@ -2390,7 +2390,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     _ => edges
                         .and_then(|(m, pad)| css::used_edge(&style, p, m, pad))
                         .or_else(|| insets.and_then(|i| css::used_inset(&style, p, i)))
-                        .or_else(|| css::value_of(&style, p, rect, edges.map(|(_, pad)| pad), replaced))
+                        .or_else(|| {
+                            css::value_of(&style, p, rect, edges.map(|(_, pad)| pad), replaced)
+                        })
                         .unwrap_or_default(),
                 };
                 vec![

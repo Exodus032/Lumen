@@ -19,13 +19,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::dom::{Document, NodeId};
-use lumen_common::timeline::Drive;
+use lumen_common::matrix::Mat4;
 use lumen_common::style::{
     AnimationDirection, AnimationFillMode, AnimationRun, CalcLength, Color, LengthPercentage,
     LengthPercentageAuto, MotionTarget, TimingFunction, TransformOp, TransformOrigin,
     TransformReach, Visibility, transform_mat4,
 };
-use lumen_common::matrix::Mat4;
+use lumen_common::timeline::Drive;
 
 use crate::values::Lin;
 
@@ -60,7 +60,10 @@ impl MOp {
 
     /// A depth function that does nothing (`translate3d(x, y, 0)`).
     fn is_idle_depth(&self) -> bool {
-        matches!(self, MOp::TranslateZ(0.0) | MOp::ScaleZ(1.0) | MOp::Perspective(0.0))
+        matches!(
+            self,
+            MOp::TranslateZ(0.0) | MOp::ScaleZ(1.0) | MOp::Perspective(0.0)
+        )
     }
 
     /// The identity function of the same kind.
@@ -366,7 +369,11 @@ impl Anim {
     fn driven_progress(&self) -> Option<f32> {
         let position = self.position?;
         // The range is the whole active interval.
-        let count = if self.iterations.is_finite() { self.iterations } else { 1.0 };
+        let count = if self.iterations.is_finite() {
+            self.iterations
+        } else {
+            1.0
+        };
         let run = Anim {
             duration: 1.0,
             delay: 0.0,
@@ -943,9 +950,8 @@ pub(crate) fn lerp_ops(a: &[MOp], b: &[MOp], t: f32) -> Vec<MOp> {
     }
     let idle = |l: &[MOp]| l.iter().any(MOp::is_idle_depth);
     if idle(a) || idle(b) {
-        let keep = |l: &[MOp]| -> Vec<MOp> {
-            l.iter().filter(|o| !o.is_idle_depth()).copied().collect()
-        };
+        let keep =
+            |l: &[MOp]| -> Vec<MOp> { l.iter().filter(|o| !o.is_idle_depth()).copied().collect() };
         return lerp_ops(&keep(a), &keep(b), t);
     }
     if !a.iter().chain(b).all(MOp::is_flat) {
@@ -975,7 +981,9 @@ pub(crate) fn lerp_ops(a: &[MOp], b: &[MOp], t: f32) -> Vec<MOp> {
 pub(crate) fn along(lines: &[(Vec<(f32, f32)>, bool)], distance: Lin) -> Option<(f32, f32, f32)> {
     let mut segments: Vec<((f32, f32), (f32, f32), f32)> = Vec::new();
     for (points, closed) in lines {
-        let last = closed.then(|| [*points.last()?, *points.first()?].into()).flatten();
+        let last = closed
+            .then(|| [*points.last()?, *points.first()?].into())
+            .flatten();
         let pairs = points.windows(2).map(|w| [w[0], w[1]]).chain(last);
         for [a, b] in pairs {
             let len = (b.0 - a.0).hypot(b.1 - a.1);
