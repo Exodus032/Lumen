@@ -8064,6 +8064,8 @@ function stripComments(t) {
   while (i < t.length) {
     const c = t[i];
     if (c === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? t.length : e + 2; continue; }
+    // (An escaped quote starts no string: Tailwind has them in class names.)
+    if (c === '\\') { out += t.slice(i, i + 2); i += 2; continue; }
     if (c === '"' || c === "'") {
       let j = i + 1;
       while (j < t.length && t[j] !== c) j += t[j] === '\\' ? 2 : 1;
@@ -8082,6 +8084,7 @@ function splitRules(t) {
   let depth = 0, start = 0;
   for (let i = 0; i < t.length; i++) {
     const c = t[i];
+    if (c === '\\') { i++; continue; }
     if (c === '"' || c === "'") { let j = i + 1; while (j < t.length && t[j] !== c) j += t[j] === '\\' ? 2 : 1; i = j; continue; }
     if (c === '{') depth++;
     else if (c === '}') {
