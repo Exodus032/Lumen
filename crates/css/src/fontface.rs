@@ -55,6 +55,7 @@ pub(crate) fn parse_font_face(input: &mut Parser<'_>, base: &Url) -> Option<Font
         display: d.display.unwrap_or_default(),
         overrides: d.overrides,
         axes: (d.axes != FontAxes::default()).then(|| Arc::new(d.axes)),
+        order: 0,
     })
 }
 

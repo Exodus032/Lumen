@@ -65,3 +65,5 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   `max-width`. The automatic minimum of a replaced item is its natural size
   even with a percentage `max-width` (`img { max-width: 100% }` does not
   shrink in a row).
+- `src/compute/block.rs`: a block container reports its last baseline too
+  (inline-blocks sit on it), and block-level replaced children have none.

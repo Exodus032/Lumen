@@ -647,7 +647,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
-        BoxKind::Inline(_) | BoxKind::Block => out.baselines.last.or(out.baselines.first),
+        BoxKind::Inline(_) | BoxKind::Block => out.baselines.last,
         _ => out.baselines.first,
     };
     Atom {

@@ -27,6 +27,7 @@ fn face(family: &str, weight: (u16, u16), style: FontStyle, ranges: &[(u32, u32)
         display: FontDisplay::Auto,
         overrides: Default::default(),
         axes: None,
+        order: 0,
     }
 }
 

@@ -2464,7 +2464,8 @@ impl DocState {
 
     /// Load `face` from its first source from `source` on that may work:
     /// installed fonts (`local()`) at once, others from the network.
-    fn load_font(&mut self, face: FontFace, mut source: usize) {
+    fn load_font(&mut self, mut face: FontFace, mut source: usize) {
+        face.order = self.font_order(&face);
         while let Some(from) = face.sources.get(source) {
             match from {
                 FontSource::Local(name) => {
@@ -2486,7 +2487,8 @@ impl DocState {
 
     /// Source `source` of `face` was fetched (`None`: failed): register it
     /// for this document and relayout, else try the next source.
-    fn font_arrived(&mut self, face: FontFace, source: usize, data: Option<Vec<u8>>) {
+    fn font_arrived(&mut self, mut face: FontFace, source: usize, data: Option<Vec<u8>>) {
+        face.order = self.font_order(&face);
         let scope = self.doc.font_scope;
         let registered = data.is_some_and(|data| {
             self.services
@@ -2499,6 +2501,14 @@ impl DocState {
         } else {
             self.load_font(face, source + 1);
         }
+    }
+
+    /// Where the rule of `face` stands among those of the document.
+    fn font_order(&self, face: &FontFace) -> u32 {
+        let key = face_key(face);
+        let rules = self.sheets.iter().flat_map(|s| s.font_faces());
+        let after = rules.zip(1..).filter(|(f, _)| face_key(f) == key);
+        after.last().map_or(0, |(_, n)| n)
     }
 
     /// `face` can draw text now, which changes where it is the best match.
@@ -3413,8 +3423,10 @@ impl ScriptHost for DocState {
         self.layout.resolved_insets(node)
     }
 
-    fn add_font_face(&mut self, face: FontFace, data: Vec<u8>) -> bool {
+    fn add_font_face(&mut self, mut face: FontFace, data: Vec<u8>) -> bool {
         let scope = self.doc.font_scope;
+        // Script's faces come after the rules.
+        face.order = u32::MAX;
         if scope == FontScope::NONE
             || self
                 .services

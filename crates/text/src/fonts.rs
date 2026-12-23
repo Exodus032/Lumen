@@ -121,6 +121,7 @@ struct WebFace {
     overrides: FontMetricOverrides,
     /// The rule's `font-variation-settings`.
     axes: Option<Arc<FontAxes>>,
+    order: u32,
 }
 
 /// State behind the font mutex. System faces: `FontKey(n)` is `faces[n]`,
@@ -301,6 +302,7 @@ impl FontState {
             font,
             overrides: face.overrides,
             axes: face.axes.clone(),
+            order: face.order,
         });
         self.chains.retain(|k, _| k.3 != scope);
     }
@@ -358,11 +360,14 @@ impl FontState {
             FontMetricOverrides,
             Option<Arc<FontAxes>>,
         );
-        let picked: Vec<Pick> = faces
+        let mut matching: Vec<(usize, &WebFace)> = faces
             .iter()
             .enumerate()
-            .rev()
             .filter(|(_, f)| *f.family == *name && score(f) == best)
+            .collect();
+        matching.sort_unstable_by_key(|(i, f)| std::cmp::Reverse((f.order, *i)));
+        let picked: Vec<Pick> = matching
+            .into_iter()
             .map(|(i, f)| {
                 (
                     FaceId::Web(i as u32),

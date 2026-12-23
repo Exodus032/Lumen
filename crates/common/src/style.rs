@@ -2341,6 +2341,9 @@ pub struct FontFace {
     pub overrides: FontMetricOverrides,
     /// `font-variation-settings`: under those of the element.
     pub axes: Option<Arc<crate::text::FontAxes>>,
+    /// Where the rule stands among the document's, set when its font
+    /// registers: the last one of equally good faces draws.
+    pub order: u32,
 }
 
 /// How well a face of a family matches a request (lower = better); the
