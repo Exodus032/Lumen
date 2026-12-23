@@ -2353,6 +2353,25 @@ fn video_contain_letterboxes_the_frame() {
     assert_close(buf.at(10, 27), [255, 0, 0], 2);
 }
 
+/// A decoded first frame does not take the poster away; playing does.
+#[test]
+fn the_poster_covers_the_frames_of_an_untouched_video() {
+    let shown = |untouched| {
+        let mut still = StillSurface::new(Some(solid_image(0, 0, 200)), Some((100, 100)));
+        still.untouched = untouched;
+        let item = video(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            still.shared(),
+            Some(solid_image(0, 200, 0)),
+            ObjectFit::Fill,
+            ControlsBar::None,
+        );
+        render(vec![item], 100, 100).at(50, 50)
+    };
+    assert_close(shown(true), [0, 200, 0], 2);
+    assert_close(shown(false), [0, 0, 200], 2);
+}
+
 #[test]
 fn video_uses_the_poster_before_the_first_frame() {
     let poster = solid_image(0, 200, 0);

@@ -1589,7 +1589,8 @@ impl ScriptContext for JsContext {
         let after = |interval| {
             s.last_pending
                 .get()
-                .map_or_else(Instant::now, |t| t + interval)
+                // (Not `now` either: that is always after the caller's.)
+                .map_or(s.time_origin, |t| t + interval)
         };
         let media = s.media.borrow().any_active().then(|| after(MEDIA_POLL));
         // Worker, fetch and socket helper threads wake this loop through
@@ -1766,6 +1767,9 @@ impl ScriptContext for JsContext {
         }
         if visible {
             self.shared.timers.borrow_mut().last_hidden_batch = None;
+        }
+        for slot in self.shared.media.borrow_mut().players.values_mut() {
+            slot.player.set_visible(visible && slot.seen);
         }
         self.dispatch_event(
             EventTarget::Node(NodeId::ROOT),
