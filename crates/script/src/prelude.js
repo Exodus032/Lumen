@@ -814,10 +814,11 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   }
   if ((kind !== 'plain' && kind !== 'submit') || type === 'input') init.composed = true;
   const ev = makeTrusted(C, type, bubbles, cancelable, init);
-  const ok = dispatch(target, ev);
+  let ok = dispatch(target, ev);
   if (kind === 'drag') return I.dragDone(type, ev, !ok);
   // `<form method=dialog>` closes its dialog (dom chunk).
-  if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); }
+  if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); loadChunk('forms'); ok = I.formDataStep(target, d.submitter); }
+  if (ok && type === 'reset' && I.formReset) I.formReset(target);
   if ((type === 'load' || type === 'error') && targetId >= 0) loadingImgs.delete(targetId);
   if (type === 'resize' && I.checkMediaLists) I.checkMediaLists();
   if (I.ioEvent) I.ioEvent(type);
@@ -1457,7 +1458,8 @@ function navigate(url, replace, anchor) {
     setTimeout(() => (0, eval)(code), 0);
     return;
   }
-  if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(); }
+  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
+  if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(replace); }
 }
 const viewportProp = i => () => N.viewport()[i];
 getters(G, {
@@ -1630,7 +1632,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
-  + 'wc customElements ShadowRoot CSSStyleSheet Animation CustomElementRegistry ElementInternals StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
+  + 'wc customElements ShadowRoot CSSStyleSheet Animation CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
@@ -1656,6 +1658,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
   + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
+  + 'internals ElementInternals CustomStateSet;'
+  + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;' +
@@ -1782,7 +1786,7 @@ Object.assign(I, {
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
   handlerProxy,
-  loadChunk, lazyLayer,
+  loadChunk, lazyLayer, addTimer,
   watch(p) { p.then(null, report); },
 });
 // Media element state lives in the `media` chunk: these stubs load it on the

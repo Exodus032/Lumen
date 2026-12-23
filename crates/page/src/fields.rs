@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::time::Instant;
 
 use lumen_common::dom::{ChangeLog, Document, DomChange, ElementState, NodeId};
-use lumen_common::forms::{InputType, TextSelection};
+use lumen_common::forms::{EntryValue, InputType, TextSelection};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::layout::{CaretLine, TextControlGeometry};
 use lumen_common::msg::{
@@ -106,6 +106,9 @@ pub(crate) struct FormUi {
     pub submitting: Option<NodeId>,
     /// `form.submit()` was called during that event.
     pub deferred_submit: bool,
+    /// What the next submission of a form sends instead of its controls'
+    /// entries (a `formdata` listener changed them).
+    pub entries: Option<(NodeId, Vec<(String, EntryValue)>)>,
     /// Type-ahead buffer of a focused select.
     pub typeahead: Option<(String, Instant)>,
     /// Anchor of Shift+click ranges in a list box.
@@ -268,7 +271,7 @@ impl DocState {
         self.invalidate_control(element);
     }
 
-    fn sync_forms_flags(&mut self) {
+    pub(crate) fn sync_forms_flags(&mut self) {
         let misses = forms::sync(&mut self.doc, &self.forms.patterns);
         self.forms.pattern_misses.extend(misses);
         self.mark_log_seen();
@@ -555,7 +558,9 @@ impl DocState {
             return;
         }
         let boundary = forms::new_boundary();
-        match forms::plan_submission(&self.doc, form, submitter, coords, &boundary) {
+        let changed = self.forms.entries.take().filter(|(f, _)| *f == form);
+        let changed = changed.map(|(_, entries)| entries);
+        match forms::plan_submission(&self.doc, form, submitter, coords, &boundary, changed) {
             Some(Plan::Open {
                 url,
                 disposition,
@@ -687,7 +692,12 @@ impl DocState {
     pub fn show_bubble(&mut self, element: NodeId) {
         let mut misses = Vec::new();
         let text = forms::validity(&self.doc, element, &self.forms.patterns, &mut misses).message;
-        let Some(anchor) = self.border_box(element) else {
+        let at = self
+            .doc
+            .control(element)
+            .and_then(|c| c.internals.as_ref()?.anchor)
+            .unwrap_or(element);
+        let Some(anchor) = self.border_box(at) else {
             return;
         };
         self.out.emit(EngineEvent::Console(ConsoleMessage {

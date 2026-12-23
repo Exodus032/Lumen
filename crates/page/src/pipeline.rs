@@ -456,6 +456,8 @@ impl Engine {
             st.scan_refresh(refresh_header.as_deref());
             st.pdf = pdf;
             st.scroll_restored = restored && !entry.manual_scroll;
+            let (url, origin) = (st.doc.url.clone(), st.doc.origin());
+            entry.nav.show(url, entry.document, origin);
             st.entry = entry;
         }
 

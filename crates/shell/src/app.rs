@@ -4665,6 +4665,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::WindowMessage { .. }
         | EngineEvent::NavigatePopup { .. }
         | EngineEvent::DocumentOrigin(_)
+        | EngineEvent::NavigationEntry { .. }
+        | EngineEvent::NavigationState(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.

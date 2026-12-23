@@ -14,7 +14,6 @@ import argparse
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 import threading
@@ -22,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["reflect", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "elements", "navigation", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
 # Tables that list what each browser has, compared as sets.
 LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}
@@ -35,9 +34,9 @@ FIXTURE = """<!doctype html><html><head><title>case</title></head><body>
 <div id="work"></div></body></html>"""
 
 
-# The page's `load` waits for an image answered once the table is done, so
-# `--dump-dom` sees the result of tables that take real time.
+# What the page posted once its table was done.
 done = threading.Event()
+posted = []
 # Lumen's lazy globals only answer lookups by name: the names Chromium listed.
 known = []
 
@@ -45,21 +44,12 @@ known = []
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         name = self.path.split("?")[0].strip("/")
-        if name == "hold.png":
-            done.wait(20)
-            done.clear()
-            self.send_response(204)
-            self.end_headers()
-            return
-        if name == "done":
-            done.set()
-            body, kind = b"", "text/plain"
-        elif name == "known.js":
+        if name == "known.js":
             body, kind = f"const KNOWN = {json.dumps(known)};".encode(), "text/javascript"
         elif name.endswith(".js") and (HERE / name).exists():
             body, kind = (HERE / name).read_bytes(), "text/javascript"
         elif name in CASES or name in LISTS:
-            script = f'<img src="/hold.png"><script src="/known.js"></script><script src="/harness.js"></script><script src="/{name.removesuffix("-open")}.js"></script><script src="/start.js"></script>'
+            script = f'<script src="/known.js"></script><script src="/harness.js"></script><script src="/{name.removesuffix("-open")}.js"></script><script src="/start.js"></script>'
             body, kind = FIXTURE.replace("</body>", script + "</body>").encode(), "text/html; charset=utf-8"
         else:
             self.send_response(404)
@@ -74,19 +64,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        posted.append(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode())
+        self.send_response(204)
+        self.end_headers()
+        done.set()
+
     def log_message(self, *_):
         pass
 
 
 def chromium(exe, url, work):
-    out = subprocess.run(
-        [exe, "--headless", "--disable-gpu", "--no-first-run", f"--user-data-dir={work / 'chromium-profile'}", "--timeout=25000", "--dump-dom", url],
-        capture_output=True, timeout=120, check=True,
-    ).stdout.decode("utf-8")
-    m = re.search(r'data-result="([^"]*)"', out)
-    if not m:
-        raise SystemExit(f"chromium gave no result for {url}")
-    return json.loads(bytes.fromhex(m[1]).decode("utf-8"))
+    done.clear()
+    posted.clear()
+    p = subprocess.Popen(
+        [exe, "--headless", "--disable-gpu", "--no-first-run", f"--user-data-dir={work / 'chromium-profile'}", "--remote-debugging-port=0", url],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        if not done.wait(60):
+            raise SystemExit(f"chromium gave no result for {url}")
+        return json.loads(bytes.fromhex(posted[-1]).decode("utf-8"))
+    finally:
+        p.kill()
+        p.wait()
 
 
 def lumen(exe, url, work):

@@ -36,7 +36,7 @@ use crate::shared::{
 };
 use crate::storage::{Change, QuotaExceeded};
 use crate::{base64, css};
-use lumen_common::script::PostedMessage;
+use lumen_common::script::{PostedMessage, ScriptHost};
 
 /// Lazily evaluated prelude chunks (`lazy.js`, split at `//# chunk <name>`).
 const LAZY: &str = include_str!("lazy.js");
@@ -61,6 +61,8 @@ const MESSAGING: &str = include_str!("messaging.js");
 /// Rarely used interfaces, a chunk per feature: XML documents and XPath,
 /// Trusted Types, URLPattern and small ones.
 const INTERFACES: &str = include_str!("interfaces.js");
+/// APIs of modern Chrome that few pages use, a chunk per feature.
+const WEBAPIS: &str = include_str!("webapis.js");
 /// The rarer members of element interfaces.
 const ELEMENTS: &str = include_str!("elements.js");
 
@@ -74,7 +76,8 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
-        "elements" | "svgparts" => ELEMENTS,
+        "elements" | "svgparts" | "internals" => ELEMENTS,
+        "navigation" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -955,6 +958,36 @@ pub(crate) fn is_proxy(value: &Value<'_>) -> bool {
 #[allow(unsafe_code)]
 fn mark_htmldda(ctx: &Ctx<'_>, value: &Value<'_>) {
     unsafe { rquickjs::qjs::JS_SetIsHTMLDDA(ctx.as_raw().as_ptr(), value.as_raw()) };
+}
+
+/// A Navigation API entry's `key` or `id`: a UUID.
+pub(crate) fn nav_name(n: u64) -> String {
+    let m = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (n >> 29);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        n >> 32,
+        (n >> 16) & 0xffff,
+        n & 0xfff,
+        0x8000 | ((n >> 12) & 0x3) << 12 | (m >> 48) & 0xfff,
+        m & 0xffff_ffff_ffff,
+    )
+}
+
+/// Tell the shell the names and state of the current entry, which this
+/// document made or changed (pages without the Navigation API never saw them).
+fn report_entry(sh: &Shared, host: &mut dyn ScriptHost) {
+    if !sh.navigation_api.get() {
+        return;
+    }
+    let entry = host.session_entry();
+    if let Some(e) = entry.nav.current() {
+        host.emit(EngineEvent::NavigationEntry {
+            index: entry.index,
+            key: e.key,
+            id: e.id,
+            state: e.state.clone(),
+        });
+    }
 }
 
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
@@ -3546,8 +3579,10 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let mut entry = host.session_entry();
         if replace {
             entry.state = state.clone();
+            entry.nav.replace(url.clone());
         } else {
             entry = entry.pushed(state.clone());
+            entry.nav.push(url.clone());
         }
         host.set_session_entry(entry);
         host.document_mut().url = url.clone();
@@ -3556,7 +3591,89 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             replace,
             state,
         });
+        report_entry(&sh, &mut *host);
         Ok(())
+    });
+    // The Navigation API: `[index of the current entry, key, id, url,
+    // same document, state, …]`, the entries this document may see (a frame
+    // only its own: it has no place in the tab's list).
+    def!("navEntries", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
+        let host = sh.host.borrow();
+        let entry = host.session_entry();
+        let origin = host.document().origin();
+        let visible = match sh.is_frame.get() {
+            true if entry.nav.current().is_some() => entry.nav.at..entry.nav.at + 1,
+            true => 0..0,
+            false => entry.nav.visible(&origin),
+        };
+        let out = Array::new(ctx.clone())?;
+        out.set(0, entry.nav.at as i32 - visible.start as i32)?;
+        for (i, e) in entry.nav.entries[visible].iter().enumerate() {
+            out.set(5 * i + 1, nav_name(e.key))?;
+            out.set(5 * i + 2, nav_name(e.id))?;
+            out.set(5 * i + 3, e.url.as_str())?;
+            out.set(5 * i + 4, e.document == entry.document)?;
+            out.set(5 * i + 5, Nullable(e.state.as_deref()))?;
+        }
+        Ok(out)
+    });
+    // From now on `navigate` events are asked for, and the shell learns the
+    // names of the entries this document made.
+    def!("navUse", |sh| {
+        if !sh.navigation_api.replace(true) {
+            let mut host = sh.host.borrow_mut();
+            let entry = host.session_entry();
+            let start = entry.index as usize + 1 - (entry.nav.at + 1).min(entry.index as usize + 1);
+            for (i, e) in entry.nav.entries.iter().enumerate() {
+                host.emit(EngineEvent::NavigationEntry {
+                    index: (start + i) as u32,
+                    key: e.key,
+                    id: e.id,
+                    state: e.state.clone(),
+                });
+            }
+        }
+    });
+    // The state of the current entry, or of the one the next navigation makes.
+    def!("navState", |sh,
+                      ctx: Ctx<'js>,
+                      json: Option<String>,
+                      next: bool|
+     -> Result<()> {
+        if json
+            .as_ref()
+            .is_some_and(|j| j.len() > MAX_HISTORY_STATE_BYTES)
+        {
+            return Err(dom_err(
+                &ctx,
+                "DataCloneError",
+                "The navigation state object is larger than 64 KiB.",
+            ));
+        }
+        let state: Option<std::sync::Arc<str>> = json.map(Into::into);
+        let mut host = sh.host.borrow_mut();
+        if next {
+            if let Some(state) = state {
+                host.emit(EngineEvent::NavigationState(state));
+            }
+            return Ok(());
+        }
+        let mut entry = host.session_entry();
+        if let Some(e) = entry.nav.current_mut() {
+            e.state = state;
+        }
+        host.set_session_entry(entry);
+        report_entry(&sh, &mut *host);
+        Ok(())
+    });
+    // The offset the user left the current entry at (nothing: it is not
+    // restored).
+    def!("navScroll", |sh| {
+        let entry = sh.host.borrow().session_entry();
+        if entry.manual_scroll {
+            return Vec::new();
+        }
+        vec![f64::from(entry.scroll.x), f64::from(entry.scroll.y)]
     });
     def!("historyState", |sh| {
         let state = sh.host.borrow().session_entry().state;

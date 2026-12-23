@@ -383,6 +383,44 @@ getters(HTMLElement.prototype, {
   }],
 });
 getters(I.Element.prototype, { part: [function () { return memo(this, 'tl part', () => tokenList(this, 'part')); }, function (v) { setAttr(nid(this), 'part', v); }] });
+// ARIA references to elements: the ones set (while the attribute says so with
+// an empty value), else those its ids name.
+{
+  const explicit = new WeakMap();
+  const root = id => I.WC ? I.WC.W.rootNode(id, false) : N.ancestors(id).pop() ?? id;
+  // A reference counts when its target is in the element's tree or one that
+  // holds it.
+  const reachable = (id, target) => {
+    const W = I.wcN || (I.wcN = N.wc()), of = root(target);
+    for (let r = root(id); r != null;) { if (r === of) return true; const host = W.host(r); r = host == null ? null : root(host); }
+    return false;
+  };
+  const named = (el, ids) => ids.map(i => wrap(N.byIdIn(root(nid(el)), i))).filter(Boolean);
+  for (const name of ['ActiveDescendantElement', 'ActionsElements', 'ControlsElements', 'DescribedByElements', 'DetailsElements', 'ErrorMessageElements', 'FlowToElements', 'LabelledByElements']) {
+    const key = `aria${name}`, a = `aria-${name.replace(/Elements?$/, '').toLowerCase()}`, one = name.endsWith('Element');
+    const bad = why => new TypeError(setterError('Element', key, why));
+    getters(I.Element.prototype, { [key]: [function () {
+      const id = nid(this), v = N.getAttr(id, a);
+      if (v === null) return null;
+      const set = (explicit.get(this) || {})[key];
+      const list = v === '' && set ? set.filter(e => reachable(id, e[ID])) : named(this, v.split(/[ \t\n\f\r]+/).filter(Boolean).slice(0, one ? 1 : Infinity));
+      if (one) return list[0] ?? null;
+      const m = memo(this, key, () => ({ list: null }));
+      if (!m.list || m.list.length !== list.length || m.list.some((e, i) => e !== list[i])) m.list = Object.freeze(list);
+      return m.list;
+    }, function (v) {
+      const id = nid(this);
+      let all = explicit.get(this);
+      if (v === null || v === undefined) { if (all) delete all[key]; removeAttr(id, a); return; }
+      if (!one && (typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function')) throw bad('The provided value cannot be converted to a sequence.');
+      const list = one ? [v] : [...v];
+      if (!list.every(e => e instanceof I.Element)) throw bad("Failed to convert value to 'Element'.");
+      if (!all) explicit.set(this, (all = {}));
+      setAttr(id, a, '');
+      all[key] = list;
+    }] });
+  }
+}
 // The members HTML shares with MathML elements (SVG has its own).
 {
   const D = Object.getOwnPropertyDescriptors(HTMLElement.prototype), M = G.MathMLElement.prototype;
@@ -623,4 +661,166 @@ function meets(el, rect, whole) {
 const hits = (svg, rect, reference, whole) => I.staticList([...(reference || svg).querySelectorAll(SHAPES)].filter(el => meets(el, rect, whole)));
 Object.defineProperty(G, 'SVGLengthList', { get() { const [C] = lengthClass(); defineProps(G, { SVGLengthList: C }); return C; }, configurable: true });
 ({ SVGAnimatedLengthList, SVGAnimatedAngle, SVGAnimatedPreserveAspectRatio });
+}
+//# chunk internals
+'use strict';
+{
+// `ElementInternals`: form-associated custom elements, their validity and
+// value, custom states and default ARIA semantics (which nothing reads: there
+// is no accessibility tree).
+const { I, N } = this;
+const G = globalThis;
+I.loadChunk('wc');
+I.loadChunk('forms');
+const { ID, KEY, getters, defineProps, domErr, wrap, report } = I;
+const F = I.F;
+const on = member => `Failed to execute '${member}' on 'ElementInternals': `;
+const FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+
+class CustomStateSet {
+  constructor() { throw new TypeError("Failed to construct 'CustomStateSet': Illegal constructor"); }
+  has(value) { return this[KEY].set.has(String(value)); }
+  add(value) { const k = this[KEY]; k.set.add(String(value)); k.changed(); return this; }
+  delete(value) { const k = this[KEY], had = k.set.delete(String(value)); if (had) k.changed(); return had; }
+  clear() { const k = this[KEY]; k.set.clear(); k.changed(); }
+  forEach(callback, self) { for (const v of [...this[KEY].set]) callback.call(self, v, v, this); }
+  keys() { return this[KEY].set.keys(); }
+  values() { return this[KEY].set.values(); }
+  entries() { return this[KEY].set.entries(); }
+  [Symbol.iterator]() { return this[KEY].set.values(); }
+}
+getters(CustomStateSet.prototype, { size() { return this[KEY].set.size; } });
+
+// State: `{ el, id, states, aria }`.
+const states = new WeakMap();
+const associated = (internals, member, set) => {
+  const k = internals[KEY];
+  if (!F.associated(k.id)) throw domErr('NotSupportedError', (set ? `Failed to read the '${member}' property from 'ElementInternals': ` : on(member)) + 'The target element is not a form-associated custom element.');
+  return k;
+};
+const value = (v, where) => {
+  if (v === null || v === undefined) return [];
+  if (v instanceof G.FormData) return I.formEntries(v);
+  if (v instanceof G.File) return [null, I.formValue(v)];
+  return [null, String(v)];
+};
+const fire = (el, type) => {
+  const ev = new I.Event(type, { cancelable: true });
+  ev[I.EV].trusted = true;
+  return I.dispatch(el, ev);
+};
+const invalid = id => { const v = F.validity(id); return v[1] && v[0] !== 0; };
+class ElementInternals {
+  constructor() { throw new TypeError("Failed to construct 'ElementInternals': Illegal constructor"); }
+  setFormValue(v, state) {
+    I.needArgs(arguments.length, 1, 'setFormValue', 'ElementInternals');
+    const k = associated(this, 'setFormValue');
+    F.setInternalsValue(k.id, value(v));
+  }
+  setValidity(flags = {}, message = '', anchor) {
+    const k = associated(this, 'setValidity');
+    if (flags === null || typeof flags !== 'object') flags = {};
+    const bits = FLAGS.reduce((n, f, i) => (flags[f] ? n | (1 << i) : n), 0);
+    message = String(message);
+    if (bits && message === '') throw new TypeError(on('setValidity') + 'The second argument should not be empty if one or more flags in the first argument are true.');
+    if (anchor !== undefined && anchor !== null) {
+      if (!(anchor instanceof I.HTMLElement)) throw new TypeError(on('setValidity') + "parameter 3 is not of type 'HTMLElement'.");
+      let n = anchor;
+      while (n && n !== k.el) n = n.parentNode || n.host || null;
+      if (!n) throw domErr('NotFoundError', on('setValidity') + 'The Element argument should be a shadow-including inclusive descendant of the target element.');
+    }
+    F.setInternalsValidity(k.id, bits, bits ? message : '', bits && anchor ? anchor[ID] : undefined);
+  }
+  checkValidity() { const k = associated(this, 'checkValidity'); return !invalid(k.id) || (fire(k.el, 'invalid'), false); }
+  reportValidity() {
+    const k = associated(this, 'reportValidity');
+    if (!invalid(k.id)) return true;
+    if (fire(k.el, 'invalid')) F.showMessage(k.id);
+    return false;
+  }
+}
+getters(ElementInternals.prototype, {
+  form() { return wrap(F.owner(associated(this, 'form', true).id)); },
+  labels() { return I.labelsOf(associated(this, 'labels', true).el); },
+  willValidate() { return F.validity(associated(this, 'willValidate', true).id)[1]; },
+  validity() { const k = associated(this, 'validity', true); if (!k.validity) { k.validity = Object.create(G.ValidityState.prototype); k.validity[KEY] = k.id; } return k.validity; },
+  validationMessage() { return F.validity(associated(this, 'validationMessage', true).id)[2]; },
+  shadowRoot() { const r = I.wcN.shadowOf(this[KEY].id); return r == null ? null : wrap(r); },
+  states() {
+    const k = this[KEY];
+    if (!k.states) {
+      k.states = Object.create(CustomStateSet.prototype);
+      const set = new Set();
+      k.states[KEY] = { set, changed: () => { F.setCustomStates(k.id, [...set]); I.mark(); } };
+    }
+    return k.states;
+  },
+});
+// ARIAMixin: kept here instead of in attributes.
+for (const name of Object.getOwnPropertyNames(I.Element.prototype)) {
+  if (name !== 'role' && (!/^aria[A-Z]/.test(name) || name === 'ariaNotify')) continue;
+  const list = name.endsWith('Elements');
+  getters(ElementInternals.prototype, { [name]: [function () { const a = this[KEY].aria; return (a && a[name]) ?? null; }, function (v) {
+    const k = this[KEY];
+    (k.aria || (k.aria = { __proto__: null }))[name] = v === null || v === undefined ? null : list ? Object.freeze([...v]) : name.endsWith('Element') ? v : String(v);
+  }] });
+}
+if (!I.wcN) I.wcN = N.wc();
+I.attachInternals = el => {
+  const fail = why => { throw domErr('NotSupportedError', `Failed to execute 'attachInternals' on 'HTMLElement': ${why}`); };
+  const id = I.nid(el), d = I.ceDefinition(id);
+  if (N.getAttr(id, 'is') !== null) fail('Unable to attach ElementInternals to a customized built-in element.');
+  if (!d) fail('Unable to attach ElementInternals to non-custom elements.');
+  if (d.disabled.includes('internals')) fail('ElementInternals is disabled by disabledFeature static field.');
+  if (states.has(el)) fail('ElementInternals for the specified element was already attached.');
+  states.set(el, true);
+  if (d.form) F.associate(id);
+  const i = Object.create(ElementInternals.prototype);
+  i[KEY] = { el, id, states: null, aria: null, validity: null };
+  return i;
+};
+
+// --- reactions --------------------------------------------------------------
+// Form owner and disabledness of each form-associated element as last told.
+const faces = new Map();
+const callback = (el, f, args) => { try { Reflect.apply(f, el, args); } catch (e) { report(e); } };
+const DISABLED = 1 << 9;
+const tell = (id, s) => {
+  const el = wrap(id);
+  if (!el) { faces.delete(id); return; }
+  const owner = F.owner(id);
+  if (owner !== s.owner) { s.owner = owner; if (s.form.associated) callback(el, s.form.associated, [wrap(owner)]); }
+  const disabled = (F.flags(id) & DISABLED) !== 0;
+  if (disabled !== s.disabled) { s.disabled = disabled; if (s.form.disabled) callback(el, s.form.disabled, [disabled]); }
+};
+const tellAll = () => { for (const [id, s] of [...faces]) tell(id, s); };
+const tellWithin = roots => { for (const [id, s] of [...faces]) if (roots.some(r => contains(r, id))) tell(id, s); };
+const contains = (r, id) => { for (let n = id; n != null; n = N.parent(n) ?? I.wcN.host(n)) if (n === r) return true; return false; };
+I.formAssociate = (el, d) => {
+  const id = el[ID];
+  F.associate(id);
+  const s = { form: d.form, owner: null, disabled: false };
+  faces.set(id, s);
+  tell(id, s);
+};
+I.formReset = form => {
+  const own = [...faces].filter(([, s]) => s.form.reset && s.owner === form[ID]);
+  for (const [id, s] of own) callback(wrap(id), s.form.reset, []);
+};
+const { ceIns, ceRem, ceAttr, ceGone } = I;
+I.ceIns = (pid, added, moved) => { ceIns(pid, added, moved); if (faces.size) tellWithin(added); };
+I.ceRem = (pid, removed) => {
+  const post = ceRem(pid, removed);
+  if (!faces.size) return post;
+  const gone = [...faces].filter(([id]) => removed.some(r => contains(r, id)));
+  return !gone.length ? post : () => { if (post) post(); for (const [id, s] of gone) tell(id, s); };
+};
+I.ceAttr = (id, name) => {
+  const post = ceAttr(id, name);
+  if (!faces.size || !/^(?:disabled|form|id)$/.test(name)) return post;
+  return v => { if (post) post(v); if (name !== 'id' || N.name(id) === 'form') tellAll(); };
+};
+I.ceGone = id => { faces.delete(id); ceGone(id); };
+for (const C of [ElementInternals, CustomStateSet]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+({ ElementInternals, CustomStateSet });
 }

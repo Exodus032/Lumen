@@ -67,6 +67,68 @@ impl ResourceTiming {
     }
 }
 
+/// `NavigateEvent.navigationType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationType {
+    Push,
+    Replace,
+    Reload,
+    Traverse,
+}
+
+impl NavigationType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NavigationType::Push => "push",
+            NavigationType::Replace => "replace",
+            NavigationType::Reload => "reload",
+            NavigationType::Traverse => "traverse",
+        }
+    }
+}
+
+/// A navigation as [`ScriptContext::navigate_event`] tells it.
+#[derive(Clone, Debug)]
+pub struct NavigateEvent<'a> {
+    pub kind: NavigationType,
+    pub url: &'a Url,
+    pub same_document: bool,
+    pub user_initiated: bool,
+    pub cancelable: bool,
+    /// The link followed.
+    pub source: Option<NodeId>,
+    /// `<a download>`: the suggested name.
+    pub download: Option<&'a str>,
+    /// Traversals: [`crate::msg::NavEntry::id`] of the destination.
+    pub entry: Option<u64>,
+}
+
+impl<'a> NavigateEvent<'a> {
+    pub fn new(kind: NavigationType, url: &'a Url, same_document: bool) -> NavigateEvent<'a> {
+        NavigateEvent {
+            kind,
+            url,
+            same_document,
+            user_initiated: false,
+            cancelable: true,
+            source: None,
+            download: None,
+            entry: None,
+        }
+    }
+}
+
+/// What the page's `navigate` listeners decided.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavigateResult {
+    #[default]
+    Proceed,
+    /// Canceled, or script carries it out (`intercept()`).
+    Stop,
+    /// Commit it; script restores the scroll offset when it is done.
+    KeepScroll,
+}
+
 use crate::canvas::CanvasImage;
 use crate::dom::{Document, NodeId};
 use crate::forms::{TextSelection, Validity};
@@ -618,6 +680,16 @@ pub trait ScriptHost {
     /// syncs on its own.
     fn form_sync(&mut self) {}
 
+    /// The validity a form-associated custom element gave itself changed
+    /// ([`crate::forms::Internals`]): update the form flags.
+    fn internals_changed(&mut self) {}
+
+    /// The next submission of `form` sends `entries` (a `formdata` listener
+    /// changed them).
+    fn set_form_entries(&mut self, form: NodeId, entries: Vec<(String, crate::forms::EntryValue)>) {
+        let _ = (form, entries);
+    }
+
     /// [`Self::form_sync`], also when `element` is in a tree that is not in
     /// the document (yet).
     fn form_sync_around(&mut self, element: NodeId) {
@@ -1141,6 +1213,19 @@ pub trait ScriptContext {
     /// check their targets in the next animation frame (sizes also change
     /// without script, e.g. when a stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// The `navigate` event of a navigation the page or the shell carries
+    /// out. Does nothing for pages that do not use the Navigation API.
+    fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
+        let _ = nav;
+        NavigateResult::Proceed
+    }
+
+    /// A same-document navigation of this type was committed (before its
+    /// `popstate`).
+    fn navigated(&mut self, kind: NavigationType) {
+        let _ = kind;
+    }
 
     /// A subresource the page loaded finished: record a
     /// `PerformanceResourceTiming` entry. The default ignores it.

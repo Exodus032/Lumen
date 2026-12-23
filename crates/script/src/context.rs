@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
 use lumen_common::script::{
-    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, PostedMessage,
-    ResourceTiming, ScriptContext, ScriptHost,
+    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, NavigateEvent,
+    NavigateResult, NavigationType, PostedMessage, ResourceTiming, ScriptContext, ScriptHost,
 };
 use lumen_common::{EngineServices, Url};
 use rquickjs::allocator::RustAllocator;
@@ -1530,6 +1530,39 @@ impl ScriptContext for JsContext {
     fn layout_changed(&mut self) {
         if self.shared.observers_active.get() {
             self.shared.raf_wanted.set(true);
+        }
+    }
+
+    fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
+        if !self.shared.navigation_api.get() {
+            return NavigateResult::Proceed;
+        }
+        let answer = self.run(|ctx, i| {
+            let args = (
+                nav.kind.as_str(),
+                nav.url.as_str(),
+                nav.same_document,
+                nav.user_initiated,
+                nav.cancelable,
+                nav.source.map(|n| n.index() as u32),
+                vec![
+                    nav.download.map(str::to_owned),
+                    nav.entry.map(natives::nav_name),
+                ],
+            );
+            self.call::<_, i32>(ctx, i, "navigateEvent", args)
+                .unwrap_or(0)
+        });
+        match answer {
+            Some(1) => NavigateResult::Stop,
+            Some(2) => NavigateResult::KeepScroll,
+            _ => NavigateResult::Proceed,
+        }
+    }
+
+    fn navigated(&mut self, kind: NavigationType) {
+        if self.shared.navigation_api.get() {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "navigated", (kind.as_str(),)));
         }
     }
 

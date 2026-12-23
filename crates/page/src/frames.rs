@@ -1306,6 +1306,8 @@ impl Engine {
             | EngineEvent::TitleChanged(_)
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::DocumentOrigin(_)
+            | EngineEvent::NavigationEntry { .. }
+            | EngineEvent::NavigationState(_)
             | EngineEvent::Exited => {}
             // Only produced for an automation `@frame` eval.
             EngineEvent::EvalResult(result) => self.emit(EngineEvent::EvalResult(result)),

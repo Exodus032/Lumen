@@ -155,12 +155,9 @@ class FormData {
       if (!F.isSubmitButton(sid)) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
       if (F.owner(sid) !== form[ID]) throw domErr('NotFoundError', "Failed to construct 'FormData': The specified element is not owned by this form element.");
     }
-    // File entries come as handles (-1: a file input without files).
-    const flat = F.entries(form[ID], sid);
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      const v = flat[i + 1];
-      this[KEY].push([flat[i], typeof v !== 'number' ? v : v < 0 ? new File([], '', { type: 'application/octet-stream' }) : I.hostFile(v)]);
-    }
+    I.loadChunk('forms');
+    fillFormData(this, form, sid);
+    I.fireFormData(form, this);
   }
   append(k, v, name) { this[KEY].push([String(k), entryValue(v, name)]); }
   set(k, v, name) { k = String(k); const l = this[KEY]; const i = l.findIndex(e => e[0] === k); const val = entryValue(v, name); if (i < 0) l.push([k, val]); else { l[i][1] = val; this[KEY] = l.filter((e, j) => e[0] !== k || j === i); } }
@@ -174,6 +171,19 @@ class FormData {
   *values() { for (const e of this[KEY]) yield e[1]; }
   [Symbol.iterator]() { return this.entries(); }
 }
+// File entries come as handles (-1: a file input without files) or as the
+// `[name, type, bytes]` of a file script made.
+function fillFormData(data, form, sid) {
+  const flat = I.F.entries(form[ID], sid);
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    const v = flat[i + 1];
+    data[KEY].push([flat[i], typeof v === 'string' ? v : typeof v === 'object' ? new File([v[2]], v[0], { type: v[1] }) : v < 0 ? new File([], '', { type: 'application/octet-stream' }) : I.hostFile(v)]);
+  }
+}
+I.formDataOf = (form, sid) => { const data = new FormData(); fillFormData(data, form, sid); return data; };
+// The entries in the form the page takes them (see `forms.rs`).
+I.formValue = v => (typeof v === 'string' ? v : v[KEY].handle !== undefined ? v[KEY].handle : [v.name, v.type, v[KEY].bytes.slice().buffer]);
+I.formEntries = data => data[KEY].flatMap(([k, v]) => [k, I.formValue(v)]);
 function entryValue(v, name) {
   if (v instanceof Blob) {
     if (v instanceof File && name === undefined) return v;
@@ -2148,8 +2158,9 @@ function scrollInto(el, block, inline) {
   if (p.length) scrollToPoint(p[0], p[1]);
 }
 // The rest of a fragment navigation `N.navigate` committed.
-I.fragmentNavigated = () => {
+I.fragmentNavigated = replace => {
   I.loadChunk('win');
+  if (I.navigated) I.navigated(replace ? 'replace' : 'push');
   const ev = new I.PopStateEvent('popstate', { state: null });
   ev[EV].trusted = true;
   dispatch(G, ev);
@@ -4539,7 +4550,7 @@ const inputType = id => { const t = (N.getAttr(id, 'type') || '').trim().toLower
 const buttonType = id => { const t = (N.getAttr(id, 'type') || '').trim().toLowerCase(); return t === 'reset' || t === 'button' ? t : 'submit'; };
 const LISTED = /^(button|fieldset|input|object|output|select|textarea)$/;
 const LABELABLE = /^(button|input|meter|output|progress|select|textarea)$/;
-const labelable = id => N.kind(id) === 1 && N.ns(id) === 0 && LABELABLE.test(N.name(id)) && (N.name(id) !== 'input' || inputType(id) !== 'hidden');
+const labelable = id => N.kind(id) === 1 && N.ns(id) === 0 && (LABELABLE.test(N.name(id)) || (N.name(id).includes('-') && F.associated(id))) && (N.name(id) !== 'input' || inputType(id) !== 'hidden');
 const treeRoot = id => { const a = N.ancestors(id); return a.length ? a[a.length - 1] : id; };
 function labelControl(lid) {
   const f = N.getAttr(lid, 'for');
@@ -4616,8 +4627,30 @@ function submitForm(form, submitter) {
   firing.add(fid);
   let ok;
   try { ok = dispatch(form, ev); } finally { firing.delete(fid); }
-  if (ok) F.submit(fid, sid);
+  if (!ok) return;
+  if (I.formDataStep(form, sid)) F.submit(fid, sid);
 }
+// The `formdata` event of a submission about to happen; what its listeners
+// change is what the page sends.
+const hears = (form, type) => [...N.path(form[ID], false).map(wrap), G].some(t => t && (((t[I.LS] && t[I.LS].get(type)) || []).length || I.getHandler(t, type)));
+// `false`: script carries the submission out, or canceled it.
+I.formDataStep = (form, sid) => {
+  formDataEvent(form, sid);
+  return !I.submitHook || I.submitHook(form, sid == null ? null : wrap(sid));
+};
+const formDataEvent = (form, sid) => {
+  if (!hears(form, 'formdata')) return;
+  I.loadChunk('net');
+  const data = I.formDataOf(form, sid == null ? null : sid);
+  I.fireFormData(form, data);
+  F.setEntries(form[ID], I.formEntries(data));
+};
+I.fireFormData = (form, formData) => {
+  if (!hears(form, 'formdata')) return;
+  const ev = new I.FormDataEvent('formdata', { bubbles: true, formData });
+  ev[EV].trusted = true;
+  dispatch(form, ev);
+};
 function resetForm(form) {
   const fid = form[ID];
   if (resetting.has(fid)) return;
@@ -4626,6 +4659,7 @@ function resetForm(form) {
   try { ok = fire(form, 'reset', true, true); } finally { resetting.delete(fid); }
   if (!ok) return;
   F.reset(fid);
+  if (I.formReset) I.formReset(form);
   for (const id of F.elements(fid, false)) if (N.name(id) === 'output') I.outputReset(wrap(id));
 }
 
@@ -5021,7 +5055,7 @@ htmlClass('HTMLFormElement', ['form'], p => {
     length() { return F.elements(this[ID], false).length; },
   });
   defineProps(p, {
-    submit() { F.submit(this[ID], null); },
+    submit() { if (I.formDataStep(this, null)) F.submit(this[ID], null); },
     requestSubmit(submitter) {
       if (submitter != null) {
         const sid = I.idOf(submitter, 'submitter');
@@ -5047,7 +5081,7 @@ htmlClass('HTMLFieldSetElement', ['fieldset'], p => {
   controlCommon(p, false);
   getters(p, {
     type() { return 'fieldset'; },
-    elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => N.byTag(id, '*').filter(c => N.ns(c) === 0 && LISTED.test(N.name(c))))); },
+    elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => N.byTag(id, '*').filter(c => N.ns(c) === 0 && (LISTED.test(N.name(c)) || (N.name(c).includes('-') && F.associated(c)))))); },
   });
 });
 htmlClass('HTMLOutputElement', ['output'], p => {
@@ -6353,7 +6387,7 @@ for (const part of Object.keys(URLI)) {
 defineProps(location, {
   assign(url) { navigate(N.resolve(String(url)) ?? String(url), false); },
   replace(url) { navigate(N.resolve(String(url)) ?? String(url), true); },
-  reload() { N.historyGo(0); },
+  reload() { if (!I.reloadHook || I.reloadHook()) N.historyGo(0); },
   toString() { return N.docUrl(); },
   valueOf() { return this; },
 });
@@ -6373,18 +6407,29 @@ getters(history, {
   state() { return historyState(); },
   scrollRestoration: [function () { return N.historyManual(null) ? 'manual' : 'auto'; }, function (v) { if (v === 'auto' || v === 'manual') N.historyManual(v === 'manual'); }],
 });
-const serializeState = state => {
+const serializeState = (state, on) => {
   if (state === undefined || state === null) return null;
   let json;
-  try { json = JSON.stringify(state); } catch (e) { throw domErr('DataCloneError', 'The state object could not be cloned: ' + e.message); }
+  const check = (_, v) => { if (typeof v === 'function' || typeof v === 'symbol') throw domErr('DataCloneError', `${on}${String(v)} could not be cloned.`); return v; };
+  try { json = JSON.stringify(state, check); } catch (e) { throw e instanceof DOMException ? e : domErr('DataCloneError', `${on}The state object could not be cloned: ${e.message}`); }
   return json === undefined ? null : json;
 };
+I.serializeState = serializeState;
+const writeState = (state, url, replace) => {
+  const json = serializeState(state, `Failed to execute '${replace ? 'replace' : 'push'}State' on 'History': `);
+  url = url == null ? null : String(url);
+  if (I.navigateHook) { const to = url === null ? N.docUrl() : N.resolve(url); if (to !== null && !I.navigateHook(to, replace, json)) return; }
+  N.pushState(json, url, replace);
+  stateCache = { json: undefined, value: null };
+  if (I.navigated) I.navigated(replace ? 'replace' : 'push');
+};
+const traverse = delta => { if (!I.traverseHook || !I.traverseHook(delta)) N.historyGo(delta); };
 defineProps(history, {
-  pushState(state, title, url) { needArgs(arguments.length, 2, 'pushState', 'History'); N.pushState(serializeState(state), url == null ? null : String(url), false); stateCache = { json: undefined, value: null }; },
-  replaceState(state, title, url) { needArgs(arguments.length, 2, 'replaceState', 'History'); N.pushState(serializeState(state), url == null ? null : String(url), true); stateCache = { json: undefined, value: null }; },
-  back() { N.historyGo(-1); },
-  forward() { N.historyGo(1); },
-  go(delta) { N.historyGo(delta | 0); },
+  pushState(state, title, url) { needArgs(arguments.length, 2, 'pushState', 'History'); writeState(state, url, false); },
+  replaceState(state, title, url) { needArgs(arguments.length, 2, 'replaceState', 'History'); writeState(state, url, true); },
+  back() { traverse(-1); },
+  forward() { traverse(1); },
+  go(delta) { traverse(delta | 0); },
 });
 getters(G, {
   location: [function () { return location; }, function (v) { location.href = v; }],
@@ -6858,7 +6903,7 @@ toProto(history, History.prototype);
 I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: performanceObj });
 
 I.assign(I, { checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
-  FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent });
+  FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
 ({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, webkitRequestAnimationFrame: G.requestAnimationFrame, webkitCancelAnimationFrame: G.cancelAnimationFrame, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
   PerformanceEventTiming, LargestContentfulPaint, LayoutShift, PerformanceLongTaskTiming, PerformanceElementTiming, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
@@ -7285,7 +7330,9 @@ function upgrade(el, d) {
     }
   }
   if (N.connected(id)) connectedReaction(el, d);
+  if (d.form) face(el, d);
 }
+const face = (el, d) => { I.loadChunk('internals'); I.formAssociate(el, d); };
 I.ceConstruct = C => {
   const d = byCtor.get(C);
   if (!d) illegal();
@@ -7296,6 +7343,7 @@ I.ceConstruct = C => {
     if (d.extends !== null) N.setAttr(el[ID], 'is', d.name);
     upgraded.set(el[ID], d);
     W.defined(el[ID]);
+    if (d.form) face(el, d);
   }
   Object.setPrototypeOf(el, C.prototype);
   return el;
@@ -7386,6 +7434,8 @@ class CustomElementRegistry {
       connected: fn('connectedCallback'), disconnected: fn('disconnectedCallback'), adopted: fn('adoptedCallback'),
       attributeChanged: fn('attributeChangedCallback'),
       observed: oa == null ? [] : Array.from(oa, String),
+      disabled: C.disabledFeatures == null ? [] : Array.from(C.disabledFeatures, String),
+      form: C.formAssociated ? { associated: fn('formAssociatedCallback'), disabled: fn('formDisabledCallback'), reset: fn('formResetCallback') } : null,
     };
     defs.set(name, d);
     byCtor.set(C, d);
@@ -7426,29 +7476,9 @@ defineProps(G.Document.prototype, {
     return createElement.call(this, name);
   },
 });
-class ElementInternals {
-  constructor() { illegal(); }
-  setFormValue() {}
-  setValidity() {}
-  checkValidity() { return true; }
-  reportValidity() { return true; }
-}
-getters(ElementInternals.prototype, {
-  form() { return null; },
-  labels() { return []; },
-  validity() { return { valid: true }; },
-  validationMessage() { return ''; },
-  willValidate() { return false; },
-  shadowRoot() { const r = W.shadowOf(this[KEY]); return r == null ? null : wrap(r); },
-  states() { return memo(this, 'states', () => new Set()); },
-});
-defineProps(HTMLElement.prototype, {
-  attachInternals() {
-    const i = Object.create(ElementInternals.prototype);
-    i[KEY] = nid(this);
-    return i;
-  },
-});
+// (`ElementInternals` and form-associated elements: the `internals` chunk.)
+I.ceDefinition = id => upgraded.get(id);
+defineProps(HTMLElement.prototype, { attachInternals() { I.loadChunk('internals'); return I.attachInternals(this); } });
 
 // --- CSSOM ----------------------------------------------------------------------
 // Rule lists are parsed here on first `cssRules` access; modified sheets go
@@ -8621,10 +8651,10 @@ I.WC = {
   W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
-for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [ElementInternals, 'ElementInternals'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
   CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
-  Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ElementInternals });
+  Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
 }
 //# chunk intl
 'use strict';

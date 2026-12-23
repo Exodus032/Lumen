@@ -3410,6 +3410,18 @@ impl ScriptHost for DocState {
         self.sync_forms_pending();
     }
 
+    fn internals_changed(&mut self) {
+        self.sync_forms_flags();
+    }
+
+    fn set_form_entries(
+        &mut self,
+        form: NodeId,
+        entries: Vec<(String, lumen_common::forms::EntryValue)>,
+    ) {
+        self.forms.entries = Some((form, entries));
+    }
+
     fn form_sync_around(&mut self, element: NodeId) {
         self.sync_forms_around(element);
     }

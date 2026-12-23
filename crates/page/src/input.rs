@@ -14,7 +14,10 @@ use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineEvent, InputEvent, Key, KeyEvent,
     Modifiers, MouseButton, NamedKey,
 };
-use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail, ScriptHost as _};
+use lumen_common::script::{
+    DomEvent, EventDetail, EventTarget, MouseDetail, NavigateEvent, NavigateResult, NavigationType,
+    ScriptHost as _,
+};
 use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
@@ -83,6 +86,8 @@ struct Link {
     url: Url,
     /// `target="_blank"`.
     blank: bool,
+    /// The `<a>` or `<area>` (`None`: a link in a PDF).
+    element: Option<NodeId>,
 }
 
 fn button_bit(button: MouseButton) -> u16 {
@@ -699,6 +704,15 @@ impl Engine {
                 (st.client(), st.doc.sandbox())
             };
             if self.download_allowed(sandbox) {
+                let nav = NavigateEvent {
+                    source: link.element,
+                    download: Some(&filename),
+                    user_initiated: true,
+                    ..NavigateEvent::new(NavigationType::Push, &link.url, false)
+                };
+                if self.navigate_event(&nav) == NavigateResult::Stop {
+                    return;
+                }
                 self.emit(EngineEvent::Download(DownloadRequest {
                     url: link.url,
                     filename,
@@ -717,7 +731,7 @@ impl Engine {
             return;
         }
         let disposition = disposition(button, modifiers, link.blank);
-        if disposition == Disposition::CurrentTab && self.follow_fragment(&link.url) {
+        if disposition == Disposition::CurrentTab && self.follow_fragment(&link.url, link.element) {
             return;
         }
         let Some(state) = self.state() else { return };
@@ -766,7 +780,11 @@ impl Engine {
         if let Some((url, cursor)) = element.and_then(|e| st.pdf.as_deref()?.hover(e, pos)) {
             return Some(Hit {
                 element,
-                link: url.map(|url| Link { url, blank: false }),
+                link: url.map(|url| Link {
+                    url,
+                    blank: false,
+                    element: None,
+                }),
                 cursor,
             });
         }
@@ -1309,7 +1327,11 @@ fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
         let blank = el
             .attr("target")
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
-        Some(Link { url, blank })
+        Some(Link {
+            url,
+            blank,
+            element: Some(id),
+        })
     })
 }
 

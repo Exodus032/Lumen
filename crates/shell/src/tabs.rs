@@ -119,6 +119,8 @@ pub struct Tab {
     sent_viewport: Option<(Size, f32)>,
     /// URL of the last `Navigate` sent.
     nav_target: Option<Url>,
+    /// The Navigation API state the page gave the navigation it starts.
+    next_nav_state: Option<Arc<str>>,
     /// The document the engine shows ([`Entry::document`]); 0: none, or an
     /// error page.
     document: u64,
@@ -207,6 +209,7 @@ impl Tab {
             hidden_since: Some(now),
             sent_viewport: None,
             nav_target: None,
+            next_nav_state: None,
             document: 0,
             accepting: true,
             pending_visit: None,
@@ -1282,6 +1285,11 @@ impl TabManager {
         t.resend = None;
         t.popup = None; // the page drops its open list on navigation
         t.bubble = None;
+        if let Some(state) = t.next_nav_state.take()
+            && kind == LoadKind::Normal
+        {
+            t.session.current_mut().nav.state = Some(state);
+        }
         t.send(EngineCommand::SetSessionEntry(t.session.message()));
         t.send(EngineCommand::Navigate {
             url,
@@ -1560,6 +1568,8 @@ impl TabManager {
                     | EngineEvent::HistoryUpdate { .. }
                     | EngineEvent::ScrollRestoration(_)
                     | EngineEvent::HistoryTraverse(_)
+                    | EngineEvent::NavigationEntry { .. }
+                    | EngineEvent::NavigationState(_)
                     | EngineEvent::KeyUnhandled(_)
                     | EngineEvent::Dialog(_)
                     | EngineEvent::SelectPopup(Some(_))
@@ -1585,8 +1595,11 @@ impl TabManager {
                     entry.url = url.clone();
                     entry.title = t.title.clone();
                     entry.document = t.document;
+                    entry.nav.origin = Some(t.origin.clone());
                 } else {
                     t.document = entry.document;
+                    // (`DocumentOrigin` follows when it is another.)
+                    entry.nav.origin = Some(url.origin());
                     if entry.url != url {
                         // Redirected: a POST that ends elsewhere was turned
                         // into a GET (303) or must not be re-posted unasked.
@@ -1612,6 +1625,7 @@ impl TabManager {
                 true
             }
             EngineEvent::DocumentOrigin(origin) => {
+                t.session.current_mut().nav.origin = Some(origin.clone());
                 t.origin = origin;
                 false
             }
@@ -1835,6 +1849,19 @@ impl TabManager {
             }
             EngineEvent::ScrollRestoration(manual) => {
                 t.session.current_mut().manual_scroll = manual;
+                false
+            }
+            EngineEvent::NavigationEntry {
+                index,
+                key,
+                id,
+                state,
+            } => {
+                t.session.set_nav(index, key, id, state);
+                false
+            }
+            EngineEvent::NavigationState(state) => {
+                t.next_nav_state = Some(state);
                 false
             }
             EngineEvent::HistoryTraverse(delta) => {
@@ -3191,6 +3218,7 @@ mod tests {
             ..SessionEntry::default()
         };
         h.mgr.back();
+        entry.nav = h.mgr.active().unwrap().session().message().nav;
         assert!(h.saw(id, &EngineCommand::SetSessionEntry(entry.clone())));
         let commit = EngineEvent::NavigationCommitted {
             url: u("https://a.test/"),
@@ -3199,6 +3227,7 @@ mod tests {
         assert!(!h.mgr.active().unwrap().is_loading());
         h.mgr.forward();
         entry.index = 1;
+        entry.nav = h.mgr.active().unwrap().session().message().nav;
         entry.scroll = Point::new(0.0, 900.0);
         assert!(h.saw(id, &EngineCommand::SetSessionEntry(entry)));
         let commit = EngineEvent::NavigationCommitted {

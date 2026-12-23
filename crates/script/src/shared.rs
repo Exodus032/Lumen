@@ -599,6 +599,8 @@ pub(crate) struct Shared {
     /// `performance.now()` at the start and end of `DOMContentLoaded` and
     /// window `load` dispatch (0 = not yet): `performance.timing`.
     pub nav_timing: Cell<[f64; 4]>,
+    /// The page uses the Navigation API (`navigation` chunk).
+    pub navigation_api: Cell<bool>,
     /// Finished subresources (PerformanceResourceTiming), newest last:
     /// bounded by `perf_limit` (250 like browsers by default).
     pub perf_resources: RefCell<VecDeque<PerfResource>>,
@@ -801,6 +803,7 @@ impl Shared {
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
             nav_timing: Cell::new([0.0; 4]),
+            navigation_api: Cell::new(false),
             perf_resources: RefCell::new(VecDeque::new()),
             perf_next_id: Cell::new(1),
             perf_limit: Cell::new(250),
