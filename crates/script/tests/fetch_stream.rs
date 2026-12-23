@@ -35,6 +35,64 @@ fn pump_until(f: &mut Fixture, what: &str, done: impl Fn(&Fixture) -> bool) {
     }
 }
 
+/// A request whose helper thread panics fails like any other, and frees its
+/// place: more of them than run at a time do not stop the next request.
+#[test]
+fn panicking_requests_fail_and_free_their_slots() {
+    let fetcher = MapFetcher::new().with("https://example.com/ok", "text/plain", "hello");
+    let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
+    f.run(
+        r#"const xhr = path => new Promise(done => {
+             const x = new XMLHttpRequest();
+             x.onloadend = () => done(x.status + x.responseText);
+             x.open('GET', path);
+             x.send();
+           });
+           (async () => {
+             const all = [];
+             for (let i = 0; i < 8; i++) {
+               all.push(xhr('/panic'), fetch('/panic').then(() => 'loaded', e => e.name));
+             }
+             console.log(String(await Promise.all(all)));
+             console.log(await xhr('/ok'), await (await fetch('/ok')).text());
+           })();"#,
+    );
+    pump_until(&mut f, "every request ends", |f| {
+        f.host.borrow().logs().len() >= 2
+    });
+    let failed = ["0", "TypeError"].repeat(8).join(",");
+    assert_eq!(f.host.borrow().logs(), [failed, "200hello hello".into()]);
+}
+
+/// Values that would end the header line are refused; white space around a
+/// value is not part of it.
+#[test]
+fn header_values_are_checked() {
+    let fetcher = MapFetcher::new().with("https://example.com/ok", "text/plain", "hello");
+    let mut f = fixture_with(&ScriptEngine::new(), doc(), fetcher);
+    f.run(
+        r#"const bad = ['x\r\nCookie: a=b', 'a\nb', 'a\0b'];
+           const thrown = g => { try { g(); return 'none'; } catch (e) { return e.name; } };
+           const names = [];
+           for (const value of bad) {
+             const x = new XMLHttpRequest();
+             x.open('GET', '/ok');
+             const h = new Headers();
+             names.push(
+               thrown(() => h.append('Accept', value)),
+               thrown(() => h.set('Accept', value)),
+               thrown(() => new Request('/ok', { headers: { Accept: value } })),
+               thrown(() => x.setRequestHeader('Accept', value)));
+           }
+           console.log([...new Set(names)].join());
+           console.log(JSON.stringify(new Headers({ a: ' \t\r\nx\ty \n' }).get('a')));"#,
+    );
+    assert_eq!(
+        f.host.borrow().logs(),
+        ["TypeError,SyntaxError", r#""x\ty""#]
+    );
+}
+
 #[test]
 fn streaming_statuses_and_bodies_without_timers() {
     let fetcher = MapFetcher::new()

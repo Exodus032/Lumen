@@ -1171,7 +1171,10 @@ impl Connection {
                 self.flush_tls_writes()?;
             }
         }
+        // (Before the server is verified, a resumed TLS session names those
+        // of the connection its ticket comes from.)
         if self.params.is_none()
+            && self.spaces[2].keys.is_some()
             && let Some(raw) = self.tls.quic_transport_parameters().map(<[u8]>::to_vec)
         {
             let params = PeerParams::parse(&raw)?;
