@@ -67,6 +67,7 @@ pub mod security;
 pub mod site;
 pub mod style;
 pub mod text;
+pub mod timeline;
 
 use std::sync::Arc;
 

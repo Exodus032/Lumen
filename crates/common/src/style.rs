@@ -1035,6 +1035,16 @@ pub struct AnimationRun {
     pub direction: AnimationDirection,
     pub fill: AnimationFillMode,
     pub timing: TimingFunction,
+    /// Driven by scrolling instead of the clock (`animation-timeline`).
+    pub drive: Option<Arc<crate::timeline::Drive>>,
+}
+
+/// A running animation of `node` that scrolling drives.
+#[derive(Clone, Debug)]
+pub struct DrivenAnimation {
+    pub node: NodeId,
+    pub name: Arc<str>,
+    pub drive: Arc<crate::timeline::Drive>,
 }
 
 /// One `transition` item (`property` lowercase; `all` for every property).
@@ -3662,6 +3672,23 @@ pub trait StyleEngine: Send + Sync {
     /// can show on its animation frames; with none an idle page does no
     /// work.
     fn motion_targets(&self, _styles: &StyleMap) -> Vec<MotionTarget> {
+        Vec::new()
+    }
+
+    /// The running animations that scrolling drives.
+    fn driven_animations(&self, _styles: &StyleMap) -> Vec<DrivenAnimation> {
+        Vec::new()
+    }
+
+    /// Set how far each of `animations` is on its timeline's range (`None`:
+    /// the timeline is inactive); returns the elements (ascending) whose
+    /// animated values change, to be refreshed by [`Self::tick_motion`].
+    fn set_animation_positions(
+        &self,
+        _styles: &mut StyleMap,
+        _animations: &[DrivenAnimation],
+        _positions: &[Option<f32>],
+    ) -> Vec<NodeId> {
         Vec::new()
     }
 

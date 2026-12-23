@@ -32,6 +32,7 @@ use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
 use lumen_common::geom::{Edges, Size};
+use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{Clear, Direction};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
@@ -1600,7 +1601,13 @@ fn motion_starts(
         Some(runs) => {
             let before = old.and_then(|o| o.animations.as_deref()).unwrap_or(&[]);
             for run in runs.iter() {
-                if !before.iter().any(|b| b.name == run.name) {
+                if before.iter().any(|b| b.name == run.name) {
+                    motion.redrive(id, run);
+                    continue;
+                }
+                if run.drive.is_some() {
+                    motion.start_anim(id, run);
+                } else {
                     styles.push_motion(MotionStart {
                         node: id,
                         name: run.name.clone(),
@@ -1654,6 +1661,12 @@ fn transition_starts(
             if running || just_finished {
                 continue;
             }
+            let ends = prop.and_then(|p| {
+                Some((computed_motion_value(old, p)?, computed_motion_value(new, p)?))
+            });
+            if ends.as_ref().is_some_and(|(a, b)| !a.interpolates_to(b)) {
+                continue;
+            }
             styles.push_motion(MotionStart {
                 node: id,
                 name: Arc::from(*name),
@@ -1662,12 +1675,7 @@ fn transition_starts(
                 duration: t.duration,
                 iterations: 1.0,
             });
-            if let Some(prop) = prop
-                && let (Some(from), Some(to)) = (
-                    computed_motion_value(old, prop),
-                    computed_motion_value(new, prop),
-                )
-            {
+            if let (Some(prop), Some((from, to))) = (prop, ends) {
                 motion.start_trans(id, prop, t.duration, t.delay, t.timing, from, to);
             }
         }
@@ -1689,6 +1697,9 @@ fn motion_prop_for(prop: Prop) -> Option<MotionProp> {
         Prop::Opacity => MotionProp::Opacity,
         Prop::Visibility => MotionProp::Visibility,
         Prop::Transform => MotionProp::Transform,
+        Prop::Translate => MotionProp::Translate,
+        Prop::Rotate => MotionProp::Rotate,
+        Prop::Scale => MotionProp::Scale,
         Prop::Color => MotionProp::Color,
         Prop::BackgroundColor => MotionProp::BackgroundColor,
         Prop::BorderTopColor => MotionProp::BorderTopColor,
@@ -1722,6 +1733,8 @@ fn computed_motion_value(style: &ComputedStyle, prop: MotionProp) -> Option<Moti
         MotionProp::Opacity => MotionValue::Opacity(style.opacity),
         MotionProp::Visibility => MotionValue::Visibility(style.visibility),
         MotionProp::Transform => MotionValue::Transform(transform_ops_from_style(style)),
+        // (Only known composed; [`Builder::own_motion_value`].)
+        MotionProp::Translate | MotionProp::Rotate | MotionProp::Scale => return None,
         MotionProp::Color => MotionValue::Color(style.color),
         MotionProp::BackgroundColor => MotionValue::Color(style.background_color),
         MotionProp::BorderColor => MotionValue::BorderColors([
@@ -1928,6 +1941,48 @@ pub(crate) fn motion_targets(styles: &StyleMap) -> Vec<MotionTarget> {
         .engine_data_ref()
         .and_then(|d| d.downcast_ref::<DocCache>())
         .map_or_else(Vec::new, |c| c.motion.targets())
+}
+
+/// The running animations that scrolling drives.
+pub(crate) fn driven_animations(styles: &StyleMap) -> Vec<DrivenAnimation> {
+    let cache = styles.engine_data_ref().and_then(|d| d.downcast_ref::<DocCache>());
+    let mut out: Vec<DrivenAnimation> = Vec::new();
+    for (&node, runs) in cache.iter().flat_map(|c| &c.motion.anims) {
+        out.extend(runs.iter().filter_map(|a| {
+            Some(DrivenAnimation {
+                node,
+                name: a.name.clone(),
+                drive: a.drive.clone()?,
+            })
+        }));
+    }
+    out
+}
+
+/// Set how far they are ([`StyleEngine::set_animation_positions`]).
+///
+/// [`StyleEngine::set_animation_positions`]: lumen_common::style::StyleEngine
+pub(crate) fn set_animation_positions(
+    styles: &mut StyleMap,
+    animations: &[DrivenAnimation],
+    positions: &[Option<f32>],
+) -> Vec<NodeId> {
+    let cache = styles.engine_data().as_mut().and_then(|d| d.downcast_mut::<DocCache>());
+    let Some(cache) = cache else { return Vec::new() };
+    let mut changed = Vec::new();
+    for (d, &position) in animations.iter().zip(positions) {
+        let runs = cache.motion.anims.get_mut(&d.node).into_iter().flatten();
+        for a in runs.filter(|a| a.name == d.name && a.position != position) {
+            let before = a.progress_at(0.0);
+            a.position = position;
+            if a.progress_at(0.0) != before {
+                changed.push(d.node);
+            }
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    changed
 }
 
 /// Animatable longhands whose change starts a transition, with their
@@ -3225,6 +3280,10 @@ struct Flags {
     /// Specified `translate`, `scale` and `transform` functions: composed
     /// in that order in `finish` when either individual property is set.
     transform_parts: [Option<Arc<[TransformFn]>>; 4],
+    /// Animated values of [`Self::transform_parts`].
+    motion_parts: [Option<Vec<MOp>>; 4],
+    /// The composed list a transition is at.
+    motion_transform: Option<Vec<MOp>>,
     /// `isolation`, `will-change` and `contain` each asking for a
     /// stacking context (combined into `ComputedStyle::isolate`).
     isolate_parts: [bool; 3],
@@ -3902,6 +3961,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 image_extras: None,
                 bg_lists: [None, None, None, None],
                 transform_parts: [None, None, None, None],
+                motion_parts: [None, None, None, None],
+                motion_transform: None,
                 isolate_parts: [false; 3],
                 stretch: [false; 6],
                 will_contain: false,
@@ -3999,6 +4060,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                         .unwrap_or_default(),
                     fill: AnimationFillMode::from_css(nth(fills, i, "none")).unwrap_or_default(),
                     timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
+                    drive: None,
                 })
                 .collect();
             (!runs.is_empty()).then(|| runs.into())
@@ -4147,6 +4209,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         self.motion_texts(&winners);
         self.apply_others(matched);
+        self.drive_animations(&winners);
         self.mask_layers();
         // Chrome's `LayoutTheme::IsControlStyled`: an author border,
         // border radius or background turns the native look off.
@@ -4155,6 +4218,40 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .iter()
                 .any(|&p| matches!(winners[p as usize], Some((_, origin, _)) if origin > 0));
         self.apply_motion();
+    }
+
+    /// What drives the animations with an `animation-timeline`.
+    fn drive_animations(&mut self, w: &Winners<'_>) {
+        use lumen_common::timeline::{Drive, Edge, Timeline};
+        let (Some(runs), Some(timelines)) =
+            (&self.s.animations, self.s.property_text("animation-timeline"))
+        else {
+            return;
+        };
+        let list = |text: Option<&Arc<str>>| -> Vec<String> {
+            let text = text.map_or("", |t| &**t);
+            let parts = crate::cssom_value::split_top(text, ',').into_iter();
+            parts.map(|p| p.trim().to_owned()).collect()
+        };
+        let timelines = list(Some(timelines));
+        let starts = list(self.s.property_text("animation-range-start"));
+        let ends = list(self.s.property_text("animation-range-end"));
+        let Some((Value::Anim(names), ..)) = w[Prop::AnimationName as usize] else {
+            return;
+        };
+        let mut runs: Vec<AnimationRun> = runs.to_vec();
+        for run in &mut runs {
+            let k = names.iter().position(|n| **n == *run.name).unwrap_or(0);
+            let nth = |l: &[String]| l.get(k % l.len().max(1)).cloned().unwrap_or_default();
+            run.drive = Timeline::parse(&nth(&timelines)).map(|timeline| {
+                Arc::new(Drive {
+                    timeline,
+                    start: Edge::parse(&nth(&starts), false),
+                    end: Edge::parse(&nth(&ends), true),
+                })
+            });
+        }
+        self.s.animations = Some(runs.into());
     }
 
     /// Every layer of a `mask` that one image does not describe.
@@ -4539,7 +4636,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         if let Some(list) = motion.trans.get(&self.id) {
             for t in list {
                 let Some(p) = t.progress(now) else { continue };
-                let Some(to) = computed_motion_value(&self.s, t.prop) else {
+                let Some(to) = self.own_motion_value(t.prop, true) else {
                     continue;
                 };
                 let current = t
@@ -4590,14 +4687,14 @@ impl<'b, 'a> Builder<'b, 'a> {
             return effect;
         };
         // Offsets without a `transform` use the underlying one.
-        let mut lists = vec![transform_ops_from_style(&self.s)];
+        let mut lists = vec![self.composed_transform()];
         let mut transforms = false;
         for d in kf.frames.iter().flat_map(|(_, block)| &block.decls) {
             let Some(prop) = motion_prop_for(d.prop) else {
                 continue;
             };
             effect.layout |= prop.affects_layout();
-            if prop == MotionProp::Transform {
+            if prop.transform_part().is_some() {
                 transforms = true;
                 if let Some(MotionValue::Transform(ops)) =
                     self.motion_keyframe_value(d.prop, prop, &d.value)
@@ -4622,7 +4719,14 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut updates: Vec<(MotionProp, MotionValue)> = Vec::new();
         self.keyframe_values(kf, progress, &mut updates);
         for (prop, value) in updates {
-            self.set_motion_value(prop, value);
+            match (prop.transform_part(), value) {
+                (Some(part), MotionValue::Transform(ops)) => {
+                    self.f.motion_transform = None;
+                    self.part_text(part, &ops);
+                    self.f.motion_parts[part] = Some(ops);
+                }
+                (_, value) => self.set_motion_value(prop, value),
+            }
         }
     }
 
@@ -4684,7 +4788,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             };
             let at = |v: Option<&Value>| match v {
                 Some(v) => self.motion_keyframe_value(prop, mprop, v),
-                None => computed_motion_value(&self.s, mprop),
+                None => self.own_motion_value(mprop, false),
             };
             let (Some(a), Some(b)) = (at(lo_val), at(hi_val)) else {
                 continue;
@@ -4703,6 +4807,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         v: &Value,
     ) -> Option<MotionValue> {
         Some(match v {
+            Value::WithText(v, _) => return self.motion_keyframe_value(prop, mprop, v),
             Value::Number(n) if prop == Prop::Opacity => MotionValue::Opacity(n.clamp(0.0, 1.0)),
             Value::Color(c) => MotionValue::Color(c.resolve(self.s.color, self.s.color_scheme)),
             Value::Transform(t) => {
@@ -4785,10 +4890,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.f.border_color_current[i] = false;
             }
             (MotionProp::Transform, MotionValue::Transform(ops)) => {
-                self.f.transform_parts = [None, None, None, None];
-                let (transform, matrix) = self.ops_to_transform(&ops);
-                self.s.transform = transform;
-                self.s.transform_matrix = matrix;
+                self.f.motion_transform = Some(ops);
             }
             (MotionProp::Width, MotionValue::LengthAuto(v)) => self.s.width = v,
             (MotionProp::Height, MotionValue::LengthAuto(v)) => self.s.height = v,
@@ -4807,6 +4909,57 @@ impl<'b, 'a> Builder<'b, 'a> {
             (MotionProp::PaddingBottom, MotionValue::Length(v)) => self.s.padding.bottom = v,
             (MotionProp::PaddingLeft, MotionValue::Length(v)) => self.s.padding.left = v,
             _ => {}
+        }
+    }
+
+    /// The computed text of an animated `translate`, `rotate` or `scale`.
+    fn part_text(&mut self, part: usize, ops: &[MOp]) {
+        use crate::cssom_value::num;
+        let (name, text) = match (part, ops) {
+            (0, [MOp::Translate(x, y)]) => {
+                let y = Some(lin_text(*y)).filter(|y| y != "0px");
+                let y = y.map_or_else(String::new, |y| format!(" {y}"));
+                ("translate", format!("{}{y}", lin_text(*x)))
+            }
+            (1, [MOp::Rotate(deg)]) => ("rotate", format!("{}deg", num(f64::from(*deg)))),
+            (2, [MOp::Scale(x, y)]) if x == y => ("scale", num(f64::from(*x))),
+            (2, [MOp::Scale(x, y)]) => (
+                "scale",
+                format!("{} {}", num(f64::from(*x)), num(f64::from(*y))),
+            ),
+            _ => return,
+        };
+        self.s.set_property_text(name, false, Some(text.into()));
+    }
+
+    /// `translate`, `rotate`, `scale`, the offset path and `transform`, as
+    /// animated.
+    fn composed_transform(&self) -> Vec<MOp> {
+        let mut all: Vec<MOp> = Vec::new();
+        for k in 0..4 {
+            if k == 3 {
+                all.extend(self.offset_ops());
+            }
+            all.extend(self.transform_part(k));
+        }
+        all
+    }
+
+    fn transform_part(&self, k: usize) -> Vec<MOp> {
+        match (&self.f.motion_parts[k], &self.f.transform_parts[k]) {
+            (Some(ops), _) => ops.clone(),
+            (None, Some(fns)) => self.transform_fn_ops(fns),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// The element's own value of `prop` before it is animated further;
+    /// `composed`: a transition's, which knows only whole transforms.
+    fn own_motion_value(&self, prop: MotionProp, composed: bool) -> Option<MotionValue> {
+        match prop.transform_part() {
+            Some(_) if composed => Some(MotionValue::Transform(self.composed_transform())),
+            Some(k) => Some(MotionValue::Transform(self.transform_part(k))),
+            None => computed_motion_value(&self.s, prop),
         }
     }
 
@@ -6040,16 +6193,15 @@ impl<'b, 'a> Builder<'b, 'a> {
     fn finish(mut self) -> (ComputedStyle, Option<GridNames>) {
         let parent = self.parent;
         self.s.isolate = self.f.isolate_parts.iter().any(|&f| f);
-        let offset = self.offset_ops();
-        if self.f.transform_parts.iter().any(Option::is_some) || !offset.is_empty() {
-            // `translate`, `rotate`, `scale`, the offset path, `transform`.
-            let mut all: Vec<MOp> = Vec::new();
-            for (k, part) in self.f.transform_parts.iter().enumerate() {
-                if k == 3 {
-                    all.extend(&offset);
-                }
-                all.extend(self.transform_fn_ops(part.as_deref().unwrap_or(&[])));
-            }
+        if self.f.transform_parts.iter().any(Option::is_some)
+            || self.f.motion_parts.iter().any(Option::is_some)
+            || self.f.motion_transform.is_some()
+            || self.s.property_text("offset-path").is_some()
+        {
+            let all = match self.f.motion_transform.take() {
+                Some(ops) => ops,
+                None => self.composed_transform(),
+            };
             (self.s.transform, self.s.transform_matrix) = self.ops_to_transform(&all);
         }
         self.finish_space();

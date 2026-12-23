@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::dom::{Document, NodeId};
+use lumen_common::timeline::Drive;
 use lumen_common::style::{
     AnimationDirection, AnimationFillMode, AnimationRun, CalcLength, Color, LengthPercentage,
     LengthPercentageAuto, MotionTarget, TimingFunction, TransformOp, TransformOrigin,
@@ -92,6 +93,16 @@ pub(crate) enum MotionValue {
 }
 
 impl MotionValue {
+    /// Whether there are values between the two (none next to `auto`).
+    pub(crate) fn interpolates_to(&self, to: &MotionValue) -> bool {
+        match (self, to) {
+            (MotionValue::LengthAuto(a), MotionValue::LengthAuto(b)) => {
+                lpa_to_lin(*a).is_some() && lpa_to_lin(*b).is_some()
+            }
+            _ => true,
+        }
+    }
+
     pub(crate) fn interpolate(&self, to: &MotionValue, t: f32) -> Option<MotionValue> {
         let t = t.clamp(0.0, 1.0);
         Some(match (self, to) {
@@ -143,6 +154,9 @@ pub(crate) enum MotionProp {
     Opacity,
     Visibility,
     Transform,
+    Translate,
+    Rotate,
+    Scale,
     Color,
     BackgroundColor,
     /// All four border colors.
@@ -177,6 +191,9 @@ impl MotionProp {
             self,
             MotionProp::Opacity
                 | MotionProp::Transform
+                | MotionProp::Translate
+                | MotionProp::Rotate
+                | MotionProp::Scale
                 | MotionProp::Color
                 | MotionProp::BackgroundColor
                 | MotionProp::BorderColor
@@ -185,6 +202,18 @@ impl MotionProp {
                 | MotionProp::BorderBottomColor
                 | MotionProp::BorderLeftColor
         )
+    }
+
+    /// Its place in the composed transform (`translate`, `rotate`, `scale`,
+    /// `transform`).
+    pub(crate) fn transform_part(self) -> Option<usize> {
+        Some(match self {
+            MotionProp::Translate => 0,
+            MotionProp::Rotate => 1,
+            MotionProp::Scale => 2,
+            MotionProp::Transform => 3,
+            _ => return None,
+        })
     }
 
     /// The animatable property a `transition-property` name selects, if
@@ -235,6 +264,10 @@ pub(crate) struct Anim {
     pub start: Instant,
     /// What its keyframes animate (`None`: not looked at yet).
     pub effect: Option<Effect>,
+    /// Driven by scrolling: `position` replaces the clock.
+    pub drive: Option<Arc<Drive>>,
+    /// How far along the range of its timeline (0 to 1 inside it).
+    pub position: Option<f32>,
 }
 
 /// What a run's values reach, so the page knows whether it can show.
@@ -324,7 +357,31 @@ impl Anim {
             timing: run.timing,
             start,
             effect: None,
+            drive: run.drive.clone(),
+            position: None,
         }
+    }
+
+    /// [`Self::progress`] of a scroll-driven animation.
+    fn driven_progress(&self) -> Option<f32> {
+        let position = self.position?;
+        // The range is the whole active interval.
+        let count = if self.iterations.is_finite() { self.iterations } else { 1.0 };
+        let run = Anim {
+            duration: 1.0,
+            delay: 0.0,
+            iterations: count,
+            drive: None,
+            ..self.clone()
+        };
+        let inside = (0.0..=1.0).contains(&position);
+        // (Both ends belong to it.)
+        let last = count * (1.0 - f32::EPSILON);
+        run.progress_at_clock(match position {
+            p if inside => (p * count).min(last),
+            p if p < 0.0 => -1.0,
+            _ => count + 1.0,
+        })
     }
 
     /// When its values start to change and when it finishes.
@@ -346,6 +403,13 @@ impl Anim {
 
     /// [`Self::progress`] at `elapsed` seconds since the start.
     pub(crate) fn progress_at(&self, elapsed: f32) -> Option<f32> {
+        if self.drive.is_some() {
+            return self.driven_progress();
+        }
+        self.progress_at_clock(elapsed)
+    }
+
+    fn progress_at_clock(&self, elapsed: f32) -> Option<f32> {
         if self.duration <= 0.0
             || self.duration.is_nan()
             || self.iterations <= 0.0
@@ -380,7 +444,7 @@ impl Anim {
 
     /// Whether the active interval (and delay) is over.
     pub(crate) fn finished(&self, now: Instant) -> bool {
-        if !self.iterations.is_finite() {
+        if !self.iterations.is_finite() || self.drive.is_some() {
             return false;
         }
         let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
@@ -535,7 +599,7 @@ impl Motion {
         };
         for (&node, runs) in &self.anims {
             // An element's runs are added back to back.
-            for a in runs {
+            for a in runs.iter().filter(|a| a.drive.is_none()) {
                 add(node, a.effect, a.span(), false);
             }
             for t in self.trans.get(&node).into_iter().flatten() {
@@ -584,8 +648,7 @@ impl Motion {
 
     /// Record an animation that just started.
     pub(crate) fn start_anim(&mut self, node: NodeId, run: &AnimationRun) {
-        if run.duration <= 0.0
-            || run.duration.is_nan()
+        if run.drive.is_none() && (run.duration <= 0.0 || run.duration.is_nan())
             || run.iterations <= 0.0
             || run.iterations.is_nan()
         {
@@ -594,6 +657,14 @@ impl Motion {
         let runs = self.anims.entry(node).or_default();
         if !runs.iter().any(|a| a.name == run.name) {
             runs.push(Anim::new(run, self.now));
+        }
+    }
+
+    /// What drives a running animation changed.
+    pub(crate) fn redrive(&mut self, node: NodeId, run: &AnimationRun) {
+        let runs = self.anims.get_mut(&node).into_iter().flatten();
+        for a in runs.filter(|a| a.name == run.name && a.drive != run.drive) {
+            a.drive.clone_from(&run.drive);
         }
     }
 
@@ -1020,6 +1091,8 @@ mod tests {
             timing: TimingFunction::Linear,
             start: Instant::now(),
             effect: None,
+            drive: None,
+            position: None,
         }
     }
 

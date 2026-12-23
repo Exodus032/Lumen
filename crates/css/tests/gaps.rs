@@ -325,8 +325,8 @@ fn unmodelled_grammar_gates_supports() {
         "align-items: left",
         "max-width: auto",
         "transition-duration: -1s",
-        // Claiming these would hide the pages' own fallbacks.
-        "animation-timeline: scroll()",
+        // Claiming it would hide the pages' own fallbacks.
+        "corner-shape: squircle",
     ] {
         assert!(!supports(bad), "{bad}");
     }
@@ -592,4 +592,74 @@ fn composited_masks() {
     assert!(one("mask: linear-gradient(#000 0 0)").mask_layers.is_none());
     let s = one("mask: conic-gradient(#000 25%,#0000 0) 0 0/20px 20px,linear-gradient(#000,#0000)");
     assert_eq!(s.mask_layers.as_deref().map(Vec::len), Some(2));
+}
+
+/// `translate`, `rotate` and `scale` animate on their own and compose with
+/// `transform`; a change to or from `auto` has nothing between and starts
+/// no transition.
+#[test]
+fn individual_transforms_animate() {
+    use lumen_common::style::TransformOp;
+    let s = one(
+        "transform: translateX(7px); animation: k 1s linear -0.5s; } \
+         @keyframes k { to { rotate: 90deg; scale: 3 } ",
+    );
+    // (The first style pass starts it: the settled style is the plain one.)
+    assert!(s.animations.is_some());
+    let mut doc = DocBuilder::new("https://example.com/")
+        .open("html", &[])
+        .open("div", &[("id", "x")])
+        .close()
+        .close()
+        .finish();
+    let engine = CssEngine::new();
+    let base = Url::parse("https://example.com/").unwrap();
+    let css = "#x { transform: translateX(7px); animation: k 1s linear both; animation-timeline: scroll() }
+        @keyframes k { to { rotate: 90deg; scale: 3 } }
+        #x { transition: height 1s } #x.tall { height: 9px }";
+    let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+    let media = MediaContext {
+        viewport: Size::new(800.0, 600.0),
+        device_pixel_ratio: 1.0,
+        color_scheme: ColorScheme::Light,
+        scripting: false,
+        print: false,
+    };
+    fn input<'a>(
+        document: &'a lumen_common::dom::Document,
+        (author_sheets, media): (&'a [Arc<dyn lumen_common::style::Stylesheet>], &'a MediaContext),
+    ) -> StyleInput<'a> {
+        StyleInput {
+            document,
+            author_sheets,
+            scoped_sheets: &[],
+            container_sizes: &NO_SIZES,
+            media,
+            text: &FixedWidthText,
+        }
+    }
+    let with = (&sheets[..], &media);
+    let mut map = engine.compute_styles(&input(&doc, with));
+    let x = doc.element_by_id("x").unwrap();
+    let driven = engine.driven_animations(&map);
+    assert_eq!(driven.len(), 1);
+    let changed = engine.set_animation_positions(&mut map, &driven, &[Some(0.5)]);
+    assert_eq!(changed, [x]);
+    engine.tick_motion(&input(&doc, with), &mut map, Some(&changed));
+    let s = map.get(x).unwrap();
+    let ops = s.transform_matrix.as_deref().expect("a rotation");
+    let [TransformOp::Linear(m), TransformOp::Scale(sx, sy), TransformOp::Translate(..)] = ops else {
+        panic!("{ops:?}")
+    };
+    assert!((m[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+    assert_eq!((*sx, *sy), (2.0, 2.0));
+    assert_eq!(text(s, "rotate"), "45deg");
+
+    map.take_motion();
+    doc.set_change_tracking(true);
+    doc.set_attribute(x, "class", "tall");
+    let log = doc.take_changes();
+    engine.restyle(&input(&doc, with), &mut map, &log);
+    assert_eq!(map.get(x).unwrap().height, LengthPercentageAuto::Px(9.0));
+    assert!(map.take_motion().is_empty());
 }

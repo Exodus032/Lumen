@@ -6,8 +6,7 @@
 //!
 //! Left out on purpose, so that pages take their own fallback: properties
 //! whose support switches a page to a rendering path Lumen lacks
-//! (`animation-timeline` and the other scroll-driven animation properties,
-//! `initial-letter`, `interpolate-size`, `corner-shape`, `reading-flow`,
+//! (`initial-letter`, `interpolate-size`, `corner-shape`, `reading-flow`,
 //! `margin-trim`).
 //!
 //! Grammars are written in the CSS value definition syntax and compiled on
@@ -45,6 +44,8 @@ const fn inh(name: &'static str, grammar: &'static str) -> Other {
     }
 }
 
+const RANGE_EDGES: &str = "[ normal | <length-percentage> | \
+     [ cover | contain | entry | exit | entry-crossing | exit-crossing ] <length-percentage>? ]#";
 const BOXES: &str = "[ border-box | padding-box | content-box ]#";
 const MASK_BOXES: &str =
     "[ border-box | padding-box | content-box | fill-box | stroke-box | view-box ]#";
@@ -92,6 +93,9 @@ pub(crate) const OTHERS: &[Other] = &[
     own("anchor-scope", "none | all | <dashed-ident>#"),
     own("animation-composition", "[ replace | add | accumulate ]#"),
     own("animation-play-state", "[ running | paused ]#"),
+    own("animation-range-end", RANGE_EDGES),
+    own("animation-range-start", RANGE_EDGES),
+    own("animation-timeline", "[ auto | none | <dashed-ident> | <timeline()> ]#"),
     own("app-region", "none | drag | no-drag"),
     own("background-attachment", "[ scroll | fixed | local ]#"),
     own(
@@ -281,6 +285,8 @@ pub(crate) const OTHERS: &[Other] = &[
         "scroll-snap-type",
         "none | [ x | y | block | inline | both ] [ mandatory | proximity ]?",
     ),
+    own("scroll-timeline-axis", "[ block | inline | x | y ]#"),
+    own("scroll-timeline-name", "none | <dashed-ident>#"),
     inh("scrollbar-color", "auto | <color>{2}"),
     own("scrollbar-gutter", "auto | stable && both-edges?"),
     own("shape-image-threshold", ALPHA),
@@ -335,6 +341,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "text-spacing-trim",
         "normal | trim-start | space-all | space-first",
     ),
+    own("timeline-scope", "none | <dashed-ident>#"),
     own(
         "touch-action",
         "auto | none | manipulation | [ [ pan-x | pan-left | pan-right ] || \
@@ -347,6 +354,9 @@ pub(crate) const OTHERS: &[Other] = &[
     own("transform-style", "flat | preserve-3d"),
     own("transition-behavior", "[ normal | allow-discrete ]#"),
     own("vector-effect", "none | non-scaling-stroke"),
+    own("view-timeline-axis", "[ block | inline | x | y ]#"),
+    own("view-timeline-inset", "[ [ auto | <length-percentage> ]{1,2} ]#"),
+    own("view-timeline-name", "none | <dashed-ident>#"),
     own("view-transition-class", "none | <custom-ident>+"),
     own(
         "view-transition-name",
@@ -653,6 +663,8 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
                 && i.is_exhausted())
         }
         "basic-shape" => one(crate::properties::is_basic_shape(part)),
+        "timeline()" => one(part.ends_with(')')
+            && lumen_common::timeline::Timeline::parse(&part.to_ascii_lowercase()).is_some()),
         "path()" => one(
             crate::properties::is_basic_shape(part)
                 && part.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("path(")),

@@ -295,6 +295,8 @@ pub(crate) struct DocState {
     pub motion: Vec<lumen_common::style::MotionStart>,
     /// The running CSS animations/transitions and which of them need frames.
     pub(crate) motion_plan: crate::motion::MotionPlan,
+    /// Scrolling drives some animation: it needs a rendering update.
+    pub(crate) scroll_driven: bool,
     /// `<link rel=preload|modulepreload|prefetch>`s that got their `load`.
     link_events: HashSet<NodeId>,
     /// The parser's stylesheet `<link>`s (fetched before scripts ran) and
@@ -546,6 +548,7 @@ impl DocState {
             scroll_focus: None,
             motion: Vec::new(),
             motion_plan: Default::default(),
+            scroll_driven: false,
             link_events: HashSet::new(),
             parser_links,
             patch_roots: None,
@@ -781,7 +784,7 @@ impl DocState {
     }
 
     /// Advance the animations of `nodes` (ascending; `None`: all).
-    fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
+    pub(crate) fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
         let input = StyleInput {
             document: &self.doc,
             author_sheets: &self.sheets,
@@ -2641,6 +2644,7 @@ impl DocState {
         if to == current {
             return Some(to);
         }
+        self.paint_dirty |= self.scroll_driven;
         Arc::make_mut(&mut self.layout.scroll)
             .offsets
             .insert(element, to);

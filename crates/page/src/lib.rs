@@ -100,6 +100,7 @@ mod input;
 mod loader;
 mod memory;
 mod motion;
+mod timelines;
 mod pdf;
 mod pipeline;
 mod print;

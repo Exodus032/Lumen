@@ -159,6 +159,9 @@ const SHORTHANDS: &[Sh] = &[
     sh!("animation": "animation-duration" "animation-timing-function" "animation-delay"
         "animation-iteration-count" "animation-direction" "animation-fill-mode" "animation-play-state"
         "animation-name" "animation-timeline" "animation-range-start" "animation-range-end"),
+    sh!("animation-range": "animation-range-start" "animation-range-end"),
+    sh!("scroll-timeline": "scroll-timeline-name" "scroll-timeline-axis"),
+    sh!("view-timeline": "view-timeline-name" "view-timeline-axis" "view-timeline-inset"),
     sh!("white-space": "white-space-collapse" "text-wrap-mode"),
     sh!("text-wrap": "text-wrap-mode" "text-wrap-style"),
     sh!("container": "container-name" "container-type"),
@@ -1069,6 +1072,8 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         }),
         "transition" => transition(c),
         "animation" => animation(c),
+        "animation-range" => animation_range(c),
+        "scroll-timeline" | "view-timeline" => named_timelines(c, name == "view-timeline"),
         "white-space" => white_space(c),
         "text-wrap" => {
             if !plain(c) || c.len() > 2 {
@@ -1934,6 +1939,69 @@ fn transition(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
     ))
 }
 
+const RANGE_NAMES: [&str; 6] = [
+    "cover",
+    "contain",
+    "entry",
+    "exit",
+    "entry-crossing",
+    "exit-crossing",
+];
+
+/// `[ <start> <end>? ]#`, each `normal | <length-percentage> | <name>
+/// <length-percentage>?`.
+fn animation_range(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
+    let (mut starts, mut ends) = (Vec::new(), Vec::new());
+    for item in split_comps(c, ",") {
+        let mut edges: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        for x in item {
+            let named = RANGE_NAMES.iter().find(|n| **n == x.g);
+            match (named, edges.last_mut()) {
+                (Some(n), _) => edges.push((Some(n), None)),
+                (None, Some((Some(_), at @ None))) if x.g != "normal" => *at = Some(x.raw),
+                (None, _) => edges.push((None, Some(x.raw))),
+            }
+        }
+        let text = |(name, at): (Option<&str>, Option<&str>), initial: &str| match (name, at) {
+            (Some(n), Some(at)) if at != initial => format!("{n} {at}"),
+            (Some(n), _) => n.to_owned(),
+            (None, at) => at.unwrap_or("normal").to_owned(),
+        };
+        let (start, end) = match edges[..] {
+            [s] => (s, s.0.map_or((None, None), |n| (Some(n), None))),
+            [s, e] => (s, e),
+            _ => return None,
+        };
+        starts.push(text(start, "0%"));
+        ends.push(text(end, "100%"));
+    }
+    Some(vec![Slot::Done(starts.join(", ")), Slot::Done(ends.join(", "))])
+}
+
+/// `scroll-timeline` (`[ <name> <axis>? ]#`) and `view-timeline` (with an
+/// inset).
+fn named_timelines(c: &[Comp<'_>], view: bool) -> Option<Vec<Slot>> {
+    let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+    for item in split_comps(c, ",") {
+        let (name, rest) = item.split_first()?;
+        let (mut axis, mut inset) = (None, Vec::new());
+        for x in rest {
+            if axis.is_none() && matches!(x.g.as_str(), "block" | "inline" | "x" | "y") {
+                axis = Some(x.g.clone());
+            } else if view && inset.len() < 2 {
+                inset.push(x.raw);
+            } else {
+                return None;
+            }
+        }
+        lists[0].push(name.raw.to_owned());
+        lists[1].push(axis.unwrap_or_else(|| "block".into()));
+        lists[2].push(if inset.is_empty() { "auto".into() } else { inset.join(" ") });
+    }
+    let n = if view { 3 } else { 2 };
+    Some(lists[..n].iter().map(|l| Slot::Done(l.join(", "))).collect())
+}
+
 fn animation(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
     let mut items = Vec::new();
     for item in split_comps(c, ",") {
@@ -2337,6 +2405,35 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
                     .collect::<Vec<_>>()
                     .join(", "),
             )
+        }
+        "animation-range" => {
+            let (starts, ends) = (split_top(t[0], ','), split_top(t[1], ','));
+            let one = |(s, e): (&&str, &&str)| match (*s, *e) {
+                (s, "normal") => s.to_owned(),
+                (s, e) if s == e && !s.contains(['%', ' ']) => s.to_owned(),
+                (s, e) => format!("{s} {e}"),
+            };
+            (starts.len() == ends.len()).then(|| {
+                let list: Vec<String> = starts.iter().zip(&ends).map(one).collect();
+                list.join(", ")
+            })
+        }
+        "scroll-timeline" | "view-timeline" => {
+            let lists: Vec<Vec<&str>> = t.iter().map(|v| split_top(v, ',')).collect();
+            let n = lists[0].len();
+            if lists.iter().any(|l| l.len() != n) {
+                return None;
+            }
+            let one = |k: usize| {
+                let mut out = lists[0][k].to_owned();
+                for (l, initial) in lists[1..].iter().zip(["block", "auto"]) {
+                    if l[k] != initial {
+                        out = format!("{out} {}", l[k]);
+                    }
+                }
+                out
+            };
+            Some((0..n).map(one).collect::<Vec<_>>().join(", "))
         }
         "marker" => (t[0] == t[1] && t[1] == t[2]).then(|| t[0].to_owned()),
         "white-space" => match (t[0], t[1]) {
