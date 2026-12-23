@@ -80,7 +80,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("isTypeSupported", |sh, mime: String| -> bool {
         sh.services.media.is_type_supported(&mime)
     });
-    def!("activated", |sh| -> bool { sh.sticky_activation.get() });
+    def!("activated", |sh| -> bool {
+        sh.sticky_activation.get() || crate::mstream::capturing(&sh)
+    });
     // Collect cycles now: finished elements hold players.
     def!("collect", |sh, ctx: Ctx<'js>| -> () {
         let _ = &sh;
@@ -131,6 +133,35 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         {
             Ok(player) => Ok(Nullable(Some(add_player(&sh, player, None)))),
             Err(_) => Ok(Nullable(None)),
+        }
+    });
+
+    // `srcObject`: the tracks come with `streamTracks`.
+    def!("createStream", |sh,
+                          ctx: Ctx<'js>,
+                          raw: u32,
+                          video: bool|
+     -> Result<Nullable<u32>> {
+        let element = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let player = sh.services.media.create_player(PlayerSource::Stream, video);
+        Ok(Nullable(
+            player.ok().map(|p| add_player(&sh, p, Some(element))),
+        ))
+    });
+    // Whether script may read what the player plays.
+    def!("readable", |sh, id: u32| -> bool {
+        let media = sh.media.borrow();
+        media.players.get(&id).is_none_or(|s| s.player.origin_clean())
+    });
+    // Track ids (`video` 0: none).
+    def!("streamTracks", |sh, id: u32, video: u32, audio: Vec<u32>| -> () {
+        let video = crate::mstream::track(&sh, video);
+        let audio = audio
+            .iter()
+            .filter_map(|&id| crate::mstream::track(&sh, id))
+            .collect();
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.set_tracks(video, audio);
         }
     });
 

@@ -148,8 +148,8 @@ pub struct Transceiver {
     /// Negotiated codecs and header extensions.
     pub codecs: Vec<CodecInfo>,
     pub extensions: Vec<(u8, String)>,
-    pub ssrc: u32,
-    pub rtx: u32,
+    /// RTCP's name for the sender.
+    pub cname: String,
 }
 
 /// The received track of a transceiver came or went.

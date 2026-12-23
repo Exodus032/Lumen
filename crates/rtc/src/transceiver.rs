@@ -252,7 +252,7 @@ impl Transceiver {
         }
     }
 
-    pub fn info(&self) -> Info {
+    pub fn info(&self, cname: &str) -> Info {
         Info {
             id: self.id,
             kind: self.kind,
@@ -271,8 +271,7 @@ impl Transceiver {
                 })
                 .collect(),
             extensions: self.negotiated.extensions.clone(),
-            ssrc: self.ssrc,
-            rtx: self.rtx,
+            cname: cname.to_owned(),
         }
     }
 

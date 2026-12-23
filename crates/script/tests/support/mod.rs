@@ -1784,7 +1784,7 @@ impl MediaService for FakeMedia {
     ) -> Result<Box<dyn MediaPlayer>, Error> {
         let request = match source {
             PlayerSource::Url { request, .. } => Some(request),
-            PlayerSource::MediaSource => None,
+            PlayerSource::MediaSource | PlayerSource::Stream => None,
         };
         let state = Arc::new(FakePlayerState::default());
         *state.video_size.lock().unwrap() = if video {

@@ -2685,6 +2685,7 @@ htmlClass('HTMLCanvasElement', ['canvas'], p => {
     toDataURL(type, quality) { I.loadChunk('canvas'); return I.canvasToDataURL(this, type, quality); },
     toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, cb, type, quality); },
     transferControlToOffscreen() { I.loadChunk('canvas'); return I.canvasTransferControl(this); },
+    captureStream(...args) { I.loadChunk('mstream'); return I.mstream.captureCanvas(this, args); },
   });
   I.fixLengths(p, 'getContext:1 toBlob:1 toDataURL:0');
 });
@@ -3476,7 +3477,8 @@ function stateOf(el) {
       videoWidth: 0, videoHeight: 0, paused: true, ended: false,
       seeking: false, seekingTo: null, volume: 1, rate: 1, defaultRate: 1,
       preservesPitch: true, playPromises: [], playing: false, select: null, startAt: 0,
-      tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false };
+      tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
+      stream: null, unwatch: null, captures: null, captured: null };
     states.set(node, s);
   }
   return s;
@@ -3584,7 +3586,58 @@ defineProps(TimeRanges.prototype, {
 Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });
 const ranges = flat => { const t = Object.create(TimeRanges.prototype); t[KEY] = flat || []; return t; };
 // --- resource selection ----------------------------------------------------
+// The element's `srcObject`, played as it changes: the first live video track
+// and all sound.
+function openStream(el, s) {
+  const ms = s.stream, video = isVideoNode(s.node);
+  const id = M.createStream(s.node, video);
+  if (!id) { fail(el, s, 4, 'The media stream cannot be played.'); return; }
+  s.player = id;
+  byPlayer.set(id, s.node);
+  M.volume(id, s.volume, has(el, 'muted'));
+  const live = t => t.readyState === 'live';
+  const update = () => {
+    const shown = video ? ms.getVideoTracks().find(live) : null;
+    M.streamTracks(id, shown ? I.mstream.handle(shown) : 0, ms.getAudioTracks().filter(live).map(I.mstream.handle));
+  };
+  s.unwatch = I.mstream.watch(ms, () => {
+    update();
+    if (!ms.active && s.networkState === NET_LOADING) { s.networkState = NET_IDLE; setTimeout(() => { if (s.player === id) fire(el, 'suspend'); }, 0); }
+  });
+  update();
+}
+// `captureStream()`: every stream has its own tracks of what the element
+// plays, from the metadata to the end.
+function fillCaptures(s) {
+  if (!s.captures || !s.player || s.readyState < HAVE_METADATA || s.ended) return;
+  if (!s.captured) s.captured = s.stream ? s.stream.getTracks() : I.mstream.capturePlayer(s.player) || [];
+  for (const c of s.captures) if (!c.tracks) {
+    c.tracks = s.captured.map(t => s.stream ? t : t.clone());
+    for (const t of [...c.tracks].reverse()) I.mstream.add(c.stream, t);
+  }
+}
+function endCaptures(s) {
+  if (!s.captured) return;
+  if (!s.stream) for (const t of s.captured) t.stop();
+  s.captured = null;
+  for (const c of s.captures) {
+    const tracks = c.tracks || [];
+    c.tracks = null;
+    for (const t of tracks) { I.mstream.remove(c.stream, t); if (!s.stream) I.mstream.end(t); }
+  }
+}
+function captureStream(el) {
+  I.loadChunk('mstream');
+  const s = stateOf(el);
+  if (s.player && !s.stream && s.readyState >= HAVE_METADATA && !s.captured && !M.readable(s.player)) throw domErr('SecurityError', "Failed to execute 'captureStream' on 'HTMLMediaElement': Cannot capture from element with cross-origin data");
+  const c = { stream: I.mstream.newStream([]), tracks: null };
+  (s.captures || (s.captures = new Set())).add(c);
+  fillCaptures(s);
+  return c.stream;
+}
 function releasePlayer(s) {
+  endCaptures(s);
+  if (s.unwatch) { s.unwatch(); s.unwatch = null; }
   if (s.ms) {
     const k = s.ms[KEY];
     if (k.player) M.detachElement(k.player);
@@ -3648,7 +3701,7 @@ function attachMse(el, s, ms) {
 }
 function startLoad(el, force) {
   const s = stateOf(el);
-  const had = s.networkState !== NET_EMPTY;
+  const had = s.networkState !== NET_EMPTY, loading = s.networkState === NET_LOADING || s.networkState === NET_IDLE;
   releasePlayer(s);
   stopTick(s);
   rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
@@ -3665,7 +3718,10 @@ function startLoad(el, force) {
   s.presented = 0;
   s.current = 0;
   s.currentSrc = '';
-  if (had) fire(el, 'emptied');
+  if (had) {
+    if (loading) fire(el, 'abort');
+    fire(el, 'emptied');
+  }
   // The script goes on first: attributes set after `src` count.
   s.networkState = NET_NO_SOURCE;
   const select = () => {
@@ -3678,6 +3734,12 @@ function startLoad(el, force) {
   queueMicrotask(select);
 }
 function selectResource(el, s, force) {
+  if (s.stream) {
+    s.networkState = NET_LOADING;
+    fire(el, 'loadstart');
+    openStream(el, s);
+    return;
+  }
   const pick = selectedSource(s);
   if (!pick) {
     // No `src` and no usable `<source>`: wait for one (no error).
@@ -3728,6 +3790,7 @@ function setReady(el, s, r) {
     const t = s.startAt;
     s.startAt = 0;
     if (t) setCurrentTime(el, s, t);
+    fillCaptures(s);
   }
   if (r >= HAVE_CURRENT_DATA && old < HAVE_CURRENT_DATA) fire(el, 'loadeddata');
   if (r >= HAVE_FUTURE_DATA && old < HAVE_FUTURE_DATA) fire(el, 'canplay');
@@ -3752,6 +3815,7 @@ function onEnded(el, s) {
   }
   s.paused = true;
   s.ended = true;
+  endCaptures(s);
   s.playing = false;
   stopTick(s);
   fire(el, 'timeupdate');
@@ -3787,7 +3851,7 @@ function onPlayerEvents(el, s, events) {
 function play(el) {
   const s = stateOf(el);
   if (!s.paused) return Promise.resolve();
-  if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); }
+  if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
   if (s.select) s.select();
   if (!s.player) {
@@ -3821,6 +3885,8 @@ function pause(el) {
   fire(el, 'timeupdate');
 }
 function setCurrentTime(el, s, value) {
+  // (A live stream has no other time to go to.)
+  if (s.stream) return;
   let t = Number(value);
   if (!isFinite(t) || t < 0) t = 0;
   if (isFinite(s.duration)) t = Math.min(t, s.duration);
@@ -4218,6 +4284,7 @@ const mediaProto = p => {
     playbackRate: [function () { return stateOf(this).rate; }, function (v) {
       const s = stateOf(this);
       const r = Number(v);
+      if (s.stream) return;
       if (!isFinite(r) || r <= 0) throw domErr('NotSupportedError', "The provided playback rate (" + v + ") is not in the supported playback range.");
       s.rate = r;
       if (s.player) M.rate(s.player, r);
@@ -4232,7 +4299,7 @@ const mediaProto = p => {
     buffered() { const s = stateOf(this); return ranges(s.player ? M.buffered(s.player) : []); },
     seekable() {
       const s = stateOf(this);
-      if (isNaN(s.duration)) return ranges([]);
+      if (isNaN(s.duration) || s.stream) return ranges([]);
       return ranges([0, s.duration]);
     },
     played() {
@@ -4242,8 +4309,15 @@ const mediaProto = p => {
     },
     textTracks() { return textTracksOf(this); },
     disableRemotePlayback: [function () { return !!ownState(this).drp; }, function (v) { ownState(this).drp = !!v; }],
-    srcObject: [function () { return null; }, function (v) {
-      if (v != null) throw domErr('NotSupportedError', 'MediaStream is not supported.');
+    srcObject: [function () { return stateOf(this).stream; }, function (v) {
+      if (v != null) {
+        if (typeof v === 'object') I.loadChunk('mstream');
+        if (typeof v !== 'object' || !I.mstream.is(v)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'.");
+      }
+      const s = stateOf(this);
+      releasePlayer(s);
+      s.stream = v ?? null;
+      startLoad(this);
     }],
   });
   defineProps(p, {
@@ -4253,6 +4327,7 @@ const mediaProto = p => {
     // `ignore_preload_none_`): Apple's hero video loads, then plays on
     // `canplay`.
     load() { startLoad(this, true); },
+    captureStream() { return captureStream(this); },
     canPlayType(type) {
       const t = nstr(type).trim();
       if (t === '') return '';
@@ -5382,6 +5457,14 @@ defineProps(CredentialsContainer.prototype, {
   create() { return Promise.reject(domErr('NotSupportedError', 'The user agent does not support public key credentials.')); },
   preventSilentAccess() { return Promise.resolve(); },
 });
+const legacyMedia = (got, name, c, ok, err) => {
+  needArgs(got, 3, name, 'Navigator');
+  for (const [i, f] of [[2, ok], [3, err]]) if (typeof f !== 'function') throw new TypeError(`Failed to execute '${name}' on 'Navigator': parameter ${i} is not of type 'Function'.`);
+  if (!G.isSecureContext) { G.setTimeout(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
+  permChunk();
+  I.loadChunk('mstream');
+  I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
+};
 class MediaCapabilities { constructor() { illegal(); } }
 const capabilityInfo = cfg => {
   const c = cfg && (cfg.video || cfg.audio);
@@ -5392,7 +5475,16 @@ const capabilityInfo = cfg => {
 };
 defineProps(MediaCapabilities.prototype, {
   decodingInfo(cfg) { return capabilityInfo(cfg); },
-  encodingInfo(cfg) { return capabilityInfo(cfg); },
+  async encodingInfo(cfg) {
+    const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
+    if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
+    if (cfg.type !== 'record' && cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
+    const types = [cfg.video, cfg.audio].filter(Boolean).map(c => String(c.contentType));
+    if (!types.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
+    I.loadChunk('mstream');
+    const supported = cfg.type === 'record' && types.every(t => I.T.recorderType(t, false, false) !== null);
+    return { supported, smooth: supported, powerEfficient: false };
+  },
 });
 class WakeLock { constructor() { illegal(); } }
 defineProps(WakeLock.prototype, { request() { return Promise.reject(domErr('NotAllowedError', 'Wake Lock permission request denied')); } });
@@ -6526,6 +6618,8 @@ const navigatorMembers = {
   get mediaCapabilities() { return deviceApis().mediaCapabilities; },
   get wakeLock() { return deviceApis().wakeLock; },
   get scheduling() { return deviceApis().scheduling; },
+  getUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'getUserMedia', c, ok, err); },
+  webkitGetUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'webkitGetUserMedia', c, ok, err); },
   getBattery() { return Promise.resolve(deviceApis().battery); },
   canShare() { return false; },
   share() { return Promise.reject(domErr('NotAllowedError', 'Must be handling a user gesture to perform a share request.')); },
@@ -7076,35 +7170,49 @@ defineProps(Geolocation.prototype, {
   clearWatch(id) { const w = watches.get(id); if (w) { watches.delete(id); G.clearTimeout(w.timer); } },
 });
 const geolocation = Object.create(Geolocation.prototype);
-// --- Media devices (no capture: a granted request fails to start the
-// source, as Chrome does when a device cannot be opened) --------------------
+// --- Media devices (capture itself: the `mstream` chunk) -------------------
 class MediaDevices extends EventTarget { constructor() { illegal(); } }
 class MediaDeviceInfo { constructor() { illegal(); } }
 getters(MediaDeviceInfo.prototype, { deviceId() { return this[KEY][1]; }, kind() { return this[KEY][0]; }, label() { return this[KEY][2]; }, groupId() { return this[KEY][3]; } });
 defineProps(MediaDeviceInfo.prototype, { toJSON() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; } });
 class InputDeviceInfo extends MediaDeviceInfo { constructor() { illegal(); super(); } }
-defineProps(InputDeviceInfo.prototype, { getCapabilities() { return {}; } });
+defineProps(InputDeviceInfo.prototype, { getCapabilities() { return structuredCaps(this[KEY][4]); } });
+const structuredCaps = c => Object.fromEntries(Object.entries(c || {}).map(([k, v]) => [k, Array.isArray(v) ? [...v] : typeof v === 'object' ? { ...v } : v]));
 const deviceInfo = row => { const d = Object.create((row[0] === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo).prototype); d[KEY] = row; return d; };
 const deviceRows = () => new Promise(r => platform(id => (P.devices(id), true), r));
 const CONSTRAINTS = ['aspectRatio', 'autoGainControl', 'brightness', 'channelCount', 'colorTemperature', 'contrast', 'deviceId', 'displaySurface', 'echoCancellation', 'exposureCompensation', 'exposureMode', 'exposureTime', 'facingMode', 'focusDistance', 'focusMode', 'frameRate', 'groupId', 'height', 'iso', 'latency', 'noiseSuppression', 'pan', 'pointsOfInterest', 'resizeMode', 'restrictOwnAudio', 'sampleRate', 'sampleSize', 'saturation', 'sharpness', 'suppressLocalAudioPlayback', 'tilt', 'torch', 'voiceIsolation', 'whiteBalanceMode', 'width', 'zoom'];
 defineProps(MediaDevices.prototype, {
-  enumerateDevices() { return deviceRows().then(rows => rows.map(deviceInfo)); },
-  getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
-  getUserMedia(c) {
-    const audio = !!(c && c.audio), video = !!(c && c.video);
-    if (!audio && !video) return Promise.reject(new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"));
-    return deviceRows().then(rows => {
-      if ((audio && !rows.some(r => r[0] === 'audioinput')) || (video && !rows.some(r => r[0] === 'videoinput'))) throw domErr('NotFoundError', 'Requested device not found');
-      return ask([...(audio ? ['microphone'] : []), ...(video ? ['camera'] : [])]);
-    }).then(s => {
-      if (s !== 'granted') throw domErr('NotAllowedError', s === 'dismissed' ? 'Permission dismissed' : 'Permission denied');
-      throw domErr('NotReadableError', video ? 'Could not start video source' : 'Could not start audio source');
-    });
+  async enumerateDevices() {
+    const rows = await deviceRows();
+    // (Devices without a label are not the page's to know.)
+    if (rows.some(r => r[2] && r[0] !== 'audiooutput')) {
+      I.loadChunk('mstream');
+      const caps = await I.mstream.capabilities();
+      for (const r of rows) if (r[2]) r[4] = caps.get(r[0] + r[1]);
+    }
+    return rows.map(deviceInfo);
   },
+  getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
+  getUserMedia(c) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
   getDisplayMedia() { return Promise.reject(domErr('NotAllowedError', 'Permission denied')); },
 });
-onProps(MediaDevices, ['devicechange']);
 let mediaDevicesObj = null;
+// `devicechange`: only what `enumerateDevices()` shows this page counts.
+let shown = null;
+const watchDevices = t => {
+  if (t !== mediaDevicesObj || shown !== null) return;
+  shown = '';
+  deviceRows().then(rows => { shown = JSON.stringify(rows); });
+  I.loadChunk('mstream');
+  I.mstream.watchDevices();
+};
+I.devicesChanged = () => deviceRows().then(rows => {
+  const now = JSON.stringify(rows);
+  if (now === shown) return;
+  shown = now;
+  dispatch(mediaDevicesObj, new Event('devicechange'));
+});
+Object.defineProperty(MediaDevices.prototype, 'ondevicechange', { get() { return getHandler(this, 'devicechange'); }, set(f) { setHandler(this, 'devicechange', f); if (typeof f === 'function') watchDevices(this); }, enumerable: true, configurable: true });
 // --- Clipboard reads ----------------------------------------------------------
 class ClipboardItem {
   constructor(items, options) {
@@ -7136,7 +7244,7 @@ const clipboardRead = items => {
 };
 tag(PermissionStatus, Permissions, Notification, GeolocationCoordinates, GeolocationPosition, GeolocationPositionError, Geolocation, MediaDevices, MediaDeviceInfo, InputDeviceInfo, ClipboardItem);
 I.perm = {
-  permissions, geolocation, clipboardRead,
+  permissions, geolocation, clipboardRead, ask, platform, watchDevices,
   mediaDevices: () => G.isSecureContext ? mediaDevicesObj || (mediaDevicesObj = Object.create(MediaDevices.prototype)) : undefined,
   persist: () => P.persist(),
   persisted: () => P.state('persistent-storage') === 'granted',
@@ -12321,9 +12429,39 @@ const MediaElementAudioSourceNode = defNode('MediaElementAudioSourceNode', K_MED
   k.tapRetries = 0;
 });
 paramProps(MediaElementAudioSourceNode, ['mediaElement']);
-const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o) { k.mediaStream = o.mediaStream ?? null; });
+// Sources play as long as their context does, not only while script holds
+// them.
+const liveSources = new WeakMap();
+const checkStream = (what, s) => {
+  I.loadChunk('mstream');
+  if (!I.mstream.is(s)) return false;
+  if (!s.getAudioTracks().length) throw domErr('InvalidStateError', what + 'MediaStream has no audio track');
+  return true;
+};
+const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx) {
+  const what = "Failed to construct 'MediaStreamAudioSourceNode': ";
+  if (o.mediaStream === undefined) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
+  if (!checkStream(what, o.mediaStream)) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.");
+  k.mediaStream = o.mediaStream;
+  const track = o.mediaStream.getAudioTracks().reduce((a, b) => b.id < a.id ? b : a);
+  k.after.push((e, id) => {
+    A.setStreamSource(e, id, I.mstream.handle(track));
+    let live = liveSources.get(ctx);
+    if (!live) liveSources.set(ctx, (live = new Map()));
+    for (const [n, t] of live) if (t.readyState === 'ended') live.delete(n);
+    live.set(this, track);
+  });
+});
 paramProps(MediaStreamAudioSourceNode, ['mediaStream']);
-const MediaStreamAudioDestinationNode = defNode('MediaStreamAudioDestinationNode', K_STREAM_DST, 1, 0, function (k) { k.stream = null; k.mode = 'explicit'; });
+const MediaStreamAudioDestinationNode = defNode('MediaStreamAudioDestinationNode', K_STREAM_DST, 1, 0, function (k) {
+  I.loadChunk('mstream');
+  k.mode = 'explicit';
+  const settings = { channelCount: 2, deviceId: 'WebAudio-' + G.crypto.randomUUID(), latency: 0.01, sampleRate: 48000, sampleSize: 16 };
+  const caps = { autoGainControl: [false], deviceId: settings.deviceId, echoCancellation: [false], noiseSuppression: [false], sampleSize: { max: 16, min: 16 }, voiceIsolation: [false] };
+  const make = h => { k.stream = I.mstream.newStream([I.mstream.wrapTrack(h, { kind: 'audio', label: 'MediaStreamAudioDestinationNode', settings, caps, node: this })]); };
+  if (engineOf(k.ctx)) k.after.push((e, id) => make(A.streamDestination(e, id)));
+  else make(0);
+});
 paramProps(MediaStreamAudioDestinationNode, ['stream']);
 // ScriptProcessorNode: the render graph hands every full input block to
 // `A.events()` (delivered by `I.audioDeliver` on the event loop) and plays
@@ -12714,7 +12852,12 @@ class AudioContext extends BaseAudioContext {
     attachMediaElement(node, el);
     return node;
   }
-  createMediaStreamSource(s) { return new MediaStreamAudioSourceNode(this, { mediaStream: s }); }
+  createMediaStreamSource(s) {
+    const what = "Failed to execute 'createMediaStreamSource' on 'AudioContext': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    if (!checkStream(what, s)) throw new TypeError(what + "parameter 1 is not of type 'MediaStream'.");
+    return new MediaStreamAudioSourceNode(this, { mediaStream: s });
+  }
   createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
 }
 const attachMediaElement = (node, el) => {
@@ -13023,7 +13166,7 @@ const SHAPES = [
   'IDBKeyRange.lowerBound:1 IDBKeyRange.upperBound:1 IDBObjectStore.prototype.add:1 IDBObjectStore.prototype.count:0',
   'IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.openCursor:0',
   'IDBObjectStore.prototype.openKeyCursor:0 IDBObjectStore.prototype.put:1 Image:0 ImageData:2 KeyframeEffect:1 MediaList:0',
-  'MediaSource.prototype.endOfStream:0 MediaStreamAudioDestinationNode:1 MimeTypeArray.prototype.item:1 MimeTypeArray.prototype.namedItem:1',
+  'MediaSource.prototype.endOfStream:0 MediaStream:0 MediaStreamTrack:0 MediaStreamAudioDestinationNode:1 MediaStreamAudioSourceNode:2 MimeTypeArray.prototype.item:1 MimeTypeArray.prototype.namedItem:1',
   'NodeList.prototype.forEach:1 Notification:1 Notification.requestPermission:0 OfflineAudioContext:1 OfflineAudioContext.prototype.suspend:1',
   'OffscreenCanvas.prototype.convertToBlob:0 OffscreenCanvas.prototype.getContext:1 Option:0 OscillatorNode:1 PannerNode:1 Path2D:0',
   'Path2D.prototype.addPath:1 Path2D.prototype.arc:5 Path2D.prototype.ellipse:7 Path2D.prototype.roundRect:4 PerformanceEntry:0',

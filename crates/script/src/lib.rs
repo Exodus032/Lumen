@@ -131,6 +131,7 @@ mod inner_text;
 mod intl;
 mod media;
 mod modprefetch;
+mod mstream;
 mod muted;
 mod natives;
 mod net;

@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use lumen_common::permissions::{PermissionName, PermissionState};
 use lumen_common::rtc::{
-    Certificate, ChannelInit, Configuration, Event, IceServer, Peer, RtcError, SdpKind, Shown,
-    Stat, StatValue, Which,
+    Certificate, ChannelInit, CodecInfo, Configuration, Direction, Encoding, Event, IceServer,
+    MediaKind, Peer, RtcError, SdpKind, Shown, Stat, StatValue, Transceiver, TransceiverInit, Which,
 };
-use rquickjs::{Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
+use rquickjs::prelude::Rest;
+use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, Value};
 
-use crate::natives::{js_bytes, private_object};
+use crate::natives::{Nullable, js_bytes, private_object};
 use crate::shared::Shared;
 
 /// Connections one document may have (Chrome's limit).
@@ -407,5 +408,168 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         peer!(sh, id, |p: &mut dyn Peer| p.request_stats(request));
         sh.wake();
     });
+    // --- transceivers: `kind`, directions and ids as script spells them.
+    def!("codecs", |sh, kind: String| -> Vec<String> {
+        let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
+        let codecs = sh.services.fetcher.rtc().map(|s| s.codecs(kind));
+        codec_rows(&codecs.unwrap_or_default())
+    });
+    def!("headerExtensions", |sh, kind: String| -> Vec<String> {
+        let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
+        let service = sh.services.fetcher.rtc();
+        service.map(|s| s.header_extensions(kind)).unwrap_or_default()
+    });
+    def!("addTransceiver", |sh,
+                            ctx: Ctx<'js>,
+                            id: u32,
+                            kind: String,
+                            direction: String,
+                            track: Rest<Value<'js>>|
+     -> Result<Value<'js>> {
+        // (More arguments than a native takes one by one: track handle and
+        // id, stream ids, encoding, made by `addTrack`.)
+        let [handle, track_id, streams, encoding, by_track] = &track.0[..] else {
+            return Err(Exception::throw_type(&ctx, "addTransceiver"));
+        };
+        let track = crate::mstream::track(sh, handle.get()?);
+        let init = TransceiverInit {
+            direction: Direction::parse(&direction).unwrap_or_default(),
+            track: track.map(|t| Ok::<_, rquickjs::Error>((track_id.get()?, t))).transpose()?,
+            streams: streams.get()?,
+            encoding: encoding_of(&encoding.get::<Vec<f64>>()?),
+            by_track: by_track.get()?,
+        };
+        let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
+        let result = gone(peer!(sh, id, |p: &mut dyn Peer| p.add_transceiver(kind, init)));
+        outcome(&ctx, result)
+    });
+    // `transceivers(id)`: `[number, kind]` each.
+    def!("transceivers", |sh, id: u32| -> Vec<Vec<String>> {
+        peer!(sh, id, |p: &mut dyn Peer| p.transceivers())
+            .unwrap_or_default()
+            .iter()
+            .map(|t| vec![t.id.to_string(), t.kind.as_str().to_owned()])
+            .collect()
+    });
+    def!("transceiver", |sh, ctx: Ctx<'js>, id: u32, tid: u32| -> Result<Value<'js>> {
+        let Some(t) = find(sh, id, tid) else {
+            return Ok(Value::new_null(ctx));
+        };
+        let row = Array::new(ctx.clone())?;
+        row.set(0, t.id)?;
+        row.set(1, t.kind.as_str())?;
+        row.set(2, Nullable(t.mid))?;
+        row.set(3, t.direction.as_str())?;
+        row.set(4, Nullable(t.current.map(Direction::as_str)))?;
+        row.set(5, t.stopped)?;
+        row.into_js(&ctx)
+    });
+    // `negotiated(id, tid)`: codecs, header extensions, CNAME.
+    def!("negotiated", |sh, ctx: Ctx<'js>, id: u32, tid: u32| -> Result<Array<'js>> {
+        let out = Array::new(ctx.clone())?;
+        let t = find(sh, id, tid);
+        let codecs = t.as_ref().map(|t| codec_rows(&t.codecs));
+        out.set(0, codecs.unwrap_or_default())?;
+        let extensions: Vec<String> = t
+            .iter()
+            .flat_map(|t| &t.extensions)
+            .flat_map(|(n, uri)| [n.to_string(), uri.clone()])
+            .collect();
+        out.set(1, extensions)?;
+        out.set(2, t.map_or(String::new(), |t| t.cname))?;
+        Ok(out)
+    });
+    // `receivedTrack(id, tid)`: the `mstream` handle and the track's id.
+    def!("receivedTrack", |sh, id: u32, tid: u32| -> Vec<String> {
+        let track = peer!(sh, id, |p: &mut dyn Peer| p.received_track(tid)).flatten();
+        let Some((track, t)) = track.zip(find(sh, id, tid)) else {
+            return vec!["0".to_owned(), String::new()];
+        };
+        let handle = crate::mstream::adopt(sh, track);
+        vec![handle.to_string(), t.track_id]
+    });
+    def!("setTrack", |sh, id: u32, tid: u32, handle: u32, track_id: String| {
+        let track = crate::mstream::track(sh, handle).map(|t| (track_id, t));
+        peer!(sh, id, |p: &mut dyn Peer| p.set_track(tid, track));
+    });
+    def!("setStreams", |sh, id: u32, tid: u32, streams: Vec<String>| {
+        peer!(sh, id, |p: &mut dyn Peer| p.set_streams(tid, streams));
+    });
+    def!("setDirection", |sh, id: u32, tid: u32, direction: String| {
+        if let Some(d) = Direction::parse(&direction) {
+            peer!(sh, id, |p: &mut dyn Peer| p.set_direction(tid, d));
+        }
+    });
+    def!("setEncoding", |sh, id: u32, tid: u32, numbers: Vec<f64>| {
+        let encoding = encoding_of(&numbers);
+        peer!(sh, id, |p: &mut dyn Peer| p.set_encoding(tid, encoding));
+    });
+    def!("setCodecs", |sh, id: u32, tid: u32, payloads: Vec<u8>| {
+        peer!(sh, id, |p: &mut dyn Peer| p.set_codecs(tid, payloads));
+    });
+    def!("stopTransceiver", |sh, id: u32, tid: u32| {
+        peer!(sh, id, |p: &mut dyn Peer| p.stop_transceiver(tid));
+    });
+    // `trackChanges(id)`: `[number, came, stream id …]` each.
+    def!("trackChanges", |sh, id: u32| -> Vec<Vec<String>> {
+        peer!(sh, id, |p: &mut dyn Peer| p.take_track_changes())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                let came = if c.added { "1" } else { "0" };
+                [c.transceiver.to_string(), came.to_owned()]
+                    .into_iter()
+                    .chain(c.streams)
+                    .collect()
+            })
+            .collect()
+    });
+    // `sourceInfo(id, tid)`: SSRC, RTP time, age in ms, level (-1: none).
+    def!("sourceInfo", |sh, id: u32, tid: u32| -> Vec<f64> {
+        peer!(sh, id, |p: &mut dyn Peer| p.source_info(tid))
+            .flatten()
+            .map_or(Vec::new(), |s| {
+                vec![
+                    s.ssrc.into(),
+                    s.rtp_timestamp.into(),
+                    s.at.elapsed().as_secs_f64() * 1000.0,
+                    s.level.map_or(-1.0, f64::from),
+                ]
+            })
+    });
     Ok(n)
+}
+
+fn find(sh: &Shared, id: u32, tid: u32) -> Option<Transceiver> {
+    let sockets = sh.sockets.borrow();
+    let all = sockets.rtc.peers.get(&id)?.transceivers();
+    all.into_iter().find(|t| t.id == tid)
+}
+
+/// MIME type, clock rate, channels, parameters and payload type of each.
+fn codec_rows(codecs: &[CodecInfo]) -> Vec<String> {
+    codecs
+        .iter()
+        .flat_map(|c| {
+            [
+                c.mime.clone(),
+                c.clock.to_string(),
+                c.channels.to_string(),
+                c.params.clone(),
+                c.payload.to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// `[active, maxBitrate, maxFramerate, scaleResolutionDownBy]`; negative: not
+/// given.
+fn encoding_of(numbers: &[f64]) -> Encoding {
+    let get = |i: usize| numbers.get(i).copied().filter(|n| *n >= 0.0);
+    Encoding {
+        active: get(0) != Some(0.0),
+        max_bitrate: get(1).map(|n| n as u32),
+        max_rate: get(2).map(|n| (n as u32).max(1)),
+        scale: get(3).unwrap_or(1.0).max(1.0),
+    }
 }

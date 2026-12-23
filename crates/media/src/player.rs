@@ -15,6 +15,7 @@ use lumen_common::media::{
     PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
 };
 use lumen_common::net::{Fetcher, Request};
+use lumen_common::tracks::{PixelFormat, TrackSource, VideoFrame, now_us};
 
 use crate::convert::{self, Nv12Frame};
 use crate::mime;
@@ -22,6 +23,7 @@ use crate::mp4::{self, Codec, Kind};
 use crate::segment::{Container, SegmentParser};
 use crate::source::RangeLoader;
 use crate::surface::Surface;
+use crate::track_out::TrackOut;
 use crate::track_buffer::{AUDIO_QUOTA, TrackBuffer, VIDEO_QUOTA};
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
@@ -137,6 +139,14 @@ struct Shared {
     seek_target_us: AtomicU64,
     events: Mutex<Vec<PlayerEvent>>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// `captureStream()`: the pictures and the sound also go here.
+    capture: Mutex<Capture>,
+}
+
+#[derive(Default)]
+struct Capture {
+    video: Option<Arc<TrackSource>>,
+    audio: Option<Arc<TrackSource>>,
 }
 
 impl Shared {
@@ -174,6 +184,7 @@ impl Shared {
             seek_target_us: AtomicU64::new(0),
             events: Mutex::new(Vec::new()),
             waker,
+            capture: Mutex::default(),
         }
     }
 
@@ -240,10 +251,24 @@ impl Shared {
         self.audio_clock_active.store(active, Ordering::Release);
     }
 
+    fn silent(&self) -> bool {
+        self.muted.load(Ordering::Acquire) || self.volume() <= 0.0
+    }
+
+    /// Someone reads the captured track `pick`s. (Script may not read another
+    /// origin's media.)
+    fn captured(
+        &self,
+        pick: impl Fn(&Capture) -> &Option<Arc<TrackSource>>,
+    ) -> Option<Arc<TrackSource>> {
+        let capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
+        let source = pick(&capture).as_ref().filter(|s| s.wanted())?;
+        (!self.surface.0.is_opaque()).then(|| Arc::clone(source))
+    }
+
     fn wants_audio(&self) -> bool {
         self.has_audio.load(Ordering::Acquire)
-            && !self.muted.load(Ordering::Acquire)
-            && self.volume() > 0.0
+            && (!self.silent() || self.captured(|c| &c.audio).is_some())
     }
 
     /// Freeze the clock until the audio endpoint is ready (bounded).
@@ -902,6 +927,22 @@ impl MediaPlayer for Player {
         self.signal.notify();
     }
 
+    fn set_capture(&mut self, video: Option<Arc<TrackSource>>, audio: Option<Arc<TrackSource>>) {
+        if let (Some(video), Some((w, h))) = (&video, self.shared.video_size()) {
+            video.set_video_size(w, h);
+        }
+        *self
+            .shared
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Capture { video, audio };
+        self.signal.notify();
+    }
+
+    fn origin_clean(&self) -> bool {
+        !self.shared.surface.0.is_opaque()
+    }
+
     fn set_audio_tap(&mut self, tap: Option<Arc<AudioTap>>) {
         let mut slot = self.audio_tap.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = slot.take() {
@@ -940,12 +981,60 @@ fn options_for(codec: &Codec, coded_height: u32) -> convert::Options {
     }
 }
 
+/// The displayed part of a decoded frame. (A full-range one is handed on as
+/// RGBA: tracks are limited range.)
+fn captured_frame(frame: &Nv12Frame, opts: convert::Options) -> VideoFrame {
+    let timestamp_us = now_us();
+    let bt709 = opts.matrix == mp4::Matrix::Bt709;
+    if opts.range == mp4::SampleRange::Full {
+        let mut data = Vec::new();
+        let (width, height) = convert::convert(frame, opts, &mut data);
+        return VideoFrame {
+            width,
+            height,
+            format: PixelFormat::Rgba,
+            bt709,
+            timestamp_us,
+            data,
+        };
+    }
+    let convert::Crop {
+        x,
+        y,
+        width,
+        height,
+    } = frame.crop;
+    let mut data = Vec::with_capacity(PixelFormat::Nv12.size(width, height));
+    let mut rows = |first: usize, count: u32| {
+        // Pairs of chroma samples cover an odd last column.
+        let odd = first >= frame.height as usize;
+        let bytes = if odd { width.next_multiple_of(2) } else { width } as usize;
+        for row in first..first + count as usize {
+            let start = row * frame.stride + x as usize;
+            data.extend_from_slice(&frame.data[start..start + bytes]);
+        }
+    };
+    rows(y as usize, height);
+    rows((frame.height + y / 2) as usize, height.div_ceil(2));
+    VideoFrame {
+        width,
+        height,
+        format: PixelFormat::Nv12,
+        bt709,
+        timestamp_us,
+        data,
+    }
+}
+
 fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
     let (width, height) = frame.display_size(opts.max);
     if width == 0 || height == 0 {
         return;
     }
     shared.frames_presented.fetch_add(1, Ordering::AcqRel);
+    if let Some(source) = shared.captured(|c| &c.video) {
+        source.push_video(Arc::new(captured_frame(frame, opts)));
+    }
     // A paused video shows few frames, and script may draw one much later.
     let visible = shared.surface.0.read_recently(HIDDEN_AFTER_MS)
         || !shared.surface.0.has_presented()
@@ -1481,6 +1570,22 @@ impl PcmQueue {
     }
 }
 
+/// Hand interleaved `samples` of `queue` to a captured track. Surround sound
+/// gives its center and side channels to the front ones.
+fn feed(out: &mut TrackOut, samples: &[f32], queue: &PcmQueue) {
+    let channels = usize::from(queue.channels);
+    let frame = |i: usize| &samples[i * channels..][..channels];
+    let rate = f64::from(queue.rate);
+    out.push(channels, samples.len() / channels, rate, |c, i| {
+        let f = frame(i);
+        match channels {
+            6.. => f[c] + (f[2] + f[4 + c]) * std::f32::consts::FRAC_1_SQRT_2,
+            4 => f[c] + f[2 + c] * std::f32::consts::FRAC_1_SQRT_2,
+            _ => f[c],
+        }
+    });
+}
+
 fn run_audio(
     shared: Arc<Shared>,
     tracks: Tracks,
@@ -1496,6 +1601,7 @@ fn run_audio(
     let mut seen_seek = 0;
     let mut done = false;
     let mut device_failed = false;
+    let mut capture: Option<TrackOut> = None;
 
     loop {
         if shared.stop() {
@@ -1538,14 +1644,24 @@ fn run_audio(
             pcm.stop();
             shared.set_audio_clock_active(false);
         }
-        let muted = shared.muted.load(Ordering::Acquire) || shared.volume() <= 0.0;
+        // A captured element plays on, inaudibly, while it is muted.
+        let captured = shared.captured(|c| &c.audio);
+        let silent = shared.silent();
+        let muted = silent && captured.is_none();
+        match &captured {
+            Some(source) if !capture.as_ref().is_some_and(|c| Arc::ptr_eq(c.source(), source)) => {
+                capture = Some(TrackOut::new(Arc::clone(source)));
+            }
+            Some(_) => {}
+            None => capture = None,
+        }
         let clock = shared.clock();
         // When a Web Audio MediaElementSource owns this element, decoded PCM
         // goes to its tap instead of the speakers.
         let tap_now = tap.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let tapped = tap_now.is_some();
         if let Some(t) = &tap_now {
-            t.set_playing(playing && !muted);
+            t.set_playing(playing && !silent);
         }
         // Attaching a Web Audio source takes the element off the speakers:
         // close the device so decoded PCM is pushed into the tap instead.
@@ -1734,7 +1850,10 @@ fn run_audio(
                     if frames > 0 {
                         let mut buffer: Vec<f32> =
                             pcm.samples.drain(..frames * pcm.channels as usize).collect();
-                        let volume = shared.volume();
+                        if let Some(capture) = &mut capture {
+                            feed(capture, &buffer, &pcm);
+                        }
+                        let volume = if silent { 0.0 } else { shared.volume() };
                         if volume < 1.0 {
                             for sample in &mut buffer {
                                 *sample *= volume;
@@ -1757,6 +1876,9 @@ fn run_audio(
                     let take = (pcm.samples.len() / channels) * channels;
                     if take > 0 {
                         let mut buffer: Vec<f32> = pcm.samples.drain(..take).collect();
+                        if let Some(capture) = &mut capture {
+                            feed(capture, &buffer, &pcm);
+                        }
                         // Script reads the tap: another origin's media is silent there.
                         let volume = if shared.surface.0.is_opaque() {
                             0.0
@@ -1912,7 +2034,12 @@ fn fetch_loop(
     if has_audio {
         shared.audio_done.store(false, Ordering::Release);
     }
-    let duration = movie.duration;
+    let fragmented = movie.fragmented && movie.tracks.iter().all(|t| t.samples.is_empty());
+    let duration = if fragmented && movie.duration <= 0.0 {
+        f64::INFINITY
+    } else {
+        movie.duration
+    };
     shared.set_duration(duration);
     shared.push_event(PlayerEvent::Duration(duration));
     shared.metadata_ready.store(true, Ordering::Release);
@@ -1949,6 +2076,12 @@ fn fetch_loop(
     }
     if !has_audio {
         shared.audio_done.store(true, Ordering::Release);
+    }
+    if fragmented {
+        let size = (moov_len as u32 + 8).to_be_bytes();
+        let moov = [&size[..], b"moov", &moov_bytes].concat();
+        let first = moov_offset + moov_len;
+        return fetch_fragments(shared, tracks, signal, loader, &moov, first);
     }
 
     let mut loaded = false;
@@ -2111,6 +2244,162 @@ fn fetch_loop(
     }
 }
 
+/// Progressive fragmented MP4: stream the `moof`/`mdat` pairs behind the
+/// `moov` box through the bounded range loader into the track buffers. Seeks
+/// walk the fragments' headers up to the target (each found one is
+/// remembered).
+fn fetch_fragments(
+    shared: &Arc<Shared>,
+    tracks: &Tracks,
+    signal: &Arc<Signal>,
+    mut loader: RangeLoader,
+    moov: &[u8],
+    first: u64,
+) -> lumen_common::Result<()> {
+    let bad = |what: &str| lumen_common::Error::Decode(format!("fragmented MP4: {what}"));
+    let mut parser = mp4::SegmentParser::new();
+    let init = parser
+        .append(moov)
+        .ok()
+        .and_then(|a| a.init)
+        .ok_or_else(|| bad("moov"))?;
+    parser.jump(first);
+    let mut woken = 0;
+    let mut cursor = first;
+    // Fragment time → offset, in file order.
+    let mut index: Vec<(f64, u64)> = Vec::new();
+    // Skip fragments until the one with this time.
+    let mut target: Option<f64> = None;
+    let mut seen_seek = 0;
+    let mut at_end = false;
+    let mut last_progress = 0;
+    loop {
+        if shared.stop() {
+            return Ok(());
+        }
+        let generation = shared.seek_generation();
+        if generation != seen_seek {
+            seen_seek = generation;
+            let time = shared.seek_target();
+            target = Some(time);
+            at_end = false;
+            let known = index.iter().rfind(|(t, _)| *t <= time + 1e-3);
+            cursor = known.map_or(first, |&(_, offset)| offset);
+            let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in slots.iter_mut() {
+                let quota = if slot.kind == Kind::Video {
+                    VIDEO_QUOTA
+                } else {
+                    AUDIO_QUOTA
+                };
+                slot.buffer = TrackBuffer {
+                    generation: Some(generation),
+                    ..TrackBuffer::new(slot.kind, quota)
+                };
+                slot.buffer.playhead = time;
+            }
+        }
+        if at_end {
+            signal.wait(&mut woken, IDLE_WAIT);
+            continue;
+        }
+        let full = {
+            let slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+            let used = |kind| {
+                let slot = slots.iter().find(|s| s.kind == kind);
+                slot.map_or(0, |s| s.buffer.bytes)
+            };
+            used(Kind::Video) >= VIDEO_FETCH_AHEAD || used(Kind::Audio) >= AUDIO_FETCH_AHEAD
+        };
+        if full {
+            signal.wait(&mut woken, Duration::from_millis(10));
+            continue;
+        }
+
+        let head = loader.read(cursor, 16)?;
+        let header = mp4::boxes::read_header(&head, 0);
+        let end = header.map_or(cursor, |h| cursor + h.size);
+        let Some(header) = header else {
+            if let Some(start) = target.take()
+                && let Some(&(_, offset)) = index.iter().rfind(|(t, _)| *t <= start + 1e-3)
+                && head.is_empty()
+            {
+                // The target lies in the last fragment.
+                cursor = offset;
+                parser.jump(cursor);
+                continue;
+            }
+            finish_fetch(shared, tracks);
+            at_end = true;
+            continue;
+        };
+        match &header.kind {
+            b"moof" if header.size <= MAX_MOOV => {
+                let moof = loader.read(cursor, header.size as usize)?;
+                let start = mp4::fragment::start_time(&moof, &init);
+                if let Some(start) = start
+                    && index.last().is_none_or(|&(_, last)| cursor > last)
+                {
+                    index.push((start, cursor));
+                }
+                if let Some(time) = target {
+                    if start.is_none_or(|s| s <= time + 1e-3) {
+                        cursor = end;
+                        continue;
+                    }
+                    // One too far: back to the fragment with the target.
+                    target = None;
+                    let place = index.iter().rfind(|(t, _)| *t <= time + 1e-3);
+                    cursor = place.map_or(first, |&(_, offset)| offset);
+                    parser.jump(cursor);
+                    continue;
+                }
+                parser.append(&moof).map_err(|e| bad(&e))?;
+            }
+            b"mdat" if target.is_none() => {
+                if header.size > MAX_MOOV {
+                    return Err(lumen_common::Error::TooLarge);
+                }
+                let bytes = loader.read(cursor, header.size as usize)?;
+                let samples = parser.append(&bytes).map_err(|e| bad(&e))?.samples;
+                let mut slots = tracks.lock().unwrap_or_else(|e| e.into_inner());
+                for sample in samples {
+                    let kind = init.tracks.iter().find(|t| t.id == sample.track_id);
+                    let Some(slot) = slots
+                        .iter_mut()
+                        .find(|s| kind.is_some_and(|t| t.kind == s.kind))
+                    else {
+                        continue;
+                    };
+                    slot.buffer.playhead = slot.buffer.playhead.max(shared.clock());
+                    slot.buffer
+                        .insert([crate::track_buffer::Sample {
+                            dts: sample.dts,
+                            pts: sample.pts,
+                            dur: sample.dur,
+                            keyframe: sample.keyframe,
+                            data: sample.data,
+                            codec: None,
+                            span: None,
+                        }])
+                        .map_err(|_| lumen_common::Error::Other("media buffer quota".to_owned()))?;
+                    slot.buffer.evict_older();
+                }
+            }
+            // `sidx`, `styp`, `mfra`, …
+            _ => parser.jump(end),
+        }
+        cursor = end;
+        loader.drop_before(cursor);
+        let fetched = loader.fetched_bytes();
+        if fetched.saturating_sub(last_progress) >= 1 << 20 {
+            last_progress = fetched;
+            shared.push_event(PlayerEvent::Progress);
+        }
+        signal.notify();
+    }
+}
+
 /// Progressive WebM: scan the header, then stream clusters through the
 /// bounded range loader into the track buffers. Seeks reposition the cluster
 /// cursor (via cues and the cluster index built while reading).
@@ -2193,7 +2482,8 @@ fn fetch_webm(
             shared.set_duration(duration);
             shared.push_event(PlayerEvent::Duration(duration));
         }
-        _ => shared.push_event(PlayerEvent::Duration(f64::NAN)),
+        // A live recording: it does not say how long it is.
+        _ => shared.push_event(PlayerEvent::Duration(f64::INFINITY)),
     }
     shared.metadata_ready.store(true, Ordering::Release);
     shared.advance_ready(ReadyState::HaveMetadata);

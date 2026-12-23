@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lumen_common::EngineServices;
+use lumen_common::capture_use;
 use lumen_common::display::Rasterizer;
 use lumen_common::msg::{EngineEvent, TabSpawner};
 use lumen_common::prefs::EnginePrefs;
@@ -203,6 +204,12 @@ impl Browser {
                 let _ = p.send_event(UserEvent::VideoFrame);
             }
         }));
+        let capture_proxy = Arc::clone(&proxy);
+        capture_use::listen(move |tab, _| {
+            if let Ok(p) = capture_proxy.lock() {
+                let _ = p.send_event(UserEvent::Capture(tab));
+            }
+        });
         let common = Common {
             text: Arc::clone(&deps.services.text),
             rasterizer: deps.rasterizer,
@@ -433,6 +440,12 @@ impl ApplicationHandler<UserEvent> for Browser {
                 };
                 self.windows[idx].engine_event(tab, epoch, event);
                 idx
+            }
+            UserEvent::Capture(tab) => {
+                if let Some(w) = self.windows.iter().find(|w| w.tabs.has_tab(tab)) {
+                    w.request_redraw();
+                }
+                return;
             }
             UserEvent::VideoFrame => {
                 self.common.video_frame.store(false, Ordering::Release);

@@ -1241,7 +1241,10 @@ impl Peer for Session {
     }
 
     fn transceivers(&self) -> Vec<Info> {
-        self.transceivers.iter().map(Transceiver::info).collect()
+        self.transceivers
+            .iter()
+            .map(|t| t.info(&self.cname))
+            .collect()
     }
 
     fn received_track(&self, transceiver: u32) -> Option<Arc<Track>> {

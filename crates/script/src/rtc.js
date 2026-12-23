@@ -298,6 +298,256 @@ const channelClosed = (ch, why) => {
   fire(ch, new Event('close'));
 };
 
+// --- senders, receivers, transceivers ----------------------------------------
+// The `mstream` chunk makes tracks and streams (loaded with the first use).
+const streams = () => { I.loadChunk('mstream'); return I.mstream; };
+const isTrack = v => streams().isTrack(v);
+const isStream = v => streams().is(v);
+const DIRECTIONS = ['sendrecv', 'sendonly', 'recvonly', 'inactive', 'stopped'];
+const nativeId = o => o[KEY].pc[KEY].id;
+// `[id, kind, mid, direction, currentDirection, stopped, trackId, cname, ssrc]`
+// while the engine knows the transceiver.
+const facts = o => { const id = nativeId(o); return id ? R.transceiver(id, o[KEY].tid) || null : null; };
+const codecList = rows => {
+  const out = [];
+  for (let i = 0; i < rows.length; i += 5) {
+    const c = { clockRate: Number(rows[i + 1]), mimeType: rows[i] };
+    if (rows[i + 2] !== '0') c.channels = Number(rows[i + 2]);
+    if (rows[i + 3]) c.sdpFmtpLine = rows[i + 3];
+    if (rows[i + 4]) c.payloadType = Number(rows[i + 4]);
+    out.push(c);
+  }
+  return out;
+};
+const capabilities = (kind, args, name) => {
+  needArgs(args, 1, 'getCapabilities', name);
+  kind = String(kind);
+  if (kind !== 'audio' && kind !== 'video') return null;
+  const codecs = codecList(R.codecs(kind));
+  for (const c of codecs) delete c.payloadType;
+  return { codecs, headerExtensions: R.headerExtensions(kind).map(uri => ({ direction: 'sendrecv', uri })) };
+};
+const parametersOf = o => {
+  const id = nativeId(o), rows = id ? R.negotiated(id, o[KEY].tid) : [[], [], ''];
+  const headerExtensions = [];
+  for (let i = 0; i < rows[1].length; i += 2) headerExtensions.push({ encrypted: false, id: Number(rows[1][i]), uri: rows[1][i + 1] });
+  return { codecs: codecList(rows[0]), headerExtensions, rtcp: { cname: rows[2], reducedSize: rows[0].length > 0 } };
+};
+// The statistics about one sender or receiver.
+const ownStats = async (o, types) => {
+  const pc = o[KEY].pc, f = facts(o), all = await pc.getStats(), rows = [];
+  for (const s of all.values()) {
+    const rtp = 'mid' in s;
+    if (!rtp || f && s.mid === f[2] && types.includes(s.type)) rows.push(s);
+  }
+  return new RTCStatsReport(TOKEN, rows.map(s => [s.id, s.type, ...Object.entries(s).filter(([k]) => k !== 'id' && k !== 'type' && k !== 'timestamp').flat()]));
+};
+class RTCRtpSender {
+  constructor(token, pc, tid, kind) { if (token !== TOKEN) illegal('RTCRtpSender'); this[KEY] = { pc, tid, kind, track: null, streams: [], encoding: { active: true }, transaction: null }; }
+  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpSender'); }
+  getParameters() {
+    const k = this[KEY], transactionId = G.crypto.randomUUID();
+    k.transaction = transactionId;
+    // (A setter call has to follow in the same task, or read again.)
+    task(() => { if (k.transaction === transactionId) k.transaction = undefined; });
+    const e = { ...k.encoding };
+    if (k.kind === 'video') e.scaleResolutionDownBy ??= 1;
+    return { ...parametersOf(this), encodings: [{ networkPriority: 'low', priority: 'low', ...e }], transactionId };
+  }
+  async setParameters(parameters) {
+    const k = this[KEY], what = "Failed to execute 'setParameters' on 'RTCRtpSender': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    if (k.pc[KEY].closed || !facts(this)) throw domErr('InvalidStateError', what + 'The transceiver is stopped.');
+    if (!k.transaction) throw domErr('InvalidStateError', what + 'getParameters() needs to be called before setParameters().');
+    const p = dictionary(parameters, what.slice(0, -2), 'RTCRtpSendParameters');
+    if (p.transactionId !== k.transaction) throw domErr('InvalidModificationError', what + 'Read-only field modified in setParameters().');
+    if (!Array.isArray(p.encodings) || p.encodings.length !== 1) throw domErr('InvalidModificationError', what + 'Read-only field modified in setParameters().');
+    const e = readEncoding(p.encodings[0], what);
+    k.transaction = null;
+    k.encoding = e;
+    R.setEncoding(nativeId(this), k.tid, encodingNumbers(e));
+  }
+  replaceTrack(track) {
+    const k = this[KEY], pc = k.pc, what = "Failed to execute 'replaceTrack' on 'RTCRtpSender': ";
+    if (!arguments.length) return Promise.reject(new TypeError(what + '1 argument required, but only 0 present.'));
+    if (track !== null && !isTrack(track)) return Promise.reject(new TypeError(what + "parameter 1 is not of type 'MediaStreamTrack'."));
+    if (track && track.kind !== k.kind) return Promise.reject(new TypeError(what + 'Track kind does not match Sender kind'));
+    if (isClosed(pc)) return Promise.reject(domErr('InvalidStateError', what + CLOSED));
+    return chain(pc, () => {
+      if (!facts(this)) throw domErr('InvalidModificationError', what + 'The transceiver is stopped.');
+      setTrack(this, track);
+    });
+  }
+  setStreams(...list) {
+    const k = this[KEY], what = "Failed to execute 'setStreams' on 'RTCRtpSender': ";
+    if (isClosed(k.pc)) throw domErr('InvalidStateError', what + CLOSED);
+    if (!list.every(isStream)) throw new TypeError(what + "parameter 1 is not of type 'MediaStream'.");
+    k.streams = [...new Set(list)];
+    R.setStreams(nativeId(this), k.tid, k.streams.map(s => s.id));
+    negotiation(k.pc);
+  }
+  getStats() { return ownStats(this, ['outbound-rtp', 'remote-inbound-rtp']); }
+}
+const setTrack = (sender, track) => {
+  const k = sender[KEY];
+  k.track = track;
+  R.setTrack(nativeId(sender), k.tid, track ? streams().handle(track) : 0, track ? track.id : '');
+};
+const readEncoding = (d, what) => {
+  const e = { active: d.active === undefined || !!d.active };
+  const positive = (m, min) => {
+    if (d[m] === undefined) return;
+    const n = Number(d[m]);
+    if (!Number.isFinite(n)) throw new TypeError(`${what}Failed to read the '${m}' property from 'RTCRtpEncodingParameters': The provided value is non-finite.`);
+    if (n < min) throw new RangeError(`${what}${m} needs to be >= ${min}.`);
+    e[m] = n;
+  };
+  positive('maxBitrate', 0);
+  positive('maxFramerate', 0);
+  positive('scaleResolutionDownBy', 1);
+  return e;
+};
+const encodingNumbers = e => [e.active ? 1 : 0, e.maxBitrate ?? -1, e.maxFramerate ?? -1, e.scaleResolutionDownBy ?? 1];
+class RTCRtpReceiver {
+  constructor(token, pc, tid, kind, track) { if (token !== TOKEN) illegal('RTCRtpReceiver'); this[KEY] = { pc, tid, kind, track }; }
+  static getCapabilities(kind) { return capabilities(kind, arguments.length, 'RTCRtpReceiver'); }
+  getParameters() { return parametersOf(this); }
+  getStats() { return ownStats(this, ['inbound-rtp', 'remote-outbound-rtp']); }
+  getContributingSources() { return []; }
+  getSynchronizationSources() {
+    const id = nativeId(this), s = id ? R.sourceInfo(id, this[KEY].tid) : [];
+    if (!s.length || s[2] > 10000) return [];
+    const out = { rtpTimestamp: s[1], source: s[0], timestamp: performance.timeOrigin + performance.now() - s[2] };
+    if (s[3] >= 0) out.audioLevel = s[3] >= 127 ? 0 : 10 ** (-s[3] / 20);
+    return [out];
+  }
+}
+for (const C of [RTCRtpSender, RTCRtpReceiver]) {
+  getters(C.prototype, { track() { return this[KEY].track; }, transport() { const f = facts(this); return f && f[2] !== null && R.signaling(nativeId(this)) === 'stable' ? this[KEY].pc[KEY].dtls : null; } });
+  Object.defineProperty(C, 'length', { value: 0 });
+}
+class RTCRtpTransceiver {
+  constructor(token, pc, tid, kind) {
+    if (token !== TOKEN) illegal('RTCRtpTransceiver');
+    const [handle, id] = R.receivedTrack(pc[KEY].id, tid);
+    const track = streams().wrapTrack(Number(handle), { kind, id, label: 'remote ' + kind });
+    this[KEY] = { pc, tid, kind, sender: new RTCRtpSender(TOKEN, pc, tid, kind), receiver: new RTCRtpReceiver(TOKEN, pc, tid, kind, track), stopped: false, streams: [] };
+  }
+  stop() {
+    const k = this[KEY];
+    if (isClosed(k.pc)) throw domErr('InvalidStateError', "Failed to execute 'stop' on 'RTCRtpTransceiver': " + CLOSED);
+    if (k.stopped) return;
+    k.stopped = true;
+    k.sender[KEY].track = null;
+    R.stopTransceiver(nativeId(this), k.tid);
+    negotiation(k.pc);
+  }
+  setCodecPreferences(codecs) {
+    const k = this[KEY], what = "Failed to execute 'setCodecPreferences' on 'RTCRtpTransceiver': ";
+    const all = codecList(R.codecs(k.kind)), payloads = [];
+    for (const c of codecs) {
+      const match = all.find(a => a.mimeType.toLowerCase() === String(c.mimeType).toLowerCase() && a.clockRate === c.clockRate && (a.channels ?? 1) === (c.channels ?? 1) && (a.sdpFmtpLine ?? '') === (c.sdpFmtpLine ?? ''));
+      if (!match) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: Missing codec from codec capabilities.');
+      if (!payloads.includes(match.payloadType)) payloads.push(match.payloadType);
+    }
+    if (payloads.length && payloads.every(p => all.find(a => a.payloadType === p).mimeType.endsWith('/rtx'))) throw domErr('InvalidModificationError', what + 'Invalid codec preferences: codec list must have a non RTX, RED, FEC or Comfort Noise entry.');
+    if (nativeId(this)) R.setCodecs(nativeId(this), k.tid, payloads);
+  }
+  getHeaderExtensionsToNegotiate() { return R.headerExtensions(this[KEY].kind).map(uri => ({ direction: 'sendrecv', uri })); }
+  getNegotiatedHeaderExtensions() { const used = parametersOf(this).headerExtensions.map(e => e.uri); return R.headerExtensions(this[KEY].kind).map(uri => ({ direction: used.includes(uri) ? 'sendrecv' : 'stopped', uri })); }
+}
+Object.defineProperty(RTCRtpTransceiver, 'length', { value: 0 });
+getters(RTCRtpTransceiver.prototype, {
+  mid() { const f = facts(this); return f ? f[2] : null; },
+  sender() { return this[KEY].sender; },
+  receiver() { return this[KEY].receiver; },
+  stopped() { return this[KEY].stopped; },
+  direction: [function () { const k = this[KEY]; if (k.stopped) return 'stopped'; const f = facts(this); return f ? f[3] : 'stopped'; }, function (v) {
+    const k = this[KEY];
+    v = String(v);
+    if (!DIRECTIONS.includes(v)) return;
+    const what = "Failed to set the 'direction' property on 'RTCRtpTransceiver': ";
+    if (v === 'stopped') throw new TypeError(what + "The provided value 'stopped' is not a valid direction.");
+    if (isClosed(k.pc) || k.stopped) throw domErr('InvalidStateError', what + 'The transceiver is stopped.');
+    if (this.direction === v) return;
+    R.setDirection(nativeId(this), k.tid, v);
+    negotiation(k.pc);
+  }],
+  currentDirection() { const k = this[KEY]; if (k.stopped) return 'stopped'; const f = facts(this); return f ? f[4] : 'stopped'; },
+});
+const RTCTrackEvent = wantsInit(evClass(Event, 'RTCTrackEvent', { receiver: null, track: null, streams: null, transceiver: null }), 'RTCTrackEvent', null, init => {
+  for (const [m, C] of [['receiver', RTCRtpReceiver], ['track', null], ['transceiver', RTCRtpTransceiver]]) {
+    const at = `Failed to construct 'RTCTrackEvent': Failed to read the '${m}' property from 'RTCTrackEventInit': `;
+    if (init[m] === undefined) throw new TypeError(at + 'Required member is undefined.');
+    if (C ? !(init[m] instanceof C) : !isTrack(init[m])) throw new TypeError(`${at}Failed to convert value to '${C ? C.name : 'MediaStreamTrack'}'.`);
+  }
+  if (init.streams === undefined) init = { ...init, streams: [] };
+});
+const MediaStreamEvent = evClass(Event, 'MediaStreamEvent', { stream: null });
+
+// The page's objects for the engine's transceivers.
+const sync = pc => {
+  const k = pc[KEY], ids = R.transceivers(k.id);
+  for (const [tid, kind] of ids) {
+    if (!k.transceivers.some(t => t[KEY].tid === Number(tid))) k.transceivers.push(new RTCRtpTransceiver(TOKEN, pc, Number(tid), kind));
+  }
+  k.transceivers = k.transceivers.filter(t => {
+    if (ids.some(([tid]) => Number(tid) === t[KEY].tid)) return true;
+    t[KEY].stopped = true;
+    t[KEY].sender[KEY].track = null;
+    return false;
+  });
+};
+const receive = pc => {
+  const k = pc[KEY], events = [];
+  for (const [tid, added, ...ids] of R.trackChanges(k.id)) {
+    const t = k.transceivers.find(t => t[KEY].tid === Number(tid)) || k.gone && k.gone.find(t => t[KEY].tid === Number(tid));
+    if (!t) continue;
+    const track = t[KEY].receiver.track, M = streams();
+    const before = t[KEY].streams, now = [], fresh = [];
+    if (added === '1') {
+      for (const id of ids) {
+        let s = k.remote.get(id);
+        if (!s) { s = M.newStream([track], id); k.remote.set(id, s); fresh.push(s); } else if (!s.getTracks().includes(track)) M.add(s, track);
+        now.push(s);
+      }
+    }
+    for (const s of before) {
+      if (now.includes(s)) continue;
+      M.remove(s, track);
+      if (!s.getTracks().length) { k.remote.delete(s.id); events.push(() => fire(pc, new MediaStreamEvent('removestream', { stream: s }))); }
+    }
+    const first = added === '1' && !t[KEY].shown;
+    t[KEY].streams = now;
+    t[KEY].shown = added === '1';
+    for (const stream of fresh) events.push(() => fire(pc, new MediaStreamEvent('addstream', { stream })));
+    if (first) events.push(() => fire(pc, new RTCTrackEvent('track', { receiver: t[KEY].receiver, track, streams: now, transceiver: t })));
+  }
+  for (const f of events) if (!k.closed) f();
+};
+const addTransceiver = (pc, kind, init) => {
+  const { direction = 'sendrecv', track = null, list = [], encoding = { active: true }, byTrack = false } = init;
+  const k = pc[KEY];
+  const tid = failed(R.addTransceiver(k.id, kind, direction, track ? streams().handle(track) : 0, track ? track.id : '', list.map(s => s.id), encodingNumbers(encoding), byTrack), 'addTransceiver');
+  const t = new RTCRtpTransceiver(TOKEN, pc, tid, kind);
+  Object.assign(t[KEY].sender[KEY], { track, streams: list, encoding });
+  k.transceivers.push(t);
+  return t;
+};
+// `offerToReceiveAudio`/`offerToReceiveVideo` of the old API.
+const offerToReceive = (pc, options) => {
+  for (const [m, kind] of [['offerToReceiveAudio', 'audio'], ['offerToReceiveVideo', 'video']]) {
+    if (options[m] === undefined) continue;
+    const all = pc[KEY].transceivers.filter(t => t[KEY].kind === kind && !t[KEY].stopped);
+    if (!options[m]) {
+      for (const t of all) t.direction = t.direction === 'sendrecv' ? 'sendonly' : t.direction === 'recvonly' ? 'inactive' : t.direction;
+    } else if (!all.some(t => t.direction === 'sendrecv' || t.direction === 'recvonly')) {
+      const s = all.find(t => t.direction === 'sendonly');
+      if (s) s.direction = 'sendrecv'; else addTransceiver(pc, kind, { direction: 'recvonly' });
+    }
+  }
+};
+
 // --- connections ------------------------------------------------------------
 const CLOSED = "The RTCPeerConnection's signalingState is 'closed'.";
 const defaults = { bundlePolicy: 'balanced', certificates: [], iceCandidatePoolSize: 0, iceServers: [], iceTransportPolicy: 'all', rtcpMuxPolicy: 'require' };
@@ -405,8 +655,12 @@ const legacy = (promise, done, fail) => {
 const applied = (pc, before) => {
   const k = pc[KEY], now = R.signaling(k.id);
   active.add(pc);
+  sync(pc);
+  for (const t of k.transceivers) if (/^send/.test(t.currentDirection)) t[KEY].sent = true;
   if (!k.sctp && R.maxMessage(k.id) >= 0 || !k.sctp && /^m=application [1-9]/m.test((pc.localDescription || {}).sdp || '')) k.sctp = new RTCSctpTransport(TOKEN, pc);
   if (now !== before) fire(pc, new Event('signalingstatechange'));
+  if (k.closed) return;
+  receive(pc);
   if (k.closed) return;
   if (now === 'stable') { k.needed = false; negotiation(pc); }
 };
@@ -441,6 +695,7 @@ class RTCPeerConnection extends EventTarget {
     this[KEY] = {
       id, config: out, closed: false, chain: [], running: false, check: false, needed: false, shown: [], last: [[], [], [], []],
       ice: 'new', connection: 'new', gathering: 'new', channels: new Map(), sctp: null, dtls: new RTCDtlsTransport(TOKEN, this), stats: new Map(), requests: 0,
+      transceivers: [], remote: new Map(),
     };
     connections.set(id, new WeakRef(this));
     dropped.register(this, id, this[KEY]);
@@ -449,7 +704,10 @@ class RTCPeerConnection extends EventTarget {
     const options = typeof a === 'function' ? c : a;
     const restart = !!(options && options.iceRestart);
     if (isClosed(this)) return legacy(Promise.reject(closedError('createOffer')), typeof a === 'function' && a, b);
-    return legacy(chain(this, () => ({ type: 'offer', sdp: failed(R.createOffer(this[KEY].id, restart), 'createOffer') })), a, b);
+    return legacy(chain(this, () => {
+      if (options) offerToReceive(this, options);
+      return { type: 'offer', sdp: failed(R.createOffer(this[KEY].id, restart), 'createOffer') };
+    }), a, b);
   }
   createAnswer(a, b) {
     if (isClosed(this)) return legacy(Promise.reject(closedError('createAnswer')), typeof a === 'function' && a, b);
@@ -539,9 +797,84 @@ class RTCPeerConnection extends EventTarget {
     if (typeof selector === 'function') return legacy(this.getStats(), selector);
     // A closed connection still has its last report.
     if (k.closed) return Promise.resolve(new RTCStatsReport(TOKEN, []));
+    if (selector !== undefined && selector !== null) {
+      const o = k.transceivers.flatMap(t => [t.sender, t.receiver]).filter(o => o.track === selector);
+      if (!isTrack(selector)) return Promise.reject(new TypeError("Failed to execute 'getStats' on 'RTCPeerConnection': parameter 1 is not of type 'MediaStreamTrack'."));
+      if (o.length !== 1) return Promise.reject(domErr('InvalidAccessError', "Failed to execute 'getStats' on 'RTCPeerConnection': " + (o.length ? 'There is more than one sender or receiver for the track.' : 'There is no sender or receiver for the track.')));
+      return o[0].getStats();
+    }
     const request = ++k.requests;
     return new Promise(resolve => { k.stats.set(request, resolve); R.stats(k.id, request); });
   }
+  addTrack(track, ...list) {
+    const k = this[KEY], what = "Failed to execute 'addTrack' on 'RTCPeerConnection': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    if (!isTrack(track)) throw new TypeError(what + "parameter 1 is not of type 'MediaStreamTrack'.");
+    if (!list.every(isStream)) throw new TypeError(what + "parameter 2 is not of type 'MediaStream'.");
+    if (k.closed) throw closedError('addTrack');
+    list = [...new Set(list)];
+    if (k.transceivers.some(t => t.sender.track === track)) throw domErr('InvalidAccessError', what + 'A sender already exists for the track.');
+    let t = k.transceivers.find(t => { const s = t[KEY]; return s.kind === track.kind && !s.stopped && s.sender.track === null && !s.sent; });
+    if (t) {
+      const id = k.id, tid = t[KEY].tid, d = t.direction;
+      setTrack(t.sender, track);
+      t.sender[KEY].streams = list;
+      R.setStreams(id, tid, list.map(s => s.id));
+      R.setDirection(id, tid, d === 'recvonly' || d === 'sendrecv' ? 'sendrecv' : 'sendonly');
+    } else t = addTransceiver(this, track.kind, { track, list, byTrack: true });
+    negotiation(this);
+    return t.sender;
+  }
+  removeTrack(sender) {
+    const k = this[KEY], what = "Failed to execute 'removeTrack' on 'RTCPeerConnection': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    if (!(sender instanceof RTCRtpSender)) throw new TypeError(what + "parameter 1 is not of type 'RTCRtpSender'.");
+    if (k.closed) throw closedError('removeTrack');
+    const t = k.transceivers.find(t => t.sender === sender);
+    if (!t) { if (sender[KEY].pc !== this) throw domErr('InvalidAccessError', what + 'The sender was not created by this peer connection.'); return; }
+    if (sender.track === null) return;
+    setTrack(sender, null);
+    const d = t.direction;
+    if (d === 'sendrecv') t.direction = 'recvonly'; else if (d === 'sendonly') t.direction = 'inactive';
+  }
+  addTransceiver(from, init) {
+    const k = this[KEY], what = "Failed to execute 'addTransceiver' on 'RTCPeerConnection': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    const track = from !== null && typeof from === 'object' && isTrack(from) ? from : null, kind = track ? track.kind : String(from);
+    if (kind !== 'audio' && kind !== 'video') throw new TypeError(what + "The argument provided as parameter 1 is not a valid MediaStreamTrack kind ('audio' or 'video').");
+    const d = dictionary(init, what.slice(0, -2), 'RTCRtpTransceiverInit');
+    const direction = enumOf(what.slice(0, -2), d, 'direction', ['RTCRtpTransceiverInit', 'RTCRtpTransceiverDirection'], DIRECTIONS, 'sendrecv');
+    if (direction === 'stopped') throw new TypeError(what + "Cannot create a transceiver with direction 'stopped'.");
+    const list = d.streams === undefined ? [] : [...new Set(d.streams)];
+    if (!list.every(isStream)) throw new TypeError(what + "Failed to read the 'streams' property from 'RTCRtpTransceiverInit': Failed to convert value to 'MediaStream'.");
+    const encodings = d.sendEncodings === undefined ? [] : [...d.sendEncodings];
+    if (encodings.length > 1) {
+      for (const e of encodings) if (e.rid === undefined || !/^[a-zA-Z0-9]{1,16}$/.test(e.rid)) throw new TypeError(what + 'Invalid RID value provided.');
+    }
+    // One stream is sent: the best of the layers asked for (RFC 8853 lets
+    // an endpoint without simulcast do so).
+    const best = encodings.length > 1 ? encodings.reduce((a, b) => (b.scaleResolutionDownBy ?? 1) < (a.scaleResolutionDownBy ?? 1) ? b : a) : encodings[0];
+    const encoding = readEncoding(best || {}, what);
+    if (k.closed) throw closedError('addTransceiver');
+    const t = addTransceiver(this, kind, { direction, track, list, encoding });
+    negotiation(this);
+    return t;
+  }
+  getTransceivers() { return [...this[KEY].transceivers]; }
+  getSenders() { return this[KEY].transceivers.filter(t => !t[KEY].stopped).map(t => t.sender); }
+  getReceivers() { return this[KEY].transceivers.filter(t => !t[KEY].stopped).map(t => t.receiver); }
+  addStream(stream) {
+    if (!isStream(stream)) throw new TypeError("Failed to execute 'addStream' on 'RTCPeerConnection': parameter 1 is not of type 'MediaStream'.");
+    if (isClosed(this)) throw closedError('addStream');
+    for (const t of stream.getTracks()) if (!this.getSenders().some(s => s.track === t)) this.addTrack(t, stream);
+  }
+  removeStream(stream) {
+    if (!isStream(stream)) throw new TypeError("Failed to execute 'removeStream' on 'RTCPeerConnection': parameter 1 is not of type 'MediaStream'.");
+    if (isClosed(this)) throw closedError('removeStream');
+    for (const s of this.getSenders()) if (s.track && stream.getTracks().includes(s.track)) this.removeTrack(s);
+  }
+  getLocalStreams() { return [...new Set(this.getSenders().filter(s => s.track).flatMap(s => s[KEY].streams))]; }
+  getRemoteStreams() { return [...this[KEY].remote.values()]; }
   close() {
     const k = this[KEY];
     if (k.closed) return;
@@ -553,6 +886,7 @@ class RTCPeerConnection extends EventTarget {
     if (k.sctp) k.sctp[KEY].state = 'closed';
     const channels = [...k.channels.values()];
     for (const c of channels) c[KEY].stream = c.id;
+    for (const t of k.transceivers) { t[KEY].stopped = true; t[KEY].sender[KEY].track = null; }
     dropped.unregister(k);
     connections.delete(k.id);
     active.delete(this);
@@ -577,9 +911,9 @@ getters(RTCPeerConnection.prototype, {
   canTrickleIceCandidates() { const k = this[KEY]; return k.closed ? null : R.canTrickle(k.id) ?? null; },
   sctp() { return this[KEY].sctp; },
 });
-handler(RTCPeerConnection, 'negotiationneeded', 'icecandidate', 'signalingstatechange', 'iceconnectionstatechange', 'connectionstatechange', 'icegatheringstatechange', 'icecandidateerror', 'datachannel');
+handler(RTCPeerConnection, 'negotiationneeded', 'icecandidate', 'signalingstatechange', 'iceconnectionstatechange', 'connectionstatechange', 'icegatheringstatechange', 'icecandidateerror', 'track', 'datachannel', 'addstream', 'removestream');
 defineProps(RTCPeerConnection, { generateCertificate(algorithm) { return generateCertificate(algorithm); } });
-for (const [m, n] of [['createOffer', 0], ['createAnswer', 0], ['setLocalDescription', 0], ['setRemoteDescription', 1], ['addIceCandidate', 0], ['getStats', 0], ['createDataChannel', 1], ['setConfiguration', 0]]) Object.defineProperty(RTCPeerConnection.prototype[m], 'length', { value: n });
+for (const [m, n] of [['createOffer', 0], ['createAnswer', 0], ['setLocalDescription', 0], ['setRemoteDescription', 1], ['addIceCandidate', 0], ['getStats', 0], ['createDataChannel', 1], ['addTrack', 1], ['addTransceiver', 1], ['removeTrack', 1], ['setConfiguration', 0]]) Object.defineProperty(RTCPeerConnection.prototype[m], 'length', { value: n });
 Object.defineProperty(RTCPeerConnection, 'length', { value: 0 });
 
 // Events of the engine's thread.
@@ -661,10 +995,10 @@ I.rtcEvent = (id, kind, ...args) => {
   const pc = connection(id);
   if (pc) on[kind](pc, pc[KEY], ...args);
 };
-tag(RTCSessionDescription, RTCIceCandidate, RTCError, RTCCertificate, RTCStatsReport, RTCIceTransport, RTCDtlsTransport, RTCSctpTransport, RTCDataChannel, RTCPeerConnection);
+tag(RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCSessionDescription, RTCIceCandidate, RTCError, RTCCertificate, RTCStatsReport, RTCIceTransport, RTCDtlsTransport, RTCSctpTransport, RTCDataChannel, RTCPeerConnection);
 ({
   RTCPeerConnection, webkitRTCPeerConnection: RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCDataChannel, RTCDataChannelEvent,
   RTCPeerConnectionIceEvent, RTCPeerConnectionIceErrorEvent, RTCCertificate, RTCStatsReport, RTCSctpTransport, RTCDtlsTransport, RTCIceTransport,
-  RTCError, RTCErrorEvent,
+  RTCError, RTCErrorEvent, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCTrackEvent, MediaStreamEvent,
 });
 }
