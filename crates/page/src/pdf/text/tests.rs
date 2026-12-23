@@ -4,7 +4,8 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use super::{Link, PageText, Reader, SOFT_HYPHEN, Target};
+use super::forms::{Edits, Field, Kind, Value};
+use super::{Link, OpenError, PageText, Reader, Refusal, SOFT_HYPHEN, Target};
 
 fn deflate(data: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -123,7 +124,7 @@ fn compressed(objects: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn read(bytes: Vec<u8>) -> Vec<PageText> {
-    let Some(mut r) = Reader::open(Arc::new(bytes)) else {
+    let Ok(mut r) = Reader::open(Arc::new(bytes), "") else {
         return Vec::new();
     };
     (0..r.pages.len()).map(|i| r.page(i)).collect()
@@ -217,16 +218,131 @@ fn damaged_cross_references_are_rebuilt() {
 }
 
 #[test]
-fn encrypted_and_foreign_files_have_no_text() {
+fn foreign_files_have_no_text() {
     let objects = document(&TWO);
     let locked = classic(&objects, "/Encrypt << /Filter /Standard /V 1 >>");
-    assert!(Reader::open(Arc::new(locked)).is_none());
+    assert_eq!(
+        Reader::open(Arc::new(locked), "").err(),
+        Some(OpenError::Encrypted(Refusal::Unsupported))
+    );
     for junk in [&b""[..], b"%PDF-1.4 /Page /Page", b"not a pdf"] {
-        assert!(Reader::open(Arc::new(junk.to_vec())).is_none());
+        assert_eq!(
+            Reader::open(Arc::new(junk.to_vec()), "").err(),
+            Some(OpenError::NoPdf)
+        );
     }
     // A page of pictures only.
     let image = document(&["q 200 0 0 100 0 0 cm /Im1 Do Q BI /W 1 /H 1 ID x EI"]);
     assert_eq!(strings(classic(&image, "")), [""]);
+}
+
+/// The same document by other programs, with revisions 2 (RC4, 40 bits), 3
+/// (RC4, 128 bits), 4 (AES-128, in object streams), 5 and 6 (AES-256).
+const ENCRYPTED: [&[u8]; 5] = [
+    include_bytes!("fixtures/r2.pdf"),
+    include_bytes!("fixtures/r3.pdf"),
+    include_bytes!("fixtures/r4.pdf"),
+    include_bytes!("fixtures/r5.pdf"),
+    include_bytes!("fixtures/r6.pdf"),
+];
+
+#[test]
+fn encrypted_files_open_with_either_password() {
+    for bytes in ENCRYPTED {
+        let bytes = Arc::new(bytes.to_vec());
+        for password in ["user", "owner"] {
+            let mut r = Reader::open(bytes.clone(), password).unwrap();
+            let page = r.page(0);
+            assert_eq!(string(&page), "Secret");
+            // Strings are encrypted too.
+            assert_eq!(
+                page.links[0].target,
+                Target::Url("https://example.com/a".into())
+            );
+        }
+        for wrong in ["", "User", "a much longer password than any algorithm pads"] {
+            assert_eq!(
+                Reader::open(bytes.clone(), wrong).err(),
+                Some(OpenError::Encrypted(Refusal::Password))
+            );
+        }
+        // Damaged anywhere: no panic, and never without the password.
+        // (Checking a password of revision 6 is slow on purpose.)
+        let step = if bytes[..] == *ENCRYPTED[4] { 101 } else { 7 };
+        for i in (0..bytes.len()).step_by(step) {
+            let mut changed = bytes.to_vec();
+            changed[i] ^= 0x15;
+            if let Ok(mut r) = Reader::open(Arc::new(changed), "user") {
+                r.page(0);
+            }
+        }
+    }
+}
+
+/// `bytes` with what the reader wants appended for Windows' renderer, and
+/// whether it needs the password.
+fn repaired(bytes: &[u8], password: &str) -> (Vec<u8>, bool) {
+    let r = Reader::open(Arc::new(bytes.to_vec()), password).unwrap();
+    let (_, update, needs_password) = r.updates(false, false);
+    ([bytes, &update].concat(), needs_password)
+}
+
+#[test]
+fn repairs_make_files_other_readers_open() {
+    // Revision 6 becomes 5 with an empty password; the others stay.
+    let (file, needs_password) = repaired(ENCRYPTED[4], "owner");
+    assert!(!needs_password);
+    let mut r = Reader::open(Arc::new(file), "").unwrap();
+    assert_eq!(r.file.security().unwrap().revision, 5);
+    assert_eq!(string(&r.page(0)), "Secret");
+    assert_eq!(
+        repaired(ENCRYPTED[3], "user"),
+        (ENCRYPTED[3].to_vec(), true)
+    );
+
+    // Lost cross-reference data is written again, for either form.
+    let objects = document(&TWO);
+    let sound = classic(&objects, "");
+    assert_eq!(repaired(&sound, "").0, sound);
+    for file in [sound, compressed(&objects)] {
+        let end = file.windows(9).rposition(|w| w == b"startxref").unwrap();
+        let (fixed, _) = repaired(&file[..end], "");
+        let r = Reader::open(Arc::new(fixed.clone()), "").unwrap();
+        assert!(r.file.sound());
+        assert_eq!(strings(fixed), ["Hello", "World"]);
+    }
+}
+
+/// The text of a page showing `codes` (hexadecimal) in a composite font.
+fn composite(encoding: &str, ordering: &str, codes: &str) -> PageText {
+    let mut objects = document(&[&format!("BT /F1 10 Tf 10 50 Td <{codes}> Tj ET")]);
+    objects[2] = format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /{encoding}
+        /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /DW 1000 /W [34 [600] 264 [500]]
+        /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 2 >> >>] >>"
+    )
+    .into_bytes();
+    read(classic(&objects, "")).remove(0)
+}
+
+#[test]
+fn predefined_cmaps_and_collections_have_text() {
+    let text = |encoding, ordering, codes| string(&composite(encoding, ordering, codes));
+    assert_eq!(text("Identity-H", "Japan1", "0022034B04B0"), "Aあ一");
+    assert_eq!(text("Identity-H", "GB1", "002211CF"), "A中");
+    assert_eq!(text("Identity-H", "Korea1", "0022043E"), "A가");
+    assert_eq!(text("90ms-RKSJ-H", "Japan1", "93FA967B41"), "日本A");
+    assert_eq!(text("H", "Japan1", "467C4B5C"), "日本");
+    assert_eq!(text("GBK-EUC-H", "GB1", "D6D061"), "中a");
+    assert_eq!(text("UniCNS-UTF16-H", "CNS1", "4E2D0041"), "中A");
+    // Widths go by CID: `A` is proportional in one, half-width in the other.
+    let width = |encoding, codes| {
+        let c = composite(encoding, "Japan1", codes).chars[0];
+        (f64::from(c.x1 - c.x0) / 65_535.0 * 200.0 * 100.0).round() as i32
+    };
+    assert_eq!(width("UniJIS-UTF16-H", "0041"), 600);
+    assert_eq!(width("90ms-RKSJ-H", "41"), 500);
+    assert_eq!(width("90msp-RKSJ-H", "41"), 600);
 }
 
 /// The text of one page showing `content`.
@@ -372,6 +488,250 @@ fn links_have_their_targets() {
     );
 }
 
+/// A page with a text field of two widgets, a radio group, a list, a combo
+/// box without appearance and a note; an outline and an attached file.
+fn form() -> Vec<Vec<u8>> {
+    let mut objects = document(&["BT /F1 10 Tf 20 50 Td (Form) Tj ET"]);
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R /Outlines << /First 16 0 R >>
+        /Names << /EmbeddedFiles << /Kids [<< /Names [(n) 18 0 R] >>] >> >>
+        /AcroForm << /Fields [6 0 R 9 0 R 12 0 R 13 0 R] /DA (/F1 0 Tf 0 0 1 rg) /Q 1
+        /DR << /Font << /F1 3 0 R >> >> >> >>"
+        .to_vec();
+    objects[3] = b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R
+        /Annots [7 0 R 8 0 R 10 0 R 11 0 R 12 0 R 13 0 R 14 0 R] >>"
+        .to_vec();
+    for body in [
+        "<< /FT /Tx /T (name) /V (old) /Kids [7 0 R 8 0 R] /MaxLen 40 >>",
+        "<< /Subtype /Widget /Parent 6 0 R /Rect [0 80 100 100] /MK << /BC [0] /BG [1 1 0] >> >>",
+        "<< /Subtype /Widget /Parent 6 0 R /Rect [100 80 200 100] /MK << /R 90 >> >>",
+        "<< /FT /Btn /Ff 49152 /T (way) /V /A /Kids [10 0 R 11 0 R] >>",
+        "<< /Subtype /Widget /Parent 9 0 R /AS /A /AP << /N << /A 15 0 R >> >> /Rect [0 60 9 69] >>",
+        "<< /Subtype /Widget /Parent 9 0 R /AS /Off /AP << /N << /B 15 0 R >> >> /Rect [9 60 18 69] >>",
+        "<< /Subtype /Widget /FT /Ch /Ff 2097152 /T (list) /Opt [(x) [(1) (one)] (z)] /V [(1)]
+         /DA (/F1 6 Tf 0 g) /Rect [0 20 50 55] >>",
+        "<< /Subtype /Widget /FT /Ch /Ff 131072 /T (combo) /Opt [(red) (blue)] /V (blue)
+         /Rect [60 20 120 40] >>",
+        "<< /Subtype /Text /Contents (hi) /Rect [150 20 170 40] >>",
+        "<< /Subtype /Form /BBox [0 0 9 9] /Length 0 >>\nstream\n\nendstream",
+        "<< /Title (One) /First 17 0 R /Next 16 0 R /A << /S /URI /URI (https://example.com/) >> >>",
+        "<< /Title <FEFF00E9> /Dest [4 0 R /FitH 50] /Next 16 0 R >>",
+        "<< /F (a.txt) /EF << /F 19 0 R >> >>",
+        "<< /Length 2 >>\nstream\nhi\nendstream",
+    ] {
+        objects.push(body.as_bytes().to_vec());
+    }
+    objects
+}
+
+fn fields(r: &mut Reader) -> Vec<Field> {
+    r.page(0).fields.to_vec()
+}
+
+/// `bytes` with `edits` as saved, opened with `password`.
+fn edited(bytes: &[u8], password: &str, edits: Edits) -> Reader {
+    let mut r = Reader::open(Arc::new(bytes.to_vec()), password).unwrap();
+    r.set_edits(edits);
+    let (saved, shown, _) = r.updates(false, true);
+    assert!(!saved.is_empty() && shown.len() >= saved.len());
+    let bytes = [bytes, &saved].concat();
+    let r = Reader::open(Arc::new(bytes), password).unwrap();
+    assert!(r.file.sound());
+    r
+}
+
+#[test]
+fn form_fields_are_read_and_written() {
+    let objects = form();
+    for file in [classic(&objects, ""), compressed(&objects)] {
+        let mut r = Reader::open(Arc::new(file.clone()), "").unwrap();
+        let page = r.page(0);
+        assert!(page.fix);
+        let f = &page.fields;
+        assert_eq!(
+            f.iter().map(|f| f.widget).collect::<Vec<_>>(),
+            [7, 8, 10, 11, 12, 13]
+        );
+        assert_eq!((f[1].field, f[1].x0, f[1].y1), (6, 32_768, 13_107));
+        // Defaults come from the form; the size fits the box.
+        assert_eq!((f[0].style.color, f[0].style.align), ([0, 0, 255], 1));
+        assert_eq!((f[0].style.size, f[4].style.size), (14.0, 6.0));
+        assert!(matches!(&f[1].kind, Kind::Text { value, max: Some(40), .. } if value == "old"));
+        assert!(matches!(
+            &f[2].kind,
+            Kind::Check {
+                checked: true,
+                keep: true,
+                ..
+            }
+        ));
+        assert!(matches!(&f[3].kind, Kind::Check { checked: false, .. }));
+        assert!(
+            matches!(&f[4].kind, Kind::Choice { options, selected, multiple: true, .. }
+                if options[..] == ["x", "one", "z"] && selected[..] == [1])
+        );
+
+        // Changed, saved and read again: through every widget.
+        let mut r = edited(
+            &file,
+            "",
+            Edits::from([
+                (6, Value::Text("n\u{FC}(\n\u{416})".to_owned())),
+                (9, Value::State(b"B".to_vec())),
+                (12, Value::Selected(vec![0, 2])),
+            ]),
+        );
+        assert_eq!(string(&r.page(0)), "Form");
+        let f = fields(&mut r);
+        for i in [0, 1] {
+            assert!(
+                matches!(&f[i].kind, Kind::Text { value, .. } if value == "n\u{FC}(\n\u{416})")
+            );
+        }
+        assert!(matches!(&f[2].kind, Kind::Check { checked: false, .. }));
+        assert!(matches!(&f[3].kind, Kind::Check { checked: true, .. }));
+        assert!(matches!(&f[4].kind, Kind::Choice { selected, .. } if selected[..] == [0, 2]));
+        // The values are drawn: a text one can read back.
+        let widget = r.file.resolve(&super::object::Obj::Ref(12));
+        let ap = r.file.value(widget.dict().unwrap(), "AP");
+        let normal = r.file.value(ap.dict().unwrap(), "N");
+        let data = super::filter::decode(&r.file, normal.stream().unwrap(), 1 << 20).unwrap();
+        let data = String::from_utf8(data).unwrap();
+        assert!(
+            data.contains("<78> Tj") && data.contains("<6F6E65> Tj"),
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn changes_to_encrypted_files_are_encrypted() {
+    for bytes in ENCRYPTED {
+        // Any dictionary takes a value: the page.
+        let edits = Edits::from([(page_number(bytes), Value::Text("typed secret".to_owned()))]);
+        let r = edited(bytes, "user", edits.clone());
+        let page = r.file.resolve(&super::object::Obj::Ref(page_number(bytes)));
+        let value = r.file.value(page.dict().unwrap(), "V");
+        assert_eq!(value.string(), Some(&b"typed secret"[..]));
+        let mut r = Reader::open(Arc::new(bytes.to_vec()), "user").unwrap();
+        r.set_edits(edits);
+        let (saved, _, _) = r.updates(false, false);
+        let hex = b"typed secret".iter().map(|b| format!("{b:02X}"));
+        let hex = hex.collect::<String>();
+        assert!(!saved.windows(hex.len()).any(|w| w == hex.as_bytes()));
+        // The revision for the renderer is not in the saved file.
+        assert!(!saved.windows(4).any(|w| w == b"/R 5") || bytes == ENCRYPTED[3]);
+    }
+}
+
+/// The object number of an encrypted sample's page.
+fn page_number(bytes: &[u8]) -> u32 {
+    let r = Reader::open(Arc::new(bytes.to_vec()), "user").unwrap();
+    r.pages[0].number
+}
+
+#[test]
+fn annotations_are_changed_for_the_renderer_only() {
+    let file = classic(&form(), "");
+    let r = Reader::open(Arc::new(file.clone()), "").unwrap();
+    let (saved, shown, _) = r.updates(false, true);
+    assert!(saved.is_empty());
+    let object = |r: &Reader, n| r.file.resolve(&super::object::Obj::Ref(n));
+    let after = |update: &[u8]| Reader::open(Arc::new([&file[..], update].concat()), "").unwrap();
+    // The note is a stamp with Chrome's icon, the combo box has a look.
+    let changed = after(&shown);
+    let note = object(&changed, 14);
+    assert!(note.dict().unwrap().get("Subtype").is_name("Stamp"));
+    for n in [13, 14] {
+        let widget = object(&changed, n);
+        let ap = changed.file.value(widget.dict().unwrap(), "AP");
+        assert!(
+            changed
+                .file
+                .value(ap.dict().unwrap(), "N")
+                .stream()
+                .is_some()
+        );
+    }
+    // Hidden, only the form is left.
+    let (_, hidden, _) = r.updates(true, false);
+    let mut changed = after(&hidden);
+    let page = object(&changed, 4);
+    let left = changed.file.value(page.dict().unwrap(), "Annots");
+    assert_eq!(left.array().len(), 6);
+    assert_eq!(fields(&mut changed).len(), 6);
+}
+
+#[test]
+fn the_overview_has_outline_files_and_facts() {
+    let mut objects = form();
+    objects.push(b"<< /Title (A\n  title) /Producer <FEFF00E9> /ModDate (D:20240102) >>".to_vec());
+    let r = Reader::open(Arc::new(classic(&objects, "/Info 20 0 R")), "").unwrap();
+    let o = r.overview();
+    // Items that lead back are read once.
+    let outline: Vec<_> = o
+        .outline
+        .iter()
+        .map(|i| (i.title.as_str(), i.depth))
+        .collect();
+    assert_eq!(outline, [("One", 0), ("\u{E9}", 1)]);
+    assert_eq!(
+        o.outline[1].target,
+        Some(Target::Page {
+            index: 0,
+            top: 32_768
+        })
+    );
+    assert_eq!(o.files, ["a.txt"]);
+    assert_eq!(r.attachment(0).as_deref(), Some(&b"hi"[..]));
+    assert_eq!(r.attachment(1), None);
+    assert_eq!(
+        (o.title.as_str(), o.producer.as_str()),
+        ("A title", "\u{E9}")
+    );
+    assert_eq!((o.version.as_str(), o.linearized), ("1.4", false));
+    assert_eq!(o.modified, "1/2/24, 12:00:00 AM");
+}
+
+#[test]
+fn malformed_forms_terminate() {
+    let file = classic(&form(), "/Info 3 0 R");
+    let work = |bytes: Vec<u8>| {
+        let Ok(mut r) = Reader::open(Arc::new(bytes), "") else {
+            return;
+        };
+        r.overview();
+        r.attachment(0);
+        r.page(0);
+        r.set_edits(Edits::from([
+            (6, Value::Text("x y".repeat(50))),
+            (9, Value::State(b"B".to_vec())),
+            (13, Value::Selected(vec![0, 99])),
+            (999, Value::Text(String::new())),
+        ]));
+        r.updates(true, true);
+    };
+    for i in (0..file.len()).step_by(17) {
+        for b in *b"9/0" {
+            let mut changed = file.clone();
+            changed[i] = b;
+            work(changed);
+        }
+    }
+    // Fields that are their own parents and children, absurd sizes.
+    let text = String::from_utf8(file).unwrap();
+    for (from, to) in [
+        ("/Parent 6 0 R", "/Parent 7 0 R"),
+        ("/T (name)", "/Parent 6 0 R"),
+        ("/Kids [7 0 R 8 0 R]", "/Kids [6 0 R 6 0 R]"),
+        ("[0 80 100 100]", "[0 80 1e30 100]"),
+        ("/F1 0 Tf", "/F1 1e30 Tf"),
+        ("/MaxLen 40", "/MaxLen 60000 /Ff 16777216"),
+    ] {
+        assert!(text.contains(from), "{from}");
+        work(text.replace(from, to).into_bytes());
+    }
+}
+
 #[test]
 fn malformed_files_terminate() {
     let objects = document(&TWO);
@@ -451,7 +811,7 @@ fn small_files_cannot_ask_for_much() {
 #[test]
 fn a_page_without_work_left_spoils_no_other() {
     let file = classic(&document(&TWO), "");
-    let mut r = Reader::open(Arc::new(file)).unwrap();
+    let mut r = Reader::open(Arc::new(file), "").unwrap();
     r.file.begin();
     assert!(!r.file.charge(usize::MAX));
     let content = super::object::Obj::Ref(7);
