@@ -1298,6 +1298,7 @@ pub(crate) fn spawn_stream(
     let done = s.net().borrow().tx.clone();
     let fallback = done.clone();
     let waker = s.waker();
+    let failed = waker.clone();
     let thread_waker = waker.clone();
     let spawned = std::thread::Builder::new()
         .name("lumen-script-stream".into())
@@ -1307,14 +1308,12 @@ pub(crate) fn spawn_stream(
                 tx: tx.clone(),
                 waker: thread_waker.clone(),
             };
-            match fetcher.fetch_stream(&plan, &mut sink) {
-                Ok(()) => {
-                    let _ = tx.send(StreamEvent::End);
-                }
-                Err(e) => {
-                    let _ = tx.send(StreamEvent::Fail(e.to_string()));
-                }
-            }
+            let end = match net::guarded(|| fetcher.fetch_stream(&plan, &mut sink)) {
+                Ok(Ok(())) => StreamEvent::End,
+                Ok(Err(e)) => StreamEvent::Fail(e.to_string()),
+                Err(e) => StreamEvent::Fail(e),
+            };
+            let _ = tx.send(end);
             if let Some(wake) = &thread_waker {
                 wake();
             }
@@ -1335,6 +1334,9 @@ pub(crate) fn spawn_stream(
             from_thread: true,
             finished: true,
         });
+        if let Some(wake) = failed {
+            wake();
+        }
     }
 }
 

@@ -11,15 +11,15 @@ use windows::Win32::Media::MediaFoundation::{
     IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MFAudioFormat_AAC,
-    MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_USER_DATA,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFMediaType_Video,
+    MFNominalRange_16_235, MFSampleExtension_CleanPoint, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
     eAVEncCommonRateControlMode_PeakConstrainedVBR,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -96,7 +96,8 @@ impl Transform {
         unsafe {
             self.transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-            self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            self.transform
+                .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
         }
         while self.pull(out)? {}
         Ok(())
@@ -159,7 +160,11 @@ fn read_sample(sample: &IMFSample) -> windows::core::Result<Packet> {
     }
 }
 
-fn make_sample(data: &[u8], timestamp_us: i64, duration_us: i64) -> windows::core::Result<IMFSample> {
+fn make_sample(
+    data: &[u8],
+    timestamp_us: i64,
+    duration_us: i64,
+) -> windows::core::Result<IMFSample> {
     // SAFETY: the buffer holds `data.len()` bytes; lock and unlock pair up.
     unsafe {
         let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
@@ -337,7 +342,11 @@ impl AacEncoder {
     /// The offered bit rate nearest to `wanted`.
     pub fn bitrate(wanted: u32) -> u32 {
         let near = |r: &&u32| r.abs_diff(wanted);
-        AAC_RATES.iter().min_by_key(near).copied().unwrap_or(128_000)
+        AAC_RATES
+            .iter()
+            .min_by_key(near)
+            .copied()
+            .unwrap_or(128_000)
     }
 
     pub fn new(channels: u16, bitrate: u32) -> Result<AacEncoder, Error> {
@@ -425,7 +434,9 @@ mod tests {
     use lumen_common::tracks::{PixelFormat, VideoFrame};
 
     fn nals(annexb: &[u8]) -> Vec<Vec<u8>> {
-        crate::recorder::h264::nals(annexb).map(<[u8]>::to_vec).collect()
+        crate::recorder::h264::nals(annexb)
+            .map(<[u8]>::to_vec)
+            .collect()
     }
 
     #[test]
@@ -482,7 +493,10 @@ mod tests {
         take(&mut decoder);
         assert_eq!(lumas.len(), 12);
         for (i, (luma, at)) in lumas.into_iter().enumerate() {
-            assert!((i32::from(luma) - (40 + i as i32 * 10)).abs() <= 4, "{i}: {luma}");
+            assert!(
+                (i32::from(luma) - (40 + i as i32 * 10)).abs() <= 4,
+                "{i}: {luma}"
+            );
             // (The decoder rounds to its own frame times.)
             assert!((at - i as i64 * 33_333).abs() <= 1000, "{i}: {at}");
         }

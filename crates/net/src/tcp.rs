@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Error;
 use rustls::ClientConnection;
+use rustls::client::Resumption;
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, DefaultConnector, LazyBuffers, NextTimeout, ShutdownHandle,
     Transport,
@@ -34,6 +35,8 @@ const HANDOFF_TTL: Duration = Duration::from_secs(10);
 const H1_TTL: Duration = Duration::from_secs(30 * 60);
 /// Pool entries kept before dead ones are pruned.
 const POOL_PRUNE: usize = 64;
+/// HTTP/1.1 origins remembered at once.
+const MAX_H1_ORIGINS: usize = 1000;
 
 /// An HTTP/2 connection pool key: origin plus credential partition.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -68,9 +71,24 @@ impl std::fmt::Display for UseHttp2 {
 
 impl std::error::Error for UseHttp2 {}
 
+/// TLS configurations with session tickets, made on first use. Tickets let
+/// a server recognize who comes back, so requests without credentials
+/// (index 1) have their own, and so has every fetcher (profile, incognito).
+#[derive(Default)]
+struct Sessions {
+    tcp: [Option<Arc<rustls::ClientConfig>>; 2],
+    quic: [Option<Arc<rustls::ClientConfig>>; 2],
+}
+
+/// Server names each ticket store remembers.
+const TICKET_HOSTS: [usize; 2] = [256, 64];
+
 /// Shared TCP/TLS state of a fetcher.
 pub(crate) struct Tcp {
-    config: Arc<rustls::ClientConfig>,
+    roots: Arc<rustls::RootCertStore>,
+    /// What every TCP session starts from ([`Sessions`] adds the tickets).
+    config: rustls::ClientConfig,
+    sessions: Mutex<Sessions>,
     /// One slot per key; its mutex is held while connecting so concurrent
     /// requests to a new origin share one connection.
     pool: Mutex<HashMap<PoolKey, Arc<Mutex<Option<h2::Connection>>>>>,
@@ -102,12 +120,13 @@ impl Tcp {
     }
 
     pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Tcp {
+        let roots = Arc::new(roots);
         rustls::client::set_chrome_hello_hosts(lumen_common::net::is_chrome_ua_host);
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)
             .expect("TLS 1.2 and 1.3")
-            .with_root_certificates(roots)
+            .with_root_certificates(Arc::clone(&roots))
             .with_no_client_auth();
         config.cert_decompressors = cert_decompressors();
         let http2 = std::env::var_os("LUMEN_HTTP2").is_none_or(|v| v != "0");
@@ -117,7 +136,9 @@ impl Tcp {
             vec![b"http/1.1".to_vec()]
         };
         Tcp {
-            config: Arc::new(config),
+            roots,
+            config,
+            sessions: Mutex::default(),
             pool: Mutex::default(),
             h1_only: Mutex::default(),
             handoff: Mutex::default(),
@@ -127,6 +148,62 @@ impl Tcp {
 
     pub(crate) fn http2_enabled(&self) -> bool {
         self.http2
+    }
+
+    /// The TLS configuration of TCP connections.
+    fn tcp_config(&self, anonymous: bool) -> Arc<rustls::ClientConfig> {
+        let i = usize::from(anonymous);
+        Arc::clone(lock(&self.sessions).tcp[i].get_or_insert_with(|| {
+            let mut config = self.config.clone();
+            config.resumption = Resumption::in_memory_sessions(TICKET_HOSTS[i]);
+            Arc::new(config)
+        }))
+    }
+
+    /// The TLS configuration of QUIC connections.
+    pub(crate) fn quic_config(&self, anonymous: bool) -> Arc<rustls::ClientConfig> {
+        let i = usize::from(anonymous);
+        Arc::clone(lock(&self.sessions).quic[i].get_or_insert_with(|| {
+            let mut config = crate::quic::tls_config(Arc::clone(&self.roots));
+            config.resumption = Resumption::in_memory_sessions(TICKET_HOSTS[i]);
+            Arc::new(config)
+        }))
+    }
+
+    /// The TLS configuration of a connection to an `https:` proxy.
+    pub(crate) fn proxy_config(&self) -> Arc<rustls::ClientConfig> {
+        let mut config = self.config.clone();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.resumption = Resumption::disabled();
+        Arc::new(config)
+    }
+
+    /// The TLS configuration of one `wss:` connection (HTTP/1.1, no ALPN).
+    pub(crate) fn websocket_config(&self) -> Arc<rustls::ClientConfig> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(rustls::ALL_VERSIONS)
+            .expect("TLS 1.2 and 1.3")
+            .with_root_certificates(Arc::clone(&self.roots))
+            .with_no_client_auth();
+        config.resumption = Resumption::in_memory_sessions(1);
+        Arc::new(config)
+    }
+
+    /// Forget everything servers could recognize this client by: session
+    /// tickets, open connections (requests under way finish) and how each
+    /// server is reached.
+    pub(crate) fn forget(&self) {
+        *lock(&self.sessions) = Sessions::default();
+        let slots: Vec<_> = lock(&self.pool).drain().map(|(_, slot)| slot).collect();
+        for slot in slots {
+            // (A slot in use is connecting, for requests already under way.)
+            if let Some(conn) = slot.try_lock().ok().and_then(|mut slot| slot.take()) {
+                conn.retire();
+            }
+        }
+        lock(&self.h1_only).clear();
+        lock(&self.handoff).clear();
     }
 
     fn is_h1(&self, host: &str, port: u16) -> bool {
@@ -144,7 +221,11 @@ impl Tcp {
 
     /// Send `host:port` to HTTP/1.1 from now on (ALPN or `HTTP_1_1_REQUIRED`).
     pub(crate) fn mark_h1(&self, host: &str, port: u16) {
-        lock(&self.h1_only).insert((host.to_owned(), port), Instant::now() + H1_TTL);
+        let mut map = lock(&self.h1_only);
+        if map.len() >= MAX_H1_ORIGINS {
+            map.clear();
+        }
+        map.insert((host.to_owned(), port), Instant::now() + H1_TTL);
     }
 
     /// The origin's HTTP/2 connection, connecting if there is none;
@@ -177,9 +258,7 @@ impl Tcp {
             return Ok(None);
         }
         let addrs = resolve(&key.host, key.port).map_err(crate::map_ureq_error)?;
-        let stream = self
-            .connect(&key.host, key.port, &addrs)
-            .map_err(crate::map_ureq_error)?;
+        let stream = self.connect(key, &addrs).map_err(crate::map_ureq_error)?;
         if stream.is_h2() {
             let started = self
                 .start(key, stream)
@@ -220,19 +299,19 @@ impl Tcp {
 
     /// Open TCP to the first reachable address and complete the TLS
     /// handshake.
-    fn connect(
-        &self,
-        host: &str,
-        port: u16,
-        addrs: &[SocketAddr],
-    ) -> Result<TlsStream, ureq::Error> {
+    fn connect(&self, key: &PoolKey, addrs: &[SocketAddr]) -> Result<TlsStream, ureq::Error> {
+        let PoolKey {
+            host,
+            port,
+            anonymous,
+        } = key;
         let sock = connect_tcp(addrs)?;
         sock.set_nodelay(true)?;
         sock.set_read_timeout(Some(crate::TIMEOUT))?;
         sock.set_write_timeout(Some(crate::TIMEOUT))?;
         let name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| ureq::Error::Tls("invalid DNS name"))?;
-        let mut tls = ClientConnection::new(Arc::clone(&self.config), name)?;
+        let mut tls = ClientConnection::new(self.tcp_config(*anonymous), name)?;
         let mut sock = sock;
         while tls.is_handshaking() {
             tls.complete_io(&mut sock).map_err(timeout_or_io)?;
@@ -307,7 +386,7 @@ fn timeout_or_io(e: io::Error) -> ureq::Error {
     }
 }
 
-fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ureq::Error> {
+pub(crate) fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ureq::Error> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(ureq::Error::HostNotFound);
@@ -318,7 +397,7 @@ fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ureq::Error> {
 /// Connect to the first address that answers, splitting the connect budget
 /// over the addresses geometrically (½, ¼, …) like ureq, so one blackholed
 /// address family does not eat all of it.
-fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream, ureq::Error> {
+pub(crate) fn connect_tcp(addrs: &[SocketAddr]) -> Result<TcpStream, ureq::Error> {
     let total = 2.0 * (1.0 - 0.5_f64.powi(addrs.len() as i32));
     let mut weight = 1.0;
     let mut last = None;
@@ -383,7 +462,7 @@ impl ureq::unversioned::transport::Connector for Connector {
         let stream = match self.tcp.take_handoff(&key) {
             Some(stream) => stream,
             None => {
-                let stream = self.tcp.connect(&key.host, key.port, &details.addrs)?;
+                let stream = self.tcp.connect(&key, &details.addrs)?;
                 if stream.is_h2() {
                     self.tcp.adopt(&key, stream);
                     return Err(ureq::Error::Other(Box::new(UseHttp2)));
@@ -627,8 +706,7 @@ mod tests {
 
         let before = COMPRESSED.load(Ordering::SeqCst);
         let mut client =
-            ClientConnection::new(Arc::clone(&tcp.config), "localhost".try_into().unwrap())
-                .unwrap();
+            ClientConnection::new(tcp.tcp_config(false), "localhost".try_into().unwrap()).unwrap();
         let mut server = rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
         pump(&mut client, &mut server);
         assert_eq!(
@@ -768,11 +846,9 @@ mod tests {
         let tcp = Tcp::new();
         let mut orders = std::collections::HashSet::new();
         for _ in 0..8 {
-            let mut conn = ClientConnection::new(
-                Arc::clone(&tcp.config),
-                "www.google.com".try_into().unwrap(),
-            )
-            .unwrap();
+            let mut conn =
+                ClientConnection::new(tcp.tcp_config(false), "www.google.com".try_into().unwrap())
+                    .unwrap();
             let mut record = Vec::new();
             conn.write_tls(&mut record).unwrap();
             let hello = parse_hello(&record);
@@ -823,8 +899,7 @@ mod tests {
 
         // A host without the Chrome UA keeps rustls' own hello.
         let mut conn =
-            ClientConnection::new(Arc::clone(&tcp.config), "www.w3.org".try_into().unwrap())
-                .unwrap();
+            ClientConnection::new(tcp.tcp_config(false), "www.w3.org".try_into().unwrap()).unwrap();
         let mut record = Vec::new();
         conn.write_tls(&mut record).unwrap();
         let hello = parse_hello(&record);
@@ -878,11 +953,9 @@ mod tests {
             )
             .unwrap();
         let tcp = Tcp::new();
-        let mut client = ClientConnection::new(
-            Arc::clone(&tcp.config),
-            "www.google.com".try_into().unwrap(),
-        )
-        .unwrap();
+        let mut client =
+            ClientConnection::new(tcp.tcp_config(false), "www.google.com".try_into().unwrap())
+                .unwrap();
         let mut server = rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
         let mut wire = Vec::new();
         client.write_tls(&mut wire).unwrap();
@@ -970,7 +1043,7 @@ mod tests {
     /// permuted extensions) verifies: the server resumes.
     #[test]
     fn resumed_chrome_hello_ends_with_pre_shared_key() {
-        let mut config = (*Tcp::new().config).clone();
+        let mut config = Tcp::new().config;
         config
             .dangerous()
             .set_certificate_verifier(Arc::new(AnyCertificate));

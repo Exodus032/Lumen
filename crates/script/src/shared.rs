@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -168,7 +168,15 @@ impl NetState {
             if conn.head_delivered {
                 continue;
             }
-            match conn.pending.take().or_else(|| conn.rx.try_recv().ok()) {
+            let event = conn.pending.take().or_else(|| match conn.rx.try_recv() {
+                Ok(event) => Some(event),
+                // Its helper never ran.
+                Err(TryRecvError::Disconnected) => {
+                    Some(StreamEvent::Fail("the request could not start".to_owned()))
+                }
+                Err(TryRecvError::Empty) => None,
+            });
+            match event {
                 Some(StreamEvent::Head(head)) => {
                     conn.head_delivered = true;
                     return Some((id, Ok(head)));
@@ -268,13 +276,13 @@ impl NetRealm for Shared {
 /// One live WebSocket (the thread is owned by lumen-net).
 pub(crate) struct WsConn {
     pub command: Sender<WebSocketCommand>,
-    pub events: Receiver<WebSocketEvent>,
+    pub events: lumen_common::queue::Receiver<WebSocketEvent>,
 }
 
 /// One live `EventSource`.
 pub(crate) struct EsConn {
     pub command: Sender<()>,
-    pub events: Receiver<EventSourceEvent>,
+    pub events: lumen_common::queue::Receiver<EventSourceEvent>,
 }
 
 /// WebSocket/EventSource connections of one context, by script-side id.
@@ -973,7 +981,10 @@ impl Shared {
         if let Some(parent) = parent.and_then(|doc| self.realms.shared_of_doc(doc)) {
             return parent.origin();
         }
-        self.opaque_origin.borrow_mut().get_or_insert(origin).clone()
+        self.opaque_origin
+            .borrow_mut()
+            .get_or_insert(origin)
+            .clone()
     }
 
     /// What this document's requests are made as.
@@ -1161,6 +1172,23 @@ mod tests {
         tx.send(StreamEvent::Fail("gone".into())).unwrap();
         assert!(matches!(net.next_head(), Some((2, Err(m))) if m == "gone"));
         assert!(!net.in_flight() && net.streams.is_empty());
+
+        // A helper that could not start (it held the sender) is a failure.
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        net.streams.insert(
+            3,
+            StreamConn {
+                rx,
+                pending: None,
+                head_delivered: false,
+                error: None,
+            },
+        );
+        net.outstanding = 1;
+        assert!(net.next_head().is_none());
+        drop(tx);
+        assert!(matches!(net.next_head(), Some((3, Err(_)))));
+        assert!(!net.in_flight());
     }
 
     #[test]

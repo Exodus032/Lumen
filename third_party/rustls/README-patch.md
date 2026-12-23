@@ -94,10 +94,15 @@ peetprint `b9644ba9…`). `crates/net/src/tcp.rs`
 * **SCT**: the TLS 1.3 `Certificate` parser ignores certificate-entry
   extensions it does not know (servers answer SCT and trust anchors there;
   upstream rustls aborted with `UnknownCertificateExtension`).
+* A real (not GREASE) ECH inner hello copies `chrome` from the outer one
+  (`src/client/ech.rs`); Lumen uses no real ECH.
 * Padding to Chrome's size is not needed: with the ML-KEM share the hello is
   well over 512 bytes, so Chrome sends no padding extension either.
 * The non-Chrome hello keeps the declaration order of rustls' extensions
-  (upstream randomises it; the patch never restored that).
+  (upstream randomises it; the patch never restored that, and its
+  `low_quality_integer_hash` is gone). It also differs from upstream's by the
+  X25519MLKEM768 group: `src/crypto/ring/mod.rs` puts it first in
+  `ALL_KX_GROUPS`, the default of the ring provider, for every host.
 
 The QUIC transport settings live in `crates/net/src/h3.rs` (Chrome's
 SETTINGS shape, dynamic QPACK) and `crates/net/src/quic.rs` (Chrome's
@@ -108,9 +113,9 @@ transport parameters including Google's private ones).
 The vendored `Cargo.toml` is hand-written to only reference crates available
 in the offline registry: the optional providers/compression backends
 (`aws-lc-rs`, `brotli`, `brotli-decompressor`, `zlib-rs`, `hashbrown`) and
-their features are removed. Only `ring`, `std`, `tls12` and `logging` can be
-enabled. Empty `hashbrown`/`read_buf`/`brotli`/`zlib` feature names are NOT
-declared, so `--all-features` never enables code for a missing crate
+their features are removed. Only `ring`, `std`, `tls12`, `logging` and the
+empty `custom-provider` and `hashbrown` can be enabled (the last would not
+build: its crate is missing). `read_buf`, `brotli` and `zlib` are NOT declared
 (unexpected-cfg warnings for those names are expected and harmless). The
 crate's own unit tests do not build here (upstream's `testdata/`/`test-ca/`
 files and dev-dependencies are not vendored); the patch is tested from

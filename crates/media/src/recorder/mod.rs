@@ -1,14 +1,13 @@
 //! `MediaRecorder`: live tracks into a file.
 //!
-//! One thread per recording reads the tracks, encodes with the system's
-//! encoders (`sys::encode`: H.264 and AAC; PCM needs none) and writes MP4 or
-//! WebM/Matroska. Without a time slice the file stays in memory until the
+//! One thread per recording reads the tracks, encodes them (`coders`) and
+//! writes MP4 (H.264, AAC) or WebM/Matroska (VP8 or H.264, Opus or PCM). Without a time slice the file stays in memory until the
 //! end, which lets it state its duration and, in Matroska, its cues.
 //!
-//! Windows has no VP8, VP9 or Opus encoder, so `video/webm` holds H.264 and
-//! PCM (Chrome writes such files, too, when asked for `codecs=h264,pcm`); the
-//! types that name an encoder we lack are refused.
+//! There is no encoder for VP9 or AV1: types that name one are refused, and
+//! `video/mp4` holds H.264 and AAC where Chrome writes VP9 and Opus.
 
+mod coders;
 pub mod h264;
 mod mp4;
 mod mux;
@@ -23,8 +22,9 @@ use lumen_common::tracks::{
     AUDIO_RATE, AudioBlock, Sample, TrackNotify, TrackReader, VideoFrame, now_us,
 };
 
-use crate::encode::{AacEncoder, H264Config, H264Encoder, Packet};
-use mux::{AudioCoding, AudioTrack, Frame, Muxer, Tracks, VideoTrack};
+use crate::encode::Packet;
+use coders::{SoundEncoder, SoundKind, VideoEncoder};
+use mux::{AudioTrack, Frame, Muxer, Tracks, VideoCoding, VideoTrack};
 
 /// Frames per second the encoder expects (it follows the timestamps).
 const RATE: f64 = 30.0;
@@ -38,9 +38,12 @@ const LONG_FRAGMENT_US: i64 = 5_000_000;
 const GAP_US: i64 = 50_000;
 /// How long a file waits for the first sample of a silent track.
 const PATIENCE: Duration = Duration::from_secs(1);
-/// The encoder's smallest picture.
+/// The H.264 encoder's smallest and largest picture.
 const MIN_SIDE: u32 = 48;
 const MAX_SIZE: (u32, u32) = (4096, 2304);
+const MAX_VP8_SIZE: (u32, u32) = (4096, 4096);
+/// H.264 constrained baseline.
+const BASELINE: u8 = 0x42;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -59,9 +62,9 @@ struct Format {
     /// The type as given, for the file's own.
     essence: String,
     video: bool,
-    /// H.264 `profile_idc`.
-    profile: u8,
-    pcm: bool,
+    /// H.264 `profile_idc`; `None`: VP8.
+    h264: Option<u8>,
+    sound: SoundKind,
 }
 
 impl Format {
@@ -70,7 +73,7 @@ impl Format {
         let essence = essence.trim();
         // (Chrome compares MP4 types by case, the others not.)
         let (container, video) = match essence.to_ascii_lowercase().as_str() {
-            "" if rest.is_empty() => (Container::Mp4, true),
+            "" if rest.is_empty() => (Container::Matroska, true),
             "video/mp4" if essence == "video/mp4" => (Container::Mp4, true),
             "audio/mp4" if essence == "audio/mp4" => (Container::Mp4, false),
             "video/webm" | "video/x-matroska" | "video/matroska" => (Container::Matroska, true),
@@ -79,10 +82,13 @@ impl Format {
         };
         let mut format = Format {
             container,
-            essence: essence.to_owned(),
+            essence: essence.to_ascii_lowercase(),
             video,
-            profile: 0x42,
-            pcm: container == Container::Matroska,
+            h264: (container == Container::Mp4).then_some(BASELINE),
+            sound: match container {
+                Container::Mp4 => SoundKind::Aac,
+                Container::Matroska => SoundKind::Opus,
+            },
         };
         for parameter in split_quoted(rest, ';') {
             let (name, value) = parameter.split_once('=').unwrap_or((&parameter, ""));
@@ -109,14 +115,16 @@ impl Format {
                     if ![0x42, 0x4D, 0x64].contains(&profile) {
                         return None;
                     }
-                    self.profile = profile;
+                    self.h264 = Some(profile);
                 }
             },
             Container::Matroska => {
                 let name = codec.split('.').next().unwrap_or("");
                 match name.to_ascii_lowercase().as_str() {
-                    "h264" | "avc1" if self.video => {}
-                    "pcm" => {}
+                    "vp8" if self.video => self.h264 = None,
+                    "h264" | "avc1" if self.video => self.h264 = Some(BASELINE),
+                    "opus" => self.sound = SoundKind::Opus,
+                    "pcm" => self.sound = SoundKind::Pcm,
                     _ => return None,
                 }
             }
@@ -124,19 +132,26 @@ impl Format {
         Some(())
     }
 
+    fn video_name(&self) -> &'static str {
+        if self.h264.is_some() { "avc1" } else { "vp8" }
+    }
+
     /// The type of the file for a stream with these tracks.
     fn actual(&self, video: Option<&str>, audio: bool) -> String {
         let essence = match (self.essence.as_str(), video) {
-            ("", Some(_)) => "video/mp4",
-            ("", None) => "audio/mp4",
             // H.264 is not part of WebM.
-            (_, Some(_)) if self.container == Container::Matroska => "video/x-matroska",
+            (_, Some(_)) if self.container == Container::Matroska && self.h264.is_some() => {
+                "video/x-matroska"
+            }
+            ("", Some(_)) => "video/webm",
+            ("", None) => "audio/webm",
             (essence, _) => essence,
         };
-        let sound = match (audio, self.pcm) {
+        let sound = match (audio, self.sound) {
             (false, _) => "",
-            (true, true) => "pcm",
-            (true, false) => "mp4a.40.2",
+            (true, SoundKind::Pcm) => "pcm",
+            (true, SoundKind::Opus) => "opus",
+            (true, SoundKind::Aac) => "mp4a.40.2",
         };
         let codecs: Vec<&str> = [video.unwrap_or(""), sound]
             .into_iter()
@@ -167,7 +182,7 @@ pub fn recorder_type(mime: &str, video: bool, audio: bool) -> Option<String> {
     if video && !format.video {
         return None;
     }
-    Some(format.actual(video.then_some("avc1"), audio))
+    Some(format.actual(video.then(|| format.video_name()), audio))
 }
 
 #[derive(Default)]
@@ -408,11 +423,6 @@ fn recorded_time(cuts: &[(i64, i64)], at: i64) -> Option<i64> {
     Some(time)
 }
 
-enum Sound {
-    Aac(Box<AacEncoder>),
-    Pcm,
-}
-
 /// Encodes samples and puts the file together.
 struct Writer {
     format: Format,
@@ -420,15 +430,14 @@ struct Writer {
     bitrates: (u32, u32),
     /// Track time of the file's beginning.
     origin: Option<i64>,
-    video: Option<(H264Encoder, H264Config)>,
+    video: Option<VideoEncoder>,
     video_track: Option<VideoTrack>,
     parameters: h264::Parameters,
-    picture: Vec<u8>,
-    sound: Option<(Sound, u16)>,
+    sound: Option<(SoundEncoder, u16)>,
     /// Frames of sound encoded, from `sound_start` on.
     sound_start: i64,
     sound_frames: i64,
-    /// AAC packets, or PCM frames, written.
+    /// Frames of sound written.
     sound_written: i64,
     /// The last picture: its duration is known when the next one comes.
     held: Option<Frame>,
@@ -451,7 +460,6 @@ impl Writer {
             video: None,
             video_track: None,
             parameters: h264::Parameters::default(),
-            picture: Vec::new(),
             sound: None,
             sound_start: 0,
             sound_frames: 0,
@@ -472,14 +480,13 @@ impl Writer {
     }
 
     fn mime(&self) -> String {
-        let video = self.video_track.as_ref().map(|v| {
-            // Matroska types name the codec only.
-            match self.format.container {
-                Container::Mp4 => v.parameters.codec(),
-                Container::Matroska => "avc1".to_owned(),
+        // Matroska types name the codec only.
+        let video = match self.video_track.as_ref().map(|v| &v.coding) {
+            Some(VideoCoding::H264(p)) if self.format.container == Container::Mp4 => {
+                Some(p.codec())
             }
-        });
-        let video = video.or(self.wants.0.then(|| "avc1".to_owned()));
+            _ => self.wants.0.then(|| self.format.video_name().to_owned()),
+        };
         self.format.actual(video.as_deref(), self.wants.1)
     }
 
@@ -499,45 +506,41 @@ impl Writer {
             return Ok(());
         }
         if self.video.is_none() {
-            let (width, height) = coded_size(frame.width, frame.height);
-            let config = H264Config {
-                width,
-                height,
-                rate: RATE,
-                bitrate: self.bitrates.0,
-                gop: GOP,
-                bt709: crate::yuv::default_bt709(height),
-                profile: self.format.profile,
+            let (least, most) = match self.format.h264 {
+                Some(_) => (MIN_SIDE, MAX_SIZE),
+                None => (2, MAX_VP8_SIZE),
             };
-            self.video = Some((H264Encoder::new(config)?, config));
+            let size = coded_size(frame.width, frame.height, least, most);
+            self.video = Some(VideoEncoder::new(size, self.bitrates.0, self.format.h264)?);
         }
-        let Some((encoder, config)) = &mut self.video else {
+        let Some(encoder) = &mut self.video else {
             return Ok(());
         };
-        let size = (config.width, config.height);
-        if (frame.width, frame.height) == size {
-            crate::yuv::to_nv12(frame, config.bt709, &mut self.picture);
-        } else {
-            let scaled = frame.crop_and_scale(size.0, size.1);
-            crate::yuv::to_nv12(&scaled, config.bt709, &mut self.picture);
-        }
         let mut packets = Vec::new();
-        encoder.encode(&self.picture, at, false, &mut packets)?;
+        encoder.encode(frame, at, &mut packets)?;
         self.coded_video(packets);
         Ok(())
     }
 
     fn coded_video(&mut self, packets: Vec<Packet>) {
         for packet in packets {
-            let data = h264::split(&packet.data, &mut self.parameters);
+            let data = match self.format.h264 {
+                Some(_) => h264::split(&packet.data, &mut self.parameters),
+                None => packet.data,
+            };
+            let coding = match self.format.h264 {
+                Some(_) if self.parameters.pps.is_empty() => None,
+                Some(_) => Some(VideoCoding::H264(self.parameters.clone())),
+                None => Some(VideoCoding::Vp8),
+            };
             if self.video_track.is_none()
-                && let Some((_, config)) = &self.video
-                && !self.parameters.pps.is_empty()
+                && let (Some(encoder), Some(coding)) = (&self.video, coding)
             {
+                let (width, height) = encoder.size();
                 self.video_track = Some(VideoTrack {
-                    width: config.width,
-                    height: config.height,
-                    parameters: self.parameters.clone(),
+                    width,
+                    height,
+                    coding,
                 });
             }
             let time_us = packet.timestamp_us;
@@ -594,27 +597,17 @@ impl Writer {
         }
         let count = samples.len() / usize::from(*coded);
         self.sound_frames += count as i64;
-        self.end = self.end.max(self.sound_start + frames_us(self.sound_frames));
-        match sound {
-            Sound::Aac(encoder) => {
-                let mut packets = Vec::new();
-                encoder.encode(&samples, expected, &mut packets)?;
-                self.coded_audio(packets);
-            }
-            Sound::Pcm => {
-                let time_us = self.sound_start + frames_us(self.sound_written);
-                self.sound_written += count as i64;
-                self.frames.push(Frame {
-                    video: false,
-                    key: true,
-                    time_us,
-                    duration_us: frames_us(count as i64),
-                    data: samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
-                });
-            }
-        }
+        self.end = self
+            .end
+            .max(self.sound_start + frames_us(self.sound_frames));
+        let packets = sound.encode(&samples, expected)?;
+        let frame = sound.frame().unwrap_or(count as i64);
+        self.coded_audio(packets, frame);
         // Without pictures nothing else ends a fragment.
-        let old = self.frames.first().is_some_and(|f| self.end - f.time_us >= FRAGMENT_US);
+        let old = self
+            .frames
+            .first()
+            .is_some_and(|f| self.end - f.time_us >= FRAGMENT_US);
         if !self.wants.0 && old {
             self.write();
         }
@@ -622,28 +615,24 @@ impl Writer {
     }
 
     fn open_sound(&mut self, channels: u16, at: i64) -> Result<(), Error> {
-        let sound = if self.format.pcm {
-            Sound::Pcm
-        } else {
-            Sound::Aac(Box::new(AacEncoder::new(channels, self.bitrates.1)?))
-        };
+        let sound = SoundEncoder::new(self.format.sound, channels, self.bitrates.1)?;
         self.sound = Some((sound, channels));
         self.sound_start = at;
         Ok(())
     }
 
-    fn coded_audio(&mut self, packets: Vec<Packet>) {
-        const FRAME: i64 = AacEncoder::FRAME as i64;
-        for packet in packets {
-            let from = self.sound_start + frames_us(self.sound_written * FRAME);
-            self.sound_written += 1;
-            let to = self.sound_start + frames_us(self.sound_written * FRAME);
+    /// Packets of `length` frames each.
+    fn coded_audio(&mut self, packets: Vec<Vec<u8>>, length: i64) {
+        for data in packets {
+            let from = self.sound_start + frames_us(self.sound_written);
+            self.sound_written += length;
+            let to = self.sound_start + frames_us(self.sound_written);
             self.frames.push(Frame {
                 video: false,
                 key: true,
                 time_us: from,
                 duration_us: to - from,
-                data: packet.data,
+                data,
             });
         }
     }
@@ -651,14 +640,16 @@ impl Writer {
     /// No more samples; the last picture stays until `at` (track time).
     fn finish(&mut self, at: Option<i64>) -> Result<(), Error> {
         let mut packets = Vec::new();
-        if let Some((encoder, _)) = &mut self.video {
+        if let Some(encoder) = &mut self.video {
             encoder.finish(&mut packets)?;
         }
-        self.coded_video(std::mem::take(&mut packets));
-        if let Some((Sound::Aac(encoder), _)) = &mut self.sound {
-            encoder.finish(&mut packets)?;
+        self.coded_video(packets);
+        if let Some((encoder, _)) = &mut self.sound
+            && let Some(frame) = encoder.frame()
+        {
+            let packets = encoder.finish()?;
+            self.coded_audio(packets, frame);
         }
-        self.coded_audio(packets);
         if let (Some(at), Some(origin)) = (at, self.origin) {
             self.end = self.end.max(at - origin);
         }
@@ -689,12 +680,7 @@ impl Writer {
             }
         }
         let audio = self.sound.as_ref().map(|(sound, channels)| AudioTrack {
-            coding: match sound {
-                Sound::Aac(encoder) => AudioCoding::Aac {
-                    config: encoder.config.clone(),
-                },
-                Sound::Pcm => AudioCoding::Pcm,
-            },
+            coding: sound.coding(),
             channels: *channels,
         });
         if audio.is_none() && self.video_track.is_none() {
@@ -760,12 +746,12 @@ fn frames_us(frames: i64) -> i64 {
 }
 
 /// The size a picture is encoded in: even, and within the encoder's limits.
-fn coded_size(width: u32, height: u32) -> (u32, u32) {
+fn coded_size(width: u32, height: u32, least: u32, most: (u32, u32)) -> (u32, u32) {
     let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
-    let down = (f64::from(MAX_SIZE.0) / w).min(f64::from(MAX_SIZE.1) / h).min(1.0);
-    let up = (f64::from(MIN_SIDE) / (w.min(h) * down)).max(1.0);
-    let even = |v: f64, max: u32| ((v * down * up) as u32 & !1).clamp(MIN_SIDE, max);
-    (even(w, MAX_SIZE.0), even(h, MAX_SIZE.1))
+    let down = (f64::from(most.0) / w).min(f64::from(most.1) / h).min(1.0);
+    let up = (f64::from(least) / (w.min(h) * down)).max(1.0);
+    let even = |v: f64, max: u32| ((v * down * up) as u32 & !1).clamp(least, max);
+    (even(w, most.0), even(h, most.1))
 }
 
 #[cfg(test)]

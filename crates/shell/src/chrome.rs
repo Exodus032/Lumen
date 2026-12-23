@@ -303,10 +303,6 @@ pub struct TabView<'a> {
     pub capturing: bool,
 }
 
-/// The dot of a tab that uses a camera or microphone (readable on every
-/// theme's tabs).
-const CAPTURE_DOT: Color = Color::rgb(0xd9, 0x30, 0x25);
-
 /// Everything the chrome shows.
 #[derive(Debug)]
 pub struct ChromeView<'a> {
@@ -492,7 +488,7 @@ fn draw_tabs(
         if tab.capturing {
             list.push(DisplayItem::Rect {
                 rect: Rect::new(title_x, rect.y + 10.0, 10.0, 10.0),
-                color: CAPTURE_DOT,
+                color: theme.capture,
                 radii: CornerRadii::uniform(5.0),
             });
             title_x += 18.0;
@@ -2601,7 +2597,7 @@ mod tests {
             build_chrome(&l, &view, &FixedWidthText, &fonts)
                 .items
                 .iter()
-                .filter(|i| matches!(i, DisplayItem::Rect { color: CAPTURE_DOT, .. }))
+                .filter(|i| matches!(i, DisplayItem::Rect { color, .. } if *color == THEME.capture))
                 .count()
         };
         assert_eq!(dots(false, true), 1);

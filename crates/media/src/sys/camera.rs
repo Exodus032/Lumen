@@ -13,15 +13,13 @@ use lumen_common::permissions::{CameraFormat, CaptureResult};
 use lumen_common::tracks::{FramePool, PixelFormat, TrackKind, TrackSource, now_us};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MFCreateAttributes, MFCreateDeviceSource, MFCreateMediaType,
-    MFCreateSourceReaderFromMediaSource, MFMediaType_Video, MFVideoFormat_MJPG, MFVideoFormat_NV12,
-    MFVideoTransferMatrix_BT709,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateAttributes,
+    MFCreateDeviceSource, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+    MFMediaType_Video, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoTransferMatrix_BT709,
 };
 use windows::core::{HRESULT, HSTRING};
 
@@ -90,7 +88,10 @@ impl Camera {
             // `open` attaches under the same lock.
             let mut open = lock(&OPEN);
             let mut sources = lock(&camera.sources);
-            sources.retain(|s| own.as_ref().is_none_or(|own| own.as_ptr() != Arc::as_ptr(s)));
+            sources.retain(|s| {
+                own.as_ref()
+                    .is_none_or(|own| own.as_ptr() != Arc::as_ptr(s))
+            });
             if sources.is_empty() {
                 camera.close();
                 if open.get(&id).is_some_and(|c| Arc::ptr_eq(c, &camera)) {
@@ -311,10 +312,7 @@ fn run(id: &str, camera: &Arc<Camera>, ready: &Sender<Result<(), String>>) {
     }
 }
 
-fn start(
-    id: &str,
-    camera: &Camera,
-) -> windows::core::Result<(IMFSourceReader, Geometry, bool)> {
+fn start(id: &str, camera: &Camera) -> windows::core::Result<(IMFSourceReader, Geometry, bool)> {
     // A camera closed a moment ago may still be busy.
     let mut tries = 0;
     let source = loop {

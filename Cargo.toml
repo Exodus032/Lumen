@@ -46,7 +46,9 @@ lumen-import = { path = "crates/import" }
 
 # --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
 url = "2.5.9"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "brotli"] }
+# (No `gzip`/`brotli`: lumen-net decodes every content coding itself, for all
+# protocols.)
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "socks-proxy"] }
 html5ever = "0.40.1"
 encoding_rs = "0.8.44"
 cssparser = "0.38.0"
@@ -86,7 +88,7 @@ svgtypes = "0.16.2"
 unicode-segmentation = "1.13.3"
 # Site compat 2026-12-09 (PLAN.md §2): WOFF/WOFF2 web-font decoding in
 # lumen-text. No default features: WOFF2's brotli goes through the
-# `brotli-decompressor` 5 that ureq already links (wuff's own default would
+# `brotli-decompressor` 5 that lumen-net already links (wuff's own default would
 # pull a second major version); WOFF1's zlib through flate2 (already linked).
 wuff = { version = "0.2.10", default-features = false, features = ["z"] }
 brotli-decompressor = "5.0.3"
@@ -197,6 +199,8 @@ taffy = { path = "third_party/taffy" }
 # Tags with many attributes in linear time; see
 # third_party/html5ever/README-patch.md.
 html5ever = { path = "third_party/html5ever" }
+# Bounded memory for hostile frames; see third_party/ruzstd/README-patch.md.
+ruzstd = { path = "third_party/ruzstd" }
 
 [profile.dev]
 # Keep our own crates fast to compile but make heavy deps (text shaping,

@@ -24,7 +24,5 @@ webpki-roots = "1.0.12"
 flate2.workspace = true
 brotli-decompressor.workspace = true
 ruzstd.workspace = true
-
-[dev-dependencies]
-# ML-KEM hybrid group test needs raw X25519 (already in the lock via rustls).
+# The integrity tag of QUIC Retry packets (already linked: rustls' provider).
 ring = "0.17"

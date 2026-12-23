@@ -188,6 +188,12 @@ const normName = n => {
   if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(n)) throw new TypeError(`Invalid name: '${n}'`);
   return n.toLowerCase();
 };
+// HTTP whitespace around a value does not count; line breaks and NUL never pass.
+const headerValue = v => {
+  v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+  if (/[\0\r\n]/.test(v)) throw new TypeError(`Invalid value: '${v}'`);
+  return v;
+};
 class Headers {
   constructor(init) {
     this[KEY] = [];
@@ -196,8 +202,8 @@ class Headers {
     if (typeof init[Symbol.iterator] === 'function') { for (const p of init) { const a = [...p]; if (a.length !== 2) throw new TypeError('Invalid header pair'); this.append(a[0], a[1]); } return; }
     for (const k of Object.keys(init)) this.append(k, init[k]);
   }
-  append(k, v) { this[KEY].push([normName(k), String(v).trim()]); }
-  set(k, v) { k = normName(k); this.delete(k); this[KEY].push([k, String(v).trim()]); }
+  append(k, v) { this[KEY].push([normName(k), headerValue(v)]); }
+  set(k, v) { k = normName(k); v = headerValue(v); this.delete(k); this[KEY].push([k, v]); }
   get(k) { k = normName(k); const l = this[KEY].filter(e => e[0] === k).map(e => e[1]); return l.length ? l.join(', ') : null; }
   getSetCookie() { return []; }
   has(k) { k = normName(k); return this[KEY].some(e => e[0] === k); }
@@ -622,7 +628,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     needArgs(arguments.length, 2, 'setRequestHeader', 'XMLHttpRequest');
     const k = this[KEY];
     if (k.state !== 1 || k.send) throw domErr('InvalidStateError', "The object's state must be OPENED.");
-    k.headers.append(name, value);
+    try { k.headers.append(name, value); }
+    catch (e) { throw domErr('SyntaxError', `Failed to execute 'setRequestHeader' on 'XMLHttpRequest': ${e.message}`); }
   }
   overrideMimeType(m) { this[KEY].mime = String(m); }
   getResponseHeader(name) { const k = this[KEY]; if (!k.res || k.error) return null; return headersFrom(k.res.headers).get(name); }
@@ -5478,11 +5485,11 @@ defineProps(MediaCapabilities.prototype, {
   async encodingInfo(cfg) {
     const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
     if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
-    if (cfg.type !== 'record' && cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
+    if (cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
     const types = [cfg.video, cfg.audio].filter(Boolean).map(c => String(c.contentType));
     if (!types.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
-    I.loadChunk('mstream');
-    const supported = cfg.type === 'record' && types.every(t => I.T.recorderType(t, false, false) !== null);
+    // What a peer connection can send.
+    const supported = typeof G.RTCPeerConnection === 'function' && types.every(t => /^(video\/vp8|audio\/(opus|pcmu|pcma))\s*(;|$)/i.test(t));
     return { supported, smooth: supported, powerEfficient: false };
   },
 });
@@ -7193,7 +7200,7 @@ defineProps(MediaDevices.prototype, {
     return rows.map(deviceInfo);
   },
   getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
-  getUserMedia(c) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
+  getUserMedia(c = undefined) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
   getDisplayMedia() { return Promise.reject(domErr('NotAllowedError', 'Permission denied')); },
 });
 let mediaDevicesObj = null;
@@ -12057,7 +12064,7 @@ function defNode(name, kindCode, ins, outs, init, Base = AudioNode) {
       const k = this[KEY], o = opts || {};
       k.kind = kindCode;
       if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
-      init.call(this, k, o, ctx);
+      init.call(this, k, o, ctx, opts !== undefined);
       register(this, kindCode);
       channelOptions(this, o);
     }
@@ -12438,8 +12445,9 @@ const checkStream = (what, s) => {
   if (!s.getAudioTracks().length) throw domErr('InvalidStateError', what + 'MediaStream has no audio track');
   return true;
 };
-const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx) {
+const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx, given) {
   const what = "Failed to construct 'MediaStreamAudioSourceNode': ";
+  if (!given) throw new TypeError(what + '2 arguments required, but only 1 present.');
   if (o.mediaStream === undefined) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
   if (!checkStream(what, o.mediaStream)) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.");
   k.mediaStream = o.mediaStream;

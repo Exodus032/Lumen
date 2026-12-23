@@ -83,7 +83,11 @@ impl TrackOut {
         while self.at < frames as f64 {
             let (i, t) = (self.at as usize, self.at.fract() as f32);
             for c in 0..channels {
-                let a = if i == 0 { self.last[c] } else { sample(c, i - 1) };
+                let a = if i == 0 {
+                    self.last[c]
+                } else {
+                    sample(c, i - 1)
+                };
                 self.block.push(a + (sample(c, i) - a) * t);
             }
             self.finish(channels);
@@ -114,8 +118,8 @@ mod tests {
     use lumen_common::media::{AudioCommand, AudioNodeKind};
     use lumen_common::tracks::{Sample, Track, TrackKind};
 
-    use crate::webaudio::graph::Graph;
     use super::*;
+    use crate::webaudio::graph::Graph;
 
     /// A 1 kHz tone through a destination node of a context at `rate`.
     fn record(rate: f64) -> Vec<Arc<AudioBlock>> {
@@ -189,8 +193,14 @@ mod tests {
                 assert_eq!((b.frames(), b.channels), (AUDIO_BLOCK, 2));
                 mono.extend(b.samples.iter().step_by(2));
             }
-            let ups = mono.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
-            assert!((945..=951).contains(&ups), "{rate}: {ups} periods in 0.95 s");
+            let ups = mono
+                .windows(2)
+                .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+                .count();
+            assert!(
+                (945..=951).contains(&ups),
+                "{rate}: {ups} periods in 0.95 s"
+            );
             let peak = mono.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             assert!((0.9..=1.01).contains(&peak), "{rate}: {peak}");
         }

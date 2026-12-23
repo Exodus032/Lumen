@@ -169,11 +169,7 @@ pub(crate) fn run(sh: &Shared) {
         // (0: nothing drew on it yet.)
         let surface = sh.canvas_handles.borrow().of_element(c.element);
         let revision = surface.map_or(0, |s| service.revision(s));
-        let state = (
-            surface.unwrap_or(0),
-            revision,
-            c.source.subscriptions(),
-        );
+        let state = (surface.unwrap_or(0), revision, c.source.subscriptions());
         let requested = c.requested.take();
         // Without a rate only `requestFrame()` sends, and the first reader
         // gets a picture to start with.
@@ -333,9 +329,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             return false;
         }
         let done = reply(&sh, request);
-        sh.perms
-            .devices
-            .camera_formats(&id, Box::new(move |list| done(PlatformAnswer::Formats(list))));
+        sh.perms.devices.camera_formats(
+            &id,
+            Box::new(move |list| done(PlatformAnswer::Formats(list))),
+        );
         true
     });
     def!("openCamera", |sh,
@@ -442,7 +439,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     // --- canvases and media elements ---------------------------------------
     // Capture the `w` × `h` canvas element; `rate` < 0: not given. 0: script
     // may not read it.
-    def!("captureCanvas", |sh, raw: u32, rate: f64, w: u32, h: u32| -> u32 {
+    def!("captureCanvas", |sh,
+                           raw: u32,
+                           rate: f64,
+                           w: u32,
+                           h: u32|
+     -> u32 {
         let element = NodeId::from_index(raw as usize);
         let surface = sh.canvas_handles.borrow().of_element(element);
         if surface.is_some_and(|s| !sh.services.canvas.origin_clean(s)) {
@@ -451,7 +453,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let source = TrackSource::new(TrackKind::Video, || {});
         source.set_video_size(w, h);
         let size = (w.clamp(1, MAX_BLANK), h.clamp(1, MAX_BLANK));
-        let rate = if rate < 0.0 { CANVAS_RATE } else { rate.min(CANVAS_RATE) };
+        let rate = if rate < 0.0 {
+            CANVAS_RATE
+        } else {
+            rate.min(CANVAS_RATE)
+        };
         let id = adopt(&sh, Track::new(&source));
         streams(&sh).canvases.borrow_mut().push(CanvasCapture {
             element,
