@@ -520,3 +520,19 @@ fn media_of_another_site_cannot_be_captured() {
     p.wait("w.readyState >= 1");
     assert_eq!(p.f.eval("s.getTracks().length"), "0");
 }
+
+/// `muted` set by script leaves no attribute; the stream's player has to know
+/// it all the same (a page must not echo its own microphone).
+#[test]
+fn a_stream_starts_with_the_elements_volume_and_mute() {
+    let media = FakeMedia::new();
+    let mut f = fixture_with_media(doc(), media.clone());
+    f.run(
+        "const a = document.createElement('audio'); a.muted = true; a.volume = 0.5;\n\
+         a.srcObject = new MediaStream();",
+    );
+    f.ctx.run_pending(Instant::now());
+    let player = media.players.lock().unwrap()[0].clone();
+    assert!(player.muted.load(Ordering::SeqCst));
+    assert_eq!(*player.volume.lock().unwrap(), 0.5);
+}

@@ -10,11 +10,11 @@ use lumen_common::fakes::FixedWidthText;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
     AppliedDecoration, BorderStyle, CalcLength, Color, ColorScheme, ComputedStyle, CornerRadius,
-    Cursor, DecorationThickness, Display,
-    Float, FontFamily, FontStyle, FontWeight, GridLine, LengthPercentage, LengthPercentageAuto,
-    LineHeight, ListStyleType, MediaContext, Overflow, PointerEvents, Position, StyleEngine,
-    StyleInput, StyleMap, Stylesheet, TextAlign, TextDecorationLine, TextDecorationStyle, TrackSize,
-    Transform, TransformOrigin, UnderlinePosition, VerticalAlign, WhiteSpace,
+    Cursor, DecorationThickness, Display, Float, FontFamily, FontStyle, FontWeight, GridLine,
+    LengthPercentage, LengthPercentageAuto, LineHeight, ListStyleType, MediaContext, Overflow,
+    PointerEvents, Position, StyleEngine, StyleInput, StyleMap, Stylesheet, TextAlign,
+    TextDecorationLine, TextDecorationStyle, TrackSize, Transform, TransformOrigin,
+    UnderlinePosition, VerticalAlign, WhiteSpace,
 };
 use lumen_css::CssEngine;
 
@@ -959,7 +959,7 @@ fn font_weight_and_families() {
     let s = style(
         doc,
         &[
-            ".l { font-weight: lighter; font-family: 'Helvetica Neue', Open Sans, ui-monospace, sans-serif; font-style: oblique 10deg }",
+            ".l { font-weight: lighter; font-family: 'Helvetica Neue', Open Sans, monospace, sans-serif; font-style: oblique 10deg }",
         ],
     );
     assert_eq!(s.get("b").font_weight, FontWeight::BOLD);

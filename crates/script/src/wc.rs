@@ -16,7 +16,7 @@ use lumen_common::Url;
 use lumen_common::dom::{
     Document, ElementState, Namespace, NodeId, ShadowRootData, ShadowRootMode,
 };
-use lumen_common::net::{Destination, Mode, Request};
+use lumen_common::net::{Credentials, Destination, Mode, Request};
 use rquickjs::function::Opt;
 use rquickjs::{Ctx, Exception, Function, Object, Result};
 
@@ -124,11 +124,19 @@ fn subtree(d: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     std::iter::once(root).chain(d.shadow_including_descendants(root))
 }
 
-/// The text of same-origin stylesheet `url`, normally from the fetcher's
-/// memory cache (the page fetched it to render).
-fn stylesheet_text(s: &Shared, url: &Url) -> Option<String> {
+/// The text of stylesheet `url` if script may read it: same-origin, or
+/// allowed by the server for a `<link crossorigin>` (`cors` is that
+/// attribute). Normally from the fetcher's memory cache (the page fetched it
+/// to render).
+fn stylesheet_text(s: &Shared, url: &Url, cors: Option<&str>) -> Option<String> {
+    let (mode, credentials) = match cors {
+        None => (Mode::SameOrigin, Credentials::Include),
+        Some(v) if v.eq_ignore_ascii_case("use-credentials") => (Mode::Cors, Credentials::Include),
+        Some(_) => (Mode::Cors, Credentials::SameOrigin),
+    };
     let req = Request {
-        mode: Mode::SameOrigin,
+        mode,
+        credentials,
         ..Request::from_client(url.clone(), Destination::Style, &s.client())
     };
     let fetcher = s.services.fetcher.clone();
@@ -382,11 +390,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             })))
         })
     });
-    // Text of a same-origin `<link>` stylesheet (`null` if cross-origin or
-    // unavailable: `cssRules` then throws `SecurityError`).
-    def!("linkText", |sh, href: String| -> Nullable<String> {
+    // Text of a `<link>` stylesheet (`null` if script may not read it or it
+    // is unavailable: `cssRules` then throws `SecurityError`). `cors`: the
+    // link's `crossorigin` attribute.
+    def!("linkText", |sh,
+                      href: String,
+                      cors: Option<String>|
+     -> Nullable<String> {
         let url = sh.with_doc(|d| d.resolve_url(&href));
-        Nullable(url.and_then(|u| stylesheet_text(&sh, &u)))
+        Nullable(url.and_then(|u| stylesheet_text(&sh, &u, cors.as_deref())))
     });
     Ok(w)
 }

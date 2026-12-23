@@ -289,6 +289,7 @@ pub(crate) fn ui_font(size: f32, weight: FontWeight) -> FontDescriptor {
         weight,
         style: FontStyle::Normal,
         scope: lumen_common::text::FontScope::NONE,
+        script: Default::default(),
     }
 }
 

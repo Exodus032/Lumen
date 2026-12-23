@@ -232,13 +232,7 @@ impl CanvasStore {
         let (width, height, alpha, tainted, pixels) = {
             let s = self.surfaces.get(&handle)?;
             let p = s.pixmap.as_ref()?;
-            (
-                p.width(),
-                p.height(),
-                s.alpha,
-                s.tainted,
-                p.data().to_vec(),
-            )
+            (p.width(), p.height(), s.alpha, s.tainted, p.data().to_vec())
         };
         let copy = self.create(width, height, alpha)?;
         if let Some(s) = self.surfaces.get_mut(&copy) {
@@ -372,10 +366,7 @@ impl CanvasService for PaintCanvas {
     }
 
     fn origin_clean(&self, handle: u32) -> bool {
-        self.lock()
-            .surfaces
-            .get(&handle)
-            .is_none_or(|s| !s.tainted)
+        self.lock().surfaces.get(&handle).is_none_or(|s| !s.tainted)
     }
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
@@ -883,6 +874,7 @@ impl FontSpec {
             weight: self.weight,
             style: self.style,
             scope: FontScope::NONE,
+            script: Default::default(),
         }
     }
 }
@@ -948,9 +940,9 @@ fn push_family(out: &mut Vec<FontFamily>, name: &str) {
     }
     let lower = name.to_ascii_lowercase();
     let family = match lower.as_str() {
-        "serif" | "ui-serif" => FontFamily::Serif,
-        "sans-serif" | "ui-sans-serif" => FontFamily::SansSerif,
-        "monospace" | "ui-monospace" => FontFamily::Monospace,
+        "serif" => FontFamily::Serif,
+        "sans-serif" => FontFamily::SansSerif,
+        "monospace" => FontFamily::Monospace,
         "cursive" => FontFamily::Cursive,
         "fantasy" => FontFamily::Fantasy,
         "system-ui" => FontFamily::SystemUi,

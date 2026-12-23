@@ -21,6 +21,7 @@ fn desc(
         weight,
         style,
         scope: lumen_common::text::FontScope::NONE,
+        script: Default::default(),
     }
 }
 

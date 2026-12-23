@@ -177,6 +177,17 @@ impl Shared {
         }
     }
 
+    /// `scope` got a font: remember to drop it, and shape its text again.
+    fn new_web_font(&self, scope: FontScope) {
+        {
+            let mut scopes = lock(&self.web_scopes);
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        self.forget_shapes(scope);
+    }
+
     /// Drops the cached shapes of `scope`.
     fn forget_shapes(&self, scope: FontScope) {
         lock(&self.shapes).retain(|_, entry| entry.scope() != scope);
@@ -221,6 +232,7 @@ fn shape_hash(text: &str, font: &FontDescriptor, direction: Direction) -> u64 {
     font.weight.hash(&mut hasher);
     font.style.hash(&mut hasher);
     font.scope.hash(&mut hasher);
+    font.script.hash(&mut hasher);
     direction.hash(&mut hasher);
     hasher.finish()
 }
@@ -303,6 +315,10 @@ impl TextSystem for LumenTextSystem {
         self.shared.fonts().font_metrics(&font)
     }
 
+    fn face_metrics(&self, key: FontKey, size: f32) -> Option<FontMetrics> {
+        Some(self.shared.fonts().metrics_of(key, size))
+    }
+
     fn control_char_widths(&self, font: &FontDescriptor) -> ControlCharWidths {
         let effective = self.shared.effective(font);
         let widths = self.shared.fonts().control_char_widths(&effective);
@@ -379,14 +395,16 @@ impl TextSystem for LumenTextSystem {
             .fonts()
             .register_web_font(scope, face, data)
             .map_err(lumen_common::Error::Other)?;
-        {
-            let mut scopes = lock(&self.shared.web_scopes);
-            if !scopes.contains(&scope) {
-                scopes.push(scope);
-            }
-        }
-        self.shared.forget_shapes(scope);
+        self.shared.new_web_font(scope);
         Ok(())
+    }
+
+    fn register_local_font(&self, scope: FontScope, face: &FontFace, name: &str) -> bool {
+        if !self.shared.fonts().register_local_font(scope, face, name) {
+            return false;
+        }
+        self.shared.new_web_font(scope);
+        true
     }
 
     fn drop_font_scope(&self, scope: FontScope) {

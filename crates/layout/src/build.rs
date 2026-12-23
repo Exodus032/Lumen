@@ -385,11 +385,7 @@ impl<'a> Builder<'a> {
     ) -> NodeId {
         match item_of {
             None => self.build_box(el, style, ParentKind::Flow),
-            Some(container) => {
-                let b = self.build_box(el, style, ParentKind::Item);
-                self.adjust_item(b, style, container);
-                b
-            }
+            Some(_) => self.build_box(el, style, ParentKind::Item),
         }
     }
 
@@ -404,21 +400,6 @@ impl<'a> Builder<'a> {
         self.counters.missed
     }
 
-    /// What a flex or grid container with style `container` changes on its
-    /// item box `b` (style `style`) after building it.
-    fn adjust_item(&mut self, b: NodeId, style: &ComputedStyle, container: &ComputedStyle) {
-        if style.container_type == lumen_common::style::ContainerType::Size
-            && style.height.is_auto()
-            && crate::convert::inner_display(container) == Inner::Grid
-        {
-            // A size container's auto height is 0 for its contents, yet
-            // the grid area still stretches it (grid rows here rarely size
-            // to content).
-            self.tree.node_mut(b).taffy.size.height = taffy::Dimension::auto();
-        }
-    }
-
-    /// The style of a child to build a box for.
     fn style(&self, id: DomId) -> Option<Arc<ComputedStyle>> {
         if self.hoisted.contains(&id) {
             return None;
@@ -1198,6 +1179,9 @@ impl<'a> Builder<'a> {
         parent_style: &Arc<ComputedStyle>,
         flow: &mut Flow<'a>,
     ) {
+        if parent_style.containment.skips_contents {
+            return;
+        }
         let children: Vec<DomId> = self.doc.flat_children(parent).collect();
         self.collect_child_list(parent, parent_style, flow, &children);
     }
@@ -1406,7 +1390,7 @@ impl<'a> Builder<'a> {
                     self.first_letter = None;
                     flow.run
                         .get_or_insert_with(|| RunBuilder::new(text, &flow.container))
-                        .push_break();
+                        .push_br(child, &style);
                     return;
                 }
                 let replaced = self.replaced(child, e, &style).is_some()
@@ -1570,6 +1554,9 @@ impl<'a> Builder<'a> {
         run: &mut Option<RunBuilder<'a>>,
         anon: &mut Option<Arc<ComputedStyle>>,
     ) {
+        if parent_style.containment.skips_contents {
+            return;
+        }
         let doc = self.doc;
         let mut parts: Vec<DomId> = Vec::new();
         for child in doc.flat_children(parent) {
@@ -1630,6 +1617,15 @@ impl<'a> Builder<'a> {
                         }
                         _ => {}
                     }
+                    if e.is("br") {
+                        // Part of the text around it, not an item.
+                        let anon_style = anon
+                            .get_or_insert_with(|| anon_style(container, Display::Block))
+                            .clone();
+                        run.get_or_insert_with(|| RunBuilder::new(self.text, &anon_style))
+                            .push_br(child, &style);
+                        continue;
+                    }
                     self.flush_item_run(container, items, run, anon);
                     let order = if matches!(style.position, Position::Absolute | Position::Fixed) {
                         0
@@ -1637,7 +1633,6 @@ impl<'a> Builder<'a> {
                         style.order
                     };
                     let b = self.build_box(child, &style, ParentKind::Item);
-                    self.adjust_item(b, &style, container);
                     items.push((order, b));
                 }
                 _ => {}

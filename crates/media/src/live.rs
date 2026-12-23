@@ -156,7 +156,7 @@ impl Shared {
             muted: state.muted,
             position: state.time(),
             duration: f64::INFINITY,
-            volume: state.volume.into(),
+            volume: f64::from(state.volume),
             focused: None,
         };
         drop(state);
@@ -213,10 +213,6 @@ impl VideoSurface for SurfaceOf {
 
     fn controls(&self) -> ControlsState {
         self.0.surface.controls()
-    }
-
-    fn set_focused_part(&self, part: Option<MediaPart>) {
-        self.0.surface.set_focused_part(part);
     }
 }
 
