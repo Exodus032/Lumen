@@ -1148,6 +1148,8 @@ fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
 struct FloatEnv<'a, 'b> {
     id: NodeId,
     content_w: f32,
+    /// The definite content height (percentage basis), if there is one.
+    content_h: Option<f32>,
     inset: taffy::Rect<f32>,
     run_mode: RunMode,
     ctx: &'a mut BlockContext<'b>,
@@ -1173,7 +1175,7 @@ fn place_float(
             taffy::Size::NONE,
             taffy::Size {
                 width: Some(content_w),
-                height: None,
+                height: env.content_h,
             },
             taffy::Size {
                 width: AvailableSpace::Definite(avail),
@@ -1203,14 +1205,7 @@ fn place_float(
         style.clear,
         false,
     );
-    let rel = relative_offset(
-        tree,
-        node,
-        taffy::Size {
-            width: content_w,
-            height: 0.0,
-        },
-    );
+    let rel = relative_offset(tree, node, content_w, env.content_h);
     let location = taffy::Point {
         x: pos.x + margin.left + rel.x,
         y: pos.y + margin.top + rel.y,
@@ -1392,7 +1387,7 @@ fn is_content(p: &Piece) -> bool {
 }
 
 /// Cumulative `position: relative` offsets of the inline boxes.
-fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
+fn box_offsets(ic: &InlineContent, content_w: f32, content_h: Option<f32>) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(ic.boxes.len());
     for b in &ic.boxes {
         let (px, py) = b.parent.map_or((0.0, 0.0), |p| out[p as usize]);
@@ -1404,8 +1399,8 @@ fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
             let right = s.inset.right.resolve(content_w);
             // Percentages of an auto-height containing block behave as `auto`.
             let vertical = |v: LengthPercentageAuto| match v {
-                LengthPercentageAuto::Percent(_) => None,
-                v => v.resolve(0.0),
+                LengthPercentageAuto::Percent(_) if content_h.is_none() => None,
+                v => v.resolve(content_h.unwrap_or(0.0)),
             };
             let top = vertical(s.inset.top);
             let bottom = vertical(s.inset.bottom);
@@ -1510,7 +1505,7 @@ fn layout_lines(
     let mut shifts = vec![0.0f32; atoms.len()];
     let mut stamp = vec![u32::MAX; ic.boxes.len()];
     let box_rel = if ic.has_rel_boxes {
-        box_offsets(ic, content_w)
+        box_offsets(ic, content_w, content_h)
     } else {
         Vec::new()
     };
@@ -1533,6 +1528,7 @@ fn layout_lines(
     let mut env = FloatEnv {
         id,
         content_w,
+        content_h,
         inset,
         run_mode,
         ctx,
@@ -1776,14 +1772,7 @@ fn layout_lines(
                         }
                         _ => baseline - shifts[a as usize] - above,
                     };
-                    let rel = relative_offset(
-                        tree,
-                        atom.node,
-                        taffy::Size {
-                            width: content_w,
-                            height: 0.0,
-                        },
-                    );
+                    let rel = relative_offset(tree, atom.node, content_w, content_h);
                     let (bx, by) = rel_of(atom.parent);
                     let location = taffy::Point {
                         x: inset.left + p.x + atom.margin.left + rel.x + bx,

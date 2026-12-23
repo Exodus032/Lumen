@@ -1,0 +1,17 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>#menu{position:absolute;top:60px;left:20px;border:1px solid #888;background:#fff;display:none;z-index:5;box-shadow:0 2px 8px #0004}
+#menu.show{display:block} #menu div{padding:8px 20px;cursor:pointer} #menu div:hover{background:rgb(200,200,255)}
+#sugg{position:absolute;top:150px;left:20px;border:1px solid;background:#fff;display:none} #sugg div{padding:6px}</style></head><body>
+<button id="mbtn">Account ▾</button>
+<div id="menu"><div id="m1">Profile</div><div id="m2">Settings</div><div id="m3">Sign out</div></div>
+<div style="position:absolute;top:110px;left:20px"><input id="search" placeholder="search"></div>
+<div id="sugg"><div id="s1">apple</div><div id="s2">banana</div></div>
+<p style="position:absolute;top:400px" id="far">far away text</p>
+<script>
+mbtn.addEventListener('click',e=>{e.stopPropagation();menu.classList.toggle('show');L('APP toggle '+menu.classList.contains('show'))});
+document.addEventListener('click',e=>{if(!menu.contains(e.target)&&menu.classList.contains('show')){menu.classList.remove('show');L('APP outside close')}});
+for(const m of menu.children)m.onclick=()=>{L('APP menu '+m.id);menu.classList.remove('show')};
+search.addEventListener('focus',()=>{sugg.style.display='block'});
+search.addEventListener('blur',()=>{setTimeout(()=>sugg.style.display='none',150)});
+for(const s of sugg.children)s.addEventListener('mousedown',e=>{e.preventDefault();search.value=s.textContent;L('APP pick '+s.id);sugg.style.display='none'});
+window.__steps=[{click:'#mbtn'},{move:'#m2'},{eval:"getComputedStyle(m2).backgroundColor"},{click:'#m2'},{click:'#mbtn'},{click:'#far'},{eval:"menu.className"},{click:'#mbtn'},{click:'#mbtn'},{eval:"menu.className"},{click:'#search'},{click:'#s2'},{eval:"search.value+' '+document.activeElement.id"}];
+</script></body></html>

@@ -159,6 +159,11 @@ fn candidate(doc: &Document, styles: &StyleMap, el: DomId, style: &ComputedStyle
         || doc.document_element() == Some(el)
         || doc.has_shadow_roots()
         || style.writing_mode.is_vertical()
+        // Top-layer boxes are laid out below the root.
+        || doc
+            .top_layer()
+            .iter()
+            .any(|e| doc.ancestors(e.node).any(|a| a == el))
     {
         return None;
     }

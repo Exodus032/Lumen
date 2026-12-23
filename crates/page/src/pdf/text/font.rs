@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use super::cid;
 use super::cmap::CMap;
 use super::file::{File, MAX_STREAM};
 use super::filter;
@@ -17,11 +18,15 @@ const MAX_FONT_DATA: usize = MAX_STREAM / 4;
 pub(super) struct Font {
     codes: Codes,
     to_unicode: CMap,
+    /// The text of a composite font's CIDs.
+    collection: Option<Rc<cid::Collection>>,
     /// Extent of a line above and below the baseline (1/1000 em).
     pub ascent: f32,
     pub descent: f32,
     /// Advance of the space character (1/1000 em; 0: the font has none).
     pub space: f32,
+    /// TeX's symbol fonts: tall signs hang below the baseline.
+    pub hanging: bool,
 }
 
 enum Codes {
@@ -43,10 +48,11 @@ enum Codes {
 enum Encoding {
     /// Two bytes per code, the code is the CID.
     Identity,
-    /// UTF-16BE text (`UniJIS-UTF16-H`, `UniGB-UCS2-H`, …).
-    Utf16,
-    /// A legacy multi-byte charset (`GBK-EUC-H`, `90ms-RKSJ-H`, …).
-    Charset(&'static encoding_rs::Encoding),
+    /// UTF-16BE text (`UniJIS-UTF16-H`, `UniGB-UCS2-H`, …), with half-width
+    /// Latin or not.
+    Utf16(bool),
+    /// A legacy multi-byte encoding (`GBK-EUC-H`, `90ms-RKSJ-H`, …).
+    Legacy(cid::Codes),
     /// An embedded CMap.
     Custom(CMap),
 }
@@ -343,6 +349,11 @@ impl Font {
             widths,
         );
         font.to_unicode = to_unicode;
+        font.hanging = descriptor.as_ref().is_some_and(|d| {
+            let bbox = file.value(d, "FontBBox");
+            let low = bbox.array().get(1).and_then(|o| file.resolve(o).num());
+            low.is_some_and(|low| low <= -900.0)
+        });
         for (code, s) in &several {
             font.to_unicode.insert(*code, s);
         }
@@ -389,9 +400,11 @@ impl Font {
                 widths,
             },
             to_unicode: CMap::default(),
+            collection: None,
             ascent,
             descent,
             space: 0.0,
+            hanging: false,
         };
         font.space = font.find_space();
         font
@@ -405,6 +418,13 @@ impl Font {
         };
         let empty = Rc::new(Dict::default());
         let cid = cid.dict().unwrap_or(&empty);
+        let tables = file.cid_tables();
+        let info = file.value(cid, "CIDSystemInfo");
+        let mut collection = info.dict().and_then(|info| {
+            let adobe = file.value(info, "Registry").string() == Some(b"Adobe");
+            let ordering = file.value(info, "Ordering");
+            tables.collection(ordering.string().filter(|_| adobe)?)
+        });
         let (encoding, vertical) = match file.value(dict, "Encoding") {
             Obj::Stream(s) => {
                 let map = filter::decode(file, &s, MAX_FONT_DATA)
@@ -415,7 +435,16 @@ impl Font {
             }
             Obj::Name(n) => {
                 let name = String::from_utf8_lossy(&n).into_owned();
-                (Encoding::named(&name), name.ends_with("-V") || name == "V")
+                let encoding = if let Some(ordering) = cid::unicode_cmap(&name) {
+                    collection = tables.collection(ordering);
+                    Encoding::Utf16(name.contains("-HW-"))
+                } else if let Some((codes, own)) = tables.cmap(&name) {
+                    collection = Some(own);
+                    Encoding::Legacy(codes)
+                } else {
+                    Encoding::Identity
+                };
+                (encoding, name.ends_with("-V") || name == "V")
             }
             _ => (Encoding::Identity, false),
         };
@@ -471,9 +500,11 @@ impl Font {
                 vertical,
             },
             to_unicode,
+            collection,
             ascent,
             descent,
             space: 0.0,
+            hanging: false,
         };
         font.space = font.find_space();
         font
@@ -517,7 +548,7 @@ impl Font {
             Codes::Simple { .. } => (s.first().map_or(0, |&b| b.into()), s.len().min(1)),
             Codes::Composite { encoding, .. } => match encoding {
                 Encoding::Identity => two(s),
-                Encoding::Utf16 => {
+                Encoding::Utf16(_) => {
                     let (high, n) = two(s);
                     if (0xD800..0xDC00).contains(&high) && s.len() >= 4 {
                         let (low, _) = two(&s[2..]);
@@ -527,20 +558,7 @@ impl Font {
                     }
                     (high, n)
                 }
-                Encoding::Charset(charset) => {
-                    let lead = s.first().is_some_and(|&b| {
-                        if *charset == encoding_rs::SHIFT_JIS {
-                            matches!(b, 0x81..=0x9F | 0xE0..=0xFC)
-                        } else {
-                            b >= 0x81 && b != 0xFF
-                        }
-                    });
-                    if lead {
-                        two(s)
-                    } else {
-                        (s.first().map_or(0, |&b| b.into()), s.len().min(1))
-                    }
-                }
+                Encoding::Legacy(codes) => codes.next_code(s),
                 Encoding::Custom(map) => map.next_code(s),
             },
         }
@@ -556,15 +574,7 @@ impl Font {
                 default_width,
                 ..
             } => {
-                let cid = match encoding {
-                    Encoding::Identity => code,
-                    Encoding::Custom(map) => map.cid(code).unwrap_or(0),
-                    // The CIDs of these need Adobe's tables: Latin is half
-                    // as wide as everything else.
-                    Encoding::Utf16 | Encoding::Charset(_) => {
-                        return if code < 0x80 { 500.0 } else { *default_width };
-                    }
-                };
+                let cid = self.cid(encoding, code).unwrap_or(0);
                 let i = widths.partition_point(|w| w.0 <= cid);
                 match i.checked_sub(1).map(|i| widths[i]) {
                     Some((_, last, w)) if cid <= last => w,
@@ -584,40 +594,28 @@ impl Font {
                 out.extend(text.get(code as usize).filter(|&&c| c != '\0'));
             }
             Codes::Composite { encoding, .. } => match encoding {
-                Encoding::Utf16 => out.extend(char::from_u32(code)),
-                Encoding::Charset(charset) => {
-                    let bytes = [(code >> 8) as u8, code as u8];
-                    let bytes = if code > 0xFF { &bytes[..] } else { &bytes[1..] };
-                    let (s, bad) = charset.decode_without_bom_handling(bytes);
-                    if !bad {
-                        out.extend(s.chars());
+                Encoding::Utf16(_) => out.extend(char::from_u32(code)),
+                _ => {
+                    if let Some(collection) = &self.collection
+                        && let Some(cid) = self.cid(encoding, code)
+                    {
+                        collection.text(cid, out);
                     }
                 }
-                Encoding::Identity | Encoding::Custom(_) => {}
             },
         }
     }
-}
 
-impl Encoding {
-    /// A predefined CMap. Those that need Adobe's CID tables read as
-    /// two-byte codes without text of their own.
-    fn named(name: &str) -> Encoding {
-        let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
-        if name.starts_with("Uni") && has(&["UCS2", "UTF16"]) {
-            Encoding::Utf16
-        } else if has(&["RKSJ"]) {
-            Encoding::Charset(encoding_rs::SHIFT_JIS)
-        } else if name == "EUC-H" || name == "EUC-V" {
-            Encoding::Charset(encoding_rs::EUC_JP)
-        } else if has(&["GBK", "GB-EUC", "GBpc"]) {
-            Encoding::Charset(encoding_rs::GBK)
-        } else if has(&["B5"]) {
-            Encoding::Charset(encoding_rs::BIG5)
-        } else if has(&["KSC"]) && !has(&["Johab"]) {
-            Encoding::Charset(encoding_rs::EUC_KR)
-        } else {
-            Encoding::Identity
+    /// The CID of `code`.
+    fn cid(&self, encoding: &Encoding, code: u32) -> Option<u32> {
+        match encoding {
+            Encoding::Identity => Some(code),
+            Encoding::Custom(map) => map.cid(code),
+            Encoding::Legacy(codes) => codes.cid(code),
+            Encoding::Utf16(half) => match code {
+                0x20..0x7F if *half => Some(231 + code - 0x20),
+                _ => self.collection.as_ref()?.cid(char::from_u32(code)?),
+            },
         }
     }
 }

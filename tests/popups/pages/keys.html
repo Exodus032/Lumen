@@ -1,0 +1,8 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>#pop{position:fixed;top:100px;left:100px;padding:20px;border:1px solid;background:#fff;display:none}</style></head><body>
+<button id="openb">Open</button><div id="pop"><input id="pin"><button id="pclose">Close</button></div>
+<script>
+openb.onclick=()=>{pop.style.display='block';pin.focus();L('APP open')};
+document.addEventListener('keydown',e=>{L('key '+e.key+'@'+__desc(e.target));if(e.key==='Escape'&&pop.style.display==='block'){pop.style.display='none';L('APP esc close')}});
+pclose.onclick=()=>{pop.style.display='none';L('APP closed')};
+window.__steps=[{click:'#openb'},{eval:"document.activeElement.id"},{key:'Tab'},{eval:"document.activeElement.id"},{key:'Enter'},{click:'#openb'},{key:'Escape'},{eval:"pop.style.display+' '+document.activeElement.tagName"}];
+</script></body></html>

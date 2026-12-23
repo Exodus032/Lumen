@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="popb">Sign in (popup)</button>
+<script>
+window.addEventListener('message',e=>L('APP msg '+e.data+' from '+(e.source===window.__w?'popup':typeof e.source)));
+popb.onclick=()=>{window.__w=window.open('popup-child.html','auth','popup,width=400,height=300');L('APP opened '+(window.__w?'win':'null')+' closed='+(window.__w&&window.__w.closed))};
+window.__steps=[{click:'#popb'},{wait:2500},{eval:"window.__w?String(window.__w.closed):'none'"}];
+</script></body></html>

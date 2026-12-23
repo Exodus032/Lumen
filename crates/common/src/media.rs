@@ -124,6 +124,40 @@ pub trait VideoSurface: Send + Sync {
     /// Natural size in CSS px once metadata is known (pixel aspect applied).
     fn video_size(&self) -> Option<(u32, u32)>;
     fn controls(&self) -> ControlsState;
+    /// The native control with keyboard focus ([`ControlsState::focused`]).
+    fn set_focused_part(&self, part: Option<MediaPart>) {
+        let _ = part;
+    }
+}
+
+/// Which native controls bar a media element shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlsBar {
+    #[default]
+    None,
+    Audio,
+    /// With a fullscreen button.
+    Video,
+}
+
+/// One of the native media controls; the order is Tab's (Chrome).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPart {
+    Play,
+    Timeline,
+    Volume,
+    Mute,
+    Fullscreen,
+}
+
+impl MediaPart {
+    pub const ALL: [MediaPart; 5] = [
+        MediaPart::Play,
+        MediaPart::Timeline,
+        MediaPart::Volume,
+        MediaPart::Mute,
+        MediaPart::Fullscreen,
+    ];
 }
 
 /// State the native controls overlay draws.
@@ -133,6 +167,10 @@ pub struct ControlsState {
     pub muted: bool,
     pub position: f64,
     pub duration: f64,
+    /// `0.0..=1.0`, whether or not it is muted.
+    pub volume: f64,
+    /// The control drawn with a focus ring.
+    pub focused: Option<MediaPart>,
 }
 
 /// `Arc<dyn VideoSurface>` with pointer equality (fragments and display items
@@ -243,9 +281,10 @@ pub trait MediaService: Send + Sync {
     }
     /// Open a PDF for the built-in viewer (`lumen-media`: Windows.Data.Pdf).
     /// `None`: this service has no PDF renderer (PDF navigations download);
-    /// `Some(Err)`: the bytes are not a PDF it can load.
-    fn open_pdf(&self, bytes: Arc<Vec<u8>>) -> Option<crate::Result<Arc<dyn PdfDocument>>> {
-        let _ = bytes;
+    /// `Some(Err)`: the bytes are not a PDF it can load (or need another
+    /// password).
+    fn open_pdf(&self, source: &PdfSource) -> Option<crate::Result<Arc<dyn PdfDocument>>> {
+        let _ = source;
         None
     }
 }
@@ -254,7 +293,66 @@ pub trait MediaService: Send + Sync {
 // PDF
 // ---------------------------------------------------------------------------
 
-/// Receives one page render: premultiplied RGBA8, `width * height * 4`
+/// What a PDF is loaded from.
+#[derive(Clone, Default)]
+pub struct PdfSource {
+    pub bytes: Arc<Vec<u8>>,
+    /// An incremental update that belongs after `bytes`; mostly empty.
+    pub update: Arc<Vec<u8>>,
+    pub password: Password,
+}
+
+/// A password as long as it is needed: it is never printed, and its memory
+/// is cleared with the last copy.
+#[derive(Clone, Default)]
+pub struct Password(Arc<Secret>);
+
+#[derive(Default)]
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+impl Password {
+    pub fn new(text: String) -> Password {
+        Password(Arc::new(Secret(text.into_bytes())))
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0.0).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(..)")
+    }
+}
+
+/// A page, or a part of one, to render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdfRender {
+    pub page: usize,
+    /// The size the whole page is scaled to (device px).
+    pub width: u32,
+    pub height: u32,
+    /// Only this part of it: x, y, width and height.
+    pub part: Option<[u32; 4]>,
+}
+
+impl PdfRender {
+    /// The size of the pixels wanted.
+    pub fn size(&self) -> (u32, u32) {
+        self.part
+            .map_or((self.width, self.height), |[_, _, w, h]| (w, h))
+    }
+}
+
+/// Receives one render ([`PdfRender::size`] pixels): premultiplied RGBA8
 /// bytes on an opaque white background (`None` if rendering failed).
 pub type PdfRenderDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
@@ -265,9 +363,9 @@ pub trait PdfDocument: Send + Sync {
     /// Page `index`'s size in CSS px at 100 % (1/96 in; points × 4/3),
     /// with the page's own `/Rotate` applied.
     fn page_size(&self, index: usize) -> crate::geom::Size;
-    /// Render page `index` scaled to `width × height` device px and hand
-    /// the pixels to `done` on the worker thread. Never blocks.
-    fn render(&self, index: usize, width: u32, height: u32, done: PdfRenderDone);
+    /// Render and hand the pixels to `done` on the worker thread. Never
+    /// blocks.
+    fn render(&self, request: PdfRender, done: PdfRenderDone);
 }
 
 // ---------------------------------------------------------------------------
@@ -945,9 +1043,7 @@ impl ScriptBridge {
     /// Graph side: an empty input block (`input_channels` vectors).
     pub fn take_input(&self) -> Vec<Vec<f32>> {
         let mut block = lock(&self.inner).free.pop().unwrap_or_default();
-        block.resize_with(self.input_channels, || {
-            Vec::with_capacity(self.buffer_size)
-        });
+        block.resize_with(self.input_channels, || Vec::with_capacity(self.buffer_size));
         for channel in &mut block {
             channel.clear();
         }
@@ -1248,6 +1344,11 @@ impl WorkletBridge {
 /// Height of the native controls bar, CSS px.
 pub const CONTROLS_HEIGHT: f32 = 36.0;
 
+/// From this width on the bar has a volume slider (and, for video, a
+/// fullscreen button).
+const CONTROLS_WIDE: f32 = 260.0;
+const VOLUME_WIDTH: f32 = 48.0;
+
 /// Native controls geometry, shared by the rasterizer (drawing) and the page
 /// (hit testing). All rectangles are in document px.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1255,11 +1356,35 @@ pub struct ControlsLayout {
     pub bar: Rect,
     pub play: Rect,
     pub track: Rect,
+    /// The volume slider (empty in a narrow bar).
+    pub volume: Rect,
     pub mute: Rect,
+    /// Empty for `<audio>` and in a narrow bar.
+    pub fullscreen: Rect,
+}
+
+impl ControlsLayout {
+    pub fn part(&self, part: MediaPart) -> Rect {
+        match part {
+            MediaPart::Play => self.play,
+            MediaPart::Timeline => self.track,
+            MediaPart::Volume => self.volume,
+            MediaPart::Mute => self.mute,
+            MediaPart::Fullscreen => self.fullscreen,
+        }
+    }
+
+    /// The controls that are there, in Tab order.
+    pub fn parts(&self) -> impl DoubleEndedIterator<Item = MediaPart> + '_ {
+        MediaPart::ALL
+            .into_iter()
+            .filter(|&p| !self.part(p).is_empty())
+    }
 }
 
 /// Controls geometry for a media element's content box.
-pub fn controls_layout(content: Rect) -> ControlsLayout {
+pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
+    let video = bar == ControlsBar::Video;
     let height = CONTROLS_HEIGHT.min(content.height.max(0.0));
     let bar = Rect::new(
         content.x,
@@ -1269,10 +1394,22 @@ pub fn controls_layout(content: Rect) -> ControlsLayout {
     );
     let button = height.min(36.0);
     let play = Rect::new(bar.x, bar.y, button, height);
-    let mute = Rect::new(bar.x + bar.width - button, bar.y, button, height);
+    let wide = bar.width >= CONTROLS_WIDE && height >= CONTROLS_HEIGHT;
+    let mut end = bar.x + bar.width;
+    let mut take = |width: f32| {
+        end -= width;
+        Rect::new(end, bar.y, width, height)
+    };
+    let fullscreen = if wide && video {
+        take(button)
+    } else {
+        Rect::ZERO
+    };
+    let mute = take(button);
+    let volume = if wide { take(VOLUME_WIDTH) } else { Rect::ZERO };
     let inset = 8.0_f32.min((bar.width - 2.0 * button) / 2.0).max(0.0);
     let track_x = play.x + button + inset;
-    let track_w = (mute.x - inset - track_x).max(0.0);
+    let track_w = (end - inset - track_x).max(0.0);
     let track = Rect::new(
         track_x,
         bar.y + inset.min(height / 2.0),
@@ -1283,7 +1420,9 @@ pub fn controls_layout(content: Rect) -> ControlsLayout {
         bar,
         play,
         track,
+        volume,
         mute,
+        fullscreen,
     }
 }
 
@@ -1348,16 +1487,24 @@ mod tests {
 
     #[test]
     fn controls_fit_small_and_large_boxes() {
-        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0));
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0), ControlsBar::Video);
         assert_eq!(l.bar, Rect::new(10.0, 184.0, 300.0, 36.0));
         assert_eq!(l.play, Rect::new(10.0, 184.0, 36.0, 36.0));
-        assert_eq!(l.mute, Rect::new(274.0, 184.0, 36.0, 36.0));
-        assert!(l.track.x >= l.play.x + l.play.width);
-        assert!(l.track.x + l.track.width <= l.mute.x);
+        assert_eq!(l.fullscreen, Rect::new(274.0, 184.0, 36.0, 36.0));
+        assert_eq!(l.mute, Rect::new(238.0, 184.0, 36.0, 36.0));
+        assert_eq!(l.volume.max_x(), l.mute.x);
+        assert!(l.track.x >= l.play.max_x() && l.track.max_x() <= l.volume.x);
+        assert_eq!(l.parts().collect::<Vec<_>>(), MediaPart::ALL);
 
-        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0));
+        // `<audio>` has nothing to show full screen.
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 54.0), ControlsBar::Audio);
+        assert_eq!(l.mute, Rect::new(274.0, 38.0, 36.0, 36.0));
+        assert_eq!(l.parts().next_back(), Some(MediaPart::Mute));
+
+        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0), ControlsBar::Video);
         assert_eq!(l.bar, Rect::new(0.0, 0.0, 20.0, 10.0));
         assert_eq!(l.track.width, 0.0);
         assert!(l.track.height >= 0.0);
+        assert!(l.volume.is_empty() && l.fullscreen.is_empty());
     }
 }

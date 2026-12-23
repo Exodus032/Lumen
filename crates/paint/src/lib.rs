@@ -31,6 +31,7 @@ use lumen_common::display::{
     DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer, Repaint,
 };
 use lumen_common::dom::NodeId;
+use lumen_common::geom::Rect;
 use lumen_common::image::{DecodedImage, ImageDecoder};
 use lumen_common::layout::LayoutTree;
 use lumen_common::text::TextSystem;
@@ -78,6 +79,14 @@ impl DisplayListBuilder for Painter {
     /// another page must not pin a huge, mostly empty list).
     fn build_with_capacity(&self, tree: &LayoutTree, capacity: usize) -> DisplayList {
         builder::build(tree, capacity.min(tree.fragments.len() * 8 + 64))
+    }
+
+    fn build_subset(
+        &self,
+        tree: &LayoutTree,
+        inside: &dyn Fn(NodeId) -> bool,
+    ) -> Option<(DisplayList, Rect)> {
+        builder::build_subset(tree, inside)
     }
 
     /// Re-paints only the subtrees the incremental relayout replaced, using

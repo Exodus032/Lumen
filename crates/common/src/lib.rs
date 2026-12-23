@@ -41,6 +41,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod address;
 pub mod autofill;
 pub mod canvas;
 pub mod datetime;
@@ -62,6 +63,7 @@ pub mod net;
 pub mod permissions;
 pub mod planes;
 pub mod prefs;
+pub mod queue;
 pub mod script;
 pub mod security;
 pub mod site;

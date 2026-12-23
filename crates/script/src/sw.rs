@@ -704,7 +704,9 @@ impl ServiceWorkers {
             let Some(manager) = manager.upgrade() else {
                 return;
             };
-            if let Err((name, message)) = work(&manager) {
+            let result =
+                crate::net::guarded(|| work(&manager)).unwrap_or_else(|e| Err(("TypeError", e)));
+            if let Err((name, message)) = result {
                 let id = job.id;
                 manager.push_to_client(
                     job.client,

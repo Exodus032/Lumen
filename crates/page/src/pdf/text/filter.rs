@@ -13,7 +13,8 @@ const MAX_FILTERS: usize = 8;
 /// `stream`'s decoded data, at most `limit` bytes; `None` when a filter is
 /// unknown (images).
 pub(super) fn decode(file: &File, stream: &Stream, limit: usize) -> Option<Vec<u8>> {
-    let raw = file.data().get(stream.start..stream.end)?;
+    let raw = file.stream_data(stream)?;
+    let raw = &*raw;
     let filters = list(file, &stream.dict, "Filter");
     let parms = list(file, &stream.dict, "DecodeParms");
     if filters.len() > MAX_FILTERS {
@@ -33,6 +34,8 @@ pub(super) fn decode(file: &File, stream: &Stream, limit: usize) -> Option<Vec<u
             b"ASCII85Decode" | b"A85" => ascii85(input, limit),
             b"ASCIIHexDecode" | b"AHx" => ascii_hex(input, limit),
             b"RunLengthDecode" | b"RL" => run_length(input, limit),
+            // `stream_data` has seen to it.
+            b"Crypt" => input[..input.len().min(limit)].to_vec(),
             _ => return None,
         };
         if !file.charge(out.len()) {

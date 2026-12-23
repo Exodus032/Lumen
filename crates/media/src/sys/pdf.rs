@@ -3,10 +3,11 @@
 //! Every call blocks on its WinRT async operation (`join`), so this runs on
 //! the document's own MTA worker thread (`crate::pdf`).
 
+use lumen_common::media::PdfRender;
 use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-use windows::Foundation::IAsyncOperation;
+use windows::Foundation::{IAsyncOperation, Rect};
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
-use windows::core::{GUID, Interface, Result};
+use windows::core::{GUID, HSTRING, Interface, Result};
 
 /// `BitmapEncoder.BmpEncoderId` (WIC's BMP encoder, CLSID_WICBmpEncoder):
 /// uncompressed output, the cheapest format to turn into RGBA.
@@ -20,10 +21,13 @@ pub struct Pdf {
 }
 
 impl Pdf {
-    pub fn load(bytes: &[u8]) -> Result<Pdf> {
+    /// Load the file that `parts` make up one after the other.
+    pub fn load(parts: &[&[u8]], password: &str) -> Result<Pdf> {
         let stream = InMemoryRandomAccessStream::new()?;
         let writer = DataWriter::CreateDataWriter(&stream)?;
-        writer.WriteBytes(bytes)?;
+        for part in parts {
+            writer.WriteBytes(part)?;
+        }
         writer
             .StoreAsync()?
             .cast::<IAsyncOperation<u32>>()?
@@ -31,7 +35,12 @@ impl Pdf {
         writer.FlushAsync()?.join()?;
         writer.DetachStream()?;
         stream.Seek(0)?;
-        let doc = PdfDocument::LoadFromStreamAsync(&stream)?.join()?;
+        let doc = if password.is_empty() {
+            PdfDocument::LoadFromStreamAsync(&stream)?.join()?
+        } else {
+            let password = HSTRING::from(password);
+            PdfDocument::LoadFromStreamWithPasswordAsync(&stream, &password)?.join()?
+        };
         Ok(Pdf {
             doc,
             _stream: stream,
@@ -51,10 +60,26 @@ impl Pdf {
             .collect()
     }
 
-    /// Page `index` scaled to `width × height`, as a BMP file.
-    pub fn render_bmp(&self, index: u32, width: u32, height: u32) -> Result<Vec<u8>> {
+    /// The pixels asked for, as a BMP file.
+    pub fn render_bmp(&self, request: &PdfRender) -> Result<Vec<u8>> {
+        let index = u32::try_from(request.page).unwrap_or(u32::MAX);
         let page = self.doc.GetPage(index)?;
         let options = PdfPageRenderOptions::new()?;
+        if let Some(part) = request.part {
+            let size = page.Size()?;
+            let (sx, sy) = (
+                size.Width / request.width as f32,
+                size.Height / request.height as f32,
+            );
+            let [x, y, w, h] = part.map(|v| v as f32);
+            options.SetSourceRect(Rect {
+                X: x * sx,
+                Y: y * sy,
+                Width: w * sx,
+                Height: h * sy,
+            })?;
+        }
+        let (width, height) = request.size();
         options.SetDestinationWidth(width)?;
         options.SetDestinationHeight(height)?;
         options.SetBitmapEncoderId(BMP_ENCODER)?;

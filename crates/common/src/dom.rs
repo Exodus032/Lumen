@@ -492,6 +492,15 @@ impl ChangeLog {
 /// The next document's first [`Document::tree_version`].
 static NEXT_VERSIONS: AtomicU64 = AtomicU64::new(0);
 
+/// An element of the top layer ([`Document::top_layer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopLayerEntry {
+    pub node: NodeId,
+    /// The button that opened this popover: its content follows the button
+    /// in Tab order.
+    pub invoker: Option<NodeId>,
+}
+
 /// A DOM document: the node arena plus document-level metadata.
 #[derive(Clone, Debug)]
 pub struct Document {
@@ -533,6 +542,8 @@ pub struct Document {
     active: Option<NodeId>,
     focused: Option<NodeId>,
     target: Option<NodeId>,
+    /// Open modal dialogs and popovers in the order they opened.
+    top_layer: Vec<TopLayerEntry>,
     /// Sparse form-control state (phase 3); empty (no allocation) on pages
     /// whose controls were never touched.
     controls: HashMap<NodeId, ControlState>,
@@ -544,8 +555,6 @@ pub struct Document {
     template_hosts: HashMap<NodeId, NodeId>,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
     xml: Option<Box<xml::XmlTables>>,
-    /// Open popovers and the elements that opened them.
-    popover_invokers: Vec<(NodeId, NodeId)>,
     /// See [`Self::tree_version`].
     tree_version: u64,
     /// A `<base>` element was created here (attached or not): without one,
@@ -554,18 +563,6 @@ pub struct Document {
 }
 
 impl Document {
-    /// Open popovers with the elements that opened them: the implicit
-    /// anchors of anchor positioning.
-    pub fn popover_invokers(&self) -> &[(NodeId, NodeId)] {
-        &self.popover_invokers
-    }
-
-    /// Record what opened `popover` (`None`: it closed, or no element did).
-    pub fn set_popover_invoker(&mut self, popover: NodeId, by: Option<NodeId>) {
-        self.popover_invokers.retain(|(p, _)| *p != popover);
-        self.popover_invokers.extend(by.map(|b| (popover, b)));
-    }
-
     /// An empty document containing only the document node.
     pub fn new(url: Url) -> Document {
         Document {
@@ -585,6 +582,7 @@ impl Document {
             active: None,
             focused: None,
             target: None,
+            top_layer: Vec::new(),
             controls: HashMap::new(),
             shadow_roots: HashMap::new(),
             template_contents: HashMap::new(),
@@ -593,7 +591,6 @@ impl Document {
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
             has_base: false,
-            popover_invokers: Vec::new(),
         }
     }
 
@@ -1119,7 +1116,7 @@ impl Document {
                 }
             }
             self.controls.remove(&n);
-            self.popover_invokers.retain(|&(p, by)| p != n && by != n);
+            self.top_layer.retain(|e| e.node != n);
             if let Some(x) = &mut self.xml {
                 x.forget(n);
             }
@@ -1203,6 +1200,37 @@ impl Document {
                 changed,
             });
         }
+    }
+
+    /// `showModal()` / `showPopover()` (`flag`: [`ElementState::MODAL`] or
+    /// [`ElementState::POPOVER_OPEN`]) opened or closed `node`. `invoker`:
+    /// the button that opened a popover.
+    pub fn set_top_layer(
+        &mut self,
+        node: NodeId,
+        flag: ElementState,
+        open: bool,
+        invoker: Option<NodeId>,
+    ) {
+        self.top_layer.retain(|e| e.node != node);
+        if open {
+            self.top_layer.push(TopLayerEntry { node, invoker });
+        }
+        self.set_element_state(node, flag, open);
+    }
+
+    /// Open modal dialogs and popovers, bottom to top.
+    pub fn top_layer(&self) -> &[TopLayerEntry] {
+        &self.top_layer
+    }
+
+    /// The modal dialog that makes everything outside it inert.
+    pub fn modal(&self) -> Option<NodeId> {
+        self.top_layer.iter().rev().map(|e| e.node).find(|&n| {
+            self.element_state(n).contains(ElementState::MODAL)
+                && self.is_connected(n)
+                && self.element(n).is_some_and(|e| e.has_attr("open"))
+        })
     }
 
     /// The element designated as hovered (`HOVER` is on it and its ancestors).
