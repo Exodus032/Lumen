@@ -1709,7 +1709,10 @@ impl Engine {
                     }
                 }
                 Some(Task::FontsChanged) => {
-                    self.with_script(|ctx| ctx.fonts_changed());
+                    // (A page without scripts gets no context for it.)
+                    if self.script_rc().is_some() {
+                        self.with_script(|ctx| ctx.fonts_changed());
+                    }
                 }
                 Some(Task::MediaInserted(node)) => {
                     self.with_script(|ctx| ctx.media_inserted(node));

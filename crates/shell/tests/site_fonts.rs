@@ -81,10 +81,7 @@ fn web_fonts_have_the_line_height_of_their_windows_metrics() {
     let page = page(
         "<style>@font-face{font-family:M;src:url(metrics.ttf)}div{font:100px M}</style><div id=d>x</div>",
     );
-    assert_eq!(
-        page.eval("document.getElementById('d').offsetHeight"),
-        "125"
-    );
+    assert_eq!(page.eval("d.offsetHeight"), "125");
     page.close();
 }
 
