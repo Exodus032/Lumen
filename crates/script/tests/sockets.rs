@@ -6,18 +6,17 @@ mod support;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::Result;
-use lumen_common::Url;
 use lumen_common::fakes::MapFetcher;
 use lumen_common::net::{
     EventSourceConn, EventSourceEvent, EventSourceRequest, Fetcher, WebSocketCommand,
     WebSocketConn, WebSocketEvent, WebSocketRequest,
 };
 use lumen_common::script::{ScriptContext, ScriptService};
+use lumen_common::{Result, Url, queue};
 use lumen_script::ScriptEngine;
 use support::{DOC_URL, Recorder, TestHost, TestStyle, doc, services};
 
@@ -27,10 +26,10 @@ use support::{DOC_URL, Recorder, TestHost, TestStyle, doc, services};
 struct FakeSockets {
     ws_requests: Mutex<Vec<WebSocketRequest>>,
     ws_commands: Mutex<Option<Receiver<WebSocketCommand>>>,
-    ws_events: Mutex<Option<Sender<WebSocketEvent>>>,
+    ws_events: Mutex<Option<queue::Sender<WebSocketEvent>>>,
     es_requests: Mutex<Vec<EventSourceRequest>>,
     es_commands: Mutex<Option<Receiver<()>>>,
-    es_events: Mutex<Option<Sender<EventSourceEvent>>>,
+    es_events: Mutex<Option<queue::Sender<EventSourceEvent>>>,
 }
 
 impl FakeSockets {
@@ -72,7 +71,7 @@ impl FakeSockets {
             .unwrap()
             .as_ref()
             .expect("no WebSocket connection")
-            .send(event)
+            .send(event, 0)
             .unwrap();
     }
 
@@ -82,7 +81,7 @@ impl FakeSockets {
             .unwrap()
             .as_ref()
             .expect("no EventSource connection")
-            .send(event)
+            .send(event, 0)
             .unwrap();
     }
 }
@@ -95,7 +94,7 @@ impl Fetcher for FakeSockets {
     fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
         self.ws_requests.lock().unwrap().push(request);
         let (command, commands) = channel();
-        let (events, receiver) = channel();
+        let (events, receiver) = queue::channel(1 << 20);
         *self.ws_commands.lock().unwrap() = Some(commands);
         *self.ws_events.lock().unwrap() = Some(events);
         Ok(WebSocketConn {
@@ -107,7 +106,7 @@ impl Fetcher for FakeSockets {
     fn event_source(self: Arc<Self>, request: EventSourceRequest) -> Result<EventSourceConn> {
         self.es_requests.lock().unwrap().push(request);
         let (command, commands) = channel();
-        let (events, receiver) = channel();
+        let (events, receiver) = queue::channel(1 << 20);
         *self.es_commands.lock().unwrap() = Some(commands);
         *self.es_events.lock().unwrap() = Some(events);
         Ok(EventSourceConn {
