@@ -39,7 +39,7 @@ pub(crate) struct Replaced {
     /// attached one; its frame fills the content box.
     pub video: Option<VideoSurfaceRef>,
     /// The element has the `controls` attribute (native bar is drawn).
-    pub controls: bool,
+    pub controls: lumen_common::media::ControlsBar,
 }
 
 /// An outside list marker, positioned beside the list item's first line.
@@ -245,17 +245,14 @@ impl BoxTree {
             return taffy::compute_hidden_layout(self, id);
         }
         let mut inputs = inputs;
-        // Inline-size containment (`container-type: inline-size | size`):
+        // Inline-size containment (`container-type: inline-size`):
         // the box's min/max-content width ignores its contents (CSS
         // Containment §3.2), so a query container never widens the track
         // or shrink-to-fit box it sits in (tailwindcss.com's code panel
         // widened its whole grid column to 1544 px).
         if inputs.known_dimensions.width.is_none()
-            && matches!(
-                self.nodes[usize::from(id)].style.container_type,
-                lumen_common::style::ContainerType::InlineSize
-                    | lumen_common::style::ContainerType::Size
-            )
+            && self.nodes[usize::from(id)].style.containment.inline_size
+            && !self.nodes[usize::from(id)].style.containment.size
             && self.nodes[usize::from(id)].taffy.size.width.is_auto()
         {
             let style = &self.nodes[usize::from(id)].taffy;
@@ -271,13 +268,41 @@ impl BoxTree {
                     .horizontal_axis_sum();
             inputs.known_dimensions.width = Some(pb);
         }
+        // Size containment (`contain: size`, `container-type: size`): the box
+        // is as large as an empty one with its `contain-intrinsic-size`; a
+        // size container never depends on its contents (one style pass per
+        // layout iteration). Then the contents are laid out inside.
+        let node = &self.nodes[usize::from(id)];
+        if node.style.containment.size
+            && (inputs.known_dimensions.width.is_none() || inputs.known_dimensions.height.is_none())
+            && matches!(
+                node.kind,
+                BoxKind::Block
+                    | BoxKind::Flex
+                    | BoxKind::Grid
+                    | BoxKind::Inline(_)
+                    | BoxKind::Columns(_)
+            )
+        {
+            let (w, h) = node.style.containment.intrinsic;
+            let calc = |v, b| self.resolve_calc_value(v, b);
+            let own =
+                taffy::compute_leaf_layout(inputs, &node.taffy, calc, |known, _| taffy::Size {
+                    width: known.width.unwrap_or(w),
+                    height: known.height.unwrap_or(h),
+                });
+            inputs.known_dimensions = inputs.known_dimensions.or(own.size.map(Some));
+            if inputs.run_mode == RunMode::ComputeSize {
+                return LayoutOutput::from_outer_size(own.size);
+            }
+        }
         let in_context = ctx.is_some();
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
             let idx = usize::from(id);
             let mut output = match &tree.nodes[idx].kind {
                 BoxKind::Block | BoxKind::TablePart => compute_block_layout(tree, id, inputs, ctx),
-                BoxKind::Flex => compute_flexbox_layout(tree, id, inputs),
-                BoxKind::Grid => compute_grid_layout(tree, id, inputs),
+                BoxKind::Flex => fit_content(tree, id, inputs, compute_flexbox_layout),
+                BoxKind::Grid => compute_grid(tree, id, inputs),
                 BoxKind::Inline(_) => inline::compute_inline(tree, id, inputs, ctx),
                 BoxKind::Replaced(_) => compute_replaced(tree, id, inputs),
                 BoxKind::Control(_) => control::compute_control(tree, id, inputs),
@@ -285,6 +310,11 @@ impl BoxTree {
                 BoxKind::Table(_) => table::compute_table(tree, id, inputs),
                 BoxKind::Columns(_) => crate::columns::compute_columns(tree, id, inputs, ctx),
             };
+            if tree.nodes[idx].style.containment.layout {
+                // Layout containment: the box has no baseline, the ones around
+                // it use its border edge.
+                output.baselines = taffy::Baselines::NONE;
+            }
             if inputs.run_mode == RunMode::PerformLayout {
                 tree.nodes[idx].first_baseline = output.baselines.first;
                 compute_oof_layout(tree, id, &mut output);
@@ -485,6 +515,45 @@ pub(crate) fn replaced_size(
     })
 }
 
+fn compute_grid(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> LayoutOutput {
+    if let Some(out) = crate::subgrid::compute(tree, id, inputs) {
+        return out;
+    }
+    fit_content(tree, id, inputs, compute_grid_layout)
+}
+
+/// `layout` of a flex or grid container with the shrink-to-fit width CSS asks
+/// for: taffy gives one without a width its max-content one (which `fr`
+/// tracks can make far wider than any item), however little space is
+/// available.
+pub(crate) fn fit_content(
+    tree: &mut BoxTree,
+    id: NodeId,
+    mut inputs: TaffyInput,
+    layout: fn(&mut BoxTree, NodeId, TaffyInput) -> LayoutOutput,
+) -> LayoutOutput {
+    let out = layout(tree, id, inputs);
+    let AvailableSpace::Definite(available) = inputs.available_space.width else {
+        return out;
+    };
+    if inputs.known_dimensions.width.is_some()
+        || !tree.node(id).taffy.size.width.is_auto()
+        || out.size.width <= available + 0.01
+    {
+        return out;
+    }
+    let mut narrow = inputs;
+    narrow.run_mode = RunMode::ComputeSize;
+    narrow.available_space.width = AvailableSpace::MinContent;
+    let min = layout(tree, id, narrow).size.width;
+    let width = available.max(min);
+    if width >= out.size.width {
+        return out;
+    }
+    inputs.known_dimensions.width = Some(width);
+    layout(tree, id, inputs)
+}
+
 // --- taffy trait plumbing ----------------------------------------------------
 
 pub(crate) struct ChildIter<'a>(std::slice::Iter<'a, NodeId>);
@@ -520,7 +589,7 @@ impl LayoutPartialTree for BoxTree {
         let node = self.node(id);
         ContainerStyle {
             style: &node.taffy,
-            transformed: node.style.transform.is_some(),
+            transformed: node.style.contains_out_of_flow(),
         }
     }
 
@@ -720,21 +789,23 @@ impl LayoutGridContainer for BoxTree {
 }
 
 /// Resolve a `position: relative` offset for box `id` placed by our own
-/// layout (inline or table) inside a containing block of size `cb`.
+/// layout (inline or table) inside a containing block of this content size;
+/// percentages of an indefinite height are `auto`.
 pub(crate) fn relative_offset(
     tree: &BoxTree,
     id: NodeId,
-    cb: taffy::Size<f32>,
+    width: f32,
+    height: Option<f32>,
 ) -> taffy::Point<f32> {
     let style = &tree.node(id).taffy;
     if style.position != taffy::Position::Relative {
         return taffy::Point::ZERO;
     }
     let calc = |v, b| tree.resolve_calc_value(v, b);
-    let left = style.inset.left.maybe_resolve(Some(cb.width), calc);
-    let right = style.inset.right.maybe_resolve(Some(cb.width), calc);
-    let top = style.inset.top.maybe_resolve(Some(cb.height), calc);
-    let bottom = style.inset.bottom.maybe_resolve(Some(cb.height), calc);
+    let left = style.inset.left.maybe_resolve(Some(width), calc);
+    let right = style.inset.right.maybe_resolve(Some(width), calc);
+    let top = style.inset.top.maybe_resolve(height, calc);
+    let bottom = style.inset.bottom.maybe_resolve(height, calc);
     taffy::Point {
         x: left.or(right.map(|r| -r)).unwrap_or(0.0),
         y: top.or(bottom.map(|b| -b)).unwrap_or(0.0),

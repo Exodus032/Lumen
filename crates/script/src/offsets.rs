@@ -10,10 +10,7 @@ use crate::shared::Shared;
 
 /// Absolutely positioned descendants have this box as containing block.
 fn contains_positioned(s: &ComputedStyle) -> bool {
-    s.position != Position::Static
-        || s.transform.is_some()
-        || s.transform_matrix.is_some()
-        || !s.filter.is_empty()
+    s.position != Position::Static || s.contains_out_of_flow()
 }
 
 pub(crate) struct Offsets {
@@ -36,16 +33,16 @@ pub(crate) fn offsets(sh: &Shared, id: NodeId) -> Option<Offsets> {
     let mut at = sh.with_doc(|d| d.node(id).parent());
     while let Some(n) = at {
         let is = |names: &[&str]| {
-            sh.with_doc(|d| {
-                d.element(n)
-                    .is_some_and(|e| names.iter().any(|t| e.is(t)))
-            })
+            sh.with_doc(|d| d.element(n).is_some_and(|e| names.iter().any(|t| e.is(t))))
         };
         if is(&["body"]) && !fixed {
-            return Some(Offsets { parent: Some(n), rect });
+            return Some(Offsets {
+                parent: Some(n),
+                rect,
+            });
         }
         let found = match style(n) {
-            Some(s) if fixed => s.transform.is_some() || s.transform_matrix.is_some(),
+            Some(s) if fixed => s.contains_out_of_flow(),
             Some(s) => {
                 s.display != Display::Contents && contains_positioned(&s)
                     || (position == Position::Static && is(&["td", "th", "table"]))

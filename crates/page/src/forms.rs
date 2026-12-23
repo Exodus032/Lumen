@@ -1705,7 +1705,7 @@ pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec
                     EntryValue::File(Some(f)) => (
                         &*f.name,
                         &*f.mime,
-                        Cow::Owned(std::fs::read(&f.path).unwrap_or_default()),
+                        Cow::Owned(f.read().unwrap_or_default()),
                     ),
                     _ => ("", "", Cow::Owned(Vec::new())),
                 };

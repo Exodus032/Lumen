@@ -1,0 +1,24 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="first">first</button>
+<div id="plain" style="width:200px;height:50px;overflow:auto"><div style="height:200px">plain scroller</div></div>
+<div id="withbtn" style="width:200px;height:50px;overflow:auto"><button id="inner">inner</button><div style="height:200px">scroller with a control</div></div>
+<div id="hiddensc" style="width:200px;height:50px;overflow:hidden"><div style="height:200px">hidden</div></div>
+<div id="fits" style="width:200px;height:50px;overflow:auto">fits</div>
+<div id="xonly" style="width:200px;height:50px;overflow-x:scroll"><div style="width:900px">wide</div></div>
+<div id="neg" tabindex="-1" style="width:200px;height:50px;overflow:auto"><div style="height:200px">negative tabindex</div></div>
+<div id="withneg" style="width:200px;height:50px;overflow:auto"><div id="negkid" tabindex="-1" style="height:200px">negative child</div></div>
+<div id="nested" style="width:200px;height:80px;overflow:auto"><div id="nestedin" style="height:60px;overflow:auto"><div style="height:200px">nested</div></div><div style="height:200px"></div></div>
+<textarea id="ta">text</textarea>
+<audio id="nocontrols"></audio>
+<fieldset><input type="radio" name="r" id="r1"><input type="radio" name="r" id="r2"><input type="radio" name="r" id="r3"></fieldset>
+<fieldset><input type="radio" name="q" id="q1"><input type="radio" name="q" id="q2" checked><input type="radio" name="q" id="q3"></fieldset>
+<div id="ce" contenteditable>editable</div>
+<button id="last">last</button>
+<script>
+plain.addEventListener('scroll',()=>L('scroll@plain'),{once:true});
+const at={eval:"document.activeElement.id||document.activeElement.localName"};
+window.__steps=[{click:'#first'}];
+for(let i=0;i<14;i++)__steps.push({key:'Tab'},at);
+for(let i=0;i<4;i++)__steps.push({key:'Shift+Tab'},at);
+__steps.push({click:'#plain'},at,{key:'Tab'},at,{eval:"plain.focus();document.activeElement.id"},{eval:"plain.matches(':focus-visible')+' '+plain.tabIndex"},{eval:"withbtn.focus();document.activeElement.id"},{eval:"fits.focus();document.activeElement.id"},{eval:"hiddensc.focus();document.activeElement.id"});
+</script></body></html>

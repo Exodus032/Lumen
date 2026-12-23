@@ -17,6 +17,11 @@
 //! - [`track_buffer`]: coded-frame buffers, buffering ranges and quota
 //! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
+//! - `capture`: cameras and microphones, real and fake
+//! - `live`: playback of live tracks (`srcObject`)
+//! - `recorder`: `MediaRecorder` (MP4, WebM/Matroska)
+//! - [`yuv`]: pixel formats of live tracks
+//! - `encode`: H.264 and AAC encoders
 //! - `player`: decode/present, audio and fetch threads
 //! - [`webaudio`]: Web Audio render graph, AudioParam automation, offline
 //!   rendering, `decodeAudioData` and the process-wide audio thread
@@ -27,26 +32,36 @@
 #![deny(unsafe_code)]
 
 pub mod audio;
+pub mod capture;
 pub mod convert;
 pub mod decode;
+#[cfg(windows)]
+pub mod encode;
+#[cfg(windows)]
+pub mod live;
 pub mod mime;
 pub mod mp4;
 #[cfg(windows)]
 mod pdf;
 #[cfg(windows)]
 pub mod player;
+#[cfg(windows)]
+pub mod recorder;
 pub mod segment;
 pub mod source;
 pub mod surface;
 pub mod track_buffer;
+mod track_out;
 pub mod webm;
+pub mod yuv;
 pub mod webaudio;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lumen_common::Error;
 use lumen_common::media::{
-    AudioEngine, CanPlay, MediaPlayer, MediaService, PdfDocument, PlayerSource,
+    AudioEngine, CanPlay, MediaPlayer, MediaRecorder, MediaService, PdfDocument, PdfSource,
+    PlayerSource, RecorderEvent, RecorderOptions,
 };
 
 #[cfg(windows)]
@@ -138,8 +153,25 @@ impl MediaService for MediaEngine {
     }
 
     #[cfg(windows)]
-    fn open_pdf(&self, bytes: Arc<Vec<u8>>) -> Option<lumen_common::Result<Arc<dyn PdfDocument>>> {
-        Some(crate::pdf::open(bytes))
+    fn recorder_type(&self, mime: &str, video: bool, audio: bool) -> Option<String> {
+        if !self.media_foundation_available() {
+            return None;
+        }
+        crate::recorder::recorder_type(mime, video, audio)
+    }
+
+    #[cfg(windows)]
+    fn create_recorder(
+        &self,
+        options: RecorderOptions,
+        event: Box<dyn Fn(RecorderEvent) + Send>,
+    ) -> lumen_common::Result<Box<dyn MediaRecorder>> {
+        crate::recorder::start(options, event)
+    }
+
+    #[cfg(windows)]
+    fn open_pdf(&self, source: &PdfSource) -> Option<lumen_common::Result<Arc<dyn PdfDocument>>> {
+        Some(crate::pdf::open(source.clone()))
     }
 
     #[cfg(windows)]
@@ -148,7 +180,7 @@ impl MediaService for MediaEngine {
         source: PlayerSource,
         video: bool,
     ) -> lumen_common::Result<Box<dyn MediaPlayer>> {
-        if !self.media_foundation_available() {
+        if !matches!(source, PlayerSource::Stream) && !self.media_foundation_available() {
             return Err(Error::Decode(
                 "Media Foundation is not available on this system".to_owned(),
             ));
@@ -159,6 +191,7 @@ impl MediaService for MediaEngine {
                 crate::player::Player::open(request, fetcher, video, waker)
             }
             PlayerSource::MediaSource => crate::player::Player::open_media_source(video, waker),
+            PlayerSource::Stream => return Ok(Box::new(crate::live::LivePlayer::new(waker))),
         };
         Ok(Box::new(player))
     }

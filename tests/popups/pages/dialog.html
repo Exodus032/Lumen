@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>dialog::backdrop{background:rgba(0,0,0,.4)} dialog{width:300px}</style></head><body>
+<button id="openb">Open dialog</button><button id="under" style="position:absolute;left:40px;top:500px">Underneath</button>
+<dialog id="dlg"><form method="dialog"><p>Dialog</p><button id="dok" value="ok">OK</button><button id="dcancel" value="cancel" type="button">Inner</button></form></dialog>
+<script>
+openb.onclick=()=>{dlg.showModal();L('APP open')};
+dlg.addEventListener('click',e=>{if(e.target===dlg){const r=dlg.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){dlg.close('backdrop');L('APP backdrop close')}}});
+dlg.addEventListener('close',()=>L('APP closed rv='+dlg.returnValue));
+dcancel.onclick=()=>L('APP inner');
+under.onclick=()=>L('APP under (BAD if open)');
+window.__steps=[{click:'#openb'},{click:'#dcancel'},{click:'#under'},{eval:"dlg.open"},{clickXY:[20,20]},{eval:"dlg.open"},{click:'#openb'},{click:'#dok'},{eval:"dlg.open+' '+dlg.returnValue"},{click:'#under'}];
+</script></body></html>

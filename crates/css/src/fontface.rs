@@ -1,7 +1,7 @@
 //! `@font-face` rules: the descriptors Lumen uses (`font-family`, `src`,
-//! `font-weight`, `font-style`, `unicode-range`, `font-display`) parsed
-//! into [`FontFace`]; the rest (`font-stretch`, feature/override
-//! descriptors) is ignored.
+//! `font-weight`, `font-style`, `unicode-range`, `font-display`,
+//! `size-adjust` and the metric overrides) parsed into [`FontFace`]; the
+//! rest (`font-stretch`, feature descriptors) is ignored.
 
 use std::sync::Arc;
 
@@ -10,7 +10,9 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, Token, UnicodeRange,
 };
 use lumen_common::Url;
-use lumen_common::style::{FontDisplay, FontFace, FontFormat, FontSource, FontStyle, FontWeight};
+use lumen_common::style::{
+    FontDisplay, FontFace, FontFormat, FontMetricOverrides, FontSource, FontStyle, FontWeight,
+};
 
 use crate::values::{PResult, fail, lower};
 
@@ -22,6 +24,7 @@ struct Descriptors {
     style: Option<FontStyle>,
     unicode_range: Option<Vec<(u32, u32)>>,
     display: Option<FontDisplay>,
+    overrides: FontMetricOverrides,
 }
 
 struct FaceParser<'a> {
@@ -46,6 +49,7 @@ pub(crate) fn parse_font_face(input: &mut Parser<'_>, base: &Url) -> Option<Font
         style: d.style.unwrap_or_default(),
         unicode_range: d.unicode_range.unwrap_or_default().into(),
         display: d.display.unwrap_or_default(),
+        overrides: d.overrides,
     })
 }
 
@@ -108,18 +112,18 @@ fn parse_tech(input: &mut Parser<'_>) -> PResult<()> {
     if ok { Ok(()) } else { fail() }
 }
 
-/// One `src` entry: `Some` for a usable `url()`, `None` for `local()` and
-/// entries with unsupported `format()`/`tech()`.
+/// One `src` entry; `None` for an unsupported `format()`/`tech()`.
 fn parse_source(input: &mut Parser<'_>, base: &Url) -> PResult<Option<FontSource>> {
     if input
         .try_parse(|i| i.expect_function_matching("local"))
         .is_ok()
     {
-        input.parse_nested_block(|i| {
-            while i.next().is_ok() {}
-            Ok(())
-        })?;
-        return Ok(None);
+        let name = input.parse_nested_block(parse_family)?;
+        return if input.is_exhausted() {
+            Ok(Some(FontSource::Local(name)))
+        } else {
+            fail()
+        };
     }
     let url = input.expect_url_or_string()?.as_ref().to_owned();
     let mut format = None;
@@ -148,7 +152,7 @@ fn parse_source(input: &mut Parser<'_>, base: &Url) -> PResult<Option<FontSource
     let Ok(url) = base.join(url.trim()) else {
         return Ok(None);
     };
-    Ok(usable.then_some(FontSource { url, format }))
+    Ok(usable.then_some(FontSource::Url { url, format }))
 }
 
 fn parse_weight_value(input: &mut Parser<'_>) -> PResult<FontWeight> {
@@ -173,6 +177,27 @@ fn parse_weight(input: &mut Parser<'_>) -> PResult<Option<(FontWeight, FontWeigh
     let a = parse_weight_value(input)?;
     let b = input.try_parse(parse_weight_value).unwrap_or(a);
     Ok(Some(if b.0 < a.0 { (b, a) } else { (a, b) }))
+}
+
+/// A percentage of at least 0.
+fn parse_percentage(input: &mut Parser<'_>) -> PResult<f32> {
+    let p = input.expect_percentage()?;
+    if p >= 0.0 && p.is_finite() {
+        Ok(p)
+    } else {
+        fail()
+    }
+}
+
+/// `ascent-override` and the like: `normal` (`None`) or a percentage.
+fn parse_override(input: &mut Parser<'_>) -> PResult<Option<f32>> {
+    if input
+        .try_parse(|i| i.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    parse_percentage(input).map(Some)
 }
 
 fn parse_style(input: &mut Parser<'_>) -> PResult<FontStyle> {
@@ -224,6 +249,10 @@ impl<'i> DeclarationParser<'i> for FaceParser<'_> {
                 })?;
                 d.unicode_range = Some(list);
             }
+            "size-adjust" => d.overrides.size_adjust = parse_percentage(input)?,
+            "ascent-override" => d.overrides.ascent = parse_override(input)?,
+            "descent-override" => d.overrides.descent = parse_override(input)?,
+            "line-gap-override" => d.overrides.line_gap = parse_override(input)?,
             "font-display" => {
                 d.display = Some(match &*lower(input.expect_ident()?) {
                     "auto" => FontDisplay::Auto,
@@ -282,9 +311,21 @@ mod tests {
              src: local('Fira'), url(a.eot) format('embedded-opentype'),
                   url(\"../f/a.woff2\") format(\"woff2\"), url(a.woff) format(woff),
                   url(a.ttf) format('truetype') tech(color-COLRv1), url(b.ttf);
-             unicode-range: U+0000-00FF, U+0131, U+F0??; font-display: swap",
+             unicode-range: U+0000-00FF, U+0131, U+F0??; font-display: swap;
+             size-adjust: 107.06%; ascent-override: 90.44%; descent-override: normal;
+             line-gap-override: 0%; line-gap-override: -1%",
         )
         .unwrap();
+        assert_eq!(
+            f.overrides,
+            FontMetricOverrides {
+                size_adjust: 1.0706,
+                ascent: Some(0.9044),
+                descent: None,
+                line_gap: Some(0.0),
+            }
+        );
+        assert_eq!(f.sources[0], FontSource::Local("Fira".into()));
         assert_eq!(&*f.family, "Fira Sans");
         assert_eq!(f.weight, Some((FontWeight(300), FontWeight(700))));
         assert_eq!(f.style, FontStyle::Italic);
@@ -292,7 +333,10 @@ mod tests {
         let urls: Vec<_> = f
             .sources
             .iter()
-            .map(|s| (s.url.as_str(), s.format))
+            .filter_map(|s| match s {
+                FontSource::Url { url, format } => Some((url.as_str(), *format)),
+                FontSource::Local(_) => None,
+            })
             .collect();
         assert_eq!(
             urls,
@@ -312,7 +356,7 @@ mod tests {
     #[test]
     fn unusable_faces_are_dropped() {
         assert!(face("src: url(a.woff2)").is_none());
-        assert!(face("font-family: X; src: local(X)").is_none());
+        assert!(face("font-family: X; src: local()").is_none());
         assert!(face("font-family: X; src: url(a.svg) format('svg')").is_none());
         let f = face("font-family: Font Awesome; src: url(fa.woff2)").unwrap();
         assert_eq!(&*f.family, "Font Awesome");

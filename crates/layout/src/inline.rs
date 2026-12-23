@@ -11,8 +11,7 @@ use std::sync::Arc;
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
     BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
-    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
-    VerticalAlign, WhiteSpace,
+    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
 };
 use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
 use taffy::{
@@ -161,9 +160,25 @@ pub(crate) struct TextRun {
     /// Prefix sums of spaced glyph advances (`len = glyphs + 1`).
     pub prefix: Box<[f32]>,
     pub metrics: FontMetrics,
+    /// Processed bytes in fallback fonts, with the extents of those fonts
+    /// around the baseline: they widen lines of `line-height: normal`.
+    pub fallbacks: Option<Box<Fallbacks>>,
     pub segs: Box<[Seg]>,
     /// UAX #9 embedding level (odd = right-to-left).
     pub level: u8,
+}
+
+/// (A box of its own: one pointer for the many runs without any.)
+#[derive(Debug)]
+pub(crate) struct Fallbacks(pub Vec<Fallback>);
+
+/// See [`TextRun::fallbacks`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fallback {
+    pub start: u32,
+    pub end: u32,
+    pub above: f32,
+    pub below: f32,
 }
 
 impl TextRun {
@@ -614,8 +629,10 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         None,
     );
     let n = tree.node(node);
-    let clips =
-        n.taffy.overflow.x.is_scroll_container() || n.taffy.overflow.y.is_scroll_container();
+    // (Not `taffy.overflow`, which also stands for other independent
+    // formatting contexts.)
+    let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+    let clips = scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y);
     let baseline = match &n.kind {
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
@@ -1149,6 +1166,8 @@ fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
 struct FloatEnv<'a, 'b> {
     id: NodeId,
     content_w: f32,
+    /// The definite content height (percentage basis), if there is one.
+    content_h: Option<f32>,
     inset: taffy::Rect<f32>,
     run_mode: RunMode,
     ctx: &'a mut BlockContext<'b>,
@@ -1174,7 +1193,7 @@ fn place_float(
             taffy::Size::NONE,
             taffy::Size {
                 width: Some(content_w),
-                height: None,
+                height: env.content_h,
             },
             taffy::Size {
                 width: AvailableSpace::Definite(avail),
@@ -1204,14 +1223,7 @@ fn place_float(
         style.clear,
         false,
     );
-    let rel = relative_offset(
-        tree,
-        node,
-        taffy::Size {
-            width: content_w,
-            height: 0.0,
-        },
-    );
+    let rel = relative_offset(tree, node, content_w, env.content_h);
     let location = taffy::Point {
         x: pos.x + margin.left + rel.x,
         y: pos.y + margin.top + rel.y,
@@ -1307,10 +1319,18 @@ fn line_extent(
             include(bx.edge_root, bx.shift, bx.font.above(), bx.font.below());
         }
         match p.kind {
-            PieceKind::Text { run, .. } => {
+            PieceKind::Text { run, seg } => {
                 let r = &texts[run as usize];
                 let f = r.font();
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
+                if let Some(fallbacks) = &r.fallbacks {
+                    let seg = r.segs[seg as usize];
+                    for f in &fallbacks.0 {
+                        if f.start < seg.end && f.end > seg.start {
+                            include(ic.edge_root(r.parent), r.shift, f.above, f.below);
+                        }
+                    }
+                }
             }
             PieceKind::Atomic(a) => {
                 let atom = &atoms[a as usize];
@@ -1393,7 +1413,7 @@ fn is_content(p: &Piece) -> bool {
 }
 
 /// Cumulative `position: relative` offsets of the inline boxes.
-fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
+fn box_offsets(ic: &InlineContent, content_w: f32, content_h: Option<f32>) -> Vec<(f32, f32)> {
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(ic.boxes.len());
     for b in &ic.boxes {
         let (px, py) = b.parent.map_or((0.0, 0.0), |p| out[p as usize]);
@@ -1405,8 +1425,8 @@ fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
             let right = s.inset.right.resolve(content_w);
             // Percentages of an auto-height containing block behave as `auto`.
             let vertical = |v: LengthPercentageAuto| match v {
-                LengthPercentageAuto::Percent(_) => None,
-                v => v.resolve(0.0),
+                LengthPercentageAuto::Percent(_) if content_h.is_none() => None,
+                v => v.resolve(content_h.unwrap_or(0.0)),
             };
             let top = vertical(s.inset.top);
             let bottom = vertical(s.inset.bottom);
@@ -1427,8 +1447,7 @@ fn box_offsets(ic: &InlineContent, content_w: f32) -> Vec<(f32, f32)> {
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
 /// baseline; `text`/`auto`: its ascent/descent).
 fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
-    let (Some(first), Some(last), true) =
-        (lines.first(), lines.last(), ic.trim != (false, false))
+    let (Some(first), Some(last), true) = (lines.first(), lines.last(), ic.trim != (false, false))
     else {
         return (0.0, 0.0);
     };
@@ -1510,7 +1529,7 @@ fn layout_lines(
     let mut shifts = vec![0.0f32; atoms.len()];
     let mut stamp = vec![u32::MAX; ic.boxes.len()];
     let box_rel = if ic.has_rel_boxes {
-        box_offsets(ic, content_w)
+        box_offsets(ic, content_w, content_h)
     } else {
         Vec::new()
     };
@@ -1533,6 +1552,7 @@ fn layout_lines(
     let mut env = FloatEnv {
         id,
         content_w,
+        content_h,
         inset,
         run_mode,
         ctx,
@@ -1774,14 +1794,7 @@ fn layout_lines(
                         }
                         _ => baseline - shifts[a as usize] - above,
                     };
-                    let rel = relative_offset(
-                        tree,
-                        atom.node,
-                        taffy::Size {
-                            width: content_w,
-                            height: 0.0,
-                        },
-                    );
+                    let rel = relative_offset(tree, atom.node, content_w, content_h);
                     let (bx, by) = rel_of(atom.parent);
                     let location = taffy::Point {
                         x: inset.left + p.x + atom.margin.left + rel.x + bx,

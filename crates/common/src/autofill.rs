@@ -5,6 +5,7 @@
 //! (field kind, datalist options, login forms); the shell owns the profile
 //! stores (entries, credentials) and draws the suggestion list.
 
+use crate::address::{Address, AddressField};
 use crate::geom::Rect;
 
 /// One `<datalist>` option offered for the focused field.
@@ -64,6 +65,8 @@ pub struct AutofillQuery {
     pub datalist: Vec<DatalistOption>,
     /// The field belongs to a login form.
     pub login: Option<LoginRole>,
+    /// The part of an address the field stands for.
+    pub address: Option<AddressField>,
     pub trigger: Trigger,
 }
 
@@ -88,6 +91,9 @@ pub struct SubmittedForm {
     /// social security number.
     pub entries: Vec<(String, String)>,
     pub credential: Option<SubmittedCredential>,
+    /// The address or contact details the user submitted (empty: none, or
+    /// too little to save).
+    pub address: Address,
 }
 
 /// Engine → shell.
@@ -126,6 +132,14 @@ pub enum AutofillCommand {
         value: String,
         fill: Fill,
     },
+    /// Show what `Accept` of `value` and `fill` would do without doing it
+    /// (a suggestion under the pointer or the highlight): the fields draw
+    /// the values, script cannot read them. `None`: end the preview.
+    Preview {
+        origin: String,
+        token: u64,
+        fill: Option<(String, Fill)>,
+    },
     /// Fill the login forms of a document of `origin` with the one saved
     /// credential (Chrome's fill on page load). Until the user interacts
     /// with the page, script reads `""` for the filled values.
@@ -146,6 +160,8 @@ pub enum Fill {
     /// A saved credential: `value` is the username, filled into the form's
     /// username field, and this into its password field (both highlighted).
     Credential { password: String },
+    /// A saved address: every empty address field of the form is filled.
+    Address(Address),
 }
 
 /// Credentials never reach debug output.
@@ -167,6 +183,7 @@ impl std::fmt::Debug for Fill {
             Fill::Datalist => f.write_str("Datalist"),
             Fill::Entry => f.write_str("Entry"),
             Fill::Credential { .. } => f.write_str("Credential"),
+            Fill::Address(_) => f.write_str("Address"),
         }
     }
 }
@@ -181,7 +198,7 @@ impl std::fmt::Debug for AutofillCommand {
                 fill,
             } => {
                 let shown = match fill {
-                    Fill::Credential { .. } => REDACTED,
+                    Fill::Credential { .. } | Fill::Address(_) => REDACTED,
                     Fill::Datalist | Fill::Entry => value,
                 };
                 f.debug_struct("Accept")
@@ -191,6 +208,11 @@ impl std::fmt::Debug for AutofillCommand {
                     .field("fill", fill)
                     .finish()
             }
+            AutofillCommand::Preview { origin, fill, .. } => f
+                .debug_struct("Preview")
+                .field("origin", origin)
+                .field("shown", &fill.is_some())
+                .finish_non_exhaustive(),
             AutofillCommand::FillLogin { origin, .. } => f
                 .debug_struct("FillLogin")
                 .field("origin", origin)

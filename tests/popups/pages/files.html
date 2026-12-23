@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<input id="one" type="file"><input id="many" type="file" multiple>
+<div id="zone" style="width:200px;height:60px;margin-top:20px;background:#cfc">drop</div>
+<form id="f"><input id="named" name="up" type="file"></form>
+<script>
+for(const t of ['input','change'])document.addEventListener(t,e=>L(t+'@'+e.target.id+' '+e.target.value));
+for(const t of ['dragenter','dragover','drop'])zone.addEventListener(t,e=>{e.preventDefault();if(t==='drop'){L('files '+[...e.dataTransfer.files].map(f=>f.name));many.files=e.dataTransfer.files}});
+window.list=(...names)=>{const d=new DataTransfer();for(const n of names)d.items.add(new File(['body of '+n],n,{type:'text/plain',lastModified:5}));return d.files};
+const show=id=>({eval:"(()=>{const i=document.getElementById('"+id+"');return i.value+' '+[...i.files].map(f=>[f.name,f.size,f.type].join(':'))})()"});
+window.__steps=[{eval:"one.files=list('a.txt');one.files.length"},show('one'),{eval:"many.files=list('a.txt','b.txt');many.files.length"},show('many'),
+ {eval:"one.files=list('x.txt','y.txt');one.files.length"},{eval:"window.k=list('k.txt');one.files=k;[one.files===k,one.files[0]===k[0],one.files[0].lastModified].join()"},
+ {eval:"one.files[0].text().then(t=>L('text '+t));0"},{eval:"one.files=null;one.files.length"},{eval:"one.files=5"},{eval:"one.value='';one.files.length"},
+ {eval:"named.files=list('n.txt');const fd=new FormData(f);fd.get('up').name+' '+fd.get('up').size+' '+(fd.get('up')===named.files[0])"},
+ {eval:"new Response(new FormData(f)).text().then(t=>L('body '+t.replace(/-{4}\\w+/g,'B')));0"},{wait:200},{eval:"f.reset();named.files.length"},
+ {files:['#zone','p.txt','q.txt']},{wait:200},show('many'),{files:['#one','r.txt']},{wait:200},show('one')];
+</script></body></html>

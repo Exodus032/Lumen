@@ -303,6 +303,12 @@ pub enum MediaControl {
     ToggleMute,
     /// Fraction of the seekable duration, `0.0..=1.0`.
     Seek(f64),
+    /// By this fraction of the duration.
+    SeekBy(f64),
+    /// `0.0..=1.0`.
+    Volume(f64),
+    VolumeBy(f64),
+    ToggleFullscreen,
 }
 
 /// A `postMessage` to another window: its data as the script engine wrote
@@ -878,6 +884,35 @@ pub trait ScriptHost {
         Vec::new()
     }
 
+    /// What the drag from elsewhere being dispatched carries besides files.
+    fn drag_data(&self) -> Option<Arc<crate::msg::DragData>> {
+        None
+    }
+
+    /// `dragstart` was not canceled: what the drag carries, for frames and
+    /// fields it is dropped on.
+    fn set_drag_data(&mut self, data: crate::msg::DragData) {
+        let _ = data;
+    }
+
+    /// `DataTransfer.setDragImage()`: show `element` with the pointer at
+    /// `hotspot` in it.
+    fn set_drag_image(&mut self, element: NodeId, hotspot: Point) {
+        let _ = (element, hotspot);
+    }
+
+    /// The answer of the `dragover` being dispatched.
+    fn set_drag_operation(&mut self, operation: DragOperation) {
+        let _ = operation;
+    }
+
+    /// Whether text dropped on `element` is inserted (it is in an editable
+    /// field or an editing host).
+    fn takes_dropped_text(&mut self, element: NodeId) -> bool {
+        let _ = element;
+        false
+    }
+
     /// Submit without events or validation (`form.submit()`, or after a
     /// script-dispatched `submit` event was not canceled): build the request
     /// from `method`/`action`/`enctype`/`target` (overridden by the
@@ -1067,6 +1102,37 @@ pub struct MouseDetail {
     pub click_count: u32,
 }
 
+/// What a drop does (`DataTransfer.dropEffect`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DragOperation {
+    /// The drop is refused.
+    #[default]
+    None,
+    Copy,
+    Link,
+    Move,
+}
+
+impl DragOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DragOperation::None => "none",
+            DragOperation::Copy => "copy",
+            DragOperation::Link => "link",
+            DragOperation::Move => "move",
+        }
+    }
+
+    pub fn parse(effect: &str) -> DragOperation {
+        match effect {
+            "copy" => DragOperation::Copy,
+            "link" => DragOperation::Link,
+            "move" => DragOperation::Move,
+            _ => DragOperation::None,
+        }
+    }
+}
+
 /// `InputEvent.inputType` of a trusted `beforeinput`/`input` event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputKind {
@@ -1074,6 +1140,7 @@ pub enum InputKind {
     /// Enter in a `<textarea>`.
     InsertLineBreak,
     InsertFromPaste,
+    InsertFromDrop,
     DeleteContentBackward,
     DeleteContentForward,
     DeleteWordBackward,
@@ -1093,6 +1160,7 @@ impl InputKind {
             InputKind::InsertText => "insertText",
             InputKind::InsertLineBreak => "insertLineBreak",
             InputKind::InsertFromPaste => "insertFromPaste",
+            InputKind::InsertFromDrop => "insertFromDrop",
             InputKind::DeleteContentBackward => "deleteContentBackward",
             InputKind::DeleteContentForward => "deleteContentForward",
             InputKind::DeleteWordBackward => "deleteWordBackward",
@@ -1126,7 +1194,8 @@ pub enum EventDetail {
     },
     /// `beforeinput`/`input` (`InputEvent`): `data` is the inserted
     /// character for `InsertText`, `None` otherwise (for `InsertFromPaste`
-    /// script reads the text from [`ScriptHost::clipboard_text`]; for
+    /// and `InsertFromDrop` script reads the text from
+    /// [`ScriptHost::clipboard_text`]; for
     /// `InsertCompositionText` and a `None` `InsertText`, from
     /// [`ScriptHost::event_text`]).
     Input {
@@ -1147,14 +1216,15 @@ pub enum EventDetail {
     /// `dragend` (`DragEvent`): the pointer state; the realm keeps the drag
     /// data store (`DataTransfer`) for the operation. Dispatch returns for
     /// `dragover` whether the target accepts the drop (canceled with a
-    /// `dropEffect` other than `none`). `dropped`: for `dragend`, a `drop`
-    /// took place (else the operation is `none`). `file_drag`: the number
-    /// of the OS file drag this event belongs to (no source element; its
-    /// store holds [`ScriptHost::drag_files`], `types` = `["Files"]`), 0
-    /// for an in-page drag.
+    /// `dropEffect` other than `none`, or a field that takes the text; see
+    /// [`ScriptHost::set_drag_operation`]). `operation`: for `drop` and
+    /// `dragend`, what the drop does. `file_drag`: the number of the drag
+    /// from elsewhere this event belongs to (no source element here; its
+    /// store holds [`ScriptHost::drag_files`] and
+    /// [`ScriptHost::drag_data`]), 0 for an in-page drag.
     Drag {
         mouse: MouseDetail,
-        dropped: bool,
+        operation: DragOperation,
         file_drag: u32,
     },
     /// `wheel` (`WheelEvent`): the pointer state plus the scroll delta in

@@ -4,15 +4,16 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Duration;
 
-use lumen_common::Url;
 use lumen_common::net::{
     Client, EventSourceEvent, EventSourceRequest, Fetcher, WebSocketCommand, WebSocketConn,
     WebSocketEvent, WebSocketRequest,
 };
+use lumen_common::{Url, queue};
 use lumen_net::NetFetcher;
 use tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tungstenite::protocol::frame::CloseFrame;
@@ -223,6 +224,127 @@ fn websocket_mixed_content_is_refused() {
     ));
 }
 
+/// Messages (1 MiB each) the flooding server sends, and how many it may get
+/// rid of while nobody takes them: 17 in the queue, the rest in buffers.
+const FLOOD: usize = 100;
+const FLOOD_WAITING: usize = 40;
+
+/// A server that sends `FLOOD` messages, counting them, then answers the
+/// close.
+#[allow(clippy::result_large_err)]
+fn flooding_server() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent);
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut ws = accept_hdr(stream, |_: &Request, response: Response| Ok(response)).unwrap();
+        for i in 0..FLOOD {
+            let message = Message::Binary(vec![i as u8; 1 << 20].into());
+            if ws.send(message).is_err() {
+                return;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        while ws.read().is_ok() {}
+    });
+    (port, sent)
+}
+
+/// How many messages the server got rid of when it no longer makes progress
+/// (on a very slow machine: fewer than it could have).
+fn stopped(sent: &AtomicUsize) -> usize {
+    let mut last = 0;
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        let now = sent.load(Ordering::SeqCst);
+        if now == last && now > 0 {
+            return now;
+        }
+        last = now;
+    }
+}
+
+fn open(port: u16) -> WebSocketConn {
+    let conn = NetFetcher::new()
+        .websocket(WebSocketRequest {
+            url: Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap(),
+            protocols: Vec::new(),
+            client: Client::top(Url::parse("http://example.com/").unwrap()),
+            waker: None,
+        })
+        .unwrap();
+    assert!(matches!(next(&conn), WebSocketEvent::Open { .. }));
+    conn
+}
+
+/// While the tab does not take messages, the server is not read; then
+/// everything arrives.
+#[test]
+fn unread_websocket_messages_stop_the_server() {
+    let (port, sent) = flooding_server();
+    let conn = open(port);
+    let sent = stopped(&sent);
+    assert!(sent < FLOOD_WAITING, "{sent} MiB");
+    for i in 0..FLOOD {
+        match next(&conn) {
+            WebSocketEvent::Binary(bytes) => {
+                assert_eq!((bytes.len(), bytes[0]), (1 << 20, i as u8));
+            }
+            other => panic!("expected message {i}, got {other:?}"),
+        }
+    }
+}
+
+/// A full queue does not keep a socket from closing properly.
+#[test]
+fn a_websocket_closes_with_a_full_queue() {
+    let (port, sent) = flooding_server();
+    let conn = open(port);
+    stopped(&sent);
+    conn.command
+        .send(WebSocketCommand::Close {
+            code: 4000,
+            reason: String::new(),
+        })
+        .unwrap();
+    let mut messages = 0;
+    loop {
+        match next(&conn) {
+            WebSocketEvent::Binary(_) => messages += 1,
+            WebSocketEvent::Close {
+                code, was_clean, ..
+            } => {
+                assert_eq!((code, was_clean), (4000, true));
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(messages < FLOOD, "no messages after close()");
+}
+
+#[test]
+fn websockets_do_not_connect_to_bad_ports() {
+    let conn = NetFetcher::new()
+        .websocket(WebSocketRequest {
+            url: Url::parse("ws://127.0.0.1:6667/").unwrap(),
+            protocols: Vec::new(),
+            client: Client::top(Url::parse("http://example.com/").unwrap()),
+            waker: None,
+        })
+        .unwrap();
+    match next(&conn) {
+        WebSocketEvent::Error(why) => assert!(why.contains("restricted"), "{why}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert!(matches!(
+        next(&conn),
+        WebSocketEvent::Close { code: 1006, .. }
+    ));
+}
+
 /// One EventSource HTTP connection as seen by the test server.
 struct SseSeen {
     headers: String,
@@ -271,7 +393,7 @@ fn sse_server() -> (u16, Receiver<SseSeen>) {
     (port, rx)
 }
 
-fn next_source(events: &Receiver<EventSourceEvent>) -> EventSourceEvent {
+fn next_source(events: &queue::Receiver<EventSourceEvent>) -> EventSourceEvent {
     events.recv_timeout(TIMEOUT).expect("no EventSource event")
 }
 

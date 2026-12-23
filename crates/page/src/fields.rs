@@ -7,7 +7,6 @@
 //! the engine's job (`controls.rs`), so host methods never re-enter script.
 
 use std::ops::Range;
-use std::time::Instant;
 
 use lumen_common::dom::{ChangeLog, Document, DomChange, ElementState, NodeId};
 use lumen_common::forms::{EntryValue, InputType, TextSelection};
@@ -80,6 +79,9 @@ pub(crate) enum Drag {
     },
     /// Dragging a range thumb; `change` fires on release if the value moved.
     Range { element: NodeId, start: String },
+    /// Selecting in a list box; `input` and `change` fire on release if the
+    /// selection differs from `before`.
+    ListBox { select: NodeId, before: Vec<NodeId> },
 }
 
 /// Page-private form state of one document (never in `Document`).
@@ -109,10 +111,10 @@ pub(crate) struct FormUi {
     /// What the next submission of a form sends instead of its controls'
     /// entries (a `formdata` listener changed them).
     pub entries: Option<(NodeId, Vec<(String, EntryValue)>)>,
-    /// Type-ahead buffer of a focused select.
-    pub typeahead: Option<(String, Instant)>,
-    /// Anchor of Shift+click ranges in a list box.
-    pub listbox_anchor: Option<NodeId>,
+    pub select: crate::selects::SelectUi,
+    /// The native control with the keyboard focus inside the focused media
+    /// element.
+    pub media: Option<(NodeId, lumen_common::media::MediaPart)>,
     /// Suggestions, browser-filled fields, login forms.
     pub autofill: crate::autofill::AutofillUi,
     /// Date/time editor typing and the open picker.
@@ -133,6 +135,7 @@ impl FormUi {
         }
         let dragged = match &self.drag {
             Some(Drag::Text { element, .. } | Drag::Range { element, .. }) => *element == node,
+            Some(Drag::ListBox { select, .. }) => *select == node,
             None => false,
         };
         if dragged {
@@ -144,9 +147,8 @@ impl FormUi {
         if self.file_chooser == Some(node) {
             self.file_chooser = None;
         }
-        if self.listbox_anchor == Some(node) {
-            self.listbox_anchor = None;
-        }
+        self.select.purge(node);
+        self.media.take_if(|m| m.0 == node);
         self.autofill.purge(node);
         self.patterns.remove(node);
         self.date.purge(node);
@@ -641,6 +643,7 @@ impl DocState {
         if self.forms.paste.is_some() && self.forms.paste != focused {
             self.forms.paste = None;
         }
+        self.media_focus_changed(focused);
         self.autofill_focus_changed(focused);
         self.picker_focus_changed(focused);
         let text_focus = focused.filter(|&f| forms::is_text_control(&self.doc, f));

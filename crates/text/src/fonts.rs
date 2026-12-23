@@ -7,15 +7,18 @@ use std::sync::Arc;
 
 use fontdb::{Database, Family, Query, Source, Stretch, Style, Weight};
 use harfrust::{Buffer, Direction as HbDirection, Script, ShapeOptions, ShapePlan, ShaperFont};
-use lumen_common::style::{Direction, FontFace, FontFamily, FontStyle, font_rank};
+use lumen_common::style::{
+    Direction, FontFace, FontFamily, FontMetricOverrides, FontStyle, font_rank,
+};
 use lumen_common::text::{
-    ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, GlyphImage, GlyphKey,
-    GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
+    ControlCharWidths, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript, GlyphImage,
+    GlyphKey, GlyphOutline, OutlineVerb, ShapedGlyph, ShapedText,
 };
 use skrifa::font::Blob;
 use skrifa::font::glyph::outline::DrawOptions;
 use skrifa::font::variation::Variation;
 use skrifa::raw::{FontRef, TableProvider};
+use skrifa::string::StringId;
 use skrifa::{DrawMemory, Font, GlyphId, HintOptions, PathSink, RasterTarget, ScalerFont, Tag};
 
 use crate::breaks::break_opportunities;
@@ -75,6 +78,13 @@ struct Face {
     font: Font,
     /// A web font's `unicode-range` (`None` = all characters).
     ranges: Option<Arc<[(u32, u32)]>>,
+    /// An `@font-face` rule's `size-adjust` and metric overrides.
+    overrides: FontMetricOverrides,
+    /// An installed font: DirectWrite's line metrics apply.
+    installed: bool,
+    /// Set at the default optical size: [`FontState::chain`] picks an
+    /// instance for the font size instead (`font-optical-sizing: auto`).
+    optical: Option<Optical>,
     /// Memo of cmap lookups for U+0000..U+00FF (bit per code point).
     latin1_known: [u64; 4],
     latin1_has: [u64; 4],
@@ -87,9 +97,19 @@ struct FaceSpec {
     weight: u16,
     fake_italic: bool,
     fake_bold: bool,
+    /// The optical size it is drawn at, in half px (0: the font's default).
+    optical: u16,
 }
 
-type ChainKey = (Arc<[FontFamily]>, u16, FontStyle, FontScope);
+/// The optical size axis (`opsz`) of a variable face.
+#[derive(Clone, Copy)]
+struct Optical {
+    min: f32,
+    max: f32,
+    spec: FaceSpec,
+}
+
+type ChainKey = (Arc<[FontFamily]>, u16, FontStyle, FontScope, FontScript);
 
 /// One registered `@font-face` of a document.
 struct WebFace {
@@ -102,6 +122,9 @@ struct WebFace {
     ranges: Arc<[(u32, u32)]>,
     /// The decoded file's first face at its default location.
     font: Font,
+    overrides: FontMetricOverrides,
+    /// From `src: local()`.
+    installed: bool,
 }
 
 /// State behind the font mutex. System faces: `FontKey(n)` is `faces[n]`,
@@ -119,7 +142,8 @@ pub(crate) struct FontState {
     bases: HashMap<fontdb::ID, Option<Font>>,
     faces: Vec<Face>,
     face_keys: HashMap<FaceSpec, FontKey>,
-    chains: HashMap<ChainKey, Arc<[FontKey]>>,
+    /// (With whether a face has optical sizes.)
+    chains: HashMap<ChainKey, (Arc<[FontKey]>, bool)>,
     named: HashMap<(&'static str, u16, FontStyle), Option<FontKey>>,
     /// HarfBuzz shape plans per (face, script, direction), bounded.
     plans: VecDeque<(FontKey, Option<Script>, HbDirection, ShapePlan)>,
@@ -206,6 +230,58 @@ impl FontState {
         let Some(font) = Font::new(data, 0) else {
             return Err("the font file has no usable face".to_owned());
         };
+        self.add_web_face(scope, face, font, false);
+        Ok(())
+    }
+
+    /// Registers the installed font with the full or PostScript name `name`
+    /// as `face` for `scope`; `false` when there is none.
+    pub(crate) fn register_local_font(
+        &mut self,
+        scope: FontScope,
+        face: &FontFace,
+        name: &str,
+    ) -> bool {
+        if scope == FontScope::NONE {
+            return false;
+        }
+        let Some(font) = self.local_font(name) else {
+            return false;
+        };
+        self.add_web_face(scope, face, font, true);
+        true
+    }
+
+    /// The installed font whose full or PostScript name is `name`.
+    fn local_font(&mut self, name: &str) -> Option<Font> {
+        let wanted = name.to_lowercase();
+        let db = Arc::clone(&self.db);
+        let named = db
+            .faces()
+            .find(|f| f.post_script_name.eq_ignore_ascii_case(name));
+        if let Some(face) = named {
+            return self.system_base(face.id);
+        }
+        // Full names start with the family's, so few files are opened.
+        db.faces()
+            .filter(|f| {
+                let mut families = f.families.iter();
+                families.any(|(family, _)| wanted.starts_with(&family.to_lowercase()))
+            })
+            .find_map(|f| {
+                let font = self.system_base(f.id)?;
+                let full = font.names().get(StringId::FULL_NAME)?;
+                let is_named = full.iter().any(|n| {
+                    n.name()
+                        .chars()
+                        .flat_map(char::to_lowercase)
+                        .eq(wanted.chars())
+                });
+                is_named.then_some(font)
+            })
+    }
+
+    fn add_web_face(&mut self, scope: FontScope, face: &FontFace, font: Font, installed: bool) {
         // `auto`: a variable font's own `wght` range (Chrome applies a bold
         // request to the axis: Anthropic's headline), else `normal`.
         let (lo, hi) = match face.weight {
@@ -224,9 +300,10 @@ impl FontState {
             style: face.style,
             ranges: face.unicode_range.clone(),
             font,
+            overrides: face.overrides,
+            installed,
         });
         self.chains.retain(|k, _| k.3 != scope);
-        Ok(())
     }
 
     /// Frees `scope`'s web fonts; returns the keys that became invalid.
@@ -270,8 +347,16 @@ impl FontState {
             return Vec::new();
         };
         /// Face, base font, weight within the rule's range, synthetic
-        /// italic, unicode ranges.
-        type Pick = (FaceId, Font, u16, bool, Option<Arc<[(u32, u32)]>>);
+        /// italic, unicode ranges, metric overrides, installed.
+        type Pick = (
+            FaceId,
+            Font,
+            u16,
+            bool,
+            Option<Arc<[(u32, u32)]>>,
+            FontMetricOverrides,
+            bool,
+        );
         let picked: Vec<Pick> = faces
             .iter()
             .enumerate()
@@ -284,14 +369,20 @@ impl FontState {
                     weight.clamp(f.weight.0, f.weight.1),
                     style != FontStyle::Normal && f.style == FontStyle::Normal,
                     (!f.ranges.is_empty()).then(|| Arc::clone(&f.ranges)),
+                    f.overrides,
+                    f.installed,
                 )
             })
             .collect();
         picked
             .into_iter()
-            .filter_map(|(id, base, w, fake, ranges)| {
+            .filter_map(|(id, base, w, fake, ranges, overrides, installed)| {
                 let own = base.default_attributes().weight.value().round() as u16;
-                self.instance(scope, id, &base, own, w, weight, fake, ranges)
+                let key = self.instance(scope, id, &base, own, w, weight, fake, ranges)?;
+                if let Some(face) = self.face_mut(key) {
+                    (face.overrides, face.installed) = (overrides, installed);
+                }
+                Some(key)
             })
             .collect()
     }
@@ -412,6 +503,7 @@ impl FontState {
             weight,
             fake_italic,
             fake_bold,
+            optical: 0,
         };
         if let Some(&key) = self.face_keys.get(&spec) {
             return Some(key);
@@ -429,10 +521,63 @@ impl FontState {
             fake_bold,
             font,
             ranges,
+            overrides: FontMetricOverrides::default(),
+            installed: scope == FontScope::NONE,
+            optical: base
+                .axes()
+                .get_by_tag(Tag::new(b"opsz"))
+                .map(|axis| Optical {
+                    min: axis.min_value(),
+                    max: axis.max_value(),
+                    spec,
+                }),
             latin1_known: [0; 4],
             latin1_has: [0; 4],
         };
-        let key = if scope == FontScope::NONE {
+        self.add_face(spec, face)
+    }
+
+    /// `key` at the optical size of text of `size` px.
+    fn at_optical_size(&mut self, key: FontKey, size: f32) -> FontKey {
+        let Some(face) = self.face(key) else {
+            return key;
+        };
+        let Some(Optical { min, max, spec }) = face.optical else {
+            return key;
+        };
+        let half_px = (size.clamp(min, max) * 2.0).round() as u16;
+        let spec = FaceSpec {
+            optical: half_px,
+            ..spec
+        };
+        if let Some(&sized) = self.face_keys.get(&spec) {
+            return sized;
+        }
+        let font = face
+            .font
+            .instance_builder()
+            .variations([
+                Variation::new(Tag::new(b"wght"), f32::from(spec.weight)),
+                Variation::new(Tag::new(b"opsz"), f32::from(half_px) / 2.0),
+            ])
+            .build();
+        let sized = Face {
+            scope: face.scope,
+            fake_italic: face.fake_italic,
+            fake_bold: face.fake_bold,
+            font,
+            ranges: face.ranges.clone(),
+            overrides: face.overrides,
+            installed: face.installed,
+            optical: None,
+            latin1_known: face.latin1_known,
+            latin1_has: face.latin1_has,
+        };
+        self.add_face(spec, sized).unwrap_or(key)
+    }
+
+    fn add_face(&mut self, spec: FaceSpec, face: Face) -> Option<FontKey> {
+        let key = if spec.scope == FontScope::NONE {
             let key = FontKey(
                 u32::try_from(self.faces.len())
                     .ok()
@@ -483,16 +628,35 @@ impl FontState {
             .find_map(|name| self.named_face(name, weight, style))
     }
 
+    /// [`Self::base_chain`] at the optical size of the font size.
+    fn chain(&mut self, font: &FontDescriptor) -> Arc<[FontKey]> {
+        let (chain, optical) = self.base_chain(font);
+        if !optical {
+            return chain;
+        }
+        let size = sanitize_size(font.size);
+        chain
+            .iter()
+            .map(|&key| self.at_optical_size(key, size))
+            .collect()
+    }
+
     /// Faces for the descriptor's family list, in preference order, deduped.
     /// A named family with web fonts registered in the descriptor's scope
     /// resolves to those (all `unicode-range` subsets of the best match)
     /// instead of system fonts. Falls back to the default (serif) family,
     /// then to any installed face. Empty only when the system has no fonts.
-    fn chain(&mut self, font: &FontDescriptor) -> Arc<[FontKey]> {
+    fn base_chain(&mut self, font: &FontDescriptor) -> (Arc<[FontKey]>, bool) {
         let (weight, style) = (font.weight.0.clamp(1, 1000), font.style);
-        let key: ChainKey = (Arc::clone(&font.families), weight, style, font.scope);
+        let key: ChainKey = (
+            Arc::clone(&font.families),
+            weight,
+            style,
+            font.scope,
+            font.script,
+        );
         if let Some(chain) = self.chains.get(&key) {
-            return Arc::clone(chain);
+            return chain.clone();
         }
         let mut chain = Vec::new();
         for family in font.families.iter() {
@@ -508,6 +672,13 @@ impl FontState {
                     }
                     continue;
                 }
+            }
+            let of_script = fallback::script_names(family, font.script);
+            if let Some(found) = self.first_named(of_script, weight, style) {
+                if !chain.contains(&found) {
+                    chain.push(found);
+                }
+                continue;
             }
             let found = match (family, fallback::generic_names(family)) {
                 (_, Some(names)) => self.first_named(names, weight, style),
@@ -538,11 +709,14 @@ impl FontState {
                 });
             chain.extend(any);
         }
-        let chain: Arc<[FontKey]> = chain.into();
+        let optical = chain
+            .iter()
+            .any(|&key| self.face(key).is_some_and(|f| f.optical.is_some()));
+        let chain = (Arc::from(chain), optical);
         if self.chains.len() >= MAX_CHAINS {
             self.chains.clear();
         }
-        self.chains.insert(key, Arc::clone(&chain));
+        self.chains.insert(key, chain.clone());
         chain
     }
 
@@ -626,6 +800,7 @@ impl FontState {
     /// font; emoji prefer the emoji font; then the descriptor's chain, script
     /// fallbacks, general fallbacks, and finally a scan of all fonts. `None`
     /// means no font covers `c` (it shapes to `.notdef`).
+    #[allow(clippy::too_many_arguments)]
     fn pick_font(
         &mut self,
         c: char,
@@ -634,6 +809,7 @@ impl FontState {
         chain: &[FontKey],
         weight: u16,
         style: FontStyle,
+        script: FontScript,
     ) -> Option<FontKey> {
         if prev.is_some() && fallback::continues_cluster(c) {
             return prev;
@@ -658,7 +834,9 @@ impl FontState {
                 return Some(key);
             }
         }
-        if let Some(key) = self.first_covering(fallback::script_fallback(c), c, weight, style) {
+        if let Some(key) =
+            self.first_covering(fallback::script_fallback(c, script), c, weight, style)
+        {
             return Some(key);
         }
         if let Some(key) = self.first_covering(fallback::GENERAL, c, weight, style) {
@@ -670,13 +848,28 @@ impl FontState {
 
     // ---- metrics & shaping ----------------------------------------------
 
-    fn metrics_of(&self, key: FontKey, size: f32) -> FontMetrics {
+    pub(crate) fn metrics_of(&self, key: FontKey, size: f32) -> FontMetrics {
         let Some(face) = self.face(key) else {
             return fallback_metrics(size);
         };
         let m = face.font.metrics();
+        let given = face.overrides;
+        let size = size * given.size_adjust;
         let scale = size / f32::from(m.units_per_em.max(1));
-        let line = m.h_line().unwrap_or_default();
+        let own = face
+            .installed
+            .then(|| directwrite_line(&face.font))
+            .flatten();
+        let (ascent, descent, line_gap) = own.unwrap_or_else(|| {
+            let line = m.h_line().unwrap_or_default();
+            (
+                line.ascender.to_f32(),
+                -line.descender.to_f32(),
+                line.line_gap.to_f32(),
+            )
+        });
+        let pixels =
+            |given: Option<f32>, own: f32| given.map_or(own * scale, |g| g * size).round().max(0.0);
         let (underline_offset, underline_thickness) = match face.font.style_metrics().underline {
             Some(d) if d.thickness.to_f32() > 0.0 => {
                 (-d.position.to_f32() * scale, d.thickness.to_f32() * scale)
@@ -686,9 +879,9 @@ impl FontState {
         // Whole pixels, as Chrome's font metrics on Windows (so `normal`
         // line heights and baselines match it).
         FontMetrics {
-            ascent: (line.ascender.to_f32() * scale).round().max(0.0),
-            descent: (-line.descender.to_f32() * scale).round().max(0.0),
-            line_gap: (line.line_gap.to_f32() * scale).round().max(0.0),
+            ascent: pixels(given.ascent, ascent),
+            descent: pixels(given.descent, descent),
+            line_gap: pixels(given.line_gap, line_gap),
             x_height: m
                 .x_height
                 .map(|x| x.to_f32())
@@ -717,7 +910,7 @@ impl FontState {
         let &primary = self.chain(font).first()?;
         let face = self.face(primary)?;
         let m = face.font.metrics();
-        let scale = size / f32::from(m.units_per_em.max(1));
+        let scale = size * face.overrides.size_adjust / f32::from(m.units_per_em.max(1));
         let x = face.font.charmap().map_unicode('x')?;
         let x = face.font.glyph_metrics().h_advance(x) * scale;
         let avg = match m.average_char_width.map(|a| a.to_f32()) {
@@ -767,7 +960,7 @@ impl FontState {
             let next = chars.peek().map(|&(_, n)| n);
             let prev = runs.last().map(|(_, key)| *key);
             let key = self
-                .pick_font(c, next, prev, &chain, weight, style)
+                .pick_font(c, next, prev, &chain, weight, style, font.script)
                 .unwrap_or(primary);
             match runs.last_mut() {
                 Some((range, current)) if *current == key => range.end = i + c.len_utf8(),
@@ -812,6 +1005,7 @@ impl FontState {
             return;
         };
         let font = face.font.clone();
+        let size = size * face.overrides.size_adjust;
         let run = &text[range.clone()];
         let has_controls = run.bytes().any(|b| b.is_ascii_control());
         let hb_direction = match direction {
@@ -882,7 +1076,8 @@ impl FontState {
     /// Glyph outline in font units (canvas `strokeText`).
     pub(crate) fn outline(&mut self, key: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
         let face = self.face(key)?;
-        let units_per_em = f32::from(face.font.units_per_em().max(1));
+        let adjust = face.overrides.size_adjust.max(f32::MIN_POSITIVE);
+        let units_per_em = f32::from(face.font.units_per_em().max(1)) / adjust;
         let glyph = face
             .font
             .outline_glyphs()
@@ -933,11 +1128,11 @@ impl FontState {
     /// (`sbix`/`CBDT`), else the hinted outline as a coverage mask. Fake
     /// italics are skewed; `subpixel_x` shifts the glyph by quarter pixels.
     pub(crate) fn rasterize(&mut self, key: &GlyphKey) -> Option<GlyphImage> {
-        let size = key.size_px();
+        let face = self.face(key.font)?;
+        let size = key.size_px() * face.overrides.size_adjust;
         if !(size > 0.0 && size <= MAX_GLYPH_SIZE) {
             return None;
         }
-        let face = self.face(key.font)?;
         let font = face.font.clone();
         let skew = if face.fake_italic {
             FAKE_ITALIC_SKEW
@@ -1007,6 +1202,36 @@ impl PathSink for OutlinePen {
     fn close(&mut self) {
         self.verbs.push(OutlineVerb::Close);
     }
+}
+
+/// Ascent, descent and line gap of an installed font in font units as
+/// DirectWrite reports them (and Chrome uses them): the Windows metrics,
+/// which leave less of the `hhea` line gap, unless the font asks for its
+/// typographic ones. Consolas is 1.17 em high, 1 em by `hhea`.
+fn directwrite_line(font: &Font) -> Option<(f32, f32, f32)> {
+    let os2 = font.tables().os2().ok()?;
+    if os2
+        .fs_selection()
+        .contains(skrifa::raw::tables::os2::SelectionFlags::USE_TYPO_METRICS)
+    {
+        return Some((
+            f32::from(os2.s_typo_ascender()),
+            -f32::from(os2.s_typo_descender()),
+            f32::from(os2.s_typo_line_gap()),
+        ));
+    }
+    let (ascent, descent) = (
+        f32::from(os2.us_win_ascent()),
+        f32::from(os2.us_win_descent()),
+    );
+    if ascent + descent <= 0.0 {
+        return None;
+    }
+    let gap = font.tables().hhea().map_or(0.0, |h| {
+        let line = f32::from(h.ascender().to_i16()) - f32::from(h.descender().to_i16());
+        f32::from(h.line_gap().to_i16()) - (ascent + descent - line)
+    });
+    Some((ascent, descent, gap.max(0.0)))
 }
 
 fn sanitize_size(size: f32) -> f32 {

@@ -1,0 +1,12 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<div style="margin:60px 0 0 300px"><button id="tog" popovertarget="pop">menu</button></div>
+<div id="pop" popover style="margin:0;inset:auto;position:absolute">popover text</div>
+<div id="man" popover="manual">manual</div>
+<div id="auto1" popover style="width:120px">outer <button id="sub" popovertarget="auto2">sub</button><div id="auto2" popover>inner</div></div>
+<select id="s"><option>short</option><option>a much longer option label</option></select>
+<script>
+const box=id=>({eval:"(()=>{const r=document.getElementById('"+id+"').getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(Math.round).join()})()"});
+const open={eval:"[pop,man,auto1,auto2].map(e=>+e.matches(':popover-open')).join('')"};
+window.__steps=[{click:'#tog'},box('pop'),open,{eval:"man.showPopover()"},box('man'),open,{eval:"auto1.showPopover()"},open,{click:'#sub'},box('auto1'),box('auto2'),open,{key:'Escape'},open,{click:'#sub'},open,{clickXY:[900,600]},open,box('s'),
+ {eval:"tog.focus();document.activeElement.id"},{key:'Enter'},open,{key:'Enter'},open,{key:'Space'},open,{key:'Escape'},open];
+</script></body></html>

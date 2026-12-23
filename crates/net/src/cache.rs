@@ -9,9 +9,11 @@
 //! Only `200` responses to `GET` are stored, keyed by `NetFetcher::cache_key`
 //! of their final URL. Freshness follows RFC 9111 for a private cache: `no-store` and
 //! `no-cache` (also `Pragma: no-cache`) prevent storage (we never revalidate),
-//! `Vary: *` prevents storage, `max-age` wins over `Expires`, and responses with
+//! `max-age` wins over `Expires`, and responses with
 //! only `Last-Modified` get the usual 10 % heuristic (capped at one day).
-//! Stale entries are dropped on lookup.
+//! Stale entries are dropped on lookup. An entry whose response has `Vary`
+//! answers only requests with the same values of those headers (`Vary: *`
+//! prevents storage), and there is one entry per key, the latest variant.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,9 +30,24 @@ const ENTRY_OVERHEAD: usize = 256;
 const HEADER_OVERHEAD: usize = 48;
 /// Upper bound for heuristic freshness (no explicit lifetime given).
 const MAX_HEURISTIC: Duration = Duration::from_secs(24 * 60 * 60);
+/// Longest lifetime honoured: one year, as RFC 9111 suggests (and far from
+/// what `Instant` cannot represent).
+const MAX_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Request headers: lowercase names.
+type Headers = [(String, String)];
+
+fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
 
 struct Entry {
     response: Response,
+    /// The request headers its `Vary` names, with the values it was sent for.
+    vary: Vec<(String, Option<String>)>,
     expires_at: Instant,
     size: usize,
     tick: u64,
@@ -66,13 +83,27 @@ impl MemoryCache {
         self.entries.len()
     }
 
-    /// A fresh copy of the cached response for `key`, if any. Stale entries are
-    /// removed; hits become most recently used.
-    pub(crate) fn get(&mut self, key: &str, now: Instant) -> Option<Response> {
+    /// A fresh copy of the cached response for `key`, if any, that answers a
+    /// request with the headers `sent` (made only when `Vary` asks). Stale
+    /// entries are removed; hits become most recently used.
+    pub(crate) fn get(
+        &mut self,
+        key: &str,
+        sent: impl FnOnce() -> Vec<(String, String)>,
+        now: Instant,
+    ) -> Option<Response> {
         let entry = self.entries.get_mut(key)?;
         if entry.expires_at <= now {
             self.remove(key);
             return None;
+        }
+        if !entry.vary.is_empty() {
+            let sent = sent();
+            let same =
+                |(name, value): &(String, Option<String>)| header(&sent, name) == value.as_deref();
+            if !entry.vary.iter().all(same) {
+                return None;
+            }
         }
         self.order.remove(&entry.tick);
         entry.tick = self.next_tick;
@@ -81,20 +112,34 @@ impl MemoryCache {
         Some(entry.response.clone())
     }
 
-    /// Drop the entry for `key` (e.g. after an unsafe method on that URL).
-    pub(crate) fn remove(&mut self, key: &str) {
+    fn remove(&mut self, key: &str) {
         if let Some(entry) = self.entries.remove(key) {
             self.order.remove(&entry.tick);
             self.bytes -= entry.size;
         }
     }
 
-    /// Store `response` if it is cacheable and fits; otherwise make sure no
-    /// older copy for the same URL survives.
+    /// Drop every entry for `url` (the last part of its key).
+    pub(crate) fn remove_url(&mut self, url: &str) {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|key| key.rsplit(' ').next() == Some(url))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
+    }
+
+    /// Store `response` to a request with the headers `sent` if it is
+    /// cacheable and fits; otherwise make sure no older copy for the same URL
+    /// survives.
     pub(crate) fn store(
         &mut self,
         key: String,
         response: &Response,
+        sent: &Headers,
         now: Instant,
         now_wall: SystemTime,
     ) {
@@ -102,10 +147,28 @@ impl MemoryCache {
         if response.status != 200 {
             return;
         }
-        let Some(ttl) = remaining_freshness(response, now_wall) else {
+        let Some(expires_at) =
+            remaining_freshness(response, now_wall).and_then(|ttl| now.checked_add(ttl))
+        else {
             return;
         };
-        let size = entry_size(&key, response);
+        let vary: Vec<(String, Option<String>)> = response
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("vary"))
+            .flat_map(|(_, v)| v.split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                let value = header(sent, &name).map(str::to_owned);
+                (name, value)
+            })
+            .collect();
+        let size = entry_size(&key, response)
+            + vary
+                .iter()
+                .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + HEADER_OVERHEAD)
+                .sum::<usize>();
         if size > MAX_ENTRY {
             return;
         }
@@ -125,7 +188,8 @@ impl MemoryCache {
             key,
             Entry {
                 response: response.clone(),
-                expires_at: now + ttl,
+                vary,
+                expires_at,
                 size,
                 tick,
             },
@@ -161,8 +225,15 @@ pub(crate) fn remaining_freshness(response: &Response, now_wall: SystemTime) -> 
                 return None;
             }
             if dname.eq_ignore_ascii_case("max-age") && max_age.is_none() {
-                // Invalid max-age values mean "stale" (RFC 9111 §4.2.1).
-                max_age = Some(dvalue.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0));
+                // Invalid max-age values mean "stale" (RFC 9111 §4.2.1),
+                // ones too large to represent "for as long as possible".
+                max_age = Some(dvalue.map_or(0, |v| {
+                    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                        v.parse::<u64>().unwrap_or(u64::MAX)
+                    } else {
+                        0
+                    }
+                }));
             }
         }
     }
@@ -173,7 +244,13 @@ pub(crate) fn remaining_freshness(response: &Response, now_wall: SystemTime) -> 
     {
         return None;
     }
-    if response.header("vary").is_some_and(|v| v.trim() == "*") {
+    if response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("vary"))
+        .flat_map(|(_, v)| v.split(','))
+        .any(|name| name.trim() == "*")
+    {
         return None;
     }
 
@@ -196,7 +273,7 @@ pub(crate) fn remaining_freshness(response: &Response, now_wall: SystemTime) -> 
         .unwrap_or(0);
     let apparent_age = date.map_or(0, |d| now.saturating_sub(d));
     let age = age_header.max(apparent_age);
-    (lifetime > age).then(|| Duration::from_secs(lifetime - age))
+    (lifetime > age).then(|| Duration::from_secs(lifetime - age).min(MAX_LIFETIME))
 }
 
 fn unix_secs(t: SystemTime) -> u64 {
@@ -238,7 +315,13 @@ pub(crate) fn parse_http_date(s: &str) -> Option<u64> {
     let h: u64 = hms.next()?.parse().ok()?;
     let mi: u64 = hms.next()?.parse().ok()?;
     let se: u64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || h > 23 || mi > 59 || se > 60 || !(1..=31).contains(&day) {
+    if hms.next().is_some()
+        || h > 23
+        || mi > 59
+        || se > 60
+        || !(1..=31).contains(&day)
+        || !(0..=9999).contains(&year)
+    {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -275,7 +358,72 @@ mod tests {
 
     /// Store `response` under its URL.
     fn store(cache: &mut MemoryCache, response: &Response, now: Instant, wall: SystemTime) {
-        cache.store(response.url.as_str().to_owned(), response, now, wall);
+        cache.store(response.url.as_str().to_owned(), response, &[], now, wall);
+    }
+
+    fn get(cache: &mut MemoryCache, key: &str, now: Instant) -> Option<Response> {
+        cache.get(key, Vec::new, now)
+    }
+
+    /// The largest lifetimes a server can name neither panic nor leave
+    /// bytes accounted for without an entry.
+    #[test]
+    fn huge_lifetimes_are_capped() {
+        let mut cache = MemoryCache::default();
+        let now = Instant::now();
+        for (i, header) in [
+            ("cache-control", "max-age=18446744073709551615"),
+            ("cache-control", "max-age=99999999999999999999999"),
+            ("expires", "Fri, 31 Dec 9999 23:59:59 GMT"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = resp(&format!("http://a.com/{i}"), &[header], 10);
+            assert_eq!(
+                remaining_freshness(&r, SystemTime::now()),
+                Some(MAX_LIFETIME)
+            );
+            store(&mut cache, &r, now, SystemTime::now());
+            assert_eq!(cache.len(), i + 1);
+        }
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 9223372036854775807 08:49:37 GMT"),
+            None
+        );
+    }
+
+    #[test]
+    fn vary_compares_the_request_headers() {
+        let mut cache = MemoryCache::default();
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let r = resp(
+            "http://a.com/",
+            &[
+                ("cache-control", "max-age=60"),
+                ("vary", "Accept-Encoding, Accept"),
+                ("vary", "X-Lang"),
+            ],
+            10,
+        );
+        let sent = |accept: &str| {
+            vec![
+                ("accept-encoding".to_owned(), "br".to_owned()),
+                ("accept".to_owned(), accept.to_owned()),
+            ]
+        };
+        cache.store("k".into(), &r, &sent("a/b"), now, wall);
+        assert!(cache.get("k", || sent("a/b"), now).is_some());
+        assert!(cache.get("k", || sent("c/d"), now).is_none());
+        let mut more = sent("a/b");
+        more.push(("x-lang".into(), "en".into()));
+        assert!(cache.get("k", || more, now).is_none());
+        let any = resp(
+            "http://a.com/",
+            &[("cache-control", "max-age=60"), ("vary", "accept, *")],
+            10,
+        );
+        assert_eq!(remaining_freshness(&any, wall), None);
     }
 
     fn resp(url: &str, headers: &[(&str, &str)], body: usize) -> Response {
@@ -372,12 +520,12 @@ mod tests {
         }
         assert_eq!(cache.len(), 4);
         // Touch /0 so /1 becomes least recently used.
-        assert!(cache.get("http://a/0", now).is_some());
+        assert!(get(&mut cache, "http://a/0", now).is_some());
         store(&mut cache, &resp("http://a/4", &cc, chunk), now, wall);
         assert!(cache.bytes() <= CACHE_BUDGET);
-        assert!(cache.get("http://a/1", now).is_none());
-        assert!(cache.get("http://a/0", now).is_some());
-        assert!(cache.get("http://a/4", now).is_some());
+        assert!(get(&mut cache, "http://a/1", now).is_none());
+        assert!(get(&mut cache, "http://a/0", now).is_some());
+        assert!(get(&mut cache, "http://a/4", now).is_some());
 
         // Too large for a single entry: not stored, and evicts nothing.
         let before = cache.len();
@@ -388,7 +536,7 @@ mod tests {
             wall,
         );
         assert_eq!(cache.len(), before);
-        assert!(cache.get("http://a/big", now).is_none());
+        assert!(get(&mut cache, "http://a/big", now).is_none());
     }
 
     #[test]
@@ -401,16 +549,8 @@ mod tests {
             now,
             SystemTime::now(),
         );
-        assert!(
-            cache
-                .get("http://a/x", now + Duration::from_secs(4))
-                .is_some()
-        );
-        assert!(
-            cache
-                .get("http://a/x", now + Duration::from_secs(5))
-                .is_none()
-        );
+        assert!(get(&mut cache, "http://a/x", now + Duration::from_secs(4)).is_some());
+        assert!(get(&mut cache, "http://a/x", now + Duration::from_secs(5)).is_none());
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.bytes(), 0);
     }
@@ -432,10 +572,10 @@ mod tests {
             now,
             wall,
         );
-        assert!(cache.get("http://a/x", now).is_none());
+        assert!(get(&mut cache, "http://a/x", now).is_none());
         let mut r = resp("http://a/y", &[("Cache-Control", "max-age=60")], 10);
         r.status = 404;
         store(&mut cache, &r, now, wall);
-        assert!(cache.get("http://a/y", now).is_none());
+        assert!(get(&mut cache, "http://a/y", now).is_none());
     }
 }

@@ -293,12 +293,31 @@ pub struct Internals {
     pub value: Vec<(Option<String>, EntryValue)>,
 }
 
-/// A file on disk picked by the user (file chooser, OS drop): what a
-/// `File` object exposes, plus where to read its bytes. Snapshot of the
-/// metadata at selection time, as in Chrome.
+/// The contents of a `File` script made. Equal only to itself.
+#[derive(Clone)]
+pub struct FileData(pub Arc<[u8]>);
+
+impl PartialEq for FileData {
+    fn eq(&self, other: &FileData) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for FileData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FileData({} bytes)", self.0.len())
+    }
+}
+
+/// A file of a file input: one on disk picked by the user (file chooser, OS
+/// drop), what a `File` object exposes plus where to read its bytes
+/// (snapshot of the metadata at selection time, as in Chrome); or a `File`
+/// script made and assigned.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SelectedFile {
     pub path: PathBuf,
+    /// The contents of a script-made `File` (`path` is empty).
+    pub data: Option<FileData>,
     /// `File.name`: the path's last component.
     pub name: String,
     /// `File.type`: guessed from the extension, `""` when unknown.
@@ -313,6 +332,14 @@ pub struct SelectedFile {
 }
 
 impl SelectedFile {
+    /// The contents, read from disk now for a file there.
+    pub fn read(&self) -> std::io::Result<Vec<u8>> {
+        match &self.data {
+            Some(data) => Ok(data.0.to_vec()),
+            None => std::fs::read(&self.path),
+        }
+    }
+
     /// The regular file at `path` (`None`: missing, a directory, unreadable
     /// metadata).
     pub fn from_path(path: &Path) -> Option<SelectedFile> {
@@ -334,6 +361,7 @@ impl SelectedFile {
             .map_or(0.0, |d| d.as_millis() as f64);
         Some(SelectedFile {
             path: path.to_owned(),
+            data: None,
             name,
             mime,
             size: meta.len(),

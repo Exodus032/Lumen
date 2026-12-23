@@ -96,13 +96,24 @@ class File extends Blob {
 }
 // A `File` over a file the user chose or dropped (an `F` handle): the
 // metadata snapshot now, the bytes read from disk on first use.
+const hostFiles = new Map();
 I.hostFile = h => {
+  const known = hostFiles.get(h)?.deref();
+  if (known) return known;
   const F = I.F || (I.F = N.forms());
   const [name, type, size, lastModified, rel] = F.fileInfo(h);
   const f = Object.create(File.prototype);
   let bytes = null;
   f[KEY] = { get bytes() { return bytes || (bytes = new Uint8Array(F.fileBytes(h))); }, size, type, blob: true, name, lastModified, rel, handle: h };
+  hostFiles.set(h, new WeakRef(f));
   return f;
+};
+// `input.files = files`: files script made become the input's too. Returns
+// the handles.
+I.assignFiles = (id, files) => {
+  const hs = I.F.addFiles(id, files.map(f => f[KEY]));
+  files.forEach((f, i) => { if (f[KEY].handle !== hs[i]) { f[KEY].handle = hs[i]; hostFiles.set(hs[i], new WeakRef(f)); } });
+  return hs;
 };
 // FileList: an array-like snapshot (`input.files`, `DataTransfer.files`).
 class FileList {
@@ -198,6 +209,12 @@ const normName = n => {
   if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(n)) throw new TypeError(`Invalid name: '${n}'`);
   return n.toLowerCase();
 };
+// HTTP whitespace around a value does not count; line breaks and NUL never pass.
+const headerValue = v => {
+  v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+  if (/[\0\r\n]/.test(v)) throw new TypeError(`Invalid value: '${v}'`);
+  return v;
+};
 class Headers {
   constructor(init) {
     this[KEY] = [];
@@ -206,8 +223,8 @@ class Headers {
     if (typeof init[Symbol.iterator] === 'function') { for (const p of init) { const a = [...p]; if (a.length !== 2) throw new TypeError('Invalid header pair'); this.append(a[0], a[1]); } return; }
     for (const k of Object.keys(init)) this.append(k, init[k]);
   }
-  append(k, v) { this[KEY].push([normName(k), String(v).trim()]); }
-  set(k, v) { k = normName(k); this.delete(k); this[KEY].push([k, String(v).trim()]); }
+  append(k, v) { this[KEY].push([normName(k), headerValue(v)]); }
+  set(k, v) { k = normName(k); v = headerValue(v); this.delete(k); this[KEY].push([k, v]); }
   get(k) { k = normName(k); const l = this[KEY].filter(e => e[0] === k).map(e => e[1]); return l.length ? l.join(', ') : null; }
   getSetCookie() { return []; }
   has(k) { k = normName(k); return this[KEY].some(e => e[0] === k); }
@@ -632,7 +649,8 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     needArgs(arguments.length, 2, 'setRequestHeader', 'XMLHttpRequest');
     const k = this[KEY];
     if (k.state !== 1 || k.send) throw domErr('InvalidStateError', "The object's state must be OPENED.");
-    k.headers.append(name, value);
+    try { k.headers.append(name, value); }
+    catch (e) { throw domErr('SyntaxError', `Failed to execute 'setRequestHeader' on 'XMLHttpRequest': ${e.message}`); }
   }
   overrideMimeType(m) { this[KEY].mime = String(m); }
   getResponseHeader(name) { const k = this[KEY]; if (!k.res || k.error) return null; return headersFrom(k.res.headers).get(name); }
@@ -2187,16 +2205,24 @@ function scrollApply(el, a, b, relative) {
   else N.setScroll(el[ID], x, y);
 }
 function px(v) { return parseFloat(v) || 0; }
+// Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
+// includes them (`tables`).
+function clientSize(el, at, from, to, tables) {
+  const o = N.offsets(nid(el)), css = p => N.cs(el[ID], null, p), display = css('display');
+  if (!o.length || display === 'inline') return 0;
+  if (tables && /table$/.test(display)) return Math.round(o[at]);
+  return Math.round(o[at] - px(css(`border-${from}-width`)) - px(css(`border-${to}-width`)));
+}
 // `offsetX`/`Y`: from the border box of the nearest box at or above the
 // target (an SVG image counts as one, an inline element not), less the
 // target's own border, in that box's units.
 I.offsetIn = (target, x, y) => {
   let el = target;
   for (let p; (p = el.parentElement); el = p) {
-    if (el instanceof SVGElement ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
+    if (N.ns(el[ID]) === 1 ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
   }
   const r = el.getBoundingClientRect(), [, , , w, h] = N.offsets(el[ID]);
-  const own = target instanceof SVGElement ? el : target;
+  const own = N.ns(target[ID]) === 1 ? el : target;
   const edge = side => px(N.cs(own[ID], null, `border-${side}-width`));
   return [(x - r.left) / (w ? r.width / w : 1) - edge('left'), (y - r.top) / (h ? r.height / h : 1) - edge('top')];
 };
@@ -2226,6 +2252,7 @@ function focusable(el) {
   if (control && name !== 'iframe' && formDisabled(el[ID])) return false;
   if (!isNaN(parseInt(N.getAttr(el[ID], 'tabindex'), 10)) || control) return name !== 'input' || !/^\s*hidden\s*$/i.test(N.getAttr(el[ID], 'type'));
   if (name === 'a' || name === 'area') return el.hasAttribute('href') || el.hasAttribute('xlink:href');
+  if ((name === 'video' || name === 'audio') && el.hasAttribute('controls')) return true;
   const edit = N.getAttr(el[ID], 'contenteditable');
   return edit !== null ? !/^false$/i.test(edit) : firstSummary(el);
 }
@@ -2363,28 +2390,22 @@ getters(Element.prototype, {
   scrollWidth() {
     if (isRootish(this)) return Math.round(N.docSize()[0]);
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[2]) : Math.max(this.clientWidth, N.overflowSize(this[ID])[0] || 0);
+    return s ? Math.round(s[2]) : Math.max(clientSize(this, 3, 'left', 'right'), N.overflowSize(this[ID])[0] || 0);
   },
   scrollHeight() {
     if (isRootish(this)) return Math.round(N.docSize()[1]);
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[3]) : Math.max(this.clientHeight, N.overflowSize(this[ID])[1] || 0);
+    return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
   clientWidth() {
     if (this === document.documentElement) return N.viewport()[0];
     const s = scrollInfoOf(this);
-    if (s) return Math.round(s[4]);
-    const o = N.offsets(nid(this));
-    if (!o.length || N.cs(this[ID], null, 'display') === 'inline') return 0;
-    return Math.round(o[3] - px(N.cs(this[ID], null, 'border-left-width')) - px(N.cs(this[ID], null, 'border-right-width')));
+    return s ? Math.round(s[4]) : clientSize(this, 3, 'left', 'right', true);
   },
   clientHeight() {
     if (this === document.documentElement) return N.viewport()[1];
     const s = scrollInfoOf(this);
-    if (s) return Math.round(s[5]);
-    const o = N.offsets(nid(this));
-    if (!o.length || N.cs(this[ID], null, 'display') === 'inline') return 0;
-    return Math.round(o[4] - px(N.cs(this[ID], null, 'border-top-width')) - px(N.cs(this[ID], null, 'border-bottom-width')));
+    return s ? Math.round(s[5]) : clientSize(this, 4, 'top', 'bottom', true);
   },
   clientTop() { return rectsOf(nid(this)).length ? Math.round(px(N.cs(this[ID], null, 'border-top-width'))) : 0; },
   clientLeft() { return rectsOf(nid(this)).length ? Math.round(px(N.cs(this[ID], null, 'border-left-width'))) : 0; },
@@ -2595,7 +2616,15 @@ const popoverKind = el => {
   return l === '' || l === 'auto' ? 'auto' : l === 'hint' ? 'hint' : 'manual';
 };
 const autoStack = [];
-function setPopover(el, open, strict) {
+// The `toggle` event of a popover or dialog; opening and closing in one task
+// makes one event, from the first state to the last.
+function queueToggle(el, oldState, newState) {
+  const st = ownState(el);
+  if (st.toggle) clearTimeout(st.toggle.id);
+  const t = st.toggle = { oldState: st.toggle ? st.toggle.oldState : oldState };
+  t.id = setTimeout(() => { st.toggle = null; dispatch(el, new ToggleEvent('toggle', { oldState: t.oldState, newState })); }, 0);
+}
+function setPopover(el, open, strict, invoker) {
   if (popoverKind(el) === null) {
     if (strict) throw domErr('NotSupportedError', "Not supported on elements that do not have a valid value for the 'popover' attribute.");
     return;
@@ -2614,12 +2643,15 @@ function setPopover(el, open, strict) {
     const i = autoStack.indexOf(el);
     if (i >= 0) for (const p of autoStack.splice(i).reverse()) if (p !== el) setPopover(p, false, false);
   }
-  popN().popover(el[ID], open ? 1 : 0);
+  popN().popover(el[ID], open ? 1 : 0, invoker ? invoker[ID] : undefined);
   // Hiding a popover that holds focus returns it to the element focused
   // when it opened (the invoker, usually).
   const st = ownState(el);
-  if (open) st.popPrev = N.focused();
-  else {
+  if (open) {
+    st.popPrev = N.focused();
+    const auto = el.hasAttribute('autofocus') ? el : [...el.getElementsByTagName('*')].find(e => e.hasAttribute('autofocus'));
+    if (auto) focusElement(auto);
+  } else {
     const f = N.focused();
     if (f != null && el.contains(wrap(f))) {
       const prev = st.popPrev != null ? wrap(st.popPrev) : null;
@@ -2627,7 +2659,7 @@ function setPopover(el, open, strict) {
     }
     st.popPrev = null;
   }
-  setTimeout(() => dispatch(el, new ToggleEvent('toggle', { oldState, newState })), 0);
+  queueToggle(el, oldState, newState);
 }
 document.addEventListener('click', e => {
   if (e.defaultPrevented) return;
@@ -2639,7 +2671,7 @@ document.addEventListener('click', e => {
     if (target && popoverKind(target) !== null) {
       const action = (inv.getAttribute('popovertargetaction') || '').toLowerCase();
       const open = popoverOpen(target);
-      if (action === 'show' ? !open : action === 'hide' ? open : true) setPopover(target, !open, false);
+      if (action === 'show' ? !open : action === 'hide' ? open : true) setPopover(target, !open, false, inv);
       return;
     }
   }
@@ -2673,7 +2705,7 @@ defineProps(HTMLElement.prototype, {
       clicking.delete(id);
     }
   },
-  showPopover() { setPopover(this, true, true); },
+  showPopover(options) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
     if (force !== null && typeof force === 'object') force = 'force' in force ? !!force.force : undefined;
@@ -2792,6 +2824,7 @@ htmlClass('HTMLCanvasElement', ['canvas'], p => {
     toDataURL(type, quality) { I.loadChunk('canvas'); return I.canvasToDataURL(this, type, quality); },
     toBlob(cb, type, quality) { I.loadChunk('canvas'); return I.canvasToBlob(this, cb, type, quality); },
     transferControlToOffscreen() { I.loadChunk('canvas'); return I.canvasTransferControl(this); },
+    captureStream(...args) { I.loadChunk('mstream'); return I.mstream.captureCanvas(this, args); },
   });
   I.fixLengths(p, 'getContext:1 toBlob:1 toDataURL:0');
 });
@@ -2841,7 +2874,7 @@ function openDialog(dlg, modal) {
       });
     }
   }
-  setTimeout(() => dispatch(dlg, new ToggleEvent('toggle', { oldState: 'closed', newState: 'open' })), 0);
+  queueToggle(dlg, 'closed', 'open');
   dialogFocus(dlg);
 }
 function closeDialog(dlg, rv) {
@@ -2854,18 +2887,17 @@ function closeDialog(dlg, rv) {
   const i = modalStack.indexOf(dlg);
   if (i >= 0) modalStack.splice(i, 1);
   if (rv !== undefined) st.rv = String(rv);
-  // Focus returns to where it was when the dialog opened, if it is inside.
+  // Focus returns to where it was when the dialog opened; from outside a
+  // dialog that was not modal it stays where it is.
   const f = N.focused();
   const prev = st.prevFocus != null ? wrap(st.prevFocus) : null;
   st.prevFocus = null;
-  if (f != null && (f === dlg[ID] || dlg.contains(wrap(f)))) {
+  if (wasModal || (f != null && (f === dlg[ID] || dlg.contains(wrap(f))))) {
     if (prev && prev.isConnected && prev !== dlg && !dlg.contains(prev)) moveFocus(prev);
     else moveFocus(null);
   }
-  setTimeout(() => {
-    dispatch(dlg, new Event('close'));
-    dispatch(dlg, new ToggleEvent('toggle', { oldState: 'open', newState: 'closed' }));
-  }, 0);
+  setTimeout(() => dispatch(dlg, new Event('close')), 0);
+  queueToggle(dlg, 'open', 'closed');
 }
 function requestDialogClose(dlg, rv) {
   if (!dlg.hasAttribute('open')) return;
@@ -3360,7 +3392,7 @@ defineProps(Document.prototype, {
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
   createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return nodeIterator(root, whatToShow, filter); },
   importNode(n, deep) {
-    if (n[I.OWNER] != null && n[I.OWNER] !== I.DOCID) return I.importForeign(n);
+    if (I.foreign(n)) return I.importForeign(n);
     const c = wrap(N.clone(nid(n), !!deep));
     I.mediaCloned(c[ID]);
     if (I.ceUpgrade && this === document) I.ceUpgrade(c[ID]);
@@ -3598,13 +3630,16 @@ function stateOf(el) {
     s = { node, player: 0, ms: null, currentSrc: '',
       networkState: NET_EMPTY, readyState: HAVE_NOTHING, duration: NaN,
       videoWidth: 0, videoHeight: 0, paused: true, ended: false,
-      seeking: false, seekingTo: null, volume: 1, rate: 1, defaultRate: 1,
+      // (`muted: null`: script has not set it, the attribute counts.)
+      seeking: false, seekingTo: null, volume: 1, muted: null, rate: 1, defaultRate: 1,
       preservesPitch: true, playPromises: [], playing: false, select: null, startAt: 0,
-      tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false };
+      tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
+      stream: null, unwatch: null, captures: null, captured: null };
     states.set(node, s);
   }
   return s;
 }
+const isMuted = el => stateOf(el).muted ?? has(el, 'muted');
 // An element outside the document lives as long as script can reach it, or as
 // long as it has something to do: play, or report how loading goes.
 const busy = new Map();
@@ -3708,7 +3743,58 @@ defineProps(TimeRanges.prototype, {
 Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });
 const ranges = flat => { const t = Object.create(TimeRanges.prototype); t[KEY] = flat || []; return t; };
 // --- resource selection ----------------------------------------------------
+// The element's `srcObject`, played as it changes: the first live video track
+// and all sound.
+function openStream(el, s) {
+  const ms = s.stream, video = isVideoNode(s.node);
+  const id = M.createStream(s.node, video);
+  if (!id) { fail(el, s, 4, 'The media stream cannot be played.'); return; }
+  s.player = id;
+  byPlayer.set(id, s.node);
+  M.volume(id, s.volume, isMuted(el));
+  const live = t => t.readyState === 'live';
+  const update = () => {
+    const shown = video ? ms.getVideoTracks().find(live) : null;
+    M.streamTracks(id, shown ? I.mstream.handle(shown) : 0, ms.getAudioTracks().filter(live).map(I.mstream.handle));
+  };
+  s.unwatch = I.mstream.watch(ms, () => {
+    update();
+    if (!ms.active && s.networkState === NET_LOADING) { s.networkState = NET_IDLE; setTimeout(() => { if (s.player === id) fire(el, 'suspend'); }, 0); }
+  });
+  update();
+}
+// `captureStream()`: every stream has its own tracks of what the element
+// plays, from the metadata to the end.
+function fillCaptures(s) {
+  if (!s.captures || !s.player || s.readyState < HAVE_METADATA || s.ended) return;
+  if (!s.captured) s.captured = s.stream ? s.stream.getTracks() : I.mstream.capturePlayer(s.player) || [];
+  for (const c of s.captures) if (!c.tracks) {
+    c.tracks = s.captured.map(t => s.stream ? t : t.clone());
+    for (const t of [...c.tracks].reverse()) I.mstream.add(c.stream, t);
+  }
+}
+function endCaptures(s) {
+  if (!s.captured) return;
+  if (!s.stream) for (const t of s.captured) t.stop();
+  s.captured = null;
+  for (const c of s.captures) {
+    const tracks = c.tracks || [];
+    c.tracks = null;
+    for (const t of tracks) { I.mstream.remove(c.stream, t); if (!s.stream) I.mstream.end(t); }
+  }
+}
+function captureStream(el) {
+  I.loadChunk('mstream');
+  const s = stateOf(el);
+  if (s.player && !s.stream && s.readyState >= HAVE_METADATA && !s.captured && !M.readable(s.player)) throw domErr('SecurityError', "Failed to execute 'captureStream' on 'HTMLMediaElement': Cannot capture from element with cross-origin data");
+  const c = { stream: I.mstream.newStream([]), tracks: null };
+  (s.captures || (s.captures = new Set())).add(c);
+  fillCaptures(s);
+  return c.stream;
+}
 function releasePlayer(s) {
+  endCaptures(s);
+  if (s.unwatch) { s.unwatch(); s.unwatch = null; }
   if (s.ms) {
     const k = s.ms[KEY];
     if (k.player) M.detachElement(k.player);
@@ -3764,7 +3850,7 @@ function attachMse(el, s, ms) {
   s.player = k.player;
   byPlayer.set(k.player, s.node);
   M.attachElement(k.player, s.node);
-  M.volume(k.player, s.volume, has(el, 'muted'));
+  M.volume(k.player, s.volume, isMuted(el));
   if (!isNaN(k.duration)) setDuration(el, s, k.duration);
   const opened = k.readyState !== 'open';
   k.readyState = 'open';
@@ -3772,7 +3858,7 @@ function attachMse(el, s, ms) {
 }
 function startLoad(el, force) {
   const s = stateOf(el);
-  const had = s.networkState !== NET_EMPTY;
+  const had = s.networkState !== NET_EMPTY, loading = s.networkState === NET_LOADING || s.networkState === NET_IDLE;
   releasePlayer(s);
   stopTick(s);
   rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
@@ -3789,7 +3875,10 @@ function startLoad(el, force) {
   s.presented = 0;
   s.current = 0;
   s.currentSrc = '';
-  if (had) fire(el, 'emptied');
+  if (had) {
+    if (loading) fire(el, 'abort');
+    fire(el, 'emptied');
+  }
   // The script goes on first: attributes set after `src` count.
   s.networkState = NET_NO_SOURCE;
   const select = () => {
@@ -3802,6 +3891,12 @@ function startLoad(el, force) {
   queueMicrotask(select);
 }
 function selectResource(el, s, force) {
+  if (s.stream) {
+    s.networkState = NET_LOADING;
+    fire(el, 'loadstart');
+    openStream(el, s);
+    return;
+  }
   const pick = selectedSource(s);
   if (!pick) {
     // No `src` and no usable `<source>`: wait for one (no error).
@@ -3833,7 +3928,7 @@ function openSource(el, s, pick) {
   if (!id) { fail(el, s, 4, 'The media type is not supported: ' + pick.url); return; }
   s.player = id;
   byPlayer.set(id, s.node);
-  M.volume(id, s.volume, has(el, 'muted'));
+  M.volume(id, s.volume, isMuted(el));
   M.rate(id, s.rate);
 }
 // --- players' events -------------------------------------------------------
@@ -3852,6 +3947,7 @@ function setReady(el, s, r) {
     const t = s.startAt;
     s.startAt = 0;
     if (t) setCurrentTime(el, s, t);
+    fillCaptures(s);
   }
   if (r >= HAVE_CURRENT_DATA && old < HAVE_CURRENT_DATA) fire(el, 'loadeddata');
   if (r >= HAVE_FUTURE_DATA && old < HAVE_FUTURE_DATA) fire(el, 'canplay');
@@ -3861,7 +3957,7 @@ function setReady(el, s, r) {
     if (!s.paused) fire(el, 'waiting');
   }
   maybePlaying(el, s);
-  if (s.paused && has(el, 'autoplay') && (has(el, 'muted') || M.activated()) && s.networkState !== NET_EMPTY) {
+  if (s.paused && has(el, 'autoplay') && (isMuted(el) || M.activated()) && s.networkState !== NET_EMPTY) {
     play(el).then(undefined, report);
   }
 }
@@ -3876,6 +3972,7 @@ function onEnded(el, s) {
   }
   s.paused = true;
   s.ended = true;
+  endCaptures(s);
   s.playing = false;
   stopTick(s);
   fire(el, 'timeupdate');
@@ -3911,13 +4008,13 @@ function onPlayerEvents(el, s, events) {
 function play(el) {
   const s = stateOf(el);
   if (!s.paused) return Promise.resolve();
-  if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); }
+  if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
   if (s.select) s.select();
   if (!s.player) {
     return Promise.reject(domErr('NotSupportedError', s.error ? s.error.message : 'The element has no supported sources.'));
   }
-  if (!has(el, 'muted') && s.volume > 0 && !M.activated()) {
+  if (!isMuted(el) && s.volume > 0 && !M.activated()) {
     s.paused = true;
     return Promise.reject(domErr('NotAllowedError', 'play() failed because the user did not interact with the document first.'));
   }
@@ -3945,6 +4042,8 @@ function pause(el) {
   fire(el, 'timeupdate');
 }
 function setCurrentTime(el, s, value) {
+  // (A live stream has no other time to go to.)
+  if (s.stream) return;
   let t = Number(value);
   if (!isFinite(t) || t < 0) t = 0;
   if (isFinite(s.duration)) t = Math.min(t, s.duration);
@@ -4306,9 +4405,14 @@ for (const [C, tag] of [[TextTrack, 'TextTrack'], [TextTrackList, 'TextTrackList
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
 // --- element members -------------------------------------------------------
-function syncVolume(el) {
+function setVolume(el, volume, muted) {
   const s = stateOf(el);
-  if (s.player) M.volume(s.player, s.volume, has(el, 'muted'));
+  if (volume === s.volume && muted === isMuted(el)) return;
+  s.volume = volume;
+  s.muted = muted;
+  if (s.player) M.volume(s.player, volume, muted);
+  keep(el, s);
+  setTimeout(() => fire(el, 'volumechange'), 0);
 }
 const mediaProto = p => {
   reflect(p, [['src', 'src', 'url'], ['autoplay', 'autoplay', 'bool'], ['loop', 'loop', 'bool'], ['controls', 'controls', 'bool'], ['crossOrigin', 'crossorigin', 'cors'], ['preload']]);
@@ -4323,25 +4427,23 @@ const mediaProto = p => {
     error() { return stateOf(this).error; },
     currentSrc() { return stateOf(this).currentSrc; },
     volume: [function () { return stateOf(this).volume; }, function (v) {
-      const s = stateOf(this);
-      let n = Number(v);
-      if (!isFinite(n)) throw new TypeError('The provided double value is non-finite.');
-      s.volume = Math.min(1, Math.max(0, n));
-      syncVolume(this);
+      const n = Number(v);
+      if (!isFinite(n)) throw new TypeError("Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.");
+      if (n < 0 || n > 1) throw domErr('IndexSizeError', `Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${n}) is outside the range [0, 1].`);
+      setVolume(this, n, isMuted(this));
     }],
-    muted: [function () { return has(this, 'muted'); }, function (v) {
-      if (v) setAttr(nid(this), 'muted', '');
-      else removeAttr(nid(this), 'muted');
-      syncVolume(this);
-    }],
+    muted: [function () { return isMuted(this); }, function (v) { setVolume(this, stateOf(this).volume, !!v); }],
     defaultMuted: [function () { return has(this, 'muted'); }, function (v) {
+      // Only the default: it does not change what is muted now.
+      const s = stateOf(this);
+      s.muted ??= has(this, 'muted');
       if (v) setAttr(nid(this), 'muted', '');
       else removeAttr(nid(this), 'muted');
-      syncVolume(this);
     }],
     playbackRate: [function () { return stateOf(this).rate; }, function (v) {
       const s = stateOf(this);
       const r = Number(v);
+      if (s.stream) return;
       if (!isFinite(r) || r <= 0) throw domErr('NotSupportedError', "The provided playback rate (" + v + ") is not in the supported playback range.");
       s.rate = r;
       if (s.player) M.rate(s.player, r);
@@ -4356,7 +4458,7 @@ const mediaProto = p => {
     buffered() { const s = stateOf(this); return ranges(s.player ? M.buffered(s.player) : []); },
     seekable() {
       const s = stateOf(this);
-      if (isNaN(s.duration)) return ranges([]);
+      if (isNaN(s.duration) || s.stream) return ranges([]);
       return ranges([0, s.duration]);
     },
     played() {
@@ -4366,8 +4468,15 @@ const mediaProto = p => {
     },
     textTracks() { return textTracksOf(this); },
     disableRemotePlayback: [function () { return !!ownState(this).drp; }, function (v) { ownState(this).drp = !!v; }],
-    srcObject: [function () { return null; }, function (v) {
-      if (v != null) throw domErr('NotSupportedError', 'MediaStream is not supported.');
+    srcObject: [function () { return stateOf(this).stream; }, function (v) {
+      if (v != null) {
+        if (typeof v === 'object') I.loadChunk('mstream');
+        if (typeof v !== 'object' || !I.mstream.is(v)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'.");
+      }
+      const s = stateOf(this);
+      releasePlayer(s);
+      s.stream = v ?? null;
+      startLoad(this);
     }],
   });
   defineProps(p, {
@@ -4377,6 +4486,7 @@ const mediaProto = p => {
     // `ignore_preload_none_`): Apple's hero video loads, then plays on
     // `canplay`.
     load() { startLoad(this, true); },
+    captureStream() { return captureStream(this); },
     canPlayType(type) {
       const t = nstr(type).trim();
       if (t === '') return '';
@@ -4530,9 +4640,23 @@ I.mediaControl = (id, kind, value) => {
     else pause(el);
   } else if (kind === 1) {
     el.muted = !el.muted;
-  } else if (kind === 2) {
-    const d = s.duration;
-    setCurrentTime(el, s, isFinite(d) ? value * d : 0);
+  } else if (kind === 6) {
+    (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).then(undefined, () => {});
+  } else {
+    // The sliders' `input` events come out of the controls (Chrome).
+    const moved = () => { const e = new Event('input', { bubbles: true, composed: true }); e[I.EV].trusted = true; dispatch(el, e); };
+    if (kind <= 3) {
+      const d = isFinite(s.duration) ? s.duration : 0, now = currentTimeOf(s);
+      const t = Math.min(d, Math.max(0, kind === 2 ? value * d : now + value * d));
+      if (t === now) return;
+      moved();
+      setCurrentTime(el, s, t);
+    } else {
+      const v = Math.min(1, Math.max(0, kind === 4 ? value : s.volume + value));
+      if (v === s.volume) return;
+      moved();
+      setVolume(el, v, isMuted(el));
+    }
   }
 };
 // `navigator.mediaCapabilities` (Media Capabilities §3).
@@ -5048,9 +5172,8 @@ htmlClass('HTMLInputElement', ['input'], p => {
       const id = this[ID];
       if (v == null || inputType(id) !== 'file') return;
       I.loadChunk('net');
-      if (!(v instanceof I.FileList)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': The provided value is not of type 'FileList'.");
-      const hs = [...v].map(f => f[KEY].handle).filter(h => h !== undefined);
-      F.setFiles(id, hs);
+      if (!(v instanceof I.FileList)) throw new TypeError("Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.");
+      const hs = I.assignFiles(id, [...v]);
       const m = memo(this, 'files', () => ({ key: null, list: null }));
       m.key = hs.join();
       m.list = v;
@@ -5267,7 +5390,7 @@ const TransitionEvent = evClass(Event, 'TransitionEvent', { propertyName: '', el
 // (the chunk loads before any of them is dispatched or constructed).
 const UIEvent = I.UIEvent;
 const FocusEvent = evClass(UIEvent, 'FocusEvent', { relatedTarget: null });
-const InputEvent = evClass(UIEvent, 'InputEvent', { data: null, inputType: '', isComposing: false });
+const InputEvent = evClass(UIEvent, 'InputEvent', { data: null, inputType: '', isComposing: false, dataTransfer: null });
 const ErrorEvent = evClass(Event, 'ErrorEvent', { message: '', filename: '', lineno: 0, colno: 0, error: null });
 const PromiseRejectionEvent = evClass(Event, 'PromiseRejectionEvent', { promise: null, reason: undefined });
 const PopStateEvent = evClass(Event, 'PopStateEvent', { state: null });
@@ -5285,58 +5408,88 @@ const clipFormat = f => { f = String(f).toLowerCase(); return f === 'text' ? 'te
 // `dropEffect` of the last accepting `dragover`.
 const EFFECTS = ['none', 'copy', 'link', 'move'];
 const ALLOWED = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
-const effectFor = a => (a === 'none' ? 'none' : a === 'link' || a === 'linkMove' ? 'link' : a === 'move' ? 'move' : 'copy');
+// Blink's default: a move if that is allowed, unless everything is.
+const effectFor = a => (a === 'none' ? 'none' : a === 'all' || a === 'uninitialized' ? 'copy' : /move/i.test(a) ? 'move' : a.startsWith('copy') ? 'copy' : 'link');
 const effectAllowedBy = (a, e) => e !== 'none' && (a === 'all' || a === 'uninitialized' || a.toLowerCase().includes(e));
 let dragStore = null;
-// `fileDrag`: the number of an OS file drag (0 for an in-page drag); its
-// store holds the dropped files (`files` readable in `drop` only).
+// The markup of a dragged link or image, its URLs absolute.
+function dragMarkup(el) {
+  const copy = el.cloneNode(true);
+  const all = [[copy, el]];
+  copy.querySelectorAll('[href],[src]').forEach((c, i) => all.push([c, el.querySelectorAll('[href],[src]')[i]]));
+  for (const [c, from] of all) for (const a of ['href', 'src']) if (c.hasAttribute(a) && typeof from[a] === 'string') c.setAttribute(a, from[a]);
+  return copy.outerHTML;
+}
+// What targets see comes through the platform: its formats first, in its
+// order (Chrome on Windows).
+const PLATFORM = ['text/plain', 'text/uri-list', 'text/html'];
+const targetTypes = items => { const own = [...items.keys()]; return [...PLATFORM.filter(t => items.has(t)), ...own.filter(t => !PLATFORM.includes(t))]; };
+// `fileDrag`: the number of a drag from elsewhere (0 for one of this
+// document): files of the OS (readable in `drop` only), or what a document
+// around this frame lets go over it.
 I.dragData = (type, targetId, fileDrag) => {
   if (fileDrag) {
     if (!dragStore || dragStore.fileDrag !== fileDrag) {
       I.loadChunk('net');
-      dragStore = { items: new Map(), effectAllowed: 'all', op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
+      const [allowed = 'all', ...flat] = forms().dragItems(), items = new Map();
+      for (let i = 0; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]);
+      dragStore = { items, effectAllowed: allowed, op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
     }
   } else if (type === 'dragstart' || !dragStore) {
     dragStore = { items: new Map(), effectAllowed: 'uninitialized', op: 'none' };
-    // Links and images carry their URL (Chrome).
+    // Links and images carry their URL and markup (Chrome).
     const src = type === 'dragstart' && targetId >= 0 ? I.wrap(targetId) : null;
-    const url = src && (src.localName === 'a' ? src.href : src.localName === 'img' ? src.currentSrc || src.src : '');
-    if (url) { dragStore.items.set('text/uri-list', url); dragStore.items.set('text/plain', url); }
+    const link = src && src.localName === 'a';
+    const url = link ? src.href : src && src.localName === 'img' ? src.currentSrc || src.src : '';
+    if (url) {
+      dragStore.items.set('text/uri-list', url);
+      if (link) dragStore.items.set('text/plain', url);
+      dragStore.items.set('text/html', dragMarkup(src));
+    }
   }
   const d = new DataTransfer();
   const k = d[KEY];
   k.items = dragStore.items;
   k.drag = dragStore;
+  k.target = type !== 'dragstart' && type !== 'drag' && type !== 'dragend';
   k.mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'protected';
   k.dropEffect = type === 'dragenter' || type === 'dragover' ? effectFor(dragStore.effectAllowed) : type === 'drop' || type === 'dragend' ? dragStore.op : 'none';
   return d;
 };
 // After a drag event: the answer the page gets (`dragover`: the drop is
 // accepted; others: canceled).
-I.dragDone = (type, ev, canceled) => {
+I.dragDone = (type, ev, canceled, targetId) => {
   const store = dragStore;
   if (!store) return canceled;
+  if (type === 'dragstart' && !canceled) forms().dragStart([store.effectAllowed, ...[...store.items].flat()]);
   if (type === 'dragover') {
     const e = ev.dataTransfer[KEY].dropEffect;
-    store.op = canceled && effectAllowedBy(store.effectAllowed, e) ? e : 'none';
+    if (canceled) store.op = effectAllowedBy(store.effectAllowed, e) ? e : 'none';
+    // Fields take text by themselves.
+    else store.op = store.effectAllowed !== 'none' && (store.items.has('text/plain') || store.items.has('text/uri-list')) && forms().takesText(targetId) ? 'copy' : 'none';
+    forms().dragOperation(store.op);
     return store.op !== 'none';
   }
   if (type === 'dragend') dragStore = null;
   return canceled;
 };
-I.dragEnded = () => { if (dragStore) dragStore.op = 'none'; };
+I.dragOp = op => { if (dragStore) dragStore.op = op; };
 getters(DataTransfer.prototype, {
-  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : k.drag && k.drag.fileDrag ? ['Files'] : [...k.items.keys(), ...(k.files && k.files.length ? ['Files'] : [])]); },
+  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...((k.drag && k.drag.files) || k.files || []).length ? ['Files'] : []]); },
   files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.drag && k.drag.fileDrag ? (k.mode === 'ro' ? k.drag.files : []) : k.files || []); },
   items() { I.loadChunk('misc'); return I.transferItems(this); },
   dropEffect: [function () { return this[KEY].dropEffect ?? 'none'; }, function (v) { if (EFFECTS.includes(v)) this[KEY].dropEffect = v; }],
-  effectAllowed: [function () { const k = this[KEY]; return k.drag ? k.drag.effectAllowed : 'none'; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],
+  effectAllowed: [function () { const k = this[KEY], a = k.drag ? k.drag.effectAllowed : 'none'; return a === 'uninitialized' && k.target && k.mode !== 'ro' ? 'all' : a; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],
 });
 defineProps(DataTransfer.prototype, {
   getData(f) { const k = this[KEY]; f = clipFormat(f); if (k.paste) return f === 'text/plain' ? forms().clipboardText() ?? '' : ''; return k.mode === 'protected' ? '' : k.items.get(f) ?? ''; },
   setData(f, v) { const k = this[KEY]; if (!k.paste && (!k.drag || k.mode === 'rw')) k.items.set(clipFormat(f), String(v)); },
   clearData(f) { const k = this[KEY]; if (k.paste || (k.drag && k.mode !== 'rw')) return; if (f === undefined) k.items.clear(); else k.items.delete(clipFormat(f)); },
-  setDragImage() {},
+  setDragImage(image, x, y) {
+    const k = this[KEY];
+    if (!(image instanceof G.Element)) throw new TypeError("Failed to execute 'setDragImage' on 'DataTransfer': parameter 1 is not of type 'Element'.");
+    if (k.drag && k.mode === 'rw') forms().dragImage(I.idOf(image), Math.trunc(+x) || 0, Math.trunc(+y) || 0);
+  },
 });
 const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
 const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
@@ -5571,6 +5724,14 @@ defineProps(CredentialsContainer.prototype, {
   create() { return Promise.reject(domErr('NotSupportedError', 'The user agent does not support public key credentials.')); },
   preventSilentAccess() { return Promise.resolve(); },
 });
+const legacyMedia = (got, name, c, ok, err) => {
+  needArgs(got, 3, name, 'Navigator');
+  for (const [i, f] of [[2, ok], [3, err]]) if (typeof f !== 'function') throw new TypeError(`Failed to execute '${name}' on 'Navigator': parameter ${i} is not of type 'Function'.`);
+  if (!G.isSecureContext) { G.setTimeout(() => err(domErr('NotSupportedError', 'Only secure origins are allowed (see: https://goo.gl/Y0ZkNV).')), 0); return; }
+  permChunk();
+  I.loadChunk('mstream');
+  I.mstream.getUserMedia(c, 'Navigator').then(s => ok(s), e => err(e));
+};
 class MediaCapabilities { constructor() { illegal(); } }
 const capabilityInfo = cfg => {
   const c = cfg && (cfg.video || cfg.audio);
@@ -5581,7 +5742,16 @@ const capabilityInfo = cfg => {
 };
 defineProps(MediaCapabilities.prototype, {
   decodingInfo(cfg) { return capabilityInfo(cfg); },
-  encodingInfo(cfg) { return capabilityInfo(cfg); },
+  async encodingInfo(cfg) {
+    const what = "Failed to execute 'encodingInfo' on 'MediaCapabilities': ";
+    if (!cfg || cfg.type === undefined) throw new TypeError(what + "Failed to read the 'type' property from 'MediaEncodingConfiguration': Required member is undefined.");
+    if (cfg.type !== 'webrtc') throw new TypeError(what + `The provided value '${cfg.type}' is not a valid enum value of type MediaEncodingType.`);
+    const types = [cfg.video, cfg.audio].filter(Boolean).map(c => String(c.contentType));
+    if (!types.length) throw new TypeError(what + 'The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.');
+    // What a peer connection can send.
+    const supported = typeof G.RTCPeerConnection === 'function' && types.every(t => /^(video\/vp8|audio\/(opus|pcmu|pcma))\s*(;|$)/i.test(t));
+    return { supported, smooth: supported, powerEfficient: false };
+  },
 });
 class WakeLock { constructor() { illegal(); } }
 defineProps(WakeLock.prototype, { request() { return Promise.reject(domErr('NotAllowedError', 'Wake Lock permission request denied')); } });
@@ -6310,7 +6480,7 @@ I.winOpen = (url, target, features) => {
 // `dispatchTrusted`) other than mouse/key.
 I.trustedInit = (kind, type, d, targetId, sp) => {
   if (kind === 'wheel') return [I.WheelEvent, I.wheelInit(d, sp)];
-  if (kind === 'drag' && type === 'dragend' && !d.dropped) I.dragEnded();
+  if (kind === 'drag' && (type === 'dragend' || type === 'drop')) I.dragOp(d.operation);
   if (kind === 'drag') return [I.DragEvent, { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: 0, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, detail: 0, which: 1, dataTransfer: I.dragData(type, targetId, d.fileDrag) }];
   if (kind === 'focus') return [I.FocusEvent, { relatedTarget: I.wrap(d.related) }];
   if (kind === 'input') return [I.InputEvent, { data: d.data ?? null, inputType: d.inputType, isComposing: d.composing }];
@@ -6731,6 +6901,8 @@ const navigatorMembers = {
   get mediaCapabilities() { return deviceApis().mediaCapabilities; },
   get wakeLock() { return deviceApis().wakeLock; },
   get scheduling() { return deviceApis().scheduling; },
+  getUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'getUserMedia', c, ok, err); },
+  webkitGetUserMedia(c, ok, err) { return legacyMedia(arguments.length, 'webkitGetUserMedia', c, ok, err); },
   getBattery() { return Promise.resolve(deviceApis().battery); },
   canShare() { return false; },
   share() { return Promise.reject(domErr('NotAllowedError', 'Must be handling a user gesture to perform a share request.')); },
@@ -7369,35 +7541,49 @@ defineProps(Geolocation.prototype, {
   clearWatch(id) { const w = watches.get(id); if (w) { watches.delete(id); G.clearTimeout(w.timer); } },
 });
 const geolocation = Object.create(Geolocation.prototype);
-// --- Media devices (no capture: a granted request fails to start the
-// source, as Chrome does when a device cannot be opened) --------------------
+// --- Media devices (capture itself: the `mstream` chunk) -------------------
 class MediaDevices extends EventTarget { constructor() { illegal(); } }
 class MediaDeviceInfo { constructor() { illegal(); } }
 getters(MediaDeviceInfo.prototype, { deviceId() { return this[KEY][1]; }, kind() { return this[KEY][0]; }, label() { return this[KEY][2]; }, groupId() { return this[KEY][3]; } });
 defineProps(MediaDeviceInfo.prototype, { toJSON() { return { deviceId: this.deviceId, kind: this.kind, label: this.label, groupId: this.groupId }; } });
 class InputDeviceInfo extends MediaDeviceInfo { constructor() { illegal(); super(); } }
-defineProps(InputDeviceInfo.prototype, { getCapabilities() { return {}; } });
+defineProps(InputDeviceInfo.prototype, { getCapabilities() { return structuredCaps(this[KEY][4]); } });
+const structuredCaps = c => Object.fromEntries(Object.entries(c || {}).map(([k, v]) => [k, Array.isArray(v) ? [...v] : typeof v === 'object' ? { ...v } : v]));
 const deviceInfo = row => { const d = Object.create((row[0] === 'audiooutput' ? MediaDeviceInfo : InputDeviceInfo).prototype); d[KEY] = row; return d; };
 const deviceRows = () => new Promise(r => platform(id => (P.devices(id), true), r));
 const CONSTRAINTS = ['aspectRatio', 'autoGainControl', 'brightness', 'channelCount', 'colorTemperature', 'contrast', 'deviceId', 'displaySurface', 'echoCancellation', 'exposureCompensation', 'exposureMode', 'exposureTime', 'facingMode', 'focusDistance', 'focusMode', 'frameRate', 'groupId', 'height', 'iso', 'latency', 'noiseSuppression', 'pan', 'pointsOfInterest', 'resizeMode', 'restrictOwnAudio', 'sampleRate', 'sampleSize', 'saturation', 'sharpness', 'suppressLocalAudioPlayback', 'tilt', 'torch', 'voiceIsolation', 'whiteBalanceMode', 'width', 'zoom'];
 defineProps(MediaDevices.prototype, {
-  enumerateDevices() { return deviceRows().then(rows => rows.map(deviceInfo)); },
-  getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
-  getUserMedia(c) {
-    const audio = !!(c && c.audio), video = !!(c && c.video);
-    if (!audio && !video) return Promise.reject(new TypeError("Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested"));
-    return deviceRows().then(rows => {
-      if ((audio && !rows.some(r => r[0] === 'audioinput')) || (video && !rows.some(r => r[0] === 'videoinput'))) throw domErr('NotFoundError', 'Requested device not found');
-      return ask([...(audio ? ['microphone'] : []), ...(video ? ['camera'] : [])]);
-    }).then(s => {
-      if (s !== 'granted') throw domErr('NotAllowedError', s === 'dismissed' ? 'Permission dismissed' : 'Permission denied');
-      throw domErr('NotReadableError', video ? 'Could not start video source' : 'Could not start audio source');
-    });
+  async enumerateDevices() {
+    const rows = await deviceRows();
+    // (Devices without a label are not the page's to know.)
+    if (rows.some(r => r[2] && r[0] !== 'audiooutput')) {
+      I.loadChunk('mstream');
+      const caps = await I.mstream.capabilities();
+      for (const r of rows) if (r[2]) r[4] = caps.get(r[0] + r[1]);
+    }
+    return rows.map(deviceInfo);
   },
+  getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
+  getUserMedia(c = undefined) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
   getDisplayMedia() { return Promise.reject(domErr('NotAllowedError', 'Permission denied')); },
 });
-onProps(MediaDevices, ['devicechange']);
 let mediaDevicesObj = null;
+// `devicechange`: only what `enumerateDevices()` shows this page counts.
+let shown = null;
+const watchDevices = t => {
+  if (t !== mediaDevicesObj || shown !== null) return;
+  shown = '';
+  deviceRows().then(rows => { shown = JSON.stringify(rows); });
+  I.loadChunk('mstream');
+  I.mstream.watchDevices();
+};
+I.devicesChanged = () => deviceRows().then(rows => {
+  const now = JSON.stringify(rows);
+  if (now === shown) return;
+  shown = now;
+  dispatch(mediaDevicesObj, new Event('devicechange'));
+});
+Object.defineProperty(MediaDevices.prototype, 'ondevicechange', { get() { return getHandler(this, 'devicechange'); }, set(f) { setHandler(this, 'devicechange', f); if (typeof f === 'function') watchDevices(this); }, enumerable: true, configurable: true });
 // --- Clipboard reads ----------------------------------------------------------
 class ClipboardItem {
   constructor(items, options) {
@@ -7429,7 +7615,7 @@ const clipboardRead = items => {
 };
 tag(PermissionStatus, Permissions, Notification, GeolocationCoordinates, GeolocationPosition, GeolocationPositionError, Geolocation, MediaDevices, MediaDeviceInfo, InputDeviceInfo, ClipboardItem);
 I.perm = {
-  permissions, geolocation, clipboardRead,
+  permissions, geolocation, clipboardRead, ask, platform, watchDevices,
   mediaDevices: () => G.isSecureContext ? mediaDevicesObj || (mediaDevicesObj = Object.create(MediaDevices.prototype)) : undefined,
   persist: () => P.persist(),
   persisted: () => P.state('persistent-storage') === 'granted',
@@ -8106,7 +8292,7 @@ function ensureRules(s) {
   if (s.rules) return s.rules;
   let text = s.src;
   if (s.kind === 'link') {
-    if (s.linkText === undefined) s.linkText = W.linkText(s.href);
+    if (s.linkText === undefined) s.linkText = W.linkText(s.href, s.owner == null ? null : N.getAttr(s.owner, 'crossorigin'));
     if (s.linkText === null) throw domErr('SecurityError', "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules");
     text = s.linkText;
   }
@@ -8290,7 +8476,8 @@ class Animation extends EventTarget {
   get timeline() { return this[KEY].timeline; }
   get id() { return this[KEY].id; }
   set id(v) { this[KEY].id = String(v); }
-  get playState() { return this[KEY].state; }
+  // (Over at once without a duration, although the event comes later.)
+  get playState() { const s = this[KEY]; return s.state === 'running' && s.effect && endTime(s) <= 0 ? 'finished' : s.state; }
   get pending() { return false; }
   get replaceState() { return 'active'; }
   get playbackRate() { return 1; }
@@ -8307,7 +8494,7 @@ class Animation extends EventTarget {
     }
     schedule(this);
   }
-  get currentTime() { const s = this[KEY]; return s.state === 'running' ? performance.now() - s.start : s.state === 'idle' ? null : s.hold; }
+  get currentTime() { const s = this[KEY]; return s.state === 'running' ? Math.min(performance.now() - s.start, Math.max(endTime(s), 0)) : s.state === 'idle' ? null : s.hold; }
   set currentTime(v) { const s = this[KEY]; s.hold = +v || 0; if (s.state === 'running') { s.start = performance.now() - s.hold; schedule(this); } }
   get ready() { return Promise.resolve(this); }
   get finished() { return this[KEY].finished; }
@@ -8342,7 +8529,7 @@ class Animation extends EventTarget {
   persist() {}
   commitStyles() { applyEnd(this[KEY], false); }
 }
-Object.setPrototypeOf(Animation.prototype, I.handlerProxy);
+getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
 function endTime(s) {
   const t = s.effect ? s.effect[KEY].timing : null;
   return t ? t.delay + t.duration * t.iterations + t.endDelay : 0;
@@ -8419,7 +8606,8 @@ function finishAnimation(a) {
   if ((fill === 'forwards' || fill === 'both') && !s.saved) applyEnd(s, true);
   if (fill !== 'forwards' && fill !== 'both') untrack(a);
   s.resolve(a);
-  dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() }));
+  // (After the reactions to `finished`.)
+  queueMicrotask(() => { dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() })); });
 }
 function animate(el, keyframes, opts) {
   const a = new Animation(new KeyframeEffect(el, keyframes, opts), timeline);
@@ -12294,7 +12482,7 @@ function defNode(name, kindCode, ins, outs, init, Base = AudioNode) {
       const k = this[KEY], o = opts || {};
       k.kind = kindCode;
       if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
-      init.call(this, k, o, ctx);
+      init.call(this, k, o, ctx, opts !== undefined);
       register(this, kindCode);
       channelOptions(this, o);
     }
@@ -12666,9 +12854,40 @@ const MediaElementAudioSourceNode = defNode('MediaElementAudioSourceNode', K_MED
   k.tapRetries = 0;
 });
 paramProps(MediaElementAudioSourceNode, ['mediaElement']);
-const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o) { k.mediaStream = o.mediaStream ?? null; });
+// Sources play as long as their context does, not only while script holds
+// them.
+const liveSources = new WeakMap();
+const checkStream = (what, s) => {
+  I.loadChunk('mstream');
+  if (!I.mstream.is(s)) return false;
+  if (!s.getAudioTracks().length) throw domErr('InvalidStateError', what + 'MediaStream has no audio track');
+  return true;
+};
+const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx, given) {
+  const what = "Failed to construct 'MediaStreamAudioSourceNode': ";
+  if (!given) throw new TypeError(what + '2 arguments required, but only 1 present.');
+  if (o.mediaStream === undefined) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
+  if (!checkStream(what, o.mediaStream)) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.");
+  k.mediaStream = o.mediaStream;
+  const track = o.mediaStream.getAudioTracks().reduce((a, b) => b.id < a.id ? b : a);
+  k.after.push((e, id) => {
+    A.setStreamSource(e, id, I.mstream.handle(track));
+    let live = liveSources.get(ctx);
+    if (!live) liveSources.set(ctx, (live = new Map()));
+    for (const [n, t] of live) if (t.readyState === 'ended') live.delete(n);
+    live.set(this, track);
+  });
+});
 paramProps(MediaStreamAudioSourceNode, ['mediaStream']);
-const MediaStreamAudioDestinationNode = defNode('MediaStreamAudioDestinationNode', K_STREAM_DST, 1, 0, function (k) { k.stream = null; k.mode = 'explicit'; });
+const MediaStreamAudioDestinationNode = defNode('MediaStreamAudioDestinationNode', K_STREAM_DST, 1, 0, function (k) {
+  I.loadChunk('mstream');
+  k.mode = 'explicit';
+  const settings = { channelCount: 2, deviceId: 'WebAudio-' + G.crypto.randomUUID(), latency: 0.01, sampleRate: 48000, sampleSize: 16 };
+  const caps = { autoGainControl: [false], deviceId: settings.deviceId, echoCancellation: [false], noiseSuppression: [false], sampleSize: { max: 16, min: 16 }, voiceIsolation: [false] };
+  const make = h => { k.stream = I.mstream.newStream([I.mstream.wrapTrack(h, { kind: 'audio', label: 'MediaStreamAudioDestinationNode', settings, caps, node: this })]); };
+  if (engineOf(k.ctx)) k.after.push((e, id) => make(A.streamDestination(e, id)));
+  else make(0);
+});
 paramProps(MediaStreamAudioDestinationNode, ['stream']);
 // ScriptProcessorNode: the render graph hands every full input block to
 // `A.events()` (delivered by `I.audioDeliver` on the event loop) and plays
@@ -13059,7 +13278,12 @@ class AudioContext extends BaseAudioContext {
     attachMediaElement(node, el);
     return node;
   }
-  createMediaStreamSource(s) { return new MediaStreamAudioSourceNode(this, { mediaStream: s }); }
+  createMediaStreamSource(s) {
+    const what = "Failed to execute 'createMediaStreamSource' on 'AudioContext': ";
+    if (!arguments.length) throw new TypeError(what + '1 argument required, but only 0 present.');
+    if (!checkStream(what, s)) throw new TypeError(what + "parameter 1 is not of type 'MediaStream'.");
+    return new MediaStreamAudioSourceNode(this, { mediaStream: s });
+  }
   createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
 }
 const attachMediaElement = (node, el) => {
@@ -13368,7 +13592,7 @@ const SHAPES = [
   'IDBKeyRange.lowerBound:1 IDBKeyRange.upperBound:1 IDBObjectStore.prototype.add:1 IDBObjectStore.prototype.count:0',
   'IDBObjectStore.prototype.getAll:0 IDBObjectStore.prototype.getAllKeys:0 IDBObjectStore.prototype.openCursor:0',
   'IDBObjectStore.prototype.openKeyCursor:0 IDBObjectStore.prototype.put:1 Image:0 ImageData:2 KeyframeEffect:1 MediaList:0',
-  'MediaSource.prototype.endOfStream:0 MediaStreamAudioDestinationNode:1 MimeTypeArray.prototype.item:1 MimeTypeArray.prototype.namedItem:1',
+  'MediaSource.prototype.endOfStream:0 MediaStream:0 MediaStreamTrack:0 MediaStreamAudioDestinationNode:1 MediaStreamAudioSourceNode:2 MimeTypeArray.prototype.item:1 MimeTypeArray.prototype.namedItem:1',
   'NodeList.prototype.forEach:1 Notification:1 Notification.requestPermission:0 OfflineAudioContext:1 OfflineAudioContext.prototype.suspend:1',
   'OffscreenCanvas.prototype.convertToBlob:0 OffscreenCanvas.prototype.getContext:1 Option:0 OscillatorNode:1 PannerNode:1 Path2D:0',
   'Path2D.prototype.addPath:1 Path2D.prototype.arc:5 Path2D.prototype.ellipse:7 Path2D.prototype.roundRect:4 PerformanceEntry:0',
@@ -13447,7 +13671,10 @@ function caret(node, offset) { sel().collapse(node, offset); }
 function fire(host, type, inputType, data, ranges) {
   // IME composition updates cannot be canceled (Chrome).
   const composing = inputType === 'insertCompositionText';
-  const ev = new G.InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput' && !composing, composed: true, inputType, data: data ?? null, isComposing: composing });
+  // What comes from a clipboard or a drag is in `dataTransfer`, not `data`.
+  let dataTransfer = null;
+  if (/^insertFrom(Paste|Drop)$/.test(inputType)) { dataTransfer = new G.DataTransfer(); dataTransfer.setData('text/plain', data ?? ''); data = null; }
+  const ev = new G.InputEvent(type, { bubbles: true, cancelable: type === 'beforeinput' && !composing, composed: true, inputType, data: data ?? null, isComposing: composing, dataTransfer });
   ev[EV].trusted = true;
   if (ranges) {
     const statics = ranges.map(r => new G.StaticRange({ startContainer: r.startContainer, startOffset: r.startOffset, endContainer: r.endContainer, endOffset: r.endOffset }));
@@ -13734,6 +13961,19 @@ const TAGS = { formatBold: 'b', formatItalic: 'i', formatUnderline: 'u', formatS
 I.editCommand = (command, data, at) => {
   const r = range();
   if (!r) return false;
+  // Drops: a word among words gets its spaces (Blink's smart replace); of
+  // dropped markup only the images are taken, without any other attribute.
+  const word = command === 'insertWordFromDrop';
+  let images = null;
+  if (command === 'insertImageFromDrop') {
+    images = [...new G.DOMParser().parseFromString(data, 'text/html').images].map(from => {
+      const img = document.createElement('img');
+      for (const a of ['src', 'alt', 'width', 'height']) if (from.hasAttribute(a)) img.setAttribute(a, a === 'src' ? from.src : from.getAttribute(a));
+      return img;
+    });
+    data = '';
+  }
+  if (word || images) command = 'insertFromDrop';
   const host = hostOf(r.startContainer);
   if (!host || hostOf(r.endContainer) !== host) return false;
   if (command === 'selectAll') { sel().selectAllChildren(host); return true; }
@@ -13770,12 +14010,25 @@ I.editCommand = (command, data, at) => {
   if (!fire(host, 'beforeinput', command, data, [target])) return true;
   if (!command.startsWith('history')) record(host, command);
   switch (command) {
-    case 'insertText': case 'insertReplacementText': case 'insertFromPaste': {
-      const lines = String(data ?? '').replace(/\r\n?/g, '\n').split('\n');
+    case 'insertText': case 'insertReplacementText': case 'insertFromPaste': case 'insertFromDrop': {
       let cur = range();
+      if (images) {
+        for (const img of images.reverse()) cur.insertNode(img);
+        cur.collapse(false);
+        caret(cur.startContainer, cur.startOffset);
+        break;
+      }
+      let inserted = String(data ?? '');
+      const near = cur.startContainer;
+      if (word && near.nodeType === 3) {
+        const joined = s => /^[\p{L}\p{N}]{2}$/u.test(s);
+        if (joined(near.data.slice(0, cur.startOffset).slice(-1) + inserted.slice(0, 1))) inserted = ' ' + inserted;
+        if (joined(inserted.slice(-1) + near.data.slice(cur.endOffset).slice(0, 1))) inserted += ' ';
+      }
+      const lines = inserted.replace(/\r\n?/g, '\n').split('\n');
       lines.forEach((line, k) => {
         if (k) { insertParagraph(cur, host); cur = range(); }
-        if (line) { for (const ch of command === 'insertFromPaste' ? [line] : [line]) insertText(cur, host, ch); cur = range(); }
+        if (line) { insertText(cur, host, line); cur = range(); }
       });
       break;
     }
@@ -13803,7 +14056,7 @@ I.editCommand = (command, data, at) => {
       if (TAGS[command]) { if (!format(r, host, TAGS[command])) return true; break; }
       return false;
   }
-  fire(host, 'input', command, command === 'insertText' || command === 'insertFromPaste' || command === 'insertReplacementText' || command === 'insertCompositionText' ? data || null : null);
+  fire(host, 'input', command, /^insert(Text|FromPaste|FromDrop|ReplacementText|CompositionText)$/.test(command) ? data || null : null);
   return true;
 };
 const EXEC = { undo: 'historyUndo', redo: 'historyRedo', inserttext: 'insertText', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', insertparagraph: 'insertParagraph', insertlinebreak: 'insertLineBreak', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough', selectall: 'selectAll' };

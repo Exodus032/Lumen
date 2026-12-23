@@ -17,7 +17,7 @@ const ALFA_WOFF2: &[u8] = include_bytes!("fixtures/AlfaSlabOne.woff2");
 fn face(family: &str, weight: (u16, u16), style: FontStyle, ranges: &[(u32, u32)]) -> FontFace {
     FontFace {
         family: family.into(),
-        sources: Arc::from([lumen_common::style::FontSource {
+        sources: Arc::from([lumen_common::style::FontSource::Url {
             url: Url::parse("https://example.com/f.woff2").unwrap(),
             format: None,
         }]),
@@ -25,6 +25,7 @@ fn face(family: &str, weight: (u16, u16), style: FontStyle, ranges: &[(u32, u32)
         style,
         unicode_range: Arc::from(ranges),
         display: FontDisplay::Auto,
+        overrides: Default::default(),
     }
 }
 
@@ -35,6 +36,7 @@ fn desc(family: &str, scope: FontScope) -> FontDescriptor {
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
         scope,
+        script: Default::default(),
     }
 }
 

@@ -20,7 +20,7 @@
 //!   headers, cookie policy, redirect loop, decompression, body limit and
 //!   streaming. `LUMEN_HTTP2=0` disables HTTP/2.
 //! * `http`/`https` through **one** shared [`ureq::Agent`]: rustls, connection
-//!   pool, transparent gzip/brotli decoding, 30 s connect/response/per-read
+//!   pool, 30 s connect/response/per-read
 //!   timeouts and a [`BODY_LIMIT`] of 32 MiB on the decoded body (→
 //!   [`Error::TooLarge`]). Non-2xx statuses are returned as `Ok(Response)`.
 //! * Redirects (at most [`MAX_REDIRECTS`], only to `http`/`https` URLs) are
@@ -37,7 +37,10 @@
 //! * `data:` (percent-encoded and base64), `file:` (MIME from the extension,
 //!   directories as an HTML listing), `about:blank` and `about:newtab`.
 //! * A bounded in-memory LRU cache (8 MiB total budget, `GET` only) honouring
-//!   `Cache-Control`/`Expires` and [`CacheMode`].
+//!   `Cache-Control`/`Expires`, `Vary` and [`CacheMode`].
+//! * With a proxy (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`) everything goes
+//!   through it: HTTP over ureq's HTTP/1.1, WebSockets through a tunnel
+//!   (`proxy.rs`), no HTTP/3.
 //!
 //! When a response carries no `Content-Type`, one is sniffed from the body
 //! (image magic bytes, HTML signatures, otherwise `text/plain`) and added.
@@ -54,7 +57,10 @@ mod h3;
 mod hpack;
 mod huffman;
 mod local;
+mod proxy;
 mod quic;
+#[cfg(test)]
+mod quic_loopback;
 mod sniff;
 mod socket;
 mod tcp;
@@ -65,14 +71,16 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use lumen_common::fetch::MAX_REDIRECTS;
-use lumen_common::fetch::{Walk, method_name};
+use lumen_common::fetch::{SiteContext, Walk, method_name};
 use lumen_common::net::{
     CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
-    FetchStream, FetchTiming, Fetcher, Method, Mode, Request, Response, ResponseHead, SameSite,
+    FetchStream, FetchTiming, Fetcher, Initiator, Method, Mode, Request, Response, ResponseHead,
+    SameSite,
     Tainting, WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
 };
 use lumen_common::prefs::{EnginePrefs, Prefs};
 use lumen_common::{Error, Result, Url, site};
+use ureq::http::{HeaderName, HeaderValue};
 
 use crate::cache::MemoryCache;
 pub use crate::cookie::CookieIn;
@@ -102,8 +110,11 @@ pub struct NetFetcher {
     agent: ureq::Agent,
     /// Connections of requests without credentials, created on first use.
     anonymous: OnceLock<ureq::Agent>,
-    /// TLS over TCP for both agents and the HTTP/2 connection pool.
+    /// TLS for both agents and HTTP/3, and the HTTP/2 connection pool.
     tcp: Arc<tcp::Tcp>,
+    proxy: Option<ureq::Proxy>,
+    /// [`H3_TIMEOUT`] except in tests.
+    h3_timeout: Duration,
     cache: Mutex<MemoryCache>,
     /// `%APPDATA%\Lumen\cookies.tsv` when persistence is enabled.
     cookie_file: Option<PathBuf>,
@@ -140,14 +151,16 @@ impl Default for NetFetcher {
 impl NetFetcher {
     /// Create the fetcher (cheap: no connections are opened until first use).
     pub fn new() -> NetFetcher {
-        NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()))
+        NetFetcher::with_tcp(Arc::new(tcp::Tcp::new()), ureq::Proxy::try_from_env())
     }
 
-    fn with_tcp(tcp: Arc<tcp::Tcp>) -> NetFetcher {
+    fn with_tcp(tcp: Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>) -> NetFetcher {
         NetFetcher {
-            agent: new_agent(&tcp, false),
+            agent: new_agent(&tcp, proxy.clone(), false),
             anonymous: OnceLock::new(),
             tcp,
+            proxy,
+            h3_timeout: H3_TIMEOUT,
             cache: Mutex::default(),
             cookie_file: None,
             jar: Arc::default(),
@@ -166,9 +179,21 @@ impl NetFetcher {
         self
     }
 
-    /// Drop every cached response ("Clear browsing data": cache).
+    /// Drop every cached response ("Clear browsing data": cache) and what
+    /// else servers left here.
     pub fn clear_cache(&self) {
         *self.cache() = MemoryCache::default();
+        self.forget_servers();
+    }
+
+    /// Drop alternative services (and their file) and TLS session tickets: a
+    /// server can know a client again by either.
+    fn forget_servers(&self) {
+        self.alt_svc().clear();
+        if let Some(path) = &self.alt_svc_file {
+            self.alt_svc().save(path, Instant::now());
+        }
+        self.tcp.forget();
     }
 
     /// Bytes the HTTP memory cache currently holds (≤ 8 MiB).
@@ -177,10 +202,12 @@ impl NetFetcher {
     }
 
     /// Delete every cookie, imported ones included, and rewrite the cookie
-    /// file ("Clear browsing data": cookies).
+    /// file ("Clear browsing data": cookies); with them everything else that
+    /// identifies this profile to servers.
     pub fn clear_cookies(&self) {
         self.jar().clear();
         self.save_cookies();
+        self.forget_servers();
     }
 
     /// Persist cookies at `path` and re-install the ones already written
@@ -306,32 +333,52 @@ impl NetFetcher {
     }
 
     fn anonymous(&self) -> &ureq::Agent {
-        self.anonymous.get_or_init(|| new_agent(&self.tcp, true))
+        self.anonymous
+            .get_or_init(|| new_agent(&self.tcp, self.proxy.clone(), true))
     }
 
-    /// The cache entry `request` uses at the current hop of `walk`: like
-    /// Chrome's, entries are partitioned by the top-level site and by
-    /// whether the request had credentials, so a page cannot get at a body
-    /// another site's cookies produced.
+    /// The cache entry `request` uses at the current hop of `walk`. Entries
+    /// are partitioned by the top-level site, by the site that asks (a frame
+    /// shares nothing with the page around it, neither reading what its
+    /// cookies produced nor choosing what it gets) and by which cookies the
+    /// request may carry.
     fn cache_key(request: &Request, walk: &Walk<'_>) -> String {
-        let top = request.top_level.as_ref().unwrap_or(&walk.url);
-        let host = top.host_str().unwrap_or_default();
+        let cookies = match walk.site_context() {
+            _ if !walk.with_credentials() => '-',
+            SiteContext::CrossSite => 'c',
+            SiteContext::LaxUnsafe => 'u',
+            SiteContext::Lax => 'l',
+            SiteContext::Strict => 's',
+        };
+        let from = match &request.initiator {
+            // (What a document may get depends on `cookies` alone.)
+            _ if request.destination == Destination::Document => String::new(),
+            Initiator::Browser => "browser".to_owned(),
+            Initiator::LocalFile => "file".to_owned(),
+            Initiator::Origin(origin) => site::site_key(origin),
+        };
         format!(
-            "{}{} {}://{} {}",
-            if walk.with_credentials() { "+" } else { "-" },
-            if request.cross_site_ancestor { "x" } else { "" },
-            top.scheme(),
-            site::registrable_domain(host).unwrap_or(host),
+            "{cookies} {} {from} {}",
+            partition(request, walk),
             without_fragment(&walk.url),
         )
     }
 
+    /// Drop what is cached for `walk`'s current URL, in every partition.
+    fn invalidate(&self, walk: &Walk<'_>) {
+        self.cache().remove_url(without_fragment(&walk.url));
+    }
+
     /// A fresh cached response this request may see.
     fn cached(&self, request: &Request, walk: &Walk<'_>, key: &str) -> Option<Response> {
-        if request.method != Method::Get || request.cache != CacheMode::Default {
+        if request.method != Method::Get
+            || request.cache != CacheMode::Default
+            || has_authorization(&request.headers)
+        {
             return None;
         }
-        let mut hit = self.cache().get(key, Instant::now())?;
+        let sent = || self.hop_headers(self.prefs.get(), request, walk).0;
+        let mut hit = self.cache().get(key, sent, Instant::now())?;
         // Cached for a request without CORS: ask the server again.
         walk.check_response(&hit.headers).ok()?;
         hit.url.set_fragment(request.url.fragment());
@@ -346,36 +393,63 @@ impl NetFetcher {
         }
         let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
         if unsafe_method {
-            self.cache().remove(&key);
+            self.invalidate(&walk);
         }
-        let (walk, hop) = self.follow(request, walk, true)?;
+        let (walk, hop, sent) = self.follow(request, walk, true)?;
+        if unsafe_method {
+            self.invalidate(&walk);
+        }
         let key = Self::cache_key(request, &walk);
         let response = read_response(request, walk, hop)?;
-        if unsafe_method {
-            self.cache().remove(&key);
-        } else if request.method == Method::Get
+        if request.method == Method::Get
             && request.cache != CacheMode::NoStore
             && response.tainting != Tainting::OpaqueRedirect
+            && !has_authorization(&request.headers)
         {
             self.cache()
-                .store(key, &response, Instant::now(), SystemTime::now());
+                .store(key, &response, &sent, Instant::now(), SystemTime::now());
         }
         Ok(response)
     }
 
+    /// The headers of the current hop, cookies included, and whether it may
+    /// carry and store cookies.
+    fn hop_headers(
+        &self,
+        prefs: Prefs,
+        request: &Request,
+        walk: &Walk<'_>,
+    ) -> (Vec<(String, String)>, bool) {
+        let third_party = prefs.block_third_party_cookies
+            && request
+                .top_level
+                .as_ref()
+                .is_some_and(|top| site::is_third_party(&walk.url, top));
+        let with_cookies = walk.with_credentials() && !third_party;
+        let mut headers = request_headers(prefs, request, walk, None);
+        if with_cookies {
+            let cookies = self.jar().header(&walk.url, walk.site_context(), true);
+            if !cookies.is_empty() {
+                headers.push(("cookie".to_owned(), cookies));
+            }
+        }
+        (headers, with_cookies)
+    }
+
     /// Send `request` and follow its redirects to the final response: the
-    /// one redirect loop of all protocols. `buffered`: the caller waits for
-    /// the whole body anyway, so HTTP/3 (which delivers it at once) may
-    /// answer.
+    /// one redirect loop of all protocols. Also returns the headers of the
+    /// last hop's request. `buffered`: the caller waits for the whole body
+    /// anyway, so HTTP/3 (which delivers it at once) may answer.
     fn follow<'a>(
         &self,
         request: &Request,
         mut walk: Walk<'a>,
         buffered: bool,
-    ) -> Result<(Walk<'a>, Hop)> {
+    ) -> Result<(Walk<'a>, Hop, Headers)> {
         let prefs = self.prefs.get();
         let mut redirects = Some(0);
         loop {
+            let partition = partition(request, &walk);
             if let Some(names) = walk.preflight() {
                 let hop = self.send(
                     &Exchange {
@@ -385,38 +459,27 @@ impl NetFetcher {
                         headers: request_headers(prefs, request, &walk, Some(&names)),
                         destination: request.destination,
                         anonymous: true,
+                        partition: &partition,
                     },
                     buffered,
                 )?;
                 walk.check_preflight(&names, hop.status, &hop.headers)?;
             }
-            let third_party = prefs.block_third_party_cookies
-                && request
-                    .top_level
-                    .as_ref()
-                    .is_some_and(|top| site::is_third_party(&walk.url, top));
-            let with_cookies = walk.with_credentials() && !third_party;
-            let context = walk.site_context();
-            let mut headers = request_headers(prefs, request, &walk, None);
+            let (headers, with_cookies) = self.hop_headers(prefs, request, &walk);
+            let exchange = Exchange {
+                url: &walk.url,
+                method: walk.method,
+                body: walk.body,
+                headers,
+                destination: request.destination,
+                anonymous: !with_cookies,
+                partition: &partition,
+            };
+            let started = Instant::now();
+            let hop = self.send(&exchange, buffered)?;
+            let sent = exchange.headers;
             if with_cookies {
-                let cookies = self.jar().header(&walk.url, context, true);
-                if !cookies.is_empty() {
-                    headers.push(("cookie".to_owned(), cookies));
-                }
-            }
-            let sent = Instant::now();
-            let hop = self.send(
-                &Exchange {
-                    url: &walk.url,
-                    method: walk.method,
-                    body: walk.body,
-                    headers,
-                    destination: request.destination,
-                    anonymous: !with_cookies,
-                },
-                buffered,
-            )?;
-            if with_cookies {
+                let context = walk.site_context();
                 let mut set = hop
                     .headers
                     .iter()
@@ -430,13 +493,14 @@ impl NetFetcher {
                 }
             }
             self.learn_alt_svc(
+                &partition,
                 &walk.url,
                 hop.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             );
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {
-                self.remember_timing(request, &hop, sent, redirects.unwrap_or(0));
-                return Ok((walk, hop));
+                self.remember_timing(request, &hop, started, redirects.unwrap_or(0));
+                return Ok((walk, hop, sent));
             }
             // (Only a chain within one origin is told.)
             redirects = match redirects {
@@ -477,6 +541,17 @@ impl NetFetcher {
     /// over the origin's HTTP/2 connection when its server speaks `h2`,
     /// otherwise over HTTP/1.1.
     fn send(&self, x: &Exchange<'_>, buffered: bool) -> Result<Hop> {
+        for (name, value) in &x.headers {
+            HeaderName::from_bytes(name.as_bytes())
+                .map(drop)
+                .map_err(ureq::http::Error::from)
+                .and_then(|()| {
+                    HeaderValue::from_bytes(value.as_bytes())
+                        .map(drop)
+                        .map_err(ureq::http::Error::from)
+                })
+                .map_err(|e| Error::Other(format!("invalid request: {e}")))?;
+        }
         if buffered && let Some(hop) = self.try_h3(x) {
             return Ok(hop);
         }
@@ -484,7 +559,7 @@ impl NetFetcher {
             (Some(host), Some(port))
                 if x.url.scheme() == "https"
                     && self.tcp.http2_enabled()
-                    && self.agent.config().proxy().is_none() =>
+                    && self.proxy.is_none() =>
             {
                 Some(tcp::PoolKey {
                     host: host
@@ -533,18 +608,6 @@ impl NetFetcher {
         {
             // Chrome sends it first.
             headers.insert(0, ("content-length".to_owned(), body.len().to_string()));
-        }
-        // The same validation the HTTP/1.1 request builder applies.
-        for (name, value) in &headers {
-            ureq::http::HeaderName::from_bytes(name.as_bytes())
-                .map(drop)
-                .map_err(ureq::http::Error::from)
-                .and_then(|()| {
-                    ureq::http::HeaderValue::from_bytes(value.as_bytes())
-                        .map(drop)
-                        .map_err(ureq::http::Error::from)
-                })
-                .map_err(|e| Error::Other(format!("invalid request: {e}")))?;
         }
         // Chrome's RFC 9218 priority header (it sends one on HTTP/2).
         if uses_chrome_ua(url) {
@@ -665,8 +728,7 @@ impl NetFetcher {
             })
             .collect();
         let status = res.status().as_u16();
-        // ureq decodes gzip and br itself (and drops the header); the other
-        // codings Lumen advertises are decoded by `Hop::reader`.
+        // Decoded by `Hop::reader`.
         let coding = (x.method != Method::Head && !matches!(status, 204 | 304))
             .then(|| {
                 headers
@@ -699,6 +761,29 @@ struct Exchange<'a> {
     destination: Destination,
     /// Without credentials: on connections of its own.
     anonymous: bool,
+    /// The top-level site it is made under.
+    partition: &'a str,
+}
+
+/// The site of the top-level document `request` is made under: a document's
+/// own.
+fn partition(request: &Request, walk: &Walk<'_>) -> String {
+    let top = match &request.top_level {
+        Some(top) if request.destination != Destination::Document => top,
+        _ => &walk.url,
+    };
+    // (Opaque origins would each be a partition: `about:`, `data:` pages.)
+    match top.host_str() {
+        Some(_) => site::site_key(&top.origin()),
+        None => top.scheme().to_owned(),
+    }
+}
+
+/// Such a response is for whoever knows the secret: not for the cache.
+fn has_authorization(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
 }
 
 /// Read the body of the final hop.
@@ -712,7 +797,8 @@ fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Resp
         if declared.is_some_and(|len| len > BODY_LIMIT as u64) {
             return Err(Error::TooLarge);
         }
-        let capacity = declared.map_or(0, |len| len as usize);
+        // (A header alone reserves no more than this.)
+        let capacity = declared.map_or(0, |len| len.min(1 << 20) as usize);
         let mut body = Vec::with_capacity(capacity);
         let h2 = res.is_h2();
         if let Err(e) = res.reader().read_to_end(&mut body) {
@@ -745,6 +831,8 @@ fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Resp
     })
 }
 
+type Headers = Vec<(String, String)>;
+
 /// One response hop from any protocol: status, headers (minus
 /// `Content-Encoding`/`Content-Length` when the body is decoded) and the
 /// body still to be read.
@@ -756,8 +844,7 @@ struct Hop {
 
 enum HopBody {
     H1(ureq::Body),
-    /// An HTTP/1.1 body in a content coding ureq does not decode (deflate,
-    /// zstd): decoded here.
+    /// An HTTP/1.1 body in a content coding.
     H1Coded(ureq::Body, &'static str),
     H2(H2Reader<'static>),
     /// An HTTP/3 body, complete and decoded.
@@ -831,9 +918,33 @@ fn known_coding(value: &str) -> Option<&'static str> {
 fn content_decoder<'a, R: Read + Send + 'a>(coding: &str, body: R) -> Box<dyn Read + Send + 'a> {
     match coding {
         "gzip" => Box::new(flate2::read::MultiGzDecoder::new(body)),
-        "br" => Box::new(brotli_decompressor::Decompressor::new(body, 32 * 1024)),
+        "br" => Box::new(brotli_decompressor::Decompressor::new(
+            NoLargeWindow {
+                inner: body,
+                started: false,
+            },
+            32 * 1024,
+        )),
         "deflate" => Box::new(flate2::read::ZlibDecoder::new(body)),
         _ => Box::new(ZstdReader::Pending(Some(body))),
+    }
+}
+
+/// Refuses brotli's "large window" extension, which HTTP does not have (nor
+/// does Chrome) but the decoder accepts: a few bytes could make it reserve
+/// 1 GiB. Its marker, a value RFC 7932 leaves unused, leads the stream.
+struct NoLargeWindow<R> {
+    inner: R,
+    started: bool,
+}
+
+impl<R: Read> Read for NoLargeWindow<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 && !std::mem::replace(&mut self.started, true) && buf[0] & 0x7f == 0x11 {
+            return Err(std::io::Error::other("window too large"));
+        }
+        Ok(n)
     }
 }
 
@@ -860,9 +971,8 @@ impl<R: Read> Read for ZstdReader<R> {
     }
 }
 
-/// An HTTP/2 response body (or an HTTP/1.1 one in a coding ureq does not
-/// decode), decoded like ureq decodes HTTP/1.1 ones, with the body limit
-/// and every decoding/limit error carried as an [`h2::BodyError`].
+/// An HTTP/2 response body or a coded HTTP/1.1 one, decoded, with the body
+/// limit and every decoding/limit error carried as an [`h2::BodyError`].
 struct H2Reader<'a> {
     inner: Box<dyn Read + Send + 'a>,
     /// The content coding being decoded, if any.
@@ -958,7 +1068,7 @@ impl NetFetcher {
     }
 
     /// Streaming variant of [`Self::fetch_http`]: headers first, then the
-    /// decoded body in chunks as ureq reads it (no cache store; a cache hit
+    /// decoded body in chunks as they arrive (no cache store; a cache hit
     /// is replayed in chunks).
     fn fetch_http_stream(
         &self,
@@ -970,7 +1080,14 @@ impl NetFetcher {
         if let Some(hit) = self.cached(request, &walk, &key) {
             return stream_buffered(hit, out);
         }
-        let (walk, mut res) = self.follow(request, walk, false)?;
+        let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
+        if unsafe_method {
+            self.invalidate(&walk);
+        }
+        let (walk, mut res, _) = self.follow(request, walk, false)?;
+        if unsafe_method {
+            self.invalidate(&walk);
+        }
         let status = res.status;
         let declared = res.declared_length();
         let mut headers = std::mem::take(&mut res.headers);
@@ -1064,11 +1181,13 @@ impl Fetcher for NetFetcher {
     }
 
     fn websocket(&self, request: WebSocketRequest) -> Result<WebSocketConn> {
-        Ok(socket::websocket(
-            request,
-            Arc::clone(&self.jar),
-            self.prefs.clone(),
-        ))
+        let profile = socket::Profile {
+            jar: Arc::clone(&self.jar),
+            prefs: Arc::clone(&self.prefs),
+            tcp: Arc::clone(&self.tcp),
+            proxy: self.proxy.clone(),
+        };
+        Ok(socket::websocket(request, profile))
     }
 
     fn event_source(self: Arc<Self>, request: EventSourceRequest) -> Result<EventSourceConn> {
@@ -1109,8 +1228,9 @@ pub(crate) fn blocks_cookies(prefs: Prefs, client: &Client, url: &Url) -> bool {
 
 /// A ureq agent with the fetcher's configuration (own pool and jar; TLS
 /// connections through `tcp`, see `tcp.rs`).
-fn new_agent(tcp: &Arc<tcp::Tcp>, anonymous: bool) -> ureq::Agent {
+fn new_agent(tcp: &Arc<tcp::Tcp>, proxy: Option<ureq::Proxy>, anonymous: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
+        .proxy(proxy)
         .http_status_as_error(false)
         // Redirects are followed by `NetFetcher::follow`.
         .max_redirects(0)
@@ -1374,8 +1494,7 @@ fn request_headers(
     headers
 }
 
-/// Decompress an HTTP/3 response body like the HTTP/1.1 path does (ureq
-/// strips `Content-Encoding`/`Content-Length` after decoding; do the same).
+/// Decompress an HTTP/3 response body like the other protocols' paths do.
 fn decompress(headers: &mut Vec<(String, String)>, body: Vec<u8>) -> Result<Vec<u8>> {
     let Some(index) = headers
         .iter()
@@ -1425,7 +1544,6 @@ fn map_ureq_error(error: ureq::Error) -> Error {
         ureq::Error::Timeout(_) => Error::Timeout,
         ureq::Error::BodyExceedsLimit(_) => Error::TooLarge,
         ureq::Error::BadUri(uri) => Error::InvalidUrl(uri),
-        ureq::Error::Decompress(encoding, e) => Error::Decode(format!("{encoding}: {e}")),
         ureq::Error::Io(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
             Error::Timeout
         }
@@ -1440,27 +1558,38 @@ impl NetFetcher {
     }
 
     /// Record every `Alt-Svc` from a response for `url`'s origin.
-    fn learn_alt_svc<'a>(&self, url: &Url, headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    fn learn_alt_svc<'a>(
+        &self,
+        partition: &str,
+        url: &Url,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) {
         let now = Instant::now();
-        let changed = self.alt_svc().learn(url, headers, now);
+        let changed = self.alt_svc().learn(partition, url, headers, now);
         if changed && let Some(path) = &self.alt_svc_file {
             self.alt_svc().save(path, now);
         }
     }
 
     /// One exchange over HTTP/3 when the origin advertised an `h3`
-    /// alternative service. `None` when it is not eligible or the QUIC
+    /// alternative service. `None` when it is not eligible (a proxy takes
+    /// no UDP) or the QUIC
     /// attempt failed (the caller then uses TCP); a failure also clears the
     /// alternative service so the next request does not pay the timeout
     /// again.
     fn try_h3(&self, x: &Exchange<'_>) -> Option<Hop> {
-        if !matches!(x.method, Method::Get | Method::Head) || x.url.scheme() != "https" {
+        if !matches!(x.method, Method::Get | Method::Head)
+            || x.url.scheme() != "https"
+            || self.proxy.is_some()
+        {
             return None;
         }
-        let alt = self.alt_svc().get(x.url, Instant::now())?;
+        let alt = self.alt_svc().get(x.partition, x.url, Instant::now())?;
         let started = Instant::now();
-        match h3_exchange(x, &alt) {
+        let tls = self.tcp.quic_config(x.anonymous);
+        match h3_exchange(x, &alt, tls, started + self.h3_timeout) {
             Ok(hop) => {
+                self.alt_svc().worked(Instant::now());
                 log_http3(x.url, "h3", started.elapsed());
                 Some(hop)
             }
@@ -1469,7 +1598,7 @@ impl NetFetcher {
                 if matches!(error, Error::Timeout) {
                     // No packet came back at all: the UDP path is probably
                     // blocked, so stop paying the timeout for every origin.
-                    self.alt_svc().fail_all(now + Duration::from_secs(60));
+                    self.alt_svc().fail_all(now, now + Duration::from_secs(60));
                 }
                 self.alt_svc().fail(x.url, now + Duration::from_secs(300));
                 if let Some(path) = &self.alt_svc_file {
@@ -1487,7 +1616,12 @@ impl NetFetcher {
 }
 
 /// One HTTP/3 request/response, body included.
-fn h3_exchange(x: &Exchange<'_>, alt: &alt_svc::AltSvc) -> Result<Hop> {
+fn h3_exchange(
+    x: &Exchange<'_>,
+    alt: &alt_svc::AltSvc,
+    tls: Arc<rustls::ClientConfig>,
+    deadline: Instant,
+) -> Result<Hop> {
     let url = x.url;
     let origin_host = url
         .host_str()
@@ -1518,7 +1652,8 @@ fn h3_exchange(x: &Exchange<'_>, alt: &alt_svc::AltSvc) -> Result<Hop> {
         method: method.to_owned(),
         path,
         headers,
-        deadline: Instant::now() + H3_TIMEOUT,
+        deadline,
+        tls,
     })?;
     if *LOG_REQUESTS {
         eprintln!("net h3 <- {} {target}", response.status);
@@ -1705,6 +1840,67 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some(lumen_common::net::LUMEN_USER_AGENT)
         );
+    }
+
+    /// The decoded body of a response in `coding`.
+    fn decoded(coding: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+        let mut headers = vec![("content-encoding".to_owned(), coding.to_owned())];
+        decompress(&mut headers, body)
+    }
+
+    /// Bodies that would make a decoder reserve or fill far more memory than
+    /// the body limit are errors, before it does.
+    #[test]
+    fn decoder_memory_is_bounded() {
+        // Brotli "large window" with 30 window bits (marker 0x11, WBITS),
+        // then an empty last block: valid but for the extension.
+        assert!(matches!(
+            decoded("br", vec![0x11, 0xde]),
+            Err(Error::Decode(_))
+        ));
+        // The largest standard window (24 bits), then an empty last block.
+        assert_eq!(decoded("br", vec![0x3f]), Ok(Vec::new()));
+
+        let zstd = |window: &[u8], blocks: &[&[u8]]| {
+            let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd];
+            frame.extend_from_slice(window);
+            for block in blocks {
+                frame.extend_from_slice(block);
+            }
+            decoded("zstd", frame)
+        };
+        // One last RLE block of 100 bytes.
+        let rle: &[u8] = &[0x23, 0x03, 0, b'a'];
+        assert_eq!(zstd(&[0, 13 << 3], &[rle]), Ok(vec![b'a'; 100]));
+        // 8 MiB is the limit; the largest one, and a single segment that
+        // says it holds 2^40 bytes.
+        for window in [
+            &[0, 13 << 3 | 1][..],
+            &[0, 0xff],
+            &[0xe0, 0, 0, 0, 0, 0, 1, 0, 0],
+        ] {
+            assert!(matches!(zstd(window, &[rle]), Err(Error::Decode(_))));
+        }
+        // A compressed block of `n` sequences without literals, each
+        // repeating 65,539 bytes of the block before it.
+        let sequences = |n: u8| {
+            let len = 1 + 1 + 1 + 3 + 2 * usize::from(n) + 1;
+            let mut block = vec![(len << 3) as u8 | 0b101, (len >> 5) as u8, 0];
+            // No literals; `n` sequences, all codes run-length coded.
+            block.extend_from_slice(&[0, n, 0x54, 0, 0, 52]);
+            block.resize(block.len() + 2 * usize::from(n), 0);
+            block.push(1);
+            block
+        };
+        let first: &[u8] = &[0x22, 0x03, 0, b'a'];
+        assert_eq!(
+            zstd(&[0, 13 << 3], &[first, &sequences(1)]).map(|b| b.len()),
+            Ok(100 + 65_539)
+        );
+        assert!(matches!(
+            zstd(&[0, 13 << 3], &[first, &sequences(2)]),
+            Err(Error::Decode(_))
+        ));
     }
 
     #[test]

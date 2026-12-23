@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_common::capture_use;
 use lumen_common::forms::SelectedFile;
 use lumen_common::prefs::EnginePrefs;
 
@@ -154,6 +155,9 @@ pub enum UserEvent {
     /// A media surface presented a new frame or controls state (coalesced:
     /// posted at most once per trailing edge of the flag).
     VideoFrame,
+    /// A tab started or stopped using a camera or microphone
+    /// (`capture_use`).
+    Capture(TabId),
     /// One line of the test-only stdin automation channel
     /// (`LUMEN_AUTOMATION=1`; see `automation.rs`).
     Automation(automation::Command),
@@ -2030,6 +2034,14 @@ impl App {
                 }
                 if self.tabs.popup().is_some() {
                     self.popup_key(key, modifiers);
+                    if self.tabs.popup().is_none() {
+                        // The page sees the release of the key that closed it.
+                        self.tabs.send_input(InputEvent::KeyUp(msg::KeyEvent {
+                            key,
+                            modifiers,
+                            repeat: false,
+                        }));
+                    }
                     return;
                 }
                 if self.tabs.dialog().is_some() {
@@ -2417,7 +2429,6 @@ impl App {
         if !self.os_drop.dropped.is_empty() {
             let paths = std::mem::take(&mut self.os_drop.dropped);
             self.os_drop.hovered.clear();
-            self.os_drop.over = None;
             let files = files::selected_files(&paths);
             if let Some(p) = self.os_cursor() {
                 self.file_drag_at(p, msg::FileDragPhase::Drop, files);
@@ -2428,13 +2439,11 @@ impl App {
         if !self.os_drop.hovered.is_empty() {
             let paths = std::mem::take(&mut self.os_drop.hovered);
             self.os_drop.files = files::selected_files(&paths);
-            self.os_drop.over = None;
         }
+        // (Also while the pointer rests: `dragover` repeats, as in Chrome.)
         if !self.os_drop.files.is_empty()
             && let Some(p) = self.os_cursor()
-            && self.os_drop.over != Some(p)
         {
-            self.os_drop.over = Some(p);
             let files = self.os_drop.files.clone();
             self.file_drag_at(p, msg::FileDragPhase::Over, files);
         }
@@ -2618,7 +2627,7 @@ impl App {
             omnibox::view_source_url(active.url()).is_some(),
             self.settings.search_name(),
         );
-        self.tabs.answer_popup(None);
+        self.tabs.close_popup();
         let width = chrome::context_menu_width(&entries, &*self.text, &self.fonts.omnibox);
         let menu = ContextMenu::new(entries, at, width);
         if automation_enabled() {
@@ -2973,8 +2982,9 @@ impl App {
     }
 
     /// A mouse button while a select list is open; returns whether it was
-    /// consumed. A press outside the list dismisses it (a press on the chrome
-    /// still acts); a left release over a row chooses it. The release of the
+    /// consumed. A press outside the list dismisses it and still acts (on
+    /// the select itself the page closes the list instead of opening it
+    /// again); a left release over a row chooses it. The release of the
     /// press that opened the list still reaches the page.
     fn popup_button(&mut self, state: ElementState, button: winit::event::MouseButton) -> bool {
         let Some(g) = self.popup_geometry() else {
@@ -2991,9 +3001,12 @@ impl App {
                 self.popup_pressed = left;
                 return true;
             }
-            self.tabs.answer_popup(None);
+            let anchor = self.tabs.popup().map(|pp| pp.anchor());
+            if !anchor.is_some_and(|a| self.page_map().to_window(a).contains(p)) {
+                self.tabs.close_popup();
+            }
             self.request_redraw();
-            return p.y >= self.page_top();
+            return false;
         }
         // Released.
         if self.page_pressed {
@@ -3053,6 +3066,10 @@ impl App {
             PopupInput::Changed => self.request_page_redraw(),
             PopupInput::Reply(reply) => {
                 self.tabs.answer_popup(reply);
+                self.request_page_redraw();
+            }
+            PopupInput::Close => {
+                self.tabs.close_popup();
                 self.request_page_redraw();
             }
         }
@@ -3133,7 +3150,7 @@ impl App {
             }
             return;
         }
-        if self.tabs.answer_popup(None) {
+        if self.tabs.close_popup() {
             self.request_page_redraw();
         }
         if let (Some(layout), Some(p)) = (self.find_layout(), self.pointer)
@@ -3297,6 +3314,13 @@ impl App {
                         self.menu_key(key);
                     } else {
                         self.popup_key(key, m);
+                        // The page sees the release of the key that closed it.
+                        if self.tabs.popup().is_none()
+                            && !self.keys_down.contains(&event.physical_key)
+                            && self.keys_down.len() < MAX_KEYS_DOWN
+                        {
+                            self.keys_down.push(event.physical_key);
+                        }
                     }
                 }
             }
@@ -3959,6 +3983,7 @@ impl App {
                     title: t.display_title(),
                     loading: t.is_loading(),
                     audible: t.audible(),
+                    capturing: capture_use::of(t.id()).any(),
                 })
                 .collect();
             let view = ChromeView {
@@ -4451,7 +4476,7 @@ impl App {
                     // Releases now go to another window.
                     self.keys_down.clear();
                     // Window deactivation dismisses a select list or menu.
-                    if self.tabs.answer_popup(None)
+                    if self.tabs.close_popup()
                         | self.close_context_menu()
                         | self.close_suggestions()
                         | self.close_picker()
@@ -4472,7 +4497,6 @@ impl App {
             WindowEvent::DroppedFile(path) => self.os_drop.dropped.push(path),
             WindowEvent::HoveredFileCancelled => {
                 self.os_drop.hovered.clear();
-                self.os_drop.over = None;
                 if !std::mem::take(&mut self.os_drop.files).is_empty() {
                     self.tabs.send_active(msg::EngineCommand::FileDrag {
                         phase: msg::FileDragPhase::Leave,
@@ -4642,6 +4666,7 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::ScrollTo(_)
         | EngineEvent::LinkHovered(_)
         | EngineEvent::KeyUnhandled(_)
+        | EngineEvent::DragOperation(_)
         | EngineEvent::Dialog(_)
         | EngineEvent::SelectPopup(_)
         | EngineEvent::Picker(_)
@@ -5940,7 +5965,7 @@ mod tests {
                 lumen_common::style::LengthPercentage::Px(0.0),
             ),
             opacity: 1.0,
-            controls: false,
+            controls: lumen_common::media::ControlsBar::None,
         }
     }
 

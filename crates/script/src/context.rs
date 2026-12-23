@@ -689,10 +689,22 @@ impl JsContext {
             HubEvent::Permission { dismissed } => {
                 // Prompt ids start at 1; 0 = nothing dismissed.
                 let dismissed = dismissed.map_or(0.0, |d| d as f64);
+                crate::mstream::permission_changed(s);
                 self.call::<_, ()>(ctx, i, "permChanged", (dismissed,));
             }
             HubEvent::WebGlEvicted => {
                 self.call::<_, ()>(ctx, i, "glEvicted", ());
+            }
+            HubEvent::Track { id } => {
+                self.call::<_, ()>(ctx, i, "trackChanged", (id,));
+            }
+            HubEvent::MediaDevices => {
+                self.call::<_, ()>(ctx, i, "devicesChanged", ());
+            }
+            HubEvent::Recorder { id, event } => {
+                if let Ok((kind, value)) = crate::mstream::recorder_event(ctx, event) {
+                    self.call::<_, ()>(ctx, i, "recorderEvent", (id, kind, value));
+                }
             }
             HubEvent::NotificationEvent { id, click } => {
                 self.call::<_, ()>(ctx, i, "notificationEvent", (id as f64, click));
@@ -820,6 +832,7 @@ impl JsContext {
 
 impl Drop for JsContext {
     fn drop(&mut self) {
+        crate::mstream::close(&self.shared);
         self.shared.leave_hub();
         // Frame links hold `Persistent`s into other contexts of this
         // runtime: release them while both sides are still alive.
@@ -1189,10 +1202,12 @@ fn detail_object<'js>(
             d.set("related", related(m.related))?;
             d.set("detail", m.click_count)?;
             if let EventDetail::Drag {
-                dropped, file_drag, ..
+                operation,
+                file_drag,
+                ..
             } = event.detail
             {
-                d.set("dropped", dropped)?;
+                d.set("operation", operation.as_str())?;
                 d.set("fileDrag", file_drag)?;
                 "drag"
             } else {
@@ -1225,7 +1240,9 @@ fn detail_object<'js>(
         }
         EventDetail::Input { kind, data } => {
             let data = match kind {
-                InputKind::InsertFromPaste => s.host.borrow().clipboard_text(),
+                InputKind::InsertFromPaste | InputKind::InsertFromDrop => {
+                    s.host.borrow().clipboard_text()
+                }
                 InputKind::InsertCompositionText => s.host.borrow().event_text(),
                 InputKind::InsertText if data.is_none() => s.host.borrow().event_text(),
                 _ => data.map(String::from),
@@ -1494,6 +1511,7 @@ impl ScriptContext for JsContext {
             self.deliver_sockets(ctx, i);
             self.run_timers(ctx, i, now);
         });
+        crate::mstream::run(&s);
         s.clock.set(None);
         crate::profile::report("timers/network", started.elapsed());
     }
@@ -1526,7 +1544,8 @@ impl ScriptContext for JsContext {
                 || !sockets.sources.is_empty()
         };
         let poll = helpers.then(|| after(NET_POLL));
-        [timer, media, poll].into_iter().flatten().min()
+        let canvases = crate::mstream::next_wakeup(s);
+        [timer, media, poll, canvases].into_iter().flatten().min()
     }
 
     fn wants_animation_frame(&self) -> bool {
@@ -1760,6 +1779,10 @@ impl ScriptContext for JsContext {
             MediaControl::TogglePlay => (0u8, 0.0),
             MediaControl::ToggleMute => (1u8, 0.0),
             MediaControl::Seek(fraction) => (2u8, fraction.clamp(0.0, 1.0)),
+            MediaControl::SeekBy(fraction) => (3u8, fraction),
+            MediaControl::Volume(volume) => (4u8, volume),
+            MediaControl::VolumeBy(change) => (5u8, change),
+            MediaControl::ToggleFullscreen => (6u8, 0.0),
         };
         let raw = element.index() as u32;
         self.run(|ctx, i| {

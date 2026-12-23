@@ -1451,3 +1451,104 @@ constants(FILTERS.SVGFETurbulenceElement, 'SVG_STITCHTYPE_', ['UNKNOWN', 'STITCH
 I.svgFilterClass = name => FILTERS[`SVGFE${name.slice(2)}Element`];
 ({ SVGAngle, SVGAnimatedBoolean, SVGAnimatedInteger, SVGAnimatedNumberList, SVGNumber, SVGNumberList, SVGPointList, SVGStringList, SVGUnitTypes, SVGComponentTransferFunctionElement, ...FILTERS });
 }
+
+//# chunk realms
+'use strict';
+{
+// What other same-origin realms ask of this one (`JS_SetRealmHook`).
+const { I, N } = this;
+const { ID, OWNER, DOCID, CACHE, LS, wrap, table, weakIds, listenerIds, registry, Text, DocumentFragment, Node, Comment } = I;
+
+// Cross-document move (adoptNode / appendChild of a node from another
+// same-origin realm): clone into this document, detach the source subtree,
+// then re-key every existing wrapper. Identity and prototypes are kept, as in
+// Chrome; the prototypes' functions belong to the realm that made the node
+// and are replaced per call by this realm's (`twinOf`, patched QuickJS).
+function reown(w, newId) {
+  const old = w[ID];
+  w[ID] = newId;
+  w[OWNER] = DOCID;
+  // `old` numbers a node of the other document: this table's entry under
+  // it (if any) is another node's unless it is this wrapper.
+  const e = table.get(old);
+  if (e && (e.s || e.r.deref()) === w) table.delete(old);
+  // Registered like `adopt` (the page must know the node is wrapped, or
+  // a detached subtree holding it could be recycled under the wrapper).
+  const t = { id: newId };
+  registry.register(w, t);
+  N.wrap(newId);
+  table.set(newId, { s: w, r: new WeakRef(w), t });
+  I.dirty();
+  if (w[LS]) listenerIds.add(newId);
+  N.markAdopted(w);
+}
+I.adoptOther = node => {
+  const owner = node[OWNER];
+  const pairs = N.adopt(owner, node[ID]);
+  const wrappers = N.askRealm(owner, pairs.map(p => p[0]));
+  if (wrappers) for (let i = 0; i < pairs.length; i++) if (wrappers[i]) reown(wrappers[i], pairs[i][1]);
+  return node;
+};
+// The wrappers of this realm's nodes `ids`, which another realm adopts (made
+// now if need be: with this realm's prototypes).
+function handOver(ids) {
+  I.mark();
+  return ids.map(id => {
+    const w = wrap(id);
+    table.delete(id);
+    weakIds.delete(id);
+    listenerIds.delete(id);
+    if (!w || w[OWNER] !== DOCID) return null;
+    // Objects made for the old id (`childNodes`, `style`, …).
+    delete w[CACHE];
+    return w;
+  });
+}
+I.importForeign = node => {
+  const id = N.importForeign(node[OWNER], node[ID]);
+  return id ? wrap(id) : null;
+};
+// A fragment of another realm stays there; its children move.
+I.insertForeignFragment = (parent, node, ref) => {
+  const own = new DocumentFragment();
+  for (const c of [...node.childNodes]) I.insertNode(own, c, null);
+  I.insertNode(parent, own, ref);
+  return node;
+};
+// Another realm posts `q.item`: if this one made it, what the message takes of
+// it (`I.offer` in `messaging.js`).
+function offerForeign(q) {
+  const v = q.item, S = I.streams;
+  const mine = (I.ImageBitmap && v instanceof I.ImageBitmap) || (I.ocState && I.ocState(v)) || (S && (v instanceof S.ReadableStream || v instanceof S.WritableStream || v instanceof S.TransformStream));
+  if (!mine) return undefined;
+  I.loadChunk('worker');
+  return I.offer(q);
+}
+// This realm's counterpart of `fn`, a function another realm's browser code
+// has on the prototypes of `w`, a node of this document.
+const twins = new WeakMap();
+function twinOf(fn, w) {
+  if (typeof fn !== 'function') return 'item' in fn ? offerForeign(fn) : handOver(fn);
+  let twin = twins.get(fn);
+  if (twin === undefined) {
+    const d = Object.getOwnPropertyDescriptor(fn, 'name'), name = d ? String(d.value) : '';
+    const kind = name.startsWith('get ') ? 'get' : name.startsWith('set ') ? 'set' : 'value';
+    const key = kind === 'value' ? name : name.slice(4);
+    twin = null;
+    if (key in I.NODE_TRAPS) twin = I.NODE_TRAPS[key];
+    else if (key) {
+      const id = w[ID], k = N.kind(id);
+      const top = k === 1 ? I.elementProto(N.name(id), N.ns(id)) : k === 3 ? Text.prototype : k === 8 ? Comment.prototype : k === 11 ? DocumentFragment.prototype : Node.prototype;
+      // (`in` loads the chunk that defines it.)
+      if (key in top) for (let p = top; p && !twin; p = Object.getPrototypeOf(p)) {
+        const own = Object.getOwnPropertyDescriptor(p, key);
+        if (own && typeof own[kind] === 'function') twin = own[kind];
+      }
+    }
+    twins.set(fn, twin);
+  }
+  return twin === null || twin === fn ? undefined : twin;
+}
+I.twinOf = twinOf;
+({});
+}

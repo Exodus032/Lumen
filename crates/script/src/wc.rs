@@ -16,7 +16,8 @@ use lumen_common::Url;
 use lumen_common::dom::{
     Document, ElementState, Namespace, NodeId, ShadowRootData, ShadowRootMode,
 };
-use lumen_common::net::{Destination, Mode, Request};
+use lumen_common::net::{Credentials, Destination, Mode, Request};
+use rquickjs::function::Opt;
 use rquickjs::{Ctx, Exception, Function, Object, Result};
 
 use crate::natives::{Nullable, ids, node, opt};
@@ -123,11 +124,19 @@ fn subtree(d: &Document, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
     std::iter::once(root).chain(d.shadow_including_descendants(root))
 }
 
-/// The text of same-origin stylesheet `url`, normally from the fetcher's
-/// memory cache (the page fetched it to render).
-fn stylesheet_text(s: &Shared, url: &Url) -> Option<String> {
+/// The text of stylesheet `url` if script may read it: same-origin, or
+/// allowed by the server for a `<link crossorigin>` (`cors` is that
+/// attribute). Normally from the fetcher's memory cache (the page fetched it
+/// to render).
+fn stylesheet_text(s: &Shared, url: &Url, cors: Option<&str>) -> Option<String> {
+    let (mode, credentials) = match cors {
+        None => (Mode::SameOrigin, Credentials::Include),
+        Some(v) if v.eq_ignore_ascii_case("use-credentials") => (Mode::Cors, Credentials::Include),
+        Some(_) => (Mode::Cors, Credentials::SameOrigin),
+    };
     let req = Request {
-        mode: Mode::SameOrigin,
+        mode,
+        credentials,
         ..Request::from_client(url.clone(), Destination::Style, &s.client())
     };
     let fetcher = s.services.fetcher.clone();
@@ -311,22 +320,25 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.with_doc_mut(|d| {
             let id = node(&ctx, d, raw)?;
             if open >= 0 {
-                d.set_element_state(id, ElementState::MODAL, open > 0);
+                d.set_top_layer(id, ElementState::MODAL, open > 0, None);
             }
             Ok(d.element_state(id).contains(ElementState::MODAL))
         })
     });
     // `:popover-open`: `popover(el, -1)` reads it, `popover(el, 0 | 1)`
-    // sets it; returns the state.
+    // sets it (`invoker`: the button that did); returns the state.
     def!("popover", |sh,
                      ctx: Ctx<'js>,
                      raw: u32,
-                     open: i32|
+                     open: i32,
+                     invoker: Opt<Option<u32>>|
      -> Result<bool> {
         sh.with_doc_mut(|d| {
             let id = node(&ctx, d, raw)?;
             if open >= 0 {
-                d.set_element_state(id, ElementState::POPOVER_OPEN, open > 0);
+                let invoker = invoker.0.flatten();
+                let invoker = invoker.map(|i| node(&ctx, d, i)).transpose()?;
+                d.set_top_layer(id, ElementState::POPOVER_OPEN, open > 0, invoker);
             }
             Ok(d.element_state(id).contains(ElementState::POPOVER_OPEN))
         })
@@ -387,11 +399,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             })))
         })
     });
-    // Text of a same-origin `<link>` stylesheet (`null` if cross-origin or
-    // unavailable: `cssRules` then throws `SecurityError`).
-    def!("linkText", |sh, href: String| -> Nullable<String> {
+    // Text of a `<link>` stylesheet (`null` if script may not read it or it
+    // is unavailable: `cssRules` then throws `SecurityError`). `cors`: the
+    // link's `crossorigin` attribute.
+    def!("linkText", |sh,
+                      href: String,
+                      cors: Option<String>|
+     -> Nullable<String> {
         let url = sh.with_doc(|d| d.resolve_url(&href));
-        Nullable(url.and_then(|u| stylesheet_text(&sh, &u)))
+        Nullable(url.and_then(|u| stylesheet_text(&sh, &u, cors.as_deref())))
     });
     Ok(w)
 }

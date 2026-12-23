@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -176,7 +176,15 @@ impl NetState {
             if conn.head_delivered {
                 continue;
             }
-            match conn.pending.take().or_else(|| conn.rx.try_recv().ok()) {
+            let event = conn.pending.take().or_else(|| match conn.rx.try_recv() {
+                Ok(event) => Some(event),
+                // Its helper never ran.
+                Err(TryRecvError::Disconnected) => {
+                    Some(StreamEvent::Fail("the request could not start".to_owned()))
+                }
+                Err(TryRecvError::Empty) => None,
+            });
+            match event {
                 Some(StreamEvent::Head(head)) => {
                     conn.head_delivered = true;
                     return Some((id, Ok(head)));
@@ -276,13 +284,13 @@ impl NetRealm for Shared {
 /// One live WebSocket (the thread is owned by lumen-net).
 pub(crate) struct WsConn {
     pub command: Sender<WebSocketCommand>,
-    pub events: Receiver<WebSocketEvent>,
+    pub events: lumen_common::queue::Receiver<WebSocketEvent>,
 }
 
 /// One live `EventSource`.
 pub(crate) struct EsConn {
     pub command: Sender<()>,
-    pub events: Receiver<EventSourceEvent>,
+    pub events: lumen_common::queue::Receiver<EventSourceEvent>,
 }
 
 /// WebSocket/EventSource connections of one context, by script-side id.
@@ -638,7 +646,7 @@ pub(crate) struct Shared {
     pub user_activation: Cell<bool>,
     /// Files the user chose or dropped that script has seen: a `File`
     /// object holds its index here (its bytes are read on first use).
-    pub host_files: RefCell<Vec<lumen_common::forms::SelectedFile>>,
+    pub host_files: RefCell<Vec<crate::forms::HostFile>>,
     /// A trusted `copy`/`cut` is being dispatched (`clipboardData.setData`
     /// in a canceled one writes the clipboard).
     pub clipboard_event: Cell<bool>,
@@ -668,6 +676,11 @@ pub(crate) struct Shared {
     pub media: RefCell<MediaState>,
     /// Web Audio natives once the `audio` chunk loaded (`audio.rs`).
     pub audio: RefCell<Option<Rc<crate::audio::AudioNatives>>>,
+    /// Media stream tracks and what feeds and reads them (`mstream.rs`).
+    pub mstream: RefCell<Option<Rc<crate::mstream::Streams>>>,
+    /// Asked to hear about devices being plugged in; the platform's guard, if
+    /// it can tell.
+    pub device_watch: RefCell<Option<Option<Box<dyn std::any::Any + Send>>>>,
     /// A trusted `click`, `keydown`, `mouseup` or `pointerup` happened in
     /// this document: unmuted playback is allowed from now on (sticky
     /// activation; never cleared while the document lives).
@@ -864,6 +877,8 @@ impl Shared {
             opaque_origin: RefCell::new(None),
             sockets: RefCell::default(),
             audio: RefCell::new(None),
+            mstream: RefCell::new(None),
+            device_watch: RefCell::new(None),
             media: RefCell::new(MediaState {
                 next_id: 1,
                 ..MediaState::default()
@@ -1185,6 +1200,23 @@ mod tests {
         tx.send(StreamEvent::Fail("gone".into())).unwrap();
         assert!(matches!(net.next_head(), Some((2, Err(m))) if m == "gone"));
         assert!(!net.in_flight() && net.streams.is_empty());
+
+        // A helper that could not start (it held the sender) is a failure.
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        net.streams.insert(
+            3,
+            StreamConn {
+                rx,
+                pending: None,
+                head_delivered: false,
+                error: None,
+            },
+        );
+        net.outstanding = 1;
+        assert!(net.next_head().is_none());
+        drop(tx);
+        assert!(matches!(net.next_head(), Some((3, Err(_)))));
+        assert!(!net.in_flight());
     }
 
     #[test]

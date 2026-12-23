@@ -10,11 +10,16 @@ publish.workspace = true
 [dependencies]
 lumen-common.workspace = true
 lewton.workspace = true
+# `MediaRecorder`: WebM with VP8 and Opus.
+kodecs-opus.workspace = true
+vp8-encoder.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
 [dev-dependencies]
+# Checks recordings with a decoder that is not the system's.
+vp8-decoder.workspace = true
 # Examples play a real URL through the network fetcher (not linked into the
 # library).
 lumen-net.workspace = true

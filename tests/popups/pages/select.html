@@ -1,0 +1,6 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<select id="sel"><option>one</option><option>two</option><option>three</option></select>
+<button id="after" style="margin-left:100px">after</button>
+<script>sel.onchange=()=>L('APP change '+sel.value);sel.oninput=()=>L('APP input '+sel.value);
+window.__steps=[{click:'#sel'},{eval:"sel.value"},{key:'ArrowDown'},{key:'Enter'},{eval:"sel.value"},{click:'#after'},{eval:"sel.value"}];
+</script></body></html>
