@@ -858,8 +858,8 @@ impl<'a> Builder<'a> {
         let pseudo = self.pseudo(id, PseudoElement::Marker);
         let ms = pseudo.clone().unwrap_or_else(|| style.clone());
         // An inline-level list item's marker is always inside.
-        let outside = style.list_style_position == ListStylePosition::Outside
-            && !style.inline_list_item;
+        let outside =
+            style.list_style_position == ListStylePosition::Outside && !style.inline_list_item;
         let generated = matches!(
             pseudo.as_ref().map(|p| &p.content),
             Some(Content::None | Content::Items(_))
@@ -918,7 +918,6 @@ impl<'a> Builder<'a> {
         .filter(|t| !t.is_empty())?;
         Some((text, ms))
     }
-
 
     fn build_flow_children(
         &mut self,

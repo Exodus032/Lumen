@@ -982,6 +982,8 @@ pub struct TestMedia {
     pub pdf: AtomicBool,
     /// Every page render the open PDFs were asked for.
     pub pdf_renders: Arc<Mutex<Vec<(usize, u32, u32)>>>,
+    /// The page announced questions about supported types.
+    pub prepared: AtomicBool,
 }
 
 /// A fake PDF: Letter pages, renders answered at once in solid grey.
@@ -1101,6 +1103,9 @@ impl MediaService for TestMedia {
     }
     fn is_type_supported(&self, mime: &str) -> bool {
         self.can_play_type(mime) != CanPlay::No
+    }
+    fn prepare(&self) {
+        self.prepared.store(true, Ordering::SeqCst);
     }
     fn open_pdf(
         &self,

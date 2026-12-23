@@ -178,10 +178,7 @@ fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
         CodecName::Vp8 | CodecName::Vp9 => container == Container::Webm && kind == Kind::Video,
         // An audio codec listed on a `video/webm` type is legal (as one of
         // two entries); only the full list decides.
-        CodecName::Opus => matches!(
-            container,
-            Container::Webm | Container::Mp4 | Container::Ogg
-        ),
+        CodecName::Opus => matches!(container, Container::Webm | Container::Mp4 | Container::Ogg),
         CodecName::Vorbis => matches!(container, Container::Webm | Container::Ogg),
         CodecName::Flac => matches!(container, Container::Mp4 | Container::Ogg),
         CodecName::Pcm => container == Container::Wav,

@@ -253,9 +253,10 @@ impl Commands {
                 self.push(cmd);
             }
         }
-        self.backlog.borrow().iter().any(|cmd| {
-            matches!(cmd, EngineCommand::Input(_) | EngineCommand::Resize { .. })
-        })
+        self.backlog
+            .borrow()
+            .iter()
+            .any(|cmd| matches!(cmd, EngineCommand::Input(_) | EngineCommand::Resize { .. }))
     }
 
     /// `cmd` as received; when it is a `Resize`, absorb the resizes queued

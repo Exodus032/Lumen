@@ -240,3 +240,13 @@ the scope is closed. Pinned by `engine_semantics.rs`
 variants throw. They moved the data pointer to a new object, so the memory of
 a WebAssembly instance stayed reachable after it had grown and moved. Pinned
 by `crates/script/tests/wasm.rs` (`memory_buffers_cannot_be_transferred`).
+
+## Prefetching in the cycle collector
+
+Marking follows references to objects all over the heap, so nearly every one
+is a cache miss. `gc_defer()` prefetches the object a reference leads to and
+hands back the one found `GC_QUEUE_SIZE` references earlier, whose reference
+count is changed then; `gc_flush()` empties the queue before each phase ends.
+`gc_prefetch()` does the same for the next objects of the lists walked. The
+phases are order-independent within themselves, so the collected set is the
+same; a collection of a large heap takes about 9% less time.

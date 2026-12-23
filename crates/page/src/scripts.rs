@@ -427,9 +427,7 @@ impl ParserRun {
         self.jobs.ready()
             || match self.order.front() {
                 Some(&next) => self.scripts[next].fetched,
-                None => {
-                    !self.content_loaded || !self.arrived.is_empty() || self.awaited == 0
-                }
+                None => !self.content_loaded || !self.arrived.is_empty() || self.awaited == 0,
             }
     }
 
@@ -492,9 +490,7 @@ impl Engine {
         let scripts = {
             let mut st = state.borrow_mut();
             let doc = &st.doc;
-            let nodes: Vec<NodeId> = doc
-                .elements_by_tag("script")
-                .collect();
+            let nodes: Vec<NodeId> = doc.elements_by_tag("script").collect();
             st.started.extend(nodes.iter().copied());
             let doc = &st.doc;
             nodes

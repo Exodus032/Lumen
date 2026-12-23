@@ -950,9 +950,7 @@ impl ScriptBridge {
     /// Graph side: an empty input block (`input_channels` vectors).
     pub fn take_input(&self) -> Vec<Vec<f32>> {
         let mut block = lock(&self.inner).free.pop().unwrap_or_default();
-        block.resize_with(self.input_channels, || {
-            Vec::with_capacity(self.buffer_size)
-        });
+        block.resize_with(self.input_channels, || Vec::with_capacity(self.buffer_size));
         for channel in &mut block {
             channel.clear();
         }

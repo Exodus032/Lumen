@@ -157,6 +157,21 @@ fn scripts_run_in_document_order() {
     h.shutdown();
 }
 
+/// The decoders are looked up in the background as soon as a script that
+/// asks for them is fetched, not when it runs.
+#[test]
+fn scripts_that_ask_for_codecs_prepare_them() {
+    for (text, prepared) in [("log a", false), ("log isTypeSupported", true)] {
+        let doc = page(|b| b.open("script", &[("src", "a.js")]).close());
+        let fetcher = html_fetcher().with("https://example.com/a.js", "text/javascript", text);
+        let (h, _) = scripted(Arc::new(fetcher), vec![doc]);
+        h.navigate(HOME);
+        h.until_loaded();
+        assert_eq!(h.media.prepared.load(Ordering::SeqCst), prepared, "{text}");
+        h.shutdown();
+    }
+}
+
 #[test]
 fn inline_scripts_report_file_lines() {
     let html = "<!doctype html>\r\n<html><head>\r\n<title>log a</title>\r\n</head><body>\r\n<script id=a>log a</script>\r\n<p>x</p>\r\n<script id=b>\r\nlog b\r\n</script>\r\n<script type=module id=c>log c</script>\r\n</body></html>\r\n";
@@ -697,7 +712,8 @@ fn dialog_blocks_until_reply_and_queues_commands() {
     let events = h.until_loaded();
     assert_eq!(consoles(&events), ["reply:true", "after"]);
     // The queued resize applied after the script.
-    let resized = |e: &EngineEvent| matches!(e, EngineEvent::FrameReady(f) if f.document_size.width == 640.0);
+    let resized =
+        |e: &EngineEvent| matches!(e, EngineEvent::FrameReady(f) if f.document_size.width == 640.0);
     if !events.iter().any(resized) {
         h.until(resized);
     }

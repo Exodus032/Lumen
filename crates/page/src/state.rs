@@ -2640,12 +2640,9 @@ impl DocState {
         let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
         // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
         // the hit on the `<svg>`.
-        let ignored = self
-            .styles
-            .get(target)
-            .is_some_and(|s| {
-                s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
-            });
+        let ignored = self.styles.get(target).is_some_and(|s| {
+            s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
+        });
         (!ignored).then_some(target)
     }
 
@@ -3316,7 +3313,10 @@ impl ScriptHost for DocState {
         self.update_style_query();
         self.flush_layout();
         let at = DocState::caret_at(self, point, self.viewport.scroll)?;
-        self.doc.text(at.node).is_some().then_some((at.node, at.offset))
+        self.doc
+            .text(at.node)
+            .is_some()
+            .then_some((at.node, at.offset))
     }
 
     fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {

@@ -39,8 +39,8 @@ pub mod segment;
 pub mod source;
 pub mod surface;
 pub mod track_buffer;
-pub mod webm;
 pub mod webaudio;
+pub mod webm;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -200,7 +200,10 @@ mod tests {
     fn unsupported_types_stay_no() {
         let engine = MediaEngine::new();
         assert_eq!(engine.can_play_type("audio/mpeg"), CanPlay::No);
-        assert_eq!(engine.can_play_type("video/mp4; codecs=\"av01\""), CanPlay::No);
+        assert_eq!(
+            engine.can_play_type("video/mp4; codecs=\"av01\""),
+            CanPlay::No
+        );
         // WebM containers are understood once Media Foundation is up; the
         // codec list decides (checked in the encode/decode path tests).
         let webm = if engine.media_foundation_available() {

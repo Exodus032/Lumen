@@ -2436,7 +2436,11 @@ mod tests {
         page_event(
             &mut h,
             0,
-            page_opens("https://evil.test/", Disposition::CurrentTab, "https://slow.test/"),
+            page_opens(
+                "https://evil.test/",
+                Disposition::CurrentTab,
+                "https://slow.test/",
+            ),
         );
         assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://slow.test/");
         h.loaded();
@@ -2473,7 +2477,11 @@ mod tests {
         page_event(
             &mut h,
             0,
-            page_opens("https://slow.test/", Disposition::CurrentTab, "https://evil.test/"),
+            page_opens(
+                "https://slow.test/",
+                Disposition::CurrentTab,
+                "https://evil.test/",
+            ),
         );
         still_evil(&mut h);
         // Stopped: the entry of the page never reached is gone too.
@@ -2486,7 +2494,10 @@ mod tests {
             },
         );
         assert_eq!(h.mgr.tabs()[0].url().as_str(), "https://evil.test/");
-        assert_eq!(h.mgr.tabs()[0].session.current().url, u("https://evil.test/"));
+        assert_eq!(
+            h.mgr.tabs()[0].session.current().url,
+            u("https://evil.test/")
+        );
         // `history.back()` into the other site's entry.
         page_event(&mut h, 0, EngineEvent::HistoryTraverse(-1));
         still_evil(&mut h);
@@ -2552,7 +2563,10 @@ mod tests {
         let popup = h.mgr.tabs()[1].id();
         assert_eq!(h.mgr.tabs()[1].url().as_str(), "about:blank");
         let from_app = script_url(script.clone(), site("https://app.test/"));
-        assert!(h.saw(popup, &from_app), "runs in the popup's blank document");
+        assert!(
+            h.saw(popup, &from_app),
+            "runs in the popup's blank document"
+        );
         for url in [script.as_str(), "https://bank.test/", script.as_str()] {
             page_event(
                 &mut h,
@@ -2567,7 +2581,11 @@ mod tests {
         h.pump_until(|m| m.tabs()[1].url().as_str() == "https://bank.test/");
         h.loaded();
         // From a page to its own tab it does not even come back.
-        let event = page_opens(script.as_str(), Disposition::CurrentTab, "https://bank.test/");
+        let event = page_opens(
+            script.as_str(),
+            Disposition::CurrentTab,
+            "https://bank.test/",
+        );
         assert!(!page_event(&mut h, 1, event));
         // The user's (typed, a bookmarklet).
         h.mgr.navigate(script.clone());
@@ -2629,7 +2647,11 @@ mod tests {
         page_event(
             &mut h,
             1,
-            page_opens("https://evil.test/", Disposition::CurrentTab, "https://app.test/"),
+            page_opens(
+                "https://evil.test/",
+                Disposition::CurrentTab,
+                "https://app.test/",
+            ),
         );
         h.loaded();
         page_event(&mut h, 1, EngineEvent::HistoryTraverse(-1));
@@ -2682,7 +2704,11 @@ mod tests {
                 &mut h,
                 0,
                 if from == 0 {
-                    page_opens("about:settings", Disposition::CurrentTab, "https://app.test/")
+                    page_opens(
+                        "about:settings",
+                        Disposition::CurrentTab,
+                        "https://app.test/",
+                    )
                 } else {
                     EngineEvent::NavigatePopup {
                         handle: 7,
@@ -2794,7 +2820,8 @@ mod tests {
         h.loaded();
         let sandbox = Sandbox::parse("allow-scripts");
         let frame = Initiator::Origin(Origin::new_opaque());
-        h.mgr.open_link(u("https://app.test/user"), frame.clone(), sandbox, h.now);
+        h.mgr
+            .open_link(u("https://app.test/user"), frame.clone(), sandbox, h.now);
         h.activate(1);
         h.loaded();
         let commands = h.commands(h.mgr.tabs()[1].id());

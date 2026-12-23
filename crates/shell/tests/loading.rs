@@ -32,7 +32,11 @@ impl Fetcher for Gates {
         let closed = self.closed.lock().unwrap();
         let wait = Duration::from_secs(30);
         let is_closed = |c: &mut HashSet<String>| c.contains(request.url.as_str());
-        drop(self.opened.wait_timeout_while(closed, wait, is_closed).unwrap());
+        drop(
+            self.opened
+                .wait_timeout_while(closed, wait, is_closed)
+                .unwrap(),
+        );
         self.inner.fetch(request)
     }
 }
@@ -50,9 +54,11 @@ const HOME: &str = "https://a.test/";
 impl Tab {
     /// A tab loading `pages[0]`; requests for `closed` hang until opened.
     fn open(pages: &[(&str, &str, &str)], closed: &[&str]) -> Tab {
-        let inner = pages.iter().fold(MapFetcher::new(), |f, (path, mime, body)| {
-            f.with(&format!("{HOME}{path}"), mime, *body)
-        });
+        let inner = pages
+            .iter()
+            .fold(MapFetcher::new(), |f, (path, mime, body)| {
+                f.with(&format!("{HOME}{path}"), mime, *body)
+            });
         let gates = Arc::new(Gates {
             inner,
             closed: Mutex::new(closed.iter().map(|p| format!("{HOME}{p}")).collect()),
@@ -73,7 +79,8 @@ impl Tab {
             prefs: Arc::default(),
         };
         let (sink, rx) = std::sync::mpsc::channel();
-        let tx = lumen_page::PageSpawner::new(services).spawn(TabId(1), Arc::new(ChannelSink(sink)));
+        let tx =
+            lumen_page::PageSpawner::new(services).spawn(TabId(1), Arc::new(ChannelSink(sink)));
         let tab = Tab {
             tx,
             rx,
@@ -135,6 +142,17 @@ impl Tab {
                 EngineEvent::Console(m) => m.text,
                 EngineEvent::FrameReady(_) => "frame".to_owned(),
                 EngineEvent::NavigationCommitted { url } => format!("commit {}", url.path()),
+                EngineEvent::LoadStarted { url } => format!("start {}", url.path()),
+                // The shell sends the tab where its page wants to go.
+                EngineEvent::OpenUrl { url, initiator, .. } => {
+                    self.send(EngineCommand::Navigate {
+                        url,
+                        kind: LoadKind::Normal,
+                        post: None,
+                        initiator,
+                    });
+                    continue;
+                }
                 EngineEvent::LoadFinished => "loaded".to_owned(),
                 EngineEvent::LoadFailed { url, .. } => format!("failed {}", url.path()),
                 EngineEvent::EvalResult(result) => format!("eval {}", result.unwrap()),
@@ -208,8 +226,8 @@ fn head_scripts_run_before_the_first_frame() {
     tab.until("timer");
     assert!(!tab.saw("frame") && !tab.saw("raf"), "{:?}", tab.log);
     tab.answer("slow.js");
-    tab.until("frame");
-    assert!(tab.saw("slow"));
+    tab.until("slow");
+    assert!(!tab.saw("frame") && !tab.saw("raf"), "{:?}", tab.log);
     tab.until("raf");
 }
 
@@ -334,4 +352,67 @@ fn stop_drops_the_scripts_still_on_their_way() {
     tab.click();
     tab.until("clicked");
     assert!(!tab.saw("slow") && !tab.saw("loaded"), "{:?}", tab.log);
+}
+
+/// Input that arrived during a long script is handled before the rest of
+/// what is due (here the animation frame).
+#[test]
+fn input_goes_before_the_rest_of_a_long_turn() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body>x<script>
+                 onmousedown = () => console.log('pressed');
+                 function work() {
+                   requestAnimationFrame(() => console.log('frame callback'));
+                   console.log('working');
+                   const r = new XMLHttpRequest();
+                   r.open('GET', 'slow.txt', false);
+                   r.send();
+                 }</script>",
+            ),
+            ("slow.txt", "text/plain", "x"),
+        ],
+        &["slow.txt"],
+    );
+    tab.until("loaded");
+    tab.send(EngineCommand::Eval {
+        source: "setTimeout(work, 50); 1".to_owned(),
+    });
+    tab.until("working");
+    tab.click();
+    // Longer than a frame: the animation frame is due and the turn long.
+    std::thread::sleep(Duration::from_millis(60));
+    tab.answer("slow.txt");
+    tab.until("frame callback");
+    assert!(tab.saw("pressed"), "{:?}", tab.log);
+}
+
+/// A page that sends itself elsewhere while it loads does no more work: it
+/// is about to go.
+#[test]
+fn a_redirecting_page_stands_still() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body>x<script>
+                 setInterval(() => console.log('tick'), 1);
+                 location.href = 'next.html';</script><script src=slow.js></script>",
+            ),
+            ("slow.js", "text/javascript", "console.log('slow')"),
+            ("next.html", "text/html", "<body>next"),
+        ],
+        &["slow.js", "next.html"],
+    );
+    tab.until("start /next.html");
+    let before = tab.log.len();
+    std::thread::sleep(Duration::from_millis(200));
+    tab.answer("next.html");
+    tab.until("commit /next.html");
+    let during = &tab.log[before..];
+    assert!(!during.iter().any(|l| l == "tick"), "{during:?}");
 }

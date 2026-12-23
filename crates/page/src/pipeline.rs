@@ -166,8 +166,7 @@ impl Engine {
             });
             return;
         }
-        let redirect =
-            self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
+        let redirect = self.loading.is_some() && initiator != Initiator::Browser && !self.touched();
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });
         self.loading = Some(url.clone());
@@ -295,7 +294,11 @@ impl Engine {
             .flatten()
             .filter(|inner| matches!(inner.scheme(), "http" | "https" | "file" | "data"));
         if url.scheme() == "view-source" && view_source.is_none() {
-            self.fail(url, Error::Network("Invalid view-source URL".to_owned()), initiator);
+            self.fail(
+                url,
+                Error::Network("Invalid view-source URL".to_owned()),
+                initiator,
+            );
             return;
         }
         let fetch_url = view_source.clone().unwrap_or_else(|| url.clone());
@@ -700,10 +703,7 @@ impl Engine {
         self.report_origin(url, origin);
         self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
         let own = url.origin();
-        if self.frame_parent.is_none()
-            && (own.is_tuple() || origin.is_tuple())
-            && *origin != own
-        {
+        if self.frame_parent.is_none() && (own.is_tuple() || origin.is_tuple()) && *origin != own {
             self.emit(EngineEvent::DocumentOrigin(origin.clone()));
         }
         self.loading = Some(url.clone());

@@ -147,8 +147,11 @@ fn run(seed: u64) {
         .map(|i| format!("{} {{ outline-width: {}px }}", complex(&mut r, 0), i + 1))
         .collect();
     let engine = CssEngine::new();
-    let sheets =
-        [engine.parse_stylesheet(&rules.join("\n"), &Url::parse("https://a.test/").unwrap(), &[])];
+    let sheets = [engine.parse_stylesheet(
+        &rules.join("\n"),
+        &Url::parse("https://a.test/").unwrap(),
+        &[],
+    )];
     let sizes = HashMap::new();
     let media = MediaContext {
         viewport: Size::new(800.0, 600.0),

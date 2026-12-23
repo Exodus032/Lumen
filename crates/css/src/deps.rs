@@ -108,8 +108,7 @@ fn subject_features(compound: &[Simple]) -> Option<Vec<(u64, bool)>> {
 /// at a shadow host or its content (matched within a shadow tree only).
 fn checkable(sel: &Selector) -> bool {
     fn unusual(s: &Simple) -> bool {
-        let in_list =
-            |l: &[Selector]| l.iter().any(|x| x.compounds.iter().flatten().any(unusual));
+        let in_list = |l: &[Selector]| l.iter().any(|x| x.compounds.iter().flatten().any(unusual));
         match s {
             Simple::Visited | Simple::Host(_) | Simple::HostContext(_) => true,
             Simple::Not(l) | Simple::Is(l) | Simple::Has(l) => in_list(l),
@@ -453,9 +452,10 @@ impl Filter {
         self.tag
             .as_ref()
             .is_none_or(|t| el.name.eq_ignore_ascii_case(t))
-            && self.id.as_ref().is_none_or(|i| {
-                el.id().is_some_and(|v| eq(v, i)) || Changed::has(&all.ids, i)
-            })
+            && self
+                .id
+                .as_ref()
+                .is_none_or(|i| el.id().is_some_and(|v| eq(v, i)) || Changed::has(&all.ids, i))
             && self
                 .classes
                 .iter()
@@ -593,7 +593,12 @@ impl RelaxCache {
         structural: bool,
         all: &Changed,
     ) -> Option<&Selector> {
-        let key = (std::ptr::from_ref(sheet) as usize, r.rule, r.sel, structural);
+        let key = (
+            std::ptr::from_ref(sheet) as usize,
+            r.rule,
+            r.sel,
+            structural,
+        );
         let relaxed = self.selectors.entry(key).or_insert_with(|| {
             let sel = all.relax(&sheet.rules[r.rule as usize].selectors[r.sel as usize]);
             if structural {
@@ -1323,9 +1328,7 @@ impl<'a> Marker<'a> {
         }
         for a in anchors {
             if !doc.node(a).is_element()
-                || !self
-                    .expanded
-                    .insert((sheet, r.rule, r.sel, r.compound, a))
+                || !self.expanded.insert((sheet, r.rule, r.sel, r.compound, a))
                 || !self.mctx.match_compound(anchor, a)
             {
                 continue;
@@ -1559,9 +1562,11 @@ pub(crate) fn invalidate(doc: &Document, sheets: &[&Sheet], changes: &ChangeLog)
                     for c in children {
                         let Some(ce) = doc.element(c) else { continue };
                         sibling_desc.active.clear();
-                        sibling_desc
-                            .active
-                            .extend(desc_filters.iter().map(|f| f.matches(ce, quirks, &m.changed)));
+                        sibling_desc.active.extend(
+                            desc_filters
+                                .iter()
+                                .map(|f| f.matches(ce, quirks, &m.changed)),
+                        );
                         let active = |i: usize| sibling_desc.active[i];
                         if sibling_desc
                             .targets

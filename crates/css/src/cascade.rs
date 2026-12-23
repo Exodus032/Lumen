@@ -35,11 +35,12 @@ use lumen_common::style::{
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
     CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
     ContainerType, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
-    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart, MotionTarget,
-    Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
-    StyleOrigin, Stylesheet, SvgPaint, TimingFunction, TrackSize, Transform,
-    TransformOp, TransformOrigin, TransitionItem, VerticalAlign,
+    Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer,
+    GridLineName, ImageLayer, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
+    LineHeight, MediaContext, MotionStart, MotionTarget, Overflow, Position, PseudoElement,
+    RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap, StyleOrigin, Stylesheet, SvgPaint,
+    TimingFunction, TrackSize, Transform, TransformOp, TransformOrigin, TransitionItem,
+    VerticalAlign,
 };
 use lumen_common::style::{FontFamily, TextAlign};
 use lumen_common::text::{FontDescriptor, TextSystem};
@@ -59,7 +60,8 @@ use crate::properties::{
 };
 use crate::selectors::{MatchCtx, Selector, ShadowPseudo};
 use crate::sheet::{
-    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, RegSyntax, Sheet, StyleRule, parse_declaration_list,
+    CustomDecl, CustomValue, DeclBlock, OtherDecl, OtherTarget, OtherValue, RegSyntax, Sheet,
+    StyleRule, parse_declaration_list,
 };
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
 
@@ -2860,10 +2862,19 @@ pub(crate) fn substitute(
 /// Environment variables every page has; on a desktop screen without
 /// cutouts or an on-screen keyboard they are all `0px`.
 fn is_zero_env(name: &str) -> bool {
-    ["safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"]
-        .iter()
-        .filter_map(|p| name.strip_prefix(p))
-        .any(|side| matches!(side, "top" | "right" | "bottom" | "left" | "width" | "height"))
+    [
+        "safe-area-inset-",
+        "safe-area-max-inset-",
+        "keyboard-inset-",
+    ]
+    .iter()
+    .filter_map(|p| name.strip_prefix(p))
+    .any(|side| {
+        matches!(
+            side,
+            "top" | "right" | "bottom" | "left" | "width" | "height"
+        )
+    })
 }
 
 fn subst_into(
@@ -3276,7 +3287,9 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
         P::BoxOrient => dst.box_orient_vertical = src.box_orient_vertical,
         P::OverflowWrap => dst.overflow_wrap = src.overflow_wrap,
         P::WhiteSpaceCollapse => {
-            dst.white_space = dst.white_space.with_collapse(src.white_space.with_wrap(true));
+            dst.white_space = dst
+                .white_space
+                .with_collapse(src.white_space.with_wrap(true));
         }
         P::TextWrapMode => dst.white_space = dst.white_space.with_wrap(src.white_space.wraps()),
         P::VerticalAlign => dst.vertical_align = src.vertical_align,
@@ -3863,8 +3876,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     .map(|v| crate::keyframes::item_text(p, v))
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.s
-                    .set_property_text(p.name(), false, Some(text.into()));
+                self.s.set_property_text(p.name(), false, Some(text.into()));
             }
         }
     }
@@ -3898,10 +3910,13 @@ impl<'b, 'a> Builder<'b, 'a> {
             // the normal ones.
             let winner = (0..3)
                 .find_map(|origin| {
-                    important_order(matched, origin).into_iter().rev().find_map(|m| {
-                        let mut list = m.block.others.iter().rev().filter(|d| d.important);
-                        list.find(sets)
-                    })
+                    important_order(matched, origin)
+                        .into_iter()
+                        .rev()
+                        .find_map(|m| {
+                            let mut list = m.block.others.iter().rev().filter(|d| d.important);
+                            list.find(sets)
+                        })
                 })
                 .or_else(|| {
                     matched.iter().rev().find_map(|m| {
@@ -3990,7 +4005,11 @@ impl<'b, 'a> Builder<'b, 'a> {
             Some(if l.pct == 0.0 {
                 format!("{}px", num(f64::from(l.resolve(0.0))))
             } else {
-                let (sign, px) = if l.px < 0.0 { ('-', -l.px) } else { ('+', l.px) };
+                let (sign, px) = if l.px < 0.0 {
+                    ('-', -l.px)
+                } else {
+                    ('+', l.px)
+                };
                 format!(
                     "calc({}% {sign} {}px)",
                     num(f64::from(l.pct * 100.0)),
@@ -5636,7 +5655,11 @@ fn lp_text(v: LengthPercentage) -> String {
         LengthPercentage::Px(v) => format!("{}px", num(f64::from(v))),
         LengthPercentage::Percent(p) => format!("{}%", num(f64::from(p * 100.0))),
         LengthPercentage::Calc(c) => {
-            let (sign, px) = if c.px < 0.0 { ('-', -c.px) } else { ('+', c.px) };
+            let (sign, px) = if c.px < 0.0 {
+                ('-', -c.px)
+            } else {
+                ('+', c.px)
+            };
             format!(
                 "calc({}% {sign} {}px)",
                 num(f64::from(c.percent * 100.0)),
@@ -5825,6 +5848,29 @@ mod tests {
         f.doc.set_attribute(div, "style", "color:#123456");
         f.restyle(&mut map);
         assert_eq!(styled(), 2, "the div and its span");
+        f.assert_fresh(&map);
+    }
+
+    /// Pressing the button changes the state of every element around it:
+    /// only what a rule for that element says something about is restyled.
+    #[test]
+    fn a_state_restyles_only_below_elements_its_rules_name() {
+        let mut f = Fixture::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let css = ".button:active span { color: red } span { color: blue }";
+        f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
+        let div = f.doc.node(f.spans()[3]).parent().unwrap();
+        let body = f.doc.node(div).parent().unwrap();
+        f.doc.set_attribute(div, "class", "button");
+        f.doc.take_changes();
+        let mut map = f.compute();
+        styled();
+        for el in [f.root(), body, div] {
+            f.doc.set_element_state(el, ElementState::ACTIVE, true);
+        }
+        f.restyle(&mut map);
+        let n = styled();
+        assert!(n <= 4, "{n} elements restyled for one button");
         f.assert_fresh(&map);
     }
 
@@ -6505,7 +6551,10 @@ mod tests {
         };
         let input = motion_input(&doc, &sheets, &media);
         let mut map = engine.compute_styles(&input);
-        assert!(!engine.motion_targets(&map).is_empty(), "the animation just started");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "the animation just started"
+        );
         // The first tick puts it at progress ~0 (fill `both` holds 0).
         engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
@@ -6517,7 +6566,10 @@ mod tests {
         advance(300);
         engine.tick_motion(&input, &mut map, None);
         assert_eq!(map.get(x).unwrap().opacity, 1.0, "final keyframe");
-        assert!(engine.motion_targets(&map).is_empty(), "finished: idle again");
+        assert!(
+            engine.motion_targets(&map).is_empty(),
+            "finished: idle again"
+        );
     }
 
     #[test]
@@ -6555,7 +6607,10 @@ mod tests {
         );
         advance(100_000);
         engine.tick_motion(&input, &mut map, None);
-        assert!(!engine.motion_targets(&map).is_empty(), "infinite never finishes");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "infinite never finishes"
+        );
     }
 
     #[test]
@@ -6580,7 +6635,10 @@ mod tests {
         let changes = doc.take_changes();
         let input = motion_input(&doc, &sheets, &media);
         engine.restyle(&input, &mut map, &changes);
-        assert!(!engine.motion_targets(&map).is_empty(), "the transition started");
+        assert!(
+            !engine.motion_targets(&map).is_empty(),
+            "the transition started"
+        );
         engine.tick_motion(&input, &mut map, None);
         let start = map.get(x).unwrap().opacity;
         assert_eq!(start, 0.0, "holds the old value");
