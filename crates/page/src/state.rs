@@ -29,9 +29,9 @@ use lumen_common::script::{
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
-    Color, ComputedStyle, ContainerSize, Display, FontFace, FontSource, FontStatus, FontStyle, FontWeight,
-    MediaContext, Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage,
-    StyleInput, StyleMap, Stylesheet,
+    Color, ComputedStyle, ContainerSize, Display, FontFace, FontSource, FontStatus, FontStyle,
+    FontWeight, MediaContext, Overflow, Position, PseudoElement, ScopedSheets, StyleChange,
+    StyleDamage, StyleInput, StyleMap, Stylesheet,
 };
 use lumen_common::text::FontScope;
 use lumen_common::{EngineServices, Url};
@@ -2525,7 +2525,9 @@ impl DocState {
         let mut candidates: Vec<(u64, &FontFace)> = Vec::new();
         for face in self.sheets.iter().flat_map(|s| s.font_faces()) {
             let key = face_key(face);
-            if !face.sources.is_empty() && !self.fonts_requested.contains_key(&key) && seen.insert(key)
+            if !face.sources.is_empty()
+                && !self.fonts_requested.contains_key(&key)
+                && seen.insert(key)
             {
                 candidates.push((key, face));
             }

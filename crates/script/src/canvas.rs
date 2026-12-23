@@ -445,13 +445,10 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
         let Some(ops) = js_bytes(ops) else {
             return false;
         };
-        let drawn = sh.services.canvas.dispatch(
-            handle,
-            &ops,
-            &strings,
-            &sh.document_text(),
-            &mut &sh,
-        );
+        let drawn =
+            sh.services
+                .canvas
+                .dispatch(handle, &ops, &strings, &sh.document_text(), &mut &sh);
         if drawn {
             (sh.paint)();
         }

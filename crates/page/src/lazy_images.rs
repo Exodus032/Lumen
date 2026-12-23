@@ -99,10 +99,7 @@ impl DocState {
         let waiting = &self.lazy_images.waiting;
         // (An image is empty until it is in.)
         let within = |r: &Rect| {
-            r.y <= area.max_y()
-                && r.max_y() >= area.y
-                && r.x <= area.max_x()
-                && r.max_x() >= area.x
+            r.y <= area.max_y() && r.max_y() >= area.y && r.x <= area.max_x() && r.max_x() >= area.x
         };
         let mut near = Vec::new();
         let mut whole = 0;

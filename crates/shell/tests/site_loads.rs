@@ -13,8 +13,7 @@ use lumen_common::{Error, Url};
 use support::Page;
 
 const PAGE: &str = "https://a.test/";
-const SVG: &str =
-    "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><rect width='9' height='9'/></svg>";
+const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><rect width='9' height='9'/></svg>";
 
 /// An in-process web with Chrome's CORS rules; `cors.test` allows everyone.
 #[derive(Default)]
@@ -118,11 +117,20 @@ fn function_sources_are_fetched_as_the_script_was() {
             "<script src='https://cors.test/a.js' crossorigin></script>\
              <script src='b.js'></script>",
         )
-        .file("https://cors.test/a.js", &large("function sum(a, b) { return a + b; }"))
-        .file("https://a.test/b.js", &large("function own(x) { return x; }")),
+        .file(
+            "https://cors.test/a.js",
+            &large("function sum(a, b) { return a + b; }"),
+        )
+        .file(
+            "https://a.test/b.js",
+            &large("function own(x) { return x; }"),
+        ),
     );
     let page = Page::visit(web.clone(), PAGE);
-    assert_eq!(page.eval("String(sum)"), "function sum(a, b) { return a + b; }");
+    assert_eq!(
+        page.eval("String(sum)"),
+        "function sum(a, b) { return a + b; }"
+    );
     assert_eq!(page.eval("String(own)"), "function own(x) { return x; }");
     for script in ["a.js", "b.js"] {
         let requests = web.requests(script);

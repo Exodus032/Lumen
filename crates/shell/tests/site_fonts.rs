@@ -81,7 +81,10 @@ fn web_fonts_have_the_line_height_of_their_windows_metrics() {
     let page = page(
         "<style>@font-face{font-family:M;src:url(metrics.ttf)}div{font:100px M}</style><div id=d>x</div>",
     );
-    assert_eq!(page.eval("document.getElementById('d').offsetHeight"), "125");
+    assert_eq!(
+        page.eval("document.getElementById('d').offsetHeight"),
+        "125"
+    );
     page.close();
 }
 
@@ -95,10 +98,7 @@ fn the_last_of_equal_font_face_rules_wins() {
     );
     page.run("await document.fonts.ready; await document.fonts.load('100px F'); return 1");
     // (100 without small capitals of its own.)
-    assert_eq!(
-        page.eval("document.getElementById('s').offsetWidth"),
-        "84"
-    );
+    assert_eq!(page.eval("document.getElementById('s').offsetWidth"), "84");
     page.close();
 }
 
