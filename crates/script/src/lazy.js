@@ -5213,7 +5213,7 @@ I.compileHandler = (t, elId, type, src) => {
   try {
     if (!N.cspHandler(src)) return null;
     N.evalPass();
-    const make = (I.trustedFunction || Function)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
+    const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
   } catch (e) {
     I.report(e);

@@ -72,7 +72,10 @@ fn an_approved_handler_does_not_unlock_eval() {
         under("script-src 'unsafe-hashes' 'sha256-/Rh+6zzVuhX48pB04S9gun35novjs8Rz8Cb2F1jOUpE='");
     f.run("var R = []; const d = document.createElement('div'); d.setAttribute('onclick', 'R.push(1)'); d.click();");
     f.run("d.setAttribute('onclick', 'R.push(2)'); d.click();");
-    assert_eq!(f.eval("R.join()"), "1");
+    // Nor through functions the page put in the place of the platform's.
+    f.run("const own = eval; window.Function = window.eval = () => { try { own('R.push(3)') } catch (_) {} return () => () => {}; };
+        const e = document.createElement('div'); e.setAttribute('onclick', 'R.push(1)'); e.click(); eval = own;");
+    assert_eq!(f.eval("R.join()"), "1,1");
     assert_eq!(f.eval("attempt(() => eval('1')).slice(0, 9)"), "EvalError");
 }
 

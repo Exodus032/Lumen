@@ -907,15 +907,14 @@ impl Engine {
     ) -> Result<Built, Error> {
         if let Some(opened) = pdf {
             let framed = self.frame_parent.is_some();
-            let (doc, images, view) =
-                crate::pdf::viewer(
-                    url,
-                    opened,
-                    self.viewport,
-                    framed,
-                    self.services.media.clone(),
-                    self.pdf_waker(),
-                );
+            let (doc, images, view) = crate::pdf::viewer(
+                url,
+                opened,
+                self.viewport,
+                framed,
+                self.services.media.clone(),
+                self.pdf_waker(),
+            );
             return Ok(Built {
                 doc,
                 images,

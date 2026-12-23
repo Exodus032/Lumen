@@ -315,7 +315,15 @@ pub(crate) fn install_document<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<Shar
             return;
         };
         let node = raw.map(|raw| NodeId::from_index(raw as usize));
-        crate::trusted::report(&csp, &policy, &kind, sample, &name, sh.gate.caller(&ctx), node);
+        crate::trusted::report(
+            &csp,
+            &policy,
+            &kind,
+            sample,
+            &name,
+            sh.gate.caller(&ctx),
+            node,
+        );
     });
     Ok(())
 }

@@ -48,6 +48,10 @@ const memo = (o, k, make) => {
 };
 const KEY = Symbol('key');
 const I = { __proto__: null };
+// The realm's own, whatever script puts in their place (`N.evalPass` lets the
+// next string through).
+const evaluate = eval;
+I.NativeFunction = Function;
 // `window.event` (non-standard): the event whose listeners are running.
 let winEvent;
 const defineProps = (o, props) => {
@@ -1375,7 +1379,7 @@ const console = lazyObject(() => lazyWin().console);
 // timers
 const timerCbs = new Map();
 function addTimer(cb, ms, args, repeat) {
-  if (typeof cb !== 'function') { const code = String(cb); cb = N.cspTimer(code) ? () => { N.evalPass(); (0, eval)(code); } : () => {}; }
+  if (typeof cb !== 'function') { const code = String(cb); cb = N.cspTimer(code) ? () => { N.evalPass(); evaluate(code); } : () => {}; }
   const id = N.timerAdd(+ms || 0, repeat);
   timerCbs.set(id, { cb, args, repeat });
   return id;
@@ -1410,7 +1414,7 @@ function navigate(url, replace, anchor) {
     let code = url.replace(/^\s*javascript:/i, '');
     try { code = decodeURIComponent(code); } catch (_) {}
     if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
-    setTimeout(() => { N.evalPass(); (0, eval)(code); }, 0);
+    setTimeout(() => { N.evalPass(); evaluate(code); }, 0);
     return;
   }
   if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(); }

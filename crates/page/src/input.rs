@@ -18,8 +18,8 @@ use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
 use crate::engine::Engine;
-use crate::targets::Opening;
 use crate::state::Task;
+use crate::targets::Opening;
 
 /// Longest gap between two clicks of a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);

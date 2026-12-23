@@ -337,7 +337,8 @@ function loadChunk(name) {
   }
   expose(exports);
 }
-const I = { __proto__: null, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const evaluate = eval;
+const I = { __proto__: null, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
@@ -418,7 +419,7 @@ const console = {
 const timers = new Map();
 function addTimer(fn, delay, repeat, args) {
   const src = typeof fn === 'function' ? null : I.sink ? I.sink.timer(fn, repeat ? 'setInterval' : 'setTimeout') : String(fn);
-  const run = src === null ? () => { Reflect.apply(fn, G, args); } : W.cspTimer(src) ? () => { W.evalPass(); (0, eval)(src); } : () => {};
+  const run = src === null ? () => { Reflect.apply(fn, G, args); } : W.cspTimer(src) ? () => { W.evalPass(); evaluate(src); } : () => {};
   const id = W.setTimer(Number(delay) || 0, repeat);
   timers.set(id, { run, repeat });
   return id;
