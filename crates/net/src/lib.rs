@@ -438,7 +438,7 @@ impl NetFetcher {
         request: &Request,
         mut walk: Walk<'a>,
         buffered: bool,
-    ) -> Result<(Walk<'a>, Hop, Vec<(String, String)>)> {
+    ) -> Result<(Walk<'a>, Hop, Headers)> {
         let prefs = self.prefs.get();
         loop {
             let partition = partition(request, &walk);
@@ -789,6 +789,8 @@ fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Resp
         tainting: walk.tainting,
     })
 }
+
+type Headers = Vec<(String, String)>;
 
 /// One response hop from any protocol: status, headers (minus
 /// `Content-Encoding`/`Content-Length` when the body is decoded) and the

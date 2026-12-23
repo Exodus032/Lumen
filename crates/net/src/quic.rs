@@ -2584,7 +2584,10 @@ mod tests {
             id: 3,
             max: chunk.len() as u64 + STREAM_WINDOW,
         };
-        assert_eq!(conn.spaces[2].sent[&0].frames, [update.clone()]);
+        assert_eq!(
+            conn.spaces[2].sent[&0].frames,
+            std::slice::from_ref(&update)
+        );
         for _ in 0..3 {
             conn.send_frames(2, vec![Frame::Ping], false).unwrap();
         }
