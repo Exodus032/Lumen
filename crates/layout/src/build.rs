@@ -464,11 +464,11 @@ impl<'a> Builder<'a> {
         let natural = match e.name.as_str() {
             "img" => {
                 let image = self.images.get(&id).cloned();
-                // An SVG with only a viewBox has a ratio but no natural size.
-                let natural = image
-                    .as_ref()
-                    .filter(|i| i.natural_size)
-                    .map(|i| (i.width as f32, i.height as f32));
+                // An SVG with only a viewBox has a ratio but no natural size;
+                // an image that is not in yet is empty.
+                let natural = image.as_ref().map_or(Some((0.0, 0.0)), |i| {
+                    i.natural_size.then_some((i.width as f32, i.height as f32))
+                });
                 let own_ratio = image
                     .as_ref()
                     .filter(|i| !i.natural_size && i.height > 0)
@@ -480,7 +480,7 @@ impl<'a> Builder<'a> {
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .filter(|v| *v > 0.0)
                 };
-                let ratio = match (natural, attr("width"), attr("height")) {
+                let ratio = match (&image, attr("width"), attr("height")) {
                     (None, Some(w), Some(h)) => Some(w / h),
                     _ => own_ratio,
                 };
@@ -824,6 +824,11 @@ impl<'a> Builder<'a> {
             };
             let mut ts = self.taffy_style(style, Inner::Flow, role);
             ts.item_fills_available = rep.natural.is_none() && rep.ratio.is_some();
+            // A limited height limits the width of a flex item too.
+            let limited = !style.min_height.is_auto() || !style.max_height.is_auto();
+            if limited && rep.image.is_some() {
+                ts.aspect_ratio = ts.aspect_ratio.or(rep.natural_ratio());
+            }
             let (font, root_font) = self.svg_fonts(id);
             let attr_dim = |name: &str| {
                 let v = e.attr(name)?;

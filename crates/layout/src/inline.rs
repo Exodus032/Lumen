@@ -1956,6 +1956,22 @@ fn layout_lines(
     }
 }
 
+/// The end of `line`'s pieces that show: an inline box opening at its end
+/// with just the spaces that hang there (`a<b> word</b>`) starts on the next
+/// line.
+pub(crate) fn shown_end(res: &InlineResult, line: &LineOut) -> u32 {
+    let mut end = line.end;
+    for k in (line.start..line.end).rev() {
+        let p = &res.pieces[k as usize];
+        match p.kind {
+            PieceKind::Start(_) if p.width == 0.0 => end = k,
+            PieceKind::Text { .. } if p.trim && p.width <= p.trail => {}
+            _ => break,
+        }
+    }
+    end
+}
+
 /// Horizontal extent `(x0, x1, left_edge, right_edge)` of inline box `b`'s
 /// border box on `line` (content-box x), from the pieces it contains.
 pub(crate) fn box_span(
@@ -1971,7 +1987,7 @@ pub(crate) fn box_span(
         lpa(bx.style.margin.right, Some(basis)),
     );
     let mut span: Option<(f32, f32, bool, bool)> = None;
-    for k in line.start..line.end {
+    for k in line.start..shown_end(res, line) {
         let p = &res.pieces[k as usize];
         let owner = p.kind.owner(ic, &res.atoms);
         if !ic.is_ancestor(b, owner) {
