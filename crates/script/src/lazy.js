@@ -7892,7 +7892,7 @@ const dropped = new FinalizationRegistry(id => W.dropConstructed(id));
 const dirtySheets = new Set(), dirtyAdopted = new Map();
 const STYLE_READS = ['hit', 'rects', 'textRects', 'caretAt', 'hitTest', 'docSize', 'cs', 'csAll', 'selectionText', 'modifySelection', 'scrollInfo', 'svgTransform', 'focusTarget', 'offsets', 'overflowSize', 'setScroll', 'scrollInto'];
 let direct = null;
-function sheetsPending() {
+function rulesPending() {
   if (direct) return;
   direct = {};
   for (const k of STYLE_READS) {
@@ -7947,7 +7947,7 @@ class StyleSheet {
 function newSheet(init) {
   const sheet = Object.create(CSSStyleSheet.prototype);
   const s = Object.assign({ sheet, rules: null, list: null, owner: null, kind: null, src: '', href: null, constructed: false, modified: false }, init);
-  s.changed = () => { dirtySheets.add(s); sheetsPending(); };
+  s.changed = () => { dirtySheets.add(s); rulesPending(); };
   sheet[KEY] = s;
   return sheet;
 }
@@ -8012,7 +8012,7 @@ function adopted(scope) {
   let p = adoptedOf.get(id);
   if (!p) {
     const arr = [];
-    const sync = () => { dirtyAdopted.set(id, arr); sheetsPending(); };
+    const sync = () => { dirtyAdopted.set(id, arr); rulesPending(); };
     p = new Proxy(arr, {
       set(t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) checkAdoptable(v); t[k] = v; sync(); return true; },
       deleteProperty(t, k) { delete t[k]; sync(); return true; },
@@ -9906,7 +9906,7 @@ function clientRects(r) {
     if (n.nodeType !== 1 && n.nodeType !== 3) continue;
     // Of a text node, only the part inside.
     const from = n === s.sc ? s.so : 0, to = n === s.ec ? s.eo : Infinity;
-    const f = n.nodeType === 3 && (from || to < n.length) ? N.textRects(n[ID], from, Math.min(to, n.length)) : N.rects(n[ID]);
+    const f = n.nodeType === 3 ? N.textRects(n[ID], from, Math.min(to, n.length)) : N.rects(n[ID]);
     for (let i = 0; i < f.length; i += 4) out.push(new G.DOMRect(f[i] - sp[0], f[i + 1] - sp[1], f[i + 2], f[i + 3]));
   }
   if (!I.rectList) I.loadChunk('dom');

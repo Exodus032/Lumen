@@ -35,6 +35,12 @@ impl LayoutTree {
                 rect.x += (x0 - f.rect.x) * scale;
                 rect.width = (x1 - x0) * scale;
             }
+            // The text's own height, whatever the line's.
+            if t.turn == 0 && f.rect.height > 0.0 {
+                let scale = rect.height / f.rect.height;
+                rect.y += (t.baseline - t.metrics.ascent - f.rect.y) * scale;
+                rect.height = (t.metrics.ascent + t.metrics.descent) * scale;
+            }
             if self.viewport_fixed_in(i, geometry) {
                 rect.x += scroll.x;
                 rect.y += scroll.y;

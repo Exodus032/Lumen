@@ -1543,9 +1543,7 @@ impl DocState {
         }
         match (el.name.as_str(), name) {
             ("img", "src" | "srcset" | "sizes" | "crossorigin" | "loading")
-            | ("video", "poster") => {
-                self.image_checks.push(element)
-            }
+            | ("video", "poster") => self.image_checks.push(element),
             ("source", "src" | "srcset" | "sizes" | "media" | "type") => {
                 if let Some(parent) = self.doc.node(element).parent() {
                     self.check_picture(parent);

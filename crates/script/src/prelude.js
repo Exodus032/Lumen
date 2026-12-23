@@ -410,11 +410,15 @@ function evs(e) {
   if (!s) throw new TypeError('Illegal invocation');
   return s;
 }
+const isTrusted = Object.getOwnPropertyDescriptor({ get isTrusted() { return evs(this).trusted; } }, 'isTrusted');
+isTrusted.configurable = false;
 class Event {
   constructor(type, init) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
     init = init || {};
     this[EV] = { type: String(type), bubbles: !!init.bubbles, cancelable: !!init.cancelable, composed: !!init.composed, target: null, current: null, phase: 0, stop: false, stopImm: false, canceled: false, passive: false, trusted: false, time: N.now(), dispatching: false, path: null, rawPath: null };
+    // (An own property of every event, as WebIDL's `LegacyUnforgeable`.)
+    Object.defineProperty(this, 'isTrusted', isTrusted);
   }
   get type() { return evs(this).type; }
   get target() { return evs(this).target; }
@@ -425,7 +429,6 @@ class Event {
   get cancelable() { return evs(this).cancelable; }
   get composed() { return evs(this).composed; }
   get defaultPrevented() { return evs(this).canceled; }
-  get isTrusted() { return evs(this).trusted; }
   get timeStamp() { return evs(this).time; }
   get returnValue() { return !evs(this).canceled; }
   set returnValue(v) { if (!v) this.preventDefault(); }
@@ -1239,7 +1242,7 @@ defineProps(Document.prototype, Object.assign({
   // A loaded frame document gets a script-created parser (`wc` chunk).
   write(...parts) {
     const s = parts.join(''), r = N.write(s);
-    if (r === 4) { epoch++; sweepDirty = true; }
+    if (r === 4) { epoch++; sweepDirty = true; if (/\b(id|name)\s*=/i.test(s)) I.syncNamedElements(); }
     else if (r > 1 && this === document) { loadChunk('wc'); I.docWrite(s, r === 3); } else if (!r) N.consoleWarn('document.write() after the document finished parsing is ignored.');
   },
   writeln(...parts) { this.write(parts.join('') + '\n'); },
