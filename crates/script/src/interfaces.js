@@ -1091,8 +1091,8 @@ function itemsOf(dt) {
     if (!o) { o = Object.create(DataTransferItem.prototype); o[KEY] = { dt, kind, type, file }; known.set(key, o); }
     return o;
   };
-  const files = k.drag && k.drag.fileDrag ? k.drag.files : k.files || [];
-  return [...dt.types.filter(t => t !== 'Files').map(t => item(t, 'string', t, null)), ...files.map(f => item(f, 'file', f.type, f))];
+  const files = k.files ? k.files.map(f => item(f, 'file', f.type, f)) : ((k.drag && k.drag.fileTypes) || []).map((type, i) => item(i, 'file', type, null));
+  return [...dt.types.filter(t => t !== 'Files').map(t => item(t, 'string', t, null)), ...files];
 }
 getters(DataTransferItemList.prototype, { length() { return itemsOf(this[KEY]).length; } });
 DataTransferItemList.prototype[Symbol.iterator] = function () { return itemsOf(this[KEY])[Symbol.iterator](); };

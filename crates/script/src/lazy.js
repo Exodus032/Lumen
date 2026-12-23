@@ -5257,10 +5257,12 @@ class DataTransfer {
   constructor() { this[KEY] = { items: new Map(), paste: false }; }
 }
 const clipFormat = f => { f = String(f).toLowerCase(); return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f; };
-// Drag and drop: one data store per operation (`k.items` is the store's
-// map), read/write in `dragstart`, read-only in `drop`, protected (types
-// only) otherwise; the operation follows `effectAllowed` and the
-// `dropEffect` of the last accepting `dragover`.
+// Drag and drop: one store per operation (`k.items` is its map), read/write
+// in `dragstart`, read-only in `drop`, protected (types only) otherwise.
+// The page can read all of this, so after `dragstart` the store has the
+// formats with empty values and the files' types; the engine keeps the
+// contents and hands them out for a `drop` only. The operation follows
+// `effectAllowed` and the `dropEffect` of the last accepting `dragover`.
 const EFFECTS = ['none', 'copy', 'link', 'move'];
 const ALLOWED = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
 // Blink's default: a move if that is allowed, unless everything is.
@@ -5279,16 +5281,15 @@ function dragMarkup(el) {
 // order (Chrome on Windows).
 const PLATFORM = ['text/plain', 'text/uri-list', 'text/html'];
 const targetTypes = items => { const own = [...items.keys()]; return [...PLATFORM.filter(t => items.has(t)), ...own.filter(t => !PLATFORM.includes(t))]; };
+const dragFlat = flat => { const items = new Map(); for (let i = 1; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]); return items; };
 // `fileDrag`: the number of a drag from elsewhere (0 for one of this
-// document): files of the OS (readable in `drop` only), or what a document
-// around this frame lets go over it.
+// document): files of the OS, or what a document around this frame lets go
+// over it.
 I.dragData = (type, targetId, fileDrag) => {
   if (fileDrag) {
     if (!dragStore || dragStore.fileDrag !== fileDrag) {
-      I.loadChunk('net');
-      const [allowed = 'all', ...flat] = forms().dragItems(), items = new Map();
-      for (let i = 0; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]);
-      dragStore = { items, effectAllowed: allowed, op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
+      const flat = forms().dragItems();
+      dragStore = { items: dragFlat(flat), effectAllowed: flat[0] ?? 'all', op: 'none', fileDrag, fileTypes: forms().dragFileTypes() };
     }
   } else if (type === 'dragstart' || !dragStore) {
     dragStore = { items: new Map(), effectAllowed: 'uninitialized', op: 'none' };
@@ -5306,6 +5307,10 @@ I.dragData = (type, targetId, fileDrag) => {
   const k = d[KEY];
   k.items = dragStore.items;
   k.drag = dragStore;
+  if (type === 'drop') {
+    k.items = dragFlat(forms().dragItems());
+    if (fileDrag) { I.loadChunk('net'); k.files = forms().dragFiles().map(I.hostFile); }
+  }
   k.target = type !== 'dragstart' && type !== 'drag' && type !== 'dragend';
   k.mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'protected';
   k.dropEffect = type === 'dragenter' || type === 'dragover' ? effectFor(dragStore.effectAllowed) : type === 'drop' || type === 'dragend' ? dragStore.op : 'none';
@@ -5316,7 +5321,12 @@ I.dragData = (type, targetId, fileDrag) => {
 I.dragDone = (type, ev, canceled, targetId) => {
   const store = dragStore;
   if (!store) return canceled;
-  if (type === 'dragstart' && !canceled) forms().dragStart([store.effectAllowed, ...[...store.items].flat()]);
+  if (type === 'dragstart') {
+    const k = ev.dataTransfer[KEY], items = store.items;
+    k.items = store.items = new Map([...items.keys()].map(t => [t, '']));
+    k.mode = 'protected';
+    if (!canceled) forms().dragStart([store.effectAllowed, ...[...items].flat()]);
+  }
   if (type === 'dragover') {
     const e = ev.dataTransfer[KEY].dropEffect;
     if (canceled) store.op = effectAllowedBy(store.effectAllowed, e) ? e : 'none';
@@ -5330,8 +5340,8 @@ I.dragDone = (type, ev, canceled, targetId) => {
 };
 I.dragOp = op => { if (dragStore) dragStore.op = op; };
 getters(DataTransfer.prototype, {
-  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...((k.drag && k.drag.files) || k.files || []).length ? ['Files'] : []]); },
-  files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.drag && k.drag.fileDrag ? (k.mode === 'ro' ? k.drag.files : []) : k.files || []); },
+  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...(k.files || (k.drag && k.drag.fileTypes) || []).length ? ['Files'] : []]); },
+  files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.files || []); },
   items() { I.loadChunk('misc'); return I.transferItems(this); },
   dropEffect: [function () { return this[KEY].dropEffect ?? 'none'; }, function (v) { if (EFFECTS.includes(v)) this[KEY].dropEffect = v; }],
   effectAllowed: [function () { const k = this[KEY], a = k.drag ? k.drag.effectAllowed : 'none'; return a === 'uninitialized' && k.target && k.mode !== 'ro' ? 'all' : a; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],

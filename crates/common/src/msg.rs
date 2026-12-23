@@ -453,7 +453,9 @@ pub enum EngineCommand {
     },
     /// A drag that started in a document around this frame is over it (or,
     /// with `files`, one from the OS): like [`EngineCommand::FileDrag`],
-    /// carrying `data`. Answered with [`EngineEvent::DragOperation`].
+    /// carrying `data`. Until `Drop`, `data` and `files` are what
+    /// `before_drop()` leaves of them: the frame may belong to anyone.
+    /// Answered with [`EngineEvent::DragOperation`].
     FrameDrag {
         phase: FileDragPhase,
         pos: Point,
@@ -606,6 +608,19 @@ pub struct DragData {
 }
 
 impl DragData {
+    /// What a document may know of the drag before it is dropped there: the
+    /// formats, without their values.
+    pub fn before_drop(&self) -> DragData {
+        DragData {
+            items: self
+                .items
+                .iter()
+                .map(|(format, _)| (format.clone(), String::new()))
+                .collect(),
+            effect_allowed: self.effect_allowed.clone(),
+        }
+    }
+
     fn get(&self, format: &str) -> Option<&str> {
         let (_, value) = self.items.iter().find(|(f, _)| f == format)?;
         Some(value)
