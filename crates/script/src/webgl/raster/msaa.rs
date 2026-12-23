@@ -49,10 +49,17 @@ fn all(n: usize) -> u8 {
     ((1u32 << n) - 1) as u8
 }
 
-/// The first `share` of `n` samples (alpha to coverage).
-fn first(share: f32, n: usize) -> u8 {
+/// Alpha to coverage: `share` of `n` samples, taken in the order Chrome
+/// shows on an NVIDIA GPU.
+fn dissolve(share: f32, n: usize) -> u8 {
+    let order: &[u8] = match n {
+        4 => &[3, 0, 1, 2],
+        8 => &[3, 7, 4, 6, 0, 5, 1, 2],
+        _ => &[0, 1],
+    };
     // (NaN covers nothing.)
-    all((share.clamp(0.0, 1.0) * n as f32 + 0.5) as usize)
+    let count = (share.clamp(0.0, 1.0) * n as f32 + 0.5) as usize;
+    order.iter().take(count).fold(0, |mask, s| mask | 1 << s)
 }
 
 /// `sampleCoverage`: `share` of `n` samples, spread as ANGLE does.
@@ -431,7 +438,7 @@ impl FragShader<'_> {
             && let Some((_, regs)) = alpha
         {
             for l in bits(alive) {
-                multi.cover[l] &= first(self.machine.reg(regs[3]).get(l), n);
+                multi.cover[l] &= dissolve(self.machine.reg(regs[3]).get(l), n);
             }
         }
         let distinct = self.runs.len() == 1 && !matches!(self.runs[0].source, Source::Line(..));

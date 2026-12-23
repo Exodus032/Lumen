@@ -1621,6 +1621,14 @@ impl OpCtx<'_> {
             return;
         }
         self.surf.tainted |= !source.origin_clean;
+        // The part beside the image draws nothing.
+        let inside = |s: f32, size: f32, d: f32, to: f32, limit: u32| {
+            let (start, end) = (s.max(0.0), (s + size).min(limit as f32));
+            let scale = to / size;
+            (start, end - start, d + (start - s) * scale, (end - start) * scale)
+        };
+        let (sx, sw, dx, dw) = inside(sx, sw, dx, dw, source.width);
+        let (sy, sh, dy, dh) = inside(sy, sh, dy, dh, source.height);
         let (mut x, mut y, mut w, mut h) = (dx, dy, dw, dh);
         let flip_x = w < 0.0;
         let flip_y = h < 0.0;
@@ -2030,8 +2038,20 @@ fn resample_image(
 ) -> Option<Pixmap> {
     let mut out = Pixmap::new(dw, dh)?;
     let data = &source.pixels;
-    let width = source.width as f32;
-    let height = source.height as f32;
+    if (sw, sh) == (dw as f32, dh as f32)
+        && (sx.fract(), sy.fract()) == (0.0, 0.0)
+        && !flip_x
+        && !flip_y
+    {
+        // Unscaled: whole rows.
+        let row = dw as usize * 4;
+        let from = data[(sy as usize * source.width as usize + sx as usize) * 4..]
+            .chunks(source.width as usize * 4);
+        for (to, from) in out.data_mut().chunks_exact_mut(row).zip(from) {
+            to.copy_from_slice(&from[..row]);
+        }
+        return Some(out);
+    }
     let step_x = sw / dw.max(1) as f32;
     let step_y = sh / dh.max(1) as f32;
     let out_data = out.data_mut();
@@ -2041,8 +2061,10 @@ fn resample_image(
             let fy = (y as f32 + 0.5) * step_y;
             let u = if flip_x { sx + sw - fx } else { sx + fx };
             let v = if flip_y { sy + sh - fy } else { sy + fy };
-            let (u, v) = (u.clamp(0.0, width - 1.0), v.clamp(0.0, height - 1.0));
             let pixel = if smooth {
+                // Between pixel centres. (Chrome too takes from beside the
+                // rectangle.)
+                let (u, v) = ((u - 0.5).max(0.0), (v - 0.5).max(0.0));
                 bilinear(data, source.width, source.height, u, v)
             } else {
                 nearest(data, source.width, source.height, u, v)
@@ -2062,7 +2084,7 @@ fn pixel_at(data: &[u8], width: u32, height: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 fn nearest(data: &[u8], width: u32, height: u32, u: f32, v: f32) -> [u8; 4] {
-    pixel_at(data, width, height, u.round() as u32, v.round() as u32)
+    pixel_at(data, width, height, u as u32, v as u32)
 }
 
 fn bilinear(data: &[u8], width: u32, height: u32, u: f32, v: f32) -> [u8; 4] {

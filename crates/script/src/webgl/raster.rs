@@ -1350,7 +1350,7 @@ fn shade_triangles(
         .sum();
     let rows = (max_y - min_y + 1) as usize;
     let per_pixel = f64::from(10.0 + ctx.program.fs.weight());
-    let threads = worker_count(pixels as f64 * per_pixel + tris.len() as f64 * 50.0);
+    let threads = worker_count(pixels as f64 * per_pixel + tris.len() as f64 * 120.0);
     if threads <= 1 || rows < 4 {
         let mut shader = FragShader::new(ctx, verts, tris, ctx.quads);
         for mut band in Band::split(targets, min_y, max_y, rows) {
