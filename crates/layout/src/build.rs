@@ -459,11 +459,11 @@ impl<'a> Builder<'a> {
         let natural = match e.name.as_str() {
             "img" => {
                 let image = self.images.get(&id).cloned();
-                // An SVG with only a viewBox has a ratio but no natural size.
-                let natural = image
-                    .as_ref()
-                    .filter(|i| i.natural_size)
-                    .map(|i| (i.width as f32, i.height as f32));
+                // An SVG with only a viewBox has a ratio but no natural size;
+                // an image that is not in yet is empty.
+                let natural = image.as_ref().map_or(Some((0.0, 0.0)), |i| {
+                    i.natural_size.then_some((i.width as f32, i.height as f32))
+                });
                 let own_ratio = image
                     .as_ref()
                     .filter(|i| !i.natural_size && i.height > 0)
@@ -475,7 +475,7 @@ impl<'a> Builder<'a> {
                         .and_then(|v| v.trim().parse::<f32>().ok())
                         .filter(|v| *v > 0.0)
                 };
-                let ratio = match (natural, attr("width"), attr("height")) {
+                let ratio = match (&image, attr("width"), attr("height")) {
                     (None, Some(w), Some(h)) => Some(w / h),
                     _ => own_ratio,
                 };
@@ -819,6 +819,10 @@ impl<'a> Builder<'a> {
             };
             let mut ts = self.taffy_style(style, Inner::Flow, role);
             ts.item_fills_available = rep.natural.is_none() && rep.ratio.is_some();
+            // A limited height limits the width of a flex item too.
+            if !style.min_height.is_auto() || !style.max_height.is_auto() {
+                ts.aspect_ratio = ts.aspect_ratio.or(rep.natural_ratio());
+            }
             let (font, root_font) = self.svg_fonts(id);
             let attr_dim = |name: &str| {
                 let v = e.attr(name)?;
@@ -1432,17 +1436,47 @@ impl<'a> Builder<'a> {
             in_flow_parent: parent == ParentKind::Flow,
             replaced: false,
         };
-        let ts = self.taffy_style(ps, Inner::Flow, role);
-        let mut run = RunBuilder::new(self.text, ps);
-        if !content.is_empty() {
-            run.push_generated(el, content, ps);
+        let inner = convert::inner_display(ps);
+        let mut ts = self.taffy_style(ps, inner, role);
+        if inner == Inner::Table && role.in_flow_parent {
+            // No margin collapses through it, even when it is empty (the
+            // classic clearfix).
+            ts.overflow = taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Clip,
+            };
         }
-        let kind = if run.significant {
+        // In a flex or grid container the text is an anonymous item.
+        let items = matches!(inner, Inner::Flex | Inner::Grid);
+        let style = if items {
+            anon_style(ps, Display::Block)
+        } else {
+            ps.clone()
+        };
+        let mut run = RunBuilder::new(self.text, &style);
+        if !content.is_empty() {
+            run.push_generated(el, content, &style);
+        }
+        let mut kind = if run.significant {
             BoxKind::Inline(Box::new(self.finish_run(run)))
         } else {
             BoxKind::Block
         };
-        self.tree.push(BoxNode::new(kind, Some(el), ps.clone(), ts))
+        let mut children = Vec::new();
+        if items {
+            if matches!(kind, BoxKind::Inline(_)) {
+                let ts = convert::anonymous_block();
+                children.push(self.tree.push(BoxNode::new(kind, None, style, ts)));
+            }
+            kind = if inner == Inner::Grid {
+                BoxKind::Grid
+            } else {
+                BoxKind::Flex
+            };
+        }
+        let mut node = BoxNode::new(kind, Some(el), ps.clone(), ts);
+        node.children = children;
+        self.tree.push(node)
     }
 
     fn collect(&mut self, child: DomId, parent_style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {

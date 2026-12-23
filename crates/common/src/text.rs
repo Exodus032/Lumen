@@ -80,38 +80,66 @@ impl FontScript {
     }
 }
 
-/// `font-variation-settings` and `font-optical-sizing` when not initial.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct FontAxes {
-    /// Axis tag and value (its `f32` bits), in order: the last of a tag
-    /// applies.
-    pub settings: Vec<([u8; 4], u32)>,
-    /// `font-optical-sizing: none`.
-    pub no_optical_sizing: bool,
+/// `font-variant-caps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontCaps {
+    #[default]
+    Normal,
+    Small,
+    AllSmall,
+    Petite,
+    AllPetite,
+    Unicase,
+    Titling,
 }
 
-impl FontAxes {
-    /// From the computed texts of the two properties; `None` for the initial
-    /// values.
-    pub fn parse(variation: Option<&str>, optical_sizing: Option<&str>) -> Option<Arc<FontAxes>> {
-        let mut axes = FontAxes {
-            settings: Vec::new(),
-            no_optical_sizing: optical_sizing == Some("none"),
-        };
-        let mut rest = variation.unwrap_or_default();
-        // `"wght" 500, "opsz" 30`
+/// An OpenType tag and its value. Of several of one tag the last applies.
+pub type TagValue = ([u8; 4], u32);
+
+/// The font properties beyond family, size, weight and style, when some are
+/// not initial (of an `@font-face` rule only `axes` and `features`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FontSettings {
+    /// `font-variation-settings` (values: `f32` bits).
+    pub axes: Vec<TagValue>,
+    /// `font-optical-sizing: none`.
+    pub no_optical_sizing: bool,
+    /// The features `font-kerning`, `font-variant-*` and `text-rendering`
+    /// turn on and off.
+    pub variants: Vec<TagValue>,
+    /// `font-variant-alternates` features of single families (lowercase
+    /// name), named by `@font-feature-values`.
+    pub alternates: Vec<(Box<str>, Vec<TagValue>)>,
+    pub caps: FontCaps,
+    /// `font-feature-settings`.
+    pub features: Vec<TagValue>,
+    /// `font-synthesis-weight: none`, `-style`, `-small-caps`.
+    pub no_fake_bold: bool,
+    pub no_fake_italic: bool,
+    pub no_fake_caps: bool,
+    /// The language system: `font-language-override`, else the content
+    /// language (`None` for English, whose forms are the fonts' default).
+    pub language: Option<Box<str>>,
+}
+
+impl FontSettings {
+    /// `"wght" 500, "opsz" 30` (`normal`: none), as `value` reads the parts
+    /// after the tags.
+    pub fn tagged(text: &str, value: impl Fn(&str) -> Option<u32>) -> Vec<TagValue> {
+        let mut out = Vec::new();
+        let mut rest = text;
         while let Some((_, tagged)) = rest.split_once('"') {
             let Some((tag, after)) = tagged.split_at_checked(4) else {
                 break;
             };
             let after = after.strip_prefix('"').unwrap_or(after);
-            let (value, next) = after.split_once(',').unwrap_or((after, ""));
-            if let (Ok(tag), Ok(value)) = (tag.as_bytes().try_into(), value.trim().parse::<f32>()) {
-                axes.settings.push((tag, value.to_bits()));
+            let (part, next) = after.split_once(',').unwrap_or((after, ""));
+            if let (Ok(tag), Some(value)) = (tag.as_bytes().try_into(), value(part.trim())) {
+                out.push((tag, value));
             }
             rest = next;
         }
-        (axes != FontAxes::default()).then(|| Arc::new(axes))
+        out
     }
 }
 
@@ -128,7 +156,9 @@ pub struct FontDescriptor {
     pub scope: FontScope,
     /// Which platform fonts the generic families are.
     pub script: FontScript,
-    pub axes: Option<Arc<FontAxes>>,
+    pub settings: Option<Arc<FontSettings>>,
+    /// There is space between the letters: they form no ligatures.
+    pub spaced: bool,
 }
 
 impl FontDescriptor {
@@ -140,8 +170,57 @@ impl FontDescriptor {
             style: style.font_style,
             scope: style.font_scope,
             script: style.font_script,
-            axes: style.font_axes.clone(),
+            settings: style.font_settings.clone(),
+            spaced: style.letter_spacing != 0.0,
         }
+    }
+}
+
+/// A text system whose descriptors without web fonts get those of a document
+/// (canvases name fonts, not styles).
+pub struct ScopedText<'a> {
+    pub system: &'a dyn TextSystem,
+    pub scope: FontScope,
+}
+
+impl ScopedText<'_> {
+    fn scoped(&self, font: &FontDescriptor) -> FontDescriptor {
+        FontDescriptor {
+            scope: self.scope,
+            ..font.clone()
+        }
+    }
+}
+
+impl TextSystem for ScopedText<'_> {
+    fn font_metrics(&self, font: &FontDescriptor) -> FontMetrics {
+        self.system.font_metrics(&self.scoped(font))
+    }
+
+    fn face_metrics(&self, key: FontKey, size: f32) -> Option<FontMetrics> {
+        self.system.face_metrics(key, size)
+    }
+
+    fn control_char_widths(&self, font: &FontDescriptor) -> ControlCharWidths {
+        self.system.control_char_widths(&self.scoped(font))
+    }
+
+    fn shape_with_direction(
+        &self,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+    ) -> ShapedText {
+        self.system
+            .shape_with_direction(text, &self.scoped(font), direction)
+    }
+
+    fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>> {
+        self.system.rasterize_glyph(key)
+    }
+
+    fn glyph_outline(&self, font: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
+        self.system.glyph_outline(font, glyph_id)
     }
 }
 

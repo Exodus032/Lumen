@@ -9,6 +9,7 @@ use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, Key, KeyEvent, LoadKind, Modifiers, NamedKey, TabId,
     TabSpawner,
 };
+use lumen_common::net::Fetcher;
 use lumen_common::{EngineServices, Size, Url};
 
 struct Never;
@@ -26,8 +27,31 @@ pub struct Page {
 
 impl Page {
     pub fn open(html: &str) -> Page {
+        let page = Page::start(Arc::new(lumen_net::NetFetcher::new()));
+        let encoded: String = html
+            .chars()
+            .map(|c| match c {
+                '#' => "%23".to_owned(),
+                '%' => "%25".to_owned(),
+                '\n' => "%0A".to_owned(),
+                ' ' => "%20".to_owned(),
+                c => c.to_string(),
+            })
+            .collect();
+        page.load(&format!("data:text/html,{encoded}"));
+        page
+    }
+
+    /// The document at `url` of an in-process web.
+    pub fn visit(web: Arc<dyn Fetcher>, url: &str) -> Page {
+        let page = Page::start(web);
+        page.load(url);
+        page
+    }
+
+    fn start(fetcher: Arc<dyn Fetcher>) -> Page {
         let services = EngineServices {
-            fetcher: Arc::new(lumen_net::NetFetcher::new()),
+            fetcher,
             html: Arc::new(lumen_html::Html5everParser::new()),
             style: Arc::new(lumen_css::CssEngine::new()),
             text: Arc::new(lumen_text::LumenTextSystem::new()),
@@ -50,24 +74,17 @@ impl Page {
             viewport: Size::new(1280.0, 724.0),
             scale: 1.0,
         });
-        let encoded: String = html
-            .chars()
-            .map(|c| match c {
-                '#' => "%23".to_owned(),
-                '%' => "%25".to_owned(),
-                '\n' => "%0A".to_owned(),
-                ' ' => "%20".to_owned(),
-                c => c.to_string(),
-            })
-            .collect();
-        page.send(EngineCommand::Navigate {
-            url: Url::parse(&format!("data:text/html,{encoded}")).unwrap(),
+        page
+    }
+
+    fn load(&self, url: &str) {
+        self.send(EngineCommand::Navigate {
+            url: Url::parse(url).unwrap(),
             kind: LoadKind::Normal,
             post: None,
             initiator: lumen_common::net::Initiator::Browser,
         });
-        page.until(|e| matches!(e, EngineEvent::LoadFinished));
-        page
+        self.until(|e| matches!(e, EngineEvent::LoadFinished));
     }
 
     pub fn send(&self, command: EngineCommand) {
@@ -76,6 +93,22 @@ impl Page {
 
     pub fn close(self) {
         self.send(EngineCommand::Shutdown);
+    }
+
+    /// Runs `body` (it may `await`) and gives what it returns.
+    pub fn run(&self, body: &str) -> String {
+        self.eval(&format!(
+            "window.ran = undefined; (async () => {{ {body} }})()\
+             .then(r => ran = String(r), e => ran = 'threw ' + e); 0"
+        ));
+        for _ in 0..4000 {
+            let ran = self.eval("ran");
+            if ran != "undefined" {
+                return ran;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{body} did not finish");
     }
 
     /// The first event `done` accepts; document scrolls on the way are

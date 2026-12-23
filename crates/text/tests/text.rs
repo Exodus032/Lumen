@@ -22,7 +22,8 @@ fn desc(
         style,
         scope: lumen_common::text::FontScope::NONE,
         script: Default::default(),
-        axes: None,
+        settings: None,
+        spaced: false,
     }
 }
 

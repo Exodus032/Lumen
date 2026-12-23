@@ -771,21 +771,22 @@ pub(crate) fn value_of(
         "margin-right" => lpa(s.margin.right, "auto"),
         "margin-bottom" => lpa(s.margin.bottom, "auto"),
         "margin-left" => lpa(s.margin.left, "auto"),
-        "margin" => [s.margin.top, s.margin.right, s.margin.bottom, s.margin.left]
-            .map(|m| lpa(m, "auto"))
-            .join(" "),
+        "margin" => collapse4(
+            [s.margin.top, s.margin.right, s.margin.bottom, s.margin.left].map(|m| lpa(m, "auto")),
+        ),
         "padding-top" => lp(s.padding.top),
         "padding-right" => lp(s.padding.right),
         "padding-bottom" => lp(s.padding.bottom),
         "padding-left" => lp(s.padding.left),
-        "padding" => [
-            s.padding.top,
-            s.padding.right,
-            s.padding.bottom,
-            s.padding.left,
-        ]
-        .map(lp)
-        .join(" "),
+        "padding" => collapse4(
+            [
+                s.padding.top,
+                s.padding.right,
+                s.padding.bottom,
+                s.padding.left,
+            ]
+            .map(lp),
+        ),
         "outline-width" => px(s.outline_width),
         "outline-style" => border_style(s.outline_style),
         "outline-color" => color_prop(s, ColorSlot::OutlineColor, s.outline_color),
@@ -854,6 +855,19 @@ pub(crate) fn value_of(
             let style = value(s, "text-emphasis-style", rect)?;
             format!("{style} {}", value(s, "text-emphasis-color", rect)?)
         }
+        "font-synthesis" => {
+            let names = ["weight", "style", "small-caps"].into_iter();
+            let on = names.filter(|n| {
+                let text = s.property_text(&format!("font-synthesis-{n}"));
+                text.is_none_or(|t| &**t == "auto")
+            });
+            let on: Vec<&str> = on.collect();
+            if on.is_empty() {
+                "none".into()
+            } else {
+                on.join(" ")
+            }
+        }
         "font-variant" => {
             let parts: Vec<String> = [
                 "ligatures",
@@ -902,6 +916,19 @@ pub(crate) fn value_of(
             collapse4([side("top")?, side("right")?, side("bottom")?, side("left")?])
         }
         "font" => {
+            // The shorthand cannot say these.
+            let unsaid = |t: &lumen_common::style::PropertyText| match t.name {
+                "font-variant-caps" => !matches!(&*t.text, "normal" | "small-caps"),
+                "font-kerning" | "font-optical-sizing" => &*t.text != "auto",
+                "font-size-adjust" => &*t.text != "none",
+                "font-feature-settings" | "font-variation-settings" | "font-language-override" => {
+                    &*t.text != "normal"
+                }
+                name => name.starts_with("font-variant-") && &*t.text != "normal",
+            };
+            if s.texts.iter().flat_map(|t| t.iter()).any(unsaid) {
+                return Some(String::new());
+            }
             let mut parts = Vec::new();
             let style = value(s, "font-style", rect)?;
             if style != "normal" {

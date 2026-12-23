@@ -869,7 +869,7 @@ impl Engine {
             .find(|s| s.element == element)
             .and_then(|s| s.runtime.as_mut()?.local.as_mut());
         if let Some(local) = local {
-            local.step();
+            local.catch_up();
         }
     }
 

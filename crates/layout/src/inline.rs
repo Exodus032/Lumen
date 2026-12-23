@@ -427,6 +427,16 @@ impl Piece {
             placed: false,
         }
     }
+
+    /// Width of the spaces hanging at the end of a line that ends with this
+    /// piece after one with `before` of them: closing an inline box, a float
+    /// and an out-of-flow box leave them at the end.
+    fn hang(&self, before: f32) -> f32 {
+        match self.kind {
+            PieceKind::End(_) | PieceKind::Float(_) | PieceKind::Abs(_) => before,
+            _ => self.trail,
+        }
+    }
 }
 
 /// An atomic inline's measured box.
@@ -637,7 +647,7 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
         _ if clips => None,
-        BoxKind::Inline(_) | BoxKind::Block => out.baselines.last.or(out.baselines.first),
+        BoxKind::Inline(_) | BoxKind::Block => out.baselines.last,
         _ => out.baselines.first,
     };
     Atom {
@@ -817,14 +827,9 @@ fn min_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
                 cur = 0.0;
                 trail = 0.0;
             }
-            PieceKind::Text { .. } => {
-                cur += p.width;
-                trail = p.trail;
-            }
-            PieceKind::End(_) | PieceKind::Abs { .. } => cur += p.width,
             _ => {
                 cur += p.width;
-                trail = 0.0;
+                trail = p.hang(trail);
             }
         }
     }
@@ -845,14 +850,9 @@ fn max_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
                 cur = 0.0;
                 trail = 0.0;
             }
-            PieceKind::Text { .. } => {
-                cur += p.width;
-                trail = p.trail;
-            }
-            PieceKind::End(_) | PieceKind::Abs { .. } => cur += p.width,
             _ => {
                 cur += p.width;
-                trail = 0.0;
+                trail = p.hang(trail);
             }
         }
     }
@@ -938,12 +938,14 @@ fn compute_inline_inner(
             height: 0.0,
         });
     }
+    // (Margins may collapse through a box without height.)
     if inputs.run_mode == RunMode::ComputeSize
-        && let Some(h) = known.height
+        && let Some(height) = known.height.map(|h| h.max(pb.height))
+        && height > 0.0
     {
         return LayoutOutput::from_outer_size(taffy::Size {
             width: border_w,
-            height: h.max(pb.height),
+            height,
         });
     }
 
@@ -1133,6 +1135,7 @@ fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
         let avail = width - if lines == 0 { first_indent } else { 0.0 };
         lines += 1;
         let mut w = 0.0f32;
+        let mut hang = 0.0f32;
         let mut last_bp: Option<usize> = None;
         let mut last_wrap: Option<usize> = None;
         let mut j = i;
@@ -1146,9 +1149,10 @@ fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
                 last_wrap = Some(j);
             }
             let p = pieces[j];
+            hang = p.hang(hang);
             if let Some(bp) = last_bp.or(last_wrap)
                 && p.width > 0.0
-                && w + p.width - p.trail > avail + EPS
+                && w + p.width - hang > avail + EPS
             {
                 break bp;
             }
@@ -1286,7 +1290,10 @@ fn line_extent(
         _ => false,
     };
     let counted = match ic.quirks {
-        true => pieces.iter().rposition(solid).map_or(pieces.len(), |i| i + 1),
+        true => pieces
+            .iter()
+            .rposition(solid)
+            .map_or(pieces.len(), |i| i + 1),
         false => pieces.len(),
     };
     let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
@@ -1596,6 +1603,7 @@ fn layout_lines(
             let ind = if first_line { first_indent } else { 0.0 };
             let mut avail = slot.width - ind;
             let mut w = 0.0f32;
+            let mut hang = 0.0f32;
             let mut last_bp: Option<usize> = None;
             // `overflow-wrap` opportunity, used when the line has no other.
             let mut last_wrap: Option<usize> = None;
@@ -1611,13 +1619,14 @@ fn layout_lines(
                     last_wrap = Some(j);
                 }
                 let p = pieces[j];
+                hang = p.hang(hang);
                 // A piece of only hanging spaces never moves to the next
                 // line: after an atomic inline wider than the line, the
                 // space before the next one hangs instead of making an
                 // empty line (Steam's cookie buttons sat 14 px apart).
                 if let Some(bp) = last_bp.or(last_wrap)
                     && p.width - p.trail > 0.0
-                    && w + p.width - p.trail > avail.min(wrap_width) + EPS
+                    && w + p.width - hang > avail.min(wrap_width) + EPS
                 {
                     break bp;
                 }
@@ -1635,7 +1644,7 @@ fn layout_lines(
                         let mut k = j + 1;
                         while k < n && !(pieces[k - 1].break_after || pieces[k].break_before) {
                             follow += pieces[k].width;
-                            follow_trail = pieces[k].trail;
+                            follow_trail = pieces[k].hang(follow_trail);
                             k += 1;
                         }
                         let anchor_moves =
@@ -1947,6 +1956,22 @@ fn layout_lines(
     }
 }
 
+/// The end of `line`'s pieces that show: an inline box opening at its end
+/// with just the spaces that hang there (`a<b> word</b>`) starts on the next
+/// line.
+pub(crate) fn shown_end(res: &InlineResult, line: &LineOut) -> u32 {
+    let mut end = line.end;
+    for k in (line.start..line.end).rev() {
+        let p = &res.pieces[k as usize];
+        match p.kind {
+            PieceKind::Start(_) if p.width == 0.0 => end = k,
+            PieceKind::Text { .. } if p.trim && p.width <= p.trail => {}
+            _ => break,
+        }
+    }
+    end
+}
+
 /// Horizontal extent `(x0, x1, left_edge, right_edge)` of inline box `b`'s
 /// border box on `line` (content-box x), from the pieces it contains.
 pub(crate) fn box_span(
@@ -1962,7 +1987,7 @@ pub(crate) fn box_span(
         lpa(bx.style.margin.right, Some(basis)),
     );
     let mut span: Option<(f32, f32, bool, bool)> = None;
-    for k in line.start..line.end {
+    for k in line.start..shown_end(res, line) {
         let p = &res.pieces[k as usize];
         let owner = p.kind.owner(ic, &res.atoms);
         if !ic.is_ancestor(b, owner) {

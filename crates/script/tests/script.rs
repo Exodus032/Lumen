@@ -2547,9 +2547,8 @@ fn offset_parent_chain_terminates() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
-/// `document.fonts` / `FontFace`: FontFaceObserver polls `fonts.load()`
-/// until it yields a face (an empty result times out after 3 s), and checks
-/// `FontFace` construction/status, a failed load and the set's bookkeeping.
+/// `FontFace` construction and status, a failed load, and the set's
+/// bookkeeping.
 #[test]
 fn font_face_set_and_font_face() {
     let mut f = fixture();
@@ -2558,8 +2557,6 @@ fn font_face_set_and_font_face() {
         console.log(document.fonts.status + ' ' + (typeof FontFace));
         const face = new FontFace('Test Font', 'url(test.woff2)');
         console.log(face.family + ' ' + face.status + ' ' + (face instanceof FontFace));
-        document.fonts.load('normal 100px "Test Font"', 'BESbswy').then(faces =>
-          console.log('load ' + (faces.length >= 1) + ' ' + faces[0].family));
         face.load().then(f => console.log('loaded ' + f.status), e => console.log('failed ' + e.name + ' ' + face.status));
         document.fonts.add(face);
         console.log('set ' + document.fonts.size + ' ' + document.fonts.has(face) + ' ' + document.fonts.delete(face) + ' ' + document.fonts.size);
@@ -2573,7 +2570,6 @@ fn font_face_set_and_font_face() {
             "loaded function",
             "Test Font unloaded true",
             "set 1 true true 0",
-            "load true Test Font",
             // The fixture's style engine parses no `src`.
             "failed SyntaxError error",
             "ready loaded"

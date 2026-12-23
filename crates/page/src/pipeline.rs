@@ -37,7 +37,7 @@ use crate::load::{Jobs, Load};
 use crate::loader::{Asker, FetchCx};
 use crate::scripts::{self, FragmentMarks};
 use crate::session::{fragment_element, without_fragment};
-use crate::state::{DocParts, DocState, SheetSource};
+use crate::state::{DocParts, DocState, SheetSource, Task};
 
 /// A navigation whose response is awaited.
 pub(crate) struct Navigation {
@@ -784,8 +784,12 @@ impl Engine {
             return;
         }
         let Some(state) = self.state() else { return };
-        if state.borrow().loader.pending_images() > 0 {
-            return;
+        {
+            // A script that arrived may ask for more when it runs.
+            let st = state.borrow();
+            if st.loader.delays_load() || st.tasks.iter().any(|t| matches!(t, Task::Script(_))) {
+                return;
+            }
         }
         if self.frames_loading() {
             let deadline = *self

@@ -42,6 +42,16 @@ pub(crate) struct Replaced {
     pub controls: lumen_common::media::ControlsBar,
 }
 
+impl Replaced {
+    /// Natural aspect ratio (width / height), if there is one.
+    pub fn natural_ratio(&self) -> Option<f32> {
+        self.ratio.or_else(|| {
+            let (w, h) = self.natural?;
+            (w > 0.0 && h > 0.0).then(|| w / h)
+        })
+    }
+}
+
 /// An outside list marker, positioned beside the list item's first line.
 #[derive(Debug)]
 pub(crate) struct Marker {
@@ -376,22 +386,18 @@ fn compute_replaced(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput) -> Layou
     let BoxKind::Replaced(r) = &tree.node(id).kind else {
         unreachable!("compute_replaced on a non-replaced box")
     };
-    let natural = r.natural.unwrap_or((0.0, 0.0));
-    let ratio = r
-        .ratio
-        .or_else(|| (natural.0 > 0.0 && natural.1 > 0.0).then(|| natural.0 / natural.1));
-    replaced_size(tree, id, inputs, natural, ratio)
+    replaced_size(tree, id, inputs, r.natural, r.natural_ratio())
 }
 
 /// Replaced-element sizing of box `id` with content-box size `natural`
-/// (`(0, 0)` = none) and natural aspect ratio `natural_ratio` (images and
+/// and natural aspect ratio `natural_ratio` (images and
 /// SVGs; `None` for form controls). Without a natural size, a ratio sizes
 /// the box from the available width (none when that is indefinite).
 pub(crate) fn replaced_size(
     tree: &BoxTree,
     id: NodeId,
     inputs: TaffyInput,
-    natural: (f32, f32),
+    natural: Option<(f32, f32)>,
     natural_ratio: Option<f32>,
 ) -> LayoutOutput {
     let t = tree;
@@ -443,6 +449,8 @@ pub(crate) fn replaced_size(
             .map(|h| (h - pb.height).max(0.0)),
     };
     let ratio = style.aspect_ratio.or(natural_ratio);
+    let fills = natural.is_none();
+    let natural = natural.unwrap_or((0.0, 0.0));
     // Compressible replaced elements (CSS Sizing 3 §5.2.2): a percentage
     // `width`/`max-width` makes the min-content contribution zero, so a
     // huge logo at `width: 50%` cannot force its container wide.
@@ -487,7 +495,7 @@ pub(crate) fn replaced_size(
         }
         (None, None) => {
             let (mut w, mut h) = natural;
-            if w == 0.0 && h == 0.0 {
+            if fills {
                 // No natural size: honour a lone aspect ratio against the
                 // available width. A natural ratio alone (an `<svg>` with
                 // just a `viewBox`) contributes no width of its own (as a

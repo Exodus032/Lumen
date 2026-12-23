@@ -361,3 +361,57 @@ impl DocState {
         .intersects(&bounds)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use lumen_common::dom::Document;
+
+    use super::*;
+
+    /// A question of script advances the hidden animations its answer
+    /// depends on: those of the node and around it, once per task.
+    #[test]
+    fn questions_advance_only_what_they_depend_on() {
+        let mut doc = Document::new(lumen_common::Url::parse("about:blank").unwrap());
+        let mut add = |parent| {
+            let node = doc.create_element("div", Vec::new());
+            doc.append_child(parent, node);
+            node
+        };
+        let outer = add(NodeId::ROOT);
+        let inner = add(outer);
+        let other = add(NodeId::ROOT);
+        let shown = add(NodeId::ROOT);
+        let now = Instant::now();
+        let target = |node, shows| Target {
+            motion: MotionTarget {
+                node,
+                layout: false,
+                transform: None,
+                from: now,
+                end: None,
+                fresh: false,
+            },
+            shows,
+            asked: None,
+            task: 0,
+        };
+        let mut plan = MotionPlan {
+            targets: vec![
+                target(outer, false),
+                target(other, false),
+                target(shown, true),
+            ],
+            ..MotionPlan::default()
+        };
+        plan.new_task();
+        let ask = |plan: &mut MotionPlan, node, at| plan.take_behind(Asked::Node(node), &doc, at);
+        assert_eq!(ask(&mut plan, inner, now), [outer]);
+        let later = now + TICK_INTERVAL;
+        assert_eq!(ask(&mut plan, inner, later), []);
+        assert_eq!(ask(&mut plan, shown, later), []);
+        assert_eq!(ask(&mut plan, other, later), [other]);
+        plan.new_task();
+        assert_eq!(ask(&mut plan, inner, later), [outer]);
+    }
+}

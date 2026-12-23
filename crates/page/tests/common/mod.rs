@@ -186,7 +186,8 @@ impl StyleEngine for FakeStyle {
                     unicode_range: Arc::new([]),
                     display: Default::default(),
                     overrides: Default::default(),
-                    axes: None,
+                    settings: None,
+                    order: 0,
                 })
             })
             .collect();

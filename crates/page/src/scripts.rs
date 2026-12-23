@@ -433,6 +433,10 @@ pub(crate) struct ParserRun {
     jobs: Jobs<ScriptJob, Option<ScriptSource>>,
     /// The document has a script context for them.
     runs: bool,
+    /// The document's resource hints got their `load` events.
+    hinted: bool,
+    /// A sheet of the document's own links has to come in first.
+    awaits_sheet: bool,
     /// `DOMContentLoaded` was dispatched (or there was nothing to run).
     pub(crate) content_loaded: bool,
     pub(crate) started: Instant,
@@ -478,6 +482,7 @@ impl ParserRun {
     pub(crate) fn ready(&self) -> bool {
         self.jobs.ready()
             || match self.order.front() {
+                _ if self.awaits_sheet => false,
                 Some(&next) => self.scripts[next].fetched,
                 None => !self.content_loaded || !self.arrived.is_empty() || self.awaited == 0,
             }
@@ -556,6 +561,8 @@ impl Engine {
                 }
             }),
             runs: false,
+            hinted: false,
+            awaits_sheet: false,
             content_loaded: false,
             started: Instant::now(),
         };
@@ -635,6 +642,12 @@ impl Engine {
         loop {
             run.collect();
             self.new_task();
+            if run.runs && !run.content_loaded && !run.blocked() {
+                run.awaits_sheet = self.hinted_sheets_load(&mut run);
+                if run.awaits_sheet {
+                    break;
+                }
+            }
             let next = match run.order.front() {
                 Some(&next) if !run.scripts[next].fetched => break,
                 Some(_) => run.order.pop_front(),
@@ -679,6 +692,28 @@ impl Engine {
         }
         self.load = Some(Load::Scripts(run));
         false
+    }
+
+    /// The blocking scripts ran. Resource hints are loaded by now: those
+    /// that turn into style sheets (`onload="this.rel='stylesheet'"`) block
+    /// the deferred scripts, which read styles. Whether one is on its way.
+    fn hinted_sheets_load(&mut self, run: &mut ParserRun) -> bool {
+        let Some(state) = self.state() else {
+            return false;
+        };
+        if !std::mem::replace(&mut run.hinted, true) {
+            let hinted = {
+                let mut st = state.borrow_mut();
+                let before = st.tasks.len();
+                st.queue_hint_events();
+                st.tasks.len() > before
+            };
+            if hinted {
+                self.run_tasks();
+                state.borrow_mut().update_style();
+            }
+        }
+        state.borrow().loader.loading_sheet_of(run.parsed)
     }
 
     /// The scripts in the `document.write` output of script `writer` run

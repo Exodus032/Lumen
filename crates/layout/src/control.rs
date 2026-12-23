@@ -1236,7 +1236,7 @@ pub(crate) fn compute_control(
     let BoxKind::Control(cb) = &node.kind else {
         unreachable!("compute_control on a non-control box")
     };
-    let mut out = replaced_size(t, id, inputs, natural.unwrap_or(cb.natural), None);
+    let mut out = replaced_size(t, id, inputs, Some(natural.unwrap_or(cb.natural)), None);
     if cb.baseline {
         let s = &node.taffy;
         let calc = |v, b| t.resolve_calc_value(v, b);
@@ -1294,7 +1294,7 @@ fn text_size(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput, inner: NodeId) 
     if let AvailableSpace::Definite(w) = inputs.available_space.width {
         width = width.min((w - around).max(1.0));
     }
-    let used = replaced_size(tree, id, inputs, (width, widest.height), None);
+    let used = replaced_size(tree, id, inputs, Some((width, widest.height)), None);
     let content = (used.size.width - around - reserve).max(0.0);
     let height = if content + 0.01 < widest.width {
         measure(tree, AvailableSpace::Definite(content)).height

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lumen_common::Url;
 use lumen_common::style::{FontDisplay, FontFace, FontFamily, FontStyle, FontWeight};
-use lumen_common::text::{FontAxes, FontDescriptor, FontScope, GlyphKey, TextSystem};
+use lumen_common::text::{FontDescriptor, FontScope, FontSettings, GlyphKey, TextSystem};
 use lumen_text::LumenTextSystem;
 
 const ALFA_WOFF2: &[u8] = include_bytes!("fixtures/AlfaSlabOne.woff2");
@@ -26,7 +26,8 @@ fn face(family: &str, weight: (u16, u16), style: FontStyle, ranges: &[(u32, u32)
         unicode_range: Arc::from(ranges),
         display: FontDisplay::Auto,
         overrides: Default::default(),
-        axes: None,
+        settings: None,
+        order: 0,
     }
 }
 
@@ -38,7 +39,8 @@ fn desc(family: &str, scope: FontScope) -> FontDescriptor {
         style: FontStyle::Normal,
         scope,
         script: Default::default(),
-        axes: None,
+        settings: None,
+        spaced: false,
     }
 }
 
@@ -257,10 +259,16 @@ fn variable_faces_take_sizes_and_settings() {
     let f = face("Axes", (100, 900), FontStyle::Normal, &[]);
     text.register_web_font(scope, &f, include_bytes!("fixtures/Axes.ttf").to_vec())
         .expect("the variable font registers");
-    let glyph = |size: f32, settings: Option<&str>| {
+    let glyph = |size: f32, axes: Option<&str>| {
         let d = FontDescriptor {
             size,
-            axes: FontAxes::parse(settings, None),
+            settings: axes.map(|axes| {
+                let axes = FontSettings::tagged(axes, |v| v.parse().ok().map(f32::to_bits));
+                Arc::new(FontSettings {
+                    axes,
+                    ..FontSettings::default()
+                })
+            }),
             ..desc("Axes", scope)
         };
         let g = text.shape("a", &d).glyphs[0];

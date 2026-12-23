@@ -83,6 +83,15 @@ struct Sessions {
 /// Server names each ticket store remembers.
 const TICKET_HOSTS: [usize; 2] = [256, 64];
 
+/// An origin's HTTP/2 connection.
+#[derive(Default)]
+struct Slot {
+    conn: Option<h2::Connection>,
+    /// When the last attempt to connect failed, and how: the requests that
+    /// waited for it fail with it.
+    failed: Option<(Instant, Error)>,
+}
+
 /// Shared TCP/TLS state of a fetcher.
 pub(crate) struct Tcp {
     roots: Arc<rustls::RootCertStore>,
@@ -91,7 +100,7 @@ pub(crate) struct Tcp {
     sessions: Mutex<Sessions>,
     /// One slot per key; its mutex is held while connecting so concurrent
     /// requests to a new origin share one connection.
-    pool: Mutex<HashMap<PoolKey, Arc<Mutex<Option<h2::Connection>>>>>,
+    pool: Mutex<HashMap<PoolKey, Arc<Mutex<Slot>>>>,
     /// Origins whose server selected HTTP/1.1, until when.
     h1_only: Mutex<HashMap<(String, u16), Instant>>,
     handoff: Mutex<Vec<(PoolKey, Instant, TlsStream)>>,
@@ -198,7 +207,7 @@ impl Tcp {
         let slots: Vec<_> = lock(&self.pool).drain().map(|(_, slot)| slot).collect();
         for slot in slots {
             // (A slot in use is connecting, for requests already under way.)
-            if let Some(conn) = slot.try_lock().ok().and_then(|mut slot| slot.take()) {
+            if let Some(conn) = slot.try_lock().ok().and_then(|mut slot| slot.conn.take()) {
                 conn.retire();
             }
         }
@@ -235,35 +244,46 @@ impl Tcp {
         if !self.http2 || self.is_h1(&key.host, key.port) {
             return Ok(None);
         }
+        let asked = Instant::now();
         let slot = {
             let mut pool = lock(&self.pool);
             if pool.len() > POOL_PRUNE {
                 pool.retain(|_, slot| {
                     Arc::strong_count(slot) > 1
-                        || slot
-                            .try_lock()
-                            .map_or(true, |c| c.as_ref().is_some_and(h2::Connection::usable))
+                        || slot.try_lock().map_or(true, |s| {
+                            s.conn.as_ref().is_some_and(h2::Connection::usable)
+                        })
                 });
             }
             Arc::clone(pool.entry(key.clone()).or_default())
         };
-        let mut conn = lock(&slot);
-        if let Some(c) = conn.as_ref().filter(|c| c.usable()) {
+        let mut slot = lock(&slot);
+        if let Some(c) = slot.conn.as_ref().filter(|c| c.usable()) {
             return Ok(Some(c.clone()));
         }
-        *conn = None;
+        slot.conn = None;
+        // Looking up a dead name or a dead server takes many seconds: not
+        // once per request of the page, one after the other.
+        if let Some((_, error)) = slot.failed.as_ref().filter(|(at, _)| *at >= asked) {
+            return Err(error.clone());
+        }
+        slot.failed = None;
         // A request that waited for this slot may find the origin is
         // HTTP/1.1 after all.
         if self.is_h1(&key.host, key.port) {
             return Ok(None);
         }
-        let addrs = resolve(&key.host, key.port).map_err(crate::map_ureq_error)?;
-        let stream = self.connect(key, &addrs).map_err(crate::map_ureq_error)?;
+        let connected = resolve(&key.host, key.port).and_then(|a| self.connect(key, &a));
+        let stream = connected.map_err(|e| {
+            let error = crate::map_ureq_error(e);
+            slot.failed = Some((Instant::now(), error.clone()));
+            error
+        })?;
         if stream.is_h2() {
             let started = self
                 .start(key, stream)
                 .map_err(|e| crate::map_ureq_error(ureq::Error::Io(e)))?;
-            *conn = Some(started.clone());
+            slot.conn = Some(started.clone());
             Ok(Some(started))
         } else {
             self.mark_h1(&key.host, key.port);
@@ -281,11 +301,11 @@ impl Tcp {
     fn adopt(&self, key: &PoolKey, stream: TlsStream) {
         lock(&self.h1_only).remove(&(key.host.clone(), key.port));
         let slot = Arc::clone(lock(&self.pool).entry(key.clone()).or_default());
-        let mut conn = lock(&slot);
-        if conn.as_ref().is_some_and(h2::Connection::usable) {
+        let mut slot = lock(&slot);
+        if slot.conn.as_ref().is_some_and(h2::Connection::usable) {
             return;
         }
-        *conn = self.start(key, stream).ok();
+        slot.conn = self.start(key, stream).ok();
     }
 
     /// The fresh HTTP/1.1 stream [`Tcp::h2`] left for `key`, if still recent.
@@ -627,6 +647,39 @@ mod tests {
             BrotliCertificates.algorithm(),
             rustls::CertificateCompressionAlgorithm::Brotli
         );
+    }
+
+    /// Requests that wait while another one connects fail with it (bilibili's
+    /// asset host has no address for some networks, and finding that out
+    /// takes 11 s); a later request tries again.
+    #[test]
+    fn requests_waiting_for_a_connection_share_its_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let key = PoolKey {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            anonymous: false,
+        };
+        let tcp = Tcp::new();
+        std::thread::scope(|scope| {
+            let ask = || scope.spawn(|| tcp.h2(&key).err());
+            let first = ask();
+            let (connection, _) = listener.accept().unwrap();
+            let waiting = [ask(), ask()];
+            // Until both hold the slot too (with the first and the pool).
+            while lock(&tcp.pool).get(&key).map_or(0, Arc::strong_count) < 4 {
+                std::thread::yield_now();
+            }
+            drop(connection);
+            let error = first.join().unwrap();
+            assert!(error.is_some());
+            for thread in waiting {
+                assert_eq!(thread.join().unwrap(), error);
+            }
+            let later = ask();
+            drop(listener.accept().unwrap());
+            assert!(later.join().unwrap().is_some());
+        });
     }
 
     static COMPRESSED: AtomicUsize = AtomicUsize::new(0);

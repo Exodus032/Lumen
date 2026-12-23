@@ -164,7 +164,7 @@ impl DocState {
         if !self.media.print {
             self.set_print_viewport(area.size());
         }
-        self.update_style();
+        self.load_images_for_print();
         self.flush_layout();
         let content_width = self.layout.document_size.width;
         if content_width > area.width + 0.5 {

@@ -1,6 +1,7 @@
 //! `<img loading=lazy>`: fetched once it comes near the viewport.
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect, Size};
@@ -12,6 +13,8 @@ use crate::state::DocState;
 /// How far from the viewport they load: Chrome's distance on a fast
 /// connection.
 const MARGIN: f32 = 1250.0;
+/// How long a print waits for images.
+const PRINT_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) struct LazyImages {
@@ -23,6 +26,11 @@ pub(crate) struct LazyImages {
 }
 
 impl LazyImages {
+    /// Boxes moved: look at all of them again.
+    pub(crate) fn moved(&mut self) {
+        self.seen = None;
+    }
+
     pub(crate) fn forget(&mut self, node: NodeId) {
         self.waiting.remove(&node);
         self.near.remove(&node);
@@ -41,6 +49,23 @@ impl DocState {
         true
     }
 
+    /// Brings the style up to date and waits for the images: paper shows
+    /// the lazy ones too, wherever they are.
+    pub(crate) fn load_images_for_print(&mut self) {
+        let waiting = std::mem::take(&mut self.lazy_images.waiting);
+        self.image_checks.extend(waiting);
+        self.update_style();
+        let started = Instant::now();
+        while self.loader.pending_images() > 0
+            && !self.cmds.cancel_pending()
+            && started.elapsed() < PRINT_WAIT
+        {
+            std::thread::sleep(Duration::from_millis(5));
+            self.poll_loader();
+        }
+        self.update_style();
+    }
+
     /// Let the images near the viewport load. Whether there are any.
     fn wake_lazy_images(&mut self) -> bool {
         let lazy = &self.lazy_images;
@@ -52,7 +77,12 @@ impl DocState {
         if lazy.seen == Some(key) {
             return false;
         }
-        let near = self.near_viewport(scroll.y - MARGIN, scroll.y + size.height + MARGIN);
+        let near = self.near_images(&Rect::new(
+            scroll.x - MARGIN,
+            scroll.y - MARGIN,
+            size.width + 2.0 * MARGIN,
+            size.height + 2.0 * MARGIN,
+        ));
         for img in &near {
             self.lazy_images.waiting.remove(img);
         }
@@ -63,28 +93,24 @@ impl DocState {
         any
     }
 
-    /// The waiting images between `top` and `bottom` (document px). What a
-    /// transform, an inner scroller or a fixed or sticky position may move
-    /// into view counts as a whole.
-    fn near_viewport(&self, top: f32, bottom: f32) -> Vec<NodeId> {
+    /// The waiting images painted in or at `area` (document px).
+    /// What a fixed or sticky position keeps in view counts as a whole.
+    fn near_images(&self, area: &Rect) -> Vec<NodeId> {
         let waiting = &self.lazy_images.waiting;
-        let within = |r: &Rect| r.y <= bottom && r.max_y() >= top;
+        // (An image is empty until it is in.)
+        let within = |r: &Rect| {
+            r.y <= area.max_y() && r.max_y() >= area.y && r.x <= area.max_x() && r.max_x() >= area.x
+        };
         let mut near = Vec::new();
         let mut whole = 0;
         for (i, f) in self.layout.fragments.iter().enumerate() {
             if let Some(node) = f.node
                 && waiting.contains(&node)
-                && (i < whole || within(&f.rect))
+                && (i < whole || within(&self.layout.painted_rect_in(i, &self.geometry)))
             {
                 near.push(node);
             }
-            let s = &f.style;
-            let moves = matches!(s.position, Position::Fixed | Position::Sticky)
-                || (s.transform.is_some()
-                    || s.transform_matrix.is_some()
-                    || self.layout.is_scroll_container(i))
-                    && within(&f.rect);
-            if i >= whole && moves {
+            if i >= whole && matches!(f.style.position, Position::Fixed | Position::Sticky) {
                 whole = self.layout.subtree_end(i);
             }
         }

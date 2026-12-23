@@ -906,14 +906,25 @@ impl Engine {
     /// One non-blocking iteration of the loop (used for same-origin frames,
     /// whose engine runs on the parent's thread). `false` when shut down.
     pub(crate) fn step(&mut self) -> bool {
-        let queued = self.cmds.pop().or_else(|| match self.cmds.rx.try_recv() {
-            Ok(cmd) => self.cmds.accept(cmd),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.cmds.disconnected.set(true);
-                None
+        let queued = self.ready_command();
+        self.act(queued)
+    }
+
+    /// [`Self::step`] through every command queued so far (a bounded number:
+    /// more may keep coming).
+    pub(crate) fn catch_up(&mut self) {
+        for _ in 0..256 {
+            let Some(cmd) = self.ready_command() else {
+                return;
+            };
+            if !self.act(Some(cmd)) {
+                return;
             }
-        });
+        }
+    }
+
+    /// Handle the command, if there is one, and take a turn.
+    fn act(&mut self, queued: Option<EngineCommand>) -> bool {
         if let Some(cmd) = queued {
             if cmd == EngineCommand::Shutdown {
                 return false;
@@ -1695,6 +1706,12 @@ impl Engine {
                         self.with_activation(|engine| engine.run_own_script_url(&url));
                     } else {
                         self.run_own_script_url(&url);
+                    }
+                }
+                Some(Task::FontsChanged) => {
+                    // (A page without scripts gets no context for it.)
+                    if self.script_rc().is_some() {
+                        self.with_script(|ctx| ctx.fonts_changed());
                     }
                 }
                 Some(Task::MediaInserted(node)) => {

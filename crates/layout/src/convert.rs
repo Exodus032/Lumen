@@ -19,13 +19,13 @@ pub(crate) enum Inner {
     Table,
 }
 
-/// `-webkit-line-clamp` in effect: a vertical `-webkit-box` (parsed as
-/// flex) with a clamp lays out as a block container whose lines stop at
-/// the clamp.
+/// `-webkit-line-clamp` in effect: the lines of a vertical `-webkit-box`
+/// with a clamp (which the cascade makes a flow root) stop at the clamp.
 pub(crate) fn line_clamp(cs: &ComputedStyle) -> u16 {
     if cs.line_clamp > 0
         && cs.box_orient_vertical
-        && matches!(cs.display, Display::Flex | Display::InlineFlex)
+        && cs.flow_root
+        && matches!(cs.display, Display::Block | Display::InlineBlock)
     {
         cs.line_clamp
     } else {
@@ -37,9 +37,6 @@ pub(crate) fn line_clamp(cs: &ComputedStyle) -> u16 {
 /// (rows, groups, cells, captions) are block containers or are handled by
 /// the table builder.
 pub(crate) fn inner_display(cs: &ComputedStyle) -> Inner {
-    if line_clamp(cs) > 0 {
-        return Inner::Flow;
-    }
     match cs.display {
         Display::Flex | Display::InlineFlex => Inner::Flex,
         Display::Grid | Display::InlineGrid => Inner::Grid,
@@ -286,9 +283,10 @@ pub(crate) fn taffy_style(
             && matches!(cs.overflow_x, Overflow::Visible | Overflow::Clip)
             && matches!(cs.overflow_y, Overflow::Visible | Overflow::Clip)
         {
+            // (Not in the block axis: it keeps its content's baseline.)
             taffy::Point {
                 x: taffy::Overflow::Hidden,
-                y: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Clip,
             }
         } else {
             taffy::Point {

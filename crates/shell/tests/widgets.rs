@@ -530,6 +530,38 @@ fn drops_reach_child_frames() {
     page.close();
 }
 
+/// `dragend` waits for the frame's `drop`, also when the frame has not yet
+/// seen the moves before it (a slow `drag` listener holds the page up).
+#[test]
+fn a_frame_drops_before_the_drag_ends() {
+    let page = open(
+        "<div id=src draggable=true style='position:absolute;left:0;top:0;width:80px;height:40px'>drag</div>\
+         <iframe id=fr style='position:absolute;left:0;top:100px;width:300px;height:200px;border:0' srcdoc='<body style=margin:0><div id=zone style=height:100px></div>'></iframe>\
+         <script>src.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'x'));\
+         src.addEventListener('drag', () => { const t = performance.now(); while (performance.now() - t < 45); });\
+         src.addEventListener('dragend', () => L('end'));\
+         fr.onload = () => { const z = fr.contentDocument.getElementById('zone');\
+         z.addEventListener('dragover', e => e.preventDefault());\
+         z.addEventListener('drop', e => { e.preventDefault(); L('drop') }); L('loaded') }</script>",
+    );
+    until(&page, "LOG.splice(0).join()", "loaded");
+    for _ in 0..8 {
+        drag(&page, (10.0, 10.0), &[(50.0, 130.0), (51.0, 130.0)]);
+        page.until(|e| {
+            matches!(
+                e,
+                EngineEvent::CursorChanged(lumen_common::style::Cursor::Copy)
+            )
+        });
+        // The next repeated `drag` runs when the button goes up.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        pointer(&page, 51.0, 130.0, Some(false));
+        until(&page, "LOG.join()", "drop,end");
+        page.eval("LOG.length = 0");
+    }
+    page.close();
+}
+
 #[test]
 fn files_made_by_script_can_be_put_in_an_input() {
     let page = open(

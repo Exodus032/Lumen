@@ -38,7 +38,8 @@ fn construction_and_first_shape_add_less_than_20_mb() {
         style: FontStyle::Normal,
         scope: lumen_common::text::FontScope::NONE,
         script: Default::default(),
-        axes: None,
+        settings: None,
+        spaced: false,
     };
     let shaped = text.shape("Hello World", &font);
     assert!(shaped.width > 0.0);

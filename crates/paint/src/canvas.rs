@@ -902,7 +902,8 @@ impl FontSpec {
             style: self.style,
             scope: FontScope::NONE,
             script: Default::default(),
-            axes: None,
+            settings: None,
+            spaced: false,
         }
     }
 }

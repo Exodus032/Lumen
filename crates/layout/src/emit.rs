@@ -1224,7 +1224,7 @@ impl<'a> Emitter<'a> {
             let mut line_right = 0.0f32;
             let mut last_text: Option<(Option<DomId>, Arc<ComputedStyle>, FontMetrics, f32)> = None;
             let mut last_text_parent = ifc;
-            for k in line.start..line.end {
+            for k in line.start..crate::inline::shown_end(res, line) {
                 let p = res.pieces[res.visual_at(k as usize)];
                 let px = cx + p.x;
                 // Hanging trailing spaces never overflow (CSS Text §4.1.3).

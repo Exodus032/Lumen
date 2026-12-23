@@ -1352,6 +1352,8 @@ I.docFrames = () => N.frameList().filter(e => {
 I.motion = (rows, later) => { loadChunk('dom'); I.motionEvents(rows, { addTimer, clearTimer, makeTrusted, dispatch }, later); };
 I.userSelection = (a, ao, f, fo) => { loadChunk('range'); I.setUserSelection(a, ao, f, fo); };
 I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(command, data, caret); };
+// Fonts of `@font-face` rules arrived (the `dom` chunk tells `document.fonts`).
+I.fontsChanged = () => {};
 I.print = () => { loadChunk('win'); I.printNow(); };
 // Window named properties: an accessor on the global per element name
 // (defined before each classic script runs and at DOMContentLoaded), never

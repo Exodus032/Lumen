@@ -540,6 +540,23 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         available_space: Size<Option<f32>>,
     ) -> f32 {
+        let size = self.uncapped_min_content_contribution(axis, tree, grid_area_size, available_space);
+        // Lumen patch: the percentages in a replaced element's maximum size count as zero.
+        if !self.is_compressible_replaced || grid_area_size.get(axis).is_some() {
+            return size;
+        }
+        let calc = |val, basis| tree.calc(val, basis);
+        let cap = self.max_size.get(axis).maybe_resolve(Some(0.0), calc);
+        size.maybe_min(cap).maybe_max(self.min_size.get(axis).maybe_resolve(None, calc))
+    }
+
+    fn uncapped_min_content_contribution(
+        &mut self,
+        axis: AbstractAxis,
+        tree: &mut impl LayoutPartialTree,
+        grid_area_size: Size<Option<f32>>,
+        available_space: Size<Option<f32>>,
+    ) -> f32 {
         let known_dimensions = self.known_dimensions_cached(tree, grid_area_size);
         // If the item's size in the axis being measured is already known then that size is its contribution,
         // and we can avoid calling into the child entirely.

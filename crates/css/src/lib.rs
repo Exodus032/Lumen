@@ -77,6 +77,7 @@ pub mod cssom;
 mod cssom_value;
 mod customs;
 mod deps;
+mod font_settings;
 mod fontface;
 mod gradient;
 mod grid;
