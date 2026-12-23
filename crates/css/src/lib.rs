@@ -75,6 +75,7 @@ mod cascade;
 mod color_fns;
 pub mod cssom;
 mod cssom_value;
+mod customs;
 mod deps;
 mod fontface;
 mod gradient;

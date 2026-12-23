@@ -68,10 +68,8 @@ use crate::sheet::{
     CustomDecl, CustomValue, Decl, DeclBlock, OtherDecl, OtherTarget, OtherValue, QueryContext,
     RegSyntax, Sheet, StyleRule, parse_declaration_list,
 };
+use crate::customs::CustomMap;
 use crate::values::{ColorSpec, LenCtx, LenSpec, Lin, PResult, fail, lower};
-
-/// Computed custom properties of an element (`--name` → token text).
-type CustomMap = HashMap<Arc<str>, Arc<str>>;
 
 /// CSS initial values (`ComputedStyle::default()` plus `border-width: medium`).
 static INITIAL: LazyLock<ComputedStyle> = LazyLock::new(|| ComputedStyle {
@@ -335,17 +333,6 @@ fn aux_fingerprint(customs: u64, grid: Option<&GridNames>) -> u64 {
         g.cols.hash(&mut h);
     }
     h.finish()
-}
-
-/// Order-independent content hash of a custom property map.
-fn customs_fingerprint(map: &CustomMap) -> u64 {
-    use std::hash::{Hash, Hasher};
-    map.iter().fold(map.len() as u64, |acc, (k, v)| {
-        let mut h = std::hash::DefaultHasher::new();
-        k.hash(&mut h);
-        v.hash(&mut h);
-        acc.wrapping_add(h.finish())
-    })
 }
 
 /// Style-sharing cache key.
@@ -1155,7 +1142,7 @@ struct Traversal<'a> {
     store: HashMap<NodeId, (u64, Aux)>,
     /// [`DocCache::aux_deps`], updated for every recomputed element.
     aux_deps: Vec<u64>,
-    /// [`customs_fingerprint`] by map address (the maps outlive the pass).
+    /// [`CustomMap::fingerprint`] by map address (the maps outlive the pass).
     fingerprints: HashMap<usize, u64>,
     /// Some element became `display: none` (its descendants lose their
     /// styles).
@@ -1454,7 +1441,7 @@ impl<'a> Traversal<'a> {
             let customs = *self
                 .fingerprints
                 .entry(ptr(&aux.customs))
-                .or_insert_with(|| customs_fingerprint(&aux.customs));
+                .or_insert_with(|| aux.customs.fingerprint());
             aux_fingerprint(customs, aux.grid.as_deref())
         });
         let old = match new {
@@ -1869,7 +1856,7 @@ fn stretch_size(s: &mut ComputedStyle, k: usize) {
     let size = if around == 0.0 {
         LengthPercentageAuto::Percent(1.0)
     } else {
-        LengthPercentageAuto::Calc(CalcLength::linear(-around, 1.0))
+        LengthPercentageAuto::Calc(lumen_common::style::CalcLength::linear(-around, 1.0))
     };
     *match k {
         0 => &mut s.width,
@@ -3154,7 +3141,7 @@ fn compute_customs(
             };
         }
     }
-    Arc::new(map)
+    Arc::new(map.settled())
 }
 
 /// `value` computed for a typed registered syntax (`None`: it does not
@@ -4583,7 +4570,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let angle = words
                     .iter()
                     .filter_map(|w| {
-                        crate::gradient::parse_angle(&mut cssparser::Parser::new(w)).ok()
+                        crate::values::parse_angle(&mut cssparser::Parser::new(w)).ok()
                     })
                     .sum::<f32>();
                 let turned = if words.contains(&"reverse") {

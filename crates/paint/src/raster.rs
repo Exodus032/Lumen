@@ -1527,6 +1527,7 @@ impl Ctx<'_> {
                     data: PixelData::Rendered(data.into()),
                     width: w as u32,
                     height: h as u32,
+                    part: None,
                 },
                 tile: FRect {
                     x0: region.x0 as f32,
