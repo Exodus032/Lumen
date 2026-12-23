@@ -84,6 +84,10 @@ pub struct SegmentParser {
     pending_samples: Vec<PendingSample>,
     /// Absolute start of the `moof` that produced `pending_samples`.
     pending_moof_start: u64,
+    /// Bytes of the current `mdat` that `pending_samples` had so far: all,
+    /// and those of samples that state no offset.
+    taken: usize,
+    sequential: u64,
     next_dts: HashMap<u32, u64>,
     /// Added to every sample timestamp (seconds).
     pub timestamp_offset: f64,
@@ -110,6 +114,8 @@ impl SegmentParser {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.pending_samples.clear();
+        self.taken = 0;
+        self.sequential = 0;
         self.stream_pos = 0;
         self.next_dts.clear();
     }
@@ -154,7 +160,9 @@ impl SegmentParser {
                 return Err("segment box too large".to_owned());
             }
             let size = header.size as usize;
-            if pending.len() < size {
+            // The samples of an `mdat` do not wait for its end.
+            let complete = pending.len() >= size;
+            if !complete && (&header.kind != b"mdat" || pending.len() < header.header) {
                 break;
             }
             let start_abs = self.stream_pos + *at as u64;
@@ -195,16 +203,20 @@ impl SegmentParser {
                     samples_left -= samples.len();
                     self.pending_moof_start = start_abs;
                     self.pending_samples = samples;
+                    self.taken = 0;
+                    self.sequential = 0;
                 }
                 b"mdat" => {
                     let payload_abs = start_abs + header.header as u64;
-                    let payload = &pending[header.header..size];
+                    let payload = &pending[header.header..size.min(pending.len())];
                     if let Some(init) = self.init.as_ref() {
                         resolve_mdat(
                             payload,
+                            size - header.header,
                             payload_abs,
                             self.pending_moof_start,
                             &mut self.pending_samples,
+                            (&mut self.taken, &mut self.sequential),
                             init,
                             self.timestamp_offset,
                             self.window,
@@ -214,6 +226,11 @@ impl SegmentParser {
                 }
                 _ => {}
             }
+            if !complete {
+                break;
+            }
+            self.taken = 0;
+            self.sequential = 0;
             *at += size;
         }
         Ok(())
@@ -384,20 +401,23 @@ fn parse_moof(
     Ok(())
 }
 
+/// Hand out the `pending` samples whose bytes are in `payload`, the beginning
+/// of an `mdat` with `size` bytes.
 #[allow(clippy::too_many_arguments)]
 fn resolve_mdat(
     payload: &[u8],
+    size: usize,
     payload_abs: u64,
     moof_start: u64,
     pending: &mut Vec<PendingSample>,
+    (taken, sequential): (&mut usize, &mut u64),
     init: &Init,
     timestamp_offset: f64,
     window: Option<(f64, f64)>,
     out: &mut Vec<ParsedSample>,
 ) -> Result<(), String> {
-    let mut sequential = 0u64;
-    let mut unread = payload.len();
-    for sample in pending.drain(..) {
+    let mut done = 0;
+    for &sample in pending.iter() {
         let abs = match sample.offset {
             DataOffset::MoofRel(rel) => {
                 let abs = moof_start as i64 + rel;
@@ -407,11 +427,7 @@ fn resolve_mdat(
                 abs as u64
             }
             DataOffset::Absolute(abs) => abs,
-            DataOffset::Sequential => {
-                let abs = payload_abs + sequential;
-                sequential += sample.size as u64;
-                abs
-            }
+            DataOffset::Sequential => payload_abs + *sequential,
         };
         if abs < payload_abs {
             return Err("sample data before mdat".to_owned());
@@ -420,13 +436,21 @@ fn resolve_mdat(
         let end = start
             .checked_add(sample.size as usize)
             .ok_or("sample size overflow")?;
-        let data = payload
-            .get(start..end)
-            .ok_or_else(|| "sample data outside mdat".to_owned())?;
+        if end > size {
+            return Err("sample data outside mdat".to_owned());
+        }
+        let Some(data) = payload.get(start..end) else {
+            break;
+        };
+        done += 1;
+        if matches!(sample.offset, DataOffset::Sequential) {
+            *sequential += u64::from(sample.size);
+        }
         // Runs that read the same bytes again multiply a small segment.
-        unread = unread
-            .checked_sub(data.len())
-            .ok_or("overlapping sample data")?;
+        *taken += data.len();
+        if *taken > size {
+            return Err("overlapping sample data".to_owned());
+        }
 
         let Some(track) = init.tracks.iter().find(|t| t.id == sample.track_id) else {
             continue;
@@ -456,6 +480,7 @@ fn resolve_mdat(
             data: data.to_vec(),
         });
     }
+    pending.drain(..done);
     Ok(())
 }
 
@@ -569,21 +594,45 @@ mod tests {
     /// A parser holding the init segment of the audio fixture, and its track.
     fn audio_parser() -> (SegmentParser, u32) {
         let mut parser = SegmentParser::new();
-        let init = parser.append(&fixture("tiny-frag-a.mp4")).expect("append").init;
+        let init = parser
+            .append(&fixture("tiny-frag-a.mp4"))
+            .expect("append")
+            .init;
         (parser, init.expect("init").tracks[0].id)
+    }
+
+    /// Frames do not wait for the end of their `mdat`.
+    #[test]
+    fn samples_come_as_their_data_does() {
+        let (mut parser, track) = audio_parser();
+        let segment = uniform_runs(track, 4, &[3], 12);
+        let (most, rest) = segment.split_at(segment.len() - 3);
+        assert_eq!(parser.append(most).expect("append").samples.len(), 2);
+        assert_eq!(parser.append(rest).expect("append").samples.len(), 1);
+        assert_eq!(parser.append(&segment).expect("append").samples.len(), 3);
     }
 
     #[test]
     fn field_less_runs_are_limited() {
         let (mut parser, track) = audio_parser();
-        let good = parser.append(&uniform_runs(track, 4, &[3], 12)).expect("append");
+        let good = parser
+            .append(&uniform_runs(track, 4, &[3], 12))
+            .expect("append");
         assert_eq!(good.samples.len(), 3);
-        assert!(parser.append(&uniform_runs(track, 4, &[u32::MAX], 12)).is_err());
+        assert!(
+            parser
+                .append(&uniform_runs(track, 4, &[u32::MAX], 12))
+                .is_err()
+        );
 
         // Each run alone is within the limit.
         let (mut parser, track) = audio_parser();
         let half = MAX_SAMPLES as u32 / 2 + 1;
-        assert!(parser.append(&uniform_runs(track, 4, &[half, half], 12)).is_err());
+        assert!(
+            parser
+                .append(&uniform_runs(track, 4, &[half, half], 12))
+                .is_err()
+        );
     }
 
     #[test]

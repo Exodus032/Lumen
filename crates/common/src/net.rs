@@ -271,6 +271,102 @@ pub enum Mode {
     Cors,
 }
 
+/// How much of its address a document tells others (`Referrer-Policy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReferrerPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    SameOrigin,
+    Origin,
+    StrictOrigin,
+    OriginWhenCrossOrigin,
+    #[default]
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+
+impl ReferrerPolicy {
+    /// One policy (`referrerpolicy="…"`).
+    pub fn parse(text: &str) -> Option<ReferrerPolicy> {
+        const ALL: [(&str, ReferrerPolicy); 8] = [
+            ("no-referrer", ReferrerPolicy::NoReferrer),
+            (
+                "no-referrer-when-downgrade",
+                ReferrerPolicy::NoReferrerWhenDowngrade,
+            ),
+            ("same-origin", ReferrerPolicy::SameOrigin),
+            ("origin", ReferrerPolicy::Origin),
+            ("strict-origin", ReferrerPolicy::StrictOrigin),
+            (
+                "origin-when-cross-origin",
+                ReferrerPolicy::OriginWhenCrossOrigin,
+            ),
+            (
+                "strict-origin-when-cross-origin",
+                ReferrerPolicy::StrictOriginWhenCrossOrigin,
+            ),
+            ("unsafe-url", ReferrerPolicy::UnsafeUrl),
+        ];
+        let text = text.trim();
+        let found = ALL.iter().find(|(name, _)| name.eq_ignore_ascii_case(text));
+        found.map(|&(_, policy)| policy)
+    }
+
+    /// The last known policy of a `Referrer-Policy` header.
+    pub fn of_header(value: &str) -> Option<ReferrerPolicy> {
+        value.split(',').rev().find_map(Self::parse)
+    }
+
+    /// `<meta name="referrer" content="…">`, which has older names too.
+    pub fn of_meta(content: &str) -> Option<ReferrerPolicy> {
+        match content.trim().to_ascii_lowercase().as_str() {
+            "never" => Some(ReferrerPolicy::NoReferrer),
+            "default" => Some(ReferrerPolicy::default()),
+            "always" => Some(ReferrerPolicy::UnsafeUrl),
+            "origin-when-crossorigin" => Some(ReferrerPolicy::OriginWhenCrossOrigin),
+            content => Self::of_header(content),
+        }
+    }
+
+    /// What a request from the document at `from` to `to` says about it
+    /// (`Referer`, `document.referrer`).
+    pub fn referrer(self, from: &Url, to: &Url) -> Option<String> {
+        if !matches!(from.scheme(), "http" | "https") {
+            return None;
+        }
+        // (`about:` documents are as secure as their creator.)
+        let downgrade = from.scheme() == "https" && to.scheme() == "http";
+        let same = from.origin() == to.origin();
+        let whole = match self {
+            ReferrerPolicy::NoReferrer => return None,
+            ReferrerPolicy::SameOrigin if !same => return None,
+            ReferrerPolicy::NoReferrerWhenDowngrade
+            | ReferrerPolicy::StrictOrigin
+            | ReferrerPolicy::StrictOriginWhenCrossOrigin
+                if downgrade =>
+            {
+                return None;
+            }
+            ReferrerPolicy::Origin | ReferrerPolicy::StrictOrigin => false,
+            ReferrerPolicy::OriginWhenCrossOrigin | ReferrerPolicy::StrictOriginWhenCrossOrigin => {
+                same || to.scheme() == "about"
+            }
+            ReferrerPolicy::SameOrigin
+            | ReferrerPolicy::NoReferrerWhenDowngrade
+            | ReferrerPolicy::UnsafeUrl => true,
+        };
+        if !whole {
+            return Some(format!("{}/", from.origin().ascii_serialization()));
+        }
+        let mut url = from.clone();
+        url.set_fragment(None);
+        // Infallible for http(s) URLs, which always have a host.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        Some(url.into())
+    }
+}
+
 /// Who caused a request or navigation: a document's or worker's origin, or
 /// the browser itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,6 +392,8 @@ pub struct Source {
     /// The navigation submits a form of the document at this URL:
     /// `form-action` applies on every hop.
     pub form: Option<Arc<str>>,
+    /// The document's address and how much of it the target learns.
+    pub referrer: Option<Arc<(Url, ReferrerPolicy)>>,
     /// The document's restrictions (a download needs `allow-downloads` where
     /// it was asked for, too).
     pub sandbox: Sandbox,
@@ -307,6 +405,7 @@ impl From<Origin> for Source {
             origin,
             csp: None,
             form: None,
+            referrer: None,
             sandbox: Sandbox::NONE,
         }
     }
@@ -343,7 +442,10 @@ impl Initiator {
         }
         match url.scheme() {
             "file" => Initiator::LocalFile,
-            _ => Initiator::Origin(url.origin().into()),
+            _ => Initiator::Origin(Source {
+                referrer: Some(Arc::new((url.clone(), ReferrerPolicy::default()))),
+                ..url.origin().into()
+            }),
         }
     }
 
@@ -357,6 +459,24 @@ impl Initiator {
         match self {
             Initiator::Origin(source) => source.csp.as_ref(),
             Initiator::Browser | Initiator::LocalFile => None,
+        }
+    }
+
+    /// [`Source::referrer`].
+    pub fn referrer(&self) -> Option<&(Url, ReferrerPolicy)> {
+        match self {
+            Initiator::Origin(source) => source.referrer.as_deref(),
+            Initiator::Browser | Initiator::LocalFile => None,
+        }
+    }
+
+    /// This one navigation has a policy of its own (`rel=noreferrer`,
+    /// `referrerpolicy`).
+    pub fn refer_with(&mut self, own: ReferrerPolicy) {
+        if let Initiator::Origin(source) = self
+            && let Some(referrer) = &mut source.referrer
+        {
+            Arc::make_mut(referrer).1 = own;
         }
     }
 
@@ -392,9 +512,19 @@ pub struct Client {
     pub cross_site_ancestor: bool,
     /// Its content security policies.
     pub csp: Option<Arc<Csp>>,
+    pub referrer_policy: ReferrerPolicy,
 }
 
 impl Client {
+    /// It is at `url`, and tells others so much of that.
+    pub fn set_referrer(&mut self, url: Url, policy: ReferrerPolicy) {
+        if let Initiator::Origin(source) = &mut self.initiator {
+            source.referrer = Some(Arc::new((url.clone(), policy)));
+        }
+        self.url = url;
+        self.referrer_policy = policy;
+    }
+
     /// Its policies are `csp`: for its requests, and for the documents it
     /// opens.
     pub fn set_policies(&mut self, csp: Option<Arc<Csp>>) {
@@ -412,6 +542,7 @@ impl Client {
             url,
             cross_site_ancestor: false,
             csp: None,
+            referrer_policy: ReferrerPolicy::default(),
         }
     }
 }
@@ -428,6 +559,7 @@ pub struct Request {
     pub body: Option<Vec<u8>>,
     pub destination: Destination,
     pub referrer: Option<Url>,
+    pub referrer_policy: ReferrerPolicy,
     pub cache: CacheMode,
     /// Decides, hop by hop, which origins the request may visit and what
     /// its response reveals ([`Response::tainting`]).
@@ -476,6 +608,7 @@ impl Request {
             body: None,
             destination,
             referrer: None,
+            referrer_policy: ReferrerPolicy::default(),
             cache: CacheMode::Default,
             mode,
             credentials,
@@ -508,6 +641,7 @@ impl Request {
         Request {
             checks,
             referrer: Some(client.url.clone()),
+            referrer_policy: client.referrer_policy,
             initiator: client.initiator.clone(),
             top_level: Some(client.top_level.clone()),
             cross_site_ancestor: client.cross_site_ancestor,
@@ -1081,6 +1215,37 @@ mod tests {
         ] {
             assert_eq!(ua(url), LUMEN_USER_AGENT, "{url}");
         }
+    }
+
+    #[test]
+    fn referrers_follow_the_policy() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        let from = url("https://user:pw@a.com/p?q#frag");
+        let whole = "https://a.com/p?q";
+        let origin = "https://a.com/";
+        // To the same origin, another one, and one without TLS.
+        for (name, expected) in [
+            ("no-referrer", ["", "", ""]),
+            ("no-referrer-when-downgrade", [whole, whole, ""]),
+            ("same-origin", [whole, "", ""]),
+            ("origin", [origin, origin, origin]),
+            ("strict-origin", [origin, origin, ""]),
+            ("origin-when-cross-origin", [whole, origin, origin]),
+            ("strict-origin-when-cross-origin", [whole, origin, ""]),
+            ("unsafe-url", [whole, whole, whole]),
+        ] {
+            let policy = ReferrerPolicy::parse(name).unwrap();
+            let to = ["https://a.com/x", "https://b.com/x", "http://a.com/x"];
+            let said = to.map(|to| policy.referrer(&from, &url(to)).unwrap_or_default());
+            assert_eq!(said, expected, "{name}");
+        }
+        let default = ReferrerPolicy::default();
+        assert_eq!(default.referrer(&url("about:blank"), &from), None);
+        assert_eq!(
+            ReferrerPolicy::of_header("origin, nonsense"),
+            Some(ReferrerPolicy::Origin)
+        );
+        assert_eq!(ReferrerPolicy::of_header(""), None);
     }
 
     #[test]

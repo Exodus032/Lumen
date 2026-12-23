@@ -252,6 +252,7 @@ pub trait MediaPlayer {
     fn audible(&self) -> bool;
     // MSE (a `Url` player answers `None` / `Err` / no-op).
     fn add_source_buffer(&mut self, mime: &str) -> Option<SourceBufferId>;
+    fn remove_source_buffer(&mut self, _sb: SourceBufferId) {}
     /// Runs the segment parser synchronously (cheap) and copies samples.
     fn append(&mut self, sb: SourceBufferId, bytes: &[u8]) -> Result<AppendResult, AppendError>;
     fn remove(&mut self, sb: SourceBufferId, start: f64, end: f64) -> Vec<(f64, f64)>;
@@ -262,6 +263,7 @@ pub trait MediaPlayer {
     fn change_type(&mut self, sb: SourceBufferId, mime: &str) -> bool;
     fn buffered(&self, sb: SourceBufferId) -> Vec<(f64, f64)>;
     fn set_duration(&mut self, seconds: f64);
+    /// No more comes, unless something is appended again.
     fn end_of_stream(&mut self);
     /// Route decoded audio into a Web Audio `MediaElementAudioSourceNode`
     /// instead of the speakers (`None` detaches). Default: no-op (players

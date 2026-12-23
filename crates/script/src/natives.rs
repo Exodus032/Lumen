@@ -18,8 +18,8 @@ use lumen_common::geom::Point;
 use lumen_common::integrity::Integrity;
 use lumen_common::msg::{ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent};
 use lumen_common::net::{
-    CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, Request, ResponseHead,
-    Tainting,
+    CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, ReferrerPolicy, Request,
+    ResponseHead, Tainting,
 };
 use lumen_common::script::CustomHighlight;
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
@@ -3111,6 +3111,15 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
 
     // --- document facts -------------------------------------------------------------------
+    def!("docReferrer", |sh| sh.with_doc(|d| d
+        .referrer
+        .as_deref()
+        .unwrap_or_default()
+        .to_owned()));
+    // The next navigation has a referrer policy of its own (empty: no more).
+    def!("referWith", |sh, policy: String| sh
+        .refers_with
+        .set(ReferrerPolicy::parse(&policy)));
     def!("docUrl", |sh| sh.with_doc(|d| d.url.as_str().to_owned()));
     // The document's serialized origin (not its URL's: see
     // `Document::origin`).
@@ -3419,6 +3428,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     def!("timerAdd", |sh, delay: f64, repeat: bool| {
         let now = sh.now();
         sh.timers.borrow_mut().add(now, delay, repeat)
+    });
+    def!("taskAdd", |sh| {
+        let now = sh.now();
+        sh.timers.borrow_mut().add_task(now)
     });
     def!("timerClear", |sh, id: u32| sh.timers.borrow_mut().clear(id));
     def!("rafWanted", |sh, wanted: bool| sh.raf_wanted.set(wanted));
@@ -3880,7 +3893,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         } else {
             Disposition::CurrentTab
         };
-        let initiator = sh.client().initiator;
+        let initiator = sh.navigation_initiator();
         sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
             url,
             disposition,
@@ -3988,7 +4001,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             return 0;
         }
         let handle = lumen_common::msg::next_popup_handle();
-        let initiator = sh.client().initiator;
+        let initiator = sh.navigation_initiator();
         sh.host.borrow_mut().emit(EngineEvent::OpenPopup {
             url,
             handle,
@@ -4032,7 +4045,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return false;
         }
-        let initiator = sh.client().initiator;
+        let initiator = sh.navigation_initiator();
         sh.host.borrow_mut().emit(EngineEvent::OpenUrl {
             url,
             disposition: Disposition::NewForegroundTab,

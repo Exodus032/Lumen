@@ -1693,7 +1693,7 @@ impl DocState {
                 self.doc.vet_base();
                 self.recheck_all_images();
             }
-            ("meta", "content" | "http-equiv") => self.meta_policy(element),
+            ("meta", "content" | "http-equiv" | "name") => self.meta_policy(element),
             _ => {}
         }
     }
@@ -2703,7 +2703,7 @@ impl DocState {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if !same {
+        if !same || self.loader.cx().client.referrer_policy != self.doc.referrer_policy {
             self.policies_changed();
             self.watch_policies();
         }
@@ -2735,6 +2735,7 @@ impl DocState {
     pub(crate) fn policies_changed(&mut self) {
         let mut client = self.loader.cx().client.clone();
         client.set_policies(self.doc.csp.clone());
+        client.set_referrer(client.url.clone(), self.doc.referrer_policy);
         self.loader.set_client(client);
     }
 
@@ -3767,6 +3768,7 @@ impl ScriptHost for DocState {
         if self.doc.url.scheme() != "about" {
             client.url = crate::session::without_fragment(&self.doc.url);
         }
+        client.set_referrer(client.url.clone(), self.doc.referrer_policy);
         // (A policy script just inserted applies at once.)
         if client.csp != self.doc.csp {
             client.set_policies(self.doc.csp.clone());

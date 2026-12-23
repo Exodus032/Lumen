@@ -824,6 +824,7 @@ impl JsContext {
         let limit = s.timers.borrow().seq();
         let visible = s.timers_unthrottled();
         let mut ran = false;
+        let mut throttled = false;
         loop {
             // Due timers left after the budget run next turn, after input
             // and a rendering update (Chrome runs one task per loop turn).
@@ -834,6 +835,8 @@ impl JsContext {
                 break;
             };
             ran = true;
+            // (Tasks have no level; background throttling is for timers.)
+            throttled |= timer.nesting > 0;
             {
                 let mut t = s.timers.borrow_mut();
                 t.current_nesting = timer.nesting;
@@ -852,7 +855,7 @@ impl JsContext {
             self.drain(ctx, i);
             crate::profile::callback("timer", task.elapsed());
         }
-        if ran && !visible {
+        if throttled && !visible {
             s.timers.borrow_mut().last_hidden_batch = Some(now);
         }
     }

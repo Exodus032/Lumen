@@ -147,6 +147,7 @@ fn play_promises_follow_autoplay_policy() {
 
     // pause() rejects nothing (no promise pending) and fires `pause`.
     f.run("v.pause()");
+    f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("log.includes('pause')"), "true");
     assert_eq!(f.eval("v.paused"), "true");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
@@ -162,6 +163,25 @@ fn pause_rejects_a_pending_play_promise() {
     assert_eq!(f.eval("r"), "AbortError");
     assert_eq!(f.eval("v.paused"), "true");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
+}
+
+/// Asked again while it waits for data: that promise waits, too.
+#[test]
+fn every_play_promise_waits_for_playback() {
+    let media = FakeMedia::new();
+    let mut f = media_fixture(media.clone());
+    start(&mut f);
+    f.run(
+        "var v = document.getElementById('v'); v.muted = true; window.r = [];
+         for (const n of [1, 2]) v.play().then(() => r.push(n));",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("r.join()"), "");
+    media
+        .player(0)
+        .push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("r.join()"), "1,2");
 }
 
 #[test]
@@ -222,17 +242,21 @@ fn seeking_seeked_ended_and_loop() {
     listen(&mut f);
     start(&mut f);
 
-    f.run("v.currentTime = 5");
-    assert_eq!(
-        f.eval("log.join(',')"),
-        "loadstart,durationchange,resize,loadedmetadata,loadeddata,canplay,canplaythrough,suspend,seeking,timeupdate"
-    );
+    // Nothing of the new position is there yet; the events come later.
+    f.run("log.length = 0; v.currentTime = 5; log.push('set', v.readyState)");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("log.join(',')"), "set,1,seeking,timeupdate");
     assert_eq!(f.eval("v.currentTime"), "5");
     let player = media.player(0);
+    f.run("v.addEventListener('seeked', () => { window.ready = v.readyState; })");
     player.push(PlayerEvent::Seeked);
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("v.seeking"), "false");
-    assert_eq!(f.eval("log.slice(-2).join(',')"), "seeked,timeupdate");
+    assert_eq!(f.eval("v.seeking + ' ' + ready"), "false 4");
+    assert_eq!(
+        f.eval("log.slice(4).join(',')"),
+        "timeupdate,seeked,canplay,canplaythrough"
+    );
 
     // `ended` stops the element; `loop` restarts from zero.
     player.push(PlayerEvent::Ended);
@@ -317,7 +341,7 @@ fn mse_blob_url_sourcebuffer_lifecycle() {
     f.run("try { ms.addSourceBuffer('video/webm; codecs=\"vp9\"'); window.w = 'no'; } catch (e) { window.w = e.name; }");
     assert_eq!(f.eval("w"), "NotSupportedError");
 
-    // QuotaExceededError from the player: thrown, then error + updateend.
+    // QuotaExceededError from the player: thrown, and nothing else happens.
     media
         .player(0)
         .fail_append
@@ -325,7 +349,7 @@ fn mse_blob_url_sourcebuffer_lifecycle() {
     f.run("try { sb.appendBuffer(new Uint8Array([9])); window.q = 'no'; } catch (e) { window.q = e.name; }");
     assert_eq!(f.eval("q"), "QuotaExceededError");
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("sbLog.slice(-2).join(',')"), "error,updateend");
+    assert_eq!(f.eval("sbLog.length + ',' + sb.updating"), "3,false");
 
     // endOfStream: sourceended, then the player's Ended.
     f.ctx.run_pending(Instant::now());
@@ -471,7 +495,7 @@ fn detached_audio_loads_plays_and_replays() {
     );
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("log.join(',')"), "play,playing,ended");
+    assert_eq!(f.eval("log.join(',')"), "play,playing,pause,ended");
     assert_eq!(
         f.eval("[a.ended, a.paused, a.currentTime] + ''"),
         "true,true,10"
@@ -479,6 +503,7 @@ fn detached_audio_loads_plays_and_replays() {
 
     f.run("log = []; a.play()");
     player.push(PlayerEvent::Seeked);
+    player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
     f.ctx.run_pending(Instant::now());
     assert_eq!(
         f.eval("[a.ended, a.paused, a.currentTime] + ''"),
@@ -580,6 +605,7 @@ fn removal_from_the_document_pauses() {
 
     f.run("log.length = 0; v.remove()");
     f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("v.paused"), "true");
     assert_eq!(f.eval("log.filter(t => t === 'pause').length"), "1");
     assert_eq!(media.player(0).calls(), ["rate 1", "play", "pause"]);
@@ -635,4 +661,121 @@ fn players_end_with_their_context() {
     assert!(alive(&media, 0));
     drop(f);
     assert!(!alive(&media, 0));
+}
+
+/// The members are there before the first media element.
+#[test]
+fn media_members_exist_without_an_element() {
+    let mut f = fixture();
+    f.run(
+        "const own = name => typeof Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, name);
+         window.r = ['volume', 'play', 'currentTime'].map(own).join()",
+    );
+    assert_eq!(f.eval("r"), "object,object,object");
+}
+
+/// A MediaSource with one SourceBuffer, both listened to (`log`).
+fn source(media: &Arc<FakeMedia>) -> Fixture {
+    let mut f = media_fixture(media.clone());
+    f.run(
+        "var v = document.getElementById('v'); v.src = URL.createObjectURL(window.ms = new MediaSource());
+         window.log = [];
+         for (const t of ['sourceopen', 'sourceended', 'sourceclose']) ms.addEventListener(t, () => log.push(t));",
+    );
+    f.ctx.run_pending(Instant::now());
+    f.run(
+        "window.sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.64001f\"');
+         for (const t of ['updatestart', 'update', 'updateend', 'abort', 'error'])
+           sb.addEventListener(t, () => log.push(t + (sb.updating ? '*' : '')));
+         window.attempt = what => { try { what(); return 'ok'; } catch (e) { return e.name; } };
+         log.length = 0;",
+    );
+    f
+}
+
+#[test]
+fn a_source_buffer_is_ready_when_it_says_so() {
+    let mut f = source(&FakeMedia::new());
+    f.run(
+        "sb.addEventListener('updateend', () => { window.again = attempt(() => sb.appendBuffer(new Uint8Array(4))); }, { once: true });
+         sb.appendBuffer(new Uint8Array(4)); log.push('returned');
+         window.busy = attempt(() => sb.appendBuffer(new Uint8Array(4)));",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("busy + ' ' + again"), "InvalidStateError ok");
+    assert_eq!(
+        f.eval("log.join()"),
+        "returned,updatestart*,update,updateend",
+        "the later listener sees the next append"
+    );
+    // `abort()` ends the update under way.
+    f.run("log.length = 0; sb.abort(); window.after = sb.updating;");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("after + ' ' + log.join()"), "false abort,updateend");
+}
+
+/// Seeking back or replaying appends to a source that had ended.
+#[test]
+fn an_ended_source_opens_again() {
+    let media = FakeMedia::new();
+    let mut f = source(&media);
+    media.player(0).buffered.lock().unwrap().push((0.0, 7.5));
+    f.run("ms.duration = 8; ms.endOfStream();");
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("ms.duration + ' ' + v.duration"), "7.5 7.5");
+    assert_eq!(f.eval("attempt(() => sb.abort())"), "InvalidStateError");
+    assert_eq!(
+        f.eval("attempt(() => sb.appendBuffer(new Uint8Array(4))) + ' ' + ms.readyState"),
+        "ok open"
+    );
+    f.ctx.run_pending(Instant::now());
+    f.run("ms.endOfStream()");
+    assert_eq!(
+        f.eval("attempt(() => sb.remove(0, 1)) + ' ' + ms.readyState"),
+        "ok open"
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("log.filter(t => t.startsWith('source')).join()"),
+        "sourceended,sourceopen,sourceopen"
+    );
+}
+
+#[test]
+fn bytes_that_are_no_media_end_the_source() {
+    let media = FakeMedia::new();
+    let mut f = source(&media);
+    media
+        .player(0)
+        .fail_append
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        f.eval("attempt(() => sb.appendBuffer(new Uint8Array(4)))"),
+        "ok"
+    );
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("log.join()"),
+        "updatestart*,error,updateend,sourceended"
+    );
+    assert_eq!(f.eval("ms.readyState + ' ' + v.error.code"), "ended 3");
+}
+
+/// Loading something else closes the source; it can be attached again.
+#[test]
+fn a_detached_source_is_closed() {
+    let mut f = source(&FakeMedia::new());
+    f.run("v.removeAttribute('src'); v.load();");
+    assert_eq!(
+        f.eval("[ms.readyState, ms.sourceBuffers.length, attempt(() => sb.appendBuffer(new Uint8Array(4)))].join()"),
+        "closed,0,InvalidStateError"
+    );
+    f.run("v.src = URL.createObjectURL(ms);");
+    f.ctx.run_pending(Instant::now());
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(
+        f.eval("ms.readyState + ' ' + log.join()"),
+        "open sourceclose,sourceopen"
+    );
 }

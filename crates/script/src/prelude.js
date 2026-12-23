@@ -1153,7 +1153,7 @@ function htmlClass(name) {
     HTML_CLASSES[name] = C;
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
     // Media classes need the `media` chunk (which loads `dom` itself).
-    if (name === 'HTMLVideoElement' || name === 'HTMLAudioElement') loadChunk('media');
+    if (name === 'HTMLVideoElement' || name === 'HTMLAudioElement' || name === 'HTMLMediaElement') loadChunk('media');
     const init = htmlInits[name];
     if (init) init(C.prototype);
     // (A layer of its own: `'sandbox' in iframe` must see what the chunk
@@ -1242,7 +1242,7 @@ getters(Document.prototype, Object.assign({
   documentURI() { return N.docUrl(); },
   location: [function () { return this === document ? G.location : null; }, function (v) { if (this === document) G.location = v; }],
   domain() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI.hostname] : ''; },
-  referrer() { return ''; },
+  referrer() { return this === document ? N.docReferrer() : ''; },
   cookie: [function () { return N.cookie(); }, function (v) { N.setCookie(String(v)); }],
   readyState() { return N.readyState(); },
   visibilityState() { return N.viewport()[5] ? 'visible' : 'hidden'; },
@@ -1425,6 +1425,8 @@ function addTimer(cb, ms, args, repeat) {
   timerCbs.set(id, { cb, args, repeat });
   return id;
 }
+// A task of the browser's own: no timer clamp, no background throttling.
+function addTask(cb) { timerCbs.set(N.taskAdd(), { cb, args: [], repeat: false }); }
 function clearTimer(id) {
   id = +id;
   if (timerCbs.delete(id)) N.timerClear(id);
@@ -1820,7 +1822,7 @@ Object.assign(I, {
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
-  loadChunk, lazyLayer, addTimer,
+  loadChunk, lazyLayer, addTimer, addTask,
   watch(p) { p.then(null, report); },
 });
 // Media element state lives in the `media` chunk: these stubs load it on the

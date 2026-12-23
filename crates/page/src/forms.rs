@@ -1704,11 +1704,9 @@ pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec
             EntryValue::File(_) | EntryValue::Blob(_) => {
                 let (filename, mime, bytes) = match value {
                     EntryValue::Blob(f) => (&*f.name, &*f.mime, Cow::Borrowed(&f.bytes)),
-                    EntryValue::File(Some(f)) => (
-                        &*f.name,
-                        &*f.mime,
-                        Cow::Owned(f.read().unwrap_or_default()),
-                    ),
+                    EntryValue::File(Some(f)) => {
+                        (&*f.name, &*f.mime, Cow::Owned(f.read().unwrap_or_default()))
+                    }
                     _ => ("", "", Cow::Owned(Vec::new())),
                 };
                 let mime = if mime.is_empty() {
@@ -1789,8 +1787,6 @@ pub(crate) fn plan_submission(
     boundary: &str,
     changed: Option<Vec<(String, EntryValue)>>,
 ) -> Option<Plan> {
-    let mut referrer = doc.url.clone();
-    referrer.set_fragment(None);
     let mut url = action(doc, form, submitter)?;
     let method = submitter_attr(doc, form, submitter, "method", "formmethod")
         .unwrap_or("")
@@ -1845,11 +1841,7 @@ pub(crate) fn plan_submission(
     Some(Plan::Open {
         url,
         target,
-        post: Some(Arc::new(PostData {
-            content_type,
-            body,
-            referrer: Some(referrer),
-        })),
+        post: Some(Arc::new(PostData { content_type, body })),
     })
 }
 

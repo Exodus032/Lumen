@@ -17,8 +17,8 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
 };
 use lumen_common::net::{
-    CacheMode, Client, Destination, FetchTiming, Initiator, Method, Request, Response, Source,
-    Tainting, is_internal_page,
+    CacheMode, Client, Destination, FetchTiming, Initiator, Method, ReferrerPolicy, Request,
+    Response, Source, Tainting, is_internal_page,
 };
 use lumen_common::script::{DomEvent, EventTarget, NavigationTiming};
 use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
@@ -54,6 +54,8 @@ pub(crate) struct Navigation {
     /// script): nobody will use what it still does.
     pub(crate) redirect: bool,
     kind: LoadKind,
+    /// Where it came from, and how much of that its document learns.
+    referrer: Option<(Url, ReferrerPolicy)>,
 }
 
 /// The answer to a document request, when it was here, and how it came.
@@ -411,8 +413,13 @@ impl Engine {
         request.sandboxed = container
             .map_or(self.sandbox, |c| c.sandbox)
             .contains(Sandbox::ORIGIN);
-        if let Some(referrer) = &self.frame_referrer {
+        // (The browser going back to a frame's document has no better one
+        // than its parent.)
+        if let Some((referrer, policy)) = initiator.referrer() {
             request.referrer = Some(referrer.clone());
+            request.referrer_policy = *policy;
+        } else if initiator == Initiator::Browser {
+            request.referrer.clone_from(&self.frame_referrer);
         }
         if let Some(post) = &post {
             // Form submission (PLAN.md §9.2): never cached, Content-Type
@@ -423,9 +430,6 @@ impl Engine {
             request
                 .headers
                 .push(("Content-Type".to_owned(), post.content_type.clone()));
-            if let Some(referrer) = &post.referrer {
-                request.referrer = Some(referrer.clone());
-            }
         }
         let nav = Navigation {
             url,
@@ -436,6 +440,7 @@ impl Engine {
             view_source,
             redirect,
             kind,
+            referrer: (request.referrer.clone()).map(|url| (url, request.referrer_policy)),
         };
         if nav.url.scheme() == "about"
             && matches!(nav.url.path(), "srcdoc" | "blank")
@@ -480,6 +485,7 @@ impl Engine {
             view_source,
             redirect: _,
             kind,
+            referrer,
         } = nav;
         let timing = NavigationTiming {
             kind,
@@ -576,6 +582,10 @@ impl Engine {
             final_url.set_fragment(url.fragment());
         }
         let policy = response.header("permissions-policy").map(str::to_owned);
+        let referrer_policy = response
+            .header("referrer-policy")
+            .and_then(ReferrerPolicy::of_header)
+            .unwrap_or_default();
         // (Pages the browser makes itself have none.)
         let csp = match (&view_source, &pdf) {
             (None, None) => self.document_csp(&response, &initiator),
@@ -621,10 +631,14 @@ impl Engine {
             pdf,
         } = built;
         doc.security = Some(Box::new(security));
+        doc.referrer = referrer
+            .and_then(|(from, policy)| policy.referrer(&from, &final_url))
+            .map(String::into_boxed_str);
         // Images, media and text are shown in documents of the browser's own.
         if html {
             doc.status = status;
             doc.csp = csp.map(Arc::new);
+            doc.referrer_policy = referrer_policy;
             doc.declare_meta_policies();
             doc.vet_parsed(&[NodeId::ROOT], None);
             doc.vet_base();
@@ -992,13 +1006,16 @@ impl Engine {
                 ..origin.into()
             })
         };
-        Client {
+        let mut client = Client {
             initiator,
             top_level: self.frame_top.clone().unwrap_or_else(|| url.clone()),
             cross_site_ancestor: self.cross_site_ancestor(),
-            url,
+            url: url.clone(),
             csp: doc.csp.clone(),
-        }
+            referrer_policy: doc.referrer_policy,
+        };
+        client.set_referrer(url, doc.referrer_policy);
+        client
     }
 
     fn fetch_cx(&self, doc: &Document, cache: CacheMode) -> FetchCx {

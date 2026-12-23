@@ -205,6 +205,41 @@ fn mse_parser_accepts_arbitrary_append_boundaries() {
     assert_eq!((video.width, video.height), (320, 180));
 }
 
+/// YouTube sends a film's Segment header with the size of the whole film,
+/// and its clusters in pieces.
+#[test]
+fn mse_parser_takes_long_segments_and_frames_as_they_arrive() {
+    let mut data = video_fixture();
+    let segment = webm::ID_SEGMENT.to_be_bytes();
+    let at = data.windows(4).position(|w| w == segment).expect("Segment") + 4;
+    assert_eq!(data[at], 1, "an eight-byte size");
+    data[at + 1..at + 8].copy_from_slice(&(6u64 << 30).to_be_bytes()[1..]);
+    let scan = webm::scan(&data).expect("scan");
+    let cluster = scan.first_cluster.expect("cluster") as usize;
+
+    let mut whole = webm::SegmentParser::new();
+    let all = whole.append(&data).expect("append").samples;
+    let mut parser = webm::SegmentParser::new();
+    assert!(
+        parser
+            .append(&data[..cluster])
+            .expect("append")
+            .init
+            .is_some()
+    );
+    let half = cluster + (data.len() - cluster) / 2;
+    let mut samples = parser.append(&data[cluster..half]).expect("append").samples;
+    assert!(
+        samples.len() > all.len() / 4,
+        "{} of {}",
+        samples.len(),
+        all.len()
+    );
+    samples.extend(parser.append(&data[half..]).expect("append").samples);
+    assert_eq!(samples, all);
+    assert!(all.iter().all(|s| s.dur > 0.0));
+}
+
 #[test]
 fn mse_parser_rejects_media_before_initialization() {
     let data = video_fixture();

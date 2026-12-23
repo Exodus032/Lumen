@@ -581,40 +581,42 @@ pub fn parse_cluster(payload: &[u8], header: &Header, out: &mut Vec<BlockFrame>)
     }
     let start = out.len();
     for child in children(payload) {
-        match child.id {
-            ID_SIMPLE_BLOCK => {
-                parse_block(child.payload, cluster_time, header, None, None, out);
-            }
-            ID_BLOCK_GROUP => {
-                let mut block: Option<&[u8]> = None;
-                let mut duration: Option<f64> = None;
-                let mut referenced = false;
-                for field in children(child.payload) {
-                    match field.id {
-                        ID_BLOCK => block = Some(field.payload),
-                        ID_BLOCK_DURATION => {
-                            duration = Some(ebml::uint(field.payload) as f64 * header.scale())
-                        }
-                        ID_REFERENCE_BLOCK => referenced = true,
-                        ID_DISCARD_PADDING => {}
-                        _ => {}
-                    }
-                }
-                if let Some(block) = block {
-                    parse_block(
-                        block,
-                        cluster_time,
-                        header,
-                        Some(!referenced),
-                        duration,
-                        out,
-                    );
-                }
-            }
-            _ => {}
-        }
+        parse_blocks(child.id, child.payload, cluster_time, header, out);
     }
     fill_durations(&mut out[start..], header);
+}
+
+/// The frames of a `SimpleBlock` or `BlockGroup`; other elements have none.
+/// A duration it does not state is 0.
+pub(crate) fn parse_blocks(
+    id: u32,
+    payload: &[u8],
+    cluster_time: i64,
+    header: &Header,
+    out: &mut Vec<BlockFrame>,
+) {
+    match id {
+        ID_SIMPLE_BLOCK => parse_block(payload, cluster_time, header, None, None, out),
+        ID_BLOCK_GROUP => {
+            let mut block: Option<&[u8]> = None;
+            let mut duration: Option<f64> = None;
+            let mut referenced = false;
+            for field in children(payload) {
+                match field.id {
+                    ID_BLOCK => block = Some(field.payload),
+                    ID_BLOCK_DURATION => {
+                        duration = Some(ebml::uint(field.payload) as f64 * header.scale())
+                    }
+                    ID_REFERENCE_BLOCK => referenced = true,
+                    _ => {}
+                }
+            }
+            if let Some(block) = block {
+                parse_block(block, cluster_time, header, Some(!referenced), duration, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Video SimpleBlocks carry no duration: use the next frame's time (or the
@@ -804,18 +806,6 @@ pub fn opus_packet_frames(data: &[u8]) -> u32 {
         _ => data.get(1).map(|byte| (byte & 0x3F) as u32).unwrap_or(1),
     };
     frame_samples * frames
-}
-
-/// Classify a WebM element ID as a segment parser element we skip whole.
-pub(crate) fn is_skippable_master(id: u32) -> bool {
-    matches!(
-        id,
-        ID_SEEK_HEAD
-            | ID_CUES
-            | 0x1254_C367 // Chapters
-            | 0x1941_A469 // Attachments
-            | 0x1043_A770 // Tags
-    )
 }
 
 #[cfg(test)]

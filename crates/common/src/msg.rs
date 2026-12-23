@@ -412,9 +412,6 @@ pub struct PostData {
     pub content_type: String,
     /// The encoded entry list.
     pub body: Vec<u8>,
-    /// URL of the submitting document: sent as `Referer`, its origin as
-    /// `Origin` (servers' CSRF checks need them on POST).
-    pub referrer: Option<Url>,
 }
 
 /// Where the focused text control's caret is (phase 3): the shell draws and
