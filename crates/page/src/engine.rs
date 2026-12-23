@@ -813,9 +813,7 @@ impl Engine {
                     if let Some(t) = ctx.next_wakeup() {
                         at(t);
                     }
-                    if animates
-                        && let Some(due) = ctx.animation_frame_due()
-                    {
+                    if animates && let Some(due) = ctx.animation_frame_due() {
                         at(raf_at.max(due));
                     }
                 }
