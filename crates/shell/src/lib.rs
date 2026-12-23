@@ -37,6 +37,7 @@
 #![deny(unsafe_code)]
 
 mod app;
+pub mod addresses;
 pub mod autofill;
 mod automation;
 mod bubble;

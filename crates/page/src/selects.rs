@@ -114,7 +114,7 @@ impl DocState {
 
     /// Make exactly `chosen` selected (dirty); `true` if that changed
     /// something.
-    fn select_options(&mut self, select: NodeId, chosen: &[NodeId]) -> bool {
+    pub(crate) fn select_options(&mut self, select: NodeId, chosen: &[NodeId]) -> bool {
         let before = self.selected_options(select);
         self.doc.control_mut(select).dirty_checked = true;
         for o in forms::options(&self.doc, select) {

@@ -201,8 +201,9 @@ pub struct Pages {
     downloads: Mutex<Vec<DownloadRow>>,
     /// The normal profile's site permissions ("Site settings").
     permissions: Mutex<Option<Arc<lumen_common::permissions::PermissionStore>>>,
-    /// The normal profile's saved passwords ("Passwords").
-    passwords: Mutex<Option<Arc<crate::autofill::PasswordStore>>>,
+    /// The normal profile's saved passwords and addresses ("Passwords",
+    /// "Addresses").
+    autofill: Mutex<Option<Arc<crate::autofill::Stores>>>,
 }
 
 impl std::fmt::Debug for Pages {
@@ -268,7 +269,7 @@ impl Pages {
             history: Mutex::default(),
             downloads: Mutex::default(),
             permissions: Mutex::default(),
-            passwords: Mutex::default(),
+            autofill: Mutex::default(),
         }
     }
 
@@ -293,8 +294,9 @@ impl Pages {
             downloads: Mutex::default(),
             // Site settings show (and edit) the normal profile's decisions.
             permissions: Mutex::new(self.permissions()),
-            // Saved passwords are shared with incognito windows.
-            passwords: Mutex::new(self.passwords()),
+            // Saved passwords and addresses are shared with incognito
+            // windows.
+            autofill: Mutex::new(self.autofill()),
         };
         pages.set_settings(self.settings_snapshot());
         pages
@@ -309,13 +311,13 @@ impl Pages {
         lock(&self.permissions).clone()
     }
 
-    /// The saved passwords the "Passwords" section lists and edits.
-    pub fn set_passwords(&self, store: Arc<crate::autofill::PasswordStore>) {
-        *lock(&self.passwords) = Some(store);
+    /// The stores the "Passwords" and "Addresses" sections list and edit.
+    pub fn set_autofill(&self, stores: Arc<crate::autofill::Stores>) {
+        *lock(&self.autofill) = Some(stores);
     }
 
-    pub fn passwords(&self) -> Option<Arc<crate::autofill::PasswordStore>> {
-        lock(&self.passwords).clone()
+    fn autofill(&self) -> Option<Arc<crate::autofill::Stores>> {
+        lock(&self.autofill).clone()
     }
 
     /// The history `about:history` shows (set right before it loads).
@@ -619,6 +621,7 @@ impl Pages {
              <a class=\"item\" href=\"#search\">Search engine</a>\
              <a class=\"item\" href=\"#privacy\">Privacy and security</a>\
              <a class=\"item\" href=\"#passwords\">Passwords</a>\
+             <a class=\"item\" href=\"#addresses\">Addresses</a>\
              <a class=\"item\" href=\"#sites\">Site settings</a>\
              <a class=\"item\" href=\"#javascript\">JavaScript</a>\
              <a class=\"item\" href=\"#performance\">Performance</a>\
@@ -637,6 +640,7 @@ impl Pages {
         search_section(&mut html, &s, rev);
         privacy_section(&mut html, &s, rev);
         self.passwords_section(&mut html);
+        self.addresses_section(&mut html);
         self.sites_section(&mut html);
         self.javascript_section(&mut html, &s, rev);
         performance_section(&mut html, &s, rev);
@@ -704,8 +708,9 @@ impl Pages {
              <p class=\"muted\">Lumen offers to save passwords you sign in with and fills them \
              in when you come back. They are encrypted for your Windows account.</p>",
         );
-        let store = self.passwords();
-        let saved = store.as_ref().map(|s| s.all()).unwrap_or_default();
+        let stores = self.autofill();
+        let store = stores.as_ref().map(|s| &s.passwords);
+        let saved = store.map(|s| s.all()).unwrap_or_default();
         if saved.is_empty() {
             html.push_str("<p class=\"muted\">No saved passwords.</p>");
         }
@@ -727,7 +732,7 @@ impl Pages {
                 esc(&query_component(&c.username))
             );
         }
-        let never = store.as_ref().map(|s| s.never_sites()).unwrap_or_default();
+        let never = store.map(|s| s.never_sites()).unwrap_or_default();
         if !never.is_empty() {
             html.push_str("<p class=\"label\">Never saved</p>");
             for origin in &never {
@@ -738,6 +743,34 @@ impl Pages {
                     esc(&query_component(origin))
                 );
             }
+        }
+        html.push_str("</section>");
+    }
+
+    /// "Addresses": what forms get from autofill, one line per address with
+    /// a "Remove" link (`action=address-remove`).
+    fn addresses_section(&self, html: &mut String) {
+        html.push_str(
+            "<section id=\"addresses\"><h2>Addresses</h2>\
+             <p class=\"muted\">Names, addresses, email addresses and phone numbers you sent in \
+             forms, offered when another form asks for them. They are encrypted for your Windows \
+             account. Lumen never saves payment cards.</p>",
+        );
+        let saved = self
+            .autofill()
+            .map(|s| s.addresses.all())
+            .unwrap_or_default();
+        if saved.is_empty() {
+            html.push_str("<p class=\"muted\">No saved addresses.</p>");
+        }
+        for a in &saved {
+            let _ = write!(
+                html,
+                "<p class=\"row\">{} \
+                 <a href=\"about:settings?action=address-remove&amp;id={}\">Remove</a></p>",
+                esc(&crate::addresses::summary(a, None, 6)),
+                crate::addresses::id(a)
+            );
         }
         html.push_str("</section>");
     }
@@ -1236,7 +1269,7 @@ fn privacy_section(html: &mut String, s: &Settings, rev: u64) {
             false,
         ),
         ("passwords", "Passwords and other sign-in data", false),
-        ("autofill", "Autofill form data", false),
+        ("autofill", "Autofill form data and addresses", false),
     ] {
         let _ = write!(
             html,

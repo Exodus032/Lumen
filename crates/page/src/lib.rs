@@ -78,6 +78,7 @@
 
 #![forbid(unsafe_code)]
 
+mod address;
 mod autofill;
 mod canvas;
 mod controls;

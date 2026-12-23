@@ -30,6 +30,7 @@ use lumen_common::display::{
     DisplayList, DisplayListBuilder, FrameBufferMut, RasterParams, Rasterizer, Repaint,
 };
 use lumen_common::dom::NodeId;
+use lumen_common::geom::Rect;
 use lumen_common::image::{DecodedImage, ImageDecoder};
 use lumen_common::layout::LayoutTree;
 use lumen_common::text::TextSystem;

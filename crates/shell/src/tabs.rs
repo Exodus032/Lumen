@@ -1894,7 +1894,8 @@ impl TabManager {
             }
             EngineEvent::SelectPopup(None) => t.close_popup() && visible,
             // The window's autofill glue (`app_autofill`) consumes these.
-            EngineEvent::Autofill(_) => false,
+            // (`DragOperation` is an answer between frames.)
+            EngineEvent::Autofill(_) | EngineEvent::DragOperation(_) => false,
             // … and the picker glue (`app_picker`) these.
             EngineEvent::Picker(_) => false,
             EngineEvent::ValidationMessage(Some(message)) => {

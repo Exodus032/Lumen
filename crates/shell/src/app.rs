@@ -5958,7 +5958,7 @@ mod tests {
                 lumen_common::style::LengthPercentage::Px(0.0),
             ),
             opacity: 1.0,
-            controls: false,
+            controls: lumen_common::media::ControlsBar::None,
         }
     }
 

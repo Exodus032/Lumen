@@ -1584,7 +1584,7 @@ impl Engine {
     pub(crate) fn autofill_frame(&mut self, cmd: &lumen_common::autofill::AutofillCommand) -> bool {
         use lumen_common::autofill::AutofillCommand;
         match cmd {
-            AutofillCommand::Accept { .. } => {
+            AutofillCommand::Accept { .. } | AutofillCommand::Preview { .. } => {
                 let Some(element) = self.focus_frame else {
                     return false;
                 };

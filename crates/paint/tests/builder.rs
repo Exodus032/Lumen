@@ -2353,7 +2353,7 @@ fn video_fragment_emits_a_video_item() {
         )
     );
     assert_eq!(item.5, 1.0);
-    assert!(item.6);
+    assert_eq!(item.6, lumen_common::media::ControlsBar::Video);
     // The `overflow: hidden` + inner border radii path runs before it.
     assert!(matches!(list.items[0], DisplayItem::PushClip { .. }));
 }

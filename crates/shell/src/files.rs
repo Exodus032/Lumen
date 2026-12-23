@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use lumen_common::forms::SelectedFile;
-use lumen_common::geom::Point;
 use lumen_common::msg::{EngineCommand, FileChooserRequest};
 use lumen_common::net::mime_from_extension;
 
