@@ -16,6 +16,7 @@ fn trim_empties_the_shape_cache_and_shaping_is_unchanged() {
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
         scope: lumen_common::text::FontScope::NONE,
+        script: Default::default(),
     };
     let runs: Vec<String> = (0..50).map(|i| format!("run number {i} of text")).collect();
     let before: Vec<_> = runs.iter().map(|r| text.shape(r, &font)).collect();

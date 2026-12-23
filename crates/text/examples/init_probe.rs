@@ -27,6 +27,7 @@ fn main() {
         weight: FontWeight(400),
         style: FontStyle::Normal,
         scope: lumen_common::text::FontScope::NONE,
+        script: Default::default(),
     };
     let t = Instant::now();
     let first = text.shape("about:blank - Lumen", &font);

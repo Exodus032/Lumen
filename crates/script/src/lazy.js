@@ -2101,16 +2101,24 @@ function scrollApply(el, a, b, relative) {
   else N.setScroll(el[ID], x, y);
 }
 function px(v) { return parseFloat(v) || 0; }
+// Entry `at` of `N.offsets` without the borders; Chrome's `client*` of a table
+// includes them (`tables`).
+function clientSize(el, at, from, to, tables) {
+  const o = N.offsets(nid(el)), css = p => N.cs(el[ID], null, p), display = css('display');
+  if (!o.length || display === 'inline') return 0;
+  if (tables && /table$/.test(display)) return Math.round(o[at]);
+  return Math.round(o[at] - px(css(`border-${from}-width`)) - px(css(`border-${to}-width`)));
+}
 // `offsetX`/`Y`: from the border box of the nearest box at or above the
 // target (an SVG image counts as one, an inline element not), less the
 // target's own border, in that box's units.
 I.offsetIn = (target, x, y) => {
   let el = target;
   for (let p; (p = el.parentElement); el = p) {
-    if (el instanceof SVGElement ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
+    if (N.ns(el[ID]) === 1 ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
   }
   const r = el.getBoundingClientRect(), [, , , w, h] = N.offsets(el[ID]);
-  const own = target instanceof SVGElement ? el : target;
+  const own = N.ns(target[ID]) === 1 ? el : target;
   const edge = side => px(N.cs(own[ID], null, `border-${side}-width`));
   return [(x - r.left) / (w ? r.width / w : 1) - edge('left'), (y - r.top) / (h ? r.height / h : 1) - edge('top')];
 };
@@ -2277,28 +2285,22 @@ getters(Element.prototype, {
   scrollWidth() {
     if (isRootish(this)) return Math.round(N.docSize()[0]);
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[2]) : Math.max(this.clientWidth, N.overflowSize(this[ID])[0] || 0);
+    return s ? Math.round(s[2]) : Math.max(clientSize(this, 3, 'left', 'right'), N.overflowSize(this[ID])[0] || 0);
   },
   scrollHeight() {
     if (isRootish(this)) return Math.round(N.docSize()[1]);
     const s = scrollInfoOf(this);
-    return s ? Math.round(s[3]) : Math.max(this.clientHeight, N.overflowSize(this[ID])[1] || 0);
+    return s ? Math.round(s[3]) : Math.max(clientSize(this, 4, 'top', 'bottom'), N.overflowSize(this[ID])[1] || 0);
   },
   clientWidth() {
     if (this === document.documentElement) return N.viewport()[0];
     const s = scrollInfoOf(this);
-    if (s) return Math.round(s[4]);
-    const o = N.offsets(nid(this));
-    if (!o.length || N.cs(this[ID], null, 'display') === 'inline') return 0;
-    return Math.round(o[3] - px(N.cs(this[ID], null, 'border-left-width')) - px(N.cs(this[ID], null, 'border-right-width')));
+    return s ? Math.round(s[4]) : clientSize(this, 3, 'left', 'right', true);
   },
   clientHeight() {
     if (this === document.documentElement) return N.viewport()[1];
     const s = scrollInfoOf(this);
-    if (s) return Math.round(s[5]);
-    const o = N.offsets(nid(this));
-    if (!o.length || N.cs(this[ID], null, 'display') === 'inline') return 0;
-    return Math.round(o[4] - px(N.cs(this[ID], null, 'border-top-width')) - px(N.cs(this[ID], null, 'border-bottom-width')));
+    return s ? Math.round(s[5]) : clientSize(this, 4, 'top', 'bottom', true);
   },
   clientTop() { return rectsOf(nid(this)).length ? Math.round(px(N.cs(this[ID], null, 'border-top-width'))) : 0; },
   clientLeft() { return rectsOf(nid(this)).length ? Math.round(px(N.cs(this[ID], null, 'border-left-width'))) : 0; },
@@ -3279,7 +3281,7 @@ defineProps(Document.prototype, {
   createTreeWalker(root, whatToShow = 0xffffffff, filter = null) { return treeWalker(root, whatToShow, filter); },
   createNodeIterator(root, whatToShow = 0xffffffff, filter = null) { return nodeIterator(root, whatToShow, filter); },
   importNode(n, deep) {
-    if (n[I.OWNER] != null && n[I.OWNER] !== I.DOCID) return I.importForeign(n);
+    if (I.foreign(n)) return I.importForeign(n);
     const c = wrap(N.clone(nid(n), !!deep));
     I.mediaCloned(c[ID]);
     if (I.ceUpgrade && this === document) I.ceUpgrade(c[ID]);
@@ -7787,7 +7789,7 @@ function ensureRules(s) {
   if (s.rules) return s.rules;
   let text = s.src;
   if (s.kind === 'link') {
-    if (s.linkText === undefined) s.linkText = W.linkText(s.href);
+    if (s.linkText === undefined) s.linkText = W.linkText(s.href, s.owner == null ? null : N.getAttr(s.owner, 'crossorigin'));
     if (s.linkText === null) throw domErr('SecurityError', "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules");
     text = s.linkText;
   }
@@ -7964,7 +7966,8 @@ class Animation extends EventTarget {
   get timeline() { return this[KEY].timeline; }
   get id() { return this[KEY].id; }
   set id(v) { this[KEY].id = String(v); }
-  get playState() { return this[KEY].state; }
+  // (Over at once without a duration, although the event comes later.)
+  get playState() { const s = this[KEY]; return s.state === 'running' && s.effect && endTime(s) <= 0 ? 'finished' : s.state; }
   get pending() { return false; }
   get replaceState() { return 'active'; }
   get playbackRate() { return 1; }
@@ -7981,7 +7984,7 @@ class Animation extends EventTarget {
     }
     schedule(this);
   }
-  get currentTime() { const s = this[KEY]; return s.state === 'running' ? performance.now() - s.start : s.state === 'idle' ? null : s.hold; }
+  get currentTime() { const s = this[KEY]; return s.state === 'running' ? Math.min(performance.now() - s.start, Math.max(endTime(s), 0)) : s.state === 'idle' ? null : s.hold; }
   set currentTime(v) { const s = this[KEY]; s.hold = +v || 0; if (s.state === 'running') { s.start = performance.now() - s.hold; schedule(this); } }
   get ready() { return Promise.resolve(this); }
   get finished() { return this[KEY].finished; }
@@ -8016,7 +8019,7 @@ class Animation extends EventTarget {
   persist() {}
   commitStyles() { applyEnd(this[KEY], false); }
 }
-Object.setPrototypeOf(Animation.prototype, I.handlerProxy);
+getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
 function endTime(s) {
   const t = s.effect ? s.effect[KEY].timing : null;
   return t ? t.delay + t.duration * t.iterations + t.endDelay : 0;
@@ -8093,7 +8096,8 @@ function finishAnimation(a) {
   if ((fill === 'forwards' || fill === 'both') && !s.saved) applyEnd(s, true);
   if (fill !== 'forwards' && fill !== 'both') untrack(a);
   s.resolve(a);
-  dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() }));
+  // (After the reactions to `finished`.)
+  queueMicrotask(() => { dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() })); });
 }
 function animate(el, keyframes, opts) {
   const a = new Animation(new KeyframeEffect(el, keyframes, opts), timeline);
