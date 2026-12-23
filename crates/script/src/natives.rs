@@ -2464,7 +2464,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         }
         let style = host.computed_style(id, None);
         Ok(style
-            .and_then(|s| css::value_of(&s, &prop, None, false))
+            .and_then(|s| css::value(&s, &prop, None))
             .unwrap_or_default())
     });
     def!("csAll", |sh,
