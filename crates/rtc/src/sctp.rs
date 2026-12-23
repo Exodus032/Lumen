@@ -214,6 +214,8 @@ pub(crate) struct Sctp {
     /// Received numbers above `received`: disjoint, sorted, inclusive.
     ranges: Vec<(u64, u64)>,
     fragments: BTreeMap<u64, Fragment>,
+    /// The peer skipped up to here, maybe in the middle of a message.
+    cut: Option<u64>,
     inbound: HashMap<u16, InStream>,
     held: usize,
     backlog: usize,
@@ -297,6 +299,7 @@ impl Sctp {
             received: 0,
             ranges: Vec::new(),
             fragments: BTreeMap::new(),
+            cut: None,
             inbound: HashMap::new(),
             held: 0,
             backlog: 0,
@@ -670,8 +673,24 @@ impl Sctp {
                 data: data.to_vec(),
             },
         );
+        self.drop_rest();
         self.assemble(number);
         Some(())
+    }
+
+    /// Drop the fragments that continue a message whose earlier part was
+    /// skipped.
+    fn drop_rest(&mut self) {
+        while let Some(end) = self.cut
+            && let Some(next) = self.fragments.get(&(end + 1))
+        {
+            let last = next.flags & LAST != 0;
+            self.cut = (next.flags & FIRST == 0 && !last).then_some(end + 1);
+            if next.flags & FIRST == 0 {
+                self.held -= next.data.len() + OVERHEAD;
+                self.fragments.remove(&(end + 1));
+            }
+        }
     }
 
     fn mark_received(&mut self, number: u64) {
@@ -800,16 +819,8 @@ impl Sctp {
         for f in std::mem::replace(&mut self.fragments, keep).into_values() {
             self.held -= f.data.len() + OVERHEAD;
         }
-        while let Some(entry) = self.fragments.first_entry() {
-            if *entry.key() > to + 1 || entry.get().flags & FIRST != 0 {
-                break;
-            }
-            let f = entry.remove();
-            self.held -= f.data.len() + OVERHEAD;
-            if f.flags & LAST != 0 {
-                break;
-            }
-        }
+        self.cut = Some(to);
+        self.drop_rest();
         while let Some((stream, ssn)) = r.u16().zip(r.u16()) {
             let Some(next) = ssn
                 .checked_add(1)
