@@ -1,13 +1,20 @@
-//! Text extraction off the tab thread: one worker per document, started by
+//! Reading the file off the tab thread: one worker per document, started by
 //! the first request and gone again when idle. Pages on screen come first,
 //! then a copy, then the search, one page at a time; the last pages' text
 //! is kept within a byte budget and read again when it is needed later.
+//! The worker also unlocks encrypted files and loads the renderer again
+//! after a change (form values, annotations shown or not).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::text::{Char, PageText, Reader, SOFT_HYPHEN};
+use lumen_common::media::{Password, PdfDocument, PdfSource};
+
+use super::text::{Char, Edits, Overview, PageText, Reader, SOFT_HYPHEN, Value};
+
+/// Opens a document for rendering (`MediaService::open_pdf`).
+pub(super) type Open = Arc<dyn Fn(&PdfSource) -> Option<Arc<dyn PdfDocument>> + Send + Sync>;
 
 /// Bytes of page text kept (about 700,000 characters).
 const CACHE_BYTES: usize = 8 << 20;
@@ -15,6 +22,8 @@ const CACHE_BYTES: usize = 8 << 20;
 const MAX_MATCHES: usize = 1 << 20;
 /// Most text one copy takes.
 const MAX_COPY: usize = 64 << 20;
+/// Longest wait for changes before saving.
+const SETTLE: Duration = Duration::from_secs(30);
 /// How long the worker keeps the parsed file without anything to do.
 const IDLE: Duration = Duration::from_secs(20);
 
@@ -38,7 +47,6 @@ pub(super) struct Match {
 }
 
 /// Something the worker finished.
-#[derive(Debug)]
 pub(super) enum Done {
     /// The text of a page asked for is there.
     Page,
@@ -50,6 +58,17 @@ pub(super) enum Done {
         last: bool,
     },
     Copied(String),
+    /// The password was right: the document to show; `None`: it was not.
+    Unlocked(Option<Arc<dyn PdfDocument>>),
+    Overview(Box<Overview>),
+    /// The document with the last changes; `saved` is what a saved copy has
+    /// after the original bytes.
+    Changed {
+        doc: Option<Arc<dyn PdfDocument>>,
+        saved: Arc<Vec<u8>>,
+    },
+    /// An attached file's content.
+    Attachment(usize, Option<Vec<u8>>),
 }
 
 struct Search {
@@ -72,8 +91,25 @@ struct Copy {
 struct State {
     closed: bool,
     running: bool,
+    /// Pages the viewer shows.
+    page_count: usize,
     /// The file has no text (encrypted, or not readable).
     unreadable: bool,
+    password: Password,
+    /// A password to try.
+    unlock: Option<Password>,
+    overview: bool,
+    edits: Edits,
+    /// Annotations are not shown.
+    hide: bool,
+    /// The renderer needs annotations changed ([`Reader::updates`]).
+    fix: bool,
+    /// Something of the last three is new.
+    changed: bool,
+    /// Counts the changes asked for, and up to which they are made.
+    asked: u64,
+    made: u64,
+    attachment: Option<usize>,
     wanted: Vec<usize>,
     copy: Option<Copy>,
     search: Option<Search>,
@@ -85,8 +121,7 @@ struct State {
 
 struct Shared {
     bytes: Arc<Vec<u8>>,
-    /// Pages the viewer shows.
-    page_count: usize,
+    open: Open,
     state: Mutex<State>,
     work: Condvar,
     waker: Arc<dyn Fn() + Send + Sync>,
@@ -106,12 +141,16 @@ impl TextWorker {
     pub fn new(
         bytes: Arc<Vec<u8>>,
         page_count: usize,
+        open: Open,
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> TextWorker {
         TextWorker(Arc::new(Shared {
             bytes,
-            page_count,
-            state: Mutex::default(),
+            open,
+            state: Mutex::new(State {
+                page_count,
+                ..State::default()
+            }),
             work: Condvar::new(),
             waker,
         }))
@@ -125,7 +164,7 @@ impl TextWorker {
     /// Read `pages` (those shown now; earlier requests are dropped).
     pub fn want(&self, pages: impl Iterator<Item = usize>) {
         let mut st = self.0.lock();
-        if st.unreadable {
+        if st.unreadable && st.unlock.is_none() {
             return;
         }
         st.wanted = pages.filter(|p| !st.pages.contains_key(p)).collect();
@@ -160,6 +199,74 @@ impl TextWorker {
             page: from.page,
             text: String::new(),
         });
+        self.start(st);
+    }
+
+    /// Try `password` ([`Done::Unlocked`]).
+    pub fn unlock(&self, password: Password) {
+        let mut st = self.0.lock();
+        st.unlock = Some(password);
+        self.start(st);
+    }
+
+    /// Read what the sidebar and the properties show ([`Done::Overview`]).
+    pub fn overview(&self) {
+        let mut st = self.0.lock();
+        st.overview = true;
+        self.start(st);
+    }
+
+    /// Give form field `field` a value ([`Done::Changed`]).
+    pub fn edit(&self, field: u32, value: Value) {
+        let mut st = self.0.lock();
+        st.edits.insert(field, value);
+        st.changed = true;
+        st.asked += 1;
+        self.start(st);
+    }
+
+    /// Show annotations or not ([`Done::Changed`]).
+    pub fn show_annotations(&self, show: bool) {
+        let mut st = self.0.lock();
+        st.hide = !show;
+        st.changed = true;
+        st.asked += 1;
+        self.start(st);
+    }
+
+    /// Whether every change asked for is made.
+    pub fn settled(&self) -> bool {
+        let st = self.0.lock();
+        st.made == st.asked
+    }
+
+    /// Wait until it is, so that a saved or printed copy has them all; the
+    /// last [`Done::Changed`] not taken yet.
+    #[allow(clippy::type_complexity)]
+    pub fn settle(&self) -> Option<(Option<Arc<dyn PdfDocument>>, Arc<Vec<u8>>)> {
+        let end = std::time::Instant::now() + SETTLE;
+        let mut st = self.0.lock();
+        while st.made < st.asked && st.running {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let wait = self.0.work.wait_timeout(st, left);
+            st = wait.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        let is_change = |d: &Done| matches!(d, Done::Changed { .. });
+        let last = st.done.iter().rposition(is_change)?;
+        let Done::Changed { doc, saved } = st.done.remove(last) else {
+            return None;
+        };
+        st.done.retain(|d| !is_change(d));
+        Some((doc, saved))
+    }
+
+    /// Read attached file `index` ([`Done::Attachment`]).
+    pub fn attachment(&self, index: usize) {
+        let mut st = self.0.lock();
+        st.attachment = Some(index);
         self.start(st);
     }
 
@@ -201,10 +308,22 @@ impl TextWorker {
 }
 
 fn text_bytes(text: &PageText) -> usize {
-    std::mem::size_of_val(&*text.chars) + std::mem::size_of_val(&*text.links)
+    std::mem::size_of_val(&*text.chars)
+        + std::mem::size_of_val(&*text.links)
+        + std::mem::size_of_val(&*text.fields)
 }
 
 impl State {
+    fn has_work(&self) -> bool {
+        self.unlock.is_some()
+            || self.changed
+            || self.overview
+            || self.attachment.is_some()
+            || !self.wanted.is_empty()
+            || self.copy.is_some()
+            || self.search.is_some()
+    }
+
     fn cached(&mut self, page: usize) -> Option<Arc<PageText>> {
         self.tick += 1;
         let (text, used) = self.pages.get_mut(&page)?;
@@ -235,6 +354,10 @@ impl State {
 
 /// The next thing to do.
 enum Step {
+    Unlock(Password),
+    Change,
+    Overview,
+    Attachment(usize),
     Show(usize),
     Copy(usize),
     /// The search's id and the page.
@@ -247,11 +370,61 @@ impl Shared {
     }
 
     fn run(&self) {
-        let mut reader = Reader::open(self.bytes.clone());
+        let (password, edits) = {
+            let st = self.lock();
+            (st.password.clone(), st.edits.clone())
+        };
+        let open = |password: &Password| Reader::open(self.bytes.clone(), password.as_str()).ok();
+        let mut reader = open(&password);
+        drop(password);
+        if let Some(r) = &mut reader {
+            r.set_edits(edits);
+        }
         self.lock().unreadable = reader.is_none();
         while let Some(step) = self.next() {
             let page = match step {
                 Step::Show(p) | Step::Copy(p) | Step::Search(_, p) => p,
+                Step::Unlock(password) => {
+                    let unlocked = open(&password);
+                    let doc = unlocked.as_ref().and_then(|r| {
+                        let (_, update, needs_password) = r.updates(false, false);
+                        self.load(update, password.clone(), needs_password)
+                    });
+                    let mut st = self.lock();
+                    if let Some(doc) = &doc {
+                        reader = unlocked;
+                        st.unreadable = false;
+                        st.page_count = doc.page_count();
+                        st.password = password;
+                    }
+                    st.done.push(Done::Unlocked(doc));
+                    drop(st);
+                    (self.waker)();
+                    continue;
+                }
+                Step::Overview => {
+                    let overview = reader.as_ref().map(Reader::overview);
+                    let done = Done::Overview(Box::new(overview.unwrap_or_default()));
+                    self.finish(done);
+                    continue;
+                }
+                Step::Attachment(index) => {
+                    let data = reader.as_ref().and_then(|r| r.attachment(index));
+                    self.finish(Done::Attachment(index, data));
+                    continue;
+                }
+                Step::Change => {
+                    match &mut reader {
+                        Some(r) => self.change(r),
+                        None => {
+                            let mut st = self.lock();
+                            st.made = st.asked;
+                            drop(st);
+                            self.work.notify_all();
+                        }
+                    }
+                    continue;
+                }
             };
             let cached = self.lock().cached(page);
             let text = cached.unwrap_or_else(|| {
@@ -260,16 +433,70 @@ impl Shared {
                     None => Arc::default(),
                 };
                 let shown = matches!(step, Step::Show(_));
-                self.lock().keep(page, &text, shown);
+                let mut st = self.lock();
+                st.keep(page, &text, shown);
+                if text.fix && !st.fix {
+                    st.fix = true;
+                    st.changed = true;
+                }
+                drop(st);
                 text
             });
             match step {
                 Step::Show(_) => self.lock().done.push(Done::Page),
                 Step::Copy(_) => self.copy_page(page, &text),
                 Step::Search(id, _) => self.search_page(id, page, &text),
+                _ => {}
             }
             (self.waker)();
         }
+    }
+
+    fn finish(&self, done: Done) {
+        self.lock().done.push(done);
+        (self.waker)();
+    }
+
+    /// The document as the renderer reads it with `update`.
+    fn load(
+        &self,
+        update: Vec<u8>,
+        password: Password,
+        needs_password: bool,
+    ) -> Option<Arc<dyn PdfDocument>> {
+        (self.open)(&PdfSource {
+            bytes: self.bytes.clone(),
+            update: Arc::new(update),
+            password: if needs_password {
+                password
+            } else {
+                Password::default()
+            },
+        })
+    }
+
+    /// Take over changed values and settings.
+    fn change(&self, reader: &mut Reader) {
+        let (edits, hide, fix, password, asked) = {
+            let st = self.lock();
+            let password = st.password.clone();
+            (st.edits.clone(), st.hide, st.fix, password, st.asked)
+        };
+        reader.set_edits(edits);
+        let (saved, update, needs_password) = reader.updates(hide, fix);
+        let doc = self.load(update, password, needs_password);
+        let mut st = self.lock();
+        // Pages read before have the old values.
+        st.pages.clear();
+        st.bytes = 0;
+        st.made = asked;
+        st.done.push(Done::Changed {
+            doc,
+            saved: Arc::new(saved),
+        });
+        drop(st);
+        self.work.notify_all();
+        (self.waker)();
     }
 
     /// Waits for work; `None` ends the worker.
@@ -277,14 +504,26 @@ impl Shared {
         let mut st = self.lock();
         loop {
             if !st.closed {
+                if let Some(password) = st.unlock.take() {
+                    return Some(Step::Unlock(password));
+                }
+                if std::mem::take(&mut st.changed) {
+                    return Some(Step::Change);
+                }
                 if !st.wanted.is_empty() {
                     return Some(Step::Show(st.wanted.remove(0)));
+                }
+                if std::mem::take(&mut st.overview) {
+                    return Some(Step::Overview);
+                }
+                if let Some(index) = st.attachment.take() {
+                    return Some(Step::Attachment(index));
                 }
                 if let Some(copy) = &st.copy {
                     return Some(Step::Copy(copy.page));
                 }
                 if let Some(s) = &st.search {
-                    let page = (s.from + s.searched) % self.page_count.max(1);
+                    let page = (s.from + s.searched) % st.page_count.max(1);
                     return Some(Step::Search(s.id, page));
                 }
                 let (guard, timeout) = self
@@ -292,11 +531,7 @@ impl Shared {
                     .wait_timeout(st, IDLE)
                     .unwrap_or_else(|e| e.into_inner());
                 st = guard;
-                if !timeout.timed_out()
-                    || !st.wanted.is_empty()
-                    || st.copy.is_some()
-                    || st.search.is_some()
-                {
+                if !timeout.timed_out() || st.has_work() {
                     continue;
                 }
             }
@@ -307,12 +542,13 @@ impl Shared {
 
     fn copy_page(&self, page: usize, text: &PageText) {
         let mut st = self.lock();
+        let pages = st.page_count;
         let Some(copy) = st.copy.as_mut().filter(|c| c.page == page) else {
             return;
         };
         append_text(&mut copy.text, page, text, copy.from, copy.to);
         copy.page += 1;
-        if page >= copy.to.page || copy.page >= self.page_count || copy.text.len() >= MAX_COPY {
+        if page >= copy.to.page || copy.page >= pages || copy.text.len() >= MAX_COPY {
             let text = st.copy.take().map(|c| c.text).unwrap_or_default();
             st.done.push(Done::Copied(text));
         }
@@ -333,13 +569,14 @@ impl Shared {
         };
         let mut matches = find(&text.chars, &needle);
         let mut st = self.lock();
+        let pages = st.page_count;
         let Some(s) = st.search.as_mut().filter(|s| s.id == id) else {
             return;
         };
         matches.truncate(MAX_MATCHES - s.matches);
         s.matches += matches.len();
         s.searched += 1;
-        let last = s.searched >= self.page_count || s.matches >= MAX_MATCHES;
+        let last = s.searched >= pages || s.matches >= MAX_MATCHES;
         if last {
             st.search = None;
         }
@@ -482,7 +719,7 @@ mod tests {
 
     #[test]
     fn a_new_search_starts_over() {
-        let worker = TextWorker::new(Arc::default(), 3, Arc::new(|| {}));
+        let worker = TextWorker::new(Arc::default(), 3, Arc::new(|_| None), Arc::new(|| {}));
         let search = |id, from| Search {
             id,
             needle: "a".to_owned(),
@@ -492,7 +729,7 @@ mod tests {
         };
         let text = PageText {
             chars: chars("a").into(),
-            links: Box::default(),
+            ..Default::default()
         };
         let shared = &worker.0;
         shared.lock().search = Some(search(1, 0));
@@ -520,7 +757,7 @@ mod tests {
         let mut st = State::default();
         let text = Arc::new(PageText {
             chars: vec![chars("a")[0]; 100_000].into(),
-            links: Box::default(),
+            ..Default::default()
         });
         for page in 0..20 {
             st.keep(page, &text, true);
@@ -537,7 +774,7 @@ mod tests {
     fn copies_join_pages_and_hyphenated_words() {
         let page = |s: &str| PageText {
             chars: chars(s).into(),
-            links: Box::default(),
+            ..Default::default()
         };
         let at = |page, index| Position { page, index };
         let mut out = String::new();
