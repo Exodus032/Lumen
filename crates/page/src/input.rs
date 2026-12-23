@@ -18,6 +18,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
 use crate::engine::Engine;
+use crate::state::Task;
 
 /// Longest gap between two clicks of a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -971,7 +972,31 @@ impl Engine {
             !st.doc.is_connected(f) || !focus_rendered(&st.doc, &st.styles, f)
         };
         if lost {
-            self.move_focus(None, false);
+            // The `toggle` of what was closed is a task and comes before the
+            // rendering update, where focus goes away.
+            loop {
+                let toggle = {
+                    let mut st = state.borrow_mut();
+                    let tasks = &mut st.tasks;
+                    let at = tasks.iter().position(
+                        |t| matches!(t, Task::Event(_, e) if e.event_type == "toggle"),
+                    );
+                    at.and_then(|i| tasks.remove(i))
+                };
+                let Some(Task::Event(target, event)) = toggle else {
+                    break;
+                };
+                self.dispatch(target, event);
+            }
+            let still = {
+                let st = state.borrow();
+                st.doc.focused().is_some_and(|f| {
+                    !st.doc.is_connected(f) || !focus_rendered(&st.doc, &st.styles, f)
+                })
+            };
+            if still {
+                self.move_focus(None, false);
+            }
         }
     }
 

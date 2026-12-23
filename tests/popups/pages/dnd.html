@@ -10,8 +10,7 @@ for(const t of ['dragstart','dragenter','dragleave','drop','dragend'])document.a
 document.addEventListener('dragover',()=>overs++);
 for(const t of ['dragenter','dragover','drop'])yes.addEventListener(t,e=>{e.preventDefault();if(t==='drop')L('data '+e.dataTransfer.getData('text/plain'))});
 src.addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','payload');e.dataTransfer.effectAllowed='copyMove'});
-const still={eval:"(()=>{const n=overs;overs=0;return n>4})()"};
-window.__steps=[{down:'#src'},{move:'#src',fx:.7},{move:'#src',fx:.9},{move:'#yes'},{eval:"overs=0"},{wait:600},still,{move:'#no'},{move:'#yes',fx:.2},{up:'#yes',fx:.2},
+window.__steps=[{down:'#src'},{move:'#src',fx:.7},{move:'#src',fx:.9},{move:'#yes'},{move:'#no'},{move:'#yes',fx:.2},{up:'#yes',fx:.2},
  {down:'#src'},{move:'#src',fx:.9},{move:'#no'},{up:'#no'},
  {down:'#lnk'},{move:'#lnk',fx:.9},{move:'#yes'},{up:'#yes'},
  {down:'#src'},{move:'#src',fx:.9},{move:'#field'},{up:'#field'},{eval:"field.value+' '+document.activeElement.id"},

@@ -402,8 +402,12 @@ impl Engine {
                     let first = rows.next(-1, 1, 1);
                     if let Some(first) = first {
                         st.anchor_at(el, first, Vec::new(), true);
-                        st.forms.select.active = rows.next(rows.len(), -1, 1);
+                        let last = rows.next(rows.len(), -1, 1);
+                        st.forms.select.active = last;
                         st.select_range(el, false);
+                        if let Some(last) = last {
+                            st.reveal_option(last);
+                        }
                     }
                     None
                 }

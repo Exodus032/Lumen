@@ -2770,11 +2770,12 @@ function closeDialog(dlg, rv) {
   const i = modalStack.indexOf(dlg);
   if (i >= 0) modalStack.splice(i, 1);
   if (rv !== undefined) st.rv = String(rv);
-  // Focus returns to where it was when the dialog opened, if it is inside.
+  // Focus returns to where it was when the dialog opened; from outside a
+  // dialog that was not modal it stays where it is.
   const f = N.focused();
   const prev = st.prevFocus != null ? wrap(st.prevFocus) : null;
   st.prevFocus = null;
-  if (f != null && (f === dlg[ID] || dlg.contains(wrap(f)))) {
+  if (wasModal || (f != null && (f === dlg[ID] || dlg.contains(wrap(f))))) {
     if (prev && prev.isConnected && prev !== dlg && !dlg.contains(prev)) moveFocus(prev);
     else moveFocus(null);
   }
@@ -13460,6 +13461,19 @@ const TAGS = { formatBold: 'b', formatItalic: 'i', formatUnderline: 'u', formatS
 I.editCommand = (command, data, at) => {
   const r = range();
   if (!r) return false;
+  // Drops: a word among words gets its spaces (Blink's smart replace); of
+  // dropped markup only the images are taken, without any other attribute.
+  const word = command === 'insertWordFromDrop';
+  let images = null;
+  if (command === 'insertImageFromDrop') {
+    images = [...new G.DOMParser().parseFromString(data, 'text/html').images].map(from => {
+      const img = document.createElement('img');
+      for (const a of ['src', 'alt', 'width', 'height']) if (from.hasAttribute(a)) img.setAttribute(a, a === 'src' ? from.src : from.getAttribute(a));
+      return img;
+    });
+    data = '';
+  }
+  if (word || images) command = 'insertFromDrop';
   const host = hostOf(r.startContainer);
   if (!host || hostOf(r.endContainer) !== host) return false;
   if (command === 'selectAll') { sel().selectAllChildren(host); return true; }
@@ -13497,8 +13511,21 @@ I.editCommand = (command, data, at) => {
   if (!command.startsWith('history')) record(host, command);
   switch (command) {
     case 'insertText': case 'insertReplacementText': case 'insertFromPaste': case 'insertFromDrop': {
-      const lines = String(data ?? '').replace(/\r\n?/g, '\n').split('\n');
       let cur = range();
+      if (images) {
+        for (const img of images.reverse()) cur.insertNode(img);
+        cur.collapse(false);
+        caret(cur.startContainer, cur.startOffset);
+        break;
+      }
+      let inserted = String(data ?? '');
+      const near = cur.startContainer;
+      if (word && near.nodeType === 3) {
+        const joined = s => /^[\p{L}\p{N}]{2}$/u.test(s);
+        if (joined(near.data.slice(0, cur.startOffset).slice(-1) + inserted.slice(0, 1))) inserted = ' ' + inserted;
+        if (joined(inserted.slice(-1) + near.data.slice(cur.endOffset).slice(0, 1))) inserted += ' ';
+      }
+      const lines = inserted.replace(/\r\n?/g, '\n').split('\n');
       lines.forEach((line, k) => {
         if (k) { insertParagraph(cur, host); cur = range(); }
         if (line) { insertText(cur, host, line); cur = range(); }

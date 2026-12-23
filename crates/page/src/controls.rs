@@ -177,7 +177,7 @@ impl Engine {
     }
 
     /// `beforeinput` (cancelable; returns whether canceled) or `input`.
-    fn fire_input(
+    pub(crate) fn fire_input(
         &mut self,
         node: NodeId,
         before: bool,

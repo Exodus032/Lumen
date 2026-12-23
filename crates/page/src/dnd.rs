@@ -157,11 +157,6 @@ fn minus(a: Point, b: Point) -> Point {
     Point::new(a.x - b.x, a.y - b.y)
 }
 
-/// A character Blink's smart replace puts no space next to.
-fn joins(c: Option<char>) -> bool {
-    !c.is_some_and(char::is_alphanumeric)
-}
-
 impl Engine {
     /// Dispatch a drag event; `foreign`: the number of a drag from
     /// elsewhere (0: this document's).
@@ -298,10 +293,9 @@ impl Engine {
                     return false;
                 }
                 if files.is_empty()
-                    && let Some(text) = data.and_then(|d| d.text())
+                    && let Some(data) = data
                 {
-                    let text = text.to_owned();
-                    self.drop_text(n, pos, &text, data.is_some_and(|d| d.is_url()));
+                    self.drop_text(n, pos, data);
                 }
                 true
             }
@@ -319,8 +313,11 @@ impl Engine {
 
     /// Default action of a `drop`: insert the text at `pos` in the field or
     /// editing host around `element`, which takes the focus.
-    fn drop_text(&mut self, element: NodeId, pos: Point, text: &str, url: bool) {
+    fn drop_text(&mut self, element: NodeId, pos: Point, data: &DragData) {
         let Some(state) = self.state() else { return };
+        let (Some(text), image) = (data.text().or(data.image()), data.image()) else {
+            return;
+        };
         let Some(field) = state.borrow().text_drop_target(element) else {
             return;
         };
@@ -344,6 +341,15 @@ impl Engine {
                     at,
                 )
             };
+            if prepared.is_empty() && !text.is_empty() {
+                // Not a number: Chrome tells the page, the value stays.
+                if !self.fire_input(field, true, InputKind::InsertFromDrop, None) {
+                    state.borrow_mut().forms.clipboard = None;
+                    self.fire_input(field, false, InputKind::InsertFromDrop, None);
+                }
+                state.borrow_mut().forms.clipboard = None;
+                return;
+            }
             let inserted = self.edit(
                 field,
                 InputKind::InsertFromDrop,
@@ -361,37 +367,16 @@ impl Engine {
             }
             return;
         }
-        let (caret, text) = {
-            let st = state.borrow();
-            let Some(at) = st.caret_at(pos, self.scroll) else {
-                return;
-            };
-            // A word dropped between words gets its spaces (Blink's smart
-            // replace; not for links).
-            let chars = st.doc.text(at.node).map(|t| {
-                let units: Vec<u16> = t.encode_utf16().collect();
-                let one = |i: usize| {
-                    let c = char::from_u32(u32::from(*units.get(i)?))?;
-                    Some(c)
-                };
-                let at = at.offset as usize;
-                (at.checked_sub(1).and_then(one), one(at))
-            });
-            let mut text = text.to_owned();
-            if let Some((before, after)) = chars.filter(|_| !url) {
-                if !joins(before) && !joins(text.chars().next()) {
-                    text.insert(0, ' ');
-                }
-                if !joins(after) && !joins(text.chars().next_back()) {
-                    text.push(' ');
-                }
-            }
-            (at, text)
+        let Some(caret) = state.borrow().caret_at(pos, self.scroll) else {
+            return;
         };
         self.apply_user_selection(Some(PageSelection::caret(caret)));
-        state.borrow_mut().forms.clipboard = Some(text.clone());
-        self.rich_edit(field, "insertFromDrop", Some(&text));
-        state.borrow_mut().forms.clipboard = None;
+        let (command, text) = match image {
+            Some(markup) => ("insertImageFromDrop", markup),
+            None if data.is_url() => ("insertFromDrop", text),
+            None => ("insertWordFromDrop", text),
+        };
+        self.rich_edit(field, command, Some(text));
     }
 
     // --- drags from elsewhere ----------------------------------------------------

@@ -104,7 +104,7 @@ class Chromium:
         profile = work / "chromium-profile"
         shutil.rmtree(profile, ignore_errors=True)
         self.p = subprocess.Popen(
-            [exe, "--headless", "--disable-gpu", "--no-first-run", "--mute-audio", "--autoplay-policy=no-user-gesture-required", f"--user-data-dir={profile}",
+            [exe, "--headless", "--disable-gpu", "--no-first-run", "--mute-audio", "--hide-scrollbars", "--autoplay-policy=no-user-gesture-required", f"--user-data-dir={profile}",
              "--remote-debugging-port=0", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
         for line in self.p.stderr:
             if m := re.search(r"DevTools listening on ws://([\d.]+:\d+)", line):
@@ -188,6 +188,8 @@ class Chromium:
         self.call("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=0, deltaY=dy)
 
     def key(self, spec):
+        if spec == "Escape" and self.buttons:
+            self.call("Input.cancelDragging")
         bits, mods, name = chord(spec)
         flags = sum(bits[m] for m in mods)
         key, code, vk, text = KEYS.get(name) or (name, f"Key{name.upper()}" if name.isalpha() else f"Digit{name}" if name.isdigit() else "", ord(name.upper()), name)
@@ -293,6 +295,17 @@ class Lumen:
         self.send(f"drop-files {x} {y} {'|'.join(paths)}")
 
 
+def ordered(log):
+    """`log` with neighbouring `close`, `toggle` and `keyup` lines sorted:
+    they are tasks of different sources, which run in either order."""
+    log = list(log)
+    for i in range(1, len(log)):
+        a, b = log[i - 1], log[i]
+        if (b.startswith("close@") and a.startswith("toggle@")) or (b.startswith("toggle@") and a.startswith("keyup")):
+            log[i - 1 : i + 1] = log[i], log[i - 1]
+    return log
+
+
 for name in ("move", "down", "up", "rclick"):
     setattr(Lumen, name, lambda self, x, y, name=name: self.send(f"{name} {x} {y}"))
 
@@ -305,7 +318,8 @@ def run(browser, url, work):
         last = (None, 0.0)
         for i, step in enumerate(steps):
             kind, arg = next((k, v) for k, v in step.items() if k not in ("fx", "fy"))
-            browser.eval(f"L({json.dumps(f'> {i} {json.dumps(step)}')})")
+            if kind != "wait":  # (it may have a popup of the page in front)
+                browser.eval(f"L({json.dumps(f'> {i} {json.dumps(step)}')})")
             point = None
             if kind.endswith("XY"):
                 kind, point = kind[:-2], arg
@@ -362,7 +376,7 @@ def main():
     try:
         for name in names:
             url = f"http://127.0.0.1:{server.server_port}/{name}.html"
-            want, got = (run(b, url, a.work) for b in browsers)
+            want, got = (ordered(run(b, url, a.work)) for b in browsers)
             (a.work / f"{name}.json").write_text(json.dumps({"chromium": want, "lumen": got}, indent=1), encoding="utf-8")
             same = want == got
             bad += not same

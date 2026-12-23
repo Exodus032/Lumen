@@ -619,6 +619,12 @@ impl DragData {
     pub fn is_url(&self) -> bool {
         self.get("text/uri-list").is_some()
     }
+
+    /// The markup of a dragged image (which has no plain text).
+    pub fn image(&self) -> Option<&str> {
+        self.get("text/html")
+            .filter(|_| self.get("text/plain").is_none())
+    }
 }
 
 /// Step of an OS file drag ([`EngineCommand::FileDrag`]).
