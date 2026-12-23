@@ -452,3 +452,60 @@ fn audio_interfaces_are_named() {
         ],
     );
 }
+
+/// Touching a performance entry class first loads its chunk before the one of
+/// `PerformanceObserver`, whose loader must not take its place again (x.com
+/// and linkedin.com stopped at "Maximum call stack size exceeded").
+#[test]
+fn performance_observers_work_after_their_entry_classes() {
+    for first in [
+        "LayoutShift",
+        "LargestContentfulPaint",
+        "PerformanceEventTiming",
+        "PerformanceObserver",
+    ] {
+        let mut f = fixture();
+        f.run(ATTEMPT);
+        check(
+            &mut f,
+            &[
+                (&format!("typeof {first}"), "function"),
+                (
+                    "new PerformanceObserver(() => {}).observe({ entryTypes: ['longtask', 'resource'] })",
+                    "undefined",
+                ),
+                (
+                    "new PerformanceObserver(() => {}).observe({ type: 'layout-shift', buffered: true })",
+                    "undefined",
+                ),
+            ],
+        );
+    }
+}
+
+/// Scripts keep the accessors of `SVGElement.prototype` for later
+/// (notion.com's consent manager).
+#[test]
+fn svg_elements_have_their_own_dataset_accessors() {
+    let mut f = fixture();
+    f.run(ATTEMPT);
+    f.run(
+        "const svg = document.createElementNS('http://www.w3.org/2000/svg', 'path');\
+         svg.getBBox; svg.setAttribute('data-a-b', '1'); svg.setAttribute('nonce', 'n');\
+         const own = k => Object.getOwnPropertyDescriptor(SVGElement.prototype, k);",
+    );
+    check(
+        &mut f,
+        &[
+            ("own('dataset').get.call(svg).aB", "1"),
+            ("svg.dataset === svg.dataset", "true"),
+            ("(svg.dataset.c = 'x', svg.getAttribute('data-c'))", "x"),
+            ("own('nonce').get.call(svg)", "n"),
+            (
+                "(svg.autofocus = true, svg.hasAttribute('autofocus'))",
+                "true",
+            ),
+            ("own('dataset').set", "undefined"),
+        ],
+    );
+}

@@ -1384,7 +1384,8 @@ I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
 // them after the task that recorded the entry).
 // Chrome's supported entry types. `element` and `long-animation-frame` are
 // accepted, but never recorded.
-I.observeVitals = types => { I.loadChunk('vitals'); I.observeVitals(types); };
+// (`vitals` may be here already: a page touched `LayoutShift` first.)
+I.observeVitals ??= types => { I.loadChunk('vitals'); I.observeVitals(types); };
 //# part observer
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
@@ -11887,7 +11888,14 @@ I.svgKit = { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, S
 // Attribute members of the element classes, lengths with units: loaded when
 // one of them is read.
 Object.setPrototypeOf(SVGElement.prototype, I.Element.prototype);
-I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll dataset nonce autofocus download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
+// Not in a layer: scripts read these descriptors off the prototype
+// (Transcend's airgap.js), which loads no layer.
+for (const k of ['dataset', 'nonce', 'autofocus']) {
+  const html = () => { I.loadChunk('dom'); return Object.getOwnPropertyDescriptor(I.HTMLElement.prototype, k); };
+  const get = function () { return html().get.call(this); };
+  getters(SVGElement.prototype, { [k]: k === 'dataset' ? get : [get, function (v) { html().set.call(this, v); }] });
+}
+I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
 ({ SVGPoint, SVGMatrix, SVGTransform, SVGTransformList, SVGAnimatedTransformList, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGRect, SVGAnimatedString, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGPreserveAspectRatio });
 }
 //# chunk idb
