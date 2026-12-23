@@ -577,6 +577,7 @@ impl MediaPlayer for Player {
     }
 
     fn play(&mut self) {
+        self.shared.surface.0.touch();
         let duration = self.shared.duration_opt();
         if self.shared.ended.load(Ordering::Acquire)
             || duration.is_some_and(|d| self.shared.clock() + 0.001 >= d)
@@ -602,6 +603,7 @@ impl MediaPlayer for Player {
     }
 
     fn seek(&mut self, seconds: f64) {
+        self.shared.surface.0.touch();
         let target = {
             let duration = self.shared.duration_opt();
             match duration {
@@ -1415,7 +1417,12 @@ fn run_decode(
             let to_the_end = shared
                 .duration_opt()
                 .is_some_and(|duration| clock + buffered_ahead + 0.1 >= duration);
-            if buffered_ahead > 0.0 && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS) {
+            // (A short film may be all in the decoder.)
+            let taken = eos_sent;
+            if taken
+                || (buffered_ahead > 0.0
+                    && (to_the_end || full || buffered_ahead >= ENOUGH_SECONDS))
+            {
                 shared.advance_ready(ReadyState::HaveEnoughData);
             }
         } else if shared.metadata_ready.load(Ordering::Acquire) {

@@ -2505,8 +2505,8 @@ impl Ctx<'_> {
         self.tiled_image(clip, image, &tiling, opacity);
     }
 
-    /// A media element's surface: the current frame, or the poster before the
-    /// first frame, fitted into `rect` by `fit`/`position`; then the native
+    /// A media element's surface: the poster until playback starts or the
+    /// position moves (and without a frame), else the current frame, fitted into `rect` by `fit`/`position`; then the native
     /// controls bar if requested. Frames are fitted at draw time (their
     /// resolution may change without a relayout).
     #[allow(clippy::too_many_arguments)]
@@ -2524,7 +2524,10 @@ impl Ctx<'_> {
         if rect.is_empty() || !opacity.is_finite() || opacity <= 0.0 {
             return;
         }
-        let frame = surface.current_frame().or_else(|| poster.cloned());
+        let frame = match poster {
+            Some(poster) if surface.untouched() => Some(ImageRef::clone(poster)),
+            _ => surface.current_frame().or_else(|| poster.cloned()),
+        };
         if let Some(image) = frame
             && image.width > 0
             && image.height > 0

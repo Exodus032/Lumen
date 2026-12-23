@@ -1525,7 +1525,8 @@ impl ScriptContext for JsContext {
         let after = |interval| {
             s.last_pending
                 .get()
-                .map_or_else(Instant::now, |t| t + interval)
+                // (Not `now` either: that is always after the caller's.)
+                .map_or(s.time_origin, |t| t + interval)
         };
         let media = s.media.borrow().any_active().then(|| after(MEDIA_POLL));
         // Worker, fetch and socket helper threads wake this loop through

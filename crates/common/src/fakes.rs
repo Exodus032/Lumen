@@ -456,6 +456,7 @@ pub struct StillSurface {
     pub size: Option<(u32, u32)>,
     pub serial: AtomicU64,
     pub state: ControlsState,
+    pub untouched: bool,
 }
 
 impl StillSurface {
@@ -489,6 +490,10 @@ impl VideoSurface for StillSurface {
 
     fn controls(&self) -> ControlsState {
         self.state
+    }
+
+    fn untouched(&self) -> bool {
+        self.untouched
     }
 }
 

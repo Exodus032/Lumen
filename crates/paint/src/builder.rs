@@ -88,7 +88,6 @@ use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
-use lumen_common::media::ControlsBar;
 use lumen_common::style::{
     AppliedDecoration, BackgroundClip, BlendMode, BorderImageLength, BorderImageSource,
     BorderStyle, BoxShadow, ClipShape, Color, ColorScheme, ComputedStyle, DecorationThickness,
@@ -1674,12 +1673,6 @@ impl<'a> Builder<'a> {
         };
         let rect = f.content_box();
         if rect.is_empty() {
-            return;
-        }
-        if video.surface.current_frame().is_none()
-            && video.poster.is_none()
-            && video.controls == ControlsBar::None
-        {
             return;
         }
         let mut clip = self.self_clip[i as usize];

@@ -120,13 +120,18 @@ pub enum PlayerSource {
 /// [`VideoMap`], layout fragments, display lists and the shell.
 pub trait VideoSurface: Send + Sync {
     /// Frame to show now: premultiplied RGBA8, opaque, ≤ [`MAX_VIDEO_FRAME`].
-    /// `None` before the first frame (the poster shows) and for audio.
+    /// `None` before the first frame and for audio.
     fn current_frame(&self) -> Option<ImageRef>;
     /// Changes whenever [`Self::current_frame`] or [`Self::controls`] changes.
     fn serial(&self) -> u64;
     /// Natural size in CSS px once metadata is known (pixel aspect applied).
     fn video_size(&self) -> Option<(u32, u32)>;
     fn controls(&self) -> ControlsState;
+    /// Nothing was played and the position never moved: a poster, if there is
+    /// one, still covers the frames.
+    fn untouched(&self) -> bool {
+        false
+    }
     /// The native control with keyboard focus ([`ControlsState::focused`]).
     fn set_focused_part(&self, part: Option<MediaPart>) {
         let _ = part;

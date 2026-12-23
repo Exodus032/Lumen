@@ -30,6 +30,8 @@ pub struct SharedSurface {
     /// Last time `current_frame()` was called.
     last_read_ms: AtomicU64,
     presented: AtomicBool,
+    /// Played or moved to a position: the poster is over.
+    touched: AtomicBool,
     /// Part of the media came from another origin without CORS: script may
     /// not read frames or samples.
     opaque: AtomicBool,
@@ -51,6 +53,7 @@ impl SharedSurface {
             focused: Mutex::new(None),
             last_read_ms: AtomicU64::new(0),
             presented: AtomicBool::new(false),
+            touched: AtomicBool::new(false),
             opaque: AtomicBool::new(false),
         }
     }
@@ -59,6 +62,13 @@ impl SharedSurface {
     /// decoded.
     pub fn set_opaque(&self) {
         self.opaque.store(true, Ordering::Release);
+    }
+
+    /// Playback starts, or the position moves.
+    pub fn touch(&self) {
+        if !self.touched.swap(true, Ordering::AcqRel) {
+            self.serial.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn is_opaque(&self) -> bool {
@@ -205,6 +215,10 @@ impl VideoSurface for Surface {
             focused: *self.0.focused.lock().unwrap_or_else(|e| e.into_inner()),
             ..*self.0.controls.lock().unwrap_or_else(|e| e.into_inner())
         }
+    }
+
+    fn untouched(&self) -> bool {
+        !self.0.touched.load(Ordering::Acquire)
     }
 
     fn set_focused_part(&self, part: Option<MediaPart>) {
