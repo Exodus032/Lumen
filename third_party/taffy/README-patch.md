@@ -72,3 +72,5 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   the zero a percentage `max-width` counts as in the min-content contribution
   of a replaced element also caps a definite width, and holds for flex and
   grid items (shopify.com's `<img width>` in a shrinking `<picture>`).
+- `src/compute/flexbox.rs`: a maximum cross size limits the main size through
+  `aspect-ratio` beside a maximum main size too (trello.com's logos).

@@ -820,8 +820,7 @@ impl<'a> Builder<'a> {
             let mut ts = self.taffy_style(style, Inner::Flow, role);
             ts.item_fills_available = rep.natural.is_none() && rep.ratio.is_some();
             // A limited height limits the width of a flex item too.
-            let limited = !style.min_height.is_auto() || !style.max_height.is_auto();
-            if limited && rep.image.is_some() {
+            if !style.min_height.is_auto() || !style.max_height.is_auto() {
                 ts.aspect_ratio = ts.aspect_ratio.or(rep.natural_ratio());
             }
             let (font, root_font) = self.svg_fonts(id);

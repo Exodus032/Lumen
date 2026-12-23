@@ -1045,7 +1045,15 @@ fn determine_flex_base_size(
         // Min/max sizes transferred through the aspect ratio are taken into account here
         // https://github.com/w3c/csswg-drafts/issues/10997
         let transferred_min_size = child.min_size.transfer_limit(child.size, child.aspect_ratio);
-        let transferred_max_size = child.max_size.transfer_limit(child.size, child.aspect_ratio);
+        let mut transferred_max_size = child.max_size.transfer_limit(child.size, child.aspect_ratio);
+        // Lumen patch: with a maximum in both axes the tighter one holds (a logo with `max-width: 100%`
+        // and `max-height: 36px`).
+        if let (None, Some(max), Some(cross), Some(ratio)) =
+            (child.size.main(dir), child.max_size.main(dir), child.max_size.cross(dir), child.aspect_ratio)
+        {
+            let transferred = if dir.is_row() { cross * ratio } else { cross / ratio };
+            transferred_max_size.set_main(dir, Some(max.min(transferred)));
+        }
         let child_min_cross = transferred_min_size.cross(dir);
         let child_max_cross = transferred_max_size.cross(dir);
 
