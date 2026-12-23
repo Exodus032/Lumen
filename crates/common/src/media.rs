@@ -281,9 +281,10 @@ pub trait MediaService: Send + Sync {
     }
     /// Open a PDF for the built-in viewer (`lumen-media`: Windows.Data.Pdf).
     /// `None`: this service has no PDF renderer (PDF navigations download);
-    /// `Some(Err)`: the bytes are not a PDF it can load.
-    fn open_pdf(&self, bytes: Arc<Vec<u8>>) -> Option<crate::Result<Arc<dyn PdfDocument>>> {
-        let _ = bytes;
+    /// `Some(Err)`: the bytes are not a PDF it can load (or need another
+    /// password).
+    fn open_pdf(&self, source: &PdfSource) -> Option<crate::Result<Arc<dyn PdfDocument>>> {
+        let _ = source;
         None
     }
 }
@@ -292,7 +293,66 @@ pub trait MediaService: Send + Sync {
 // PDF
 // ---------------------------------------------------------------------------
 
-/// Receives one page render: premultiplied RGBA8, `width * height * 4`
+/// What a PDF is loaded from.
+#[derive(Clone, Default)]
+pub struct PdfSource {
+    pub bytes: Arc<Vec<u8>>,
+    /// An incremental update that belongs after `bytes`; mostly empty.
+    pub update: Arc<Vec<u8>>,
+    pub password: Password,
+}
+
+/// A password as long as it is needed: it is never printed, and its memory
+/// is cleared with the last copy.
+#[derive(Clone, Default)]
+pub struct Password(Arc<Secret>);
+
+#[derive(Default)]
+struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+    }
+}
+
+impl Password {
+    pub fn new(text: String) -> Password {
+        Password(Arc::new(Secret(text.into_bytes())))
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0.0).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(..)")
+    }
+}
+
+/// A page, or a part of one, to render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PdfRender {
+    pub page: usize,
+    /// The size the whole page is scaled to (device px).
+    pub width: u32,
+    pub height: u32,
+    /// Only this part of it: x, y, width and height.
+    pub part: Option<[u32; 4]>,
+}
+
+impl PdfRender {
+    /// The size of the pixels wanted.
+    pub fn size(&self) -> (u32, u32) {
+        self.part
+            .map_or((self.width, self.height), |[_, _, w, h]| (w, h))
+    }
+}
+
+/// Receives one render ([`PdfRender::size`] pixels): premultiplied RGBA8
 /// bytes on an opaque white background (`None` if rendering failed).
 pub type PdfRenderDone = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
@@ -303,9 +363,9 @@ pub trait PdfDocument: Send + Sync {
     /// Page `index`'s size in CSS px at 100 % (1/96 in; points × 4/3),
     /// with the page's own `/Rotate` applied.
     fn page_size(&self, index: usize) -> crate::geom::Size;
-    /// Render page `index` scaled to `width × height` device px and hand
-    /// the pixels to `done` on the worker thread. Never blocks.
-    fn render(&self, index: usize, width: u32, height: u32, done: PdfRenderDone);
+    /// Render and hand the pixels to `done` on the worker thread. Never
+    /// blocks.
+    fn render(&self, request: PdfRender, done: PdfRenderDone);
 }
 
 // ---------------------------------------------------------------------------

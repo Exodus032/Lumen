@@ -1599,7 +1599,7 @@ impl Engine {
             },
         };
         if let Some(pdf) = st.pdf.as_deref() {
-            pdf.paint_highlights(&mut list);
+            pdf.paint_over(&mut list, st.doc.focused());
         }
         self.paint_drag_image(&mut list);
         let first_paint = !self.painted;

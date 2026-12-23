@@ -325,6 +325,10 @@ pub struct LayoutCall {
     pub checked: Vec<NodeId>,
     /// The media surfaces layout was given, by element.
     pub videos: Vec<NodeId>,
+    /// The PDF viewer's buttons and rows by what they do (`data-pdf`).
+    pub actions: HashMap<String, NodeId>,
+    /// The controls over a PDF's form fields, in document order.
+    pub fields: Vec<NodeId>,
 }
 
 /// One 20px-high, viewport-wide row per displayed element and text node,
@@ -404,6 +408,17 @@ impl LayoutEngine for FakeLayout {
                 v
             },
             text: doc.text_content(doc.root()),
+            actions: doc
+                .descendants(doc.root())
+                .filter_map(|n| Some((doc.element(n)?.attr("data-pdf")?.to_owned(), n)))
+                .collect(),
+            fields: doc
+                .descendants(doc.root())
+                .filter(|&n| {
+                    let class = doc.element(n).and_then(|e| e.attr("class"));
+                    class.is_some_and(|c| c.starts_with("field "))
+                })
+                .collect(),
             tree: tree.clone(),
             controls: doc.controls().map(|(id, c)| (id, c.clone())).collect(),
             checked: doc
@@ -987,6 +1002,8 @@ pub struct TestMedia {
     pub pdf: AtomicBool,
     /// Every page render the open PDFs were asked for.
     pub pdf_renders: Arc<Mutex<Vec<(usize, u32, u32)>>>,
+    /// What every PDF was opened with after its bytes.
+    pub pdf_updates: Mutex<Vec<Arc<Vec<u8>>>>,
 }
 
 /// A fake PDF: Letter pages, renders answered at once in solid grey.
@@ -1004,12 +1021,14 @@ impl lumen_common::media::PdfDocument for TestPdf {
     }
     fn render(
         &self,
-        index: usize,
-        width: u32,
-        height: u32,
+        request: lumen_common::media::PdfRender,
         done: lumen_common::media::PdfRenderDone,
     ) {
-        self.renders.lock().unwrap().push((index, width, height));
+        let (width, height) = request.size();
+        self.renders
+            .lock()
+            .unwrap()
+            .push((request.page, width, height));
         done(Some(vec![128; width as usize * height as usize * 4]));
     }
 }
@@ -1109,14 +1128,21 @@ impl MediaService for TestMedia {
     }
     fn open_pdf(
         &self,
-        bytes: Arc<Vec<u8>>,
+        source: &lumen_common::media::PdfSource,
     ) -> Option<Result<Arc<dyn lumen_common::media::PdfDocument>>> {
+        let bytes = &source.bytes;
         if !self.pdf.load(Ordering::SeqCst) {
             return None;
         }
         if !bytes.starts_with(b"%PDF") {
             return Some(Err(lumen_common::Error::Decode("not a PDF".to_owned())));
         }
+        // Encrypted ones are locked with "user".
+        let encrypted = bytes.windows(8).any(|w| w == b"/Encrypt");
+        if encrypted && source.password.as_str() != "user" {
+            return Some(Err(lumen_common::Error::Decode("locked".to_owned())));
+        }
+        self.pdf_updates.lock().unwrap().push(source.update.clone());
         let pages = bytes.windows(5).filter(|w| w == b"/Page").count().max(1);
         Some(Ok(Arc::new(TestPdf {
             pages,

@@ -59,6 +59,7 @@ pub mod msg;
 pub mod net;
 pub mod permissions;
 pub mod prefs;
+pub mod queue;
 pub mod script;
 pub mod security;
 pub mod site;

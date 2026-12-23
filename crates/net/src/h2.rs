@@ -4,8 +4,10 @@
 //! One [`Connection`] per origin multiplexes concurrent requests up to the
 //! server's `SETTINGS_MAX_CONCURRENT_STREAMS`. A reader thread per connection
 //! decrypts, parses and demultiplexes frames into per-stream channels; the
-//! request threads write their own frames (the TLS session sits behind one
-//! mutex, the reader takes it only to feed and drain records). No async
+//! request threads write their own frames. The TLS session sits behind one
+//! mutex that nobody holds while the socket blocks: frames are encrypted
+//! into an outbox, and whoever holds the `wire` sends it. So a server that
+//! stops reading until we have read its responses gets that. No async
 //! runtime: blocking threads, like the rest of the network stack.
 //!
 //! The connection opens the way Chrome's does (the "Akamai" HTTP/2
@@ -25,7 +27,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use lumen_common::Error;
@@ -69,6 +71,7 @@ pub(crate) const FRAME_SIZE_ERROR: u32 = 0x6;
 pub(crate) const REFUSED_STREAM: u32 = 0x7;
 pub(crate) const CANCEL: u32 = 0x8;
 const COMPRESSION_ERROR: u32 = 0x9;
+const ENHANCE_YOUR_CALM: u32 = 0xb;
 pub(crate) const HTTP_1_1_REQUIRED: u32 = 0xd;
 
 /// Chrome's SETTINGS frame, in Chrome's order.
@@ -98,6 +101,15 @@ const MAX_WINDOW: i64 = (1 << 31) - 1;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(240);
 /// How often the reader wakes up on a silent connection to check idleness.
 const IDLE_POLL: Duration = Duration::from_secs(30);
+/// Most bytes given to one blocking socket write, so that its timeout bounds
+/// how slowly a server may read.
+const WRITE_CHUNK: usize = 16 * 1024;
+/// Largest DATA frame sent, whatever the server allows: a request thread has
+/// at most one in the outbox.
+const MAX_DATA_FRAME: usize = 64 * 1024;
+/// Unsent bytes at which a connection is given up instead of answering more
+/// of a server's PINGs and SETTINGS that it does not let us answer.
+const MAX_OUTBOX: usize = 1 << 20;
 /// Weight of each of Chrome's request priorities (0 = highest … 4 = idle),
 /// as Chrome maps them onto HTTP/2 stream weights.
 const WEIGHTS: [u16; 5] = [256, 220, 183, 147, 110];
@@ -546,17 +558,24 @@ pub(crate) struct Connection {
 
 struct Inner {
     io: Mutex<Io>,
+    /// Held while writing to the socket: before `io`, never inside it.
+    wire: Mutex<()>,
+    sock: TcpStream,
     state: Mutex<State>,
     /// Signalled on window growth, freed stream slots, settings and death.
     changed: Condvar,
     label: String,
 }
 
-/// Everything that writes: lock order is always `io` before `state`, and
-/// nothing waits on the socket while holding `state`.
+/// The order of what goes on the wire: lock order is always `io` before
+/// `state`, and nothing waits on the socket while holding either.
 struct Io {
     tls: rustls::ClientConnection,
-    sock: TcpStream,
+    /// Encrypted records not yet handed to the socket.
+    outbox: Vec<u8>,
+    /// The outbox holds something of the reader thread, which does not wait
+    /// to see it sent.
+    unattended: bool,
     encoder: hpack::Encoder,
     next_stream: u32,
 }
@@ -593,13 +612,13 @@ struct Slot {
 }
 
 impl Io {
-    /// Encrypt and send `bytes` (rustls buffers are bounded, so feed and
-    /// flush in turns).
-    fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    /// Encrypt `bytes` into the outbox (rustls buffers are bounded, so feed
+    /// and drain in turns).
+    fn queue(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let n = self.tls.writer().write(bytes)?;
             bytes = &bytes[n..];
-            self.flush()?;
+            self.drain()?;
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
@@ -607,9 +626,10 @@ impl Io {
         Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    /// Move what the TLS session wants to send to the outbox.
+    fn drain(&mut self) -> io::Result<()> {
         while self.tls.wants_write() {
-            self.tls.write_tls(&mut self.sock)?;
+            self.tls.write_tls(&mut self.outbox)?;
         }
         Ok(())
     }
@@ -666,15 +686,45 @@ impl Inner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Send frames; a failure shuts the socket so the reader fails every
-    /// stream consistently.
+    /// Send frames, blocking while the server does not read; a failure
+    /// shuts the socket so the reader fails every stream consistently. Not
+    /// for the reader thread, which must go on reading.
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut io = self.io();
-        let result = io.write(bytes);
-        if result.is_err() {
-            let _ = io.sock.shutdown(Shutdown::Both);
+        let result = self.io().queue(bytes);
+        result.and_then(|()| self.flush(true)).inspect_err(|_| {
+            let _ = self.sock.shutdown(Shutdown::Both);
+        })
+    }
+
+    /// Hand the outbox to the socket. `wait`: when another thread is at it,
+    /// wait until it is done; otherwise leave the outbox to it.
+    fn flush(&self, wait: bool) -> io::Result<()> {
+        if !wait {
+            self.io().unattended = true;
         }
-        result
+        loop {
+            let wire = match self.wire.try_lock() {
+                Ok(wire) => wire,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) if wait => {
+                    self.wire.lock().unwrap_or_else(PoisonError::into_inner)
+                }
+                // Its holder checks `unattended` after letting go.
+                Err(TryLockError::WouldBlock) => return Ok(()),
+            };
+            let bytes = {
+                let mut io = self.io();
+                io.unattended = false;
+                std::mem::take(&mut io.outbox)
+            };
+            for chunk in bytes.chunks(WRITE_CHUNK) {
+                (&self.sock).write_all(chunk)?;
+            }
+            drop(wire);
+            if !self.io().unattended {
+                return Ok(());
+            }
+        }
     }
 
     /// `len` bytes of stream `id` reached the consumer.
@@ -735,18 +785,16 @@ impl Connection {
         let reader = sock.try_clone()?;
         reader.set_read_timeout(Some(IDLE_POLL))?;
         sock.set_write_timeout(Some(crate::TIMEOUT))?;
-        let mut io = Io {
-            tls,
-            sock,
-            encoder: hpack::Encoder::new(4096),
-            next_stream: 1,
-        };
-        let mut preface = PREFACE.to_vec();
-        write_settings(&mut preface, &CHROME_SETTINGS);
-        write_window_update(&mut preface, 0, CHROME_CONNECTION_WINDOW_UPDATE);
-        io.write(&preface)?;
         let inner = Arc::new(Inner {
-            io: Mutex::new(io),
+            io: Mutex::new(Io {
+                tls,
+                outbox: Vec::new(),
+                unattended: false,
+                encoder: hpack::Encoder::new(4096),
+                next_stream: 1,
+            }),
+            wire: Mutex::new(()),
+            sock,
             state: Mutex::new(State {
                 streams: HashMap::new(),
                 send_window: SendWindow::new(DEFAULT_WINDOW),
@@ -765,12 +813,21 @@ impl Connection {
             changed: Condvar::new(),
             label,
         });
+        let mut preface = PREFACE.to_vec();
+        write_settings(&mut preface, &CHROME_SETTINGS);
+        write_window_update(&mut preface, 0, CHROME_CONNECTION_WINDOW_UPDATE);
+        inner.write(&preface)?;
         let thread_inner = Arc::clone(&inner);
         std::thread::Builder::new()
             .name("lumen-h2".into())
             .stack_size(256 * 1024)
             .spawn(move || run_reader(&thread_inner, reader))?;
         Ok(Connection { inner })
+    }
+
+    /// Open no more streams here; the connection closes after the last one.
+    pub(crate) fn retire(&self) {
+        self.inner.state().goaway = true;
     }
 
     /// Whether new streams may still be opened here.
@@ -847,9 +904,10 @@ impl Connection {
                     Some(priority),
                     max_frame,
                 );
-                if let Err(e) = io.write(&frames) {
-                    let _ = io.sock.shutdown(Shutdown::Both);
-                    drop(io);
+                let queued = io.queue(&frames);
+                drop(io);
+                if let Err(e) = queued.and_then(|()| inner.flush(true)) {
+                    let _ = inner.sock.shutdown(Shutdown::Both);
                     inner.cancel(id, &rx);
                     return Err(if reused {
                         StreamError::Retry
@@ -923,7 +981,7 @@ impl Connection {
                         });
                     }
                     let conn = st.send_window.available();
-                    let max_frame = st.peer_max_frame;
+                    let max_frame = st.peer_max_frame.min(MAX_DATA_FRAME);
                     // A stream the server already ended or reset: stop
                     // uploading and let its events tell the outcome.
                     let Some(slot) = st.streams.get_mut(&id) else {
@@ -1139,7 +1197,12 @@ fn run_reader(inner: &Inner, mut sock: TcpStream) {
             if let Some(size) = table_size {
                 io.encoder.set_max_size(size);
             }
-            if let Err(e) = io.write(&out) {
+            if io.outbox.len() + out.len() > MAX_OUTBOX {
+                break Stop::Protocol(ENHANCE_YOUR_CALM, "unread answers");
+            }
+            let queued = io.queue(&out);
+            drop(io);
+            if let Err(e) = queued.and_then(|()| inner.flush(false)) {
                 break Stop::Io(e);
             }
         }
@@ -1163,12 +1226,14 @@ fn run_reader(inner: &Inner, mut sock: TcpStream) {
                     ) =>
                 {
                     let mut st = inner.state();
-                    if st.streams.is_empty() && st.last_used.elapsed() >= IDLE_TIMEOUT {
+                    let idle = st.goaway || st.last_used.elapsed() >= IDLE_TIMEOUT;
+                    if st.streams.is_empty() && idle {
                         st.goaway = true;
                         drop(st);
                         let mut bye = Vec::new();
                         write_goaway(&mut bye, 0, NO_ERROR);
-                        let _ = inner.write(&bye);
+                        // (Sent by `finish`.)
+                        let _ = inner.io().queue(&bye);
                         break 'conn Stop::Done;
                     }
                 }
@@ -1181,7 +1246,8 @@ fn run_reader(inner: &Inner, mut sock: TcpStream) {
     let _ = sock.shutdown(Shutdown::Both);
 }
 
-/// Decrypt `data` into `plain`; `Ok(true)` once the peer sent close_notify.
+/// Decrypt `data` into `plain`; `Ok(true)` once the peer sent close_notify
+/// (what follows it is not read).
 fn feed_tls(inner: &Inner, mut data: &[u8], plain: &mut Vec<u8>) -> Result<bool, Stop> {
     let mut io = inner.io();
     let mut closed = false;
@@ -1189,7 +1255,8 @@ fn feed_tls(inner: &Inner, mut data: &[u8], plain: &mut Vec<u8>) -> Result<bool,
         let state = match io.tls.process_new_packets() {
             Ok(state) => state,
             Err(e) => {
-                let _ = io.flush();
+                // The alert goes out with `finish`.
+                let _ = io.drain();
                 return Err(Stop::Tls(e));
             }
         };
@@ -1203,12 +1270,18 @@ fn feed_tls(inner: &Inner, mut data: &[u8], plain: &mut Vec<u8>) -> Result<bool,
                 .read_exact(&mut plain[start..])
                 .map_err(Stop::Io)?;
         }
-        if data.is_empty() {
+        // (rustls takes no more bytes after a close_notify.)
+        if closed || data.is_empty() {
             break;
         }
         io.tls.read_tls(&mut data).map_err(Stop::Io)?;
     }
-    io.flush().map_err(Stop::Io)?;
+    io.drain().map_err(Stop::Io)?;
+    let pending = !io.outbox.is_empty();
+    drop(io);
+    if pending {
+        inner.flush(false).map_err(Stop::Io)?;
+    }
     Ok(closed)
 }
 
@@ -1218,7 +1291,7 @@ fn finish(inner: &Inner, stop: Stop) {
         Stop::Protocol(code, what) => {
             let mut bye = Vec::new();
             write_goaway(&mut bye, 0, *code);
-            let _ = inner.write(&bye);
+            let _ = inner.io().queue(&bye);
             protocol_error(&format!("{} ({what})", error_name(*code)))
         }
         Stop::Io(e) => io_error(e),
@@ -1228,6 +1301,7 @@ fn finish(inner: &Inner, stop: Stop) {
     if *crate::LOG_REQUESTS && !matches!(stop, Stop::Done) {
         eprintln!("net h2 connection {} ended: {error}", inner.label);
     }
+    let _ = inner.flush(false);
     let mut st = inner.state();
     st.goaway = true;
     let retryable = !matches!(stop, Stop::Protocol(..));
@@ -1243,7 +1317,7 @@ fn finish(inner: &Inner, stop: Stop) {
     st.failed = Some(error);
     drop(st);
     inner.changed.notify_all();
-    let _ = inner.io().sock.shutdown(Shutdown::Both);
+    let _ = inner.sock.shutdown(Shutdown::Both);
 }
 
 impl Reader {
@@ -1511,7 +1585,7 @@ impl Reader {
     ) -> Result<(), Stop> {
         let (fields, list_size) = self
             .decoder
-            .decode(block)
+            .decode(block, MAX_HEADER_LIST)
             .map_err(|_| Stop::Protocol(COMPRESSION_ERROR, "undecodable header block"))?;
         let mut st = inner.state();
         let Some(slot) = st.streams.get(&stream) else {

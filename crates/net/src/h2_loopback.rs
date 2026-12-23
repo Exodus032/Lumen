@@ -55,6 +55,8 @@ enum Action {
     },
     Reset(u32),
     GoAway,
+    /// An empty 200, then a TLS close_notify with this many bytes after it.
+    CloseThenJunk(usize),
 }
 
 fn ok(body: impl Into<Vec<u8>>) -> Action {
@@ -99,23 +101,7 @@ impl Server {
     ) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        // The vendored rustls implements only the client half of
-        // X25519MLKEM768, so the test server negotiates plain X25519.
-        let provider = rustls::crypto::CryptoProvider {
-            kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
-            ..rustls::crypto::ring::default_provider()
-        };
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(LEAF.to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
-            )
-            .unwrap();
-        config.alpn_protocols = vec![alpn.to_vec()];
-        let config = Arc::new(config);
+        let config = server_config(alpn);
         let shared = Arc::new(Shared {
             accepted: AtomicUsize::new(0),
             log: Mutex::default(),
@@ -161,11 +147,41 @@ impl Server {
     }
 }
 
+/// TLS for 127.0.0.1 with the test leaf.
+pub(crate) fn server_config(alpn: &[u8]) -> Arc<rustls::ServerConfig> {
+    // The vendored rustls implements only the client half of
+    // X25519MLKEM768, so the test server negotiates plain X25519.
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+        ..rustls::crypto::ring::default_provider()
+    };
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Arc::new(config)
+}
+
+/// Run `work` on its own thread: a hang fails the test instead of stopping
+/// the run (the limit only matters then).
+pub(crate) fn finishes<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || tx.send(work()));
+    rx.recv_timeout(Duration::from_secs(120))
+        .expect("the work hangs or panicked")
+}
+
 /// The fetcher under test, trusting the test CA.
-fn fetcher() -> NetFetcher {
+pub(crate) fn fetcher() -> NetFetcher {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(CA.to_vec())).unwrap();
-    NetFetcher::with_tcp(Arc::new(tcp::Tcp::with_roots(roots)))
+    NetFetcher::with_tcp(Arc::new(tcp::Tcp::with_roots(roots)), None)
 }
 
 fn get(url: Url) -> Request {
@@ -380,7 +396,7 @@ fn serve_h2(shared: &Arc<Shared>, index: usize, tls: rustls::ServerConnection, s
                         end_headers,
                         "test server expects single-frame header blocks"
                     );
-                    let (fields, _) = decoder.decode(block).unwrap();
+                    let (fields, _) = decoder.decode(block, 1 << 20).unwrap();
                     let mut seen = Seen {
                         conn: index,
                         method: String::new(),
@@ -497,6 +513,17 @@ fn dispatch(shared: &Arc<Shared>, conn: &Arc<Conn>, stream: u32, seen: Seen) {
                     .unwrap()
                     .sock
                     .shutdown(std::net::Shutdown::Both);
+            }
+            Action::CloseThenJunk(len) => {
+                conn.respond(stream, 200, &[], &[]);
+                let mut out = conn.out.lock().unwrap();
+                out.tls.send_close_notify();
+                let mut wire = Vec::new();
+                while out.tls.wants_write() {
+                    out.tls.write_tls(&mut wire).unwrap();
+                }
+                wire.resize(wire.len() + len, 0x17);
+                let _ = out.sock.write_all(&wire);
             }
         }
         shared.log.lock().unwrap().active -= 1;
@@ -811,6 +838,109 @@ fn goaway_retries_unprocessed_requests_on_a_new_connection() {
     // Later requests use the new connection.
     let response = fetcher.fetch(&get(server.url("/after"))).unwrap();
     assert_eq!(response.body, b"conn 1");
+}
+
+/// What follows a TLS close_notify is not read, and the connection is over.
+#[test]
+fn bytes_after_close_notify_end_the_connection() {
+    let server = Server::start(b"h2", None, |seen| match seen.conn {
+        0 => Action::CloseThenJunk(24 * 1024),
+        n => ok(format!("conn {n}")),
+    });
+    let fetcher = Arc::new(fetcher());
+    let (first, second) = (server.url("/first"), server.url("/second"));
+    let body = finishes(move || {
+        assert_eq!(fetcher.fetch(&get(first)).unwrap().status, 200);
+        fetcher.fetch(&get(second)).unwrap().body
+    });
+    assert_eq!(body, b"conn 1");
+}
+
+/// A server that serves one thing at a time: it reads nothing while it
+/// writes a response, which it does while the client uploads. The upload
+/// must not keep the client from reading that response.
+#[test]
+fn a_blocked_upload_does_not_stop_reading() {
+    const DOWN: usize = 5 << 20;
+    const UP: usize = 12 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = server_config(b"h2");
+    let (asked, start_upload) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        let tls = rustls::ServerConnection::new(config).unwrap();
+        let mut stream = rustls::StreamOwned::new(tls, sock);
+        let mut hello = Vec::new();
+        h2::write_settings(
+            &mut hello,
+            &[(h2::SETTINGS_INITIAL_WINDOW_SIZE, i32::MAX as u32)],
+        );
+        h2::write_window_update(&mut hello, 0, i32::MAX as u32 - 65_535);
+        stream.write_all(&hello).unwrap();
+        let mut preface = [0; h2::PREFACE.len()];
+        stream.read_exact(&mut preface).unwrap();
+        let mut decoder = hpack::Decoder::new(4096);
+        let (mut down, mut up) = (None, None);
+        let (mut got, mut sent) = (0, false);
+        let mut plain = Vec::new();
+        let mut raw = vec![0; 64 * 1024];
+        loop {
+            let mut used = 0;
+            while let Some((frame, len)) = h2::parse_frame(&plain[used..], 16_384).unwrap() {
+                used += len;
+                match frame {
+                    Frame::Headers { stream, block, .. } => {
+                        let (fields, _) = decoder.decode(block, 1 << 20).unwrap();
+                        let get = fields.contains(&(":method".into(), "GET".into()));
+                        *if get { &mut down } else { &mut up } = Some(stream);
+                        if get {
+                            asked.send(()).unwrap();
+                        }
+                    }
+                    Frame::Data { data, .. } => got += data.len(),
+                    _ => {}
+                }
+            }
+            plain.drain(..used);
+            let mut reply = Vec::new();
+            // The static table's `:status 200`.
+            let head = [0x88];
+            if !sent && let (Some(down), Some(_)) = (down, up) {
+                sent = true;
+                h2::write_headers(&mut reply, down, &head, false, None, 16_384);
+                for i in 0..DOWN / 16_384 {
+                    let last = (i + 1) * 16_384 == DOWN;
+                    h2::write_data(&mut reply, down, &[b'd'; 16_384], last);
+                }
+            }
+            if got == UP {
+                got = 0;
+                h2::write_headers(&mut reply, up.unwrap(), &head, true, None, 16_384);
+            }
+            if !reply.is_empty() {
+                stream.write_all(&reply).unwrap();
+            }
+            match stream.read(&mut raw) {
+                Ok(n) if n > 0 => plain.extend_from_slice(&raw[..n]),
+                _ => return,
+            }
+        }
+    });
+    let fetcher = Arc::new(fetcher());
+    let url = move |path: &str| Url::parse(&format!("https://127.0.0.1:{port}/{path}")).unwrap();
+    let uploader = Arc::clone(&fetcher);
+    let upload = thread::spawn(move || {
+        let mut request = get(url("up"));
+        request.method = Method::Post;
+        request.body = Some(vec![b'u'; UP]);
+        // The server writes from the first frame of the upload on.
+        start_upload.recv().unwrap();
+        finishes(move || uploader.fetch(&request).map(|r| r.status))
+    });
+    let down = finishes(move || fetcher.fetch(&get(url("down"))).map(|r| r.body.len()));
+    assert_eq!(down, Ok(DOWN));
+    assert_eq!(upload.join().unwrap(), Ok(200));
 }
 
 #[test]
