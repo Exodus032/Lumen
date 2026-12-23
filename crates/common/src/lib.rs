@@ -38,6 +38,7 @@
 //! - [`script`]  — JavaScript: [`script::ScriptService`], [`script::ScriptContext`],
 //!   [`script::ScriptHost`].
 //! - [`security`] — a document's origin, sandbox and permissions policy.
+//! - [`csp`]     — content security policies ([`csp::Csp`]).
 //! - [`msg`]     — shell ⇄ engine messages, [`msg::TabSpawner`], [`msg::EventSink`].
 //! - [`prefs`]   — run-time engine preferences ([`prefs::EnginePrefs`], phase 4).
 //! - [`fakes`]   — tiny deterministic implementations for unit tests.
@@ -48,28 +49,37 @@ pub mod address;
 pub mod autofill;
 pub mod canvas;
 pub mod capture_use;
+pub mod csp;
 pub mod datetime;
 pub mod display;
 pub mod dom;
+pub mod envelope;
 pub mod error;
 pub mod fakes;
 pub mod fetch;
+pub mod filter;
+pub mod flow;
 pub mod forms;
 pub mod geom;
 pub mod image;
 pub mod layout;
+pub mod matrix;
 pub mod media;
 pub mod msg;
 pub mod net;
 pub mod permissions;
+pub mod planes;
 pub mod prefs;
 pub mod queue;
 pub mod rtc;
 pub mod script;
 pub mod security;
+pub mod sha2;
 pub mod site;
 pub mod style;
 pub mod text;
+pub mod text_rects;
+pub mod timeline;
 pub mod tracks;
 
 use std::sync::Arc;

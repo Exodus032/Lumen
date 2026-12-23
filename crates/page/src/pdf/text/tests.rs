@@ -822,6 +822,114 @@ fn small_files_cannot_ask_for_much() {
     assert!(page(back.as_bytes()).chars.len() >= 60_000);
 }
 
+/// Widgets, links and titles that share long texts, and fonts that share
+/// long maps: a page keeps little of them, and says how much.
+#[test]
+fn shared_objects_are_not_kept_for_every_use() {
+    const LIMIT: usize = 9 << 20;
+    let long = "x".repeat(60_000);
+    let list = |n: usize, item: &str| item.repeat(n);
+    let page = |parent: &str, widget: &str, count: usize| {
+        let mut objects = document(&["BT /F1 9 Tf (a) Tj ET"]);
+        objects[3] = format!(
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [{}] >>",
+            (0..count)
+                .map(|i| format!("{} 0 R ", 9 + i))
+                .collect::<String>()
+        )
+        .into_bytes();
+        objects.push(format!("({long})").into_bytes());
+        objects.push(format!("[{}]", list(5000, "6 0 R ")).into_bytes());
+        objects.push(parent.as_bytes().to_vec());
+        objects.extend((0..count).map(|_| {
+            let common = "/Rect [0 0 9 9] /Parent 8 0 R";
+            format!("<< {common} {widget} >>").into_bytes()
+        }));
+        read(classic(&objects, "")).remove(0)
+    };
+    // (How many fields there are, and how many have the text.)
+    for (parent, fields, whole) in [
+        ("<< /FT /Ch /T (a) /Opt 7 0 R >>", 0, 0),
+        ("<< /FT /Tx /T (a) /V 6 0 R >>", 139, 139),
+        ("<< /FT /Tx /T (a) /TU 6 0 R >>", 400, 139),
+    ] {
+        let text = page(parent, "/Subtype /Widget", 400);
+        assert!(text.bytes() <= LIMIT, "{parent}: {}", text.bytes());
+        let long = text.fields.iter().filter(|f| f.bytes() > 60_000);
+        assert_eq!((text.fields.len(), long.count()), (fields, whole));
+        assert!(text.bytes() > whole * 60_000);
+    }
+    let text = page(
+        "<< >>",
+        "/Subtype /Link /A << /S /URI /URI (https://example.com/a) >>",
+        2,
+    );
+    assert_eq!(text.links.len(), 2);
+    let url = format!("https://example.com/{}", &long[..16_000]);
+    let link = format!("/Subtype /Link /A << /S /URI /URI ({url}) >>");
+    let text = page("<< >>", &link, 1000);
+    assert!((100..LIMIT / 16_000).contains(&text.links.len()));
+    assert!(text.bytes() >= text.links.len() * 16_000);
+    // Ordinary forms are read whole.
+    let options = list(250, "(Some country) ");
+    let parent = format!("<< /FT /Ch /T (a) /Opt [{options}] >>");
+    assert_eq!(page(&parent, "/Subtype /Widget", 60).fields.len(), 60);
+
+    // A title for every outline item.
+    let mut objects = document(&["BT ET"]);
+    objects[0] = b"<< /Type /Catalog /Pages 2 0 R /Outlines << /First 7 0 R >> >>".to_vec();
+    objects.push(format!("({})", &long[..4000]).into_bytes());
+    objects.extend((8..5000).map(|i| format!("<< /Title 6 0 R /Next {i} 0 R >>").into_bytes()));
+    let r = Reader::open(Arc::new(classic(&objects, "")), "").unwrap();
+    let outline = r.overview().outline;
+    assert!((1000..LIMIT / 4000).contains(&outline.len()));
+}
+
+/// Fonts whose maps come from one stream.
+#[test]
+fn a_page_shows_only_so_many_large_fonts() {
+    let mut objects = document(&["BT ET"]);
+    let entries: String = (0..60_000)
+        .map(|i| format!("<{i:04X}> <00660066>\n"))
+        .collect();
+    let map = format!("beginbfchar {entries} endbfchar");
+    let fonts: String = (0..100).map(|i| format!("/X{i} {} 0 R ", 7 + i)).collect();
+    objects[3] = format!(
+        "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << {fonts} >> >> >>"
+    )
+    .into_bytes();
+    let show: String = (0..100)
+        .map(|i| format!("/X{i} 1 Tf 0 -9 Td <0001> Tj "))
+        .collect();
+    objects[4] = stream("", format!("BT {show} ET").as_bytes());
+    objects.push(stream("/Filter /FlateDecode", &deflate(map.as_bytes())));
+    objects.extend((0..100).map(|_| {
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R
+        /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 >>] >>"
+            .to_vec()
+    }));
+    let mut r = Reader::open(Arc::new(classic(&objects, "")), "").unwrap();
+    let text = string(&r.page(0));
+    let shown = text.matches("ff").count();
+    assert!((2..15).contains(&shown), "{shown}");
+    assert!(r.fonts.bytes() <= 32 << 20);
+}
+
+/// Names of many letters, named again and again.
+#[test]
+fn glyph_names_are_short_and_kept_once() {
+    let mut objects = document(&["BT /F1 9 Tf (a) Tj ET"]);
+    let again = "97 6 0 R 97 7 0 R ".repeat(20_000);
+    objects[2] = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica
+        /Encoding << /Differences [{again} 97 7 0 R] >> >>"
+    )
+    .into_bytes();
+    objects.push(format!("/{}", "f_".repeat(30_000)).into_bytes());
+    objects.push(b"/f_i".to_vec());
+    assert_eq!(string(&read(classic(&objects, ""))[0]), "fi");
+}
+
 #[test]
 fn a_page_without_work_left_spoils_no_other() {
     let file = classic(&document(&TWO), "");

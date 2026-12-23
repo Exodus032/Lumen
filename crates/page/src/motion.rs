@@ -3,7 +3,7 @@
 //! The values of an animation that cannot show are not worth a style update
 //! per frame: nobody sees it, and script asking for a computed value or a
 //! box gets the current one because the question itself advances the
-//! animation ([`DocState::update_style_query`]). Browsers do the same
+//! animations the answer depends on ([`DocState::update_style_query`]). Browsers do the same
 //! (Chrome throttles animations of elements outside the viewport and of
 //! hidden pages). `animation*`/`transition*` events do not depend on this:
 //! script's timers fire them.
@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use lumen_common::dom::NodeId;
+use lumen_common::dom::{Document, NodeId};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::layout::FragmentKind;
 use lumen_common::style::{Display, MotionTarget, TransformReach, Visibility};
@@ -27,25 +27,52 @@ use crate::state::DocState;
 /// Animations advance at most this often: once per frame, whose deadline
 /// may come a little early.
 const TICK_INTERVAL: Duration = Duration::from_millis(12);
+/// A task's style updates for single elements before one advances every
+/// animation that is behind: this many, and one more per so many
+/// animations (what an update costs apart from its elements).
+const MAX_SINGLES: usize = 4;
+const PER_SINGLE: usize = 16;
 /// How far outside the viewport an animation still runs, so that one
 /// scrolled into view shows no stale frame.
 const NEARBY: f32 = 200.0;
 
+/// What an answer to script depends on.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Asked {
+    /// The style or box of a node: its own and its ancestors' styles.
+    Node(NodeId),
+    /// Where any box is.
+    Boxes,
+}
+
+struct Target {
+    motion: MotionTarget,
+    shows: bool,
+    /// Script last saw it advance then, in that task: a task sees one
+    /// instant, however long it runs (cloudflare.com's scroll effects ask
+    /// hundreds of times per frame, each longer than a tick when every one
+    /// advances).
+    asked: Option<Instant>,
+    task: u64,
+}
+
 /// The running animations, as of the last look at the layout.
 #[derive(Default)]
 pub(crate) struct MotionPlan {
-    /// Ascending by element, each with whether it can show.
-    targets: Vec<(MotionTarget, bool)>,
+    /// Ascending by element.
+    targets: Vec<Target>,
     /// Something changed that may move an element into or out of view.
     pub stale: bool,
     /// When a frame last advanced animations, and when a question from
-    /// script did.
+    /// script did on a page that is not visible.
     ticked: Option<Instant>,
     asked: Option<Instant>,
-    /// A question of the running task advanced them: it sees one instant,
-    /// however long it runs (cloudflare.com's scroll effects ask hundreds of
-    /// times per frame, each longer than a tick when every one advances).
+    /// The number of the running task, and whether a question of its
+    /// advanced the animations of a page that is not visible.
+    task: u64,
     answered: bool,
+    /// Style updates of the running task for single elements.
+    singles: usize,
     /// Runs that ended before this have settled for script.
     settled: Option<Instant>,
 }
@@ -59,22 +86,58 @@ impl MotionPlan {
         }
         self.targets
             .iter()
-            .filter(|(t, shows)| (*shows && t.from <= now) || t.end.is_some_and(|e| e <= now))
-            .map(|(t, _)| t.node)
+            .filter(|t| (t.shows && t.motion.from <= now) || t.motion.end.is_some_and(|e| e <= now))
+            .map(|t| t.motion.node)
             .collect()
     }
 
-    /// Computed values are behind (animations nobody sees are not
-    /// advanced): advance everything before answering script.
-    pub(crate) fn behind(&self, now: Instant, page_visible: bool) -> bool {
-        !self.answered
-            && elapsed(self.asked, now)
-            && if page_visible {
-                self.targets.iter().any(|(_, shows)| !shows)
-            } else {
-                // Without rendering updates nobody keeps the list.
-                self.stale || !self.targets.is_empty()
+    /// On a page that is not visible nobody keeps the list: everything
+    /// advances before script gets an answer.
+    pub(crate) fn behind(&self, now: Instant) -> bool {
+        !self.answered && elapsed(self.asked, now) && (self.stale || !self.targets.is_empty())
+    }
+
+    /// The elements whose animations do not show, are behind, and matter
+    /// for what script asks. The caller advances them to `now`.
+    pub(crate) fn take_behind(
+        &mut self,
+        asked: Asked,
+        doc: &Document,
+        now: Instant,
+    ) -> Vec<NodeId> {
+        let task = self.task;
+        let mut stale = false;
+        let mut advance = |t: &mut Target| {
+            let answered = t.task == task && t.asked.is_some();
+            if t.shows || answered || !elapsed(t.asked, now) {
+                return None;
             }
+            (t.asked, t.task) = (Some(now), task);
+            stale |= t.motion.fresh || t.motion.end.is_some_and(|e| e <= now);
+            Some(t.motion.node)
+        };
+        let nodes: Vec<NodeId> = if self.targets.is_empty() {
+            return Vec::new();
+        } else if self.singles >= MAX_SINGLES + self.targets.len() / PER_SINGLE {
+            // A loop over many elements: all at once is cheaper.
+            self.targets.iter_mut().filter_map(advance).collect()
+        } else if let Asked::Node(node) = asked {
+            let chain = std::iter::successors(Some(node), |&n| doc.flat_parent(n));
+            chain
+                .filter_map(|n| {
+                    let i = self.targets.binary_search_by_key(&n, |t| t.motion.node);
+                    advance(&mut self.targets[i.ok()?])
+                })
+                .collect()
+        } else {
+            // What changes layout always shows.
+            let moving = |t: &&mut Target| t.motion.transform.is_some();
+            let targets = self.targets.iter_mut().filter(moving);
+            targets.filter_map(advance).collect()
+        };
+        self.stale |= stale;
+        self.singles += usize::from(!nodes.is_empty());
+        nodes
     }
 
     /// The elements with a run that ended since the last call: script's
@@ -84,23 +147,20 @@ impl MotionPlan {
         let since = self.settled.replace(now);
         self.targets
             .iter()
-            .filter(|(t, _)| {
-                t.end
+            .filter(|t| {
+                t.motion
+                    .end
                     .is_some_and(|e| e <= now && since.is_none_or(|s| e > s))
             })
-            .map(|(t, _)| t.node)
+            .map(|t| t.motion.node)
             .collect()
-    }
-
-    /// The elements whose animations do not show.
-    pub(crate) fn hidden(&self) -> Vec<NodeId> {
-        let hidden = self.targets.iter().filter(|(_, shows)| !shows);
-        hidden.map(|(t, _)| t.node).collect()
     }
 
     /// Another task starts.
     pub(crate) fn new_task(&mut self) {
+        self.task += 1;
         self.answered = false;
+        self.singles = 0;
     }
 
     /// Some animations advanced to `now`: in a frame, or for script (then
@@ -118,7 +178,7 @@ impl MotionPlan {
         self.stale |= self
             .targets
             .iter()
-            .any(|(t, _)| t.fresh || t.end.is_some_and(|e| e <= now));
+            .any(|t| t.motion.fresh || t.motion.end.is_some_and(|e| e <= now));
     }
 
     /// The next instant an animation needs a rendering update.
@@ -126,7 +186,13 @@ impl MotionPlan {
         let next = self
             .targets
             .iter()
-            .filter_map(|(t, shows)| if *shows { Some(t.from) } else { t.end })
+            .filter_map(|t| {
+                if t.shows {
+                    Some(t.motion.from)
+                } else {
+                    t.motion.end
+                }
+            })
             .min()?;
         Some(match self.ticked {
             Some(t) => next.max(t + FRAME_INTERVAL),
@@ -155,7 +221,12 @@ impl DocState {
             targets
                 .iter()
                 .zip(fragments)
-                .map(|(t, own)| (*t, t.fresh || self.motion_shows(t, &own, &targets)))
+                .map(|(t, own)| Target {
+                    motion: *t,
+                    shows: t.fresh || self.motion_shows(t, &own, &targets),
+                    asked: None,
+                    task: 0,
+                })
                 .collect()
         };
     }
@@ -181,6 +252,11 @@ impl DocState {
     fn motion_shows(&self, t: &MotionTarget, own: &[usize], targets: &[MotionTarget]) -> bool {
         if t.layout {
             return true;
+        }
+        if self.styles.get(t.node).is_none() {
+            // Script animates an element that is not in the document, or in
+            // a hidden part of it.
+            return false;
         }
         if own.is_empty() {
             // Content of an inline `<svg>` shows as part of its image, and
@@ -228,10 +304,9 @@ impl DocState {
         let crosses = |i: usize| {
             i < end && (i > root || layout.subtree_end(i) > root) && (i != root || reach.is_none())
         };
-        let rotated = layout.fragments[..end]
-            .iter()
-            .enumerate()
-            .any(|(i, f)| f.style.transform_matrix.is_some() && crosses(i));
+        let rotated = layout.fragments[..end].iter().enumerate().any(|(i, f)| {
+            (f.style.transform_matrix.is_some() || f.style.space.is_some()) && crosses(i)
+        });
         // Bounds of what the subtree paints: as painted, or before its own
         // transform when that one animates.
         let mut bounds: Option<Rect> = None;

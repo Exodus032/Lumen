@@ -6,10 +6,8 @@
 //!
 //! Left out on purpose, so that pages take their own fallback: properties
 //! whose support switches a page to a rendering path Lumen lacks
-//! (`animation-timeline` and the other scroll-driven animation properties,
-//! `initial-letter`, `field-sizing`, `interpolate-size`, `corner-shape`,
-//! `reading-flow`, `interactivity`, `margin-trim`, `anchor-scope`,
-//! `position-visibility`).
+//! (`initial-letter`, `interpolate-size`, `corner-shape`, `reading-flow`,
+//! `margin-trim`).
 //!
 //! Grammars are written in the CSS value definition syntax and compiled on
 //! first use.
@@ -46,6 +44,8 @@ const fn inh(name: &'static str, grammar: &'static str) -> Other {
     }
 }
 
+const RANGE_EDGES: &str = "[ normal | <length-percentage> | \
+     [ cover | contain | entry | exit | entry-crossing | exit-crossing ] <length-percentage>? ]#";
 const BOXES: &str = "[ border-box | padding-box | content-box ]#";
 const MASK_BOXES: &str =
     "[ border-box | padding-box | content-box | fill-box | stroke-box | view-box ]#";
@@ -56,7 +56,6 @@ const RADIUS: &str = "auto | <length-percentage[0]>";
 
 /// Sorted by name.
 pub(crate) const OTHERS: &[Other] = &[
-    own("-webkit-app-region", "none | drag | no-drag"),
     own(
         "-webkit-box-align",
         "stretch | start | end | center | baseline",
@@ -91,8 +90,15 @@ pub(crate) const OTHERS: &[Other] = &[
         "auto | baseline | before-edge | text-before-edge | middle | central | after-edge | \
          text-after-edge | ideographic | alphabetic | hanging | mathematical",
     ),
+    own("anchor-scope", "none | all | <dashed-ident>#"),
     own("animation-composition", "[ replace | add | accumulate ]#"),
     own("animation-play-state", "[ running | paused ]#"),
+    own("animation-range-end", RANGE_EDGES),
+    own("animation-range-start", RANGE_EDGES),
+    own(
+        "animation-timeline",
+        "[ auto | none | <dashed-ident> | <timeline()> ]#",
+    ),
     own("app-region", "none | drag | no-drag"),
     own("background-attachment", "[ scroll | fixed | local ]#"),
     own(
@@ -129,6 +135,7 @@ pub(crate) const OTHERS: &[Other] = &[
          ideographic | hanging | mathematical | use-script | no-change | reset-size",
     ),
     inh("empty-cells", "show | hide"),
+    own("field-sizing", "fixed | content"),
     inh("fill-opacity", ALPHA),
     inh("fill-rule", "nonzero | evenodd"),
     own("flood-color", "<color>"),
@@ -151,10 +158,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "normal | ultra-condensed | extra-condensed | condensed | semi-condensed | \
          semi-expanded | expanded | extra-expanded | ultra-expanded | <percentage[0]>",
     ),
-    inh(
-        "font-synthesis",
-        "none | [ weight || style || small-caps ]",
-    ),
+    inh("font-synthesis", "none | [ weight || style || small-caps ]"),
     inh("font-synthesis-small-caps", "auto | none"),
     inh("font-synthesis-style", "auto | none"),
     inh("font-synthesis-weight", "auto | none"),
@@ -182,10 +186,7 @@ pub(crate) const OTHERS: &[Other] = &[
          [ diagonal-fractions | stacked-fractions ] || ordinal || slashed-zero ]",
     ),
     inh("font-variant-position", "normal | sub | super"),
-    inh(
-        "font-variation-settings",
-        "normal | [ <string> <number> ]#",
-    ),
+    inh("font-variation-settings", "normal | [ <string> <number> ]#"),
     inh("forced-color-adjust", "auto | none | preserve-parent-color"),
     inh("hyphenate-character", "auto | <string>"),
     inh("hyphenate-limit-chars", "[ auto | <integer[1]> ]{1,3}"),
@@ -195,6 +196,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "image-rendering",
         "auto | pixelated | crisp-edges | -webkit-optimize-contrast",
     ),
+    inh("interactivity", "auto | inert"),
     own("lighting-color", "<color>"),
     inh("line-break", "auto | loose | normal | strict | anywhere"),
     inh("list-style-image", "none | <image>"),
@@ -237,6 +239,10 @@ pub(crate) const OTHERS: &[Other] = &[
     inh("paint-order", "normal | [ fill || stroke || markers ]"),
     own("perspective", "none | <length[0]>"),
     own("perspective-origin", "<position>"),
+    own(
+        "position-visibility",
+        "always | anchors-visible | anchor-visible | no-overflow",
+    ),
     inh("quotes", "auto | none | [ <string> <string> ]+"),
     own("r", "<length-percentage[0]>"),
     own(
@@ -267,15 +273,14 @@ pub(crate) const OTHERS: &[Other] = &[
     own("scroll-padding-left", SCROLL_PADDING),
     own("scroll-padding-right", SCROLL_PADDING),
     own("scroll-padding-top", SCROLL_PADDING),
-    own(
-        "scroll-snap-align",
-        "[ none | start | end | center ]{1,2}",
-    ),
+    own("scroll-snap-align", "[ none | start | end | center ]{1,2}"),
     own("scroll-snap-stop", "normal | always"),
     own(
         "scroll-snap-type",
         "none | [ x | y | block | inline | both ] [ mandatory | proximity ]?",
     ),
+    own("scroll-timeline-axis", "[ block | inline | x | y ]#"),
+    own("scroll-timeline-name", "none | <dashed-ident>#"),
     inh("scrollbar-color", "auto | <color>{2}"),
     own("scrollbar-gutter", "auto | stable && both-edges?"),
     own("shape-image-threshold", ALPHA),
@@ -289,7 +294,10 @@ pub(crate) const OTHERS: &[Other] = &[
         "shape-rendering",
         "auto | optimizespeed | crispedges | geometricprecision",
     ),
-    inh("speak", "none | normal | spell-out | digits | literal-punctuation | no-punctuation"),
+    inh(
+        "speak",
+        "none | normal | spell-out | digits | literal-punctuation | no-punctuation",
+    ),
     own("stop-color", "<color>"),
     own("stop-opacity", ALPHA),
     inh(
@@ -330,6 +338,7 @@ pub(crate) const OTHERS: &[Other] = &[
         "text-spacing-trim",
         "normal | trim-start | space-all | space-first",
     ),
+    own("timeline-scope", "none | <dashed-ident>#"),
     own(
         "touch-action",
         "auto | none | manipulation | [ [ pan-x | pan-left | pan-right ] || \
@@ -342,17 +351,18 @@ pub(crate) const OTHERS: &[Other] = &[
     own("transform-style", "flat | preserve-3d"),
     own("transition-behavior", "[ normal | allow-discrete ]#"),
     own("vector-effect", "none | non-scaling-stroke"),
+    own("view-timeline-axis", "[ block | inline | x | y ]#"),
+    own(
+        "view-timeline-inset",
+        "[ [ auto | <length-percentage> ]{1,2} ]#",
+    ),
+    own("view-timeline-name", "none | <dashed-ident>#"),
     own("view-transition-class", "none | <custom-ident>+"),
     own(
         "view-transition-name",
         "none | match-element | <custom-ident>",
     ),
     inh("widows", "<integer[1]>"),
-    inh(
-        "writing-mode",
-        "horizontal-tb | vertical-rl | vertical-lr | sideways-rl | sideways-lr | tb | tb-rl | \
-         lr | lr-tb | rl | rl-tb",
-    ),
     own("x", "<length-percentage>"),
     own("y", "<length-percentage>"),
     own("zoom", "normal | <number[0]> | <percentage[0]>"),
@@ -634,7 +644,7 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
         "length-percentage" => one(length(true)),
         "angle" => {
             let mut i = Parser::new(part);
-            one(crate::gradient::parse_angle(&mut i).is_ok() && i.is_exhausted())
+            one(crate::values::parse_angle(&mut i).is_ok() && i.is_exhausted())
         }
         "string" => one(part.starts_with(['"', '\''])),
         "color" => {
@@ -653,11 +663,15 @@ fn type_ends(name: &str, min: Option<f64>, parts: &[&str], at: usize) -> Vec<usi
                 && i.is_exhausted())
         }
         "basic-shape" => one(crate::properties::is_basic_shape(part)),
-        "path()" => one(
-            crate::properties::is_basic_shape(part)
-                && part.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("path(")),
-        ),
-        "ray()" => one(part.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("ray("))),
+        "timeline()" => one(part.ends_with(')')
+            && lumen_common::timeline::Timeline::parse(&part.to_ascii_lowercase()).is_some()),
+        "path()" => one(crate::properties::is_basic_shape(part)
+            && part
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("path("))),
+        "ray()" => one(part
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ray("))),
         "dashed-ident" => one(part.len() > 2 && part.starts_with("--") && is_ident(part)),
         "custom-ident" => one(is_ident(part)
             && !matches!(
@@ -692,6 +706,10 @@ pub(crate) fn computed(
         }
         let first = part.as_bytes()[0];
         let numeric = first.is_ascii_digit() || matches!(first, b'-' | b'.' | b'+');
+        if is_image_fn(part) {
+            out.push_str(&image(part, color, ctx));
+            continue;
+        }
         let done = if numeric || part.ends_with(')') {
             px(part)
         } else {
@@ -705,11 +723,63 @@ pub(crate) fn computed(
     out
 }
 
+fn is_image_fn(part: &str) -> bool {
+    let name = part.split('(').next().unwrap_or_default();
+    part.ends_with(')')
+        && (name.ends_with("-gradient") || matches!(name, "image-set" | "-webkit-image-set"))
+}
+
+/// A canonical gradient or `image-set()` with computed colors, absolute
+/// URLs and resolutions in `dppx`.
+fn image(part: &str, color: &dyn Fn(&str) -> Option<String>, ctx: &ValueCtx<'_>) -> String {
+    let Some((name, args)) = part.strip_suffix(')').and_then(|p| p.split_once('(')) else {
+        return part.to_owned();
+    };
+    let word = |w: &str| {
+        if is_image_fn(w) {
+            return image(w, color, ctx);
+        }
+        let resolution = w.strip_suffix('x').filter(|n| n.parse::<f64>().is_ok());
+        match resolution {
+            Some(n) if name.ends_with("image-set") => format!("{n}dppx"),
+            _ => color(w)
+                .or_else(|| url(w, ctx))
+                .unwrap_or_else(|| w.to_owned()),
+        }
+    };
+    let args: Vec<String> = crate::cssom_value::split_top(args, ',')
+        .into_iter()
+        .map(|a| {
+            let words = crate::cssom_value::split_top(a, ' ');
+            words.into_iter().map(word).collect::<Vec<_>>().join(" ")
+        })
+        .collect();
+    format!("{name}({})", args.join(", "))
+}
+
+/// The computed text of a color that needs no element.
+pub(crate) fn fixed_color(part: &str) -> Option<String> {
+    use crate::values::ColorSpec;
+    let mut i = Parser::new(part);
+    match parse_color(&mut i).ok()? {
+        ColorSpec::Rgba(c) if i.is_exhausted() => Some(crate::cssom_value::rgb_text(
+            f64::from(c.r),
+            f64::from(c.g),
+            f64::from(c.b),
+            f64::from(c.a) / 255.0,
+        )),
+        _ => None,
+    }
+}
+
 /// `url(…)` as `getComputedStyle()` prints it: absolute, but a fragment
 /// alone stays as written.
 pub(crate) fn url(part: &str, ctx: &ValueCtx<'_>) -> Option<String> {
     let mut i = Parser::new(part);
     let u = i.expect_url().ok()?;
+    if u.is_empty() {
+        return Some("url(\"\")".into());
+    }
     if u.starts_with('#') {
         return None;
     }

@@ -274,6 +274,23 @@ pub struct ControlState {
     /// empty, but never the value — script, submission, validation and
     /// selectors all see `""` until the page reveals it.
     pub suggested: Option<Box<str>>,
+    /// What a custom element's `ElementInternals` set.
+    pub internals: Option<Box<Internals>>,
+}
+
+/// The state behind `ElementInternals` that the browser reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Internals {
+    /// `states`: what `:state(x)` matches.
+    pub states: Vec<Box<str>>,
+    /// `setValidity()`: failing constraints, their message and the element
+    /// the message points at.
+    pub flags: ValidityFlags,
+    pub message: Box<str>,
+    pub anchor: Option<NodeId>,
+    /// `setFormValue()`: the entries to submit; without a name of their own
+    /// they go under the element's `name`.
+    pub value: Vec<(Option<String>, EntryValue)>,
 }
 
 /// The contents of a `File` script made. Equal only to itself.
@@ -320,6 +337,15 @@ impl SelectedFile {
         match &self.data {
             Some(data) => Ok(data.0.to_vec()),
             None => std::fs::read(&self.path),
+        }
+    }
+
+    /// What a document may know of a dragged file before it is dropped
+    /// there: its type.
+    pub fn before_drop(&self) -> SelectedFile {
+        SelectedFile {
+            mime: self.mime.clone(),
+            ..SelectedFile::default()
         }
     }
 
@@ -393,6 +419,16 @@ impl SelectedFile {
 pub enum EntryValue {
     Text(String),
     File(Option<SelectedFile>),
+    /// A `File` script made (`FormData`, `ElementInternals`).
+    Blob(Arc<ScriptFile>),
+}
+
+/// A file whose bytes script provided.
+#[derive(Debug, PartialEq)]
+pub struct ScriptFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Values are left out: they may be passwords.
@@ -414,6 +450,11 @@ impl std::fmt::Debug for ControlState {
 }
 
 impl ControlState {
+    /// The custom element state, created on first use.
+    pub fn internals_mut(&mut self) -> &mut Internals {
+        self.internals.get_or_insert_default()
+    }
+
     /// Nothing to remember: the entry can be dropped.
     pub fn is_default(&self) -> bool {
         *self == ControlState::default()
@@ -439,6 +480,10 @@ impl ValidityFlags {
 
     pub const fn bits(self) -> u16 {
         self.0
+    }
+
+    pub const fn from_bits(bits: u16) -> ValidityFlags {
+        ValidityFlags(bits)
     }
 
     pub const fn contains(self, other: ValidityFlags) -> bool {

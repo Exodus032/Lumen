@@ -13,7 +13,8 @@ use lumen_common::script::ScriptService;
 use lumen_script::ScriptEngine;
 use support::*;
 
-struct WithRtc;
+#[derive(Default)]
+struct WithRtc(lumen_rtc::Rtc);
 
 impl Fetcher for WithRtc {
     fn fetch(&self, _: &Request) -> lumen_common::Result<Response> {
@@ -21,7 +22,7 @@ impl Fetcher for WithRtc {
     }
 
     fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
-        Some(&lumen_rtc::Rtc)
+        Some(&self.0)
     }
 }
 
@@ -34,7 +35,7 @@ fn page() -> Fixture {
 
 fn page_with(engine: &ScriptEngine) -> Fixture {
     let mut f = fixture_with(engine, doc(), lumen_common::fakes::MapFetcher::new());
-    f.services.fetcher = Arc::new(WithRtc);
+    f.services.fetcher = Arc::new(WithRtc::default());
     f.ctx = engine.create_context(f.host.clone(), &f.services);
     f
 }

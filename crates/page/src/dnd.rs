@@ -5,9 +5,10 @@
 //! Chrome), again every [`REPEAT`] while the pointer rests; the release
 //! fires `drop` where the last `dragover` accepted it and `dragend` at the
 //! source. Text dropped on a field nobody handled the drop for is inserted.
-//! The script realm keeps the `DataTransfer` store; the engine has a copy
-//! ([`DragData`]) for child frames and for that text. A translucent picture
-//! of the source ([`DragImage`]) follows the pointer.
+//! From `dragstart` on the engine keeps what is dragged ([`DragData`]): a
+//! realm can be read by its page, so it gets only formats, file types and
+//! their number until a `drop` is dispatched in it ([`Dropped`]). A
+//! translucent picture of the source ([`DragImage`]) follows the pointer.
 //!
 //! Drags from elsewhere drive the same target events without a source (no
 //! `dragstart`/`drag`/`dragend`): files dragged from the OS
@@ -93,6 +94,13 @@ pub(crate) struct FileDrag {
     pub data: Option<Arc<DragData>>,
     target: Option<DropTarget>,
     operation: DragOperation,
+}
+
+/// The contents of the `drop` being dispatched (`DocState::dropped`).
+#[derive(Debug)]
+pub(crate) struct Dropped {
+    pub data: Option<Arc<DragData>>,
+    pub files: Vec<SelectedFile>,
 }
 
 /// Next [`FileDrag::id`] (process-wide, so a realm never sees one twice).
@@ -267,7 +275,9 @@ impl Engine {
                 }
             }
             Some(DropTarget::Frame(f)) => {
-                self.send_frame_drag(f, FileDragPhase::Over, pos, data, files.to_vec());
+                let data = data.map(|d| Arc::new(d.before_drop()));
+                let files = files.iter().map(SelectedFile::before_drop).collect();
+                self.send_frame_drag(f, FileDragPhase::Over, pos, data, files);
                 if new == old {
                     operation
                 } else {
@@ -293,7 +303,16 @@ impl Engine {
     ) -> bool {
         match target {
             Some(DropTarget::Element(n)) if operation != DragOperation::None => {
-                if self.dispatch_drag(n, "drop", true, operation, foreign, pos) {
+                let Some(state) = self.state() else {
+                    return false;
+                };
+                state.borrow_mut().dropped = Some(Dropped {
+                    data: data.cloned(),
+                    files: files.to_vec(),
+                });
+                let handled = self.dispatch_drag(n, "drop", true, operation, foreign, pos);
+                state.borrow_mut().dropped = None;
+                if handled {
                     return false;
                 }
                 if files.is_empty()
@@ -431,6 +450,10 @@ impl Engine {
                 Some(d) => {
                     if !files.is_empty() {
                         d.files = files;
+                    }
+                    // (With values once it is dropped.)
+                    if data.is_some() {
+                        d.data = data;
                     }
                     d
                 }

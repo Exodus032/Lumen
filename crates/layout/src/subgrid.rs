@@ -7,6 +7,8 @@
 //! those tracks as fixed ones and lay out normally. Grids without subgrids pay
 //! one look at each item's kind.
 
+use std::sync::Arc;
+
 use lumen_common::style::ComputedStyle;
 use taffy::{
     AvailableSpace, DetailedLayoutInfo, GridTemplateComponent, LayoutOutput, Line, MaybeResolve,
@@ -60,12 +62,50 @@ struct Area {
     rows: (usize, usize),
 }
 
+/// Where the items of grid `id` go. Their contents do not matter for that, so
+/// empty boxes stand in for them: subgrids nest, and laying out everything
+/// inside once more per level doubled the layout time of github.com. `None` as
+/// for [`measure`].
+fn place(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> Option<Vec<Area>> {
+    inputs.run_mode = RunMode::PerformLayout;
+    let items = items_of(tree, id);
+    let first = tree.nodes.len();
+    let plain = Arc::new(ComputedStyle::default());
+    let children = items
+        .into_iter()
+        .map(|item| {
+            let own = &tree.node(item).taffy;
+            let empty = taffy::Style {
+                display: taffy::Display::Block,
+                grid_column: own.grid_column.clone(),
+                grid_row: own.grid_row.clone(),
+                ..Default::default()
+            };
+            tree.push(BoxNode::new(BoxKind::Block, None, plain.clone(), empty))
+        })
+        .collect();
+    let grid = tree.node(id);
+    let mut stand_in = BoxNode::new(BoxKind::Grid, None, grid.style.clone(), grid.taffy.clone());
+    stand_in.children = children;
+    let stand_in = tree.push(stand_in);
+    compute_grid_layout(tree, stand_in, inputs);
+    let areas = tracks_of(tree, stand_in).map(|m| m.areas);
+    tree.grids.remove(&stand_in);
+    tree.nodes.truncate(first);
+    areas
+}
+
 /// Lay out grid `id` as it is and read where its items went and how large
 /// its tracks are. `None` with implicit tracks before the first line, which
 /// subgrids here do not support.
-fn measure(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> Option<Measured> {
+fn measure(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> Option<(f32, Measured)> {
     inputs.run_mode = RunMode::PerformLayout;
     let out = fit_content(tree, id, inputs, compute_grid_layout);
+    Some((out.size.width, tracks_of(tree, id)?))
+}
+
+/// What the layout of grid `id` noted.
+fn tracks_of(tree: &BoxTree, id: NodeId) -> Option<Measured> {
     let Some(DetailedLayoutInfo::Grid(info)) = tree.grids.get(&id) else {
         return None;
     };
@@ -75,7 +115,6 @@ fn measure(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> Option<Mea
     let sizes = |lines: &[Line<f32>]| lines.iter().map(|t| (t.end - t.start).abs()).collect();
     let line = |n: u16| usize::from(n.saturating_sub(1));
     Some(Measured {
-        width: out.size.width,
         columns: sizes(&info.columns.positions),
         rows: sizes(&info.rows.positions),
         areas: info
@@ -90,7 +129,6 @@ fn measure(tree: &mut BoxTree, id: NodeId, mut inputs: TaffyInput) -> Option<Mea
 }
 
 struct Measured {
-    width: f32,
     columns: Vec<f32>,
     rows: Vec<f32>,
     areas: Vec<Area>,
@@ -158,17 +196,17 @@ fn expand(
         width: AvailableSpace::MaxContent,
         height: AvailableSpace::MaxContent,
     };
-    let measured = measure(tree, id, free);
+    let placed = place(tree, id, free);
     let s = &mut tree.node_mut(id).taffy;
     (s.grid_template_columns, s.grid_template_rows) = template;
-    let Some(m) = measured else {
+    let Some(areas) = placed else {
         return;
     };
     let e = edges(tree, id, inputs.parent_size.width);
     let (_, across) = gutters(tree, grid, id, false);
     let (_, down) = gutters(tree, grid, id, true);
     let items = items_of(tree, id);
-    for (item, a) in items.into_iter().zip(m.areas) {
+    for (item, a) in items.into_iter().zip(areas) {
         let mut at = area;
         let mut space = around;
         if own.columns {
@@ -221,7 +259,7 @@ fn size_tracks(
     items: &Items,
     rows: bool,
     inputs: TaffyInput,
-) -> Option<Measured> {
+) -> Option<(f32, Measured)> {
     let grid = tree.node(id);
     let mut style = grid.taffy.clone();
     if !rows {
@@ -333,7 +371,7 @@ pub(crate) fn compute(
     for (&item, _) in items.iter().zip(&kinds).filter(|(_, k)| **k != none) {
         tree.node_mut(item).escapes = true;
     }
-    let placed = measure(tree, id, inputs)?;
+    let areas = place(tree, id, inputs)?;
     let template = {
         let s = &tree.node(id).taffy;
         (
@@ -347,7 +385,7 @@ pub(crate) fn compute(
             continue;
         }
         let mut all: Items = Vec::new();
-        for ((&item, kind), &area) in items.iter().zip(&kinds).zip(&placed.areas) {
+        for ((&item, kind), &area) in items.iter().zip(&kinds).zip(&areas) {
             if sub(kind) {
                 expand(tree, id, item, area, Around::zero(), rows, inputs, &mut all);
             } else {
@@ -355,12 +393,14 @@ pub(crate) fn compute(
             }
         }
         let sized = size_tracks(tree, id, &all, rows, inputs);
-        let Some(sized) = sized else { break };
+        let Some((width, sized)) = sized else {
+            break;
+        };
         let tracks = if rows { &sized.rows } else { &sized.columns };
         if !rows {
-            inputs.known_dimensions.width.get_or_insert(sized.width);
+            inputs.known_dimensions.width.get_or_insert(width);
         }
-        for ((&item, kind), area) in items.iter().zip(&kinds).zip(&placed.areas) {
+        for ((&item, kind), area) in items.iter().zip(&kinds).zip(&areas) {
             let span = if rows { area.rows } else { area.columns };
             if sub(kind)
                 && let Some(sizes) = tracks.get(span.0..span.1)

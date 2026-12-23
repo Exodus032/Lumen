@@ -119,6 +119,7 @@ mod canvas;
 mod code_cache;
 mod codec;
 mod context;
+mod csp;
 mod css;
 mod css_defaults;
 mod docwrite;
@@ -150,6 +151,7 @@ mod sw;
 mod trusted;
 // WebAssembly's only unsafe island: an ArrayBuffer aliasing wasmi linear
 // memory and re-entry from a host callback (PLAN.md §5).
+mod vitals;
 mod wasm;
 #[allow(unsafe_code)]
 mod wasm_abi;

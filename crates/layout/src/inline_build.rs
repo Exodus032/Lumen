@@ -17,20 +17,19 @@ use crate::inline::{
     Fallback, Fallbacks, FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap,
 };
 
-/// Spaces between tab stops: `tab-size`, a length as the nearest number of
-/// spaces.
-fn tab_size(text: &dyn TextSystem, style: &ComputedStyle) -> usize {
-    let Some(size) = style.property_text("tab-size") else {
-        return 8;
+/// The distance between tab stops (`tab-size`: a length, or a number of
+/// spaces with their letter- and word-spacing) and the least width of a tab.
+fn tab_stops(text: &dyn TextSystem, style: &ComputedStyle) -> (f32, f32) {
+    let space = text.shape(" ", &FontDescriptor::from_style(style)).width;
+    let spaces = |n: f32| n * (space + style.letter_spacing + style.word_spacing);
+    let stop = match style.property_text("tab-size") {
+        None => spaces(8.0),
+        Some(size) => match size.strip_suffix("px").map(str::parse::<f32>) {
+            Some(Ok(px)) => px,
+            _ => spaces(size.parse().unwrap_or(8.0)),
+        },
     };
-    let n = match size.strip_suffix("px").map(str::parse::<f32>) {
-        Some(Ok(px)) => {
-            let space = text.shape(" ", &FontDescriptor::from_style(style)).width;
-            if space > 0.0 { px / space } else { 0.0 }
-        }
-        _ => size.parse().unwrap_or(8.0),
-    };
-    n.round().clamp(0.0, 1000.0) as usize
+    (stop, space / 2.0)
 }
 
 pub(crate) fn font_info(text: &dyn TextSystem, style: &ComputedStyle) -> FontInfo {
@@ -59,8 +58,8 @@ pub(crate) struct RunBuilder<'t> {
     open: Vec<u32>,
     /// The previous character was a collapsible space (or we are at the start of a line).
     prev_space: bool,
-    /// Column for tab expansion in preserved white-space.
-    column: usize,
+    /// Some text holds preserved tabs.
+    tabs: bool,
     /// Whether the run holds anything that generates a line box.
     pub significant: bool,
     /// Out-of-flow boxes in this run (moved to the parent if the run is dropped).
@@ -86,7 +85,7 @@ impl<'t> RunBuilder<'t> {
             pending: Vec::new(),
             open: Vec::new(),
             prev_space: true,
-            column: 0,
+            tabs: false,
             significant: false,
             out_of_flow: Vec::new(),
             first_line: None,
@@ -187,7 +186,6 @@ impl<'t> RunBuilder<'t> {
         });
         self.significant = true;
         self.prev_space = false;
-        self.column = 0;
     }
 
     pub fn push_float(&mut self, node: NodeId) {
@@ -221,7 +219,6 @@ impl<'t> RunBuilder<'t> {
         });
         self.significant = true;
         self.prev_space = true;
-        self.column = 0;
     }
 
     /// Generated text (`::before`/`::after` content, inside markers)
@@ -241,7 +238,6 @@ impl<'t> RunBuilder<'t> {
         map: Vec<(u32, u32)>,
         style: &Arc<ComputedStyle>,
     ) {
-        self.column += text.chars().count();
         self.prev_space = false;
         self.flush_run(dom, false, text, map, style);
     }
@@ -301,7 +297,6 @@ impl<'t> RunBuilder<'t> {
                 }
             }
         } else {
-            let mut tabs = None;
             for (i, ch) in src.char_indices() {
                 match ch {
                     '\n' => {
@@ -315,22 +310,9 @@ impl<'t> RunBuilder<'t> {
                         self.push_break();
                     }
                     '\r' => {}
-                    '\t' => {
-                        let size = *tabs.get_or_insert_with(|| tab_size(self.text, style));
-                        let n = if size == 0 {
-                            0
-                        } else {
-                            size - self.column % size
-                        };
-                        for _ in 0..n {
-                            emit(&mut out, &mut map, ' ', i);
-                        }
-                        self.column += n;
-                        self.prev_space = false;
-                    }
                     _ => {
+                        self.tabs |= ch == '\t';
                         emit(&mut out, &mut map, ch, i);
-                        self.column += 1;
                         self.prev_space = false;
                     }
                 }
@@ -450,6 +432,18 @@ impl<'t> RunBuilder<'t> {
                 &fl,
             )));
         }
+        if self.tabs {
+            let (items, boxes) = (&content.items, &content.boxes);
+            let indent = if content.indent_applies {
+                content.text_indent.resolve(0.0)
+            } else {
+                0.0
+            };
+            place_tabs(text_sys, items, boxes, &mut content.texts, indent);
+            if let Some(fl) = &mut content.first_line {
+                place_tabs(text_sys, items, boxes, &mut fl.texts, indent);
+            }
+        }
         // Kept until emission: drop the growth slack.
         content.items.shrink_to_fit();
         content.boxes.shrink_to_fit();
@@ -460,6 +454,38 @@ impl<'t> RunBuilder<'t> {
     /// (`text-indent` applies).
     pub fn set_indent_applies(&mut self, applies: bool) {
         self.content.indent_applies = applies;
+    }
+}
+
+/// Widen every tab up to the next tab stop, counted from `x` and then from
+/// each forced break (where a line will wrap is not known yet).
+fn place_tabs(
+    text: &dyn TextSystem,
+    items: &[Item],
+    boxes: &[InlineBox],
+    texts: &mut [TextRun],
+    mut x: f32,
+) {
+    for item in items {
+        match *item {
+            Item::Text(t) => texts[t as usize].place_tabs(text, &mut x),
+            Item::Break { .. } => x = 0.0,
+            Item::Start(b) | Item::End(b) => {
+                let b = &boxes[b as usize];
+                let start = matches!(item, Item::Start(_));
+                let present = if start { b.start_edge } else { b.end_edge };
+                let s = &b.style;
+                if present {
+                    let (margin, border, padding) = if start != b.rtl {
+                        (s.margin.left, s.border_width.left, s.padding.left)
+                    } else {
+                        (s.margin.right, s.border_width.right, s.padding.right)
+                    };
+                    x += margin.resolve(0.0).unwrap_or(0.0) + border + padding.resolve(0.0);
+                }
+            }
+            Item::Atomic { .. } | Item::Float { .. } | Item::Abs { .. } => {}
+        }
     }
 }
 
@@ -692,14 +718,45 @@ impl TextRun {
         bounds: &[usize],
         level: u8,
     ) -> TextRun {
-        let bytes = text.as_bytes();
-        // Advances with letter- and word-spacing applied.
-        let mut prefix = Vec::with_capacity(glyphs.len() + 1);
+        let mut run = TextRun {
+            dom,
+            generated,
+            parent,
+            shift,
+            style,
+            text: text.into_boxed_str(),
+            map: map.into_boxed_slice(),
+            glyphs: glyphs.into_boxed_slice(),
+            prefix: Box::default(),
+            metrics,
+            fallbacks: None,
+            segs: Box::default(),
+            level,
+        };
+        run.measure();
+        run.segs = run.segments(bounds).into_boxed_slice();
+        run
+    }
+
+    /// Sum up the advances, with letter- and word-spacing applied.
+    fn measure(&mut self) {
+        let (style, bytes) = (&self.style, self.text.as_bytes());
+        let mut prefix = Vec::with_capacity(self.glyphs.len() + 1);
         prefix.push(0.0f32);
         let mut acc = 0.0f32;
         let mut prev_cluster = u32::MAX;
-        for g in &glyphs {
+        // Characters standing below each other take their height.
+        let stacked = crate::turn::orientation(style) == Some(crate::turn::Orientation::Upright);
+        for g in &self.glyphs {
             let mut a = g.x_advance;
+            if stacked {
+                let first = g.cluster != prev_cluster;
+                a = if first {
+                    self.metrics.ascent + self.metrics.descent
+                } else {
+                    0.0
+                };
+            }
             if g.cluster != prev_cluster {
                 a += style.letter_spacing;
                 if bytes.get(g.cluster as usize) == Some(&b' ') {
@@ -710,23 +767,45 @@ impl TextRun {
             acc += a;
             prefix.push(acc);
         }
-        let mut run = TextRun {
-            dom,
-            generated,
-            parent,
-            shift,
-            style,
-            text: text.into_boxed_str(),
-            map: map.into_boxed_slice(),
-            glyphs: glyphs.into_boxed_slice(),
-            prefix: prefix.into_boxed_slice(),
-            metrics,
-            fallbacks: None,
-            segs: Box::default(),
-            level,
-        };
-        run.segs = run.segments(bounds).into_boxed_slice();
-        run
+        self.prefix = prefix.into_boxed_slice();
+    }
+
+    /// See [`place_tabs`]; `x` is where the run starts, then where it ends.
+    fn place_tabs(&mut self, text: &dyn TextSystem, x: &mut f32) {
+        let bytes = self.text.as_bytes();
+        if bytes.contains(&b'\t') {
+            let (stop, least) = tab_stops(text, &self.style);
+            let spacing = self.style.letter_spacing;
+            // How much wider the tabs so far are than they were.
+            let mut grown = 0.0;
+            for (i, g) in self.glyphs.iter_mut().enumerate() {
+                if bytes.get(g.cluster as usize) != Some(&b'\t') {
+                    continue;
+                }
+                let width = if stop > 0.0 {
+                    let to_stop = stop - (*x + self.prefix[i] + grown).rem_euclid(stop);
+                    if to_stop < least {
+                        to_stop + stop
+                    } else {
+                        to_stop
+                    }
+                } else {
+                    spacing
+                };
+                grown += width - (self.prefix[i + 1] - self.prefix[i]);
+                g.x_advance = width - spacing;
+            }
+            self.measure();
+            let mut segs = std::mem::take(&mut self.segs);
+            for s in &mut segs {
+                s.width = self.width(s.start as usize, s.end as usize);
+                if s.trail_spaces > 0 {
+                    s.trail = self.width(s.ws_start as usize, s.end as usize);
+                }
+            }
+            self.segs = segs;
+        }
+        *x += self.prefix.last().copied().unwrap_or(0.0);
     }
 
     /// Records the fallback fonts of the run where they count.
@@ -784,10 +863,10 @@ impl TextRun {
         for w in bounds.windows(2) {
             let (s, e) = (w[0], w[1]);
             let mut ws_start = e;
-            while ws_start > s && bytes[ws_start - 1] == b' ' {
+            while ws_start > s && matches!(bytes[ws_start - 1], b' ' | b'\t') {
                 ws_start -= 1;
             }
-            let break_after = e < len || (ws.wraps() && bytes[len - 1] == b' ');
+            let break_after = e < len || (ws.wraps() && matches!(bytes[len - 1], b' ' | b'\t'));
             cuts.clear();
             if break_all || (wrap != Wrap::None && self.width(s, ws_start) > long_word) {
                 cuts.extend(

@@ -459,7 +459,13 @@ tag(MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStre
 const askRust = (start, empty) => new Promise(r => { if (!I.perm.platform(start, r)) r(empty); });
 // (Its natives answer these requests.)
 I.loadChunk('perm');
-const devices = () => askRust(id => (T.allDevices(id), true)).then(rows => rows.map(([kind, id, label, group]) => ({ kind, id, label, group, formats: [] })));
+// What the page may know at this moment: of a kind without the permission
+// one entry without names, if there is any device.
+const devices = async () => {
+  const rows = await askRust(id => (T.devices(id), true)), out = [];
+  for (let i = 0; i < rows.length; i++) { const r = rows[i]; out[i] = { kind: r[0], id: r[1], label: r[2], group: r[3], formats: [] }; }
+  return out;
+};
 const withFormats = d => askRust(id => T.cameraFormats(id, d.id), []).then(flat => {
   d.formats = [];
   for (let i = 0; i < flat.length; i += 3) d.formats.push({ w: flat[i], h: flat[i + 1], r: flat[i + 2] });
@@ -522,10 +528,16 @@ const getUserMedia = async (c, where) => {
   if (c !== undefined && c !== null && !isObject(c)) throw bad("The provided value is not of type 'UserMediaStreamConstraints'.");
   const audio = wants(c?.audio, api), video = wants(c?.video, api);
   if (!audio && !video) throw bad('At least one of audio and video must be requested');
-  const rows = await devices();
-  if ((audio && !rows.some(d => d.kind === 'audioinput')) || (video && !rows.some(d => d.kind === 'videoinput'))) throw domErr('NotFoundError', 'Requested device not found');
+  const present = async () => {
+    const rows = await devices();
+    if ((audio && !rows.some(d => d.kind === 'audioinput')) || (video && !rows.some(d => d.kind === 'videoinput'))) throw domErr('NotFoundError', 'Requested device not found');
+    return rows;
+  };
+  await present();
   const s = await I.perm.ask([...(audio ? ['microphone'] : []), ...(video ? ['camera'] : [])]);
   if (s !== 'granted') throw domErr('NotAllowedError', s === 'dismissed' ? 'Permission dismissed' : 'Permission denied');
+  // (Their names only now.)
+  const rows = await present();
   const tracks = [];
   try {
     if (audio) tracks.push(await openAudio(rows, audio));

@@ -34,14 +34,38 @@ mod transceiver;
 mod turn;
 mod wire;
 
+use std::io;
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lumen_common::rtc::{self, Configuration, Peer};
 
+/// A connection to a server, perhaps inside TLS to a proxy.
+#[derive(Debug)]
+pub struct Connection {
+    pub socket: TcpStream,
+    pub tls: Option<rustls::ClientConnection>,
+}
+
+/// Connects to a host and port through a proxy.
+pub type Tunnel = Arc<dyn Fn(&str, u16) -> io::Result<Connection> + Send + Sync>;
+
 /// The engine behind `RTCPeerConnection`; costs nothing until used.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Rtc;
+#[derive(Clone, Default)]
+pub struct Rtc {
+    tunnel: Option<Tunnel>,
+}
+
+impl Rtc {
+    /// Connections that send nothing past the proxy behind `tunnel`: only
+    /// TURN over TCP and TLS works then, and there are no other candidates.
+    pub fn through(tunnel: Tunnel) -> Rtc {
+        Rtc {
+            tunnel: Some(tunnel),
+        }
+    }
+}
 
 impl rtc::Certificate for cert::Certificate {
     fn expires_ms(&self) -> u64 {
@@ -65,7 +89,12 @@ impl rtc::RtcService for Rtc {
         waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Box<dyn Peer> {
         let cert = certificate.and_then(|c| c.as_any().downcast().ok());
-        Box::new(session::Session::new(configuration, cert, waker))
+        Box::new(session::Session::new(
+            configuration,
+            cert,
+            waker,
+            self.tunnel.clone(),
+        ))
     }
 
     fn codecs(&self, kind: rtc::MediaKind) -> Vec<rtc::CodecInfo> {

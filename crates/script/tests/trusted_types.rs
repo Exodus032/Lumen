@@ -14,7 +14,7 @@ const POLICY: &str = "const P = trustedTypes.createPolicy('p', { createHTML: s =
 /// A document whose response carried `csp`.
 fn document_with(csp: &str) -> Fixture {
     let mut d = doc();
-    d.csp = vec![csp.to_owned()];
+    set_csp(&mut d, csp);
     fixture_with(
         &ScriptEngine::new(),
         d,
@@ -404,6 +404,7 @@ fn violations_are_reported() {
         ],
     );
     d.append_child(head, meta);
+    d.declare_meta_policies();
     let mut f = fixture_with(
         &ScriptEngine::new(),
         d,
@@ -436,7 +437,7 @@ fn realms_enforce_their_own_policy() {
     use lumen_common::script::FrameInfo;
     use std::{cell::RefCell, rc::Rc};
     let mut d = doc();
-    d.csp = vec!["require-trusted-types-for 'script'".to_owned()];
+    set_csp(&mut d, "require-trusted-types-for 'script'");
     let body = d.body().unwrap();
     let iframe = d.create_element("iframe", vec![lumen_common::dom::Attribute::new("id", "f")]);
     d.append_child(body, iframe);

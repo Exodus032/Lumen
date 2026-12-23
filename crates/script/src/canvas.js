@@ -526,7 +526,8 @@ class ImageBitmap {
   get height() { return this[KEY].height; }
   close() {
     const s = this[KEY];
-    if (!s.closed) { s.closed = true; C.release(s.handle); }
+    // (Recorded draws still need it.)
+    if (!s.closed) { flushAll(); s.closed = true; C.release(s.handle); }
   }
 }
 // `straight`: uploads to WebGL take straight alpha (`premultiplyAlpha: 'none'`).
@@ -958,6 +959,8 @@ function resizeOffscreen(o, w, h) {
   }
   const k = s.ctx && s.ctx[KEY];
   if (k) discardOps(k);
+  // (Others may have recorded draws of this canvas.)
+  flushAll();
   s.w = w; s.h = h;
   if (s.element) {
     if (s.handle) C.resetHandle(s.handle, w, h, s.alpha);
@@ -1064,10 +1067,10 @@ defineProps(P, {
   reset() {
     const k = this[KEY];
     if (k.handle) {
+      // (After the draws others recorded of this canvas.)
       k.w.u8(13);
-      k.dirty = true;
-      dirtyStates.delete(k);
-      flushOne(k);
+      mark(k);
+      flushAll();
     }
     resetFields(k);
   },
@@ -1105,6 +1108,7 @@ defineProps(P, {
     if (image instanceof ImageData) throw new TypeError("Failed to execute 'createPattern': The provided value is not of type 'CanvasImageSource'.");
     flushAll();
     const info = sourceInfo(image);
+    usable(image, info, 'createPattern');
     if (!info || !info.id) return null;
     let clean, id = info.id;
     if (info.kind === 1) {
@@ -1113,7 +1117,11 @@ defineProps(P, {
       id = C.copy(id);
       if (!id) return null;
     }
-    else { const e = C.elementInfo(info.id); clean = !e || !!e[2]; }
+    else {
+      const e = C.elementInfo(info.id);
+      if (!e && !(info.w > 0)) return null;
+      clean = !e || !!e[2];
+    }
     const p = Object.create(CanvasPattern.prototype);
     Object.defineProperty(p, KEY, { value: { kind: info.kind === 1 ? 'surface' : 'node', id, repeat: code, m: null, clean }, configurable: true });
     if (info.kind === 1) keep(p, id);
@@ -1265,8 +1273,18 @@ function pathArgs(k, args) {
   return { path: path ? path[KEY] : k.path, rule };
 }
 
+// Closed bitmaps and canvases without pixels cannot be drawn.
+function usable(source, info, method) {
+  const why = source instanceof ImageBitmap ? !info && 'The image source is detached.'
+    : info && info.kind === 1 && !(info.w > 0 && info.h > 0) && `The image argument is a canvas element with a width or height of 0.`;
+  if (why) throw domErr('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': ${why}`);
+}
+
 function recordDrawImage(k, args) {
+  // (Recorded draws take their sources as they are now.)
+  flushAll();
   const info = sourceInfo(args[0]);
+  usable(args[0], info, 'drawImage');
   if (!info) throw new TypeError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData or OffscreenCanvas)'.");
   if (!(info.w > 0) || !(info.h > 0)) return;
   // (Arguments that are not finite draw nothing.)
@@ -1278,12 +1296,7 @@ function recordDrawImage(k, args) {
     sx = num(args[1]); sy = num(args[2]); sw = num(args[3]); sh = num(args[4]);
     dx = num(args[5]); dy = num(args[6]); dw = num(args[7]); dh = num(args[8]);
   } else throw new TypeError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': Valid arities are: [3, 5, 9], but " + args.length + ' arguments provided.');
-  if (!(sw > 0) || !(sh > 0)) {
-    if (sw < 0 || sh < 0) throw domErr('IndexSizeError', "Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The source width is 0.");
-    return;
-  }
-  if (!dw || !dh) return;
-  flushAll();
+  if (!sw || !sh || !dw || !dh) return;
   if (!k.handle || !info.id) return;
   if (info.scaleX !== undefined) { sx *= info.scaleX; sw *= info.scaleX; sy *= info.scaleY; sh *= info.scaleY; }
   const w = k.w;
@@ -1375,6 +1388,7 @@ I.canvasResized = function (el) {
     return;
   }
   discardOps(k);
+  flushAll();
   const w = attrDim(el, 'width', 300), h = attrDim(el, 'height', 150);
   k.handle = C.reset(nid(el), w >>> 0, h >>> 0) || 0;
   k.bw = k.handle ? w : 0;
@@ -1447,6 +1461,7 @@ I.ImageBitmap = ImageBitmap;
 I.bitmapClean = b => C.clean(b[KEY].handle);
 I.bitmapTransfer = (b, ticket) => {
   const s = b[KEY];
+  flushAll();
   C.send(s.handle, ticket);
   unused.unregister(b);
   s.closed = true;

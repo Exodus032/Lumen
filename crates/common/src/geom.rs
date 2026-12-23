@@ -121,6 +121,12 @@ impl Rect {
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
+    /// Every edge on the nearest whole px.
+    pub fn snapped(&self) -> Rect {
+        let (x, y) = (self.x.round(), self.y.round());
+        Rect::new(x, y, self.max_x().round() - x, self.max_y().round() - y)
+    }
+
     pub fn translate(&self, dx: f32, dy: f32) -> Rect {
         Rect::new(self.x + dx, self.y + dy, self.width, self.height)
     }

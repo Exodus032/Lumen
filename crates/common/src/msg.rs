@@ -23,6 +23,7 @@
 //!   (`scrollY`, viewport-relative rects) via [`EngineCommand::ScrollPosition`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use crate::display::DisplayList;
@@ -89,6 +90,114 @@ pub struct SessionEntry {
     /// Position in the list and the list's length.
     pub index: u32,
     pub length: u32,
+    /// The Navigation API's view of the list.
+    pub nav: NavList,
+}
+
+/// What the Navigation API knows of one session-history entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavEntry {
+    /// `key` stays when the entry is replaced, `id` does not (random).
+    pub key: u64,
+    pub id: u64,
+    /// `navigation.updateCurrentEntry({ state })` as JSON.
+    pub state: Option<Arc<str>>,
+    pub url: Url,
+    /// [`SessionEntry::document`] of the entry, and that document's origin
+    /// once it was shown: script sees only entries of its own origin.
+    pub document: u64,
+    pub origin: Option<Origin>,
+}
+
+impl NavEntry {
+    pub fn new(url: Url, document: u64) -> NavEntry {
+        NavEntry {
+            key: NavEntry::fresh(),
+            id: NavEntry::fresh(),
+            state: None,
+            url,
+            document,
+            origin: None,
+        }
+    }
+
+    /// A number no other entry has.
+    pub fn fresh() -> u64 {
+        use std::hash::BuildHasher;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::hash::RandomState::new().hash_one(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The list's entries and which of them is the current one. Empty until a
+/// document has loaded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavList {
+    pub entries: Arc<Vec<NavEntry>>,
+    pub at: usize,
+}
+
+impl NavList {
+    pub fn current(&self) -> Option<&NavEntry> {
+        self.entries.get(self.at)
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut NavEntry> {
+        Arc::make_mut(&mut self.entries).get_mut(self.at)
+    }
+
+    /// An entry for `url` after the current one, instead of those there.
+    /// (made by the same document).
+    pub fn push(&mut self, url: Url) {
+        let entries = Arc::make_mut(&mut self.entries);
+        entries.truncate(self.at + 1);
+        let mut entry = NavEntry::new(url, 0);
+        if let Some(current) = entries.last() {
+            entry.document = current.document;
+            entry.origin.clone_from(&current.origin);
+        }
+        entries.push(entry);
+        if entries.len() > MAX_SESSION_ENTRIES as usize {
+            entries.remove(0);
+        }
+        self.at = entries.len() - 1;
+    }
+
+    /// A document of `origin` shows the current entry at `url`.
+    pub fn show(&mut self, url: Url, document: u64, origin: Origin) {
+        if self.current().is_none() {
+            self.entries = Arc::new(vec![NavEntry::new(url.clone(), document)]);
+            self.at = 0;
+        }
+        if let Some(entry) = self.current_mut() {
+            entry.url = url;
+            entry.document = document;
+            entry.origin = Some(origin);
+        }
+    }
+
+    /// The entries script of `origin` may see: those around the current one
+    /// that are of that origin, as a range.
+    pub fn visible(&self, origin: &Origin) -> std::ops::Range<usize> {
+        let same = |i: usize| self.entries[i].origin.as_ref() == Some(origin);
+        if self.at >= self.entries.len() || !same(self.at) {
+            return 0..0;
+        }
+        let start = (0..self.at).rev().take_while(|&i| same(i)).last();
+        let end = (self.at + 1..self.entries.len())
+            .take_while(|&i| same(i))
+            .last();
+        start.unwrap_or(self.at)..end.unwrap_or(self.at) + 1
+    }
+
+    /// The current entry was replaced by one for `url`.
+    pub fn replace(&mut self, url: Url) {
+        if let Some(entry) = self.current_mut() {
+            entry.id = NavEntry::fresh();
+            entry.state = None;
+            entry.url = url;
+        }
+    }
 }
 
 impl Default for SessionEntry {
@@ -100,13 +209,15 @@ impl Default for SessionEntry {
             manual_scroll: false,
             index: 0,
             length: 1,
+            nav: NavList::default(),
         }
     }
 }
 
 impl SessionEntry {
     /// The entry the same document appends after this one (`pushState`, a
-    /// fragment navigation); entries ahead of this one are dropped.
+    /// fragment navigation); entries ahead of this one are dropped. The
+    /// caller, who knows its URL, adds it to `nav`.
     pub fn pushed(&self, state: Option<Arc<str>>) -> SessionEntry {
         let index = (self.index + 1).min(MAX_SESSION_ENTRIES - 1);
         SessionEntry {
@@ -116,6 +227,7 @@ impl SessionEntry {
             manual_scroll: self.manual_scroll,
             index,
             length: index + 1,
+            nav: self.nav.clone(),
         }
     }
 }
@@ -439,9 +551,10 @@ pub enum EngineCommand {
     /// Clipboard text for the paste the engine asked for with
     /// [`EngineEvent::RequestPaste`] (empty when the clipboard has no text).
     Paste(String),
-    /// Answer to [`EngineEvent::FileChooser`]: the chosen files (empty: the
-    /// user canceled; the input gets a `cancel` event).
-    FilesChosen(Vec<SelectedFile>),
+    /// Answer to [`EngineEvent::FileChooser`]: the number of the request and
+    /// the chosen files (empty: the user canceled; the input gets a `cancel`
+    /// event). They reach the input that asked or none.
+    FilesChosen(u64, Vec<SelectedFile>),
     /// Files dragged from the OS over the page area (`pos` in document px):
     /// HTML drag events with `DataTransfer.types` = `["Files"]`. `files`
     /// starts the drag (with `Over`, or `Drop` without a preceding `Over`)
@@ -453,7 +566,9 @@ pub enum EngineCommand {
     },
     /// A drag that started in a document around this frame is over it (or,
     /// with `files`, one from the OS): like [`EngineCommand::FileDrag`],
-    /// carrying `data`. Answered with [`EngineEvent::DragOperation`].
+    /// carrying `data`. Until `Drop`, `data` and `files` are what
+    /// `before_drop()` leaves of them: the frame may belong to anyone.
+    /// Answered with [`EngineEvent::DragOperation`].
     FrameDrag {
         phase: FileDragPhase,
         pos: Point,
@@ -521,6 +636,15 @@ pub enum EngineCommand {
         message: crate::script::PostedMessage,
         origin: String,
         from: Option<u32>,
+        target: String,
+    },
+    /// `top.postMessage` from a frame that is not a child of this document,
+    /// or an answer to one: like [`EngineCommand::WindowMessage`], from the
+    /// browsing context `from` of this tab ([`crate::script::ScriptHost::post_to_frame`]).
+    ContextMessage {
+        message: crate::script::PostedMessage,
+        origin: String,
+        from: u32,
         target: String,
     },
     /// The tab was opened from a sandboxed frame: every document it shows
@@ -606,6 +730,19 @@ pub struct DragData {
 }
 
 impl DragData {
+    /// What a document may know of the drag before it is dropped there: the
+    /// formats, without their values.
+    pub fn before_drop(&self) -> DragData {
+        DragData {
+            items: self
+                .items
+                .iter()
+                .map(|(format, _)| (format.clone(), String::new()))
+                .collect(),
+            effect_allowed: self.effect_allowed.clone(),
+        }
+    }
+
     fn get(&self, format: &str) -> Option<&str> {
         let (_, value) = self.items.iter().find(|(f, _)| f == format)?;
         Some(value)
@@ -645,6 +782,9 @@ pub enum FileDragPhase {
 /// A file input asks for files ([`EngineEvent::FileChooser`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileChooserRequest {
+    /// Given back in [`EngineCommand::FilesChosen`]; new per request, in all
+    /// tabs and frames.
+    pub id: u64,
     /// `multiple`: allow several files.
     pub multiple: bool,
     /// `webkitdirectory`: pick a folder; every file below it is chosen.
@@ -677,6 +817,12 @@ pub enum Disposition {
     NewBackgroundTab,
     /// Ctrl+Shift+click, `window.open()`, `target=_blank` from script.
     NewForegroundTab,
+}
+
+/// A name for a window script opens, unique in the process.
+pub fn next_popup_handle() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Engine → shell. For one navigation the order is:
@@ -750,10 +896,14 @@ pub enum EngineEvent {
     DocumentOrigin(Origin),
     /// `window.open(url, …)` with an opener (user gesture): the shell opens
     /// `url` in a new foreground tab whose `window.opener` is this document;
-    /// `handle` names that window in later window events.
+    /// `handle` ([`next_popup_handle`]) names that window in later window
+    /// events, `name` is its `window.name`. Also a link or form (`post`)
+    /// whose target names no window yet.
     OpenPopup {
         url: Url,
         handle: u32,
+        name: String,
+        post: Option<Arc<PostData>>,
         initiator: Initiator,
     },
     /// `postMessage` to another window: this document's opener (`to:
@@ -768,10 +918,12 @@ pub enum EngineEvent {
     /// `popup.close()` (`Some(handle)`) or `window.close()` (`None`; only
     /// a script-opened tab closes).
     CloseWindow(Option<u32>),
-    /// `popup.location = url`.
+    /// `popup.location = url`, or a link or form whose target is the name of
+    /// a popup of this document.
     NavigatePopup {
         handle: u32,
         url: Url,
+        post: Option<Arc<PostData>>,
         initiator: Initiator,
     },
     /// Scroll so that this document point is at the top of the viewport
@@ -792,6 +944,17 @@ pub enum EngineEvent {
     /// `history.scrollRestoration` of the current entry was set (`true`:
     /// `"manual"`, the shell and engine do not restore its scroll offset).
     ScrollRestoration(bool),
+    /// What a page using the Navigation API told about the entry at list
+    /// position `index` that it made or changed.
+    NavigationEntry {
+        index: u32,
+        key: u64,
+        id: u64,
+        state: Option<Arc<str>>,
+    },
+    /// The entry of the navigation about to start (`OpenUrl`) gets this
+    /// Navigation API state (`navigation.navigate(url, { state })`).
+    NavigationState(Arc<str>),
     /// `history.back()`/`forward()`/`go(delta)`: move in session history
     /// (0: `location.reload()`).
     HistoryTraverse(i32),

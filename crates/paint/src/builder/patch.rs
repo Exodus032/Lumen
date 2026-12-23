@@ -84,6 +84,8 @@ pub(super) struct Table {
     units: Vec<Unit>,
     /// `(item index, clip key)` of every push, ascending.
     pushes: Vec<(u32, u64)>,
+    /// 3D scenes painted; their insides are not in `units`.
+    scenes: u32,
 }
 
 impl Table {
@@ -92,6 +94,7 @@ impl Table {
         frags: usize,
         mut units: Vec<Unit>,
         mut pushes: Vec<(u32, u64)>,
+        scenes: u32,
     ) -> Table {
         units.sort_unstable_by_key(|u| (u.frag, u.kind as u8));
         units.shrink_to_fit();
@@ -104,6 +107,7 @@ impl Table {
             frags,
             units,
             pushes,
+            scenes,
         }
     }
 
@@ -125,6 +129,7 @@ impl Table {
                     Some(
                         DisplayItem::PushClip { .. }
                             | DisplayItem::PushMask { .. }
+                            | DisplayItem::PushMaskLayers { .. }
                             | DisplayItem::PushTextMask { .. }
                             | DisplayItem::PushFilter { .. }
                             | DisplayItem::PushClipPolygon { .. }
@@ -163,6 +168,7 @@ fn signature(items: &[DisplayItem]) -> u64 {
             DisplayItem::PushMask { tiling, .. } => {
                 (7, tiling.area.x.to_bits(), tiling.area.y.to_bits())
             }
+            DisplayItem::PushMaskLayers { layers } => (23, layers.len() as u32, 0),
             DisplayItem::PushGradientMask { tiling, .. } => {
                 (22, tiling.area.x.to_bits(), tiling.area.y.to_bits())
             }
@@ -298,6 +304,18 @@ fn plan<'t>(
         let n = nodes.entry(r.node).or_insert((false, true));
         *n = (n.0 | r.restacked, n.1 & r.own);
     }
+    // A scene paints as a whole: planes change places with their depth.
+    let scenes = b.planes.as_ref().map_or(0, |p| p.scene_count());
+    if scenes != table.scenes {
+        return None;
+    }
+    for path in &mut found {
+        let planes = b.planes.as_ref().filter(|_| scenes > 0);
+        let root = planes.and_then(|p| path.iter().position(|&i| p.scene_of(i).is_some()));
+        if let Some(k) = root {
+            path.truncate(k + 1);
+        }
+    }
     let mut own: Vec<(Vec<u32>, Unit)> = Vec::new();
     let mut hits = 0;
     for (i, f) in tree.fragments.iter().enumerate() {
@@ -336,6 +354,12 @@ fn plan<'t>(
         }
         while !b.is_stacking_context(*path.last()?) {
             path.pop();
+        }
+        if scenes > 0
+            && let Some(planes) = &b.planes
+            && let Some(k) = path.iter().position(|&i| planes.scene_of(i).is_some())
+        {
+            path.truncate(k + 1);
         }
         if path.last() == Some(&root.0) {
             return None;
@@ -754,6 +778,7 @@ impl<'l> Splice<'_, 'l> {
             item,
             DisplayItem::PushClip { .. }
                 | DisplayItem::PushMask { .. }
+                | DisplayItem::PushMaskLayers { .. }
                 | DisplayItem::PushTextMask { .. }
                 | DisplayItem::PushFilter { .. }
                 | DisplayItem::PushClipPolygon { .. }
@@ -779,6 +804,7 @@ impl<'l> Splice<'_, 'l> {
         match item {
             DisplayItem::PushClip { .. }
             | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
             | DisplayItem::PushClipPolygon { .. } => {
@@ -803,6 +829,7 @@ impl<'l> Splice<'_, 'l> {
         match item {
             DisplayItem::PushClip { .. }
             | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
             | DisplayItem::PushClipPolygon { .. } => {
@@ -915,6 +942,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
                     i,
                     DisplayItem::PushClip { .. }
                         | DisplayItem::PushMask { .. }
+                        | DisplayItem::PushMaskLayers { .. }
                         | DisplayItem::PushTextMask { .. }
                         | DisplayItem::PushFilter { .. }
                         | DisplayItem::PushClipPolygon { .. }
@@ -1021,6 +1049,8 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
         &mut s.b.list,
         DisplayList::new(Size::new(0.0, 0.0), Color::TRANSPARENT),
     );
-    let table = Table::new(&list, frags, units, pushes);
+    // `plan` saw as many scenes as before.
+    let scenes = s.b.planes.as_ref().map_or(0, |p| p.scene_count());
+    let table = Table::new(&list, frags, units, pushes, scenes);
     (list, table)
 }

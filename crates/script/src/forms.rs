@@ -13,12 +13,14 @@ use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use lumen_common::dom::{Document, ElementState, Namespace, NodeId};
-use lumen_common::forms::{EntryValue, FileData, InputType, SelectedFile, TextSelection};
+use lumen_common::forms::{
+    EntryValue, FileData, InputType, ScriptFile, SelectedFile, TextSelection, ValidityFlags,
+};
 use lumen_common::geom::Point;
 use lumen_common::msg::{ConsoleLevel, ConsoleMessage, DragData, EngineEvent};
 use lumen_common::script::DragOperation;
 use lumen_common::security::Sandbox;
-use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, Object, Result, Value};
+use rquickjs::{Array, ArrayBuffer, Ctx, Exception, FromJs, Function, Object, Result, Value};
 
 use crate::natives::{Nullable, ids, js_bytes, node, opt};
 use crate::shared::Shared;
@@ -156,13 +158,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("flags", |sh, ctx: Ctx<'js>, raw: u32| -> Result<u32> {
         let el = id(&ctx, &sh, raw)?;
         let mut host = sh.host.borrow_mut();
-        host.form_sync();
+        host.form_sync_around(el);
         Ok(host.document().element_state(el).bits())
     });
     // The `CHECKED` ones among `list` (option lists: one sync for all).
     def!("checkedAmong", |sh, list: Vec<u32>| -> Result<Vec<u32>> {
         let mut host = sh.host.borrow_mut();
-        host.form_sync();
+        match list.first() {
+            Some(&first) if (first as usize) < host.document().len() => {
+                host.form_sync_around(NodeId::from_index(first as usize));
+            }
+            _ => return Ok(Vec::new()),
+        }
         let d = host.document();
         Ok(list
             .into_iter()
@@ -382,10 +389,115 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                     Value::new_int(ctx.clone(), file_handle(&sh, f) as i32)
                 }
                 EntryValue::File(None) => Value::new_int(ctx.clone(), -1),
+                EntryValue::Blob(f) => {
+                    let parts = Array::new(ctx.clone())?;
+                    parts.set(0, &*f.name)?;
+                    parts.set(1, &*f.mime)?;
+                    parts.set(2, ArrayBuffer::new_copy(ctx.clone(), &f.bytes)?)?;
+                    parts.into_value()
+                }
             };
             out.set(2 * i + 1, value)?;
         }
         Ok(out)
+    });
+    // `ElementInternals` of custom elements. An entry list from script is
+    // `[name | null, value, …]`: a value is a string, a file's handle, or
+    // `[name, type, ArrayBuffer]`.
+    fn entry_list<'js>(
+        sh: &Shared,
+        ctx: &Ctx<'js>,
+        flat: &Array<'js>,
+    ) -> Result<Vec<(Option<String>, EntryValue)>> {
+        let mut out = Vec::with_capacity(flat.len() / 2);
+        for i in (0..flat.len() / 2).map(|i| 2 * i) {
+            let value: Value<'js> = flat.get(i + 1)?;
+            let value = if let Some(handle) = value.as_int() {
+                let known = sh.host_files.borrow();
+                EntryValue::File(
+                    usize::try_from(handle)
+                        .ok()
+                        .and_then(|h| known.get(h)?.get()),
+                )
+            } else if let Some(parts) = value.as_array() {
+                EntryValue::Blob(std::sync::Arc::new(ScriptFile {
+                    name: parts.get(0)?,
+                    mime: parts.get(1)?,
+                    bytes: crate::natives::js_bytes(parts.get(2)?).unwrap_or_default(),
+                }))
+            } else {
+                EntryValue::Text(String::from_js(ctx, value)?)
+            };
+            out.push((flat.get::<Option<String>>(i)?, value));
+        }
+        Ok(out)
+    }
+    def!("associate", |sh, ctx: Ctx<'js>, raw: u32| -> Result<()> {
+        let el = id(&ctx, &sh, raw)?;
+        sh.with_doc_mut(|d| d.set_element_state(el, ElementState::FORM_ASSOCIATED, true));
+        sh.host.borrow_mut().internals_changed();
+        Ok(())
+    });
+    def!("associated", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32|
+     -> Result<bool> {
+        sh.with_doc(|d| {
+            Ok(d.element_state(node(&ctx, d, raw)?)
+                .contains(ElementState::FORM_ASSOCIATED))
+        })
+    });
+    def!("setInternalsValue", |sh,
+                               ctx: Ctx<'js>,
+                               raw: u32,
+                               flat: Array<'js>|
+     -> Result<()> {
+        let value = entry_list(&sh, &ctx, &flat)?;
+        let el = id(&ctx, &sh, raw)?;
+        sh.with_doc_mut(|d| d.control_mut(el).internals_mut().value = value);
+        Ok(())
+    });
+    def!("setInternalsValidity", |sh,
+                                  ctx: Ctx<'js>,
+                                  raw: u32,
+                                  flags: u16,
+                                  message: String,
+                                  anchor: Option<u32>|
+     -> Result<()> {
+        let el = id(&ctx, &sh, raw)?;
+        let anchor = anchor.map(|a| id(&ctx, &sh, a)).transpose()?;
+        sh.with_doc_mut(|d| {
+            let internals = d.control_mut(el).internals_mut();
+            internals.flags = ValidityFlags::from_bits(flags);
+            internals.message = message.into();
+            internals.anchor = anchor;
+        });
+        sh.host.borrow_mut().internals_changed();
+        Ok(())
+    });
+    def!("setCustomStates", |sh,
+                             ctx: Ctx<'js>,
+                             raw: u32,
+                             states: Vec<String>|
+     -> Result<()> {
+        let el = id(&ctx, &sh, raw)?;
+        let states = states.into_iter().map(Into::into).collect();
+        sh.with_doc_mut(|d| d.set_custom_states(el, states));
+        Ok(())
+    });
+    def!("setEntries", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32,
+                        flat: Array<'js>|
+     -> Result<()> {
+        let form = id(&ctx, &sh, raw)?;
+        let entries = entry_list(&sh, &ctx, &flat)?;
+        let entries = entries
+            .into_iter()
+            .map(|(name, value)| (name.unwrap_or_default(), value))
+            .collect();
+        sh.host.borrow_mut().set_form_entries(form, entries);
+        Ok(())
     });
     // The selected files of a file input, as handles.
     def!("files", |sh, ctx: Ctx<'js>, raw: u32| -> Result<Vec<u32>> {
@@ -492,13 +604,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             )),
         }
     });
-    // Handles of the files of the OS drag being dispatched.
+    // Types of the files of the OS drag being dispatched.
+    def!("dragFileTypes", |sh| -> Result<Vec<String>> {
+        Ok(sh.host.borrow().drag_file_types())
+    });
+    // Handles of the files of the `drop` being dispatched (none before it:
+    // a handle is all it takes to read a file).
     def!("dragFiles", |sh| -> Result<Vec<u32>> {
         let files = sh.host.borrow().drag_files();
         Ok(files.into_iter().map(|f| file_handle(&sh, f)).collect())
     });
-    // `[effectAllowed, format, value, …]` of the drag from a document
-    // around this frame (empty: files from the OS).
+    // `[effectAllowed, format, value, …]` of the drag being dispatched
+    // (empty: files from the OS); the values are "" except for a `drop`.
     def!("dragItems", |sh| -> Result<Vec<String>> {
         let data = sh.host.borrow().drag_data();
         Ok(data.map_or(Vec::new(), |d| {

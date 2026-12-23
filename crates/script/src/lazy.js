@@ -166,12 +166,9 @@ class FormData {
       if (!F.isSubmitButton(sid)) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
       if (F.owner(sid) !== form[ID]) throw domErr('NotFoundError', "Failed to construct 'FormData': The specified element is not owned by this form element.");
     }
-    // File entries come as handles (-1: a file input without files).
-    const flat = F.entries(form[ID], sid);
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      const v = flat[i + 1];
-      this[KEY].push([flat[i], typeof v !== 'number' ? v : v < 0 ? new File([], '', { type: 'application/octet-stream' }) : I.hostFile(v)]);
-    }
+    I.loadChunk('forms');
+    fillFormData(this, form, sid);
+    I.fireFormData(form, this);
   }
   append(k, v, name) { this[KEY].push([String(k), entryValue(v, name)]); }
   set(k, v, name) { k = String(k); const l = this[KEY]; const i = l.findIndex(e => e[0] === k); const val = entryValue(v, name); if (i < 0) l.push([k, val]); else { l[i][1] = val; this[KEY] = l.filter((e, j) => e[0] !== k || j === i); } }
@@ -185,6 +182,19 @@ class FormData {
   *values() { for (const e of this[KEY]) yield e[1]; }
   [Symbol.iterator]() { return this.entries(); }
 }
+// File entries come as handles (-1: a file input without files) or as the
+// `[name, type, bytes]` of a file script made.
+function fillFormData(data, form, sid) {
+  const flat = I.F.entries(form[ID], sid);
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    const v = flat[i + 1];
+    data[KEY].push([flat[i], typeof v === 'string' ? v : typeof v === 'object' ? new File([v[2]], v[0], { type: v[1] }) : v < 0 ? new File([], '', { type: 'application/octet-stream' }) : I.hostFile(v)]);
+  }
+}
+I.formDataOf = (form, sid) => { const data = new FormData(); fillFormData(data, form, sid); return data; };
+// The entries in the form the page takes them (see `forms.rs`).
+I.formValue = v => (typeof v === 'string' ? v : v[KEY].handle !== undefined ? v[KEY].handle : [v.name, v.type, v[KEY].bytes.slice().buffer]);
+I.formEntries = data => data[KEY].flatMap(([k, v]) => [k, I.formValue(v)]);
 function entryValue(v, name) {
   if (v instanceof Blob) {
     if (v instanceof File && name === undefined) return v;
@@ -564,6 +574,11 @@ async function fetch(input, init = undefined) {
     });
   });
 }
+
+// A web font for `FontFace` (`font-src` decides, not `connect-src`).
+I.fetchFont = url => new Promise((resolve, reject) => {
+  pending.set(N.netStart(describe(new Request(url)[KEY], { font: true })), res => (res.error != null ? reject(res.error) : resolve(responseFrom(res))));
+});
 
 // --- XMLHttpRequest ---------------------------------------------------------
 class XMLHttpRequestEventTarget extends EventTarget {}
@@ -1367,11 +1382,13 @@ I.getters(ResizeObserverEntry.prototype, Object.fromEntries(
 // --- PerformanceObserver ---------------------------------------------------
 // Entries are queued and the callback runs in a microtask (Chrome delivers
 // them after the task that recorded the entry).
-// Chrome's supported entry types. We deliver the five this engine records;
-// the others are accepted (buffered observers of them simply stay empty).
+// Chrome's supported entry types. `element` and `long-animation-frame` are
+// accepted, but never recorded.
+I.observeVitals = types => { I.loadChunk('vitals'); I.observeVitals(types); };
 //# part observer
 const PERF_TYPES = ['element', 'event', 'first-input', 'largest-contentful-paint', 'layout-shift',
   'long-animation-frame', 'longtask', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state'];
+const VITAL_TYPES = ['event', 'first-input', 'largest-contentful-paint', 'layout-shift', 'longtask', 'visibility-state'];
 const OBS = Symbol('perf-observer');
 const observerStates = new Set();
 let observerScheduled = false;
@@ -1390,7 +1407,7 @@ I.perfNotify = entry => {
   let any = false;
   for (const o of observerStates) {
     const s = o[OBS];
-    if (s.types.includes(entry.entryType)) { s.records.push(entry); any = true; }
+    if (s.types.includes(entry.entryType) && !(entry.entryType === 'event' && entry.duration < (s.threshold || 104))) { s.records.push(entry); any = true; }
   }
   if (any) scheduleObservers();
 };
@@ -1423,16 +1440,21 @@ class PerformanceObserver {
     }
     types = types.filter(t => t !== null);
     if (!types.length) return;
-    s.types = types;
+    // (`type` adds to what is observed; `entryTypes` replaces it.)
+    s.types = opts.type !== undefined ? [...new Set([...s.types, ...types])] : types;
+    const threshold = Number(opts.durationThreshold);
+    if (opts.type === 'event') s.threshold = Math.max(16, opts.durationThreshold === undefined ? 104 : threshold || 0);
     observerStates.add(this);
-    if (opts.buffered) {
+    const vital = types.some(t => VITAL_TYPES.includes(t)) && 'observeVitals' in I;
+    if (vital) I.observeVitals(types);
+    if (opts.buffered && opts.type !== undefined) {
       const buffered = [];
-      for (const t of types) for (const e of I.performance.getEntriesByType(t)) buffered.push(e);
+      for (const e of vital ? I.vitalEntries(types[0]) : I.performance.getEntriesByType(types[0])) buffered.push(e);
       s.records = s.records.concat(buffered.filter(e => !s.records.includes(e)));
       if (s.records.length) scheduleObservers();
     }
   }
-  disconnect() { observerStates.delete(this); this[OBS].records = []; }
+  disconnect() { observerStates.delete(this); this[OBS].records = []; this[OBS].types = []; }
   takeRecords() { const r = this[OBS].records; this[OBS].records = []; return r; }
   static get supportedEntryTypes() { return PERF_TYPES.slice(); }
 }
@@ -1761,25 +1783,18 @@ class CSSStyleDeclaration {
   constructor() { illegal(); }
 }
 const declOps = {
-  list(t) { const k = t[KEY]; return k.computed ? N.csAll(k.id, k.pseudo) : inlineDecls(N.getAttr(k.id, 'style') || ''); },
+  list(t) { const k = t[KEY]; return k.computed ? N.csAll(k.id, k.pseudo) : inlineDecls(N.inlineStyle(k.id) || ''); },
   write(t, list) {
     const k = t[KEY];
     if (k.computed) throw domErr('NoModificationAllowedError', 'computed style is read-only');
     const text = cssBlock.text(list);
     declMemo = { text, list };
-    setAttr(k.id, 'style', text);
-    // Inline-style writes on elements with a filled animation (see the
-    // `wc` chunk's `restore`).
-    const w = I.styleWrites;
-    if (w && w.has(k.id)) {
-      w.set(k.id, w.get(k.id) + 1);
-      I.refill(k.id);
-    }
+    setAttr(k.id, 'style', text, true);
   },
   get(t, name) {
     const k = t[KEY];
-    if (k.computed) return N.cs(k.id, k.pseudo, name);
-    return cssBlock.get(inlineDecls(N.getAttr(k.id, 'style') || ''), name);
+    if (k.computed) { if (I.flushSheets) I.flushSheets(); return N.cs(k.id, k.pseudo, name); }
+    return cssBlock.get(inlineDecls(N.inlineStyle(k.id) || ''), name);
   },
 };
 getters(CSSStyleDeclaration.prototype, {
@@ -1813,6 +1828,7 @@ defineProps(CSSStyleDeclaration.prototype, {
   },
   item(i) { const d = declOps.list(this)[i]; return d ? d[0] : ''; },
 });
+CSSStyleDeclaration.prototype[Symbol.iterator] = Array.prototype.values;
 // The properties `name in el.style` reports (Chrome's unprefixed list):
 // libraries probe support this way (gsap's CSSPlugin skips a property
 // that is not `in` the style; jQuery then tries vendor-prefixed names).
@@ -1955,7 +1971,7 @@ class DOMPointReadOnly {
   constructor(x = 0, y = 0, z = 0, w = 1) { this[KEY] = [+x, +y, +z, +w]; }
   static fromPoint(p) { p = p || {}; return new this(p.x, p.y, p.z, p.w); }
   matrixTransform(m) {
-    const M = new DOMMatrixReadOnly(m)[KEY], [x, y, z, w] = this[KEY];
+    const M = matrixInit(m, "Failed to execute 'matrixTransform' on 'DOMPointReadOnly': "), [x, y, z, w] = this[KEY];
     return new DOMPoint(
       M[0] * x + M[4] * y + M[8] * z + M[12] * w, M[1] * x + M[5] * y + M[9] * z + M[13] * w,
       M[2] * x + M[6] * y + M[10] * z + M[14] * w, M[3] * x + M[7] * y + M[11] * z + M[15] * w);
@@ -1982,106 +1998,193 @@ class DOMQuad {
   }
   toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
 }
-// DOMMatrix (2D + 3D storage; column-major m11…m44). Animation libraries
-// (Apple's gallery, GSAP) construct one from a computed transform and
-// decompose it, so identity parsing and the scalar accessors matter.
-const matOf = m => [m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 0, m[4] ?? 0, m[5] ?? 1, m[6] ?? 0, m[7] ?? 0, m[8] ?? 0, m[9] ?? 0, m[10] ?? 1, m[11] ?? 0, m[12] ?? 0, m[13] ?? 0, m[14] ?? 0, m[15] ?? 1];
-function initMatrix(init) {
-  if (init == null) return matOf([]);
-  if (typeof init === 'string') {
-    const s = init.trim();
-    if (s === '' || s === 'none') return matOf([]);
-    let mm = /^matrix\(([^)]*)\)$/.exec(s);
-    if (mm) {
-      const v = mm[1].split(',').map(Number);
-      if (v.length !== 6 || v.some(n => !isFinite(n))) throw domErr('SyntaxError', `Failed to construct 'DOMMatrix': '${init}' is not a valid matrix.`);
-      const [a, b, c, d, e, f] = v;
-      return matOf([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]);
-    }
-    mm = /^matrix3d\(([^)]*)\)$/.exec(s);
-    if (mm) {
-      const v = mm[1].split(',').map(Number);
-      if (v.length !== 16 || v.some(n => !isFinite(n))) throw domErr('SyntaxError', `Failed to construct 'DOMMatrix': '${init}' is not a valid matrix.`);
-      return matOf(v);
-    }
-    throw domErr('SyntaxError', `Failed to construct 'DOMMatrix': '${init}' is not a valid matrix.`);
+// DOMMatrix (column-major m11…m44 and `flat`: it is 2D). Animation libraries
+// construct one from a computed transform and decompose it.
+const M44 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
+const M2D = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
+const mat = (values, flat) => Object.assign(values, { flat });
+const flatMat = (a, b, c, d, e, f) => mat([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], true);
+const mul = (a, b) => {
+  const r = new Array(16);
+  for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
+    r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
   }
-  if (typeof init === 'object') {
-    if (typeof init.length === 'number') {
-      const v = Array.from(init);
-      if (v.length === 6) {
-        const [a, b, c, d, e, f] = v.map(Number);
-        return matOf([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]);
+  return mat(r, a.flat && b.flat);
+};
+// (Exact at right angles.)
+const sinCos = deg => (deg % 90 ? [Math.sin(deg * Math.PI / 180), Math.cos(deg * Math.PI / 180)] : [[0, 1], [1, 0], [0, -1], [-1, 0]][((deg / 90) % 4 + 4) % 4]);
+const number = (v, other) => (v === undefined ? other : Number(v));
+const tangent = deg => { const [s, c] = sinCos(deg); return s / c; };
+const spin = (x, y, z, deg) => {
+  const length = Math.hypot(x, y, z), [s, c] = sinCos(deg), t = 1 - c;
+  if (!length) return flatMat(1, 0, 0, 1, 0, 0);
+  x /= length; y /= length; z /= length;
+  return mat([t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+    t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1], !x && !y);
+};
+const moved = (x, y, z) => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1], !z);
+const around = (m, x, y, z) => (x || y || z ? mul(mul(moved(x, y, z), m), moved(-x, -y, -z)) : m);
+// The matrices to multiply with, by method.
+const MATRIX_OPS = {
+  translate: (x, y, z) => moved(number(x, 0), number(y, 0), number(z, 0)),
+  scale(x, y, z, ox, oy, oz) {
+    x = number(x, 1); y = number(y, x); z = number(z, 1);
+    return around(mat([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1], z === 1), number(ox, 0), number(oy, 0), number(oz, 0));
+  },
+  scale3d(s, ox, oy, oz) { s = number(s, 1); return around(mat([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1], s === 1), number(ox, 0), number(oy, 0), number(oz, 0)); },
+  rotate(x, y, z) {
+    x = number(x, 0);
+    if (y === undefined && z === undefined) return spin(0, 0, 1, x);
+    y = number(y, 0);
+    const about = mul(spin(0, 0, 1, number(z, 0)), y ? spin(0, 1, 0, y) : flatMat(1, 0, 0, 1, 0, 0));
+    return x ? mul(about, spin(1, 0, 0, x)) : about;
+  },
+  rotateFromVector: (x, y) => spin(0, 0, 1, Math.atan2(number(y, 0), number(x, 0)) * 180 / Math.PI),
+  rotateAxisAngle: (x, y, z, deg) => spin(number(x, 0), number(y, 0), number(z, 0), number(deg, 0)),
+  skewX: deg => flatMat(1, 0, tangent(number(deg, 0)), 1, 0, 0),
+  skewY: deg => flatMat(1, tangent(number(deg, 0)), 0, 1, 0, 0),
+  multiply: other => matrixInit(other, "Failed to execute 'multiply' on 'DOMMatrix': "),
+};
+// The inverse; all NaN without one.
+const inverted = m => {
+  if (m.flat) {
+    const a = m[0], b = m[1], c = m[4], d = m[5], e = m[12], f = m[13], det = a * d - b * c;
+    if (!det || !Number.isFinite(det)) return mat(new Array(16).fill(NaN), false);
+    return flatMat(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det);
+  }
+  // Gauss–Jordan on [m | 1], a row per column of `m`.
+  const r = [0, 1, 2, 3].map(i => [0, 1, 2, 3].map(j => m[j * 4 + i]).concat([0, 1, 2, 3].map(j => +(i === j))));
+  for (let i = 0; i < 4; i++) {
+    let p = i;
+    for (let k = i + 1; k < 4; k++) if (Math.abs(r[k][i]) > Math.abs(r[p][i])) p = k;
+    if (!r[p][i]) return mat(new Array(16).fill(NaN), false);
+    [r[i], r[p]] = [r[p], r[i]];
+    const by = r[i][i];
+    r[i] = r[i].map(v => v / by);
+    for (let k = 0; k < 4; k++) if (k !== i && r[k][i]) { const f = r[k][i]; r[k] = r[k].map((v, j) => v - f * r[i][j]); }
+  }
+  const out = [];
+  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) out.push(r[i][4 + j]);
+  return mat(out, false);
+};
+// A transform list with absolute lengths.
+const LENGTHS = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 4 / 3, pc: 16 }, ANGLES = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
+const TRANSFORM_LIST = {
+  translate: ['L', 1, 2, a => MATRIX_OPS.translate(...a)], translatex: ['L', 1, 1, a => MATRIX_OPS.translate(a[0])], translatey: ['L', 1, 1, a => MATRIX_OPS.translate(0, a[0])],
+  translatez: ['L', 1, 1, a => mat(MATRIX_OPS.translate(0, 0, a[0]), false)], translate3d: ['L', 3, 3, a => mat(MATRIX_OPS.translate(...a), false)],
+  scale: ['N', 1, 2, a => MATRIX_OPS.scale(...a)], scalex: ['N', 1, 1, a => MATRIX_OPS.scale(a[0], 1)], scaley: ['N', 1, 1, a => MATRIX_OPS.scale(1, a[0])],
+  scalez: ['N', 1, 1, a => mat(MATRIX_OPS.scale(1, 1, a[0]), false)], scale3d: ['N', 3, 3, a => mat(MATRIX_OPS.scale(...a), false)],
+  rotate: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatez: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatex: ['A', 1, 1, a => spin(1, 0, 0, a[0])], rotatey: ['A', 1, 1, a => spin(0, 1, 0, a[0])],
+  rotate3d: ['NNNA', 4, 4, a => mat(spin(...a), false)],
+  skew: ['A', 1, 2, a => flatMat(1, tangent(a[1] || 0), tangent(a[0]), 1, 0, 0)], skewx: ['A', 1, 1, a => MATRIX_OPS.skewX(a[0])], skewy: ['A', 1, 1, a => MATRIX_OPS.skewY(a[0])],
+  perspective: ['L', 1, 1, a => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, a[0]), 0, 0, 0, 1], false)],
+  matrix: ['N', 6, 6, a => flatMat(...a)], matrix3d: ['N', 16, 16, a => mat(a, false)],
+};
+function parseTransform(text, on) {
+  const s = text.trim(), fail = () => { throw domErr('SyntaxError', `${on}Failed to parse '${text}'.`); };
+  let m = flatMat(1, 0, 0, 1, 0, 0);
+  if (s === '' || s.toLowerCase() === 'none') return m;
+  let rest = s;
+  while (rest) {
+    const head = /^([a-z0-9]+)\(((?:[^()]|\([^()]*\))*)\)\s*/i.exec(rest), f = head && TRANSFORM_LIST[head[1].toLowerCase()];
+    if (!f) fail();
+    const args = head[2].split(',').map((arg, i) => {
+      arg = arg.trim().toLowerCase();
+      const kind = f[0][i] || f[0][0], units = kind === 'L' ? LENGTHS : ANGLES;
+      if (arg.startsWith('calc(')) {
+        I.loadChunk('typed');
+        try { return G.CSSNumericValue.parse(arg).to(kind === 'L' ? 'px' : kind === 'A' ? 'deg' : 'number').value; } catch (_) { fail(); }
       }
-      if (v.length === 16) return matOf(v.map(Number));
-    }
-    const g = k => init[k];
-    if ('m11' in init || 'a' in init) {
-      return matOf([g('m11') ?? g('a') ?? 1, g('m12') ?? g('b') ?? 0, g('m13') ?? 0, g('m14') ?? 0,
-        g('m21') ?? g('c') ?? 0, g('m22') ?? g('d') ?? 1, g('m23') ?? 0, g('m24') ?? 0,
-        g('m31') ?? 0, g('m32') ?? 0, g('m33') ?? 1, g('m34') ?? 0,
-        g('m41') ?? g('e') ?? 0, g('m42') ?? g('f') ?? 0, g('m43') ?? 0, g('m44') ?? 1]);
-    }
+      const v = /^([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/.exec(arg);
+      if (!v) fail();
+      const n = +v[1], unit = v[2];
+      if (kind === 'N') { if (unit !== '' && unit !== '%') fail(); return unit ? n / 100 : n; }
+      if (unit in units) return n * units[unit];
+      if (unit === '' && n === 0) return 0;
+      if (kind === 'L' && unit !== '' && !(unit in ANGLES)) throw domErr('SyntaxError', `${on}Values must be resolvable at parse time`);
+      return fail();
+    });
+    if (args.length < f[1] || args.length > f[2]) fail();
+    m = mul(m, f[3](args));
+    rest = rest.slice(head[0].length);
   }
-  throw domErr('TypeError', "Failed to construct 'DOMMatrix': The provided value is not of type '(sequence<double> or CSSMatrixComponentOptions)'.");
+  return m;
 }
+const matrixValues = (v, on) => {
+  v = Array.from(v, Number);
+  if (v.length === 6) return flatMat(...v);
+  if (v.length === 16) return mat(v, false);
+  throw new TypeError(`${on}The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.`);
+};
+// A `DOMMatrixInit` dictionary.
+function matrixInit(o, on) {
+  if (o == null) return flatMat(1, 0, 0, 1, 0, 0);
+  if (typeof o !== 'object') throw new TypeError(`${on}The provided value is not of type 'DOMMatrixInit'.`);
+  if (KEY in o && o[KEY] && 'flat' in o[KEY]) return mat(o[KEY].slice(), o[KEY].flat);
+  const out = flatMat(1, 0, 0, 1, 0, 0), same = (x, y) => Object.is(x, y) || x === y;
+  for (const [i, k] of M44.entries()) if (o[k] !== undefined) out[i] = Number(o[k]);
+  for (const [k, i] of Object.entries(M2D)) {
+    if (o[k] === undefined) continue;
+    if (o[M44[i]] !== undefined && !same(Number(o[k]), out[i])) throw new TypeError(`${on}Property mismatch on matrix initialization.`);
+    out[i] = Number(o[k]);
+  }
+  const deep = [2, 3, 6, 7, 8, 9, 11, 14].some(i => out[i]) || out[10] !== 1 || out[15] !== 1;
+  if (o.is2D && deep) throw new TypeError(`${on}The is2D member is set to true but the input matrix is a 3d matrix.`);
+  out.flat = o.is2D === undefined ? !deep : !!o.is2D;
+  return out;
+}
+const matrixOf = (C, m) => { const o = Object.create(C.prototype); o[KEY] = m; return o; };
 class DOMMatrixReadOnly {
-  constructor(init) { this[KEY] = initMatrix(init); }
-  static fromMatrix(m) { return new this(m); }
-  static fromFloat32Array(a) { return new this(Array.from(a)); }
-  static fromFloat64Array(a) { return new this(Array.from(a)); }
+  constructor(init) {
+    const on = `Failed to construct '${new.target === DOMMatrixReadOnly ? 'DOMMatrixReadOnly' : 'DOMMatrix'}': `;
+    this[KEY] = init === undefined ? flatMat(1, 0, 0, 1, 0, 0) : init !== null && typeof init === 'object' && typeof init[Symbol.iterator] === 'function' ? matrixValues(init, on)
+      : init !== null && typeof init === 'object' && KEY in init ? matrixInit(init, on) : parseTransform(String(init), on);
+  }
+  static fromMatrix(m) { return matrixOf(DOMMatrixReadOnly, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrixReadOnly': ")); }
+  static fromFloat32Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrixReadOnly': ")); }
+  static fromFloat64Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrixReadOnly': ")); }
   toString() {
     const m = this[KEY];
-    if (this.is2D) { const r = n => Math.abs(n) < 1e-12 ? 0 : +n.toFixed(12); return `matrix(${r(m[0])}, ${r(m[1])}, ${r(m[4])}, ${r(m[5])}, ${r(m[12])}, ${r(m[13])})`; }
-    return `matrix3d(${m.map(n => Math.abs(n) < 1e-12 ? 0 : +n.toFixed(12)).join(', ')})`;
+    if (!m.every(Number.isFinite)) throw domErr('InvalidStateError', "Failed to execute 'toString' on 'DOMMatrixReadOnly': DOMMatrix cannot be serialized with NaN or Infinity values.");
+    return m.flat ? `matrix(${Object.values(M2D).map(i => String(m[i])).join(', ')})` : `matrix3d(${m.map(String).join(', ')})`;
   }
   toFloat32Array() { return new Float32Array(this[KEY]); }
   toFloat64Array() { return new Float64Array(this[KEY]); }
-  toJSON() { return { ...this.m, a: this.a, b: this.b, c: this.c, d: this.d, e: this.e, f: this.f, is2D: this.is2D, isIdentity: this.isIdentity }; }
+  toJSON() { const o = {}; for (const k of [...Object.keys(M2D), ...M44, 'is2D', 'isIdentity']) o[k] = this[k]; return o; }
   transformPoint(p) {
-    const m = this[KEY], x = +(p && p.x) || 0, y = +(p && p.y) || 0, z = +(p && p.z) || 0;
-    return { x: m[0] * x + m[4] * y + m[8] * z + m[12], y: m[1] * x + m[5] * y + m[9] * z + m[13], z: m[2] * x + m[6] * y + m[10] * z + m[14], w: 1 };
+    const m = this[KEY], x = number(p && p.x, 0), y = number(p && p.y, 0), z = number(p && p.z, 0), w = number(p && p.w, 1);
+    return new DOMPoint(m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w, m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w);
   }
-  multiply(other) {
-    const a = this[KEY], b = (other instanceof DOMMatrixReadOnly ? other[KEY] : initMatrix(other));
-    const r = new Array(16);
-    for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
-      r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
-    }
-    return this._new(r);
-  }
-  translate(x = 0, y = 0, z = 0) { return this.multiply(new DOMMatrixReadOnly([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, +x, +y, +z, 1])); }
-  scale(x = 1, y = x, z = 1) { return this.multiply(new DOMMatrixReadOnly([+x, 0, 0, 0, 0, +y, 0, 0, 0, 0, +z, 0, 0, 0, 0, 1])); }
-  rotate(deg = 0) { const r = +deg * Math.PI / 180, c = Math.cos(r), s = Math.sin(r); return this.multiply(new DOMMatrixReadOnly([c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])); }
-  inverse() {
-    const m = this[KEY];
-    if (!this.is2D) throw domErr('NotSupportedError', 'DOMMatrixReadOnly.inverse: 3D matrices are not supported.');
-    const [a, b, c, d, e, f] = [m[0], m[1], m[4], m[5], m[12], m[13]];
-    const det = a * d - b * c;
-    if (!det) throw domErr('NotSupportedError', 'DOMMatrixReadOnly.inverse: The matrix is not invertible.');
-    return this._new([d / det, -b / det, 0, 0, -c / det, a / det, 0, 0, 0, 0, 1, 0, (c * f - d * e) / det, (b * e - a * f) / det, 0, 1]);
-  }
-  _new(m) { return new this.constructor(m); }
+  scaleNonUniform(x, y) { return matrixOf(DOMMatrix, mul(this[KEY], MATRIX_OPS.scale(number(x, 1), number(y, 1)))); }
+  flipX() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(-1, 0, 0, 1, 0, 0))); }
+  flipY() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(1, 0, 0, -1, 0, 0))); }
+  inverse() { return matrixOf(DOMMatrix, inverted(this[KEY])); }
 }
-class DOMMatrix extends DOMMatrixReadOnly {}
-const M44 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
-getters(DOMMatrixReadOnly.prototype, Object.fromEntries([
-  ['a', 0], ['b', 1], ['c', 4], ['d', 5], ['e', 12], ['f', 13], ...M44.map((k, i) => [k, i]),
-].map(([k, i]) => [k, function () { return this[KEY][i]; }])));
+class DOMMatrix extends DOMMatrixReadOnly {
+  static fromMatrix(m) { return matrixOf(DOMMatrix, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrix': ")); }
+  static fromFloat32Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrix': ")); }
+  static fromFloat64Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrix': ")); }
+  invertSelf() { this[KEY] = inverted(this[KEY]); return this; }
+  preMultiplySelf(other) { this[KEY] = mul(matrixInit(other, "Failed to execute 'preMultiplySelf' on 'DOMMatrix': "), this[KEY]); return this; }
+  setMatrixValue(text) { this[KEY] = parseTransform(String(text), "Failed to execute 'setMatrixValue' on 'DOMMatrix': "); return this; }
+}
+for (const [k, op] of Object.entries(MATRIX_OPS)) {
+  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { value: { [k](...a) { return matrixOf(DOMMatrix, mul(this[KEY], op(...a))); } }[k], writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(DOMMatrix.prototype, `${k}Self`, { value: { [`${k}Self`](...a) { this[KEY] = mul(this[KEY], op(...a)); return this; } }[`${k}Self`], writable: true, enumerable: true, configurable: true });
+}
+for (const [k, i] of [...Object.entries(M2D), ...M44.map((n, i) => [n, i])]) {
+  const get = function () { return this[KEY][i]; }, plane = Object.values(M2D).includes(i), rest = i === 10 || i === 15 ? 1 : 0;
+  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get, enumerable: true, configurable: true });
+  Object.defineProperty(DOMMatrix.prototype, k, { get, set(v) { v = Number(v); this[KEY][i] = v; if (!plane && v !== rest) this[KEY].flat = false; }, enumerable: true, configurable: true });
+}
 getters(DOMMatrixReadOnly.prototype, {
-  is2D() { const m = this[KEY]; return m[2] === 0 && m[3] === 0 && m[6] === 0 && m[7] === 0 && m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 && m[14] === 0 && m[15] === 1; },
-  isIdentity() { const m = this[KEY], id = matOf([]); return m.every((v, i) => Math.abs(v - id[i]) < 1e-12); },
+  is2D() { return this[KEY].flat; },
+  isIdentity() { return this[KEY].every((v, i) => v === (i % 5 ? 0 : 1)); },
 });
-for (const k of ['a', 'b', 'c', 'd', 'e', 'f', ...M44]) {
-  Object.defineProperty(DOMMatrix.prototype, k, { get() { return this[KEY][M44.indexOf(k) >= 0 ? M44.indexOf(k) : ({ a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 })[k]]; }, set(v) { this[KEY][M44.indexOf(k) >= 0 ? M44.indexOf(k) : ({ a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 })[k]] = +v; }, configurable: true, enumerable: true });
-}
-for (const name of ['translate', 'scale', 'rotate', 'multiply']) {
-  const base = DOMMatrixReadOnly.prototype[name];
-  DOMMatrix.prototype[name] = function (...args) { this[KEY] = base.call(this, ...args)[KEY]; return this; };
-}
 I.geometry = { DOMRectReadOnly, DOMRect, DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix };
 //# end part
 function rectsOf(id) {
+  if (I.flushSheets) I.flushSheets();
   const f = N.rects(id);
   const out = [];
   for (let i = 0; i < f.length; i += 4) out.push([f[i], f[i + 1], f[i + 2], f[i + 3]]);
@@ -2184,8 +2287,9 @@ function scrollInto(el, block, inline) {
   if (p.length) scrollToPoint(p[0], p[1]);
 }
 // The rest of a fragment navigation `N.navigate` committed.
-I.fragmentNavigated = () => {
+I.fragmentNavigated = replace => {
   I.loadChunk('win');
+  if (I.navigated) I.navigated(replace ? 'replace' : 'push');
   const ev = new I.PopStateEvent('popstate', { state: null });
   ev[EV].trusted = true;
   dispatch(G, ev);
@@ -2249,9 +2353,9 @@ function followLink(a) {
   const href = a.href;
   if (!href) return;
   if (a.hasAttribute('download') && N.download(href, a.getAttribute('download'))) return;
-  const target = (a.getAttribute('target') || '').toLowerCase();
-  if (target === '_blank') { G.open(href); return; }
-  navigate(href, false, true);
+  const target = a.getAttribute('target') ?? N.baseTarget();
+  if (target === '' || /^javascript:/i.test(href)) { navigate(href, false, true); return; }
+  I.winOpen(href, target, /^_blank$/i.test(target) || /(^|\s)(noopener|noreferrer)(\s|$)/i.test(a.getAttribute('rel') || '') ? 'noopener' : '');
 }
 const urlParts = p => {
   for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
@@ -2317,6 +2421,7 @@ getters(Element.prototype, {
   assignedSlot() { return null; },
 });
 defineProps(Element.prototype, {
+  computedStyleMap() { nid(this); I.loadChunk('typed'); return I.computedStyleMap(this); },
   // No box (display: none here or above), or hidden by opacity/visibility
   // when asked.
   checkVisibility(o) {
@@ -2408,8 +2513,8 @@ defineProps(Element.prototype, {
   scrollBy(a, b) { scrollApply(this, a, b, true); },
   // Shadow DOM, Web Animations: the `wc` chunk.
   attachShadow(init) { return wc().attachShadow(this, init); },
-  animate(keyframes, opts) { return wc().animate(this, keyframes, opts); },
-  getAnimations() { return I.WC ? I.WC.animationsOf(this) : []; },
+  animate(...args) { return wc().animate(this, ...args); },
+  getAnimations(options) { return wc().animationsOf(this, options); },
   // Pointer capture for the mouse (pointerId 1): while a button is held,
   // pointer events (and their compatibility mouse events) target the
   // capturing element; pointerup releases it (Pointer Events §10).
@@ -2485,7 +2590,8 @@ for (const prop of ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel'
   const a = prop === 'role' ? 'role' : 'aria-' + prop.slice(4).toLowerCase();
   getters(Element.prototype, { [prop]: [function () { return N.getAttr(nid(this), a); }, function (v) { if (v === null) removeAttr(nid(this), a); else setAttr(nid(this), a, String(v)); }] });
 }
-reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['hidden', 'hidden', 'bool'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['nonce'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
+getters(HTMLElement.prototype, { nonce: [function () { return N.nonce(nid(this)); }, function (v) { N.setNonce(nid(this), String(v)); }] });
+reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['hidden', 'hidden', 'bool'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
 // `draggable`: the attribute's state, else true for images and links.
 getters(HTMLElement.prototype, { draggable: [function () { const v = (this.getAttribute('draggable') || '').toLowerCase(); return v === 'true' || (v !== 'false' && (this.localName === 'img' || (this.localName === 'a' && this.hasAttribute('href')))); }, function (v) { this.setAttribute('draggable', v ? 'true' : 'false'); }] });
 getters(HTMLElement.prototype, {
@@ -2498,6 +2604,7 @@ getters(HTMLElement.prototype, {
   isContentEditable() { for (let e = this; e; e = e.parentElement) { const v = e.getAttribute('contenteditable'); if (v !== null) return v !== 'false'; } return false; },
   offsetParent() { const o = N.offsets(nid(this)); return o.length && o[0] >= 0 ? wrap(o[0]) : null; },
   offsetLeft() { return N.offsets(nid(this))[1] || 0; },
+  attributeStyleMap() { return memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   offsetTop() { return N.offsets(nid(this))[2] || 0; },
   offsetWidth() { return N.offsets(nid(this))[3] || 0; },
   offsetHeight() { return N.offsets(nid(this))[4] || 0; },
@@ -2610,10 +2717,11 @@ defineProps(HTMLElement.prototype, {
   showPopover(options) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
-    if (force !== null && typeof force === 'object') force = 'force' in force ? !!force.force : undefined;
+    let by;
+    if (force !== null && typeof force === 'object') { by = force.source; force = 'force' in force ? !!force.force : undefined; }
     const open = popoverOpen(this);
     const want = force === undefined ? !open : !!force;
-    if (want !== open) setPopover(this, want, true);
+    if (want !== open) setPopover(this, want, true, by);
     return popoverOpen(this);
   },
 });
@@ -2622,8 +2730,8 @@ defineProps(HTMLElement.prototype, {
 // elementProto), so it is available before any member is read.
 const htmlClass = (name, tags, init) => {
   if (!init) return;
-  I.htmlInits[name] = init;
-  if (HTML_CLASSES[name]) init(HTML_CLASSES[name].prototype);
+  const all = I.htmlInits[name] = p => { init(p); if (I.moreMembers) I.moreMembers(name, p); };
+  if (HTML_CLASSES[name]) all(HTML_CLASSES[name].prototype);
 };
 htmlClass('HTMLAnchorElement', ['a'], p => {
   reflect(p, [['href', 'href', 'url'], ['target'], ['download'], ['rel'], ['hreflang'], ['type'], ['referrerPolicy', 'referrerpolicy'], ['ping']]);
@@ -2677,7 +2785,7 @@ htmlClass('HTMLImageElement', ['img'], p => {
   });
 });
 htmlClass('HTMLScriptElement', ['script'], p => {
-  reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for'], ['nonce']]);
+  reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for']]);
   getters(p, {
     async: [function () { return this.hasAttribute('async') || !N.connected(nid(this)); }, function (v) { this.toggleAttribute('async', !!v); }],
     text: [function () { return N.text(nid(this)); }, function (v) { this.textContent = v; }],
@@ -2705,7 +2813,7 @@ Object.defineProperty(G, 'Option', { value: function Option(text, value, default
   if (text !== undefined) o.text = text;
   if (value !== undefined) o.value = value;
   if (defaultSelected) o.defaultSelected = true;
-  if (selected) o.selected = true;
+  if (defaultSelected || selected) o.selected = !!selected;
   return o;
 }, writable: true, configurable: true });
 htmlClass('HTMLIFrameElement', ['iframe'], p => {
@@ -2867,9 +2975,10 @@ async function loadFace(face) {
     let data = k.bytes;
     if (!data) {
       const urls = N.fontFaceUrls(faceBody(k));
+      I.loadChunk('net');
       if (!urls.length) throw domErr('SyntaxError', 'Could not parse the font source.');
       for (const u of urls) {
-        try { const r = await G.fetch(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
+        try { const r = await I.fetchFont(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
       }
       if (!data) throw domErr('NetworkError', 'A network error occurred.');
     }
@@ -3143,7 +3252,8 @@ I.TreeWalker = TreeWalker;
 I.NodeIterator = NodeIterator;
 function treeWalker(root, whatToShow, filter) { return walkState(TreeWalker, root, whatToShow, filter); }
 function nodeIterator(root, whatToShow, filter) { return walkState(NodeIterator, root, whatToShow, filter); }
-const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 };
+function NodeFilter() { throw new TypeError("Illegal constructor"); }
+for (const [k, value] of Object.entries({ FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_ATTRIBUTE: 2, SHOW_TEXT: 4, SHOW_CDATA_SECTION: 8, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024 })) Object.defineProperty(NodeFilter, k, { value, enumerable: true });
 
 // A document created by DOMImplementation/DOMParser: a detached fragment
 // holding <html><head><body>, presented through the Document interface.
@@ -3267,9 +3377,10 @@ const legacyInit = fields => function (type, bubbles, cancelable, ...args) {
   if (I.evs(this).dispatching) return;
   fields.forEach((k, i) => {
     const v = args[i], d = this[k];
-    Object.defineProperty(this, k, { value: typeof d === 'boolean' ? !!v : typeof d === 'number' ? +v || 0 : typeof d === 'string' ? (v === undefined ? '' : String(v)) : v ?? null, enumerable: true, configurable: true });
+    I.evs(this)['$' + k] = typeof d === 'boolean' ? !!v : typeof d === 'number' ? +v || 0 : typeof d === 'string' ? (v === undefined ? '' : String(v)) : v ?? null;
   });
 };
+I.legacyInit = legacyInit;
 defineProps(UIEvent.prototype, { initUIEvent: legacyInit(['view', 'detail']) });
 defineProps(MouseEvent.prototype, { initMouseEvent: legacyInit(['view', 'detail', 'screenX', 'screenY', 'clientX', 'clientY', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey', 'button', 'relatedTarget']) });
 defineProps(KeyboardEvent.prototype, { initKeyboardEvent: legacyInit(['view', 'key', 'location', 'ctrlKey', 'altKey', 'shiftKey', 'metaKey']) });
@@ -3284,6 +3395,7 @@ defineProps(Document.prototype, {
   createEvent(kind) {
     const k = String(kind).toLowerCase().replace(/s$/, '');
     const C = { event: Event, htmlevent: Event, uievent: UIEvent, mouseevent: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent, customevent: CustomEvent, messageevent: MessageEvent, errorevent: ErrorEvent, popstateevent: PopStateEvent, hashchangeevent: HashChangeEvent, pointerevent: PointerEvent, inputevent: InputEvent, progressevent: ProgressEvent, wheelevent: WheelEvent }[k];
+    if (k === 'textevent') return new G.TextEvent('', { [KEY]: 1 });
     if (!C) throw domErr('NotSupportedError', `The provided event type ('${kind}') is invalid.`);
     return new C('');
   },
@@ -3452,31 +3564,92 @@ defineProps(Text.prototype, {
   },
 });
 for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMMatrix, 'DOMMatrix'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [FontFace, 'FontFace'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
-// CSS animation/transition events (`I.motion` in the prelude): rows
-// [node, name, transition, delay s, duration s, iterations]; `addTimer` is
-// the prelude's timer queue.
-I.motionEvents = (list, addTimer) => {
-  for (const [id, name, transition, delay, duration, iterations] of list) {
-    const el = wrap(id);
-    if (!el) continue;
-    const fire = (type, elapsed) => {
-      if (!el.isConnected) return;
-      const init = transition ? { propertyName: name } : { animationName: name };
-      el.dispatchEvent(new (transition ? G.TransitionEvent : G.AnimationEvent)(type, Object.assign(init, { elapsedTime: elapsed, bubbles: true })));
-    };
-    const ms = s => Math.max(0, s * 1000);
-    if (transition) {
-      fire('transitionrun', 0);
-      addTimer(() => fire('transitionstart', 0), ms(delay), [], false);
-      addTimer(() => fire('transitionend', duration), ms(delay + duration), [], false);
-    } else {
-      addTimer(() => fire('animationstart', 0), ms(delay), [], false);
-      if (Number.isFinite(iterations)) addTimer(() => fire('animationend', duration * iterations), ms(delay + duration * iterations), [], false);
+I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, cssNamesOf, knownCss, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
+// CSS animations and transitions (`I.motion` in the prelude, and
+// `getAnimations()`): rows [change, node, name, transition, delay, duration,
+// iterations, paused], times in seconds. Each run fires its events from a
+// timer (`addTimer` is the prelude's queue).
+const cssRuns = new Map(); // node -> Map(key -> run)
+let runSeq = 0;
+I.motionEvents = (rows, { addTimer, clearTimer, makeTrusted, dispatch }, later) => {
+  const now = N.now(), fired = [];
+  const drop = run => {
+    clearTimer(run.timer);
+    const runs = cssRuns.get(run.node);
+    if (runs && runs.get(run.key) === run && runs.delete(run.key) && !runs.size) cssRuns.delete(run.node);
+  };
+  const event = (run, type, elapsed) => () => {
+    const init = run.transition ? { propertyName: run.name } : { animationName: run.name };
+    init.elapsedTime = Math.max(0, elapsed);
+    dispatch(run.el, makeTrusted(run.transition ? G.TransitionEvent : G.AnimationEvent, (run.transition ? 'transition' : 'animation') + type, true, false, init));
+  };
+  // The events due at `at` (milliseconds on the run's own clock), and the
+  // next time there are any.
+  const step = (run, at, out) => {
+    clearTimer(run.timer);
+    const active = run.duration * run.iterations || 0, done = at / 1000 - run.delay;
+    if (!run.started && done >= 0) { run.started = true; run.iteration = 0; out.push(event(run, 'start', Math.min(-run.delay, active))); }
+    if (run.started && done >= active) {
+      out.push(event(run, 'end', active));
+      run.over = true;
+      if (run.js) run.js.ended();
+      return drop(run);
+    }
+    // (Only listeners make a page wake up for every iteration.)
+    const counts = !run.transition && I.iterationEvents && run.duration > 0;
+    if (run.started && counts) {
+      const i = Math.floor(done / run.duration);
+      if (i > run.iteration) { run.iteration = i; out.push(event(run, 'iteration', i * run.duration)); }
+    }
+    if (run.paused !== null) return;
+    const next = !run.started ? run.delay : counts ? run.delay + Math.min((run.iteration + 1) * run.duration, active) : run.delay + active;
+    if (Number.isFinite(next)) run.timer = addTimer(() => { const due = []; run.step(run, run.time(), due); for (const f of due) f(); }, Math.max(0, next * 1000 - at), [], false);
+  };
+  const sorted = rows.filter(r => r[0] === 'start' && r[3]).map(r => r[2]).sort();
+  if (sorted.length > 1) {
+    // Transitions of one update come by name.
+    const order = r => (r[0] === 'cancel' ? -1 : r[3] ? sorted.indexOf(r[2]) : sorted.length);
+    rows = rows.map((r, i) => [r, i]).sort(([a, i], [b, j]) => order(a) - order(b) || i - j).map(([r]) => r);
+  }
+  for (const [change, node, name, transition, delay, duration, iterations, paused] of rows) {
+    const key = (transition ? 't ' : 'a ') + name;
+    let runs = cssRuns.get(node), run = runs && runs.get(key);
+    if (change === 'start') {
+      const el = wrap(node);
+      if (!el) continue;
+      if (run) drop(run);
+      run = { node, key, el, name, transition, delay, duration, iterations, start: now, paused: paused ? 0 : null, started: false, over: false, iteration: 0, timer: 0, step, js: null, seq: ++runSeq,
+        time() { return this.paused === null ? N.now() - this.start : this.paused; } };
+      if (!(runs = cssRuns.get(node))) cssRuns.set(node, (runs = new Map()));
+      runs.set(key, run);
+      if (transition) fired.push(event(run, 'run', Math.min(-delay, duration)));
+      step(run, 0, fired);
+    } else if (run && change === 'cancel') {
+      const at = run.time() / 1000, done = at - run.delay;
+      drop(run);
+      run.over = true;
+      fired.push(event(run, 'cancel', run.started ? done : run.transition ? 0 : at));
+      if (run.js) run.js.canceled();
+    } else if (run) {
+      const at = run.time();
+      Object.assign(run, { delay, duration, iterations, paused: paused ? at : null, start: now - at });
+      step(run, at, fired);
+      if (run.js) run.js.retimed();
     }
   }
+  if (!fired.length) return;
+  if (later) addTimer(() => { for (const f of fired) f(); }, 0, [], false);
+  else for (const f of fired) f();
+};
+// The runs of one element, or of a whole document.
+I.cssRuns = node => {
+  const rows = N.takeMotion();
+  if (rows.length) I.motion(rows, true);
+  const of = m => [...m.values()];
+  return node === undefined ? [...cssRuns.values()].flatMap(of) : cssRuns.has(node) ? of(cssRuns.get(node)) : [];
 };
 I.loadChunk('util');
+I.loadChunk('elements');
 I.fixLengths(G.Node.prototype, 'lookupNamespaceURI:1 lookupPrefix:1');
 I.fixLengths(G.Document.prototype, 'importNode:1 execCommand:1 queryCommandSupported:1 startViewTransition:0');
 I.fixLengths(Element.prototype, 'animate:1 scroll:0 scrollTo:0 scrollBy:0 scrollIntoView:0 scrollIntoViewIfNeeded:0');
@@ -4074,6 +4247,7 @@ class SourceBufferList extends EventTarget {
   constructor() { super(); this[KEY] = []; }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][toIndex(i)] || null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
 }
 Object.defineProperty(SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
 class SourceBuffer extends EventTarget {
@@ -4473,6 +4647,7 @@ I.htmlInits.HTMLAudioElement = mediaInit;
 htmlClass('HTMLVideoElement', ['video'], videoInit);
 htmlClass('HTMLAudioElement', ['audio'], mediaInit);
 mediaProto(HTMLMediaElement.prototype);
+I.moreMembers('HTMLMediaElement', HTMLMediaElement.prototype);
 function startVfc(el, s) {
   if (s.vfcTimer) return;
   const step = () => {
@@ -4639,6 +4814,7 @@ const popoverInvoker = p => getters(p, {
     return v ? document.getElementById(v) : null;
   }, function (el) {
     if (el == null) { popoverTargets.delete(this); this.removeAttribute('popovertarget'); return; }
+    if (!(el instanceof I.Element)) throw new TypeError(`Failed to set the 'popoverTargetElement' property on '${this.constructor.name}': Failed to convert value to 'Element'.`);
     popoverTargets.set(this, el);
     setAttr(this[ID], 'popovertarget', '');
   }],
@@ -4723,7 +4899,7 @@ const inputType = id => { const t = (N.getAttr(id, 'type') || '').trim().toLower
 const buttonType = id => { const t = (N.getAttr(id, 'type') || '').trim().toLowerCase(); return t === 'reset' || t === 'button' ? t : 'submit'; };
 const LISTED = /^(button|fieldset|input|object|output|select|textarea)$/;
 const LABELABLE = /^(button|input|meter|output|progress|select|textarea)$/;
-const labelable = id => N.kind(id) === 1 && N.ns(id) === 0 && LABELABLE.test(N.name(id)) && (N.name(id) !== 'input' || inputType(id) !== 'hidden');
+const labelable = id => N.kind(id) === 1 && N.ns(id) === 0 && (LABELABLE.test(N.name(id)) || (N.name(id).includes('-') && F.associated(id))) && (N.name(id) !== 'input' || inputType(id) !== 'hidden');
 const treeRoot = id => { const a = N.ancestors(id); return a.length ? a[a.length - 1] : id; };
 function labelControl(lid) {
   const f = N.getAttr(lid, 'for');
@@ -4748,6 +4924,7 @@ class ValidityState {
 ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].forEach((k, i) => {
   Object.defineProperty(ValidityState.prototype, k, { get() { return (F.validity(this[KEY])[0] & (1 << i)) !== 0; }, configurable: true, enumerable: true });
 });
+Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
 getters(ValidityState.prototype, { valid() { return F.validity(this[KEY])[0] === 0; } });
 const invalid = id => { const v = F.validity(id); return v[1] && v[0] !== 0; };
 // `checkValidity()` / `reportValidity()` of one control.
@@ -4778,16 +4955,9 @@ const controlCommon = (p, isLabelable) => {
     reportValidity() { return checkControl(this, true); },
     setCustomValidity(m) { F.setCustom(this[ID], String(m)); },
   });
-  if (isLabelable) {
-    getters(p, {
-      labels() {
-        const id = this[ID];
-        if (!labelable(id)) return null;
-        return staticList(N.byTag(treeRoot(id), 'label').filter(l => labelControl(l) === id).map(wrap));
-      },
-    });
-  }
+  if (isLabelable) getters(p, { labels() { return labelable(this[ID]) ? I.labelsOf(this) : null; } });
 };
+I.labelsOf = el => staticList(N.byTag(treeRoot(el[ID]), 'label').filter(l => labelControl(l) === el[ID]).map(wrap));
 
 // Submission and reset started by script (`requestSubmit()`, `reset()`,
 // `el.click()` on buttons); a form's `submit`/`reset` is not fired again
@@ -4806,15 +4976,40 @@ function submitForm(form, submitter) {
   firing.add(fid);
   let ok;
   try { ok = dispatch(form, ev); } finally { firing.delete(fid); }
-  if (ok) F.submit(fid, sid);
+  if (!ok) return;
+  if (I.formDataStep(form, sid)) F.submit(fid, sid);
 }
+// The `formdata` event of a submission about to happen; what its listeners
+// change is what the page sends.
+const hears = (form, type) => [...N.path(form[ID], false).map(wrap), G].some(t => t && (((t[I.LS] && t[I.LS].get(type)) || []).length || I.getHandler(t, type)));
+// `false`: script carries the submission out, or canceled it.
+I.formDataStep = (form, sid) => {
+  formDataEvent(form, sid);
+  return !I.submitHook || I.submitHook(form, sid == null ? null : wrap(sid));
+};
+const formDataEvent = (form, sid) => {
+  if (!hears(form, 'formdata')) return;
+  I.loadChunk('net');
+  const data = I.formDataOf(form, sid == null ? null : sid);
+  I.fireFormData(form, data);
+  F.setEntries(form[ID], I.formEntries(data));
+};
+I.fireFormData = (form, formData) => {
+  if (!hears(form, 'formdata')) return;
+  const ev = new I.FormDataEvent('formdata', { bubbles: true, formData });
+  ev[EV].trusted = true;
+  dispatch(form, ev);
+};
 function resetForm(form) {
   const fid = form[ID];
   if (resetting.has(fid)) return;
   resetting.add(fid);
   let ok;
   try { ok = fire(form, 'reset', true, true); } finally { resetting.delete(fid); }
-  if (ok) F.reset(fid);
+  if (!ok) return;
+  F.reset(fid);
+  if (I.formReset) I.formReset(form);
+  for (const id of F.elements(fid, false)) if (N.name(id) === 'output') I.outputReset(wrap(id));
 }
 
 // Collections: `form.elements` (named items may be RadioNodeLists),
@@ -5152,12 +5347,14 @@ defineProps(OPTIONS, { add(o, before) { this[KEY].add(o, before); }, remove(i) {
 htmlClass('HTMLSelectElement', ['select'], p => {
   reflect(p, [['name'], ['disabled', 'disabled', 'bool'], ['multiple', 'multiple', 'bool'], ['required', 'required', 'bool'], ['size', 'size', 'int', 0], ['autocomplete']]);
   controlCommon(p, true);
+  p[Symbol.iterator] = function () { return this.options[Symbol.iterator](); };
   getters(p, {
     value: [function () { return F.value(this[ID]) ?? ''; }, function (v) { F.setValue(this[ID], nstr(v)); }],
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
     options() { return memo(this, 'op', () => { const s = this, c = I.liveList(OPTIONS, () => optionIds(s[ID])); c[KEY] = s; return c; }); },
     length: [function () { return optionIds(this[ID]).length; }, function (n) {
-      n = Math.min(Number(n) >>> 0, 100000);
+      n = Number(n) >>> 0;
+      if (n > 100000) return;
       const ids = optionIds(this[ID]);
       if (n < ids.length) for (const id of ids.slice(n)) removeNode(wrap(id));
       else for (let k = ids.length; k < n; k++) insertNode(this, document.createElement('option'), null);
@@ -5201,13 +5398,14 @@ htmlClass('HTMLButtonElement', ['button'], p => {
 });
 htmlClass('HTMLFormElement', ['form'], p => {
   reflect(p, [['name'], ['target'], ['rel'], ['acceptCharset', 'accept-charset'], ['autocomplete'], ['noValidate', 'novalidate', 'bool'], ['enctype', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['encoding', 'enctype', 'enum', ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'], 'application/x-www-form-urlencoded'], ['method', 'method', 'enum', ['get', 'post', 'dialog'], 'get']]);
+  p[Symbol.iterator] = function () { return this.elements[Symbol.iterator](); };
   getters(p, {
     action: [function () { const v = N.getAttr(this[ID], 'action'); return v ? N.resolve(v) ?? v : N.docUrl(); }, function (v) { setAttr(this[ID], 'action', String(v)); }],
     elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => F.elements(id, false))); },
     length() { return F.elements(this[ID], false).length; },
   });
   defineProps(p, {
-    submit() { F.submit(this[ID], null); },
+    submit() { if (I.formDataStep(this, null)) F.submit(this[ID], null); },
     requestSubmit(submitter) {
       if (submitter != null) {
         const sid = I.idOf(submitter, 'submitter');
@@ -5233,7 +5431,7 @@ htmlClass('HTMLFieldSetElement', ['fieldset'], p => {
   controlCommon(p, false);
   getters(p, {
     type() { return 'fieldset'; },
-    elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => N.byTag(id, '*').filter(c => N.ns(c) === 0 && LISTED.test(N.name(c))))); },
+    elements() { const id = this[ID]; return memo(this, 'el', () => formControls(() => N.byTag(id, '*').filter(c => N.ns(c) === 0 && (LISTED.test(N.name(c)) || (N.name(c).includes('-') && F.associated(c)))))); },
   });
 });
 htmlClass('HTMLOutputElement', ['output'], p => {
@@ -5267,7 +5465,9 @@ I.compileHandler = (t, elId, type, src) => {
   const form = /^(input|button|select|textarea|fieldset|output|object|label)$/.test(N.name(elId)) ? el.form || null : null;
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
-    const make = (I.trustedFunction || Function)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
+    if (!N.cspHandler(src)) return null;
+    N.evalPass();
+    const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
   } catch (e) {
     I.report(e);
@@ -5288,6 +5488,7 @@ I.onDesc = type => {
 };
 // Form-control natives (`forms.rs`), built on first use.
 const forms = () => I.F || (I.F = N.forms());
+I.installEvents();
 const WheelEvent = evClass(MouseEvent, 'WheelEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0, wheelDelta: 0, wheelDeltaX: 0, wheelDeltaY: 0 });
 // Trusted `wheel` init from the page's payload (pixel deltas; the legacy
 // `wheelDelta` is -120 per 100px notch like Chrome's).
@@ -5300,8 +5501,6 @@ const ProgressEvent = evClass(Event, 'ProgressEvent', { lengthComputable: false,
 const MessageEvent = evClass(Event, 'MessageEvent', { data: null, origin: '', lastEventId: '', source: null, ports: [] });
 const SubmitEvent = evClass(Event, 'SubmitEvent', { submitter: null });
 const StorageEvent = evClass(Event, 'StorageEvent', { key: null, oldValue: null, newValue: null, url: '', storageArea: null });
-// Never fired (no CSS animations/transitions); constructible for
-// frameworks that create or `instanceof`-test them (Polymer on YouTube).
 const AnimationEvent = evClass(Event, 'AnimationEvent', { animationName: '', elapsedTime: 0, pseudoElement: '' });
 const TransitionEvent = evClass(Event, 'TransitionEvent', { propertyName: '', elapsedTime: 0, pseudoElement: '' });
 // Rarely constructed events: kept out of the prelude's heap, installed here
@@ -5320,10 +5519,12 @@ class DataTransfer {
   constructor() { this[KEY] = { items: new Map(), paste: false }; }
 }
 const clipFormat = f => { f = String(f).toLowerCase(); return f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : f; };
-// Drag and drop: one data store per operation (`k.items` is the store's
-// map), read/write in `dragstart`, read-only in `drop`, protected (types
-// only) otherwise; the operation follows `effectAllowed` and the
-// `dropEffect` of the last accepting `dragover`.
+// Drag and drop: one store per operation (`k.items` is its map), read/write
+// in `dragstart`, read-only in `drop`, protected (types only) otherwise.
+// The page can read all of this, so after `dragstart` the store has the
+// formats with empty values and the files' types; the engine keeps the
+// contents and hands them out for a `drop` only. The operation follows
+// `effectAllowed` and the `dropEffect` of the last accepting `dragover`.
 const EFFECTS = ['none', 'copy', 'link', 'move'];
 const ALLOWED = ['none', 'copy', 'copyLink', 'copyMove', 'link', 'linkMove', 'move', 'all', 'uninitialized'];
 // Blink's default: a move if that is allowed, unless everything is.
@@ -5342,16 +5543,15 @@ function dragMarkup(el) {
 // order (Chrome on Windows).
 const PLATFORM = ['text/plain', 'text/uri-list', 'text/html'];
 const targetTypes = items => { const own = [...items.keys()]; return [...PLATFORM.filter(t => items.has(t)), ...own.filter(t => !PLATFORM.includes(t))]; };
+const dragFlat = flat => { const items = new Map(); for (let i = 1; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]); return items; };
 // `fileDrag`: the number of a drag from elsewhere (0 for one of this
-// document): files of the OS (readable in `drop` only), or what a document
-// around this frame lets go over it.
+// document): files of the OS, or what a document around this frame lets go
+// over it.
 I.dragData = (type, targetId, fileDrag) => {
   if (fileDrag) {
     if (!dragStore || dragStore.fileDrag !== fileDrag) {
-      I.loadChunk('net');
-      const [allowed = 'all', ...flat] = forms().dragItems(), items = new Map();
-      for (let i = 0; i < flat.length; i += 2) items.set(flat[i], flat[i + 1]);
-      dragStore = { items, effectAllowed: allowed, op: 'none', fileDrag, files: forms().dragFiles().map(I.hostFile) };
+      const flat = forms().dragItems();
+      dragStore = { items: dragFlat(flat), effectAllowed: flat[0] ?? 'all', op: 'none', fileDrag, fileTypes: forms().dragFileTypes() };
     }
   } else if (type === 'dragstart' || !dragStore) {
     dragStore = { items: new Map(), effectAllowed: 'uninitialized', op: 'none' };
@@ -5369,6 +5569,10 @@ I.dragData = (type, targetId, fileDrag) => {
   const k = d[KEY];
   k.items = dragStore.items;
   k.drag = dragStore;
+  if (type === 'drop') {
+    k.items = dragFlat(forms().dragItems());
+    if (fileDrag) { I.loadChunk('net'); k.files = forms().dragFiles().map(I.hostFile); }
+  }
   k.target = type !== 'dragstart' && type !== 'drag' && type !== 'dragend';
   k.mode = type === 'dragstart' ? 'rw' : type === 'drop' ? 'ro' : 'protected';
   k.dropEffect = type === 'dragenter' || type === 'dragover' ? effectFor(dragStore.effectAllowed) : type === 'drop' || type === 'dragend' ? dragStore.op : 'none';
@@ -5379,7 +5583,12 @@ I.dragData = (type, targetId, fileDrag) => {
 I.dragDone = (type, ev, canceled, targetId) => {
   const store = dragStore;
   if (!store) return canceled;
-  if (type === 'dragstart' && !canceled) forms().dragStart([store.effectAllowed, ...[...store.items].flat()]);
+  if (type === 'dragstart') {
+    const k = ev.dataTransfer[KEY], items = store.items;
+    k.items = store.items = new Map([...items.keys()].map(t => [t, '']));
+    k.mode = 'protected';
+    if (!canceled) forms().dragStart([store.effectAllowed, ...[...items].flat()]);
+  }
   if (type === 'dragover') {
     const e = ev.dataTransfer[KEY].dropEffect;
     if (canceled) store.op = effectAllowedBy(store.effectAllowed, e) ? e : 'none';
@@ -5393,8 +5602,8 @@ I.dragDone = (type, ev, canceled, targetId) => {
 };
 I.dragOp = op => { if (dragStore) dragStore.op = op; };
 getters(DataTransfer.prototype, {
-  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...((k.drag && k.drag.files) || k.files || []).length ? ['Files'] : []]); },
-  files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.drag && k.drag.fileDrag ? (k.mode === 'ro' ? k.drag.files : []) : k.files || []); },
+  types() { const k = this[KEY]; return Object.freeze(k.paste ? (forms().clipboardText() !== null ? ['text/plain'] : []) : [...(k.target ? targetTypes(k.items) : k.items.keys()), ...(k.files || (k.drag && k.drag.fileTypes) || []).length ? ['Files'] : []]); },
+  files() { I.loadChunk('net'); const k = this[KEY]; return I.fileList(k.files || []); },
   items() { I.loadChunk('misc'); return I.transferItems(this); },
   dropEffect: [function () { return this[KEY].dropEffect ?? 'none'; }, function (v) { if (EFFECTS.includes(v)) this[KEY].dropEffect = v; }],
   effectAllowed: [function () { const k = this[KEY], a = k.drag ? k.drag.effectAllowed : 'none'; return a === 'uninitialized' && k.target && k.mode !== 'ro' ? 'all' : a; }, function (v) { const k = this[KEY]; if (k.drag && k.mode === 'rw' && ALLOWED.includes(v)) k.drag.effectAllowed = v; }],
@@ -5412,10 +5621,65 @@ defineProps(DataTransfer.prototype, {
 const ClipboardEvent = evClass(Event, 'ClipboardEvent', { clipboardData: null });
 const CompositionEvent = evClass(UIEvent, 'CompositionEvent', { data: '' });
 const DragEvent = evClass(MouseEvent, 'DragEvent', { dataTransfer: null });
-const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', { returnValue: '' });
+const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', {});
+getters(BeforeUnloadEvent.prototype, { returnValue: [function () { return I.evs(this).$returnValue ?? ''; }, function (v) { I.evs(this).$returnValue = String(v); }] });
 const FormDataEvent = evClass(Event, 'FormDataEvent', { formData: null });
 const MediaQueryListEvent = evClass(Event, 'MediaQueryListEvent', { media: '', matches: false });
+//# part violation
 const SecurityPolicyViolationEvent = evClass(Event, 'SecurityPolicyViolationEvent', { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+// A violation the browser found, at `target`.
+I.violationEvent = (target, init) => {
+  const ev = new SecurityPolicyViolationEvent('securitypolicyviolation', init);
+  I.evs(ev).trusted = true;
+  dispatch(target, ev);
+  // (`ReportingObserver`: the last ones, until the `reporting` chunk asks.)
+  if (I.violated) I.violated(init);
+  else if ((I.violations ||= []).push(init) > 100) I.violations.shift();
+};
+//# end part
+// Members that are not plain fields.
+const constantsOf = (C, values) => { for (const o of [C, C.prototype]) for (const [k, value] of Object.entries(values)) Object.defineProperty(o, k, { value, enumerable: true }); };
+constantsOf(WheelEvent, { DOM_DELTA_PIXEL: 0, DOM_DELTA_LINE: 1, DOM_DELTA_PAGE: 2 });
+const init = fields => function (...a) { I.loadChunk('dom'); return I.legacyInit(fields).apply(this, a); };
+// (Made by `createEvent` and the browser only.)
+const TextEvent = new Proxy(evClass(UIEvent, 'TextEvent', { data: '' }), { construct(t, args, target) {
+  if (!args[1] || !(KEY in args[1])) illegal('TextEvent');
+  return Reflect.construct(t, args, target);
+} });
+TextEvent.prototype.constructor = TextEvent;
+defineProps(TextEvent.prototype, { initTextEvent: init(['view', 'data']) });
+I.textInput = (target, data) => {
+  const ev = new TextEvent('textInput', { [KEY]: 1, bubbles: true, cancelable: true, composed: true, view: G, data });
+  I.evs(ev).trusted = true;
+  return dispatch(target, ev);
+};
+defineProps(CompositionEvent.prototype, { initCompositionEvent: init(['view', 'data']) });
+defineProps(StorageEvent.prototype, { initStorageEvent: init(['key', 'oldValue', 'newValue', 'url', 'storageArea']) });
+defineProps(MessageEvent.prototype, { initMessageEvent: init(['data', 'origin', 'lastEventId', 'source', 'ports']) });
+getters(MessageEvent.prototype, { userActivation() { I.evs(this); return null; } });
+getters(PopStateEvent.prototype, { hasUAVisualTransition() { I.evs(this); return false; } });
+// (Chrome gives no `dataTransfer` to edits of plain fields.)
+getters(InputEvent.prototype, { dataTransfer() { return I.evs(this).$dataTransfer ?? null; } });
+defineProps(InputEvent.prototype, { getTargetRanges() { return (I.evs(this).ranges || []).slice(); } });
+class InputDeviceCapabilities {
+  constructor(o) { this[KEY] = !!(o && o.firesTouchEvents); }
+  get firesTouchEvents() { return this[KEY]; }
+}
+Object.defineProperty(InputDeviceCapabilities.prototype, Symbol.toStringTag, { value: 'InputDeviceCapabilities', configurable: true });
+const mouseDevice = new InputDeviceCapabilities();
+getters(UIEvent.prototype, { sourceCapabilities() { return I.evs(this).trusted ? mouseDevice : null; } });
+const boundary = to => function () { const over = /^(mouse|pointer)(over|enter)$/.test(this.type); return over === to ? this.target : this.relatedTarget; };
+getters(I.MouseEvent.prototype, { fromElement: boundary(false), toElement: boundary(true) });
+{
+  // A pen's or finger's angles are not known; samples between frames are
+  // not kept: one event is its only sample.
+  const P = I.PointerEvent.prototype;
+  getters(P, { altitudeAngle() { I.evs(this); return Math.PI / 2; }, azimuthAngle() { I.evs(this); return 0; }, persistentDeviceId() { I.evs(this); return 0; } });
+  defineProps(P, {
+    getCoalescedEvents() { return I.evs(this).trusted && /^pointer(move|rawupdate)$/.test(this.type) ? [this] : []; },
+    getPredictedEvents() { I.evs(this); return []; },
+  });
+}
 // Permissions, media devices, notifications and geolocation live in the
 // `perm` chunk.
 const permChunk = () => (I.loadChunk('perm'), I.perm);
@@ -5888,24 +6152,31 @@ const hashName = a => {
   if (!HASH_LEN[n]) throw domErr('NotSupportedError', `Unrecognized algorithm name '${n}'.`);
   return n;
 };
+// `this[KEY]` has the algorithm, the usages and `key`: a native object with
+// the type, `extractable` and the key material, which only natives open. The
+// material goes from native to native as a string and never through the
+// page's builtins, unless the page may have it.
 class CryptoKey { constructor() { illegal(); } }
 getters(CryptoKey.prototype, {
-  type() { return this[KEY].type; },
-  extractable() { return this[KEY].extractable; },
+  type() { return N.keyType(this[KEY].key); },
+  extractable() { return N.keyExtractable(this[KEY].key); },
   algorithm() { return this[KEY].algorithm; },
   usages() { return this[KEY].usages.slice(); },
 });
 class SubtleCrypto { constructor() { illegal(); } }
 Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag, { value: 'SubtleCrypto', configurable: true });
 const newSubtle = () => Object.create(SubtleCrypto.prototype);
-const makeKey = (type, extractable, algorithm, usages, bytes) => {
+// A key with `material` (a Latin-1 string: raw bytes, SPKI or PKCS#8), or
+// with what natives sealed already.
+const keyWith = (key, algorithm, usages) => {
   const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { type, extractable: !!extractable, algorithm, usages: [...usages].map(String), bytes };
+  k[KEY] = { key, algorithm, usages: [...usages].map(String) };
   return k;
 };
-const keyBytes = key => {
+const makeKey = (type, extractable, algorithm, usages, material) => keyWith(N.keySeal(type, !!extractable, material), algorithm, usages);
+const materialOf = key => {
   if (!key || !(key instanceof CryptoKey)) throw new TypeError("The provided key is not a CryptoKey.");
-  return key[KEY].bytes;
+  return N.keyMaterial(key[KEY].key);
 };
 const checkUsages = (alg, usages) => {
   const allowed = alg === 'HMAC' ? ['sign', 'verify']
@@ -5922,20 +6193,15 @@ const checkUsages = (alg, usages) => {
 const isRsaName = n => n === 'RSASSA-PKCS1-v1_5' || n === 'RSA-PSS' || n === 'RSA-OAEP';
 const isEcName = n => n === 'ECDSA' || n === 'ECDH';
 const CURVE_BITS = { 'P-256': 256, 'P-384': 384, 'P-521': 521 };
-const makeAsym = (type, extractable, algorithm, usages, der) => {
-  const k = Object.create(CryptoKey.prototype);
-  k[KEY] = { type, extractable: !!extractable, algorithm, usages: usages.map(String), der };
-  return k;
-};
 const derOf = key => {
-  if (!key || !(key instanceof CryptoKey)) throw new TypeError('The provided key is not a CryptoKey.');
-  if (!key[KEY].der) throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
-  return key[KEY].der;
+  const material = materialOf(key);
+  if (N.keyType(key[KEY].key) === 'secret') throw domErr('InvalidAccessError', 'The key does not hold asymmetric key material.');
+  return material;
 };
 const b64bytes = v => bytesOfLatin(N.atob(String(v).replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(v).length / 4) * 4, '=')));
 const syncHash = (h, data) => bytesOfLatin(N.subtleDigest(hashName(h), latinOf(toBytes(data))));
 const pointOf = (wrapped) => {
-  if (!(wrapped instanceof CryptoKey) || wrapped[KEY].type !== 'public') throw new TypeError('An ECDH public key is required.');
+  if (!(wrapped instanceof CryptoKey) || wrapped.type !== 'public') throw new TypeError('An ECDH public key is required.');
   return derOf(wrapped);
 };
 const rsaAlg = (name, modulusLength, publicExponent, hash) => ({ name, modulusLength, publicExponent: publicExponent || Uint8Array.of(1, 0, 1), hash: { name: hashName(hash) } });
@@ -5945,52 +6211,123 @@ const asymGenerate = (alg, extractable, usages) => {
   if (isRsaName(name)) {
     const bits = Number(alg.modulusLength);
     if (!(bits >= 512 && bits <= 16384)) throw domErr('OperationError', 'The modulus length is not supported.');
-    const [spki, pkcs8] = N.subtleRsaGenerate(bits).map(v => bytesOfLatin(v));
+    const pair = N.subtleRsaGenerate(bits, !!extractable);
     const algorithm = rsaAlg(name, bits, undefined, alg.hash);
     const pub = name === 'RSA-OAEP' ? usages.filter(u => u === 'encrypt' || u === 'wrapKey') : usages.filter(u => u === 'verify');
     const priv = name === 'RSA-OAEP' ? usages.filter(u => u === 'decrypt' || u === 'unwrapKey') : usages.filter(u => u === 'sign');
-    return { publicKey: makeAsym('public', extractable, algorithm, pub, spki), privateKey: makeAsym('private', extractable, algorithm, priv, pkcs8) };
+    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
   }
   if (isEcName(name)) {
     const curve = String(alg.namedCurve);
     if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
-    const [spki, pkcs8] = N.subtleEcGenerate(curve).map(v => bytesOfLatin(v));
+    const pair = N.subtleEcGenerate(curve, !!extractable);
     const algorithm = ecAlg(name, curve);
     const pub = name === 'ECDSA' ? usages.filter(u => u === 'verify') : [];
     const priv = name === 'ECDSA' ? usages.filter(u => u === 'sign') : [];
-    return { publicKey: makeAsym('public', extractable, algorithm, pub, spki), privateKey: makeAsym('private', extractable, algorithm, priv, pkcs8) };
+    return { publicKey: keyWith(pair[0], algorithm, pub), privateKey: keyWith(pair[1], algorithm, priv) };
   }
   return null;
 };
 const subtle = SubtleCrypto.prototype;
+const bufOf = latin => bytesOfLatin(latin).buffer;
 const async = fn => { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); } };
 const b64url = bytes => N.btoa(latinOf(bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const exportRaw = key => {
-  const k = key[KEY];
-  if (!k.extractable) throw domErr('InvalidAccessError', 'The key is not extractable.');
-  return k.bytes.slice();
+const exportable = key => {
+  const material = materialOf(key);
+  if (!N.keyExtractable(key[KEY].key)) throw domErr('InvalidAccessError', 'The key is not extractable.');
+  return material;
 };
 const aesIv = alg => {
   if (!alg.iv) throw domErr('OperationError', 'A required parameter (iv) was missing.');
   return toBytes(alg.iv);
 };
+// (Data and result: Latin-1 strings.)
 const aesRun = (alg, op, key, data) => {
   const name = algName(alg);
   const keyAlg = key[KEY].algorithm.name;
   if (keyAlg !== name) throw domErr('InvalidAccessError', `The key algorithm ${keyAlg} does not match ${name}.`);
   if (!key[KEY].usages.includes(op)) throw domErr('InvalidAccessError', 'The key does not support this operation.');
   const encrypt = op === 'encrypt' || op === 'wrapKey';
-  if (name === 'AES-KW') return bytesOfLatin(N.subtleAesKw(encrypt, latinOf(keyBytes(key)), latinOf(data)));
+  if (name === 'AES-KW') return N.subtleAesKw(encrypt, materialOf(key), data);
   const iv = name === 'AES-CTR'
     ? (alg.counter ? toBytes(alg.counter) : (() => { throw domErr('OperationError', 'A required parameter (counter) was missing.'); })())
     : aesIv(alg);
   const aad = alg.additionalData ? toBytes(alg.additionalData) : new Uint8Array(0);
   if (name === 'AES-GCM' && alg.tagLength !== undefined && alg.tagLength !== 128) throw domErr('NotSupportedError', 'Only 128-bit AES-GCM tags are supported.');
-  return bytesOfLatin(N.subtleAes(name, encrypt, latinOf(keyBytes(key)), latinOf(iv), latinOf(data), latinOf(aad)));
+  return N.subtleAes(name, encrypt, materialOf(key), latinOf(iv), data, latinOf(aad));
+};
+// Key data as a Latin-1 string: a BufferSource, or what was unwrapped.
+const given = v => typeof v === 'string' ? v : latinOf(toBytes(v));
+const importKey = (format, keyData, alg, extractable, usages) => {
+  const name = algName(alg);
+  if (isRsaName(name)) {
+    const hash = { name: hashName(alg.hash) };
+    if (format === 'spki' || format === 'pkcs8') {
+      const privateKey = format === 'pkcs8';
+      const der = given(keyData);
+      const parts = N.subtleRsaPublic(der, privateKey);
+      const n = bytesOfLatin(parts[0]);
+      return makeKey(privateKey ? 'private' : 'public', extractable, { name, modulusLength: n.length * 8, publicExponent: bytesOfLatin(parts[1]), hash }, checkUsages(name, usages), der);
+    }
+    if (format === 'jwk') {
+      if (!keyData || keyData.kty !== 'RSA') throw domErr('DataError', 'The JWK is not an RSA key.');
+      const privateKey = keyData.d !== undefined;
+      const part = (k) => keyData[k] === undefined ? new Uint8Array(0) : b64bytes(keyData[k]);
+      const parts = [part('n'), part('e'), part('d'), part('p'), part('q'), part('dp'), part('dq'), part('qi')];
+      const der = N.subtleRsaFromParts(parts.map(latinOf), privateKey);
+      return makeKey(privateKey ? 'private' : 'public', extractable, { name, modulusLength: parts[0].length * 8, publicExponent: parts[1], hash }, checkUsages(name, usages), der);
+    }
+    throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
+  }
+  if (isEcName(name)) {
+    const curve = String(alg.namedCurve);
+    if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
+    const algorithm = { name, namedCurve: curve };
+    if (format === 'spki' || format === 'pkcs8') {
+      const privateKey = format === 'pkcs8';
+      return makeKey(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), given(keyData));
+    }
+    if (format === 'raw') {
+      const p = bytesOfLatin(given(keyData));
+      const cb = CURVE_BITS[curve] / 8;
+      if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
+      const der = N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), '');
+      return makeKey('public', extractable, algorithm, checkUsages(name, usages), der);
+    }
+    if (format === 'jwk') {
+      if (!keyData || keyData.kty !== 'EC' || keyData.crv !== curve) throw domErr('DataError', 'The JWK is not an EC key for this curve.');
+      const d = keyData.d === undefined ? '' : latinOf(b64bytes(keyData.d));
+      const der = N.subtleEcFromParts(curve, latinOf(b64bytes(keyData.x)), latinOf(b64bytes(keyData.y)), d);
+      return makeKey(d ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
+    }
+    throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
+  }
+  if (format === 'raw') {
+    const bytes = given(keyData);
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+      if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
+      return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
+    }
+    if (name === 'PBKDF2' || name === 'HKDF') return makeKey('secret', extractable, { name }, checkUsages(name, usages), bytes);
+    throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  }
+  if (format === 'jwk') {
+    if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
+    const bytes = latinOf(b64bytes(keyData.k));
+    if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
+    if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+      if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
+      return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
+    }
+    throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
+  }
+  // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
+  throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
 };
 defineProps(subtle, {
   digest(alg, data) {
-    return async(() => toBuf(bytesOfLatin(N.subtleDigest(hashName(alg), latinOf(toBytes(data))))));
+    return async(() => bufOf(N.subtleDigest(hashName(alg), latinOf(toBytes(data)))));
   },
   generateKey(alg, extractable, usages) {
     return async(() => {
@@ -6000,105 +6337,36 @@ defineProps(subtle, {
       usages = checkUsages(name, usages);
       if (name === 'HMAC') {
         const h = hashName(alg.hash);
-        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, new Uint8Array(N.random(HASH_LEN[h])));
+        return makeKey('secret', extractable, { name: 'HMAC', hash: { name: h } }, usages, N.randomLatin(HASH_LEN[h]));
       }
       if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
         const bits = Number(alg.length);
         if (![128, 192, 256].includes(bits)) throw domErr('OperationError', 'AES key length must be 128, 192 or 256 bits.');
-        return makeKey('secret', extractable, { name, length: bits }, usages, new Uint8Array(N.random(bits / 8)));
+        return makeKey('secret', extractable, { name, length: bits }, usages, N.randomLatin(bits / 8));
       }
       throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
     });
   },
-  importKey(format, keyData, alg, extractable, usages) {
-    return async(() => {
-      const name = algName(alg);
-      if (isRsaName(name)) {
-        const hash = { name: hashName(alg.hash) };
-        if (format === 'spki' || format === 'pkcs8') {
-          const privateKey = format === 'pkcs8';
-          const der = toBytes(keyData);
-          const parts = N.subtleRsaParts(latinOf(der), privateKey);
-          const n = bytesOfLatin(parts[0]);
-          return makeAsym(privateKey ? 'private' : 'public', extractable, { name, modulusLength: n.length * 8, publicExponent: bytesOfLatin(parts[1]), hash }, checkUsages(name, usages), der);
-        }
-        if (format === 'jwk') {
-          if (!keyData || keyData.kty !== 'RSA') throw domErr('DataError', 'The JWK is not an RSA key.');
-          const privateKey = keyData.d !== undefined;
-          const part = (k) => keyData[k] === undefined ? new Uint8Array(0) : b64bytes(keyData[k]);
-          const parts = [part('n'), part('e'), part('d'), part('p'), part('q'), part('dp'), part('dq'), part('qi')];
-          const der = bytesOfLatin(N.subtleRsaFromParts(parts.map(latinOf), privateKey));
-          return makeAsym(privateKey ? 'private' : 'public', extractable, { name, modulusLength: parts[0].length * 8, publicExponent: parts[1], hash }, checkUsages(name, usages), der);
-        }
-        throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
-      }
-      if (isEcName(name)) {
-        const curve = String(alg.namedCurve);
-        if (!CURVE_BITS[curve]) throw domErr('NotSupportedError', `Unsupported named curve '${curve}'.`);
-        const algorithm = { name, namedCurve: curve };
-        if (format === 'spki' || format === 'pkcs8') {
-          const privateKey = format === 'pkcs8';
-          return makeAsym(privateKey ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), toBytes(keyData));
-        }
-        if (format === 'raw') {
-          const p = toBytes(keyData);
-          const cb = CURVE_BITS[curve] / 8;
-          if (p.length !== 1 + 2 * cb || p[0] !== 4) throw domErr('DataError', 'The raw EC key is not an uncompressed point.');
-          const der = bytesOfLatin(N.subtleEcFromParts(curve, latinOf(p.slice(1, 1 + cb)), latinOf(p.slice(1 + cb)), ''));
-          return makeAsym('public', extractable, algorithm, checkUsages(name, usages), der);
-        }
-        if (format === 'jwk') {
-          if (!keyData || keyData.kty !== 'EC' || keyData.crv !== curve) throw domErr('DataError', 'The JWK is not an EC key for this curve.');
-          const d = keyData.d === undefined ? '' : latinOf(b64bytes(keyData.d));
-          const der = bytesOfLatin(N.subtleEcFromParts(curve, latinOf(b64bytes(keyData.x)), latinOf(b64bytes(keyData.y)), d));
-          return makeAsym(d ? 'private' : 'public', extractable, algorithm, checkUsages(name, usages), der);
-        }
-        throw domErr('NotSupportedError', `Unsupported key format '${format}' for ${name}.`);
-      }
-      if (format === 'raw') {
-        const bytes = toBytes(keyData);
-        if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
-        if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-          if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
-          return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
-        }
-        if (name === 'PBKDF2' || name === 'HKDF') return makeKey('secret', extractable, { name }, checkUsages(name, usages), bytes);
-        throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
-      }
-      if (format === 'jwk') {
-        if (!keyData || typeof keyData !== 'object' || keyData.kty !== 'oct' || typeof keyData.k !== 'string') throw domErr('DataError', 'The JWK is not an octet sequence key.');
-        const bytes = bytesOfLatin(N.atob(keyData.k.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(keyData.k.length / 4) * 4, '=')));
-        if (name === 'HMAC') return makeKey('secret', extractable, { name: 'HMAC', hash: { name: hashName(alg.hash) } }, checkUsages(name, usages), bytes);
-        if (name === 'AES-KW' || name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
-          if (![16, 24, 32].includes(bytes.length)) throw domErr('DataError', 'AES key data must be 128, 192 or 256 bits.');
-          return makeKey('secret', extractable, { name, length: bytes.length * 8 }, checkUsages(name, usages), bytes);
-        }
-        throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
-      }
-      // spki/pkcs8 need ASN.1 key types (RSA/EC); not exposed yet.
-      throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
-    });
-  },
+  importKey(format, keyData, alg, extractable, usages) { return async(() => importKey(format, typeof keyData === 'string' ? toBytes(keyData) : keyData, alg, extractable, usages)); },
   exportKey(format, key) {
     return async(() => {
-      const k = key[KEY];
-      if (!k.extractable) throw domErr('InvalidAccessError', 'The key is not extractable.');
-      if (k.der && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
+      const material = exportable(key), k = { type: key.type, extractable: true, algorithm: key[KEY].algorithm, usages: key[KEY].usages };
+      if (k.type !== 'secret' && (isRsaName(k.algorithm.name) || isEcName(k.algorithm.name))) {
         const rsa = isRsaName(k.algorithm.name);
         if (format === 'spki' || format === 'pkcs8' || (format === 'raw' && !rsa && k.type === 'public')) {
           if (format === 'spki' && k.type !== 'public') throw domErr('InvalidAccessError', 'SPKI export needs a public key.');
           if (format === 'pkcs8' && k.type !== 'private') throw domErr('InvalidAccessError', 'PKCS#8 export needs a private key.');
           if (format === 'raw') {
-            const parts = N.subtleEcParts(latinOf(k.der), false);
+            const parts = N.subtleEcParts(material, false);
             const x = bytesOfLatin(parts[1]); const y = bytesOfLatin(parts[2]);
             const out = new Uint8Array(1 + x.length + y.length); out[0] = 4; out.set(x, 1); out.set(y, 1 + x.length);
             return out.buffer;
           }
-          return toBuf(k.der);
+          return bufOf(material);
         }
         if (format === 'jwk') {
           if (rsa) {
-            const p = N.subtleRsaParts(latinOf(k.der), k.type === 'private').map(v => bytesOfLatin(v));
+            const p = N.subtleRsaParts(material, k.type === 'private').map(v => bytesOfLatin(v));
             const jwk = { kty: 'RSA', n: b64url(new Uint8Array(p[0])), e: b64url(new Uint8Array(p[1])), ext: k.extractable, key_ops: k.usages.slice() };
             if (k.type === 'private') {
               jwk.d = b64url(new Uint8Array(p[2])); jwk.p = b64url(new Uint8Array(p[3])); jwk.q = b64url(new Uint8Array(p[4]));
@@ -6106,17 +6374,17 @@ defineProps(subtle, {
             }
             return jwk;
           }
-          const p = N.subtleEcParts(latinOf(k.der), k.type === 'private').map(v => typeof v === 'string' ? v : '');
+          const p = N.subtleEcParts(material, k.type === 'private').map(v => typeof v === 'string' ? v : '');
           const jwk = { kty: 'EC', crv: p[0], x: b64url(bytesOfLatin(p[1])), y: b64url(bytesOfLatin(p[2])), ext: k.extractable, key_ops: k.usages.slice() };
           if (k.type === 'private') jwk.d = b64url(bytesOfLatin(p[3]));
           return jwk;
         }
         throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
       }
-      if (format === 'raw') return toBuf(k.bytes);
+      if (format === 'raw') return bufOf(material);
       if (format === 'jwk') {
         if (k.algorithm.name !== 'HMAC' && !k.algorithm.name.startsWith('AES')) throw domErr('NotSupportedError', 'Only secret keys can be exported as JWK.');
-        return { kty: 'oct', k: b64url(k.bytes), alg: k.algorithm.name === 'HMAC' ? `HS${HASH_LEN[k.algorithm.hash.name] * 8}` : undefined, ext: k.extractable, key_ops: k.usages.slice() };
+        return { kty: 'oct', k: b64url(bytesOfLatin(material)), alg: k.algorithm.name === 'HMAC' ? `HS${HASH_LEN[k.algorithm.hash.name] * 8}` : undefined, ext: k.extractable, key_ops: k.usages.slice() };
       }
       throw domErr('NotSupportedError', `Unsupported key format '${format}'.`);
     });
@@ -6128,16 +6396,16 @@ defineProps(subtle, {
         if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
         const h = syncHash(k.algorithm.hash.name, data);
         const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return toBuf(bytesOfLatin(N.subtleRsaSign(latinOf(k.der), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt)));
+        return bufOf(N.subtleRsaSign(materialOf(key), k.algorithm.hash.name, latinOf(h), k.algorithm.name === 'RSA-PSS', salt));
       }
       if (k.algorithm.name === 'ECDSA') {
         if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
         const h = syncHash(alg.hash, data);
-        return toBuf(bytesOfLatin(N.subtleEcSign(latinOf(k.der), latinOf(h))));
+        return bufOf(N.subtleEcSign(materialOf(key), latinOf(h)));
       }
-      if (k.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
+      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC signing is supported.');
       if (!k.usages.includes('sign')) throw domErr('InvalidAccessError', 'The key does not support signing.');
-      return toBuf(bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, latinOf(k.bytes), latinOf(toBytes(data)))));
+      return bufOf(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
     });
   },
   verify(alg, key, signature, data) {
@@ -6147,16 +6415,16 @@ defineProps(subtle, {
         if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
         const h = syncHash(k.algorithm.hash.name, data);
         const salt = alg.saltLength !== undefined ? Number(alg.saltLength) : HASH_LEN[k.algorithm.hash.name];
-        return N.subtleRsaVerify(latinOf(k.der), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
+        return N.subtleRsaVerify(materialOf(key), k.algorithm.hash.name, latinOf(h), latinOf(toBytes(signature)), k.algorithm.name === 'RSA-PSS', salt);
       }
       if (k.algorithm.name === 'ECDSA') {
         if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
         const h = syncHash(alg.hash, data);
-        return N.subtleEcVerify(latinOf(k.der), latinOf(h), latinOf(toBytes(signature)));
+        return N.subtleEcVerify(materialOf(key), latinOf(h), latinOf(toBytes(signature)));
       }
-      if (k.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
+      if (key.type !== 'secret' || k.algorithm.name !== 'HMAC') throw domErr('NotSupportedError', 'Only HMAC verification is supported.');
       if (!k.usages.includes('verify')) throw domErr('InvalidAccessError', 'The key does not support verification.');
-      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, latinOf(k.bytes), latinOf(toBytes(data))));
+      const a = bytesOfLatin(N.subtleHmac(k.algorithm.hash.name, materialOf(key), latinOf(toBytes(data))));
       const b = toBytes(signature);
       if (a.length !== b.length) return false;
       let d = 0;
@@ -6170,9 +6438,9 @@ defineProps(subtle, {
       if (k.algorithm.name === 'RSA-OAEP') {
         if (!k.usages.includes('encrypt')) throw domErr('InvalidAccessError', 'The key does not support encryption.');
         const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return toBuf(bytesOfLatin(N.subtleRsaEncrypt(latinOf(k.der), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data)))));
+        return bufOf(N.subtleRsaEncrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
       }
-      return toBuf(aesRun(alg, 'encrypt', key, toBytes(data)));
+      return bufOf(aesRun(alg, 'encrypt', key, latinOf(toBytes(data))));
     });
   },
   decrypt(alg, key, data) {
@@ -6181,9 +6449,9 @@ defineProps(subtle, {
       if (k.algorithm.name === 'RSA-OAEP') {
         if (!k.usages.includes('decrypt')) throw domErr('InvalidAccessError', 'The key does not support decryption.');
         const label = alg.label ? toBytes(alg.label) : new Uint8Array(0);
-        return toBuf(bytesOfLatin(N.subtleRsaDecrypt(latinOf(k.der), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data)))));
+        return bufOf(N.subtleRsaDecrypt(materialOf(key), k.algorithm.hash.name, latinOf(label), latinOf(toBytes(data))));
       }
-      return toBuf(aesRun(alg, 'decrypt', key, toBytes(data)));
+      return bufOf(aesRun(alg, 'decrypt', key, latinOf(toBytes(data))));
     });
   },
   deriveBits(alg, baseKey, length) {
@@ -6193,19 +6461,19 @@ defineProps(subtle, {
         const curve = baseKey[KEY].algorithm.namedCurve;
         const bits = length == null ? CURVE_BITS[curve] : Number(length);
         if (!(bits > 0) || bits % 8 !== 0 || bits > CURVE_BITS[curve]) throw domErr('OperationError', 'Invalid ECDH derived length.');
-        return toBuf(bytesOfLatin(N.subtleEcdh(latinOf(derOf(baseKey)), latinOf(derOf(alg.public)), bits / 8)));
+        return bufOf(N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8));
       }
       const bits = Number(length);
       if (!(bits > 0) || bits % 8 !== 0) throw domErr('OperationError', 'The length must be a positive multiple of 8 bits.');
       const h = hashName(alg.hash);
-      const ikm = keyBytes(baseKey);
+      const ikm = materialOf(baseKey);
       if (name === 'PBKDF2') {
         const iter = Number(alg.iterations);
         if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-        return toBuf(bytesOfLatin(N.subtlePbkdf2(h, latinOf(ikm), latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8)));
+        return bufOf(N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
       }
       if (name === 'HKDF') {
-        return toBuf(bytesOfLatin(N.subtleHkdf(h, latinOf(ikm), latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8)));
+        return bufOf(N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
       }
       throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
     });
@@ -6228,43 +6496,42 @@ defineProps(subtle, {
         throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
       }
       // Compute the bits with the base algorithm, then wrap as a key.
-      const bytes = this._derive(alg, baseKey, bits);
+      const bytes = derive(alg, baseKey, bits);
       return makeKey('secret', extractable, algorithm, usages, bytes);
     });
   },
   wrapKey(format, key, wrappingKey, alg) {
     return async(() => {
-      if (!(key instanceof CryptoKey)) throw new TypeError('The provided key is not a CryptoKey.');
-      const raw = exportRaw(key);
-      return toBuf(aesRun(alg, 'wrapKey', wrappingKey, raw));
+      return bufOf(aesRun(alg, 'wrapKey', wrappingKey, exportable(key)));
     });
   },
   unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlg, unwrappedKeyAlg, extractable, usages) {
     return async(() => {
-      const raw = aesRun(unwrapAlg, 'unwrapKey', unwrappingKey, toBytes(wrappedKey));
-      return this.importKey(format, toBuf(raw), unwrappedKeyAlg, extractable, usages);
+      const raw = aesRun(unwrapAlg, 'unwrapKey', unwrappingKey, latinOf(toBytes(wrappedKey)));
+      return importKey(format, raw, unwrappedKeyAlg, extractable, usages);
     });
   },
 });
 // `deriveKey` needs synchronously computed bits from the base algorithm.
-subtle._derive = function (alg, baseKey, bits) {
+const derive = (alg, baseKey, bits) => {
   const name = algName(alg);
-  if (name === 'ECDH') return bytesOfLatin(N.subtleEcdh(latinOf(derOf(baseKey)), latinOf(derOf(alg.public)), bits / 8));
+  if (name === 'ECDH') return N.subtleEcdh(derOf(baseKey), derOf(alg.public), bits / 8);
   const h = hashName(alg.hash);
-  const ikm = keyBytes(baseKey);
+  const ikm = materialOf(baseKey);
   if (name === 'PBKDF2') {
     const iter = Number(alg.iterations);
     if (!(iter > 0)) throw domErr('OperationError', 'PBKDF2 requires at least one iteration.');
-    return bytesOfLatin(N.subtlePbkdf2(h, latinOf(ikm), latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8));
+    return N.subtlePbkdf2(h, ikm, latinOf(toBytes(alg.salt || new ArrayBuffer(0))), iter, bits / 8);
   }
   if (name === 'HKDF') {
-    return bytesOfLatin(N.subtleHkdf(h, latinOf(ikm), latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8));
+    return N.subtleHkdf(h, ikm, latinOf(alg.salt ? toBytes(alg.salt) : new Uint8Array(0)), latinOf(alg.info ? toBytes(alg.info) : new Uint8Array(0)), bits / 8);
   }
   throw domErr('NotSupportedError', `Unrecognized algorithm name '${name}'.`);
 };
 I.CryptoKey = CryptoKey;
 //# end part
 const CSS = {
+  get highlights() { I.loadChunk('highlight'); return I.highlights; },
   // Evaluated like the style sheets' `@supports` (what Lumen renders).
   supports(a, b) {
     needArgs(arguments.length, 1, 'supports', 'CSS');
@@ -6289,6 +6556,10 @@ const CSS = {
     return out;
   },
 };
+// Factories of the Typed OM (`CSS.px(1)`), made with the first of them.
+for (const k of 'number percent em ex ch ic rem lh rlh cap rex rch ric rcap vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm in pt pc px Q deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' ')) {
+  Object.defineProperty(CSS, k, { value: { [k](value) { I.loadChunk('typed'); return I.cssUnit(k, arguments); } }[k], writable: true, enumerable: true, configurable: true });
+}
 // Deep copy for postMessage/structuredClone (plain data, Map/Set/Date/RegExp,
 // ArrayBuffer and views; cycles kept).
 function structuredCloneLite(v, seen = new Map()) {
@@ -6333,14 +6604,23 @@ getters(G, {
   sessionStorage() { return sessionStorageObj || (N.storage(1, 5, '', ''), (sessionStorageObj = makeStorage(1))); },
 });
 // A `message` event delivered from another realm (frame `postMessage`).
-// `window.open`: `_self`-like targets navigate; otherwise a new tab, with a
+// `window.open`: the browsing context `target` names, or a new tab with a
 // WindowProxy routed through the shell unless `noopener`/`noreferrer`.
 I.winOpen = (url, target, features) => {
-  const u = url === undefined || url === '' ? 'about:blank' : N.resolve(String(url)) ?? String(url);
+  const given = url !== undefined && url !== '';
+  const u = given ? N.resolve(String(url)) ?? String(url) : 'about:blank';
   const t = target === undefined ? '_blank' : String(target);
-  if (t === '_self' || t === '_top' || t === '_parent') { navigate(u, false); return G; }
-  if (/(^|[\s,])(noopener|noreferrer)([\s,=]|$)/i.test(String(features ?? ''))) { N.openWindow(u); return null; }
-  const h = N.openPopup(u);
+  const alone = /(^|[\s,])(noopener|noreferrer)([\s,=]|$)/i.test(String(features ?? ''));
+  if (t !== '' && !/^_blank$/i.test(t)) {
+    const found = N.openTarget(given ? u : null, t);
+    if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
+    if (found === 2) return null;
+    if (alone && found !== 3) return null;
+    if (found === 1) { I.loadChunk('wc'); return I.namedWindow(t); }
+    if (found > 3) { I.loadChunk('wc'); return I.popupWindow(found - 4, u); }
+  }
+  if (alone) { N.openWindow(u); return null; }
+  const h = N.openPopup(u, t === '' || /^_blank$/i.test(t) ? '' : t);
   if (!h) return null;
   I.loadChunk('wc');
   return I.popupWindow(h, u);
@@ -6376,6 +6656,7 @@ I.winDeliverMessage = (wire, origin, fromParent, frame, sibling, win) => {
   let source = G;
   if (win !== undefined) { I.loadChunk('wc'); source = win < 0 ? I.openerWindow() : I.popupWindow(win); }
   else if (typeof sibling === 'string') { I.loadChunk('wc'); source = I.siblingWindow(sibling); }
+  else if (sibling !== undefined) { I.loadChunk('wc'); source = sibling ? I.contextWindow(sibling) : G.top; }
   else if (fromParent) source = G.parent;
   else if (Number(frame) > 0) { I.loadChunk('wc'); source = I.frameWindowById(Number(frame) - 1); }
   const ev = new MessageEvent('message', { [I.KEY]: 1, data, ports, origin: origin || '', source });
@@ -6570,7 +6851,9 @@ class Location {
   constructor() { illegal(); }
 }
 const location = Object.create(Location.prototype);
+Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]), enumerable: true });
 for (const part of Object.keys(URLI)) {
+  if (part === 'username' || part === 'password') continue;
   Object.defineProperty(location, part, {
     get() { const u = N.urlParse(N.docUrl(), null); return u ? u[URLI[part]] : ''; },
     set(v) {
@@ -6586,11 +6869,10 @@ for (const part of Object.keys(URLI)) {
 defineProps(location, {
   assign(url) { navigate(N.resolve(String(url)) ?? String(url), false); },
   replace(url) { navigate(N.resolve(String(url)) ?? String(url), true); },
-  reload() { N.historyGo(0); },
+  reload() { if (!I.reloadHook || I.reloadHook()) N.historyGo(0); },
   toString() { return N.docUrl(); },
   valueOf() { return this; },
 });
-Object.defineProperty(location, 'ancestorOrigins', { value: I.stringList([]) });
 let stateCache = { json: undefined, value: null };
 function historyState() {
   const json = N.historyState();
@@ -6606,18 +6888,29 @@ getters(history, {
   state() { return historyState(); },
   scrollRestoration: [function () { return N.historyManual(null) ? 'manual' : 'auto'; }, function (v) { if (v === 'auto' || v === 'manual') N.historyManual(v === 'manual'); }],
 });
-const serializeState = state => {
+const serializeState = (state, on) => {
   if (state === undefined || state === null) return null;
   let json;
-  try { json = JSON.stringify(state); } catch (e) { throw domErr('DataCloneError', 'The state object could not be cloned: ' + e.message); }
+  const check = (_, v) => { if (typeof v === 'function' || typeof v === 'symbol') throw domErr('DataCloneError', `${on}${String(v)} could not be cloned.`); return v; };
+  try { json = JSON.stringify(state, check); } catch (e) { throw e instanceof DOMException ? e : domErr('DataCloneError', `${on}The state object could not be cloned: ${e.message}`); }
   return json === undefined ? null : json;
 };
+I.serializeState = serializeState;
+const writeState = (state, url, replace) => {
+  const json = serializeState(state, `Failed to execute '${replace ? 'replace' : 'push'}State' on 'History': `);
+  url = url == null ? null : String(url);
+  if (I.navigateHook) { const to = url === null ? N.docUrl() : N.resolve(url); if (to !== null && !I.navigateHook(to, replace, json)) return; }
+  N.pushState(json, url, replace);
+  stateCache = { json: undefined, value: null };
+  if (I.navigated) I.navigated(replace ? 'replace' : 'push');
+};
+const traverse = delta => { if (!I.traverseHook || !I.traverseHook(delta)) N.historyGo(delta); };
 defineProps(history, {
-  pushState(state, title, url) { needArgs(arguments.length, 2, 'pushState', 'History'); N.pushState(serializeState(state), url == null ? null : String(url), false); stateCache = { json: undefined, value: null }; },
-  replaceState(state, title, url) { needArgs(arguments.length, 2, 'replaceState', 'History'); N.pushState(serializeState(state), url == null ? null : String(url), true); stateCache = { json: undefined, value: null }; },
-  back() { N.historyGo(-1); },
-  forward() { N.historyGo(1); },
-  go(delta) { N.historyGo(delta | 0); },
+  pushState(state, title, url) { needArgs(arguments.length, 2, 'pushState', 'History'); writeState(state, url, false); },
+  replaceState(state, title, url) { needArgs(arguments.length, 2, 'replaceState', 'History'); writeState(state, url, true); },
+  back() { traverse(-1); },
+  forward() { traverse(1); },
+  go(delta) { traverse(delta | 0); },
 });
 getters(G, {
   location: [function () { return location; }, function (v) { location.href = v; }],
@@ -6839,6 +7132,7 @@ class PerformanceEntry {
   get duration() { return this[KEY].duration; }
   toJSON() { return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration }; }
 }
+I.perfBase = { PE, PerformanceEntry };
 const cloneDetail = d => d === undefined || d === null ? null : G.structuredClone(d);
 class PerformanceMark extends PerformanceEntry {
   constructor(name, opts) {
@@ -6856,52 +7150,49 @@ class PerformanceMeasure extends PerformanceEntry {
 }
 const TIMING_ATTRIBUTES = ['connectStart', 'connectEnd', 'domainLookupStart', 'domainLookupEnd', 'fetchStart',
   'redirectStart', 'redirectEnd', 'requestStart', 'responseStart', 'responseEnd', 'secureConnectionStart',
-  'unloadEventStart', 'unloadEventEnd', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
-  'loadEventStart', 'loadEventEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'workerStart'];
+  'transferSize', 'encodedBodySize', 'decodedBodySize', 'workerStart'];
+const RESPONSE_ATTRIBUTES = ['responseStatus', 'contentType', 'deliveryType', 'renderBlockingStatus', 'finalResponseHeadersStart', 'firstInterimResponseStart', 'contentEncoding'];
+const NAVIGATION_ATTRIBUTES = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd',
+  'domComplete', 'loadEventStart', 'loadEventEnd', 'activationStart', 'criticalCHRestart', 'notRestoredReasons'];
 // Navigation/resource timing attributes: IDL accessors over the entry's row.
 const timingGetters = (C, extra, fields) => {
   for (const k of fields) Object.defineProperty(C.prototype, k, { get() { return this[KEY][k]; }, enumerable: true, configurable: true });
   for (const k of extra) Object.defineProperty(C.prototype, k, { get() { return this[KEY][k]; }, enumerable: true, configurable: true });
 };
-class PerformanceNavigationTiming extends PerformanceEntry {
-  constructor(token, t) {
-    if (token !== PE) illegal();
-    const loadEnd = t[3];
-    super(PE, N.docUrl(), 'navigation', 0, loadEnd > 0 ? loadEnd : 0, null);
-    Object.assign(this[KEY], {
-      initiatorType: 'navigation', nextHopProtocol: '', redirectCount: 0, navigationType: 'navigate',
-      workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: 0, domainLookupStart: 0,
-      domainLookupEnd: 0, connectStart: 0, connectEnd: 0, secureConnectionStart: 0,
-      requestStart: 0, responseStart: 0, responseEnd: 0, transferSize: 0, encodedBodySize: 0,
-      decodedBodySize: 0, unloadEventStart: 0, unloadEventEnd: 0,
-      domContentLoadedEventStart: t[0], domContentLoadedEventEnd: t[1],
-      loadEventStart: t[2], loadEventEnd: loadEnd,
-    });
-  }
-  toJSON() {
-    const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
-    for (const k of TIMING_ATTRIBUTES) o[k] = this[k];
-    Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, redirectCount: this.redirectCount, type: this.type });
-    return o;
-  }
-}
+// The steps of one request (`vitals::fetch_row`). Name lookup and
+// connecting are not told apart from waiting.
+const fetchFields = (fetch, sent, response) => ({
+  nextHopProtocol: fetch ? fetch[0] : '', workerStart: 0, redirectStart: 0, redirectEnd: 0,
+  domainLookupStart: sent, domainLookupEnd: sent, connectStart: sent, connectEnd: sent, secureConnectionStart: 0,
+  requestStart: sent, responseStart: response, finalResponseHeadersStart: response, firstInterimResponseStart: 0,
+  responseStatus: fetch ? fetch[3] : 0, contentType: fetch ? fetch[4] : '', serverTiming: serverTiming(fetch && fetch[5]),
+  deliveryType: '', renderBlockingStatus: 'non-blocking', contentEncoding: '',
+});
 class PerformanceResourceTiming extends PerformanceEntry {
   constructor(token, row) {
     if (token !== PE) illegal();
-    const [id, url, initiator, start, duration, transfer, encoded, decoded] = row;
+    const [id, url, initiator, start, duration, transfer, encoded, decoded, fetch, allowed] = row;
     super(PE, url, 'resource', start, duration, null);
-    Object.assign(this[KEY], {
-      id, initiatorType: initiator, nextHopProtocol: '', workerStart: 0,
-      redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: start,
-      domainLookupEnd: start, connectStart: start, connectEnd: start, secureConnectionStart: 0,
-      requestStart: start, responseStart: start + duration, responseEnd: start + duration,
-      transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded, serverTiming: [],
+    // (Another origin's resource shows only when it started and ended.)
+    const sent = allowed ? fetch ? fetch[1] : start : 0;
+    Object.assign(this[KEY], fetchFields(fetch, sent, allowed ? fetch ? fetch[2] : start + duration : 0), {
+      id, initiatorType: initiator, fetchStart: start, responseEnd: start + duration,
+      transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded,
     });
   }
   toJSON() {
     const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
-    for (const k of TIMING_ATTRIBUTES) o[k] = this[k];
+    for (const k of [...TIMING_ATTRIBUTES, ...RESPONSE_ATTRIBUTES]) o[k] = this[k];
     Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, serverTiming: this.serverTiming });
+    return o;
+  }
+}
+class PerformanceNavigationTiming extends PerformanceResourceTiming {
+  constructor() { illegal(); }
+  toJSON() {
+    const o = { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+    for (const k of [...TIMING_ATTRIBUTES, ...RESPONSE_ATTRIBUTES, ...NAVIGATION_ATTRIBUTES]) o[k] = this[k];
+    Object.assign(o, { initiatorType: this.initiatorType, nextHopProtocol: this.nextHopProtocol, serverTiming: this.serverTiming, redirectCount: this.redirectCount, type: this.type });
     return o;
   }
 }
@@ -6911,22 +7202,39 @@ class PerformancePaintTiming extends PerformanceEntry {
     super(PE, name, 'paint', start, 0, null);
   }
 }
-// Entry types Chrome exposes that this engine never records (observers of
-// them stay empty); pages test `instanceof` or feature-detect them
-// (Expedia: "PerformanceEventTiming is not defined").
-class PerformanceEventTiming extends PerformanceEntry { constructor() { illegal(); } }
-class LargestContentfulPaint extends PerformanceEntry { constructor() { illegal(); } }
-class LayoutShift extends PerformanceEntry { constructor() { illegal(); } }
-class PerformanceLongTaskTiming extends PerformanceEntry { constructor() { illegal(); } }
+class PerformanceServerTiming {
+  constructor() { illegal(); }
+  toJSON() { return { name: this.name, duration: this.duration, description: this.description }; }
+}
+getters(PerformanceServerTiming.prototype, { name() { return this[KEY][0]; }, duration() { return this[KEY][1]; }, description() { return this[KEY][2]; } });
+Object.defineProperty(PerformanceServerTiming.prototype, Symbol.toStringTag, { value: 'PerformanceServerTiming', configurable: true });
+// `Server-Timing: a;dur=5;desc="x y", b`.
+const serverTiming = header => Object.freeze((header ? header.match(/(?:[^,"]|"(?:[^"\\]|\\.)*")+/g) || [] : []).map(part => {
+  const [name, ...params] = part.match(/(?:[^;"]|"(?:[^"\\]|\\.)*")+/g) || [''];
+  const t = [name.trim(), 0, ''], seen = new Set();
+  for (const p of params) {
+    const i = p.indexOf('='), k = (i < 0 ? p : p.slice(0, i)).trim().toLowerCase();
+    let v = i < 0 ? '' : p.slice(i + 1).trim();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    if (v[0] === '"') v = v.slice(1).replace(/"[^"]*$/, '').replace(/\\(.)/g, '$1');
+    if (k === 'dur') t[1] = parseFloat(v) || 0;
+    else if (k === 'desc') t[2] = v;
+  }
+  const o = Object.create(PerformanceServerTiming.prototype);
+  o[KEY] = t;
+  return o;
+}).filter((o, i, all) => all.slice(0, i + 1).every(x => x.name)));
+// An entry type this engine never records (`elementtiming` is not
+// supported): pages test `instanceof` or feature-detect it.
 class PerformanceElementTiming extends PerformanceEntry { constructor() { illegal(); } }
 for (const [C, tag] of [[PerformanceEntry, 'PerformanceEntry'], [PerformanceMark, 'PerformanceMark'], [PerformanceMeasure, 'PerformanceMeasure'],
   [PerformanceNavigationTiming, 'PerformanceNavigationTiming'], [PerformanceResourceTiming, 'PerformanceResourceTiming'], [PerformancePaintTiming, 'PerformancePaintTiming'],
-  [PerformanceEventTiming, 'PerformanceEventTiming'], [LargestContentfulPaint, 'LargestContentfulPaint'], [LayoutShift, 'LayoutShift'],
-  [PerformanceLongTaskTiming, 'PerformanceLongTaskTiming'], [PerformanceElementTiming, 'PerformanceElementTiming']]) {
+  [PerformanceElementTiming, 'PerformanceElementTiming']]) {
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 }
-timingGetters(PerformanceNavigationTiming, ['initiatorType', 'nextHopProtocol', 'redirectCount'], TIMING_ATTRIBUTES);
-timingGetters(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming'], TIMING_ATTRIBUTES);
+timingGetters(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming', ...RESPONSE_ATTRIBUTES], TIMING_ATTRIBUTES);
+timingGetters(PerformanceNavigationTiming, ['redirectCount'], NAVIGATION_ATTRIBUTES);
 Object.defineProperty(PerformanceNavigationTiming.prototype, 'type', {
   get() { return this[KEY].navigationType; }, enumerable: true, configurable: true,
 });
@@ -6949,7 +7257,22 @@ const byStart = list => list.sort((a, b) => a[KEY].start - b[KEY].start);
 // kept); this map mirrors them for observer delivery.
 const paintEntries = [];
 const resourceEntries = new Map();
-const navigationEntry = () => new PerformanceNavigationTiming(PE, N.navTiming());
+const navigationEntry = () => {
+  const t = N.navTiming();
+  const [type, end, status, transfer, encoded, decoded, fetch] = N.navInfo() || ['navigate', 0, 0, 0, 0, 0, null];
+  const sent = fetch ? fetch[1] : 0;
+  const e = Object.create(PerformanceNavigationTiming.prototype);
+  e[KEY] = Object.assign(fetchFields(fetch, sent, fetch ? fetch[2] : end), {
+    name: N.docUrl(), type: 'navigation', start: 0, duration: t[3], detail: null,
+    initiatorType: 'navigation', redirectCount: fetch ? fetch[6] : 0, navigationType: type,
+    fetchStart: 0, responseEnd: end, responseStatus: status, transferSize: transfer, encodedBodySize: encoded, decodedBodySize: decoded,
+    unloadEventStart: 0, unloadEventEnd: 0, activationStart: 0, criticalCHRestart: 0, notRestoredReasons: null,
+    domInteractive: t[4], domComplete: t[5],
+    domContentLoadedEventStart: t[0], domContentLoadedEventEnd: t[1],
+    loadEventStart: t[2], loadEventEnd: t[3],
+  });
+  return e;
+};
 const makePaintEntry = (name, start) => new PerformancePaintTiming(PE, name, start);
 function syncPaint() {
   const t = N.perfPaintTimes();
@@ -6981,6 +7304,7 @@ function allEntries() {
   if (N.navTiming) out.push(navigationEntry());
   for (const e of resourceEntries.values()) out.push(e);
   for (const e of paintEntries) out.push(e);
+  if (N.navTiming) { I.loadChunk('vitals'); out.push(...I.visibilityEntries()); }
   return byStart(out);
 }
 // Paint entries are read from the engine, which records them during render.
@@ -7031,7 +7355,8 @@ const performanceMembers = {
   getEntriesByType(type) { const t = String(type); return allEntries().filter(e => e[KEY].type === t); },
   get timing() { return perfTiming; },
   get navigation() { return perfNavigation; },
-  get eventCounts() { return perfEventCounts; },
+  get eventCounts() { return I.eventTiming.counts; },
+  get interactionCount() { return I.eventTiming.interactions; },
   // Chrome's non-standard `MemoryInfo` (a heap well under its limit).
   get memory() { return perfMemory; },
   toJSON() { return { timeOrigin: this.timeOrigin }; },
@@ -7045,7 +7370,6 @@ for (const [k, v] of [['TYPE_NAVIGATE', 0], ['TYPE_RELOAD', 1], ['TYPE_BACK_FORW
 }
 Object.defineProperty(PerformanceNavigation.prototype, Symbol.toStringTag, { value: 'PerformanceNavigation', configurable: true });
 const perfNavigation = Object.create(PerformanceNavigation.prototype);
-const perfEventCounts = new Map();
 const perfMemory = { jsHeapSizeLimit: 4294967296, totalJSHeapSize: 33554432, usedJSHeapSize: 25165824 };
 for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(performanceMembers))) {
   Object.defineProperty(Performance.prototype, k, Object.assign(d, { enumerable: true }));
@@ -7065,7 +7389,7 @@ const TIMING_FIELDS = ['navigationStart', 'unloadEventStart', 'unloadEventEnd', 
   const g = {};
   for (const k of TIMING_FIELDS) g[k] = origin;
   for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) g[k] = zero;
-  Object.assign(g, { domInteractive: mark(0), domContentLoadedEventStart: mark(0), domContentLoadedEventEnd: mark(1), domComplete: mark(2), loadEventStart: mark(2), loadEventEnd: mark(3) });
+  Object.assign(g, { domInteractive: mark(4), domContentLoadedEventStart: mark(0), domContentLoadedEventEnd: mark(1), domComplete: mark(5), loadEventStart: mark(2), loadEventEnd: mark(3) });
   getters(PerformanceTiming.prototype, g);
 }
 Object.defineProperty(PerformanceTiming.prototype, Symbol.toStringTag, { value: 'PerformanceTiming', configurable: true });
@@ -7077,6 +7401,63 @@ function clearEntries(type, name) {
   }
 }
 //# end part
+// Event timing: how long trusted events took until the next frame. Entries
+// are made (`vitals` chunk) only for slow events, the first input and
+// observers; counting them costs one map update.
+class EventCounts { constructor() { illegal('EventCounts'); } }
+const COUNTED = 'auxclick click contextmenu dblclick mousedown mouseenter mouseleave mouseout mouseover mouseup pointerover pointerenter pointerdown pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture touchstart touchend touchcancel keydown keypress keyup beforeinput input compositionstart compositionupdate compositionend dragstart dragend dragenter dragleave dragover drop'.split(' ');
+{
+  const counts = new Map(COUNTED.map(t => [t, 0]));
+  const eventCounts = Object.create(EventCounts.prototype);
+  getters(EventCounts.prototype, { size() { return counts.size; } });
+  defineProps(EventCounts.prototype, {
+    entries() { return counts.entries(); }, keys() { return counts.keys(); }, values() { return counts.values(); },
+    get(k) { needArgs(arguments.length, 1, 'get', 'EventCounts'); return counts.get(String(k)); }, has(k) { needArgs(arguments.length, 1, 'has', 'EventCounts'); return counts.has(String(k)); },
+    forEach(f, self) { counts.forEach((v, k) => f.call(self, v, k, this)); },
+  });
+  Object.defineProperty(EventCounts.prototype, Symbol.iterator, { value: EventCounts.prototype.entries, writable: true, configurable: true });
+  Object.defineProperty(EventCounts.prototype, Symbol.toStringTag, { value: 'EventCounts', configurable: true });
+  const T = I.eventTiming = { counts: eventCounts, first: null, slow: [], interactions: 0, notify: null, lastInput: 0, entry: null };
+  const FIRST = /^(pointerdown|mousedown|click|keydown)$/;
+  const POINTERS = { mousedown: 'pointerdown', mouseup: 'pointerup', mouseover: 'pointerover', mouseout: 'pointerout', mouseenter: 'pointerenter', mouseleave: 'pointerleave' };
+  // Ids of one press share a number; it grows by 7, as in Chrome.
+  let id = 100 + Math.floor(Math.random() * 9900), waiting = [];
+  const interaction = name => {
+    if (name === 'pointerdown' || name === 'keydown') { T.interactions++; return id += 7; }
+    return name === 'pointerup' || name === 'click' || name === 'keyup' ? T.interactions ? id : 0 : 0;
+  };
+  // Durations end with the frame that shows the result, or with the
+  // handlers when nothing changed; in steps of 8 ms.
+  const finish = shown => {
+    const list = waiting;
+    waiting = [];
+    for (const r of list) {
+      r.duration = Math.round(Math.max(0, (shown || r.end) - r.start) / 8) * 8;
+      const slow = r.duration >= 104 && T.slow.length < 150;
+      if (slow) T.slow.push(r);
+      if ((slow || T.notify && r.duration >= 16) && T.notify) T.notify(T.entry(r));
+      if (!T.first && FIRST.test(r.name)) {
+        T.first = { ...r, type: 'first-input', entry: null };
+        if (T.notify) T.notify(T.entry(T.first));
+      }
+    }
+  };
+  I.frameSent = () => finish(N.now());
+  const dispatchTrusted = I.dispatchTrusted;
+  I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
+    if (!counts.has(type)) return dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    const start = N.now(), target = targetId < 0 ? null : I.wrap(targetId);
+    const result = dispatchTrusted(targetId, type, bubbles, cancelable, kind, d);
+    const end = N.now();
+    if (type === 'mousedown' || type === 'keydown') T.lastInput = start;
+    if (!waiting.length) { N.frameWant(); I.addTimer(() => finish(0), 50, [], false); }
+    for (const name of POINTERS[type] ? [POINTERS[type], type] : [type]) {
+      counts.set(name, counts.get(name) + 1);
+      if (waiting.length < 200) waiting.push({ name, type: 'event', start, begin: start, end, duration: 0, cancelable, target, interactionId: interaction(name), entry: null });
+    }
+    return result;
+  };
+}
 // Chrome keeps the singletons' members on their interface prototypes
 // (`Object.getOwnPropertyNames(screen)` is empty; scripts read
 // `Screen.prototype.width`).
@@ -7092,11 +7473,11 @@ toProto(crypto, Crypto.prototype);
 toProto(history, History.prototype);
 I.assign(I, { console: consoleObj, navigator: navigatorObj, performance: performanceObj });
 
-I.assign(I, { checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
-  FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent });
+I.assign(I, { AnimationEvent, TransitionEvent, checkMediaLists, printNow, structuredCloneLite, inspect, formatArgs, historyState, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DragEvent,
+  FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, FormDataEvent });
 Object.setPrototypeOf(MediaQueryList.prototype, I.handlerProxy);
 ({ CompositionEvent, DragEvent, IdleDeadline, DOMStringList, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, PerformanceTiming, webkitRequestAnimationFrame: G.requestAnimationFrame, webkitCancelAnimationFrame: G.cancelAnimationFrame, BeforeUnloadEvent, FormDataEvent, MediaQueryListEvent, SecurityPolicyViolationEvent, VisualViewport, visualViewport, Navigator, PluginArray, MimeTypeArray, NavigatorUAData, Screen, Crypto, Performance, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, PerformanceResourceTiming, PerformancePaintTiming,
-  PerformanceEventTiming, LargestContentfulPaint, LayoutShift, PerformanceLongTaskTiming, PerformanceElementTiming, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
+  EventCounts, PerformanceServerTiming, PerformanceElementTiming, InputDeviceCapabilities, TextEvent, Storage, MediaQueryList, screen, crypto, CryptoKey, SubtleCrypto, CSS, Location, History, WheelEvent, PageTransitionEvent, ProgressEvent, MessageEvent, SubmitEvent, StorageEvent, ClipboardEvent, DataTransfer,
   AnimationEvent, TransitionEvent, FocusEvent, InputEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, CookieStore, CookieChangeEvent, cookieStore,
   ScreenOrientation, SpeechSynthesis, SpeechSynthesisUtterance, speechSynthesis, External, external, BarProp, locationbar: barProp, menubar: barProp, personalbar: barProp, scrollbars: barProp, statusbar: barProp, toolbar: barProp, Clipboard, StorageManager, PerformanceNavigation,
   NetworkInformation, MediaMetadata, MediaSession, Lock, LockManager, UserActivation, BatteryManager, CredentialsContainer, MediaCapabilities, WakeLock, Scheduling });
@@ -7534,7 +7915,9 @@ function upgrade(el, d) {
     }
   }
   if (N.connected(id)) connectedReaction(el, d);
+  if (d.form) face(el, d);
 }
+const face = (el, d) => { I.loadChunk('internals'); I.formAssociate(el, d); };
 I.ceConstruct = C => {
   const d = byCtor.get(C);
   if (!d) illegal();
@@ -7545,6 +7928,7 @@ I.ceConstruct = C => {
     if (d.extends !== null) N.setAttr(el[ID], 'is', d.name);
     upgraded.set(el[ID], d);
     W.defined(el[ID]);
+    if (d.form) face(el, d);
   }
   Object.setPrototypeOf(el, C.prototype);
   return el;
@@ -7635,6 +8019,8 @@ class CustomElementRegistry {
       connected: fn('connectedCallback'), disconnected: fn('disconnectedCallback'), adopted: fn('adoptedCallback'),
       attributeChanged: fn('attributeChangedCallback'),
       observed: oa == null ? [] : Array.from(oa, String),
+      disabled: C.disabledFeatures == null ? [] : Array.from(C.disabledFeatures, String),
+      form: C.formAssociated ? { associated: fn('formAssociatedCallback'), disabled: fn('formDisabledCallback'), reset: fn('formResetCallback') } : null,
     };
     defs.set(name, d);
     byCtor.set(C, d);
@@ -7675,29 +8061,9 @@ defineProps(G.Document.prototype, {
     return createElement.call(this, name);
   },
 });
-class ElementInternals {
-  constructor() { illegal(); }
-  setFormValue() {}
-  setValidity() {}
-  checkValidity() { return true; }
-  reportValidity() { return true; }
-}
-getters(ElementInternals.prototype, {
-  form() { return null; },
-  labels() { return []; },
-  validity() { return { valid: true }; },
-  validationMessage() { return ''; },
-  willValidate() { return false; },
-  shadowRoot() { const r = W.shadowOf(this[KEY]); return r == null ? null : wrap(r); },
-  states() { return memo(this, 'states', () => new Set()); },
-});
-defineProps(HTMLElement.prototype, {
-  attachInternals() {
-    const i = Object.create(ElementInternals.prototype);
-    i[KEY] = nid(this);
-    return i;
-  },
-});
+// (`ElementInternals` and form-associated elements: the `internals` chunk.)
+I.ceDefinition = id => upgraded.get(id);
+defineProps(HTMLElement.prototype, { attachInternals() { I.loadChunk('internals'); return I.attachInternals(this); } });
 
 // --- CSSOM ----------------------------------------------------------------------
 // Rule lists are parsed here on first `cssRules` access; modified sheets go
@@ -7772,6 +8138,7 @@ class MediaList {
   set mediaText(v) { this[KEY] = String(v).split(',').map(s => s.trim()).filter(Boolean); }
   get length() { return this[KEY].length; }
   item(i) { return this[KEY][i] ?? null; }
+  [Symbol.iterator]() { return this[KEY][Symbol.iterator](); }
   appendMedium(m) { if (!this[KEY].includes(String(m))) this[KEY].push(String(m)); }
   deleteMedium(m) { const i = this[KEY].indexOf(String(m)); if (i >= 0) this[KEY].splice(i, 1); }
   toString() { return this.mediaText; }
@@ -7796,24 +8163,32 @@ class CSSRule {
   get parentRule() { return this[KEY].parent; }
   get type() { return this[KEY].type; }
 }
-Object.assign(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12 });
+for (const [k, value] of Object.entries({ STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 })) {
+  for (const o of [CSSRule, CSSRule.prototype]) Object.defineProperty(o, k, { value, enumerable: true });
+}
+// Rules in a style rule or an at-rule block.
+const nestedRules = {
+  cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); },
+  insertRule(text, index = 0) { const s = this[KEY]; return insertInto(s.rules, text, index, s.sheet, this, s.changed, s.nested || s.type === 1); },
+  deleteRule(index) { deleteFrom(this[KEY].rules, index, this[KEY].changed, this); },
+};
+const block = (head, rules, decls = '') => `${head} {\n${decls ? `  ${decls}\n` : ''}${rules.map(r => '  ' + r.cssText).join('\n')}\n}`;
 class CSSStyleRule extends CSSRule {
+  get styleMap() { return memo(this, 'sm', () => { I.loadChunk('typed'); return I.ruleStyleMap(this); }); }
   get selectorText() { return this[KEY].selector; }
-  set selectorText(v) { const s = this[KEY]; s.selector = String(v).trim(); s.dirty = true; s.changed(); }
+  set selectorText(v) { const s = this[KEY]; s.selector = s.nested ? nestedSelector(String(v).trim()) : String(v).trim(); s.changed(); }
   get style() { return this[KEY].style; }
   get cssText() {
-    const s = this[KEY];
-    // CSSOM serialization normalizes flat rules (`a { color: red; }`). A
-    // rule whose body contains nested rules keeps its source text: the
-    // declaration model would drop them, and Chrome re-serializes nested
-    // rules from a model this engine does not build.
-    if (s.raw !== undefined && !s.dirty) {
-      const open = s.raw.indexOf('{');
-      if (open >= 0 && s.raw.slice(open + 1).includes('{')) return s.raw;
-    }
-    const t = this.style.cssText;
-    return `${this.selectorText} {${t ? ' ' + t + ' ' : ' '}}`;
+    const s = this[KEY], t = this.style.cssText;
+    return s.rules.length ? block(this.selectorText, s.rules, t) : `${this.selectorText} {${t ? ' ' + t + ' ' : ' '}}`;
   }
+  get cssRules() { return nestedRules.cssRules.call(this); }
+}
+I.defineProps(CSSStyleRule.prototype, { insertRule: nestedRules.insertRule, deleteRule: nestedRules.deleteRule });
+// Declarations after a nested rule.
+class CSSNestedDeclarations extends CSSRule {
+  get style() { return this[KEY].style; }
+  get cssText() { return this.style.cssText; }
 }
 // (`throw` texts as Chrome's for the constructors pages probe.)
 class CSSPropertyRule extends CSSRule {
@@ -7835,11 +8210,11 @@ const descriptors = body => {
   return out;
 };
 class CSSGroupingRule extends CSSRule {
-  get cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); }
-  insertRule(text, index = 0) { return insertInto(this[KEY].rules, text, index, this[KEY].sheet, this, this[KEY].changed); }
-  deleteRule(index) { deleteFrom(this[KEY].rules, index, this[KEY].changed); }
-  get cssText() { const s = this[KEY]; return `${s.head} {\n${s.rules.map(r => '  ' + r.cssText).join('\n')}\n}`; }
+  get cssRules() { return nestedRules.cssRules.call(this); }
+  get cssText() { const s = this[KEY]; return block(s.head, s.rules); }
 }
+I.defineProps(CSSGroupingRule.prototype, { insertRule: nestedRules.insertRule, deleteRule: nestedRules.deleteRule });
+class CSSStartingStyleRule extends CSSGroupingRule {}
 class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this[KEY].cond; } }
 class CSSMediaRule extends CSSConditionRule {
   get media() { const s = this[KEY]; return s.media || (s.media = new MediaList(s.cond)); }
@@ -7851,22 +8226,75 @@ class CSSScopeRule extends CSSGroupingRule {
 }
 const scopePart = (cond, i) => { const [start, end] = cond.split(/\bto\s*(?=\()/); const s = (i ? end : start) || ''; return s.trim() ? s.trim().slice(1, -1).trim() : null; };
 class CSSContainerRule extends CSSConditionRule {
-  get containerName() { return ''; }
-  get containerQuery() { return this[KEY].cond; }
+  get containerName() { return /^(?!not\b|style\(|scroll-state\()[-\w]+/i.exec(this[KEY].cond)?.[0] ?? ''; }
+  get containerQuery() { return this[KEY].cond.slice(this.containerName.length).trim(); }
+}
+// At-rules made of descriptors, in the order written.
+class DescriptorRule extends CSSRule {
+  get name() { return this[KEY].cond; }
+  get cssText() { const s = this[KEY]; return `${s.head} { ${Object.entries(s.fields).map(([k, v]) => `${k}: ${v}; `).join('')}}`; }
+}
+const descriptorRule = (C, names) => {
+  Object.setPrototypeOf(C.prototype, CSSRule.prototype);
+  Object.setPrototypeOf(C, CSSRule);
+  Object.defineProperty(C.prototype, 'cssText', Object.getOwnPropertyDescriptor(DescriptorRule.prototype, 'cssText'));
+  for (const n of names) {
+    const k = I.cssKey(n);
+    I.getters(C.prototype, { [k]: C === CSSCounterStyleRule ? [function () { return this[KEY].fields[n] ?? ''; }, function (v) { const s = this[KEY]; s.fields[n] = String(v); s.changed(); }] : function () { return this[KEY].fields[n] ?? ''; } });
+  }
+};
+class CSSCounterStyleRule { constructor() { illegal('CSSCounterStyleRule'); } get name() { return this[KEY].cond; } set name(v) { const s = this[KEY]; s.cond = String(v); s.head = `@counter-style ${s.cond}`; s.changed(); } }
+class CSSFontPaletteValuesRule { constructor() { illegal('CSSFontPaletteValuesRule'); } get name() { return this[KEY].cond; } }
+class CSSViewTransitionRule { constructor() { illegal('CSSViewTransitionRule'); } get types() { const s = this[KEY]; return s.types || (s.types = Object.freeze((s.fields.types || '').split(/\s+/).filter(t => t && t !== 'none'))); } }
+I.cssKey = k => k.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+descriptorRule(CSSCounterStyleRule, ['system', 'symbols', 'additive-symbols', 'negative', 'prefix', 'suffix', 'range', 'pad', 'speak-as', 'fallback']);
+descriptorRule(CSSFontPaletteValuesRule, ['font-family', 'base-palette', 'override-colors']);
+descriptorRule(CSSViewTransitionRule, ['navigation']);
+class CSSPositionTryRule extends CSSRule {
+  get name() { return this[KEY].cond; }
+  get style() { return this[KEY].style; }
+  get cssText() { return `@position-try ${this.name} { ${this.style.cssText} }`; }
 }
 class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this[KEY].cond; } }
 class CSSLayerStatementRule extends CSSRule { get nameList() { return Object.freeze(this[KEY].cond.split(',').map(s => s.trim())); } get cssText() { return `@layer ${this.nameList.join(', ')};`; } }
+const importParts = rule => {
+  const s = rule[KEY];
+  if (s.parts) return s.parts;
+  const p = s.parts = { href: '', layer: null, supports: null, media: '' };
+  const m = /^@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)|"([^"]*)"|'([^']*)')\s*([^]*?);?\s*$/i.exec(s.text);
+  if (!m) return p;
+  p.href = m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5];
+  let rest = m[6];
+  const layer = /^layer(?:\(([^)]*)\))?(?![-\w])\s*/i.exec(rest);
+  if (layer) { p.layer = (layer[1] || '').trim(); rest = rest.slice(layer[0].length); }
+  if (/^supports\(/i.test(rest)) {
+    let i = 9, depth = 1;
+    for (; i < rest.length && depth; i++) depth += rest[i] === '(' ? 1 : rest[i] === ')' ? -1 : 0;
+    p.supports = rest.slice(9, i - 1).trim();
+    rest = rest.slice(i).trim();
+  }
+  p.media = rest;
+  return p;
+};
 class CSSImportRule extends CSSRule {
-  get href() { const m = /^@import\s+(?:url\(\s*)?["']?([^"')\s]+)/i.exec(this[KEY].text); return m ? m[1] : ''; }
-  get media() { return new MediaList(''); }
+  get href() { return importParts(this).href; }
+  get layerName() { return importParts(this).layer; }
+  get supportsText() { return importParts(this).supports; }
+  get media() { const s = importParts(this); return s.list || (s.list = new MediaList(s.media)); }
   get styleSheet() { return null; }
 }
 class CSSFontFaceRule extends CSSRule {
   get style() { return this[KEY].style; }
   get cssText() { return `@font-face { ${this.style.cssText} }`; }
 }
-class CSSPageRule extends CSSStyleRule {}
-class CSSNamespaceRule extends CSSRule {}
+class CSSPageRule extends CSSStyleRule {
+  get cssText() { const t = this.style.cssText, name = this.selectorText; return `@page ${name ? name + ' ' : ''}{ ${t ? t + ' ' : ''}}`; }
+}
+class CSSNamespaceRule extends CSSRule {
+  get prefix() { return this[KEY].prefix; }
+  get namespaceURI() { return this[KEY].uri; }
+  get cssText() { const s = this[KEY]; return `@namespace ${s.prefix ? s.prefix + ' ' : ''}url("${s.uri}");`; }
+}
 class CSSKeyframeRule extends CSSRule {
   get keyText() { return this[KEY].selector; }
   set keyText(v) { this[KEY].selector = String(v); this[KEY].changed(); }
@@ -7878,17 +8306,57 @@ class CSSKeyframesRule extends CSSRule {
   set name(v) { this[KEY].cond = String(v); this[KEY].changed(); }
   get cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); }
   get length() { return this[KEY].rules.length; }
+  [Symbol.iterator]() { return this[KEY].rules[Symbol.iterator](); }
   appendRule(text) { const s = this[KEY]; s.rules.push(makeRule(String(text), s.sheet, this, s.changed, true)); s.changed(); }
   deleteRule(key) { const s = this[KEY]; const i = s.rules.findIndex(r => r.keyText === String(key)); if (i >= 0) { s.rules.splice(i, 1); s.changed(); } }
   findRule(key) { return this[KEY].rules.find(r => r.keyText === String(key)) || null; }
   get cssText() { const s = this[KEY]; return `${s.at} ${s.cond} {\n${s.rules.map(r => '  ' + r.cssText).join('\n')}\n}`; }
 }
-const GROUPING = { media: [CSSMediaRule, 4], supports: [CSSSupportsRule, 12], container: [CSSContainerRule, 0], layer: [CSSLayerBlockRule, 0], document: [CSSGroupingRule, 0], 'scope': [CSSScopeRule, 0], 'starting-style': [CSSGroupingRule, 0] };
-function makeRule(text, sheet, parent, changed, keyframe) {
+const GROUPING = { media: [CSSMediaRule, 4], supports: [CSSSupportsRule, 12], container: [CSSContainerRule, 0], layer: [CSSLayerBlockRule, 0], document: [CSSGroupingRule, 0], 'scope': [CSSScopeRule, 0], 'starting-style': [CSSStartingStyleRule, 0] };
+// The body of a style rule (or of an at-rule in one): declarations and rules
+// in order. `--name: { … }` is a declaration.
+function splitBody(t) {
+  const out = [];
+  let depth = 0, start = 0, quote = '', rule = false, text = '';
+  const flush = () => { if (text.trim()) out.push({ text: text.trim(), decls: true }); text = ''; };
+  for (let i = 0; i <= t.length; i++) {
+    const c = t[i];
+    if (c === '\\') { i++; continue; }
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    else if (c === '{') { if (!depth) rule = !/^\s*--[-\w]*\s*:/.test(t.slice(start, i)); depth++; }
+    else if (c === '}') {
+      if (--depth === 0 && rule) { flush(); out.push({ text: t.slice(start, i + 1).trim() }); start = i + 1; rule = false; }
+    } else if (depth === 0 && (c === ';' || c === undefined)) { text += t.slice(start, i + 1); start = i + 1; }
+  }
+  flush();
+  return out;
+}
+// The rules of such a body; `first` takes the declarations before them.
+const bodyRules = (body, sheet, parent, changed, first) => splitBody(body).flatMap((p, i) => {
+  if (!p.decls) return [makeRule(p.text, sheet, parent, changed, false, true)];
+  if (i === 0 && first) { first(p.text); return []; }
+  return [Object.setPrototypeOf({ [KEY]: { text: p.text, sheet, parent, changed, type: 0, style: ruleStyle(p.text, changed) } }, CSSNestedDeclarations.prototype)];
+});
+// A nested selector as Chrome shows it: relative to `&` when it has none.
+const nestedSelector = text => {
+  const out = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    else if (c === undefined || (c === ',' && depth === 0)) { out.push(text.slice(start, i).trim()); start = i + 1; }
+  }
+  return out.map(x => (x.includes('&') ? x : `& ${x}`)).join(', ');
+};
+function makeRule(text, sheet, parent, changed, keyframe, nested) {
   const open = text.indexOf('{');
   const head = (open < 0 ? text.replace(/;$/, '') : text.slice(0, open)).trim();
   const body = open < 0 ? null : text.slice(open + 1, text.lastIndexOf('}'));
-  const s = { text, sheet, parent, changed, type: 0 };
+  const s = { text, sheet, parent, changed, type: 0, nested };
   let C;
   if (keyframe) { C = CSSKeyframeRule; s.type = 8; s.selector = head; s.style = ruleStyle(body || '', changed); }
   else if (head[0] === '@') {
@@ -7900,7 +8368,7 @@ function makeRule(text, sheet, parent, changed, keyframe) {
       C = g[0]; s.type = g[1]; s.head = head; s.cond = cond;
       s.rules = [];
       const r = { [KEY]: s };
-      s.rules = splitRules(body).map(t => makeRule(t, sheet, r, changed, false));
+      s.rules = nested ? bodyRules(body, sheet, r, changed) : splitRules(body).map(t => makeRule(t, sheet, r, changed, false));
       const rule = Object.setPrototypeOf(r, C.prototype);
       for (const x of s.rules) x[KEY].parent = rule;
       return rule;
@@ -7913,40 +8381,77 @@ function makeRule(text, sheet, parent, changed, keyframe) {
     }
     if (name === 'import') { C = CSSImportRule; s.type = 3; }
     else if (name === 'font-face') { C = CSSFontFaceRule; s.type = 5; s.style = ruleStyle(body || '', changed, true); }
-    else if (name === 'page') { C = CSSPageRule; s.type = 6; s.selector = cond; s.style = ruleStyle(body || '', changed); }
-    else if (name === 'namespace') { C = CSSNamespaceRule; s.type = 10; }
+    else if (name === 'page') { C = CSSPageRule; s.type = 6; s.rules = []; s.selector = cond; s.style = ruleStyle(body || '', changed); }
+    else if (name === 'namespace') {
+      C = CSSNamespaceRule; s.type = 10;
+      const m = /^([-\w]*)\s*(?:url\(\s*)?["']?([^"')]*)/.exec(cond.startsWith('url(') ? ' ' + cond : cond);
+      s.prefix = m[1]; s.uri = m[2].trim();
+    }
+    else if (name === 'counter-style' && body !== null) { C = CSSCounterStyleRule; s.type = 11; s.cond = cond; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'font-palette-values' && body !== null) { C = CSSFontPaletteValuesRule; s.cond = cond; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'view-transition' && body !== null) { C = CSSViewTransitionRule; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'position-try' && body !== null) { C = CSSPositionTryRule; s.cond = cond; s.style = ruleStyle(body, changed); }
     else if (name === 'property' && body !== null) { C = CSSPropertyRule; s.cond = cond; s.fields = descriptors(body); }
     else if (name === 'layer') { C = CSSLayerStatementRule; s.cond = cond; }
     else C = CSSRule;
   } else {
-    C = CSSStyleRule; s.type = 1; s.selector = head; s.raw = text; s.dirty = false;
-    s.style = ruleStyle(body || '', () => { s.dirty = true; changed(); });
+    s.type = 1; s.selector = nested ? nestedSelector(head) : head; s.rules = [];
+    const rule = Object.setPrototypeOf({ [KEY]: s }, CSSStyleRule.prototype);
+    let decls = body || '';
+    if (decls.includes('{')) { const all = decls; decls = ''; s.rules = bodyRules(all, sheet, rule, changed, t => { decls = t; }); }
+    s.style = ruleStyle(decls, changed);
+    return rule;
   }
   return Object.setPrototypeOf({ [KEY]: s }, C.prototype);
 }
-function insertInto(rules, text, index, sheet, parent, changed) {
+function insertInto(rules, text, index, sheet, parent, changed, nested) {
   index = index === undefined ? 0 : index >>> 0;
+  if (index > rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'insertRule' on '${parent.constructor.name}': the index ${index} must be less than or equal to the length of the rule list.`);
   if (index > rules.length) throw domErr('IndexSizeError', `Failed to execute 'insertRule': The index provided (${index}) is larger than the maximum index (${rules.length}).`);
   const parts = splitRules(stripComments(String(text)));
   if (parts.length !== 1 || (!parts[0].includes('{') && !/^@(import|namespace|charset|layer)\b/i.test(parts[0]))) throw domErr('SyntaxError', `Failed to execute 'insertRule': Failed to parse the rule '${text}'.`);
-  rules.splice(index, 0, makeRule(parts[0], sheet, parent, changed, false));
+  rules.splice(index, 0, makeRule(parts[0], sheet, parent, changed, false, nested));
   changed();
   return index;
 }
-function deleteFrom(rules, index, changed) {
+function deleteFrom(rules, index, changed, parent) {
   index >>>= 0;
+  if (index >= rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'deleteRule' on '${parent.constructor.name}': the index ${index} is greater than the length of the rule list.`);
   if (index >= rules.length) throw domErr('IndexSizeError', `Failed to execute 'deleteRule': The index provided (${index}) is larger than the maximum index (${rules.length - 1}).`);
   rules.splice(index, 1);
   changed();
 }
 let sheetSeq = 0;
 const dropped = new FinalizationRegistry(id => W.dropConstructed(id));
-const dirtySheets = new Set();
+// Changed rules reach the page before anything reads styles or layout, at
+// the latest after the script: a sheet built rule by rule is put together
+// once. Until then the reading natives are the ones of `flushFirst`.
+const dirtySheets = new Set(), dirtyAdopted = new Map();
+const STYLE_READS = ['hit', 'rects', 'textRects', 'caretAt', 'hitTest', 'docSize', 'cs', 'csAll', 'selectionText', 'modifySelection', 'scrollInfo', 'svgTransform', 'focusTarget', 'offsets', 'overflowSize', 'setScroll', 'scrollInto'];
+let direct = null;
+function rulesPending() {
+  if (direct) return;
+  direct = {};
+  for (const k of STYLE_READS) {
+    direct[k] = N[k];
+    N[k] = function flushFirst(...a) { flushSheets(); return N[k](...a); };
+  }
+  queueMicrotask(flushSheets);
+}
+I.flushSheets = () => flushSheets();
 function flushSheets() {
+  if (!direct) return;
+  Object.assign(N, direct);
+  direct = null;
+  const adopting = [...dirtyAdopted];
+  dirtyAdopted.clear();
+  for (const [id, arr] of adopting) pushAdopted(id, arr);
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
-    const text = s.rules.map(r => r.cssText).join('\n');
+    let text = s.constructed && s.disabled ? '' : s.rules.map(r => r.cssText).join('\n');
+    const media = s.constructed && text !== '' ? s.sheet.media.mediaText : '';
+    if (media !== '') text = `@media ${media} {\n${text}\n}`;
     if (s.constructed) W.constructed(s.id, text);
     else if (s.owner != null) { s.modified = true; if (N.connected(s.owner)) W.override(s.owner, text); }
   }
@@ -7977,12 +8482,19 @@ class StyleSheet {
   get title() { return this[KEY].owner == null ? null : N.getAttr(this[KEY].owner, 'title'); }
   get media() { const s = this[KEY]; return s.media || (s.media = new MediaList(s.owner == null ? s.mediaText : N.getAttr(s.owner, 'media'))); }
   get disabled() { return !!this[KEY].disabled; }
-  set disabled(v) { this[KEY].disabled = !!v; }
+  set disabled(v) {
+    const s = this[KEY];
+    v = !!v;
+    if (v === !!s.disabled) return;
+    s.disabled = v;
+    if (s.constructed) s.changed();
+    else if (s.owner != null) W.sheetDisabled(s.owner, v);
+  }
 }
 function newSheet(init) {
   const sheet = Object.create(CSSStyleSheet.prototype);
   const s = Object.assign({ sheet, rules: null, list: null, owner: null, kind: null, src: '', href: null, constructed: false, modified: false }, init);
-  s.changed = () => { if (!dirtySheets.size) queueMicrotask(flushSheets); dirtySheets.add(s); };
+  s.changed = () => { dirtySheets.add(s); rulesPending(); };
   sheet[KEY] = s;
   return sheet;
 }
@@ -8019,6 +8531,7 @@ function sheetOf(el) {
   if (!N.connected(id) && !(el.getRootNode() instanceof Document)) return null;
   const name = N.name(id);
   if (name === 'link' && !/(^|\s)stylesheet(\s|$)/i.test(N.getAttr(id, 'rel') || '')) return null;
+  if (name === 'style' && !W.styleAllowed(id)) return null;
   return memo(el, 'sheet', () => newSheet(name === 'link'
     ? { owner: id, kind: 'link', href: N.resolve(N.getAttr(id, 'href') || '') ?? '' }
     : { owner: id, kind: 'style', src: N.text(id) }));
@@ -8047,8 +8560,7 @@ function adopted(scope) {
   let p = adoptedOf.get(id);
   if (!p) {
     const arr = [];
-    let queued = false;
-    const sync = () => { if (!queued) { queued = true; queueMicrotask(() => { queued = false; pushAdopted(id, arr); }); } };
+    const sync = () => { dirtyAdopted.set(id, arr); rulesPending(); };
     p = new Proxy(arr, {
       set(t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) checkAdoptable(v); t[k] = v; sync(); return true; },
       deleteProperty(t, k) { delete t[k]; sync(); return true; },
@@ -8086,200 +8598,519 @@ function setAdopted(scope, v) {
   const p = adopted(scope);
   p.length = 0;
   p.push(...list);
-  pushAdopted(nid(scope), list);
 }
 
-// --- Web Animations (minimal) ------------------------------------------------------
-// Animations are not rendered: they run on a timer and, when they finish,
-// apply the last keyframe if `fill` keeps it (forwards/both), fire
-// `finish` and resolve `finished`.
-const anims = new WeakMap(); // element → Set<Animation>
-class AnimationTimeline { get currentTime() { return performance.now(); } }
+// --- Web Animations ------------------------------------------------------------
+// The style engine animates (`N.animate`): it gets each animation's keyframes
+// and clock whenever script changes them. Here are the state machine, the
+// events and the objects of CSS animations and transitions.
+const anims = new Map(); // node -> Set<Animation> with an effect or not over
+const getComputedStyle = G.getComputedStyle;
+let animSeq = 0;
+const lateTimer = (f, ms) => I.addTimer(f, ms, [], false);
+class AnimationTimeline { get currentTime() { return N.now(); } get duration() { return null; } }
 class DocumentTimeline extends AnimationTimeline {}
 const timeline = new DocumentTimeline();
-class AnimationEffect {
-  getTiming() { return Object.assign({}, this[KEY].timing); }
-  getComputedTiming() { const t = this[KEY].timing; return Object.assign({ activeDuration: t.duration * t.iterations, endTime: t.delay + t.duration * t.iterations + t.endDelay, progress: null, currentIteration: null }, t); }
-  updateTiming(t) { Object.assign(this[KEY].timing, t); }
+const badAnim = (m, where = 'animate', on = 'Element') => new TypeError(`Failed to execute '${where}' on '${on}': ${m}`);
+const TIMING = { delay: 0, direction: 'normal', duration: 'auto', easing: 'linear', endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1 };
+function easingOf(v, fail) {
+  const s = String(v).trim().toLowerCase();
+  if (/^(var|env)\(/.test(s) || !N.cssSupports(`(animation-timing-function: ${s})`) || (N.easing(s, 0) ?? null) === null) throw fail(`'${v}' is not a valid value for easing`);
+  return s;
 }
-class KeyframeEffect extends AnimationEffect {
-  constructor(target, keyframes, opts) {
-    super();
-    const o = typeof opts === 'number' ? { duration: opts } : Object(opts || {});
-    const dur = o.duration === 'auto' || o.duration === undefined ? 0 : Number(o.duration);
-    this[KEY] = { target, keyframes: normalizeKeyframes(keyframes), timing: { delay: +o.delay || 0, endDelay: +o.endDelay || 0, duration: dur, iterations: o.iterations === undefined ? 1 : Number(o.iterations), fill: o.fill || 'auto', easing: o.easing || 'linear', direction: o.direction || 'normal', iterationStart: 0 } };
+function readTiming(o, into, fail) {
+  const out = Object.assign({}, into);
+  if (o == null) return out;
+  if (typeof o !== 'object' && typeof o !== 'function') { o = { duration: o }; }
+  const finite = (v, name) => { v = Number(v); if (!Number.isFinite(v)) throw fail(`Failed to read the '${name}' property from 'OptionalEffectTiming': The provided double value is non-finite.`); return v; };
+  for (const k of ['delay', 'endDelay', 'iterationStart']) if (o[k] !== undefined) out[k] = finite(o[k], k);
+  if (out.iterationStart < 0) throw fail('iterationStart must be non-negative.');
+  if (o.iterations !== undefined) { out.iterations = Number(o.iterations); if (!(out.iterations >= 0)) throw fail('iterationCount must be non-negative.'); }
+  if (o.duration !== undefined) {
+    out.duration = typeof o.duration === 'string' && !/^[\d.+-]/.test(o.duration.trim()) ? o.duration : Number(o.duration);
+    if (out.duration !== 'auto' && !(out.duration >= 0)) throw fail('duration must be non-negative or auto');
   }
-  get target() { return this[KEY].target; }
-  getKeyframes() { return this[KEY].keyframes.map(k => Object.assign({}, k)); }
-  setKeyframes(k) { this[KEY].keyframes = normalizeKeyframes(k); }
-}
-function normalizeKeyframes(k) {
-  if (k == null) return [];
-  if (Array.isArray(k) || typeof k[Symbol.iterator] === 'function') return Array.from(k, f => Object.assign({}, f));
-  const out = [];
-  for (const [p, v] of Object.entries(k)) {
-    const vals = Array.isArray(v) ? v : [v];
-    vals.forEach((x, i) => { (out[i] || (out[i] = {}))[p] = x; });
+  for (const [k, words] of [['direction', ['normal', 'reverse', 'alternate', 'alternate-reverse']], ['fill', ['none', 'forwards', 'backwards', 'both', 'auto']]]) {
+    if (o[k] === undefined) continue;
+    out[k] = String(o[k]);
+    if (!words.includes(out[k])) throw fail(`Failed to read the '${k}' property from 'OptionalEffectTiming': The provided value '${out[k]}' is not a valid enum value of type ${k === 'fill' ? 'FillMode' : 'PlaybackDirection'}.`);
   }
+  if (o.easing !== undefined) out.easing = easingOf(o.easing, fail);
   return out;
 }
-const NOT_PROPS = new Set(['offset', 'easing', 'composite']);
-class Animation extends EventTarget {
-  constructor(effect, tl) {
-    super();
-    let resolve, reject;
-    const finished = new Promise((a, b) => { resolve = a; reject = b; });
-    finished.catch(() => {});
-    this[KEY] = { effect: effect || null, timeline: tl === undefined ? timeline : tl, state: 'idle', start: null, hold: 0, timer: 0, resolve, reject, finished, saved: null, id: '' };
+const COMPOSITE = ['replace', 'add', 'accumulate', 'auto'];
+const compositeOf = (v, fail) => { v = String(v); if (!COMPOSITE.includes(v)) throw fail(`The provided value '${v}' is not a valid enum value of type CompositeOperationOrAuto.`); return v; };
+const animProp = k => (k === 'cssOffset' ? 'offset' : k.startsWith('--') ? k : camelToProp(k));
+const NOT_PROPS = new Set(['offset', 'easing', 'composite', 'computedOffset']);
+// Script's keyframes: `[{ offset, easing, composite, css: [[key, value]…] }]`.
+function readKeyframes(k, fail) {
+  if (k == null) return [];
+  if (typeof k !== 'object' && typeof k !== 'function') throw fail("parameter 1 is not of type 'object'.");
+  const frames = [];
+  const offset = v => { if (v == null) return null; v = Number(v); if (!Number.isFinite(v)) throw fail('The provided double value is non-finite.'); return v; };
+  if (typeof k[Symbol.iterator] === 'function') {
+    for (const f of k) {
+      if (f != null && typeof f !== 'object') throw fail('Keyframes must be objects.');
+      const o = f || {};
+      frames.push({ offset: offset(o.offset), easing: o.easing === undefined ? 'linear' : easingOf(o.easing, fail), composite: o.composite === undefined ? 'auto' : compositeOf(o.composite, fail),
+        css: Object.keys(o).filter(p => !NOT_PROPS.has(p)).map(p => [p, String(o[p])]) });
+    }
+  } else {
+    // Every property has its own list, spread evenly.
+    const at = new Map();
+    for (const p of Object.keys(k)) {
+      if (NOT_PROPS.has(p)) continue;
+      const v = k[p], list = v != null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function' ? [...v] : [v];
+      list.forEach((x, i) => {
+        const o = list.length === 1 ? 1 : i / (list.length - 1);
+        if (!at.has(o)) at.set(o, []);
+        at.get(o).push([p, String(x)]);
+      });
+    }
+    const list = v => (v != null && typeof v === 'object' ? [...v] : [v]);
+    const offsets = k.offset === undefined ? [] : list(k.offset).map(offset);
+    const easings = k.easing === undefined ? ['linear'] : list(k.easing).map(e => easingOf(e, fail));
+    const composites = k.composite === undefined ? ['auto'] : list(k.composite).map(c => compositeOf(c, fail));
+    [...at.keys()].sort((a, b) => a - b).forEach((o, i) => frames.push({ offset: i < offsets.length ? offsets[i] : null, even: o, easing: easings[i % easings.length] ?? 'linear', composite: composites[i % composites.length] ?? 'auto', css: at.get(o) }));
   }
-  get effect() { return this[KEY].effect; }
-  set effect(v) { this[KEY].effect = v; }
-  get timeline() { return this[KEY].timeline; }
+  let last = 0;
+  for (const f of frames) {
+    if (f.offset === null) continue;
+    if (f.offset < 0 || f.offset > 1) throw fail('Offsets must be null or in the range [0,1].');
+    if (f.offset < last) throw fail('Offsets must be monotonically non-decreasing.');
+    last = f.offset;
+  }
+  // Frames without an offset spread between their neighbours.
+  const n = frames.length, computed = frames.map(f => f.offset);
+  if (n) {
+    if (computed[n - 1] === null) computed[n - 1] = 1;
+    if (computed[0] === null) computed[0] = 0;
+    for (let i = 1; i < n; i++) {
+      if (computed[i] !== null) continue;
+      let j = i;
+      while (computed[j] === null) j++;
+      for (let q = i; q < j; q++) computed[q] = computed[i - 1] + (computed[j] - computed[i - 1]) * (q - i + 1) / (j - i + 1);
+      i = j;
+    }
+  }
+  frames.forEach((f, i) => { f.computed = computed[i]; });
+  return frames;
+}
+const lengthOf = t => (t.duration === 'auto' ? 0 : t.duration);
+const activeOf = t => (lengthOf(t) && t.iterations ? lengthOf(t) * t.iterations : 0);
+const endOf = t => Math.max(0, t.delay + activeOf(t) + t.endDelay);
+class AnimationEffect {
+  constructor() { illegal(); }
+  getTiming() { return Object.assign({}, this[KEY].timing); }
+  getComputedTiming() {
+    const { timing: t, anim } = this[KEY], active = activeOf(t), local = anim ? anim.currentTime : null;
+    const out = Object.assign({}, t, { duration: lengthOf(t), fill: t.fill === 'auto' ? 'none' : t.fill, activeDuration: active, currentIteration: null, endTime: endOf(t), localTime: local, progress: null });
+    if (local === null) return out;
+    const back = anim.playbackRate < 0, at = local - t.delay;
+    const before = at < 0 || (back && at === 0), after = !before && (at > active || (!back && at === active));
+    if ((before && !/^(backwards|both)$/.test(out.fill)) || (after && !/^(forwards|both)$/.test(out.fill))) return out;
+    const time = before ? 0 : Math.min(at, active);
+    const all = t.iterationStart + (out.duration ? time / out.duration : before ? 0 : t.iterations);
+    const whole = after && all % 1 === 0 && time === active && t.iterations;
+    let i = after && t.iterations === Infinity ? Infinity : Math.floor(all), p = all === Infinity ? t.iterationStart % 1 : all % 1;
+    if (whole) { i -= 1; p = 1; }
+    const odd = i !== Infinity && i % 2 === 1;
+    if (t.direction === 'reverse' || (t.direction === 'alternate' && odd) || (t.direction === 'alternate-reverse' && !odd)) p = 1 - p;
+    out.currentIteration = i;
+    out.progress = N.easing(t.easing, p) ?? p;
+    return out;
+  }
+  updateTiming(o) {
+    const s = this[KEY];
+    s.timing = readTiming(o, s.timing, m => badAnim(m, 'updateTiming', 'AnimationEffect'));
+    if (s.anim) changed(s.anim, false);
+  }
+}
+class KeyframeEffect extends AnimationEffect {
+  constructor(target, keyframes, options) {
+    if (target instanceof KeyframeEffect) { const o = target[KEY]; return makeEffect(o.target, o.frames, Object.assign({}, o.timing), o.pseudo, o.composite); }
+    if (target != null && !(target instanceof G.Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    return readEffect(target, keyframes, options, m => new TypeError(`Failed to construct 'KeyframeEffect': ${m}`));
+  }
+  get target() { return this[KEY].target; }
+  set target(v) { const s = this[KEY], a = s.anim; if (a) detach(a); s.target = v; if (a) changed(a, true); }
+  get pseudoElement() { return this[KEY].pseudo; }
+  set pseudoElement(v) { this[KEY].pseudo = v == null ? null : String(v); }
+  get composite() { return this[KEY].composite; }
+  set composite(v) { this[KEY].composite = compositeOf(v, m => new TypeError(m)); if (this[KEY].anim) changed(this[KEY].anim, true); }
+  getKeyframes() {
+    const s = this[KEY];
+    if (s.run) return cssFrames(s.run);
+    return s.frames.map(f => Object.assign({ offset: f.offset, easing: f.easing, composite: f.composite }, Object.fromEntries(f.css), { computedOffset: f.computed }));
+  }
+  setKeyframes(k) { const s = this[KEY]; s.frames = readKeyframes(k, m => badAnim(m, 'setKeyframes', 'KeyframeEffect')); if (s.anim) changed(s.anim, true); }
+}
+function makeEffect(target, frames, timing, pseudo = null, composite = 'replace') {
+  const e = Object.create(KeyframeEffect.prototype);
+  e[KEY] = { target: target ?? null, frames, timing, pseudo, composite, anim: null, run: null };
+  return e;
+}
+function readEffect(target, keyframes, options, fail) {
+  const frames = readKeyframes(keyframes, fail), o = typeof options === 'object' && options ? options : {};
+  return makeEffect(target, frames, readTiming(options, TIMING, fail), o.pseudoElement == null ? null : String(o.pseudoElement), o.composite === undefined ? 'replace' : compositeOf(o.composite, fail));
+}
+// Of a CSS animation or transition: only what the rule says.
+function cssFrames(run) {
+  if (run.transition) return [];
+  const find = rules => { for (const r of [...rules].reverse()) { if (r instanceof CSSKeyframesRule && r.name === run.name) return r; const inner = r.cssRules && !(r instanceof CSSKeyframesRule) && find(r.cssRules); if (inner) return inner; } return null; };
+  for (const sheet of [...styleSheets(document)].reverse()) {
+    let rule = null;
+    try { rule = find(sheet.cssRules); } catch (_) { continue; }
+    if (rule) return [...rule.cssRules].flatMap(r => r.keyText.split(',').map(t => { const at = parseFloat(t) / 100; return Object.assign({ offset: at, easing: 'ease', composite: 'auto' }, Object.fromEntries([...r.style].map(p => [cssName(p), r.style.getPropertyValue(p)])), { computedOffset: at }); })).sort((a, b) => a.offset - b.offset);
+  }
+  return [];
+}
+const cssName = p => (p.startsWith('--') ? p : p === 'float' ? 'cssFloat' : p === 'offset' ? 'cssOffset' : p.replace(/-([a-z])/g, (m, c) => c.toUpperCase()));
+
+function newPromise(s, name) {
+  let resolve, reject;
+  s[name] = new Promise((a, b) => { resolve = a; reject = b; });
+  s[name].catch(() => {});
+  s[name + 'Is'] = { resolve, reject, settled: false };
+}
+class Animation extends EventTarget {
+  constructor(effect = null, tl) {
+    super();
+    if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
+    const s = this[KEY] = { effect: null, timeline: tl === undefined ? timeline : tl, start: null, hold: null, rate: 1, nextRate: null, pending: null, timer: 0, seq: ++animSeq, id: '', replaced: 'active', shown: false, live: false };
+    newPromise(s, 'finished');
+    newPromise(s, 'ready');
+    s.readyIs.resolve(this);
+    if (effect) { const old = effect[KEY].anim; if (old) old.effect = null; s.effect = effect; effect[KEY].anim = this; }
+  }
   get id() { return this[KEY].id; }
   set id(v) { this[KEY].id = String(v); }
-  // (Over at once without a duration, although the event comes later.)
-  get playState() { const s = this[KEY]; return s.state === 'running' && s.effect && endTime(s) <= 0 ? 'finished' : s.state; }
-  get pending() { return false; }
-  get replaceState() { return 'active'; }
-  get playbackRate() { return 1; }
-  set playbackRate(_) {}
+  get effect() { return this[KEY].effect; }
+  set effect(v) {
+    const s = this[KEY];
+    if (v === s.effect) return;
+    detach(this);
+    if (s.effect) s.effect[KEY].anim = null;
+    if (v) { const old = v[KEY].anim; if (old) old.effect = null; v[KEY].anim = this; }
+    s.effect = v ?? null;
+    changed(this, true);
+  }
+  get timeline() { return this[KEY].timeline; }
+  set timeline(v) { this[KEY].timeline = v; changed(this, false); }
   get startTime() { return this[KEY].start; }
   set startTime(v) {
-    const s = this[KEY];
-    if (v == null) { if (s.state === 'running') this.pause(); s.start = null; return; }
-    s.start = +v;
-    if (s.state !== 'running') {
-      const t = s.effect && s.effect.target;
-      if (t) { let set = anims.get(t); if (!set) anims.set(t, (set = new Set())); set.add(this); }
-      s.state = 'running';
-    }
-    schedule(this);
+    const s = this[KEY], at = this.currentTime;
+    v = v == null ? null : Number(v);
+    applyRate(s);
+    s.start = v;
+    if (v === null) s.hold = at;
+    else if (s.rate !== 0) s.hold = null;
+    ready(this);
+    settle(this, true);
+    changed(this, false);
   }
-  get currentTime() { const s = this[KEY]; return s.state === 'running' ? Math.min(performance.now() - s.start, Math.max(endTime(s), 0)) : s.state === 'idle' ? null : s.hold; }
-  set currentTime(v) { const s = this[KEY]; s.hold = +v || 0; if (s.state === 'running') { s.start = performance.now() - s.hold; schedule(this); } }
-  get ready() { return Promise.resolve(this); }
+  get currentTime() {
+    const s = this[KEY];
+    return s.hold !== null ? s.hold : s.start === null || !s.timeline ? null : (N.now() - s.start) * s.rate;
+  }
+  set currentTime(v) {
+    const s = this[KEY];
+    if (v == null) { if (this.currentTime !== null) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': currentTime may not be changed from resolved to unresolved"); return; }
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'currentTime' property on 'Animation': The provided double value is non-finite.");
+    if (s.hold !== null || s.start === null || s.rate === 0) s.hold = v;
+    else s.start = N.now() - v / s.rate;
+    if (s.pending === 'pause') { s.start = null; s.hold = v; ready(this); }
+    settle(this, true);
+    changed(this, false);
+  }
+  get playbackRate() { return this[KEY].rate; }
+  set playbackRate(v) {
+    const s = this[KEY], at = this.currentTime;
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'playbackRate' property on 'Animation': The provided double value is non-finite.");
+    s.nextRate = null;
+    s.rate = v;
+    if (at !== null) this.currentTime = at;
+  }
+  get pending() { return this[KEY].pending !== null; }
+  get playState() {
+    const s = this[KEY], at = this.currentTime, rate = s.nextRate ?? s.rate;
+    if (at === null && !s.pending) return 'idle';
+    if (s.pending === 'pause' || (s.start === null && s.pending !== 'play')) return 'paused';
+    return at !== null && ((rate > 0 && at >= endOfAnim(s)) || (rate < 0 && at <= 0)) ? 'finished' : 'running';
+  }
+  get replaceState() { return this[KEY].replaced; }
+  get ready() { return this[KEY].ready; }
   get finished() { return this[KEY].finished; }
-  play() {
+  play() { play(this, true); }
+  pause() {
     const s = this[KEY];
-    if (s.state === 'running') return;
-    if (s.state === 'finished' || s.state === 'idle') s.hold = 0;
-    s.state = 'running';
-    s.start = performance.now() - s.hold;
-    const t = s.effect && s.effect.target;
-    if (t) { let set = anims.get(t); if (!set) anims.set(t, (set = new Set())); set.add(this); }
-    schedule(this);
+    if (s.pending === 'pause' || this.playState === 'paused') return;
+    let at = this.currentTime;
+    if (at === null) at = s.rate < 0 ? endOfAnim(s) : 0;
+    if (at === Infinity) throw domErr('InvalidStateError', "Failed to execute 'pause' on 'Animation': Cannot play reversed Animation with infinite target effect end.");
+    s.hold = at;
+    applyRate(s);
+    s.start = null;
+    wait(this, 'pause');
+    settle(this, false);
+    changed(this, false);
   }
-  pause() { const s = this[KEY]; if (s.state !== 'running') return; s.hold = performance.now() - s.start; s.state = 'paused'; clearTimeout(s.timer); }
-  finish() { finishAnimation(this); }
+  finish() {
+    const s = this[KEY];
+    applyRate(s);
+    const end = endOfAnim(s);
+    if (s.rate === 0) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with a playbackRate of 0.");
+    if (s.rate > 0 && end === Infinity) throw domErr('InvalidStateError', "Failed to execute 'finish' on 'Animation': Cannot finish Animation with an infinite target effect end.");
+    const to = s.rate > 0 ? end : 0;
+    s.hold = to;
+    s.start = N.now() - to / s.rate;
+    ready(this);
+    settle(this, true, true);
+    changed(this, false);
+  }
   cancel() {
     const s = this[KEY];
-    if (s.state === 'idle') return;
-    clearTimeout(s.timer);
-    restore(s);
-    s.state = 'idle';
-    s.start = null;
-    untrack(this);
-    s.reject(domErr('AbortError', 'The user aborted a request.'));
-    const f = new Promise((a, b) => { s.resolve = a; s.reject = b; });
-    f.catch(() => {});
-    s.finished = f;
-    dispatch(this, new AnimationPlaybackEvent('cancel', { timelineTime: performance.now() }));
+    if (this.playState !== 'idle') {
+      if (s.pending) { s.pending = null; I.clearTimer(s.readyTimer); if (!s.readyIs.settled) s.readyIs.reject(abort()); newPromise(s, 'ready'); s.readyIs.settled = true; s.readyIs.resolve(this); }
+      if (s.finishedIs.settled !== true) s.finishedIs.reject(abort());
+      newPromise(s, 'finished');
+      const e = new AnimationPlaybackEvent('cancel', { timelineTime: N.now() });
+      lateTimer(() => dispatch(this, e), 0);
+    }
+    s.hold = s.start = null;
+    I.clearTimer(s.timer);
+    detach(this);
   }
-  reverse() {}
-  updatePlaybackRate() {}
-  persist() {}
-  commitStyles() { applyEnd(this[KEY], false); }
+  reverse() {
+    const s = this[KEY], old = s.nextRate;
+    s.nextRate = -(s.nextRate ?? s.rate);
+    try { play(this, true); } catch (e) { s.nextRate = old; throw e; }
+  }
+  updatePlaybackRate(v) {
+    const s = this[KEY], at = this.currentTime, was = this.playState;
+    v = Number(v);
+    if (!Number.isFinite(v)) throw new TypeError("Failed to execute 'updatePlaybackRate' on 'Animation': The provided double value is non-finite.");
+    s.nextRate = v;
+    if (s.pending) return;
+    if (was === 'idle' || was === 'paused') applyRate(s);
+    else if (was === 'finished') { s.start = v === 0 ? null : N.now() - at / v; applyRate(s); settle(this, false); changed(this, false); }
+    else play(this, false);
+  }
+  persist() { this[KEY].replaced = 'persisted'; changed(this, false); }
+  commitStyles() {
+    const s = this[KEY], e = s.effect && s.effect[KEY], el = e && e.target;
+    if (!el) return;
+    if (e.pseudo || !el.style) throw domErr('NoModificationAllowedError', "Failed to execute 'commitStyles' on 'Animation': Animation not associated with a styled element");
+    if (!el.isConnected || !N.rects(nid(el)).length && getComputedStyle(el).display === 'none') throw domErr('InvalidStateError', "Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.");
+    const names = s.run ? (s.run.transition ? [s.run.name] : cssFrames(s.run).flatMap(f => Object.keys(f).filter(k => !NOT_PROPS.has(k)).map(animProp))) : e.frames.flatMap(f => f.css.map(([k]) => animProp(k)));
+    const now = getComputedStyle(el), values = [...new Set(names)].map(p => [p, now.getPropertyValue(p)]);
+    for (const [p, v] of values) if (v) el.style.setProperty(p, v);
+  }
 }
+const abort = () => domErr('AbortError', 'The user aborted a request.');
 getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
-function endTime(s) {
-  const t = s.effect ? s.effect[KEY].timing : null;
-  return t ? t.delay + t.duration * t.iterations + t.endDelay : 0;
+const endOfAnim = s => (s.run ? (s.run.delay + s.run.duration * s.run.iterations) * 1000 : s.effect ? endOf(s.effect[KEY].timing) : 0);
+function applyRate(s) { if (s.nextRate !== null) { s.rate = s.nextRate; s.nextRate = null; } }
+function play(a, rewind) {
+  const s = a[KEY], wasPausing = s.pending === 'pause';
+  const rate = s.nextRate ?? s.rate, end = endOfAnim(s), at = a.currentTime;
+  let hold = s.hold;
+  const stopped = s.start === null;
+  if (rewind && (at === null || (rate >= 0 && (at < 0 || at >= end)) || (rate < 0 && (at <= 0 || at > end)))) {
+    if (rate < 0 && end === Infinity) throw domErr('InvalidStateError', `Failed to execute '${s.nextRate === null ? 'play' : 'reverse'}' on 'Animation': Cannot play reversed Animation with infinite target effect end.`);
+    hold = rate >= 0 ? 0 : end;
+  } else if (at === null) hold = 0;
+  else if (s.nextRate !== null) hold = at;
+  if (hold === null && !wasPausing && !stopped && s.nextRate === null) return;
+  if (hold !== null) s.start = null;
+  s.hold = hold;
+  s.replaced = s.replaced === 'removed' ? 'active' : s.replaced;
+  wait(a, 'play');
+  settle(a, false);
+  changed(a, true);
 }
+// What `play()` and `pause()` asked for happens with the next frame.
+function wait(a, what) {
+  const s = a[KEY];
+  if (s.pending) I.clearTimer(s.readyTimer);
+  else newPromise(s, 'ready');
+  s.pending = what;
+  s.asked = N.now();
+  s.readyTimer = lateTimer(() => {
+    applyRate(s);
+    if (s.pending === 'play') {
+      if (s.hold !== null) { s.start = s.rate === 0 ? s.asked : s.asked - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
+    }
+    ready(a);
+    settle(a, false);
+    schedule(a);
+  }, 0);
+}
+function ready(a) {
+  const s = a[KEY];
+  if (!s.pending) return;
+  s.pending = null;
+  I.clearTimer(s.readyTimer);
+  s.readyIs.settled = true;
+  s.readyIs.resolve(a);
+}
+// "Update an animation's finished state".
+function settle(a, seeked, sync) {
+  const s = a[KEY], end = endOfAnim(s);
+  if (s.start !== null && !s.pending && s.rate !== 0) {
+    const at = seeked && s.hold !== null ? s.hold : (N.now() - s.start) * s.rate;
+    if (s.rate > 0 && at >= end) s.hold = seeked ? at : end;
+    else if (s.rate < 0 && at <= 0) s.hold = seeked ? at : 0;
+    else { if (seeked && s.hold !== null) s.start = N.now() - s.hold / s.rate; s.hold = null; }
+  }
+  const done = a.playState === 'finished';
+  if (done && !s.finishedIs.settled) {
+    s.finishedIs.settled = 'soon';
+    const go = () => {
+      if (s.finishedIs.settled !== 'soon') return;
+      if (a.playState !== 'finished') { s.finishedIs.settled = false; return; }
+      s.finishedIs.settled = true;
+      s.finishedIs.resolve(a);
+      const e = new AnimationPlaybackEvent('finish', { currentTime: a.currentTime, timelineTime: N.now() });
+      lateTimer(() => dispatch(a, e), 0);
+      if (!s.run) { if (!fills(s)) detach(a); else replaceOthers(a); }
+    };
+    if (sync) go(); else queueMicrotask(go);
+  } else if (!done && s.finishedIs.settled) {
+    if (s.finishedIs.settled === true) newPromise(s, 'finished');
+    s.finishedIs.settled = false;
+  }
+}
+const fills = s => { const t = s.effect && s.effect[KEY].timing; return !!t && (t.fill === 'both' || t.fill === (s.rate < 0 ? 'backwards' : 'forwards')); };
+// Wake up when it finishes.
 function schedule(a) {
   const s = a[KEY];
-  clearTimeout(s.timer);
-  const left = endTime(s) - (performance.now() - s.start);
-  if (left === Infinity || Number.isNaN(left)) return;
-  s.timer = setTimeout(() => finishAnimation(a), Math.max(0, left));
+  I.clearTimer(s.timer);
+  if (s.start === null || s.pending || s.rate === 0 || s.hold !== null) return;
+  const at = a.currentTime, left = s.rate > 0 ? (endOfAnim(s) - at) / s.rate : at / -s.rate;
+  if (Number.isFinite(left)) s.timer = lateTimer(() => { settle(a, false); schedule(a); }, Math.max(0, Math.ceil(left)));
 }
-function untrack(a) { const t = a[KEY].effect && a[KEY].effect.target; const set = t && anims.get(t); if (set) set.delete(a); }
-function applyEnd(s, save) {
-  const e = s.effect;
-  const t = e && e[KEY].target;
-  const frames = e ? e[KEY].keyframes : [];
-  if (!t || !frames.length || !t.style) return;
-  const last = frames[frames.length - 1];
-  for (const [k, v] of Object.entries(last)) {
-    if (NOT_PROPS.has(k)) continue;
-    const prop = k.startsWith('--') ? k : camelToProp(k);
-    const old = save ? t.style.getPropertyValue(prop) : '';
-    t.style.setProperty(prop, String(v));
-    if (save) (s.saved || (s.saved = [])).push([prop, old]);
-  }
-  if (save) (I.styleWrites || (I.styleWrites = new Map())).set(nid(t), 0);
-}
-// A finished animation that fills forwards still wins over inline style
-// (Framer Motion's render writes `opacity: 0` after its WAAPI fade-in
-// finished): after a page write, put the end values back and remember the
-// page's values for `restore`.
-let refilling = false;
-I.refill = id => {
-  const t = wrap(id), set = t && anims.get(t);
-  if (refilling || !set) return;
-  refilling = true;
-  try {
-    for (const a of set) {
-      const s = a[KEY];
-      if (s.state !== 'finished' || !s.saved) continue;
-      const frames = s.effect[KEY].keyframes, last = frames[frames.length - 1];
-      for (const [k, v] of Object.entries(last)) {
-        if (NOT_PROPS.has(k)) continue;
-        const prop = k.startsWith('--') ? k : camelToProp(k);
-        const page = t.style.getPropertyValue(prop), end = String(v);
-        if (page === end) continue;
-        // The page's own value comes back on cancel.
-        const saved = s.saved.find(e => e[0] === prop);
-        if (saved) { saved[1] = page; saved[2] = true; } else s.saved.push([prop, page, true]);
-        t.style.setProperty(prop, end);
-      }
-    }
-  } finally { refilling = false; }
-};
-// Undo `applyEnd` unless the page wrote inline style since: libraries
-// commit the final value to inline style themselves, then cancel.
-function restore(s) {
-  const t = s.effect && s.effect[KEY].target;
-  if (t && s.saved) {
-    const id = nid(t), w = I.styleWrites;
-    const untouched = !w || !w.has(id) || w.get(id) === 0;
-    if (w) w.delete(id);
-    for (const [p, old, page] of s.saved.reverse()) if (untouched || page) t.style.setProperty(p, old);
-  }
-  s.saved = null;
-}
-function finishAnimation(a) {
+// Tell the style engine about the animation as it is now.
+function changed(a, frames) {
   const s = a[KEY];
-  if (s.state === 'finished' || s.state === 'idle') return;
-  clearTimeout(s.timer);
-  s.state = 'finished';
-  s.hold = endTime(s);
-  const fill = s.effect ? s.effect[KEY].timing.fill : 'none';
-  if ((fill === 'forwards' || fill === 'both') && !s.saved) applyEnd(s, true);
-  if (fill !== 'forwards' && fill !== 'both') untrack(a);
-  s.resolve(a);
-  // (After the reactions to `finished`.)
-  queueMicrotask(() => { dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() })); });
+  if (s.run) return steer(a);
+  schedule(a);
+  const e = s.effect && s.effect[KEY], state = a.playState;
+  if (!e || !e.target || state === 'idle' || s.replaced === 'removed' || (state === 'finished' && !fills(s))) {
+    if (state === 'finished' && e && e.target && !s.finishedIs.settled) return;
+    return detach(a, state !== 'idle' && state !== 'finished');
+  }
+  const id = nid(e.target), t = e.timing;
+  if (s.live && s.live !== e.target) detach(a);
+  s.live = e.target;
+  let set = anims.get(id);
+  if (!set) anims.set(id, (set = new Set()));
+  set.add(a);
+  if (e.pseudo || !e.frames.length) return;
+  const css = f => f.css.map(([k, v]) => `${animProp(k)}:${v}`).join(';');
+  const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
+  const forever = v => (v === Infinity ? 3.2e7 : v / 1000);
+  const stands = s.start === null && s.pending !== 'play' || s.hold !== null && s.pending !== 'play';
+  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, a.currentTime / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
+  s.shown = true;
 }
-function animate(el, keyframes, opts) {
-  const a = new Animation(new KeyframeEffect(el, keyframes, opts), timeline);
-  if (opts && typeof opts === 'object' && opts.id != null) a.id = opts.id;
-  a.play();
+// It has no effect any more; `known`: `getAnimations()` still has it.
+function detach(a, known) {
+  const s = a[KEY], el = s.live;
+  if (!el || s.run) return;
+  const id = nid(el);
+  if (s.shown) { s.shown = false; N.animateStop(id, s.seq); }
+  if (known) return;
+  s.live = false;
+  const set = anims.get(id);
+  if (set && set.delete(a) && !set.size) anims.delete(id);
+}
+// A filled animation below another one that sets the same properties has
+// nothing left to show: browsers remove it.
+function replaceOthers(top) {
+  const s = top[KEY], set = anims.get(nid(s.effect[KEY].target));
+  if (!set) return;
+  const props = a => new Set(a[KEY].effect[KEY].frames.flatMap(f => f.css.map(([k]) => animProp(k))));
+  const over = new Set();
+  for (const a of [...set].sort((x, y) => y[KEY].seq - x[KEY].seq)) {
+    const o = a[KEY], own = props(a);
+    if (o.finishedIs.settled !== true) continue;
+    if (o.replaced === 'active' && own.size && [...own].every(p => over.has(p))) {
+      o.replaced = 'removed';
+      detach(a);
+      const e = new AnimationPlaybackEvent('remove', { currentTime: a.currentTime, timelineTime: N.now() });
+      lateTimer(() => dispatch(a, e), 0);
+    } else if (o.effect[KEY].composite === 'replace') for (const p of own) over.add(p);
+  }
+}
+function animate(el, keyframes, options) {
+  if (!arguments.length || arguments.length < 2) throw badAnim('1 argument required, but only 0 present.');
+  const effect = readEffect(el, keyframes, options, badAnim), o = typeof options === 'object' && options ? options : {};
+  const a = new Animation(effect, o.timeline === undefined ? timeline : o.timeline);
+  if (o.id != null) a.id = o.id;
+  play(a, true);
   return a;
 }
-const animationsOf = el => [...(anims.get(el) || [])].filter(a => a.playState !== 'idle');
-// `DocumentOrShadowRoot.getAnimations()` (Cloudflare's number widgets ask
-// their shadow roots).
-const subtreeAnimations = root => { const out = []; for (const id of N.byTag(nid(root), '*')) { const set = anims.get(wrap(id)); if (set) for (const a of set) if (a.playState !== 'idle') out.push(a); } return out; };
+
+// CSS animations and transitions: their run (`I.cssRuns`) keeps the time.
+class CSSAnimation extends Animation { constructor() { illegal(); } get animationName() { return this[KEY].run.name; } }
+class CSSTransition extends Animation { constructor() { illegal(); } get transitionProperty() { return this[KEY].run.name; } }
+function cssAnimation(run) {
+  if (run.js) return run.js.animation;
+  const a = new Animation(null), s = a[KEY];
+  const easing = getComputedStyle(run.el)[run.transition ? 'transitionTimingFunction' : 'animationTimingFunction'];
+  const frames = [], timing = Object.assign({}, TIMING, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations, fill: run.transition ? 'backwards' : getComputedStyle(run.el).animationFillMode.split(',')[0], easing: run.transition ? easing.split(/,(?![^(]*\))/)[0] : 'linear' });
+  s.effect = makeEffect(run.el, frames, timing);
+  s.effect[KEY].anim = a;
+  s.effect[KEY].run = s.run = run;
+  const sync = () => { const at = run.time(); if (run.paused === null) { s.start = run.start; s.hold = null; } else { s.start = null; s.hold = at; } };
+  sync();
+  run.js = {
+    animation: Object.setPrototypeOf(a, (run.transition ? CSSTransition : CSSAnimation).prototype),
+    ended() { s.hold = endOfAnim(s); settle(a, false); },
+    canceled() { if (s.finishedIs.settled !== true) { s.finishedIs.reject(abort()); newPromise(s, 'finished'); } s.start = s.hold = null; },
+    retimed() { Object.assign(timing, { duration: run.duration * 1000, delay: run.delay * 1000, iterations: run.iterations }); sync(); },
+  };
+  return a;
+}
+// Script changed the object of a run: take over its state.
+function steer(a) {
+  const s = a[KEY], run = s.run, id = nid(run.el);
+  if (run.over) return;
+  const tell = (what, to = 0) => N.motionControl(id, run.name, run.transition, what, to);
+  const state = a.playState, at = a.currentTime;
+  if (state === 'idle') return tell('cancel');
+  tell('seek', at / 1000);
+  const paused = state === 'paused';
+  if (paused !== (run.paused !== null)) tell(paused ? 'pause' : 'run');
+  run.start = N.now() - at;
+  run.paused = paused ? at : null;
+  const due = [];
+  run.step(run, at, due);
+  if (due.length) lateTimer(() => { for (const f of due) f(); }, 0);
+}
+const cancelScripted = Animation.prototype.cancel;
+defineProps(Animation.prototype, { cancel() {
+  const s = this[KEY];
+  if (s.run && !s.run.over) N.motionControl(nid(s.run.el), s.run.name, s.run.transition, 'cancel', 0);
+  cancelScripted.call(this);
+} });
+
+const running = a => a.playState !== 'idle' && a[KEY].replaced !== 'removed' && (a.playState !== 'finished' || fills(a[KEY]));
+const bySeq = (a, b) => a[KEY].seq - b[KEY].seq;
+const cssOf = node => I.cssRuns(node).sort((a, b) => b.transition - a.transition || a.seq - b.seq).map(cssAnimation);
+function animationsOf(el, options) {
+  const id = nid(el), out = [...cssOf(id), ...[...(anims.get(id) || [])].filter(running).sort(bySeq)];
+  if (options && options.subtree) for (const n of N.byTag(id, '*')) out.push(...animationsOf(wrap(n)));
+  return out;
+}
+// `DocumentOrShadowRoot.getAnimations()`.
+function subtreeAnimations(root) {
+  const inside = a => { const el = a.effect && a.effect.target; return !!el && el.getRootNode() === root; };
+  return [...cssOf(undefined), ...[...anims.values()].flatMap(s => [...s]).filter(running).sort(bySeq)].filter(inside);
+}
 defineProps(G.Document.prototype, { getAnimations() { return subtreeAnimations(this); } });
 defineProps(ShadowRoot.prototype, { getAnimations() { return subtreeAnimations(this); } });
 
@@ -8713,26 +9544,39 @@ function parentWindow() {
   // window as `source`).
   const own = N.frameParent();
   if (own !== undefined) return own;
-  return memo(G, 'parentWin', () => {
-    const origin = N.frameParentOrigin();
+  return memo(G, 'parentWin', () => outerWindow('_parent', N.frameParentOrigin()));
+}
+// `window.top`: the parent, or the window that is the parent's `top`.
+function topWindow() {
+  if (!N.frameIsFrame()) return G;
+  const own = N.frameParent();
+  if (own !== undefined) return own.top;
+  if (N.frameDepth() < 2) return parentWindow();
+  return memo(G, 'topWin', () => outerWindow('_top', N.frameTopOrigin()));
+}
+// The stand-in for the parent's or the top window on another engine.
+function outerWindow(which, origin) {
+    const top = which === '_top';
     // Unreachable parent: cross-origin (Chrome's WindowProxy subset; other
     // members throw) or same-origin on another engine (lenient stand-in).
     const cross = origin === 'null' || origin !== N.origin();
     const go = v => {
       v = String(v);
-      if (!isScriptUrl(v)) N.navigate(v, false);
-      else if (cross) throw blocked();
-      else N.frameNavigate(-1, v);
+      if (cross && isScriptUrl(v)) throw blocked();
+      const url = N.resolve(v) ?? v;
+      if (N.openTarget(url, which) === 2) throw domErr('SecurityError', `Failed to set a named property 'href' on 'Location': The current window does not have permission to navigate the target frame to '${url}'.`);
     };
     const loc = cross ? crossLocation(go, blocked) : { get href() { return ''; }, set href(v) { go(v); }, assign: go, replace: go, reload() {} };
-    const send = (data, target, transfer) => { N.postToParent(msgWire(data, target, transfer), msgTarget(target)); };
+    const send = (data, target, transfer) => { const wire = msgWire(data, target, transfer); if (top) N.postToFrame(0, wire, msgTarget(target)); else N.postToParent(wire, msgTarget(target)); };
     let p;
     p = new Proxy({}, {
       get(t, k) {
         if (k === 'postMessage') return send;
         if (k === 'window' || k === 'self') return p;
         if (k === 'frames') return parentFramesObject();
-        if (k === 'parent' || k === 'top') return p;
+        if (k === 'top') return topWindow();
+        // (Windows between the parent and the top are out of sight.)
+        if (k === 'parent') return top || N.frameDepth() < 2 ? p : topWindow();
         if (k === 'closed') return false;
         if (k === 'length') return 0;
         if (k === 'frameElement') return null;
@@ -8755,7 +9599,6 @@ function parentWindow() {
       },
     });
     return p;
-  });
 }
 // `window.parent.frames` from a frame realm: the parent's frame collection.
 // `parent.frames[window.name]` is this frame's own window, as in Chrome;
@@ -8790,6 +9633,16 @@ function popupWindow(h, url) {
   return w;
 }
 I.popupWindow = popupWindow;
+I.topWindow = topWindow;
+// The window of a browsing context of this tab `openTarget` found by `name`.
+I.namedWindow = name => {
+  if (/^_parent$/i.test(name)) return parentWindow();
+  if (/^_top$/i.test(name)) return topWindow();
+  // (The parser's newest frames may have no list entry yet.)
+  for (const f of N.byTag(0, 'iframe')) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
+  for (const f of N.frameList()) if (f.name === name) return frameWindowById(f.element);
+  return siblingWindow(name);
+};
 I.wcPopupClosed = h => { const w = popupWindows.get(h); if (w) w[KEY].markClosed(); };
 let openerProxy = null;
 I.openerWindow = () => openerProxy || (openerProxy = (() => {
@@ -8814,6 +9667,17 @@ function siblingWindow(key) {
   return w;
 }
 I.siblingWindow = siblingWindow;
+// A browsing context of this tab that sent a message from further away.
+const contextWindows = new Map();
+I.contextWindow = id => {
+  let w = contextWindows.get(id);
+  if (!w) {
+    w = { postMessage(data, ...[target, transfer]) { N.postToFrame(id, msgWire(data, target, transfer), msgTarget(target)); }, closed: false, opener: null, length: 0 };
+    w.window = w; w.self = w; w.frames = w; w.parent = G.top; w.top = G.top;
+    contextWindows.set(id, w);
+  }
+  return w;
+};
 function parentFramesObject() {
   const own = N.frameName();
   const sibling = siblingWindow;
@@ -8863,10 +9727,11 @@ I.WC = {
   W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
-for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [ElementInternals, 'ElementInternals'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [CSSAnimation, 'CSSAnimation'], [CSSTransition, 'CSSTransition'], [AnimationTimeline, 'AnimationTimeline'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
+  ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
-  CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
-  Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, ElementInternals });
+  CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
+  Animation, CSSAnimation, CSSTransition, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
 }
 //# chunk intl
 'use strict';
@@ -9831,6 +10696,8 @@ class StaticRange extends AbstractRange {
     return self;
   }
 }
+// (Highlights follow the ranges in them.)
+const moved = () => { if (I.rangeMoved) I.rangeMoved(); };
 function newRange(sc, so, ec, eo) {
   const r = Object.create(Range.prototype);
   r[KEY] = { sc, so, ec, eo };
@@ -9847,12 +10714,14 @@ function setStart(r, node, offset) {
   offset = boundary(node, offset);
   const s = r[KEY];
   s.sc = node; s.so = offset;
+  moved();
   if (rootOf(s.ec) !== rootOf(node) || cmp(node, offset, s.ec, s.eo) > 0) { s.ec = node; s.eo = offset; }
 }
 function setEnd(r, node, offset) {
   offset = boundary(node, offset);
   const s = r[KEY];
   s.ec = node; s.eo = offset;
+  moved();
   if (rootOf(s.sc) !== rootOf(node) || cmp(node, offset, s.sc, s.so) < 0) { s.sc = node; s.so = offset; }
 }
 const parentOrThrow = n => { checkNode(n); const p = n.parentNode; if (!p) throw domErr('InvalidNodeTypeError', 'the given Node has no parent.'); return p; };
@@ -9941,7 +10810,9 @@ function clientRects(r) {
   const out = [];
   for (const n of rectNodes(s)) {
     if (n.nodeType !== 1 && n.nodeType !== 3) continue;
-    const f = N.rects(n[ID]);
+    // Of a text node, only the part inside.
+    const from = n === s.sc ? s.so : 0, to = n === s.ec ? s.eo : Infinity;
+    const f = n.nodeType === 3 ? N.textRects(n[ID], from, Math.min(to, n.length)) : N.rects(n[ID]);
     for (let i = 0; i < f.length; i += 4) out.push(new G.DOMRect(f[i] - sp[0], f[i + 1] - sp[1], f[i + 2], f[i + 3]));
   }
   if (!I.rectList) I.loadChunk('dom');
@@ -10265,27 +11136,16 @@ const setNum = (el, name, v) => I.setAttr(el[ID], name, String(v));
 
 // --- Standalone SVG value types --------------------------------------------
 class SVGAnimatedString { constructor() { illegal(); } }
-class SVGLength {
-  constructor() { illegal(); }
-  convertToSpecifiedUnits() {}
-  newValueSpecifiedUnits() {}
-}
-getters(SVGLength.prototype, {
-  value: [function () { const k = this[KEY]; return lengthOf(k.el, k.name, nameOf(k.el) === 'svg' && /^(width|height)$/.test(k.name) ? '100%' : ''); }, function (v) { setNum(this[KEY].el, this[KEY].name, +v || 0); }],
-  valueInSpecifiedUnits: [function () { return num(this[KEY].el, this[KEY].name); }, function (v) { setNum(this[KEY].el, this[KEY].name, +v || 0); }],
-  unitType() { return 1; },
-  valueAsString() { const v = N.getAttr(this[KEY].el[ID], this[KEY].name); return v === null ? '0' : v; },
-});
-SVGLength.SVG_LENGTHTYPE_NUMBER = 1;
+class SVGLength { constructor() { illegal(); } }
 for (const [k, v] of [['SVG_LENGTHTYPE_NUMBER', 1], ['SVG_LENGTHTYPE_PERCENTAGE', 2], ['SVG_LENGTHTYPE_EMS', 3], ['SVG_LENGTHTYPE_EXS', 4], ['SVG_LENGTHTYPE_PX', 5], ['SVG_LENGTHTYPE_CM', 6], ['SVG_LENGTHTYPE_MM', 7], ['SVG_LENGTHTYPE_IN', 8], ['SVG_LENGTHTYPE_PT', 9], ['SVG_LENGTHTYPE_PC', 10]]) { SVGLength[k] = v; SVGLength.prototype[k] = v; }
 class SVGAnimatedLength {
   constructor() { illegal(); }
 }
 getters(SVGAnimatedLength.prototype, {
-  baseVal() { return lengthVal(this[KEY].el, this[KEY].name); },
-  animVal() { return lengthVal(this[KEY].el, this[KEY].name); },
+  baseVal() { return lengthVal(this[KEY]); },
+  animVal() { return lengthVal(this[KEY]); },
 });
-function lengthVal(el, name) { const o = Object.create(SVGLength.prototype); o[KEY] = { el, name }; return o; }
+function lengthVal(k) { if (!k.length) { I.loadChunk('svgparts'); k.length = Object.create(SVGLength.prototype); k.length[KEY] = { el: k.el, name: k.name }; } return k.length; }
 function animLen(el, name) { const o = Object.create(SVGAnimatedLength.prototype); o[KEY] = { el, name }; return o; }
 class SVGRect { constructor() { illegal(); } }
 const rectFields = (el, read) => el[KEY] && el[KEY].rect;
@@ -10440,13 +11300,14 @@ const PARENT = {
   SVGAElement: 'SVGGraphicsElement', SVGSwitchElement: 'SVGGraphicsElement', SVGForeignObjectElement: 'SVGGraphicsElement',
   SVGPathElement: 'SVGGeometryElement', SVGRectElement: 'SVGGeometryElement', SVGCircleElement: 'SVGGeometryElement', SVGEllipseElement: 'SVGGeometryElement',
   SVGLineElement: 'SVGGeometryElement', SVGPolylineElement: 'SVGGeometryElement', SVGPolygonElement: 'SVGGeometryElement',
-  SVGTextElement: 'SVGTextContentElement', SVGTSpanElement: 'SVGTextContentElement', SVGTextPathElement: 'SVGTextContentElement',
-  SVGDefsElement: 'SVGElement', SVGSymbolElement: 'SVGElement', SVGMarkerElement: 'SVGElement', SVGMaskElement: 'SVGElement',
-  SVGPatternElement: 'SVGElement', SVGClipPathElement: 'SVGElement', SVGGradientElement: 'SVGElement',
+  SVGTextPositioningElement: 'SVGTextContentElement', SVGTextElement: 'SVGTextPositioningElement', SVGTSpanElement: 'SVGTextPositioningElement', SVGTextPathElement: 'SVGTextContentElement',
+  SVGDefsElement: 'SVGGraphicsElement', SVGSymbolElement: 'SVGGraphicsElement', SVGMarkerElement: 'SVGElement', SVGMaskElement: 'SVGElement',
+  SVGPatternElement: 'SVGElement', SVGClipPathElement: 'SVGGraphicsElement', SVGGradientElement: 'SVGElement',
   SVGLinearGradientElement: 'SVGGradientElement', SVGRadialGradientElement: 'SVGGradientElement',
   SVGStopElement: 'SVGElement', SVGFilterElement: 'SVGElement', SVGTitleElement: 'SVGElement', SVGDescElement: 'SVGElement',
   SVGMetadataElement: 'SVGElement', SVGStyleElement: 'SVGElement', SVGScriptElement: 'SVGElement', SVGViewElement: 'SVGElement',
-  SVGAnimateElement: 'SVGElement', SVGAnimateTransformElement: 'SVGAnimateElement', SVGAnimateMotionElement: 'SVGAnimateElement', SVGSetElement: 'SVGAnimateElement',
+  SVGAnimationElement: 'SVGElement', SVGMPathElement: 'SVGElement',
+  SVGAnimateElement: 'SVGAnimationElement', SVGAnimateTransformElement: 'SVGAnimationElement', SVGAnimateMotionElement: 'SVGAnimationElement', SVGSetElement: 'SVGAnimationElement',
 };
 const BY = { SVGElement };
 for (const name of Object.keys(PARENT)) {
@@ -10508,10 +11369,11 @@ const viewportSize = el => {
 };
 // An attribute's `<length>` in user units.
 const PER_UNIT = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 4 / 3, pc: 16 };
-function lengthOf(el, name, dflt) {
+// `given`: this text instead of the attribute's.
+function lengthOf(el, name, dflt, given) {
   // (`cx`, `r`, … as CSS properties win over the attributes.)
-  const css = /^[cr]?[xyr]$/.test(name) && name.length + (name === 'r') === 2 ? N.cs(el[ID], null, name) : '';
-  const text = css && css !== '0px' && css !== 'auto' ? css : N.getAttr(el[ID], name) || dflt || '';
+  const css = given === undefined && /^[cr]?[xyr]$/.test(name) && name.length + (name === 'r') === 2 ? N.cs(el[ID], null, name) : '';
+  const text = given ?? (css && css !== '0px' && css !== 'auto' ? css : N.getAttr(el[ID], name) || dflt || '');
   const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*([a-z%]*)/i.exec(text);
   if (!m) return 0;
   const n = parseFloat(m[1]), unit = m[2].toLowerCase();
@@ -10857,6 +11719,7 @@ defineProps(SVGElement.prototype, {
   getBoundingClientRect() { I.loadChunk('dom'); return isOuter(this) ? I.Element.prototype.getBoundingClientRect.call(this) : clientBoxes(this)[0] || new G.DOMRect(0, 0, 0, 0); },
 });
 getters(SVGElement.prototype, {
+  attributeStyleMap() { return I.memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   ownerSVGElement() { for (let p = N.parent(this[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') return wrap(p); } return null; },
   viewportElement() { return this.ownerSVGElement; },
   nearestViewportElement() { return this.ownerSVGElement; },
@@ -10864,7 +11727,6 @@ getters(SVGElement.prototype, {
   className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
   style: [function () { I.loadChunk('dom'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { I.loadChunk('dom'); this.style.cssText = v == null ? '' : String(v); }],
   tabIndex: [function () { const v = parseInt(N.getAttr(this[ID], 'tabindex'), 10); return isNaN(v) ? (this.localName === 'a' ? 0 : -1) : v; }, function (v) { I.setAttr(this[ID], 'tabindex', String(v | 0)); }],
-  dataset: [function () { const o = {}; const a = N.attrs(this[ID]); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('data-')) o[a[i].slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = a[i + 1]; return o; }, function (v) { if (!v || typeof v !== 'object') return; for (const k of Object.keys(v)) I.setAttr(this[ID], 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), String(v[k])); }],
 });
 const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
 I.svgString = animString;
@@ -10884,8 +11746,6 @@ defineProps(geom, {
 });
 getters(geom, {
   transform() { const o = Object.create(SVGAnimatedTransformList.prototype); o[KEY] = { get: () => transformListOf(this) }; return o; },
-  requiredExtensions() { I.loadChunk('svgmore'); return I.svgStrings(this, 'requiredExtensions'); },
-  systemLanguage() { I.loadChunk('svgmore'); return I.svgStrings(this, 'systemLanguage'); },
 });
 // The functions of a `transform` attribute: `{ type, angle, m }`; none when
 // any of it is invalid.
@@ -10921,10 +11781,11 @@ function transformOf(name, a) {
 const writeTransform = ({ type, angle, m, at }) => type === 2 ? `translate(${m[4]} ${m[5]})` : type === 3 ? `scale(${m[0]} ${m[3]})`
   : type === 4 ? `rotate(${angle}${at && (at[0] || at[1]) ? ` ${at[0]} ${at[1]}` : ''})` : type === 5 ? `skewX(${angle})` : type === 6 ? `skewY(${angle})` : `matrix(${m.join(' ')})`;
 // Its list writes the attribute when it changes.
-function transformListOf(el) {
+for (const [C, tag] of [[SVGTransformList, 'SVGTransformList'], [SVGAnimatedTransformList, 'SVGAnimatedTransformList'], [SVGAnimatedRect, 'SVGAnimatedRect']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+function transformListOf(el, name = 'transform') {
   const o = Object.create(SVGTransformList.prototype);
-  const items = parseTransforms(N.getAttr(el[ID], 'transform')).map(transformObj);
-  const changed = () => I.setAttr(el[ID], 'transform', items.map(t => writeTransform(t[KEY])).join(' '));
+  const items = parseTransforms(N.getAttr(el[ID], name)).map(transformObj);
+  const changed = () => I.setAttr(el[ID], name, items.map(t => writeTransform(t[KEY])).join(' '));
   for (const t of items) t[KEY].changed = changed;
   o[KEY] = { items, changed };
   return o;
@@ -10951,43 +11812,16 @@ const viewBoxOf = el => {
   return svgRectObj(get, set);
 };
 getters(svgEl, {
-  viewBox() { const o = Object.create(SVGAnimatedRect.prototype); o[KEY] = { get: () => viewBoxOf(this) }; return o; },
-  width() { return animLen(this, 'width'); },
-  height() { return animLen(this, 'height'); },
-  x() { return animLen(this, 'x'); },
-  y() { return animLen(this, 'y'); },
   currentScale: [function () { return 1; }, function () {}],
   currentTranslate() { return pointObj(0, 0); },
-  preserveAspectRatio() {
-    const o = Object.create(SVPreserveAspectRatioProto);
-    o[KEY] = this;
-    return o;
-  },
   animationsPaused() { return false; },
   currentView() { return Object.create(SVGViewElementProto); },
 });
-const SVPreserveAspectRatioProto = SVGPreserveAspectRatio.prototype;
 const SVGViewElementProto = cls('SVGViewElement').prototype;
-getters(SVPreserveAspectRatioProto, {
-  baseVal() { return preserveAspectRatioOf(this); },
-  animVal() { return preserveAspectRatioOf(this); },
-});
-function preserveAspectRatioOf(el) {
-  const v = (N.getAttr(el[ID], 'preserveAspectRatio') || '').trim().split(/\s+/);
-  const align = ['none', 'xMinYMin', 'xMidYMin', 'xMaxYMin', 'xMinYMid', 'xMidYMid', 'xMaxYMid', 'xMinYMax', 'xMidYMax', 'xMaxYMax'];
-  const a = align.indexOf(v[0] || 'xMidYMid');
-  const o = Object.create(SVGPreserveAspectRatio.prototype);
-  o[KEY] = { align: a < 0 ? 6 : a, meetOrSlice: v[1] === 'slice' ? 2 : 1 };
-  return o;
-}
-getters(SVGPreserveAspectRatio.prototype, {
-  align: [function () { return this[KEY].align; }, function (v) { this[KEY].align = +v | 0; }],
-  meetOrSlice: [function () { return this[KEY].meetOrSlice; }, function (v) { this[KEY].meetOrSlice = +v | 0; }],
-});
 defineProps(svgEl, {
   createSVGPoint() { return pointObj(0, 0); },
   createSVGMatrix() { return matrixObj(1, 0, 0, 1, 0, 0); },
-  createSVGRect() { const o = Object.create(SVGRect.prototype); o[KEY] = { get: () => 0, set: () => {} }; return o; },
+  createSVGRect() { const r = { x: 0, y: 0, width: 0, height: 0 }; return svgRectObj(f => r[f], (f, v) => { r[f] = v; }); },
   createSVGTransform() { return transformObj({ type: 1, angle: 0, m: IDENTITY }); },
   createSVGTransformFromMatrix(m) { const t = transformObj({}); t.setMatrix(m); return t; },
   createSVGAngle() { I.loadChunk('svgmore'); return I.svgAngle(); },
@@ -10997,8 +11831,6 @@ defineProps(svgEl, {
   setCurrentTime() {},
   pauseAnimations() {},
   unpauseAnimations() {},
-  checkEnclosure() { return false; },
-  checkIntersection() { return false; },
   deselectAll() {},
   forceRedraw() {},
 });
@@ -11013,28 +11845,7 @@ for (const [name, attrs] of [['SVGGradientElement', { gradientUnits: 2 }], ['SVG
 }
 getters(cls('SVGGradientElement').prototype, { spreadMethod() { return animEnum(this, 'spreadMethod', ['pad', 'reflect', 'repeat']); } });
 ['UNKNOWN', 'PAD', 'REFLECT', 'REPEAT'].forEach((k, value) => { for (const o of [cls('SVGGradientElement'), cls('SVGGradientElement').prototype]) Object.defineProperty(o, `SVG_SPREADMETHOD_${k}`, { value, enumerable: true }); });
-// `<use>` href and the text-measuring members.
-getters(cls('SVGUseElement').prototype, {
-  href() { const el = this; const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(el[ID], 'href') || '', set: v => I.setAttr(el[ID], 'href', String(v)) }; return o; },
-  width() { return animLen(this, 'width'); },
-  height() { return animLen(this, 'height'); },
-  x() { return animLen(this, 'x'); },
-  y() { return animLen(this, 'y'); },
-});
-getters(cls('SVGImageElement').prototype, {
-  href() { return animString(this, 'href'); },
-  width() { return animLen(this, 'width'); },
-  height() { return animLen(this, 'height'); },
-  x() { return animLen(this, 'x'); },
-  y() { return animLen(this, 'y'); },
-  preserveAspectRatio() { const o = Object.create(SVPreserveAspectRatioProto); o[KEY] = this; return o; },
-});
-for (const [name, attrs] of [['SVGRectElement', ['x', 'y', 'width', 'height', 'rx', 'ry']], ['SVGCircleElement', ['cx', 'cy', 'r']], ['SVGEllipseElement', ['cx', 'cy', 'rx', 'ry']], ['SVGLineElement', ['x1', 'y1', 'x2', 'y2']]]) {
-  const p = cls(name).prototype;
-  getters(p, Object.fromEntries(attrs.map(a => [a, function () { return animLen(this, a); }])));
-}
-getters(cls('SVGPathElement').prototype, { pathLength() { return animNum(this, 'pathLength'); } });
-function animNum(el, name) { const o = Object.create(SVGAnimatedNumber.prototype); o[KEY] = { el, name }; return o; }
+// The text-measuring members.
 const textP = cls('SVGTextContentElement').prototype;
 // The run holding character `i` of an element's text, and its place there.
 const charAt = (el, i) => {
@@ -11042,7 +11853,7 @@ const charAt = (el, i) => {
   for (const r of textRuns(el)) { if (k < r.text.length) return [r, k]; k -= r.text.length; total += r.text.length; }
   throw domErr('IndexSizeError', `The charnum provided (${i}) is greater than or equal to the maximum bound (${total}).`);
 };
-getters(textP, { textLength() { return animLen(this, 'textLength'); }, lengthAdjust() { return animEnum(this, 'lengthAdjust', ['spacing', 'spacingAndGlyphs']); } });
+getters(textP, { lengthAdjust() { return animEnum(this, 'lengthAdjust', ['spacing', 'spacingAndGlyphs']); } });
 defineProps(textP, {
   getNumberOfChars() { return textRuns(this).reduce((n, r) => n + r.text.length, 0); },
   getComputedTextLength() { return textRuns(this).reduce((n, r) => n + r.width, 0); },
@@ -11071,14 +11882,12 @@ defineProps(textP, {
   },
   selectSubString() {},
 });
-// Animated strings on other elements.
-for (const [name, attrs] of [['SVGMarkerElement', []], ['SVGScriptElement', ['type', 'href']]]) {
-  const p = cls(name).prototype;
-  for (const a of attrs) getters(p, { [a]: function () { return animString(this, a); } });
-}
-// `SVGSVGElement.prototype` also carries the animated length pairs used by
-// `outerWidth`-style reads (none here).
 for (const [C, tag] of [[SVGPoint, 'SVGPoint'], [SVGMatrix, 'SVGMatrix'], [SVGTransform, 'SVGTransform'], [SVGLength, 'SVGLength'], [SVGAnimatedLength, 'SVGAnimatedLength'], [SVGRect, 'SVGRect'], [SVGAnimatedString, 'SVGAnimatedString'], [SVGAnimatedNumber, 'SVGAnimatedNumber'], [SVGAnimatedEnumeration, 'SVGAnimatedEnumeration'], [SVGPreserveAspectRatio, 'SVGPreserveAspectRatio']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+I.svgKit = { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio };
+// Attribute members of the element classes, lengths with units: loaded when
+// one of them is read.
+Object.setPrototypeOf(SVGElement.prototype, I.Element.prototype);
+I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll dataset nonce autofocus download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
 ({ SVGPoint, SVGMatrix, SVGTransform, SVGTransformList, SVGAnimatedTransformList, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGRect, SVGAnimatedString, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGPreserveAspectRatio });
 }
 //# chunk idb
@@ -12621,6 +13430,7 @@ const ScriptProcessorNode = defNode('ScriptProcessorNode', K_SCRIPT, 1, 1, funct
 });
 paramProps(ScriptProcessorNode, ['bufferSize']);
 handlers(ScriptProcessorNode, 'audioprocess');
+const OfflineAudioCompletionEvent = I.evClass(Event, 'OfflineAudioCompletionEvent', { renderedBuffer: null });
 const AudioProcessingEvent = I.evClass(Event, 'AudioProcessingEvent', { playbackTime: 0, inputBuffer: null, outputBuffer: null });
 const runScript = r => {
   const key = r[1] + ':' + r[2], entry = scriptNodes.get(key), node = entry && entry.weak.deref();
@@ -13040,8 +13850,7 @@ class OfflineAudioContext extends BaseAudioContext {
     return new Promise((resolve, reject) => {
       const finish = buffer => {
         setState(this, 'closed');
-        const ev = new Event('complete');
-        Object.defineProperty(ev, 'renderedBuffer', { value: buffer });
+        const ev = new OfflineAudioCompletionEvent('complete', { renderedBuffer: buffer });
         dispatch(this, ev);
         resolve(buffer);
       };
@@ -13111,7 +13920,7 @@ for (const [C, tag] of [[AudioParam, 'AudioParam'], [AudioNode, 'AudioNode'], [A
 }
 ({ AudioParam, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, PeriodicWave, AudioBuffer, BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, OfflineAudioContext, webkitOfflineAudioContext: OfflineAudioContext,
   GainNode, OscillatorNode, AudioBufferSourceNode, ConstantSourceNode, AnalyserNode, BiquadFilterNode, IIRFilterNode, DelayNode, DynamicsCompressorNode, StereoPannerNode, PannerNode, ConvolverNode, WaveShaperNode, ChannelSplitterNode, ChannelMergerNode, MediaElementAudioSourceNode, MediaStreamAudioSourceNode, MediaStreamAudioDestinationNode, ScriptProcessorNode, AudioWorkletNode,
-  AudioProcessingEvent, Worklet, AudioWorklet, AudioParamMap });
+  AudioProcessingEvent, OfflineAudioCompletionEvent, Worklet, AudioWorklet, AudioParamMap });
 }
 //# chunk audioworklet
 'use strict';
@@ -13396,9 +14205,9 @@ function fire(host, type, inputType, data, ranges) {
   ev[EV].trusted = true;
   if (ranges) {
     const statics = ranges.map(r => new G.StaticRange({ startContainer: r.startContainer, startOffset: r.startOffset, endContainer: r.endContainer, endOffset: r.endOffset }));
-    Object.defineProperty(ev, 'getTargetRanges', { value: () => statics.slice(), configurable: true });
+    I.evs(ev).ranges = statics;
   }
-  return host.dispatchEvent(ev);
+  return I.dispatch(host, ev) && (type !== 'beforeinput' || !data || composing || I.textInput(host, data));
 }
 // Text nodes of `host` in tree order.
 function texts(host) {

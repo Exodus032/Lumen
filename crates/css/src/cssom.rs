@@ -159,11 +159,15 @@ const SHORTHANDS: &[Sh] = &[
     sh!("animation": "animation-duration" "animation-timing-function" "animation-delay"
         "animation-iteration-count" "animation-direction" "animation-fill-mode" "animation-play-state"
         "animation-name" "animation-timeline" "animation-range-start" "animation-range-end"),
+    sh!("animation-range": "animation-range-start" "animation-range-end"),
+    sh!("scroll-timeline": "scroll-timeline-name" "scroll-timeline-axis"),
+    sh!("view-timeline": "view-timeline-name" "view-timeline-axis" "view-timeline-inset"),
     sh!("white-space": "white-space-collapse" "text-wrap-mode"),
     sh!("text-wrap": "text-wrap-mode" "text-wrap-style"),
     sh!("container": "container-name" "container-type"),
     sh!("text-emphasis": "text-emphasis-style" "text-emphasis-color"),
     sh!("contain-intrinsic-size": "contain-intrinsic-width" "contain-intrinsic-height"),
+    sh!("marker": "marker-start" "marker-mid" "marker-end"),
     sh!("offset": "offset-position" "offset-path" "offset-distance" "offset-rotate" "offset-anchor"),
 ];
 
@@ -219,6 +223,7 @@ pub(crate) fn alias(name: &str) -> &str {
         "-webkit-max-logical-width" => "max-inline-size",
         "-webkit-max-logical-height" => "max-block-size",
         "-webkit-box-decoration-break" => "box-decoration-break",
+        "-webkit-app-region" => "app-region",
         "word-wrap" => "overflow-wrap",
         "grid-gap" => "gap",
         "grid-row-gap" => "row-gap",
@@ -404,6 +409,22 @@ pub fn parse_block(text: &str, quirks: bool, descriptors: bool) -> Vec<CssDecl> 
     normal
 }
 
+/// Chrome's prefixed properties that the engine does not know.
+const CHROME_PREFIXED: &[&str] = &[
+    "-webkit-box-reflect",
+    "-webkit-locale",
+    "-webkit-mask-box-image",
+    "-webkit-mask-box-image-outset",
+    "-webkit-mask-box-image-repeat",
+    "-webkit-mask-box-image-slice",
+    "-webkit-mask-box-image-source",
+    "-webkit-mask-box-image-width",
+    "-webkit-rtl-ordering",
+    "-webkit-text-combine",
+    "-webkit-text-decorations-in-effect",
+    "-webkit-text-security",
+];
+
 /// The longhand declarations `name: value` sets (canonical names and
 /// values), `None` when the value is invalid. Properties the engine does
 /// not know are kept (canonicalised generically).
@@ -426,6 +447,15 @@ pub fn expand(
         return Some(vec![(name.to_owned(), value.to_owned())]);
     }
     let sh = shorthand(name);
+    // Prefixed names Chrome does not have (`-moz-*`, `-webkit-hyphens`).
+    if name.starts_with('-')
+        && sh.is_none()
+        && crate::properties::lookup(name).is_none()
+        && crate::other::find(name).is_none()
+        && !CHROME_PREFIXED.contains(&name)
+    {
+        return None;
+    }
     let names = || -> Vec<&str> { sh.map_or_else(|| vec![name], |s| s.longhands.to_vec()) };
     let lower = value.to_ascii_lowercase();
     if is_wide(&lower) {
@@ -712,6 +742,9 @@ fn split_comps<'a, 'b>(c: &'b [Comp<'a>], sep: &str) -> Vec<&'b [Comp<'a>]> {
 }
 
 fn is_color(c: &Comp<'_>) -> bool {
+    if c.g == "-webkit-focus-ring-color" {
+        return true;
+    }
     !is_wide(&c.g) && declaration_valid("color", c.raw) == Some(true)
 }
 
@@ -906,6 +939,16 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         | "overscroll-behavior"
         | "gap"
         | "border-spacing" => pair(c, &[]),
+        // A baseline is no inline alignment: the second value is `start`.
+        "place-content"
+            if c.last().is_some_and(|x| x.g == "baseline")
+                && c.iter()
+                    .filter(|x| !matches!(x.g.as_str(), "first" | "last"))
+                    .count()
+                    == 1 =>
+        {
+            Some(vec![Slot::Done(join(c)), Slot::Done("start".into())])
+        }
         "place-content" | "place-items" | "place-self" => {
             pair(c, &["safe", "unsafe", "first", "last", "legacy"])
         }
@@ -963,7 +1006,10 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
             if s.is_some() {
                 return None;
             }
-            Some(vec![or_implicit(w, "0px"), or_implicit(col, "currentcolor")])
+            Some(vec![
+                or_implicit(w, "0px"),
+                or_implicit(col, "currentcolor"),
+            ])
         }
         "border-radius" => border_radius(c),
         "border-image" => border_image(c),
@@ -975,6 +1021,8 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
             for x in c {
                 if x.g == "auto" {
                     continue;
+                } else if x.g == "0" && w.is_none() {
+                    w = Some("0px".to_owned());
                 } else if is_number(&x.g) && n.is_none() {
                     n = Some(x.raw.to_owned());
                 } else if is_length(&x.g) && w.is_none() {
@@ -1014,7 +1062,9 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
                     "row" | "row-reverse" | "column" | "column-reverse" if d.is_none() => {
                         d = Some(x.raw.to_owned())
                     }
-                    "nowrap" | "wrap" | "wrap-reverse" | "balance" if w.is_none() => w = Some(x.raw.to_owned()),
+                    "nowrap" | "wrap" | "wrap-reverse" | "balance" if w.is_none() => {
+                        w = Some(x.raw.to_owned())
+                    }
                     _ => return None,
                 }
             }
@@ -1025,8 +1075,14 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         "grid" => grid(c),
         "list-style" => list_style(c),
         "text-decoration" => text_decoration(c),
+        "marker" => plain(c)
+            .then_some(())
+            .filter(|()| c.len() == 1)
+            .map(|()| vec![raw(&c[0]), raw(&c[0]), raw(&c[0])]),
         "transition" => transition(c),
         "animation" => animation(c),
+        "animation-range" => animation_range(c),
+        "scroll-timeline" | "view-timeline" => named_timelines(c, name == "view-timeline"),
         "white-space" => white_space(c),
         "text-wrap" => {
             if !plain(c) || c.len() > 2 {
@@ -1892,6 +1948,81 @@ fn transition(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
     ))
 }
 
+const RANGE_NAMES: [&str; 6] = [
+    "cover",
+    "contain",
+    "entry",
+    "exit",
+    "entry-crossing",
+    "exit-crossing",
+];
+
+/// `[ <start> <end>? ]#`, each `normal | <length-percentage> | <name>
+/// <length-percentage>?`.
+fn animation_range(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
+    let (mut starts, mut ends) = (Vec::new(), Vec::new());
+    for item in split_comps(c, ",") {
+        let mut edges: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        for x in item {
+            let named = RANGE_NAMES.iter().find(|n| **n == x.g);
+            match (named, edges.last_mut()) {
+                (Some(n), _) => edges.push((Some(n), None)),
+                (None, Some((Some(_), at @ None))) if x.g != "normal" => *at = Some(x.raw),
+                (None, _) => edges.push((None, Some(x.raw))),
+            }
+        }
+        let text = |(name, at): (Option<&str>, Option<&str>), initial: &str| match (name, at) {
+            (Some(n), Some(at)) if at != initial => format!("{n} {at}"),
+            (Some(n), _) => n.to_owned(),
+            (None, at) => at.unwrap_or("normal").to_owned(),
+        };
+        let (start, end) = match edges[..] {
+            [s] => (s, s.0.map_or((None, None), |n| (Some(n), None))),
+            [s, e] => (s, e),
+            _ => return None,
+        };
+        starts.push(text(start, "0%"));
+        ends.push(text(end, "100%"));
+    }
+    Some(vec![
+        Slot::Done(starts.join(", ")),
+        Slot::Done(ends.join(", ")),
+    ])
+}
+
+/// `scroll-timeline` (`[ <name> <axis>? ]#`) and `view-timeline` (with an
+/// inset).
+fn named_timelines(c: &[Comp<'_>], view: bool) -> Option<Vec<Slot>> {
+    let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+    for item in split_comps(c, ",") {
+        let (name, rest) = item.split_first()?;
+        let (mut axis, mut inset) = (None, Vec::new());
+        for x in rest {
+            if axis.is_none() && matches!(x.g.as_str(), "block" | "inline" | "x" | "y") {
+                axis = Some(x.g.clone());
+            } else if view && inset.len() < 2 {
+                inset.push(x.raw);
+            } else {
+                return None;
+            }
+        }
+        lists[0].push(name.raw.to_owned());
+        lists[1].push(axis.unwrap_or_else(|| "block".into()));
+        lists[2].push(if inset.is_empty() {
+            "auto".into()
+        } else {
+            inset.join(" ")
+        });
+    }
+    let n = if view { 3 } else { 2 };
+    Some(
+        lists[..n]
+            .iter()
+            .map(|l| Slot::Done(l.join(", ")))
+            .collect(),
+    )
+}
+
 fn animation(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
     let mut items = Vec::new();
     for item in split_comps(c, ",") {
@@ -1920,9 +2051,9 @@ fn animation(c: &[Comp<'_>]) -> Option<Vec<Slot>> {
                 && v[4].is_none()
             {
                 set(&mut v, 4)
-            } else if g == "none" && v[7].is_none() {
-                set(&mut v, 7)
             } else if matches!(g, "none" | "forwards" | "backwards" | "both") && v[5].is_none() {
+                // (`none` is the fill mode before it is a name, as this
+                // shorthand is serialized.)
                 set(&mut v, 5)
             } else if matches!(g, "running" | "paused") && v[6].is_none() {
                 set(&mut v, 6)
@@ -2296,6 +2427,36 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
                     .join(", "),
             )
         }
+        "animation-range" => {
+            let (starts, ends) = (split_top(t[0], ','), split_top(t[1], ','));
+            let one = |(s, e): (&&str, &&str)| match (*s, *e) {
+                (s, "normal") => s.to_owned(),
+                (s, e) if s == e && !s.contains(['%', ' ']) => s.to_owned(),
+                (s, e) => format!("{s} {e}"),
+            };
+            (starts.len() == ends.len()).then(|| {
+                let list: Vec<String> = starts.iter().zip(&ends).map(one).collect();
+                list.join(", ")
+            })
+        }
+        "scroll-timeline" | "view-timeline" => {
+            let lists: Vec<Vec<&str>> = t.iter().map(|v| split_top(v, ',')).collect();
+            let n = lists[0].len();
+            if lists.iter().any(|l| l.len() != n) {
+                return None;
+            }
+            let one = |k: usize| {
+                let mut out = lists[0][k].to_owned();
+                for (l, initial) in lists[1..].iter().zip(["block", "auto"]) {
+                    if l[k] != initial {
+                        out = format!("{out} {}", l[k]);
+                    }
+                }
+                out
+            };
+            Some((0..n).map(one).collect::<Vec<_>>().join(", "))
+        }
+        "marker" => (t[0] == t[1] && t[1] == t[2]).then(|| t[0].to_owned()),
         "white-space" => match (t[0], t[1]) {
             ("collapse", "wrap") => Some("normal".into()),
             ("preserve", "nowrap") => Some("pre".into()),

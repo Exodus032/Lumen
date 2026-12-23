@@ -107,6 +107,13 @@ impl Page {
         }
     }
 
+    fn request(&self) -> FileChooserRequest {
+        match self.until(|e| matches!(e, EngineEvent::FileChooser(_))) {
+            Some(EngineEvent::FileChooser(request)) => request,
+            e => panic!("no request: {e:?}"),
+        }
+    }
+
     fn click(&self, x: f32, y: f32) {
         let pos = Point::new(x, y);
         let modifiers = Modifiers::default();
@@ -154,24 +161,26 @@ fn chosen_file_reaches_the_page() {
     let page = Page::open();
     let file = temp_file("chooser", "notes.txt", "hello from disk");
     page.click(30.0, 30.0);
+    let request = page.request();
+    let id = request.id;
     assert_eq!(
-        page.until(|e| matches!(e, EngineEvent::FileChooser(_))),
-        Some(EngineEvent::FileChooser(FileChooserRequest::default()))
+        request,
+        FileChooserRequest {
+            id,
+            ..FileChooserRequest::default()
+        }
     );
     page.tx
-        .send(EngineCommand::FilesChosen(vec![file]))
+        .send(EngineCommand::FilesChosen(id, vec![file]))
         .unwrap();
     assert_eq!(
         page.title("chosen ").as_deref(),
         Some("chosen notes.txt 15 hello from disk C:\\fakepath\\notes.txt")
     );
     page.click(30.0, 30.0);
-    assert!(
-        page.until(|e| matches!(e, EngineEvent::FileChooser(_)))
-            .is_some()
-    );
+    let id = page.request().id;
     page.tx
-        .send(EngineCommand::FilesChosen(Vec::new()))
+        .send(EngineCommand::FilesChosen(id, Vec::new()))
         .unwrap();
     assert_eq!(page.title("canceled ").as_deref(), Some("canceled 1"));
 }

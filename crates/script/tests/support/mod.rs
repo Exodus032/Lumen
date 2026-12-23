@@ -43,6 +43,14 @@ use lumen_script::ScriptEngine;
 
 pub const DOC_URL: &str = "https://example.com/page.html";
 
+/// `doc` came with this `Content-Security-Policy`.
+#[allow(dead_code)]
+pub fn set_csp(doc: &mut Document, policy: &str) {
+    let headers = [("Content-Security-Policy".to_owned(), policy.to_owned())];
+    let csp = lumen_common::csp::Csp::of_response(&headers, &doc.url, 200);
+    doc.csp = csp.map(std::sync::Arc::new);
+}
+
 /// `<html><head></head><body><div id=a class="box x"><p id=b>hello</p></div><span id=c></span></body></html>`
 pub fn doc() -> Document {
     let mut d = DocBuilder::new(DOC_URL)
@@ -1139,12 +1147,21 @@ impl Fixture {
             .collect()
     }
 
+    /// What the page engine does with violations: events (and the console).
+    pub fn report_violations(&mut self) {
+        let csp = self.host.borrow().document().csp.clone();
+        for violation in csp.map(|csp| csp.take().1).unwrap_or_default() {
+            self.ctx.security_violation(&violation);
+        }
+    }
+
     /// Run the page's pending tasks repeatedly for `timeout` (worker threads
     /// deliver their events to `run_pending`), returning early once `done`.
     pub fn pump_until(&mut self, timeout: Duration, done: impl Fn(&Fixture) -> bool) -> bool {
         let end = Instant::now() + timeout;
         loop {
             self.ctx.run_pending(Instant::now());
+            self.report_violations();
             if done(self) {
                 return true;
             }

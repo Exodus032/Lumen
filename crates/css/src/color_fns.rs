@@ -7,7 +7,7 @@ use lumen_common::style::{Color, ColorOrigin, ColorSpace};
 
 use lumen_common::style::ColorScheme;
 
-use crate::values::{BaseColor, ColorSpec, PResult, fail, parse_color};
+use crate::values::{BaseColor, ColorSpec, PResult, degrees, fail, parse_color};
 
 /// A color space with its CSS channel conventions: `hsl`/`hwb` hue in
 /// degrees and the rest 0–100, `lab`/`lch` L 0–100, `oklab`/`oklch` L 0–1,
@@ -438,20 +438,10 @@ fn rel_channel(input: &mut Parser<'_>, ch: &Channels, pct_ref: f32) -> PResult<f
         Token::Ident(id) => ch.get(&id).map_or_else(fail, Ok),
         Token::Number { value, .. } => Ok(value),
         Token::Percentage { unit_value, .. } => Ok(unit_value * pct_ref),
-        Token::Dimension { value, unit, .. } => angle(value, &unit),
+        Token::Dimension { value, unit, .. } => degrees(value, &unit).map_or_else(fail, Ok),
         Token::Function(f) if f.eq_ignore_ascii_case("calc") => {
             input.parse_nested_block(|i| calc_sum(i, ch))
         }
-        _ => fail(),
-    }
-}
-
-fn angle(value: f32, unit: &str) -> PResult<f32> {
-    match &*unit.to_ascii_lowercase() {
-        "deg" => Ok(value),
-        "rad" => Ok(value.to_degrees()),
-        "grad" => Ok(value * 0.9),
-        "turn" => Ok(value * 360.0),
         _ => fail(),
     }
 }
@@ -494,7 +484,7 @@ fn calc_atom(input: &mut Parser<'_>, ch: &Channels) -> PResult<f32> {
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok(value),
         Token::Percentage { unit_value, .. } => Ok(unit_value * 100.0),
-        Token::Dimension { value, unit, .. } => angle(value, &unit),
+        Token::Dimension { value, unit, .. } => degrees(value, &unit).map_or_else(fail, Ok),
         Token::Ident(id) => ch.get(&id).map_or_else(fail, Ok),
         Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, ch)),
         Token::Function(f) if f.eq_ignore_ascii_case("calc") => {
@@ -665,10 +655,23 @@ impl Interpolation {
     }
 }
 
-/// `color-mix(in <space> [<hue> hue]?, <color> <p>?, <color> <p>?)`.
+/// `color-mix([in <space> [<hue> hue]?,]? <color> <p>?, <color> <p>?)`.
 pub(crate) fn color_mix(input: &mut Parser<'_>) -> PResult<ColorSpec> {
-    let Interpolation { space, method } = Interpolation::parse(input)?;
-    input.expect_comma()?;
+    // The space may be left out: oklab.
+    let start = input.state();
+    let Interpolation { space, method } = match Interpolation::parse(input) {
+        Ok(i) => {
+            input.expect_comma()?;
+            i
+        }
+        Err(_) => {
+            input.reset(&start);
+            Interpolation {
+                space: Space::Oklab,
+                method: HueMethod::Shorter,
+            }
+        }
+    };
     let (c1, p1) = mix_item(input)?;
     input.expect_comma()?;
     let (c2, p2) = mix_item(input)?;

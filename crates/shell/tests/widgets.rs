@@ -545,3 +545,162 @@ fn files_made_by_script_can_be_put_in_an_input() {
     assert_eq!(page.eval("f.reset(); one.files.length + ''"), "0");
     page.close();
 }
+
+/// Logs, for each drag event, its types, the kinds of its items and whether
+/// `SECRET` can be found anywhere: behind the symbols of the `DataTransfer`
+/// or in what goes through builtins the page replaced. (The page's own URL
+/// has its source, so that does not spell the word. What it saw until the
+/// first `drag` was `dragstart`'s, its own.)
+const SPY: &str = "<script>\
+    const secret = 'SEC' + 'RET';\
+    const armed = { on: false, busy: false, hit: false }; const own = Reflect.ownKeys, apply = Reflect.apply;\
+    const walk = (v, seen, depth) => {\
+      if (typeof v === 'string') { if (v.includes(secret)) armed.hit = true; return }\
+      if (v === null || typeof v !== 'object' || v instanceof Node || depth > 8 || seen.has(v)) return;\
+      seen.add(v);\
+      if (v instanceof Uint8Array) return walk(new TextDecoder().decode(v), seen, depth);\
+      if (v instanceof Map) for (const e of v) walk(e, seen, depth + 1);\
+      for (const k of own(v)) { let x; try { x = v[k] } catch { continue } walk(x, seen, depth + 1) } };\
+    const look = v => { armed.busy = true; walk(v, new Set(), 0); armed.busy = false };\
+    for (const [proto, names] of [[Array.prototype, ['map', 'push', 'filter', 'flat', 'forEach']], [Map.prototype, ['set', 'get', 'has']]])\
+      for (const n of names) { const real = proto[n];\
+        proto[n] = function (...a) { const r = apply(real, this, a); if (armed.on && !armed.busy) { look(this); look(a); look(r) } return r } }\
+    const spy = (report, zone) => { armed.on = true;\
+      for (const t of ['drag', 'dragenter', 'dragover', 'dragleave', 'drop', 'dragend']) document.addEventListener(t, e => {\
+        const dt = e.dataTransfer; if (t === 'drag') armed.hit = false; look(dt); look([...dt.items].map(i => i.getAsFile()));\
+        report([t, dt.types.join('+'), [...dt.items].map(i => i.kind + ':' + i.type).join('+'), dt.files.length, armed.hit].join(' '));\
+        armed.hit = false;\
+        if (t === 'dragover' && e.target.id === zone || t === 'drop') e.preventDefault() }, true) };</script>";
+
+/// Before the drop no document learns more of a drag than its formats, the
+/// types of its files and how many there are, whatever it does to its realm.
+#[test]
+fn what_is_dragged_stays_secret_until_the_drop() {
+    let spy = SPY.replace('\'', "&#39;");
+    let zone = "<body style=margin:0><div id=zone style=height:100px></div>";
+    let page = open(&format!(
+        "{SPY}<script>window.log = L; onmessage = e => L(e.data)</script><div id=src draggable=true style='position:absolute;left:0;top:0;width:80px;height:40px'>drag</div>\
+         <div id=top style='position:absolute;left:0;top:50px;width:200px;height:40px'></div>\
+         <iframe style='position:absolute;left:0;top:100px;width:300px;height:100px;border:0' srcdoc='{spy}{zone}<script>spy(s => parent.log(&#39;same &#39; + s), &#39;zone&#39;); parent.log(&#39;one&#39;)</script>'></iframe>\
+         <iframe sandbox=allow-scripts style='position:absolute;left:0;top:200px;width:300px;height:100px;border:0' srcdoc='{spy}{zone}<script>spy(s => parent.postMessage(&#39;other &#39; + s, &#39;*&#39;), &#39;zone&#39;); parent.postMessage(&#39;two&#39;, &#39;*&#39;)</script>'></iframe>\
+         <script>src.addEventListener('dragstart', e => {{ e.dataTransfer.setData('text/plain', secret); e.dataTransfer.setData('x/own', secret); setTimeout(() => {{ window.kept = e.dataTransfer.getData('text/plain') }}, 0) }});\
+         spy(s => L('top ' + s), 'top');\
+         const got = () => [...new Set(LOG.splice(0))].filter(l => !/^top (drag|dragend) .* false$/.test(l)).join()</script>"
+    ));
+    until(&page, "LOG.sort().join()", "one,two");
+    page.eval("LOG.length = 0");
+    let dir = std::env::temp_dir().join(format!("lumen-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("SECRET.txt");
+    std::fs::write(&path, "SECRET").unwrap();
+    let file = lumen_common::forms::SelectedFile::from_path(&path).unwrap();
+    for (who, y) in [("top", 60.0), ("same", 130.0), ("other", 230.0)] {
+        // Files of the OS.
+        for phase in [
+            FileDragPhase::Over,
+            FileDragPhase::Leave,
+            FileDragPhase::Over,
+            FileDragPhase::Drop,
+        ] {
+            page.send(EngineCommand::FileDrag {
+                phase,
+                pos: Point::new(50.0, y),
+                files: vec![file.clone()],
+            });
+        }
+        let seen = |event: &str, files: u32, secret: bool| {
+            format!("{who} {event} Files file:text/plain {files} {secret}")
+        };
+        until(
+            &page,
+            &format!("LOG.some(l => l.startsWith('{who} drop')) + ''"),
+            "true",
+        );
+        assert_eq!(
+            page.eval("got()"),
+            [
+                seen("dragenter", 0, false),
+                seen("dragover", 0, false),
+                seen("dragleave", 0, false),
+                seen("drop", 1, true)
+            ]
+            .join(",")
+        );
+        // What the page itself lets go.
+        drag(&page, (10.0, 10.0), &[(50.0, y), (51.0, y)]);
+        // (The document there answers what a drop would do.)
+        page.until(|e| {
+            matches!(
+                e,
+                EngineEvent::CursorChanged(lumen_common::style::Cursor::Copy)
+            )
+        });
+        pointer(&page, 51.0, y, Some(false));
+        until(
+            &page,
+            &format!("LOG.some(l => l.startsWith('{who} drop')) + ''"),
+            "true",
+        );
+        let seen = |event: &str, secret: bool| {
+            format!("{who} {event} text/plain+x/own string:text/plain+string:x/own 0 {secret}")
+        };
+        assert_eq!(
+            page.eval("got()"),
+            [
+                seen("dragenter", false),
+                seen("dragover", false),
+                seen("drop", true)
+            ]
+            .join(",")
+        );
+        assert_eq!(page.eval("kept"), "", "the store closes after dragstart");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    page.close();
+}
+
+/// A frame and the page around it ask for files at the same time: each gets
+/// the answer to its own request, and nobody what is left over.
+#[test]
+fn chosen_files_go_to_the_input_that_asked() {
+    let page = open(
+        "<input type=file id=up style='position:absolute;left:0;top:0;width:200px;height:30px'>\
+         <iframe id=fr style='position:absolute;left:0;top:100px;width:300px;height:100px;border:0' srcdoc='<body style=margin:0><input type=file id=up style=width:200px;height:30px>'></iframe>\
+         <script>const tell = (who, input) => { input.onchange = () => L(who + ' ' + input.files[0].name); input.oncancel = () => L(who + ' canceled') };\
+         tell('top', up); fr.onload = () => { tell('frame', fr.contentDocument.getElementById('up')); L('loaded') }</script>",
+    );
+    until(&page, "LOG.splice(0).join()", "loaded");
+    let ask = |y: f32| {
+        click(&page, 20.0, y);
+        match page.until(|e| matches!(e, EngineEvent::FileChooser(_))) {
+            EngineEvent::FileChooser(request) => request.id,
+            e => panic!("{e:?}"),
+        }
+    };
+    let answer = |id: u64, names: &[&str]| {
+        let file = |n: &&str| lumen_common::forms::SelectedFile {
+            name: (*n).to_owned(),
+            ..Default::default()
+        };
+        page.send(EngineCommand::FilesChosen(
+            id,
+            names.iter().map(file).collect(),
+        ));
+    };
+    let frame = ask(115.0);
+    let top = ask(15.0);
+    // A window has one dialog: the second request is refused at once.
+    answer(top, &[]);
+    answer(frame, &["private.txt"]);
+    until(&page, "LOG.length + ''", "2");
+    assert_eq!(
+        page.eval("LOG.splice(0).sort().join()"),
+        "frame private.txt,top canceled"
+    );
+    answer(frame, &["late.txt"]);
+    let id = ask(15.0);
+    answer(id + 1000, &["stray.txt"]);
+    answer(id, &["mine.txt"]);
+    until(&page, "LOG.join()", "top mine.txt");
+    page.close();
+}

@@ -752,6 +752,9 @@ impl Deps {
                 .add(p, Filter::new(compound, Key::Class), subject, subject.exact),
             Simple::Attr(a) => self.attr(&a.name, Some(a), p, compound, subject),
             Simple::State(f) => self.state(*f, p, compound, subject),
+            Simple::CustomState(_) => {
+                self.state(ElementState::CUSTOM_STATES, p, compound, subject);
+            }
             Simple::Link | Simple::Visited => {
                 self.state(ElementState::VISITED, p, compound, subject);
                 self.attr("href", None, p, compound, subject);

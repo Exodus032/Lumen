@@ -16,10 +16,11 @@ use cssparser::{
     QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token,
 };
 use lumen_common::Url;
+use lumen_common::style::TimingFunction;
 
 use crate::properties::{Expanded, Prop, Value};
 use crate::sheet::{DeclBlock, MediaChain, parse_declaration};
-use crate::values::{PResult, fail, ident_lower, parse_integer, parse_number};
+use crate::values::{PResult, fail, ident_lower, parse_integer, parse_number, parse_time};
 
 /// The longhands the `animation` shorthand sets, in item order.
 pub(crate) const ANIMATION_LONGHANDS: [Prop; 7] = [
@@ -38,9 +39,22 @@ pub(crate) struct Keyframes {
     pub name: Box<str>,
     /// Enclosing `@media` conditions.
     pub media: Option<Arc<MediaChain>>,
-    /// `(offset 0..=1, declarations)` in source order; a selector list
-    /// (`0%, 50% {…}`) yields one entry per offset.
-    pub frames: Vec<(f32, Arc<DeclBlock>)>,
+    /// In source order; a selector list (`0%, 50% {…}`) yields one entry
+    /// per offset.
+    pub frames: Arc<[Keyframe]>,
+}
+
+/// One keyframe of an animation.
+#[derive(Clone, Debug)]
+pub(crate) struct Keyframe {
+    /// `0..=1`.
+    pub offset: f32,
+    pub block: Arc<DeclBlock>,
+    /// How values go from here to the next keyframe (`None`: as the
+    /// animation says).
+    pub easing: Option<TimingFunction>,
+    /// The values add to the element's own (`composite: add`).
+    pub add: bool,
 }
 
 /// The prelude of `@keyframes`: a custom ident or a string (`none` and the
@@ -65,7 +79,7 @@ pub(crate) fn parse_name(input: &mut Parser<'_>) -> PResult<Box<str>> {
 }
 
 /// The keyframe blocks of a `@keyframes` rule body.
-pub(crate) fn parse_body(input: &mut Parser<'_>, base: &Url) -> Vec<(f32, Arc<DeclBlock>)> {
+pub(crate) fn parse_body(input: &mut Parser<'_>, base: &Url) -> Vec<Keyframe> {
     let mut p = FramesParser {
         base,
         frames: Vec::new(),
@@ -76,7 +90,7 @@ pub(crate) fn parse_body(input: &mut Parser<'_>, base: &Url) -> Vec<(f32, Arc<De
 
 struct FramesParser<'a> {
     base: &'a Url,
-    frames: Vec<(f32, Arc<DeclBlock>)>,
+    frames: Vec<Keyframe>,
 }
 
 impl<'i> QualifiedRuleParser<'i> for FramesParser<'_> {
@@ -110,15 +124,27 @@ impl<'i> QualifiedRuleParser<'i> for FramesParser<'_> {
         };
         for _ in RuleBodyParser::new(input, &mut decls) {}
         // `!important` is ignored inside keyframes (the declaration is
-        // dropped), as are the animation properties themselves.
+        // dropped), as are the animation properties themselves, except for
+        // the easing.
         let mut block = decls.block;
+        let easing = block.decls.iter().rev().find_map(|d| match &d.value {
+            Value::Anim(l) if d.prop == Prop::AnimationTimingFunction && !d.important => {
+                TimingFunction::from_css(l.first()?)
+            }
+            _ => None,
+        });
         block
             .decls
             .retain(|d| !d.important && !ANIMATION_LONGHANDS.contains(&d.prop));
         block.customs.retain(|d| !d.important);
         let block = Arc::new(block);
         for offset in offsets {
-            self.frames.push((offset, Arc::clone(&block)));
+            self.frames.push(Keyframe {
+                offset,
+                block: Arc::clone(&block),
+                easing,
+                add: false,
+            });
         }
         Ok(())
     }
@@ -202,16 +228,6 @@ fn fill_kw(s: &str) -> Option<&'static str> {
         "both" => "both",
         _ => return None,
     })
-}
-
-fn time_seconds(value: f32, unit: &str) -> Option<f32> {
-    if unit.eq_ignore_ascii_case("s") {
-        Some(value)
-    } else if unit.eq_ignore_ascii_case("ms") {
-        Some(value / 1000.0)
-    } else {
-        None
-    }
 }
 
 /// The normalized text of a keyword timing function.
@@ -301,12 +317,17 @@ fn timing_call(name: &str, input: &mut Parser<'_>) -> PResult<Box<str>> {
 }
 
 fn part(input: &mut Parser<'_>) -> PResult<Part> {
+    if let Ok(t) = input.try_parse(parse_time) {
+        return Ok(Part::Time(t));
+    }
+    if let Ok(n) = input.try_parse(parse_number) {
+        return if n >= 0.0 {
+            Ok(Part::Count(n.to_string().into()))
+        } else {
+            fail()
+        };
+    }
     Ok(match input.next()?.clone() {
-        Token::Dimension { value, unit, .. } => match time_seconds(value, &unit) {
-            Some(t) => Part::Time(t),
-            None => return fail(),
-        },
-        Token::Number { value, .. } if value >= 0.0 => Part::Count(value.to_string().into()),
         Token::Ident(s) => {
             let l = s.to_ascii_lowercase();
             if l == "infinite" {
@@ -341,7 +362,9 @@ pub(crate) fn parse_longhand(prop: Prop, input: &mut Parser<'_>) -> PResult<Arc<
             (Prop::AnimationName, Part::Fill("none")) => "none".into(),
             (Prop::AnimationDuration, Part::Time(t)) if t < 0.0 => return fail(),
             // Without a scroll timeline `auto` is 0s.
-            (Prop::AnimationDuration, Part::Name(n)) if n.eq_ignore_ascii_case("auto") => "0".into(),
+            (Prop::AnimationDuration, Part::Name(n)) if n.eq_ignore_ascii_case("auto") => {
+                "0".into()
+            }
             (Prop::AnimationDuration | Prop::AnimationDelay, Part::Time(t)) => t.to_string().into(),
             (Prop::AnimationIterationCount, Part::Count(c)) => c,
             (Prop::AnimationDirection, Part::Direction(d)) => d.into(),
@@ -417,15 +440,16 @@ pub(crate) fn parse_transition_longhand(
     input: &mut Parser<'_>,
 ) -> PResult<Arc<[Box<str>]>> {
     let items = input.parse_comma_separated(|i| -> PResult<Box<str>> {
+        if matches!(prop, Prop::TransitionDuration | Prop::TransitionDelay) {
+            let t = parse_time(i)?;
+            return if t >= 0.0 || prop == Prop::TransitionDelay {
+                Ok(t.to_string().into())
+            } else {
+                fail()
+            };
+        }
         match (prop, i.next()?.clone()) {
             (Prop::TransitionProperty, Token::Ident(s)) => Ok(s.to_ascii_lowercase().into()),
-            (
-                Prop::TransitionDuration | Prop::TransitionDelay,
-                Token::Dimension { value, unit, .. },
-            ) => match time_seconds(value, &unit) {
-                Some(t) if t >= 0.0 || prop == Prop::TransitionDelay => Ok(t.to_string().into()),
-                _ => fail(),
-            },
             (Prop::TransitionTimingFunction, Token::Ident(s)) => {
                 timing_ident(&s.to_ascii_lowercase()).map_or_else(fail, |t| Ok(t.into()))
             }
@@ -450,13 +474,13 @@ pub(crate) fn parse_transition(input: &mut Parser<'_>) -> PResult<Expanded> {
         let mut times: Vec<f32> = Vec::new();
         let mut timing: Option<Box<str>> = None;
         while !i.is_exhausted() {
+            if times.len() < 2
+                && let Ok(t) = i.try_parse(parse_time)
+            {
+                times.push(t);
+                continue;
+            }
             match i.next()?.clone() {
-                Token::Dimension { value, unit, .. } if times.len() < 2 => {
-                    match time_seconds(value, &unit) {
-                        Some(t) => times.push(t),
-                        None => return fail(),
-                    }
-                }
                 Token::Number { value, .. } if value == 0.0 && times.len() < 2 => times.push(0.0),
                 Token::Ident(s) => {
                     let l = s.to_ascii_lowercase();
@@ -588,7 +612,7 @@ pub(crate) fn settled_blocks<'k>(
         let target = kf
             .frames
             .iter()
-            .map(|(o, _)| *o)
+            .map(|f| f.offset)
             .filter(|o| {
                 if last_forward {
                     *o <= progress + 1e-4
@@ -607,8 +631,8 @@ pub(crate) fn settled_blocks<'k>(
         out.extend(
             kf.frames
                 .iter()
-                .filter(|(o, _)| (o - target).abs() < 1e-4)
-                .map(|(_, b)| &**b),
+                .filter(|f| (f.offset - target).abs() < 1e-4)
+                .map(|f| &*f.block),
         );
     }
     out
@@ -672,17 +696,17 @@ mod tests {
         assert_eq!(s.keyframes.len(), 1);
         let kf = &s.keyframes[0];
         assert_eq!(&*kf.name, "fade");
-        let offsets: Vec<f32> = kf.frames.iter().map(|(o, _)| *o).collect();
+        let offsets: Vec<f32> = kf.frames.iter().map(|f| f.offset).collect();
         assert_eq!(offsets, [0.0, 0.5, 0.75, 1.0]);
-        assert_eq!(kf.frames[3].1.decls.len(), 1, "!important dropped");
+        assert_eq!(kf.frames[3].block.decls.len(), 1, "!important dropped");
     }
 
     #[test]
     fn settled_blocks_follow_fill_count_and_direction() {
         let s = sheet("@keyframes k { from { opacity: 0 } to { opacity: 1 } }");
         let find = |n: &str| s.keyframes.iter().find(|k| &*k.name == n).map(|k| &**k);
-        let to = &*s.keyframes[0].frames[1].1 as *const DeclBlock;
-        let from = &*s.keyframes[0].frames[0].1 as *const DeclBlock;
+        let to = &*s.keyframes[0].frames[1].block as *const DeclBlock;
+        let from = &*s.keyframes[0].frames[0].block as *const DeclBlock;
         let run = |names: &[&str], fills: &[&str], counts: &[&str], dirs: &[&str]| {
             let b = |l: &[&str]| -> Vec<Box<str>> { l.iter().map(|s| Box::from(*s)).collect() };
             let (n, f, c, d) = (b(names), b(fills), b(counts), b(dirs));

@@ -1,0 +1,202 @@
+[
+[
+"basic",
+"n1,n2,c"
+],
+[
+"function",
+"1"
+],
+[
+"error",
+"n1,ex"
+],
+[
+"throw",
+"ey"
+],
+[
+"teardown",
+"true,t2,t1,c,false,true,t3"
+],
+[
+"abort",
+"[\"n1,sig,t\",false,\"r\"]"
+],
+[
+"aborted before",
+"sub"
+],
+[
+"shared",
+"[1,\"a1,b1,b2\",true,false]"
+],
+[
+"from",
+"n1,n2,c,nx,c"
+],
+[
+"from same",
+true
+],
+[
+"from bad",
+"TypeError: Failed to execute 'from' on 'Observable': Cannot convert value to an Observable. Input value must be an Observable, async iterable, iterable, or Promise."
+],
+[
+"from string",
+"TypeError: Failed to execute 'from' on 'Observable': Cannot convert value to an Observable. Input value must be an Observable, async iterable, iterable, or Promise."
+],
+[
+"from promise",
+"n7,c"
+],
+[
+"from rejected",
+"ep"
+],
+[
+"from async",
+"n1,n2,c"
+],
+[
+"map filter",
+"n10,n32,c"
+],
+[
+"map throws",
+"em"
+],
+[
+"take drop",
+"n1,n2,c,n3,c,c"
+],
+[
+"flatMap",
+"n1,n2,n2,n4,c"
+],
+[
+"switchMap",
+"n1,n2,n2,n4,c"
+],
+[
+"inspect",
+"s,i1,n1,ic,c"
+],
+[
+"catch",
+"nz,c"
+],
+[
+"finally",
+"n1,f,c"
+],
+[
+"takeUntil",
+"[\"n1,c\",false]"
+],
+[
+"toArray",
+"[1,2]"
+],
+[
+"first",
+"1"
+],
+[
+"first none",
+"RangeError: No values in Observable"
+],
+[
+"last",
+"2"
+],
+[
+"last none",
+"RangeError: No values in Observable"
+],
+[
+"forEach",
+"undefined"
+],
+[
+"forEach seen",
+"1,2"
+],
+[
+"every",
+false
+],
+[
+"some",
+true
+],
+[
+"find",
+"2"
+],
+[
+"find none",
+"undefined"
+],
+[
+"reduce",
+"6"
+],
+[
+"reduce initial",
+"16"
+],
+[
+"reduce none",
+"TypeError: Reduce of empty array with no initial value"
+],
+[
+"rejects",
+"RangeError: q"
+],
+[
+"aborted",
+"Error: ab"
+],
+[
+"when",
+"x,x,c"
+],
+[
+"when once",
+"[\"1\",true]"
+],
+[
+"shape",
+"[1,\"[object Observable]\",\"catch,constructor,drop,every,filter,finally,find,first,flatMap,forEach,inspect,last,map,reduce,some,subscribe,switchMap,take,takeUntil,toArray\",\"active,addTeardown,complete,constructor,error,next,signal\"]"
+],
+[
+"illegal",
+"TypeError: Failed to construct 'Subscriber': Illegal constructor"
+],
+[
+"constructor bad",
+"TypeError: Failed to construct 'Observable': 1 argument required, but only 0 present."
+],
+[
+"constructor bad 2",
+"TypeError: Failed to construct 'Observable': parameter 1 is not of type 'Function'."
+],
+[
+"unhandled",
+"Uncaught Error: un|un"
+],
+[
+"unhandled later",
+"[\"c\",\"Uncaught Error: late|late\"]"
+],
+[
+"callback throws",
+"[\"1,2\",\"Uncaught Error: cb2|cb2\"]"
+],
+[
+"table finished",
+"yes"
+]
+]

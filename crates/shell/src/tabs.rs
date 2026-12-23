@@ -121,6 +121,8 @@ pub struct Tab {
     sent_viewport: Option<(Size, f32)>,
     /// URL of the last `Navigate` sent.
     nav_target: Option<Url>,
+    /// The Navigation API state the page gave the navigation it starts.
+    next_nav_state: Option<Arc<str>>,
     /// The document the engine shows ([`Entry::document`]); 0: none, or an
     /// error page.
     document: u64,
@@ -209,6 +211,7 @@ impl Tab {
             hidden_since: Some(now),
             sent_viewport: None,
             nav_target: None,
+            next_nav_state: None,
             document: 0,
             accepting: true,
             pending_visit: None,
@@ -372,6 +375,12 @@ impl Tab {
         let max_y = (frame.document_size.height - viewport.height).max(0.0);
         Point::new(p.x.clamp(0.0, max_x), p.y.clamp(0.0, max_y))
     }
+}
+
+/// The window a page opens: its handle there and its `window.name`.
+struct OpenedWindow {
+    handle: u32,
+    name: String,
 }
 
 /// Owns all tabs. Indices refer to tab-strip order.
@@ -1019,11 +1028,13 @@ impl TabManager {
     fn open_popup_tab(
         &mut self,
         url: Url,
+        post: Option<Arc<PostData>>,
         at: usize,
-        handle: u32,
+        window: OpenedWindow,
         initiator: Initiator,
         now: Instant,
     ) {
+        let OpenedWindow { handle, name } = window;
         let opener = self.tabs[at].id;
         let origin = self.tabs[at].origin.ascii_serialization();
         let sandbox = self.tabs[at].sandbox;
@@ -1045,11 +1056,15 @@ impl TabManager {
         tab.opener = Some((opener, handle));
         tab.opener_origin = Some(origin);
         tab.sandbox = sandbox;
+        tab.deferred_post = post;
         self.tabs.insert(idx, tab);
         if let Some(o) = self.tabs.iter_mut().find(|t| t.id == opener) {
             o.popups.push((handle, id));
         }
         self.activate(idx, now);
+        if !name.is_empty() {
+            self.tabs[idx].send(EngineCommand::SetWindowName(name));
+        }
         if let Some(script) = script {
             self.tabs[idx].send(script);
         }
@@ -1297,6 +1312,11 @@ impl TabManager {
         t.resend = None;
         t.popup = None; // the page drops its open list on navigation
         t.bubble = None;
+        if let Some(state) = t.next_nav_state.take()
+            && kind == LoadKind::Normal
+        {
+            t.session.current_mut().nav.state = Some(state);
+        }
         t.send(EngineCommand::SetSessionEntry(t.session.message()));
         t.send(EngineCommand::Navigate {
             url,
@@ -1573,6 +1593,8 @@ impl TabManager {
                     | EngineEvent::HistoryUpdate { .. }
                     | EngineEvent::ScrollRestoration(_)
                     | EngineEvent::HistoryTraverse(_)
+                    | EngineEvent::NavigationEntry { .. }
+                    | EngineEvent::NavigationState(_)
                     | EngineEvent::KeyUnhandled(_)
                     | EngineEvent::Dialog(_)
                     | EngineEvent::SelectPopup(Some(_))
@@ -1598,8 +1620,11 @@ impl TabManager {
                     entry.url = url.clone();
                     entry.title = t.title.clone();
                     entry.document = t.document;
+                    entry.nav.origin = Some(t.origin.clone());
                 } else {
                     t.document = entry.document;
+                    // (`DocumentOrigin` follows when it is another.)
+                    entry.nav.origin = Some(url.origin());
                     if entry.url != url {
                         // Redirected: a POST that ends elsewhere was turned
                         // into a GET (303) or must not be re-posted unasked.
@@ -1625,6 +1650,7 @@ impl TabManager {
                 true
             }
             EngineEvent::DocumentOrigin(origin) => {
+                t.session.current_mut().nav.origin = Some(origin.clone());
                 t.origin = origin;
                 false
             }
@@ -1758,12 +1784,15 @@ impl TabManager {
             EngineEvent::OpenPopup {
                 url,
                 handle,
+                name,
+                post,
                 initiator,
             } => {
                 if refused(tab, &initiator, &url) {
                     return false;
                 }
-                self.open_popup_tab(url, idx, handle, initiator, now);
+                let window = OpenedWindow { handle, name };
+                self.open_popup_tab(url, post, idx, window, initiator, now);
                 true
             }
             EngineEvent::WindowMessage {
@@ -1792,12 +1821,13 @@ impl TabManager {
             EngineEvent::NavigatePopup {
                 handle,
                 url,
+                post,
                 initiator,
             } => {
                 if let Some(p) = self.popup_index(idx, handle)
                     && !refused(tab, &initiator, &url)
                 {
-                    self.navigate_tab(p, url, None, initiator);
+                    self.navigate_tab(p, url, post, initiator);
                 }
                 false
             }
@@ -1848,6 +1878,19 @@ impl TabManager {
             }
             EngineEvent::ScrollRestoration(manual) => {
                 t.session.current_mut().manual_scroll = manual;
+                false
+            }
+            EngineEvent::NavigationEntry {
+                index,
+                key,
+                id,
+                state,
+            } => {
+                t.session.set_nav(index, key, id, state);
+                false
+            }
+            EngineEvent::NavigationState(state) => {
+                t.next_nav_state = Some(state);
                 false
             }
             EngineEvent::HistoryTraverse(delta) => {
@@ -2302,6 +2345,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://auth.test/login"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: lumen_common::net::Initiator::Browser,
             },
             h.now,
@@ -2444,6 +2489,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://friend.test/"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://evil.test/"),
             },
         );
@@ -2514,6 +2561,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("https://friend.test/"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://slow.test/"),
             },
         );
@@ -2549,6 +2598,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: script.clone(),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://app.test/"),
             },
         );
@@ -2567,6 +2618,7 @@ mod tests {
                 EngineEvent::NavigatePopup {
                     handle: 7,
                     url: u(url),
+                    post: None,
                     initiator: site("https://app.test/"),
                 },
             );
@@ -2621,6 +2673,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("about:blank"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://app.test/"),
             },
         );
@@ -2683,6 +2737,8 @@ mod tests {
             EngineEvent::OpenPopup {
                 url: u("about:blank"),
                 handle: 7,
+                name: String::new(),
+                post: None,
                 initiator: site("https://app.test/"),
             },
         );
@@ -2706,6 +2762,7 @@ mod tests {
                     EngineEvent::NavigatePopup {
                         handle: 7,
                         url: u("about:history"),
+                        post: None,
                         initiator: site("https://app.test/"),
                     }
                 },
@@ -2742,7 +2799,7 @@ mod tests {
                 url: u("https://app.test/user"),
                 disposition: Disposition::NewForegroundTab,
                 post: None,
-                initiator: Initiator::Origin(Origin::new_opaque()),
+                initiator: Initiator::Origin(Origin::new_opaque().into()),
                 sandbox,
             },
         );
@@ -2812,7 +2869,7 @@ mod tests {
         h.open("https://app.test/", OpenMode::Foreground);
         h.loaded();
         let sandbox = Sandbox::parse("allow-scripts");
-        let frame = Initiator::Origin(Origin::new_opaque());
+        let frame = Initiator::Origin(Origin::new_opaque().into());
         h.mgr
             .open_link(u("https://app.test/user"), frame.clone(), sandbox, h.now);
         h.activate(1);
@@ -3256,6 +3313,7 @@ mod tests {
             ..SessionEntry::default()
         };
         h.mgr.back();
+        entry.nav = h.mgr.active().unwrap().session().message().nav;
         assert!(h.saw(id, &EngineCommand::SetSessionEntry(entry.clone())));
         let commit = EngineEvent::NavigationCommitted {
             url: u("https://a.test/"),
@@ -3264,6 +3322,7 @@ mod tests {
         assert!(!h.mgr.active().unwrap().is_loading());
         h.mgr.forward();
         entry.index = 1;
+        entry.nav = h.mgr.active().unwrap().session().message().nav;
         entry.scroll = Point::new(0.0, 900.0);
         assert!(h.saw(id, &EngineCommand::SetSessionEntry(entry)));
         let commit = EngineEvent::NavigationCommitted {

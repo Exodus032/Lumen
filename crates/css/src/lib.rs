@@ -75,6 +75,7 @@ mod cascade;
 mod color_fns;
 pub mod cssom;
 mod cssom_value;
+mod customs;
 mod deps;
 mod fontface;
 mod gradient;
@@ -84,6 +85,7 @@ mod index;
 mod keyframes;
 mod layers;
 mod media;
+mod mix;
 mod motion;
 mod other;
 mod properties;
@@ -96,9 +98,10 @@ use std::sync::{Arc, Mutex};
 
 use cssparser::Parser;
 use lumen_common::dom::{ChangeLog, Document, NodeId};
+use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
-    ComputedStyle, CssDecl, FontFace, MediaContext, MotionTarget, PageStyle, StyleDamage,
-    StyleEngine, StyleInput, StyleMap, StyleOrigin, Stylesheet,
+    ComputedStyle, CssDecl, FontFace, MediaContext, MotionControl, MotionTarget, PageStyle,
+    ScriptAnimation, StyleDamage, StyleEngine, StyleInput, StyleMap, StyleOrigin, Stylesheet,
 };
 use lumen_common::{Error, Result, Url};
 
@@ -270,6 +273,36 @@ impl StyleEngine for CssEngine {
         map
     }
 
+    fn recompute_styles(&self, input: &StyleInput<'_>, mut old: StyleMap) -> StyleMap {
+        let running = old.engine_data().take();
+        // (One generation of styles at a time.)
+        drop(old);
+        let sheets = self.sheets(input);
+        let mut map = StyleMap::new(input.document.len());
+        *map.engine_data() = running;
+        cascade::run(&sheets, input, &mut map, cascade::Mode::Compute);
+        map
+    }
+
+    fn set_animation(&self, styles: &mut StyleMap, base: &Url, animation: ScriptAnimation) {
+        cascade::set_animation(styles, base, animation);
+    }
+
+    fn remove_animation(&self, styles: &mut StyleMap, node: NodeId, id: u32) {
+        cascade::remove_animation(styles, node, id);
+    }
+
+    fn control_motion(
+        &self,
+        styles: &mut StyleMap,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: MotionControl,
+    ) {
+        cascade::control_motion(styles, node, name, transition, control);
+    }
+
     fn restyle(
         &self,
         input: &StyleInput<'_>,
@@ -309,6 +342,19 @@ impl StyleEngine for CssEngine {
 
     fn motion_targets(&self, styles: &StyleMap) -> Vec<MotionTarget> {
         cascade::motion_targets(styles)
+    }
+
+    fn driven_animations(&self, styles: &StyleMap) -> Vec<DrivenAnimation> {
+        cascade::driven_animations(styles)
+    }
+
+    fn set_animation_positions(
+        &self,
+        styles: &mut StyleMap,
+        animations: &[DrivenAnimation],
+        positions: &[Option<f32>],
+    ) -> Vec<NodeId> {
+        cascade::set_animation_positions(styles, animations, positions)
     }
 
     fn tick_motion(

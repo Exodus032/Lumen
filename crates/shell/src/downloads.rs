@@ -323,6 +323,8 @@ fn request(url: &Url, client: Option<&Client>) -> Request {
     };
     let mut request = Request::from_client(url.clone(), Destination::Other, client);
     request.mode = Mode::Navigate;
+    // (Saving a file is the user's doing, not one of the page's fetches.)
+    request.checks.clear();
     if client.url == client.top_level {
         request.top_level = None;
     }

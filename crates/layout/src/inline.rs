@@ -1273,10 +1273,25 @@ fn line_extent(
 ) -> (f32, f32) {
     // The line height quirk: inline boxes (the root one included) holding
     // no text or line break on this line, without vertical borders or
-    // padding, do not contribute to the line height.
+    // padding, do not contribute to the line height. A break directly in
+    // the root box only counts on a line of its own, spaces that collapse
+    // at the end of a line do not count either.
+    let solid = |p: &Piece| match p.kind {
+        PieceKind::Text { run, seg } => {
+            let run = &texts[run as usize];
+            let seg = run.segs[seg as usize];
+            seg.ws_start > seg.start || !run.style.white_space.collapses_spaces()
+        }
+        PieceKind::Atomic(_) => true,
+        _ => false,
+    };
+    let counted = match ic.quirks {
+        true => pieces.iter().rposition(solid).map_or(pieces.len(), |i| i + 1),
+        false => pieces.len(),
+    };
     let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
     let root_counts = !ic.quirks
-        || pieces
+        || pieces[..counted]
             .iter()
             .any(|p| text_like(p) && p.kind.owner(ic, atoms).is_none());
     let (mut top, mut bottom) = if root_counts {
@@ -1303,7 +1318,7 @@ fn line_extent(
         }
     };
     let mut edge_aligned: Vec<u32> = Vec::new();
-    for p in pieces {
+    for (i, p) in pieces.iter().enumerate() {
         let counts = !ic.quirks || text_like(p);
         let mut b = p.kind.owner(ic, atoms);
         while let Some(x) = b {
@@ -1319,7 +1334,7 @@ fn line_extent(
             include(bx.edge_root, bx.shift, bx.font.above(), bx.font.below());
         }
         match p.kind {
-            PieceKind::Text { run, seg } => {
+            PieceKind::Text { run, seg } if i < counted => {
                 let r = &texts[run as usize];
                 let f = r.font();
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
@@ -1442,6 +1457,17 @@ fn box_offsets(ic: &InlineContent, content_w: f32, content_h: Option<f32>) -> Ve
     out
 }
 
+/// What `text-box-trim: trim-start` removes above `line`.
+pub(crate) fn over_trim(ic: &InlineContent, line: &LineOut) -> f32 {
+    let strut = ic.strut;
+    let over = match ic.text_box_edge.unwrap_or_default().0 {
+        TextEdgeOver::Text => strut.ascent,
+        TextEdgeOver::Cap => strut.cap_height,
+        TextEdgeOver::Ex => strut.x_height,
+    };
+    line.baseline - over - line.top
+}
+
 /// The `text-box-trim` amounts above the first and below the last line of
 /// these lines: from the line box edge to the root inline
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
@@ -1451,18 +1477,9 @@ fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
     else {
         return (0.0, 0.0);
     };
-    let (over, under) = ic.text_box_edge.unwrap_or_default();
+    let (_, under) = ic.text_box_edge.unwrap_or_default();
     let strut = ic.strut;
-    let start = if ic.trim.0 {
-        let o = match over {
-            TextEdgeOver::Text => strut.ascent,
-            TextEdgeOver::Cap => strut.cap_height,
-            TextEdgeOver::Ex => strut.x_height,
-        };
-        first.baseline - o - first.top
-    } else {
-        0.0
-    };
+    let start = if ic.trim.0 { over_trim(ic, first) } else { 0.0 };
     let end = if ic.trim.1 {
         let u = match under {
             TextEdgeUnder::Text => strut.descent,
@@ -1724,6 +1741,8 @@ fn layout_lines(
         let mut extra = 0.0;
         let start_offset = if rtl { free } else { 0.0 };
         let offset = match ic.text_align {
+            // Content that does not fit sticks out at the end of the line.
+            _ if rtl && used > avail => avail - used,
             TextAlign::Left | TextAlign::WebkitLeft => 0.0,
             TextAlign::Right | TextAlign::WebkitRight => free,
             TextAlign::Start => start_offset,

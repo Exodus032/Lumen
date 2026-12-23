@@ -161,7 +161,21 @@ struct Fragment {
 struct InStream {
     next_ssn: u16,
     /// Complete ordered messages waiting for an earlier one.
-    early: HashMap<u16, (u32, Vec<u8>)>,
+    early: BTreeMap<u16, (u32, Vec<u8>)>,
+}
+
+impl InStream {
+    /// The next message that waits before number `end`, in order.
+    fn before(&mut self, end: u16) -> Option<(u32, Vec<u8>)> {
+        let mut waiting = self.early.range(self.next_ssn..);
+        let ssn = *waiting.next().or_else(|| self.early.iter().next())?.0;
+        let ahead = |n: u16| n.wrapping_sub(self.next_ssn);
+        if ahead(ssn) >= ahead(end) {
+            return None;
+        }
+        self.next_ssn = ssn.wrapping_add(1);
+        self.early.remove(&ssn)
+    }
 }
 
 /// A stream reset request of the peer.
@@ -836,13 +850,11 @@ impl Sctp {
                 continue;
             }
             // Complete messages before the skipped one are still delivered.
-            while inbound.next_ssn != next {
-                if let Some((ppid, data)) = inbound.early.remove(&inbound.next_ssn) {
-                    self.held -= data.len() + OVERHEAD;
-                    self.events.push_back(Event::Message { stream, ppid, data });
-                }
-                inbound.next_ssn = inbound.next_ssn.wrapping_add(1);
+            while let Some((ppid, data)) = inbound.before(next) {
+                self.held -= data.len() + OVERHEAD;
+                self.events.push_back(Event::Message { stream, ppid, data });
             }
+            inbound.next_ssn = next;
             self.deliver(stream);
         }
         Some(())
@@ -1641,6 +1653,33 @@ mod tests {
         net.b.set_backlog(0, net.now);
         net.run(10 * MINUTE);
         assert_eq!(net.messages(1).len(), 20);
+    }
+
+    /// The peer names sequence numbers far ahead: only messages that are
+    /// here cost anything.
+    #[test]
+    fn skipping_numbers_costs_only_the_messages_that_wait() {
+        let mut s = InStream {
+            next_ssn: 65_000,
+            ..InStream::default()
+        };
+        for ssn in [3, 65_010, 400, 65_002, 20_000] {
+            s.early.insert(ssn, (u32::from(ssn), Vec::new()));
+        }
+        let mut got = Vec::new();
+        let mut looked = 0;
+        for end in [65_005, 500, 500, 10_000] {
+            loop {
+                looked += 1;
+                let Some((ppid, _)) = s.before(end) else {
+                    break;
+                };
+                got.push(ppid);
+            }
+            s.next_ssn = end;
+        }
+        assert_eq!(got, [65_002, 65_010, 3, 400]);
+        assert_eq!((looked, s.early.len()), (8, 1));
     }
 
     #[test]

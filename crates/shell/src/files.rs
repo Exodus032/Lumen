@@ -99,8 +99,8 @@ pub fn filter_spec(accept: &[String]) -> Option<(String, String)> {
 /// The file chooser: one open at a time per window.
 #[derive(Default)]
 pub struct FileChooser {
-    /// Automation: the engine waiting for `choose-files`.
-    pending: Option<Sender<EngineCommand>>,
+    /// Automation: the engine and request waiting for `choose-files`.
+    pending: Option<(Sender<EngineCommand>, u64)>,
     /// A native dialog is open (cleared by its thread).
     open: Arc<AtomicBool>,
 }
@@ -118,15 +118,16 @@ impl FileChooser {
         owner: isize,
         automation: bool,
     ) {
+        let id = request.id;
         if automation {
             eprintln!("{}", marker(request));
-            if let Some(previous) = self.pending.replace(engine) {
-                let _ = previous.send(EngineCommand::FilesChosen(Vec::new()));
+            if let Some((previous, id)) = self.pending.replace((engine, id)) {
+                let _ = previous.send(EngineCommand::FilesChosen(id, Vec::new()));
             }
             return;
         }
         if self.open.swap(true, Ordering::AcqRel) {
-            let _ = engine.send(EngineCommand::FilesChosen(Vec::new()));
+            let _ = engine.send(EngineCommand::FilesChosen(id, Vec::new()));
             return;
         }
         let open = Arc::clone(&self.open);
@@ -137,22 +138,22 @@ impl FileChooser {
             .name("lumen-file-chooser".into())
             .spawn(move || {
                 let paths = crate::sys::pick_files(owner, multiple, directory, filter);
-                let _ = engine.send(EngineCommand::FilesChosen(selected_files(&paths)));
+                let _ = engine.send(EngineCommand::FilesChosen(id, selected_files(&paths)));
                 open.store(false, Ordering::Release);
             });
         if spawned.is_err() {
             self.open.store(false, Ordering::Release);
-            let _ = cancel.send(EngineCommand::FilesChosen(Vec::new()));
+            let _ = cancel.send(EngineCommand::FilesChosen(id, Vec::new()));
         }
     }
 
     /// Automation `choose-files`: answer the pending request with `paths`
     /// (none = canceled). `false` when no request is pending.
     pub fn answer(&mut self, paths: &[PathBuf]) -> bool {
-        let Some(engine) = self.pending.take() else {
+        let Some((engine, id)) = self.pending.take() else {
             return false;
         };
-        let _ = engine.send(EngineCommand::FilesChosen(selected_files(paths)));
+        let _ = engine.send(EngineCommand::FilesChosen(id, selected_files(paths)));
         true
     }
 }

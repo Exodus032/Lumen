@@ -637,34 +637,32 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
     });
     // Mode: 0 max, 1 clamped-max, 2 explicit; interpretation: 0 speakers,
     // 1 discrete.
-    def!("channels", ctx, |h,
-                           sh,
-                           id: u32,
-                           node: u32,
-                           count: u32,
-                           mode: u32,
-                           interpretation: u32| {
-        let _ = &sh;
-        let mode = match mode {
-            0 => ChannelCountMode::Max,
-            1 => ChannelCountMode::ClampedMax,
-            _ => ChannelCountMode::Explicit,
-        };
-        let interpretation = if interpretation == 0 {
-            ChannelInterpretation::Speakers
-        } else {
-            ChannelInterpretation::Discrete
-        };
-        h.send(
-            id,
-            AudioCommand::SetChannels {
-                node,
-                count,
-                mode,
-                interpretation,
-            },
-        );
-    });
+    def!(
+        "channels",
+        ctx,
+        |h, sh, id: u32, node: u32, count: u32, mode: u32, interpretation: u32| {
+            let _ = &sh;
+            let mode = match mode {
+                0 => ChannelCountMode::Max,
+                1 => ChannelCountMode::ClampedMax,
+                _ => ChannelCountMode::Explicit,
+            };
+            let interpretation = if interpretation == 0 {
+                ChannelInterpretation::Speakers
+            } else {
+                ChannelInterpretation::Discrete
+            };
+            h.send(
+                id,
+                AudioCommand::SetChannels {
+                    node,
+                    count,
+                    mode,
+                    interpretation,
+                },
+            );
+        }
+    );
     def!("paramInit", ctx, |h,
                             sh,
                             id: u32,
@@ -832,11 +830,15 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         true
     });
     // `null`: no curve.
-    def!("setCurve", ctx, |h, sh, id: u32, node: u32, curve: Value<'js>| {
-        let _ = &sh;
-        let curve = f32_values(&curve).unwrap_or_default();
-        h.send(id, AudioCommand::SetCurve { node, curve });
-    });
+    def!(
+        "setCurve",
+        ctx,
+        |h, sh, id: u32, node: u32, curve: Value<'js>| {
+            let _ = &sh;
+            let curve = f32_values(&curve).unwrap_or_default();
+            h.send(id, AudioCommand::SetCurve { node, curve });
+        }
+    );
     def!("reduction", ctx, |h, sh, id: u32, node: u32| -> f32 {
         let _ = &sh;
         h.context(id).map_or(0.0, |c| c.reduction(node))
@@ -900,24 +902,22 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         );
         true
     });
-    def!("start", ctx, |h,
-                        sh,
-                        id: u32,
-                        node: u32,
-                        when: f64,
-                        offset: f64,
-                        duration: Option<f64>| {
-        let _ = &sh;
-        h.send(
-            id,
-            AudioCommand::Start {
-                node,
-                when,
-                offset,
-                duration,
-            },
-        );
-    });
+    def!(
+        "start",
+        ctx,
+        |h, sh, id: u32, node: u32, when: f64, offset: f64, duration: Option<f64>| {
+            let _ = &sh;
+            h.send(
+                id,
+                AudioCommand::Start {
+                    node,
+                    when,
+                    offset,
+                    duration,
+                },
+            );
+        }
+    );
     def!("stop", ctx, |h, sh, id: u32, node: u32, when: f64| {
         let _ = &sh;
         h.send(id, AudioCommand::Stop { node, when });
@@ -982,7 +982,11 @@ pub(crate) fn install<'js>(ctx: Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>>
         job
     });
     // Suspend an offline render ahead of `frame`; false: too late.
-    def!("offlineSuspend", ctx, |h, sh, id: u32, frame: f64| -> bool {
+    def!("offlineSuspend", ctx, |h,
+                                 sh,
+                                 id: u32,
+                                 frame: f64|
+     -> bool {
         let _ = &sh;
         h.context(id).is_some_and(|c| c.suspend_at(frame as u64))
     });

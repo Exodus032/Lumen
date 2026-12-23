@@ -17,7 +17,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dom::{ChangeLog, Document, NodeId};
+use crate::envelope::Envelope;
 use crate::geom::{Affine, AxisTransform, Edges, Rect, Size};
+use crate::matrix::{Mat4, Projective};
 use crate::text::TextSystem;
 use crate::{Error, Result, Url};
 
@@ -241,20 +243,33 @@ pub enum Visibility {
 ///
 /// Covers `calc(100% - 2rem)`, `min(100%, 600px)` (`max_px = 600`),
 /// `max(50% - 20px, 0px)` (`min_px = 0`) and nestings of those. `min()`/
-/// `max()` whose arguments **all** contain percentages are not linear; the
-/// style engine approximates them by their first argument. Lengths without
-/// percentages are always reduced to plain px, so this only appears when a
-/// percentage is involved.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// `max()` of different percentages name an [`Envelope`] instead
+/// ([`Self::envelope`]; `px` and `percent` are then those of their first
+/// argument). Lengths without percentages are always reduced to plain px, so
+/// this only appears when a percentage is involved.
+#[derive(Clone, Copy, Debug)]
 pub struct CalcLength {
     pub px: f32,
     /// Fraction of the basis (`50%` → `0.5`).
     pub percent: f32,
-    /// Lower clamp in px; `f32::NEG_INFINITY` when unbounded.
+    /// Lower clamp in px; `f32::NEG_INFINITY` when unbounded. A NaN carries
+    /// the index of an envelope.
     pub min_px: f32,
     /// Upper clamp in px; `f32::INFINITY` when unbounded.
     pub max_px: f32,
 }
+
+impl PartialEq for CalcLength {
+    fn eq(&self, o: &CalcLength) -> bool {
+        self.px == o.px
+            && self.percent == o.percent
+            && self.max_px == o.max_px
+            && (self.min_px == o.min_px || self.min_px.to_bits() == o.min_px.to_bits())
+    }
+}
+
+/// A quiet NaN; the index of an envelope, plus one, in the low bits.
+const ENVELOPE_TAG: u32 = 0x7fc0_0000;
 
 impl CalcLength {
     /// `px + percent × basis`, unclamped.
@@ -268,9 +283,121 @@ impl CalcLength {
     }
 
     pub fn resolve(self, basis: f32) -> f32 {
+        if let Some(e) = self.envelope() {
+            return e.resolve(basis);
+        }
         (self.px + self.percent * basis)
             .max(self.min_px)
             .min(self.max_px)
+    }
+
+    /// What the length is when it is no clamped line.
+    pub fn envelope(self) -> Option<&'static Envelope> {
+        let index = (self.min_px.to_bits() ^ ENVELOPE_TAG).checked_sub(1)?;
+        self.min_px.is_nan().then(|| Envelope::get(index))?
+    }
+
+    /// `e`, or this line when there are too many envelopes.
+    fn or_envelope(self, e: Envelope) -> CalcLength {
+        match e.intern() {
+            Some(i) => CalcLength {
+                min_px: f32::from_bits(ENVELOPE_TAG | (i + 1)),
+                max_px: f32::INFINITY,
+                ..self
+            },
+            None => self,
+        }
+    }
+
+    pub fn is_clamped(self) -> bool {
+        self.min_px != f32::NEG_INFINITY || self.max_px != f32::INFINITY
+    }
+
+    fn to_envelope(self) -> Envelope {
+        if let Some(e) = self.envelope() {
+            return e.clone();
+        }
+        let line = |px, percent| Envelope::Line { px, percent };
+        let mut e = line(self.px, self.percent);
+        if self.min_px.is_finite() {
+            e = Envelope::Max([line(self.min_px, 0.0), e].into());
+        }
+        if self.max_px.is_finite() {
+            e = Envelope::Min([line(self.max_px, 0.0), e].into());
+        }
+        e
+    }
+
+    /// Plus `k` px.
+    pub fn shift(self, k: f32) -> CalcLength {
+        let moved = CalcLength {
+            px: self.px + k,
+            percent: self.percent,
+            min_px: self.min_px + k,
+            max_px: self.max_px + k,
+        };
+        match self.envelope() {
+            Some(e) => CalcLength::linear(moved.px, moved.percent).or_envelope(e.shift(k)),
+            None => moved,
+        }
+    }
+
+    /// Px times `px` and percentages times `percent` (of the same sign).
+    pub fn scale(self, px: f32, percent: f32) -> CalcLength {
+        let line = CalcLength::linear(self.px * px, self.percent * percent);
+        if px == 0.0 {
+            return line;
+        }
+        if let Some(e) = self.envelope() {
+            return line.or_envelope(e.map(&|p, q| (p * px, q * percent), px < 0.0));
+        }
+        let (min_px, max_px) = if px > 0.0 {
+            (self.min_px * px, self.max_px * px)
+        } else {
+            (self.max_px * px, self.min_px * px)
+        };
+        CalcLength {
+            min_px,
+            max_px,
+            ..line
+        }
+    }
+
+    pub fn plus(self, o: CalcLength) -> CalcLength {
+        let sum = CalcLength::linear(self.px + o.px, self.percent + o.percent);
+        if self.is_clamped() || o.is_clamped() {
+            return sum.or_envelope(Envelope::Sum([self.to_envelope(), o.to_envelope()].into()));
+        }
+        sum
+    }
+
+    /// The smaller (`min`) or larger of two, for every basis from 0 up.
+    pub fn extremum(self, o: CalcLength, min: bool) -> CalcLength {
+        if !self.is_clamped() && !o.is_clamped() {
+            // One line may stay on its side of the other.
+            let below = |a: CalcLength, b: CalcLength| a.px <= b.px && a.percent <= b.percent;
+            if below(self, o) {
+                return if min { self } else { o };
+            }
+            if below(o, self) {
+                return if min { o } else { self };
+            }
+        }
+        let mut list = Vec::new();
+        for e in [self.to_envelope(), o.to_envelope()] {
+            match e {
+                Envelope::Min(l) if min => list.extend(l),
+                Envelope::Max(l) if !min => list.extend(l),
+                e => list.push(e),
+            }
+        }
+        let list = list.into();
+        let line = CalcLength::linear(self.px, self.percent);
+        line.or_envelope(if min {
+            Envelope::Min(list)
+        } else {
+            Envelope::Max(list)
+        })
     }
 }
 
@@ -412,41 +539,85 @@ impl Transform {
     }
 }
 
-/// One function of a `transform` list that rotates or skews (see
-/// [`ComputedStyle::transform_matrix`]).
+/// One function of a `transform` list that does more than move and grow
+/// the box along its axes (see [`ComputedStyle::transform_matrix`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
     Translate(LengthPercentage, LengthPercentage),
     Scale(f32, f32),
     /// The linear part `(a, b, c, d)` of a rotation, skew or `matrix()`.
     Linear([f32; 4]),
+    /// `translateZ()` in px.
+    TranslateZ(f32),
+    ScaleZ(f32),
+    /// A rotation about an axis other than z, in degrees.
+    RotateAxis([f32; 3], f32),
+    /// `perspective()`: one over the distance in px (0 = `none`).
+    Perspective(f32),
+    Matrix3d(Box<[f32; 16]>),
 }
 
-/// The full 2D map of a `transform` list `ops` of an element with border
-/// box `rect` (document px) about `origin`.
-pub fn transform_affine(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Affine {
-    let ox = rect.x + origin.x.resolve(rect.width);
-    let oy = rect.y + origin.y.resolve(rect.height);
-    let mut m = Affine::translate(ox, oy);
+/// The matrix of a `transform` list `ops` of an element with border box
+/// `rect` (document px) about `origin`.
+pub fn transform_mat4(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Mat4 {
+    let mut m = Mat4::IDENTITY;
     for op in ops {
         let step = match op {
-            TransformOp::Translate(x, y) => {
-                Affine::translate(x.resolve(rect.width), y.resolve(rect.height))
+            TransformOp::Translate(x, y) => Mat4::translate(
+                f64::from(x.resolve(rect.width)),
+                f64::from(y.resolve(rect.height)),
+                0.0,
+            ),
+            TransformOp::Scale(a, d) => Mat4::scale(f64::from(*a), f64::from(*d), 1.0),
+            TransformOp::Linear([a, b, c, d]) => {
+                Mat4::of_affine(&Affine([*a, *b, *c, *d, 0.0, 0.0]))
             }
-            TransformOp::Scale(a, d) => Affine([*a, 0.0, 0.0, *d, 0.0, 0.0]),
-            TransformOp::Linear([a, b, c, d]) => Affine([*a, *b, *c, *d, 0.0, 0.0]),
+            TransformOp::TranslateZ(z) => Mat4::translate(0.0, 0.0, f64::from(*z)),
+            TransformOp::ScaleZ(s) => Mat4::scale(1.0, 1.0, f64::from(*s)),
+            TransformOp::RotateAxis(axis, deg) => {
+                Mat4::rotate(axis.map(f64::from), f64::from(*deg))
+            }
+            TransformOp::Perspective(k) if *k <= 0.0 => continue,
+            TransformOp::Perspective(k) => Mat4::perspective(1.0 / f64::from(*k)),
+            TransformOp::Matrix3d(m) => Mat4(m.map(f64::from)),
         };
         m = m.after(&step);
     }
-    m.after(&Affine::translate(-ox, -oy))
+    let ox = rect.x + origin.x.resolve(rect.width);
+    let oy = rect.y + origin.y.resolve(rect.height);
+    m.about(f64::from(ox), f64::from(oy), f64::from(origin.z))
 }
 
-/// Computed `transform-origin` against the border box (the z component
-/// is ignored).
+/// What an element does to its children in space: `perspective`,
+/// `perspective-origin` and `transform-style`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    /// `None` = `none`.
+    pub perspective: Option<f32>,
+    pub origin_x: LengthPercentage,
+    pub origin_y: LengthPercentage,
+    /// The used `transform-style` is `preserve-3d` (grouping properties
+    /// such as `opacity` flatten).
+    pub preserve: bool,
+}
+
+impl Space {
+    /// The perspective matrix of an element with border box `rect`.
+    pub fn matrix(&self, rect: &Rect) -> Option<Mat4> {
+        let x = rect.x + self.origin_x.resolve(rect.width);
+        let y = rect.y + self.origin_y.resolve(rect.height);
+        let m = Mat4::perspective(f64::from(self.perspective?));
+        Some(m.about(f64::from(x), f64::from(y), 0.0))
+    }
+}
+
+/// Computed `transform-origin` against the border box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransformOrigin {
     pub x: LengthPercentage,
     pub y: LengthPercentage,
+    /// px.
+    pub z: f32,
 }
 
 impl TransformOrigin {
@@ -454,6 +625,7 @@ impl TransformOrigin {
     pub const CENTER: TransformOrigin = TransformOrigin {
         x: LengthPercentage::Percent(0.5),
         y: LengthPercentage::Percent(0.5),
+        z: 0.0,
     };
 }
 
@@ -908,9 +1080,9 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     // Find s with bez(x1, x2, s) == t (the x curve is monotonic).
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     let mut s = t;
-    for _ in 0..12 {
+    for _ in 0..24 {
         let x = bez(x1, x2, s);
-        if (x - t).abs() < 1e-5 {
+        if (x - t).abs() < 1e-6 {
             break;
         }
         if x < t {
@@ -920,7 +1092,8 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         }
         s = (lo + hi) * 0.5;
     }
-    bez(y1, y2, s).clamp(0.0, 1.0)
+    // (`y` may leave `0..=1`: easings that overshoot.)
+    bez(y1, y2, s)
 }
 
 /// `animation-direction`.
@@ -989,6 +1162,58 @@ pub struct AnimationRun {
     pub direction: AnimationDirection,
     pub fill: AnimationFillMode,
     pub timing: TimingFunction,
+    /// `animation-play-state: paused`.
+    pub paused: bool,
+    /// Driven by scrolling instead of the clock (`animation-timeline`).
+    pub drive: Option<Arc<crate::timeline::Drive>>,
+}
+
+/// One keyframe of a [`ScriptAnimation`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptKeyframe {
+    /// `0..=1`, ascending.
+    pub offset: f32,
+    /// Declarations.
+    pub css: String,
+    /// How the values go from here to the next keyframe.
+    pub easing: TimingFunction,
+    /// `composite: add`: on top of the element's own values.
+    pub add: bool,
+}
+
+/// `Element.animate()`: an animation as script last set it. Its values
+/// follow from the clock until script changes it again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptAnimation {
+    /// Names it among the document's; the higher of two wins.
+    pub id: u32,
+    pub node: NodeId,
+    /// `None`: as before.
+    pub frames: Option<Vec<ScriptKeyframe>>,
+    /// Its timing (`paused`: the current time stands still).
+    pub run: AnimationRun,
+    pub iteration_start: f32,
+    /// The current time now (seconds), and how fast it goes.
+    pub time: f32,
+    pub rate: f32,
+}
+
+/// What script does to a CSS animation or transition
+/// ([`StyleEngine::control_motion`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MotionControl {
+    Cancel,
+    /// Set the current time (seconds).
+    Seek(f32),
+    Pause(bool),
+}
+
+/// A running animation of `node` that scrolling drives.
+#[derive(Clone, Debug)]
+pub struct DrivenAnimation {
+    pub node: NodeId,
+    pub name: Arc<str>,
+    pub drive: Arc<crate::timeline::Drive>,
 }
 
 /// One `transition` item (`property` lowercase; `all` for every property).
@@ -1001,10 +1226,20 @@ pub struct TransitionItem {
     pub timing: TimingFunction,
 }
 
-/// An animation or transition that started on `node` during a style
-/// update: the page turns it into `animation*`/`transition*` events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionChange {
+    Start,
+    /// It is gone before its end.
+    Cancel,
+    /// Its timing is another one from now on.
+    Retime,
+}
+
+/// What a style update did to an animation or transition of `node`: script
+/// turns it into `animation*`/`transition*` events.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MotionStart {
+pub struct MotionEvent {
+    pub change: MotionChange,
     pub node: NodeId,
     /// `animationName`, or `propertyName` of a transition.
     pub name: Arc<str>,
@@ -1014,6 +1249,7 @@ pub struct MotionStart {
     pub duration: f32,
     /// Iterations (`f32::INFINITY`: never ends); 1 for transitions.
     pub iterations: f32,
+    pub paused: bool,
 }
 
 /// An element with running animations or transitions
@@ -1209,7 +1445,7 @@ impl ClipPath {
 
 /// One `filter` function (amounts as fractions, angles in degrees,
 /// lengths in px).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FilterOp {
     Grayscale(f32),
     Sepia(f32),
@@ -1220,12 +1456,14 @@ pub enum FilterOp {
     Brightness(f32),
     Contrast(f32),
     /// Not a filter: the layer composites onto its backdrop with this
-    /// `mix-blend-mode` (the last op but an [`FilterOp::Affine`]).
+    /// `mix-blend-mode` (the last op but an [`FilterOp::Map`]).
     Blend(BlendMode),
     /// Not a filter: the layer is drawn through this map (device-independent
-    /// document coordinates; a `transform` that rotates or skews; always
-    /// the last op).
-    Affine(Affine),
+    /// document coordinates; a `transform` that rotates, skews or leaves
+    /// the plane; always the last op).
+    Map(Projective),
+    /// A `<filter>` element of the document (`url(#id)`).
+    Svg(Arc<crate::filter::SvgFilter>),
     /// Gaussian blur; the value is the standard deviation.
     Blur(f32),
     DropShadow {
@@ -1795,6 +2033,36 @@ impl Default for LayerGeometry {
     }
 }
 
+/// The box a mask layer is placed in or cut to (`mask-origin`,
+/// `mask-clip`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerBox {
+    #[default]
+    Border,
+    Padding,
+    Content,
+}
+
+/// `mask-composite`: a layer with the ones below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskComposite {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+/// One layer of a `mask` that takes more than its image and geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskLayer {
+    pub image: MaskImage,
+    pub geometry: LayerGeometry,
+    pub origin: LayerBox,
+    pub clip: LayerBox,
+    pub composite: MaskComposite,
+}
+
 /// Computed `mask-image` (first layer).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum MaskImage {
@@ -2071,6 +2339,8 @@ pub struct FontFace {
     pub unicode_range: Arc<[(u32, u32)]>,
     pub display: FontDisplay,
     pub overrides: FontMetricOverrides,
+    /// `font-variation-settings`: under those of the element.
+    pub axes: Option<Arc<crate::text::FontAxes>>,
 }
 
 /// How well a face of a family matches a request (lower = better); the
@@ -2192,19 +2462,16 @@ pub struct ComputedStyle {
     /// `None` = `auto`.
     pub z_index: Option<i32>,
     /// `transform` (see [`Transform`] for the supported subset); `None` =
-    /// `none`. Not `none` makes the element a stacking context and the
-    /// containing block of its absolutely positioned and fixed
-    /// descendants.
+    /// `none`. Not `none` makes the element a stacking context.
     pub transform: Option<Transform>,
     pub transform_origin: TransformOrigin,
-    /// The transform turns the element's back to the viewer (an odd number
-    /// of half turns about the x or y axis; such rotations are otherwise
-    /// not rendered).
-    pub transform_flipped: bool,
-    /// The whole `translate`/`scale`/`transform` list when it rotates or
-    /// skews: [`ComputedStyle::transform`] keeps its translations and
-    /// scales for layout and hit testing, painting applies the full map.
+    /// The whole `translate`/`rotate`/`scale`/offset/`transform` list when
+    /// it does more than translate and scale up from zero:
+    /// [`ComputedStyle::transform`] keeps those parts for painting in place,
+    /// the rest is a map applied to the painted box ([`crate::planes`]).
     pub transform_matrix: Option<Arc<[TransformOp]>>,
+    /// `perspective` and `transform-style: preserve-3d`; `None` = neither.
+    pub space: Option<Arc<Space>>,
     /// The box is the containing block of its absolutely positioned and
     /// fixed descendants without being positioned itself: `transform`,
     /// `perspective`, `filter`, `contain: paint`, `will-change: transform`, ….
@@ -2283,6 +2550,9 @@ pub struct ComputedStyle {
     /// `mask-image` (also `-webkit-mask-image`); not `None` makes the
     /// element a stacking context.
     pub mask_image: MaskImage,
+    /// Every layer, the topmost first, where there are several or one with
+    /// a `mask-origin` or `mask-clip`; painted instead of `mask_image`.
+    pub mask_layers: Option<Arc<Vec<MaskLayer>>>,
     /// `mask-size/position/repeat`; `None` = initial values (see
     /// [`ComputedStyle::mask_geometry`]). Positioned in and clipped to the
     /// border box.
@@ -2328,6 +2598,8 @@ pub struct ComputedStyle {
     pub font_scope: crate::text::FontScope,
     /// Of the closest `lang` attribute.
     pub font_script: crate::text::FontScript,
+    /// `font-variation-settings` and `font-optical-sizing`.
+    pub font_axes: Option<Arc<crate::text::FontAxes>>,
     pub line_height: LineHeight,
     /// px; `normal` = 0.
     pub letter_spacing: f32,
@@ -2464,6 +2736,8 @@ pub struct ComputedStyle {
     // --- bidi ----------------------------------------------------------------
     /// Inherited; the `dir` attribute maps to it as a presentational hint.
     pub direction: Direction,
+    /// `writing-mode`. Inherited.
+    pub writing_mode: crate::flow::WritingMode,
     pub unicode_bidi: UnicodeBidi,
 
     // --- generated content -----------------------------------------------------
@@ -2542,7 +2816,7 @@ impl Default for ComputedStyle {
             z_index: None,
             transform: None,
             transform_origin: TransformOrigin::CENTER,
-            transform_flipped: false,
+            space: None,
             transform_matrix: None,
             contains_fixed: false,
             backface_hidden: false,
@@ -2583,6 +2857,7 @@ impl Default for ComputedStyle {
             stroke: SvgPaint::None,
             stroke_width: None,
             mask_image: MaskImage::None,
+            mask_layers: None,
             mask_geometry: None,
             color: Color::BLACK,
             color_origins: None,
@@ -2594,6 +2869,7 @@ impl Default for ComputedStyle {
             font_style: FontStyle::Normal,
             font_scope: crate::text::FontScope::NONE,
             font_script: crate::text::FontScript::Common,
+            font_axes: None,
             line_height: LineHeight::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -2672,6 +2948,7 @@ impl Default for ComputedStyle {
             caption_side: CaptionSide::Top,
             table_layout: TableLayout::Auto,
             direction: Direction::Ltr,
+            writing_mode: crate::flow::WritingMode::HorizontalTb,
             unicode_bidi: UnicodeBidi::Normal,
             content: Content::Normal,
             counter_reset: None,
@@ -2734,6 +3011,7 @@ impl ComputedStyle {
             font_style: parent.font_style,
             font_scope: parent.font_scope,
             font_script: parent.font_script,
+            font_axes: parent.font_axes.clone(),
             fill: parent.fill,
             stroke: parent.stroke,
             stroke_width: parent.stroke_width,
@@ -2764,6 +3042,7 @@ impl ComputedStyle {
             border_spacing: parent.border_spacing,
             caption_side: parent.caption_side,
             direction: parent.direction,
+            writing_mode: parent.writing_mode,
             color_scheme: parent.color_scheme,
             color_scheme_spec: parent.color_scheme_spec,
             accent_color: parent.accent_color,
@@ -2784,7 +3063,6 @@ impl ComputedStyle {
         (!kept.is_empty()).then(|| kept.into())
     }
 
-    /// The [`PropertyText`] of `name`.
     /// Whether a box of this style contains its absolutely positioned and
     /// fixed descendants even when it is not positioned.
     pub fn contains_out_of_flow(&self) -> bool {
@@ -2937,6 +3215,11 @@ impl ComputedStyle {
             .iter()
             .chain(self.background_layers.iter().map(|l| &l.url))
             .chain(self.mask_image.url())
+            .chain(
+                self.mask_layers
+                    .iter()
+                    .flat_map(|l| l.iter().filter_map(|l| l.image.url())),
+            )
             .chain(self.content_image())
             .chain(self.border_image_url())
     }
@@ -3005,9 +3288,30 @@ pub enum PseudoElement {
     ColorSwatchWrapper,
     /// `::-webkit-color-swatch`: `border` (width, color) and `border-radius`.
     ColorSwatch,
+    /// `::highlight(name)`: a custom highlight ([`Self::highlight`]).
+    Highlight(u16),
 }
 
+/// The names of custom highlights, in the order they were first met.
+static HIGHLIGHT_NAMES: std::sync::Mutex<Vec<Box<str>>> = std::sync::Mutex::new(Vec::new());
+/// Most names kept (they are never forgotten); further ones match nothing.
+const MAX_HIGHLIGHT_NAMES: usize = 4096;
+
 impl PseudoElement {
+    /// `::highlight(name)`; `None` when there are too many names.
+    pub fn highlight(name: &str) -> Option<PseudoElement> {
+        let mut names = HIGHLIGHT_NAMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let i = names.iter().position(|n| **n == *name).or_else(|| {
+            (names.len() < MAX_HIGHLIGHT_NAMES && name.len() <= 256).then(|| {
+                names.push(name.into());
+                names.len() - 1
+            })
+        })?;
+        Some(PseudoElement::Highlight(i as u16))
+    }
+
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
     pub const ALL: [PseudoElement; 12] = [
         PseudoElement::Before,
@@ -3061,6 +3365,8 @@ pub struct StyleMap {
     /// One bit per node index: the element has entries in `pseudo`. Most
     /// lookups are for elements without any; the bit spares them the hash.
     pseudo_owners: Vec<u64>,
+    /// The custom highlights some element has a style for.
+    highlights: Vec<PseudoElement>,
     engine: Option<Box<dyn Any + Send + Sync>>,
     /// Some applicable rule is gated by `@container`: the page must feed
     /// layout-measured container sizes back into the style engine and may
@@ -3070,9 +3376,9 @@ pub struct StyleMap {
     /// Some computed value used the metrics of its font (`ex`, `ch`, the
     /// `lh` of a `normal` line height): a web font arriving must restyle.
     uses_font_metrics: bool,
-    /// Animations/transitions started by the last computation (drained by
-    /// the page with [`StyleMap::take_motion`]).
-    motion: Vec<MotionStart>,
+    /// What the last computations did to animations and transitions
+    /// (drained by the page with [`StyleMap::take_motion`]).
+    motion: Vec<MotionEvent>,
     /// What changed since [`StyleMap::record_changes`] (`None`: nobody
     /// asked).
     changes: Option<Vec<StyleChange>>,
@@ -3096,6 +3402,7 @@ impl Clone for StyleMap {
             styles: self.styles.clone(),
             pseudo: self.pseudo.clone(),
             pseudo_owners: self.pseudo_owners.clone(),
+            highlights: self.highlights.clone(),
             engine: None,
             has_container_queries: self.has_container_queries,
             uses_font_metrics: self.uses_font_metrics,
@@ -3112,6 +3419,7 @@ impl StyleMap {
             styles: vec![None; node_count],
             pseudo: HashMap::new(),
             pseudo_owners: Vec::new(),
+            highlights: Vec::new(),
             engine: None,
             has_container_queries: false,
             uses_font_metrics: false,
@@ -3150,13 +3458,13 @@ impl StyleMap {
         }
     }
 
-    /// Record an animation/transition start (style engine).
-    pub fn push_motion(&mut self, m: MotionStart) {
-        self.motion.push(m);
+    /// Record what happened to animations and transitions (style engine).
+    pub fn extend_motion(&mut self, events: Vec<MotionEvent>) {
+        self.motion.extend(events);
     }
 
-    /// The starts recorded since the last call.
-    pub fn take_motion(&mut self) -> Vec<MotionStart> {
+    /// The events recorded since the last call.
+    pub fn take_motion(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.motion)
     }
 
@@ -3264,6 +3572,9 @@ impl StyleMap {
             self.pseudo_owners.resize(word + 1, 0);
         }
         self.pseudo_owners[word] |= 1 << (element.index() % 64);
+        if matches!(which, PseudoElement::Highlight(_)) && !self.highlights.contains(&which) {
+            self.highlights.push(which);
+        }
         let old = self.pseudo.insert((element, which), style);
         self.changed(element, Some(which), old, damage);
     }
@@ -3284,7 +3595,17 @@ impl StyleMap {
                     self.changed(element, Some(which), Some(old), StyleDamage::Relayout);
                 }
             }
+            for which in self.highlights.clone() {
+                if let Some(old) = self.pseudo.remove(&(element, which)) {
+                    self.changed(element, Some(which), Some(old), StyleDamage::Repaint);
+                }
+            }
         }
+    }
+
+    /// The custom highlights (`::highlight()`) with styles.
+    pub fn highlights(&self) -> &[PseudoElement] {
+        &self.highlights
     }
 
     /// Whether any pseudo-element style exists (lets layout skip lookups).
@@ -3649,6 +3970,48 @@ pub trait StyleEngine: Send + Sync {
     /// can show on its animation frames; with none an idle page does no
     /// work.
     fn motion_targets(&self, _styles: &StyleMap) -> Vec<MotionTarget> {
+        Vec::new()
+    }
+
+    /// [`Self::compute_styles`] of a document whose animations and
+    /// transitions in `old` go on.
+    fn recompute_styles(&self, input: &StyleInput<'_>, old: StyleMap) -> StyleMap {
+        drop(old);
+        self.compute_styles(input)
+    }
+
+    /// Start or change an animation of script's. The element's values
+    /// change with the next [`Self::tick_motion`] that names it.
+    fn set_animation(&self, _styles: &mut StyleMap, _base: &Url, _animation: ScriptAnimation) {}
+
+    /// Forget an animation of script's.
+    fn remove_animation(&self, _styles: &mut StyleMap, _node: NodeId, _id: u32) {}
+
+    /// Change a running CSS animation or transition as script asks.
+    fn control_motion(
+        &self,
+        _styles: &mut StyleMap,
+        _node: NodeId,
+        _name: &str,
+        _transition: bool,
+        _control: MotionControl,
+    ) {
+    }
+
+    /// The running animations that scrolling drives.
+    fn driven_animations(&self, _styles: &StyleMap) -> Vec<DrivenAnimation> {
+        Vec::new()
+    }
+
+    /// Set how far each of `animations` is on its timeline's range (`None`:
+    /// the timeline is inactive); returns the elements (ascending) whose
+    /// animated values change, to be refreshed by [`Self::tick_motion`].
+    fn set_animation_positions(
+        &self,
+        _styles: &mut StyleMap,
+        _animations: &[DrivenAnimation],
+        _positions: &[Option<f32>],
+    ) -> Vec<NodeId> {
         Vec::new()
     }
 
@@ -4155,22 +4518,40 @@ pub struct AnchorStyle {
     pub size: [Option<AnchorLength>; 6],
     /// `margin-top`, `-right`, `-bottom`, `-left` using `anchor-size()`.
     pub margin: [Option<AnchorLength>; 4],
+    /// The box's style under each `@position-try` rule that
+    /// `try_fallbacks` names.
+    pub rules: Arc<[(Arc<str>, Arc<ComputedStyle>)]>,
 }
 
 impl AnchorStyle {
-    /// Whether an absolutely positioned box with this style is placed
-    /// against an anchor: a default anchor, a position area or an anchor
-    /// function in its insets, sizes or margins.
-    pub fn positions(&self) -> bool {
-        matches!(self.position_anchor, PositionAnchor::Name(_))
-            || self.area.is_some()
+    /// Whether the box is placed or sized by an anchor, not only offered one.
+    pub fn uses_anchor(&self) -> bool {
+        self.area.is_some()
             || self.inset.iter().any(Option::is_some)
             || self.size.iter().any(Option::is_some)
             || self.margin.iter().any(Option::is_some)
     }
+
+    /// Whether an absolutely positioned box with this style is placed
+    /// against an anchor: a default anchor, a position area or an anchor
+    /// function in its insets, sizes or margins.
+    pub fn positions(&self) -> bool {
+        matches!(
+            self.position_anchor,
+            PositionAnchor::Name(_) | PositionAnchor::Auto
+        ) || self.uses_anchor()
+    }
 }
 
 impl ComputedStyle {
+    /// Where its flow-relative directions point.
+    pub fn flow(&self) -> crate::flow::Flow {
+        crate::flow::Flow {
+            mode: self.writing_mode,
+            direction: self.direction,
+        }
+    }
+
     /// An absolutely positioned or fixed box placed by anchor positioning.
     pub fn anchor_positioned(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed)

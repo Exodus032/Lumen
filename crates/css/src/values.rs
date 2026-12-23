@@ -45,6 +45,8 @@ pub(crate) enum Unit {
     Ex,
     /// Advance of "0" in the element's first available font.
     Ch,
+    /// Height of its capital letters.
+    Cap,
     Vw,
     Vh,
     Vmin,
@@ -98,6 +100,7 @@ impl Len {
             Unit::Rem => self.v * ctx.rem,
             Unit::Ex => self.v * ctx.ex,
             Unit::Ch => self.v * ctx.ch,
+            Unit::Cap => self.v * ctx.cap,
             Unit::Vw => self.v * ctx.vw / 100.0,
             Unit::Vh => self.v * ctx.vh / 100.0,
             Unit::Vmin => self.v * ctx.vw.min(ctx.vh) / 100.0,
@@ -123,9 +126,8 @@ pub(crate) fn len_from_dimension(value: f32, unit: &str) -> Option<Len> {
         "rem" => l(value, Unit::Rem),
         "ex" => l(value, Unit::Ex),
         "ch" => l(value, Unit::Ch),
-        // Approximations: cap height ≈ 0.7em, `ic` ≈ 1em, root-relative
-        // `rex`/`rch` ≈ 0.5rem.
-        "cap" => l(value * 0.7, Unit::Em),
+        "cap" => l(value, Unit::Cap),
+        // Approximations: `ic` ≈ 1em, root-relative `rex`/`rch` ≈ 0.5rem.
         "ic" => l(value, Unit::Em),
         "rex" | "rch" => l(value * 0.5, Unit::Rem),
         "lh" => l(value, Unit::Lh),
@@ -163,6 +165,8 @@ pub(crate) struct LenCtx {
     pub ex: f32,
     /// px per `ch`; only meaningful when the value [`LenSpec::needs_metrics`].
     pub ch: f32,
+    /// px per `cap`; only meaningful when the value [`LenSpec::needs_metrics`].
+    pub cap: f32,
     pub vw: f32,
     pub vh: f32,
     /// px reference for `cqw`/`cqi`: the nearest inline-axis query
@@ -186,6 +190,7 @@ impl LenCtx {
             rem: em,
             ex: em * 0.5,
             ch: em * 0.5,
+            cap: em * 0.7,
             vw,
             vh,
             cqw: vw,
@@ -196,15 +201,33 @@ impl LenCtx {
     }
 }
 
-/// A linear length clamped to a range: `clamp(min, px + pct × basis, max)`
-/// (the shape of [`lumen_common::style::CalcLength`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A linear length clamped to a range: `clamp(min, px + pct × basis, max)`,
+/// or an envelope (`min` is NaN then): [`lumen_common::style::CalcLength`],
+/// also without a percentage.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Lin {
     pub px: f32,
     /// Fraction of the basis.
     pub pct: f32,
     pub min: f32,
     pub max: f32,
+}
+
+impl PartialEq for Lin {
+    fn eq(&self, o: &Lin) -> bool {
+        self.calc() == o.calc()
+    }
+}
+
+impl From<CalcLength> for Lin {
+    fn from(c: CalcLength) -> Lin {
+        Lin {
+            px: c.px,
+            pct: c.percent,
+            min: c.min_px,
+            max: c.max_px,
+        }
+    }
 }
 
 impl Lin {
@@ -217,55 +240,41 @@ impl Lin {
         }
     }
 
+    pub const fn calc(self) -> CalcLength {
+        CalcLength {
+            px: self.px,
+            percent: self.pct,
+            min_px: self.min,
+            max_px: self.max,
+        }
+    }
+
     pub fn is_clamped(&self) -> bool {
-        self.min > f32::NEG_INFINITY || self.max < f32::INFINITY
+        self.calc().is_clamped()
     }
 
     /// Resolved against `basis` (the percentage basis).
     pub fn resolve(self, basis: f32) -> f32 {
-        (self.px + self.pct * basis).max(self.min).min(self.max)
+        self.calc().resolve(basis)
     }
 
     /// Its value when it has no percentage part.
     fn constant(&self) -> Option<f32> {
-        (self.pct == 0.0).then(|| self.resolve(0.0))
-    }
-
-    fn shift(self, k: f32) -> Lin {
-        Lin {
-            px: self.px + k,
-            pct: self.pct,
-            min: self.min + k,
-            max: self.max + k,
-        }
+        (self.pct == 0.0 && !self.min.is_nan()).then(|| self.resolve(0.0))
     }
 
     pub(crate) fn scale(self, n: f32) -> Lin {
-        if n == 0.0 {
-            return Lin::linear(0.0, 0.0);
-        }
-        let (min, max) = if n > 0.0 {
-            (self.min * n, self.max * n)
-        } else {
-            (self.max * n, self.min * n)
-        };
-        Lin {
-            px: self.px * n,
-            pct: self.pct * n,
-            min,
-            max,
-        }
+        self.calc().scale(n, n).into()
     }
 
     pub(crate) fn add(self, o: Lin) -> Lin {
         if let Some(k) = o.constant() {
-            return self.shift(k);
+            return self.calc().shift(k).into();
         }
         if let Some(k) = self.constant() {
-            return o.shift(k);
+            return o.calc().shift(k).into();
         }
-        // clamp(…) + clamp(…) with percentages is not linear: drop the clamps.
-        Lin::linear(self.px + o.px, self.pct + o.pct)
+        self.calc().plus(o.calc()).into()
     }
 }
 
@@ -280,6 +289,10 @@ pub(crate) enum CalcVal {
 enum Kind {
     Num,
     Len,
+    /// As a number of degrees.
+    Angle,
+    /// As a number of seconds.
+    Time,
 }
 
 /// A `calc()`-family expression tree (types checked while parsing).
@@ -409,10 +422,7 @@ impl MathOp {
 }
 
 impl Calc {
-    /// Evaluate to a number or a clamped linear length. `min()`/`max()` with
-    /// several arguments containing percentages are not linear; they are
-    /// approximated by their first such argument (combined with the
-    /// constant arguments), as documented on `CalcLength`.
+    /// Evaluate to a number or a length.
     pub fn eval(&self, ctx: &LenCtx) -> CalcVal {
         use CalcVal::{Len as L, Num};
         match self {
@@ -523,12 +533,7 @@ impl Calc {
                 CalcVal::Len(l) => l,
                 CalcVal::Num(n) => Lin::linear(n, 0.0),
             };
-            return AnchorLength::Value(CalcLength {
-                px: l.px,
-                percent: l.pct,
-                min_px: l.min,
-                max_px: l.max,
-            });
+            return AnchorLength::Value(l.calc());
         }
         let boxed = |c: &Calc| Box::new(c.anchor_length(ctx));
         match self {
@@ -568,10 +573,23 @@ impl Calc {
         }
     }
 
+    fn is_percentage(&self) -> bool {
+        match self {
+            Calc::Num(_) => true,
+            Calc::Len(l) => l.unit == Unit::Percent || l.v == 0.0,
+            Calc::Add(a, b) | Calc::Mul(a, b) | Calc::Div(a, b) => {
+                a.is_percentage() && b.is_percentage()
+            }
+            Calc::Min(v) | Calc::Max(v) | Calc::Func(_, v) => v.iter().all(Calc::is_percentage),
+            Calc::Clamp(v) => v.iter().all(Calc::is_percentage),
+            Calc::Anchor(_) => false,
+        }
+    }
+
     fn needs_metrics(&self) -> bool {
         match self {
             Calc::Num(_) => false,
-            Calc::Len(l) => matches!(l.unit, Unit::Ex | Unit::Ch | Unit::Lh | Unit::Rlh),
+            Calc::Len(l) => needs_metrics(l.unit),
             Calc::Add(a, b) | Calc::Mul(a, b) | Calc::Div(a, b) => {
                 a.needs_metrics() || b.needs_metrics()
             }
@@ -610,6 +628,11 @@ impl Calc {
     }
 }
 
+/// Whether `unit` is measured on a font.
+fn needs_metrics(unit: Unit) -> bool {
+    matches!(unit, Unit::Ex | Unit::Ch | Unit::Cap | Unit::Lh | Unit::Rlh)
+}
+
 /// Whether `unit` is a container query length unit.
 fn is_cq_unit(unit: Unit) -> bool {
     matches!(unit, Unit::Cqw | Unit::Cqh | Unit::Cqmin | Unit::Cqmax)
@@ -626,15 +649,10 @@ fn extremum(args: impl Iterator<Item = CalcVal>, is_min: bool) -> CalcVal {
             CalcVal::Num(n) => num = Some(num.map_or(n, |m| pick(m, n))),
             CalcVal::Len(l) => match l.constant() {
                 Some(c) => constant = Some(constant.map_or(c, |m| pick(m, c))),
-                None => match &mut variable {
-                    None => variable = Some(l),
-                    // Of the same percentage: the smaller or larger number
-                    // of px decides (`min(100%, 100% - 2rem)`).
-                    Some(v) if v.pct == l.pct && !v.is_clamped() && !l.is_clamped() => {
-                        v.px = pick(v.px, l.px);
-                    }
-                    Some(_) => {}
-                },
+                None => {
+                    variable =
+                        Some(variable.map_or(l, |v| v.calc().extremum(l.calc(), is_min).into()));
+                }
             },
         }
     }
@@ -642,6 +660,9 @@ fn extremum(args: impl Iterator<Item = CalcVal>, is_min: bool) -> CalcVal {
         return CalcVal::Num(n);
     }
     match (variable, constant) {
+        (Some(l), Some(c)) if l.min.is_nan() => {
+            CalcVal::Len(l.calc().extremum(CalcLength::linear(c, 0.0), is_min).into())
+        }
         (Some(mut l), Some(c)) => {
             if is_min {
                 l.max = l.max.min(c);
@@ -670,6 +691,7 @@ const DUMMY_CTX: LenCtx = LenCtx {
     rem: 16.0,
     ex: 8.0,
     ch: 8.0,
+    cap: 11.2,
     vw: 0.0,
     vh: 0.0,
     cqw: 0.0,
@@ -768,11 +790,22 @@ fn parse_math_fn(name: &str, input: &mut Parser<'_>, fns: AnchorFns) -> PResult<
             if op.keeps_kind() && args.iter().any(|a| a.1 != kind) {
                 return fail();
             }
-            let kind = if op.keeps_kind() { kind } else { Kind::Num };
-            Ok((
-                Calc::Func(op, args.into_iter().map(|a| a.0).collect()),
-                kind,
-            ))
+            let times = |c: Calc, k: f32| Calc::Mul(Box::new(c), Box::new(Calc::Num(k)));
+            let mut args: Vec<Calc> = args.into_iter().map(|a| a.0).collect();
+            Ok(match op {
+                op if op.keeps_kind() => (Calc::Func(op, args), kind),
+                MathOp::Sin | MathOp::Cos | MathOp::Tan if kind == Kind::Angle => {
+                    args = args
+                        .into_iter()
+                        .map(|a| times(a, 1f32.to_radians()))
+                        .collect();
+                    (Calc::Func(op, args), Kind::Num)
+                }
+                MathOp::Asin | MathOp::Acos | MathOp::Atan | MathOp::Atan2 => {
+                    (times(Calc::Func(op, args), 1f32.to_degrees()), Kind::Angle)
+                }
+                op => (Calc::Func(op, args), Kind::Num),
+            })
         }
     }
 }
@@ -827,6 +860,22 @@ fn parse_product(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)
         let (c, k, _) = factors.pop().expect("one factor");
         return Ok((c, k));
     }
+    // Angles and times are plain numbers in their unit: only the type of
+    // the product needs a look.
+    let mut unit = Kind::Num;
+    let mut power = 0;
+    for (_, k, div) in &factors {
+        if matches!(k, Kind::Angle | Kind::Time) {
+            if unit != Kind::Num && unit != *k {
+                return fail();
+            }
+            unit = *k;
+            power += if *div { -1 } else { 1 };
+        }
+    }
+    if !matches!(power, 0 | 1) {
+        return fail();
+    }
     let mut lens_up: Vec<Calc> = Vec::new();
     let mut lens_down: Vec<Calc> = Vec::new();
     let mut acc: Option<Calc> = None;
@@ -834,7 +883,7 @@ fn parse_product(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)
         match (k, div) {
             (Kind::Len, false) => lens_up.push(c),
             (Kind::Len, true) => lens_down.push(c),
-            (Kind::Num, div) => {
+            (_, div) => {
                 acc = Some(match acc {
                     None if div => Calc::Div(Box::new(Calc::Num(1.0)), Box::new(c)),
                     None => c,
@@ -845,8 +894,9 @@ fn parse_product(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Kind)
         }
     }
     let kind = match lens_up.len().checked_sub(lens_down.len()) {
+        Some(0) if power == 1 => unit,
         Some(0) => Kind::Num,
-        Some(1) => Kind::Len,
+        Some(1) if power == 0 => Kind::Len,
         _ => return fail(),
     };
     let mut ups = lens_up.into_iter();
@@ -873,17 +923,11 @@ fn parse_calc_value(input: &mut Parser<'_>, fns: AnchorFns) -> PResult<(Calc, Ki
         Token::Percentage { unit_value, .. } => Ok((Calc::Len(Len::pct(unit_value)), Kind::Len)),
         Token::Dimension { value, unit, .. } => match len_from_dimension(value, &unit) {
             Some(l) => Ok((Calc::Len(l), Kind::Len)),
-            // Angles (trigonometry arguments) as radians.
-            None => {
-                let rad = match &*lower(&unit) {
-                    "deg" => value.to_radians(),
-                    "rad" => value,
-                    "grad" => (value * 0.9).to_radians(),
-                    "turn" => value * std::f32::consts::TAU,
-                    _ => return fail(),
-                };
-                Ok((Calc::Num(rad), Kind::Num))
-            }
+            None => match (degrees(value, &unit), seconds(value, &unit)) {
+                (Some(v), _) => Ok((Calc::Num(v), Kind::Angle)),
+                (_, Some(v)) => Ok((Calc::Num(v), Kind::Time)),
+                _ => fail(),
+            },
         },
         Token::ParenthesisBlock => input.parse_nested_block(|i| parse_sum(i, fns)),
         Token::Function(name) if is_math_fn(&name) => {
@@ -1036,22 +1080,37 @@ pub(crate) enum LenSpec {
     MinContent,
     MaxContent,
     FitContent,
+    /// `stretch`: the containing block's size less the box's margins.
+    Stretch,
 }
 
 impl LenSpec {
     pub const ZERO: LenSpec = LenSpec::Len(Len::ZERO);
 
+    /// A percentage without any length.
+    pub fn is_percentage(&self) -> bool {
+        match self {
+            LenSpec::Len(l) => l.unit == Unit::Percent,
+            LenSpec::Calc(c) => c.is_percentage(),
+            _ => false,
+        }
+    }
+
     /// A multiple of a font's size (as `font-size` value: `calc()` is not
     /// looked into).
     pub fn is_font_relative(&self) -> bool {
-        use Unit::{Ch, Em, Ex, Lh, Percent, Rem, Rlh};
-        matches!(self, LenSpec::Len(l) if matches!(l.unit, Em | Rem | Ex | Ch | Lh | Rlh | Percent))
+        use Unit::{Cap, Ch, Em, Ex, Lh, Percent, Rem, Rlh};
+        matches!(self, LenSpec::Len(l) if matches!(l.unit, Em | Rem | Ex | Ch | Cap | Lh | Rlh | Percent))
     }
 
     /// The clamped linear value; `None` for `auto` and intrinsic keywords.
     pub fn eval(&self, ctx: &LenCtx) -> Option<Lin> {
         Some(match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => {
                 return None;
             }
             LenSpec::Len(l) => l.resolve(ctx),
@@ -1074,10 +1133,12 @@ impl LenSpec {
     /// Whether evaluation needs `ex`/`ch` (font metrics) in the context.
     pub fn needs_metrics(&self) -> bool {
         match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
-                false
-            }
-            LenSpec::Len(l) => matches!(l.unit, Unit::Ex | Unit::Ch | Unit::Lh | Unit::Rlh),
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => false,
+            LenSpec::Len(l) => needs_metrics(l.unit),
             LenSpec::Calc(c) => c.needs_metrics(),
         }
     }
@@ -1085,9 +1146,11 @@ impl LenSpec {
     /// Whether evaluation uses `lh`/`rlh` (line-height relative).
     pub fn uses_lh_units(&self) -> bool {
         match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
-                false
-            }
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => false,
             LenSpec::Len(l) => matches!(l.unit, Unit::Lh | Unit::Rlh),
             LenSpec::Calc(c) => c.uses_lh_units(),
         }
@@ -1097,9 +1160,11 @@ impl LenSpec {
     /// depends on layout).
     pub fn uses_cq_units(&self) -> bool {
         match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
-                false
-            }
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => false,
             LenSpec::Len(l) => is_cq_unit(l.unit),
             LenSpec::Calc(c) => c.uses_cq_units(),
         }
@@ -1170,19 +1235,71 @@ pub(crate) fn parse_length(input: &mut Parser<'_>, opts: LenOpts) -> PResult<Len
     }
 }
 
+/// A constant math function of type `kind`.
+fn constant_fn(input: &mut Parser<'_>, name: &str, kind: Kind) -> PResult<f32> {
+    if !is_math_fn(name) {
+        return fail();
+    }
+    let (calc, k) = input.parse_nested_block(|i| parse_math_fn(name, i, AnchorFns::None))?;
+    match calc.eval(&DUMMY_CTX) {
+        CalcVal::Num(n) if k == kind => Ok(n),
+        _ => fail(),
+    }
+}
+
 /// Parse a `<number>` (incl. constant math functions).
 pub(crate) fn parse_number(input: &mut Parser<'_>) -> PResult<f32> {
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok(value),
-        Token::Function(name) if is_math_fn(&name) => {
-            let name = name.to_string();
-            let (calc, kind) =
-                input.parse_nested_block(|i| parse_math_fn(&name, i, AnchorFns::None))?;
-            match (kind, calc.eval(&DUMMY_CTX)) {
-                (Kind::Num, CalcVal::Num(n)) => Ok(n),
-                _ => fail(),
-            }
-        }
+        Token::Function(name) => constant_fn(input, &name, Kind::Num),
+        _ => fail(),
+    }
+}
+
+/// Parse a `<percentage>` as a fraction.
+fn parse_percentage(input: &mut Parser<'_>) -> PResult<f32> {
+    let spec = parse_length(input, LP)?;
+    if !spec.is_percentage() {
+        return fail();
+    }
+    spec.eval(&DUMMY_CTX).map_or_else(fail, |l| Ok(l.pct))
+}
+
+/// Degrees of an angle's dimension.
+pub(crate) fn degrees(value: f32, unit: &str) -> Option<f32> {
+    Some(match &*lower(unit) {
+        "deg" => value,
+        "rad" => value.to_degrees(),
+        "grad" => value * 0.9,
+        "turn" => value * 360.0,
+        _ => return None,
+    })
+}
+
+/// Seconds of a time's dimension.
+fn seconds(value: f32, unit: &str) -> Option<f32> {
+    Some(match &*lower(unit) {
+        "s" => value,
+        "ms" => value / 1000.0,
+        _ => return None,
+    })
+}
+
+/// Parse an `<angle>` in degrees (a unitless `0` too).
+pub(crate) fn parse_angle(input: &mut Parser<'_>) -> PResult<f32> {
+    match input.next()?.clone() {
+        Token::Dimension { value, unit, .. } => degrees(value, &unit).map_or_else(fail, Ok),
+        Token::Number { value: 0.0, .. } => Ok(0.0),
+        Token::Function(name) => constant_fn(input, &name, Kind::Angle),
+        _ => fail(),
+    }
+}
+
+/// Parse a `<time>` in seconds.
+pub(crate) fn parse_time(input: &mut Parser<'_>) -> PResult<f32> {
+    match input.next()?.clone() {
+        Token::Dimension { value, unit, .. } => seconds(value, &unit).map_or_else(fail, Ok),
+        Token::Function(name) => constant_fn(input, &name, Kind::Time),
         _ => fail(),
     }
 }
@@ -1394,7 +1511,7 @@ impl SystemColor {
                 S::LinkText => rgb(0, 0x66, 0xCC),
                 S::Link => rgb(0, 0, 0xEE),
                 S::VisitedText => rgb(0x55, 0x1A, 0x8B),
-                S::ActiveText => rgb(0xEE, 0, 0),
+                S::ActiveText => rgb(0xFF, 0, 0),
                 S::ButtonFace => rgb(0xF0, 0xF0, 0xF0),
                 S::ButtonBorder => rgb(0x76, 0x76, 0x76),
                 S::AccentColor => rgb(0, 0x75, 0xFF),
@@ -1479,7 +1596,11 @@ fn parse_comp(input: &mut Parser<'_>) -> PResult<Comp> {
         Token::Ident(id) if id.eq_ignore_ascii_case("none") => Ok(Comp::None),
         Token::Function(_) => {
             input.reset(&state);
-            Ok(Comp::Num(parse_number(input)?))
+            input
+                .try_parse(parse_number)
+                .map(Comp::Num)
+                .or_else(|_| input.try_parse(parse_percentage).map(Comp::Pct))
+                .or_else(|_| parse_angle(input).map(Comp::Num))
         }
         _ => fail(),
     }
@@ -1490,17 +1611,13 @@ fn parse_hue(input: &mut Parser<'_>) -> PResult<f32> {
     let state = input.state();
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok(value),
-        Token::Dimension { value, unit, .. } => match &*lower(&unit) {
-            "deg" => Ok(value),
-            "rad" => Ok(value.to_degrees()),
-            "grad" => Ok(value * 0.9),
-            "turn" => Ok(value * 360.0),
-            _ => fail(),
-        },
+        Token::Dimension { value, unit, .. } => degrees(value, &unit).map_or_else(fail, Ok),
         Token::Ident(id) if id.eq_ignore_ascii_case("none") => Ok(0.0),
         Token::Function(_) => {
             input.reset(&state);
-            parse_number(input)
+            input
+                .try_parse(parse_number)
+                .or_else(|_| parse_angle(input))
         }
         _ => fail(),
     }
@@ -1778,6 +1895,7 @@ mod tests {
             rem: 16.0,
             ex: 4.0,
             ch: 6.0,
+            cap: 7.0,
             vw: 1000.0,
             vh: 500.0,
             // A 400×300 query container, distinct from the viewport.
