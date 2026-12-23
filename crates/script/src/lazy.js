@@ -1768,7 +1768,7 @@ const declOps = {
   },
   get(t, name) {
     const k = t[KEY];
-    if (k.computed) return N.cs(k.id, k.pseudo, name);
+    if (k.computed) { if (I.flushSheets) I.flushSheets(); return N.cs(k.id, k.pseudo, name); }
     return cssBlock.get(inlineDecls(N.getAttr(k.id, 'style') || ''), name);
   },
 };
@@ -1945,7 +1945,7 @@ class DOMPointReadOnly {
   constructor(x = 0, y = 0, z = 0, w = 1) { this[KEY] = [+x, +y, +z, +w]; }
   static fromPoint(p) { p = p || {}; return new this(p.x, p.y, p.z, p.w); }
   matrixTransform(m) {
-    const M = new DOMMatrixReadOnly(m)[KEY], [x, y, z, w] = this[KEY];
+    const M = matrixInit(m, "Failed to execute 'matrixTransform' on 'DOMPointReadOnly': "), [x, y, z, w] = this[KEY];
     return new DOMPoint(
       M[0] * x + M[4] * y + M[8] * z + M[12] * w, M[1] * x + M[5] * y + M[9] * z + M[13] * w,
       M[2] * x + M[6] * y + M[10] * z + M[14] * w, M[3] * x + M[7] * y + M[11] * z + M[15] * w);
@@ -1972,106 +1972,193 @@ class DOMQuad {
   }
   toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
 }
-// DOMMatrix (2D + 3D storage; column-major m11…m44). Animation libraries
-// (Apple's gallery, GSAP) construct one from a computed transform and
-// decompose it, so identity parsing and the scalar accessors matter.
-const matOf = m => [m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 0, m[4] ?? 0, m[5] ?? 1, m[6] ?? 0, m[7] ?? 0, m[8] ?? 0, m[9] ?? 0, m[10] ?? 1, m[11] ?? 0, m[12] ?? 0, m[13] ?? 0, m[14] ?? 0, m[15] ?? 1];
-function initMatrix(init) {
-  if (init == null) return matOf([]);
-  if (typeof init === 'string') {
-    const s = init.trim();
-    if (s === '' || s === 'none') return matOf([]);
-    let mm = /^matrix\(([^)]*)\)$/.exec(s);
-    if (mm) {
-      const v = mm[1].split(',').map(Number);
-      if (v.length !== 6 || v.some(n => !isFinite(n))) throw domErr('SyntaxError', `Failed to construct 'DOMMatrix': '${init}' is not a valid matrix.`);
-      const [a, b, c, d, e, f] = v;
-      return matOf([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]);
-    }
-    mm = /^matrix3d\(([^)]*)\)$/.exec(s);
-    if (mm) {
-      const v = mm[1].split(',').map(Number);
-      if (v.length !== 16 || v.some(n => !isFinite(n))) throw domErr('SyntaxError', `Failed to construct 'DOMMatrix': '${init}' is not a valid matrix.`);
-      return matOf(v);
-    }
-    throw domErr('SyntaxError', `Failed to construct 'DOMMatrix': '${init}' is not a valid matrix.`);
+// DOMMatrix (column-major m11…m44 and `flat`: it is 2D). Animation libraries
+// construct one from a computed transform and decompose it.
+const M44 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
+const M2D = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
+const mat = (values, flat) => Object.assign(values, { flat });
+const flatMat = (a, b, c, d, e, f) => mat([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], true);
+const mul = (a, b) => {
+  const r = new Array(16);
+  for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
+    r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
   }
-  if (typeof init === 'object') {
-    if (typeof init.length === 'number') {
-      const v = Array.from(init);
-      if (v.length === 6) {
-        const [a, b, c, d, e, f] = v.map(Number);
-        return matOf([a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1]);
+  return mat(r, a.flat && b.flat);
+};
+// (Exact at right angles.)
+const sinCos = deg => (deg % 90 ? [Math.sin(deg * Math.PI / 180), Math.cos(deg * Math.PI / 180)] : [[0, 1], [1, 0], [0, -1], [-1, 0]][((deg / 90) % 4 + 4) % 4]);
+const number = (v, other) => (v === undefined ? other : Number(v));
+const tangent = deg => { const [s, c] = sinCos(deg); return s / c; };
+const spin = (x, y, z, deg) => {
+  const length = Math.hypot(x, y, z), [s, c] = sinCos(deg), t = 1 - c;
+  if (!length) return flatMat(1, 0, 0, 1, 0, 0);
+  x /= length; y /= length; z /= length;
+  return mat([t * x * x + c, t * x * y + s * z, t * x * z - s * y, 0, t * x * y - s * z, t * y * y + c, t * y * z + s * x, 0,
+    t * x * z + s * y, t * y * z - s * x, t * z * z + c, 0, 0, 0, 0, 1], !x && !y);
+};
+const moved = (x, y, z) => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1], !z);
+const around = (m, x, y, z) => (x || y || z ? mul(mul(moved(x, y, z), m), moved(-x, -y, -z)) : m);
+// The matrices to multiply with, by method.
+const MATRIX_OPS = {
+  translate: (x, y, z) => moved(number(x, 0), number(y, 0), number(z, 0)),
+  scale(x, y, z, ox, oy, oz) {
+    x = number(x, 1); y = number(y, x); z = number(z, 1);
+    return around(mat([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1], z === 1), number(ox, 0), number(oy, 0), number(oz, 0));
+  },
+  scale3d(s, ox, oy, oz) { s = number(s, 1); return around(mat([s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1], s === 1), number(ox, 0), number(oy, 0), number(oz, 0)); },
+  rotate(x, y, z) {
+    x = number(x, 0);
+    if (y === undefined && z === undefined) return spin(0, 0, 1, x);
+    y = number(y, 0);
+    const about = mul(spin(0, 0, 1, number(z, 0)), y ? spin(0, 1, 0, y) : flatMat(1, 0, 0, 1, 0, 0));
+    return x ? mul(about, spin(1, 0, 0, x)) : about;
+  },
+  rotateFromVector: (x, y) => spin(0, 0, 1, Math.atan2(number(y, 0), number(x, 0)) * 180 / Math.PI),
+  rotateAxisAngle: (x, y, z, deg) => spin(number(x, 0), number(y, 0), number(z, 0), number(deg, 0)),
+  skewX: deg => flatMat(1, 0, tangent(number(deg, 0)), 1, 0, 0),
+  skewY: deg => flatMat(1, tangent(number(deg, 0)), 0, 1, 0, 0),
+  multiply: other => matrixInit(other, "Failed to execute 'multiply' on 'DOMMatrix': "),
+};
+// The inverse; all NaN without one.
+const inverted = m => {
+  if (m.flat) {
+    const a = m[0], b = m[1], c = m[4], d = m[5], e = m[12], f = m[13], det = a * d - b * c;
+    if (!det || !Number.isFinite(det)) return mat(new Array(16).fill(NaN), false);
+    return flatMat(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det);
+  }
+  // Gauss–Jordan on [m | 1], a row per column of `m`.
+  const r = [0, 1, 2, 3].map(i => [0, 1, 2, 3].map(j => m[j * 4 + i]).concat([0, 1, 2, 3].map(j => +(i === j))));
+  for (let i = 0; i < 4; i++) {
+    let p = i;
+    for (let k = i + 1; k < 4; k++) if (Math.abs(r[k][i]) > Math.abs(r[p][i])) p = k;
+    if (!r[p][i]) return mat(new Array(16).fill(NaN), false);
+    [r[i], r[p]] = [r[p], r[i]];
+    const by = r[i][i];
+    r[i] = r[i].map(v => v / by);
+    for (let k = 0; k < 4; k++) if (k !== i && r[k][i]) { const f = r[k][i]; r[k] = r[k].map((v, j) => v - f * r[i][j]); }
+  }
+  const out = [];
+  for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) out.push(r[i][4 + j]);
+  return mat(out, false);
+};
+// A transform list with absolute lengths.
+const LENGTHS = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 4 / 3, pc: 16 }, ANGLES = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
+const TRANSFORM_LIST = {
+  translate: ['L', 1, 2, a => MATRIX_OPS.translate(...a)], translatex: ['L', 1, 1, a => MATRIX_OPS.translate(a[0])], translatey: ['L', 1, 1, a => MATRIX_OPS.translate(0, a[0])],
+  translatez: ['L', 1, 1, a => mat(MATRIX_OPS.translate(0, 0, a[0]), false)], translate3d: ['L', 3, 3, a => mat(MATRIX_OPS.translate(...a), false)],
+  scale: ['N', 1, 2, a => MATRIX_OPS.scale(...a)], scalex: ['N', 1, 1, a => MATRIX_OPS.scale(a[0], 1)], scaley: ['N', 1, 1, a => MATRIX_OPS.scale(1, a[0])],
+  scalez: ['N', 1, 1, a => mat(MATRIX_OPS.scale(1, 1, a[0]), false)], scale3d: ['N', 3, 3, a => mat(MATRIX_OPS.scale(...a), false)],
+  rotate: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatez: ['A', 1, 1, a => spin(0, 0, 1, a[0])], rotatex: ['A', 1, 1, a => spin(1, 0, 0, a[0])], rotatey: ['A', 1, 1, a => spin(0, 1, 0, a[0])],
+  rotate3d: ['NNNA', 4, 4, a => mat(spin(...a), false)],
+  skew: ['A', 1, 2, a => flatMat(1, tangent(a[1] || 0), tangent(a[0]), 1, 0, 0)], skewx: ['A', 1, 1, a => MATRIX_OPS.skewX(a[0])], skewy: ['A', 1, 1, a => MATRIX_OPS.skewY(a[0])],
+  perspective: ['L', 1, 1, a => mat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, a[0]), 0, 0, 0, 1], false)],
+  matrix: ['N', 6, 6, a => flatMat(...a)], matrix3d: ['N', 16, 16, a => mat(a, false)],
+};
+function parseTransform(text, on) {
+  const s = text.trim(), fail = () => { throw domErr('SyntaxError', `${on}Failed to parse '${text}'.`); };
+  let m = flatMat(1, 0, 0, 1, 0, 0);
+  if (s === '' || s.toLowerCase() === 'none') return m;
+  let rest = s;
+  while (rest) {
+    const head = /^([a-z0-9]+)\(((?:[^()]|\([^()]*\))*)\)\s*/i.exec(rest), f = head && TRANSFORM_LIST[head[1].toLowerCase()];
+    if (!f) fail();
+    const args = head[2].split(',').map((arg, i) => {
+      arg = arg.trim().toLowerCase();
+      const kind = f[0][i] || f[0][0], units = kind === 'L' ? LENGTHS : ANGLES;
+      if (arg.startsWith('calc(')) {
+        I.loadChunk('typed');
+        try { return G.CSSNumericValue.parse(arg).to(kind === 'L' ? 'px' : kind === 'A' ? 'deg' : 'number').value; } catch (_) { fail(); }
       }
-      if (v.length === 16) return matOf(v.map(Number));
-    }
-    const g = k => init[k];
-    if ('m11' in init || 'a' in init) {
-      return matOf([g('m11') ?? g('a') ?? 1, g('m12') ?? g('b') ?? 0, g('m13') ?? 0, g('m14') ?? 0,
-        g('m21') ?? g('c') ?? 0, g('m22') ?? g('d') ?? 1, g('m23') ?? 0, g('m24') ?? 0,
-        g('m31') ?? 0, g('m32') ?? 0, g('m33') ?? 1, g('m34') ?? 0,
-        g('m41') ?? g('e') ?? 0, g('m42') ?? g('f') ?? 0, g('m43') ?? 0, g('m44') ?? 1]);
-    }
+      const v = /^([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)$/.exec(arg);
+      if (!v) fail();
+      const n = +v[1], unit = v[2];
+      if (kind === 'N') { if (unit !== '' && unit !== '%') fail(); return unit ? n / 100 : n; }
+      if (unit in units) return n * units[unit];
+      if (unit === '' && n === 0) return 0;
+      if (kind === 'L' && unit !== '' && !(unit in ANGLES)) throw domErr('SyntaxError', `${on}Values must be resolvable at parse time`);
+      return fail();
+    });
+    if (args.length < f[1] || args.length > f[2]) fail();
+    m = mul(m, f[3](args));
+    rest = rest.slice(head[0].length);
   }
-  throw domErr('TypeError', "Failed to construct 'DOMMatrix': The provided value is not of type '(sequence<double> or CSSMatrixComponentOptions)'.");
+  return m;
 }
+const matrixValues = (v, on) => {
+  v = Array.from(v, Number);
+  if (v.length === 6) return flatMat(...v);
+  if (v.length === 16) return mat(v, false);
+  throw new TypeError(`${on}The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.`);
+};
+// A `DOMMatrixInit` dictionary.
+function matrixInit(o, on) {
+  if (o == null) return flatMat(1, 0, 0, 1, 0, 0);
+  if (typeof o !== 'object') throw new TypeError(`${on}The provided value is not of type 'DOMMatrixInit'.`);
+  if (KEY in o && o[KEY] && 'flat' in o[KEY]) return mat(o[KEY].slice(), o[KEY].flat);
+  const out = flatMat(1, 0, 0, 1, 0, 0), same = (x, y) => Object.is(x, y) || x === y;
+  for (const [i, k] of M44.entries()) if (o[k] !== undefined) out[i] = Number(o[k]);
+  for (const [k, i] of Object.entries(M2D)) {
+    if (o[k] === undefined) continue;
+    if (o[M44[i]] !== undefined && !same(Number(o[k]), out[i])) throw new TypeError(`${on}Property mismatch on matrix initialization.`);
+    out[i] = Number(o[k]);
+  }
+  const deep = [2, 3, 6, 7, 8, 9, 11, 14].some(i => out[i]) || out[10] !== 1 || out[15] !== 1;
+  if (o.is2D && deep) throw new TypeError(`${on}The is2D member is set to true but the input matrix is a 3d matrix.`);
+  out.flat = o.is2D === undefined ? !deep : !!o.is2D;
+  return out;
+}
+const matrixOf = (C, m) => { const o = Object.create(C.prototype); o[KEY] = m; return o; };
 class DOMMatrixReadOnly {
-  constructor(init) { this[KEY] = initMatrix(init); }
-  static fromMatrix(m) { return new this(m); }
-  static fromFloat32Array(a) { return new this(Array.from(a)); }
-  static fromFloat64Array(a) { return new this(Array.from(a)); }
+  constructor(init) {
+    const on = `Failed to construct '${new.target === DOMMatrixReadOnly ? 'DOMMatrixReadOnly' : 'DOMMatrix'}': `;
+    this[KEY] = init === undefined ? flatMat(1, 0, 0, 1, 0, 0) : init !== null && typeof init === 'object' && typeof init[Symbol.iterator] === 'function' ? matrixValues(init, on)
+      : init !== null && typeof init === 'object' && KEY in init ? matrixInit(init, on) : parseTransform(String(init), on);
+  }
+  static fromMatrix(m) { return matrixOf(DOMMatrixReadOnly, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrixReadOnly': ")); }
+  static fromFloat32Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrixReadOnly': ")); }
+  static fromFloat64Array(a) { return matrixOf(DOMMatrixReadOnly, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrixReadOnly': ")); }
   toString() {
     const m = this[KEY];
-    if (this.is2D) { const r = n => Math.abs(n) < 1e-12 ? 0 : +n.toFixed(12); return `matrix(${r(m[0])}, ${r(m[1])}, ${r(m[4])}, ${r(m[5])}, ${r(m[12])}, ${r(m[13])})`; }
-    return `matrix3d(${m.map(n => Math.abs(n) < 1e-12 ? 0 : +n.toFixed(12)).join(', ')})`;
+    if (!m.every(Number.isFinite)) throw domErr('InvalidStateError', "Failed to execute 'toString' on 'DOMMatrixReadOnly': DOMMatrix cannot be serialized with NaN or Infinity values.");
+    return m.flat ? `matrix(${Object.values(M2D).map(i => String(m[i])).join(', ')})` : `matrix3d(${m.map(String).join(', ')})`;
   }
   toFloat32Array() { return new Float32Array(this[KEY]); }
   toFloat64Array() { return new Float64Array(this[KEY]); }
-  toJSON() { return { ...this.m, a: this.a, b: this.b, c: this.c, d: this.d, e: this.e, f: this.f, is2D: this.is2D, isIdentity: this.isIdentity }; }
+  toJSON() { const o = {}; for (const k of [...Object.keys(M2D), ...M44, 'is2D', 'isIdentity']) o[k] = this[k]; return o; }
   transformPoint(p) {
-    const m = this[KEY], x = +(p && p.x) || 0, y = +(p && p.y) || 0, z = +(p && p.z) || 0;
-    return { x: m[0] * x + m[4] * y + m[8] * z + m[12], y: m[1] * x + m[5] * y + m[9] * z + m[13], z: m[2] * x + m[6] * y + m[10] * z + m[14], w: 1 };
+    const m = this[KEY], x = number(p && p.x, 0), y = number(p && p.y, 0), z = number(p && p.z, 0), w = number(p && p.w, 1);
+    return new DOMPoint(m[0] * x + m[4] * y + m[8] * z + m[12] * w, m[1] * x + m[5] * y + m[9] * z + m[13] * w, m[2] * x + m[6] * y + m[10] * z + m[14] * w, m[3] * x + m[7] * y + m[11] * z + m[15] * w);
   }
-  multiply(other) {
-    const a = this[KEY], b = (other instanceof DOMMatrixReadOnly ? other[KEY] : initMatrix(other));
-    const r = new Array(16);
-    for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
-      r[c * 4 + row] = a[row] * b[c * 4] + a[4 + row] * b[c * 4 + 1] + a[8 + row] * b[c * 4 + 2] + a[12 + row] * b[c * 4 + 3];
-    }
-    return this._new(r);
-  }
-  translate(x = 0, y = 0, z = 0) { return this.multiply(new DOMMatrixReadOnly([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, +x, +y, +z, 1])); }
-  scale(x = 1, y = x, z = 1) { return this.multiply(new DOMMatrixReadOnly([+x, 0, 0, 0, 0, +y, 0, 0, 0, 0, +z, 0, 0, 0, 0, 1])); }
-  rotate(deg = 0) { const r = +deg * Math.PI / 180, c = Math.cos(r), s = Math.sin(r); return this.multiply(new DOMMatrixReadOnly([c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])); }
-  inverse() {
-    const m = this[KEY];
-    if (!this.is2D) throw domErr('NotSupportedError', 'DOMMatrixReadOnly.inverse: 3D matrices are not supported.');
-    const [a, b, c, d, e, f] = [m[0], m[1], m[4], m[5], m[12], m[13]];
-    const det = a * d - b * c;
-    if (!det) throw domErr('NotSupportedError', 'DOMMatrixReadOnly.inverse: The matrix is not invertible.');
-    return this._new([d / det, -b / det, 0, 0, -c / det, a / det, 0, 0, 0, 0, 1, 0, (c * f - d * e) / det, (b * e - a * f) / det, 0, 1]);
-  }
-  _new(m) { return new this.constructor(m); }
+  scaleNonUniform(x, y) { return matrixOf(DOMMatrix, mul(this[KEY], MATRIX_OPS.scale(number(x, 1), number(y, 1)))); }
+  flipX() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(-1, 0, 0, 1, 0, 0))); }
+  flipY() { return matrixOf(DOMMatrix, mul(this[KEY], flatMat(1, 0, 0, -1, 0, 0))); }
+  inverse() { return matrixOf(DOMMatrix, inverted(this[KEY])); }
 }
-class DOMMatrix extends DOMMatrixReadOnly {}
-const M44 = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
-getters(DOMMatrixReadOnly.prototype, Object.fromEntries([
-  ['a', 0], ['b', 1], ['c', 4], ['d', 5], ['e', 12], ['f', 13], ...M44.map((k, i) => [k, i]),
-].map(([k, i]) => [k, function () { return this[KEY][i]; }])));
+class DOMMatrix extends DOMMatrixReadOnly {
+  static fromMatrix(m) { return matrixOf(DOMMatrix, matrixInit(m, "Failed to execute 'fromMatrix' on 'DOMMatrix': ")); }
+  static fromFloat32Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat32Array' on 'DOMMatrix': ")); }
+  static fromFloat64Array(a) { return matrixOf(DOMMatrix, matrixValues(a, "Failed to execute 'fromFloat64Array' on 'DOMMatrix': ")); }
+  invertSelf() { this[KEY] = inverted(this[KEY]); return this; }
+  preMultiplySelf(other) { this[KEY] = mul(matrixInit(other, "Failed to execute 'preMultiplySelf' on 'DOMMatrix': "), this[KEY]); return this; }
+  setMatrixValue(text) { this[KEY] = parseTransform(String(text), "Failed to execute 'setMatrixValue' on 'DOMMatrix': "); return this; }
+}
+for (const [k, op] of Object.entries(MATRIX_OPS)) {
+  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { value: { [k](...a) { return matrixOf(DOMMatrix, mul(this[KEY], op(...a))); } }[k], writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(DOMMatrix.prototype, `${k}Self`, { value: { [`${k}Self`](...a) { this[KEY] = mul(this[KEY], op(...a)); return this; } }[`${k}Self`], writable: true, enumerable: true, configurable: true });
+}
+for (const [k, i] of [...Object.entries(M2D), ...M44.map((n, i) => [n, i])]) {
+  const get = function () { return this[KEY][i]; }, plane = Object.values(M2D).includes(i), rest = i === 10 || i === 15 ? 1 : 0;
+  Object.defineProperty(DOMMatrixReadOnly.prototype, k, { get, enumerable: true, configurable: true });
+  Object.defineProperty(DOMMatrix.prototype, k, { get, set(v) { v = Number(v); this[KEY][i] = v; if (!plane && v !== rest) this[KEY].flat = false; }, enumerable: true, configurable: true });
+}
 getters(DOMMatrixReadOnly.prototype, {
-  is2D() { const m = this[KEY]; return m[2] === 0 && m[3] === 0 && m[6] === 0 && m[7] === 0 && m[8] === 0 && m[9] === 0 && m[10] === 1 && m[11] === 0 && m[14] === 0 && m[15] === 1; },
-  isIdentity() { const m = this[KEY], id = matOf([]); return m.every((v, i) => Math.abs(v - id[i]) < 1e-12); },
+  is2D() { return this[KEY].flat; },
+  isIdentity() { return this[KEY].every((v, i) => v === (i % 5 ? 0 : 1)); },
 });
-for (const k of ['a', 'b', 'c', 'd', 'e', 'f', ...M44]) {
-  Object.defineProperty(DOMMatrix.prototype, k, { get() { return this[KEY][M44.indexOf(k) >= 0 ? M44.indexOf(k) : ({ a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 })[k]]; }, set(v) { this[KEY][M44.indexOf(k) >= 0 ? M44.indexOf(k) : ({ a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 })[k]] = +v; }, configurable: true, enumerable: true });
-}
-for (const name of ['translate', 'scale', 'rotate', 'multiply']) {
-  const base = DOMMatrixReadOnly.prototype[name];
-  DOMMatrix.prototype[name] = function (...args) { this[KEY] = base.call(this, ...args)[KEY]; return this; };
-}
 I.geometry = { DOMRectReadOnly, DOMRect, DOMPointReadOnly, DOMPoint, DOMQuad, DOMMatrixReadOnly, DOMMatrix };
 //# end part
 function rectsOf(id) {
+  if (I.flushSheets) I.flushSheets();
   const f = N.rects(id);
   const out = [];
   for (let i = 0; i < f.length; i += 4) out.push([f[i], f[i + 1], f[i + 2], f[i + 3]]);
@@ -2305,6 +2392,7 @@ getters(Element.prototype, {
   assignedSlot() { return null; },
 });
 defineProps(Element.prototype, {
+  computedStyleMap() { nid(this); I.loadChunk('typed'); return I.computedStyleMap(this); },
   // No box (display: none here or above), or hidden by opacity/visibility
   // when asked.
   checkVisibility(o) {
@@ -2486,6 +2574,7 @@ getters(HTMLElement.prototype, {
   isContentEditable() { for (let e = this; e; e = e.parentElement) { const v = e.getAttribute('contenteditable'); if (v !== null) return v !== 'false'; } return false; },
   offsetParent() { const o = N.offsets(nid(this)); return o.length && o[0] >= 0 ? wrap(o[0]) : null; },
   offsetLeft() { return N.offsets(nid(this))[1] || 0; },
+  attributeStyleMap() { return memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   offsetTop() { return N.offsets(nid(this))[2] || 0; },
   offsetWidth() { return N.offsets(nid(this))[3] || 0; },
   offsetHeight() { return N.offsets(nid(this))[4] || 0; },
@@ -3432,7 +3521,7 @@ defineProps(Text.prototype, {
   },
 });
 for (const [C, tag] of [[Attr, 'Attr'], [NamedNodeMap, 'NamedNodeMap'], [DOMTokenList, 'DOMTokenList'], [DOMRectList, 'DOMRectList'], [FontFaceSetLoadEvent, 'FontFaceSetLoadEvent'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [DOMStringMap, 'DOMStringMap'], [DOMRect, 'DOMRect'], [DOMRectReadOnly, 'DOMRectReadOnly'], [DOMMatrix, 'DOMMatrix'], [DOMMatrixReadOnly, 'DOMMatrixReadOnly'], [FontFace, 'FontFace'], [ToggleEvent, 'ToggleEvent'], [CDATASection, 'CDATASection'], [ProcessingInstruction, 'ProcessingInstruction']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
-I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
+I.assign(I, { CDATASection, ProcessingInstruction, styleDecl, cssBlock, cssName, cssNamesOf, knownCss, attrNode, liteDocument, reflect, defineHtmlClass: htmlClass, tokenList, DOMRectReadOnly });
 // CSS animation/transition events (`I.motion` in the prelude): rows
 // [node, name, transition, delay s, duration s, iterations]; `addTimer` is
 // the prelude's timer queue.
@@ -6157,6 +6246,10 @@ const CSS = {
     return out;
   },
 };
+// Factories of the Typed OM (`CSS.px(1)`), made with the first of them.
+for (const k of 'number percent em ex ch ic rem lh rlh cap rex rch ric rcap vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm in pt pc px Q deg grad rad turn s ms Hz kHz dpi dpcm dppx x fr'.split(' ')) {
+  Object.defineProperty(CSS, k, { value: { [k](value) { I.loadChunk('typed'); return I.cssUnit(k, arguments); } }[k], writable: true, enumerable: true, configurable: true });
+}
 // Deep copy for postMessage/structuredClone (plain data, Map/Set/Date/RegExp,
 // ArrayBuffer and views; cycles kept).
 function structuredCloneLite(v, seen = new Map()) {
@@ -6808,7 +6901,7 @@ const serverTiming = header => Object.freeze((header ? header.match(/(?:[^,"]|"(
   const o = Object.create(PerformanceServerTiming.prototype);
   o[KEY] = t;
   return o;
-}).filter(o => o.name));
+}).filter((o, i, all) => all.slice(0, i + 1).every(x => x.name)));
 // An entry type this engine never records (`elementtiming` is not
 // supported): pages test `instanceof` or feature-detect it.
 class PerformanceElementTiming extends PerformanceEntry { constructor() { illegal(); } }
@@ -7732,24 +7825,32 @@ class CSSRule {
   get parentRule() { return this[KEY].parent; }
   get type() { return this[KEY].type; }
 }
-Object.assign(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, NAMESPACE_RULE: 10, SUPPORTS_RULE: 12 });
+for (const [k, value] of Object.entries({ STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 })) {
+  for (const o of [CSSRule, CSSRule.prototype]) Object.defineProperty(o, k, { value, enumerable: true });
+}
+// Rules in a style rule or an at-rule block.
+const nestedRules = {
+  cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); },
+  insertRule(text, index = 0) { const s = this[KEY]; return insertInto(s.rules, text, index, s.sheet, this, s.changed, s.nested || s.type === 1); },
+  deleteRule(index) { deleteFrom(this[KEY].rules, index, this[KEY].changed, this); },
+};
+const block = (head, rules, decls = '') => `${head} {\n${decls ? `  ${decls}\n` : ''}${rules.map(r => '  ' + r.cssText).join('\n')}\n}`;
 class CSSStyleRule extends CSSRule {
+  get styleMap() { return memo(this, 'sm', () => { I.loadChunk('typed'); return I.ruleStyleMap(this); }); }
   get selectorText() { return this[KEY].selector; }
-  set selectorText(v) { const s = this[KEY]; s.selector = String(v).trim(); s.dirty = true; s.changed(); }
+  set selectorText(v) { const s = this[KEY]; s.selector = s.nested ? nestedSelector(String(v).trim()) : String(v).trim(); s.changed(); }
   get style() { return this[KEY].style; }
   get cssText() {
-    const s = this[KEY];
-    // CSSOM serialization normalizes flat rules (`a { color: red; }`). A
-    // rule whose body contains nested rules keeps its source text: the
-    // declaration model would drop them, and Chrome re-serializes nested
-    // rules from a model this engine does not build.
-    if (s.raw !== undefined && !s.dirty) {
-      const open = s.raw.indexOf('{');
-      if (open >= 0 && s.raw.slice(open + 1).includes('{')) return s.raw;
-    }
-    const t = this.style.cssText;
-    return `${this.selectorText} {${t ? ' ' + t + ' ' : ' '}}`;
+    const s = this[KEY], t = this.style.cssText;
+    return s.rules.length ? block(this.selectorText, s.rules, t) : `${this.selectorText} {${t ? ' ' + t + ' ' : ' '}}`;
   }
+  get cssRules() { return nestedRules.cssRules.call(this); }
+}
+I.defineProps(CSSStyleRule.prototype, { insertRule: nestedRules.insertRule, deleteRule: nestedRules.deleteRule });
+// Declarations after a nested rule.
+class CSSNestedDeclarations extends CSSRule {
+  get style() { return this[KEY].style; }
+  get cssText() { return this.style.cssText; }
 }
 // (`throw` texts as Chrome's for the constructors pages probe.)
 class CSSPropertyRule extends CSSRule {
@@ -7771,11 +7872,11 @@ const descriptors = body => {
   return out;
 };
 class CSSGroupingRule extends CSSRule {
-  get cssRules() { const s = this[KEY]; return s.list || (s.list = ruleList(s.rules)); }
-  insertRule(text, index = 0) { return insertInto(this[KEY].rules, text, index, this[KEY].sheet, this, this[KEY].changed); }
-  deleteRule(index) { deleteFrom(this[KEY].rules, index, this[KEY].changed); }
-  get cssText() { const s = this[KEY]; return `${s.head} {\n${s.rules.map(r => '  ' + r.cssText).join('\n')}\n}`; }
+  get cssRules() { return nestedRules.cssRules.call(this); }
+  get cssText() { const s = this[KEY]; return block(s.head, s.rules); }
 }
+I.defineProps(CSSGroupingRule.prototype, { insertRule: nestedRules.insertRule, deleteRule: nestedRules.deleteRule });
+class CSSStartingStyleRule extends CSSGroupingRule {}
 class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this[KEY].cond; } }
 class CSSMediaRule extends CSSConditionRule {
   get media() { const s = this[KEY]; return s.media || (s.media = new MediaList(s.cond)); }
@@ -7787,22 +7888,75 @@ class CSSScopeRule extends CSSGroupingRule {
 }
 const scopePart = (cond, i) => { const [start, end] = cond.split(/\bto\s*(?=\()/); const s = (i ? end : start) || ''; return s.trim() ? s.trim().slice(1, -1).trim() : null; };
 class CSSContainerRule extends CSSConditionRule {
-  get containerName() { return ''; }
-  get containerQuery() { return this[KEY].cond; }
+  get containerName() { return /^(?!not\b|style\(|scroll-state\()[-\w]+/i.exec(this[KEY].cond)?.[0] ?? ''; }
+  get containerQuery() { return this[KEY].cond.slice(this.containerName.length).trim(); }
+}
+// At-rules made of descriptors, in the order written.
+class DescriptorRule extends CSSRule {
+  get name() { return this[KEY].cond; }
+  get cssText() { const s = this[KEY]; return `${s.head} { ${Object.entries(s.fields).map(([k, v]) => `${k}: ${v}; `).join('')}}`; }
+}
+const descriptorRule = (C, names) => {
+  Object.setPrototypeOf(C.prototype, CSSRule.prototype);
+  Object.setPrototypeOf(C, CSSRule);
+  Object.defineProperty(C.prototype, 'cssText', Object.getOwnPropertyDescriptor(DescriptorRule.prototype, 'cssText'));
+  for (const n of names) {
+    const k = I.cssKey(n);
+    I.getters(C.prototype, { [k]: C === CSSCounterStyleRule ? [function () { return this[KEY].fields[n] ?? ''; }, function (v) { const s = this[KEY]; s.fields[n] = String(v); s.changed(); }] : function () { return this[KEY].fields[n] ?? ''; } });
+  }
+};
+class CSSCounterStyleRule { constructor() { illegal('CSSCounterStyleRule'); } get name() { return this[KEY].cond; } set name(v) { const s = this[KEY]; s.cond = String(v); s.head = `@counter-style ${s.cond}`; s.changed(); } }
+class CSSFontPaletteValuesRule { constructor() { illegal('CSSFontPaletteValuesRule'); } get name() { return this[KEY].cond; } }
+class CSSViewTransitionRule { constructor() { illegal('CSSViewTransitionRule'); } get types() { const s = this[KEY]; return s.types || (s.types = Object.freeze((s.fields.types || '').split(/\s+/).filter(t => t && t !== 'none'))); } }
+I.cssKey = k => k.replace(/-(\w)/g, (_, c) => c.toUpperCase());
+descriptorRule(CSSCounterStyleRule, ['system', 'symbols', 'additive-symbols', 'negative', 'prefix', 'suffix', 'range', 'pad', 'speak-as', 'fallback']);
+descriptorRule(CSSFontPaletteValuesRule, ['font-family', 'base-palette', 'override-colors']);
+descriptorRule(CSSViewTransitionRule, ['navigation']);
+class CSSPositionTryRule extends CSSRule {
+  get name() { return this[KEY].cond; }
+  get style() { return this[KEY].style; }
+  get cssText() { return `@position-try ${this.name} { ${this.style.cssText} }`; }
 }
 class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this[KEY].cond; } }
 class CSSLayerStatementRule extends CSSRule { get nameList() { return Object.freeze(this[KEY].cond.split(',').map(s => s.trim())); } get cssText() { return `@layer ${this.nameList.join(', ')};`; } }
+const importParts = rule => {
+  const s = rule[KEY];
+  if (s.parts) return s.parts;
+  const p = s.parts = { href: '', layer: null, supports: null, media: '' };
+  const m = /^@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)|"([^"]*)"|'([^']*)')\s*([^]*?);?\s*$/i.exec(s.text);
+  if (!m) return p;
+  p.href = m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5];
+  let rest = m[6];
+  const layer = /^layer(?:\(([^)]*)\))?(?![-\w])\s*/i.exec(rest);
+  if (layer) { p.layer = (layer[1] || '').trim(); rest = rest.slice(layer[0].length); }
+  if (/^supports\(/i.test(rest)) {
+    let i = 9, depth = 1;
+    for (; i < rest.length && depth; i++) depth += rest[i] === '(' ? 1 : rest[i] === ')' ? -1 : 0;
+    p.supports = rest.slice(9, i - 1).trim();
+    rest = rest.slice(i).trim();
+  }
+  p.media = rest;
+  return p;
+};
 class CSSImportRule extends CSSRule {
-  get href() { const m = /^@import\s+(?:url\(\s*)?["']?([^"')\s]+)/i.exec(this[KEY].text); return m ? m[1] : ''; }
-  get media() { return new MediaList(''); }
+  get href() { return importParts(this).href; }
+  get layerName() { return importParts(this).layer; }
+  get supportsText() { return importParts(this).supports; }
+  get media() { const s = importParts(this); return s.list || (s.list = new MediaList(s.media)); }
   get styleSheet() { return null; }
 }
 class CSSFontFaceRule extends CSSRule {
   get style() { return this[KEY].style; }
   get cssText() { return `@font-face { ${this.style.cssText} }`; }
 }
-class CSSPageRule extends CSSStyleRule {}
-class CSSNamespaceRule extends CSSRule {}
+class CSSPageRule extends CSSStyleRule {
+  get cssText() { const t = this.style.cssText, name = this.selectorText; return `@page ${name ? name + ' ' : ''}{ ${t ? t + ' ' : ''}}`; }
+}
+class CSSNamespaceRule extends CSSRule {
+  get prefix() { return this[KEY].prefix; }
+  get namespaceURI() { return this[KEY].uri; }
+  get cssText() { const s = this[KEY]; return `@namespace ${s.prefix ? s.prefix + ' ' : ''}url("${s.uri}");`; }
+}
 class CSSKeyframeRule extends CSSRule {
   get keyText() { return this[KEY].selector; }
   set keyText(v) { this[KEY].selector = String(v); this[KEY].changed(); }
@@ -7819,12 +7973,51 @@ class CSSKeyframesRule extends CSSRule {
   findRule(key) { return this[KEY].rules.find(r => r.keyText === String(key)) || null; }
   get cssText() { const s = this[KEY]; return `${s.at} ${s.cond} {\n${s.rules.map(r => '  ' + r.cssText).join('\n')}\n}`; }
 }
-const GROUPING = { media: [CSSMediaRule, 4], supports: [CSSSupportsRule, 12], container: [CSSContainerRule, 0], layer: [CSSLayerBlockRule, 0], document: [CSSGroupingRule, 0], 'scope': [CSSScopeRule, 0], 'starting-style': [CSSGroupingRule, 0] };
-function makeRule(text, sheet, parent, changed, keyframe) {
+const GROUPING = { media: [CSSMediaRule, 4], supports: [CSSSupportsRule, 12], container: [CSSContainerRule, 0], layer: [CSSLayerBlockRule, 0], document: [CSSGroupingRule, 0], 'scope': [CSSScopeRule, 0], 'starting-style': [CSSStartingStyleRule, 0] };
+// The body of a style rule (or of an at-rule in one): declarations and rules
+// in order. `--name: { … }` is a declaration.
+function splitBody(t) {
+  const out = [];
+  let depth = 0, start = 0, quote = '', rule = false, text = '';
+  const flush = () => { if (text.trim()) out.push({ text: text.trim(), decls: true }); text = ''; };
+  for (let i = 0; i <= t.length; i++) {
+    const c = t[i];
+    if (c === '\\') { i++; continue; }
+    if (quote) { if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    else if (c === '{') { if (!depth) rule = !/^\s*--[-\w]*\s*:/.test(t.slice(start, i)); depth++; }
+    else if (c === '}') {
+      if (--depth === 0 && rule) { flush(); out.push({ text: t.slice(start, i + 1).trim() }); start = i + 1; rule = false; }
+    } else if (depth === 0 && (c === ';' || c === undefined)) { text += t.slice(start, i + 1); start = i + 1; }
+  }
+  flush();
+  return out;
+}
+// The rules of such a body; `first` takes the declarations before them.
+const bodyRules = (body, sheet, parent, changed, first) => splitBody(body).flatMap((p, i) => {
+  if (!p.decls) return [makeRule(p.text, sheet, parent, changed, false, true)];
+  if (i === 0 && first) { first(p.text); return []; }
+  return [Object.setPrototypeOf({ [KEY]: { text: p.text, sheet, parent, changed, type: 0, style: ruleStyle(p.text, changed) } }, CSSNestedDeclarations.prototype)];
+});
+// A nested selector as Chrome shows it: relative to `&` when it has none.
+const nestedSelector = text => {
+  const out = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    else if (c === undefined || (c === ',' && depth === 0)) { out.push(text.slice(start, i).trim()); start = i + 1; }
+  }
+  return out.map(x => (x.includes('&') ? x : `& ${x}`)).join(', ');
+};
+function makeRule(text, sheet, parent, changed, keyframe, nested) {
   const open = text.indexOf('{');
   const head = (open < 0 ? text.replace(/;$/, '') : text.slice(0, open)).trim();
   const body = open < 0 ? null : text.slice(open + 1, text.lastIndexOf('}'));
-  const s = { text, sheet, parent, changed, type: 0 };
+  const s = { text, sheet, parent, changed, type: 0, nested };
   let C;
   if (keyframe) { C = CSSKeyframeRule; s.type = 8; s.selector = head; s.style = ruleStyle(body || '', changed); }
   else if (head[0] === '@') {
@@ -7836,7 +8029,7 @@ function makeRule(text, sheet, parent, changed, keyframe) {
       C = g[0]; s.type = g[1]; s.head = head; s.cond = cond;
       s.rules = [];
       const r = { [KEY]: s };
-      s.rules = splitRules(body).map(t => makeRule(t, sheet, r, changed, false));
+      s.rules = nested ? bodyRules(body, sheet, r, changed) : splitRules(body).map(t => makeRule(t, sheet, r, changed, false));
       const rule = Object.setPrototypeOf(r, C.prototype);
       for (const x of s.rules) x[KEY].parent = rule;
       return rule;
@@ -7849,28 +8042,42 @@ function makeRule(text, sheet, parent, changed, keyframe) {
     }
     if (name === 'import') { C = CSSImportRule; s.type = 3; }
     else if (name === 'font-face') { C = CSSFontFaceRule; s.type = 5; s.style = ruleStyle(body || '', changed, true); }
-    else if (name === 'page') { C = CSSPageRule; s.type = 6; s.selector = cond; s.style = ruleStyle(body || '', changed); }
-    else if (name === 'namespace') { C = CSSNamespaceRule; s.type = 10; }
+    else if (name === 'page') { C = CSSPageRule; s.type = 6; s.rules = []; s.selector = cond; s.style = ruleStyle(body || '', changed); }
+    else if (name === 'namespace') {
+      C = CSSNamespaceRule; s.type = 10;
+      const m = /^([-\w]*)\s*(?:url\(\s*)?["']?([^"')]*)/.exec(cond.startsWith('url(') ? ' ' + cond : cond);
+      s.prefix = m[1]; s.uri = m[2].trim();
+    }
+    else if (name === 'counter-style' && body !== null) { C = CSSCounterStyleRule; s.type = 11; s.cond = cond; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'font-palette-values' && body !== null) { C = CSSFontPaletteValuesRule; s.cond = cond; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'view-transition' && body !== null) { C = CSSViewTransitionRule; s.head = head; s.fields = descriptors(body); }
+    else if (name === 'position-try' && body !== null) { C = CSSPositionTryRule; s.cond = cond; s.style = ruleStyle(body, changed); }
     else if (name === 'property' && body !== null) { C = CSSPropertyRule; s.cond = cond; s.fields = descriptors(body); }
     else if (name === 'layer') { C = CSSLayerStatementRule; s.cond = cond; }
     else C = CSSRule;
   } else {
-    C = CSSStyleRule; s.type = 1; s.selector = head; s.raw = text; s.dirty = false;
-    s.style = ruleStyle(body || '', () => { s.dirty = true; changed(); });
+    s.type = 1; s.selector = nested ? nestedSelector(head) : head; s.rules = [];
+    const rule = Object.setPrototypeOf({ [KEY]: s }, CSSStyleRule.prototype);
+    let decls = body || '';
+    if (decls.includes('{')) { const all = decls; decls = ''; s.rules = bodyRules(all, sheet, rule, changed, t => { decls = t; }); }
+    s.style = ruleStyle(decls, changed);
+    return rule;
   }
   return Object.setPrototypeOf({ [KEY]: s }, C.prototype);
 }
-function insertInto(rules, text, index, sheet, parent, changed) {
+function insertInto(rules, text, index, sheet, parent, changed, nested) {
   index = index === undefined ? 0 : index >>> 0;
+  if (index > rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'insertRule' on '${parent.constructor.name}': the index ${index} must be less than or equal to the length of the rule list.`);
   if (index > rules.length) throw domErr('IndexSizeError', `Failed to execute 'insertRule': The index provided (${index}) is larger than the maximum index (${rules.length}).`);
   const parts = splitRules(stripComments(String(text)));
   if (parts.length !== 1 || (!parts[0].includes('{') && !/^@(import|namespace|charset|layer)\b/i.test(parts[0]))) throw domErr('SyntaxError', `Failed to execute 'insertRule': Failed to parse the rule '${text}'.`);
-  rules.splice(index, 0, makeRule(parts[0], sheet, parent, changed, false));
+  rules.splice(index, 0, makeRule(parts[0], sheet, parent, changed, false, nested));
   changed();
   return index;
 }
-function deleteFrom(rules, index, changed) {
+function deleteFrom(rules, index, changed, parent) {
   index >>>= 0;
+  if (index >= rules.length && parent) throw domErr('IndexSizeError', `Failed to execute 'deleteRule' on '${parent.constructor.name}': the index ${index} is greater than the length of the rule list.`);
   if (index >= rules.length) throw domErr('IndexSizeError', `Failed to execute 'deleteRule': The index provided (${index}) is larger than the maximum index (${rules.length - 1}).`);
   rules.splice(index, 1);
   changed();
@@ -7878,6 +8085,7 @@ function deleteFrom(rules, index, changed) {
 let sheetSeq = 0;
 const dropped = new FinalizationRegistry(id => W.dropConstructed(id));
 const dirtySheets = new Set();
+I.flushSheets = () => { if (dirtySheets.size) flushSheets(); };
 function flushSheets() {
   const list = [...dirtySheets];
   dirtySheets.clear();
@@ -8806,9 +9014,10 @@ I.WC = {
   W, attachShadow, shadowRootOf, assignedSlotOf, assignedNodes, retargeter, trimRelated, sheetOf, styleSheets, adopted, setAdopted, timeline, animate, animationsOf, frameWindow,
 };
 I.assign(I, { ShadowRoot, frameWindowById, parentWindow, framesObject, parentFramesObject, blankFrameMarkup, registerProperty });
-for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+for (const [C, tag] of [[ShadowRoot, 'ShadowRoot'], [CustomElementRegistry, 'CustomElementRegistry'], [CSSStyleSheet, 'CSSStyleSheet'], [Animation, 'Animation'], [AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect'], [DocumentTimeline, 'DocumentTimeline'], [CSSRuleList, 'CSSRuleList'], [MediaList, 'MediaList'], [CSSRule, 'CSSRule'], [CSSStyleRule, 'CSSStyleRule'], [CSSGroupingRule, 'CSSGroupingRule'], [CSSConditionRule, 'CSSConditionRule'], [CSSMediaRule, 'CSSMediaRule'], [CSSSupportsRule, 'CSSSupportsRule'], [CSSContainerRule, 'CSSContainerRule'], [CSSScopeRule, 'CSSScopeRule'], [CSSPropertyRule, 'CSSPropertyRule'], [CSSLayerBlockRule, 'CSSLayerBlockRule'], [CSSLayerStatementRule, 'CSSLayerStatementRule'], [CSSImportRule, 'CSSImportRule'], [CSSFontFaceRule, 'CSSFontFaceRule'], [CSSKeyframesRule, 'CSSKeyframesRule'], [CSSKeyframeRule, 'CSSKeyframeRule'], [CSSPageRule, 'CSSPageRule'], [CSSNamespaceRule, 'CSSNamespaceRule'],
+  ...[CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule].map(C => [C, C.name])]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
 ({ customElements, CustomElementRegistry, ShadowRoot, StyleSheet, CSSStyleSheet, StyleSheetList, CSSRuleList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSPropertyRule, CSSScopeRule, AnimationPlaybackEvent, CSSMediaRule,
-  CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
+  CSSSupportsRule, CSSImportRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSPageRule, CSSNamespaceRule, CSSNestedDeclarations, CSSStartingStyleRule, CSSCounterStyleRule, CSSFontPaletteValuesRule, CSSViewTransitionRule, CSSPositionTryRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSContainerRule, MediaList,
   Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline });
 }
 //# chunk intl
@@ -10795,6 +11004,7 @@ defineProps(SVGElement.prototype, {
   getBoundingClientRect() { I.loadChunk('dom'); return isOuter(this) ? I.Element.prototype.getBoundingClientRect.call(this) : clientBoxes(this)[0] || new G.DOMRect(0, 0, 0, 0); },
 });
 getters(SVGElement.prototype, {
+  attributeStyleMap() { return I.memo(this, 'asm', () => { I.loadChunk('typed'); return I.styleMap(this); }); },
   ownerSVGElement() { for (let p = N.parent(this[ID]); p != null && N.kind(p) === 1; p = N.parent(p)) { const i = N.wrap(p); if (i[3] === 1 && i[2] === 'svg') return wrap(p); } return null; },
   viewportElement() { return this.ownerSVGElement; },
   nearestViewportElement() { return this.ownerSVGElement; },

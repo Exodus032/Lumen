@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["reflect", "elements", "internals", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
 # Tables that list what each browser has, compared as sets.
 LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}
@@ -74,6 +74,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
         done.set()
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            pass  # (A browser killed with connections open.)
 
     def log_message(self, *_):
         pass

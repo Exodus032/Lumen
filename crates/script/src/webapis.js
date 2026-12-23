@@ -570,3 +570,548 @@ const registry = I.highlights = Object.create(HighlightRegistry.prototype);
 registry[KEY] = new Map();
 ({ Highlight, HighlightRegistry });
 }
+//# chunk typed
+'use strict';
+{
+const { I, N } = this;
+I.loadChunk('win');
+I.loadChunk('dom');
+// CSS Typed OM: values as objects over the same declarations and computed
+// styles the string APIs use.
+const { KEY, getters, domErr, cssBlock, cssName } = I;
+const G = globalThis;
+const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+const MAKE = Symbol('make');
+
+// --- units ------------------------------------------------------------------
+const UNITS = { percent: 'percent', number: '', fr: 'flex' };
+for (const [kind, names] of Object.entries({
+  length: 'em rem ex rex ch rch ic ric lh rlh cap rcap vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax cm mm in pt pc px q',
+  angle: 'deg grad rad turn', time: 's ms', frequency: 'hz khz', resolution: 'dpi dpcm dppx x',
+})) for (const u of names.split(' ')) UNITS[u] = kind;
+// Units convertible into each other: factor to the first one.
+const CANON = [{ px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 96 / 72, pc: 16 }, { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 }, { s: 1, ms: 0.001 }, { hz: 1, khz: 1000 }, { dppx: 1, x: 1, dpi: 1 / 96, dpcm: 2.54 / 96 }];
+const groupOf = unit => CANON.find(g => unit in g);
+const unitName = u => { u = String(u).toLowerCase(); return u === '%' ? 'percent' : u; };
+// (Six significant digits, as `%g` prints them.)
+const print = n => {
+  if (!n) return '0';
+  const e = Math.floor(Math.log10(Math.abs(Number(n.toPrecision(6)))));
+  if (e >= -5 && e < 6) return String(Number(n.toPrecision(6)));
+  const [m, x] = n.toExponential(5).split('e');
+  return `${Number(m)}e${x[0]}${x.slice(1).padStart(2, '0')}`;
+};
+
+// --- values -----------------------------------------------------------------
+class CSSStyleValue {
+  constructor(token, text, property) { if (token !== MAKE) illegal('CSSStyleValue'); this[KEY] = { text, property }; }
+  toString() { return this[KEY].text; }
+  static parse(property, text) { return parseAll(property, text, 'parse', arguments.length)[0]; }
+  static parseAll(property, text) { return parseAll(property, text, 'parseAll', arguments.length); }
+}
+const sameType = (a, b) => { const k = Object.keys(a), l = Object.keys(b); return k.length === l.length && k.every(x => a[x] === b[x]); };
+// The type of a sum: equal ones, or a percentage of the other's.
+const sumType = types => {
+  let t = null;
+  for (const x of types) {
+    if (!x) return null;
+    if (t === null || sameType(t, x)) { t = x; continue; }
+    if (sameType(x, { percent: 1 }) && Object.keys(t).length === 1) continue;
+    if (sameType(t, { percent: 1 }) && Object.keys(x).length === 1) { t = x; continue; }
+    return null;
+  }
+  return t;
+};
+const numeric = v => { if (v instanceof CSSNumericValue) return v; v = Number(v); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); return new CSSUnitValue(v, 'number'); };
+const mismatch = on => { throw new TypeError(`${on}Incompatible types`); };
+const inner = v => { const s = v[TEXT](); return v instanceof CSSUnitValue || !s.startsWith('calc(') ? s : s.slice(4); };
+const TEXT = Symbol('text');
+class CSSNumericValue extends CSSStyleValue {
+  constructor(token) { if (token !== MAKE) illegal('CSSNumericValue'); super(MAKE); }
+  add(...v) { return combine('add', this, v.map(numeric)); }
+  sub(...v) { return combine('sub', this, v.map(numeric).map(negate)); }
+  mul(...v) { return multiply('mul', [...flat(this, CSSMathProduct), ...v.map(numeric)]); }
+  div(...v) {
+    return multiply('div', [...flat(this, CSSMathProduct), ...v.map(numeric).map(x => {
+      if (!(x instanceof CSSUnitValue) || x.unit !== 'number') return new CSSMathInvert(x);
+      if (!x.value) throw new RangeError("Failed to execute 'div' on 'CSSNumericValue': Can't divide-by-zero");
+      return new CSSUnitValue(1 / x.value, 'number');
+    })]);
+  }
+  min(...v) { return extreme('min', CSSMathMin, this, v); }
+  max(...v) { return extreme('max', CSSMathMax, this, v); }
+  equals(...v) { return v.map(numeric).every(x => equal(this, x)); }
+  to(unit) {
+    const on = "Failed to execute 'to' on 'CSSNumericValue': ";
+    unit = unitName(unit);
+    if (!(unit in UNITS)) throw domErr('SyntaxError', `${on}Invalid unit for conversion`);
+    const terms = canonical(this), g = groupOf(unit), base = g ? Object.keys(g)[0] : unit;
+    if (!terms || terms.size !== 1 || !terms.has(base)) throw new TypeError(`${on}Cannot convert to ${unit}`);
+    return new CSSUnitValue(terms.get(base) / (g ? g[unit] : 1), unit);
+  }
+  toSum(...units) {
+    const on = "Failed to execute 'toSum' on 'CSSNumericValue': ";
+    const terms = canonical(this);
+    if (!terms) throw new TypeError(`${on}Invalid value for conversion`);
+    if (!units.length) return new CSSMathSum(...[...terms].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([u, n]) => new CSSUnitValue(n, u)));
+    const out = units.map(u => {
+      u = unitName(u);
+      if (!(u in UNITS)) throw domErr('SyntaxError', `${on}Invalid unit for conversion`);
+      const g = groupOf(u), base = g ? Object.keys(g)[0] : u, n = terms.get(base) || 0;
+      terms.delete(base);
+      return new CSSUnitValue(n / (g ? g[u] : 1), u);
+    });
+    if (terms.size) throw new TypeError(`${on}Incompatible units for conversion`);
+    return new CSSMathSum(...out);
+  }
+  type() { return { ...typeOf(this) }; }
+  static parse(text) {
+    const v = parseNumeric(String(text));
+    if (!v) throw domErr('SyntaxError', "Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression");
+    return v;
+  }
+  toString() { return this[TEXT](); }
+}
+class CSSUnitValue extends CSSNumericValue {
+  constructor(value, unit) {
+    const on = "Failed to construct 'CSSUnitValue': ";
+    if (arguments.length < 2) throw new TypeError(`${on}2 arguments required, but only ${arguments.length} present.`);
+    value = Number(value);
+    if (!Number.isFinite(value)) throw new TypeError(`${on}The provided double value is non-finite.`);
+    const u = unitName(unit);
+    if (!(u in UNITS)) throw new TypeError(`${on}Invalid unit: ${unit}`);
+    super(MAKE);
+    this[KEY] = { value, unit: u };
+  }
+  get value() { return this[KEY].value; }
+  set value(v) { v = Number(v); if (!Number.isFinite(v)) throw new TypeError("Failed to set the 'value' property on 'CSSUnitValue': The provided double value is non-finite."); this[KEY].value = v; }
+  get unit() { return this[KEY].unit; }
+  [TEXT]() { const { value, unit } = this[KEY]; return print(value) + (unit === 'number' ? '' : unit === 'percent' ? '%' : unit); }
+}
+// Values by index (`values`, the parts of a transform, of unparsed text).
+const indexed = (o, items) => { items.forEach((v, i) => { o[i] = v; }); return o; };
+const list = o => { const out = []; for (let i = 0; Object.hasOwn(o, i); i++) out.push(o[i]); return out; };
+const iterable = C => {
+  I.defineProps(C.prototype, {
+    entries() { return list(this).entries(); }, keys() { return list(this).keys(); }, values() { return list(this).values(); },
+    forEach(f, self) { list(this).forEach((v, i) => f.call(self, v, i, this)); },
+  });
+  Object.defineProperty(C.prototype, Symbol.iterator, { value: C.prototype.values, writable: true, configurable: true });
+};
+class CSSNumericArray { constructor(token, items) { if (token !== MAKE) illegal('CSSNumericArray'); Object.freeze(indexed(this, items)); } get length() { return list(this).length; } }
+iterable(CSSNumericArray);
+class CSSMathValue extends CSSNumericValue {
+  constructor(token, operator) { if (token !== MAKE) illegal('CSSMathValue'); super(MAKE); this[KEY] = { operator }; }
+  get operator() { return this[KEY].operator; }
+}
+const operands = (name, args) => {
+  const on = `Failed to construct '${name}': `;
+  if (!args.length) throw domErr('SyntaxError', `${on}Arguments can't be empty`);
+  return args.map(numeric);
+};
+const many = (o, name, args, sum) => {
+  const v = operands(name, args);
+  if (sum && !sumType(v.map(typeOf))) mismatch(`Failed to construct '${name}': `);
+  o[KEY].values = new CSSNumericArray(MAKE, v);
+};
+const valuesOf = o => list(o[KEY].values);
+const valuesGetter = { values() { return this[KEY].values; } };
+const oneGetter = { value() { return this[KEY].value; } };
+class CSSMathSum extends CSSMathValue {
+  constructor(...args) { super(MAKE, 'sum'); many(this, 'CSSMathSum', args, true); }
+  [TEXT]() { return `calc(${valuesOf(this).map((v, i) => (v instanceof CSSMathNegate ? `${i ? ' - ' : '-'}${inner(v.value)}` : `${i ? ' + ' : ''}${inner(v)}`)).join('')})`; }
+}
+class CSSMathProduct extends CSSMathValue {
+  constructor(...args) { super(MAKE, 'product'); many(this, 'CSSMathProduct', args); }
+  [TEXT]() { return `calc(${valuesOf(this).map((v, i) => (v instanceof CSSMathInvert ? `${i ? ' / ' : '1 / '}${inner(v.value)}` : `${i ? ' * ' : ''}${inner(v)}`)).join('')})`; }
+}
+class CSSMathNegate extends CSSMathValue {
+  constructor(v) { super(MAKE, 'negate'); this[KEY].value = operands('CSSMathNegate', [v])[0]; }
+  [TEXT]() { return `calc(-${inner(this.value)})`; }
+}
+class CSSMathInvert extends CSSMathValue {
+  constructor(v) { super(MAKE, 'invert'); this[KEY].value = operands('CSSMathInvert', [v])[0]; }
+  [TEXT]() { return `calc(1 / ${inner(this.value)})`; }
+}
+class CSSMathMin extends CSSMathValue {
+  constructor(...args) { super(MAKE, 'min'); many(this, 'CSSMathMin', args, true); }
+  [TEXT]() { return `min(${valuesOf(this).map(inner).join(', ')})`; }
+}
+class CSSMathMax extends CSSMathValue {
+  constructor(...args) { super(MAKE, 'max'); many(this, 'CSSMathMax', args, true); }
+  [TEXT]() { return `max(${valuesOf(this).map(inner).join(', ')})`; }
+}
+class CSSMathClamp extends CSSMathValue {
+  constructor(lower, value, upper) {
+    super(MAKE, 'clamp');
+    const v = operands('CSSMathClamp', [lower, value, upper]);
+    if (!sumType(v.map(typeOf))) mismatch("Failed to construct 'CSSMathClamp': ");
+    Object.assign(this[KEY], { lower: v[0], value: v[1], upper: v[2] });
+  }
+  [TEXT]() { return `clamp(${[this.lower, this.value, this.upper].map(inner).join(', ')})`; }
+}
+for (const C of [CSSMathSum, CSSMathProduct, CSSMathMin, CSSMathMax]) getters(C.prototype, valuesGetter);
+for (const C of [CSSMathNegate, CSSMathInvert]) getters(C.prototype, oneGetter);
+getters(CSSMathClamp.prototype, { lower() { return this[KEY].lower; }, value() { return this[KEY].value; }, upper() { return this[KEY].upper; } });
+
+function typeOf(v) {
+  if (v instanceof CSSUnitValue) { const k = UNITS[v.unit]; return k ? { [k]: 1 } : {}; }
+  if (v instanceof CSSMathNegate || v instanceof CSSMathClamp) return typeOf(v.value);
+  if (v instanceof CSSMathInvert) return Object.fromEntries(Object.entries(typeOf(v.value)).map(([k, n]) => [k, -n]));
+  if (!(v instanceof CSSMathProduct)) return sumType(valuesOf(v).map(typeOf));
+  const out = {};
+  for (const x of valuesOf(v)) for (const [k, n] of Object.entries(typeOf(x))) { out[k] = (out[k] || 0) + n; if (!out[k]) delete out[k]; }
+  return out;
+}
+const flat = (v, C) => (v instanceof C ? valuesOf(v) : [v]);
+const negate = v => (v instanceof CSSUnitValue ? new CSSUnitValue(-v.value, v.unit) : v instanceof CSSMathNegate ? v.value : new CSSMathNegate(v));
+const oneUnit = v => v.every(x => x instanceof CSSUnitValue && x.unit === v[0].unit);
+const combine = (name, first, rest) => {
+  const v = [...flat(first, CSSMathSum), ...rest];
+  if (!sumType(v.map(typeOf))) mismatch(`Failed to execute '${name}' on 'CSSNumericValue': `);
+  return oneUnit(v) ? new CSSUnitValue(v.reduce((a, x) => a + x.value, 0), v[0].unit) : new CSSMathSum(...v);
+};
+const multiply = (name, v) => {
+  const scaled = v.every(x => x instanceof CSSUnitValue) ? v.filter(x => x.unit !== 'number') : null;
+  return scaled && scaled.length < 2 ? new CSSUnitValue(v.reduce((a, x) => a * x.value, 1), scaled.length ? scaled[0].unit : 'number') : new CSSMathProduct(...v);
+};
+const extreme = (name, C, first, rest) => {
+  const v = [...flat(first, C), ...rest.map(numeric)];
+  if (!sumType(v.map(typeOf))) mismatch(`Failed to execute '${name}' on 'CSSNumericValue': `);
+  return oneUnit(v) ? new CSSUnitValue(Math[name](...v.map(x => x.value)), v[0].unit) : new C(...v);
+};
+const equal = (a, b) => {
+  if (a.constructor !== b.constructor) return false;
+  if (a instanceof CSSUnitValue) return a.value === b.value && a.unit === b.unit;
+  if (a instanceof CSSMathClamp) return equal(a.lower, b.lower) && equal(a.value, b.value) && equal(a.upper, b.upper);
+  if (a[KEY].value) return equal(a.value, b.value);
+  const x = valuesOf(a), y = valuesOf(b);
+  return x.length === y.length && x.every((v, i) => equal(v, y[i]));
+};
+// A sum of plain units as canonical unit → number; null when it is none.
+const canonical = v => {
+  if (v instanceof CSSUnitValue) { const g = groupOf(v.unit); return new Map([[g ? Object.keys(g)[0] : v.unit, v.value * (g ? g[v.unit] : 1)]]); }
+  if (v instanceof CSSMathNegate) { const m = canonical(v.value); if (m) for (const [k, n] of m) m.set(k, -n); return m; }
+  if (v instanceof CSSMathInvert) { const m = canonical(v.value); return m && m.size === 1 && m.has('number') && m.get('number') ? new Map([['number', 1 / m.get('number')]]) : null; }
+  if (v instanceof CSSMathSum) {
+    const out = new Map();
+    for (const x of valuesOf(v)) { const m = canonical(x); if (!m) return null; for (const [k, n] of m) out.set(k, (out.get(k) || 0) + n); }
+    return out;
+  }
+  if (v instanceof CSSMathProduct) {
+    let out = new Map([['number', 1]]);
+    for (const x of valuesOf(v)) {
+      const m = canonical(x);
+      if (!m) return null;
+      const [by, terms] = m.size === 1 && m.has('number') ? [m, out] : [out, m];
+      if (by.size !== 1 || !by.has('number')) return null;
+      const f = by.get('number');
+      out = new Map([...terms].map(([k, n]) => [k, n * f]));
+    }
+    return out;
+  }
+  const all = v instanceof CSSMathClamp ? [v.lower, v.value, v.upper].map(canonical) : valuesOf(v).map(canonical);
+  if (!all.every(m => m && m.size === 1 && [...m.keys()][0] === [...all[0].keys()][0])) return null;
+  const n = all.map(m => [...m.values()][0]), k = [...all[0].keys()][0];
+  return new Map([[k, v instanceof CSSMathMin ? Math.min(...n) : v instanceof CSSMathMax ? Math.max(...n) : Math.max(n[0], Math.min(n[1], n[2]))]]);
+};
+
+// --- parsing ----------------------------------------------------------------
+const NUMBER = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?(%|[a-z]+)?$/i;
+const unitValue = text => {
+  const m = NUMBER.exec(text);
+  if (!m) return null;
+  const unit = m[1] ? unitName(m[1]) : 'number';
+  return unit in UNITS ? new CSSUnitValue(parseFloat(text), unit) : null;
+};
+function parseNumeric(text) {
+  text = text.trim();
+  const plain = unitValue(text);
+  if (plain) return plain;
+  const tokens = text.match(/[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?(?:%|[a-z]+)?|(?:calc|min|max|clamp)\(|[-+*\/(),]|\s+|[^]/gi) || [];
+  let i = 0;
+  const skip = () => { while (i < tokens.length && !tokens[i].trim()) i++; };
+  const args = () => { const out = [sum()]; for (skip(); tokens[i] === ','; skip()) { i++; out.push(sum()); } if (tokens[i++] !== ')') throw 0; return out; };
+  const atom = () => {
+    skip();
+    const k = (tokens[i++] || '').toLowerCase();
+    if (k === '(' || k === 'calc(') { const v = sum(); skip(); if (tokens[i++] !== ')') throw 0; return v; }
+    if (k === 'min(') return new CSSMathMin(...args());
+    if (k === 'max(') return new CSSMathMax(...args());
+    if (k === 'clamp(') { const a = args(); if (a.length !== 3) throw 0; return new CSSMathClamp(...a); }
+    const v = unitValue(k);
+    if (!v) throw 0;
+    return v;
+  };
+  const product = () => {
+    const v = [atom()];
+    for (skip(); tokens[i] === '*' || tokens[i] === '/'; skip()) {
+      const by = tokens[i++] === '/', x = atom();
+      v.push(!by ? x : x instanceof CSSUnitValue && x.unit === 'number' && x.value ? new CSSUnitValue(1 / x.value, 'number') : new CSSMathInvert(x));
+    }
+    return v.length === 1 ? v[0] : multiply('', v);
+  };
+  const sum = () => {
+    const v = [product()];
+    for (skip(); /^[-+]/.test(tokens[i] || ''); skip()) {
+      // `+`/`-` with blanks around it.
+      if (tokens[i].length > 1 || tokens[i - 1].trim() || (tokens[i + 1] || 'x').trim()) throw 0;
+      const minus = tokens[i++] === '-', x = product();
+      const same = v.findIndex(y => y instanceof CSSUnitValue && x instanceof CSSUnitValue && y.unit === x.unit);
+      if (same >= 0) v[same] = new CSSUnitValue(v[same].value + (minus ? -x.value : x.value), x.unit);
+      else v.push(minus ? new CSSMathNegate(x) : x);
+    }
+    return v.length === 1 ? v[0] : new CSSMathSum(...v);
+  };
+  try {
+    if (!/^(calc|min|max|clamp)\(/i.test(text)) return null;
+    const v = atom();
+    skip();
+    if (i < tokens.length) return null;
+    return v instanceof CSSUnitValue ? new CSSMathSum(v) : v;
+  } catch (_) { return null; }
+}
+class CSSKeywordValue extends CSSStyleValue {
+  constructor(value) { super(MAKE); value = String(value); if (!value) throw new TypeError("Failed to construct 'CSSKeywordValue': CSSKeywordValue does not support empty strings"); this[KEY].value = value; }
+  get value() { return this[KEY].value; }
+  set value(v) { v = String(v); if (!v) throw new TypeError("Failed to set the 'value' property on 'CSSKeywordValue': CSSKeywordValue does not support empty strings"); this[KEY].value = v; }
+  toString() { return this[KEY].value; }
+}
+class CSSVariableReferenceValue {
+  constructor(variable, fallback = null) {
+    variable = String(variable);
+    if (!/^--./.test(variable)) throw new TypeError("Failed to construct 'CSSVariableReferenceValue': Invalid custom property name");
+    if (fallback !== null && !(fallback instanceof CSSUnparsedValue)) throw new TypeError("Failed to construct 'CSSVariableReferenceValue': parameter 2 is not of type 'CSSUnparsedValue'.");
+    this[KEY] = { variable, fallback };
+  }
+  get variable() { return this[KEY].variable; }
+  set variable(v) { v = String(v); if (!/^--./.test(v)) throw new TypeError("Failed to set the 'variable' property on 'CSSVariableReferenceValue': Invalid custom property name"); this[KEY].variable = v; }
+  get fallback() { return this[KEY].fallback; }
+}
+class CSSUnparsedValue extends CSSStyleValue {
+  constructor(members) { super(MAKE); indexed(this, [...members].map(m => (m instanceof CSSVariableReferenceValue ? m : String(m)))); }
+  get length() { return list(this).length; }
+  toString() { return list(this).map(m => (typeof m === 'string' ? m : `var(${m.variable}${m.fallback ? `,${m.fallback}` : ''})`)).join(''); }
+}
+iterable(CSSUnparsedValue);
+const closing = (text, from) => { let depth = 1; for (let i = from; i < text.length; i++) { if (text[i] === '(') depth++; else if (text[i] === ')' && !--depth) return i; } return text.length; };
+const unparsed = text => {
+  const out = [];
+  let rest = text;
+  for (let m; (m = /\bvar\(\s*(--[^\s,)]+)\s*/i.exec(rest));) {
+    const end = closing(rest, m.index + 4), after = m.index + m[0].length;
+    if (m.index) out.push(rest.slice(0, m.index));
+    out.push(new CSSVariableReferenceValue(m[1], rest[after] === ',' ? unparsed(rest.slice(after + 1, end)) : null));
+    rest = rest.slice(end + 1);
+  }
+  if (rest) out.push(rest);
+  return new CSSUnparsedValue(out);
+};
+class CSSImageValue extends CSSStyleValue { constructor(token, text, property) { if (token !== MAKE) illegal('CSSImageValue'); super(MAKE, text, property); } }
+
+// --- transforms -------------------------------------------------------------
+class CSSTransformComponent {
+  constructor(token, is2D) { if (token !== MAKE) illegal('CSSTransformComponent'); this[KEY] = { is2D }; }
+  get is2D() { return this[KEY].is2D; }
+  set is2D(v) { this[KEY].is2D = !!v; }
+  toMatrix() {
+    const parts = Object.values(this[KEY]).filter(v => v instanceof CSSNumericValue);
+    if (parts.some(v => v.type().percent || (v.type().length && !(v.toSum && [...(canonical(v) || new Map([['em', 1]])).keys()].every(k => k === 'px'))))) throw new TypeError("Failed to execute 'toMatrix' on 'CSSTransformComponent': Cannot create matrix if units are not compatible with px");
+    return new G.DOMMatrix(String(this));
+  }
+}
+const component = (C, fields) => {
+  for (const [k, check] of Object.entries(fields)) getters(C.prototype, { [k]: [function () { return this[KEY][k]; }, function (v) { this[KEY][k] = check(v, C.name); }] });
+};
+const typed = (kind, why) => (v, name) => {
+  if (kind === '') v = numeric(v);
+  const t = v instanceof CSSNumericValue ? Object.keys(typeOf(v) || { x: 1 }) : ['x'];
+  if (kind === '' ? t.length : t.length !== 1 || (t[0] !== kind && !(kind === 'length' && t[0] === 'percent' && !why.includes('Z')))) throw new TypeError(`Failed to construct '${name}': ${why}`);
+  return v;
+};
+const LENGTH = typed('length', 'Must pass length or percentage to X and Y of CSSTranslate'), LENGTH_Z = typed('length', 'Must pass length to Z of CSSTranslate');
+const angle = name => typed('angle', `${name} must be an angle`);
+const NUM = typed('', 'Must specify a number');
+class CSSTranslate extends CSSTransformComponent {
+  constructor(x, y, z) { super(MAKE, z === undefined); Object.assign(this[KEY], { x: LENGTH(x, 'CSSTranslate'), y: LENGTH(y, 'CSSTranslate'), z: z === undefined ? CSSpx(0) : LENGTH_Z(z, 'CSSTranslate') }); }
+  toString() { return this.is2D ? `translate(${this.x}, ${this.y})` : `translate3d(${this.x}, ${this.y}, ${this.z})`; }
+}
+const CSSpx = n => new CSSUnitValue(n, 'px');
+component(CSSTranslate, { x: LENGTH, y: LENGTH, z: LENGTH_Z });
+class CSSScale extends CSSTransformComponent {
+  constructor(x, y, z) { super(MAKE, z === undefined); Object.assign(this[KEY], { x: NUM(x, 'CSSScale'), y: NUM(y, 'CSSScale'), z: z === undefined ? numeric(1) : NUM(z, 'CSSScale') }); }
+  toString() { return this.is2D ? `scale(${this.x}, ${this.y})` : `scale3d(${this.x}, ${this.y}, ${this.z})`; }
+}
+component(CSSScale, { x: NUM, y: NUM, z: NUM });
+const ANGLE = angle('CSSRotate.angle');
+class CSSRotate extends CSSTransformComponent {
+  constructor(...a) {
+    super(MAKE, a.length === 1);
+    if (a.length !== 1 && a.length !== 4) throw new TypeError("Failed to construct 'CSSRotate': No matching constructor signature.");
+    const [x, y, z, t] = a.length === 1 ? [0, 0, 1, a[0]] : a;
+    Object.assign(this[KEY], { x: NUM(x, 'CSSRotate'), y: NUM(y, 'CSSRotate'), z: NUM(z, 'CSSRotate'), angle: ANGLE(t, 'CSSRotate') });
+  }
+  toString() { return this.is2D ? `rotate(${this.angle})` : `rotate3d(${this.x}, ${this.y}, ${this.z}, ${this.angle})`; }
+}
+component(CSSRotate, { x: NUM, y: NUM, z: NUM, angle: ANGLE });
+const AX = angle('ax'), AY = angle('ay');
+class CSSSkew extends CSSTransformComponent {
+  constructor(ax, ay) { super(MAKE, true); Object.assign(this[KEY], { ax: AX(ax, 'CSSSkew'), ay: AY(ay, 'CSSSkew') }); }
+  toString() { return String(this.ay) === '0deg' ? `skew(${this.ax})` : `skew(${this.ax}, ${this.ay})`; }
+}
+component(CSSSkew, { ax: AX, ay: AY });
+class CSSSkewX extends CSSTransformComponent { constructor(ax) { super(MAKE, true); this[KEY].ax = AX(ax, 'CSSSkewX'); } toString() { return `skewX(${this.ax})`; } }
+component(CSSSkewX, { ax: AX });
+class CSSSkewY extends CSSTransformComponent { constructor(ay) { super(MAKE, true); this[KEY].ay = AY(ay, 'CSSSkewY'); } toString() { return `skewY(${this.ay})`; } }
+component(CSSSkewY, { ay: AY });
+const DISTANCE = (v, name) => (typeof v === 'string' || v instanceof CSSKeywordValue ? new CSSKeywordValue(String(v)) : typed('length', 'Must pass length to CSSPerspective Z')(v, name));
+class CSSPerspective extends CSSTransformComponent { constructor(length) { super(MAKE, false); this[KEY].length = DISTANCE(length, 'CSSPerspective'); } toString() { return `perspective(${this.length})`; } }
+component(CSSPerspective, { length: DISTANCE });
+class CSSMatrixComponent extends CSSTransformComponent {
+  constructor(matrix, options) { super(MAKE, options && options.is2D !== undefined ? !!options.is2D : matrix.is2D); this[KEY].matrix = G.DOMMatrix.fromMatrix(matrix); }
+  toString() { return String(this.matrix); }
+  toMatrix() { return G.DOMMatrix.fromMatrix(this.matrix); }
+}
+component(CSSMatrixComponent, { matrix: m => G.DOMMatrix.fromMatrix(m) });
+class CSSTransformValue extends CSSStyleValue {
+  constructor(parts) {
+    super(MAKE);
+    parts = [...parts];
+    if (!parts.length) throw new TypeError("Failed to construct 'CSSTransformValue': CSSTransformValue must have at least one component");
+    if (!parts.every(p => p instanceof CSSTransformComponent)) throw new TypeError("Failed to construct 'CSSTransformValue': Failed to convert value to 'CSSTransformComponent'.");
+    indexed(this, parts);
+  }
+  get length() { return list(this).length; }
+  get is2D() { return list(this).every(p => p.is2D); }
+  toMatrix() { return list(this).reduce((m, p) => m.multiply(p.toMatrix()), new G.DOMMatrix()); }
+  toString() { return list(this).join(' '); }
+}
+iterable(CSSTransformValue);
+const zero = CSSpx(0), one = numeric(1);
+const FUNCTIONS = {
+  translate: (x, y = zero) => new CSSTranslate(x, y), translatex: x => new CSSTranslate(x, zero), translatey: y => new CSSTranslate(zero, y),
+  translatez: z => new CSSTranslate(zero, zero, z), translate3d: (x, y, z) => new CSSTranslate(x, y, z),
+  scale: (x, y = x) => new CSSScale(x, y), scalex: x => new CSSScale(x, one), scaley: y => new CSSScale(one, y), scalez: z => new CSSScale(one, one, z), scale3d: (x, y, z) => new CSSScale(x, y, z),
+  rotate: a => new CSSRotate(a), rotatex: a => new CSSRotate(1, 0, 0, a), rotatey: a => new CSSRotate(0, 1, 0, a), rotatez: a => new CSSRotate(0, 0, 1, a), rotate3d: (x, y, z, a) => new CSSRotate(x, y, z, a),
+  skew: (x, y = new CSSUnitValue(0, 'deg')) => new CSSSkew(x, y), skewx: a => new CSSSkewX(a), skewy: a => new CSSSkewY(a), perspective: d => new CSSPerspective(d),
+};
+// (null when a part is no plain number.)
+const transform = text => {
+  const parts = [];
+  for (let rest = text.trim(); rest;) {
+    const m = /^([a-z0-9]+)\(/i.exec(rest);
+    if (!m) return null;
+    const end = closing(rest, m[0].length), name = m[1].toLowerCase(), body = rest.slice(m[0].length, end);
+    rest = rest.slice(end + 1).trim();
+    if (name.startsWith('matrix')) { parts.push(new CSSMatrixComponent(new G.DOMMatrix(`${name}(${body})`))); continue; }
+    const args = commas(body).map(a => (a === 'none' ? new CSSKeywordValue('none') : parseNumeric(a)));
+    // (A unitless zero is a length or an angle here.)
+    const zeros = name.startsWith('translate') ? 'px' : /^(skew|rotate)/.test(name) ? 'deg' : null;
+    if (!FUNCTIONS[name] || args.includes(null)) return null;
+    try { parts.push(FUNCTIONS[name](...args.map((a, i) => (zeros && a instanceof CSSUnitValue && a.unit === 'number' && (name !== 'rotate3d' || i === 3) ? new CSSUnitValue(a.value, zeros) : a)))); } catch (_) { return null; }
+  }
+  return parts.length ? new CSSTransformValue(parts) : null;
+};
+const commas = text => {
+  const out = [];
+  let depth = 0, start = 0, quote = '';
+  for (let i = 0; i <= text.length; i++) {
+    const c = text[i];
+    if (quote) { if (c === quote) quote = ''; else if (c === '\\') i++; continue; }
+    if (c === '"' || c === "'") quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (c === undefined || (c === ',' && !depth)) { out.push(text.slice(start, i).trim()); start = i + 1; }
+  }
+  return out;
+};
+
+// --- properties -------------------------------------------------------------
+const LISTS = /^(?:transition|animation)-|^background-(?!color$)|^(?:-webkit-)?mask-|^(?:font-family|will-change)$/;
+const isColor = name => /(?:^|-)color$|^(?:fill|stroke)$/.test(name);
+const one_ = (name, text) => {
+  if (name === 'transform' && text !== 'none') return transform(text) || new CSSStyleValue(MAKE, text, name);
+  const number = parseNumeric(text);
+  if (number) return number;
+  if (/^-?[a-z][-\w]*$/i.test(text) && (!isColor(name) || /^(?:currentcolor|inherit|initial|unset|revert|revert-layer|none)$/i.test(text))) return new CSSKeywordValue(text);
+  if (/^url\(/i.test(text) && /image|content|cursor/.test(name)) return new CSSImageValue(MAKE, text, name);
+  return new CSSStyleValue(MAKE, text, name);
+};
+const reify = (name, text) => {
+  if (name.startsWith('--') || /\bvar\(/i.test(text)) return [unparsed(text)];
+  if (I.cssNamesOf(name).length > 1) return [new CSSStyleValue(MAKE, text, name)];
+  return LISTS.test(name) ? commas(text).map(t => one_(name, t)) : [one_(name, text)];
+};
+const canonicalText = (name, text) => { const block = []; return cssBlock.set(block, name, text, false) ? cssBlock.get(block, name) || text : null; };
+function parseAll(property, text, method, given) {
+  const on = `Failed to execute '${method}' on 'CSSStyleValue': `;
+  if (given < 2) throw new TypeError(`${on}2 arguments required, but only ${given} present.`);
+  const name = cssName(property);
+  if (!I.knownCss(name)) throw new TypeError(`${on}Invalid property name`);
+  text = String(text);
+  const value = name.startsWith('--') ? text : text.trim() ? canonicalText(name, text.trim()) : null;
+  if (value === null) throw new TypeError(`${on}The value provided ('${text}') could not be parsed as a '${name}'.`);
+  return reify(name, value);
+}
+const known = (property, method, C) => {
+  const name = cssName(property);
+  if (!I.knownCss(name)) throw new TypeError(`Failed to execute '${method}' on '${C}': Invalid propertyName: ${property}`);
+  return name;
+};
+const need = (n, want, method, C) => { if (n < want) throw new TypeError(`Failed to execute '${method}' on '${C}': ${want} argument${want > 1 ? 's' : ''} required, but only ${n} present.`); };
+const READ = 'StylePropertyMapReadOnly', WRITE = 'StylePropertyMap';
+class StylePropertyMapReadOnly {
+  constructor(token, source) { if (token !== MAKE) illegal(READ); this[KEY] = source; }
+  get(property) { need(arguments.length, 1, 'get', READ); return this.getAll.call(this, known(property, 'get', READ))[0]; }
+  getAll(property) { need(arguments.length, 1, 'getAll', READ); const name = known(property, 'getAll', READ), text = this[KEY].get(name); return text === '' ? [] : reify(name, text); }
+  has(property) { need(arguments.length, 1, 'has', READ); return this[KEY].get(known(property, 'has', READ)) !== ''; }
+  entries() { return this[KEY].names().map(n => [n, reify(n, this[KEY].get(n))])[Symbol.iterator](); }
+  keys() { return this[KEY].names()[Symbol.iterator](); }
+  values() { return this[KEY].names().map(n => reify(n, this[KEY].get(n)))[Symbol.iterator](); }
+  forEach(f, self) { for (const [k, v] of this.entries()) f.call(self, v, k, this); }
+  get size() { return this[KEY].names().length; }
+}
+class StylePropertyMap extends StylePropertyMapReadOnly {
+  constructor(token, source) { if (token !== MAKE) illegal(WRITE); super(MAKE, source); }
+  set(property, ...values) { need(arguments.length, 1, 'set', WRITE); const name = known(property, 'set', WRITE); write(this, name, values, 'set'); }
+  append(property, ...values) {
+    need(arguments.length, 1, 'append', WRITE);
+    const name = known(property, 'append', WRITE);
+    if (!LISTS.test(name)) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values");
+    write(this, name, [...this.getAll(name), ...values], 'append');
+  }
+  delete(property) { need(arguments.length, 1, 'delete', WRITE); this[KEY].style().removeProperty(known(property, 'delete', WRITE)); }
+  clear() { this[KEY].style().cssText = ''; }
+}
+const write = (map, name, values, method) => {
+  const fail = () => { throw new TypeError(`Failed to execute '${method}' on 'StylePropertyMap': Invalid type for property`); };
+  if (!values.length || (values.length > 1 && !LISTS.test(name))) fail();
+  const text = values.map(v => {
+    if (!(v instanceof CSSStyleValue)) { if (v !== null && typeof v === 'object') fail(); return String(v); }
+    if (name.startsWith('--') && !(v instanceof CSSUnparsedValue)) fail();
+    if (v[KEY].property && v[KEY].property !== name) fail();
+    return String(v);
+  }).join(', ');
+  let used = name.startsWith('--') ? text : canonicalText(name, text);
+  // A number out of the property's range is clamped when used.
+  if (used === null && values.length === 1 && values[0] instanceof CSSUnitValue) used = canonicalText(name, `calc(${text})`);
+  if (used === null) fail();
+  map[KEY].style().setProperty(name, used);
+};
+const declared = style => ({ style, names: () => [...Array(style().length).keys()].map(i => style().item(i)), get: name => style().getPropertyValue(name) });
+I.styleMap = el => new StylePropertyMap(MAKE, declared(() => el.style));
+I.ruleStyleMap = rule => new StylePropertyMap(MAKE, declared(() => rule.style));
+I.computedStyleMap = el => new StylePropertyMapReadOnly(MAKE, {
+  names: () => N.csAll(el[I.ID], null).map(d => d[0]).sort(),
+  get: name => { const text = N.csComputed(el[I.ID], name); return name === 'transform' && text === 'none' ? N.cs(el[I.ID], null, name) : text; },
+});
+for (const C of [StylePropertyMapReadOnly, StylePropertyMap, CSSStyleValue, CSSNumericValue]) {
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(C.prototype))) if (k !== 'constructor') Object.defineProperty(C.prototype, k, { ...d, enumerable: true });
+}
+Object.defineProperty(StylePropertyMapReadOnly.prototype, Symbol.iterator, { value: StylePropertyMapReadOnly.prototype.entries, writable: true, configurable: true });
+// `CSS.px(1)` & co.
+I.cssUnit = (name, args) => { I.needArgs(args.length, 1, name, 'CSS'); return new CSSUnitValue(args[0], name); };
+const classes = { CSSStyleValue, CSSNumericValue, CSSUnitValue, CSSNumericArray, CSSMathValue, CSSMathSum, CSSMathProduct, CSSMathNegate, CSSMathInvert, CSSMathMin, CSSMathMax, CSSMathClamp, CSSKeywordValue, CSSVariableReferenceValue, CSSUnparsedValue, CSSImageValue, CSSTransformComponent, CSSTranslate, CSSScale, CSSRotate, CSSSkew, CSSSkewX, CSSSkewY, CSSPerspective, CSSMatrixComponent, CSSTransformValue, StylePropertyMapReadOnly, StylePropertyMap };
+for (const [name, C] of Object.entries(classes)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+({ ...classes });
+}

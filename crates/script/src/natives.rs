@@ -78,7 +78,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
         "elements" | "svgparts" | "internals" => ELEMENTS,
-        "navigation" | "vitals" | "highlight" => WEBAPIS,
+        "navigation" | "vitals" | "highlight" | "typed" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -2372,6 +2372,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             value
         })
+    });
+    // The computed (not the used) value of a property.
+    def!("csComputed", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32,
+                        prop: String|
+     -> Result<String> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let mut host = sh.host.borrow_mut();
+        if prop.starts_with("--") {
+            return Ok(host.custom_property(id, &prop).unwrap_or_default());
+        }
+        let style = host.computed_style(id, None);
+        Ok(style
+            .and_then(|s| css::value_of(&s, &prop, None, false))
+            .unwrap_or_default())
     });
     def!("csAll", |sh,
                    ctx: Ctx<'js>,
