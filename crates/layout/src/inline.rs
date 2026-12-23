@@ -427,6 +427,16 @@ impl Piece {
             placed: false,
         }
     }
+
+    /// Width of the spaces hanging at the end of a line that ends with this
+    /// piece after one with `before` of them: closing an inline box, a float
+    /// and an out-of-flow box leave them at the end.
+    fn hang(&self, before: f32) -> f32 {
+        match self.kind {
+            PieceKind::End(_) | PieceKind::Float(_) | PieceKind::Abs(_) => before,
+            _ => self.trail,
+        }
+    }
 }
 
 /// An atomic inline's measured box.
@@ -817,14 +827,9 @@ fn min_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
                 cur = 0.0;
                 trail = 0.0;
             }
-            PieceKind::Text { .. } => {
-                cur += p.width;
-                trail = p.trail;
-            }
-            PieceKind::End(_) | PieceKind::Abs { .. } => cur += p.width,
             _ => {
                 cur += p.width;
-                trail = 0.0;
+                trail = p.hang(trail);
             }
         }
     }
@@ -845,14 +850,9 @@ fn max_content(tree: &mut BoxTree, ic: &InlineContent) -> f32 {
                 cur = 0.0;
                 trail = 0.0;
             }
-            PieceKind::Text { .. } => {
-                cur += p.width;
-                trail = p.trail;
-            }
-            PieceKind::End(_) | PieceKind::Abs { .. } => cur += p.width,
             _ => {
                 cur += p.width;
-                trail = 0.0;
+                trail = p.hang(trail);
             }
         }
     }
@@ -1133,6 +1133,7 @@ fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
         let avail = width - if lines == 0 { first_indent } else { 0.0 };
         lines += 1;
         let mut w = 0.0f32;
+        let mut hang = 0.0f32;
         let mut last_bp: Option<usize> = None;
         let mut last_wrap: Option<usize> = None;
         let mut j = i;
@@ -1146,9 +1147,10 @@ fn count_lines(pieces: &[Piece], width: f32, first_indent: f32) -> usize {
                 last_wrap = Some(j);
             }
             let p = pieces[j];
+            hang = p.hang(hang);
             if let Some(bp) = last_bp.or(last_wrap)
                 && p.width > 0.0
-                && w + p.width - p.trail > avail + EPS
+                && w + p.width - hang > avail + EPS
             {
                 break bp;
             }
@@ -1286,7 +1288,10 @@ fn line_extent(
         _ => false,
     };
     let counted = match ic.quirks {
-        true => pieces.iter().rposition(solid).map_or(pieces.len(), |i| i + 1),
+        true => pieces
+            .iter()
+            .rposition(solid)
+            .map_or(pieces.len(), |i| i + 1),
         false => pieces.len(),
     };
     let text_like = |p: &Piece| matches!(p.kind, PieceKind::Text { .. } | PieceKind::Break(_));
@@ -1596,6 +1601,7 @@ fn layout_lines(
             let ind = if first_line { first_indent } else { 0.0 };
             let mut avail = slot.width - ind;
             let mut w = 0.0f32;
+            let mut hang = 0.0f32;
             let mut last_bp: Option<usize> = None;
             // `overflow-wrap` opportunity, used when the line has no other.
             let mut last_wrap: Option<usize> = None;
@@ -1611,13 +1617,14 @@ fn layout_lines(
                     last_wrap = Some(j);
                 }
                 let p = pieces[j];
+                hang = p.hang(hang);
                 // A piece of only hanging spaces never moves to the next
                 // line: after an atomic inline wider than the line, the
                 // space before the next one hangs instead of making an
                 // empty line (Steam's cookie buttons sat 14 px apart).
                 if let Some(bp) = last_bp.or(last_wrap)
                     && p.width - p.trail > 0.0
-                    && w + p.width - p.trail > avail.min(wrap_width) + EPS
+                    && w + p.width - hang > avail.min(wrap_width) + EPS
                 {
                     break bp;
                 }
@@ -1635,7 +1642,7 @@ fn layout_lines(
                         let mut k = j + 1;
                         while k < n && !(pieces[k - 1].break_after || pieces[k].break_before) {
                             follow += pieces[k].width;
-                            follow_trail = pieces[k].trail;
+                            follow_trail = pieces[k].hang(follow_trail);
                             k += 1;
                         }
                         let anchor_moves =
