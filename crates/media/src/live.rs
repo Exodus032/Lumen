@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use lumen_common::image::ImageRef;
 use lumen_common::media::{
-    AppendError, AppendResult, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPlayer, PlayerEvent,
-    PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
+    AppendError, AppendResult, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPart, MediaPlayer,
+    PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
 };
 use lumen_common::tracks::{AUDIO_RATE, Sample, Track, TrackNotify, TrackReader, VideoFrame};
 
@@ -87,6 +87,10 @@ impl VideoSurface for LiveSurface {
     fn controls(&self) -> ControlsState {
         self.shown.controls()
     }
+
+    fn set_focused_part(&self, part: Option<MediaPart>) {
+        self.shown.set_focused_part(part);
+    }
 }
 
 #[derive(Default)]
@@ -152,6 +156,8 @@ impl Shared {
             muted: state.muted,
             position: state.time(),
             duration: f64::INFINITY,
+            volume: f64::from(state.volume),
+            focused: None,
         };
         drop(state);
         self.wake.notify_all();

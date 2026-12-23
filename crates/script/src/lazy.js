@@ -3625,7 +3625,7 @@ function openStream(el, s) {
   if (!id) { fail(el, s, 4, 'The media stream cannot be played.'); return; }
   s.player = id;
   byPlayer.set(id, s.node);
-  M.volume(id, s.volume, has(el, 'muted'));
+  M.volume(id, s.volume, isMuted(el));
   const live = t => t.readyState === 'live';
   const update = () => {
     const shown = video ? ms.getVideoTracks().find(live) : null;
