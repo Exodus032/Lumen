@@ -122,13 +122,18 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("flags", |sh, ctx: Ctx<'js>, raw: u32| -> Result<u32> {
         let el = id(&ctx, &sh, raw)?;
         let mut host = sh.host.borrow_mut();
-        host.form_sync();
+        host.form_sync_around(el);
         Ok(host.document().element_state(el).bits())
     });
     // The `CHECKED` ones among `list` (option lists: one sync for all).
     def!("checkedAmong", |sh, list: Vec<u32>| -> Result<Vec<u32>> {
         let mut host = sh.host.borrow_mut();
-        host.form_sync();
+        match list.first() {
+            Some(&first) if (first as usize) < host.document().len() => {
+                host.form_sync_around(NodeId::from_index(first as usize));
+            }
+            _ => return Ok(Vec::new()),
+        }
         let d = host.document();
         Ok(list
             .into_iter()

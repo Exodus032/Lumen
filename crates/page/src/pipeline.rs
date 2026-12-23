@@ -428,7 +428,7 @@ impl Engine {
             ..self.media()
         };
         // Declarative shadow roots' sheets apply to their trees only.
-        let (sheets, scoped) = crate::state::cascade_sheets(&doc, &sources, |_| Vec::new());
+        let (sheets, scoped) = crate::state::cascade_sheets(&doc, &sources, &Default::default(), |_| Vec::new());
         // Web fonts (`@font-face`) of this document register under its
         // own scope (dropped with the `DocState`).
         doc.font_scope = FontScope::new_unique();

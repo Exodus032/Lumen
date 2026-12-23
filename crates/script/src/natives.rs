@@ -61,6 +61,8 @@ const MESSAGING: &str = include_str!("messaging.js");
 /// Rarely used interfaces, a chunk per feature: XML documents and XPath,
 /// Trusted Types, URLPattern and small ones.
 const INTERFACES: &str = include_str!("interfaces.js");
+/// The rarer members of element interfaces.
+const ELEMENTS: &str = include_str!("elements.js");
 
 pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
     let src = match name {
@@ -72,6 +74,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
+        "elements" | "svgparts" => ELEMENTS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.

@@ -296,6 +296,17 @@ impl DocState {
         self.mark_log_seen();
     }
 
+    /// [`Self::sync_forms_pending`], and the tree `element` is in when script
+    /// has not inserted it yet (its changes are not logged).
+    pub fn sync_forms_around(&mut self, element: NodeId) {
+        self.sync_forms_pending();
+        if !self.doc.is_connected(element) {
+            let root = forms::tree_root(&self.doc, element);
+            let misses = forms::sync_tree(&mut self.doc, root, &self.forms.patterns);
+            self.forms.pattern_misses.extend(misses);
+        }
+    }
+
     fn needs_form_sync(&self, log: &ChangeLog) -> bool {
         if log.overflowed {
             return !self.forms.overflow_seen;

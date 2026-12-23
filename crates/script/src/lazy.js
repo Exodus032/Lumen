@@ -2581,8 +2581,8 @@ defineProps(HTMLElement.prototype, {
 // elementProto), so it is available before any member is read.
 const htmlClass = (name, tags, init) => {
   if (!init) return;
-  I.htmlInits[name] = init;
-  if (HTML_CLASSES[name]) init(HTML_CLASSES[name].prototype);
+  const all = I.htmlInits[name] = p => { init(p); if (I.moreMembers) I.moreMembers(name, p); };
+  if (HTML_CLASSES[name]) all(HTML_CLASSES[name].prototype);
 };
 htmlClass('HTMLAnchorElement', ['a'], p => {
   reflect(p, [['href', 'href', 'url'], ['target'], ['download'], ['rel'], ['hreflang'], ['type'], ['referrerPolicy', 'referrerpolicy'], ['ping']]);
@@ -3436,6 +3436,7 @@ I.motionEvents = (list, addTimer) => {
   }
 };
 I.loadChunk('util');
+I.loadChunk('elements');
 I.fixLengths(G.Node.prototype, 'lookupNamespaceURI:1 lookupPrefix:1');
 I.fixLengths(G.Document.prototype, 'importNode:1 execCommand:1 queryCommandSupported:1 startViewTransition:0');
 I.fixLengths(Element.prototype, 'animate:1 scroll:0 scrollTo:0 scrollBy:0 scrollIntoView:0 scrollIntoViewIfNeeded:0');
@@ -4309,6 +4310,7 @@ I.htmlInits.HTMLAudioElement = mediaInit;
 htmlClass('HTMLVideoElement', ['video'], videoInit);
 htmlClass('HTMLAudioElement', ['audio'], mediaInit);
 mediaProto(HTMLMediaElement.prototype);
+I.moreMembers('HTMLMediaElement', HTMLMediaElement.prototype);
 function startVfc(el, s) {
   if (s.vfcTimer) return;
   const step = () => {
@@ -4452,6 +4454,7 @@ const popoverInvoker = p => getters(p, {
     return v ? document.getElementById(v) : null;
   }, function (el) {
     if (el == null) { popoverTargets.delete(this); this.removeAttribute('popovertarget'); return; }
+    if (!(el instanceof I.Element)) throw new TypeError(`Failed to set the 'popoverTargetElement' property on '${this.constructor.name}': Failed to convert value to 'Element'.`);
     popoverTargets.set(this, el);
     setAttr(this[ID], 'popovertarget', '');
   }],
@@ -4561,6 +4564,7 @@ class ValidityState {
 ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].forEach((k, i) => {
   Object.defineProperty(ValidityState.prototype, k, { get() { return (F.validity(this[KEY])[0] & (1 << i)) !== 0; }, configurable: true, enumerable: true });
 });
+Object.defineProperty(ValidityState.prototype, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
 getters(ValidityState.prototype, { valid() { return F.validity(this[KEY])[0] === 0; } });
 const invalid = id => { const v = F.validity(id); return v[1] && v[0] !== 0; };
 // `checkValidity()` / `reportValidity()` of one control.
@@ -4591,16 +4595,9 @@ const controlCommon = (p, isLabelable) => {
     reportValidity() { return checkControl(this, true); },
     setCustomValidity(m) { F.setCustom(this[ID], String(m)); },
   });
-  if (isLabelable) {
-    getters(p, {
-      labels() {
-        const id = this[ID];
-        if (!labelable(id)) return null;
-        return staticList(N.byTag(treeRoot(id), 'label').filter(l => labelControl(l) === id).map(wrap));
-      },
-    });
-  }
+  if (isLabelable) getters(p, { labels() { return labelable(this[ID]) ? I.labelsOf(this) : null; } });
 };
+I.labelsOf = el => staticList(N.byTag(treeRoot(el[ID]), 'label').filter(l => labelControl(l) === el[ID]).map(wrap));
 
 // Submission and reset started by script (`requestSubmit()`, `reset()`,
 // `el.click()` on buttons); a form's `submit`/`reset` is not fired again
@@ -4627,7 +4624,9 @@ function resetForm(form) {
   resetting.add(fid);
   let ok;
   try { ok = fire(form, 'reset', true, true); } finally { resetting.delete(fid); }
-  if (ok) F.reset(fid);
+  if (!ok) return;
+  F.reset(fid);
+  for (const id of F.elements(fid, false)) if (N.name(id) === 'output') I.outputReset(wrap(id));
 }
 
 // Collections: `form.elements` (named items may be RadioNodeLists),
@@ -4971,7 +4970,8 @@ htmlClass('HTMLSelectElement', ['select'], p => {
     type() { return N.getAttr(this[ID], 'multiple') !== null ? 'select-multiple' : 'select-one'; },
     options() { return memo(this, 'op', () => { const s = this, c = I.liveList(OPTIONS, () => optionIds(s[ID])); c[KEY] = s; return c; }); },
     length: [function () { return optionIds(this[ID]).length; }, function (n) {
-      n = Math.min(Number(n) >>> 0, 100000);
+      n = Number(n) >>> 0;
+      if (n > 100000) return;
       const ids = optionIds(this[ID]);
       if (n < ids.length) for (const id of ids.slice(n)) removeNode(wrap(id));
       else for (let k = ids.length; k < n; k++) insertNode(this, document.createElement('option'), null);
@@ -7697,7 +7697,9 @@ function flushSheets() {
   const list = [...dirtySheets];
   dirtySheets.clear();
   for (const s of list) {
-    const text = s.rules.map(r => r.cssText).join('\n');
+    let text = s.constructed && s.disabled ? '' : s.rules.map(r => r.cssText).join('\n');
+    const media = s.constructed && text !== '' ? s.sheet.media.mediaText : '';
+    if (media !== '') text = `@media ${media} {\n${text}\n}`;
     if (s.constructed) W.constructed(s.id, text);
     else if (s.owner != null) { s.modified = true; if (N.connected(s.owner)) W.override(s.owner, text); }
   }
@@ -7728,7 +7730,14 @@ class StyleSheet {
   get title() { return this[KEY].owner == null ? null : N.getAttr(this[KEY].owner, 'title'); }
   get media() { const s = this[KEY]; return s.media || (s.media = new MediaList(s.owner == null ? s.mediaText : N.getAttr(s.owner, 'media'))); }
   get disabled() { return !!this[KEY].disabled; }
-  set disabled(v) { this[KEY].disabled = !!v; }
+  set disabled(v) {
+    const s = this[KEY];
+    v = !!v;
+    if (v === !!s.disabled) return;
+    s.disabled = v;
+    if (s.constructed) s.changed();
+    else if (s.owner != null) W.sheetDisabled(s.owner, v);
+  }
 }
 function newSheet(init) {
   const sheet = Object.create(CSSStyleSheet.prototype);
@@ -10014,27 +10023,16 @@ const setNum = (el, name, v) => I.setAttr(el[ID], name, String(v));
 
 // --- Standalone SVG value types --------------------------------------------
 class SVGAnimatedString { constructor() { illegal(); } }
-class SVGLength {
-  constructor() { illegal(); }
-  convertToSpecifiedUnits() {}
-  newValueSpecifiedUnits() {}
-}
-getters(SVGLength.prototype, {
-  value: [function () { const k = this[KEY]; return lengthOf(k.el, k.name, nameOf(k.el) === 'svg' && /^(width|height)$/.test(k.name) ? '100%' : ''); }, function (v) { setNum(this[KEY].el, this[KEY].name, +v || 0); }],
-  valueInSpecifiedUnits: [function () { return num(this[KEY].el, this[KEY].name); }, function (v) { setNum(this[KEY].el, this[KEY].name, +v || 0); }],
-  unitType() { return 1; },
-  valueAsString() { const v = N.getAttr(this[KEY].el[ID], this[KEY].name); return v === null ? '0' : v; },
-});
-SVGLength.SVG_LENGTHTYPE_NUMBER = 1;
+class SVGLength { constructor() { illegal(); } }
 for (const [k, v] of [['SVG_LENGTHTYPE_NUMBER', 1], ['SVG_LENGTHTYPE_PERCENTAGE', 2], ['SVG_LENGTHTYPE_EMS', 3], ['SVG_LENGTHTYPE_EXS', 4], ['SVG_LENGTHTYPE_PX', 5], ['SVG_LENGTHTYPE_CM', 6], ['SVG_LENGTHTYPE_MM', 7], ['SVG_LENGTHTYPE_IN', 8], ['SVG_LENGTHTYPE_PT', 9], ['SVG_LENGTHTYPE_PC', 10]]) { SVGLength[k] = v; SVGLength.prototype[k] = v; }
 class SVGAnimatedLength {
   constructor() { illegal(); }
 }
 getters(SVGAnimatedLength.prototype, {
-  baseVal() { return lengthVal(this[KEY].el, this[KEY].name); },
-  animVal() { return lengthVal(this[KEY].el, this[KEY].name); },
+  baseVal() { return lengthVal(this[KEY]); },
+  animVal() { return lengthVal(this[KEY]); },
 });
-function lengthVal(el, name) { const o = Object.create(SVGLength.prototype); o[KEY] = { el, name }; return o; }
+function lengthVal(k) { if (!k.length) { I.loadChunk('svgparts'); k.length = Object.create(SVGLength.prototype); k.length[KEY] = { el: k.el, name: k.name }; } return k.length; }
 function animLen(el, name) { const o = Object.create(SVGAnimatedLength.prototype); o[KEY] = { el, name }; return o; }
 class SVGRect { constructor() { illegal(); } }
 const rectFields = (el, read) => el[KEY] && el[KEY].rect;
@@ -10189,13 +10187,14 @@ const PARENT = {
   SVGAElement: 'SVGGraphicsElement', SVGSwitchElement: 'SVGGraphicsElement', SVGForeignObjectElement: 'SVGGraphicsElement',
   SVGPathElement: 'SVGGeometryElement', SVGRectElement: 'SVGGeometryElement', SVGCircleElement: 'SVGGeometryElement', SVGEllipseElement: 'SVGGeometryElement',
   SVGLineElement: 'SVGGeometryElement', SVGPolylineElement: 'SVGGeometryElement', SVGPolygonElement: 'SVGGeometryElement',
-  SVGTextElement: 'SVGTextContentElement', SVGTSpanElement: 'SVGTextContentElement', SVGTextPathElement: 'SVGTextContentElement',
-  SVGDefsElement: 'SVGElement', SVGSymbolElement: 'SVGElement', SVGMarkerElement: 'SVGElement', SVGMaskElement: 'SVGElement',
-  SVGPatternElement: 'SVGElement', SVGClipPathElement: 'SVGElement', SVGGradientElement: 'SVGElement',
+  SVGTextPositioningElement: 'SVGTextContentElement', SVGTextElement: 'SVGTextPositioningElement', SVGTSpanElement: 'SVGTextPositioningElement', SVGTextPathElement: 'SVGTextContentElement',
+  SVGDefsElement: 'SVGGraphicsElement', SVGSymbolElement: 'SVGGraphicsElement', SVGMarkerElement: 'SVGElement', SVGMaskElement: 'SVGElement',
+  SVGPatternElement: 'SVGElement', SVGClipPathElement: 'SVGGraphicsElement', SVGGradientElement: 'SVGElement',
   SVGLinearGradientElement: 'SVGGradientElement', SVGRadialGradientElement: 'SVGGradientElement',
   SVGStopElement: 'SVGElement', SVGFilterElement: 'SVGElement', SVGTitleElement: 'SVGElement', SVGDescElement: 'SVGElement',
   SVGMetadataElement: 'SVGElement', SVGStyleElement: 'SVGElement', SVGScriptElement: 'SVGElement', SVGViewElement: 'SVGElement',
-  SVGAnimateElement: 'SVGElement', SVGAnimateTransformElement: 'SVGAnimateElement', SVGAnimateMotionElement: 'SVGAnimateElement', SVGSetElement: 'SVGAnimateElement',
+  SVGAnimationElement: 'SVGElement', SVGMPathElement: 'SVGElement',
+  SVGAnimateElement: 'SVGAnimationElement', SVGAnimateTransformElement: 'SVGAnimationElement', SVGAnimateMotionElement: 'SVGAnimationElement', SVGSetElement: 'SVGAnimationElement',
 };
 const BY = { SVGElement };
 for (const name of Object.keys(PARENT)) {
@@ -10257,10 +10256,11 @@ const viewportSize = el => {
 };
 // An attribute's `<length>` in user units.
 const PER_UNIT = { px: 1, in: 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, pt: 4 / 3, pc: 16 };
-function lengthOf(el, name, dflt) {
+// `given`: this text instead of the attribute's.
+function lengthOf(el, name, dflt, given) {
   // (`cx`, `r`, … as CSS properties win over the attributes.)
-  const css = /^[cr]?[xyr]$/.test(name) && name.length + (name === 'r') === 2 ? N.cs(el[ID], null, name) : '';
-  const text = css && css !== '0px' && css !== 'auto' ? css : N.getAttr(el[ID], name) || dflt || '';
+  const css = given === undefined && /^[cr]?[xyr]$/.test(name) && name.length + (name === 'r') === 2 ? N.cs(el[ID], null, name) : '';
+  const text = given ?? (css && css !== '0px' && css !== 'auto' ? css : N.getAttr(el[ID], name) || dflt || '');
   const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*([a-z%]*)/i.exec(text);
   if (!m) return 0;
   const n = parseFloat(m[1]), unit = m[2].toLowerCase();
@@ -10613,7 +10613,6 @@ getters(SVGElement.prototype, {
   className() { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(this[ID], 'class') || '', set: v => I.setAttr(this[ID], 'class', String(v)) }; return o; },
   style: [function () { I.loadChunk('dom'); return I.memo(this, 'st', () => I.styleDecl(this[ID], false, null)); }, function (v) { I.loadChunk('dom'); this.style.cssText = v == null ? '' : String(v); }],
   tabIndex: [function () { const v = parseInt(N.getAttr(this[ID], 'tabindex'), 10); return isNaN(v) ? (this.localName === 'a' ? 0 : -1) : v; }, function (v) { I.setAttr(this[ID], 'tabindex', String(v | 0)); }],
-  dataset: [function () { const o = {}; const a = N.attrs(this[ID]); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('data-')) o[a[i].slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = a[i + 1]; return o; }, function (v) { if (!v || typeof v !== 'object') return; for (const k of Object.keys(v)) I.setAttr(this[ID], 'data-' + k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()), String(v[k])); }],
 });
 const animString = (el, name) => { const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(el[ID], name) || '', set: v => I.setAttr(el[ID], name, String(v)) }; return o; };
 I.svgString = animString;
@@ -10633,8 +10632,6 @@ defineProps(geom, {
 });
 getters(geom, {
   transform() { const o = Object.create(SVGAnimatedTransformList.prototype); o[KEY] = { get: () => transformListOf(this) }; return o; },
-  requiredExtensions() { I.loadChunk('svgmore'); return I.svgStrings(this, 'requiredExtensions'); },
-  systemLanguage() { I.loadChunk('svgmore'); return I.svgStrings(this, 'systemLanguage'); },
 });
 // The functions of a `transform` attribute: `{ type, angle, m }`; none when
 // any of it is invalid.
@@ -10670,10 +10667,11 @@ function transformOf(name, a) {
 const writeTransform = ({ type, angle, m, at }) => type === 2 ? `translate(${m[4]} ${m[5]})` : type === 3 ? `scale(${m[0]} ${m[3]})`
   : type === 4 ? `rotate(${angle}${at && (at[0] || at[1]) ? ` ${at[0]} ${at[1]}` : ''})` : type === 5 ? `skewX(${angle})` : type === 6 ? `skewY(${angle})` : `matrix(${m.join(' ')})`;
 // Its list writes the attribute when it changes.
-function transformListOf(el) {
+for (const [C, tag] of [[SVGTransformList, 'SVGTransformList'], [SVGAnimatedTransformList, 'SVGAnimatedTransformList'], [SVGAnimatedRect, 'SVGAnimatedRect']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+function transformListOf(el, name = 'transform') {
   const o = Object.create(SVGTransformList.prototype);
-  const items = parseTransforms(N.getAttr(el[ID], 'transform')).map(transformObj);
-  const changed = () => I.setAttr(el[ID], 'transform', items.map(t => writeTransform(t[KEY])).join(' '));
+  const items = parseTransforms(N.getAttr(el[ID], name)).map(transformObj);
+  const changed = () => I.setAttr(el[ID], name, items.map(t => writeTransform(t[KEY])).join(' '));
   for (const t of items) t[KEY].changed = changed;
   o[KEY] = { items, changed };
   return o;
@@ -10700,43 +10698,16 @@ const viewBoxOf = el => {
   return svgRectObj(get, set);
 };
 getters(svgEl, {
-  viewBox() { const o = Object.create(SVGAnimatedRect.prototype); o[KEY] = { get: () => viewBoxOf(this) }; return o; },
-  width() { return animLen(this, 'width'); },
-  height() { return animLen(this, 'height'); },
-  x() { return animLen(this, 'x'); },
-  y() { return animLen(this, 'y'); },
   currentScale: [function () { return 1; }, function () {}],
   currentTranslate() { return pointObj(0, 0); },
-  preserveAspectRatio() {
-    const o = Object.create(SVPreserveAspectRatioProto);
-    o[KEY] = this;
-    return o;
-  },
   animationsPaused() { return false; },
   currentView() { return Object.create(SVGViewElementProto); },
 });
-const SVPreserveAspectRatioProto = SVGPreserveAspectRatio.prototype;
 const SVGViewElementProto = cls('SVGViewElement').prototype;
-getters(SVPreserveAspectRatioProto, {
-  baseVal() { return preserveAspectRatioOf(this); },
-  animVal() { return preserveAspectRatioOf(this); },
-});
-function preserveAspectRatioOf(el) {
-  const v = (N.getAttr(el[ID], 'preserveAspectRatio') || '').trim().split(/\s+/);
-  const align = ['none', 'xMinYMin', 'xMidYMin', 'xMaxYMin', 'xMinYMid', 'xMidYMid', 'xMaxYMid', 'xMinYMax', 'xMidYMax', 'xMaxYMax'];
-  const a = align.indexOf(v[0] || 'xMidYMid');
-  const o = Object.create(SVGPreserveAspectRatio.prototype);
-  o[KEY] = { align: a < 0 ? 6 : a, meetOrSlice: v[1] === 'slice' ? 2 : 1 };
-  return o;
-}
-getters(SVGPreserveAspectRatio.prototype, {
-  align: [function () { return this[KEY].align; }, function (v) { this[KEY].align = +v | 0; }],
-  meetOrSlice: [function () { return this[KEY].meetOrSlice; }, function (v) { this[KEY].meetOrSlice = +v | 0; }],
-});
 defineProps(svgEl, {
   createSVGPoint() { return pointObj(0, 0); },
   createSVGMatrix() { return matrixObj(1, 0, 0, 1, 0, 0); },
-  createSVGRect() { const o = Object.create(SVGRect.prototype); o[KEY] = { get: () => 0, set: () => {} }; return o; },
+  createSVGRect() { const r = { x: 0, y: 0, width: 0, height: 0 }; return svgRectObj(f => r[f], (f, v) => { r[f] = v; }); },
   createSVGTransform() { return transformObj({ type: 1, angle: 0, m: IDENTITY }); },
   createSVGTransformFromMatrix(m) { const t = transformObj({}); t.setMatrix(m); return t; },
   createSVGAngle() { I.loadChunk('svgmore'); return I.svgAngle(); },
@@ -10746,8 +10717,6 @@ defineProps(svgEl, {
   setCurrentTime() {},
   pauseAnimations() {},
   unpauseAnimations() {},
-  checkEnclosure() { return false; },
-  checkIntersection() { return false; },
   deselectAll() {},
   forceRedraw() {},
 });
@@ -10762,28 +10731,7 @@ for (const [name, attrs] of [['SVGGradientElement', { gradientUnits: 2 }], ['SVG
 }
 getters(cls('SVGGradientElement').prototype, { spreadMethod() { return animEnum(this, 'spreadMethod', ['pad', 'reflect', 'repeat']); } });
 ['UNKNOWN', 'PAD', 'REFLECT', 'REPEAT'].forEach((k, value) => { for (const o of [cls('SVGGradientElement'), cls('SVGGradientElement').prototype]) Object.defineProperty(o, `SVG_SPREADMETHOD_${k}`, { value, enumerable: true }); });
-// `<use>` href and the text-measuring members.
-getters(cls('SVGUseElement').prototype, {
-  href() { const el = this; const o = Object.create(SVGAnimatedString.prototype); o[KEY] = { get: () => N.getAttr(el[ID], 'href') || '', set: v => I.setAttr(el[ID], 'href', String(v)) }; return o; },
-  width() { return animLen(this, 'width'); },
-  height() { return animLen(this, 'height'); },
-  x() { return animLen(this, 'x'); },
-  y() { return animLen(this, 'y'); },
-});
-getters(cls('SVGImageElement').prototype, {
-  href() { return animString(this, 'href'); },
-  width() { return animLen(this, 'width'); },
-  height() { return animLen(this, 'height'); },
-  x() { return animLen(this, 'x'); },
-  y() { return animLen(this, 'y'); },
-  preserveAspectRatio() { const o = Object.create(SVPreserveAspectRatioProto); o[KEY] = this; return o; },
-});
-for (const [name, attrs] of [['SVGRectElement', ['x', 'y', 'width', 'height', 'rx', 'ry']], ['SVGCircleElement', ['cx', 'cy', 'r']], ['SVGEllipseElement', ['cx', 'cy', 'rx', 'ry']], ['SVGLineElement', ['x1', 'y1', 'x2', 'y2']]]) {
-  const p = cls(name).prototype;
-  getters(p, Object.fromEntries(attrs.map(a => [a, function () { return animLen(this, a); }])));
-}
-getters(cls('SVGPathElement').prototype, { pathLength() { return animNum(this, 'pathLength'); } });
-function animNum(el, name) { const o = Object.create(SVGAnimatedNumber.prototype); o[KEY] = { el, name }; return o; }
+// The text-measuring members.
 const textP = cls('SVGTextContentElement').prototype;
 // The run holding character `i` of an element's text, and its place there.
 const charAt = (el, i) => {
@@ -10791,7 +10739,7 @@ const charAt = (el, i) => {
   for (const r of textRuns(el)) { if (k < r.text.length) return [r, k]; k -= r.text.length; total += r.text.length; }
   throw domErr('IndexSizeError', `The charnum provided (${i}) is greater than or equal to the maximum bound (${total}).`);
 };
-getters(textP, { textLength() { return animLen(this, 'textLength'); }, lengthAdjust() { return animEnum(this, 'lengthAdjust', ['spacing', 'spacingAndGlyphs']); } });
+getters(textP, { lengthAdjust() { return animEnum(this, 'lengthAdjust', ['spacing', 'spacingAndGlyphs']); } });
 defineProps(textP, {
   getNumberOfChars() { return textRuns(this).reduce((n, r) => n + r.text.length, 0); },
   getComputedTextLength() { return textRuns(this).reduce((n, r) => n + r.width, 0); },
@@ -10820,14 +10768,12 @@ defineProps(textP, {
   },
   selectSubString() {},
 });
-// Animated strings on other elements.
-for (const [name, attrs] of [['SVGMarkerElement', []], ['SVGScriptElement', ['type', 'href']]]) {
-  const p = cls(name).prototype;
-  for (const a of attrs) getters(p, { [a]: function () { return animString(this, a); } });
-}
-// `SVGSVGElement.prototype` also carries the animated length pairs used by
-// `outerWidth`-style reads (none here).
 for (const [C, tag] of [[SVGPoint, 'SVGPoint'], [SVGMatrix, 'SVGMatrix'], [SVGTransform, 'SVGTransform'], [SVGLength, 'SVGLength'], [SVGAnimatedLength, 'SVGAnimatedLength'], [SVGRect, 'SVGRect'], [SVGAnimatedString, 'SVGAnimatedString'], [SVGAnimatedNumber, 'SVGAnimatedNumber'], [SVGAnimatedEnumeration, 'SVGAnimatedEnumeration'], [SVGPreserveAspectRatio, 'SVGPreserveAspectRatio']]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: tag, configurable: true });
+I.svgKit = { lengthOf, cssPx, PER_UNIT, viewBoxOf, transformListOf, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGPreserveAspectRatio };
+// Attribute members of the element classes, lengths with units: loaded when
+// one of them is read.
+Object.setPrototypeOf(SVGElement.prototype, I.Element.prototype);
+I.lazyLayer(SVGElement.prototype, 'svgparts', ' x y width height x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate viewBox preserveAspectRatio href target pathLength textLength gradientTransform patternTransform refX refY markerWidth markerHeight markerUnits orientType orientAngle setOrientToAuto setOrientToAngle offset crossOrigin decoding async type media title sheet disabled startOffset method spacing side zoomAndPan createSVGLength getIntersectionList getEnclosureList checkIntersection checkEnclosure suspendRedraw unsuspendRedraw unsuspendRedrawAll dataset nonce autofocus download ping rel relList hreflang referrerPolicy requiredExtensions systemLanguage ');
 ({ SVGPoint, SVGMatrix, SVGTransform, SVGTransformList, SVGAnimatedTransformList, SVGLength, SVGAnimatedLength, SVGAnimatedRect, SVGRect, SVGAnimatedString, SVGAnimatedNumber, SVGAnimatedEnumeration, SVGPreserveAspectRatio });
 }
 //# chunk idb

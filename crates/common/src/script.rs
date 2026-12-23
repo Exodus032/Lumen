@@ -618,6 +618,13 @@ pub trait ScriptHost {
     /// syncs on its own.
     fn form_sync(&mut self) {}
 
+    /// [`Self::form_sync`], also when `element` is in a tree that is not in
+    /// the document (yet).
+    fn form_sync_around(&mut self, element: NodeId) {
+        let _ = element;
+        self.form_sync();
+    }
+
     /// The `value` IDL attribute of an `<input>` (any mode), `<textarea>` or
     /// `<select>`; `None` for other elements.
     fn control_value(&mut self, element: NodeId) -> Option<String> {
@@ -784,6 +791,12 @@ pub trait ScriptHost {
     /// the text, as browsers re-create the sheet) or the element is removed.
     fn set_sheet_override(&mut self, owner: NodeId, css: &str) {
         let _ = (owner, css);
+    }
+
+    /// `sheet.disabled` of the sheet of `<style>` or `<link>` element `owner`:
+    /// a disabled sheet stays loaded and applies nowhere.
+    fn set_sheet_disabled(&mut self, owner: NodeId, disabled: bool) {
+        let _ = (owner, disabled);
     }
 
     /// Create or replace the text of constructed sheet `sheet`

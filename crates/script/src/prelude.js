@@ -1154,7 +1154,6 @@ function htmlClass(name) {
     C = { [name]: class extends HTMLElement {} }[name];
     HTML_CLASSES[name] = C;
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-    defineProps(G, { [name]: C });
     // Media classes need the `media` chunk (which loads `dom` itself).
     if (name === 'HTMLVideoElement' || name === 'HTMLAudioElement') loadChunk('media');
     const init = htmlInits[name];
@@ -1179,10 +1178,17 @@ const HTML_CLASS_ENTRIES = 'HTMLAnchorElement:a HTMLAreaElement:area HTMLImageEl
   'HTMLPreElement:pre,listing,xmp HTMLBRElement:br HTMLHRElement:hr HTMLTableCaptionElement:caption HTMLTableColElement:col,colgroup ' +
   'HTMLPictureElement:picture HTMLMapElement:map HTMLLegendElement:legend HTMLDataListElement:datalist HTMLOptGroupElement:optgroup ' +
   'HTMLMenuElement:menu HTMLTrackElement:track HTMLParamElement:param HTMLUnknownElement: HTMLMediaElement: HTMLMarqueeElement:marquee ' +
-  'HTMLFrameSetElement:frameset';
+  'HTMLFrameSetElement:frameset HTMLFrameElement:frame HTMLDirectoryElement:dir HTMLFontElement:font';
 for (const entry of HTML_CLASS_ENTRIES.split(' ')) {
   const name = entry.slice(0, entry.indexOf(':'));
-  Object.defineProperty(G, name, { get() { return htmlClass(name); }, configurable: true });
+  // (Script that names a class may read its prototype's own properties: they
+  // are installed first.)
+  Object.defineProperty(G, name, { get() {
+    const C = htmlClass(name);
+    loadChunk(FORM_CLASSES.includes(` ${name} `) ? 'forms' : 'dom');
+    defineProps(G, { [name]: C });
+    return C;
+  }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
 }
 // Tag → class name, built on first element wrapper (an empty context keeps
 // only the compact entry table).
@@ -1602,9 +1608,15 @@ Object.defineProperty(G, 'globalThis', { value: G, writable: true, configurable:
 defineProps(G, {
   console, navigator, performance,
   EventTarget, Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent,
-  Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement,
-  Document, HTMLDocument, NodeList, HTMLCollection, Window,
+  CharacterData, Text, Comment, DocumentType, DocumentFragment, SVGElement, MathMLElement,
+  HTMLDocument, NodeList, HTMLCollection, Window,
 });
+// Naming one of these installs the `dom` chunk's members first (scripts copy
+// and wrap their prototypes' own property descriptors).
+for (const C of [Node, Element, HTMLElement, Document]) {
+  const { name } = C;
+  Object.defineProperty(G, name, { get() { loadChunk('dom'); defineProps(G, { [name]: C }); return C; }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
+}
 // Chrome-UA pages (site interventions) have Chrome's `window.chrome`.
 if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // (HTML*Element globals are defined lazily by htmlClass().)
@@ -1643,7 +1655,8 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
   + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
-  + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement;'
+  + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
+  + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'
@@ -1655,16 +1668,18 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
 // removes the proxy again. Form-associated classes get such a layer for
 // the `forms` chunk when they are created.
 const layers = [];
-function lazyLayer(upper, chunk) {
+// `only`: the names (between spaces) that load it.
+function lazyLayer(upper, chunk, only) {
   const lower = Object.getPrototypeOf(upper);
-  const missing = k => typeof k === 'string' && !loaded.has(chunk) && !(k in lower);
-  layers.push([upper, lower, chunk]);
-  Object.setPrototypeOf(upper, new Proxy(lower, {
+  const missing = k => typeof k === 'string' && !loaded.has(chunk) && (!only || only.includes(` ${k} `)) && !(k in lower);
+  const layer = new Proxy(lower, {
     get(t, k, r) { if (missing(k)) { loadChunk(chunk); return r[k]; } return Reflect.get(t, k, r); },
     set(t, k, v, r) { if (missing(k)) { loadChunk(chunk); r[k] = v; return true; } return Reflect.set(t, k, v, r); },
     has(t, k) { if (missing(k)) { loadChunk(chunk); return k in upper; } return Reflect.has(t, k); },
     getPrototypeOf() { return lower; },
-  }));
+  });
+  layers.push([upper, lower, chunk, layer]);
+  Object.setPrototypeOf(upper, layer);
 }
 const loaded = new Set();
 function loadChunk(name) {
@@ -1678,7 +1693,7 @@ function loadChunk(name) {
   for (const k of Object.keys(exports)) {
     if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: exports[k] });
   }
-  for (const [upper, lower, chunk] of layers) if (chunk === name) Object.setPrototypeOf(upper, lower);
+  for (const [upper, lower, chunk, layer] of layers) if (chunk === name && Object.getPrototypeOf(upper) === layer) Object.setPrototypeOf(upper, lower);
   if (name !== 'util') { loadChunk('util'); I.fixShapes(); }
 }
 // The lazy globals resolve through one proxy spliced in below
@@ -1760,14 +1775,14 @@ Object.assign(I, {
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, Document, HTML_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
+  DocumentFragment, Document, HTML_CLASSES, FORM_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, importForeign, DOCID, OWNER,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
   handlerProxy,
-  loadChunk,
+  loadChunk, lazyLayer,
   watch(p) { p.then(null, report); },
 });
 // Media element state lives in the `media` chunk: these stubs load it on the

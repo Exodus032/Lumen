@@ -1,12 +1,13 @@
 """Compare Lumen's web interfaces with headless Chromium's.
 
     python tests/interfaces/diff.py --lumen <lumen.exe> --chromium <chrome-headless-shell.exe> \
-        --work <scratch dir> [names|xpath|xml|urlpattern|trusted|trusted-open|violations|interfaces ...]
+        --work <scratch dir> [names|members|xpath|xml|urlpattern|trusted|trusted-open|violations|interfaces ...]
 
 Every `<case>.js` next to this file defines `run()`, returning an array of
 `[label, value]` pairs (or a promise of one). It runs in a page of a local
 server in both browsers (own throwaway profiles) and the values are compared.
-`names` instead lists the interfaces only one of the two exposes.
+`names` instead lists the interfaces only one of the two exposes, `members`
+their prototype and static members (and the window's own).
 """
 
 import argparse
@@ -21,7 +22,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+# Tables that list what each browser has, compared as sets.
+LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}
 HEADERS = {"trusted": POLICY, "violations": POLICY}
 FIXTURE = """<!doctype html><html><head><title>case</title></head><body>
@@ -55,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
             body, kind = f"const KNOWN = {json.dumps(known)};".encode(), "text/javascript"
         elif name.endswith(".js") and (HERE / name).exists():
             body, kind = (HERE / name).read_bytes(), "text/javascript"
-        elif name in CASES or name == "names":
+        elif name in CASES or name in LISTS:
             script = f'<img src="/hold.png"><script src="/known.js"></script><script src="/harness.js"></script><script src="/{name.removesuffix("-open")}.js"></script><script src="/start.js"></script>'
             body, kind = FIXTURE.replace("</body>", script + "</body>").encode(), "text/html; charset=utf-8"
         else:
@@ -136,12 +139,12 @@ def main():
     for case in a.case:
         url = f"http://127.0.0.1:{server.server_port}/{case}"
         want = chromium(a.chromium, url, a.work)
-        known[:] = [n for n, _ in want] if case == "names" else []
+        known[:] = [n for n, _ in want] if case in LISTS else []
         got = lumen(a.lumen, url, a.work)
         (a.work / f"{case}.json").write_text(json.dumps({"chromium": want, "lumen": got}, indent=1), encoding="utf-8")
-        if case == "names":
+        if case in LISTS:
             w, g = {n for n, _ in want}, {n for n, _ in got}
-            print(f"names: Chromium {len(w)}, Lumen {len(g)}, shared {len(w & g)}, missing {len(w - g)}, only in Lumen {len(g - w)}")
+            print(f"{case}: Chromium {len(w)}, Lumen {len(g)}, shared {len(w & g)}, missing {len(w - g)}, only in Lumen {len(g - w)}")
             print("  missing:", " ".join(sorted(w - g)))
             print("  only in Lumen:", " ".join(sorted(g - w)))
             continue

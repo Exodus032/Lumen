@@ -257,7 +257,7 @@ fn in_datalist(doc: &Document, id: NodeId) -> bool {
 
 // --- form owner ---------------------------------------------------------------------
 
-fn tree_root(doc: &Document, id: NodeId) -> NodeId {
+pub(crate) fn tree_root(doc: &Document, id: NodeId) -> NodeId {
     doc.root_node(id)
 }
 
@@ -1243,10 +1243,20 @@ pub(crate) fn invalid_controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
 /// real flag changes are recorded). Returns the pattern checks the engine
 /// should run.
 pub(crate) fn sync(doc: &mut Document, patterns: &Patterns) -> Vec<PatternMiss> {
+    sync_tree(doc, NodeId::ROOT, patterns)
+}
+
+/// [`sync`] for the tree of `root`: the document, or a tree script built and
+/// has not inserted yet.
+pub(crate) fn sync_tree(
+    doc: &mut Document,
+    root: NodeId,
+    patterns: &Patterns,
+) -> Vec<PatternMiss> {
     // Controls inside shadow trees participate too (`descendants` alone is
     // light-DOM); form owner/`form`-id lookup is scoped per tree below.
-    let controls: Vec<(NodeId, Kind)> = doc
-        .shadow_including_descendants(NodeId::ROOT)
+    let controls: Vec<(NodeId, Kind)> = std::iter::once(root)
+        .chain(doc.shadow_including_descendants(root))
         .filter_map(|id| Some((id, kind(doc, id)?)))
         .collect();
     let mut misses = Vec::new();
