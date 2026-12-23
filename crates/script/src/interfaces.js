@@ -289,7 +289,7 @@ class TrustedTypePolicyFactory {
     }
     const exists = created.has(name);
     const [reason, csp] = T.rejects(name, exists);
-    if (reason) N.trustedViolation(csp, 'policy', name.slice(0, 40), name);
+    if (reason) N.trustedViolation(csp, 'policy', name.slice(0, 40), name, null);
     if (reason === 'disallowed') throw new TypeError(on + `Policy "${name}" disallowed.`);
     if (reason || (exists && name === 'default')) throw new TypeError(on + `Policy with name "${name}" already exists.`);
     created.add(name);
@@ -326,7 +326,7 @@ function byDefault(kind, text, sink, el, why) {
   if (r != null) return String(r);
   if (why) why.text = !defaultPolicy ? '' : rule ? " and the 'default' policy failed to execute" : ` and no 'default' policy for '${NAMES[kind]}' has been defined`;
   const shown = sink === 'Function' ? text.replace(/^\((?:async )?function\*? anonymous/, '') : text;
-  N.trustedViolation(required, 'sink', `${sink}|${shown.slice(0, 40)}`, NAMES[kind], el && el.isConnected ? el[ID] : undefined);
+  N.trustedViolation(required, 'sink', `${sink}|${shown.slice(0, 40)}`, NAMES[kind], el && el.isConnected ? el[ID] : null);
   return null;
 }
 // The text a sink may use, or a TypeError (`on`: its first words).

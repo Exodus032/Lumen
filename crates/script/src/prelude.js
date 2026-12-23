@@ -353,7 +353,7 @@ function keepLoading(id) {
   const w = e && (e.s || e.r.deref());
   if (w) loadingImgs.set(id, w);
 }
-function setAttr(id, name, value, cssom) {
+function setAttr(id, name, value, cssom = false) {
   value = String(value);
   if (observers.length) {
     const regs = interested('attributes', id, String(name).toLowerCase());

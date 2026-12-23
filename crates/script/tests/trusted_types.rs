@@ -404,6 +404,7 @@ fn violations_are_reported() {
         ],
     );
     d.append_child(head, meta);
+    d.declare_meta_policies();
     let mut f = fixture_with(
         &ScriptEngine::new(),
         d,
