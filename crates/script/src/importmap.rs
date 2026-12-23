@@ -3,6 +3,9 @@
 //! reader) because `<script type="importmap">` registers outside any
 //! script entry.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use lumen_common::Url;
 
 /// One specifier map, longest key first. `None` values are entries that
@@ -14,6 +17,8 @@ pub(crate) struct ImportMap {
     imports: SpecifierMap,
     /// Scope prefix (a URL string), longest first.
     scopes: Vec<(String, SpecifierMap)>,
+    /// Module URL → `integrity` metadata.
+    pub integrity: Arc<HashMap<String, String>>,
 }
 
 /// Minimal JSON value (only what import maps need is kept).
@@ -215,6 +220,41 @@ fn lookup(map: &SpecifierMap, normalized: &str) -> Option<Result<Url, ()>> {
     None
 }
 
+/// The entries of an `integrity` member: URLs and their metadata.
+fn integrity_map(
+    members: Vec<(String, Json)>,
+    base: &Url,
+    errors: &mut Vec<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (key, value) in members {
+        match (url_like(&key, base), value) {
+            (Some(url), Json::Str(integrity)) => out.push((url.into(), integrity)),
+            (None, _) => errors.push(format!(
+                "Invalid URL \"{key}\" in the \"integrity\" member of the import map."
+            )),
+            _ => errors.push(format!(
+                "Invalid integrity value for the specifier key \"{key}\". Integrity values must be strings."
+            )),
+        }
+    }
+    out
+}
+
+/// The `integrity` member of the import map `json`.
+pub(crate) fn integrity_of(json: &str, base: &Url) -> Vec<(String, String)> {
+    let Some(Json::Obj(top)) = parse_json(json) else {
+        return Vec::new();
+    };
+    top.into_iter()
+        .filter(|(k, _)| k == "integrity")
+        .flat_map(|(_, v)| match v {
+            Json::Obj(m) => integrity_map(m, base, &mut Vec::new()),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 impl ImportMap {
     /// Parse `json` and merge it in (entries already present win). Returns
     /// the problems to report on the console.
@@ -238,7 +278,13 @@ impl ImportMap {
                         scopes.push((String::from(url), specifier_map(map, base, &mut errors)));
                     }
                 }
-                ("imports" | "scopes", _) => {
+                ("integrity", Json::Obj(m)) => {
+                    for (url, integrity) in integrity_map(m, base, &mut errors) {
+                        let map = Arc::make_mut(&mut self.integrity);
+                        map.entry(url).or_insert(integrity);
+                    }
+                }
+                ("imports" | "scopes" | "integrity", _) => {
                     errors.push(format!(
                         "Failed to parse import map: \"{k}\" must be a JSON object."
                     ));

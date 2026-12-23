@@ -577,6 +577,8 @@ pub struct Document {
     /// `nonce` where it differs from the attribute (set by script, or
     /// hidden: see [`Self::hide_nonce`]).
     nonces: HashMap<NodeId, String>,
+    /// See [`Self::set_writing`].
+    writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
     xml: Option<Box<xml::XmlTables>>,
     /// See [`Self::tree_version`].
@@ -613,6 +615,7 @@ impl Document {
             template_contents: HashMap::new(),
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
+            writing: false,
             xml: None,
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
@@ -639,6 +642,9 @@ impl Document {
     /// handlers again when they are compiled.) `context`: script had the
     /// markup parsed as the content of this element.
     pub fn vet_parsed(&mut self, roots: &[NodeId], context: Option<NodeId>) {
+        if self.writing {
+            return;
+        }
         let Some(csp) = self.csp.clone() else { return };
         let of = |tag: &str| {
             context
@@ -656,28 +662,49 @@ impl Document {
             .flat_map(|&r| std::iter::once(r).chain(self.shadow_including_descendants(r)))
             .collect();
         for id in nodes {
-            let Some(e) = self.element(id) else { continue };
-            let mut refused = false;
-            for a in &e.attrs {
-                if a.name == "style" {
-                    refused = !csp.allows_inline(
-                        Inline::StyleAttribute,
-                        &a.value,
-                        "",
-                        Some(id),
-                        self.url.as_str(),
-                    );
-                } else if !inert && a.name.starts_with("on") && is_handler_attribute(&a.name) {
-                    let file = context.map_or("", |_| self.url.as_str());
-                    csp.allows_inline(Inline::Handler, &a.value, "", Some(id), file);
-                }
+            self.vet_element(&csp, id, context.is_none(), inert);
+        }
+    }
+
+    /// Whether the fragments parsed from now on are `document.write`'s:
+    /// [`Self::vet_written`] follows once they are in the document.
+    pub fn set_writing(&mut self, writing: bool) {
+        self.writing = writing;
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.writing
+    }
+
+    /// [`Self::vet_parsed`] for what `document.write` just put into the
+    /// document (all of it, in tree order): a `<meta>` policy among it is for
+    /// what follows.
+    pub fn vet_written(&mut self, nodes: &[NodeId]) {
+        for (i, &id) in nodes.iter().enumerate() {
+            if let Some(csp) = self.csp.clone() {
+                self.vet_element(&csp, id, false, false);
             }
-            if refused {
-                self.set_element_state(id, ElementState::STYLE_REFUSED, true);
+            self.declare_policy(id, false, &nodes[i + 1..]);
+        }
+    }
+
+    fn vet_element(&mut self, csp: &Csp, id: NodeId, parsed: bool, inert: bool) {
+        let Some(e) = self.element(id) else { return };
+        let mut refused = false;
+        for a in &e.attrs {
+            let ask =
+                |kind, file: &str| csp.allows_inline(kind, &a.value, "", Some(id), parsed, file);
+            if a.name == "style" {
+                refused = !ask(Inline::StyleAttribute, self.url.as_str());
+            } else if !inert && a.name.starts_with("on") && is_handler_attribute(&a.name) {
+                ask(Inline::Handler, if parsed { "" } else { self.url.as_str() });
             }
-            if csp.hides_nonces() {
-                self.hide_nonce(id);
-            }
+        }
+        if refused {
+            self.set_element_state(id, ElementState::STYLE_REFUSED, true);
+        }
+        if csp.hides_nonces() {
+            self.hide_nonce(id);
         }
     }
 
@@ -726,6 +753,12 @@ impl Document {
     /// was a new one. `parsed`: the parser inserted it, what comes before it
     /// is not subject to it.
     pub fn declare_meta_policy(&mut self, id: NodeId, parsed: bool) -> bool {
+        self.declare_policy(id, parsed, &[])
+    }
+
+    /// `later`: elements already in the document that come after `id` for
+    /// the parser that made both.
+    fn declare_policy(&mut self, id: NodeId, parsed: bool, later: &[NodeId]) -> bool {
         let Some((content, report_only)) = self
             .meta_policy(id)
             .filter(|(content, _)| !content.is_empty())
@@ -747,13 +780,27 @@ impl Document {
             return false;
         }
         let since = if parsed { id } else { NodeId::ROOT };
+        let csp = csp.clone();
+        if csp.has_meta(&content) {
+            return false;
+        }
+        // What applies already goes on doing so.
+        if !parsed {
+            for style in self.shadow_including_descendants(NodeId::ROOT) {
+                if self.element(style).is_some_and(|e| e.name == "style") && !later.contains(&style)
+                {
+                    csp.keep_style(style, &self.text_content(style), self.usable_nonce(style));
+                }
+            }
+        }
         // (`'self'` of a document without an address is its creator.)
         let own = self
             .fallback_base
             .as_ref()
             .filter(|_| self.url.scheme() == "about")
             .unwrap_or(&self.url);
-        csp.add_meta(&content, own, since)
+        csp.add_meta(&content, own, since);
+        true
     }
 
     /// The nonce of element `id` (`""`: none).

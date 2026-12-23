@@ -62,6 +62,7 @@ pub mod flow;
 pub mod forms;
 pub mod geom;
 pub mod image;
+pub mod integrity;
 pub mod layout;
 pub mod matrix;
 pub mod media;

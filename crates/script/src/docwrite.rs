@@ -43,6 +43,8 @@ pub(crate) struct Step {
     /// Style sheet links the segment created (inline scripts after them
     /// wait for them, as in browsers).
     pub sheets: Vec<NodeId>,
+    /// The elements the segment created, in tree order.
+    pub created: Vec<NodeId>,
 }
 
 impl ScriptParser {
@@ -120,6 +122,7 @@ impl ScriptParser {
             consumed: len,
             script,
             sheets,
+            created,
         })
     }
 
@@ -149,6 +152,9 @@ impl ScriptParser {
                             for a in &e.attrs {
                                 let has = doc.element(id).is_some_and(|l| l.has_attr(&a.name));
                                 if !has {
+                                    crate::natives::vet_attribute(
+                                        doc, id, &a.name, &a.value, false,
+                                    );
                                     doc.set_attribute(id, &a.name, a.value.clone());
                                 }
                             }

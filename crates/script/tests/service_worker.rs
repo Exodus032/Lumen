@@ -582,6 +582,46 @@ fn service_worker_messages_carry_ports() {
     );
 }
 
+/// A service worker obeys the policy its own script came with.
+#[test]
+fn a_service_worker_has_its_scripts_policy() {
+    let script = lumen_common::net::Response {
+        url: lumen_common::Url::parse("https://example.com/sw.js").unwrap(),
+        status: 200,
+        headers: vec![
+            ("Content-Type".to_owned(), "text/javascript".to_owned()),
+            (
+                "Content-Security-Policy".to_owned(),
+                "script-src 'self'; connect-src 'self'".to_owned(),
+            ),
+        ],
+        body: "onmessage = async e => {
+               let r; try { r = 'evaluated ' + eval('1'); } catch (x) { r = x.name; }
+               const get = u => fetch(u).then(() => 'fetched', x => x.name);
+               e.ports[0].postMessage([r, await get('/virtual/hello.txt'), await get('https://other.example/x')].join());
+             };"
+            .into(),
+        tainting: lumen_common::net::Tainting::Basic,
+    };
+    let rec = Arc::new(Recorder::new(
+        site()
+            .with_response("https://example.com/sw.js", script)
+            .with("https://other.example/x", "text/plain", "x"),
+    ));
+    let mut f = page_fixture(&ScriptEngine::new(), &rec, support::doc());
+    let out = outcome(
+        &mut f,
+        "(async () => {
+           const reg = await navigator.serviceWorker.register('/sw.js');
+           await navigator.serviceWorker.ready;
+           const c = new MessageChannel(), reply = new Promise(r => { c.port1.onmessage = r; });
+           reg.active.postMessage(0, [c.port2]);
+           console.log('done ' + (await reply).data);
+         })().catch(e => console.log('done ' + e));",
+    );
+    assert_eq!(out, "EvalError,fetched,TypeError");
+}
+
 /// A page can neither find nor reach the service workers of another origin,
 /// also not by putting another registration's id into its own object.
 #[test]

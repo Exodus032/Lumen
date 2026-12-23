@@ -4,6 +4,8 @@
 (h.js) in spite of the policy: its nonce is `h`.
 """
 
+import base64
+import hashlib
 import urllib.parse
 
 CASES = {}
@@ -176,6 +178,169 @@ case("trusted-worker", "require-trusted-types-for 'script'", H + "<body>" + run(
 const p = trustedTypes.createPolicy('p', { createScriptURL: s => s });
 const w = new Worker(p.createScriptURL(URL.createObjectURL(new Blob(["try { eval('1'); postMessage('ran') } catch (e) { postMessage(e.name + ': ' + e.message) } postMessage(typeof trustedTypes)"])))); w.onmessage = e => log(e.data);
 """))
+
+# --- integrity -------------------------------------------------------------------
+def digest(text, bits=256):
+    return f"sha{bits}-" + base64.b64encode(hashlib.new(f"sha{bits}", text.encode()).digest()).decode()
+
+
+def js(n):
+    return f"log('ran {n}');"
+
+
+def css(n):
+    return f"#{n} {{ color: rgb(1, 2, 3) }}"
+
+
+def any_url(body, kind="text/javascript", *headers, origin="", **more):
+    more = {**more, "type": kind, "body": body}
+    return f"{origin}/any?" + urllib.parse.urlencode([*more.items(), *(("h", h) for h in headers)])
+
+
+BAD = digest("something else")
+SRI = {
+    "good": ("/js?n={0}", digest(js("good")), ""),
+    "bad": ("/js?n={0}", BAD, ""),
+    "weakgood": ("/js?n={0}", digest(js("weakgood")) + " " + digest("x", 512), ""),
+    "stronggood": ("/js?n={0}", BAD + " " + digest(js("stronggood"), 384), ""),
+    "oneoftwo": ("/js?n={0}", BAD + "  " + digest(js("oneoftwo")), ""),
+    "unknown": ("/js?n={0}", "md5-abcd", ""),
+    "unknownbad": ("/js?n={0}", "md5-abcd " + BAD, ""),
+    "malformed": ("/js?n={0}", "sha256-!!!", ""),
+    "short": ("/js?n={0}", "sha256-abcd", ""),
+    "empty": ("/js?n={0}", "", ""),
+    "option": ("/js?n={0}", digest(js("option")) + "?ct=x", ""),
+    "optionbad": ("/js?n={0}", BAD + "?ct=x", ""),
+    "upper": ("/js?n={0}", BAD.replace("sha", "SHA"), ""),
+    "urlsafe": ("/js?n={0}", digest(js("urlsafe")).replace("+", "-").replace("/", "_"), ""),
+    "opaque": ("{{B}}/js?n={0}", digest(js("opaque")), ""),
+    "opaquenone": ("{{B}}/js?n={0}", "md5-abcd", ""),
+    "cors": ("{{B}}/js?n={0}", digest(js("cors")), "crossorigin"),
+    "corsbad": ("{{B}}/js?n={0}", BAD, "crossorigin"),
+    "redirect": ("/redir?to={{B}}/js?n={0}", digest(js("redirect")), ""),
+}
+
+
+def events(name):
+    return f"""onload="log('{name} load')" onerror="log('{name} error')\""""
+
+
+case("sri-script", None, H + "".join(f'<script src="{u.format(n)}" integrity="{i}" {a} {events(n)}></script>' for n, (u, i, a) in SRI.items()) + f"<script integrity='{BAD}'>log('inline')</script>")
+case("sri-csp-hash", f"script-src 'nonce-h' '{digest(js('known'))}'", H + f"<script src=/js?n=evil integrity='{digest(js('known'))}'></script><script src=/js?n=known integrity='{digest(js('known'))}'></script>")
+STYLES = {
+    "good": ("/css?n=good", digest(css("good")), ""),
+    "bad": ("/css?n=bad", BAD, ""),
+    "opaque": ("{B}/css?n=opaque", digest(css("opaque")), ""),
+    "cors": ("{B}/css?n=cors", digest(css("cors")), "crossorigin"),
+    "corsbad": ("{B}/css?n=corsbad", BAD, "crossorigin"),
+    "unknown": ("/css?n=unknown", "md5-x", ""),
+}
+case("sri-style", None, H + "".join(f'<link rel=stylesheet href="{u}" integrity="{i}" {a} {events(n)}>' for n, (u, i, a) in STYLES.items()) + "<body>" + "".join(f"<i id={n}>x</i>" for n in STYLES) + run("onload = () => { for (const e of document.querySelectorAll('i')) color(e.id); log([...document.styleSheets].map(s => s.href.replace(/^.*n=/, ''))) }"))
+case("sri-dynamic", None, H + "<body><i id=late>x</i><i id=latebad>x</i>" + run(f"""
+const add = (tag, name, props) => {{ const e = document.createElement(tag); e.onload = () => {{ log(name + ' load'); if (tag === 'link') color(name) }}; e.onerror = () => log(name + ' error'); Object.assign(e, props); document.head.append(e); }};
+add('script', 'dynamic good', {{ src: '/js?n=dyn', integrity: '{digest(js("dyn"))}' }});
+add('script', 'dynamic bad', {{ src: '/js?n=dynbad', integrity: '{BAD}' }});
+add('script', 'dynamic module bad', {{ src: '/mod.js?n=dynbad', type: 'module', integrity: '{BAD}' }});
+add('link', 'late', {{ rel: 'stylesheet', href: '/css?n=late', integrity: '{digest(css("late"))}' }});
+add('link', 'latebad', {{ rel: 'stylesheet', href: '/css?n=latebad', integrity: '{BAD}' }});
+"""))
+
+
+def mod(n):
+    return f"log('module {n}'); export default 1;"
+
+
+MAP = '<script type=importmap>{"integrity": {%s}}</script>'
+MAPPED = MAP % ", ".join(f'"{u}": "{i}"' for u, i in {"/mod.js?n=mapgood": digest(mod("mapgood")), "/mod.js?n=mapbad": BAD, "/mod.js?n=static": BAD, "/mod.js?n=top": BAD, "/mod.js?n=own": BAD, "/mod.js?n=classic": BAD, "/js?n=classic": BAD}.items())
+case("sri-module", None, H + MAPPED + f"<script type=module src='/mod.js?n=good' integrity='{digest(mod('good'))}' {events('good')}></script><script type=module src='/mod.js?n=bad' integrity='{BAD}' {events('bad')}></script><script type=module src='/mod.js?n=top' {events('top')}></script><script type=module src='/mod.js?n=own' integrity='{digest(mod('own'))}' {events('own')}></script><script src='/js?n=classic' {events('classic')}></script><script type=module {events('static')}>import '/mod.js?n=static'; log('static ran')</script>" + run("for (const n of ['mapgood', 'mapbad']) import('/mod.js?n=' + n).then(() => log(n + ' ok'), e => log(n + ' ' + e.name + ': ' + e.message.replace(location.origin, '')))"))
+case("sri-preload", None, "<link rel=preload as=script href=/js?n=both integrity='" + digest(js("both")) + "'><link rel=preload as=script href=/js?n=plain><link rel=preload as=script href=/js?n=wrong integrity='" + BAD + "'>" + H + run(f"""
+const add = (n, integrity) => {{ const s = document.createElement('script'); s.src = '/js?n=' + n; if (integrity) s.integrity = integrity; document.head.append(watch(s, n)); }};
+onload = () => {{ add('both', '{digest(js("both"))}'); add('plain', '{BAD}'); add('wrong', ''); }};
+"""))
+case("sri-fetch", None, H + run(f"""
+const get = (name, url, o) => fetch(url, o).then(r => r.text()).then(t => log(name + ' ' + t), e => log(name + ' ' + e.name + ': ' + e.message));
+get('good', '/text?1', {{ integrity: '{digest("text")}' }}); get('bad', '/text?2', {{ integrity: '{BAD}' }}); get('unknown', '/text?3', {{ integrity: 'md5-x' }});
+get('cors', '{{B}}/text?4', {{ integrity: '{digest("text")}' }}); get('opaque', '{{B}}/text?5', {{ mode: 'no-cors', integrity: '{digest("text")}' }});
+log(new Request('/x', {{ integrity: 'sha256-a' }}).integrity);
+"""))
+# --- written documents -----------------------------------------------------------
+WRITE = "<iframe id=f></iframe>" + run("""
+const d = document.getElementById('f').contentDocument; window.text = '';
+const wrote = html => { d.write(html); };
+%s
+d.close(); setTimeout(() => { for (const e of d.querySelectorAll('[id]')) log(`${e.id} ${d.defaultView.getComputedStyle(e).color} nonce=${JSON.stringify([e.nonce, e.getAttribute('nonce')])}`) }, 300);
+""")
+case("write-meta", None, H + "<body>" + WRITE % """wrote(`<meta http-equiv=Content-Security-Policy content="script-src 'nonce-a'; style-src 'none'"><script>parent.log('inline')</`+`script><script nonce=a>parent.log('nonce')</`+`script><style>#p{color:rgb(9,9,9)}</style><p id=p style='color:rgb(8,8,8)' onclick='parent.log(1)'>x`);""")
+case("write-strict-dynamic", "script-src 'nonce-h' 'strict-dynamic'", H + "<body>" + WRITE % """wrote(`<script>parent.log('inline')</`+`script><script nonce=h>parent.log('nonce inline')</`+`script><script src='/raw.js?s=parent.log("external")'></`+`script><script nonce=h src='/raw.js?s=parent.log("nonce external")'></`+`script>`);""")
+case("write-styles", "style-src 'self' 'nonce-s'", H + "<body>" + WRITE % """wrote(`<style>#a{color:rgb(9,9,9)}</style><style id=s nonce=s>#b{color:rgb(9,9,9)}</style><p id=a>x<p id=b>x<p id=c style='color:rgb(9,9,9)'>x`);""")
+case("write-parsing", "script-src 'nonce-h' 'strict-dynamic'", H + "<body>" + run("document.write('<script>log(\"written inline\")</'+'script><script nonce=h>log(\"written nonce\")</'+'script>'); document.write('<script src=/js?n=writtennonce nonce=h></'+'script>')"))
+# --- the same document again -----------------------------------------------------
+AGAIN = "<script nonce=h>const n = (name += 'x').length; let r; try { r = eval('1') } catch (e) { r = e.name } parent.postMessage(`load ${n} eval ${r} ` + location.protocol, '*'); if (n === 1) setTimeout(() => location.reload(), 50)</script>"
+case("reload-blob", "script-src 'nonce-h' blob:", H + "<body>" + run("const f = document.createElement('iframe'); f.src = URL.createObjectURL(new Blob([" + repr(AGAIN).replace("</script>", "<\\/script>") + "], { type: 'text/html' })); document.body.append(f)"))
+case("reload-srcdoc", "script-src 'nonce-h'", H + "<body><iframe srcdoc=\"" + AGAIN.replace('"', "&quot;") + "\"></iframe>")
+case("reload-blank", "script-src 'nonce-h'", H + "<body><iframe id=f></iframe>" + run("""
+const f = document.getElementById('f'); const probe = () => { attempt('eval in frame', () => f.contentWindow.eval('1')); };
+onload = () => { probe(); f.onload = () => { log('again'); probe() }; f.contentWindow.location.reload(); };
+"""))
+case("parent-blank", "script-src 'nonce-h'; connect-src 'none'", H + "<body><iframe id=f name=f src=/page></iframe>" + run("""
+const f = document.getElementById('f'); let n = 0;
+f.onload = () => { if (++n === 1) { f.src = 'about:blank'; return } if (n > 2) return; attempt('eval in frame', () => f.contentWindow.eval('1')); f.contentWindow.fetch('/text?blank').then(() => log('fetched'), e => log(e.name)); };
+"""))
+# --- answers of the platform -----------------------------------------------------
+SEEN = """
+const show = e => log([e.name.replace(/^.*n=/, '').replace(/&.*$/, ''), e.transferSize > 0, e.encodedBodySize, e.decodedBodySize, e.responseStatus, e.contentType, e.nextHopProtocol, e.requestStart > 0, e.responseStart > 0, e.redirectStart > 0, e.redirectEnd > 0, e.secureConnectionStart > 0, e.connectStart > 0, e.domainLookupStart > 0, e.serverTiming.length, e.fetchStart > e.startTime, e.responseEnd > 0].join(' '));
+"""
+
+
+def hop(to, *headers, origin=""):
+    return any_url("", "text/plain", "Location: " + to, *headers, origin=origin, status=302)
+
+
+TAO, TIMED = "Timing-Allow-Origin: *", "Server-Timing: db;dur=5"
+END = any_url("secret", "text/plain", TIMED, origin="{B}")
+ENDTAO = any_url("secret", "text/plain", TIMED, TAO, origin="{B}")
+OWN = any_url("secret", "text/plain", TIMED)
+ROUTES = {
+    "own": OWN,
+    "own404": any_url("secret", "text/plain", TIMED, status=404),
+    "other": END,
+    "othertao": ENDTAO,
+    "ownown": hop(OWN),
+    "ownother": hop(END),
+    "ownothertao": hop(ENDTAO),
+    "ownotherown": hop(hop("{A}" + OWN, origin="{B}")),
+    "ownothertaoown": hop(hop("{A}" + OWN, TAO, origin="{B}")),
+    "othertaoothertao": hop(ENDTAO, TAO, origin="{B}"),
+    "otherothertao": hop(ENDTAO, origin="{B}"),
+}
+for how, start in {
+    "nocors": "fetch(u, { mode: 'no-cors', cache: 'no-store' }).then(r => r.text())",
+    "cors": "fetch(u, { cache: 'no-store' }).then(r => r.text())",
+    "xhr": "new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', u); x.onloadend = done; x.send() })",
+    "img": "new Promise(done => { const i = new Image(); i.onload = i.onerror = done; i.src = u })",
+}.items():
+    urls = {n: u + ("&" if "?" in u else "?") + "n=" + n for n, u in ROUTES.items()}
+    case("timing-" + how, None, H + run(SEEN + "(async () => { for (const u of " + repr(list(urls.values())) + f") {{ try {{ await {start} }} catch (e) {{}} }} setTimeout(() => {{ for (const e of performance.getEntriesByType('resource')) if (/&n=/.test(e.name)) show(e) }}, 200) }})()"))
+case("ports", "img-src https://a.test:443 http://b.test:443 http://c.test:80 https://d.test:80 http://e.test https://f.test g.test:443 h.test:80 http://i.test:8080 https://j.test:8443", H + run("""
+for (const h of 'abcdefghij') for (const [scheme, port] of [['http', ''], ['https', ''], ['http', ':443'], ['https', ':80'], ['https', ':8080'], ['https', ':8443'], ['http', ':8443']]) new Image().src = `${scheme}://${h}.test${port}/x`;
+"""))
+case("css-rules", "style-src 'self'", H + "<body><link id=l rel=stylesheet crossorigin href='{B}/css?n=x&refused'><link id=m rel=stylesheet href='/css?n=y'>" + run("""
+onload = () => { for (const i of 'lm') { const s = document.getElementById(i).sheet; log(i + ' ' + s); if (s) attempt('rules', () => s.cssRules.length) } log(document.styleSheets.length);
+const e = document.createElement('link'); e.rel = 'stylesheet'; e.crossOrigin = ''; e.href = '{B}/css?n=z&dynamic'; document.head.append(watch(e, 'dynamic')); log('dynamic ' + e.sheet); };
+"""))
+case("sw-policy", None, H + run("""
+const code = `addEventListener('install', () => skipWaiting()); const run = () => { try { return 'eval ' + eval('1') } catch (e) { return e.name } };
+let scripts; try { importScripts('{B}/raw.js?s=1'); scripts = 'imported' } catch (e) { scripts = e.name }
+addEventListener('message', async e => { const get = u => fetch(u).then(() => 'fetched', x => x.name); e.ports[0].postMessage([run(), scripts, await get('/text?own'), await get('{B}/text?other')].join(' ')) });`;
+(async () => {
+  const reg = await navigator.serviceWorker.register("/worker.js?csp=" + encodeURIComponent("script-src 'self'; connect-src 'self'") + '&s=' + encodeURIComponent(code), { scope: '/sw-policy/' });
+  const w = reg.active || reg.waiting || reg.installing;
+  if (w.state !== 'activated') await new Promise(done => { w.onstatechange = () => w.state === 'activated' && done() });
+  const c = new MessageChannel(); c.port1.onmessage = async e => { log(e.data); await reg.unregister() }; w.postMessage('', [c.port2]);
+})().catch(e => log(e.name + ': ' + e.message));
+"""))
+ATTACHED = any_url("x", "text/plain", "Content-Disposition: attachment")
+case("sandbox-download", "sandbox allow-scripts", H + run(f"location.href = '{ATTACHED}'; log('asked')"))
 
 # --- targets ---------------------------------------------------------------------
 # Frames that navigate others by name or keyword, without a user gesture.

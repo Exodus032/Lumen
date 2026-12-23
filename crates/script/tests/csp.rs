@@ -120,6 +120,23 @@ fn an_inserted_meta_applies_at_once() {
     assert_eq!(f.eval("R.join()"), "1,EvalError,EvalError");
 }
 
+/// Also for a frame's own `eval` that the page took before.
+#[test]
+fn an_inserted_meta_reaches_bare_realms() {
+    let mut f = fixture();
+    f.run(
+        "var R = [];
+         const attempt = f => { try { return String(f()); } catch (e) { return e.name; } };
+         const frame = document.createElement('iframe'); document.body.append(frame);
+         const own = frame.contentWindow.eval, F = frame.contentWindow.Function;
+         R.push(own !== eval, attempt(() => own('1')), attempt(() => F('return 1')()));
+         const m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; m.content = \"script-src 'none'\";
+         document.head.append(m);
+         R.push(attempt(() => own('1')), attempt(() => F('return 1')()));",
+    );
+    assert_eq!(f.eval("R.join()"), "true,1,1,EvalError,EvalError");
+}
+
 /// Style attributes: refused text stays in the DOM but declares nothing; the
 /// `style` object is script's own.
 #[test]

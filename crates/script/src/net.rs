@@ -8,6 +8,7 @@
 //! threads; synchronous XHR and the module loader call it on the tab thread.
 
 use lumen_common::fetch::{method_name, safelisted_request_header, visible_headers};
+use lumen_common::integrity::Integrity;
 use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Initiator, Method, Mode, Redirect,
     Request, ResponseHead, Tainting,
@@ -26,6 +27,8 @@ pub(crate) struct ScriptRequest {
     pub destination: Destination,
     pub cache: CacheMode,
     pub redirect: Redirect,
+    /// `integrity` metadata.
+    pub integrity: String,
 }
 
 /// A finished response visible to script.
@@ -146,6 +149,9 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
     request.cache = req.cache;
     request.unsafe_request = true;
     request.redirect = req.redirect;
+    if let (Some(integrity), _) = Integrity::parse(&req.integrity) {
+        request.set_integrity(integrity.into());
+    }
     Ok(request)
 }
 
@@ -191,6 +197,15 @@ pub(crate) fn stream_head(request: &Request, head: ResponseHead) -> crate::share
 /// Run `request` to completion and filter the response for script.
 pub(crate) fn execute(fetcher: &dyn Fetcher, request: &Request) -> Result<ScriptResponse, String> {
     let resp = guarded(|| fetcher.fetch(request))?.map_err(|e| e.to_string())?;
+    request
+        .verify(&resp)
+        .map_err(|why| match request.destination {
+            Destination::Other => format!(
+                "{why}\nFetch API cannot load {}. SRI's integrity checks failed.",
+                request.url
+            ),
+            _ => why,
+        })?;
     let opaque = resp.tainting.is_opaque();
     Ok(ScriptResponse {
         redirected: !opaque && resp.url != request.url,
@@ -269,6 +284,7 @@ mod tests {
             destination: Destination::Other,
             cache: CacheMode::Default,
             redirect: Redirect::Follow,
+            integrity: String::new(),
         }
     }
 

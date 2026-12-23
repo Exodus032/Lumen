@@ -15,6 +15,7 @@ use lumen_common::dom::{
     Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
 };
 use lumen_common::geom::Point;
+use lumen_common::integrity::Integrity;
 use lumen_common::msg::{ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent};
 use lumen_common::net::{
     CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, Request, ResponseHead,
@@ -881,9 +882,10 @@ fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
 /// Ask the document's policies about the attribute script sets. A refused
 /// `style` declares nothing, a refused event handler is never compiled.
 /// `cssom`: the element's `style` object writes it.
-fn vet_attribute(d: &mut Document, id: NodeId, name: &str, value: &str, cssom: bool) {
+pub(crate) fn vet_attribute(d: &mut Document, id: NodeId, name: &str, value: &str, cssom: bool) {
     let Some(csp) = d.csp.clone() else { return };
-    let ask = |kind, d: &Document| csp.allows_inline(kind, value, "", Some(id), d.url.as_str());
+    let ask =
+        |kind, d: &Document| csp.allows_inline(kind, value, "", Some(id), false, d.url.as_str());
     if name == "style" {
         let refused = !cssom && !ask(Inline::StyleAttribute, d);
         d.set_element_state(id, ElementState::STYLE_REFUSED, refused);
@@ -1122,6 +1124,9 @@ pub(crate) fn script_request(desc: &Object<'_>, destination: Destination) -> Res
             Some("error") => Redirect::Error,
             _ => Redirect::Follow,
         },
+        integrity: desc
+            .get::<_, Option<String>>("integrity")?
+            .unwrap_or_default(),
     })
 }
 
@@ -1179,14 +1184,24 @@ pub(crate) fn blob_response(s: &Shared, href: &str) -> Option<ScriptResponse> {
 }
 
 fn net_start(s: &impl NetRealm, req: ScriptRequest) -> u32 {
+    let (integrity, notes) = Integrity::parse(&req.integrity);
+    notes.iter().for_each(|note| s.console_error(note));
     if let Some(response) = s.blob(&req.url) {
+        let checked = integrity.map_or(Ok(()), |i| {
+            i.check(
+                &response.url,
+                req.destination,
+                response.kind,
+                &response.body,
+            )
+        });
         let mut net = s.net().borrow_mut();
         let id = net.next_id;
         net.next_id = net.next_id.wrapping_add(1).max(1);
         net.outstanding += 1;
         let _ = net.tx.send(NetDone {
             id,
-            result: Ok(response),
+            result: checked.map(|()| response),
             from_thread: false,
             finished: false,
         });
@@ -1532,13 +1547,15 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
     };
     let in_head = doc.element(parent).is_some_and(|e| e.is("head"));
     let body = doc.body().filter(|_| in_head);
+    doc.set_writing(true);
     let nodes = html.parse_fragment(doc, body.unwrap_or(parent), markup);
+    doc.set_writing(false);
     let tail = |cell: &std::cell::Cell<Option<NodeId>>, doc: &Document, parent| {
         cell.get().filter(|&t| doc.node(t).parent() == Some(parent))
     };
     let mut last = tail(&s.written, doc, parent).unwrap_or(script);
     let mut in_body = tail(&s.written_to_body, doc, body.unwrap_or(parent));
-    for n in nodes {
+    for &n in &nodes {
         let fits = body.is_none()
             || match doc.element(n) {
                 Some(e) => HEAD.contains(&e.name.as_str()),
@@ -1557,6 +1574,11 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
             last = n;
         }
     }
+    let written: Vec<NodeId> = nodes
+        .iter()
+        .flat_map(|&n| std::iter::once(n).chain(doc.shadow_including_descendants(n)))
+        .collect();
+    doc.vet_written(&written);
     s.written.set(Some(last));
     if body.is_some() {
         s.written_to_body.set(in_body);
@@ -3202,6 +3224,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             };
             step
         };
+        sh.with_doc_mut(|d| d.vet_written(&step.created));
+        sync_policies(&ctx, &sh);
+        sh.host.borrow_mut().scripts_written(&step.created);
         let (blocking, inline) = step.script.map_or((false, false), |id| {
             sh.with_doc(|d| {
                 let Some(e) = d.element(id) else {
@@ -4086,11 +4111,12 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             }
         }
     });
-    // The state of the current entry, or of the one the next navigation makes.
+    // The state of the current entry, or of the one the navigation to `next`
+    // makes.
     def!("navState", |sh,
                       ctx: Ctx<'js>,
                       json: Option<String>,
-                      next: bool|
+                      next: Option<String>|
      -> Result<()> {
         if json
             .as_ref()
@@ -4104,9 +4130,9 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         }
         let state: Option<std::sync::Arc<str>> = json.map(Into::into);
         let mut host = sh.host.borrow_mut();
-        if next {
-            if let Some(state) = state {
-                host.emit(EngineEvent::NavigationState(state));
+        if let Some(url) = next {
+            if let (Some(state), Ok(url)) = (state, Url::parse(&url)) {
+                host.emit(EngineEvent::NavigationState { url, state });
             }
             return Ok(());
         }
@@ -4269,9 +4295,38 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
     def!("keySeal", |_sh,
                      kind: String,
                      extractable: bool,
-                     material: String|
+                     material: String,
+                     algorithm: Vec<String>,
+                     usages: Vec<String>|
      -> Key {
-        Key::new(&kind, extractable, latin1(&material))
+        let key = Key::new(&kind, extractable, latin1(&material));
+        key.describe(algorithm, usages);
+        key
+    });
+    // For one of a generated pair; a key that has them keeps its own.
+    def!(
+        "keyDescribe",
+        |_sh, key: Sealed<'js>, algorithm: Vec<String>, usages: Vec<String>| {
+            key.borrow().describe(algorithm, usages);
+        }
+    );
+    def!("keyAlgorithm", |_sh, key: Sealed<'js>| -> Vec<String> {
+        key.borrow().algorithm().to_vec()
+    });
+    def!("keyUsages", |_sh, key: Sealed<'js>| -> Vec<String> {
+        key.borrow().usages().to_vec()
+    });
+    // The material, for an operation the key is for.
+    def!("keyOpen", |_sh,
+                     ctx: Ctx<'js>,
+                     key: Sealed<'js>,
+                     algorithm: String,
+                     usage: String|
+     -> Result<String> {
+        match key.borrow().open(&algorithm, &usage) {
+            Ok(material) => Ok(latin1_string(material)),
+            Err(why) => Err(dom_err(&ctx, "InvalidAccessError", why)),
+        }
     });
     def!("keyType", |_sh, key: Sealed<'js>| -> &'static str {
         key.borrow().kind
@@ -4280,7 +4335,7 @@ pub(crate) fn install_webcrypto<'js>(ctx: &Ctx<'js>, n: &Object<'js>) -> Result<
         key.borrow().extractable
     });
     def!("keyMaterial", |_sh, key: Sealed<'js>| -> String {
-        latin1_string(&key.borrow().material)
+        latin1_string(key.borrow().material())
     });
     def!("randomLatin", |_sh, len: u32| -> String {
         latin1_string(&random_bytes(len.min(65536) as usize))

@@ -10,7 +10,7 @@
 //! the owner drains them ([`Csp::take`]) into console messages,
 //! `securitypolicyviolation` events and reports.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
@@ -24,6 +24,9 @@ use crate::sha2;
 
 /// Violations waiting for their owner at most (a page in a loop).
 const MAX_QUEUED: usize = 1024;
+
+/// Different violations one document or worker reports.
+const MAX_REPORTED: usize = 1000;
 
 /// Remembered verdicts on `<style>` elements at most (a page that rewrites
 /// one forever).
@@ -175,11 +178,22 @@ impl Digest {
         })
     }
 
-    /// The hashes of an `integrity` attribute.
-    pub fn parse_integrity(attr: &str) -> Vec<Digest> {
-        attr.split_ascii_whitespace()
-            .filter_map(|s| Digest::parse(s.split('?').next().unwrap_or(s)))
-            .collect()
+    /// The digest of `content`; `bits`: 256, 384 or 512.
+    pub fn compute(bits: u16, content: &[u8]) -> Digest {
+        let value = match bits {
+            256 => sha2::sha256(content).to_vec(),
+            384 => sha2::sha384(content).to_vec(),
+            _ => sha2::sha512(content).to_vec(),
+        };
+        Digest { bits, value }
+    }
+
+    pub fn bits(&self) -> u16 {
+        self.bits
+    }
+
+    pub fn base64(&self) -> String {
+        sha2::base64(&self.value)
     }
 
     fn of(&self, content: &[u8]) -> bool {
@@ -326,7 +340,8 @@ impl Source {
             return if port.is_none() { Fit::Any } else { Fit::Exact };
         }
         let default = default_port(url.scheme());
-        let http = is_http(self.scheme.as_deref().unwrap_or(&own.scheme));
+        // (`https://a:443` names the default port, no upgrade.)
+        let http = self.scheme.as_deref().unwrap_or(&own.scheme) == "http";
         if (self.port == Some(80) || (matches!(self.port, None | Some(443)) && http))
             && (port == Some(443) || (port.is_none() && default == Some(443)))
         {
@@ -920,6 +935,8 @@ pub struct Csp {
     /// Verdicts on `<style>` elements by element and content: they are asked
     /// about whenever the document's sheets are listed.
     styles: Mutex<HashMap<(NodeId, u64), bool>>,
+    /// Those that applied before a `<meta>` policy that is not for them.
+    kept_styles: Mutex<HashSet<(NodeId, u64)>>,
     /// `<style>` elements refused since the last [`Csp::take_refused_styles`].
     refused_styles: Mutex<Vec<NodeId>>,
     /// Hashes of the reports already sent.
@@ -954,6 +971,7 @@ pub struct FetchCheck {
     pub csp: Arc<Csp>,
     pub directive: Directive,
     pub nonce: String,
+    /// Digests the response has to match ([`Request::integrity`]).
     pub integrity: Vec<Digest>,
     /// A script the parser inserted (`'strict-dynamic'` is not for it).
     pub parser_inserted: bool,
@@ -1043,15 +1061,9 @@ impl Csp {
 
     /// Add the policies of `<meta http-equiv=content-security-policy>`
     /// `content` of a document at `url`. Only nodes from `since` on are
-    /// subject to them. `false`: they were added before.
-    pub fn add_meta(&self, content: &str, url: &Url, since: NodeId) -> bool {
-        {
-            let mut metas = lock(&self.metas);
-            if metas.iter().any(|m| m == content) {
-                return false;
-            }
-            metas.push(content.to_owned());
-        }
+    /// subject to them.
+    pub fn add_meta(&self, content: &str, url: &Url, since: NodeId) {
+        lock(&self.metas).push(content.to_owned());
         let mut notes = Vec::new();
         let policies: Vec<Active> = content
             .split(',')
@@ -1068,7 +1080,11 @@ impl Csp {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(policies);
-        true
+    }
+
+    /// [`Self::add_meta`] has been called with this `content`.
+    pub fn has_meta(&self, content: &str) -> bool {
+        lock(&self.metas).iter().any(|m| m == content)
     }
 
     /// A console message about the policies themselves.
@@ -1229,18 +1245,22 @@ impl Csp {
     }
 
     /// Whether the policies let inline `content` of `kind` run or apply;
-    /// `node` is its element, `file` the document.
+    /// `node` is its element, `file` the document. `parsed`: the document's
+    /// own parse asks, a `<meta>` policy is not for what came before it.
+    /// (Later the same id may be another element's.)
     pub fn allows_inline(
         &self,
         kind: Inline,
         content: &str,
         nonce: &str,
         node: Option<NodeId>,
+        parsed: bool,
         file: &str,
     ) -> bool {
         let mut allowed = true;
         for a in self.policies().iter() {
-            let Some((used, list)) = Csp::inline_refused(a, kind, content, nonce, node) else {
+            let subject = node.filter(|_| parsed);
+            let Some((used, list)) = Csp::inline_refused(a, kind, content, nonce, subject) else {
                 continue;
             };
             let policy = &a.policy;
@@ -1285,15 +1305,28 @@ impl Csp {
     }
 
     /// Whether the `<style>` element `node` with this text may apply;
-    /// reported once.
-    pub fn allows_style(&self, node: NodeId, content: &str, nonce: &str, file: &str) -> bool {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (content, nonce).hash(&mut hasher);
-        let key = (node, hasher.finish());
+    /// reported once. `parsed`: see [`Self::allows_inline`].
+    pub fn allows_style(
+        &self,
+        node: NodeId,
+        content: &str,
+        nonce: &str,
+        parsed: bool,
+        file: &str,
+    ) -> bool {
+        let key = style_key(node, content, nonce);
+        if lock(&self.kept_styles).contains(&key) {
+            return true;
+        }
         if let Some(&verdict) = lock(&self.styles).get(&key) {
             return verdict;
         }
-        let verdict = self.allows_inline(Inline::Style, content, nonce, Some(node), file);
+        let verdict = self.allows_inline(Inline::Style, content, nonce, Some(node), parsed, file);
+        if verdict && parsed && !self.would_allow_inline(Inline::Style, content, nonce) {
+            // Only because it came before a `<meta>` policy.
+            lock(&self.kept_styles).insert(key);
+            return true;
+        }
         {
             let mut styles = lock(&self.styles);
             if styles.len() >= MAX_STYLES {
@@ -1307,21 +1340,30 @@ impl Csp {
         verdict
     }
 
+    /// The `<style>` element `node` applied before the next policy: that one
+    /// is not for it while its text stays.
+    pub fn keep_style(&self, node: NodeId, content: &str, nonce: &str) {
+        let key = style_key(node, content, nonce);
+        if lock(&self.styles).get(&key) != Some(&false) {
+            lock(&self.kept_styles).insert(key);
+        }
+    }
+
+    /// [`Self::allows_style`] without consequences.
+    pub fn would_allow_style(&self, node: NodeId, content: &str, nonce: &str) -> bool {
+        lock(&self.kept_styles).contains(&style_key(node, content, nonce))
+            || self.would_allow_inline(Inline::Style, content, nonce)
+    }
+
     /// The elements that are owed an `error` event.
     pub fn take_refused_styles(&self) -> Vec<NodeId> {
         std::mem::take(&mut *lock(&self.refused_styles))
     }
 
     /// [`Self::allows_inline`] without consequences.
-    pub fn would_allow_inline(
-        &self,
-        kind: Inline,
-        content: &str,
-        nonce: &str,
-        node: Option<NodeId>,
-    ) -> bool {
+    pub fn would_allow_inline(&self, kind: Inline, content: &str, nonce: &str) -> bool {
         self.policies().iter().all(|a| {
-            a.policy.report_only || Csp::inline_refused(a, kind, content, nonce, node).is_none()
+            a.policy.report_only || Csp::inline_refused(a, kind, content, nonce, None).is_none()
         })
     }
 
@@ -1330,7 +1372,7 @@ impl Csp {
     pub fn allows_script_url(&self, url: &Url, document: &str) -> bool {
         let code = url.as_str().strip_prefix("javascript:").unwrap_or("");
         let code = percent_decoded(code);
-        self.allows_inline(Inline::Navigation, &code, "", None, document)
+        self.allows_inline(Inline::Navigation, &code, "", None, false, document)
     }
 
     /// The list of `a` that refuses the inline `content`.
@@ -1617,8 +1659,11 @@ impl Csp {
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.hash(&mut hasher);
-        if !lock(&self.reported).insert(hasher.finish()) {
-            return Vec::new();
+        {
+            let mut reported = lock(&self.reported);
+            if reported.len() >= MAX_REPORTED || !reported.insert(hasher.finish()) {
+                return Vec::new();
+            }
         }
         urls.into_iter()
             .map(|url| Report {
@@ -1648,18 +1693,58 @@ pub struct Report {
     pub body: String,
 }
 
-/// POST `reports` in the background.
+/// Reports being sent, and those waiting behind them, at most: a page cannot
+/// gather threads at a server that does not answer.
+const MAX_SENDERS: usize = 2;
+const MAX_WAITING: usize = 64;
+
+#[derive(Default)]
+struct Outbox {
+    waiting: VecDeque<(Arc<dyn Fetcher>, Request)>,
+    senders: usize,
+}
+
+static OUTBOX: Mutex<Option<Outbox>> = Mutex::new(None);
+
+/// POST `reports` in the background; what does not fit any more is lost.
 pub fn send_reports(fetcher: Arc<dyn Fetcher>, client: Client, reports: Vec<Report>) {
-    if reports.is_empty() {
-        return;
+    let mut guard = lock(&OUTBOX);
+    let outbox = guard.get_or_insert_default();
+    for report in reports {
+        if outbox.waiting.len() >= MAX_WAITING {
+            break;
+        }
+        let request = report.request(&client);
+        outbox.waiting.push_back((fetcher.clone(), request));
     }
-    let _ = std::thread::Builder::new()
-        .name("lumen-csp-report".to_owned())
-        .spawn(move || {
-            for report in reports {
-                let _ = fetcher.fetch(&report.request(&client));
+    while outbox.senders < MAX_SENDERS.min(outbox.waiting.len()) {
+        let sender = std::thread::Builder::new().name("lumen-csp-report".to_owned());
+        if sender.spawn(send_waiting).is_err() {
+            break;
+        }
+        outbox.senders += 1;
+    }
+}
+
+fn send_waiting() {
+    loop {
+        let next = {
+            let mut guard = lock(&OUTBOX);
+            let outbox = guard.get_or_insert_default();
+            let next = outbox.waiting.pop_front();
+            if next.is_none() {
+                outbox.senders -= 1;
             }
-        });
+            next
+        };
+        let Some((fetcher, request)) = next else {
+            return;
+        };
+        // (A fetcher that panics must not leave its place taken.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = fetcher.fetch(&request);
+        }));
+    }
 }
 
 impl Report {
@@ -1677,6 +1762,12 @@ impl Report {
         request.body = Some(self.body.into_bytes());
         request
     }
+}
+
+fn style_key(node: NodeId, content: &str, nonce: &str) -> (NodeId, u64) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (content, nonce).hash(&mut hasher);
+    (node, hasher.finish())
 }
 
 fn sample(list: &SourceList, text: &str) -> String {
@@ -1855,6 +1946,91 @@ mod tests {
         assert!(!fits("http://site.test:81/", "'self'", "http://site.test/"));
     }
 
+    /// However many reports a page causes at a server that does not answer.
+    #[test]
+    fn reports_wait_in_one_bounded_queue() {
+        use std::sync::atomic::AtomicUsize;
+        #[derive(Default)]
+        struct Stuck {
+            open: Mutex<bool>,
+            opened: std::sync::Condvar,
+            running: AtomicUsize,
+            most: AtomicUsize,
+            sent: AtomicUsize,
+        }
+        impl Fetcher for Stuck {
+            fn fetch(&self, _: &Request) -> crate::Result<crate::net::Response> {
+                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(now, Ordering::SeqCst);
+                let mut open = lock(&self.open);
+                while !*open {
+                    open = self.opened.wait(open).unwrap();
+                }
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                self.sent.fetch_add(1, Ordering::SeqCst);
+                Err(crate::Error::Cancelled)
+            }
+        }
+        let report = Report {
+            url: u("https://site.test/r"),
+            content_type: "application/csp-report",
+            body: String::new(),
+        };
+        let stuck = Arc::new(Stuck::default());
+        for _ in 0..500 {
+            let fetcher: Arc<dyn Fetcher> = stuck.clone();
+            send_reports(fetcher, Client::top(u(PAGE)), vec![report.clone()]);
+        }
+        *lock(&stuck.open) = true;
+        stuck.opened.notify_all();
+        // The senders end when nothing waits.
+        while lock(&OUTBOX).as_ref().is_some_and(|o| o.senders > 0) {
+            std::thread::yield_now();
+        }
+        let (most, sent) = (&stuck.most, &stuck.sent);
+        assert!(most.load(Ordering::SeqCst) <= MAX_SENDERS);
+        let sent = sent.load(Ordering::SeqCst);
+        assert!(
+            (MAX_WAITING..=MAX_WAITING + MAX_SENDERS).contains(&sent),
+            "{sent}"
+        );
+    }
+
+    /// Which of seven URLs each source allows: Chromium's answers.
+    #[test]
+    fn ports_named_in_a_source() {
+        const URLS: [&str; 7] = [
+            "http://x.test/",
+            "https://x.test/",
+            "http://x.test:443/",
+            "https://x.test:80/",
+            "https://x.test:8080/",
+            "https://x.test:8443/",
+            "http://x.test:8443/",
+        ];
+        for (source, want) in [
+            ("https://x.test:443", ".s....."),
+            ("http://x.test:443", ".s4...."),
+            ("http://x.test:80", "hs....."),
+            ("https://x.test:80", "...8..."),
+            ("http://x.test", "hs....."),
+            ("https://x.test", ".s....."),
+            ("x.test:443", ".s4...."),
+            ("x.test:80", "hs....."),
+            ("http://x.test:8080", "......."),
+            ("https://x.test:8443", ".....t."),
+        ] {
+            let csp = Arc::new(csp_at(&format!("img-src {source}"), "http://site.test/"));
+            let check = FetchCheck::new(csp, Directive::ImgSrc);
+            let got: String = URLS
+                .iter()
+                .zip("hs48pt_".chars())
+                .map(|(url, c)| if check.allows(&u(url), None) { c } else { '.' })
+                .collect();
+            assert_eq!(got, want, "{source}");
+        }
+    }
+
     #[test]
     fn paths_do_not_count_after_a_redirect() {
         let csp = Arc::new(csp("img-src a.test/one a.test/dir/ a.test/%C3%A9"));
@@ -1923,7 +2099,9 @@ mod tests {
         let check = |c: &Arc<Csp>, nonce: &str, integrity: &str, parser_inserted| {
             FetchCheck {
                 nonce: nonce.to_owned(),
-                integrity: Digest::parse_integrity(integrity),
+                integrity: crate::integrity::Integrity::parse(integrity)
+                    .0
+                    .map_or_else(Vec::new, |i| i.digests().to_vec()),
                 parser_inserted,
                 ..FetchCheck::new(c.clone(), Directive::ScriptSrcElem)
             }
@@ -1950,7 +2128,7 @@ mod tests {
     fn inline_content() {
         let script = Inline::Script { dynamic: false };
         let ok = |policy: &str, kind, text: &str, nonce: &str| {
-            csp(policy).allows_inline(kind, text, nonce, None, PAGE)
+            csp(policy).allows_inline(kind, text, nonce, None, false, PAGE)
         };
         let hash = "'sha256-CDGLcNcZknR+fgsdwXW86Nb2ZUav8VZzYbB6I91hAyc='";
         assert!(!ok("script-src 'self'", script, "x", ""));
@@ -2072,18 +2250,20 @@ mod tests {
         let node = NodeId::from_index;
         let script = Inline::Script { dynamic: false };
         let policy = "script-src 'none'; sandbox; report-uri /r; frame-ancestors 'none'";
-        assert!(csp.add_meta(policy, &u(PAGE), node(7)));
-        assert!(!csp.add_meta(policy, &u(PAGE), node(9)), "once");
-        assert!(csp.allows_inline(script, "x", "", Some(node(6)), PAGE));
-        assert!(!csp.allows_inline(script, "x", "", Some(node(8)), PAGE));
+        csp.add_meta(policy, &u(PAGE), node(7));
+        assert!(csp.has_meta(policy) && !csp.has_meta("sandbox"));
+        assert!(csp.allows_inline(script, "x", "", Some(node(6)), true, PAGE));
+        assert!(!csp.allows_inline(script, "x", "", Some(node(8)), true, PAGE));
+        // Once parsed, a low id may be a new element.
+        assert!(!csp.allows_inline(script, "x", "", Some(node(6)), false, PAGE));
         assert_eq!(csp.sandbox(), Sandbox::NONE);
         let (notes, violations) = csp.take();
-        assert_eq!((notes.len(), violations.len()), (3, 1));
+        assert_eq!((notes.len(), violations.len()), (3, 2));
         assert!(csp.reports(&violations[0], &u(PAGE)).is_empty());
         // Whoever takes them over is subject as a whole.
         assert!(
             !csp.inherited()
-                .allows_inline(script, "x", "", Some(node(1)), PAGE)
+                .allows_inline(script, "x", "", Some(node(1)), true, PAGE)
         );
     }
 
