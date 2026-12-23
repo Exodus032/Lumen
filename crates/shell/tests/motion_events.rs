@@ -148,3 +148,30 @@ fn canceled_runs_do_not_end() {
     assert_eq!(page.eval("log.d.join()"), "transitionrun,transitioncancel");
     page.close();
 }
+
+/// A change undone in the same task cancels its transition; nothing ends.
+#[test]
+fn a_change_undone_at_once_cancels() {
+    let page = Page::open(
+        "<style>div{transition:opacity 50ms}.late{transition-delay:20ms}</style>\
+         <div id=a></div><div id=b></div><div id=c class=late></div><div id=d></div>\
+         <script>const log = {}; for (const x of document.querySelectorAll('div')) {\
+         log[x.id] = [x.id]; for (const t of ['run', 'start', 'end', 'cancel'])\
+         x.addEventListener('transition' + t, () => log[x.id].push(t)); }</script>",
+    );
+    let log = page.run(
+        "const v = e => getComputedStyle(e).opacity, set = (e, x) => e.style.opacity = x;\
+         for (const e of [a, b, c, d]) v(e);\
+         set(a, 0); v(a); set(a, 1); v(a);\
+         set(b, 0); set(b, 1); v(b);\
+         set(c, 0); v(c); set(c, 1); v(c);\
+         set(d, 0); v(d); set(d, .5); v(d);\
+         await new Promise(r => d.addEventListener('transitionend', () => setTimeout(r, 200)));\
+         return Object.values(log).map(l => l.join(' ')).join()",
+    );
+    assert_eq!(
+        log,
+        "a run start cancel,b,c run cancel,d run start cancel run start end"
+    );
+    page.close();
+}
