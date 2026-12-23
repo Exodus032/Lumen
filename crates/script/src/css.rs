@@ -1635,6 +1635,39 @@ pub(crate) fn value_of(
             lpa(s.inset.bottom, "auto"),
             lpa(s.inset.left, "auto"),
         ]),
+        "marker" => {
+            let get = |end: &str| value(s, &format!("marker-{end}"), rect);
+            let (start, mid, end) = (get("start")?, get("mid")?, get("end")?);
+            let same = start == mid && mid == end;
+            if same { start } else { String::new() }
+        }
+        "animation-range" => list_shorthand(
+            s,
+            &["animation-range-start", "animation-range-end"],
+            rect,
+            |p, _| {
+                let named = !p[0].contains(['%', ' ']);
+                if p[1] == "normal" || p[0] == p[1] && named {
+                    p[0].to_owned()
+                } else {
+                    p.join(" ")
+                }
+            },
+        )?,
+        "scroll-timeline" | "view-timeline" => {
+            let of = |end: &str| format!("{prop}-{end}");
+            let (name, axis, inset) = (of("name"), of("axis"), of("inset"));
+            let all = [&*name, &*axis, &*inset];
+            let n = if prop == "view-timeline" { 3 } else { 2 };
+            list_shorthand(s, &all[..n], rect, |p, _| {
+                let rest = p[1..].iter().zip(["block", "auto"]);
+                let shown = rest.filter(|(v, initial)| *v != initial).map(|(v, _)| *v);
+                std::iter::once(p[0])
+                    .chain(shown)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })?
+        }
         "offset" => {
             let get = |p: &str| value(s, p, rect);
             let (path, distance) = (get("offset-path")?, get("offset-distance")?);
@@ -2294,6 +2327,17 @@ mod tests {
             "rgb(255, 0, 0) 1px 2px 3px 0px inset"
         );
         assert_eq!(value(&s, "margin-inline-start", None).unwrap(), "7px");
+        let mut text = |name, v: &str| s.set_property_text(name, false, Some(v.into()));
+        text("view-timeline-name", "--a, --b");
+        text("view-timeline-axis", "block, inline");
+        text("animation-range-start", "entry 10%");
+        text("animation-range-end", "exit 20%");
+        assert_eq!(value(&s, "view-timeline", None).unwrap(), "--a, --b inline");
+        assert_eq!(
+            value(&s, "animation-range", None).unwrap(),
+            "entry 10% exit 20%"
+        );
+        assert_eq!(value(&s, "marker", None).unwrap(), "none");
         assert_eq!(value(&s, "background-position", None).unwrap(), "0% 0%");
         assert_eq!(value(&s, "transition-duration", None).unwrap(), "0s");
         assert_eq!(value(&s, "will-change", None).unwrap(), "auto");

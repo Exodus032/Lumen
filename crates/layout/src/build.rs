@@ -689,8 +689,11 @@ impl<'a> Builder<'a> {
         let named = style.anchor.as_ref().and_then(|a| {
             let st = self.tree.anchors.get_or_insert_default();
             if st.invokers.is_empty() {
-                st.invokers
-                    .extend(doc.top_layer().iter().filter_map(|e| Some((e.node, e.invoker?))));
+                st.invokers.extend(
+                    doc.top_layer()
+                        .iter()
+                        .filter_map(|e| Some((e.node, e.invoker?))),
+                );
             }
             (!a.names.is_empty()).then(|| {
                 st.named.push(Named::Box(NodeId::from(usize::MAX)));
