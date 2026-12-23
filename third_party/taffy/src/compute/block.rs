@@ -643,6 +643,7 @@ fn compute_inner(
         || border.bottom > 0.0;
 
     let text_align = style.text_align();
+    let clips_block_axis = overflow.y.is_scroll_container();
     let align_content = style.align_content();
     let justify_items = style.justify_items();
     drop(style);
@@ -819,7 +820,8 @@ fn compute_inner(
         size: final_outer_size,
         #[cfg(feature = "content_size")]
         scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
-        baselines,
+        // Lumen patch: a scroll container sits on its bottom edge, whatever it contains.
+        baselines: Baselines { last: baselines.last.filter(|_| !clips_block_axis), ..baselines },
         top_margin: if own_margins_collapse_with_children.start {
             first_child_top_margin_set
         } else {
