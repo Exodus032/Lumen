@@ -453,3 +453,18 @@ impl Drop for InUse {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_is_in_use_until_its_last_connection_ends() {
+        let tab = TabId(990_002);
+        let (a, b) = (InUse::new(tab), InUse::new(tab));
+        drop(a);
+        assert!(in_use(tab) && !in_use(TabId(990_003)));
+        drop(b);
+        assert!(!in_use(tab));
+    }
+}
