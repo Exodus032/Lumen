@@ -267,7 +267,9 @@ fn encrypted_files_open_with_either_password() {
             );
         }
         // Damaged anywhere: no panic, and never without the password.
-        for i in (0..bytes.len()).step_by(7) {
+        // (Checking a password of revision 6 is slow on purpose.)
+        let step = if bytes[..] == *ENCRYPTED[4] { 101 } else { 7 };
+        for i in (0..bytes.len()).step_by(step) {
             let mut changed = bytes.to_vec();
             changed[i] ^= 0x15;
             if let Ok(mut r) = Reader::open(Arc::new(changed), "user") {
