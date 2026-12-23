@@ -1418,7 +1418,15 @@ impl Connection {
                     ack_eliciting,
                     frames: frames
                         .iter()
-                        .filter(|f| matches!(f, Frame::Crypto { .. } | Frame::Stream { .. }))
+                        .filter(|f| {
+                            matches!(
+                                f,
+                                Frame::Crypto { .. }
+                                    | Frame::Stream { .. }
+                                    | Frame::MaxData(_)
+                                    | Frame::MaxStreamData { .. }
+                            )
+                        })
                         .cloned()
                         .collect(),
                 },
@@ -1943,6 +1951,17 @@ impl Connection {
                         false,
                     )?;
                     sent = end;
+                }
+            }
+            // Window updates are sent once, so a lost one would stall the
+            // server; what counts is the limit now.
+            Frame::MaxData(_) => {
+                let limit = self.conn_recv.limit;
+                self.send_frames(kind, vec![Frame::MaxData(limit)], false)?;
+            }
+            Frame::MaxStreamData { id, .. } => {
+                if let Some(max) = self.streams.get(&id).map(|s| s.flow.limit) {
+                    self.send_frames(kind, vec![Frame::MaxStreamData { id, max }], false)?;
                 }
             }
             Frame::Ping => {
@@ -2553,6 +2572,29 @@ mod tests {
         assert_eq!(ranges.ranges().len(), MAX_ACK_RANGES);
         assert_eq!(ranges.ranges()[0], (1998, 1998));
         assert!(ranges.contains(1) && !ranges.contains(1997));
+    }
+
+    #[test]
+    fn lost_window_updates_are_repeated() {
+        let (mut conn, _peer) = connection();
+        conn.spaces[2].keys = Some(quic_suite().keys(b"any", Side::Client, quic::Version::V1));
+        let chunk = vec![0; STREAM_WINDOW as usize / 2 + 1];
+        conn.on_stream(3, 0, &chunk, false).unwrap();
+        let update = Frame::MaxStreamData {
+            id: 3,
+            max: chunk.len() as u64 + STREAM_WINDOW,
+        };
+        assert_eq!(conn.spaces[2].sent[&0].frames, [update.clone()]);
+        for _ in 0..3 {
+            conn.send_frames(2, vec![Frame::Ping], false).unwrap();
+        }
+        let ack = AckFrame {
+            largest: 3,
+            delay: 0,
+            ranges: vec![(1, 3)],
+        };
+        conn.on_ack(2, ack, Instant::now()).unwrap();
+        assert_eq!(conn.spaces[2].sent[&4].frames, [update]);
     }
 
     #[test]

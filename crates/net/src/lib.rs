@@ -756,7 +756,8 @@ fn read_response(request: &Request, walk: Walk<'_>, mut res: Hop) -> Result<Resp
         if declared.is_some_and(|len| len > BODY_LIMIT as u64) {
             return Err(Error::TooLarge);
         }
-        let capacity = declared.map_or(0, |len| len as usize);
+        // (A header alone reserves no more than this.)
+        let capacity = declared.map_or(0, |len| len.min(1 << 20) as usize);
         let mut body = Vec::with_capacity(capacity);
         let h2 = res.is_h2();
         if let Err(e) = res.reader().read_to_end(&mut body) {
@@ -1799,9 +1800,10 @@ mod tests {
     /// the body limit are errors, before it does.
     #[test]
     fn decoder_memory_is_bounded() {
-        // Brotli "large window" with 30 window bits (marker 0x11, WBITS).
+        // Brotli "large window" with 30 window bits (marker 0x11, WBITS),
+        // then an empty last block: valid but for the extension.
         assert!(matches!(
-            decoded("br", vec![0x11, 0x1e, 0, 0]),
+            decoded("br", vec![0x11, 0xde]),
             Err(Error::Decode(_))
         ));
         // The largest standard window (24 bits), then an empty last block.
