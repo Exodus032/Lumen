@@ -1588,6 +1588,24 @@ impl Connection {
     }
 
     fn on_frame(&mut self, kind: usize, frame: Frame, now: Instant) -> Result<()> {
+        // RFC 9000 §12.4. Initial keys are public and handshake keys exist
+        // before the certificate is checked, so anything but the handshake
+        // itself could come from anyone on the path. 1-RTT keys (space 2)
+        // exist only once TLS has verified the server.
+        if kind != 2
+            && !matches!(
+                frame,
+                Frame::Padding
+                    | Frame::Ping
+                    | Frame::Ack(_)
+                    | Frame::Crypto { .. }
+                    | Frame::ConnectionClose { app: false, .. }
+            )
+        {
+            return Err(Error::Network(
+                "QUIC frame not allowed before the handshake completes".into(),
+            ));
+        }
         match frame {
             Frame::Padding | Frame::Ping => {}
             Frame::Ack(ack) => self.on_ack(kind, ack, now)?,
@@ -2259,6 +2277,63 @@ mod tests {
         let mut pos = 0;
         assert_eq!(Frame::decode(&buf, &mut pos), Some(ack));
         assert_eq!(pos, buf.len());
+    }
+
+    /// Someone on the path knows the Initial keys (they derive from the
+    /// connection ID, sent in clear) and can complete a key exchange, but has
+    /// no certificate: a response in those packets must never be accepted.
+    #[test]
+    fn responses_before_the_handshake_completes_are_refused() {
+        let mut forged = vec![0x01, 0x03, 0x00, 0x00, 0xd9]; // HEADERS, :status 200
+        forged.extend_from_slice(&[0x00, 0x06]); // DATA
+        forged.extend_from_slice(b"forged");
+        for kind in [0, 1] {
+            let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.connect(attacker.local_addr().unwrap()).unwrap();
+            let mut conn = Connection::new(
+                socket,
+                H3Request {
+                    connect_host: "127.0.0.1".into(),
+                    sni: "bank.example".into(),
+                    port: 443,
+                    authority: "bank.example".into(),
+                    method: "GET".into(),
+                    path: "/".into(),
+                    headers: Vec::new(),
+                    deadline: Instant::now() + Duration::from_secs(60),
+                },
+            )
+            .unwrap();
+            let secret = conn.peer_cid.clone();
+            if kind == 1 {
+                conn.spaces[1].keys =
+                    Some(conn.suite.keys(&secret, Side::Client, quic::Version::V1));
+            }
+            let packet = Connection::build_packet(
+                &conn.suite.keys(&secret, Side::Server, quic::Version::V1),
+                kind,
+                0,
+                b"attacker",
+                &conn.local_cid,
+                &[],
+                None,
+                &[Frame::Stream {
+                    id: 0,
+                    offset: 0,
+                    data: forged.clone(),
+                    fin: true,
+                }],
+                true,
+            )
+            .unwrap();
+            let result = conn.handle_datagram(&packet, Instant::now());
+            assert!(
+                conn.response.is_none(),
+                "space {kind}: a forged response was accepted"
+            );
+            assert!(result.is_err(), "space {kind}: the connection must fail");
+        }
     }
 
     #[test]
