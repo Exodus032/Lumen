@@ -22,7 +22,7 @@ use lumen_common::geom::Rect;
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, NamedKey};
 use lumen_common::net::{
     Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Request,
-    Response, ResponseHead, WebSocketConn, WebSocketRequest,
+    Response, ResponseHead, Tainting, WebSocketConn, WebSocketRequest,
 };
 use lumen_common::script::{DomEvent, EventDetail, EventTarget, ResourceTiming};
 use lumen_common::{Point, Url};
@@ -73,8 +73,14 @@ pub(crate) struct CountingFetcher {
 }
 
 impl CountingFetcher {
-    fn finished(&self, request: &Request, initiator: &str, start: Instant, size: Option<usize>) {
-        if let Some(size) = size
+    fn finished(
+        &self,
+        request: &Request,
+        initiator: &str,
+        start: Instant,
+        done: Option<(Tainting, usize)>,
+    ) {
+        if let Some((tainting, size)) = done
             && matches!(request.url.scheme(), "http" | "https")
         {
             let initiator = match request.destination {
@@ -84,7 +90,8 @@ impl CountingFetcher {
             crate::loader::record(
                 &self.timings,
                 &*self.inner,
-                &request.url,
+                request,
+                tainting,
                 initiator,
                 (start, Instant::now()),
                 size,
@@ -95,15 +102,16 @@ impl CountingFetcher {
 }
 
 /// Counts a body on its way to script.
-struct Measured<'a>(&'a mut dyn FetchStream, usize);
+struct Measured<'a>(&'a mut dyn FetchStream, Tainting, usize);
 
 impl FetchStream for Measured<'_> {
     fn head(&mut self, head: ResponseHead) -> bool {
+        self.1 = head.tainting;
         self.0.head(head)
     }
 
     fn chunk(&mut self, chunk: &[u8]) -> bool {
-        self.1 += chunk.len();
+        self.2 += chunk.len();
         self.0.chunk(chunk)
     }
 }
@@ -112,8 +120,8 @@ impl Fetcher for CountingFetcher {
     fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
         let start = Instant::now();
         let result = self.inner.fetch(request);
-        let size = result.as_ref().ok().map(|r| r.body.len());
-        self.finished(request, "xmlhttprequest", start, size);
+        let done = result.as_ref().ok().map(|r| (r.tainting, r.body.len()));
+        self.finished(request, "xmlhttprequest", start, done);
         result
     }
 
@@ -123,15 +131,15 @@ impl Fetcher for CountingFetcher {
         out: &mut dyn FetchStream,
     ) -> lumen_common::Result<()> {
         let start = Instant::now();
-        let mut out = Measured(out, 0);
+        let mut out = Measured(out, Tainting::Opaque, 0);
         let result = self.inner.fetch_stream(request, &mut out);
-        let size = result.is_ok().then_some(out.1);
-        self.finished(request, "fetch", start, size);
+        let done = result.is_ok().then_some((out.1, out.2));
+        self.finished(request, "fetch", start, done);
         result
     }
 
-    fn timing(&self, url: &Url) -> Option<lumen_common::net::FetchTiming> {
-        self.inner.timing(url)
+    fn timing(&self, request: &Request) -> Option<lumen_common::net::FetchTiming> {
+        self.inner.timing(request)
     }
 
     fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {

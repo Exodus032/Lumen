@@ -42,7 +42,7 @@ use crate::fields::FormUi;
 use crate::forms::{self, Kind};
 use crate::frames::FrameBridge;
 use crate::images::{self, ImageSource};
-use crate::loader::{FetchCx, Loader, Payload, Target, Work};
+use crate::loader::{FetchCx, InsertedBy, Loader, Payload, Target, Work};
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
 use crate::vitals::Vitals;
@@ -105,6 +105,8 @@ pub(crate) struct SheetSource {
     pub link: Option<u64>,
     /// Imports first, then the element's own sheet (empty while loading).
     pub sheets: Vec<Arc<dyn Stylesheet>>,
+    /// The `<link>`'s file did not load, or may not be used.
+    pub failed: bool,
 }
 
 /// A script ready to run as a task.
@@ -397,6 +399,10 @@ pub(crate) struct DocState {
     pub(crate) place: crate::targets::Place,
     /// Named windows this document opened, with their handles.
     pub(crate) popups: HashMap<String, u32>,
+    /// Scripts `document.write` made (for content security policies).
+    written_scripts: HashSet<NodeId>,
+    /// `integrity` of module scripts by URL, from the import maps.
+    pub(crate) module_integrity: HashMap<String, String>,
     /// Navigations of frames without an engine yet.
     pub(crate) early_openings: Vec<crate::targets::Opening>,
     /// The user clicked or typed in this document at some time.
@@ -626,6 +632,8 @@ impl DocState {
             wake: parts.wake,
             place: parts.place,
             popups: HashMap::new(),
+            module_integrity: HashMap::new(),
+            written_scripts: HashSet::new(),
             early_openings: Vec::new(),
             user_activated: false,
             refresh: None,
@@ -1658,6 +1666,7 @@ impl DocState {
             self.adopted_dirty = true;
         }
         self.started.remove(&node);
+        self.written_scripts.remove(&node);
         self.links.remove(&node);
         self.link_events.remove(&node);
         self.forms.purge(node);
@@ -1698,6 +1707,14 @@ impl DocState {
 
     // --- scripts -------------------------------------------------------------
 
+    fn inserted_by(&self, script: NodeId) -> InsertedBy {
+        if self.written_scripts.contains(&script) {
+            InsertedBy::Write
+        } else {
+            InsertedBy::Script
+        }
+    }
+
     /// A connected `<script>` that may need to run (inserted, got text or a
     /// `src`): runs as a separate task once its source is available.
     fn script_candidate(&mut self, node: NodeId) {
@@ -1721,10 +1738,11 @@ impl DocState {
             return;
         }
         self.started.insert(node);
+        let by = self.inserted_by(node);
         if nomodule {
             return;
         }
-        let Some(fetch) = scripts::ScriptFetch::of(&self.doc, node, kind, false) else {
+        let Some(mut fetch) = scripts::ScriptFetch::of(&self.doc, node, kind, by) else {
             return;
         };
         if kind == scripts::ScriptKind::ImportMap && src.is_some() {
@@ -1741,19 +1759,22 @@ impl DocState {
                 .resolve_url(&src)
                 .filter(|_| !src.trim().is_empty())
             {
-                Some(url) => self.loader.push(
-                    Target::Script {
-                        node,
-                        kind,
-                        url: url.clone(),
-                    },
-                    Work::Script {
-                        url,
-                        fetch,
-                        fallback: self.encoding,
-                        classic: kind == scripts::ScriptKind::Classic,
-                    },
-                ),
+                Some(url) => {
+                    fetch.map_integrity(kind, &url, &self.module_integrity);
+                    self.loader.push(
+                        Target::Script {
+                            node,
+                            kind,
+                            url: url.clone(),
+                        },
+                        Work::Script {
+                            url,
+                            fetch,
+                            fallback: self.encoding,
+                            classic: kind == scripts::ScriptKind::Classic,
+                        },
+                    );
+                }
                 None => self.tasks.push_back(Task::Event(
                     EventTarget::Node(node),
                     DomEvent::simple("error", false, false),
@@ -1761,7 +1782,7 @@ impl DocState {
             },
             None => {
                 let source = self.doc.text_content(node);
-                if !scripts::inline_allowed(&self.doc, node, &source, false) {
+                if !scripts::inline_allowed(&self.doc, node, &source, by) {
                     return;
                 }
                 self.tasks.push_back(Task::Script(ReadyScript {
@@ -1818,6 +1839,7 @@ impl DocState {
                     key,
                     link,
                     sheets: vec![sheet],
+                    failed: false,
                 });
                 continue;
             }
@@ -1870,6 +1892,7 @@ impl DocState {
                 key,
                 link,
                 sheets,
+                failed: false,
             });
         }
         if let Some(csp) = &self.doc.csp {
@@ -2034,6 +2057,7 @@ impl DocState {
                         source.sheets.extend(own);
                     } else {
                         let event = if sheets.is_empty() { "error" } else { "load" };
+                        source.failed = sheets.is_empty();
                         source.sheets = sheets;
                         self.tasks.push_back(Task::Event(
                             EventTarget::Node(element),
@@ -3080,6 +3104,12 @@ impl ScriptHost for DocState {
         }
     }
 
+    fn scripts_written(&mut self, nodes: &[NodeId]) {
+        let script = |n: &NodeId| self.doc.element(*n).is_some_and(|e| e.is("script"));
+        self.written_scripts
+            .extend(nodes.iter().copied().filter(script));
+    }
+
     fn start_inserted_scripts(&mut self, roots: &[NodeId]) -> Vec<(NodeId, String)> {
         if !self.scripting || self.error_page {
             return Vec::new();
@@ -3108,7 +3138,7 @@ impl ScriptHost for DocState {
             }
             self.started.insert(node);
             let source = self.doc.text_content(node);
-            if scripts::inline_allowed(&self.doc, node, &source, false) {
+            if scripts::inline_allowed(&self.doc, node, &source, self.inserted_by(node)) {
                 ready.push((node, source));
             }
         }
@@ -3600,6 +3630,19 @@ impl ScriptHost for DocState {
         target: &str,
     ) -> lumen_common::script::Targeted {
         self.navigate_named(url, target)
+    }
+
+    fn link_sheet(&mut self, link: NodeId) -> Option<bool> {
+        let source = self.sources.iter().find(|s| s.element == link)?;
+        if source.failed {
+            // (Any other failure leaves a sheet nobody may read.)
+            let checked = self
+                .doc
+                .element(link)
+                .is_some_and(|e| e.has_attr("integrity"));
+            return checked.then_some(false);
+        }
+        (!source.sheets.is_empty()).then_some(true)
     }
 
     fn frame_depth(&self) -> usize {

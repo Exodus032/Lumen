@@ -13,9 +13,10 @@ use std::time::Instant;
 
 use encoding_rs::Encoding;
 use lumen_common::Url;
-use lumen_common::csp::{Digest, Directive};
+use lumen_common::csp::Directive;
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::image::{ImageDecoder, ImageRef};
+use lumen_common::integrity::Integrity;
 use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
 };
@@ -47,41 +48,71 @@ pub(crate) struct FetchCx {
     /// Finished subresource fetches of this document, drained into the
     /// script context (`PerformanceResourceTiming`).
     pub timings: Arc<Mutex<Vec<ResourceTiming>>>,
+    /// Console errors about subresources, drained with `timings`.
+    pub notes: Arc<Mutex<Vec<String>>>,
     /// Compiles fetched classic scripts off the tab thread.
     pub script: Option<Arc<dyn ScriptService>>,
 }
 
-/// The element a subresource is fetched for, as far as a content security
-/// policy cares (nothing is read without one).
+/// The element a subresource is fetched for: its `integrity`, and what a
+/// content security policy cares about (nothing is read without one).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Asker {
     nonce: String,
-    integrity: Vec<Digest>,
+    integrity: Option<Arc<Integrity>>,
+    /// What is wrong with the `integrity` attribute.
+    notes: Vec<String>,
     parser_inserted: bool,
     node: Option<NodeId>,
+    /// A `<link crossorigin>`'s requests need the server's permission. (Of
+    /// scripts: [`scripts::ScriptFetch`].)
+    cors: Option<Credentials>,
+}
+
+/// Who put an element into the document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum InsertedBy {
+    /// The document's own parse, before any script ran.
+    Parser,
+    /// `document.write`.
+    Write,
+    Script,
 }
 
 impl Asker {
-    /// `parsed`: the document's parser made `node`.
-    pub fn of(doc: &Document, node: NodeId, parsed: bool) -> Asker {
-        if doc.csp.is_none() {
-            return Asker::default();
+    pub fn of(doc: &Document, node: NodeId, by: InsertedBy) -> Asker {
+        let mut asker = Asker::default();
+        if let Some(attr) = doc.element(node).and_then(|e| e.attr("integrity")) {
+            asker.set_integrity(attr);
         }
-        Asker {
-            nonce: doc.usable_nonce(node).to_owned(),
-            integrity: doc
-                .element(node)
-                .and_then(|e| e.attr("integrity"))
-                .map_or_else(Vec::new, Digest::parse_integrity),
-            parser_inserted: parsed,
-            node: parsed.then_some(node),
+        if let Some(cors) = doc
+            .element(node)
+            .filter(|e| e.is("link"))
+            .and_then(|e| e.attr("crossorigin"))
+        {
+            asker.cors = Some(if cors.eq_ignore_ascii_case("use-credentials") {
+                Credentials::Include
+            } else {
+                Credentials::SameOrigin
+            });
         }
+        if doc.csp.is_some() {
+            doc.usable_nonce(node).clone_into(&mut asker.nonce);
+            asker.parser_inserted = by != InsertedBy::Script;
+            asker.node = (by == InsertedBy::Parser).then_some(node);
+        }
+        asker
+    }
+
+    pub fn set_integrity(&mut self, attr: &str) {
+        let (integrity, notes) = Integrity::parse(attr);
+        self.integrity = integrity.map(Arc::new);
+        self.notes = notes;
     }
 
     fn sign(&self, request: &mut Request) {
         request.amend_checks(|check| {
             check.nonce.clone_from(&self.nonce);
-            check.integrity.clone_from(&self.integrity);
             check.parser_inserted = self.parser_inserted;
             if self.parser_inserted && check.directive == Directive::ScriptSrcElem {
                 // (The parser asked, no script.)
@@ -89,6 +120,12 @@ impl Asker {
             }
             check.node = self.node;
         });
+        if let Some(credentials) = self.cors {
+            (request.mode, request.credentials) = (Mode::Cors, credentials);
+        }
+        if let Some(integrity) = &self.integrity {
+            request.set_integrity(integrity.clone());
+        }
     }
 }
 
@@ -110,7 +147,8 @@ fn initiator(destination: Destination) -> &'static str {
 pub(crate) fn record(
     timings: &Mutex<Vec<ResourceTiming>>,
     fetcher: &dyn Fetcher,
-    url: &Url,
+    request: &Request,
+    tainting: Tainting,
     initiator: &str,
     (start, end): (Instant, Instant),
     len: usize,
@@ -121,14 +159,15 @@ pub(crate) fn record(
             timings.remove(0);
         }
         timings.push(ResourceTiming {
-            url: url.as_str().to_owned(),
+            url: request.url.as_str().to_owned(),
+            tainting,
             initiator: initiator.to_owned(),
             start,
             end,
             transfer_size: size,
             encoded_body_size: size,
             decoded_body_size: size,
-            fetch: fetcher.timing(url).filter(|t| t.response >= start),
+            fetch: fetcher.timing(request).filter(|t| t.response >= start),
         });
     }
 }
@@ -147,7 +186,16 @@ impl FetchCx {
     pub fn request(&self, asker: &Asker, url: &Url, destination: Destination) -> Request {
         let mut request = Request::from_client(url.clone(), destination, &self.client);
         asker.sign(&mut request);
+        self.note(&asker.notes);
         request
+    }
+
+    fn note(&self, notes: &[String]) {
+        if !notes.is_empty()
+            && let Ok(mut list) = self.notes.lock()
+        {
+            list.extend_from_slice(notes);
+        }
     }
 
     pub fn send(&self, mut request: Request) -> Option<Response> {
@@ -163,13 +211,20 @@ impl FetchCx {
             record(
                 &self.timings,
                 &*self.fetcher,
-                &request.url,
+                &request,
+                response.tainting,
                 initiator(request.destination),
                 (started, ended),
                 response.body.len(),
             );
         }
-        response
+        response.filter(|response| {
+            let verdict = request.verify(response);
+            if let Err(why) = &verdict {
+                self.note(std::slice::from_ref(why));
+            }
+            verdict.is_ok()
+        })
     }
 
     /// `@font-face` source: a CORS request (the fetcher's rules for

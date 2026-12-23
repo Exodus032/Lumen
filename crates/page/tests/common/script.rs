@@ -415,11 +415,12 @@ impl ScriptContext for FakeCtx {
         self.run(source, None);
     }
 
-    fn run_module(&mut self, source: &str, _url: &Url, element: Option<NodeId>) {
+    fn run_module(&mut self, source: &str, _url: &Url, element: Option<NodeId>) -> bool {
         let desc = self.element_desc(element);
         self.shared.push(format!("module {desc}"));
         self.log_line(&desc, source);
         self.run(source, None);
+        true
     }
 
     fn register_import_map(&mut self, json: &str, base: &Url) {

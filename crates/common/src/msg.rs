@@ -952,9 +952,13 @@ pub enum EngineEvent {
         id: u64,
         state: Option<Arc<str>>,
     },
-    /// The entry of the navigation about to start (`OpenUrl`) gets this
-    /// Navigation API state (`navigation.navigate(url, { state })`).
-    NavigationState(Arc<str>),
+    /// The entry of the navigation to `url` that starts next (`OpenUrl`)
+    /// gets this Navigation API state (`navigation.navigate(url, { state })`)
+    /// if its document has this one's origin.
+    NavigationState {
+        url: Url,
+        state: Arc<str>,
+    },
     /// `history.back()`/`forward()`/`go(delta)`: move in session history
     /// (0: `location.reload()`).
     HistoryTraverse(i32),

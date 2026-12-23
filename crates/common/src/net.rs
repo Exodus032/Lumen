@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::csp::{Csp, Directive, FetchCheck};
+use crate::integrity::Integrity;
+use crate::security::Sandbox;
 use crate::{Error, Origin, Result, Url};
 
 /// Lumen's own `User-Agent`: a plain Lumen token, because a Chrome-shaped UA
@@ -294,6 +296,9 @@ pub struct Source {
     /// The navigation submits a form of the document at this URL:
     /// `form-action` applies on every hop.
     pub form: Option<Arc<str>>,
+    /// The document's restrictions (a download needs `allow-downloads` where
+    /// it was asked for, too).
+    pub sandbox: Sandbox,
 }
 
 impl From<Origin> for Source {
@@ -302,6 +307,7 @@ impl From<Origin> for Source {
             origin,
             csp: None,
             form: None,
+            sandbox: Sandbox::NONE,
         }
     }
 }
@@ -448,6 +454,9 @@ pub struct Request {
     pub sandboxed: bool,
     /// The policies every hop must pass.
     pub checks: Vec<FetchCheck>,
+    /// What the response has to match: whoever uses it asks
+    /// [`Request::verify`].
+    pub integrity: Option<Arc<Integrity>>,
 }
 
 impl Request {
@@ -477,6 +486,7 @@ impl Request {
             cross_site_ancestor: false,
             sandboxed: false,
             checks: Vec::new(),
+            integrity: None,
         }
     }
 
@@ -502,6 +512,29 @@ impl Request {
             top_level: Some(client.top_level.clone()),
             cross_site_ancestor: client.cross_site_ancestor,
             ..Request::get(url, destination)
+        }
+    }
+
+    /// The response must match `integrity`, and policies that know its
+    /// digests let the request pass.
+    pub fn set_integrity(&mut self, integrity: Arc<Integrity>) {
+        for check in &mut self.checks {
+            check.integrity = integrity.digests().to_vec();
+        }
+        self.integrity = Some(integrity);
+    }
+
+    /// Whether `response` is what [`Self::integrity`] asks for; the error is
+    /// for the console.
+    pub fn verify(&self, response: &Response) -> std::result::Result<(), String> {
+        match &self.integrity {
+            None => Ok(()),
+            Some(integrity) => integrity.check(
+                &self.url,
+                self.destination,
+                response.tainting,
+                &response.body,
+            ),
         }
     }
 
@@ -661,8 +694,8 @@ pub struct FetchTiming {
     /// Header values, as received.
     pub content_type: Option<String>,
     pub server_timing: Option<String>,
-    /// `Timing-Allow-Origin`: who else may see all of this.
-    pub allow_origin: Option<String>,
+    /// The request's initiator may see all of this ([`crate::fetch::Walk::timing_allowed`]).
+    pub allowed: bool,
     /// `Content-Length` of a coded body.
     pub encoded: Option<u64>,
 }
@@ -769,8 +802,8 @@ pub trait Fetcher: Send + Sync {
 
     /// How the last response from `url` (the one requested, before
     /// redirects) came, if it came from the network lately.
-    fn timing(&self, url: &Url) -> Option<FetchTiming> {
-        let _ = url;
+    fn timing(&self, request: &Request) -> Option<FetchTiming> {
+        let _ = request;
         None
     }
 

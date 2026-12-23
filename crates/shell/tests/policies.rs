@@ -386,3 +386,215 @@ fn the_top_window_is_not_the_parent() {
     );
     assert_eq!(said, "answered true deep | hello");
 }
+
+/// `integrity` with the digest of `body`.
+fn sri(body: &str) -> String {
+    let digest = lumen_common::sha2::sha256(body.as_bytes());
+    format!("sha256-{}", lumen_common::sha2::base64(&digest))
+}
+
+/// What does not match its `integrity` does not apply, whoever asked for it;
+/// neither does what the page may not read.
+#[test]
+fn integrity_decides_what_applies() {
+    let (good, bad) = (sri("say(document.currentScript.id)"), sri("other"));
+    let page = format!(
+        "{}<script type=importmap>{{\"integrity\": {{\"/mapped.js\": \"{bad}\"}}}}</script>
+<link rel=stylesheet href=/style.css integrity={bad} onerror=\"say('style error')\">
+<script id=good src=/x.js integrity='md5-x {good}'></script>
+<script id=bad src=/x.js integrity={bad} onerror=\"say('script error')\"></script>
+<script id=opaque src={{B}}/x.js integrity={good} onerror=\"say('opaque error')\"></script>
+<script id=cors src={{B}}/x.js crossorigin integrity={good}></script>
+<script type=module src=/module.js integrity={bad} onerror=\"say('module error')\"></script>
+<body><script nonce=h>
+import('/mapped.js').catch(e => say('mapped ' + e.name));
+fetch('/x.js', {{ integrity: '{bad}' }}).catch(e => say('fetch ' + e.message));
+const late = document.createElement('script'); late.integrity = '{bad}'; late.src = '/x.js'; late.onerror = () => say('late error'); document.body.append(late);
+onload = () => say(getComputedStyle(document.body).color + ' ' + document.styleSheets.length);
+</script>",
+        head(10)
+    );
+    let (_server, _tab, said) = visit(
+        "",
+        &page,
+        &[
+            ("/x.js", "", JS, "say(document.currentScript.id)"),
+            ("/module.js", "", JS, "say('module')"),
+            ("/mapped.js", "", JS, "say('mapped')"),
+            ("/style.css", "", "text/css", "body { color: red }"),
+        ],
+    );
+    assert_eq!(
+        said,
+        "cors | fetch Failed to fetch | good | late error | mapped TypeError | module error | opaque error | rgb(0, 0, 0) 0 | script error | style error"
+    );
+}
+
+/// A policy that knows a script's hash lets that script pass, not any other
+/// that claims the hash.
+#[test]
+fn a_hash_source_covers_only_its_script() {
+    let hash = sri("say('known')");
+    let page = format!(
+        "{}<script src=/evil.js integrity={hash}></script><script src=/known.js integrity={hash}></script><script nonce=h>say('end')</script>",
+        head(2)
+    );
+    let (_server, _tab, said) = visit(
+        &format!("script-src 'nonce-h' '{hash}'"),
+        &page,
+        &[
+            ("/evil.js", "", JS, "say('evil')"),
+            ("/known.js", "", JS, "say('known')"),
+        ],
+    );
+    assert_eq!(said, "end | known");
+}
+
+/// A document that has its creator's policies has them after a reload, too.
+#[test]
+fn inherited_policies_survive_a_reload() {
+    let page = head(3)
+        + "<body><script nonce=h>
+const again = `<script nonce=h>const n = (name += 'x').length; let r; try { r = eval('1') } catch (e) { r = e.name } parent.postMessage(n + ' ' + r, '*'); if (n < 3) setTimeout(() => location.reload())</` + `script>`;
+document.body.appendChild(document.createElement('iframe')).src = URL.createObjectURL(new Blob([again], { type: 'text/html' }));
+</script>";
+    let (_server, _tab, said) = visit("script-src 'nonce-h' blob:", &page, &[]);
+    assert_eq!(said, "1 EvalError | 2 EvalError | 3 EvalError");
+}
+
+/// `document.write` into a frame that has finished is the parser's doing: a
+/// `<meta>` policy is for what follows it, and `'strict-dynamic'` does not
+/// trust what was written.
+#[test]
+fn written_documents_obey() {
+    let write = |html: &str, then: &str| {
+        format!(
+            "<body><iframe id=f></iframe><script nonce=h>const d = document.getElementById('f').contentDocument; d.write(`{html}`); d.close(); {then}</script>"
+        )
+    };
+    let page = head(2)
+        + &write(
+            "<style>p { background: rgb(1, 2, 3) }</style><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-a'; style-src 'none'\"><script>parent.postMessage('inline', '*')</` + `script><script nonce=a>parent.postMessage('nonce', '*')</` + `script><style>p { color: red }</style><p id=p style='color: red' onclick=\"parent.postMessage('click', '*')\">x",
+            "const p = d.getElementById('p'); p.click(); const s = d.defaultView.getComputedStyle(p); say(s.color + ' ' + s.backgroundColor)",
+        );
+    let (_server, _tab, said) = visit("", &page, &[]);
+    assert_eq!(said, "nonce | rgb(0, 0, 0) rgb(1, 2, 3)");
+    let page = head(2)
+        + &write(
+            "<script>parent.postMessage('inline', '*')</` + `script><script nonce=h>parent.postMessage('inline nonce', '*')</` + `script><script src=/other.js></` + `script><script nonce=h src=/nonce.js></` + `script>",
+            "",
+        );
+    let (server, _tab, said) = visit(
+        "script-src 'nonce-h' 'strict-dynamic'",
+        &page,
+        &[
+            ("/other.js", "", JS, "parent.postMessage('other', '*')"),
+            ("/nonce.js", "", JS, "parent.postMessage('nonce', '*')"),
+        ],
+    );
+    assert_eq!(said, "inline nonce | nonce");
+    assert_eq!(server.requests("GET a /other.js"), Vec::<String>::new());
+}
+
+/// A `<meta>` policy spares what came before it, but not what script does to
+/// those elements later.
+#[test]
+fn a_meta_policy_spares_only_what_was_there() {
+    let early = "<style>html { background: rgb(1, 2, 3) }</style>";
+    let look = "const s = getComputedStyle(document.documentElement); say(s.color + ' ' + s.backgroundColor)";
+    let touch = "document.documentElement.setAttribute('style', 'color: red'); document.head.append(document.createElement('style'));";
+    let meta = "<meta http-equiv=Content-Security-Policy content=\"style-src 'none'\">";
+    for page in [
+        format!(
+            "{}{early}{meta}<body><script>{touch} {look}</script>",
+            head(2)
+        ),
+        format!(
+            "{}{early}<body><script>getComputedStyle(document.body).color; document.head.insertAdjacentElement('beforeend', Object.assign(document.createElement('meta'), {{ httpEquiv: 'Content-Security-Policy', content: \"style-src 'none'\" }})); {touch} {look}</script>",
+            head(2)
+        ),
+    ] {
+        let (_server, _tab, said) = visit("", &page, &[]);
+        assert_eq!(said, "rgb(0, 0, 0) rgb(1, 2, 3) | style-src-attr inline");
+    }
+}
+
+/// `cssRules` of a sheet that was refused neither fetches nor shows it.
+#[test]
+fn a_refused_sheet_stays_closed() {
+    let page = head(2)
+        + "<link id=l rel=stylesheet crossorigin href='{B}/style.css'><script nonce=h>onload = () => { try { say(document.getElementById('l').sheet.cssRules.length) } catch (e) { say(e.name) } }</script>";
+    let (server, _tab, said) = visit(
+        "style-src 'self'",
+        &page,
+        &[("/style.css", "", "text/css", "p { color: red }")],
+    );
+    assert_eq!(
+        said,
+        "SecurityError | style-src-elem http://localhost/style.css"
+    );
+    assert_eq!(server.requests("GET b "), Vec::<String>::new());
+}
+
+/// Resource Timing keeps to itself what another origin answered, also when
+/// the request started here.
+#[test]
+fn timing_of_other_origins_is_hidden() {
+    let page = head(4)
+        + "<body><script nonce=h>
+const row = async (name, url, mode) => {
+  await (await fetch(url, { mode, cache: 'no-store' })).text().catch(() => {});
+  let e;
+  while (!(e = performance.getEntriesByName(new URL(url, location).href)[0])) await new Promise(r => setTimeout(r));
+  say([name, e.encodedBodySize, e.decodedBodySize, e.transferSize > 0, e.responseStatus, e.contentType, e.nextHopProtocol, e.requestStart > 0].join());
+};
+row('own', '/text?1', 'cors'); row('readable', '/to?{B}/text?2', 'cors'); row('opaque', '/to?{B}/text?3', 'no-cors'); row('back', '/to?{B}/to?{A}/text?4', 'no-cors');
+</script>";
+    let (_server, _tab, said) = visit("", &page, &[("/text", "", "text/plain", "secret")]);
+    assert_eq!(
+        said,
+        "back,0,0,false,0,,,false | opaque,0,0,false,0,,,false | own,6,6,true,200,text/plain,http/1.1,true | readable,0,0,false,200,text/plain,,false"
+    );
+}
+
+/// A sandboxed document cannot download by navigating itself to a file.
+#[test]
+fn a_sandboxed_document_does_not_download() {
+    let page = head(0) + "<script nonce=h>location.href = '/file'</script>";
+    let attached = "x\r\nContent-Disposition: attachment";
+    for (policy, allowed) in [
+        ("sandbox allow-scripts", false),
+        ("sandbox allow-scripts allow-downloads", true),
+    ] {
+        let server = Server::start(&[
+            ("/page", policy, HTML, &page),
+            ("/file", attached, "text/plain", "x"),
+        ]);
+        let tab = Tab::open();
+        tab.go(&format!("{}/page", server.origin));
+        let mut outcome = None;
+        while outcome.is_none() {
+            match tab.events.recv_timeout(PATIENCE).expect("an outcome").1 {
+                EngineEvent::OpenUrl {
+                    url,
+                    post,
+                    initiator,
+                    ..
+                } => {
+                    let _ = tab.commands.send(EngineCommand::Navigate {
+                        url,
+                        kind: LoadKind::Normal,
+                        post,
+                        initiator,
+                    });
+                }
+                EngineEvent::Download(_) => outcome = Some(true),
+                EngineEvent::Console(m) if m.text.contains("Download is disallowed") => {
+                    outcome = Some(false);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(outcome, Some(allowed), "{policy}");
+    }
+}

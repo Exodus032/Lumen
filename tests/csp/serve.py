@@ -91,17 +91,24 @@ class Handler(BaseHTTPRequestHandler):
         }
         if path == "/img":
             return self.send(PNG, "image/png")
+        if path == "/any":
+            # Whatever the query says: `h` may name several headers.
+            pairs = urllib.parse.parse_qsl(url.query)
+            headers = [tuple(fill(v).split(": ", 1)) for k, v in pairs if k == "h"]
+            body = fill(q.get("body", "")).encode()
+            return self.send(body, q.get("type", "text/plain"), headers, int(q.get("status", 200)), "nocors" not in q)
         if path in kinds:
             kind, text = kinds[path]
             headers = [("Content-Security-Policy", q["csp"])] if "csp" in q else []
             return self.send(fill(text).encode(), kind, headers)
         self.send(b"", "text/plain", status=404)
 
-    def send(self, body, kind="text/plain", headers=(), status=200):
+    def send(self, body, kind="text/plain", headers=(), status=200, cors=True):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Cache-Control", "no-store")
         for k, v in headers:

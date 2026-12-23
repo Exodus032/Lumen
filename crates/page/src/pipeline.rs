@@ -62,6 +62,18 @@ impl Engine {
         initiator: Initiator,
     ) {
         let entry = self.next_entry.take().unwrap_or_default();
+        // The parent does not know who made a frame's document, whose
+        // policies one without an address has.
+        let initiator = match &self.document_initiator {
+            Some(own)
+                if kind == LoadKind::ScriptReload
+                    && self.frame_parent.is_some()
+                    && matches!(url.scheme(), "about" | "blob" | "data") =>
+            {
+                own.clone()
+            }
+            _ => initiator,
+        };
         if url.scheme() == "javascript" {
             match initiator {
                 // Typed by the user: for the page they are looking at.
@@ -348,7 +360,12 @@ impl Engine {
             && matches!(url.path(), "srcdoc" | "blank")
             && self.frame_srcdoc.is_some()
         {
-            let body = self.frame_srcdoc.take().unwrap_or_default();
+            // (`about:blank` starts with what the page wrote into it.)
+            let body = match url.path() {
+                "blank" => self.frame_srcdoc.take(),
+                _ => self.frame_srcdoc.clone(),
+            }
+            .unwrap_or_default();
             Ok(Response {
                 url: url.clone(),
                 status: 200,
@@ -356,7 +373,7 @@ impl Engine {
                     "Content-Type".to_owned(),
                     "text/html; charset=utf-8".to_owned(),
                 )],
-                body: body.into_bytes(),
+                body: body.as_bytes().to_vec(),
                 tainting: Tainting::Basic,
             })
         } else {
@@ -369,7 +386,7 @@ impl Engine {
             start: self.navigation_start,
             end: Instant::now(),
             fetch: fetcher
-                .timing(&request.url)
+                .timing(&request)
                 .filter(|t| t.response >= self.navigation_start),
             status: response.as_ref().map_or(0, |r| r.status),
             body_size: response.as_ref().map_or(0, |r| r.body.len() as u64),
@@ -429,7 +446,11 @@ impl Engine {
             self.loading = None;
             self.awaiting_images = false;
             self.frames_deadline = None;
-            if self.download_allowed(self.document_sandbox()) {
+            let asked = match &initiator {
+                Initiator::Origin(source) => source.sandbox,
+                _ => Sandbox::NONE,
+            };
+            if self.download_allowed(self.document_sandbox() | asked) {
                 self.emit(EngineEvent::Download(DownloadRequest {
                     url: response.url.clone(),
                     filename,
@@ -460,6 +481,15 @@ impl Engine {
         let restrictions = csp.as_ref().map_or(Sandbox::NONE, Csp::sandbox);
         let security =
             self.document_security(&final_url, &initiator, policy.as_deref(), restrictions);
+        if let Initiator::Origin(source) = &initiator
+            && source.origin != security.origin
+            && kind == LoadKind::Normal
+            && let Some(now) = entry.nav.current_mut()
+        {
+            // (What `navigation.navigate()` passes on stays in the origin.)
+            now.state = None;
+        }
+        self.document_initiator = Some(initiator.clone());
         self.commit(&final_url, &security.origin);
         self.checkpoint()?;
 
@@ -680,6 +710,7 @@ impl Engine {
         self.painted_contentful = false;
         // (A new list: requests of the old document may still end.)
         self.resource_timings = Arc::default();
+        self.resource_notes = Arc::default();
         self.reset_pointer();
     }
 
@@ -752,7 +783,7 @@ impl Engine {
         }
     }
 
-    fn console_error(&self, text: String) {
+    pub(crate) fn console_error(&self, text: String) {
         self.emit(EngineEvent::Console(ConsoleMessage {
             level: ConsoleLevel::Error,
             text,
@@ -792,6 +823,7 @@ impl Engine {
         } else {
             Initiator::Origin(Source {
                 csp: doc.csp.clone(),
+                sandbox: security.sandbox,
                 ..origin.into()
             })
         };
@@ -813,6 +845,7 @@ impl Engine {
             cache,
             quirks: false,
             timings: self.resource_timings.clone(),
+            notes: self.resource_notes.clone(),
             script: self.services.script.clone(),
         }
     }
@@ -1038,6 +1071,7 @@ impl Engine {
                 key,
                 link,
                 sheets,
+                failed: false,
             });
         }
         let loaded = self.parallel(jobs.len(), |i| match &jobs[i].1 {
@@ -1049,7 +1083,10 @@ impl Engine {
         for ((index, job), sheets) in jobs.into_iter().zip(loaded) {
             let source = &mut sources[index];
             match job {
-                Job::Tree(..) => source.sheets = sheets,
+                Job::Tree(..) => {
+                    source.failed = sheets.is_empty();
+                    source.sheets = sheets;
+                }
                 Job::Imports(..) => {
                     let own = source.sheets.pop();
                     source.sheets = sheets;

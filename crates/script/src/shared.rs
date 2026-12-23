@@ -44,6 +44,7 @@ pub(crate) const MAX_HISTORY_STATE_BYTES: usize = 64 << 10;
 pub(crate) struct PerfResource {
     pub id: u64,
     pub url: Box<str>,
+    pub tainting: lumen_common::net::Tainting,
     pub initiator: Box<str>,
     pub start: f64,
     pub duration: f64,
@@ -676,6 +677,8 @@ pub(crate) struct Shared {
     /// in a canceled one writes the clipboard).
     pub clipboard_event: Cell<bool>,
     pub module_seq: Cell<u32>,
+    /// A module could not be loaded since the last module script started.
+    pub import_failed: Cell<bool>,
     /// External module scripts already evaluated (module map).
     pub modules: RefCell<HashSet<String>>,
     /// Module sources fetched ahead of the loader (`modprefetch.rs`).
@@ -802,6 +805,7 @@ impl Shared {
         rows.push_back(PerfResource {
             id,
             url: resource.url.clone().into_boxed_str(),
+            tainting: resource.tainting,
             initiator: resource.initiator.clone().into_boxed_str(),
             start,
             duration: (end - start).max(0.0),
@@ -886,6 +890,7 @@ impl Shared {
             host_files: RefCell::new(Vec::new()),
             clipboard_event: Cell::new(false),
             module_seq: Cell::new(0),
+            import_failed: Cell::new(false),
             modules: RefCell::new(HashSet::new()),
             module_prefetch: Arc::default(),
             rejections: Rc::new(RefCell::new(Vec::new())),

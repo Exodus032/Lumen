@@ -19,7 +19,7 @@ use lumen_common::net::{Credentials, Destination, Mode};
 use lumen_common::script::{DomEvent, EventTarget, ScriptContext};
 
 use crate::engine::{Cancelled, Engine};
-use crate::loader::{Asker, FetchCx};
+use crate::loader::{Asker, FetchCx, InsertedBy};
 
 /// If running parser scripts takes longer than this, a frame is emitted
 /// between two scripts so slow scripts never leave the tab blank.
@@ -149,7 +149,8 @@ pub(crate) struct ScriptSource {
 }
 
 /// Run `source` in `ctx` as a script of `kind`; an import map's relative
-/// URLs resolve against `base` (the document's base URL).
+/// URLs resolve against `base` (the document's base URL). `false`: a module
+/// it imports could not be loaded, it did not run.
 pub(crate) fn run_script(
     ctx: &mut dyn ScriptContext,
     kind: ScriptKind,
@@ -157,12 +158,13 @@ pub(crate) fn run_script(
     url: &Url,
     node: Option<NodeId>,
     base: &Url,
-) {
+) -> bool {
     match kind {
         ScriptKind::Classic => ctx.run_classic(source, url, node),
-        ScriptKind::Module => ctx.run_module(source, url, node),
+        ScriptKind::Module => return ctx.run_module(source, url, node),
         ScriptKind::ImportMap => ctx.register_import_map(source, base),
     }
+    true
 }
 
 /// How a `<script src>` asks for its file.
@@ -172,12 +174,18 @@ pub(crate) struct ScriptFetch {
     /// A CORS request with these credentials: module scripts, and classic
     /// ones with `crossorigin`.
     cors: Option<Credentials>,
+    /// The element has an `integrity` attribute.
+    own_integrity: bool,
     asker: Asker,
 }
 
 impl ScriptFetch {
-    /// `parsed`: the parser inserted `node`.
-    pub fn of(doc: &Document, node: NodeId, kind: ScriptKind, parsed: bool) -> Option<ScriptFetch> {
+    pub fn of(
+        doc: &Document,
+        node: NodeId,
+        kind: ScriptKind,
+        by: InsertedBy,
+    ) -> Option<ScriptFetch> {
         let el = doc.element(node)?;
         let cors = match el.attr("crossorigin") {
             Some(v) if v.eq_ignore_ascii_case("use-credentials") => Some(Credentials::Include),
@@ -187,20 +195,34 @@ impl ScriptFetch {
         Some(ScriptFetch {
             charset: el.attr("charset").map(str::to_owned),
             cors,
-            asker: Asker::of(doc, node, parsed),
+            own_integrity: el.has_attr("integrity"),
+            asker: Asker::of(doc, node, by),
         })
+    }
+
+    /// A module script without `integrity` has the import maps' (`map`).
+    pub fn map_integrity(&mut self, kind: ScriptKind, url: &Url, map: &HashMap<String, String>) {
+        if kind == ScriptKind::Module
+            && !self.own_integrity
+            && let Some(attr) = map.get(url.as_str())
+        {
+            self.asker.set_integrity(attr);
+        }
     }
 }
 
 /// Whether the content security policy lets the inline script `node` with
-/// this text run; `parsed`: the parser inserted it.
-pub(crate) fn inline_allowed(doc: &Document, node: NodeId, text: &str, parsed: bool) -> bool {
+/// this text run.
+pub(crate) fn inline_allowed(doc: &Document, node: NodeId, text: &str, by: InsertedBy) -> bool {
     doc.csp.as_ref().is_none_or(|csp| {
         csp.allows_inline(
-            Inline::Script { dynamic: !parsed },
+            Inline::Script {
+                dynamic: by == InsertedBy::Script,
+            },
             text,
             doc.usable_nonce(node),
             Some(node),
+            by == InsertedBy::Parser,
             doc.url.as_str(),
         )
     })
@@ -315,7 +337,7 @@ pub(crate) struct ParserScript {
 }
 
 impl ParserScript {
-    fn new(doc: &Document, node: NodeId) -> Option<ParserScript> {
+    fn new(doc: &Document, node: NodeId, by: InsertedBy) -> Option<ParserScript> {
         let el = doc.element(node)?;
         let kind = script_kind(el)?;
         if kind == ScriptKind::Classic && el.has_attr("nomodule") {
@@ -331,7 +353,7 @@ impl ParserScript {
             muted: false,
         });
         if let Some(source) = &source
-            && !inline_allowed(doc, node, &source.text, true)
+            && !inline_allowed(doc, node, &source.text, by)
         {
             return None;
         }
@@ -342,7 +364,7 @@ impl ParserScript {
             defer: el.has_attr("defer"),
             source,
             src,
-            fetch: ScriptFetch::of(doc, node, kind, true)?,
+            fetch: ScriptFetch::of(doc, node, kind, by)?,
             seq: 0,
             line: 1,
         })
@@ -396,7 +418,7 @@ impl Engine {
             let doc = &st.doc;
             nodes
                 .into_iter()
-                .filter_map(|n| ParserScript::new(doc, n))
+                .filter_map(|n| ParserScript::new(doc, n, InsertedBy::Parser))
                 .map(|mut s| {
                     if s.src.is_none() {
                         s.line = lines.get(&s.node).copied().unwrap_or(1);
@@ -407,6 +429,27 @@ impl Engine {
         };
         if scripts.is_empty() || !self.ensure_context() {
             return Ok(Vec::new());
+        }
+
+        // Module scripts are fetched before the import maps run.
+        if scripts.iter().any(|s| s.kind == ScriptKind::ImportMap) {
+            let base = state.borrow().doc.base_url();
+            let mut map = HashMap::new();
+            for script in &mut scripts {
+                if script.kind != ScriptKind::ImportMap {
+                    if let Some(Some(url)) = &script.src {
+                        script.fetch.map_integrity(script.kind, url, &map);
+                    }
+                } else if let Some(source) = &script.source {
+                    let found = self
+                        .with_script(|ctx| ctx.import_map_integrity(&source.text, &base))
+                        .unwrap_or_default();
+                    for (url, integrity) in found {
+                        map.entry(url).or_insert(integrity);
+                    }
+                }
+            }
+            state.borrow_mut().module_integrity = map;
         }
 
         // Classic scripts start compiling off this thread as soon as their
@@ -494,19 +537,21 @@ impl Engine {
         let muted = source.muted;
         let source = at_line(&source.text, script.line);
         let base = state.borrow().doc.base_url();
-        self.with_script(|ctx| {
+        let fetched = self.with_script(|ctx| {
             if muted {
                 ctx.mute_script(&url);
             }
-            run_script(ctx, script.kind, &source, &url, node, &base);
+            run_script(ctx, script.kind, &source, &url, node, &base)
         });
+        let fetched = fetched.unwrap_or(true);
         let written = {
             let mut marks = lock(&marks);
             marks.write_context = None;
             std::mem::take(&mut marks.written)
         };
-        if script.external() {
-            self.dispatch(target, DomEvent::simple("load", false, false));
+        if script.external() || !fetched {
+            let event = if fetched { "load" } else { "error" };
+            self.dispatch(target, DomEvent::simple(event, false, false));
         }
         for node in written {
             if depth >= MAX_WRITE_DEPTH {
@@ -517,7 +562,7 @@ impl Engine {
                 if !st.doc.is_connected(node) || !st.started.insert(node) {
                     continue;
                 }
-                let Some(mut next) = ParserScript::new(&st.doc, node) else {
+                let Some(mut next) = ParserScript::new(&st.doc, node, InsertedBy::Write) else {
                     continue;
                 };
                 if let Some(Some(url)) = &next.src {

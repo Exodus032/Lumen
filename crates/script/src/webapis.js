@@ -206,7 +206,7 @@ async function precommit(nav) {
 function commit(nav) {
   if (nav.type !== 'reload') {
     N.pushState(nav.json === undefined ? null : nav.json, nav.url, nav.type === 'replace');
-    if (nav.state !== null) N.navState(nav.state, false);
+    if (nav.state !== null) N.navState(nav.state, null);
   }
   navigated(nav.type);
 }
@@ -217,7 +217,7 @@ function navigated(type) {
   const before = list[current] || null, nav = ongoing;
   if (nav && !nav.committed) type = nav.type;
   if (type === 'push' || type === 'replace') N.navReport();
-  if (nav && nav.api && !nav.intercepted && nav.state !== null && type !== 'traverse' && type !== 'reload') N.navState(nav.state, false);
+  if (nav && nav.api && !nav.intercepted && nav.state !== null && type !== 'traverse' && type !== 'reload') N.navState(nav.state, null);
   const gone = sync();
   if (nav && nav.api) nav.api.entry = list[current];
   const ev = trusted(new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: type, from: before }));
@@ -326,7 +326,7 @@ class Navigation extends EventTarget {
     if (!options || typeof options !== 'object' || options.state === undefined) throw new TypeError(`${on}Failed to read the 'state' property from 'NavigationUpdateCurrentEntryOptions': Required member is undefined.`);
     const from = list[current];
     if (!from) throw domErr('InvalidStateError', on + 'Navigation.currentEntry is null.');
-    N.navState(I.serializeState(options.state, on), false);
+    N.navState(I.serializeState(options.state, on), null);
     sync();
     dispatch(navigation, trusted(new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: null, from })));
   }
@@ -343,7 +343,7 @@ class Navigation extends EventTarget {
     const here = N.docUrl(), same = to.includes('#') && sameButFragment(here, to);
     const replace = o.history === 'replace' || (o.history !== 'push' && (to === here || (!same && G.document.readyState !== 'complete')));
     if (navigate({ type: replace ? 'replace' : 'push', url: to, same }) !== 'go') return result(api);
-    if (!same && api.state !== null) N.navState(api.state, true);
+    if (!same && api.state !== null) N.navState(api.state, to);
     if (N.navigate(to, replace, false)) I.fragmentNavigated(replace);
     return result(api);
   }
@@ -353,8 +353,8 @@ class Navigation extends EventTarget {
     api.info = o.info;
     calling = api;
     const { state } = api;
-    if (navigate({ type: 'reload', url: N.docUrl(), same: false }) === 'go') { if (o.state !== undefined) N.navState(state, false); N.historyGo(0); }
-    else if (o.state !== undefined && api.entry) { N.navState(state, false); sync(); }
+    if (navigate({ type: 'reload', url: N.docUrl(), same: false }) === 'go') { if (o.state !== undefined) N.navState(state, null); N.historyGo(0); }
+    else if (o.state !== undefined && api.entry) { N.navState(state, null); sync(); }
     return result(api);
   }
   traverseTo(key, options) {

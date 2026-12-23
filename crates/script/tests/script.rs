@@ -12,7 +12,7 @@ use lumen_common::geom::{Point, Size};
 use lumen_common::msg::{
     ConsoleLevel, DialogKind, Disposition, EngineEvent, Modifiers, MouseButton,
 };
-use lumen_common::net::{Credentials, Method, Response};
+use lumen_common::net::{Credentials, Method, Response, Tainting};
 use lumen_common::script::{
     DomEvent, ElementScroll, EventDetail, EventTarget, MouseDetail, ScriptHost, ScrollAlignment,
 };
@@ -1460,6 +1460,7 @@ fn performance_observer_delivers_entries() {
             transfer_size: 42,
             encoded_body_size: 42,
             decoded_body_size: 42,
+            tainting: Tainting::Basic,
             fetch: None,
         });
     f.ctx.run_pending(Instant::now());
@@ -1520,6 +1521,7 @@ fn performance_navigation_and_resource_timing() {
             transfer_size: 900,
             encoded_body_size: 800,
             decoded_body_size: 1000,
+            tainting: Tainting::Basic,
             fetch: None,
         });
     f.ctx.dispatch_event(
@@ -1565,6 +1567,7 @@ fn performance_navigation_and_resource_timing() {
                 transfer_size: 10,
                 encoded_body_size: 10,
                 decoded_body_size: 10,
+                tainting: Tainting::Basic,
                 fetch: None,
             });
     }
@@ -3388,7 +3391,7 @@ fn muted_scripts_read_their_own_stacks() {
 fn resource_details_of_other_origins_need_permission() {
     let mut f = fixture();
     let now = Instant::now();
-    let mut add = |url: &str, allow: Option<&str>| {
+    let mut add = |url: &str, tainting: Tainting, allowed: bool| {
         f.ctx
             .resource_timing(&lumen_common::script::ResourceTiming {
                 url: url.to_owned(),
@@ -3398,6 +3401,7 @@ fn resource_details_of_other_origins_need_permission() {
                 transfer_size: 10,
                 encoded_body_size: 10,
                 decoded_body_size: 30,
+                tainting,
                 fetch: Some(lumen_common::net::FetchTiming {
                     protocol: "h2",
                     request: now + Duration::from_millis(1),
@@ -3406,26 +3410,26 @@ fn resource_details_of_other_origins_need_permission() {
                     status: 200,
                     content_type: Some("text/javascript; charset=utf-8".into()),
                     server_timing: Some("a;dur=2;desc=\"x, y\", b".into()),
-                    allow_origin: allow.map(str::to_owned),
+                    allowed,
                     encoded: Some(12),
                 }),
             });
     };
-    add("https://example.com/own.js", None);
-    add(
-        "https://cdn.example/closed.js",
-        Some("https://other.example"),
-    );
-    add(
-        "https://cdn.example/open.js",
-        Some("https://a.example, https://example.com"),
-    );
+    add("https://example.com/own.js", Tainting::Basic, true);
+    add("https://cdn.example/closed.js", Tainting::Opaque, false);
+    add("https://cdn.example/open.js", Tainting::Cors, true);
+    // The status and type of what it may read; of the rest the steps only.
+    add("https://cdn.example/readable.js", Tainting::Cors, false);
+    add("https://cdn.example/no-cors.js", Tainting::Opaque, true);
     let row = "performance.getEntriesByType('resource').map(e => [e.nextHopProtocol, e.responseStatus, e.contentType, e.transferSize, \
                e.encodedBodySize, e.decodedBodySize, e.requestStart > 0, e.responseStart > e.requestStart, e.responseEnd > 0, \
                e.serverTiming.map(t => t.name + t.duration + t.description).join('+')].join(' ')).join('|')";
     let open = "h2 200 text/javascript 312 12 30 true true true a2x, y+b0";
     assert_eq!(
         f.eval(row),
-        format!("{open}| 0  0 0 0 false false true |{open}")
+        format!(
+            "{open}| 0  0 0 0 false false true |{open}| 200 text/javascript 0 0 0 false false true |\
+             h2 0  312 12 30 true true true a2x, y+b0"
+        )
     );
 }

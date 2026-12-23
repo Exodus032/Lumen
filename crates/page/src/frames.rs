@@ -47,7 +47,7 @@ pub(crate) struct FrameSpec {
     /// `src` resolved against the parent document (empty = about:blank).
     src: String,
     /// `srcdoc` present: its markup (empty string counts).
-    srcdoc: Option<String>,
+    srcdoc: Option<Arc<str>>,
     name: String,
     /// The restrictions of its own `sandbox` attribute.
     sandbox: Sandbox,
@@ -120,7 +120,7 @@ impl FrameSpec {
         if !el.is("iframe") {
             return None;
         }
-        let srcdoc = el.attr("srcdoc").map(str::to_owned);
+        let srcdoc = el.attr("srcdoc").map(Arc::from);
         // A `javascript:` src (`javascript:void(0)`, Boomerang's loader)
         // leaves the initial about:blank document, same-origin with the
         // parent.
@@ -636,7 +636,8 @@ impl Engine {
                         parent_ctx
                             .as_ref()
                             .and_then(|ctx| ctx.borrow_mut().blank_frame_markup(slot.element))
-                            .unwrap_or_default(),
+                            .unwrap_or_default()
+                            .into(),
                     ),
                     None => None,
                 };
@@ -1321,6 +1322,8 @@ impl Engine {
                 {
                     let url = self.frames[i].url.clone();
                     let _ = rt.commands.send(EngineCommand::Navigate {
+                        // (Of a document without an address its engine
+                        // knows better: `Engine::document_initiator`.)
                         initiator: match url.scheme() {
                             "file" => Initiator::LocalFile,
                             _ => Initiator::Origin(self.frames[i].origin.clone().into()),
@@ -1337,7 +1340,7 @@ impl Engine {
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::DocumentOrigin(_)
             | EngineEvent::NavigationEntry { .. }
-            | EngineEvent::NavigationState(_)
+            | EngineEvent::NavigationState { .. }
             | EngineEvent::Exited => {}
             // Only produced for an automation `@frame` eval.
             EngineEvent::EvalResult(result) => self.emit(EngineEvent::EvalResult(result)),
@@ -1836,7 +1839,7 @@ pub(crate) fn install_frame_starter(
             true,
             size,
             scale,
-            Some(String::new()),
+            Some(Arc::from("")),
             spec.container(&security, state.borrow().doc.csp.clone()),
             spec.name.clone(),
             &place,
@@ -1918,7 +1921,7 @@ fn spawn_local(
     scripting: bool,
     viewport: Size,
     scale: f32,
-    srcdoc: Option<String>,
+    srcdoc: Option<Arc<str>>,
     container: FrameContainer,
     frame_name: String,
     place: &Place,
@@ -1982,7 +1985,7 @@ fn spawn_child(
     scripting: bool,
     viewport: Size,
     scale: f32,
-    srcdoc: Option<String>,
+    srcdoc: Option<Arc<str>>,
     container: FrameContainer,
     frame_name: String,
     place: &Place,
