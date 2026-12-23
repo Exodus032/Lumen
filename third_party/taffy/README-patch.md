@@ -67,3 +67,8 @@ All changes are in `src/compute/flexbox.rs`, `src/compute/mod.rs`,
   shrink in a row).
 - `src/compute/block.rs`: a block container reports its last baseline too
   (inline-blocks sit on it), and block-level replaced children have none.
+  Clipped flex and grid children keep theirs (nps.gov's buttons).
+- `src/compute/{block,flexbox}.rs`, `src/compute/grid/types/grid_item.rs`:
+  the zero a percentage `max-width` counts as in the min-content contribution
+  of a replaced element also caps a definite width, and holds for flex and
+  grid items (shopify.com's `<img width>` in a shrinking `<picture>`).

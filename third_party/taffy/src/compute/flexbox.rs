@@ -44,6 +44,9 @@ struct FlexItem {
     min_size: Size<Option<f32>>,
     /// The maximum allowable size of this item
     max_size: Size<Option<f32>>,
+    /// Lumen patch: the cap a percentage `max-width` puts on the min-content contribution of a
+    /// replaced item (its percentages count as zero there)
+    min_content_cap: Option<f32>,
     /// The aspect ratio of this item
     aspect_ratio: Option<f32>,
     /// The cross-alignment of this item
@@ -899,6 +902,12 @@ fn generate_anonymous_flex_items(
                     .max_size()
                     .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
                     .maybe_add(box_sizing_adjustment),
+                min_content_cap: child_style
+                    .max_size()
+                    .width
+                    .maybe_resolve(Some(0.0), |val, basis| tree.calc(val, basis))
+                    .filter(|_| constants.is_row && child_style.is_compressible_replaced())
+                    .maybe_add(box_sizing_adjustment.width),
                 aspect_ratio,
 
                 relative_inset: if child_style.position() == Position::Relative {
@@ -1665,6 +1674,11 @@ fn determine_container_main_size(
                         let max_main_size =
                             style_max.maybe_min(flex_basis_max).or(flex_basis_max).unwrap_or(f32::INFINITY);
 
+                        let min_content_cap = item
+                            .min_content_cap
+                            .filter(|_| matches!(available_space.main(dir), AvailableSpace::MinContent))
+                            .maybe_max(style_min)
+                            .maybe_add(margin_sum);
                         let content_contribution = match (min_main_size, style_preferred, max_main_size) {
                             // If the clamping values are such that max <= min, then we can avoid the expensive step of computing the content size
                             // as we know that the clamping values will override it anyway
@@ -1794,6 +1808,7 @@ fn determine_container_main_size(
                                 }
                             }
                         };
+                        let content_contribution = content_contribution.maybe_min(min_content_cap);
                         item.content_flex_fraction = {
                             let diff = content_contribution - margin_sum - item.flex_basis;
                             if diff > 0.0 {

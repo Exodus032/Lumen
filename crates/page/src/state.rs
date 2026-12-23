@@ -3212,8 +3212,14 @@ impl ScriptHost for DocState {
                 || e.attr("srcset").is_some_and(|v| !v.trim().is_empty())
         });
         // Undisplayed connected images are not fetched (they report no
-        // source rather than loading forever).
-        let fetched_here = !self.doc.is_connected(element)
+        // source rather than loading forever, unless they are lazy: those
+        // wait in Chrome too).
+        let lazy = self.doc.element(element).is_some_and(|e| {
+            e.attr("loading")
+                .is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
+        });
+        let fetched_here = lazy
+            || !self.doc.is_connected(element)
             || self.styles.get(element).is_some_and(|s| s.is_displayed());
         if self.image_srcs.contains_key(&element) || (has_source && fetched_here) {
             return (0, 0, ImageState::Loading);

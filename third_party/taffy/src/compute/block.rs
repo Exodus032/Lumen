@@ -1168,6 +1168,15 @@ fn determine_content_based_container_width(
                 _ => width,
             }
         });
+        // Lumen patch: the cap holds for a definite width too (an `<img width=300>` with
+        // `max-width: 100%` has a zero min-content contribution).
+        let width = match (item.min_content_width_cap, available_space.width) {
+            (Some(cap), AvailableSpace::MinContent) => width.min(cap).maybe_max(item.min_size.width),
+            (Some(cap), AvailableSpace::Definite(available)) => {
+                width.min(cap.max(available - item_x_margin_sum)).maybe_max(item.min_size.width)
+            }
+            _ => width,
+        };
 
         let width = f32_max(width, item.padding_border_sum.width) + item_x_margin_sum;
 
