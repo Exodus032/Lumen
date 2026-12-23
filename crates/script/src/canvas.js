@@ -462,6 +462,9 @@ function makeGradient(kind, coords) {
   g[KEY] = { kind, coords, stops: [] };
   return g;
 }
+// Frees the pictures of patterns nobody can use any more (after the drawing
+// that did).
+const patterns = new FinalizationRegistry(id => { flushAll(); C.release(id); });
 class CanvasPattern {
   constructor() { throw new TypeError('Illegal constructor'); }
   setTransform(...args) {
@@ -588,14 +591,13 @@ function sourceInfo(img) {
       return { kind: 1, id: h, w: st.bw, h: st.bh, node: img };
     }
     const w = attrDim(img, 'width', 300), h = attrDim(img, 'height', 150);
-    const alpha = I.glAlphaOf ? (I.glAlphaOf(img) ?? true) : true;
-    const handle = C.element(nid(img), w >>> 0, h >>> 0, alpha) || 0;
+    const handle = isGl(img) ? I.glFrame(img) : C.element(nid(img), w >>> 0, h >>> 0, true) || 0;
     return { kind: 1, id: handle, w, h: handle ? h : 0 };
   }
   if (img instanceof OffscreenCanvas) {
     const s = img[KEY];
-    ensureOffscreen(img);
-    return { kind: 1, id: s.handle || 0, w: s.handle ? s.w : 0, h: s.handle ? s.h : 0 };
+    const handle = isGl(img) ? I.glFrame(img) : ensureOffscreen(img);
+    return { kind: 1, id: handle, w: handle ? s.w : 0, h: handle ? s.h : 0 };
   }
   if (img instanceof ImageBitmap) {
     const s = img[KEY];
@@ -611,6 +613,11 @@ function sourceInfo(img) {
   return null;
 }
 const securityError = (method, iface, why) => domErr('SecurityError', "Failed to execute '" + method + "' on '" + iface + "': " + why);
+const isGl = canvas => !!I.hasGlContext && I.hasGlContext(canvas);
+// The surface with the current frame of a canvas, element or offscreen,
+// whatever its context (0: it has none). `CanvasService::revision` tells
+// whether it changed, `snapshot` copies it.
+I.canvasFrame = canvas => { flushAll(); const info = sourceInfo(canvas); return info ? info.id : 0; };
 
 // --- style / op encoding -----------------------------------------------------
 const COMPS = ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in',
@@ -839,10 +846,12 @@ function ensureElement(k) {
 }
 function ensureOffscreen(o) {
   const s = o[KEY];
-  if (s.handle) return s.handle;
+  if (s.handle || s.neutralized) return s.handle;
   s.handle = C.create(s.w, s.h, s.alpha) || 0;
+  s.owned = !!s.handle;
   return s.handle;
 }
+I.ocSurface = ensureOffscreen;
 function makeCtx(k) {
   const ctx = Object.create(CanvasRenderingContext2D.prototype);
   Object.defineProperty(ctx, KEY, { value: k, configurable: true });
@@ -850,9 +859,10 @@ function makeCtx(k) {
   return ctx;
 }
 
-class OffscreenCanvas {
+class OffscreenCanvas extends I.EventTarget {
   constructor(width, height) {
     if (arguments.length < 2) throw new TypeError("Failed to construct 'OffscreenCanvas': 2 arguments required.");
+    super();
     Object.defineProperty(this, KEY, { value: { w: toULong(width), h: toULong(height), handle: 0, alpha: true, ctx: null, owned: false, element: null, neutralized: false }, configurable: true });
   }
   get width() { return this[KEY].neutralized ? 0 : this[KEY].w; }
@@ -870,8 +880,16 @@ class OffscreenCanvas {
   getContext(type, opts) {
     const s = this[KEY];
     if (s.neutralized) throw domErr('InvalidStateError', "Failed to execute 'getContext' on 'OffscreenCanvas': The canvas has been transferred.");
-    const t = type == null ? '' : String(type).toLowerCase();
-    if (t !== '2d') return null;
+    const t = String(type);
+    if (!['2d', 'webgl', 'webgl2', 'bitmaprenderer', 'webgpu'].includes(t)) throw new TypeError("Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '" + t + "' is not a valid enum value of type OffscreenRenderingContextType.");
+    if (t !== '2d') {
+      if (!t.startsWith('webgl') || s.ctx && !isGl(this)) return null;
+      I.loadChunk('webgl');
+      const gl = I.webglContext(this, t, opts);
+      s.ctx = s.ctx || gl;
+      return gl;
+    }
+    if (isGl(this)) return null;
     if (s.ctx) return s.ctx;
     const alpha = opts && opts.alpha === false ? false : true;
     s.alpha = alpha;
@@ -893,6 +911,12 @@ class OffscreenCanvas {
     if (s.neutralized) throw domErr('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas has been transferred.");
     if (!s.ctx) throw domErr('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas has no context.");
     flushAll();
+    if (isGl(this)) {
+      const bitmap = C.create(s.w, s.h, true) || 0;
+      if (!bitmap) throw domErr('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The image could not be created.");
+      I.glTake(this, bitmap);
+      return makeBitmap(bitmap, s.w, s.h);
+    }
     const copy = s.handle ? C.copy(s.handle) : 0;
     if (!copy) throw domErr('InvalidStateError', "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The image could not be created.");
     resetOffscreen(this, s.w, s.h);
@@ -905,7 +929,8 @@ class OffscreenCanvas {
     return new Promise((resolve, reject) => {
       if (s.neutralized) { resolve(new Blob([], { type: 'image/png' })); return; }
       flushAll();
-      const bytes = s.handle ? C.png(s.handle) : null;
+      const handle = isGl(this) ? I.glFrame(this) : s.handle;
+      const bytes = handle ? C.png(handle) : null;
       if (bytes === false) { reject(securityError('convertToBlob', 'OffscreenCanvas', 'A tainted OffscreenCanvas may not be exported.')); return; }
       resolve(new Blob(bytes ? [bytes] : [], { type: 'image/png' }));
     });
@@ -916,6 +941,20 @@ class OffscreenCanvas {
 // standalone canvas allocates a new script-owned one.
 function resizeOffscreen(o, w, h) {
   const s = o[KEY];
+  if (isGl(o)) {
+    flushAll();
+    s.w = w; s.h = h;
+    if (s.owned) {
+      C.release(s.handle);
+      s.handle = 0;
+      s.owned = false;
+    } else if (s.handle) {
+      C.resetHandle(s.handle, w, h, s.alpha);
+      if (!w || !h) s.handle = 0;
+    }
+    I.glResized(o);
+    return;
+  }
   const k = s.ctx && s.ctx[KEY];
   if (k) discardOps(k);
   s.w = w; s.h = h;
@@ -971,7 +1010,7 @@ function makeImageBitmapFrom(source, options) {
     };
     const HC = G.HTMLCanvasElement;
     if (HC && source instanceof HC) { flushAll(); const info = sourceInfo(source); deliver(info && info.id ? C.copy(info.id) : 0); }
-    else if (source instanceof OffscreenCanvas) { flushAll(); ensureOffscreen(source); deliver(source[KEY].handle ? C.copy(source[KEY].handle) : 0); }
+    else if (source instanceof OffscreenCanvas) { flushAll(); const info = sourceInfo(source); deliver(info.id ? C.copy(info.id) : 0); }
     else if (source instanceof ImageBitmap) {
       const s = source[KEY];
       if (s.closed) { reject(domErr('InvalidStateError', "Failed to execute 'createImageBitmap': The source ImageBitmap is closed.")); return; }
@@ -1059,11 +1098,17 @@ defineProps(P, {
     flushAll();
     const info = sourceInfo(image);
     if (!info || !info.id) return null;
-    let clean;
-    if (info.kind === 1) clean = C.clean(info.id);
+    let clean, id = info.id;
+    if (info.kind === 1) {
+      clean = C.clean(id);
+      // (The pattern keeps the picture; canvases go on drawing.)
+      id = C.copy(id);
+      if (!id) return null;
+    }
     else { const e = C.elementInfo(info.id); clean = !e || !!e[2]; }
     const p = Object.create(CanvasPattern.prototype);
-    Object.defineProperty(p, KEY, { value: { kind: info.kind === 1 ? 'surface' : 'node', id: info.id, repeat: code, m: null, clean }, configurable: true });
+    Object.defineProperty(p, KEY, { value: { kind: info.kind === 1 ? 'surface' : 'node', id, repeat: code, m: null, clean }, configurable: true });
+    if (info.kind === 1) patterns.register(p, id);
     return p;
   },
   clearRect(x, y, w, h) { opClearRect(this[KEY], num(x), num(y), num(w), num(h)); },
@@ -1405,12 +1450,7 @@ function elementPng(el, method, type) {
   const k = STATES.get(el);
   let handle, temp = false;
   if (k) { flushAll(); handle = ensureElement(k); }
-  else if (I.hasGlContext && I.hasGlContext(el)) {
-    I.glUpload(el);
-    const w = attrDim(el, 'width', 300), h = attrDim(el, 'height', 150);
-    const alpha = I.glAlphaOf(el) !== false;
-    handle = C.element(nid(el), w >>> 0, h >>> 0, alpha) || 0;
-  }
+  else if (isGl(el)) handle = I.glFrame(el);
   else {
     const w = attrDim(el, 'width', 300), h = attrDim(el, 'height', 150);
     handle = C.create(w >>> 0, h >>> 0, true) || 0;

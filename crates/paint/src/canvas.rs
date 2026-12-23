@@ -38,6 +38,8 @@ struct Surface {
     pixmap: Option<Pixmap>,
     alpha: bool,
     revision: u64,
+    /// The newest revision a page showed.
+    shown: u64,
     clips: Vec<Clip>,
     save_stack: Vec<usize>,
     clip_mask: Option<Mask>,
@@ -67,6 +69,7 @@ impl Surface {
             pixmap: Some(pixmap),
             alpha,
             revision: 0,
+            shown: 0,
             clips: Vec::new(),
             save_stack: Vec::new(),
             clip_mask: None,
@@ -380,6 +383,28 @@ impl CanvasService for PaintCanvas {
 
     fn snapshot(&self, handle: u32) -> Option<CanvasImage> {
         self.lock().surfaces.get(&handle)?.snapshot()
+    }
+
+    fn compose(&self, handle: u32) -> Option<CanvasImage> {
+        let mut store = self.lock();
+        let surface = store.surfaces.get_mut(&handle)?;
+        surface.shown = surface.revision;
+        surface.snapshot()
+    }
+
+    fn shown(&self, handle: u32) -> u64 {
+        self.lock().surfaces.get(&handle).map_or(0, |s| s.shown)
+    }
+
+    fn write(&self, handle: u32, write: &mut dyn FnMut(&mut [u8])) -> u64 {
+        let mut store = self.lock();
+        let pixmap = store.surfaces.get_mut(&handle);
+        let Some(pixmap) = pixmap.and_then(|s| s.pixmap.as_mut()) else {
+            return 0;
+        };
+        write(pixmap.data_mut());
+        store.touch(handle);
+        store.surfaces[&handle].revision
     }
 
     fn image_data(&self, handle: u32) -> Option<CanvasImage> {

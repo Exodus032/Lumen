@@ -29,6 +29,11 @@ use super::state::{
 };
 use super::tex::{self, Format, Kind, Sampler};
 
+mod msaa;
+
+pub use msaa::MAX as MAX_SAMPLES;
+use msaa::Samples;
+
 pub enum TargetData<'a> {
     U8(&'a mut [u8]),
     F32(&'a mut [f32]),
@@ -47,6 +52,8 @@ pub struct Targets<'a> {
     pub stencil: Option<&'a mut [u8]>,
     pub width: u32,
     pub height: u32,
+    /// Texels per pixel of every plane (see [`tex::Image::samples`]).
+    pub samples: u32,
 }
 
 /// What transform feedback captures of every vertex.
@@ -711,7 +718,7 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         call.draw_id,
     );
     let mut assembly = Assembly {
-        ctx: FragCtx::new(req, program, &values, targets.width, targets.height),
+        ctx: FragCtx::new(req, program, &values, targets),
         tf: req.tf,
         shaded: vertices.clip.len(),
         vertices,
@@ -921,6 +928,10 @@ struct FragCtx<'a> {
     reorders: bool,
     /// Pixels fragments may touch (viewport ∩ scissor ∩ target), inclusive.
     bounds: (i32, i32, i32, i32),
+    /// Where the samples of a pixel are, from its centre (×256).
+    offsets: &'static [[i64; 2]],
+    /// The farthest of them along an axis.
+    reach: i64,
 }
 
 impl<'a> FragCtx<'a> {
@@ -928,10 +939,13 @@ impl<'a> FragCtx<'a> {
         req: &DrawRequest<'a>,
         program: &'a LinkedLanes,
         values: &'a [f32],
-        width: u32,
-        height: u32,
+        targets: &Targets<'_>,
     ) -> FragCtx<'a> {
         let state = req.state;
+        let offsets = msaa::offsets(targets.samples);
+        // Fragments can lose samples after the shader ran.
+        let masks =
+            offsets.len() > 1 && (state.sample_alpha_to_coverage || state.sample_coverage);
         let fs = req.program.fs.as_ref().expect("linked program");
         let early = !fs.writes_frag_depth;
         let stencil_writes = state.stencil_test
@@ -962,7 +976,7 @@ impl<'a> FragCtx<'a> {
             scale_y: sy,
             quads: req.quads,
             early,
-            discards: fs.has_discard,
+            discards: fs.has_discard || masks,
             stencil_writes,
             // LESS and its kind only reject more as the buffer fills.
             reorders: !early
@@ -971,9 +985,11 @@ impl<'a> FragCtx<'a> {
             bounds: (
                 x0.max(0),
                 y0.max(0),
-                x1.min(width as i32 - 1),
-                y1.min(height as i32 - 1),
+                x1.min(targets.width as i32 - 1),
+                y1.min(targets.height as i32 - 1),
             ),
+            offsets,
+            reach: offsets.iter().flatten().map(|v| v.abs()).max().unwrap_or(0),
         }
     }
 
@@ -1172,11 +1188,12 @@ fn triangle_geom(
         d[1] < 0 || (d[1] == 0 && d[0] < 0)
     });
     let (bx0, by0, bx1, by1) = ctx.bounds;
-    // Pixels whose centre lies within the corners' box.
+    // Pixels whose centre (or a sample) lies within the corners' box.
+    let reach = ctx.reach;
     let range = |k: usize, low: i32, high: i32| {
         let [a, b, c] = p.map(|p| p[k]);
-        let first = (a.min(b).min(c) + 127) >> 8;
-        let last = (a.max(b).max(c) - 128) >> 8;
+        let first = (a.min(b).min(c) + 127 - reach) >> 8;
+        let last = (a.max(b).max(c) - 128 + reach) >> 8;
         (
             first.max(i64::from(low)) as i32,
             last.min(i64::from(high)) as i32,
@@ -1293,7 +1310,9 @@ struct Band<'a> {
     stencil: Option<&'a mut [u8]>,
     first_row: i32,
     rows: i32,
+    /// Texels per row and per pixel.
     width: usize,
+    samples: usize,
 }
 
 fn split_rows<'a, T>(
@@ -1328,7 +1347,8 @@ impl<'a> Band<'a> {
         max_y: i32,
         per: usize,
     ) -> Vec<Band<'b>> {
-        let width = targets.width as usize;
+        let samples = targets.samples.max(1) as usize;
+        let width = targets.width as usize * samples;
         let min_y = min_y.max(0);
         let max_y = max_y.min(targets.height as i32 - 1);
         if max_y < min_y {
@@ -1393,6 +1413,7 @@ impl<'a> Band<'a> {
                 first_row: row,
                 rows: ranges[i] as i32,
                 width,
+                samples,
             });
             row += ranges[i] as i32;
         }
@@ -1403,8 +1424,9 @@ impl<'a> Band<'a> {
         y >= self.first_row && y < self.first_row + self.rows
     }
 
+    /// Of the pixel's first texel in the planes.
     fn index(&self, x: i32, y: i32) -> usize {
-        (y - self.first_row) as usize * self.width + x as usize
+        (y - self.first_row) as usize * self.width + x as usize * self.samples
     }
 }
 
@@ -1588,17 +1610,7 @@ fn write_colors(
         TargetData::U8(bytes) => {
             let mut out = [[0u8; N]; 4];
             for (k, (out, v)) in out.iter_mut().zip(&src).enumerate().take(c) {
-                let bits = format.bits[k];
-                if bits > 0 && bits < 8 {
-                    for (o, v) in out.iter_mut().zip(v.as_flat()) {
-                        *o = quantize(format, k, unorm(*v));
-                    }
-                } else {
-                    for (o, v) in out.iter_mut().zip(v.as_flat()) {
-                        // The integer ends up in the low mantissa bits.
-                        *o = (lanes::round(unorm(*v) * 255.0) + 8_388_608.0).to_bits() as u8;
-                    }
-                }
+                *out = quantize_lanes(format, k, v);
             }
             let all = state.color_mask[..c].iter().all(|m| *m);
             for l in bits(mask) {
@@ -1808,6 +1820,24 @@ fn quantize(format: Format, k: usize, v: f32) -> u8 {
     }
 }
 
+/// Component `k` of every lane as a byte.
+#[inline]
+fn quantize_lanes(format: Format, k: usize, v: &Lanes) -> [u8; N] {
+    let mut out = [0; N];
+    let bits = format.bits[k];
+    if bits > 0 && bits < 8 {
+        for (o, v) in out.iter_mut().zip(v.as_flat()) {
+            *o = quantize(format, k, unorm(*v));
+        }
+    } else {
+        for (o, v) in out.iter_mut().zip(v.as_flat()) {
+            // The integer ends up in the low mantissa bits.
+            *o = (lanes::round(unorm(*v) * 255.0) + 8_388_608.0).to_bits() as u8;
+        }
+    }
+    out
+}
+
 fn blend_colors(state: &GlState, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
     let k = state.blend_color;
     let sf = blend_factor(state.blend_src_rgb, src, dst, k);
@@ -1908,6 +1938,8 @@ struct FragShader<'a> {
     /// Points: `gl_PointCoord`.
     bary: [Lanes; 3],
     samples: u64,
+    /// The samples of the lanes (multisampled targets).
+    multi: Option<Box<Samples>>,
 }
 
 impl<'a> FragShader<'a> {
@@ -1938,6 +1970,7 @@ impl<'a> FragShader<'a> {
             depth: Lanes::ZERO,
             bary: [Lanes::ZERO; 3],
             samples: 0,
+            multi: (ctx.offsets.len() > 1).then(Box::default),
         }
     }
 
@@ -2007,6 +2040,10 @@ impl<'a> FragShader<'a> {
         }
         self.begin(band, Source::Triangle(i as u32));
         let source = Source::Triangle(i as u32);
+        if self.multi.is_some() {
+            self.triangle_samples(band, geom, [first, last], source);
+            return;
+        }
         if self.machine.quads {
             let mut y = first & !1;
             while y <= last {
@@ -2100,7 +2137,11 @@ impl<'a> FragShader<'a> {
         }
         self.inputs(n);
         let alive = self.machine.run(lanes::first(n)) & cover;
-        self.finish(band, alive);
+        if self.multi.is_some() {
+            self.finish_samples(band, alive);
+        } else {
+            self.finish(band, alive);
+        }
         self.front = 0;
         self.runs.clear();
     }
@@ -2277,6 +2318,10 @@ impl<'a> FragShader<'a> {
 
     /// Add the pixels of a line, stepping along its longer axis.
     fn line(&mut self, band: &mut Band<'_>, s: &Segment) {
+        if self.multi.is_some() {
+            self.line_samples(band, s);
+            return;
+        }
         let (bx0, by0, bx1, by1) = self.ctx.bounds;
         let source = Source::Line(s.a, s.b, s.provoking);
         let (dx, dy) = (s.to[0] - s.from[0], s.to[1] - s.from[1]);
@@ -2314,6 +2359,10 @@ impl<'a> FragShader<'a> {
         let half = size * 0.5;
         let left = center[0] - half;
         let bottom = center[1] - half;
+        if self.multi.is_some() {
+            self.point_samples(band, v, [left, bottom], size, depth);
+            return;
+        }
         let (bx0, by0, bx1, by1) = self.ctx.bounds;
         let x0 = (left.round() as i32).max(bx0);
         let y0 = (bottom.round() as i32).max(by0);
@@ -2430,8 +2479,14 @@ impl TriGeom {
 
     /// First and last covered pixel of row `y` (empty: first > last).
     fn span(&self, y: i32) -> (i32, i32) {
+        self.span_from(self.edges(self.min_x, y))
+    }
+
+    /// [`Self::span`] of points one pixel apart, given the edge functions at
+    /// the one in column `min_x`.
+    #[inline]
+    fn span_from(&self, start: [f64; 3]) -> (i32, i32) {
         let (mut from, mut to) = (i64::from(self.min_x), i64::from(self.max_x));
-        let start = self.edges(self.min_x, y);
         let steps = self.edge_steps();
         for k in 0..3 {
             // Pixels exactly on an edge belong to one of its triangles.

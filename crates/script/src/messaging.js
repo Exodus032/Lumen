@@ -121,6 +121,7 @@ function clone(value, transfer, where, source, many) {
     if (I.ocState && I.ocState(item)) {
       const s = I.ocState(item);
       if (s.neutralized) fail(`OffscreenCanvas at index ${i} is already detached.`);
+      if (s.ctx) throw domErr('InvalidStateError', `Failed to execute ${where}: An OffscreenCanvas could not be transferred because it had a rendering context.`);
       const t = ticket();
       moved.set(item, `["oc","${t}",${s.w},${s.h},${s.alpha ? 1 : 0}]`);
       push(commits, () => I.ocTransfer(item, t));

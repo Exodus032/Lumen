@@ -224,6 +224,7 @@ impl Scene {
             stencil: Some(&mut frame.stencil),
             width: frame.w,
             height: frame.h,
+            samples: 1,
         };
         f(&req, &mut targets, &self.call)
     }

@@ -265,6 +265,23 @@ impl NetRealm for Shared {
     }
 }
 
+impl crate::webgl::Host for Rc<Shared> {
+    fn tab(&self) -> Arc<crate::webgl::tabs::Tab> {
+        let tab = self.host.borrow().tab();
+        self.hub.gl_tabs.get(tab)
+    }
+
+    fn eviction_notice(&self) -> Box<dyn Fn() + Send> {
+        self.hub.eviction_notice(self.hub_realm())
+    }
+
+    fn warn(&self, text: &str) {
+        self.console(ConsoleLevel::Warn, text, None);
+    }
+
+    fn painted(&self) {}
+}
+
 /// One live WebSocket (the thread is owned by lumen-net).
 pub(crate) struct WsConn {
     pub command: Sender<WebSocketCommand>,
@@ -572,8 +589,6 @@ pub(crate) struct Shared {
     /// `ImageBitmap`) are released with the context. Element canvases are
     /// owned by the page instead.
     pub canvas_handles: Rc<RefCell<crate::canvas::Handles>>,
-    /// WebGL contexts of this realm (software renderers and their objects).
-    pub gl: RefCell<crate::webgl::Store>,
     pub next_body: Cell<u32>,
     /// `blob:` URLs created by script: URL → (content type, bytes).
     pub blobs: RefCell<HashMap<String, (String, Vec<u8>)>>,
@@ -782,7 +797,6 @@ impl Shared {
             net: RefCell::new(NetState::new()),
             bodies: RefCell::new(HashMap::new()),
             canvas_handles: Rc::default(),
-            gl: RefCell::new(crate::webgl::Store::default()),
             next_body: Cell::new(1),
             blobs: RefCell::new(HashMap::new()),
             console: RefCell::new(ConsoleLimiter {

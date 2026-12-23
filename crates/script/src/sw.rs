@@ -309,6 +309,7 @@ impl Registration {
             caches: Some(self.manager.clone()),
             limits: manager.limits,
             waker: None,
+            tab: None,
             hub: manager.hub.clone(),
             storage: manager.storage.clone(),
             shared: false,

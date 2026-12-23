@@ -1,6 +1,6 @@
 //! What the WebGL contexts of one tab share, in whichever of its realms and
-//! threads (frames) they are: a memory budget and the number of live
-//! contexts.
+//! threads (frames, workers) they are: a memory budget and the number of
+//! live contexts.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,11 +17,18 @@ const MAX_BYTES: u64 = 1 << 30;
 
 /// The tabs with contexts, by id.
 #[derive(Default)]
-pub(crate) struct Tabs(Mutex<HashMap<TabId, Weak<Tab>>>);
+pub(crate) struct Tabs {
+    tabs: Mutex<HashMap<TabId, Weak<Tab>>>,
+    /// The workers no tab owns (shared and service workers) together.
+    tabless: Arc<Tab>,
+}
 
 impl Tabs {
-    pub fn get(&self, id: TabId) -> Arc<Tab> {
-        let mut tabs = lock(&self.0);
+    pub fn get(&self, id: Option<TabId>) -> Arc<Tab> {
+        let Some(id) = id else {
+            return self.tabless.clone();
+        };
+        let mut tabs = lock(&self.tabs);
         if let Some(tab) = tabs.get(&id).and_then(Weak::upgrade) {
             return tab;
         }
@@ -151,10 +158,18 @@ mod tests {
     #[test]
     fn a_tab_has_one_budget() {
         let tabs = Tabs::default();
-        let join = |id| Arc::new(tabs.get(TabId(id)).join(|| {}).0);
-        let (a, b, other) = (join(1), join(1), join(2));
+        let join = |id| Arc::new(tabs.get(id).join(|| {}).0);
+        let (a, b, other) = (
+            join(Some(TabId(1))),
+            join(Some(TabId(1))),
+            join(Some(TabId(2))),
+        );
         // (The second tab's contexts are its own business.)
         assert!(other.claim(MAX_BYTES));
+        // Workers without a tab share one more budget.
+        let (worker, second) = (join(None), join(None));
+        assert!(worker.claim(MAX_BYTES));
+        assert!(!second.claim(1));
         assert!(a.claim(MAX_BYTES / 2));
         let mut room = Room::new(&b, 0);
         assert!(room.claim(MAX_BYTES / 4));
@@ -173,7 +188,8 @@ mod tests {
         let lost = Arc::new(Mutex::new(Vec::new()));
         let join = |n: usize| {
             let lost = lost.clone();
-            tabs.get(TabId(1)).join(move || lock(&lost).push(n)).0
+            let tab = tabs.get(Some(TabId(1)));
+            tab.join(move || lock(&lost).push(n)).0
         };
         let mut contexts: Vec<Share> = (0..MAX_LIVE + 2).map(join).collect();
         assert_eq!(*lock(&lost), [0, 1]);

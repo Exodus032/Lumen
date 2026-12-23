@@ -68,7 +68,7 @@ fn context_creation_and_constants() {
     );
     assert_eq!(
         f.eval("(() => { try { return [!!gl, gl.MAX_TEXTURE_SIZE, String(gl.getParameter(gl.MAX_TEXTURE_SIZE))].join('|'); } catch (e) { return 'ERR ' + e; } })()"),
-        "true|3379|4096"
+        "true|3379|8192"
     );
     assert_eq!(f.eval("gl.getError()"), "0");
     // Chrome's precision formats: highp floats (three.js picks its precision

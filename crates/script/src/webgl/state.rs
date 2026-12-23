@@ -5,6 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use lumen_common::canvas::CanvasService;
+
 use super::exec::LaneProgram;
 use super::glsl;
 use super::lower::{Input, Wiring};
@@ -136,6 +138,7 @@ pub mod g {
     pub const FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT: u32 = 0x8CD7;
     pub const FRAMEBUFFER_INCOMPLETE_DIMENSIONS: u32 = 0x8CD9;
     pub const FRAMEBUFFER_UNSUPPORTED: u32 = 0x8CDD;
+    pub const FRAMEBUFFER_INCOMPLETE_MULTISAMPLE: u32 = 0x8D56;
 
     pub const ANY_SAMPLES_PASSED: u32 = 0x8C2F;
     pub const ANY_SAMPLES_PASSED_CONSERVATIVE: u32 = 0x8D6A;
@@ -769,9 +772,8 @@ impl TransformFeedback {
 }
 
 pub struct GlContext {
-    /// Canvas element (raw node id) the context belongs to.
-    pub node: u32,
-    /// Canvas surface in the canvas service (painted as a replaced image).
+    canvas: Arc<dyn CanvasService>,
+    /// The canvas's surface in the canvas service (0: none yet).
     pub surface: u32,
     pub webgl2: bool,
     pub width: u32,
@@ -786,12 +788,22 @@ pub struct GlContext {
     pub antialias: bool,
     pub premultiplied_alpha: bool,
     pub preserve: bool,
-    /// Default framebuffer: RGBA8 colour, depth and stencil at the internal
-    /// resolution.
-    pub color: Image,
-    pub depth_buf: Image,
-    pub revision: u64,
+    /// Default framebuffer: RGBA8 colour at the internal resolution. Behind
+    /// `Self::samples` when antialiasing: see [`Self::resolve`].
+    pub color: Arc<Image>,
+    /// The antialiased colours draws go to.
+    pub samples: Option<Arc<Image>>,
+    /// `samples` holds something `color` lacks.
+    pub unresolved: bool,
+    /// Depth and stencil (with as many samples as the colours).
+    pub depth_buf: Arc<Image>,
+    /// Drawn to since the surface was last brought up to date.
     pub dirty: bool,
+    /// Cleared after the page showed the last frame.
+    pub blank: bool,
+    /// Revision of the surface with the last frame, until the drawing buffer
+    /// was cleared for it (0: nothing to wait for).
+    presented: u64,
     pub state: GlState,
     pub buffers: HashMap<u32, Buffer>,
     pub textures: HashMap<u32, Texture>,
@@ -825,8 +837,10 @@ pub struct ContextOptions {
 }
 
 impl GlContext {
-    /// Memory of the textures, renderbuffers and buffers.
+    /// Memory of the drawing buffer, textures, renderbuffers and buffers.
     fn bytes(&self) -> u64 {
+        let own = [Some(&self.color), self.samples.as_ref(), Some(&self.depth_buf)];
+        let own: u64 = own.into_iter().flatten().map(|i| i.bytes()).sum();
         let textures = self
             .textures
             .values()
@@ -834,7 +848,7 @@ impl GlContext {
         let renderbuffers = self.renderbuffers.values().filter_map(|r| r.image.as_ref());
         let images: u64 = textures.chain(renderbuffers).map(|i| i.bytes()).sum();
         let buffers: u64 = self.buffers.values().map(|b| b.data.len() as u64).sum();
-        images + buffers
+        own + images + buffers
     }
 
     /// For the memory the running native allocates.
@@ -852,14 +866,12 @@ impl GlContext {
 
     pub fn new(
         share: Share,
-        node: u32,
+        canvas: Arc<dyn CanvasService>,
         surface: u32,
         width: u32,
         height: u32,
         opts: &ContextOptions,
     ) -> GlContext {
-        let rgba8 = tex::info(tex::e::RGBA8).expect("RGBA8");
-        let depth = tex::info(tex::e::DEPTH24_STENCIL8).expect("DEPTH24_STENCIL8");
         let mut vaos = HashMap::new();
         vaos.insert(0, VertexArray::default());
         let mut transform_feedbacks = HashMap::new();
@@ -867,7 +879,7 @@ impl GlContext {
         let mut ctx = GlContext {
             share: Arc::new(share),
             metered: false,
-            node,
+            canvas,
             surface,
             webgl2: opts.webgl2,
             width,
@@ -882,10 +894,17 @@ impl GlContext {
             antialias: opts.antialias,
             premultiplied_alpha: opts.premultiplied_alpha,
             preserve: opts.preserve,
-            color: Image::new(rgba8, 0, 0, 1).expect("empty image"),
-            depth_buf: Image::new(depth, 0, 0, 1).expect("empty image"),
-            revision: 0,
+            color: Arc::new(Image::empty(tex::e::RGBA8)),
+            samples: None,
+            unresolved: false,
+            depth_buf: Arc::new(Image::empty(if opts.stencil {
+                tex::e::DEPTH24_STENCIL8
+            } else {
+                tex::e::DEPTH_COMPONENT24
+            })),
             dirty: false,
+            blank: false,
+            presented: 0,
             state: GlState::new([0, 0, width as i32, height as i32]),
             buffers: HashMap::new(),
             textures: HashMap::new(),
@@ -923,18 +942,19 @@ impl GlContext {
         } else {
             1.0
         };
-        if let Some(img) = Image::new(self.color.format, iw, ih, 1) {
-            self.color = img;
-        }
-        if let Some(mut img) = Image::new(self.depth_buf.format, iw, ih, 1) {
-            if let Texels::F32(d) = &mut img.data {
-                d.fill(1.0);
-            }
-            self.depth_buf = img;
-        }
+        let samples = if self.antialias { ANTIALIAS_SAMPLES } else { 1 };
+        let plane = |format, samples| {
+            // (At most `MAX_INTERNAL_PIXELS`.)
+            Image::multisampled(format, iw, ih, samples).expect("a drawing buffer")
+        };
+        self.color = Arc::new(plane(self.color.format, 1));
+        self.samples = (samples > 1).then(|| Arc::new(plane(self.color.format, samples)));
+        self.unresolved = false;
+        self.depth_buf = Arc::new(plane(self.depth_buf.format, samples));
         self.state.viewport = [0, 0, width as i32, height as i32];
         self.state.scissor = [0, 0, width as i32, height as i32];
-        self.revision += 1;
+        self.presented = 0;
+        self.metered = true;
         self.dirty = true;
     }
 
@@ -1017,6 +1037,24 @@ impl GlContext {
                 self.renderbuffers.get(&id)?.image.clone().map(|i| (i, 0))
             }
         }
+    }
+
+    /// Samples of an attachment, 0 when it is not multisampled.
+    fn attachment_samples(&self, a: Attachment) -> u32 {
+        match a {
+            Attachment::Texture { .. } => 0,
+            Attachment::Renderbuffer(id) => self.renderbuffers.get(&id).map_or(0, |r| r.samples),
+        }
+    }
+
+    /// `SAMPLES` of a framebuffer.
+    pub fn framebuffer_samples(&self, id: u32) -> u32 {
+        if id == 0 {
+            return self.samples.as_ref().map_or(0, |s| s.samples);
+        }
+        let fb = self.framebuffers.get(&id);
+        let first = fb.and_then(|fb| fb.attachments().next());
+        first.map_or(0, |a| self.attachment_samples(a))
     }
 
     pub fn attachment_format(&self, a: Attachment) -> Option<Format> {
@@ -1119,6 +1157,10 @@ impl GlContext {
         }
         if !any {
             return g::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+        }
+        let samples = self.framebuffer_samples(id);
+        if fb.attachments().any(|a| self.attachment_samples(a) != samples) {
+            return g::FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
         }
         g::FRAMEBUFFER_COMPLETE
     }
@@ -1227,63 +1269,138 @@ impl GlContext {
         })
     }
 
-    /// Clear the default framebuffer after it was composited
-    /// (`preserveDrawingBuffer: false`).
-    fn discard_default_buffers(&mut self) {
-        if let Texels::U8(c) = &mut self.color.data {
-            c.fill(0);
+    /// The drawing buffer after its frame was shown or taken.
+    fn clear_drawing_buffer(&mut self) {
+        for image in [Some(&mut self.color), self.samples.as_mut()] {
+            if let Some(image) = image
+                && let Texels::U8(c) = &mut Arc::make_mut(image).data
+            {
+                c.fill(0);
+            }
         }
-        if let Texels::F32(d) = &mut self.depth_buf.data {
+        let depth = Arc::make_mut(&mut self.depth_buf);
+        if let Texels::F32(d) = &mut depth.data {
             d.fill(1.0);
         }
-        self.depth_buf.stencil.fill(0);
+        depth.stencil.fill(0);
+        self.unresolved = false;
+        self.presented = 0;
+        self.dirty = false;
+        self.blank = true;
     }
 
-    /// Upscale the internal buffer to the canvas surface (called once per
-    /// task after drawing).
-    pub fn upload(&mut self, canvas: &dyn lumen_common::canvas::CanvasService) -> bool {
-        if !self.dirty || self.surface == 0 {
-            self.dirty = false;
-            return false;
+    /// Before anything uses the drawing buffer: without
+    /// `preserveDrawingBuffer` it is cleared once the page showed its frame.
+    /// (A canvas that is never shown keeps it, as in Chrome.)
+    pub fn settle_frame(&mut self) {
+        let waiting = self.presented != 0 && !self.preserve && !self.dirty;
+        if waiting && self.canvas.shown(self.surface) >= self.presented {
+            self.clear_drawing_buffer();
         }
-        self.dirty = false;
-        let (w, h) = (self.width, self.height);
-        if w == 0 || h == 0 {
-            return false;
+    }
+
+    /// The default framebuffer was drawn to.
+    pub fn drawn(&mut self) {
+        self.dirty = true;
+        self.blank = false;
+        self.unresolved = self.samples.is_some();
+    }
+
+    /// Bring `color` up to date with the samples.
+    pub fn resolve(&mut self) {
+        if std::mem::take(&mut self.unresolved)
+            && let Some(samples) = &self.samples
+        {
+            Arc::make_mut(&mut self.color).resolve_from(samples);
         }
+    }
+
+    /// Copy the drawing buffer into `surface`; returns its new revision (0:
+    /// it does not fit).
+    fn write_frame(&mut self, surface: u32) -> u64 {
+        self.resolve();
         let Texels::U8(color) = &self.color.data else {
-            return false;
+            return 0;
         };
-        // Render targets are GL-oriented (row 0 at the bottom); the surface
-        // is top-down.
-        let mut out = upscale_flipped(color, self.iw, self.ih, w, h);
-        if !self.alpha {
-            for px in out.chunks_exact_mut(4) {
-                px[3] = 255;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (iw, ih) = (self.iw as usize, self.ih as usize);
+        if surface == 0 || color.is_empty() {
+            return 0;
+        }
+        // Internal column of each canvas column.
+        let columns: Vec<usize> = if iw == w {
+            Vec::new()
+        } else {
+            let column = |x| ((x as f64 + 0.5) * iw as f64 / w as f64) as usize;
+            (0..w).map(|x| column(x).min(iw - 1) * 4).collect()
+        };
+        self.canvas.write(surface, &mut |out| {
+            if out.len() != w * h * 4 {
+                return;
             }
-        } else if self.premultiplied_alpha {
-            // The page's colours are premultiplied already; the surface
-            // takes straight alpha.
-            for px in out.chunks_exact_mut(4) {
-                let a = u32::from(px[3]);
-                if a > 0 && a < 255 {
-                    for ch in &mut px[..3] {
-                        *ch = ((u32::from(*ch) * 255 + a / 2) / a).min(255) as u8;
+            for (y, out) in out.chunks_exact_mut(w * 4).enumerate() {
+                // The drawing buffer's row 0 is at the bottom.
+                let from = if ih == h {
+                    y
+                } else {
+                    (((y as f64 + 0.5) * ih as f64 / h as f64) as usize).min(ih - 1)
+                };
+                let row = &color[(ih - 1 - from) * iw * 4..][..iw * 4];
+                if columns.is_empty() {
+                    out.copy_from_slice(row);
+                } else {
+                    for (px, at) in out.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+                        px.copy_from_slice(&row[*at..at + 4]);
+                    }
+                }
+                let pixels = out.as_chunks_mut::<4>().0;
+                if !self.alpha {
+                    pixels.iter_mut().for_each(|px| px[3] = 255);
+                } else if self.premultiplied_alpha {
+                    // (Brighter colours than the alpha allows would add light
+                    // where the page paints them.)
+                    for [r, g, b, a] in pixels {
+                        (*r, *g, *b) = ((*r).min(*a), (*g).min(*a), (*b).min(*a));
+                    }
+                } else {
+                    for [r, g, b, a] in pixels {
+                        let by = |c: u8| ((u32::from(c) * u32::from(*a) + 127) / 255) as u8;
+                        (*r, *g, *b) = (by(*r), by(*g), by(*b));
                     }
                 }
             }
+        })
+    }
+
+    /// After a task that drew: show the frame on the canvas's surface.
+    pub fn upload(&mut self) -> bool {
+        if !self.dirty || self.surface == 0 {
+            return false;
         }
-        let result = out.len() == w as usize * h as usize * 4;
-        if result {
-            canvas.put_image_data(self.surface, 0, 0, w, h, &out);
-            self.revision += 1;
-        }
-        if !self.preserve {
-            self.discard_default_buffers();
-        }
-        result
+        self.dirty = false;
+        self.presented = self.write_frame(self.surface);
+        self.presented != 0
+    }
+
+    /// Something reads the canvas: bring its surface up to date. `false`:
+    /// the drawing buffer is empty although the surface still shows the last
+    /// frame.
+    pub fn frame(&mut self) -> bool {
+        self.settle_frame();
+        self.upload();
+        !self.blank
+    }
+
+    /// Move the drawing buffer into `surface` (`transferToImageBitmap`).
+    pub fn take_frame(&mut self, surface: u32) {
+        self.settle_frame();
+        self.write_frame(surface);
+        self.clear_drawing_buffer();
     }
 }
+
+/// Samples of an antialiased drawing buffer (Chrome's `SAMPLES`).
+const ANTIALIAS_SAMPLES: u32 = 4;
 
 /// A sampler with its level images held for the duration of a draw.
 pub struct SamplerSpec {
@@ -1324,36 +1441,6 @@ pub fn internal_size(width: u32, height: u32) -> (u32, u32) {
         ((width as f64 * scale).round() as u32).max(1),
         ((height as f64 * scale).round() as u32).max(1),
     )
-}
-
-/// Scale `src` (sw×sh RGBA, bottom-up) to dw×dh top-down.
-fn upscale_flipped(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let mut out = vec![0u8; dw as usize * dh as usize * 4];
-    if sw == 0 || sh == 0 {
-        return out;
-    }
-    if sw == dw && sh == dh {
-        let row = dw as usize * 4;
-        for (y, dst) in out.chunks_exact_mut(row).enumerate() {
-            let s = (sh as usize - 1 - y) * row;
-            if let Some(src) = src.get(s..s + row) {
-                dst.copy_from_slice(src);
-            }
-        }
-        return out;
-    }
-    for y in 0..dh {
-        let sy = sh - 1 - (((y as f64 + 0.5) * sh as f64 / dh as f64) as u32).min(sh - 1);
-        for x in 0..dw {
-            let sx = (((x as f64 + 0.5) * sw as f64 / dw as f64) as u32).min(sw - 1);
-            let s = ((sy * sw + sx) * 4) as usize;
-            let d = ((y * dw + x) * 4) as usize;
-            if let (Some(s), Some(d)) = (src.get(s..s + 4), out.get_mut(d..d + 4)) {
-                d.copy_from_slice(s);
-            }
-        }
-    }
-    out
 }
 
 /// Compile one shader stage.

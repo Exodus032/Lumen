@@ -454,6 +454,9 @@ pub struct Image {
     pub h: u32,
     /// Depth (3D), layer count (2D array), 6 (cube map faces) or 1.
     pub d: u32,
+    /// Texels per pixel, stored next to each other (multisampled render
+    /// targets; 1 for everything shaders read).
+    pub samples: u32,
     pub format: Format,
     pub data: Texels,
     /// Stencil values of depth-stencil and stencil formats.
@@ -490,10 +493,91 @@ impl Image {
             w,
             h,
             d: d.max(1),
+            samples: 1,
             format,
             data,
             stencil,
         })
+    }
+
+    /// An image without pixels of a known format.
+    pub fn empty(format: u32) -> Image {
+        let format = info(format).expect("a known format");
+        Image::new(format, 0, 0, 1).expect("nothing to allocate")
+    }
+
+    /// A render target with `samples` texels per pixel (depths are 1).
+    pub fn multisampled(format: Format, w: u32, h: u32, samples: u32) -> Option<Image> {
+        let mut image = Image::new(format, w, h, samples)?;
+        image.d = 1;
+        image.samples = samples.max(1);
+        if let Texels::F32(d) = &mut image.data
+            && format.is_depth()
+        {
+            d.fill(1.0);
+        }
+        Some(image)
+    }
+
+    /// Average the samples of `source`, an image of the same format and size.
+    /// (Depth, stencil and integers have no average: their first sample.)
+    pub fn resolve_from(&mut self, source: &Image) {
+        let (c, n) = (self.format.channels as usize, source.samples as usize);
+        let first = !self.format.is_color() || self.format.is_integer();
+        match (&mut self.data, &source.data) {
+            (Texels::U8(out), Texels::U8(from)) if c == 4 && n == 4 && !self.format.srgb => {
+                let pixels = from.as_chunks::<16>().0;
+                for (out, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                    for k in 0..4 {
+                        let sum = u16::from(s[k])
+                            + u16::from(s[k + 4])
+                            + u16::from(s[k + 8])
+                            + u16::from(s[k + 12]);
+                        out[k] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+            (Texels::U8(out), Texels::U8(from)) if c > 0 => {
+                let lut = srgb_lut();
+                for (out, s) in out.chunks_exact_mut(c).zip(from.chunks_exact(c * n)) {
+                    for (k, out) in out.iter_mut().enumerate() {
+                        let values = s[k..].iter().step_by(c);
+                        *out = if self.format.srgb && k < 3 {
+                            let sum: f32 = values.map(|v| lut[*v as usize]).sum();
+                            (linear_to_srgb(sum / n as f32) * 255.0).round() as u8
+                        } else {
+                            let sum: usize = values.map(|v| *v as usize).sum();
+                            ((sum + n / 2) / n) as u8
+                        };
+                    }
+                }
+            }
+            (Texels::F32(out), Texels::F32(from)) if c > 0 => {
+                for (out, s) in out.chunks_exact_mut(c).zip(from.chunks_exact(c * n)) {
+                    if first || n == 1 {
+                        out.copy_from_slice(&s[..c]);
+                        continue;
+                    }
+                    for (k, out) in out.iter_mut().enumerate() {
+                        *out = s[k..].iter().step_by(c).sum::<f32>() / n as f32;
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (out, s) in self.stencil.iter_mut().zip(source.stencil.chunks_exact(n)) {
+            *out = s[0];
+        }
+    }
+
+    /// The image with one sample per pixel.
+    pub fn resolved(image: std::sync::Arc<Image>) -> std::sync::Arc<Image> {
+        if image.samples == 1 {
+            return image;
+        }
+        let mut out = Image::new(image.format, image.w, image.h, 1).expect("smaller than before");
+        out.resolve_from(&image);
+        std::sync::Arc::new(out)
     }
 
     /// [`Image::new`] if there is `room` for it.
@@ -512,7 +596,7 @@ impl Image {
     }
 
     pub fn texel_count(&self) -> usize {
-        self.w as usize * self.h as usize * self.d as usize
+        self.w as usize * self.h as usize * self.d as usize * self.samples as usize
     }
 
     /// Decoded texel at an in-range position (sRGB decoded, missing

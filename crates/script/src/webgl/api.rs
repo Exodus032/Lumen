@@ -3,10 +3,8 @@
 
 use std::sync::Arc;
 
-use lumen_common::msg::ConsoleLevel;
 use rquickjs::{Array, Ctx, Result, Value};
 
-use super::Store;
 use super::raster::{self, ColorTarget, DrawCall, TargetData, Targets, TfSpec};
 use super::state::{
     ATTRIB_SLOTS, Attachment, AttribPointer, Buffer, ContextOptions, DRAW_BUFFERS, Framebuffer,
@@ -15,9 +13,8 @@ use super::state::{
 };
 use super::tex::{self, Image, Texels, e};
 use super::vm::{Base, Dim, Sampler, Stage};
-use crate::hub::HubEvent;
+use super::{Realm, Store, bc};
 use crate::natives::js_bytes;
-use crate::shared::Shared;
 
 /// Op codes for the generic `call` native. Mirrored in `webgl.js`.
 pub mod op {
@@ -146,14 +143,26 @@ mod kind {
 
 const INVALID_INDEX: f64 = 4_294_967_295.0;
 
+/// `MAX_TEXTURE_SIZE`, `MAX_CUBE_MAP_TEXTURE_SIZE` and
+/// `MAX_RENDERBUFFER_SIZE` ([`tex::MAX_TEXELS`] and the budget of the tab
+/// limit the memory).
+const MAX_TEXTURE_SIZE: u32 = 8192;
+/// `MAX_3D_TEXTURE_SIZE` and `MAX_ARRAY_TEXTURE_LAYERS`.
+const MAX_LAYERS: u32 = 2048;
+const MAX_SAMPLES: u32 = raster::MAX_SAMPLES as u32;
+
 /// Extensions with a working implementation (Chrome's names and order).
 const EXTENSIONS_2: &[&str] = &[
     "EXT_color_buffer_float",
     "EXT_color_buffer_half_float",
     "EXT_float_blend",
+    "EXT_texture_compression_bptc",
+    "EXT_texture_compression_rgtc",
     "EXT_texture_filter_anisotropic",
     "KHR_parallel_shader_compile",
     "OES_texture_float_linear",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
     "WEBGL_debug_renderer_info",
     "WEBGL_debug_shaders",
     "WEBGL_multi_draw",
@@ -166,6 +175,8 @@ const EXTENSIONS_1: &[&str] = &[
     "EXT_frag_depth",
     "EXT_shader_texture_lod",
     "EXT_sRGB",
+    "EXT_texture_compression_bptc",
+    "EXT_texture_compression_rgtc",
     "EXT_texture_filter_anisotropic",
     "KHR_parallel_shader_compile",
     "OES_element_index_uint",
@@ -176,6 +187,8 @@ const EXTENSIONS_1: &[&str] = &[
     "OES_texture_half_float_linear",
     "OES_vertex_array_object",
     "WEBGL_color_buffer_float",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
     "WEBGL_debug_renderer_info",
     "WEBGL_debug_shaders",
     "WEBGL_depth_texture",
@@ -212,27 +225,18 @@ fn array<'js>(ctx: &Ctx<'js>, values: &[f64]) -> Result<Value<'js>> {
     Ok(a.into_value())
 }
 
-/// Create a context bound to a canvas element (its surface comes from the
-/// page's canvas store, so painting uses the existing replaced-element path).
+/// `surface` if script may name it, else 0 (none).
+fn usable(sh: &Realm, surface: u32) -> u32 {
+    let known = sh.handles.borrow().contains(surface);
+    if known { surface } else { 0 }
+}
+
+/// Create a context for a canvas with the given surface.
 /// `flags`: alpha 1, depth 2, stencil 4, antialias 8, premultipliedAlpha
 /// 16, preserveDrawingBuffer 32, WebGL 2 64.
-pub fn create(
-    sh: &Shared,
-    ctx: &Ctx<'_>,
-    raw: u32,
-    width: u32,
-    height: u32,
-    flags: u32,
-) -> Result<Option<u32>> {
-    let id = sh.with_doc(|d| crate::natives::node(ctx, d, raw))?;
-    let alpha = flags & 1 != 0;
-    let surface = sh
-        .host
-        .borrow_mut()
-        .canvas_element(id, width, height, alpha)
-        .unwrap_or(0);
+pub fn create(sh: &Realm, surface: u32, width: u32, height: u32, flags: u32) -> u32 {
     let opts = ContextOptions {
-        alpha,
+        alpha: flags & 1 != 0,
         depth: flags & 2 != 0,
         stencil: flags & 4 != 0,
         antialias: flags & 8 != 0,
@@ -240,56 +244,57 @@ pub fn create(
         preserve: flags & 32 != 0,
         webgl2: flags & 64 != 0,
     };
-    let (hub, realm) = (sh.hub.clone(), sh.hub_realm());
     let mut store = sh.gl.borrow_mut();
-    let tab = store
-        .tab
-        .get_or_insert_with(|| match sh.host.borrow().tab() {
-            Some(id) => sh.hub.gl_tabs.get(id),
-            None => Arc::default(),
-        });
-    let (share, evicted) = tab.join(move || hub.send_to(realm, HubEvent::WebGlEvicted));
+    let tab = store.tab.get_or_insert_with(|| sh.host.tab());
+    let (share, evicted) = tab.join(sh.host.eviction_notice());
     if evicted {
-        sh.console(
-            ConsoleLevel::Warn,
-            "WARNING: Too many active WebGL contexts. Oldest context will be lost.",
-            None,
-        );
+        sh.host
+            .warn("WARNING: Too many active WebGL contexts. Oldest context will be lost.");
     }
-    let context = GlContext::new(share, raw, surface, width, height, &opts);
-    Ok(Some(store.insert(context)))
+    let surface = usable(sh, surface);
+    let context = GlContext::new(share, sh.canvas.clone(), surface, width, height, &opts);
+    store.insert(context)
 }
 
-pub fn resize(sh: &Shared, ctx: &Ctx<'_>, handle: u32, width: u32, height: u32) -> Result<()> {
-    let raw = {
-        let store = sh.gl.borrow();
-        store.contexts.get(&handle).map(|c| c.node)
-    };
-    let Some(raw) = raw else {
-        return Ok(());
-    };
-    let id = sh.with_doc(|d| crate::natives::node(ctx, d, raw))?;
-    let surface = sh.host.borrow_mut().canvas_reset(id, width, height);
-    let mut store = sh.gl.borrow_mut();
-    if let Some(c) = store.contexts.get_mut(&handle) {
-        c.surface = surface.unwrap_or(0);
+pub fn resize(sh: &Realm, handle: u32, surface: u32, width: u32, height: u32) {
+    if let Some(mut c) = context(sh, handle) {
+        c.surface = usable(sh, surface);
         c.resize(width, height);
-    }
-    Ok(())
-}
-
-pub fn upload(sh: &Shared, handle: u32) {
-    let mut store = sh.gl.borrow_mut();
-    if let Some(c) = store.contexts.get_mut(&handle) {
-        c.upload(sh.services.canvas.as_ref());
+        c.settle();
     }
 }
 
-pub fn release(sh: &Shared, handle: u32) {
+pub fn upload(sh: &Realm, handle: u32) {
+    let shown = context(sh, handle).is_some_and(|mut c| c.upload());
+    if shown {
+        sh.host.painted();
+    }
+}
+
+pub fn frame(sh: &Realm, handle: u32, surface: u32) -> bool {
+    let Some(mut c) = context(sh, handle) else {
+        return false;
+    };
+    c.surface = usable(sh, surface);
+    let (drawn, current) = (c.dirty, c.frame());
+    drop(c);
+    if drawn {
+        sh.host.painted();
+    }
+    current
+}
+
+pub fn take(sh: &Realm, handle: u32, surface: u32) {
+    if let Some(mut c) = context(sh, handle) {
+        c.take_frame(usable(sh, surface));
+    }
+}
+
+pub fn release(sh: &Realm, handle: u32) {
     sh.gl.borrow_mut().contexts.remove(&handle);
 }
 
-fn context<'a>(sh: &'a Shared, handle: u32) -> Option<std::cell::RefMut<'a, GlContext>> {
+fn context<'a>(sh: &'a Realm, handle: u32) -> Option<std::cell::RefMut<'a, GlContext>> {
     std::cell::RefMut::filter_map(sh.gl.borrow_mut(), |store: &mut Store| {
         store.contexts.get_mut(&handle)
     })
@@ -313,7 +318,7 @@ fn target_buffer(ctx: &mut GlContext, target: u32) -> Option<u32> {
 
 /// `bufferData(target, data | size, usage)`.
 pub fn buffer_data(
-    sh: &Shared,
+    sh: &Realm,
     handle: u32,
     target: u32,
     data: Option<Value<'_>>,
@@ -361,7 +366,7 @@ pub fn buffer_data(
 }
 
 pub fn buffer_sub_data(
-    sh: &Shared,
+    sh: &Realm,
     handle: u32,
     target: u32,
     offset: f64,
@@ -393,7 +398,7 @@ pub fn buffer_sub_data(
 
 /// `getBufferSubData`: the bytes to copy into the destination view.
 pub fn get_buffer_sub_data(
-    sh: &Shared,
+    sh: &Realm,
     handle: u32,
     target: u32,
     offset: f64,
@@ -418,7 +423,7 @@ pub fn get_buffer_sub_data(
 /// `flags`: 1 = the source is premultiplied (DOM image), 2 = the source is
 /// RGBA bytes of a DOM image/canvas/ImageData.
 pub fn tex_data(
-    sh: &Shared,
+    sh: &Realm,
     handle: u32,
     nums: &[f64],
     pixels: Option<Value<'_>>,
@@ -447,8 +452,12 @@ pub fn tex_data(
         ctx.set_error(g::INVALID_ENUM);
         return false;
     }
-    if n(1) < 0.0 || nums.iter().skip(4).take(6).any(|v| *v < 0.0) || level > 15 {
+    if nums.iter().skip(1).take(9).any(|v| *v < 0.0) || !fits_level(target, level, [w, h, d]) {
         ctx.set_error(g::INVALID_VALUE);
+        return false;
+    }
+    if !sub && bc::block_bytes(u(3)).is_some() {
+        ctx.set_error(g::INVALID_OPERATION);
         return false;
     }
     let id = ctx.bound_texture(target);
@@ -521,9 +530,12 @@ pub fn tex_data(
             ctx.set_error(g::INVALID_OPERATION);
             return false;
         };
+        if bc::block_bytes(slot.format.internal).is_some() {
+            ctx.set_error(g::INVALID_OPERATION);
+            return false;
+        }
         let img = Arc::make_mut(slot);
         let zz = if is_3d { z } else { layer };
-        let inside = |at: u32, n: u32, size: u32| u64::from(at) + u64::from(n) <= u64::from(size);
         if !(inside(x, w, img.w) && inside(y, h, img.h) && inside(zz, d, img.d)) {
             ctx.set_error(g::INVALID_VALUE);
             return false;
@@ -619,6 +631,139 @@ pub fn tex_data(
     result
 }
 
+fn inside(at: u32, n: u32, size: u32) -> bool {
+    u64::from(at) + u64::from(n) <= u64::from(size)
+}
+
+/// Whether mip `level` of a texture can be this large.
+fn fits_level(target: u32, level: u32, [w, h, d]: [u32; 3]) -> bool {
+    let (side, layers) = match target {
+        g::TEXTURE_3D => (MAX_LAYERS, MAX_LAYERS.checked_shr(level).unwrap_or(0)),
+        g::TEXTURE_2D_ARRAY => (MAX_TEXTURE_SIZE, MAX_LAYERS),
+        _ => (MAX_TEXTURE_SIZE, 1),
+    };
+    let side = side.checked_shr(level).unwrap_or(0);
+    side > 0 && w <= side && h <= side && d <= layers.max(1)
+}
+
+/// The compressed format `internal` if the page enabled it.
+fn compressed_format(ctx: &GlContext, internal: u32) -> Option<tex::Format> {
+    let (extension, _) = bc::EXTENSIONS
+        .iter()
+        .find(|(_, formats)| formats.contains(&internal))?;
+    if !ctx.extensions.contains(*extension) {
+        return None;
+    }
+    bc::info(internal)
+}
+
+/// `compressedTexImage*` and `compressedTexSubImage*`: `nums` = [sub,
+/// target, level, format, x, y, z, width, height, depth, border, size].
+/// `data` is a `Uint8Array` or a PIXEL_UNPACK_BUFFER offset, from which
+/// `size` bytes are read.
+pub fn compressed_tex_data(sh: &Realm, handle: u32, nums: &[f64], data: Value<'_>) {
+    if let Some(mut ctx) = context(sh, handle)
+        && let Err(error) = upload_compressed(&mut ctx, nums, data)
+    {
+        ctx.set_error(error);
+    }
+}
+
+fn upload_compressed(
+    ctx: &mut GlContext,
+    nums: &[f64],
+    data: Value<'_>,
+) -> std::result::Result<(), u32> {
+    let n = |i: usize| nums.get(i).copied().unwrap_or(0.0);
+    let u = |i: usize| n(i).max(0.0) as u32;
+    let (sub, target, level) = (n(0) != 0.0, u(1), u(2));
+    let (x, y, z) = (u(4), u(5), u(6));
+    let (w, h, d) = (u(7), u(8), u(9));
+    let face = (g::TEXTURE_CUBE_MAP_POSITIVE_X..=g::TEXTURE_CUBE_MAP_NEGATIVE_Z)
+        .contains(&target)
+        .then(|| target - g::TEXTURE_CUBE_MAP_POSITIVE_X);
+    let is_3d = matches!(target, g::TEXTURE_3D | g::TEXTURE_2D_ARRAY);
+    if !(target == g::TEXTURE_2D || face.is_some() || is_3d && ctx.webgl2) {
+        return Err(g::INVALID_ENUM);
+    }
+    let format = compressed_format(ctx, u(3)).ok_or(g::INVALID_ENUM)?;
+    let negative = nums.iter().any(|v| *v < 0.0);
+    if negative || n(10) != 0.0 || !fits_level(target, level, [w, h, d]) {
+        return Err(g::INVALID_VALUE);
+    }
+    if face.is_some() && !sub && w != h {
+        return Err(g::INVALID_VALUE);
+    }
+    // Only BPTC has 3D textures.
+    if target == g::TEXTURE_3D && !bc::EXTENSIONS[2].1.contains(&format.internal) {
+        return Err(g::INVALID_OPERATION);
+    }
+    let bytes = if let Some(offset) = data.as_number() {
+        let pbo = ctx.state.pixel_unpack_buffer;
+        let buffer = ctx.buffers.get(&pbo).filter(|_| pbo != 0);
+        let buffer = buffer.ok_or(g::INVALID_OPERATION)?;
+        if bc::size(format.internal, w, h, d) != Some(u(11) as usize) {
+            return Err(g::INVALID_VALUE);
+        }
+        let from = buffer.data.get(offset.max(0.0) as usize..);
+        let bytes = from.and_then(|b| b.get(..u(11) as usize));
+        bytes.ok_or(g::INVALID_OPERATION)?.to_vec()
+    } else {
+        if ctx.state.pixel_unpack_buffer != 0 {
+            return Err(g::INVALID_OPERATION);
+        }
+        js_bytes(data).ok_or(g::INVALID_VALUE)?
+    };
+    let id = ctx.bound_texture(target);
+    let mut room = ctx.room();
+    let texture = ctx.textures.get_mut(&id).ok_or(g::INVALID_OPERATION)?;
+    let whole = |side: u32| side.is_multiple_of(bc::SIDE);
+    if sub {
+        let slot = texture.levels.get_mut(level as usize);
+        let slot = slot.and_then(|l| l.as_mut());
+        let slot = slot
+            .filter(|i| i.format == format)
+            .ok_or(g::INVALID_OPERATION)?;
+        let layer = if is_3d { z } else { face.unwrap_or(0) };
+        if !(inside(x, w, slot.w) && inside(y, h, slot.h) && inside(layer, d, slot.d)) {
+            return Err(g::INVALID_VALUE);
+        }
+        // Whole blocks, except at the far edges.
+        let blocks = whole(x)
+            && whole(y)
+            && (whole(w) || x + w == slot.w)
+            && (whole(h) || y + h == slot.h);
+        if !blocks {
+            return Err(g::INVALID_OPERATION);
+        }
+        if bc::size(format.internal, w, h, d) != Some(bytes.len()) {
+            return Err(g::INVALID_VALUE);
+        }
+        bc::decode(Arc::make_mut(slot), [x, y, layer, w, h, d], &bytes);
+        return Ok(());
+    }
+    if texture.immutable_levels.is_some() {
+        return Err(g::INVALID_OPERATION);
+    }
+    // (The first level has whole blocks; what it was follows from this one.)
+    if !whole(w << level) || !whole(h << level) {
+        return Err(g::INVALID_OPERATION);
+    }
+    if bc::size(format.internal, w, h, d) != Some(bytes.len()) {
+        return Err(g::INVALID_VALUE);
+    }
+    let layers = if face.is_some() { 6 } else { d };
+    let same = |i: &&Arc<Image>| (i.w, i.h, i.d, i.format) == (w, h, layers, format);
+    let mut image = match texture.level(level).filter(same) {
+        // (The other faces stay.)
+        Some(existing) if face.is_some() => (**existing).clone(),
+        _ => Image::new_within(&mut room, format, w, h, layers).ok_or(g::OUT_OF_MEMORY)?,
+    };
+    bc::decode(&mut image, [0, 0, face.unwrap_or(0), w, h, d], &bytes);
+    texture.set_level(level, image);
+    Ok(())
+}
+
 fn is_sized(internal: u32) -> bool {
     !matches!(
         internal,
@@ -654,12 +799,14 @@ struct ReadSource {
 fn read_source(ctx: &mut GlContext) -> Option<ReadSource> {
     let fb_id = ctx.state.read_framebuffer;
     if fb_id == 0 {
+        ctx.settle_frame();
+        ctx.resolve();
         if ctx.state.default_read_buffer == g::NONE {
             ctx.set_error(g::INVALID_OPERATION);
             return None;
         }
         return Some(ReadSource {
-            image: Arc::new(ctx.color.clone()),
+            image: ctx.color.clone(),
             layer: 0,
             scale: (ctx.sx, ctx.sy),
             opaque: !ctx.alpha,
@@ -719,7 +866,7 @@ fn raw_texel(img: &Image, x: u32, y: u32, z: u32) -> [f32; 4] {
 /// `readPixels`: packed bytes for the client view, or `None` (error, or
 /// written into the PIXEL_PACK_BUFFER). `nums` = [x, y, w, h, format,
 /// type, pack buffer offset or -1].
-pub fn read_pixels(sh: &Shared, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
+pub fn read_pixels(sh: &Realm, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
     let mut ctx = context(sh, handle)?;
     let n = |i: usize| nums.get(i).copied().unwrap_or(0.0);
     let (x, y, w, h) = (n(0) as i32, n(1) as i32, n(2) as i32, n(3) as i32);
@@ -730,6 +877,10 @@ pub fn read_pixels(sh: &Shared, handle: u32, nums: &[f64]) -> Option<Vec<u8>> {
         return None;
     }
     let src = read_source(&mut ctx)?;
+    if src.image.samples > 1 {
+        ctx.set_error(g::INVALID_OPERATION);
+        return None;
+    }
     let fmt = src.image.format;
     let allowed = if fmt.is_integer() {
         (format == e::RGBA_INTEGER
@@ -806,7 +957,7 @@ fn slot_number(slot: f32, ty: Base) -> f64 {
 /// mat3, 15 mat4, 16 mat2x3, 17 mat3x2, 18 mat2x4, 19 mat4x2, 20 mat3x4,
 /// 21 mat4x3. Flags: 0x100 transpose, 0x200 a `…v` call.
 pub fn uniform(
-    sh: &Shared,
+    sh: &Realm,
     handle: u32,
     program_id: u32,
     offset: u32,
@@ -890,7 +1041,7 @@ pub fn uniform(
 
 /// Handle one `call(handle, op, nums, strs)`.
 pub fn call<'js>(
-    sh: &Shared,
+    sh: &Realm,
     js: &Ctx<'js>,
     handle: u32,
     opcode: u32,
@@ -1066,7 +1217,11 @@ pub fn call<'js>(
                 let Some(img) = t.level(t.base_level) else {
                     return false;
                 };
-                if img.format.is_integer() || img.format.is_depth() || img.format.channels == 0 {
+                if img.format.is_integer()
+                    || img.format.is_depth()
+                    || img.format.channels == 0
+                    || bc::block_bytes(img.format.internal).is_some()
+                {
                     return false;
                 }
                 let max_levels = match t.immutable_levels {
@@ -1388,31 +1543,43 @@ pub fn call<'js>(
                 ctx.set_error(g::INVALID_ENUM);
                 return Ok(undef(js));
             };
-            if w > 4096 || h > 4096 || samples > 8 {
+            if w > MAX_TEXTURE_SIZE || h > MAX_TEXTURE_SIZE {
                 ctx.set_error(g::INVALID_VALUE);
                 return Ok(undef(js));
             }
-            let mut room = ctx.room();
-            match ctx.renderbuffers.get_mut(&id) {
-                Some(_) if !room.claim(u64::from(w) * u64::from(h) * fmt.texel_bytes()) => {
-                    ctx.set_error(g::OUT_OF_MEMORY);
-                }
-                Some(rb) => {
-                    rb.width = w;
-                    rb.height = h;
-                    rb.format = nu(2);
-                    rb.samples = samples;
-                    rb.image = Image::new(fmt, w, h, 1).map(|mut img| {
-                        if let Texels::F32(d) = &mut img.data
-                            && fmt.is_depth()
-                        {
-                            d.fill(1.0);
-                        }
-                        Arc::new(img)
-                    });
-                }
-                None => ctx.set_error(g::INVALID_OPERATION),
+            if samples > MAX_SAMPLES || samples > 0 && fmt.is_integer() {
+                ctx.set_error(g::INVALID_OPERATION);
+                return Ok(undef(js));
             }
+            if !ctx.renderbuffers.contains_key(&id) {
+                ctx.set_error(g::INVALID_OPERATION);
+                return Ok(undef(js));
+            }
+            let samples = if samples > 0 {
+                samples.next_power_of_two()
+            } else {
+                0
+            };
+            let texels = u64::from(w) * u64::from(h) * u64::from(samples.max(1));
+            let mut room = ctx.room();
+            let image = room
+                .claim(texels * fmt.texel_bytes())
+                .then(|| Image::multisampled(fmt, w, h, samples.max(1)))
+                .flatten();
+            let Some(image) = image else {
+                ctx.set_error(g::OUT_OF_MEMORY);
+                return Ok(undef(js));
+            };
+            ctx.renderbuffers.insert(
+                id,
+                Renderbuffer {
+                    width: w,
+                    height: h,
+                    format: nu(2),
+                    samples,
+                    image: Some(Arc::new(image)),
+                },
+            );
             undef(js)
         }
         op::ENABLE | op::DISABLE => {
@@ -2244,7 +2411,7 @@ pub fn call<'js>(
                         || (f.float_renderable
                             && ctx.extensions.contains("EXT_color_buffer_float")) =>
                 {
-                    array(js, &[8.0, 4.0, 2.0, 1.0])?
+                    array(js, &[f64::from(MAX_SAMPLES), 4.0, 2.0, 1.0])?
                 }
                 Some(_) => array(js, &[])?,
                 None => {
@@ -2627,7 +2794,9 @@ fn tex_storage(
     h: u32,
     d: u32,
 ) {
-    let Some(fmt) = tex::info(internal).filter(|_| is_sized(internal)) else {
+    let compressed = compressed_format(ctx, internal);
+    let known = tex::info(internal).filter(|_| is_sized(internal));
+    let Some(fmt) = known.or(compressed) else {
         ctx.set_error(g::INVALID_ENUM);
         return;
     };
@@ -2642,8 +2811,27 @@ fn tex_storage(
         }
     };
     let max_dim = if is_3d { w.max(h).max(d) } else { w.max(h) };
-    if levels == 0 || w == 0 || h == 0 || depth == 0 || levels > 32 - max_dim.leading_zeros() {
+    let layers = if target == g::TEXTURE_CUBE_MAP {
+        1
+    } else {
+        depth
+    };
+    if levels == 0
+        || w == 0
+        || h == 0
+        || depth == 0
+        || levels > 32 - max_dim.leading_zeros()
+        || !fits_level(target, 0, [w, h, layers])
+    {
         ctx.set_error(g::INVALID_VALUE);
+        return;
+    }
+    if compressed.is_some()
+        && (!w.is_multiple_of(bc::SIDE)
+            || !h.is_multiple_of(bc::SIDE)
+            || is_3d && !bc::EXTENSIONS[2].1.contains(&internal))
+    {
+        ctx.set_error(g::INVALID_OPERATION);
         return;
     }
     let id = ctx.bound_texture(target);
@@ -2686,13 +2874,17 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
     let (sub, target, level, internal) = (n(0) != 0.0, n(1) as u32, n(2) as u32, n(3) as u32);
     let (xo, yo, zo) = (n(4) as i32, n(5) as i32, n(6) as u32);
     let (x, y, w, h) = (n(7) as i32, n(8) as i32, n(9) as i32, n(10) as i32);
-    if w < 0 || h < 0 {
+    if w < 0 || h < 0 || !sub && !fits_level(target, level, [w as u32, h as u32, 1]) {
         ctx.set_error(g::INVALID_VALUE);
         return;
     }
     let Some(src) = read_source(ctx) else {
         return;
     };
+    if src.image.samples > 1 {
+        ctx.set_error(g::INVALID_OPERATION);
+        return;
+    }
     let face = (g::TEXTURE_CUBE_MAP_POSITIVE_X..=g::TEXTURE_CUBE_MAP_NEGATIVE_Z)
         .contains(&target)
         .then(|| target - g::TEXTURE_CUBE_MAP_POSITIVE_X);
@@ -2743,7 +2935,8 @@ fn copy_tex_image(ctx: &mut GlContext, nums: &[f64]) {
             };
         }
     }
-    let Some(slot) = t.levels.get_mut(level as usize).and_then(|l| l.as_mut()) else {
+    let slot = t.levels.get_mut(level as usize).and_then(|l| l.as_mut());
+    let Some(slot) = slot.filter(|i| bc::block_bytes(i.format.internal).is_none()) else {
         ctx.set_error(g::INVALID_OPERATION);
         return;
     };
@@ -2801,6 +2994,8 @@ struct DrawTargets {
     taken: Vec<Taken>,
     width: u32,
     height: u32,
+    /// Texels per pixel.
+    samples: u32,
     /// Default framebuffer (canvas pixel → internal scale applies).
     default: bool,
 }
@@ -2809,11 +3004,12 @@ struct DrawTargets {
 fn take_draw_targets(ctx: &mut GlContext) -> Option<DrawTargets> {
     let fb_id = ctx.state.draw_framebuffer;
     if fb_id == 0 {
-        let rgba = tex::info(e::RGBA8).expect("RGBA8");
-        let ds = ctx.depth_buf.format;
-        let color = std::mem::replace(&mut ctx.color, Image::new(rgba, 0, 0, 1).expect("empty"));
-        let depth = std::mem::replace(&mut ctx.depth_buf, Image::new(ds, 0, 0, 1).expect("empty"));
-        let (w, h) = (color.w, color.h);
+        ctx.settle_frame();
+        let color = ctx.samples.as_mut().unwrap_or(&mut ctx.color);
+        let empty = Arc::new(Image::empty(e::RGBA8));
+        let color = std::mem::replace(color, empty.clone());
+        let depth = std::mem::replace(&mut ctx.depth_buf, empty);
+        let (w, h, samples) = (color.w, color.h, color.samples);
         let draw = ctx.state.default_draw_buffer != g::NONE;
         return Some(DrawTargets {
             colors: vec![draw.then_some((0, 0))],
@@ -2822,15 +3018,16 @@ fn take_draw_targets(ctx: &mut GlContext) -> Option<DrawTargets> {
             taken: vec![
                 Taken {
                     attachment: None,
-                    image: Arc::new(color),
+                    image: color,
                 },
                 Taken {
                     attachment: None,
-                    image: Arc::new(depth),
+                    image: depth,
                 },
             ],
             width: w,
             height: h,
+            samples,
             default: true,
         });
     }
@@ -2886,6 +3083,7 @@ fn take_draw_targets(ctx: &mut GlContext) -> Option<DrawTargets> {
         colors,
         depth,
         stencil,
+        samples: taken.first().map_or(1, |t| t.image.samples),
         taken,
         width,
         height,
@@ -2897,13 +3095,12 @@ fn put_draw_targets(ctx: &mut GlContext, targets: DrawTargets) {
     let mut it = targets.taken.into_iter();
     if targets.default {
         if let Some(c) = it.next() {
-            ctx.color = Arc::try_unwrap(c.image).unwrap_or_else(|a| (*a).clone());
+            *ctx.samples.as_mut().unwrap_or(&mut ctx.color) = c.image;
         }
         if let Some(d) = it.next() {
-            ctx.depth_buf = Arc::try_unwrap(d.image).unwrap_or_else(|a| (*a).clone());
+            ctx.depth_buf = d.image;
         }
-        ctx.revision += 1;
-        ctx.dirty = true;
+        ctx.drawn();
         return;
     }
     for t in it {
@@ -2915,8 +3112,8 @@ fn put_draw_targets(ctx: &mut GlContext, targets: DrawTargets) {
 
 /// Mutable raster views of taken images.
 fn raster_targets(dt: &mut DrawTargets) -> Targets<'_> {
-    let (w, h) = (dt.width, dt.height);
-    let plane = (w * h) as usize;
+    let (w, h, samples) = (dt.width, dt.height, dt.samples);
+    let plane = w as usize * h as usize * samples as usize;
     // Each taken image is borrowed once: split the list into disjoint refs.
     let mut images: Vec<Option<&mut Image>> = dt
         .taken
@@ -2972,6 +3169,7 @@ fn raster_targets(dt: &mut DrawTargets) -> Targets<'_> {
         stencil: stencil_plane,
         width: w,
         height: h,
+        samples,
     }
 }
 
@@ -3247,6 +3445,21 @@ fn store_target(
     }
 }
 
+/// Set the components `mask` of every texel of `row` to those of `texel`.
+fn fill_row<T: Copy>(row: &mut [T], texel: &[T], mask: [bool; 4]) {
+    for out in row.chunks_exact_mut(texel.len()) {
+        if mask == [true; 4] {
+            out.copy_from_slice(texel);
+            continue;
+        }
+        for ((out, v), on) in out.iter_mut().zip(texel).zip(mask) {
+            if on {
+                *out = *v;
+            }
+        }
+    }
+}
+
 /// Fill a region of the given planes (colour per draw buffer, depth,
 /// stencil).
 fn fill_targets(
@@ -3257,7 +3470,8 @@ fn fill_targets(
     stencil: Option<u8>,
 ) {
     let (x0, y0, x1, y1) = clear_region(ctx, dt);
-    let width = dt.width as usize;
+    let (x0, x1) = (x0 * dt.samples, x1 * dt.samples);
+    let width = dt.width as usize * dt.samples as usize;
     let mask = ctx.state.color_mask;
     let stencil_mask = ctx.state.stencil[0].write_mask as u8;
     let mut targets = raster_targets(dt);
@@ -3267,15 +3481,20 @@ fn fill_targets(
         };
         let c = t.format.channels as usize;
         let fmt = t.format;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                store_target(
-                    &mut t.data,
-                    fmt,
-                    (y as usize * width + x as usize) * c,
-                    *color,
-                    mask,
-                );
+        let row = |y: u32| {
+            let row = y as usize * width;
+            (row + x0 as usize) * c..(row + x1 as usize) * c
+        };
+        match &mut t.data {
+            TargetData::U8(d) => {
+                let mut texel = [0; 4];
+                tex::store_bytes(&mut texel, fmt, 0, *color, [true; 4], fmt.srgb);
+                (y0..y1).for_each(|y| fill_row(&mut d[row(y)], &texel[..c], mask));
+            }
+            TargetData::F32(d) => {
+                let mut texel = [0.0; 4];
+                tex::store_floats(&mut texel, fmt, 0, *color, [true; 4]);
+                (y0..y1).for_each(|y| fill_row(&mut d[row(y)], &texel[..c], mask));
             }
         }
     }
@@ -3364,11 +3583,21 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
         return;
     }
     let read_fb = ctx.state.read_framebuffer;
+    if ctx.framebuffer_samples(ctx.state.draw_framebuffer) > 0 {
+        ctx.set_error(g::INVALID_OPERATION);
+        return;
+    }
+    // Samples only resolve pixel by pixel.
+    if ctx.framebuffer_samples(read_fb) > 0 && src != dst {
+        ctx.set_error(g::INVALID_OPERATION);
+        return;
+    }
     let color_src = if mask & g::COLOR_BUFFER_BIT != 0 {
-        Some(match read_source(ctx) {
-            Some(s) => s,
-            None => return,
-        })
+        let Some(mut source) = read_source(ctx) else {
+            return;
+        };
+        source.image = Image::resolved(source.image);
+        Some(source)
     } else {
         None
     };
@@ -3376,7 +3605,8 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
     let ds_src: Option<(Arc<Image>, u32)> =
         if mask & (g::DEPTH_BUFFER_BIT | g::STENCIL_BUFFER_BIT) != 0 {
             if read_fb == 0 {
-                Some((Arc::new(ctx.depth_buf.clone()), 0))
+                ctx.settle_frame();
+                Some((ctx.depth_buf.clone(), 0))
             } else {
                 ctx.framebuffers
                     .get(&read_fb)
@@ -3385,7 +3615,8 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
             }
         } else {
             None
-        };
+        }
+        .map(|(image, layer)| (Image::resolved(image), layer));
     let Some(mut dt) = take_draw_targets(ctx) else {
         return;
     };
@@ -3653,7 +3884,7 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
         ctx.attachment_format(fb.colors.get(i).copied().flatten()?)
     };
     let v: f64 = match pname {
-        0x0D33 | 0x851C | 0x84E8 => 4096.0,
+        0x0D33 | 0x851C | 0x84E8 => f64::from(MAX_TEXTURE_SIZE),
         0x8869 => ATTRIB_SLOTS as f64,
         0x8872 | 0x8B4C => 16.0,
         0x8B4D => TEXTURE_UNITS as f64,
@@ -3770,13 +4001,17 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
                 0.0
             }
         }
-        0x80A8 | 0x80A9 => 0.0,
-        0x86A3 => return a(&[]),
+        0x80A8 => f64::from(ctx.framebuffer_samples(st.draw_framebuffer).min(1)),
+        0x80A9 => f64::from(ctx.framebuffer_samples(st.draw_framebuffer)),
+        0x86A3 => {
+            let formats = bc::EXTENSIONS.iter().flat_map(|(_, formats)| *formats);
+            let enabled = formats.filter(|f| compressed_format(ctx, **f).is_some());
+            return a(&enabled.map(|f| f64::from(*f)).collect::<Vec<_>>());
+        }
         0x8B9A => f64::from(read_fb_format().map_or(e::RGBA, |f| f.read_format().0)),
         0x8B9B => f64::from(read_fb_format().map_or(e::UNSIGNED_BYTE, |f| f.read_format().1)),
         // WebGL 2.
-        0x8073 if webgl2 => 2048.0,
-        0x88FF if webgl2 => 2048.0,
+        0x8073 | 0x88FF if webgl2 => f64::from(MAX_LAYERS),
         0x8CDF | 0x8824 if webgl2 => 8.0,
         0x8D6B if webgl2 => 4_294_967_294.0,
         0x80E9 | 0x80E8 if webgl2 => 2_147_483_647.0,
@@ -3785,7 +4020,7 @@ fn get_parameter<'js>(js: &Ctx<'js>, ctx: &mut GlContext, pname: u32) -> Result<
         0x8B49 if webgl2 => 4096.0,
         0x8905 if webgl2 => 7.0,
         0x8904 if webgl2 => -8.0,
-        0x8D57 if webgl2 => 8.0,
+        0x8D57 if webgl2 => f64::from(MAX_SAMPLES),
         0x9111 if webgl2 => 0.0,
         0x84FD if webgl2 => 2.0,
         0x8A30 if webgl2 => 65536.0,
