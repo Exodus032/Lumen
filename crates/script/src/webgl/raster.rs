@@ -758,9 +758,13 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         projected: Vec::new(),
         result,
     };
+    if call.mode == g::TRIANGLES {
+        let count = vertex_count / 3 * instances;
+        assembly.tris.reserve_exact(count.min(CHUNK));
+    }
     for inst in 0..instances {
-        let base = inst * per_instance;
-        let at = |i: usize| base + if indexed { slots[i] as usize } else { i };
+        let base = (inst * per_instance) as u32;
+        let at = |i: usize| base + if indexed { slots[i] } else { i as u32 };
         for seg in &segments {
             let (s, n) = (seg.start, seg.len());
             match call.mode {
@@ -811,6 +815,8 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
 
 /// Primitives a draw collects before it clips and shades them.
 const CHUNK: usize = 1 << 16;
+/// Visible triangles shaded at a time.
+const VISIBLE: usize = 1 << 14;
 /// Memory for the shaded vertices of a draw.
 const MAX_VERTEX_BYTES: usize = 1 << 30;
 /// Vertices of all instances of a draw.
@@ -824,30 +830,30 @@ struct Assembly<'a, 't, 'd> {
     /// Vertices the vertex shader made; clipping appends more.
     shaded: usize,
     targets: &'t mut Targets<'d>,
-    tris: Vec<[usize; 3]>,
-    lines: Vec<[usize; 2]>,
-    points: Vec<usize>,
+    tris: Vec<[u32; 3]>,
+    lines: Vec<[u32; 2]>,
+    points: Vec<u32>,
     /// The vertices in window space (as far as they are needed).
     projected: Vec<Projected>,
     result: DrawResult,
 }
 
 impl Assembly<'_, '_, '_> {
-    fn triangle(&mut self, v: [usize; 3]) {
+    fn triangle(&mut self, v: [u32; 3]) {
         self.tris.push(v);
         if self.tris.len() == CHUNK {
             self.flush();
         }
     }
 
-    fn line(&mut self, v: [usize; 2]) {
+    fn line(&mut self, v: [u32; 2]) {
         self.lines.push(v);
         if self.lines.len() == CHUNK {
             self.flush();
         }
     }
 
-    fn point(&mut self, v: usize) {
+    fn point(&mut self, v: u32) {
         self.points.push(v);
         if self.points.len() == CHUNK {
             self.flush();
@@ -885,6 +891,10 @@ impl Assembly<'_, '_, '_> {
         let mut geoms: Vec<Triangle> = Vec::new();
         for tri in tris.iter() {
             clip_triangle(ctx, vertices, projected, *tri, &mut geoms);
+            if geoms.len() >= VISIBLE {
+                result.samples += shade_triangles(ctx, targets, vertices, &geoms);
+                geoms.clear();
+            }
         }
         if !geoms.is_empty() {
             result.samples += shade_triangles(ctx, targets, vertices, &geoms);
@@ -892,7 +902,7 @@ impl Assembly<'_, '_, '_> {
         if !lines.is_empty() || !points.is_empty() {
             let segments: Vec<Segment> = lines
                 .iter()
-                .filter_map(|[a, b]| clip_line(ctx, vertices, *a, *b))
+                .filter_map(|[a, b]| clip_line(ctx, vertices, *a as usize, *b as usize))
                 .collect();
             let mut band = Band::whole(targets);
             let mut shader = FragShader::new(ctx, vertices, &geoms, false);
@@ -900,7 +910,7 @@ impl Assembly<'_, '_, '_> {
                 shader.line(&mut band, s);
             }
             for p in points.iter() {
-                shader.point(&mut band, *p);
+                shader.point(&mut band, *p as usize);
             }
             shader.flush(&mut band);
             result.samples += shader.samples;
@@ -918,14 +928,14 @@ impl Assembly<'_, '_, '_> {
             .flatten()
             .chain(self.lines.iter().flatten())
             .chain(&self.points);
-        for v in order {
+        for v in order.map(|v| *v as usize) {
             let captured = &mut self.result.captured;
             for item in &tf.items {
                 match *item {
-                    TfItem::Position => captured.extend(self.vertices.clip[*v]),
-                    TfItem::PointSize => captured.push(self.vertices.point_size[*v]),
+                    TfItem::Position => captured.extend(self.vertices.clip[v]),
+                    TfItem::PointSize => captured.push(self.vertices.point_size[v]),
                     TfItem::Varying(off, n) => {
-                        let vary = self.vertices.vary(*v);
+                        let vary = self.vertices.vary(v);
                         for slot in off..off + n {
                             let at = program.vs.varyings.iter().position(|(s, _)| *s == slot);
                             captured.push(at.map_or(0.0, |i| vary[i]));
@@ -1049,20 +1059,22 @@ impl<'a> FragCtx<'a> {
         match self.project(clip) {
             Some((p, z, iw)) => {
                 // (To the nearest: `f64` holds the sum exactly.)
-                out.p = p.map(|v| {
+                // (Positions beyond `i32` are clipped.)
+                let p = p.map(|v| {
                     let v = f64::from(v * SUBPIXEL);
                     (v + 0.5f64.copysign(v)) as i64
                 });
+                out.p = p.map(|v| v as i32);
                 (out.z, out.iw) = (z, iw);
                 if iw > 0.0 {
                     let (x0, y0, x1, y1) = self.bounds;
                     // Before the first and behind the last sample.
                     let low = |v: i32| i64::from(v) * 256 + 128 - self.reach;
                     let high = |v: i32| i64::from(v) * 256 + 128 + self.reach;
-                    out.code |= u16::from(out.p[0] < low(x0)) << 7
-                        | u16::from(out.p[0] > high(x1)) << 8
-                        | u16::from(out.p[1] < low(y0)) << 9
-                        | u16::from(out.p[1] > high(y1)) << 10;
+                    out.code |= u16::from(p[0] < low(x0)) << 7
+                        | u16::from(p[0] > high(x1)) << 8
+                        | u16::from(p[1] < low(y0)) << 9
+                        | u16::from(p[1] > high(y1)) << 10;
                 }
             }
             None => out.code |= UNPROJECTABLE,
@@ -1121,7 +1133,7 @@ struct Projected {
     /// The planes the vertex is outside of, one bit each.
     code: u16,
     /// Fixed-point position (×256).
-    p: [i64; 2],
+    p: [i32; 2],
     z: f32,
     iw: f32,
 }
@@ -1165,9 +1177,10 @@ fn clip_triangle(
     ctx: &FragCtx<'_>,
     verts: &mut Vertices,
     projected: &mut Vec<Projected>,
-    tri: [usize; 3],
+    tri: [u32; 3],
     out: &mut Vec<Triangle>,
 ) {
+    let tri = tri.map(|v| v as usize);
     let provoking = tri[2];
     let corners = tri.map(|v| projected[v]);
     let [a, b, c] = corners.map(|p| p.code);
@@ -1222,7 +1235,7 @@ fn triangle_geom(
     if corners.iter().any(|c| c.code & UNPROJECTABLE != 0) {
         return None;
     }
-    let mut p = corners.map(|c| c.p);
+    let mut p = corners.map(|c| c.p.map(i64::from));
     let (bx0, by0, bx1, by1) = ctx.bounds;
     // Pixels whose centre (or a sample) lies within the corners' box: most
     // triangles of a fine mesh have none.
@@ -2238,6 +2251,23 @@ impl<'a> FragShader<'a> {
             let sums = &mut over_w.as_flat_mut()[range.clone()];
             // Interpolate; the primitive's last vertex supplies `flat` ones.
             let provoking = match run.source {
+                // Meshes of small triangles: few fragments, so by fragment.
+                Source::Triangle(t) if range.len() <= 2 => {
+                    let tri = &self.tris[t as usize];
+                    let [a, b, c] = tri.v.map(|v| self.verts.vary(v as usize));
+                    for l in 0..range.len() {
+                        let w = [w0[l] * tri.iw[0], w1[l] * tri.iw[1], w2[l] * tri.iw[2]];
+                        let s = w[0] + w[1] + w[2];
+                        let s = if s.abs() < 1e-30 { 1e-30 } else { s };
+                        let w = w.map(|w| w / s);
+                        sums[l] = s;
+                        for (i, reg) in &program.smooth {
+                            let v = a[*i] * w[0] + b[*i] * w[1] + c[*i] * w[2];
+                            self.machine.regs[*reg as usize].set(range.start + l, v);
+                        }
+                    }
+                    tri.provoking as usize
+                }
                 Source::Triangle(t) => {
                     let tri = &self.tris[t as usize];
                     for (((w0, w1), w2), sum) in w0
