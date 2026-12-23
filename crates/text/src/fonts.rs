@@ -800,6 +800,7 @@ impl FontState {
     /// font; emoji prefer the emoji font; then the descriptor's chain, script
     /// fallbacks, general fallbacks, and finally a scan of all fonts. `None`
     /// means no font covers `c` (it shapes to `.notdef`).
+    #[allow(clippy::too_many_arguments)]
     fn pick_font(
         &mut self,
         c: char,
