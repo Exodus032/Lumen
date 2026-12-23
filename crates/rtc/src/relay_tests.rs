@@ -88,7 +88,6 @@ fn channels_open_through_a_tcp_relay() {
     let relayed = Configuration {
         servers: vec![server],
         relay_only: true,
-        ..Configuration::default()
     };
     let (tx, wake) = channel();
     let open = |config| -> Box<dyn Peer> {

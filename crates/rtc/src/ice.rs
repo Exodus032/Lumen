@@ -608,7 +608,7 @@ impl Ice {
                 Message::parse(data).is_some_and(|m| self.probes.iter().any(|p| p.tx == m.tx));
             if !probe {
                 self.turns[relay].handle(data, now);
-                return self.from_relay(relay, now);
+                return self.take_relayed(relay, now);
             }
         }
         self.receive(Via::Socket(socket), from, data, now)
@@ -618,15 +618,15 @@ impl Ice {
     /// than one message; all but the last are returned by [`Ice::more`].
     pub fn handle_stream(&mut self, relay: usize, data: &[u8], now: Instant) -> Option<Vec<u8>> {
         self.turns.get_mut(relay)?.handle_stream(data, now);
-        self.from_relay(relay, now)
+        self.take_relayed(relay, now)
     }
 
     /// Data still waiting in a relay after [`Ice::handle_stream`].
     pub fn more(&mut self, relay: usize, now: Instant) -> Option<Vec<u8>> {
-        self.from_relay(relay, now)
+        self.take_relayed(relay, now)
     }
 
-    fn from_relay(&mut self, relay: usize, now: Instant) -> Option<Vec<u8>> {
+    fn take_relayed(&mut self, relay: usize, now: Instant) -> Option<Vec<u8>> {
         while let Some(event) = self.turns.get_mut(relay)?.poll_event() {
             match event {
                 turn::Event::Data(from, data) => {
@@ -952,9 +952,8 @@ impl Ice {
             });
             if pair.stale(now) {
                 State::Disconnected
-            } else if self.controlling && !self.gathering && !open {
-                State::Completed
-            } else if self.state == State::Completed {
+            } else if self.controlling && !self.gathering && !open || self.state == State::Completed
+            {
                 State::Completed
             } else {
                 State::Connected

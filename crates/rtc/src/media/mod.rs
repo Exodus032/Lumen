@@ -323,7 +323,7 @@ fn ntp() -> u64 {
     let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    (t.as_secs() + 2_208_988_800) << 32 | (u64::from(t.subsec_nanos()) << 32) / 1_000_000_000
+    ((t.as_secs() + 2_208_988_800) << 32) | ((u64::from(t.subsec_nanos()) << 32) / 1_000_000_000)
 }
 
 /// `abs-send-time`: seconds in 6.18 bits.
@@ -519,7 +519,7 @@ impl Media {
         let timestamp = s.base.wrapping_add(frame.timestamp);
         let video = s.config.codec == Codec::Vp8;
         let payloads = if video {
-            s.picture = s.picture + 1 & 0x7fff;
+            s.picture = (s.picture + 1) & 0x7fff;
             packetize_vp8(&frame.data, s.picture)
         } else {
             vec![frame.data]
@@ -1240,7 +1240,7 @@ impl Media {
             if let Some(s) = &stream.sender {
                 let stat = codec("O", s.config.payload, s.config.codec);
                 let mut values = common(s.config.ssrc, &stat.id);
-                let id = format!("OT01{}{}", &kind[..1].to_uppercase(), s.config.ssrc);
+                let id = format!("OT01{}{}", kind[..1].to_uppercase(), s.config.ssrc);
                 values.extend([
                     ("packetsSent", n(s.packets.into())),
                     ("bytesSent", n(s.bytes.into())),
@@ -1325,7 +1325,7 @@ impl Media {
             }
             out.push(stat);
             out.push(Stat {
-                id: format!("IT01{}{}", &kind[..1].to_uppercase(), i.ssrc),
+                id: format!("IT01{}{}", kind[..1].to_uppercase(), i.ssrc),
                 kind: "inbound-rtp",
                 values,
             });

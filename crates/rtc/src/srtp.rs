@@ -81,7 +81,7 @@ impl Aes128 {
                 for c in t.chunks_exact_mut(4) {
                     let [a0, a1, a2, a3] = [c[0], c[1], c[2], c[3]];
                     let all = a0 ^ a1 ^ a2 ^ a3;
-                    let twice = |x: u8| x << 1 ^ (x >> 7) * 0x1b;
+                    let twice = |x: u8| (x << 1) ^ ((x >> 7) * 0x1b);
                     c[0] ^= all ^ twice(a0 ^ a1);
                     c[1] ^= all ^ twice(a1 ^ a2);
                     c[2] ^= all ^ twice(a2 ^ a3);
@@ -349,7 +349,7 @@ impl Srtp {
             return None;
         }
         let ssrc = ssrc_of(p, 4);
-        self.rtcp_sent = self.rtcp_sent + 1 & 0x7fff_ffff;
+        self.rtcp_sent = (self.rtcp_sent + 1) & 0x7fff_ffff;
         let index = self.rtcp_sent;
         let word = (index | 1 << 31).to_be_bytes();
         match &self.out_rtcp {

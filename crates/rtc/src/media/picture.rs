@@ -81,7 +81,7 @@ fn i420(frame: &Arc<VideoFrame>) -> Arc<VideoFrame> {
             };
             for p in frame.data.chunks_exact(4) {
                 let (r, g, b) = (i32::from(p[0]), i32::from(p[1]), i32::from(p[2]));
-                data.push(((66 * r + 129 * g + 25 * b + 128 >> 8) + 16) as u8);
+                data.push((((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8);
             }
             let mut plane = |cr: i32, cg: i32, cb: i32| {
                 for y in 0..ch {
@@ -90,7 +90,7 @@ fn i420(frame: &Arc<VideoFrame>) -> Arc<VideoFrame> {
                         let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
                         let all = [px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1)];
                         let sum = |c: usize| all.iter().map(|p| p[c]).sum::<i32>();
-                        let v = cr * sum(0) + cg * sum(1) + cb * sum(2) + 512 >> 10;
+                        let v = (cr * sum(0) + cg * sum(1) + cb * sum(2) + 512) >> 10;
                         data.push((v + 128) as u8);
                     }
                 }

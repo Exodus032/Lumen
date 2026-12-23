@@ -1656,7 +1656,7 @@ mod tests {
                 put16(&mut p, PORT);
                 put32(
                     &mut p,
-                    if net.random() % 8 == 0 {
+                    if net.random().is_multiple_of(8) {
                         0
                     } else {
                         net.b.my_tag
@@ -1666,7 +1666,7 @@ mod tests {
                 for _ in 0..net.random() % 4 + 1 {
                     let kinds = [0, 0, 0, 1, 2, 3, 3, 4, 6, 7, 10, 11, 130, 192];
                     let kind = kinds[net.random() as usize % kinds.len()];
-                    if kind == ABORT && net.random() % 16 != 0 {
+                    if kind == ABORT && !net.random().is_multiple_of(16) {
                         continue;
                     }
                     let mut body = Vec::new();
@@ -1683,7 +1683,14 @@ mod tests {
                         put32(&mut body, net.b.peer_request_seq);
                     }
                     for _ in 0..net.random() % 40 {
-                        body.push(net.random() as u8 & if net.random() % 2 == 0 { 255 } else { 3 });
+                        body.push(
+                            net.random() as u8
+                                & if net.random().is_multiple_of(2) {
+                                    255
+                                } else {
+                                    3
+                                },
+                        );
                     }
                     p.extend(chunk(kind, net.random() as u8 & 7, &body));
                     p.resize(p.len().next_multiple_of(4), 0);
@@ -1692,7 +1699,7 @@ mod tests {
                 p[8..12].copy_from_slice(&sum.to_le_bytes());
                 let now = net.now;
                 net.b.handle(&p, now);
-                if net.random() % 4 == 0 {
+                if net.random().is_multiple_of(4) {
                     net.b.send(1, 53, vec![1; 2000], Delivery::default(), now);
                 }
                 net.now += Duration::from_millis(100);

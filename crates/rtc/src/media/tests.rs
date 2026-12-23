@@ -201,7 +201,7 @@ fn seen(reader: &TrackReader, want: usize) -> Vec<u8> {
             .map(|b| u32::from(*b))
             .sum::<u32>()
             / (320 * 180);
-        out.push(((mean - 11 + 1) / 2) as u8);
+        out.push((mean - 11).div_ceil(2) as u8);
     }
     out
 }

@@ -45,7 +45,7 @@ fn to_ulaw(s: i16) -> u8 {
 
 fn from_ulaw(b: u8) -> i16 {
     let b = !b;
-    let v = ((i32::from(b & 15) << 3) + 132 << (b >> 4 & 7)) - 132;
+    let v = (((i32::from(b & 15) << 3) + 132) << (b >> 4 & 7)) - 132;
     (if b & 0x80 != 0 { -v } else { v }) as i16
 }
 
@@ -71,7 +71,7 @@ fn from_alaw(b: u8) -> i16 {
     let v = if exp == 0 {
         (m << 4) + 8
     } else {
-        (m << 4) + 0x108 << (exp - 1)
+        ((m << 4) + 0x108) << (exp - 1)
     };
     (if b & 0x80 != 0 { v } else { -v }) as i16
 }
