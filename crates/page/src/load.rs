@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lumen_common::msg::EngineCommand;
-use lumen_common::net::Response;
+use lumen_common::net::{Initiator, Response};
 use lumen_common::style::Stylesheet;
 
 use crate::engine::{Content, Engine, MAX_PARALLEL, Waker};
@@ -210,6 +210,12 @@ impl Engine {
         match cmd {
             EngineCommand::Eval { .. } | EngineCommand::WindowMessage { .. } => {
                 self.load_settling()
+            }
+            // A `javascript:` URL replaces nothing: it runs in the document
+            // there is then. One the user typed is for the page they see.
+            EngineCommand::Navigate { url, initiator, .. } if url.scheme() == "javascript" => {
+                let no_page = matches!(self.content, Content::Blank);
+                (no_page || *initiator != Initiator::Browser) && self.load_settling()
             }
             // There is no document at all for a moment.
             EngineCommand::Find { .. } | EngineCommand::StopFind | EngineCommand::Print(_) => {

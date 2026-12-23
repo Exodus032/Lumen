@@ -735,12 +735,29 @@ addEventListener('message', e => {
         ["msg ready https://a.test"],
         "{logs:#?}"
     );
+    // The previous document is there until the next one commits: messages
+    // sent in between may still reach it. The next one gets those meant for
+    // any origin or its own, never the others.
+    let got = |by: &str| lines(&logs, &format!("https://{by}.test got"));
+    let for_any = "for-any https://a.test";
+    let bank: Vec<_> = got("bank")
+        .into_iter()
+        .filter(|l| !l.ends_with(for_any))
+        .collect();
     assert_eq!(
-        lines(&logs, "https://"),
-        [
-            "https://bank.test got for-any https://a.test",
-            "https://bank.test got for-bank https://a.test",
-        ],
+        bank,
+        ["https://bank.test got for-bank https://a.test"],
+        "{logs:#?}"
+    );
+    let any = lines(&logs, "https://")
+        .iter()
+        .filter(|l| l.ends_with(for_any))
+        .count();
+    assert_eq!(any, 1, "{logs:#?}");
+    assert!(
+        !lines(&logs, "https://")
+            .iter()
+            .any(|l| l.contains("for-a-late") || l.starts_with("https://a.test got for-bank")),
         "{logs:#?}"
     );
     assert_eq!(lines(&logs, "before"), ["before https://a.test/child"]);

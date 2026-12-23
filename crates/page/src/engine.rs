@@ -933,6 +933,11 @@ impl Engine {
                     let at = self.gc_at.unwrap_or(now + INPUT_GC_DELAY);
                     self.gc_at = Some(at.max(now + INPUT_GC_PAUSE));
                 }
+                if self.next_step != 0 {
+                    // The last turn stopped for this event, perhaps between
+                    // a script that moved the focus and what follows it.
+                    self.reconcile_focus_events();
+                }
                 self.input(event)
             }
             EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
