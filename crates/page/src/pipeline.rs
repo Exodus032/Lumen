@@ -502,6 +502,11 @@ impl Engine {
             self.fail(url, Error::Blocked(why), initiator);
             return;
         }
+        // Nothing to show but the status.
+        if response.status >= 400 && response.body.is_empty() {
+            self.fail(url, Error::Status(response.status), initiator);
+            return;
+        }
         let response = match &view_source {
             // The source as a generated document (no scripts, colored HTML).
             Some(_) => {

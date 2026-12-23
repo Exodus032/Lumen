@@ -137,6 +137,7 @@ pub(crate) fn image_title(url: &Url, width: u32, height: u32) -> String {
 pub(crate) fn error_document(url: &Url, error: &Error) -> Document {
     let heading = match error {
         Error::Network(_) | Error::Timeout => "This site can't be reached",
+        Error::Status(_) => "This page isn't working",
         Error::InvalidUrl(_) | Error::UnsupportedScheme(_) => "This address can't be opened",
         _ => "This page can't be displayed",
     };

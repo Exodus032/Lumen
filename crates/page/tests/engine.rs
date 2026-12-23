@@ -858,6 +858,51 @@ fn meta_refresh_navigates_after_load_replacing_the_entry() {
     h.shutdown();
 }
 
+/// An error status without a body has only its status to show; with a body,
+/// the server's own page is shown.
+#[test]
+fn an_empty_error_response_shows_its_status() {
+    let page = "https://news.test/down";
+    let response = |body: &[u8]| lumen_common::net::Response {
+        url: url_of(page),
+        status: 503,
+        headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
+        body: body.to_vec(),
+        tainting: lumen_common::net::Tainting::Basic,
+    };
+    let h = Harness::new(
+        Arc::new(MapFetcher::new().with_response(page, response(b""))),
+        vec![],
+    );
+    h.navigate(page);
+    let events = h.until_loaded();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            EngineEvent::LoadFailed {
+                error: Error::Status(503),
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    h.next();
+    h.next();
+    let text = h.layout.last().text;
+    assert!(text.contains("This page isn't working"), "{text}");
+    assert!(text.contains("HTTP error 503"), "{text}");
+    h.shutdown();
+
+    let h = Harness::new(
+        Arc::new(MapFetcher::new().with_response(page, response(b"<html>"))),
+        vec![],
+    );
+    h.navigate(page);
+    let events = h.until_loaded();
+    assert!(events.contains(&EngineEvent::LoadFinished), "{events:?}");
+    h.shutdown();
+}
+
 #[test]
 fn refresh_header_reload_waits_the_minimum_and_stop_cancels() {
     let page = "https://news.test/live";

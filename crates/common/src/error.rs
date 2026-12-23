@@ -14,6 +14,8 @@ pub enum Error {
     Network(String),
     /// The operation exceeded its time budget.
     Timeout,
+    /// A document's server answered with this error status and an empty body.
+    Status(u16),
     /// A body or image exceeded the configured size limit (protects RAM).
     TooLarge,
     /// Content could not be decoded (bad image, bad compression, bad charset).
@@ -39,6 +41,7 @@ impl fmt::Display for Error {
             Error::UnsupportedScheme(s) => write!(f, "unsupported URL scheme: {s}"),
             Error::Network(s) => write!(f, "network error: {s}"),
             Error::Timeout => f.write_str("timed out"),
+            Error::Status(code) => write!(f, "HTTP error {code}"),
             Error::TooLarge => f.write_str("resource too large"),
             Error::Decode(s) => write!(f, "decode error: {s}"),
             Error::Blocked(s) => f.write_str(s),
