@@ -114,10 +114,7 @@ impl Share {
 
     /// Record that the context holds `bytes`.
     pub fn set(&self, bytes: u64) {
-        if let Some(m) = lock(&self.tab.members)
-            .iter_mut()
-            .find(|m| m.id == self.id)
-        {
+        if let Some(m) = lock(&self.tab.members).iter_mut().find(|m| m.id == self.id) {
             m.bytes = bytes;
         }
     }

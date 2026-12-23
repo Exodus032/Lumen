@@ -846,7 +846,7 @@ impl<'a> Machine<'a> {
     }
 
     #[inline(always)]
-    fn run_blocks(&mut self, mask: Mask) -> Mask {
+    pub(super) fn run_blocks(&mut self, mask: Mask) -> Mask {
         let p = self.p;
         let mut alive = mask;
         let mut mask = mask;
