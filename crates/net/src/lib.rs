@@ -130,6 +130,7 @@ pub struct NetFetcher {
     /// `altsvc.tsv` next to the cookie file, when persistence is enabled.
     alt_svc_file: Option<PathBuf>,
     /// How the last responses came, by requested URL (newest last).
+    /// By initiator and URL: what one origin may see, another may not.
     timings: Mutex<std::collections::VecDeque<(String, FetchTiming)>>,
 }
 
@@ -375,7 +376,7 @@ impl NetFetcher {
     }
 
     /// A fresh cached response this request may see.
-    fn cached(&self, request: &Request, walk: &Walk<'_>, key: &str) -> Option<Response> {
+    fn cached(&self, request: &Request, walk: &mut Walk<'_>, key: &str) -> Option<Response> {
         if request.method != Method::Get
             || request.cache != CacheMode::Default
             || has_authorization(&request.headers)
@@ -391,9 +392,9 @@ impl NetFetcher {
         Some(hit)
     }
 
-    fn fetch_http(&self, request: &Request, walk: Walk<'_>) -> Result<Response> {
+    fn fetch_http(&self, request: &Request, mut walk: Walk<'_>) -> Result<Response> {
         let key = Self::cache_key(request, &walk);
-        if let Some(hit) = self.cached(request, &walk, &key) {
+        if let Some(hit) = self.cached(request, &mut walk, &key) {
             return Ok(hit);
         }
         let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
@@ -504,18 +505,24 @@ impl NetFetcher {
             );
             walk.check_response(&hop.headers)?;
             if !walk.redirect(hop.status, hop.header("location"))? {
-                self.remember_timing(request, &hop, started, redirects.unwrap_or(0));
+                self.remember_timing(request, &walk, &hop, started, redirects.unwrap_or(0));
                 return Ok((walk, hop, sent));
             }
-            // (Only a chain within one origin is told.)
-            redirects = match redirects {
-                Some(n) if walk.url.origin() == request.url.origin() => Some(n + 1),
-                _ => None,
-            };
+            // (A document is told only about a chain within its origin.)
+            let told =
+                request.mode != Mode::Navigate || walk.url.origin() == request.url.origin();
+            redirects = redirects.filter(|_| told).map(|n| n + 1);
         }
     }
 
-    fn remember_timing(&self, request: &Request, hop: &Hop, sent: Instant, redirects: u16) {
+    fn remember_timing(
+        &self,
+        request: &Request,
+        walk: &Walk<'_>,
+        hop: &Hop,
+        sent: Instant,
+        redirects: u16,
+    ) {
         let text = |name: &str| hop.header(name).map(str::to_owned);
         let timing = FetchTiming {
             protocol: match hop.body {
@@ -529,16 +536,16 @@ impl NetFetcher {
             status: hop.status,
             content_type: text("content-type"),
             server_timing: text("server-timing"),
-            allow_origin: text("timing-allow-origin"),
+            allowed: walk.timing_allowed,
             encoded: hop.header("content-length").and_then(|v| v.parse().ok()),
         };
         let mut timings = self.timings.lock().unwrap_or_else(PoisonError::into_inner);
-        let url = without_fragment(&request.url);
-        timings.retain(|(u, _)| u != url);
+        let key = timing_key(request);
+        timings.retain(|(k, _)| *k != key);
         if timings.len() >= MAX_TIMINGS {
             timings.pop_front();
         }
-        timings.push_back((url.to_string(), timing));
+        timings.push_back((key, timing));
     }
 
     /// One HTTP exchange (no redirect following): over HTTP/3 when the
@@ -768,6 +775,15 @@ struct Exchange<'a> {
     anonymous: bool,
     /// The top-level site it is made under.
     partition: &'a str,
+}
+
+/// Whose request it was, and for what ([`NetFetcher::timings`]).
+fn timing_key(request: &Request) -> String {
+    format!(
+        "{} {}",
+        request.initiator.serialized(),
+        without_fragment(&request.url)
+    )
 }
 
 /// The site of the top-level document `request` is made under: a document's
@@ -1078,11 +1094,11 @@ impl NetFetcher {
     fn fetch_http_stream(
         &self,
         request: &Request,
-        walk: Walk<'_>,
+        mut walk: Walk<'_>,
         out: &mut dyn FetchStream,
     ) -> Result<()> {
         let key = Self::cache_key(request, &walk);
-        if let Some(hit) = self.cached(request, &walk, &key) {
+        if let Some(hit) = self.cached(request, &mut walk, &key) {
             return stream_buffered(hit, out);
         }
         let unsafe_method = !matches!(request.method, Method::Get | Method::Head | Method::Options);
@@ -1159,12 +1175,12 @@ impl Fetcher for NetFetcher {
         Ok(response)
     }
 
-    fn timing(&self, url: &Url) -> Option<FetchTiming> {
-        let url = without_fragment(url);
+    fn timing(&self, request: &Request) -> Option<FetchTiming> {
+        let key = timing_key(request);
         let timings = self.timings.lock().unwrap_or_else(PoisonError::into_inner);
         timings
             .iter()
-            .rfind(|(u, _)| u == url)
+            .rfind(|(k, _)| *k == key)
             .map(|(_, t)| t.clone())
     }
 

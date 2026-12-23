@@ -1544,7 +1544,9 @@ impl WorkerThread {
             if let Err(e) = &done.result
                 && e != POLICY_REFUSAL
             {
-                s.console(4, e.clone());
+                for line in e.split('\n') {
+                    s.console(4, line.to_owned());
+                }
             }
             match net_result(ctx, &**s, done.result) {
                 Ok(obj) => {
@@ -1878,6 +1880,7 @@ pub(crate) fn fetch_module(
                 destination: Destination::Script,
                 cache: lumen_common::net::CacheMode::Default,
                 redirect: Redirect::Follow,
+                integrity: String::new(),
             };
             let plan = net::plan(&shared.client, &shared.url, request)?;
             let response = net::execute(&*shared.services.fetcher, &plan)?;

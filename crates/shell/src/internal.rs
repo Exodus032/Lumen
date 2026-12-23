@@ -478,8 +478,8 @@ impl Pages {
 }
 
 impl Fetcher for Pages {
-    fn timing(&self, url: &Url) -> Option<lumen_common::net::FetchTiming> {
-        self.inner.timing(url)
+    fn timing(&self, request: &Request) -> Option<lumen_common::net::FetchTiming> {
+        self.inner.timing(request)
     }
 
     fn fetch(&self, request: &Request) -> Result<Response> {

@@ -1,9 +1,8 @@
 //! Rows for the `performance` implementation: resources, the navigation and
 //! what the page engine reports ([`Vital`]).
 
-use lumen_common::Url;
 use lumen_common::msg::LoadKind;
-use lumen_common::net::FetchTiming;
+use lumen_common::net::{FetchTiming, Tainting};
 use lumen_common::script::Vital;
 use rquickjs::{Array, Ctx, Result};
 
@@ -97,6 +96,12 @@ pub(crate) fn rows<'js>(ctx: &Ctx<'js>, sh: &Shared, after: f64) -> Result<Array
     Ok(out)
 }
 
+/// The type alone, as in Chrome.
+fn essence(f: &FetchTiming) -> &str {
+    let kind = f.content_type.as_deref().unwrap_or("");
+    kind.split(';').next().unwrap_or("").trim()
+}
+
 /// `[protocol, requestStart, responseStart, status, contentType,
 /// serverTiming, redirectCount]`.
 fn fetch_row<'js>(ctx: &Ctx<'js>, sh: &Shared, f: &FetchTiming) -> Result<Array<'js>> {
@@ -105,34 +110,25 @@ fn fetch_row<'js>(ctx: &Ctx<'js>, sh: &Shared, f: &FetchTiming) -> Result<Array<
     row.set(1, sh.since_origin(f.request))?;
     row.set(2, sh.since_origin(f.response))?;
     row.set(3, f.status)?;
-    // (The type alone, as in Chrome.)
-    let kind = f.content_type.as_deref().unwrap_or("");
-    row.set(4, kind.split(';').next().unwrap_or("").trim())?;
+    row.set(4, essence(f))?;
     row.set(5, f.server_timing.as_deref())?;
     row.set(6, f.redirects)?;
     Ok(row)
 }
 
 /// `[id, url, initiator, start, duration, transferSize, encodedBodySize,
-/// decodedBodySize, fetch or null]`. Another origin's resource shows its
-/// sizes and steps only when `Timing-Allow-Origin` lets this one see them.
+/// decodedBodySize, fetch or null, allowed, status, type]`. Sizes and steps
+/// show only when every response on the way was the document's own or named it
+/// in `Timing-Allow-Origin`; status and type of all it may read.
 pub(crate) fn resource_row<'js>(
     ctx: &Ctx<'js>,
     sh: &Shared,
     r: &PerfResource,
 ) -> Result<Array<'js>> {
-    let origin = sh.with_doc(|d| d.origin());
-    let own = Url::parse(&r.url).is_ok_and(|u| u.scheme() == "data" || u.origin() == origin);
-    let allowed = own
-        || r.fetch
-            .as_ref()
-            .and_then(|f| f.allow_origin.as_deref())
-            .is_some_and(|list| {
-                let origin = origin.ascii_serialization();
-                list.split(',')
-                    .map(str::trim)
-                    .any(|o| o == "*" || o == origin)
-            });
+    let allowed = match &r.fetch {
+        Some(fetch) => fetch.allowed,
+        None => r.tainting == Tainting::Basic,
+    };
     let encoded = r
         .fetch
         .as_ref()
@@ -155,6 +151,9 @@ pub(crate) fn resource_row<'js>(
     let fetch = r.fetch.as_ref().filter(|_| allowed);
     row.set(8, fetch.map(|f| fetch_row(ctx, sh, f)).transpose()?)?;
     row.set(9, allowed)?;
+    let shown = r.fetch.as_ref().filter(|_| !r.tainting.is_opaque());
+    row.set(10, shown.map_or(0, |f| f.status))?;
+    row.set(11, shown.map_or("", essence))?;
     Ok(row)
 }
 

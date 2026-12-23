@@ -121,8 +121,10 @@ pub struct Tab {
     sent_viewport: Option<(Size, f32)>,
     /// URL of the last `Navigate` sent.
     nav_target: Option<Url>,
-    /// The Navigation API state the page gave the navigation it starts.
-    next_nav_state: Option<Arc<str>>,
+    /// The Navigation API state the page gave the navigation to this URL.
+    next_nav_state: Option<(Url, Arc<str>)>,
+    /// The origin the state of the entry being loaded is for.
+    nav_state_origin: Option<Origin>,
     /// The document the engine shows ([`Entry::document`]); 0: none, or an
     /// error page.
     document: u64,
@@ -212,6 +214,7 @@ impl Tab {
             sent_viewport: None,
             nav_target: None,
             next_nav_state: None,
+            nav_state_origin: None,
             document: 0,
             accepting: true,
             pending_visit: None,
@@ -1312,10 +1315,16 @@ impl TabManager {
         t.resend = None;
         t.popup = None; // the page drops its open list on navigation
         t.bubble = None;
-        if let Some(state) = t.next_nav_state.take()
+        // (Any other navigation drops it, e.g. the user's.)
+        t.nav_state_origin = None;
+        if let Some((to, state)) = t.next_nav_state.take()
             && kind == LoadKind::Normal
+            && matches!(initiator, Initiator::Origin(_))
+            && to == url
+            && url.origin() == t.origin
         {
             t.session.current_mut().nav.state = Some(state);
+            t.nav_state_origin = Some(t.origin.clone());
         }
         t.send(EngineCommand::SetSessionEntry(t.session.message()));
         t.send(EngineCommand::Navigate {
@@ -1594,7 +1603,7 @@ impl TabManager {
                     | EngineEvent::ScrollRestoration(_)
                     | EngineEvent::HistoryTraverse(_)
                     | EngineEvent::NavigationEntry { .. }
-                    | EngineEvent::NavigationState(_)
+                    | EngineEvent::NavigationState { .. }
                     | EngineEvent::KeyUnhandled(_)
                     | EngineEvent::Dialog(_)
                     | EngineEvent::SelectPopup(Some(_))
@@ -1644,6 +1653,9 @@ impl TabManager {
                     entry.document = t.document;
                     entry.nav.origin = Some(t.origin.clone());
                 } else {
+                    if t.nav_state_origin.take().is_some_and(|o| o != url.origin()) {
+                        entry.nav.state = None; // redirected away
+                    }
                     t.document = entry.document;
                     // (`DocumentOrigin` follows when it is another.)
                     entry.nav.origin = Some(url.origin());
@@ -1911,8 +1923,8 @@ impl TabManager {
                 t.session.set_nav(index, key, id, state);
                 false
             }
-            EngineEvent::NavigationState(state) => {
-                t.next_nav_state = Some(state);
+            EngineEvent::NavigationState { url, state } => {
+                t.next_nav_state = Some((url, state));
                 false
             }
             EngineEvent::HistoryTraverse(delta) => {
@@ -3746,6 +3758,71 @@ mod tests {
 
         fn active_id(&self) -> TabId {
             self.mgr.active().unwrap().id()
+        }
+    }
+
+    /// `navigation.navigate()` passes state to its own origin only, and only
+    /// with that navigation.
+    #[test]
+    fn navigation_state_stays_with_its_navigation() {
+        let page = "https://a.test/";
+        let open = |url: &str| EngineEvent::OpenUrl {
+            url: u(url),
+            disposition: Disposition::CurrentTab,
+            post: None,
+            initiator: Initiator::of(&u(page)),
+        };
+        let state = |url: &str| EngineEvent::NavigationState {
+            url: u(url),
+            state: "1".into(),
+        };
+        let got = |h: &Harness| {
+            let t = h.mgr.active().unwrap();
+            t.session()
+                .current()
+                .nav
+                .state
+                .as_deref()
+                .map(str::to_owned)
+        };
+        for (events, committed, want) in [
+            (
+                vec![state("https://a.test/x"), open("https://a.test/x")],
+                "https://a.test/x",
+                Some("1"),
+            ),
+            // Another navigation of the page's, or another origin's document.
+            (
+                vec![state("https://a.test/x"), open("https://a.test/y")],
+                "https://a.test/y",
+                None,
+            ),
+            (
+                vec![state("https://b.test/"), open("https://b.test/")],
+                "https://b.test/",
+                None,
+            ),
+            // Redirected there.
+            (
+                vec![state("https://a.test/x"), open("https://a.test/x")],
+                "https://b.test/",
+                None,
+            ),
+        ] {
+            let mut h = harness();
+            h.open(page, OpenMode::Foreground);
+            h.loaded();
+            for event in events {
+                if let EngineEvent::OpenUrl { url, .. } = &event {
+                    let url = url.clone();
+                    h.inject(event);
+                    h.inject(EngineEvent::LoadStarted { url });
+                } else {
+                    h.inject(event);
+                }
+            }
+            h.inject(EngineEvent::NavigationCommitted { url: u(committed) });
+            assert_eq!(got(&h).as_deref(), want, "{committed}");
         }
     }
 

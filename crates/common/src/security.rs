@@ -115,7 +115,7 @@ impl Sandbox {
 }
 
 /// Console message of a download refused for [`Sandbox::DOWNLOADS`].
-pub const DOWNLOAD_SANDBOXED: &str = "Download is disallowed. The frame initiating or instantiating the download is sandboxed, but the flag 'allow-downloads' is not set. See https://www.chromestatus.com/feature/5706745674465280 for more details.";
+pub const DOWNLOAD_SANDBOXED: &str = "Download is disallowed. The frame initiating or instantiating the download is sandboxed, but the flag ‘allow-downloads’ is not set. See https://www.chromestatus.com/feature/5706745674465280 for more details.";
 
 impl std::ops::BitOr for Sandbox {
     type Output = Sandbox;

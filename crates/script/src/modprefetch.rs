@@ -30,6 +30,8 @@ pub(crate) struct FetchContext {
     pub client: Client,
     pub base: Url,
     pub fetcher: Arc<dyn Fetcher>,
+    /// The import maps' `integrity` by URL.
+    pub integrity: Arc<HashMap<String, String>>,
 }
 
 enum Entry {
@@ -166,6 +168,7 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String,
         destination: Destination::Script,
         cache: CacheMode::Default,
         redirect: lumen_common::net::Redirect::Follow,
+        integrity: cx.integrity.get(url).cloned().unwrap_or_default(),
     };
     let mut plan = net::plan(&cx.client, &cx.base, req)?;
     plan.amend_checks(|check| nonce.clone_into(&mut check.nonce));

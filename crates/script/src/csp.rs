@@ -153,13 +153,13 @@ impl Gate {
     /// The bare realm `fresh` this realm hands to script obeys the same
     /// policies.
     pub fn cover(self: &Rc<Self>, fresh: NonNull<qjs::JSContext>) {
-        if let Some(strings) = self.hooked.get() {
-            GATES.with_borrow_mut(|g| {
-                g.retain(|_, gate| gate.strong_count() > 0);
-                g.insert(fresh.as_ptr() as usize, Rc::downgrade(self));
-            });
-            hook::install(fresh, strings);
-        }
+        // (Also without a policy: one may come while the realm lives, and
+        // nothing tells when the garbage collector frees it.)
+        GATES.with_borrow_mut(|g| {
+            g.retain(|_, gate| gate.strong_count() > 0);
+            g.insert(fresh.as_ptr() as usize, Rc::downgrade(self));
+        });
+        hook::install(fresh, true);
     }
 
     /// Where the running script called the platform: file, line and column of
@@ -266,14 +266,14 @@ pub(crate) fn install_document<'js>(ctx: &Ctx<'js>, n: &Object<'js>, s: &Rc<Shar
         sh.with_doc(|d| {
             d.csp
                 .as_ref()
-                .is_none_or(|csp| csp.would_allow_inline(Inline::Handler, &text, "", None))
+                .is_none_or(|csp| csp.would_allow_inline(Inline::Handler, &text, ""))
         })
     });
     // Whether script may navigate to the `javascript:` URL with this code.
     def!("cspUrl", |sh, _ctx, code: String| -> bool {
         sh.with_doc(|d| {
             d.csp.as_ref().is_none_or(|csp| {
-                csp.allows_inline(Inline::Navigation, &code, "", None, d.url.as_str())
+                csp.allows_inline(Inline::Navigation, &code, "", None, false, d.url.as_str())
             })
         })
     });

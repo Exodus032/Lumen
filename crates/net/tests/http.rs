@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use lumen_common::net::LUMEN_USER_AGENT;
-use lumen_common::net::{CacheMode, Client, Destination, Fetcher, Method, Request};
+use lumen_common::net::{CacheMode, Client, Destination, Fetcher, Initiator, Method, Request};
 use lumen_common::prefs::EnginePrefs;
 use lumen_common::{Error, Url};
 use lumen_net::{ACCEPT_LANGUAGE, BODY_LIMIT, NetFetcher};
@@ -1598,12 +1598,22 @@ fn responses_leave_their_timing() {
     });
     let fetcher = NetFetcher::new();
     let url = server.url("/moved");
-    assert_eq!(fetcher.timing(&url), None);
-    fetcher.fetch(&get(url.clone())).unwrap();
-    let t = fetcher.timing(&url).expect("the response was seen");
+    let request = get(url);
+    assert_eq!(fetcher.timing(&request), None);
+    fetcher.fetch(&request).unwrap();
+    let t = fetcher.timing(&request).expect("the response was seen");
     assert_eq!((t.protocol, t.status, t.redirects), ("http/1.1", 200, 1));
     assert_eq!(t.content_type.as_deref(), Some("text/plain"));
     assert_eq!(t.server_timing.as_deref(), Some("db;dur=5"));
-    assert_eq!(t.allow_origin.as_deref(), Some("*"));
     assert!(t.request <= t.response);
+    // Another page may not see it: no response named its origin.
+    let mut other = Request::from_browser(request.url.clone(), Destination::Other);
+    other.initiator = Initiator::of(&Url::parse("http://other.test/").unwrap());
+    assert_eq!(fetcher.timing(&other), None, "another origin's request");
+    fetcher.fetch(&other).unwrap();
+    assert!(!fetcher.timing(&other).expect("just fetched").allowed);
+    let mut own = Request::from_browser(request.url.clone(), Destination::Other);
+    own.initiator = Initiator::of(&request.url);
+    fetcher.fetch(&own).unwrap();
+    assert!(fetcher.timing(&own).expect("just fetched").allowed);
 }

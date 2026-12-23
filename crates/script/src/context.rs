@@ -591,7 +591,9 @@ impl JsContext {
             if let Err(e) = &done.result
                 && e != POLICY_REFUSAL
             {
-                s.console(ConsoleLevel::Error, e, None);
+                for line in e.split('\n') {
+                    s.console(ConsoleLevel::Error, line, None);
+                }
             }
             let started = Instant::now();
             match net_result(ctx, &**s, done.result) {
@@ -1417,13 +1419,13 @@ impl ScriptContext for JsContext {
         }
     }
 
-    fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
+    fn run_module(&mut self, source: &str, url: &Url, element: Option<NodeId>) -> bool {
         let s = self.shared.clone();
         let external = element
             .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
         let name = if external {
             if !s.modules.borrow_mut().insert(url.as_str().to_owned()) {
-                return;
+                return true;
             }
             url.as_str().to_owned()
         } else {
@@ -1439,7 +1441,8 @@ impl ScriptContext for JsContext {
         let nonce = nonce_of(&s, &name);
         s.module_prefetch
             .prefetch_imports(&module_fetch_context(&s), &meta_url, source, &nonce);
-        self.run_with(self.shared.limits.script_timeout, |ctx, i| {
+        s.import_failed.set(false);
+        let ran = self.run_with(self.shared.limits.script_timeout, |ctx, i| {
             let run = || -> rquickjs::Result<()> {
                 let m = Module::declare(ctx.clone(), name, source)?;
                 let meta = m.meta()?;
@@ -1457,10 +1460,20 @@ impl ScriptContext for JsContext {
                 let (_, promise) = m.eval()?;
                 i.get::<_, Function>("watch")?.call::<_, ()>((promise,))
             };
-            if let Err(e) = run() {
-                self.report_error(ctx, i, e);
+            match run() {
+                Ok(()) => true,
+                // (Already on the console; the page gets an `error` event.)
+                Err(_) if s.import_failed.get() => {
+                    let _ = ctx.catch();
+                    false
+                }
+                Err(e) => {
+                    self.report_error(ctx, i, e);
+                    true
+                }
             }
         });
+        ran.unwrap_or(true)
     }
 
     fn run_javascript_url(&mut self, url: &Url) {
@@ -1879,6 +1892,10 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn import_map_integrity(&self, json: &str, base: &Url) -> Vec<(String, String)> {
+        crate::importmap::integrity_of(json, base)
+    }
+
     fn media_inserted(&mut self, element: NodeId) {
         let raw = element.index() as u32;
         self.run(|ctx, i| {
@@ -2124,6 +2141,7 @@ fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
         client,
         base,
         fetcher: s.services.fetcher.clone(),
+        integrity: s.import_map.borrow().integrity.clone(),
     }
 }
 
@@ -2178,11 +2196,18 @@ impl Loader for ModuleLoader {
         let source = fetch_module(&shared, name).map_err(|e| {
             shared.console(
                 ConsoleLevel::Error,
-                &format!("Failed to load module script '{name}': {e}"),
+                &match e.contains("ntegrity") {
+                    true => e,
+                    false => format!("Failed to load module script '{name}': {e}"),
+                },
                 None,
             );
+            shared.import_failed.set(true);
             // The page may not know more (a redirect's target, say).
-            rquickjs::Error::new_loading_message(name, "failed to fetch")
+            rquickjs::Exception::throw_type(
+                ctx,
+                &format!("Failed to fetch dynamically imported module: {name}"),
+            )
         })?;
         let source = if json {
             format!("export default ({source}\n);")

@@ -10,6 +10,8 @@
 //! of a single CNG AES-ECB block primitive; hashes/HMAC use `BCryptHash`
 //! (one-shot, optional HMAC secret); PBKDF2/HKDF are HMAC loops.
 
+use std::cell::OnceCell;
+
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
 use rquickjs::function::Constructor;
 use rquickjs::{Class, Ctx, IntoJs, JsLifetime, Value};
@@ -41,7 +43,10 @@ pub(crate) struct Sealed {
     /// `secret` (raw bytes), `public` (SPKI) or `private` (PKCS#8).
     pub kind: &'static str,
     pub extractable: bool,
-    pub material: Vec<u8>,
+    material: Vec<u8>,
+    /// The algorithm (name, hash, length in bits, curve, public exponent) and
+    /// the usages; a generated pair gets them right after.
+    about: OnceCell<(Vec<String>, Vec<String>)>,
 }
 
 impl Sealed {
@@ -54,7 +59,41 @@ impl Sealed {
             },
             extractable,
             material,
+            about: OnceCell::new(),
         }
+    }
+
+    /// What the key is for: once, it cannot change.
+    pub fn describe(&self, algorithm: Vec<String>, usages: Vec<String>) {
+        let _ = self.about.set((algorithm, usages));
+    }
+
+    pub fn algorithm(&self) -> &[String] {
+        self.about.get().map_or(&[], |a| &a.0)
+    }
+
+    pub fn usages(&self) -> &[String] {
+        self.about.get().map_or(&[], |a| &a.1)
+    }
+
+    /// The material for `usage` with `algorithm`. Two usages are not in the
+    /// key's list: `export`, and `public` for the other side's key.
+    pub fn open(&self, algorithm: &str, usage: &str) -> Result<&[u8], &'static str> {
+        let same = self.algorithm().first().is_some_and(|a| a == algorithm);
+        match usage {
+            "export" if self.extractable => Ok(&self.material),
+            "export" => Err("key is not extractable"),
+            _ if !same => Err("key.algorithm does not match that of operation"),
+            "public" if self.kind == "public" => Ok(&self.material),
+            "public" => Err("key is not a public key"),
+            _ if self.usages().iter().any(|u| u == usage) => Ok(&self.material),
+            _ => Err("key.usages does not permit this operation"),
+        }
+    }
+
+    /// For a copy in another realm.
+    pub fn material(&self) -> &[u8] {
+        &self.material
     }
 
     /// The public and the private key of a new pair.

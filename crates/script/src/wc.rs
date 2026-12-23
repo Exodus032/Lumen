@@ -13,7 +13,6 @@
 use std::rc::Rc;
 
 use lumen_common::Url;
-use lumen_common::csp::Inline;
 use lumen_common::dom::{
     Document, ElementState, Namespace, NodeId, ShadowRootData, ShadowRootMode,
 };
@@ -410,8 +409,13 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 return true;
             };
             let text = d.text_content(id);
-            csp.would_allow_inline(Inline::Style, &text, d.usable_nonce(id), Some(id))
+            csp.would_allow_style(id, &text, d.usable_nonce(id))
         })
+    });
+    // `ScriptHost::link_sheet`.
+    def!("linkSheet", |sh, id: u32| -> Nullable<bool> {
+        let link = NodeId::from_index(id as usize);
+        Nullable(sh.host.borrow_mut().link_sheet(link))
     });
     // Text of a `<link>` stylesheet (`null` if script may not read it or it
     // is unavailable: `cssRules` then throws `SecurityError`). `cors`: the

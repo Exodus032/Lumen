@@ -17,8 +17,8 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
 };
 use lumen_common::net::{
-    CacheMode, Client, Destination, Initiator, Method, ReferrerPolicy, Request, Response, Source,
-    Tainting, is_internal_page,
+    CacheMode, Client, Destination, FetchTiming, Initiator, Method, ReferrerPolicy, Request,
+    Response, Source, Tainting, is_internal_page,
 };
 use lumen_common::script::{DomEvent, EventTarget, NavigationTiming};
 use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
@@ -54,14 +54,12 @@ pub(crate) struct Navigation {
     /// script): nobody will use what it still does.
     pub(crate) redirect: bool,
     kind: LoadKind,
-    /// What was asked for (no fragment; upgraded, not `view-source:`).
-    requested: Url,
     /// Where it came from, and how much of that its document learns.
     referrer: Option<(Url, ReferrerPolicy)>,
 }
 
-/// The answer to a document request, and when it was here.
-pub(crate) type Fetched = (lumen_common::Result<Response>, Instant);
+/// The answer to a document request, when it was here, and how it came.
+pub(crate) type Fetched = (lumen_common::Result<Response>, Instant, Option<FetchTiming>);
 
 /// One style sheet fetch of a load, with its import tree.
 pub(crate) enum SheetJob {
@@ -100,8 +98,10 @@ impl Unstyled {
     /// `<style>` sheet imports (which comes before it).
     pub(crate) fn sheet_arrived(&mut self, index: usize, sheets: Vec<Arc<dyn Stylesheet>>) {
         self.missing -= 1;
-        let own = std::mem::replace(&mut self.sources[index].sheets, sheets);
-        self.sources[index].sheets.extend(own);
+        let source = &mut self.sources[index];
+        let own = std::mem::replace(&mut source.sheets, sheets);
+        source.sheets.extend(own);
+        source.failed = source.sheets.is_empty();
     }
 }
 
@@ -129,6 +129,18 @@ impl Engine {
         initiator: Initiator,
     ) {
         let entry = self.next_entry.take().unwrap_or_default();
+        // The parent does not know who made a frame's document, whose
+        // policies one without an address has.
+        let initiator = match &self.document_initiator {
+            Some(own)
+                if kind == LoadKind::ScriptReload
+                    && self.frame_parent.is_some()
+                    && matches!(url.scheme(), "about" | "blob" | "data") =>
+            {
+                own.clone()
+            }
+            _ => initiator,
+        };
         if url.scheme() == "javascript" {
             match initiator {
                 // Typed by the user: for the page they are looking at.
@@ -428,14 +440,18 @@ impl Engine {
             view_source,
             redirect,
             kind,
-            requested: request.url.clone(),
             referrer: (request.referrer.clone()).map(|url| (url, request.referrer_policy)),
         };
         if nav.url.scheme() == "about"
             && matches!(nav.url.path(), "srcdoc" | "blank")
             && self.frame_srcdoc.is_some()
         {
-            let body = self.frame_srcdoc.take().unwrap_or_default();
+            // (`about:blank` starts with what the page wrote into it.)
+            let body = match nav.url.path() {
+                "blank" => self.frame_srcdoc.take(),
+                _ => self.frame_srcdoc.clone(),
+            }
+            .unwrap_or_default();
             let response = Response {
                 url: nav.url.clone(),
                 status: 200,
@@ -443,41 +459,39 @@ impl Engine {
                     "Content-Type".to_owned(),
                     "text/html; charset=utf-8".to_owned(),
                 )],
-                body: body.into_bytes(),
+                body: body.as_bytes().to_vec(),
                 tainting: Tainting::Basic,
             };
-            self.document_arrived(nav, (Ok(response), Instant::now()));
+            self.document_arrived(nav, (Ok(response), Instant::now(), None));
             return;
         }
         let fetcher = self.services.fetcher.clone();
         let jobs = Jobs::new(self.wake.clone(), move |()| {
             let response = fetcher.fetch(&request);
-            (response, Instant::now())
+            (response, Instant::now(), fetcher.timing(&request))
         });
         jobs.push(0, ());
         self.load = Some(Load::Document(jobs, Box::new(nav)));
     }
 
     /// The document's response is here: commit, parse, ask for its sheets.
-    pub(crate) fn document_arrived(&mut self, nav: Navigation, (response, end): Fetched) {
+    pub(crate) fn document_arrived(&mut self, nav: Navigation, (response, end, timing): Fetched) {
         let Navigation {
             url,
             initiator,
-            entry,
+            mut entry,
             restored,
             cache,
             view_source,
             redirect: _,
             kind,
-            requested,
             referrer,
         } = nav;
         let timing = NavigationTiming {
             kind,
             start: self.navigation_start,
             end,
-            fetch: (self.services.fetcher.timing(&requested))
-                .filter(|t| t.response >= self.navigation_start),
+            fetch: timing.filter(|t| t.response >= self.navigation_start),
             status: response.as_ref().map_or(0, |r| r.status),
             body_size: response.as_ref().map_or(0, |r| r.body.len() as u64),
         };
@@ -536,7 +550,11 @@ impl Engine {
             self.loading = None;
             self.awaiting_images = false;
             self.frames_deadline = None;
-            if self.download_allowed(self.document_sandbox()) {
+            let asked = match &initiator {
+                Initiator::Origin(source) => source.sandbox,
+                _ => Sandbox::NONE,
+            };
+            if self.download_allowed(self.document_sandbox() | asked) {
                 self.emit(EngineEvent::Download(DownloadRequest {
                     url: response.url.clone(),
                     filename,
@@ -571,6 +589,15 @@ impl Engine {
         let restrictions = csp.as_ref().map_or(Sandbox::NONE, Csp::sandbox);
         let security =
             self.document_security(&final_url, &initiator, policy.as_deref(), restrictions);
+        if let Initiator::Origin(source) = &initiator
+            && source.origin != security.origin
+            && kind == LoadKind::Normal
+            && let Some(now) = entry.nav.current_mut()
+        {
+            // (What `navigation.navigate()` passes on stays in the origin.)
+            now.state = None;
+        }
+        self.document_initiator = Some(initiator.clone());
         self.commit(&final_url, &security.origin);
 
         // JavaScript is decided once per navigation; the document keeps it
@@ -852,6 +879,7 @@ impl Engine {
         self.painted_contentful = false;
         // (A new list: requests of the old document may still end.)
         self.resource_timings = Arc::default();
+        self.resource_notes = Arc::default();
         self.reset_pointer();
     }
 
@@ -925,7 +953,7 @@ impl Engine {
         }
     }
 
-    fn console_error(&self, text: String) {
+    pub(crate) fn console_error(&self, text: String) {
         self.emit(EngineEvent::Console(ConsoleMessage {
             level: ConsoleLevel::Error,
             text,
@@ -965,6 +993,7 @@ impl Engine {
         } else {
             Initiator::Origin(Source {
                 csp: doc.csp.clone(),
+                sandbox: security.sandbox,
                 ..origin.into()
             })
         };
@@ -989,6 +1018,7 @@ impl Engine {
             cache,
             quirks: false,
             timings: self.resource_timings.clone(),
+            notes: self.resource_notes.clone(),
             script: self.services.script.clone(),
             media: self.services.media.clone(),
         }
@@ -1227,6 +1257,7 @@ fn stylesheets(doc: &Document, cx: &FetchCx) -> (Vec<SheetSource>, Vec<(usize, S
             key,
             link,
             sheets,
+            failed: false,
         });
     }
     (sources, jobs)

@@ -575,8 +575,6 @@ const enumeration = (name, list, initial) => function () { return I.svgEnum(this
 const string = (name, fallback = '') => [function () { return attr(this, name) ?? fallback; }, function (v) { I.setAttr(nid(this), name, v); }];
 const flag = name => [function () { return attr(this, name) !== null; }, function (v) { if (v) I.setAttr(nid(this), name, ''); else I.removeAttr(nid(this), name); }];
 const add = (name, members) => getters(G[name].prototype, members);
-const HTML = Object.getOwnPropertyDescriptors(I.HTMLElement.prototype);
-for (const k of ['dataset', 'nonce', 'autofocus']) Object.defineProperty(I.SVGElement.prototype, k, HTML[k]);
 const ANCHOR = Object.getOwnPropertyDescriptors(G.HTMLAnchorElement.prototype);
 for (const k of ['download', 'ping', 'rel', 'relList', 'hreflang', 'type', 'referrerPolicy']) Object.defineProperty(G.SVGAElement.prototype, k, ANCHOR[k]);
 add('SVGAElement', { target() { return I.svgString(this, 'target'); }, ...href });
