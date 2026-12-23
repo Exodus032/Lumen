@@ -102,6 +102,8 @@ background:transparent;color:transparent;outline:0;resize:none;font-family:Arial
 .field.box:focus-visible{outline:2px solid #1a73e8}\
 .field.typed{opacity:0}\
 .field.typed:focus{opacity:1;background:#fff}\
+.field.typed[data-turned]:focus{left:var(--left)!important;top:var(--top)!important;\
+width:var(--width)!important;height:var(--height)!important;z-index:1;outline:1px solid #1a73e8}\
 [data-present] #toolbar,[data-present] #side,[data-present] .menu{display:none}\
 [data-locked] #center,[data-locked] #end{visibility:hidden}";
 
@@ -286,7 +288,11 @@ impl Panel {
             doc,
             center,
             "input",
-            &[("id", "page"), ("value", "1"), ("aria-label", "Page number")],
+            &[
+                ("id", "page"),
+                ("value", "1"),
+                ("aria-label", "Page number"),
+            ],
         );
         let of = add(doc, center, "span", &[("id", "of")]);
         let of = doc.append_text(of, "/ 1");
@@ -469,7 +475,13 @@ impl Panel {
             let row = add(doc, panel, "div", &[("class", "file")]);
             add_text(doc, row, "span", &[("title", name)], name);
             let label = "Download the attachment";
-            button(doc, row, &format!("file:{i}"), label, &[(ICON_DOWNLOAD, "")]);
+            button(
+                doc,
+                row,
+                &format!("file:{i}"),
+                label,
+                &[(ICON_DOWNLOAD, "")],
+            );
         }
         set_hidden(doc, self.tab_buttons[1], outline.is_empty());
         set_hidden(doc, self.tab_buttons[2], files.is_empty());
@@ -709,9 +721,8 @@ fn page_size(sizes: &[Size]) -> String {
     let Some(first) = sizes.first() else {
         return String::new();
     };
-    let same = |s: &Size| {
-        (s.width - first.width).abs() < 0.5 && (s.height - first.height).abs() < 0.5
-    };
+    let same =
+        |s: &Size| (s.width - first.width).abs() < 0.5 && (s.height - first.height).abs() < 0.5;
     if !sizes.iter().all(same) {
         return "Varies".to_owned();
     }

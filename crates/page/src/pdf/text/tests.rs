@@ -709,7 +709,7 @@ fn malformed_forms_terminate() {
         r.updates(true, true);
     };
     for i in (0..file.len()).step_by(17) {
-        for b in [b'9', b'/', b'0'] {
+        for b in *b"9/0" {
             let mut changed = file.clone();
             changed[i] = b;
             work(changed);

@@ -13,7 +13,7 @@ mod crypt;
 mod file;
 mod filter;
 mod font;
-mod forms;
+pub(super) mod forms;
 mod links;
 mod object;
 mod overview;

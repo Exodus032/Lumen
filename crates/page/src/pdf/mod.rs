@@ -1396,7 +1396,7 @@ mod tests {
         let (_, images, view) = viewer(
             &url,
             opened,
-            Size::new(1280.0, 724.0),
+            Size::new(1480.0, 724.0),
             false,
             Arc::new(NoMedia),
             Arc::new(|| {}),

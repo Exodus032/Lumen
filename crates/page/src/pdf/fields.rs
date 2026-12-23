@@ -82,6 +82,11 @@ impl PdfView {
             let style = self.control_style(c);
             if st.doc.element(c.node).and_then(|e| e.attr("style")) != Some(&style) {
                 st.doc.set_attribute(c.node, "style", style);
+                if self.how.rotation % 180 == 90 {
+                    st.doc.set_attribute(c.node, "data-turned", "");
+                } else {
+                    st.doc.remove_attribute(c.node, "data-turned");
+                }
             }
         }
     }
@@ -95,23 +100,27 @@ impl PdfView {
             Kind::Check { .. } => 0.0,
             _ => unit.min(r.width / 4.0).min(r.height / 4.0),
         };
-        // Turned with the page around its middle.
-        let turned = self.how.rotation % 180 == 90;
-        let (w, h) = if turned {
-            (r.height, r.width)
-        } else {
-            (r.width, r.height)
-        };
-        let (w, h) = (w - 2.0 * inset, h - 2.0 * inset);
-        let (x, y) = (r.x + (r.width - w) / 2.0, r.y + (r.height - h) / 2.0);
         let mut style = format!(
-            "left:{};top:{y:.3}px;width:{w:.3}px;height:{h:.3}px",
-            self.left(x)
+            "left:{};top:{:.3}px;width:{:.3}px;height:{:.3}px",
+            self.left(r.x + inset),
+            r.y + inset,
+            r.width - 2.0 * inset,
+            r.height - 2.0 * inset
         );
-        if self.how.rotation != 0 {
-            style += &format!(";transform:rotate({}deg)", self.how.rotation);
+        if self.how.rotation % 180 == 90 {
+            // Filled in upright, around the middle of the field: input and
+            // carets do not follow rotated boxes.
+            let (w, h) = (r.height - 2.0 * inset, r.width - 2.0 * inset);
+            style += &format!(
+                ";--left:{};--top:{:.3}px;--width:{w:.3}px;--height:{h:.3}px",
+                self.left(r.x + (r.width - w) / 2.0),
+                r.y + (r.height - h) / 2.0
+            );
         }
-        if !matches!(f.kind, Kind::Check { .. } | Kind::Choice { combo: true, .. }) {
+        if !matches!(
+            f.kind,
+            Kind::Check { .. } | Kind::Choice { combo: true, .. }
+        ) {
             let [red, green, blue] = f.style.color;
             style += &format!(
                 ";padding:0 {inset:.3}px;color:rgb({red},{green},{blue});font-size:{:.3}px;\
@@ -309,5 +318,82 @@ impl Engine {
                 view.sync_fields(st, all);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::text::forms::Style;
+    use super::super::{Opened, viewer};
+    use super::*;
+    use lumen_common::fakes::NoMedia;
+    use lumen_common::geom::{Rect, Size};
+    use std::sync::Arc;
+
+    /// Controls lie where their fields show, also on turned pages (input
+    /// does not follow rotated boxes); there they are typed in upright.
+    #[test]
+    fn controls_cover_the_fields_of_turned_pages() {
+        let opened = Opened {
+            doc: None,
+            bytes: Arc::default(),
+            filename: String::new(),
+        };
+        let url = lumen_common::Url::parse("https://example.com/a.pdf").unwrap();
+        let (doc, _, mut view) = viewer(
+            &url,
+            opened,
+            Size::new(900.0, 700.0),
+            false,
+            Arc::new(NoMedia),
+            Arc::new(|| {}),
+        );
+        view.layout.pages = vec![Rect::new(0.0, 0.0, 655.35, 655.35)];
+        let control = Control {
+            page: 0,
+            field: Field {
+                widget: 1,
+                field: 1,
+                x0: 10_000,
+                x1: 30_000,
+                y0: 5_000,
+                y1: 7_000,
+                label: String::new(),
+                read_only: false,
+                style: Style {
+                    size: 10.0,
+                    color: [0; 3],
+                    align: 0,
+                },
+                kind: Kind::Text {
+                    value: String::new(),
+                    multiline: false,
+                    password: false,
+                    max: None,
+                    comb: false,
+                },
+            },
+            node: doc.root(),
+        };
+        view.zoom = 0.75;
+        let px = |style: &str, name: &str| -> f32 {
+            let mut parts = style.split(';').filter_map(|d| d.split_once(':'));
+            let value = parts.find(|p| p.0 == name).unwrap().1;
+            value.trim_end_matches("px").parse().unwrap()
+        };
+        let flat = view.control_style(&control);
+        assert!(!flat.contains("--"));
+        assert_eq!((px(&flat, "width"), px(&flat, "height")), (198.0, 18.0));
+        view.how.rotation = 270;
+        let turned = view.control_style(&control);
+        assert!(!turned.contains("transform"));
+        // x 10,000–30,000 of 65,535 is y 355.35–555.35 now.
+        assert_eq!((px(&turned, "width"), px(&turned, "height")), (18.0, 198.0));
+        assert!((px(&turned, "top") - 356.35).abs() < 0.1);
+        assert_eq!(
+            (px(&turned, "--width"), px(&turned, "--height")),
+            (198.0, 18.0)
+        );
+        assert!((px(&turned, "--top") - 446.35).abs() < 0.1);
     }
 }
