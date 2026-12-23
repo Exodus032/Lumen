@@ -3063,6 +3063,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_in_a_call_is_never_discarded() {
+        use lumen_common::tracks::TrackKind;
+        let mut h = harness();
+        // (Uses are counted per process: an id no other test has.)
+        h.mgr.next_tab_id.set(880_001);
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        let call = capture_use::begin(h.mgr.tabs()[0].id(), TrackKind::Audio);
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        h.mgr.tick(h.now + Duration::from_secs(601));
+        assert!(h.mgr.tabs()[0].is_live());
+        drop(call);
+        h.mgr.tick(h.now + Duration::from_secs(602));
+        assert!(!h.mgr.tabs()[0].is_live());
+    }
+
+    #[test]
     fn open_url_dispositions() {
         let mut h = harness();
         h.open("https://a.test/", OpenMode::Foreground);

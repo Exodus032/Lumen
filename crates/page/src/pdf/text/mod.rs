@@ -3,26 +3,35 @@
 //! object counts, decoded sizes and the work per page are bounded, and
 //! whatever is malformed reads as missing.
 //!
-//! No text: encrypted files, scanned pages, and composite fonts without a
-//! ToUnicode map whose characters only Adobe's CID tables tell.
+//! No text: scanned pages, and files whose password is not known.
 
 mod assemble;
+mod cid;
 mod cmap;
 mod content;
+mod crypt;
 mod file;
 mod filter;
 mod font;
+pub(super) mod forms;
 mod links;
 mod object;
+mod overview;
 mod tables;
+mod update;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use assemble::Assembler;
 use content::{Fonts, Interpreter, Matrix};
+pub(crate) use crypt::Refusal;
+pub(crate) use file::OpenError;
 use file::{File, MAX_STREAM, Page};
+pub(crate) use forms::{Edits, Field, Kind, Value};
 pub(super) use links::{Link, Target};
+pub(crate) use overview::{OutlineItem, Overview};
+use update::Update;
 
 /// Stands for the hyphen at the end of a line inside a word: not part of
 /// the text when searching and copying.
@@ -44,6 +53,10 @@ pub(super) struct Char {
 pub(super) struct PageText {
     pub chars: Box<[Char]>,
     pub links: Box<[Link]>,
+    pub fields: Box<[Field]>,
+    /// The page has annotations Windows' renderer draws differently from
+    /// Chrome ([`Reader::updates`]).
+    pub fix: bool,
 }
 
 /// An open document; lives on one thread.
@@ -53,6 +66,7 @@ pub(super) struct Reader {
     /// Page index by object number.
     numbers: HashMap<u32, u32>,
     fonts: Fonts,
+    edits: Edits,
 }
 
 /// A page box, turned as shown.
@@ -64,10 +78,20 @@ struct View {
     height: f64,
 }
 
+impl View {
+    /// User space as it is, one unit large.
+    fn unit() -> View {
+        View {
+            matrix: Matrix::IDENTITY,
+            width: 1.0,
+            height: 1.0,
+        }
+    }
+}
+
 impl Reader {
-    /// `None`: no text to be had (encrypted, or no PDF structure).
-    pub fn open(bytes: Arc<Vec<u8>>) -> Option<Reader> {
-        let file = File::open(bytes)?;
+    pub fn open(bytes: Arc<Vec<u8>>, password: &str) -> Result<Reader, OpenError> {
+        let file = File::open(bytes, password)?;
         let pages = file.pages();
         let numbers = pages
             .iter()
@@ -75,12 +99,29 @@ impl Reader {
             .filter(|(_, p)| p.number != 0)
             .map(|(i, p)| (p.number, i as u32))
             .collect();
-        Some(Reader {
+        Ok(Reader {
             file,
             pages,
             numbers,
             fonts: Fonts::default(),
+            edits: Edits::new(),
         })
+    }
+
+    /// The keys in a form Windows' renderer knows and opens without a
+    /// password; `false` when they are already.
+    fn own_key(&self, update: &mut Update) -> bool {
+        let security = self.file.security().filter(|s| s.revision == 6);
+        let Some(dict) = security.and_then(|s| s.as_revision_5()) else {
+            return false;
+        };
+        update.set_encrypt(dict);
+        true
+    }
+
+    /// What the user changed (`Reader::updates` stores it).
+    pub fn set_edits(&mut self, edits: Edits) {
+        self.edits = edits;
     }
 
     pub fn page(&mut self, index: usize) -> PageText {
@@ -121,9 +162,12 @@ impl Reader {
             &resources,
             view.matrix,
         );
+        let (fields, fix) = self.fields(&dict, &view);
         PageText {
             chars: assembler.finish().into(),
             links: self.links(&dict, &view).into(),
+            fields: fields.into(),
+            fix,
         }
     }
 

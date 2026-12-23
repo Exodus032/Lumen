@@ -258,10 +258,12 @@ fn a_tab_is_marked_while_any_of_its_frames_captures() {
     let names = [PermissionName::Camera, PermissionName::Microphone];
     store.answer(ORIGIN, &names, Answer::Allow, 0);
     let inner = "<script>navigator.mediaDevices.getUserMedia({ audio: true }).then(s => { window.s = s; parent.step(); }, parent.fail);</script>";
+    // (`</script>` must not end the outer script.)
+    let inner = format!("{inner:?}").replace("</", "<\\/");
     let html = format!(
         "<body><script>\
          let n = 0;\
-         const f = document.createElement('iframe'); f.srcdoc = {inner:?};\
+         const f = document.createElement('iframe'); f.srcdoc = {inner};\
          window.fail = e => document.title = 'failed ' + e;\
          window.step = async () => {{\
            const v = await navigator.mediaDevices.getUserMedia({{ video: true }});\

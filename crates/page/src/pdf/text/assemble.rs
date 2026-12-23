@@ -200,7 +200,10 @@ impl Run {
             } else {
                 width
             };
-            let (low, high) = ink(c);
+            let (low, high) = match c {
+                Some('√') if self.font.hanging => (-960.0, 40.0),
+                _ => ink(c),
+            };
             let b = self.glyph_box(at, width, low, high);
             all = Some(all.map_or(b, |a| a.union(&b)));
         }
