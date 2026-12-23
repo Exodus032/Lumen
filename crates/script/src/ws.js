@@ -71,7 +71,7 @@ class WebSocket extends EventTarget {
     super();
     const k = { id: 0, state: CONNECTING, url: '', origin: '', protocol: '', extensions: '', binaryType: 'blob', queue: [], buffered: 0 };
     this[KEY] = k;
-    const u = socketURL(url);
+    const u = new (urlClass())(S.upgraded(socketURL(url).href));
     if (G.location.protocol === 'https:' && u.protocol === 'ws:') throw domErr('SecurityError', "Failed to construct 'WebSocket': The page was loaded over HTTPS, but attempted to connect to the insecure WebSocket endpoint '" + u.href + "'. This request has been blocked.");
     const list = protocolList(protocols);
     k.url = u.href;
@@ -81,6 +81,11 @@ class WebSocket extends EventTarget {
     catch (_) {
       k.state = CLOSED;
       setTimeout(() => { dispatch(this, new Event('error')); dispatch(this, new CloseEvent('close', { code: 1006, reason: '', wasClean: false })); }, 0);
+      return;
+    }
+    if (!id) { // refused by a policy
+      k.state = CLOSED;
+      setTimeout(() => dispatch(this, new Event('error')), 0);
       return;
     }
     k.id = id;
@@ -191,7 +196,7 @@ class EventSource extends EventTarget {
     const k = { id: 0, state: CONNECTING, url: '', origin: '', withCredentials: false };
     this[KEY] = k;
     let u;
-    try { u = new (urlClass())(String(url), (G.document ? G.document.baseURI : G.location.href)); } catch (_) { throw domErr('SyntaxError', "Failed to construct 'EventSource': The URL '" + url + "' is invalid."); }
+    try { u = new (urlClass())(String(url), (G.document ? G.document.baseURI : G.location.href)); u = new (urlClass())(S.upgraded(u.href)); } catch (_) { throw domErr('SyntaxError', "Failed to construct 'EventSource': The URL '" + url + "' is invalid."); }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw domErr('SyntaxError', "Failed to construct 'EventSource': The URL's scheme must be either 'http' or 'https'.");
     k.url = u.href;
     k.origin = u.origin;

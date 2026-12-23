@@ -43,7 +43,8 @@ enum Entry {
 #[derive(Default)]
 struct State {
     entries: HashMap<String, Entry>,
-    queue: VecDeque<String>,
+    /// URLs and the nonce of whoever imports them.
+    queue: VecDeque<(String, String)>,
     workers: usize,
 }
 
@@ -55,8 +56,14 @@ pub(crate) struct ModulePrefetch {
 
 impl ModulePrefetch {
     /// Start fetching the static imports of the module at `url` (source
-    /// `source`) that are not known yet.
-    pub(crate) fn prefetch_imports(self: &Arc<Self>, cx: &FetchContext, url: &str, source: &str) {
+    /// `source`) that are not known yet; `nonce`: the module's.
+    pub(crate) fn prefetch_imports(
+        self: &Arc<Self>,
+        cx: &FetchContext,
+        url: &str,
+        source: &str,
+        nonce: &str,
+    ) {
         let Ok(base) = Url::parse(url) else {
             return;
         };
@@ -73,7 +80,7 @@ impl ModulePrefetch {
                 continue;
             }
             state.entries.insert(dep.clone(), Entry::Queued);
-            state.queue.push_back(dep);
+            state.queue.push_back((dep, nonce.to_owned()));
         }
         while state.workers < MAX_PARALLEL_FETCHES && state.workers < state.queue.len() {
             state.workers += 1;
@@ -104,7 +111,7 @@ impl ModulePrefetch {
                 }
                 Some(entry @ Entry::Queued) => {
                     *entry = Entry::Taken;
-                    state.queue.retain(|u| u != url);
+                    state.queue.retain(|(u, _)| u != url);
                     return None;
                 }
                 Some(Entry::Running) => {
@@ -126,18 +133,18 @@ impl ModulePrefetch {
 
     fn work(self: &Arc<Self>, cx: &FetchContext) {
         loop {
-            let url = {
+            let (url, nonce) = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(url) = state.queue.pop_front() else {
+                let Some((url, nonce)) = state.queue.pop_front() else {
                     state.workers -= 1;
                     return;
                 };
                 state.entries.insert(url.clone(), Entry::Running);
-                url
+                (url, nonce)
             };
-            let result = fetch(cx, &url);
+            let result = fetch(cx, &url, &nonce);
             if let Ok(source) = &result {
-                self.prefetch_imports(cx, &url, source);
+                self.prefetch_imports(cx, &url, source, &nonce);
             }
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.entries.insert(url, Entry::Done(result));
@@ -146,8 +153,9 @@ impl ModulePrefetch {
     }
 }
 
-/// Fetch the module script at `url` (status checked, BOM stripped).
-pub(crate) fn fetch(cx: &FetchContext, url: &str) -> Result<String, String> {
+/// Fetch the module script at `url` (status checked, BOM stripped); `nonce`
+/// is that of the script that imports it.
+pub(crate) fn fetch(cx: &FetchContext, url: &str, nonce: &str) -> Result<String, String> {
     let req = ScriptRequest {
         url: url.to_owned(),
         method: "GET".to_owned(),
@@ -159,7 +167,8 @@ pub(crate) fn fetch(cx: &FetchContext, url: &str) -> Result<String, String> {
         cache: CacheMode::Default,
         redirect: lumen_common::net::Redirect::Follow,
     };
-    let plan = net::plan(&cx.client, &cx.base, req)?;
+    let mut plan = net::plan(&cx.client, &cx.base, req)?;
+    plan.amend_checks(|check| nonce.clone_into(&mut check.nonce));
     let resp = net::execute(&*cx.fetcher, &plan)?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP status {}", resp.status));

@@ -5,10 +5,10 @@ use lumen_common::geom::Rect;
 use lumen_common::style::{
     BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, ClipPath, Color,
     ColorOrigin, ColorSlot, ColorSpace, ComputedStyle, Content, ContentDistribution, ContentItem,
-    CornerRadius, CounterChange, DecorationThickness, Direction, Display,
-    FilterOp, FontFamily, GridAutoFlow, GridLine, ItemAlignment, LayerGeometry, LayerSize,
-    LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius,
-    SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign, transform_affine,
+    CornerRadius, CounterChange, DecorationThickness, Direction, Display, FilterOp, FontFamily,
+    GridAutoFlow, GridLine, ItemAlignment, LayerGeometry, LayerSize, LengthPercentage,
+    LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius, SvgPaint, TimingFunction, TrackSize,
+    TransformOrigin, VerticalAlign, transform_affine,
 };
 
 pub(crate) use crate::css_defaults::COMPUTED;
@@ -108,13 +108,7 @@ pub(crate) fn color(c: Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
     } else {
-        format!(
-            "rgba({}, {}, {}, {})",
-            c.r,
-            c.g,
-            c.b,
-            alpha(c.a)
-        )
+        format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, alpha(c.a))
     }
 }
 
@@ -584,7 +578,9 @@ pub(crate) fn canonical(prop: &str) -> &str {
         "page-break-inside" => "break-inside",
         _ => match prop.strip_prefix("-webkit-") {
             // Prefixed names Chrome computes are properties of their own.
-            Some(p) if !COMPUTED.iter().any(|(n, _)| *n == prop) && !p.starts_with("text-stroke") => {
+            Some(p)
+                if !COMPUTED.iter().any(|(n, _)| *n == prop) && !p.starts_with("text-stroke") =>
+            {
                 match p {
                     "mask-composite" | "line-clamp" | "text-decoration" => prop,
                     p => p,
@@ -759,13 +755,14 @@ pub(crate) fn value_of(
             value(s, "outline-style", rect)?,
             color_prop(s, ColorSlot::OutlineColor, s.outline_color)
         ),
-        "border-block-start" | "border-block-end" | "border-inline-start"
-        | "border-inline-end" => format!(
-            "{} {} {}",
-            value(s, &format!("{prop}-width"), rect)?,
-            value(s, &format!("{prop}-style"), rect)?,
-            value(s, &format!("{prop}-color"), rect)?
-        ),
+        "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" => {
+            format!(
+                "{} {} {}",
+                value(s, &format!("{prop}-width"), rect)?,
+                value(s, &format!("{prop}-style"), rect)?,
+                value(s, &format!("{prop}-color"), rect)?
+            )
+        }
         "border-block" | "border-inline" => {
             let start = value(s, &format!("{prop}-start"), rect)?;
             if value(s, &format!("{prop}-end"), rect)? == start {
@@ -783,11 +780,20 @@ pub(crate) fn value_of(
             }
             format!("{out} {}", value(s, "column-rule-color", rect)?)
         }
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline"
-        | "scroll-margin-block" | "scroll-margin-inline" | "scroll-padding-block"
-        | "scroll-padding-inline" | "contain-intrinsic-size" => {
+        "margin-block"
+        | "margin-inline"
+        | "padding-block"
+        | "padding-inline"
+        | "scroll-margin-block"
+        | "scroll-margin-inline"
+        | "scroll-padding-block"
+        | "scroll-padding-inline"
+        | "contain-intrinsic-size" => {
             let (a, b) = if prop == "contain-intrinsic-size" {
-                ("contain-intrinsic-width".into(), "contain-intrinsic-height".into())
+                (
+                    "contain-intrinsic-width".into(),
+                    "contain-intrinsic-height".into(),
+                )
             } else {
                 (format!("{prop}-start"), format!("{prop}-end"))
             };
@@ -1177,9 +1183,12 @@ pub(crate) fn value_of(
             DecorationThickness::FromFont => "from-font".into(),
             DecorationThickness::Length(l) => lp(l),
         },
-        "text-decoration-skip-ink" => {
-            if s.text_decoration_ink { "none" } else { "auto" }.into()
+        "text-decoration-skip-ink" => if s.text_decoration_ink {
+            "none"
+        } else {
+            "auto"
         }
+        .into(),
         "text-underline-offset" => s.text_underline_offset.map_or("auto".into(), lp),
         "text-underline-position" => kebab(s.text_underline_position),
         // The initial `currentcolor` is stored as black.
@@ -1188,12 +1197,13 @@ pub(crate) fn value_of(
         {
             color(s.color)
         }
-        "column-rule-color" => {
-            color_prop(s, ColorSlot::ColumnRuleColor, s.column_rule_color)
+        "column-rule-color" => color_prop(s, ColorSlot::ColumnRuleColor, s.column_rule_color),
+        "print-color-adjust" => if s.print_color_adjust_exact {
+            "exact"
+        } else {
+            "economy"
         }
-        "print-color-adjust" => {
-            if s.print_color_adjust_exact { "exact" } else { "economy" }.into()
-        }
+        .into(),
         "break-before" => kebab(s.break_before),
         "break-after" => kebab(s.break_after),
         "-webkit-text-decorations-in-effect" => {
@@ -1457,13 +1467,9 @@ pub(crate) fn value_of(
             }
         }
         "content" => content(&s.content),
-        "background-position" => layers_of(s, |g| {
-            format!(
-                "{} {}",
-                lp(g.position_x),
-                lp(g.position_y)
-            )
-        }),
+        "background-position" => {
+            layers_of(s, |g| format!("{} {}", lp(g.position_x), lp(g.position_y)))
+        }
         "background-position-x" => layers_of(s, |g| lp(g.position_x)),
         "background-position-y" => layers_of(s, |g| lp(g.position_y)),
         "background-size" => layers_of(s, layer_size),
@@ -1516,11 +1522,7 @@ pub(crate) fn value_of(
         }
         "mask-position" => {
             let g = s.mask_geometry();
-            format!(
-                "{} {}",
-                lp(g.position_x),
-                lp(g.position_y)
-            )
+            format!("{} {}", lp(g.position_x), lp(g.position_y))
         }
         "-webkit-mask-position-x" => lp(s.mask_geometry().position_x),
         "-webkit-mask-position-y" => lp(s.mask_geometry().position_y),
@@ -1723,7 +1725,6 @@ fn per_layer(s: &ComputedStyle, value: &str) -> String {
 fn repeat_list(value: &str, n: usize) -> String {
     vec![value; n.max(1)].join(", ")
 }
-
 
 fn layer_size(g: &LayerGeometry) -> String {
     match g.size {

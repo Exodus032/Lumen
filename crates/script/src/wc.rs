@@ -13,6 +13,7 @@
 use std::rc::Rc;
 
 use lumen_common::Url;
+use lumen_common::csp::Inline;
 use lumen_common::dom::{
     Document, ElementState, Namespace, NodeId, ShadowRootData, ShadowRootMode,
 };
@@ -137,6 +138,8 @@ fn stylesheet_text(s: &Shared, url: &Url, cors: Option<&str>) -> Option<String> 
     let req = Request {
         mode,
         credentials,
+        // (It was allowed when it was loaded.)
+        checks: Vec::new(),
         ..Request::from_client(url.clone(), Destination::Style, &s.client())
     };
     let fetcher = s.services.fetcher.clone();
@@ -388,6 +391,17 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                                 })))
                 })
             })))
+        })
+    });
+    // The document's policies let this `<style>` apply.
+    def!("styleAllowed", |sh, id: u32| -> bool {
+        sh.with_doc(|d| {
+            let id = NodeId::from_index(id as usize);
+            let Some(csp) = d.csp.as_ref() else {
+                return true;
+            };
+            let text = d.text_content(id);
+            csp.would_allow_inline(Inline::Style, &text, d.usable_nonce(id), Some(id))
         })
     });
     // Text of a `<link>` stylesheet (`null` if script may not read it or it

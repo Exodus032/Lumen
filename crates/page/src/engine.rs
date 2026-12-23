@@ -111,6 +111,11 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    #[cfg(test)]
+    pub(crate) fn new(sink: Arc<dyn EventSink>, tab: TabId) -> Outbox {
+        Outbox { sink, tab }
+    }
+
     pub fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
     }
@@ -154,6 +159,14 @@ impl Waker {
         Waker {
             tx,
             parent: parent.map(Arc::new),
+        }
+    }
+
+    /// Queue `command` for the engine from anywhere.
+    pub(crate) fn send(&self, command: EngineCommand) {
+        let _ = self.tx.send(command);
+        if let Some(parent) = &self.parent {
+            parent.wake();
         }
     }
 
@@ -476,10 +489,10 @@ pub(crate) struct Engine {
     /// Markup for the frame's initial `about:srcdoc` navigation (consumed by
     /// the pipeline instead of a fetch).
     pub(crate) frame_srcdoc: Option<String>,
+    /// Its browsing context among the tab's.
+    pub(crate) place: crate::targets::Place,
     /// This frame engine's parent link for `postMessage`/frame scripting.
     pub(crate) frame_parent: Option<crate::frames::FrameParent>,
-    /// The `<iframe name>` this frame engine started with (`window.name`).
-    pub(crate) frame_name: Option<String>,
     /// Origin of the document that opened this tab with `window.open`
     /// (`window.opener`), for every document the tab shows.
     pub(crate) opener: Option<String>,
@@ -503,6 +516,7 @@ impl Drop for Engine {
         self.frames.clear();
         self.focus_frame = None;
         self.hover_frame = None;
+        self.place.leave();
     }
 }
 
@@ -513,9 +527,11 @@ impl Engine {
         sink: Arc<dyn EventSink>,
         port: CommandPort,
     ) -> Engine {
+        let out = Outbox { sink, tab };
         Engine {
             services,
-            out: Outbox { sink, tab },
+            place: crate::targets::Place::of_tab(out.clone(), port.wake.clone()),
+            out,
             wake: port.wake,
             wake_pending: false,
             script_wake_queued: Arc::new(AtomicBool::new(false)),
@@ -569,7 +585,6 @@ impl Engine {
             sandbox: Sandbox::NONE,
             frame_srcdoc: None,
             frame_parent: None,
-            frame_name: None,
             opener: None,
             frame_inbox: None,
             frame_early: None,
@@ -699,6 +714,9 @@ impl Engine {
                 }
                 if st.loader.busy() {
                     at(now + POLL_INTERVAL);
+                }
+                if st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
+                    at(now);
                 }
                 if self.visible {
                     if self.frame_dirty || st.needs_update() {
@@ -1007,7 +1025,21 @@ impl Engine {
                         .deliver_window_message(message, &origin, from);
                 }
             }
+            EngineCommand::ContextMessage {
+                message,
+                origin,
+                from,
+                target,
+            } => {
+                let target = (target != "*").then(|| parse_origin(&target));
+                if self.accepts_message(target.as_ref()) {
+                    self.with_script(|ctx| ctx.deliver_context_message(message, &origin, from));
+                }
+            }
             EngineCommand::PopupClosed(handle) => {
+                if let Some(state) = self.state() {
+                    state.borrow_mut().popups.retain(|_, h| *h != handle);
+                }
                 if let Content::Page(page) = &self.content
                     && let Some(script) = &page.script
                 {
@@ -1054,7 +1086,7 @@ impl Engine {
     /// The `<iframe name>` of this frame's element changed: `window.name`
     /// follows it (a browsing-context rename does not reload the frame).
     fn set_script_window_name(&mut self, name: String) {
-        self.frame_name = Some(name.clone());
+        self.place.set_name(&name);
         self.with_script(|ctx| ctx.set_window_name(&name));
     }
 
@@ -1187,8 +1219,9 @@ impl Engine {
             let origin = parent.container.parent.origin.ascii_serialization();
             ctx.set_frame_info(&origin, false);
         }
-        if let Some(name) = &self.frame_name {
-            ctx.set_window_name(name);
+        let name = self.place.name();
+        if !name.is_empty() {
+            ctx.set_window_name(&name);
         }
         if let Some(origin) = &self.opener {
             ctx.set_opener(Some(origin));
@@ -1281,7 +1314,9 @@ impl Engine {
     pub fn with_activation<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> R {
         let state = self.state();
         if let Some(state) = &state {
-            state.borrow_mut().user_activation = true;
+            let mut st = state.borrow_mut();
+            st.user_activation = true;
+            st.user_activated = true;
         }
         let result = f(self);
         if let Some(state) = &state {
@@ -1301,6 +1336,7 @@ impl Engine {
         trace.mark("frames");
         if let Some(state) = self.state() {
             state.borrow_mut().poll_loader();
+            self.report_violations();
             self.pdf_poll();
             self.deliver_resource_timings();
             trace.mark("loader");
@@ -1349,6 +1385,9 @@ impl Engine {
         trace.mark("render");
         self.autofill_script_login_check();
         self.sync_frames();
+        if let Some(state) = self.state() {
+            state.borrow_mut().follow_early();
+        }
         self.maybe_finish_load();
         self.local_due = self.frames_due();
         trace.mark("finish");
@@ -1427,9 +1466,9 @@ impl Engine {
                 }
                 Some(Task::JavascriptUrl { url, activation }) => {
                     if activation {
-                        self.run_javascript_url(&url);
+                        self.with_activation(|engine| engine.run_own_script_url(&url));
                     } else {
-                        self.with_script(|ctx| ctx.run_javascript_url(&url));
+                        self.run_own_script_url(&url);
                     }
                 }
                 Some(Task::MediaInserted(node)) => {

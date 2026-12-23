@@ -2311,7 +2311,7 @@ impl<'a> Ctx<'a> {
             .then(|| self.match_rules(self.vctx, styles, id, el, tree))
             .filter(|v| *v != buf);
 
-        let inline = el.attr("style").filter(|s| !s.trim().is_empty());
+        let inline = el.inline_style().filter(|s| !s.trim().is_empty());
         if inline.is_some()
             || buf
                 .iter()
