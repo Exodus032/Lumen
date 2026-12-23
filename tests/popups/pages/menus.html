@@ -2,7 +2,7 @@
 <div style="margin:60px 0 0 300px"><button id="tog" popovertarget="pop">menu</button></div>
 <div id="pop" popover style="margin:0;inset:auto;position:absolute">popover text</div>
 <div id="man" popover="manual">manual</div>
-<div id="auto1" popover>outer <button id="sub" popovertarget="auto2">sub</button><div id="auto2" popover>inner</div></div>
+<div id="auto1" popover style="width:120px">outer <button id="sub" popovertarget="auto2">sub</button><div id="auto2" popover>inner</div></div>
 <select id="s"><option>short</option><option>a much longer option label</option></select>
 <script>
 const box=id=>({eval:"(()=>{const r=document.getElementById('"+id+"').getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(Math.round).join()})()"});
