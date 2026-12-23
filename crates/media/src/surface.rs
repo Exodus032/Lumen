@@ -157,7 +157,11 @@ impl SharedSurface {
     fn frame(&self) -> Option<ImageRef> {
         let mut slot = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            let packed = self.packed.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+            let packed = self
+                .packed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()?;
             let mut pixels = Vec::new();
             crate::yuv::to_rgba(&packed, &mut pixels);
             let mut image = DecodedImage::raster(packed.width, packed.height, pixels);

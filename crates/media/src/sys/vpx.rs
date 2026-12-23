@@ -22,7 +22,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use super::com::ComGuard;
-use super::nv12::{Geometry, OutputBuffer, select_output};
+use super::nv12::{Geometry, OutputBuffer, read_frame, select_output};
 use crate::convert::Nv12Frame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +261,7 @@ impl VpxDecoder {
         };
         let mut outputs = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
-            pSample: ManuallyDrop::new(ours.clone()),
+            pSample: ManuallyDrop::new(ours),
             dwStatus: 0,
             pEvents: ManuallyDrop::new(None),
         }];
@@ -273,7 +273,10 @@ impl VpxDecoder {
         let _events = unsafe { ManuallyDrop::take(&mut outputs[0].pEvents) };
         match result {
             Ok(()) => {}
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                self.output.unused(produced);
+                return Ok(None);
+            }
             Err(e)
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
@@ -300,7 +303,7 @@ impl VpxDecoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        self.output.read(&sample, &self.geometry, pts, dur).map(Some)
+        read_frame(&sample, &self.geometry, pts, dur).map(Some)
     }
 
     /// A frame the caller is done with: its memory serves the next one.

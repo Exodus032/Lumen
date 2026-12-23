@@ -17,7 +17,7 @@ pub const AUDIO_QUOTA: usize = 3 << 20;
 pub const RETAIN_SECONDS: f64 = 10.0;
 /// Played coded video kept, to continue from its keyframe with a new decoder.
 /// A longer group of pictures is not kept (and its decoder stays).
-pub const REPLAY_BYTES: usize = 6 << 20;
+pub const REPLAY_BYTES: usize = 4 << 20;
 
 /// One coded frame or audio access unit.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -188,7 +188,9 @@ impl TrackBuffer {
     /// The video keyframe decoding has to start at to show `t`, if it is
     /// still here.
     fn keyframe_for(&self, t: f64) -> Option<usize> {
-        self.samples.iter().rposition(|s| s.keyframe && s.pts <= t + 1e-3)
+        self.samples
+            .iter()
+            .rposition(|s| s.keyframe && s.pts <= t + 1e-3)
     }
 
     /// Whether a new decoder can show `t` ([`Self::replay`]).
@@ -218,7 +220,12 @@ impl TrackBuffer {
         self.played += sample.data.len();
         self.playhead = self.playhead.max(sample.pts + sample.dur);
         let next = |samples: &VecDeque<Sample>, pos: usize| {
-            samples.iter().take(pos).skip(1).position(|s| s.keyframe).map(|at| at + 1)
+            samples
+                .iter()
+                .take(pos)
+                .skip(1)
+                .position(|s| s.keyframe)
+                .map(|at| at + 1)
         };
         while let Some(at) = next(&self.samples, self.pos)
             && (self.samples[at].pts <= clock || !self.samples[0].keyframe)
@@ -514,7 +521,11 @@ mod tests {
         assert_eq!((buffer.bytes, buffer.played), (550, 350));
         assert!(buffer.can_replay(0.9));
         buffer.take_video(1.0).expect("sample");
-        assert_eq!((buffer.bytes, buffer.played), (540, 60), "the first is over");
+        assert_eq!(
+            (buffer.bytes, buffer.played),
+            (540, 60),
+            "the first is over"
+        );
         assert!(!buffer.can_replay(0.9));
         assert!(buffer.replay(1.1));
         let next = buffer.peek().expect("sample");

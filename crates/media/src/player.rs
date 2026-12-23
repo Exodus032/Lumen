@@ -23,16 +23,13 @@ use crate::mp4::{self, Codec, Kind};
 use crate::segment::{Container, SegmentParser};
 use crate::source::RangeLoader;
 use crate::surface::Surface;
+use crate::frame_queue::{Decoded, FrameQueue};
 use crate::idle::{Idle, Use};
 use crate::track_out::TrackOut;
 use crate::track_buffer::{AUDIO_QUOTA, TrackBuffer, VIDEO_QUOTA};
 
 /// How far ahead of the clock the decoder is allowed to run (seconds).
 const DECODE_AHEAD: f64 = 2.0;
-/// Decoded frames waiting for their time: this many (3.1 MB each at 1080p)
-/// or, of larger ones, as many as fit, but two.
-const MAX_DECODED: usize = 3;
-const MAX_DECODED_BYTES: usize = 12 << 20;
 /// How often a player that holds no decoder looks whether it needs one.
 const RESTING_WAIT: Duration = Duration::from_millis(50);
 /// A thread with nothing to do until the next call sleeps this long.
@@ -49,7 +46,7 @@ const PREROLL: f64 = 0.1;
 /// Progressive read-ahead kept in the track buffers: so many bytes if they
 /// are enough seconds, else up to the most. A video that was never played
 /// needs little more than its first frame.
-const VIDEO_FETCH_AHEAD: (usize, f64) = (4 << 20, 4.0);
+const VIDEO_FETCH_AHEAD: (usize, f64) = (3 << 20, 4.0);
 const VIDEO_FETCH_UNTOUCHED: (usize, f64) = (1 << 20, 0.5);
 const VIDEO_FETCH_MOST: usize = 12 << 20;
 const AUDIO_FETCH_AHEAD: usize = 1 << 20;
@@ -152,6 +149,8 @@ struct Shared {
     capture: Mutex<Capture>,
     /// The element is on screen ([`MediaPlayer::set_visible`]).
     visible: AtomicBool,
+    /// No decoder and no waiting frames (`idle.rs`).
+    resting: AtomicBool,
 }
 
 #[derive(Default)]
@@ -197,6 +196,7 @@ impl Shared {
             waker,
             capture: Mutex::default(),
             visible: AtomicBool::new(true),
+            resting: AtomicBool::new(false),
         }
     }
 
@@ -530,6 +530,11 @@ impl Player {
 
     pub fn has_audio(&self) -> bool {
         self.shared.has_audio.load(Ordering::Acquire)
+    }
+
+    /// Whether the player let its decoder and its decoded frames go.
+    pub fn resting(&self) -> bool {
+        self.shared.resting.load(Ordering::Acquire)
     }
 
     pub fn video_size(&self) -> Option<(u32, u32)> {
@@ -1096,54 +1101,6 @@ fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
 /// A picture was looked at this recently: it is on screen.
 const READ_MS: u64 = 300;
 
-struct Decoded {
-    frame: Nv12Frame,
-    /// How to convert it: of its own quality.
-    opts: convert::Options,
-}
-
-/// Decoded frames by presentation time.
-#[derive(Default)]
-struct FrameQueue {
-    frames: VecDeque<Decoded>,
-    bytes: usize,
-}
-
-impl FrameQueue {
-    fn full(&self) -> bool {
-        let count = self.frames.len();
-        let next = self.frames.back().map_or(0, |f| f.frame.data.len());
-        count >= MAX_DECODED || (count >= 2 && self.bytes + next > MAX_DECODED_BYTES)
-    }
-
-    fn push(&mut self, frame: Nv12Frame, opts: convert::Options) {
-        self.bytes += frame.data.len();
-        // (In order already, but for streams that do not state how far they
-        // reorder.)
-        let at = self.frames.iter().rposition(|f| f.frame.pts <= frame.pts);
-        self.frames
-            .insert(at.map_or(0, |at| at + 1), Decoded { frame, opts });
-    }
-
-    fn front(&self) -> Option<&Decoded> {
-        self.frames.front()
-    }
-
-    fn pop(&mut self) -> Option<Decoded> {
-        let next = self.frames.pop_front()?;
-        self.bytes -= next.frame.data.len();
-        Some(next)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
-    fn clear(&mut self) {
-        *self = FrameQueue::default();
-    }
-}
-
 /// Give a shown or skipped frame's memory back to the decoder.
 fn reuse(decoder: &mut Option<crate::decode::VideoDecoder>, frame: Option<Decoded>) {
     if let (Some(decoder), Some(frame)) = (decoder, frame) {
@@ -1203,6 +1160,7 @@ fn run_decode(
             queue.clear();
             skipped = None;
             resting = false;
+            shared.resting.store(false, Ordering::Release);
             drop_until = target;
             eos_sent = false;
             drained = false;
@@ -1310,6 +1268,7 @@ fn run_decode(
                     drained = false;
                     shared.surface.0.pack();
                 }
+                shared.resting.store(resting, Ordering::Release);
             }
         }
 

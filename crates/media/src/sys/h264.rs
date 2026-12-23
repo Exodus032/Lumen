@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::GUID;
 
 use super::com::ComGuard;
-use super::nv12::{Geometry, OutputBuffer, select_output};
+use super::nv12::{Geometry, OutputBuffer, read_frame, select_output};
 use crate::convert::{Crop, Nv12Frame};
 
 /// Threads of one decoder, enough for 1080p at 60 frames per second. By
@@ -197,7 +197,7 @@ impl H264Decoder {
         };
         let mut outputs = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
-            pSample: ManuallyDrop::new(ours.clone()),
+            pSample: ManuallyDrop::new(ours),
             dwStatus: 0,
             pEvents: ManuallyDrop::new(None),
         }];
@@ -210,6 +210,7 @@ impl H264Decoder {
         match result {
             Ok(()) => {}
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                self.output.unused(produced);
                 return Ok(Some(None));
             }
             Err(e)
@@ -233,7 +234,7 @@ impl H264Decoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        self.output.read(&sample, &self.geometry, pts, dur).map(|frame| Some(Some(frame)))
+        read_frame(&sample, &self.geometry, pts, dur).map(|frame| Some(Some(frame)))
     }
 
     /// A frame the caller is done with: its memory serves the next one.

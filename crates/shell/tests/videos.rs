@@ -1,6 +1,7 @@
-//! What a `<video>` shows before it plays, through the real pipeline and
-//! decoders: its poster until playback starts or the position moves (gnu.org
+//! `<video>` through the real pipeline and decoders. What it shows before it
+//! plays: its poster until playback starts or the position moves (gnu.org
 //! has one over a film that begins black), without a poster the first frame.
+//! And when `autoplay` plays: only on screen, as in Chromium.
 #![cfg(windows)]
 
 use std::cell::RefCell;
@@ -92,6 +93,10 @@ impl Page {
             let event = self.rx.recv_timeout(Duration::from_secs(60)).unwrap().1;
             if done(&event) {
                 return event;
+            }
+            // As the shell answers.
+            if let EngineEvent::ScrollTo(p) = event {
+                self.tx.send(EngineCommand::ScrollPosition(p)).unwrap();
             }
             if let EngineEvent::FrameReady(frame) = event {
                 *self.frame.borrow_mut() = Some(frame);
@@ -237,4 +242,56 @@ fn without_a_poster_the_first_frame_shows() {
     let page = Page::open("src=late.mp4 preload=none");
     page.wait("a frame", |p| p.pixel() == Some(0x00_00_FF));
     assert!(!page.decoded());
+}
+
+/// Chromium's `paused` and events for the same page (muted, no gesture).
+#[test]
+fn muted_autoplay_plays_only_on_screen() {
+    let page = Page::open("src=late.mp4");
+    page.eval(
+        "const log = [];
+         window.films = {};
+         const add = (name, top, attributes) => {
+           const d = document.createElement('div');
+           d.style.cssText = `position:absolute;left:0;top:${top}px`;
+           d.innerHTML = `<video ${attributes} loop src=late.mp4 style='width:300px;height:100px;display:block'></video>`;
+           films[name] = d.firstChild;
+           for (const e of ['play', 'pause']) d.firstChild.addEventListener(e, () => log.push(name + ' ' + e));
+           document.body.append(d);
+         };
+         add('end', 6000, '');
+         add('top', 0, 'autoplay muted');
+         add('below', 3000, 'autoplay muted');
+         add('script', 3100, 'muted');
+         films.script.play();
+         window.state = () => ['top', 'below', 'script'].map(n => films[n].paused ? '-' : n).join() + ' ' + log.splice(0).sort().join();
+         window.playing = names => ['top', 'below', 'script'].filter(n => !films[n].paused).join() === names;
+         0",
+    );
+    let shows = |names: &str, what: &str, log: &str| {
+        page.wait(what, |p| {
+            p.eval(&format!("playing('{names}')")) == "true"
+                && p.eval("Object.values(films).every(f => f.readyState === 4)") == "true"
+        });
+        assert_eq!(
+            page.eval("state().split(' ').slice(1).join(' ')")
+                .trim_matches('"'),
+            log
+        );
+    };
+    shows("top,script", "started", "script play,top play");
+    page.eval("scrollTo(0, 3000); 0");
+    shows("below,script", "scrolled", "below play,top pause");
+    page.eval("scrollTo(0, 0); 0");
+    shows("top,script", "back", "below pause,top play");
+    // What script decides stays.
+    page.eval("films.top.pause(); films.below.play(); scrollTo(0, 3000); 0");
+    shows("below,script", "scripted", "below play,top pause");
+    page.eval("scrollTo(0, 0); 0");
+    page.eval("films.end.muted = true; films.end.play(); 0");
+    page.wait("the last one", |p| p.eval("films.end.paused") == "false");
+    shows("below,script", "unmanaged", "end play");
+    page.eval("films.top.play(); films.top.style.display = 'none'; 0");
+    page.wait("hidden", |p| p.eval("films.top.offsetHeight") == "0");
+    shows("top,below,script", "unmanaged and hidden", "top play");
 }

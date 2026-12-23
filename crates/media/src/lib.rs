@@ -38,6 +38,7 @@ pub mod decode;
 #[cfg(windows)]
 pub mod encode;
 #[cfg(windows)]
+mod frame_queue;
 mod idle;
 pub mod live;
 pub mod mime;

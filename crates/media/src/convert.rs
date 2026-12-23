@@ -17,17 +17,55 @@ pub struct Crop {
     pub height: u32,
 }
 
+/// The bytes of a decoded frame.
+pub enum FrameData {
+    Owned(Vec<u8>),
+    /// Still in the decoder's output buffer.
+    #[cfg(windows)]
+    Decoder(crate::sys::nv12::LockedFrame),
+}
+
+impl std::ops::Deref for FrameData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            FrameData::Owned(data) => data,
+            #[cfg(windows)]
+            FrameData::Decoder(frame) => frame.bytes(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for FrameData {
+    fn from(data: Vec<u8>) -> FrameData {
+        FrameData::Owned(data)
+    }
+}
+
+impl Default for FrameData {
+    fn default() -> FrameData {
+        FrameData::Owned(Vec::new())
+    }
+}
+
+impl std::fmt::Debug for FrameData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.len())
+    }
+}
+
 /// One decoded NV12 frame. `data` holds the luma plane (`stride` bytes per
 /// row, `height` rows) followed by the interleaved chroma plane
 /// (`stride` bytes per row, `height/2` rows).
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Nv12Frame {
     /// Coded size (16-row aligned; may be larger than the display size).
     pub width: u32,
     pub height: u32,
     pub stride: usize,
     pub crop: Crop,
-    pub data: Vec<u8>,
+    pub data: FrameData,
     /// Presentation time in seconds.
     pub pts: f64,
     /// Frame duration in seconds (0 when unknown).
@@ -237,6 +275,14 @@ mod tests {
     use super::*;
 
     /// A uniform NV12 frame with the given Y/U/V values.
+    fn owned(frame: &mut Nv12Frame) -> &mut [u8] {
+        match &mut frame.data {
+            FrameData::Owned(data) => data,
+            #[cfg(windows)]
+            FrameData::Decoder(_) => unreachable!(),
+        }
+    }
+
     fn gray_frame(w: u32, h: u32, y: u8, u: u8, v: u8) -> Nv12Frame {
         let stride = w as usize;
         let mut data = vec![y; stride * h as usize];
@@ -255,7 +301,7 @@ mod tests {
                 width: w,
                 height: h,
             },
-            data,
+            data: data.into(),
             pts: 0.0,
             dur: 0.0,
         }
@@ -325,7 +371,7 @@ mod tests {
         let mut frame = gray_frame(6, 6, 100, 128, 128);
         for y in 1..4 {
             for x in 1..4 {
-                frame.data[y * 6 + x] = 220;
+                owned(&mut frame)[y * 6 + x] = 220;
             }
         }
         frame.crop = Crop {
@@ -350,7 +396,7 @@ mod tests {
         let mut frame = gray_frame(4, 4, 16, 128, 128);
         for y in 0..4 {
             for x in 2..4 {
-                frame.data[y * 4 + x] = 235;
+                owned(&mut frame)[y * 4 + x] = 235;
             }
         }
         let mut out = Vec::new();
