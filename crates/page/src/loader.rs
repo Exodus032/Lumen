@@ -335,6 +335,8 @@ pub(crate) struct Loader {
     epoch: u64,
     /// Images queued or in flight in the current epoch.
     images: HashSet<ImageSource>,
+    /// Links whose sheets are being fetched, once per fetch.
+    sheets: Vec<NodeId>,
     /// `@font-face` fetches queued or in flight in the current epoch.
     fonts: usize,
 }
@@ -350,6 +352,7 @@ impl Loader {
             running: 0,
             epoch: 0,
             images: HashSet::new(),
+            sheets: Vec::new(),
             fonts: 0,
         }
     }
@@ -369,6 +372,11 @@ impl Loader {
                 self.images.insert(source.clone());
             }
             Target::Font { .. } => self.fonts += 1,
+            Target::Sheet {
+                element,
+                inline: false,
+                ..
+            } => self.sheets.push(*element),
             _ => {}
         }
         self.queue.push_back((target, work));
@@ -423,6 +431,15 @@ impl Loader {
                     self.images.remove(source);
                 }
                 Target::Font { .. } => self.fonts = self.fonts.saturating_sub(1),
+                Target::Sheet {
+                    element,
+                    inline: false,
+                    ..
+                } => {
+                    if let Some(i) = self.sheets.iter().position(|e| e == element) {
+                        self.sheets.swap_remove(i);
+                    }
+                }
                 _ => {}
             }
             out.push((done.target, done.payload));
@@ -435,10 +452,15 @@ impl Loader {
         self.running > 0 || !self.queue.is_empty()
     }
 
-    /// Image and web-font fetches the document's `load` event still waits
-    /// for (fonts delay `load` in browsers too).
+    /// Image, web-font and style-sheet fetches the document's `load` event
+    /// still waits for (fonts delay `load` in browsers too).
     pub fn pending_images(&self) -> usize {
-        self.images.len() + self.fonts
+        self.images.len() + self.fonts + self.sheets.len()
+    }
+
+    /// A link among the document's first `parsed` nodes waits for its sheet.
+    pub fn loading_sheet_of(&self, parsed: usize) -> bool {
+        self.sheets.iter().any(|e| e.index() < parsed)
     }
 
     pub fn is_loading_image(&self, source: &ImageSource) -> bool {
@@ -451,5 +473,6 @@ impl Loader {
         self.queue.clear();
         self.images.clear();
         self.fonts = 0;
+        self.sheets.clear();
     }
 }

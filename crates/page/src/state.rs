@@ -1715,6 +1715,11 @@ impl DocState {
                 DomEvent::simple(if ok { "load" } else { "error" }, false, false),
             ));
         }
+        self.queue_hint_events();
+    }
+
+    /// `load` for the resource hints there are.
+    pub(crate) fn queue_hint_events(&mut self) {
         let hints: Vec<NodeId> = self
             .doc
             .descendants(NodeId::ROOT)
@@ -4608,6 +4613,7 @@ mod tests {
             display: Default::default(),
             overrides: Default::default(),
             settings: None,
+            order: 0,
         };
         let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
         let faces: Vec<FontFace> = [300, 400, 700, 800]
