@@ -610,7 +610,10 @@ mod tests {
         /// The (page, width, height) of every render of a whole page.
         fn rendered(&self) -> Vec<(usize, u32, u32)> {
             let renders = self.renders.lock().unwrap();
-            renders.iter().map(|r| (r.page, r.width, r.height)).collect()
+            renders
+                .iter()
+                .map(|r| (r.page, r.width, r.height))
+                .collect()
         }
     }
 
@@ -687,10 +690,7 @@ mod tests {
     fn wanted_pages_render_in_order_within_the_budget() {
         let (r, fake, _) = renderer(false);
         r.want(&[key(1, 10, 20)], &[key(2, 10, 20), key(0, 10, 20)]);
-        assert_eq!(
-            fake.rendered(),
-            [(1, 10, 20), (2, 10, 20), (0, 10, 20)]
-        );
+        assert_eq!(fake.rendered(), [(1, 10, 20), (2, 10, 20), (0, 10, 20)]);
         // Cached ones are not rendered again.
         r.want(&[key(1, 10, 20)], &[]);
         assert_eq!(fake.renders.lock().unwrap().len(), 3);
@@ -764,10 +764,7 @@ mod tests {
         r.want(&[key(0, 10, 20), key(2, 10, 20)], &[]);
         fake.finish();
         fake.finish();
-        assert_eq!(
-            fake.rendered(),
-            [(0, 10, 20), (2, 10, 20), (1, 1000, 500)]
-        );
+        assert_eq!(fake.rendered(), [(0, 10, 20), (2, 10, 20), (1, 1000, 500)]);
         for page in 0..20 {
             r.request(thumbnail(page));
             fake.finish();

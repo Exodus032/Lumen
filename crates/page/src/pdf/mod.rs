@@ -43,11 +43,11 @@ use crate::engine::Engine;
 use crate::forms;
 use crate::state::DocState;
 
-pub(crate) use layout::{Fit, info_title};
 use layout::{
     Arrangement, Layout, SIDEBAR, TOOLBAR, fit_zoom, most_visible, page_top, parse_zoom, rotated,
     step_zoom, zoom_label,
 };
+pub(crate) use layout::{Fit, info_title};
 use panel::{Facts, Panel, Tab};
 use render::{Key as RenderKey, PageImage, Renderer, TILE, Use, page_render};
 use text::{OpenError, Overview, Reader, Refusal};
@@ -178,9 +178,8 @@ pub(crate) fn viewer(
 
     let mut doc = Document::new(url.clone());
     let panel = Panel::new(&mut doc, &title, framed);
-    let sidebar = !framed
-        && viewport.width >= ROOM_FOR_SIDEBAR
-        && !SIDEBAR_CLOSED.load(Ordering::Relaxed);
+    let sidebar =
+        !framed && viewport.width >= ROOM_FOR_SIDEBAR && !SIDEBAR_CLOSED.load(Ordering::Relaxed);
     let mut view = Box::new(PdfView {
         renderer: Renderer::new(Arc::new(Locked), waker),
         text,
@@ -566,7 +565,9 @@ enum Action {
     RotateRight,
     Download,
     /// The copy with the changed fields, or the original.
-    Save { changed: bool },
+    Save {
+        changed: bool,
+    },
     Print,
     Sidebar,
     ChooseTab(Tab),

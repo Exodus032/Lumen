@@ -208,8 +208,7 @@ impl File {
         let id = id.array().first().map(|o| self.resolve(o));
         let id = id.as_ref().and_then(Obj::string).unwrap_or(&[]);
         let value = |d: &Dict, key: &str| self.value(d, key);
-        let security =
-            Security::unlock(dict, value, id, password).map_err(OpenError::Encrypted)?;
+        let security = Security::unlock(dict, value, id, password).map_err(OpenError::Encrypted)?;
         self.security = Some(security);
         self.forget();
         Ok(())

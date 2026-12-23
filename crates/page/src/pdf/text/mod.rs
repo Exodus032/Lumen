@@ -25,9 +25,9 @@ use std::sync::Arc;
 
 use assemble::Assembler;
 use content::{Fonts, Interpreter, Matrix};
-use file::{File, MAX_STREAM, Page};
 pub(crate) use crypt::Refusal;
 pub(crate) use file::OpenError;
+use file::{File, MAX_STREAM, Page};
 pub(crate) use forms::{Edits, Field, Kind, Value};
 pub(super) use links::{Link, Target};
 pub(crate) use overview::{OutlineItem, Overview};

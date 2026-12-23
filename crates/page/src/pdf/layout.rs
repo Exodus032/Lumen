@@ -452,11 +452,15 @@ mod tests {
         let l = layout(&[LETTER], &how, 1.0, 1280.0);
         assert_eq!(l.pages[0].x, 382.5);
         // Presenting: the page fills the height.
-        let how = Arrangement {
-            top: 0.0,
-            ..PLAIN
-        };
-        let z = fit_zoom(Fit::Height, &[LETTER], &how, Size::new(1920.0, 1066.0), 0, 1.0);
+        let how = Arrangement { top: 0.0, ..PLAIN };
+        let z = fit_zoom(
+            Fit::Height,
+            &[LETTER],
+            &how,
+            Size::new(1920.0, 1066.0),
+            0,
+            1.0,
+        );
         assert_eq!(z, 1.0);
     }
 
@@ -506,7 +510,10 @@ mod tests {
         assert_eq!(most_visible(&l, top, TOOLBAR, 724.0), 1);
         assert_eq!(page_top(&l, 0, 1.0, TOOLBAR), 0.0);
         assert_eq!(page_top(&l, 2, 1.0, TOOLBAR), l.pages[2].y - 3.0 - 56.0);
-        assert_eq!(most_visible(&l, page_top(&l, 2, 1.0, TOOLBAR), TOOLBAR, 724.0), 2);
+        assert_eq!(
+            most_visible(&l, page_top(&l, 2, 1.0, TOOLBAR), TOOLBAR, 724.0),
+            2
+        );
     }
 
     #[test]

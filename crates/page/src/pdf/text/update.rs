@@ -109,9 +109,7 @@ impl<'a> Update<'a> {
                         Some(key) => key.encrypt_stream(data),
                         None => data.clone(),
                     };
-                    out.extend(
-                        format!("<< {dict} /Length {} >>\nstream\n", data.len()).bytes(),
-                    );
+                    out.extend(format!("<< {dict} /Length {} >>\nstream\n", data.len()).bytes());
                     out.extend(data);
                     out.extend_from_slice(b"\nendstream");
                 }
@@ -228,7 +226,10 @@ pub(super) fn with(dict: &Dict, changes: &[(&str, Obj)]) -> Obj {
 
 /// `text` as a PDF text string: PDFDocEncoding when ASCII, else UTF-16BE.
 pub(super) fn text_object(text: &str) -> Obj {
-    if text.bytes().all(|b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t')) {
+    if text
+        .bytes()
+        .all(|b| (0x20..0x7F).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t'))
+    {
         return Obj::Str(text.as_bytes().into());
     }
     let units = std::iter::once(0xFEFF).chain(text.encode_utf16());

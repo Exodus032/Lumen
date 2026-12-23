@@ -1020,7 +1020,10 @@ impl lumen_common::media::PdfDocument for TestPdf {
         done: lumen_common::media::PdfRenderDone,
     ) {
         let (width, height) = request.size();
-        self.renders.lock().unwrap().push((request.page, width, height));
+        self.renders
+            .lock()
+            .unwrap()
+            .push((request.page, width, height));
         done(Some(vec![128; width as usize * height as usize * 4]));
     }
 }
@@ -1134,10 +1137,7 @@ impl MediaService for TestMedia {
         if encrypted && source.password.as_str() != "user" {
             return Some(Err(lumen_common::Error::Decode("locked".to_owned())));
         }
-        self.pdf_updates
-            .lock()
-            .unwrap()
-            .push(source.update.clone());
+        self.pdf_updates.lock().unwrap().push(source.update.clone());
         let pages = bytes.windows(5).filter(|w| w == b"/Page").count().max(1);
         Some(Ok(Arc::new(TestPdf {
             pages,

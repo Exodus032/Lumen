@@ -436,12 +436,8 @@ const SBOX: ([u8; 256], [u8; 256]) = {
         if q & 0x80 != 0 {
             q ^= 0x09;
         }
-        let v = q
-            ^ q.rotate_left(1)
-            ^ q.rotate_left(2)
-            ^ q.rotate_left(3)
-            ^ q.rotate_left(4)
-            ^ 0x63;
+        let v =
+            q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63;
         s[p as usize] = v;
         inverse[v as usize] = p;
         if p == 1 {
@@ -583,14 +579,17 @@ fn blocks(parts: &[&[u8]], block: usize, length: usize, little: bool) -> Vec<u8>
 }
 
 pub(super) fn md5(parts: &[&[u8]]) -> [u8; 16] {
-    const SHIFTS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    const SHIFTS: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
     let constants: [u32; 64] =
         std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
     let mut h: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
     for chunk in blocks(parts, 64, 8, true).as_chunks::<64>().0 {
-        let w = |i: usize| {
-            u32::from_le_bytes(chunk[4 * i..4 * i + 4].try_into().expect("4 bytes"))
-        };
+        let w = |i: usize| u32::from_le_bytes(chunk[4 * i..4 * i + 4].try_into().expect("4 bytes"));
         let [mut a, mut b, mut c, mut d] = h;
         for i in 0..64 {
             let (f, g) = match i / 16 {
@@ -794,7 +793,10 @@ mod tests {
 
     #[test]
     fn hashes_match_their_published_vectors() {
-        assert_eq!(hex(&md5(&[b"a", b"bc"])), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(&md5(&[b"a", b"bc"])),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
         assert_eq!(hex(&md5(&[])), "d41d8cd98f00b204e9800998ecf8427e");
         // 62 bytes: the length needs a second block.
         assert_eq!(

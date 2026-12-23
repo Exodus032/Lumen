@@ -542,7 +542,9 @@ fn locked_files_ask_for_their_password() {
     until_layout(&h, |l| l.text.contains("Incorrect password").then_some(()));
     type_text(&h, "user");
     h.input(key(NamedKey::Enter));
-    until_layout(&h, |l| (!l.text.contains("Password required")).then_some(()));
+    until_layout(&h, |l| {
+        (!l.text.contains("Password required")).then_some(())
+    });
     let mut shown = false;
     for _ in 0..200 {
         shown = !h.media.pdf_renders.lock().unwrap().is_empty();
@@ -561,7 +563,11 @@ fn locked_files_ask_for_their_password() {
         h.until(titled);
     }
     let last = h.layout.last();
-    assert!(last.controls.values().all(|c| c.value.as_deref() != Some("user")));
+    assert!(
+        last.controls
+            .values()
+            .all(|c| c.value.as_deref() != Some("user"))
+    );
     // A saved copy is still encrypted.
     h.input(ctrl('s'));
     assert_eq!(saved(&h), ("report.pdf".to_owned(), body.to_vec()));
@@ -630,7 +636,10 @@ fn the_sidebar_leads_through_the_document() {
     choose(&h, "file:0");
     let (name, body) = saved(&h);
     assert_eq!(body, b"hello");
-    assert!(name.ends_with("notes.txt") && !name.contains(['/', '\\']), "{name}");
+    assert!(
+        name.ends_with("notes.txt") && !name.contains(['/', '\\']),
+        "{name}"
+    );
 
     // The properties, closed with Escape.
     choose(&h, "more");
@@ -641,7 +650,13 @@ fn the_sidebar_leads_through_the_document() {
             .then(|| l.text.clone())
             .filter(|t| t.contains("File name:"))
     });
-    for fact in ["report.pdf", "Ada", "1/2/24, 3:04:05 AM", "1.6", "8.50 \u{D7} 11.00 in"] {
+    for fact in [
+        "report.pdf",
+        "Ada",
+        "1/2/24, 3:04:05 AM",
+        "1.6",
+        "8.50 \u{D7} 11.00 in",
+    ] {
         assert!(text.contains(fact), "{fact} is missing in {text}");
     }
     h.input(key(NamedKey::Escape));
@@ -667,7 +682,11 @@ fn the_sidebar_leads_through_the_document() {
     let z = 600.0 / 1066.0;
     assert!(rendered(
         &h,
-        (0, (816.0f32 * z).round() as u32, (1056.0f32 * z).round() as u32)
+        (
+            0,
+            (816.0f32 * z).round() as u32,
+            (1056.0f32 * z).round() as u32
+        )
     ));
     h.input(InputEvent::KeyDown(KeyEvent {
         key: Key::Character(' '),
@@ -704,7 +723,10 @@ fn form_fields_are_filled_in_and_saved() {
     h.input(key(NamedKey::Enter));
     let update = String::from_utf8_lossy(&changed(1)).into_owned();
     // As UTF-16, and written out for the renderer.
-    assert!(update.contains("FEFF005A006F00EB") && update.contains("<5A6FEB> Tj"), "{update}");
+    assert!(
+        update.contains("FEFF005A006F00EB") && update.contains("<5A6FEB> Tj"),
+        "{update}"
+    );
     // A check box.
     click(&h, point_of(&h, fields[1]));
     assert!(String::from_utf8_lossy(&changed(2)).contains("/AS /Yes"));
@@ -741,11 +763,15 @@ fn large_zooms_render_tiles_of_what_is_in_view() {
     let renders = h.media.pdf_renders.lock().unwrap().clone();
     assert!(renders.iter().all(|r| r.1 * r.2 <= 1 << 20), "{renders:?}");
     // The 800 × 544 px in view touch four tiles at most.
-    let tiles = renders.iter().filter(|r| r.0 == 0 && r.1 <= 768 && r.2 <= 768);
+    let tiles = renders
+        .iter()
+        .filter(|r| r.0 == 0 && r.1 <= 768 && r.2 <= 768);
     assert!((1..=4).contains(&tiles.count()), "{renders:?}");
     // They are drawn pixel for pixel.
     let events = h.until(|e| {
-        let list = frames(std::slice::from_ref(e)).pop().map(|f| f.display_list.clone());
+        let list = frames(std::slice::from_ref(e))
+            .pop()
+            .map(|f| f.display_list.clone());
         list.is_some_and(|l| {
             l.items.iter().any(|i| {
                 matches!(i, DisplayItem::Image { rect, image, .. }

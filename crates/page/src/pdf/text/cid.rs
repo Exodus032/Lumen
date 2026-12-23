@@ -179,8 +179,9 @@ fn predefined(name: &str) -> Option<(&'static str, &str, Option<u32>)> {
 impl Codes {
     fn load(name: &str, ascii: Option<u32>) -> Option<Codes> {
         let (_, data) = table(name)?;
-        let counts: [usize; 4] =
-            std::array::from_fn(|i| usize::from(u16::from_le_bytes([data[2 * i], data[2 * i + 1]])));
+        let counts: [usize; 4] = std::array::from_fn(|i| {
+            usize::from(u16::from_le_bytes([data[2 * i], data[2 * i + 1]]))
+        });
         let size = |at: usize| -> Option<usize> {
             Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
         };
@@ -234,7 +235,11 @@ impl Codes {
             Lead::ShiftJis => matches!(first, 0x81..=0x9F | 0xE0..=0xFC),
             Lead::High | Lead::Gb18030 | Lead::CnsEuc => {
                 // Mac encodings have single bytes at both ends.
-                first >= 0x81 && !self.runs.iter().any(|r| r.0 == 1 && (r.1..r.1 + r.2).contains(&first.into()))
+                first >= 0x81
+                    && !self
+                        .runs
+                        .iter()
+                        .any(|r| r.0 == 1 && (r.1..r.1 + r.2).contains(&first.into()))
             }
         };
         let four = match self.lead {
@@ -287,10 +292,16 @@ impl Tables {
     pub fn cmap(&self, name: &str) -> Option<(Codes, Rc<Collection>)> {
         let base = match name {
             "V" => "H",
-            _ => name.strip_suffix("-H").or(name.strip_suffix("-V")).unwrap_or(name),
+            _ => name
+                .strip_suffix("-H")
+                .or(name.strip_suffix("-V"))
+                .unwrap_or(name),
         };
         let (ordering, table, ascii) = predefined(base)?;
-        Some((Codes::load(table, ascii)?, self.collection(ordering.as_bytes())?))
+        Some((
+            Codes::load(table, ascii)?,
+            self.collection(ordering.as_bytes())?,
+        ))
     }
 }
 
@@ -345,7 +356,11 @@ mod tests {
     fn legacy_codes_lead_to_text() {
         let tables = Tables::default();
         for (name, bytes, expected) in [
-            ("90ms-RKSJ-H", &b"\x93\xFA\x96{A\xB1"[..], "\u{65E5}\u{672C}A\u{FF71}"),
+            (
+                "90ms-RKSJ-H",
+                &b"\x93\xFA\x96{A\xB1"[..],
+                "\u{65E5}\u{672C}A\u{FF71}",
+            ),
             ("H", b"\x46\x7C\x4B\x5C", "\u{65E5}\u{672C}"),
             ("V", b"\x46\x7C", "\u{65E5}"),
             ("EUC-H", b"\xC6\xFCz", "\u{65E5}z"),
