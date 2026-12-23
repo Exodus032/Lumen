@@ -492,9 +492,24 @@ pub trait ScriptHost {
         false
     }
 
-    /// The document's `@font-face` rules (`document.fonts` lists them) and
-    /// whether each was fetched for use.
-    fn css_font_faces(&mut self) -> Vec<(crate::style::FontFace, bool)> {
+    /// The document's `@font-face` rules (`document.fonts` lists them), with
+    /// the loads its text asks for started.
+    fn css_font_faces(&mut self) -> Vec<(crate::style::FontFace, crate::style::FontStatus)> {
+        Vec::new()
+    }
+
+    /// The faces of [`Self::css_font_faces`] (by index) that `text` in
+    /// `families` (lowercase) at `weight` and `style` uses; starts loading
+    /// them if `load`.
+    fn match_font_faces(
+        &mut self,
+        families: &[String],
+        weight: crate::style::FontWeight,
+        style: crate::style::FontStyle,
+        text: &str,
+        load: bool,
+    ) -> Vec<usize> {
+        let _ = (families, weight, style, text, load);
         Vec::new()
     }
 
@@ -1473,6 +1488,9 @@ pub trait ScriptContext {
     fn motion(&mut self, events: &[crate::style::MotionEvent]) {
         let _ = events;
     }
+
+    /// Faces of [`ScriptHost::css_font_faces`] loaded or failed.
+    fn fonts_changed(&mut self) {}
 
     /// Run the registered animation frame callbacks with
     /// `performance.now()`-style `timestamp_ms`.

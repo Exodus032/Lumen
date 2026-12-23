@@ -1510,6 +1510,9 @@ impl Engine {
                         self.run_own_script_url(&url);
                     }
                 }
+                Some(Task::FontsChanged) => {
+                    self.with_script(|ctx| ctx.fonts_changed());
+                }
                 Some(Task::MediaInserted(node)) => {
                     self.with_script(|ctx| ctx.media_inserted(node));
                 }

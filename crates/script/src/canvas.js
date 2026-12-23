@@ -728,6 +728,11 @@ function opClip(k, path, rule) {
   k.clipDepth++;
   mark(k);
 }
+// Loads the document's web fonts for text (Latin ones when the font is set).
+function useFont(k, text) {
+  const f = k.fontSpec;
+  if (N.matchFontFaces) N.matchFontFaces(f.family, f.weight, f.style, text, true);
+}
 // `fillText`/`strokeText` `maxWidth` condense factor (1 = no scaling).
 function textScale(k, text, maxWidth) {
   if (maxWidth === undefined) return 1;
@@ -738,6 +743,7 @@ function textScale(k, text, maxWidth) {
 }
 function opText(k, text, x, y, stroke, maxWidth) {
   if (!k.handle) return;
+  if (/[^\0-\x7f]/.test(text)) useFont(k, String(text));
   const w = k.w;
   const xscale = textScale(k, text, maxWidth);
   w.u8(stroke ? 12 : 11); writeM(w, k); writeStyle(w, k, stroke); writeCommon(w, k);
@@ -1150,6 +1156,7 @@ defineProps(P, {
   strokeText(text, x, y, maxWidth) { opText(this[KEY], text, num(x), num(y), true, maxWidth); },
   measureText(text) {
     const k = this[KEY];
+    if (/[^\0-\x7f]/.test(text)) useFont(k, String(text));
     const m = C.measure(k.font, String(text), dirCode(k), alignCode(k.align));
     const t = Object.create(TextMetrics.prototype);
     Object.defineProperty(t, KEY, { value: m, configurable: true });
@@ -1338,7 +1345,7 @@ getters(P, {
   shadowOffsetY: [function () { return this[KEY].shadowY; }, function (v) { v = +v; if (isFinite(v)) this[KEY].shadowY = v; }],
   font: [function () { return this[KEY].font; }, function (v) {
     const f = parseFont(v);
-    if (f) { this[KEY].fontSpec = f; this[KEY].font = fontString(f); }
+    if (f) { this[KEY].fontSpec = f; this[KEY].font = fontString(f); useFont(this[KEY], ' '); }
   }],
   textAlign: [function () { return this[KEY].align; }, function (v) { const s = String(v).toLowerCase(); if (s === 'start' || s === 'end' || s === 'left' || s === 'right' || s === 'center') this[KEY].align = s; }],
   textBaseline: [function () { return this[KEY].baseline; }, function (v) { const s = String(v).toLowerCase(); if (s === 'top' || s === 'hanging' || s === 'middle' || s === 'alphabetic' || s === 'ideographic' || s === 'bottom') this[KEY].baseline = s; }],

@@ -176,6 +176,54 @@ impl FontDescriptor {
     }
 }
 
+/// A text system whose descriptors without web fonts get those of a document
+/// (canvases name fonts, not styles).
+pub struct ScopedText<'a> {
+    pub system: &'a dyn TextSystem,
+    pub scope: FontScope,
+}
+
+impl ScopedText<'_> {
+    fn scoped(&self, font: &FontDescriptor) -> FontDescriptor {
+        FontDescriptor {
+            scope: self.scope,
+            ..font.clone()
+        }
+    }
+}
+
+impl TextSystem for ScopedText<'_> {
+    fn font_metrics(&self, font: &FontDescriptor) -> FontMetrics {
+        self.system.font_metrics(&self.scoped(font))
+    }
+
+    fn face_metrics(&self, key: FontKey, size: f32) -> Option<FontMetrics> {
+        self.system.face_metrics(key, size)
+    }
+
+    fn control_char_widths(&self, font: &FontDescriptor) -> ControlCharWidths {
+        self.system.control_char_widths(&self.scoped(font))
+    }
+
+    fn shape_with_direction(
+        &self,
+        text: &str,
+        font: &FontDescriptor,
+        direction: Direction,
+    ) -> ShapedText {
+        self.system
+            .shape_with_direction(text, &self.scoped(font), direction)
+    }
+
+    fn rasterize_glyph(&self, key: &GlyphKey) -> Option<Arc<GlyphImage>> {
+        self.system.rasterize_glyph(key)
+    }
+
+    fn glyph_outline(&self, font: FontKey, glyph_id: u16) -> Option<GlyphOutline> {
+        self.system.glyph_outline(font, glyph_id)
+    }
+}
+
 /// Vertical metrics of the primary font in px (all non-negative).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FontMetrics {

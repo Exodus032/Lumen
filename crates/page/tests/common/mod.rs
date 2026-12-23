@@ -187,6 +187,7 @@ impl StyleEngine for FakeStyle {
                     display: Default::default(),
                     overrides: Default::default(),
                     settings: None,
+                    order: 0,
                 })
             })
             .collect();

@@ -25,6 +25,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use lumen_common::EngineServices;
 use lumen_common::canvas::{CanvasImage, CanvasService, CanvasSources, HitTest};
 use lumen_common::dom::NodeId;
+use lumen_common::text::{FontScope, ScopedText};
 use rquickjs::function::Opt;
 use rquickjs::{ArrayBuffer, Ctx, Function, IntoJs, Object, Result, Value};
 
@@ -155,9 +156,18 @@ struct CanvasBackend {
     handles: Rc<RefCell<Handles>>,
     pixels: Rc<dyn Fn(u32) -> Option<CanvasImage>>,
     paint: Rc<dyn Fn()>,
+    /// Whose web fonts text may use.
+    fonts: Rc<dyn Fn() -> FontScope>,
 }
 
 impl CanvasBackend {
+    fn document_text(&self) -> ScopedText<'_> {
+        ScopedText {
+            system: self.services.text.as_ref(),
+            scope: (self.fonts)(),
+        }
+    }
+
     /// A new surface belongs to the realm.
     fn own(&self, handle: Option<u32>) -> Nullable<u32> {
         if let Some(handle) = handle {
@@ -184,6 +194,7 @@ impl CanvasSources for &CanvasBackend {
 /// Build `C` for a document realm.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
     let pixels_s = s.clone();
+    let fonts_s = s.clone();
     let backend = CanvasBackend {
         services: s.services.clone(),
         handles: s.canvas_handles.clone(),
@@ -194,6 +205,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 .image_pixels(NodeId::from_index(raw as usize))
         }),
         paint: Rc::new(|| {}),
+        fonts: Rc::new(move || fonts_s.with_doc(|d| d.font_scope)),
     };
     let c = install_common(ctx, &backend)?;
 
@@ -303,6 +315,7 @@ pub(crate) fn install_worker<'js>(
         handles,
         pixels: Rc::new(|_| None),
         paint: wake,
+        fonts: Rc::new(|| FontScope::NONE),
     };
     install_common(ctx, &backend)
 }
@@ -436,7 +449,7 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
             handle,
             &ops,
             &strings,
-            sh.services.text.as_ref(),
+            &sh.document_text(),
             &mut &sh,
         );
         if drawn {
@@ -514,7 +527,7 @@ fn install_common<'js>(ctx: &Ctx<'js>, backend: &CanvasBackend) -> Result<Object
      -> Vec<f32> {
         sh.services
             .canvas
-            .measure_text(&font, &content, direction, align, sh.services.text.as_ref())
+            .measure_text(&font, &content, direction, align, &sh.document_text())
             .to_vec()
     });
     // `isPointInPath`/`isPointInStroke`: the path bytes plus a packed

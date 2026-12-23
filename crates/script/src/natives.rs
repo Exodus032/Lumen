@@ -2756,14 +2756,38 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         };
         sh.host.borrow_mut().add_font_face(face, bytes)
     });
-    // `[family, style, weight, unicodeRange, loaded ? "1" : ""]` of the
-    // `@font-face` rules.
+    // The indices in `cssFontFaces` of the faces `text` uses with the CSS
+    // `families`; `load` starts loading them.
+    def!("matchFontFaces", |sh,
+                            families: String,
+                            weight: u16,
+                            style: String,
+                            text: String,
+                            load: bool|
+     -> Vec<usize> {
+        let names = families.split(',').map(|name| {
+            let name = name.trim().trim_matches(['"', '\'']);
+            name.to_lowercase()
+        });
+        let style = match style.as_str() {
+            "italic" => lumen_common::style::FontStyle::Italic,
+            "oblique" => lumen_common::style::FontStyle::Oblique,
+            _ => lumen_common::style::FontStyle::Normal,
+        };
+        let weight = lumen_common::style::FontWeight(weight);
+        let names: Vec<String> = names.collect();
+        let mut host = sh.host.borrow_mut();
+        host.match_font_faces(&names, weight, style, &text, load)
+    });
+    // `[family, style, weight, unicodeRange, status]` of the `@font-face`
+    // rules.
     def!("cssFontFaces", |sh| -> Vec<Vec<String>> {
         sh.host
             .borrow_mut()
             .css_font_faces()
             .into_iter()
-            .map(|(f, loaded)| {
+            .map(|(f, status)| {
+                use lumen_common::style::FontStatus;
                 let weight = match f.weight {
                     None => "normal".to_owned(),
                     Some((a, b)) if a == b => a.0.to_string(),
@@ -2796,7 +2820,13 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     style.to_owned(),
                     weight,
                     range,
-                    if loaded { "1" } else { "" }.to_owned(),
+                    match status {
+                        FontStatus::Unloaded => "unloaded",
+                        FontStatus::Loading => "loading",
+                        FontStatus::Loaded => "loaded",
+                        FontStatus::Failed => "error",
+                    }
+                    .to_owned(),
                 ]
             })
             .collect()

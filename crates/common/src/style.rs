@@ -2347,6 +2347,16 @@ pub struct FontFace {
     pub order: u32,
 }
 
+/// How far the font of an `@font-face` rule is (`FontFace.status`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontStatus {
+    #[default]
+    Unloaded,
+    Loading,
+    Loaded,
+    Failed,
+}
+
 /// How well a face of a family matches a request (lower = better); the
 /// faces with the best rank are used, whatever their `unicode-range`.
 pub type FontRank = (u8, (u8, u16));

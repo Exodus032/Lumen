@@ -29,7 +29,7 @@ use lumen_common::script::{
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
-    Color, ComputedStyle, ContainerSize, Display, FontFace, FontSource, FontStyle, FontWeight,
+    Color, ComputedStyle, ContainerSize, Display, FontFace, FontSource, FontStatus, FontStyle, FontWeight,
     MediaContext, Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage,
     StyleInput, StyleMap, Stylesheet,
 };
@@ -134,6 +134,8 @@ pub(crate) enum Task {
     MediaInserted(NodeId),
     /// `hashchange` from the first URL to the second.
     HashChange(Box<(Url, Url)>),
+    /// A font of an `@font-face` rule loaded or failed.
+    FontsChanged,
 }
 
 /// Byte budget of [`DocState::preloaded`] (decoded RGBA): ≈ 70 thumbnails
@@ -213,7 +215,7 @@ pub(crate) struct DocState {
     /// Styles changed: an `<svg>`'s `color` or display may differ.
     svg_restyled: bool,
     /// `@font-face` rules fetched or being fetched ([`face_key`]).
-    fonts_requested: HashSet<u64>,
+    fonts_requested: HashMap<u64, FontStatus>,
     /// The faces registered for this document.
     fonts_loaded: Vec<FontFace>,
     /// Look for newly used `@font-face` rules at the next style update.
@@ -549,7 +551,7 @@ impl DocState {
             svg_checks,
             svg_cache: HashMap::new(),
             svg_restyled: false,
-            fonts_requested: HashSet::new(),
+            fonts_requested: HashMap::new(),
             fonts_loaded: Vec::new(),
             fonts_scan: true,
             fonts_skipped: false,
@@ -1693,7 +1695,8 @@ impl DocState {
             Task::MediaInserted(n) => *n != node,
             Task::Event(EventTarget::Window, _)
             | Task::JavascriptUrl { .. }
-            | Task::HashChange(_) => true,
+            | Task::HashChange(_)
+            | Task::FontsChanged => true,
         });
     }
 
@@ -2434,7 +2437,7 @@ impl DocState {
         let mut candidates: Vec<(u64, &FontFace)> = Vec::new();
         for face in self.sheets.iter().flat_map(|s| s.font_faces()) {
             let key = face_key(face);
-            if !face.sources.is_empty() && !self.fonts_requested.contains(&key) && seen.insert(key)
+            if !face.sources.is_empty() && !self.fonts_requested.contains_key(&key) && seen.insert(key)
             {
                 candidates.push((key, face));
             }
@@ -2457,7 +2460,7 @@ impl DocState {
             .map(|((key, face), _)| (*key, (*face).clone()))
             .collect();
         for (key, face) in jobs {
-            self.fonts_requested.insert(key);
+            self.fonts_requested.insert(key, FontStatus::Loading);
             self.load_font(face, 0);
         }
     }
@@ -2482,6 +2485,14 @@ impl DocState {
                 }
             }
             source += 1;
+        }
+        self.font_settled(&face, FontStatus::Failed);
+    }
+
+    fn font_settled(&mut self, face: &FontFace, status: FontStatus) {
+        self.fonts_requested.insert(face_key(face), status);
+        if self.scripting {
+            self.tasks.push_back(Task::FontsChanged);
         }
     }
 
@@ -2517,6 +2528,7 @@ impl DocState {
         if font_matters(&face, &loaded, &self.styles.used_fonts()) {
             self.web_font_registered();
         }
+        self.font_settled(&face, FontStatus::Loaded);
         self.fonts_loaded.push(face);
     }
 
@@ -3441,12 +3453,55 @@ impl ScriptHost for DocState {
         true
     }
 
-    fn css_font_faces(&mut self) -> Vec<(FontFace, bool)> {
+    fn css_font_faces(&mut self) -> Vec<(FontFace, FontStatus)> {
+        self.update_style_query();
+        self.check_fonts();
+        let status = |f| self.fonts_requested.get(&face_key(f)).copied();
         self.sheets
             .iter()
             .flat_map(|s| s.font_faces())
-            .map(|f| (f.clone(), self.fonts_requested.contains(&face_key(f))))
+            .map(|f| (f.clone(), status(f).unwrap_or_default()))
             .collect()
+    }
+
+    fn match_font_faces(
+        &mut self,
+        families: &[String],
+        weight: FontWeight,
+        style: FontStyle,
+        text: &str,
+        load: bool,
+    ) -> Vec<usize> {
+        if self.sheets_dirty {
+            self.update_style_query();
+        }
+        let faces: Vec<&FontFace> = self.sheets.iter().flat_map(|s| s.font_faces()).collect();
+        let mut found = Vec::new();
+        for family in families {
+            let of_family = |f: &&FontFace| f.family.to_lowercase() == *family;
+            let ranks = faces.iter().copied().filter(of_family);
+            let best = ranks.filter_map(|f| f.rank(style, weight)).min();
+            found.extend((0..faces.len()).filter(|&i| {
+                let face = faces[i];
+                of_family(&face)
+                    && face.rank(style, weight).is_none_or(|r| Some(r) == best)
+                    && text.chars().any(|c| face.covers(c))
+            }));
+        }
+        if load {
+            let jobs: Vec<FontFace> = found
+                .iter()
+                .map(|&i| faces[i])
+                .filter(|f| !self.fonts_requested.contains_key(&face_key(f)))
+                .cloned()
+                .collect();
+            for face in jobs {
+                let key = face_key(&face);
+                self.fonts_requested.insert(key, FontStatus::Loading);
+                self.load_font(face, 0);
+            }
+        }
+        found
     }
 
     fn set_document_selection(&mut self, selection: Option<(NodeId, u32, NodeId, u32)>) {

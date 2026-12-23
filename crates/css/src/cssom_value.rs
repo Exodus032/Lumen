@@ -1912,6 +1912,13 @@ fn post(prop: &str, s: String) -> String {
         }
         "font-size-adjust" => s.trim_start_matches("ex-height ").to_owned(),
         "font-style" if s == "oblique 0deg" => "normal".into(),
+        "font-variant-alternates" => {
+            let mut words = split_top(&s, ' ');
+            let order = ["stylistic", "historical-forms", "styleset", "character-variant", "swash"];
+            let place = |w: &&str| order.iter().position(|o| w.split('(').next() == Some(*o));
+            words.sort_by_key(|w| place(w).unwrap_or(order.len()));
+            words.join(" ")
+        }
         "text-underline-position" => in_order(&s, &["from-font", "under", "left", "right"]),
         "text-indent" => {
             let mut words = split_top(&s, ' ');

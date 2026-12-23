@@ -916,6 +916,19 @@ pub(crate) fn value_of(
             collapse4([side("top")?, side("right")?, side("bottom")?, side("left")?])
         }
         "font" => {
+            // The shorthand cannot say these.
+            let unsaid = |t: &lumen_common::style::PropertyText| match t.name {
+                "font-variant-caps" => !matches!(&*t.text, "normal" | "small-caps"),
+                "font-kerning" | "font-optical-sizing" => &*t.text != "auto",
+                "font-size-adjust" => &*t.text != "none",
+                "font-feature-settings" | "font-variation-settings" | "font-language-override" => {
+                    &*t.text != "normal"
+                }
+                name => name.starts_with("font-variant-") && &*t.text != "normal",
+            };
+            if s.texts.iter().flat_map(|t| t.iter()).any(unsaid) {
+                return Some(String::new());
+            }
             let mut parts = Vec::new();
             let style = value(s, "font-style", rect)?;
             if style != "normal" {

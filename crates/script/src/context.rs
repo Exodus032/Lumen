@@ -1694,6 +1694,12 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn fonts_changed(&mut self) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(ctx, i, "fontsChanged", ());
+        });
+    }
+
     fn edit_command(&mut self, command: &str, data: Option<&str>) -> bool {
         let mut applied = false;
         self.run(|ctx, i| {
