@@ -82,10 +82,10 @@ a 98,46,4,17 | b 98,111,4,17 | c 98,206,4,17 | d 98,271,4,17 | e 98,356,4,17 | f
 <p>aaaa bbbb<b id=f>
 <i id=g>cccccc</i></b> dd</p>
 <p><a id=h><q></q> </a><a id=i>x</a></p>
-<div style="display:flex"><div id=k><a>aaaa bbbb </a></div><div id=l>x</div></div>
+<div style="display:flex"><div id=k><a style="padding:2px">aaaa bbbb </a></div><div id=l>x</div></div>
 <div id=m style="width:77px"><a>aaaa bbbb </a></div>
 ---
-a 0,21,53,17 | b 0,61,53,17 | c 76,81,4,17 0,101,53,17 | d 40,121,39,17 | e 76,161,0,17 0,181,53,17 | f 0,221,53,17 | g 0,221,53,17 | h 0,241,92,17 | i 0,261,8,17 | k 0,280,76,20 | l 76,280,8,20 | m 0,300,77,20
+a 0,21,53,17 | b 0,61,53,17 | c 76,81,4,17 0,101,53,17 | d 40,121,39,17 | e 76,161,0,17 0,181,53,17 | f 0,221,53,17 | g 0,221,53,17 | h 0,241,92,17 | i 0,261,8,17 | k 0,280,80,20 | l 80,280,8,20 | m 0,300,77,20
 === clamped lines
 <!doctype html><style>body{margin:0;width:600px;font:16px/20px Arial}div{overflow:hidden;width:120px;-webkit-line-clamp:2;-webkit-box-orient:vertical}</style>
 <div id=a1 style="display:-webkit-box"><svg id=b1 width=16 height=16></svg> words <b id=c1>that go on</b> and on and on for ever</div>
