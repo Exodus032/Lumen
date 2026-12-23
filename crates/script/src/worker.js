@@ -311,7 +311,7 @@ const WORKER_PARTS = {
   locks: ['', 'I.locks = Object.create(LockManager.prototype);\n({ Lock, LockManager });'],
   connection: ['', 'I.connection = Object.create(NetworkInformation.prototype);\n({ NetworkInformation });'],
   storage: ['const permChunk = () => ({ persisted: () => false });', 'delete StorageManager.prototype.persist;\nI.storageManager = storageManager;\n({ StorageManager });'],
-  violation: ['', '({ SecurityPolicyViolationEvent });'],
+  violation: ['const { evClass } = I;', '({ SecurityPolicyViolationEvent });'],
   trustedtypes: ["const ID = I.ID, NS = ['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg'];",
     `T.hook(required === null ? null : checkEval);
 if (required !== null) I.sink = {

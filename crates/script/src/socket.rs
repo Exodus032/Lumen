@@ -112,7 +112,7 @@ pub(crate) fn install<'js, R: NetRealm>(ctx: &Ctx<'js>, s: &Rc<R>) -> Result<Obj
                     // (The policies' answer is an `error` event.)
                     let probe = Request::from_client(url, Destination::Other, &client);
                     if probe.check_policies().is_err() {
-                        return Err(network(&ctx, "refused"));
+                        return Ok(0);
                     }
                     let request = WebSocketRequest {
                         url: probe.url,

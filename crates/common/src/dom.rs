@@ -618,8 +618,9 @@ impl Document {
     /// Ask the policies about the inline styles and event handlers of the
     /// elements the parser just made at and below `roots`, and hide their
     /// nonces. (Scripts and `<style>`s are asked about when they are used,
-    /// handlers again when they are compiled.)
-    pub fn vet_parsed(&mut self, roots: &[NodeId]) {
+    /// handlers again when they are compiled.) `fragment`: script had the
+    /// markup parsed.
+    pub fn vet_parsed(&mut self, roots: &[NodeId], fragment: bool) {
         let Some(csp) = self.csp.clone() else { return };
         let nodes: Vec<NodeId> = roots
             .iter()
@@ -638,7 +639,8 @@ impl Document {
                         self.url.as_str(),
                     );
                 } else if a.name.starts_with("on") && is_handler_attribute(&a.name) {
-                    csp.allows_inline(Inline::Handler, &a.value, "", Some(id), "");
+                    let file = if fragment { self.url.as_str() } else { "" };
+                    csp.allows_inline(Inline::Handler, &a.value, "", Some(id), file);
                 }
             }
             if refused {

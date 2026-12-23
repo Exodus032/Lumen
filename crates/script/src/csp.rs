@@ -201,10 +201,14 @@ pub(crate) fn caller(ctx: &Ctx<'_>) -> (String, u32, u32) {
     stack.lines().find_map(frame).unwrap_or_default()
 }
 
-/// `    at name (file:line:column)` in the page's own script.
+/// `    at name (file:line:column)` or `    at file:line:column` in the page's
+/// own script.
 fn frame(line: &str) -> Option<(String, u32, u32)> {
-    let place = line.trim().strip_suffix(')')?;
-    let place = &place[place.rfind(" (").map_or(0, |i| i + 2)..];
+    let place = line.trim().strip_prefix("at ")?;
+    let place = match place.strip_suffix(')') {
+        Some(named) => &named[named.rfind(" (")? + 2..],
+        None => place,
+    };
     let mut parts = place.rsplitn(3, ':');
     let column = parts.next()?.parse().ok()?;
     let line = parts.next()?.parse().ok()?;
@@ -343,6 +347,7 @@ mod tests {
     fn stack_frames() {
         let page = Some(("https://a.test:81/x.js".to_owned(), 12, 3));
         assert_eq!(frame("    at f (https://a.test:81/x.js:12:3)"), page);
+        assert_eq!(frame("    at https://a.test:81/x.js:12:3"), page);
         assert_eq!(frame("    at f (lumen:win:1:2)"), None);
         assert_eq!(frame("    at eval (native)"), None);
         assert_eq!(frame("    at <anonymous> (<input>:1:2)"), None);

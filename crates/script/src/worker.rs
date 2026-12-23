@@ -27,6 +27,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::Origin;
 use lumen_common::Url;
 use lumen_common::csp::{Csp, Directive};
@@ -106,6 +107,7 @@ pub(crate) enum FromWorker {
     },
     /// The worker's script (or a module it imports) could not be loaded: a
     /// plain `error` event.
+    /// Why, for the console (empty: it was told already).
     LoadFailed(String),
     /// `console.*` output; level as in [`console_level`].
     Console(u8, String),
@@ -806,10 +808,12 @@ pub(crate) fn worker_main_with(
                 csp = script.csp;
             }
             Err(e) => {
-                sink(FromWorker::LoadFailed(format!(
-                    "Failed to load worker script '{}': {e}",
-                    options.url
-                )));
+                let message = if e == POLICY_REFUSAL {
+                    String::new()
+                } else {
+                    format!("Failed to load worker script '{}': {e}", options.url)
+                };
+                sink(FromWorker::LoadFailed(message));
                 sink(FromWorker::Closed);
                 return;
             }
@@ -1235,7 +1239,9 @@ impl WorkerThread {
                 );
             }
             FromWorker::LoadFailed(message) => {
-                self.shared.console(4, message);
+                if !message.is_empty() {
+                    self.shared.console(4, message);
+                }
                 self.call::<_, ()>(ctx, i, "workerLoadFailed", (id,));
             }
             FromWorker::Console(level, text) => self.shared.console(level, text),
@@ -1492,7 +1498,9 @@ impl WorkerThread {
             if s.net.borrow_mut().cancelled.remove(&done.id) {
                 continue;
             }
-            if let Err(e) = &done.result {
+            if let Err(e) = &done.result
+                && e != POLICY_REFUSAL
+            {
                 s.console(4, e.clone());
             }
             match net_result(ctx, &**s, done.result) {
@@ -2148,7 +2156,9 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                         )
                     };
                     let (source, muted) = sh.paused(|| fetch_import(&sh, &url)).map_err(|e| {
-                        sh.console(4, format!("importScripts('{url}'): {e}"));
+                        if e != POLICY_REFUSAL {
+                            sh.console(4, format!("importScripts('{url}'): {e}"));
+                        }
                         failed()
                     })?;
                     // What went wrong in another origin's script stays there.

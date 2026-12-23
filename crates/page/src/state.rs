@@ -379,6 +379,8 @@ pub(crate) struct DocState {
     pub(crate) place: crate::targets::Place,
     /// Named windows this document opened, with their handles.
     pub(crate) popups: HashMap<String, u32>,
+    /// Navigations of frames without an engine yet.
+    pub(crate) early_openings: Vec<crate::targets::Opening>,
     /// The user clicked or typed in this document at some time.
     pub(crate) user_activated: bool,
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
@@ -595,6 +597,7 @@ impl DocState {
             wake: parts.wake,
             place: parts.place,
             popups: HashMap::new(),
+            early_openings: Vec::new(),
             user_activated: false,
             refresh: None,
             refresh_declared: false,

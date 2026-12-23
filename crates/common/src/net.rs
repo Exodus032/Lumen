@@ -523,10 +523,7 @@ impl Request {
         if allowed {
             Ok(())
         } else {
-            Err(Error::Blocked(
-                "Refused to connect because it violates the document's Content Security Policy."
-                    .to_owned(),
-            ))
+            Err(Error::Blocked(POLICY_REFUSAL.to_owned()))
         }
     }
 
@@ -538,6 +535,11 @@ impl Request {
         }
     }
 }
+
+/// Message of a request a content security policy refused. (The policies tell
+/// the page and the console why: whoever logs failures leaves it out.)
+pub const POLICY_REFUSAL: &str =
+    "Refused to connect because it violates the document's Content Security Policy.";
 
 /// Fetch "response tainting": what the initiator may learn from a response.
 /// It never improves along a redirect chain (own origin → other → own stays

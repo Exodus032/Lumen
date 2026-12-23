@@ -3226,8 +3226,14 @@ pub(crate) fn install_net<'js, R: NetRealm>(
     define_natives!(ctx, n, s, $);
     // --- network ---------------------------------------------------------------------------------------
     def!("netStart", |sh, desc: Object<'js>| -> Result<u32> {
-        let req = script_request(&desc, Destination::Other)?;
-        Ok(net_start(&*sh, req))
+        // (`FontFace.load()`.)
+        let font = desc.get::<_, Option<bool>>("font")? == Some(true);
+        let destination = if font {
+            Destination::Font
+        } else {
+            Destination::Other
+        };
+        Ok(net_start(&*sh, script_request(&desc, destination)?))
     });
     def!("netStreamStart", |sh, desc: Object<'js>| -> Result<u32> {
         let req = script_request(&desc, Destination::Other)?;

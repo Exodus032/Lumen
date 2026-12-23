@@ -307,6 +307,34 @@ impl DocState {
 
     /// Follow `opening` in the context its target names; what became of it.
     pub(crate) fn open(&mut self, opening: Opening) -> Targeted {
+        if self.awaits_frame(&opening.target) {
+            self.early_openings.push(opening);
+            return Targeted::Frame;
+        }
+        self.follow(opening)
+    }
+
+    /// `target` names a frame of this document that has no engine yet: the
+    /// parser or a script just made it.
+    fn awaits_frame(&self, target: &str) -> bool {
+        self.place.find(target) == Found::Nowhere
+            && !target.eq_ignore_ascii_case("_blank")
+            && ["iframe", "frame"].into_iter().any(|tag| {
+                self.doc.elements_by_tag(tag).any(|f| {
+                    let name = self.doc.element(f).and_then(|e| e.attr("name"));
+                    name == Some(target) && self.doc.is_connected(f)
+                })
+            })
+    }
+
+    /// The new frames have their engines now: what waited for them follows.
+    pub(crate) fn follow_early(&mut self) {
+        for opening in std::mem::take(&mut self.early_openings) {
+            self.follow(opening);
+        }
+    }
+
+    fn follow(&mut self, opening: Opening) -> Targeted {
         let Opening {
             url,
             post,
@@ -384,6 +412,19 @@ impl DocState {
     /// `ScriptHost::navigate_target`: like [`Self::open`], but a window that
     /// does not exist is the caller's to make.
     pub(crate) fn navigate_named(&mut self, url: Option<Url>, target: &str) -> Targeted {
+        if self.awaits_frame(target) {
+            if let Some(url) = url {
+                let initiator = self.client().initiator;
+                self.early_openings.push(Opening {
+                    url,
+                    post: None,
+                    target: target.to_owned(),
+                    noopener: false,
+                    initiator,
+                });
+            }
+            return Targeted::Frame;
+        }
         match self.aim(target, url.as_ref()) {
             Ok(Found::Here) => Targeted::Here,
             Ok(Found::Frame(to)) => {

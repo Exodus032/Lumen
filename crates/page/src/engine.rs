@@ -1345,6 +1345,9 @@ impl Engine {
         trace.mark("render");
         self.autofill_script_login_check();
         self.sync_frames();
+        if let Some(state) = self.state() {
+            state.borrow_mut().follow_early();
+        }
         self.maybe_finish_load();
         self.local_due = self.frames_due();
         trace.mark("finish");

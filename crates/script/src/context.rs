@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
 use lumen_common::script::{
@@ -581,7 +582,9 @@ impl JsContext {
             if s.net.borrow_mut().cancelled.remove(&done.id) {
                 continue;
             }
-            if let Err(e) = &done.result {
+            if let Err(e) = &done.result
+                && e != POLICY_REFUSAL
+            {
                 s.console(ConsoleLevel::Error, e, None);
             }
             let started = Instant::now();
@@ -609,7 +612,9 @@ impl JsContext {
                 }
                 Ok(Err(e)) => self.report_error(ctx, i, e),
                 Err(message) => {
-                    s.console(ConsoleLevel::Error, &message, None);
+                    if message != POLICY_REFUSAL {
+                        s.console(ConsoleLevel::Error, &message, None);
+                    }
                     self.call::<_, ()>(ctx, i, "netFail", (id,));
                 }
             }
@@ -725,7 +730,9 @@ impl JsContext {
                 );
             }
             FromWorker::LoadFailed(message) => {
-                s.console(ConsoleLevel::Error, &message, None);
+                if !message.is_empty() {
+                    s.console(ConsoleLevel::Error, &message, None);
+                }
                 self.call::<_, ()>(ctx, i, "workerLoadFailed", (id,));
             }
             FromWorker::Console(level, text) => {

@@ -86,7 +86,7 @@ impl HtmlParser for MarkingParser {
 
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {
         let nodes = self.inner.parse_fragment(doc, context, html);
-        doc.vet_parsed(&nodes);
+        doc.vet_parsed(&nodes, true);
         let scripts: Vec<NodeId> = nodes
             .iter()
             .flat_map(|&n| iter::once(n).chain(doc.descendants(n)))

@@ -1404,7 +1404,7 @@ impl Csp {
                 continue;
             };
             let why = format!(
-                "Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"{}\"",
+                "Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"{}\".",
                 list.text
             );
             self.violate(Violation {
@@ -1416,7 +1416,7 @@ impl Csp {
                 element: None,
                 message: policy
                     .report_only
-                    .then(|| format!("{why}.{}", policy.outcome(false))),
+                    .then(|| format!("{why}{}", policy.outcome(false))),
             });
             if !policy.report_only && result.is_ok() {
                 result = Err(why);
@@ -1478,7 +1478,17 @@ impl Csp {
         });
     }
 
-    fn violate(&self, violation: Violation) {
+    fn violate(&self, mut violation: Violation) {
+        // ("Strip URL for use in reports": other schemes name only
+        // themselves.)
+        let file = &mut violation.source.0;
+        if let Some((scheme, _)) = file.split_once(':')
+            && !matches!(scheme, "http" | "https")
+        {
+            file.truncate(scheme.len());
+        } else if let Some(fragment) = file.find('#') {
+            file.truncate(fragment);
+        }
         {
             let mut queue = lock(&self.violations);
             if queue.len() < MAX_QUEUED {
@@ -1665,7 +1675,8 @@ impl Report {
 
 fn sample(list: &SourceList, text: &str) -> String {
     if list.report_sample {
-        text.chars().take(SAMPLE_CHARS).collect()
+        let end = text.char_indices().nth(SAMPLE_CHARS);
+        text[..end.map_or(text.len(), |(i, _)| i)].trim().to_owned()
     } else {
         String::new()
     }

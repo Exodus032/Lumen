@@ -548,6 +548,11 @@ async function fetch(input, init = undefined) {
   });
 }
 
+// A web font for `FontFace` (`font-src` decides, not `connect-src`).
+I.fetchFont = url => new Promise((resolve, reject) => {
+  pending.set(N.netStart(describe(new Request(url)[KEY], { font: true })), res => (res.error != null ? reject(res.error) : resolve(responseFrom(res))));
+});
+
 // --- XMLHttpRequest ---------------------------------------------------------
 class XMLHttpRequestEventTarget extends EventTarget {}
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
@@ -2637,7 +2642,7 @@ htmlClass('HTMLImageElement', ['img'], p => {
   });
 });
 htmlClass('HTMLScriptElement', ['script'], p => {
-  reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for'], ['nonce']]);
+  reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for']]);
   getters(p, {
     async: [function () { return this.hasAttribute('async') || !N.connected(nid(this)); }, function (v) { this.toggleAttribute('async', !!v); }],
     text: [function () { return N.text(nid(this)); }, function (v) { this.textContent = v; }],
@@ -2829,7 +2834,7 @@ async function loadFace(face) {
       const urls = N.fontFaceUrls(faceBody(k));
       if (!urls.length) throw domErr('SyntaxError', 'Could not parse the font source.');
       for (const u of urls) {
-        try { const r = await G.fetch(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
+        try { const r = await I.fetchFont(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
       }
       if (!data) throw domErr('NetworkError', 'A network error occurred.');
     }
@@ -8577,6 +8582,8 @@ I.topWindow = topWindow;
 I.namedWindow = name => {
   if (/^_parent$/i.test(name)) return parentWindow();
   if (/^_top$/i.test(name)) return topWindow();
+  // (The parser's newest frames may have no list entry yet.)
+  for (const f of N.byTag(0, 'iframe')) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
   for (const f of N.frameList()) if (f.name === name) return frameWindowById(f.element);
   return siblingWindow(name);
 };

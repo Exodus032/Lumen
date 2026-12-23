@@ -58,7 +58,9 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 log.append(entry)
         if path.startswith("/case/"):
-            case = cases.CASES[path[6:]]
+            case = cases.CASES.get(path[6:])
+            if not case:
+                return self.send(b"", status=404)
             headers = [(k, fill(v)) for k, v in case["headers"]]
             return self.send(fill(case["html"]).encode(), "text/html; charset=utf-8", headers)
         if path == "/page":
@@ -111,8 +113,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, *_):
+        """A browser that went away."""
+
+
 def start(a=0, b=0):
-    servers = [ThreadingHTTPServer(("127.0.0.1", p), Handler) for p in (a, b)]
+    servers = [Server(("127.0.0.1", p), Handler) for p in (a, b)]
     ports["A"], ports["B"] = (f"http://127.0.0.1:{s.server_port}" for s in servers)
     for s in servers:
         threading.Thread(target=s.serve_forever, daemon=True).start()

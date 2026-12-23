@@ -83,6 +83,11 @@ class WebSocket extends EventTarget {
       setTimeout(() => { dispatch(this, new Event('error')); dispatch(this, new CloseEvent('close', { code: 1006, reason: '', wasClean: false })); }, 0);
       return;
     }
+    if (!id) { // refused by a policy
+      k.state = CLOSED;
+      setTimeout(() => dispatch(this, new Event('error')), 0);
+      return;
+    }
     k.id = id;
     wsById.set(id, this);
   }
@@ -191,7 +196,7 @@ class EventSource extends EventTarget {
     const k = { id: 0, state: CONNECTING, url: '', origin: '', withCredentials: false };
     this[KEY] = k;
     let u;
-    try { u = new (urlClass())(String(url), (G.document ? G.document.baseURI : G.location.href)); } catch (_) { throw domErr('SyntaxError', "Failed to construct 'EventSource': The URL '" + url + "' is invalid."); }
+    try { u = new (urlClass())(String(url), (G.document ? G.document.baseURI : G.location.href)); u = new (urlClass())(S.upgraded(u.href)); } catch (_) { throw domErr('SyntaxError', "Failed to construct 'EventSource': The URL '" + url + "' is invalid."); }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') throw domErr('SyntaxError', "Failed to construct 'EventSource': The URL's scheme must be either 'http' or 'https'.");
     k.url = u.href;
     k.origin = u.origin;
