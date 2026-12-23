@@ -37,7 +37,8 @@ const convert = (type, v) => {
 };
 // A constraint set as script gets it back (`getConstraints`): members in
 // alphabetical order, bare values for a lone `ideal`.
-const cleanSet = raw => {
+// (In the advanced sets a bare value is an `exact` one.)
+const cleanSet = (raw, bare = 'ideal') => {
   const out = {};
   for (const name of SUPPORTED) {
     const v = raw[name], type = NAMES[name];
@@ -47,14 +48,14 @@ const cleanSet = raw => {
     if (type !== 's' && type !== 'b') for (const k of ['max', 'min']) if (v[k] !== undefined) c[k] = convert('l' === type ? 'l' : 'd', v[k]);
     for (const k of ['exact', 'ideal']) if (v[k] !== undefined) c[k] = convert(type, v[k]);
     const keys = Object.keys(c);
-    if (keys.length) out[name] = keys.length === 1 && keys[0] === 'ideal' ? c.ideal : c;
+    if (keys.length) out[name] = keys.length === 1 && keys[0] === bare ? c[bare] : c;
   }
   return out;
 };
 const clean = raw => {
   if (raw == null) return {};
   const out = cleanSet(raw);
-  if (raw.advanced !== undefined) out.advanced = Array.from(raw.advanced, cleanSet);
+  if (raw.advanced !== undefined) out.advanced = Array.from(raw.advanced, set => cleanSet(set, 'exact'));
   return out;
 };
 // One constraint in long form.
@@ -62,6 +63,8 @@ const full = (set, name) => {
   const v = set[name];
   return v === undefined ? {} : isObject(v) && !Array.isArray(v) ? v : { ideal: v };
 };
+// An advanced set with its bare values spelled out.
+const advancedSet = set => Object.fromEntries(Object.entries(set).map(([k, v]) => [k, isObject(v) && !Array.isArray(v) ? v : { exact: v }]));
 const list = v => Array.isArray(v) ? v : [v];
 const EPS = 1e-5;
 const distance = (a, b) => Math.abs(a - b) <= EPS ? 0 : Math.abs(a - b) / Math.max(Math.abs(a), Math.abs(b));
@@ -220,6 +223,7 @@ const nativeDistance = (c, set) => {
 // The best of the cameras' formats: `{ device, w, h, mode, rate, f }`, or
 // `{ failed }` with a constraint's name.
 const chooseVideo = (devices, cons) => {
+  const advanced = (cons.advanced || []).map(advancedSet);
   let best = null, order = null, failed = '';
   devices.forEach((device, place) => {
     const bad = deviceFails(device, cons);
@@ -228,7 +232,7 @@ const chooseVideo = (devices, cons) => {
       let c = restrict(candidate(f), cons);
       if (typeof c === 'string') { failed = c; continue; }
       const score = [];
-      for (const more of cons.advanced || []) {
+      for (const more of advanced) {
         const next = deviceFails(device, more) ? '' : restrict(c, more);
         if (typeof next === 'string') score.push(1);
         else { c = next; score.push(0); }
@@ -303,7 +307,7 @@ class MediaStreamTrack extends EventTarget {
   getConstraints() { return structured(this[KEY].cons); }
   getCapabilities() { const { caps } = this[KEY]; return structured(typeof caps === 'function' ? caps(this[KEY]) : caps); }
   getSettings() { return settingsOf(this[KEY]); }
-  applyConstraints(constraints) {
+  applyConstraints(constraints = undefined) {
     const k = this[KEY];
     let cons;
     try { cons = clean(constraints); } catch (e) { return Promise.reject(e); }
@@ -495,7 +499,7 @@ const openVideo = async (rows, cons) => {
   // (Another page may keep the camera in a format of its choice.)
   const [, , w, ht] = T.trackState(h);
   const native = w ? { w, h: ht, r: f.r } : f;
-  const t = make({ h, kind: 'video', id: uuid(), label: device.label, cons, native, settings: { deviceId: device.id, groupId: device.group }, caps: videoCaps(device) });
+  const t = make({ h, kind: 'video', id: uuid(), label: device.label, cons, native, sourceRate: f.r, settings: { deviceId: device.id, groupId: device.group }, caps: videoCaps(device) });
   const shared = native.w !== f.w || native.h !== f.h;
   if (shared || got.mode !== 'none' || got.rate < f.r) setFormat(t[KEY], got);
   return t;

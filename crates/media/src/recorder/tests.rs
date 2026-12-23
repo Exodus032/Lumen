@@ -71,24 +71,27 @@ fn samples(file: &[u8]) -> Vec<(Kind, i64, bool)> {
 #[test]
 fn types_are_those_with_an_encoder() {
     let yes = [
-        ("", "video/mp4;codecs=avc1,mp4a.40.2"),
+        ("", "video/webm;codecs=vp8,opus"),
         ("video/mp4", "video/mp4;codecs=avc1,mp4a.40.2"),
         (
             "video/mp4;codecs=\"avc1.42E01E,mp4a.40.2\"",
             "video/mp4;codecs=avc1,mp4a.40.2",
         ),
         ("video/mp4;codecs=avc1.64001F", "video/mp4;codecs=avc1,mp4a.40.2"),
-        ("video/webm", "video/x-matroska;codecs=avc1,pcm"),
-        ("VIDEO/WEBM;foo=bar", "video/x-matroska;codecs=avc1,pcm"),
+        ("video/webm", "video/webm;codecs=vp8,opus"),
+        ("video/webm;codecs=vp8", "video/webm;codecs=vp8,opus"),
+        ("video/webm;codecs=h264", "video/x-matroska;codecs=avc1,opus"),
+        ("video/webm;codecs=\"vp8, pcm\"", "video/webm;codecs=vp8,pcm"),
+        ("VIDEO/WEBM;foo=bar", "video/webm;codecs=vp8,opus"),
         ("video/webm; codecs=\"h264, pcm\"", "video/x-matroska;codecs=avc1,pcm"),
-        ("video/x-matroska;codecs=avc1", "video/x-matroska;codecs=avc1,pcm"),
+        ("video/x-matroska;codecs=avc1", "video/x-matroska;codecs=avc1,opus"),
     ];
     for (mime, actual) in yes {
         assert_eq!(recorder_type(mime, true, true).as_deref(), Some(actual), "{mime}");
     }
     for mime in [
-        "video/webm;codecs=vp8",
         "video/webm;codecs=vp9,opus",
+        "video/mp4;codecs=vp9",
         "video/webm;codecs=mp4a.40.2",
         "video/mp4;codecs=h264",
         "video/mp4;codecs=avc1.7A001F",
@@ -102,9 +105,10 @@ fn types_are_those_with_an_encoder() {
         assert_eq!(recorder_type(mime, true, true), None, "{mime}");
     }
     let audio = |mime| recorder_type(mime, false, true);
-    assert_eq!(audio("").as_deref(), Some("audio/mp4;codecs=mp4a.40.2"));
-    assert_eq!(audio("audio/webm").as_deref(), Some("audio/webm;codecs=pcm"));
-    assert_eq!(audio("audio/webm;codecs=opus"), None);
+    assert_eq!(audio("").as_deref(), Some("audio/webm;codecs=opus"));
+    assert_eq!(audio("audio/mp4").as_deref(), Some("audio/mp4;codecs=mp4a.40.2"));
+    assert_eq!(audio("audio/webm").as_deref(), Some("audio/webm;codecs=opus"));
+    assert_eq!(audio("audio/webm;codecs=pcm").as_deref(), Some("audio/webm;codecs=pcm"));
     assert_eq!(audio("audio/webm;codecs=h264"), None);
     assert_eq!(recorder_type("audio/mp4", true, true), None);
 }
@@ -143,7 +147,7 @@ fn a_recording_has_every_frame_at_its_time_without_the_pause() {
 
 #[test]
 fn flushed_pieces_make_one_file() {
-    for mime in ["video/mp4", "video/webm"] {
+    for mime in ["video/mp4", "video/webm", "video/webm;codecs=h264,pcm"] {
         let t = take(mime, None);
         for i in 0..5 {
             t.push(i * 40, 60);
@@ -197,9 +201,62 @@ fn a_dropped_recorder_leaves_its_tracks() {
 
 #[test]
 fn pictures_get_a_size_the_encoder_takes() {
-    assert_eq!(coded_size(640, 480), (640, 480));
-    assert_eq!(coded_size(641, 361), (640, 360));
-    assert_eq!(coded_size(20, 10), (96, 48));
-    assert_eq!(coded_size(8192, 4608), (4096, 2304));
-    assert_eq!(coded_size(5000, 1), (4096, 48));
+    let h264 = |w, h| coded_size(w, h, MIN_SIDE, MAX_SIZE);
+    assert_eq!(h264(640, 480), (640, 480));
+    assert_eq!(h264(641, 361), (640, 360));
+    assert_eq!(h264(20, 10), (96, 48));
+    assert_eq!(h264(8192, 4608), (4096, 2304));
+    assert_eq!(h264(5000, 1), (4096, 48));
+    assert_eq!(coded_size(20, 11, 2, MAX_VP8_SIZE), (20, 10));
+}
+
+/// The WebM a page gets by default holds what went in: a flat picture and a
+/// constant tone, checked with independent decoders.
+#[test]
+fn a_webm_recording_decodes_to_what_was_recorded() {
+    let t = take("", None);
+    for i in 0..10 {
+        let mut frame = VideoFrame::black(160, 120, PixelFormat::I420, i * 40_000);
+        frame.data[..160 * 120].fill(150);
+        t.video.push_video(Arc::new(frame));
+        let tone = |n: usize| {
+            let at = (i as usize * 1920 + n) as f32 / 48_000.0;
+            0.5 * (at * 440.0 * std::f32::consts::TAU).sin()
+        };
+        t.audio.push_audio(Arc::new(AudioBlock {
+            channels: 1,
+            timestamp_us: i * 40_000,
+            samples: (0..1920).map(tone).collect(),
+        }));
+    }
+    assert_eq!(
+        t.next(),
+        RecorderEvent::Started("video/webm;codecs=vp8,opus".to_owned())
+    );
+    t.recorder.stop();
+    let RecorderEvent::Data(file) = t.next() else {
+        panic!("no data");
+    };
+    let mut parser = crate::webm::SegmentParser::new();
+    let out = parser.append(&file).expect("valid");
+    let of = |id| out.samples.iter().filter(move |s| s.track_id == id);
+    let mut pictures = vp8_decoder::Decoder::new();
+    for (i, s) in of(1).enumerate() {
+        assert_eq!((s.pts * 1000.0).round() as usize, i * 40);
+        let picture = pictures.decode(&s.data).expect("VP8").expect("a picture");
+        let luma = i32::from(picture.y[80 * picture.y_stride + 80]);
+        assert!((luma - 150).abs() < 4, "luma {luma}");
+    }
+    assert_eq!(of(1).count(), 10);
+    let mut sound = kodecs_opus::Mapping::family0(1)
+        .and_then(|m| kodecs_opus::Decoder::new(48_000, &m))
+        .expect("decoder");
+    let mut pcm = Vec::new();
+    for s in of(2) {
+        let mut out = vec![0.0; 960];
+        let n = sound.decode_float(&s.data, &mut out).expect("Opus");
+        pcm.extend_from_slice(&out[..n]);
+    }
+    let loudest = pcm.iter().skip(4_800).take(9_600).fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!((0.4..0.6).contains(&loudest), "level {loudest}");
 }

@@ -1,6 +1,6 @@
 //! Fragmented MP4 (`ftyp moov (moof mdat)*`) with H.264 and AAC.
 
-use super::mux::{AudioCoding, Frame, Muxer, Tracks};
+use super::mux::{AudioCoding, Frame, Muxer, Tracks, VideoCoding};
 
 const VIDEO: u32 = 1;
 const AUDIO: u32 = 2;
@@ -62,7 +62,11 @@ impl Mp4 {
             &[&words(&[0, 1]), &boxed(b"url ", &[&words(&[1])])],
         );
         let entry = match video {
-            Some(v) => avc1(v.width, v.height, &v.parameters.record()),
+            Some(v) => match &v.coding {
+                VideoCoding::H264(p) => avc1(v.width, v.height, &p.record()),
+                // (Only H.264 goes into MP4: `mod.rs`.)
+                VideoCoding::Vp8 => Vec::new(),
+            },
             None => self.mp4a(),
         };
         let stbl = boxed(
@@ -239,7 +243,7 @@ mod tests {
             video: Some(VideoTrack {
                 width: 640,
                 height: 360,
-                parameters: parameters.clone(),
+                coding: VideoCoding::H264(parameters.clone()),
             }),
             audio: Some(AudioTrack {
                 coding: AudioCoding::Aac {

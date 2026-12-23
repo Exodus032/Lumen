@@ -19,6 +19,7 @@ use lumen_common::permissions::{
     FormatsCallback, GeoError, MediaDevice, MediaKind, PermissionName, PermissionStore,
     PositionCallback,
 };
+use lumen_common::script::ScriptService as _;
 use lumen_common::tracks::TrackSource;
 use lumen_media::capture::fake;
 use lumen_script::ScriptEngine;
@@ -99,7 +100,11 @@ fn page_undecided() -> Page {
     let engine = ScriptEngine::new()
         .with_permissions(store.clone())
         .with_devices(devices.clone());
-    let mut f = fixture_with(&engine, doc(), MapFetcher::new());
+    const CLIP: &[u8] = include_bytes!("../../media/tests/data/late-video.mp4");
+    let fetcher = MapFetcher::new()
+        .with("https://example.com/clip.mp4", "video/mp4", CLIP)
+        .with("https://other.example/clip.mp4", "video/mp4", CLIP);
+    let mut f = fixture_with(&engine, doc(), fetcher);
     let canvas = f.canvas.clone();
     let services = EngineServices {
         media: Arc::new(lumen_media::MediaEngine::new()),
@@ -180,23 +185,23 @@ fn constraints_choose_what_chrome_chooses() {
              t.stop(); return [g.width, g.height, g.frameRate, g.resizeMode].join()"
         ))
     };
-    assert_eq!(settings("{ video: true }"), "640,480,20,none");
-    assert_eq!(
-        settings("{ video: { width: 320, height: 240 } }"),
-        "320,240,20,none"
-    );
-    assert_eq!(
-        settings("{ video: { width: { exact: 1280 }, height: { exact: 720 } } }"),
-        "1280,720,20,none"
-    );
-    assert_eq!(
-        settings("{ video: { width: { exact: 300 }, height: { exact: 200 } } }"),
-        "300,200,20,crop-and-scale"
-    );
-    assert_eq!(
-        settings("{ video: { frameRate: { max: 10 } } }"),
-        "640,480,10,crop-and-scale"
-    );
+    for (video, want) in [
+        ("true", "640,480,20,none"),
+        ("{ width: 1280, height: 720 }", "1280,720,20,none"),
+        ("{ width: { exact: 641 } }", "641,361,20,crop-and-scale"),
+        ("{ width: { max: 100 } }", "96,96,20,none"),
+        ("{ width: { min: 1000 }, height: { ideal: 100 } }", "1000,100,20,crop-and-scale"),
+        ("{ frameRate: { max: 5 } }", "640,480,5,none"),
+        ("{ aspectRatio: 1 }", "480,480,20,crop-and-scale"),
+        ("{ width: 100, height: 700 }", "100,700,20,crop-and-scale"),
+        ("{ resizeMode: 'none', width: 500 }", "640,480,20,none"),
+        ("{ resizeMode: 'crop-and-scale', width: 500 }", "500,375,20,crop-and-scale"),
+        ("{ advanced: [{ width: 5000 }, { height: 240 }] }", "320,240,20,none"),
+        ("{ width: -5 }", "3840,2160,20,none"),
+        ("{ height: 200 }", "267,200,20,crop-and-scale"),
+    ] {
+        assert_eq!(settings(&format!("{{ video: {video} }}")), want, "{video}");
+    }
     for (constraints, constraint) in [
         ("{ video: { width: { min: 9000 } } }", "width"),
         ("{ video: { frameRate: { min: 90 } } }", "frameRate"),
@@ -444,11 +449,47 @@ fn a_recording_has_chromes_events_and_a_real_type() {
 fn a_recorder_offers_only_what_it_can_encode() {
     let mut p = page();
     let got = p.answer(
-        "return ['', 'video/mp4', 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'audio/mp4', 'video/webm;codecs=vp8', 'audio/webm;codecs=opus', 'audio/ogg', 'foo'].map(t => +MediaRecorder.isTypeSupported(t)).join('')",
+        "return ['', 'video/mp4', 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'audio/mp4', 'video/webm;codecs=vp8', 'audio/webm;codecs=opus', 'video/webm;codecs=vp9', 'audio/ogg', 'foo'].map(t => +MediaRecorder.isTypeSupported(t)).join('')",
     );
-    assert_eq!(got, "11110000");
+    assert_eq!(got, "111111000");
     assert_eq!(
         p.answer("new MediaRecorder(new MediaStream(), { mimeType: 'audio/ogg' })"),
         "NotSupportedError::Failed to construct 'MediaRecorder': Failed to initialize native MediaRecorder the type provided (audio/ogg) is not supported."
     );
+}
+
+#[test]
+fn an_elements_capture_has_its_tracks_while_it_plays() {
+    let mut p = page();
+    p.answer(
+        "globalThis.v = document.createElement('video'); v.muted = true; v.src = 'https://example.com/clip.mp4';\n\
+         globalThis.s = v.captureStream(); globalThis.log = [s.getTracks().length];\n\
+         s.onaddtrack = e => log.push('+' + e.track.kind); s.onremovetrack = e => log.push('-' + e.track.kind + ' ' + e.track.readyState);\n\
+         await v.play();\n\
+         const t = s.getVideoTracks()[0], g = t.getSettings();\n\
+         log.push([t.readyState, g.width, g.height, v.captureStream().getTracks().length].join());\n\
+         globalThis.copy = document.createElement('video'); copy.muted = true; copy.srcObject = s; return ''",
+    );
+    p.wait("copy.videoWidth === 320 && copy.videoHeight === 240");
+    p.wait("v.ended && log.length > 5");
+    assert_eq!(
+        p.f.eval("log.join('|')"),
+        "0|+video|+audio|live,320,240,2|-audio live|-video live"
+    );
+    assert_eq!(p.f.eval("s.active"), "false");
+}
+
+#[test]
+fn media_of_another_site_cannot_be_captured() {
+    let mut p = page();
+    p.answer("globalThis.v = document.createElement('video'); v.muted = true; v.src = 'https://other.example/clip.mp4'; return ''");
+    p.wait("v.readyState >= 1");
+    assert_eq!(
+        p.answer("v.captureStream()"),
+        "SecurityError::Failed to execute 'captureStream' on 'HTMLMediaElement': Cannot capture from element with cross-origin data"
+    );
+    // Nor when the capture began before the media came.
+    p.answer("v.pause(); globalThis.w = document.createElement('video'); w.muted = true; globalThis.s = w.captureStream(); w.src = 'https://other.example/clip.mp4'; return ''");
+    p.wait("w.readyState >= 1");
+    assert_eq!(p.f.eval("s.getTracks().length"), "0");
 }

@@ -1,8 +1,9 @@
-//! WebM/Matroska with H.264 and PCM.
+//! WebM (VP8, Opus, PCM) and Matroska (H.264).
 
-use super::mux::{AudioCoding, Frame, Muxer, Tracks};
+use super::coders::delay_ns;
+use super::mux::{AudioCoding, Frame, Muxer, Tracks, VideoCoding};
 use crate::webm::{
-    ID_AUDIO, ID_BIT_DEPTH, ID_CHANNELS, ID_CLUSTER, ID_CLUSTER_TIMECODE, ID_CODEC_ID, ID_CODEC_PRIVATE,
+    ID_AUDIO, ID_BIT_DEPTH, ID_CHANNELS, ID_CLUSTER, ID_CLUSTER_TIMECODE, ID_CODEC_DELAY, ID_CODEC_ID, ID_CODEC_PRIVATE,
     ID_CUE_CLUSTER_POSITION, ID_CUE_POINT, ID_CUE_TIME, ID_CUE_TRACK, ID_CUE_TRACK_POSITIONS,
     ID_CUES, ID_DOC_TYPE, ID_DURATION, ID_EBML, ID_INFO, ID_PIXEL_HEIGHT, ID_PIXEL_WIDTH,
     ID_SAMPLING_FREQUENCY, ID_SEEK, ID_SEEK_HEAD, ID_SEEK_ID, ID_SEEK_POSITION, ID_SEGMENT,
@@ -13,6 +14,7 @@ use crate::webm::{
 const ID_TRACK_UID: u32 = 0x73C5;
 const ID_MUXING_APP: u32 = 0x4D80;
 const ID_WRITING_APP: u32 = 0x5741;
+const ID_SEEK_PRE_ROLL: u32 = 0x56BB;
 const VIDEO: u8 = 1;
 const AUDIO: u8 = 2;
 /// Block times are 16-bit milliseconds behind their cluster's.
@@ -84,6 +86,22 @@ impl Webm {
                 AudioCoding::Aac { config } => {
                     ("A_AAC", element(ID_CODEC_PRIVATE, &[config]), Vec::new())
                 }
+                AudioCoding::Opus { delay } => {
+                    let head = [
+                        &b"OpusHead\x01"[..],
+                        &[audio.channels as u8],
+                        &delay.to_le_bytes(),
+                        &48_000u32.to_le_bytes(),
+                        &[0, 0, 0],
+                    ];
+                    let private = [
+                        element(ID_CODEC_PRIVATE, &head),
+                        uint(ID_CODEC_DELAY, delay_ns(*delay)),
+                        // 80 ms, as RFC 7845 asks for.
+                        uint(ID_SEEK_PRE_ROLL, 80_000_000),
+                    ];
+                    ("A_OPUS", private.concat(), Vec::new())
+                }
             };
             let format = [
                 float(ID_SAMPLING_FREQUENCY, 48_000.0),
@@ -98,11 +116,15 @@ impl Webm {
                 uint(ID_PIXEL_WIDTH, video.width.into()),
                 uint(ID_PIXEL_HEIGHT, video.height.into()),
             ];
-            let more = [
-                element(ID_CODEC_PRIVATE, &[&video.parameters.record()]),
-                element(ID_VIDEO, &[&size.concat()]),
-            ];
-            tracks.extend(track(VIDEO, 1, "V_MPEG4/ISO/AVC", more.concat()));
+            let (codec, private) = match &video.coding {
+                VideoCoding::H264(parameters) => (
+                    "V_MPEG4/ISO/AVC",
+                    element(ID_CODEC_PRIVATE, &[&parameters.record()]),
+                ),
+                VideoCoding::Vp8 => ("V_VP8", Vec::new()),
+            };
+            let more = [private, element(ID_VIDEO, &[&size.concat()])];
+            tracks.extend(track(VIDEO, 1, codec, more.concat()));
         }
         let rest = [element(ID_INFO, &[&info]), element(ID_TRACKS, &[&tracks])].concat();
         if duration_us.is_none() {
@@ -125,7 +147,8 @@ impl Webm {
 impl Muxer for Webm {
     fn header(&self, duration_us: Option<i64>) -> Vec<u8> {
         // H.264 is not part of WebM.
-        let kind: &[u8] = if self.tracks.video.is_some() {
+        let h264 = |v: &super::mux::VideoTrack| matches!(v.coding, VideoCoding::H264(_));
+        let kind: &[u8] = if self.tracks.video.as_ref().is_some_and(h264) {
             b"matroska"
         } else {
             b"webm"
@@ -214,7 +237,7 @@ mod tests {
             video: Some(VideoTrack {
                 width: 320,
                 height: 240,
-                parameters: parameters.clone(),
+                coding: VideoCoding::H264(parameters.clone()),
             }),
             audio: Some(AudioTrack {
                 coding: AudioCoding::Pcm,

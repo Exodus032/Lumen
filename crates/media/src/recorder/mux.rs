@@ -9,6 +9,8 @@ pub enum AudioCoding {
     Aac { config: Vec<u8> },
     /// 32-bit float, little endian.
     Pcm,
+    /// `delay`: frames the encoder puts in front.
+    Opus { delay: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,10 +20,16 @@ pub struct AudioTrack {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoCoding {
+    H264(Parameters),
+    Vp8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoTrack {
     pub width: u32,
     pub height: u32,
-    pub parameters: Parameters,
+    pub coding: VideoCoding,
 }
 
 /// The tracks of a file.

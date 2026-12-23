@@ -175,6 +175,17 @@ fn moov_at_end_progressive_playback_reaches_ended() {
     play_to_end("tiny-moov-end.mp4");
 }
 
+/// A recording whose first picture comes 57 ms after its first sound.
+#[test]
+fn a_video_track_that_starts_late_plays() {
+    play_with(
+        "late-video.mp4",
+        0.741,
+        (320, 240),
+        "http://127.0.0.1:8137/late-video.mp4",
+    );
+}
+
 #[test]
 fn muted_progressive_webm_playback_reaches_ended() {
     play_with(
@@ -293,19 +304,18 @@ fn progressive_webm_seek_repositions_and_keeps_presenting() {
     player.seek(0.6);
 
     let mut progress = Progress::new();
+    let mut seeked = false;
     loop {
         progress.check(&player);
         let _ = player.surface().current_frame();
         let state = player.state();
-        if state.current_time >= 0.6 && state.frames_presented > before {
+        seeked |= player
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::Seeked));
+        if seeked && state.current_time >= 0.6 && state.frames_presented > before {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        player
-            .take_events()
-            .iter()
-            .any(|event| matches!(event, PlayerEvent::Seeked))
-    );
 }

@@ -445,7 +445,7 @@ impl Player {
             media_source: false,
             audio_tap: Arc::new(Mutex::new(None)),
         };
-        player.spawn_decode();
+        player.spawn_decode(true);
         player.spawn_audio();
         let fetch_shared = shared.clone();
         let fetch_tracks = tracks.clone();
@@ -480,7 +480,7 @@ impl Player {
             audio_tap: Arc::new(Mutex::new(None)),
         };
         player.shared.loading.store(false, Ordering::Release);
-        player.spawn_decode();
+        player.spawn_decode(false);
         player.spawn_audio();
         player.shared.sync_controls();
         player
@@ -502,7 +502,8 @@ impl Player {
         self.shared.video_size()
     }
 
-    fn spawn_decode(&mut self) {
+    /// `in_order`: samples come in file order (not appended by script).
+    fn spawn_decode(&mut self, in_order: bool) {
         let shared = self.shared.clone();
         let tracks = self.tracks.clone();
         let signal = self.signal.clone();
@@ -510,7 +511,7 @@ impl Player {
         self.workers.push(spawn("lumen-media-decode", move || {
             let guard_target = shared.clone();
             guard("decode", guard_target, || {
-                run_decode(shared, tracks, signal, video);
+                run_decode(shared, tracks, signal, video, in_order);
             });
         }));
     }
@@ -1052,7 +1053,13 @@ fn present(shared: &Shared, frame: &Nv12Frame, opts: convert::Options) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_decode(shared: Arc<Shared>, tracks: Tracks, signal: Arc<Signal>, video: bool) {
+fn run_decode(
+    shared: Arc<Shared>,
+    tracks: Tracks,
+    signal: Arc<Signal>,
+    video: bool,
+    in_order: bool,
+) {
     let mut woken = 0;
     let mut decoder: Option<crate::decode::VideoDecoder> = None;
     let mut decoder_codec: Option<Codec> = None;
@@ -1351,6 +1358,15 @@ fn run_decode(shared: Arc<Shared>, tracks: Tracks, signal: Arc<Signal>, video: b
                 } else {
                     break;
                 }
+            }
+            // A track that starts after the position: its first picture shows
+            // from the beginning. (Script may still append what is missing.)
+            if chosen.is_none()
+                && in_order
+                && skipped.is_none()
+                && !shared.started.load(Ordering::Acquire)
+            {
+                chosen = queue.pop_front();
             }
             if due > 1 {
                 shared

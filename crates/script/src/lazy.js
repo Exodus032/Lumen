@@ -7193,7 +7193,7 @@ defineProps(MediaDevices.prototype, {
     return rows.map(deviceInfo);
   },
   getSupportedConstraints() { return Object.fromEntries(CONSTRAINTS.map(c => [c, true])); },
-  getUserMedia(c) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
+  getUserMedia(c = undefined) { I.loadChunk('mstream'); return I.mstream.getUserMedia(c, 'MediaDevices'); },
   getDisplayMedia() { return Promise.reject(domErr('NotAllowedError', 'Permission denied')); },
 });
 let mediaDevicesObj = null;
@@ -12057,7 +12057,7 @@ function defNode(name, kindCode, ins, outs, init, Base = AudioNode) {
       const k = this[KEY], o = opts || {};
       k.kind = kindCode;
       if (CHANNEL_RULES.has(kindCode)) k.mode = CHANNEL_RULES.get(kindCode).fixed ? 'explicit' : 'clamped-max';
-      init.call(this, k, o, ctx);
+      init.call(this, k, o, ctx, opts !== undefined);
       register(this, kindCode);
       channelOptions(this, o);
     }
@@ -12438,8 +12438,9 @@ const checkStream = (what, s) => {
   if (!s.getAudioTracks().length) throw domErr('InvalidStateError', what + 'MediaStream has no audio track');
   return true;
 };
-const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx) {
+const MediaStreamAudioSourceNode = defNode('MediaStreamAudioSourceNode', K_STREAM_SRC, 0, 1, function (k, o, ctx, given) {
   const what = "Failed to construct 'MediaStreamAudioSourceNode': ";
+  if (!given) throw new TypeError(what + '2 arguments required, but only 1 present.');
   if (o.mediaStream === undefined) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
   if (!checkStream(what, o.mediaStream)) throw new TypeError(what + "Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Failed to convert value to 'MediaStream'.");
   k.mediaStream = o.mediaStream;
