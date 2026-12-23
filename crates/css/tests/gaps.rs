@@ -571,3 +571,25 @@ fn logical_properties_follow_direction_and_writing_mode() {
     assert_eq!((s.margin.right, s.margin.left), (px(1.0), px(2.0)));
     assert_eq!((s.height, s.min_width), (px(30.0), px(4.0)));
 }
+
+/// A mask of several layers keeps each with its box and compositing, here
+/// the gradient-border idiom.
+#[test]
+fn composited_masks() {
+    use lumen_common::style::{LayerBox, MaskComposite};
+    let s = one(
+        "-webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000, #0000) 5px 6px / 20px no-repeat; \
+         -webkit-mask-composite: xor; mask-composite: exclude",
+    );
+    let layers = s.mask_layers.as_deref().expect("two layers");
+    let [a, b] = &layers[..] else { panic!("{layers:?}") };
+    assert_eq!((a.origin, a.clip), (LayerBox::Content, LayerBox::Content));
+    assert_eq!((b.origin, b.clip), (LayerBox::Border, LayerBox::Border));
+    assert_eq!(a.composite, MaskComposite::Exclude);
+    assert_eq!(b.geometry.position_x, LengthPercentage::Px(5.0));
+    assert!(a.geometry.repeat_x && !b.geometry.repeat_x);
+    assert!(matches!(&b.image, MaskImage::Gradient(_)));
+    assert!(one("mask: linear-gradient(#000 0 0)").mask_layers.is_none());
+    let s = one("mask: conic-gradient(#000 25%,#0000 0) 0 0/20px 20px,linear-gradient(#000,#0000)");
+    assert_eq!(s.mask_layers.as_deref().map(Vec::len), Some(2));
+}

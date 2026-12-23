@@ -191,6 +191,7 @@ fn ops(list: &DisplayList) -> Vec<Op> {
             DisplayItem::Image { .. } => Op::Image,
             DisplayItem::TiledImage { tiling, .. } => Op::Tiled(tiling.tile),
             DisplayItem::PushMask { tiling, .. } => Op::Mask(tiling.tile),
+            DisplayItem::PushMaskLayers { layers } => Op::Mask(layers[0].tiling.tile),
             DisplayItem::PushClip { rect, .. } => Op::Push(*rect),
             DisplayItem::PopClip => Op::Pop,
             DisplayItem::Icon { icon, .. } => Op::Icon(*icon),

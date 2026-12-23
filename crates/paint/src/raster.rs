@@ -22,6 +22,8 @@
 //! and the (bilinearly sampled, tiled) alpha of every `mask-image` in
 //! effect, so nested rounded, rectangular and image clips intersect.
 
+use lumen_common::display::{MaskPaint, MaskSource};
+use lumen_common::style::MaskComposite;
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
     Icon, ImageTiling, RasterParams,
@@ -723,6 +725,7 @@ fn scope_end(items: &[DisplayItem], start: usize) -> usize {
         match item {
             DisplayItem::PushClip { .. }
             | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
             | DisplayItem::PushGradientMask { .. }
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
@@ -825,6 +828,7 @@ impl Ctx<'_> {
                 DisplayItem::PushGradientMask { gradient, tiling } => {
                     self.push_gradient_mask(gradient, tiling)
                 }
+                DisplayItem::PushMaskLayers { layers } => self.push_mask_layers(layers),
                 DisplayItem::PushTextMask { runs } => self.push_text_mask(runs),
                 DisplayItem::PushFilter { ops, bounds } => self.push_filter(ops, bounds),
                 DisplayItem::PushClipPolygon { points } => self.push_clip_polygon(points),
@@ -1360,6 +1364,111 @@ impl Ctx<'_> {
 
     /// Intersect the clip with the alpha of a tiled mask image; nothing is
     /// drawn outside `tiling.area` and outside non-repeated tiles.
+    /// Clip to the layers of a composited mask: their combined coverage as
+    /// one image.
+    fn push_mask_layers(&mut self, layers: &[MaskPaint]) {
+        let parent = self.clip();
+        let area = layers
+            .iter()
+            .map(|l| self.map(&l.tiling.area).snap())
+            .reduce(|a, b| IRect {
+                x0: a.x0.min(b.x0),
+                y0: a.y0.min(b.y0),
+                x1: a.x1.max(b.x1),
+                y1: a.y1.max(b.y1),
+            })
+            .unwrap_or(IRect {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            });
+        let region = parent.rect.intersect(area);
+        let (w, h) = (
+            (region.x1 - region.x0).max(0) as usize,
+            (region.y1 - region.y0).max(0) as usize,
+        );
+        // Rows are indexed by device x, as in the clip mask.
+        let stride = region.x1.max(0) as usize;
+        let mut below: Option<Vec<u8>> = None;
+        for layer in layers.iter().rev().filter(|_| w > 0 && h > 0) {
+            let depth = self.clips.len();
+            match &layer.source {
+                MaskSource::Image(image) => self.push_mask(image, &layer.tiling),
+                MaskSource::Gradient(g) => self.push_gradient_mask(g, &layer.tiling),
+            }
+            let shown = self.clips[depth].rect.intersect(region);
+            self.clips.truncate(depth);
+            let mut own = vec![0u8; stride * h];
+            if !shown.is_empty() {
+                let rows = IRect {
+                    y0: shown.y0 - region.y0,
+                    y1: shown.y1 - region.y0,
+                    ..shown
+                };
+                for y in rows.y0..rows.y1 {
+                    let row = &mut own[y as usize * stride..][..stride];
+                    row[rows.x0 as usize..rows.x1 as usize].fill(255);
+                }
+                if let Some(ClipShape::Image(mask)) = self.shapes.get(parent.shapes as usize) {
+                    mask.apply(&mut own, stride, rows, region.y0);
+                }
+            }
+            below = Some(match below {
+                None => own,
+                Some(mut under) => {
+                    for (u, a) in under.iter_mut().zip(own) {
+                        let (a, b) = (u32::from(a), u32::from(*u));
+                        *u = match layer.composite {
+                            MaskComposite::Add => a + div255(b * (255 - a)),
+                            MaskComposite::Subtract => div255(a * (255 - b)),
+                            MaskComposite::Intersect => div255(a * b),
+                            MaskComposite::Exclude => div255(a * (255 - b)) + div255(b * (255 - a)),
+                        }
+                        .min(255) as u8;
+                    }
+                    under
+                }
+            });
+        }
+        let mut data = vec![0u8; w * h * 4];
+        if let Some(alpha) = below {
+            for (y, row) in data.chunks_exact_mut((w * 4).max(1)).enumerate() {
+                let from = &alpha[y * stride + region.x0 as usize..][..w];
+                for (px, &a) in row.chunks_exact_mut(4).zip(from) {
+                    px[3] = a;
+                }
+            }
+        }
+        self.shapes.truncate(parent.shapes as usize);
+        let empty = w == 0 || h == 0;
+        if !empty {
+            self.shapes.push(ClipShape::Image(ImageMask {
+                pixels: ImagePixels {
+                    data: PixelData::Rendered(data.into()),
+                    width: w as u32,
+                    height: h as u32,
+                },
+                tile: FRect {
+                    x0: region.x0 as f32,
+                    y0: region.y0 as f32,
+                    x1: region.x1 as f32,
+                    y1: region.y1 as f32,
+                },
+                repeat_x: false,
+                repeat_y: false,
+            }));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.clips.push(Clip {
+            rect: region,
+            geo: parent.geo.intersect(area),
+            shapes: parent.shapes + u32::from(!empty),
+            id,
+        });
+    }
+
     fn push_mask(&mut self, image: &ImageRef, tiling: &ImageTiling) {
         let parent = self.clip();
         let tile = self.map(&tiling.tile);

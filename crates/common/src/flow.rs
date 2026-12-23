@@ -106,7 +106,7 @@ impl Flow {
             };
             Some(self.sides()[at])
         };
-        for prefix in ["margin-", "padding-", "scroll-margin-", "scroll-padding-"] {
+        for prefix in ["margin-", "padding-"] {
             if let Some(side) = name.strip_prefix(prefix).and_then(side_of) {
                 return Some(format!("{prefix}{}", SIDES[side]));
             }
@@ -138,7 +138,6 @@ impl Flow {
             ("max-", "inline-size", "block-size"),
             ("overflow-", "inline", "block"),
             ("overscroll-behavior-", "inline", "block"),
-            ("contain-intrinsic-", "inline-size", "block-size"),
         ] {
             let Some(rest) = name.strip_prefix(prefix) else {
                 continue;

@@ -78,6 +78,8 @@ pub(crate) use patch::patch;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lumen_common::display::{MaskPaint, MaskSource};
+use lumen_common::style::LayerBox;
 use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, GlyphRun, Icon,
     ImageTiling,
@@ -179,6 +181,10 @@ enum ClipKind {
         gradient: Arc<Gradient>,
         tiling: ImageTiling,
     },
+    /// Masks composited with each other.
+    Masks {
+        layers: Arc<[MaskPaint]>,
+    },
     /// `background-clip: text`: the glyphs (already mapped).
     Text {
         runs: Arc<[GlyphRun]>,
@@ -198,6 +204,8 @@ enum ClipKind {
 enum MaskLayer {
     None,
     /// Image missing or empty: paint nothing (transparent black mask).
+    /// Several, the topmost first.
+    Layers(Vec<MaskPaint>),
     Hidden,
     Layer(ImageRef, ImageTiling),
     Gradient(Arc<Gradient>, ImageTiling),
@@ -477,6 +485,15 @@ impl<'a> Builder<'a> {
             Some(MaskLayer::Gradient(gradient, tiling)) => Some(ClipKind::GradientMask {
                 gradient,
                 tiling: map_tiling(&xf, tiling),
+            }),
+            Some(MaskLayer::Layers(layers)) => Some(ClipKind::Masks {
+                layers: layers
+                    .into_iter()
+                    .map(|l| MaskPaint {
+                        tiling: map_tiling(&xf, l.tiling),
+                        ..l
+                    })
+                    .collect(),
             }),
             Some(MaskLayer::Hidden) => {
                 self.opacity[i] = 0.0;
@@ -2278,6 +2295,9 @@ fn push_item(node: &ClipNode) -> DisplayItem {
             image: image.clone(),
             tiling: *tiling,
         },
+        ClipKind::Masks { layers } => DisplayItem::PushMaskLayers {
+            layers: layers.clone(),
+        },
         ClipKind::GradientMask { gradient, tiling } => DisplayItem::PushGradientMask {
             gradient: gradient.clone(),
             tiling: *tiling,
@@ -2364,6 +2384,15 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
         | DisplayItem::PushGradientMask { tiling, .. }
         | DisplayItem::Gradient { tiling, .. } => {
             *tiling = map_tiling(xf, *tiling);
+        }
+        DisplayItem::PushMaskLayers { layers } => {
+            *layers = layers
+                .iter()
+                .map(|l| MaskPaint {
+                    tiling: map_tiling(xf, l.tiling),
+                    ..l.clone()
+                })
+                .collect();
         }
         DisplayItem::PushTextMask { runs } => {
             *runs = map_runs(xf, runs);
@@ -2475,6 +2504,43 @@ fn composition_line(text: &TextFragment) -> (f32, f32) {
 /// The fragment's mask layer (masks are positioned in and clipped to the
 /// border box).
 fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
+    if let Some(layers) = &f.style.mask_layers {
+        let area = |b: LayerBox| match b {
+            LayerBox::Border => f.rect,
+            LayerBox::Padding => f.padding_box(),
+            LayerBox::Content => f.content_box(),
+        };
+        let mut any = false;
+        let layers: Vec<MaskPaint> = layers
+            .iter()
+            .filter_map(|l| {
+                any |= !l.image.is_none();
+                let (origin, clip) = (area(l.origin), area(l.clip));
+                let (source, tiling) = match &l.image {
+                    MaskImage::Gradient(g) => (
+                        MaskSource::Gradient(g.clone()),
+                        gradient_tiling(&l.geometry, origin, clip)?,
+                    ),
+                    MaskImage::Url(url) => {
+                        let image = tree.css_images.get(&**url)?;
+                        let tiling = layer_tiling(&l.geometry, image, origin, clip)?;
+                        (MaskSource::Image(image.clone()), tiling)
+                    }
+                    MaskImage::None | MaskImage::Unsupported => return None,
+                };
+                Some(MaskPaint {
+                    source,
+                    tiling,
+                    composite: l.composite,
+                })
+            })
+            .collect();
+        return match (any, layers.is_empty()) {
+            (false, _) => MaskLayer::None,
+            (true, true) => MaskLayer::Hidden,
+            (true, false) => MaskLayer::Layers(layers),
+        };
+    }
     let url = match &f.style.mask_image {
         MaskImage::Url(url) => url,
         MaskImage::Gradient(g) => {

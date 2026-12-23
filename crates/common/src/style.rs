@@ -1843,6 +1843,36 @@ impl Default for LayerGeometry {
     }
 }
 
+/// The box a mask layer is placed in or cut to (`mask-origin`,
+/// `mask-clip`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerBox {
+    #[default]
+    Border,
+    Padding,
+    Content,
+}
+
+/// `mask-composite`: a layer with the ones below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskComposite {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+/// One layer of a `mask` that takes more than its image and geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskLayer {
+    pub image: MaskImage,
+    pub geometry: LayerGeometry,
+    pub origin: LayerBox,
+    pub clip: LayerBox,
+    pub composite: MaskComposite,
+}
+
 /// Computed `mask-image` (first layer).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum MaskImage {
@@ -2289,6 +2319,9 @@ pub struct ComputedStyle {
     /// `mask-image` (also `-webkit-mask-image`); not `None` makes the
     /// element a stacking context.
     pub mask_image: MaskImage,
+    /// Every layer, the topmost first, where there are several or one with
+    /// a `mask-origin` or `mask-clip`; painted instead of `mask_image`.
+    pub mask_layers: Option<Arc<Vec<MaskLayer>>>,
     /// `mask-size/position/repeat`; `None` = initial values (see
     /// [`ComputedStyle::mask_geometry`]). Positioned in and clipped to the
     /// border box.
@@ -2588,6 +2621,7 @@ impl Default for ComputedStyle {
             stroke: SvgPaint::None,
             stroke_width: None,
             mask_image: MaskImage::None,
+            mask_layers: None,
             mask_geometry: None,
             color: Color::BLACK,
             color_origins: None,
@@ -2934,6 +2968,7 @@ impl ComputedStyle {
             .iter()
             .chain(self.background_layers.iter().map(|l| &l.url))
             .chain(self.mask_image.url())
+            .chain(self.mask_layers.iter().flat_map(|l| l.iter().filter_map(|l| l.image.url())))
             .chain(self.content_image())
             .chain(self.border_image_url())
     }

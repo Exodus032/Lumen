@@ -129,6 +129,7 @@ impl Table {
                     Some(
                         DisplayItem::PushClip { .. }
                             | DisplayItem::PushMask { .. }
+                            | DisplayItem::PushMaskLayers { .. }
                             | DisplayItem::PushTextMask { .. }
                             | DisplayItem::PushFilter { .. }
                             | DisplayItem::PushClipPolygon { .. }
@@ -167,6 +168,7 @@ fn signature(items: &[DisplayItem]) -> u64 {
             DisplayItem::PushMask { tiling, .. } => {
                 (7, tiling.area.x.to_bits(), tiling.area.y.to_bits())
             }
+            DisplayItem::PushMaskLayers { layers } => (23, layers.len() as u32, 0),
             DisplayItem::PushGradientMask { tiling, .. } => {
                 (22, tiling.area.x.to_bits(), tiling.area.y.to_bits())
             }
@@ -776,6 +778,7 @@ impl<'l> Splice<'_, 'l> {
             item,
             DisplayItem::PushClip { .. }
                 | DisplayItem::PushMask { .. }
+                | DisplayItem::PushMaskLayers { .. }
                 | DisplayItem::PushTextMask { .. }
                 | DisplayItem::PushFilter { .. }
                 | DisplayItem::PushClipPolygon { .. }
@@ -801,6 +804,7 @@ impl<'l> Splice<'_, 'l> {
         match item {
             DisplayItem::PushClip { .. }
             | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
             | DisplayItem::PushClipPolygon { .. } => {
@@ -825,6 +829,7 @@ impl<'l> Splice<'_, 'l> {
         match item {
             DisplayItem::PushClip { .. }
             | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
             | DisplayItem::PushClipPolygon { .. } => {
@@ -937,6 +942,7 @@ fn apply(table: Table, b: Builder<'_>, plan: Plan, list: &DisplayList) -> (Displ
                     i,
                     DisplayItem::PushClip { .. }
                         | DisplayItem::PushMask { .. }
+                        | DisplayItem::PushMaskLayers { .. }
                         | DisplayItem::PushTextMask { .. }
                         | DisplayItem::PushFilter { .. }
                         | DisplayItem::PushClipPolygon { .. }

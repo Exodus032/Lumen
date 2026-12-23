@@ -1999,6 +1999,7 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     t.box_shadow.clone_from(&old.box_shadow);
     t.container_name.clone_from(&old.container_name);
     t.mask_image.clone_from(&old.mask_image);
+    t.mask_layers.clone_from(&old.mask_layers);
     t.mask_geometry.clone_from(&old.mask_geometry);
     t.border_color = old.border_color;
     t.border_style = old.border_style;
@@ -3511,7 +3512,10 @@ fn copy_prop(prop: Prop, dst: &mut ComputedStyle, src: &ComputedStyle) {
             &mut dst.background_geometry,
             src.background_geometry(),
         ),
-        P::MaskImage => dst.mask_image.clone_from(&src.mask_image),
+        P::MaskImage => {
+            dst.mask_image.clone_from(&src.mask_image);
+            dst.mask_layers.clone_from(&src.mask_layers);
+        }
         P::MaskPositionX | P::MaskPositionY | P::MaskSize | P::MaskRepeat => {
             copy_geometry(prop, &mut dst.mask_geometry, src.mask_geometry())
         }
@@ -4143,6 +4147,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         self.motion_texts(&winners);
         self.apply_others(matched);
+        self.mask_layers();
         // Chrome's `LayoutTheme::IsControlStyled`: an author border,
         // border radius or background turns the native look off.
         self.s.native_frame = self.s.appearance == Appearance::Auto
@@ -4150,6 +4155,84 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .iter()
                 .any(|&p| matches!(winners[p as usize], Some((_, origin, _)) if origin > 0));
         self.apply_motion();
+    }
+
+    /// Every layer of a `mask` that one image does not describe.
+    fn mask_layers(&mut self) {
+        use lumen_common::style::{LayerBox, MaskComposite, MaskLayer};
+        self.s.mask_layers = None;
+        if self.s.mask_image.is_none() || self.s.texts.is_none() {
+            return;
+        }
+        let list = |s: &ComputedStyle, name: &str| -> Vec<String> {
+            let text = s.property_text(name).map_or("", |t| &**t);
+            let parts = crate::cssom_value::split_top(text, ',').into_iter();
+            parts.filter(|p| !p.is_empty()).map(str::to_owned).collect()
+        };
+        let lists = [
+            (Prop::MaskImage, "mask-image"),
+            (Prop::MaskPositionX, "mask-position-x"),
+            (Prop::MaskPositionY, "mask-position-y"),
+            (Prop::MaskSize, "mask-size"),
+            (Prop::MaskRepeat, "mask-repeat"),
+        ]
+        .map(|(p, name)| (p, list(&self.s, name)));
+        let boxes = |name| {
+            let of = |t: String| match &*t {
+                "padding-box" => LayerBox::Padding,
+                "content-box" => LayerBox::Content,
+                _ => LayerBox::Border,
+            };
+            list(&self.s, name).into_iter().map(of).collect::<Vec<_>>()
+        };
+        let (origins, clips) = (boxes("mask-origin"), boxes("mask-clip"));
+        let mut composites = list(&self.s, "mask-composite");
+        if composites.is_empty() {
+            composites = list(&self.s, "-webkit-mask-composite");
+        }
+        let count = lists[0].1.len().max(1);
+        if count == 1 && origins.iter().chain(&clips).all(|b| *b == LayerBox::Border) {
+            return;
+        }
+        // Each layer's part of the lists, computed like a value of its own.
+        let kept = (
+            self.s.mask_image.clone(),
+            self.s.mask_geometry.clone(),
+            self.s.texts.clone(),
+        );
+        let mut layers = Vec::with_capacity(count.min(16));
+        for k in 0..count.min(16) {
+            for (prop, items) in &lists {
+                if items.is_empty() {
+                    continue;
+                }
+                let name = PropName::Long(*prop);
+                let ctx = ValueCtx {
+                    base: Some(&self.ctx.base),
+                };
+                for (p, v) in parse_value_text(name, &items[k % items.len()], &ctx)
+                    .into_iter()
+                    .flatten()
+                {
+                    self.apply(p, &v);
+                }
+            }
+            let nth = |l: &[LayerBox]| l.get(k % l.len().max(1)).copied().unwrap_or_default();
+            layers.push(MaskLayer {
+                image: self.s.mask_image.clone(),
+                geometry: self.s.mask_geometry().clone(),
+                origin: nth(&origins),
+                clip: nth(&clips),
+                composite: match composites.get(k % composites.len().max(1)).map(|c| &**c) {
+                    Some("subtract" | "source-out") => MaskComposite::Subtract,
+                    Some("intersect" | "source-in") => MaskComposite::Intersect,
+                    Some("exclude" | "xor") => MaskComposite::Exclude,
+                    _ => MaskComposite::Add,
+                },
+            });
+        }
+        (self.s.mask_image, self.s.mask_geometry, self.s.texts) = kept;
+        self.s.mask_layers = Some(Arc::new(layers));
     }
 
     /// The generic `monospace` alone has a default size of 13 px, other

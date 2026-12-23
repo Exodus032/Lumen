@@ -1631,6 +1631,16 @@ pub(crate) fn value_of(
             lpa(s.inset.bottom, "auto"),
             lpa(s.inset.left, "auto"),
         ]),
+        "offset" => {
+            let get = |p: &str| value(s, p, rect);
+            let (path, distance) = (get("offset-path")?, get("offset-distance")?);
+            let (rotate, anchor) = (get("offset-rotate")?, get("offset-anchor")?);
+            let mut out = format!("{path} {distance} {rotate}");
+            if anchor != "auto" {
+                out = format!("{out} / {anchor}");
+            }
+            out
+        }
         "inset-block" | "inset-inline" => {
             let side = |end: &str| value(s, &format!("{prop}-{end}"), rect);
             let (a, b) = (side("start")?, side("end")?);

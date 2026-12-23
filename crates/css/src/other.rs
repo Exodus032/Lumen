@@ -763,6 +763,9 @@ pub(crate) fn fixed_color(part: &str) -> Option<String> {
 pub(crate) fn url(part: &str, ctx: &ValueCtx<'_>) -> Option<String> {
     let mut i = Parser::new(part);
     let u = i.expect_url().ok()?;
+    if u.is_empty() {
+        return Some("url(\"\")".into());
+    }
     if u.starts_with('#') {
         return None;
     }

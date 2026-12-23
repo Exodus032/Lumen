@@ -2633,7 +2633,12 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
         P::Filter | P::BackdropFilter => has("url(#") || has("url(\"#"),
         P::BackgroundRepeat | P::MaskRepeat => has("space") || has("round") || has(","),
         // `getComputedStyle()` lists every value, also without a layer.
-        P::BackgroundPositionX | P::BackgroundPositionY | P::BackgroundSize => {
+        P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundSize
+        | P::MaskPositionX
+        | P::MaskPositionY
+        | P::MaskSize => {
             if !has(",") || !fixed(raw) {
                 return None;
             }
@@ -2713,7 +2718,9 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
         return None;
     }
     let text = canon();
-    if !text.contains("url(") {
+    let gradient = matches!(prop, P::BackgroundImage | P::MaskImage | P::Content)
+        && text.contains("gradient(");
+    if !text.contains("url(") && !gradient {
         return Some(text.into());
     }
     Some(crate::other::computed(&text, &|_| None, &crate::other::fixed_color, ctx).into())
@@ -2758,8 +2765,8 @@ fn expand_block(
     let mut out = Vec::with_capacity(sh.longhands().len());
     for (longhand, value) in values {
         if let Some(PropName::Long(p)) = lookup(longhand) {
-            let value = value.trim_start_matches(crate::cssom::IMPLICIT);
-            out.extend(parse_value_text(PropName::Long(p), value, ctx)?);
+            let value = value.replace(crate::cssom::IMPLICIT, "");
+            out.extend(parse_value_text(PropName::Long(p), &value, ctx)?);
         }
     }
     Ok(out)
@@ -3969,6 +3976,14 @@ fn background(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Expanded> {
 }
 
 fn mask(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Expanded> {
+    let state = input.state();
+    let start = input.position();
+    while input.next_including_whitespace().is_ok() {}
+    let layers = crate::cssom_value::split_top(input.slice_from(start), ',').len();
+    input.reset(&state);
+    if layers > 1 {
+        return expand_block(Shorthand::Mask, "mask", input, ctx);
+    }
     let mut l = first_layer(input, |i| {
         layers::layer(
             i,

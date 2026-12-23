@@ -2331,6 +2331,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                 .or_else(|| css::value_of(&style, &prop, rect, edges.map(|(_, p)| p), replaced))
                 .unwrap_or_default(),
         };
+        // (`none` is for generated boxes.)
+        if value == "none" && prop == "content" && pseudo.is_none() {
+            return Ok("normal".into());
+        }
         let item = || flex_or_grid_item(&sh, id);
         Ok(if value == "auto" && prop.starts_with("min-") {
             css::resolve_auto_min(&prop, value, item())

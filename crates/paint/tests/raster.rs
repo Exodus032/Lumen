@@ -343,6 +343,57 @@ fn projected_layers_shrink_with_distance() {
     assert!(filled(&buf, 20) == 0, "nothing on the other side");
 }
 
+/// Mask layers combine by `mask-composite`: `exclude` of a box and the one
+/// inside it leaves the frame between them.
+#[test]
+fn mask_layers_are_composited() {
+    use lumen_common::display::{MaskPaint, MaskSource};
+    use lumen_common::style::{ColorStop, Gradient, GradientKind, LinearDirection, MaskComposite};
+    let layer = |area: Rect, composite| MaskPaint {
+        source: MaskSource::Gradient(Arc::new(solid_gradient())),
+        tiling: ImageTiling {
+            area,
+            tile: area,
+            repeat_x: true,
+            repeat_y: true,
+        },
+        composite,
+    };
+    fn solid_gradient() -> Gradient {
+        let stop = || ColorStop {
+            color: Color::BLACK,
+            position: None,
+        };
+        Gradient {
+            kind: GradientKind::Linear(LinearDirection::Angle(180.0)),
+            stops: vec![stop(), stop()],
+            repeating: false,
+            hints: Vec::new(),
+            interpolation: None,
+        }
+    }
+    let draw = |composite| {
+        let layers = [
+            layer(Rect::new(20.0, 20.0, 10.0, 10.0), composite),
+            layer(Rect::new(10.0, 10.0, 30.0, 30.0), MaskComposite::Add),
+        ];
+        let buf = render(
+            vec![
+                DisplayItem::PushMaskLayers { layers: layers.into() },
+                rect(0.0, 0.0, 50.0, 50.0, Color::rgb(200, 0, 0)),
+                DisplayItem::PopClip,
+            ],
+            50,
+            50,
+        );
+        [(5, 5), (15, 25), (25, 25)].map(|(x, y)| channels(buf.at(x, y))[1] < 128)
+    };
+    assert_eq!(draw(MaskComposite::Exclude), [false, true, false]);
+    assert_eq!(draw(MaskComposite::Add), [false, true, true]);
+    assert_eq!(draw(MaskComposite::Intersect), [false, false, true]);
+    assert_eq!(draw(MaskComposite::Subtract), [false, false, false]);
+}
+
 /// An SVG filter draws in its region around the box, in the page's px at
 /// any scale; a missing one leaves the box as it is.
 #[test]

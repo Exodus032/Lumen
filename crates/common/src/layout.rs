@@ -1692,6 +1692,7 @@ impl<'a> PaintOrder<'a> {
         }
         if style.opacity < 1.0
             || !style.mask_image.is_none()
+            || style.mask_layers.is_some()
             || style.transform.is_some()
             || style.space.is_some()
             || !style.filter.is_empty()

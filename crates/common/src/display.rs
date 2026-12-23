@@ -135,6 +135,11 @@ pub enum DisplayItem {
         gradient: Arc<crate::style::Gradient>,
         tiling: ImageTiling,
     },
+    /// Several masks, the topmost first, each combined with the ones below
+    /// it (`mask-composite`) until the matching [`DisplayItem::PopClip`].
+    PushMaskLayers {
+        layers: Arc<[MaskPaint]>,
+    },
     /// Multiply the clip by the coverage of `runs` (`background-clip:
     /// text`: the background shows through the element's glyphs) until the
     /// matching [`DisplayItem::PopClip`].
@@ -346,6 +351,20 @@ pub enum Icon {
     /// Loudspeaker (tab strip: the tab is playing audio): a speaker outline
     /// with two sound waves, stroke 1/12 of the side.
     Speaker,
+}
+
+/// One layer of [`DisplayItem::PushMaskLayers`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskPaint {
+    pub source: MaskSource,
+    pub tiling: ImageTiling,
+    pub composite: crate::style::MaskComposite,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MaskSource {
+    Image(ImageRef),
+    Gradient(Arc<crate::style::Gradient>),
 }
 
 /// Layout of a CSS image layer: one tile at `tile` (position and used size,

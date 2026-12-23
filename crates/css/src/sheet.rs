@@ -615,9 +615,14 @@ fn parse_partly_modelled(
     let Some(values) = crate::cssom::expand_shorthand(sh, text) else {
         return Ok(());
     };
-    for (l, v) in sh.longhands.iter().zip(values) {
+    for (l, mut v) in sh.longhands.iter().zip(values) {
         if v.contains(crate::cssom::IMPLICIT) {
-            continue;
+            // Said for some layers only: the others have the initial value.
+            let said = |part: &&str| !part.contains(crate::cssom::IMPLICIT);
+            if !crate::cssom_value::split_top(&v, ',').iter().any(said) {
+                continue;
+            }
+            v = v.replace(crate::cssom::IMPLICIT, "");
         }
         if let Some(i) = crate::other::find(l)
             && !crate::cssom::RESET_VALUES.contains(&v.as_str())

@@ -406,6 +406,22 @@ pub fn parse_block(text: &str, quirks: bool, descriptors: bool) -> Vec<CssDecl> 
     normal
 }
 
+/// Chrome's prefixed properties that the engine does not know.
+const CHROME_PREFIXED: &[&str] = &[
+    "-webkit-box-reflect",
+    "-webkit-locale",
+    "-webkit-mask-box-image",
+    "-webkit-mask-box-image-outset",
+    "-webkit-mask-box-image-repeat",
+    "-webkit-mask-box-image-slice",
+    "-webkit-mask-box-image-source",
+    "-webkit-mask-box-image-width",
+    "-webkit-rtl-ordering",
+    "-webkit-text-combine",
+    "-webkit-text-decorations-in-effect",
+    "-webkit-text-security",
+];
+
 /// The longhand declarations `name: value` sets (canonical names and
 /// values), `None` when the value is invalid. Properties the engine does
 /// not know are kept (canonicalised generically).
@@ -428,6 +444,15 @@ pub fn expand(
         return Some(vec![(name.to_owned(), value.to_owned())]);
     }
     let sh = shorthand(name);
+    // Prefixed names Chrome does not have (`-moz-*`, `-webkit-hyphens`).
+    if name.starts_with('-')
+        && sh.is_none()
+        && crate::properties::lookup(name).is_none()
+        && crate::other::find(name).is_none()
+        && !CHROME_PREFIXED.contains(&name)
+    {
+        return None;
+    }
     let names = || -> Vec<&str> { sh.map_or_else(|| vec![name], |s| s.longhands.to_vec()) };
     let lower = value.to_ascii_lowercase();
     if is_wide(&lower) {
