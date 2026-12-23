@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use lumen_common::csp::{Directive, FetchCheck};
 use lumen_common::dom::{ChangeLog, Document, DomChange, ElementState, NodeId};
-use lumen_common::forms::{InputType, TextSelection};
+use lumen_common::forms::{EntryValue, InputType, TextSelection};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::layout::{CaretLine, TextControlGeometry};
 use lumen_common::msg::{
@@ -95,8 +95,9 @@ pub(crate) struct FormUi {
     pub drag: Option<Drag>,
     /// The control a `RequestPaste` was sent for.
     pub paste: Option<NodeId>,
-    /// The file input a `FileChooser` was sent for (one chooser at a time).
-    pub file_chooser: Option<NodeId>,
+    /// The number of the `FileChooser` sent and the file input it is for (one
+    /// at a time).
+    pub file_chooser: Option<(u64, NodeId)>,
     /// The text of the paste being dispatched (`clipboard_text`).
     pub clipboard: Option<String>,
     /// Last `TextInput` sent.
@@ -111,6 +112,9 @@ pub(crate) struct FormUi {
     pub submitting: Option<NodeId>,
     /// `form.submit()` was called during that event.
     pub deferred_submit: bool,
+    /// What the next submission of a form sends instead of its controls'
+    /// entries (a `formdata` listener changed them).
+    pub entries: Option<(NodeId, Vec<(String, EntryValue)>)>,
     pub select: crate::selects::SelectUi,
     /// The native control with the keyboard focus inside the focused media
     /// element.
@@ -144,7 +148,7 @@ impl FormUi {
         if self.paste == Some(node) {
             self.paste = None;
         }
-        if self.file_chooser == Some(node) {
+        if self.file_chooser.is_some_and(|c| c.1 == node) {
             self.file_chooser = None;
         }
         self.select.purge(node);
@@ -301,6 +305,17 @@ impl DocState {
         let misses = forms::sync(&mut self.doc, &self.forms.patterns);
         self.forms.pattern_misses.extend(misses);
         self.mark_log_seen();
+    }
+
+    /// [`Self::sync_forms_pending`], and the tree `element` is in when script
+    /// has not inserted it yet (its changes are not logged).
+    pub fn sync_forms_around(&mut self, element: NodeId) {
+        self.sync_forms_pending();
+        if !self.doc.is_connected(element) {
+            let root = forms::tree_root(&self.doc, element);
+            let misses = forms::sync_tree(&mut self.doc, root, &self.forms.patterns);
+            self.forms.pattern_misses.extend(misses);
+        }
     }
 
     fn needs_form_sync(&self, log: &ChangeLog) -> bool {
@@ -498,7 +513,7 @@ impl DocState {
         let Some(request) = self.doc.element(element).map(forms::chooser_request) else {
             return false;
         };
-        self.forms.file_chooser = Some(element);
+        self.forms.file_chooser = Some((request.id, element));
         self.emit(EngineEvent::FileChooser(request));
         true
     }
@@ -551,7 +566,9 @@ impl DocState {
             return;
         }
         let boundary = forms::new_boundary();
-        match forms::plan_submission(&self.doc, form, submitter, coords, &boundary) {
+        let changed = self.forms.entries.take().filter(|(f, _)| *f == form);
+        let changed = changed.map(|(_, entries)| entries);
+        match forms::plan_submission(&self.doc, form, submitter, coords, &boundary, changed) {
             Some(Plan::Open { url, target, post }) => {
                 let mut url = url;
                 if let Some(csp) = self.doc.csp.clone() {
@@ -703,7 +720,12 @@ impl DocState {
     pub fn show_bubble(&mut self, element: NodeId) {
         let mut misses = Vec::new();
         let text = forms::validity(&self.doc, element, &self.forms.patterns, &mut misses).message;
-        let Some(anchor) = self.border_box(element) else {
+        let at = self
+            .doc
+            .control(element)
+            .and_then(|c| c.internals.as_ref()?.anchor)
+            .unwrap_or(element);
+        let Some(anchor) = self.border_box(at) else {
             return;
         };
         self.out.emit(EngineEvent::Console(ConsoleMessage {

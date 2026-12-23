@@ -438,6 +438,62 @@ fn web_crypto_known_answer_vectors() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// A key that is not extractable gives its material to nobody: not through
+/// the state behind its symbols, whatever is written there, nor through
+/// builtins the page replaced. It works all the same, also when cloned.
+#[test]
+fn keys_that_are_not_extractable_stay_inside() {
+    let mut f = fixture();
+    f.run(
+        "globalThis.seen = false; globalThis.out = [];
+         const { apply } = Reflect, latin = String.fromCharCode, plain = 'SECRETSECRETSECR';
+         const look = (v, depth = 0, all = new Set()) => {
+           if (typeof v === 'string') { if (v.includes('SECRETSE') || v.includes('U0VDUkVU')) seen = true; return; }
+           if (v === null || typeof v !== 'object' || all.has(v) || depth > 5) return;
+           all.add(v);
+           if (v instanceof ArrayBuffer) return look(new Uint8Array(v), depth, all);
+           if (v instanceof Uint8Array) { let s = ''; for (const b of v) s += latin(b); return look(s); }
+           for (const k of Reflect.ownKeys(v)) look(v[k], depth + 1, all);
+         };
+         (async () => {
+           const S = crypto.subtle, enc = s => new TextEncoder().encode(s);
+           const wrapping = await S.importKey('raw', new Uint8Array(16), 'AES-KW', true, ['wrapKey', 'unwrapKey']);
+           const open = await S.importKey('raw', enc(plain), 'AES-CBC', true, ['encrypt']);
+           const wrapped = await S.wrapKey('raw', open, wrapping, 'AES-KW');
+           const base = await S.importKey('raw', enc('password'), 'PBKDF2', false, ['deriveKey']);
+           for (const [o, names] of [[Uint8Array.prototype, ['slice', 'set', 'subarray']], [Array.prototype, ['map', 'push', 'includes', 'slice']], [String.prototype, ['replace', 'charCodeAt', 'slice']], [S.constructor.prototype, ['importKey']]])
+             for (const k of names) { const g = o[k]; o[k] = function (...a) { const r = apply(g, this, a); look(this); look(a); look(r); return r; }; }
+           const key = await S.unwrapKey('raw', wrapped, wrapping, 'AES-KW', 'AES-CBC', false, ['encrypt']);
+           look(key);
+           out.push(seen, key.extractable, '_derive' in S);
+           const copy = structuredClone(key);
+           for (const k of [key, copy]) {
+             for (const s of Object.getOwnPropertySymbols(k)) { k[s].extractable = true; k[s].type = 'public'; k[s].algorithm.name = 'HMAC'; }
+             for (const format of ['raw', 'jwk']) out.push(await S.exportKey(format, k).then(v => (look(v), 'exported'), e => e.name));
+             for (const s of Object.getOwnPropertySymbols(k)) k[s].algorithm.name = 'AES-CBC';
+             const iv = new Uint8Array(16);
+             const [a, b] = [await S.encrypt({ name: 'AES-CBC', iv }, k, iv), await S.encrypt({ name: 'AES-CBC', iv }, open, iv)];
+             out.push(String(new Uint8Array(a)) === String(new Uint8Array(b)));
+           }
+           out.push(copy.extractable, copy.type, seen);
+           const pair = await S.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+           out.push(pair.publicKey.extractable, pair.privateKey.extractable, await S.exportKey('pkcs8', pair.privateKey).catch(e => e.name));
+           const derived = await S.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: enc('salt'), iterations: 1 }, base, { name: 'AES-GCM', length: 128 }, false, ['encrypt']);
+           out.push(derived.type, await S.importKey('raw', 'not bytes', 'AES-CBC', true, ['encrypt']).catch(e => e.name));
+         })().catch(e => out.push(String(e), e.stack)).then(() => console.log('done'));",
+    );
+    f.pump_until(Duration::from_secs(60), |f| {
+        f.host.borrow().logs().last().is_some_and(|l| l == "done")
+    });
+    assert_eq!(
+        f.eval("out.join()"),
+        "false,false,false,\
+         InvalidAccessError,InvalidAccessError,true,\
+         InvalidAccessError,InvalidAccessError,true,\
+         false,secret,false,true,false,InvalidAccessError,secret,TypeError"
+    );
+}
+
 /// `crypto.subtle.digest` accepts every BufferSource (ArrayBuffer, typed
 /// arrays with byte offsets, DataView), as WebIDL's BufferSource requires.
 #[test]
@@ -749,7 +805,7 @@ fn performance_timeline_and_singleton_interfaces() {
     assert_eq!(
         f.host.borrow().logs(),
         [
-            "true|1|15|10|3|a,b|https://example.com/page.html,opt,a,ab,b|1",
+            "true|1|15|10|3|a,b|https://example.com/page.html,visible,opt,a,ab,b|1",
             "1|SyntaxError",
             "true|true|true|true|true|[object Navigator]"
         ],

@@ -1,6 +1,7 @@
 //! WebGL canvases as image sources, on `OffscreenCanvas` and in workers,
 //! multisampling and compressed textures through the real pipeline.
-//! `fixtures/webgl_canvas.txt` is what the same page read in Chromium.
+//! `fixtures/webgl_canvas.txt` is what the same page read in Chromium. The
+//! same for 2D canvases, `fixtures/canvas_draw.*`.
 
 mod support;
 
@@ -8,6 +9,8 @@ use support::Page;
 
 const SCRIPT: &str = include_str!("fixtures/webgl_canvas.js");
 const CHROMIUM: &str = include_str!("fixtures/webgl_canvas.txt");
+const DRAW: &str = include_str!("fixtures/canvas_draw.js");
+const DRAW_CHROMIUM: &str = include_str!("fixtures/canvas_draw.txt");
 
 /// Equal, but for one level in the colours (lists of four or more values):
 /// GPUs round halves the other way.
@@ -49,8 +52,12 @@ fn run(script: &str, case: &str) -> String {
 }
 
 fn check(case: &str) {
-    let got = run(SCRIPT, case);
-    let expected = CHROMIUM
+    compare(SCRIPT, CHROMIUM, case);
+}
+
+fn compare(script: &str, recorded: &str, case: &str) {
+    let got = run(script, case);
+    let expected = recorded
         .split("## ")
         .find_map(|part| part.strip_prefix(case)?.strip_prefix('\n'))
         .expect("recorded case");
@@ -62,6 +69,28 @@ fn check(case: &str) {
         .collect();
     assert!(wrong.is_empty(), "{case}:\n{}", wrong.join("\n"));
     assert_eq!(got.lines().count(), expected.lines().count(), "{got}");
+}
+
+/// Drawn images outlive their source: closed, transferred, resized,
+/// painted over or replaced right after the draw.
+#[test]
+fn canvas_draws_keep_their_source() {
+    compare(DRAW, DRAW_CHROMIUM, "lifetimes");
+}
+
+#[test]
+fn canvas_draws_every_kind_of_source() {
+    compare(DRAW, DRAW_CHROMIUM, "sources");
+}
+
+#[test]
+fn canvas_draws_in_every_state() {
+    compare(DRAW, DRAW_CHROMIUM, "states");
+}
+
+#[test]
+fn canvas_composite_modes() {
+    compare(DRAW, DRAW_CHROMIUM, "composites");
 }
 
 #[test]

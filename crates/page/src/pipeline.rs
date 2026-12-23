@@ -20,7 +20,7 @@ use lumen_common::net::{
     CacheMode, Client, Destination, Initiator, Method, Request, Response, Source, Tainting,
     is_internal_page,
 };
-use lumen_common::script::{DomEvent, EventTarget};
+use lumen_common::script::{DomEvent, EventTarget, NavigationTiming};
 use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};
 use lumen_common::site;
 use lumen_common::style::{MediaContext, StyleInput, Stylesheet};
@@ -53,7 +53,13 @@ pub(crate) struct Navigation {
     /// The page started this while it was loading itself (a redirect by
     /// script): nobody will use what it still does.
     pub(crate) redirect: bool,
+    kind: LoadKind,
+    /// What was asked for (no fragment; upgraded, not `view-source:`).
+    requested: Url,
 }
+
+/// The answer to a document request, and when it was here.
+pub(crate) type Fetched = (lumen_common::Result<Response>, Instant);
 
 /// One style sheet fetch of a load, with its import tree.
 pub(crate) enum SheetJob {
@@ -80,6 +86,7 @@ pub(crate) struct Unstyled {
     refresh_header: Option<String>,
     restored: bool,
     entry: SessionEntry,
+    timing: NavigationTiming,
 }
 
 impl Unstyled {
@@ -171,6 +178,7 @@ impl Engine {
         self.abort_load();
         self.emit(EngineEvent::LoadStarted { url: url.clone() });
         self.loading = Some(url.clone());
+        self.navigation_start = Instant::now();
         self.start_load(url, kind, post, initiator, entry, redirect);
         self.advance_load();
     }
@@ -415,6 +423,8 @@ impl Engine {
             cache,
             view_source,
             redirect,
+            kind,
+            requested: request.url.clone(),
         };
         if nav.url.scheme() == "about"
             && matches!(nav.url.path(), "srcdoc" | "blank")
@@ -431,21 +441,20 @@ impl Engine {
                 body: body.into_bytes(),
                 tainting: Tainting::Basic,
             };
-            self.document_arrived(nav, Ok(response));
+            self.document_arrived(nav, (Ok(response), Instant::now()));
             return;
         }
         let fetcher = self.services.fetcher.clone();
-        let jobs = Jobs::new(self.wake.clone(), move |()| fetcher.fetch(&request));
+        let jobs = Jobs::new(self.wake.clone(), move |()| {
+            let response = fetcher.fetch(&request);
+            (response, Instant::now())
+        });
         jobs.push(0, ());
         self.load = Some(Load::Document(jobs, Box::new(nav)));
     }
 
     /// The document's response is here: commit, parse, ask for its sheets.
-    pub(crate) fn document_arrived(
-        &mut self,
-        nav: Navigation,
-        response: lumen_common::Result<Response>,
-    ) {
+    pub(crate) fn document_arrived(&mut self, nav: Navigation, (response, end): Fetched) {
         let Navigation {
             url,
             initiator,
@@ -454,7 +463,18 @@ impl Engine {
             cache,
             view_source,
             redirect: _,
+            kind,
+            requested,
         } = nav;
+        let timing = NavigationTiming {
+            kind,
+            start: self.navigation_start,
+            end,
+            fetch: (self.services.fetcher.timing(&requested))
+                .filter(|t| t.response >= self.navigation_start),
+            status: response.as_ref().map_or(0, |r| r.status),
+            body_size: response.as_ref().map_or(0, |r| r.body.len() as u64),
+        };
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -625,6 +645,7 @@ impl Engine {
             refresh_header,
             restored,
             entry,
+            timing,
         };
         self.load = Some(Load::Styles(jobs, Box::new(page)));
     }
@@ -647,14 +668,16 @@ impl Engine {
             missing: _,
             refresh_header,
             restored,
-            entry,
+            mut entry,
+            timing,
         } = page;
         let media = MediaContext {
             scripting,
             ..self.media()
         };
         // Declarative shadow roots' sheets apply to their trees only.
-        let (sheets, scoped) = crate::state::cascade_sheets(&doc, &sources, |_| Vec::new());
+        let (sheets, scoped) =
+            crate::state::cascade_sheets(&doc, &sources, &Default::default(), |_| Vec::new());
         // Web fonts (`@font-face`) of this document register under its
         // own scope (dropped with the `DocState`).
         doc.font_scope = FontScope::new_unique();
@@ -682,6 +705,9 @@ impl Engine {
             st.scan_refresh(refresh_header.as_deref());
             st.pdf = pdf;
             st.scroll_restored = restored && !entry.manual_scroll;
+            st.navigation_timing = Some(timing);
+            let (url, origin) = (st.doc.url.clone(), st.doc.origin());
+            entry.nav.show(url, entry.document, origin);
             st.entry = entry;
         }
 
@@ -806,12 +832,11 @@ impl Engine {
         self.scroll = Point::ZERO;
         self.scroll_pending = false;
         self.last_raf = None;
-        self.time_origin = Instant::now();
+        self.time_origin = self.navigation_start;
         self.painted = false;
         self.painted_contentful = false;
-        if let Ok(mut timings) = self.resource_timings.lock() {
-            timings.clear();
-        }
+        // (A new list: requests of the old document may still end.)
+        self.resource_timings = Arc::default();
         self.reset_pointer();
     }
 

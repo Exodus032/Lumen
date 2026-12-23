@@ -302,3 +302,65 @@ fn a_webm_recording_decodes_to_what_was_recorded() {
         .fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((0.4..0.6).contains(&loudest), "level {loudest}");
 }
+
+/// A writer of `mime` whose recordings hold `held` bytes already.
+fn writer(mime: &str, held: &'static AtomicUsize, video: Option<Arc<Track>>) -> Writer {
+    let options = RecorderOptions {
+        mime: mime.to_owned(),
+        audio: None,
+        video,
+        video_bitrate: 1_000_000,
+        audio_bitrate: 128_000,
+        timeslice: None,
+    };
+    let mut writer = Writer::new(Format::parse(mime).unwrap(), &options);
+    writer.share.all = held;
+    writer
+}
+
+#[test]
+fn silence_ends_where_memory_does() {
+    static HELD: AtomicUsize = AtomicUsize::new(MAX_HELD - (4 << 20));
+    let mut w = writer("audio/webm;codecs=pcm", &HELD, None);
+    let block = |channels| AudioBlock {
+        channels,
+        timestamp_us: 0,
+        samples: vec![0.5; 480 * usize::from(channels)],
+    };
+    w.audio(&block(1), 0).unwrap();
+    assert!(!w.full());
+    // A day without sound is not made in one piece, nor kept.
+    w.audio(&block(1), 86_400_000_000).unwrap();
+    assert!(w.full());
+    assert!((4 << 20..5 << 20).contains(&w.coded));
+    // Another recording that has nothing yet goes on.
+    assert!(!writer("audio/webm", &HELD, None).full());
+    w.finish(None).unwrap();
+    assert!(w.open(true).unwrap());
+    assert!(w.complete().len() > 4 << 20);
+    drop(w);
+    assert_eq!(HELD.load(Ordering::Relaxed), MAX_HELD - (4 << 20));
+}
+
+#[test]
+fn an_encoder_needs_room_in_the_tabs_budget() {
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+    let source = TrackSource::new(TrackKind::Video, || {});
+    let track = Track::new(&source);
+    let budget = Arc::<FrameBudget>::default();
+    track.charge(Arc::clone(&budget));
+    let frame = VideoFrame::black(1920, 1080, PixelFormat::I420, 0);
+    let mut writers = Vec::new();
+    let refused = loop {
+        let mut w = writer("video/webm;codecs=vp8", &HELD, Some(Arc::clone(&track)));
+        if w.video(&frame, 0).is_err() {
+            break w;
+        }
+        writers.push(w);
+        assert!(writers.len() < 100);
+    };
+    assert!(writers.len() > 10);
+    writers.pop();
+    let mut again = refused;
+    again.video(&frame, 0).unwrap();
+}

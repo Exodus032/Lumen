@@ -17,7 +17,10 @@ use lumen_common::media::{
     AppendError, AppendResult, AudioTap, ControlsState, MAX_VIDEO_FRAME, MediaPart, MediaPlayer,
     PlayerEvent, PlayerState, ReadyState, SourceBufferId, VideoSurface, VideoSurfaceRef,
 };
-use lumen_common::tracks::{AUDIO_RATE, Sample, Track, TrackNotify, TrackReader, VideoFrame};
+use lumen_common::tracks::{
+    AUDIO_RATE, FrameBudget, PixelFormat, Reserved, Sample, Track, TrackNotify, TrackReader,
+    VideoFrame,
+};
 
 use crate::surface::Surface;
 use crate::sys::AudioOut;
@@ -42,13 +45,35 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct LiveSurface {
     shown: Surface,
     waiting: Mutex<Option<Arc<VideoFrame>>>,
+    /// Pays for the converted pictures.
+    budget: Mutex<Option<Arc<FrameBudget>>>,
+    paid: Mutex<Option<Reserved>>,
 }
 
 impl LiveSurface {
+    /// Whether the page may have a surface of this size.
+    fn pay(&self, w: u32, h: u32) -> bool {
+        let Some(budget) = lock(&self.budget).clone() else {
+            return true;
+        };
+        // (One is shown while the next is made.)
+        let bytes = 2 * PixelFormat::Rgba.size(w, h);
+        let mut paid = lock(&self.paid);
+        if paid.as_ref().is_some_and(|p| p.bytes() == bytes) {
+            return true;
+        }
+        *paid = None;
+        *paid = budget.reserve(bytes);
+        paid.is_some()
+    }
+
     fn convert(&self) {
         let mut waiting = lock(&self.waiting);
         if let Some(frame) = waiting.take() {
             let (w, h) = limited(frame.width, frame.height);
+            if !self.pay(w, h) {
+                return;
+            }
             let scaled;
             let frame = if (w, h) == (frame.width, frame.height) {
                 &*frame
@@ -166,6 +191,9 @@ impl Shared {
 
     fn show(&self, frame: Arc<VideoFrame>) {
         let size = (frame.width, frame.height);
+        let budget_of = |t: &Arc<Track>| t.budget().cloned();
+        let budget = lock(&self.state).video.as_ref().and_then(budget_of);
+        *lock(&self.surface.budget) = budget;
         self.surface.shown.0.set_size(size.0, size.1);
         *lock(&self.surface.waiting) = Some(frame);
         self.presented.fetch_add(1, Ordering::AcqRel);
@@ -227,6 +255,8 @@ impl LivePlayer {
             surface: LiveSurface {
                 shown: Surface::new(),
                 waiting: Mutex::new(None),
+                budget: Mutex::new(None),
+                paid: Mutex::new(None),
             },
             presented: AtomicU32::new(0),
             waker,

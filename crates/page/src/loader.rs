@@ -106,35 +106,36 @@ fn initiator(destination: Destination) -> &'static str {
     }
 }
 
-impl FetchCx {
-    /// Remember a finished subresource for `PerformanceResourceTiming`
-    /// (bounded here too: pages that never touch `performance` keep at most
-    /// a browser-sized buffer).
-    fn record(
-        &self,
-        url: &Url,
-        destination: Destination,
-        start: Instant,
-        end: Instant,
-        len: usize,
-    ) {
-        let size = len as u64;
-        if let Ok(mut timings) = self.timings.lock() {
-            if timings.len() >= 250 {
-                timings.remove(0);
-            }
-            timings.push(ResourceTiming {
-                url: url.as_str().to_owned(),
-                initiator: initiator(destination).to_owned(),
-                start,
-                end,
-                transfer_size: size,
-                encoded_body_size: size,
-                decoded_body_size: size,
-            });
+/// Remember a finished subresource for `PerformanceResourceTiming` (bounded
+/// here too: pages that never touch `performance` keep at most a
+/// browser-sized buffer).
+pub(crate) fn record(
+    timings: &Mutex<Vec<ResourceTiming>>,
+    fetcher: &dyn Fetcher,
+    url: &Url,
+    initiator: &str,
+    (start, end): (Instant, Instant),
+    len: usize,
+) {
+    let size = len as u64;
+    if let Ok(mut timings) = timings.lock() {
+        if timings.len() >= 250 {
+            timings.remove(0);
         }
+        timings.push(ResourceTiming {
+            url: url.as_str().to_owned(),
+            initiator: initiator.to_owned(),
+            start,
+            end,
+            transfer_size: size,
+            encoded_body_size: size,
+            decoded_body_size: size,
+            fetch: fetcher.timing(url).filter(|t| t.response >= start),
+        });
     }
+}
 
+impl FetchCx {
     /// GET `url` for `destination`; `None` on transport errors and non-2xx.
     pub fn get(&self, url: &Url, destination: Destination) -> Option<Response> {
         self.get_for(&Asker::default(), url, destination)
@@ -161,11 +162,12 @@ impl FetchCx {
             .filter(Response::is_success);
         let ended = Instant::now();
         if let Some(response) = &response {
-            self.record(
+            record(
+                &self.timings,
+                &*self.fetcher,
                 &request.url,
-                request.destination,
-                started,
-                ended,
+                initiator(request.destination),
+                (started, ended),
                 response.body.len(),
             );
         }

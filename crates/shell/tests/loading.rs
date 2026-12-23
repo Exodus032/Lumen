@@ -416,3 +416,42 @@ fn a_redirecting_page_stands_still() {
     let during = &tab.log[before..];
     assert!(!during.iter().any(|l| l == "tick"), "{during:?}");
 }
+
+/// A browser that parses while it loads has not seen what comes after a
+/// script it waits for: frames there start later, and images tell script
+/// later, than what that script and the ones before it do.
+#[test]
+fn what_follows_a_pending_script_waits_for_it() {
+    let mut tab = Tab::open(
+        &[
+            (
+                "",
+                "text/html",
+                "<body><img src=early.png onerror=\"console.log('early image')\"><script>
+                 const i = new Image();
+                 i.onerror = () => { console.log('own image'); setTimeout(() => console.log('later'), 100); };
+                 i.src = 'own.png'</script>
+                 <script src=slow.js></script>
+                 <img src=late.png onerror='log(\"late image\")'>
+                 <iframe srcdoc=\"<script>parent.log('child ran')</script>\"></iframe>",
+            ),
+            (
+                "slow.js",
+                "text/javascript",
+                "function log(s) { console.log(s) } console.log('slow')",
+            ),
+        ],
+        &["slow.js"],
+    );
+    tab.until("later");
+    assert!(tab.saw("early image"), "{:?}", tab.log);
+    assert!(
+        !tab.saw("late image") && !tab.saw("child ran"),
+        "{:?}",
+        tab.log
+    );
+    tab.answer("slow.js");
+    tab.until("loaded");
+    assert!(tab.saw("late image"), "{:?}", tab.log);
+    assert!(tab.saw("child ran"), "{:?}", tab.log);
+}

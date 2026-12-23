@@ -202,7 +202,10 @@ function clone(value, transfer, where, source, many) {
         const numbers = l => all(l.length, i => number(+l[i]));
         return `["G","${name}",${name === 'DOMQuad' ? all(k.length, i => numbers(privateState(k[i]))) : numbers(k)}]`;
       }
-      if (tag === 'CryptoKey' || I.CryptoKey && v instanceof I.CryptoKey) return `["CK",${text(k.type)},${k.extractable ? 1 : 0},${ser(k.algorithm)},${all(k.usages.length, i => text(k.usages[i]))},${k.bytes ? base64(k.bytes) : null},${k.der ? base64(k.der) : null}]`;
+      if (tag === 'CryptoKey' || I.CryptoKey && v instanceof I.CryptoKey) {
+        const type = N.keyType(k.key), material = `"${N.btoa(N.keyMaterial(k.key))}"`, secret = type === 'secret';
+        return `["CK",${text(type)},${N.keyExtractable(k.key) ? 1 : 0},${ser(k.algorithm)},${all(k.usages.length, i => text(k.usages[i]))},${secret ? material : null},${secret ? null : material}]`;
+      }
       cannot(`${classOf(v)} object`);
     }
     if (I.EV && v[I.EV]) cannot(`${classOf(v)} object`);
@@ -329,9 +332,7 @@ function deserialize(text, ports) {
       }
       case 'CK': return late(() => {
         const o = create(cryptoKey().prototype);
-        o[KEY] = { type: w[1], extractable: !!w[2], algorithm: de(w[3]), usages: w[4] };
-        if (w[5] !== null) o[KEY].bytes = bytesOf(w[5]);
-        if (w[6] !== null) o[KEY].der = bytesOf(w[6]);
+        o[KEY] = { key: N.keySeal(w[1], !!w[2], N.atob(w[5] ?? w[6])), algorithm: de(w[3]), usages: w[4] };
         return o;
       });
       case 'port': return put(ports.get(w[1]));

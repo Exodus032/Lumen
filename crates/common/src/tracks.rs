@@ -22,7 +22,9 @@
 //!
 //! Samples are shared (`Arc`), never copied, except for tracks that are
 //! disabled (black frames, silence) or that asked for another picture size
-//! ([`Track::set_video_format`]).
+//! ([`Track::set_video_format`]). A page can have any number of tracks and
+//! readers, so a tab's pictures share a [`FrameBudget`] ([`Track::charge`]):
+//! beyond it frames are dropped.
 //!
 //! **Lifetime:** the source's `on_idle` callback runs exactly once, when its
 //! last live track stopped or was dropped; that is where a device is
@@ -32,17 +34,33 @@
 //! sound the page may read (origin-clean canvases, same-origin or CORS
 //! media).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
+
+use crate::msg::TabId;
 
 /// Sample rate of every [`AudioBlock`].
 pub const AUDIO_RATE: u32 = 48_000;
 /// Frames producers put into an [`AudioBlock`] (10 ms). Consumers must accept
 /// other lengths.
 pub const AUDIO_BLOCK: usize = 480;
+
+/// Longest side and most pixels of a picture nobody but the page chose the
+/// size of (a canvas, constraints).
+const MAX_SIDE: u32 = 16_384;
+const MAX_PIXELS: u64 = 1 << 24;
+
+/// `width × height`, scaled down if a picture may not be that large.
+pub fn picture_size(width: u32, height: u32) -> (u32, u32) {
+    let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let side = (f64::from(MAX_SIDE) / w.max(h)).min(1.0);
+    let (w, h) = ((w * side).max(1.0), (h * side).max(1.0));
+    let area = (MAX_PIXELS as f64 / (w * h)).sqrt().min(1.0);
+    (((w * area) as u32).max(1), ((h * area) as u32).max(1))
+}
 
 /// Microseconds on the clock all samples are stamped with (monotonic, one
 /// for the process).
@@ -77,9 +95,13 @@ impl PixelFormat {
     /// Bytes of a frame.
     pub fn size(self, width: u32, height: u32) -> usize {
         let (w, h) = (width as usize, height as usize);
+        let luma = w.saturating_mul(h);
         match self {
-            PixelFormat::I420 | PixelFormat::Nv12 => w * h + 2 * w.div_ceil(2) * h.div_ceil(2),
-            PixelFormat::Rgba => w * h * 4,
+            PixelFormat::I420 | PixelFormat::Nv12 => {
+                let chroma = w.div_ceil(2).saturating_mul(h.div_ceil(2));
+                luma.saturating_add(chroma.saturating_mul(2))
+            }
+            PixelFormat::Rgba => luma.saturating_mul(4),
         }
     }
 }
@@ -258,15 +280,116 @@ impl FramePool {
                 data: Vec::new(),
             }),
         };
-        if let Some(f) = Arc::get_mut(&mut frame) {
-            (f.width, f.height, f.format) = (width, height, format);
-            f.data.resize(format.size(width, height), 0);
-            paint(f);
-        }
+        // (It is free, so nothing is copied; a budget may still watch it.)
+        let f = Arc::make_mut(&mut frame);
+        (f.width, f.height, f.format) = (width, height, format);
+        f.data.resize(format.size(width, height), 0);
+        paint(f);
         if self.frames.len() < Self::KEPT {
             self.frames.push(Arc::clone(&frame));
         }
         frame
+    }
+}
+
+/// The memory the live pictures of one tab may take, in whatever queue,
+/// element or recorder they are.
+#[derive(Debug, Default)]
+pub struct FrameBudget {
+    held: Mutex<Held>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    frames: Vec<(Weak<VideoFrame>, usize)>,
+    reserved: usize,
+}
+
+impl Held {
+    fn room(&mut self, bytes: usize) -> bool {
+        self.frames.retain(|(f, _)| f.strong_count() > 0);
+        let frames: usize = self.frames.iter().map(|f| f.1).sum();
+        frames + self.reserved + bytes <= FrameBudget::MAX
+    }
+}
+
+/// Memory taken from a [`FrameBudget`] until this is dropped.
+#[derive(Debug)]
+pub struct Reserved {
+    budget: Arc<FrameBudget>,
+    bytes: usize,
+}
+
+impl Reserved {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        lock(&self.budget.held).reserved -= self.bytes;
+    }
+}
+
+impl FrameBudget {
+    /// Eight of the largest pictures; a recorder that keeps up with a 4K
+    /// camera has a few of 12 MB.
+    const MAX: usize = 512 << 20;
+
+    /// The budget of `tab` (pages without one share one).
+    pub fn of(tab: Option<TabId>) -> Arc<FrameBudget> {
+        static TABS: LazyLock<Mutex<HashMap<Option<TabId>, Weak<FrameBudget>>>> =
+            LazyLock::new(Mutex::default);
+        let mut tabs = lock(&TABS);
+        if let Some(budget) = tabs.get(&tab).and_then(Weak::upgrade) {
+            return budget;
+        }
+        tabs.retain(|_, b| b.strong_count() > 0);
+        let budget = Arc::<FrameBudget>::default();
+        tabs.insert(tab, Arc::downgrade(&budget));
+        budget
+    }
+
+    /// Take `bytes` for something else than frames (a surface, an encoder).
+    pub fn reserve(self: &Arc<Self>, bytes: usize) -> Option<Reserved> {
+        let mut held = lock(&self.held);
+        if !held.room(bytes) {
+            return None;
+        }
+        held.reserved += bytes;
+        Some(Reserved {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    /// The frame `make` gives, of `bytes`, if there is room for it.
+    pub fn make(
+        self: &Arc<Self>,
+        bytes: usize,
+        make: impl FnOnce() -> Arc<VideoFrame>,
+    ) -> Option<Arc<VideoFrame>> {
+        let reserved = self.reserve(bytes)?;
+        let frame = make();
+        drop(reserved);
+        self.keep(&frame).then_some(frame)
+    }
+
+    /// Count a frame that exists; `false`: no room, let go of it.
+    fn keep(&self, frame: &Arc<VideoFrame>) -> bool {
+        let mut held = lock(&self.held);
+        let ptr = Arc::as_ptr(frame);
+        // (The newest is the likeliest: every track of a source gets it.)
+        if held.frames.iter().rev().any(|(f, _)| f.as_ptr() == ptr) {
+            return true;
+        }
+        let bytes = frame.data.len();
+        let room = held.room(bytes);
+        if room {
+            held.frames.push((Arc::downgrade(frame), bytes));
+        }
+        room
     }
 }
 
@@ -456,6 +579,7 @@ pub struct Track {
     format: Mutex<Option<VideoFormat>>,
     out: Mutex<Out>,
     watcher: Mutex<Option<TrackNotify>>,
+    budget: OnceLock<Arc<FrameBudget>>,
 }
 
 #[derive(Default)]
@@ -486,6 +610,7 @@ impl Track {
             format: Mutex::new(None),
             out: Mutex::default(),
             watcher: Mutex::new(None),
+            budget: OnceLock::new(),
         });
         lock(&source.tracks).push(Arc::downgrade(&track));
         track
@@ -493,6 +618,30 @@ impl Track {
 
     pub fn source(&self) -> &Arc<TrackSource> {
         &self.source
+    }
+
+    /// Count this track's pictures against `budget` (once, before script
+    /// gets the track).
+    pub fn charge(&self, budget: Arc<FrameBudget>) {
+        let _ = self.budget.set(budget);
+    }
+
+    /// The budget of the page that has the track.
+    pub fn budget(&self) -> Option<&Arc<FrameBudget>> {
+        self.budget.get()
+    }
+
+    /// `make` a frame of this track's own, if the budget has room.
+    fn own_frame(
+        &self,
+        bytes: usize,
+        make: impl FnOnce() -> VideoFrame,
+    ) -> Option<Arc<VideoFrame>> {
+        let make = || Arc::new(make());
+        match self.budget() {
+            Some(budget) => budget.make(bytes, make),
+            None => Some(make()),
+        }
     }
 
     pub fn kind(&self) -> TrackKind {
@@ -525,9 +674,13 @@ impl Track {
         }
     }
 
-    /// Crop and scale this track's pictures (`None`: as they come).
+    /// Crop and scale this track's pictures (`None`: as they come), at most
+    /// to [`picture_size`].
     pub fn set_video_format(&self, format: Option<VideoFormat>) {
-        *lock(&self.format) = format;
+        *lock(&self.format) = format.map(|f| {
+            let (width, height) = picture_size(f.width, f.height);
+            VideoFormat { width, height, ..f }
+        });
     }
 
     pub fn video_format(&self) -> Option<VideoFormat> {
@@ -594,21 +747,33 @@ impl Track {
                     };
                 }
                 let (w, h) = format.map_or((frame.width, frame.height), |f| (f.width, f.height));
-                if !self.enabled() {
-                    let old = out.black.take();
-                    let data = old
-                        .filter(|b| (b.width, b.height, b.format) == (w, h, frame.format))
-                        .unwrap_or_else(|| Arc::new(VideoFrame::black(w, h, frame.format, 0)));
-                    // Readers tell frames apart by their time.
-                    let mut black = data;
-                    Arc::make_mut(&mut black).timestamp_us = frame.timestamp_us;
-                    out.black = Some(Arc::clone(&black));
-                    Sample::Video(black)
+                let bytes = frame.format.size(w, h);
+                let shown = if !self.enabled() {
+                    let old = out.black.take().filter(|b| {
+                        (b.width, b.height, b.format) == (w, h, frame.format)
+                            && Arc::strong_count(b) == 1
+                    });
+                    let at = frame.timestamp_us;
+                    let black = match old {
+                        Some(mut old) => {
+                            // Readers tell frames apart by their time.
+                            // (Nobody else has it, so nothing is copied.)
+                            Arc::make_mut(&mut old).timestamp_us = at;
+                            let room = self.budget().is_none_or(|b| b.keep(&old));
+                            room.then_some(old)
+                        }
+                        None => self.own_frame(bytes, || VideoFrame::black(w, h, frame.format, at)),
+                    };
+                    out.black.clone_from(&black);
+                    black
                 } else if (w, h) == (frame.width, frame.height) {
-                    Sample::Video(Arc::clone(frame))
+                    let room = self.budget().is_none_or(|b| b.keep(frame));
+                    room.then(|| Arc::clone(frame))
                 } else {
-                    Sample::Video(Arc::new(frame.crop_and_scale(w, h)))
-                }
+                    self.own_frame(bytes, || frame.crop_and_scale(w, h))
+                };
+                let Some(shown) = shown else { return };
+                Sample::Video(shown)
             }
             Sample::Audio(block) if !self.enabled() => Sample::Audio(Arc::new(AudioBlock {
                 samples: vec![0.0; block.samples.len()],
@@ -783,6 +948,79 @@ mod tests {
         assert!(b.try_next().is_none());
         drop((a, b));
         assert!(!src.wanted());
+    }
+
+    #[test]
+    fn pictures_stay_within_limits_whatever_the_page_asks_for() {
+        for (w, h) in [
+            (u32::MAX, u32::MAX),
+            (u32::MAX, 1),
+            (0, 0),
+            (100_000, 90_000),
+        ] {
+            let (w, h) = picture_size(w, h);
+            assert!(w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS);
+        }
+        assert_eq!(picture_size(3840, 2160), (3840, 2160));
+        assert_eq!(picture_size(100_000, 50_000), (5792, 2896));
+        let (src, _) = source(TrackKind::Video);
+        let track = Track::new(&src);
+        track.set_video_format(Some(VideoFormat {
+            width: 100_000,
+            height: 100_000,
+            max_rate: 0.0,
+        }));
+        assert_eq!(track.video_size(), Some((4096, 4096)));
+        assert_eq!(
+            PixelFormat::Rgba.size(u32::MAX, u32::MAX),
+            usize::MAX,
+            "no wrapping"
+        );
+    }
+
+    #[test]
+    fn a_tab_has_one_budget_for_all_its_pictures() {
+        let budget = FrameBudget::of(Some(TabId(77)));
+        assert!(Arc::ptr_eq(&budget, &FrameBudget::of(Some(TabId(77)))));
+        assert!(!Arc::ptr_eq(&budget, &FrameBudget::of(Some(TabId(78)))));
+        let (src, _) = source(TrackKind::Video);
+        // Copies of their own (scaled, black) and one that is shared.
+        let tracks: Vec<_> = (0..6)
+            .map(|i| {
+                let track = Track::new(&src);
+                track.charge(Arc::clone(&budget));
+                track.set_enabled(i != 1);
+                track.set_video_format((i > 1).then_some(VideoFormat {
+                    width: 4,
+                    height: 4,
+                    max_rate: 0.0,
+                }));
+                let reader = track.reader(1, None);
+                (track, reader)
+            })
+            .collect();
+        let got = || {
+            tracks
+                .iter()
+                .map(|t| u32::from(t.1.try_next().is_some()))
+                .sum::<u32>()
+        };
+        src.push_video(frame(8, 8, 1));
+        assert_eq!(got(), 6);
+        // With all but some of it taken, only what fits is made; what is
+        // free again is used again.
+        let one = PixelFormat::I420.size(8, 8);
+        let small = PixelFormat::I420.size(4, 4);
+        let black = one; // (Kept by its track.)
+        let rest = budget
+            .reserve(FrameBudget::MAX - black - one - small)
+            .unwrap();
+        assert!(budget.reserve(FrameBudget::MAX).is_none());
+        src.push_video(frame(8, 8, 2));
+        assert_eq!(got(), 3, "the shared one, the black one and a small one");
+        drop(rest);
+        src.push_video(frame(8, 8, 3));
+        assert_eq!(got(), 6);
     }
 
     #[test]

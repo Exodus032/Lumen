@@ -13,7 +13,8 @@ use common::*;
 use lumen_common::dom::Document;
 use lumen_common::fakes::MapFetcher;
 use lumen_common::msg::{
-    Disposition, EngineCommand, EngineEvent, InputEvent, Key, LoadKind, NamedKey, SessionEntry,
+    Disposition, EngineCommand, EngineEvent, InputEvent, Key, LoadKind, NamedKey, NavEntry,
+    NavList, SessionEntry,
 };
 use lumen_common::{Point, Url};
 
@@ -61,6 +62,8 @@ struct Tab {
     h: Harness,
     doc: Document,
     entries: Vec<(Url, SessionEntry)>,
+    /// The same for the Navigation API.
+    navs: Vec<NavEntry>,
     index: usize,
     scroll: Point,
 }
@@ -84,6 +87,7 @@ impl Tab {
             h,
             doc,
             entries: Vec::new(),
+            navs: Vec::new(),
             index: 0,
             scroll: Point::ZERO,
         };
@@ -102,6 +106,11 @@ impl Tab {
             ..SessionEntry::default()
         };
         self.entries.push((url_of(url), entry));
+        self.navs.truncate(self.index);
+        self.navs.push(NavEntry {
+            origin: Some(url_of(url).origin()),
+            ..NavEntry::new(url_of(url), document)
+        });
         self.navigate(LoadKind::Normal);
         self.scroll = Point::ZERO;
         let events = self.h.until_loaded();
@@ -111,6 +120,10 @@ impl Tab {
     fn navigate(&mut self, kind: LoadKind) {
         let (url, mut entry) = self.entries[self.index].clone();
         (entry.index, entry.length) = (self.index as u32, self.entries.len() as u32);
+        entry.nav = NavList {
+            entries: Arc::new(self.navs.clone()),
+            at: self.index,
+        };
         self.h.send(EngineCommand::SetSessionEntry(entry));
         self.h.send(EngineCommand::Navigate {
             url,
@@ -143,8 +156,23 @@ impl Tab {
                         let next = current.1.pushed(state.clone());
                         self.entries.truncate(self.index + 1);
                         self.entries.push((url.clone(), next));
+                        let current = self.navs[self.index].clone();
+                        self.navs.truncate(self.index + 1);
+                        self.navs.push(NavEntry {
+                            url: url.clone(),
+                            ..current
+                        });
                         self.index += 1;
                     }
+                }
+                EngineEvent::NavigationEntry {
+                    index,
+                    key,
+                    id,
+                    state,
+                } => {
+                    let nav = &mut self.navs[*index as usize];
+                    (nav.key, nav.id, nav.state) = (*key, *id, state.clone());
                 }
                 EngineEvent::ScrollRestoration(manual) => {
                     self.entries[self.index].1.manual_scroll = *manual;
@@ -434,4 +462,78 @@ fn tab_continues_from_the_fragment_target() {
     let at = point_of(&t.h, t.doc.element_by_id("b").unwrap());
     click(&t.h, at);
     assert_eq!(press(&mut t, false), "in-b");
+}
+
+const NAVIGATION: &str = r#"
+var seen = [];
+navigation.addEventListener('navigate', e => {
+  seen.push(`${e.navigationType} ${new URL(e.destination.url).pathname}${new URL(e.destination.url).hash} ${+e.cancelable}${+e.canIntercept}${+e.userInitiated}${+e.hashChange}`);
+  if (window.plan) plan(e);
+});
+navigation.addEventListener('currententrychange', e => seen.push(`now ${navigation.currentEntry.index} ${navigation.entries().length}`));
+navigation.addEventListener('navigatesuccess', () => seen.push('success'));
+navigation.addEventListener('navigateerror', e => seen.push('error ' + e.error.name));
+const take = () => seen.splice(0).join('|');
+"#;
+
+#[test]
+fn the_navigate_event_sees_and_stops_navigations() {
+    let mut t = Tab::load(HOME);
+    t.eval(NAVIGATION);
+    t.click("l1");
+    assert_eq!(t.eval("take()").0, "push /#b 1111|now 1 2|success");
+    // A canceled link goes nowhere.
+    t.eval("plan = e => e.preventDefault(); 0");
+    t.click("l2");
+    assert_eq!(
+        t.eval("take() + ' ' + location.hash").0,
+        "push /#c 1111|error AbortError #b"
+    );
+    // A cross-document link the page takes over keeps the document.
+    t.eval("plan = e => e.intercept({ focusReset: 'manual', handler: async () => { seen.push('handler ' + location.pathname); } }); 0");
+    let at = point_of(&t.h, t.doc.element_by_id("in-a").unwrap());
+    click(&t.h, at);
+    t.log();
+    // (The handler's promise settles in a later turn.)
+    for _ in 0..50 {
+        if t.eval("seen.at(-1)").0 == "success" {
+            break;
+        }
+    }
+    assert_eq!(
+        t.eval("take() + ' ' + location.pathname + ' ' + history.length")
+            .0,
+        "push /x 1110|now 2 3|handler /x|success /x 3"
+    );
+}
+
+#[test]
+fn navigation_entries_survive_traversals() {
+    let mut t = Tab::load(HOME);
+    t.eval(NAVIGATION);
+    t.eval("navigation.navigate('#b', { state: { n: 1 } }); 0");
+    t.eval("navigation.navigate('#c', { info: 7 }); keys = navigation.entries().map(e => e.key).join(); 0");
+    assert_eq!(
+        t.eval("take()").0,
+        "push /#b 1101|now 1 2|success|push /#c 1101|now 2 3|success"
+    );
+    // The user's back button: the event cannot be canceled.
+    t.go(-1);
+    let (value, _) = t.eval(
+        "[take(), keys === navigation.entries().map(e => e.key).join(), navigation.currentEntry.getState().n,\
+          navigation.canGoBack, navigation.canGoForward].join(' ')",
+    );
+    assert_eq!(value, "traverse /#b 0111|now 1 3|success true 1 true true");
+}
+
+/// Entries of other origins do not exist for script.
+#[test]
+fn navigation_entries_of_other_origins_are_hidden() {
+    let mut t = Tab::load(HOME);
+    t.navs[0].origin = Some(url_of("https://elsewhere.example/").origin());
+    t.open("https://example.com/other", 2);
+    assert_eq!(
+        t.eval("[navigation.entries().length, navigation.currentEntry.index, navigation.canGoBack, navigation.currentEntry.url].join(' ')").0,
+        "1 0 false https://example.com/other"
+    );
 }

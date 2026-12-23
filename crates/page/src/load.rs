@@ -15,13 +15,14 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lumen_common::dom::NodeId;
 use lumen_common::msg::EngineCommand;
-use lumen_common::net::{Initiator, Response};
+use lumen_common::net::Initiator;
 use lumen_common::style::Stylesheet;
 
 use crate::engine::{Content, Engine, MAX_PARALLEL, Waker};
 use crate::loader::FETCH_STACK_SIZE;
-use crate::pipeline::{Navigation, SheetJob, Unstyled};
+use crate::pipeline::{Fetched, Navigation, SheetJob, Unstyled};
 use crate::scripts::ParserRun;
 
 /// Parser scripts run back to back at most this long (a single one runs to
@@ -34,7 +35,7 @@ pub(crate) const SCRIPT_BUDGET: Duration = Duration::from_millis(50);
 pub(crate) const FIRST_FRAME_DELAY: Duration = Duration::from_millis(200);
 
 pub(crate) enum Load {
-    Document(Jobs<(), lumen_common::Result<Response>>, Box<Navigation>),
+    Document(Jobs<(), Fetched>, Box<Navigation>),
     Styles(Jobs<SheetJob, Vec<Arc<dyn Stylesheet>>>, Box<Unstyled>),
     Scripts(Box<ParserRun>),
 }
@@ -175,6 +176,17 @@ impl Engine {
     /// next document is here (or turns out not to be one).
     pub(crate) fn redirecting(&self) -> bool {
         matches!(&self.load, Some(Load::Document(_, nav)) if nav.redirect)
+    }
+
+    /// A browser that parses while it loads would not have `node` yet: it
+    /// waits for a script before it. Nothing happens to `node` until then.
+    pub(crate) fn unreached(&self, node: NodeId) -> bool {
+        matches!(&self.load, Some(Load::Scripts(run)) if run.before(node))
+    }
+
+    /// The parser scripts tell about policy violations as they run.
+    pub(crate) fn parser_blocked(&self) -> bool {
+        matches!(&self.load, Some(Load::Scripts(run)) if run.blocked())
     }
 
     /// The document has scripts in `<head>` to run before anything of it

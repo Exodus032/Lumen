@@ -172,6 +172,7 @@ impl Changed {
             }
             Simple::Empty => self.content,
             Simple::State(f) => self.states.intersects(*f),
+            Simple::CustomState(_) => self.states.intersects(ElementState::CUSTOM_STATES),
             Simple::Enabled => self.states.intersects(ElementState::DISABLED),
             Simple::ReadOnly => self.states.intersects(ElementState::READ_WRITE),
             Simple::Defined => self.states.intersects(ElementState::DEFINED),
@@ -903,6 +904,9 @@ impl Deps {
                 .add(p, Filter::new(compound, Key::Class), outer, outer.exact, ci),
             Simple::Attr(a) => self.attr(&a.name, Some(a), p, compound, outer, ci),
             Simple::State(f) => self.state(*f, p, compound, outer, ci),
+            Simple::CustomState(_) => {
+                self.state(ElementState::CUSTOM_STATES, p, compound, outer, ci);
+            }
             Simple::Link | Simple::Visited => {
                 self.state(ElementState::VISITED, p, compound, outer, ci);
                 self.attr("href", None, p, compound, outer, ci);
@@ -1809,6 +1813,12 @@ mod tests {
         all.states = ElementState::HOVER;
         let r = all.relax(&parse(".x:hover .a :not(:hover) :focus .c"));
         assert_eq!(r.compounds, parse(".x * * :focus .c").compounds);
+        let all = Changed {
+            states: ElementState::CUSTOM_STATES,
+            ..Changed::default()
+        };
+        let r = all.relax(&parse(".x:state(on) .c"));
+        assert_eq!(r.compounds, parse(".x .c").compounds);
         let mut all = Changed::default();
         all.ids.insert("a".into());
         let r = all.relax(&parse("#a .a"));

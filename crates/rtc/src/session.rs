@@ -15,6 +15,7 @@ use lumen_common::rtc::{
 };
 use lumen_common::tracks::Track;
 
+use crate::Tunnel;
 use crate::agent::{self, Command, Handle};
 use crate::candidate::Remote;
 use crate::cert::{Certificate, DEFAULT_LIFETIME, Fingerprint};
@@ -94,6 +95,7 @@ pub(crate) struct Session {
     config: Configuration,
     cert: Arc<Certificate>,
     waker: Waker,
+    tunnel: Option<Tunnel>,
     id: u64,
     version: u64,
     signaling: Signaling,
@@ -128,7 +130,7 @@ pub(crate) struct Session {
     /// Candidates of this side so far, with their credentials' ufrag.
     gathered: Vec<(String, String)>,
     gathering_done: bool,
-    /// Received bytes the page has not seen yet.
+    /// What the page has not seen yet ([`agent::cost`]).
     backlog: Arc<AtomicUsize>,
     events: VecDeque<Event>,
 }
@@ -140,12 +142,18 @@ fn error<T>(name: &'static str, message: impl Into<String>) -> Result<T> {
 const CLOSED: &str = "The RTCPeerConnection's signalingState is 'closed'.";
 
 impl Session {
-    pub fn new(config: Configuration, cert: Option<Arc<Certificate>>, waker: Waker) -> Session {
+    pub fn new(
+        config: Configuration,
+        cert: Option<Arc<Certificate>>,
+        waker: Waker,
+        tunnel: Option<Tunnel>,
+    ) -> Session {
         let id = u64::from_be_bytes(random_array());
         Session {
             config,
             cert: cert.unwrap_or_else(|| Arc::new(Certificate::generate(DEFAULT_LIFETIME))),
             waker,
+            tunnel,
             id: id >> 1,
             version: 1,
             signaling: Signaling::Stable,
@@ -609,6 +617,7 @@ impl Session {
                     shown,
                     cert: Arc::clone(&self.cert),
                     waker: self.waker.clone(),
+                    tunnel: self.tunnel.clone(),
                     backlog: Arc::clone(&self.backlog),
                 }));
             }
@@ -1397,7 +1406,15 @@ impl Peer for Session {
     fn next_event(&mut self) -> Option<Event> {
         let event = match self.events.pop_front() {
             Some(e) => e,
-            None => self.handle.as_ref()?.next_event()?,
+            None => {
+                let e = self.handle.as_ref()?.next_event()?;
+                let cost = agent::cost(&e);
+                let before = self.backlog.fetch_sub(cost, Ordering::AcqRel);
+                if before >= agent::BACKLOG_STOP && before - cost < agent::BACKLOG_STOP {
+                    self.command(Command::Taken);
+                }
+                e
+            }
         };
         Some(match event {
             Event::Candidate(mut c) => {
@@ -1406,21 +1423,6 @@ impl Peer for Session {
                 let plain = c.line.replacen(&format!(" ufrag {}", c.ufrag), "", 1);
                 self.gathered.push((plain, c.ufrag.clone()));
                 Event::Candidate(c)
-            }
-            Event::ChannelMessage {
-                channel,
-                text,
-                data,
-            } => {
-                let before = self.backlog.fetch_sub(data.len(), Ordering::AcqRel);
-                if before >= agent::BACKLOG_STOP && before - data.len() < agent::BACKLOG_STOP {
-                    self.command(Command::Taken);
-                }
-                Event::ChannelMessage {
-                    channel,
-                    text,
-                    data,
-                }
             }
             Event::ChannelIncoming(channel, stream, init) => {
                 self.data = true;

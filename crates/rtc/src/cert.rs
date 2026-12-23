@@ -37,6 +37,8 @@ pub struct Certificate {
     pub(crate) der: Vec<u8>,
     /// Milliseconds since the Unix epoch.
     pub(crate) expires_ms: u64,
+    #[cfg(test)]
+    pub(crate) pkcs8: Vec<u8>,
 }
 
 impl std::fmt::Debug for Certificate {
@@ -145,6 +147,8 @@ impl Certificate {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
+            #[cfg(test)]
+            pkcs8: pkcs8.as_ref().to_vec(),
         }
     }
 

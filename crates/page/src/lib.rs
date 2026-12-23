@@ -122,6 +122,7 @@ mod svg;
 mod targets;
 mod timelines;
 mod view_source;
+mod vitals;
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;

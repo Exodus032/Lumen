@@ -20,7 +20,7 @@ use lumen_common::msg::{
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
 use lumen_common::script::{
-    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo,
+    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
 use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::style::{ColorScheme, MediaContext, StyleMap};
@@ -31,6 +31,7 @@ use crate::input::Pointer;
 use crate::load::Load;
 use crate::scripts::{FragmentMarks, MarkingParser};
 use crate::state::{DocState, Task};
+use crate::vitals::LONG_TASK;
 
 /// Most subresource fetches running at once per tab (PLAN.md §1.3).
 pub(crate) const MAX_PARALLEL: usize = 6;
@@ -460,6 +461,8 @@ pub(crate) struct Engine {
     /// Finished subresource fetches, handed to the script context as
     /// `PerformanceResourceTiming` entries.
     pub(crate) resource_timings: Arc<Mutex<Vec<ResourceTiming>>>,
+    /// When the navigation to the document loading or shown started.
+    pub(crate) navigation_start: Instant,
     /// Requests the script realm finished (autofill's script sign-ins).
     pub(crate) net_done: Arc<std::sync::atomic::AtomicU64>,
     pub content: Content,
@@ -499,9 +502,9 @@ pub(crate) struct Engine {
     pub(crate) focus_frame: Option<NodeId>,
     /// The iframe element under the pointer (frame `MouseLeave` routing).
     pub(crate) hover_frame: Option<NodeId>,
-    /// The iframe element whose engine asked for files (the shell's answer
-    /// goes there).
-    pub(crate) chooser_frame: Option<NodeId>,
+    /// The iframe elements whose engines asked for files, by the number of
+    /// the request (the shell's answer goes there).
+    pub(crate) chooser_frames: Vec<(u64, NodeId)>,
     /// Top-level document URL for a frame engine (frame fetches partition
     /// cookies third-party relative to it), set when this engine is a frame.
     pub(crate) frame_top: Option<Url>,
@@ -589,6 +592,7 @@ impl Engine {
             scroll_pending: false,
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
+            navigation_start: Instant::now(),
             net_done: Arc::default(),
             content: Content::Blank,
             frame_dirty: false,
@@ -609,7 +613,7 @@ impl Engine {
             frames: Vec::new(),
             focus_frame: None,
             hover_frame: None,
-            chooser_frame: None,
+            chooser_frames: Vec::new(),
             frame_top: None,
             frame_referrer: None,
             frame_ancestors: Vec::new(),
@@ -665,8 +669,13 @@ impl Engine {
                 }
                 let mut trace = TurnTrace::start();
                 let name = trace.on().then(|| command_name(&cmd));
+                let input = matches!(cmd, EngineCommand::Input(_));
+                let began = Instant::now();
                 self.new_task();
                 self.guarded(|e| e.handle(cmd));
+                if input {
+                    self.long_task(began);
+                }
                 if let Some(name) = name {
                     trace.mark(name);
                     trace.report("command");
@@ -756,7 +765,7 @@ impl Engine {
                 if st.loader.busy() {
                     at(now + POLL_INTERVAL);
                 }
-                if st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
+                if !self.parser_blocked() && st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
                     at(now);
                 }
                 if animates {
@@ -957,6 +966,15 @@ impl Engine {
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
+                if matches!(
+                    event,
+                    InputEvent::MouseDown { .. }
+                        | InputEvent::KeyDown(_)
+                        | InputEvent::Wheel { .. }
+                ) && let Some(state) = self.state()
+                {
+                    state.borrow_mut().vitals.input(Instant::now());
+                }
                 if !matches!(event, InputEvent::MouseMove { .. })
                     && self.gc_cost < INPUT_GC_MAX_COST
                 {
@@ -990,7 +1008,7 @@ impl Engine {
                 self.wake_pending = true;
             }
             EngineCommand::Paste(text) => self.paste(text),
-            EngineCommand::FilesChosen(files) => self.files_chosen(files),
+            EngineCommand::FilesChosen(id, files) => self.files_chosen(id, files),
             EngineCommand::FileDrag { phase, pos, files } => {
                 self.foreign_drag(phase, pos, None, files);
             }
@@ -1245,6 +1263,7 @@ impl Engine {
             fetcher: Arc::new(crate::autofill::CountingFetcher {
                 inner: self.services.fetcher.clone(),
                 done: Arc::clone(&self.net_done),
+                timings: Arc::clone(&self.resource_timings),
             }),
             ..self.services.clone()
         };
@@ -1385,6 +1404,25 @@ impl Engine {
     /// starves, and then runs the steps before that: they may have work from
     /// the commands in between.
     fn turn(&mut self) {
+        let started = Instant::now();
+        self.turn_steps();
+        self.long_task(started);
+    }
+
+    /// Report the work since `started` when it was a long task.
+    fn long_task(&mut self, start: Instant) {
+        let duration = start.elapsed();
+        if duration >= LONG_TASK
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script
+                .borrow_mut()
+                .vitals(vec![Vital::LongTask { start, duration }]);
+        }
+    }
+
+    fn turn_steps(&mut self) {
         if self.redirecting() {
             self.poll_frame_inbox();
             self.advance_load();
@@ -1432,7 +1470,9 @@ impl Engine {
             "tasks" => {
                 if let Some(state) = self.state() {
                     state.borrow_mut().poll_loader();
-                    self.report_violations();
+                    if !self.parser_blocked() {
+                        self.report_violations();
+                    }
                     self.pdf_poll();
                     self.deliver_resource_timings();
                     self.new_task();
@@ -1526,6 +1566,13 @@ impl Engine {
     /// Run queued tasks: inserted scripts and `load`/`error` events.
     pub fn run_tasks(&mut self) {
         let started = Instant::now();
+        if let Some(state) = self.state() {
+            // What waited for the parser goes first now.
+            let mut st = state.borrow_mut();
+            for task in std::mem::take(&mut st.unreached_tasks).into_iter().rev() {
+                st.tasks.push_front(task);
+            }
+        }
         for _ in 0..TASKS_PER_TURN {
             // The rest next turn, after input and a rendering update.
             if started.elapsed() >= TASK_BUDGET || self.yields(started) {
@@ -1533,6 +1580,12 @@ impl Engine {
             }
             let Some(state) = self.state() else { return };
             let task = state.borrow_mut().tasks.pop_front();
+            if let Some(Task::Event(EventTarget::Node(node), _) | Task::MediaInserted(node)) = task
+                && self.unreached(node)
+            {
+                state.borrow_mut().unreached_tasks.extend(task);
+                continue;
+            }
             match task {
                 None => return,
                 Some(Task::Event(target, event)) => {
@@ -1734,9 +1787,13 @@ impl Engine {
         }
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
-        if st.highlights_key != Some(key) {
+        // (Custom highlights also change with the styles alone.)
+        if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
             let spans = st.highlight_spans();
-            st.layout.highlights = spans;
+            if st.layout.highlights != spans {
+                st.patch_roots = None;
+                st.layout.highlights = spans;
+            }
             st.highlights_key = Some(key);
         }
         st.layout.css_images = Arc::clone(&st.css_images);
@@ -1779,8 +1836,23 @@ impl Engine {
         self.last_list_len = list.items.len();
         let size = st.layout.document_size;
         st.paint_dirty = false;
+        let (scroll, viewport) = (self.scroll, self.viewport);
+        let vitals = {
+            let st = &mut *st;
+            st.vitals
+                .frame(&st.doc, &st.layout, st.layout_epoch, scroll, viewport)
+        };
         drop(st);
         self.send_frame(list, size);
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            let mut script = script.borrow_mut();
+            script.frame_sent();
+            if !vitals.is_empty() {
+                script.vitals(vitals);
+            }
+        }
         // The caret follows the frame that shows the new text.
         state.borrow_mut().sync_text_input();
         // Geometry changed: resize/intersection observers re-check.

@@ -10,6 +10,9 @@
 //! of a single CNG AES-ECB block primitive; hashes/HMAC use `BCryptHash`
 //! (one-shot, optional HMAC secret); PBKDF2/HKDF are HMAC loops.
 
+use rquickjs::class::{JsClass, Readable, Trace, Tracer};
+use rquickjs::function::Constructor;
+use rquickjs::{Class, Ctx, IntoJs, JsLifetime, Value};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_ALG_HANDLE, BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_KEY_HANDLE,
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey,
@@ -29,6 +32,62 @@ fn ok(status: i32, what: &str) -> Result<(), String> {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+// --- keys ----------------------------------------------------------------------
+/// What a `CryptoKey` must not show: script only gets an object of this
+/// native class, which natives open.
+pub(crate) struct Sealed {
+    /// `secret` (raw bytes), `public` (SPKI) or `private` (PKCS#8).
+    pub kind: &'static str,
+    pub extractable: bool,
+    pub material: Vec<u8>,
+}
+
+impl Sealed {
+    pub fn new(kind: &str, extractable: bool, material: Vec<u8>) -> Sealed {
+        Sealed {
+            kind: match kind {
+                "public" => "public",
+                "private" => "private",
+                _ => "secret",
+            },
+            extractable,
+            material,
+        }
+    }
+
+    /// The public and the private key of a new pair.
+    pub fn pair((public, private): (Vec<u8>, Vec<u8>), extractable: bool) -> Vec<Sealed> {
+        vec![
+            Sealed::new("public", true, public),
+            Sealed::new("private", extractable, private),
+        ]
+    }
+}
+
+impl<'js> Trace<'js> for Sealed {
+    fn trace<'a>(&self, _: Tracer<'a, 'js>) {}
+}
+
+// SAFETY: `Sealed` holds no JavaScript values, hence no `'js` lifetime.
+unsafe impl JsLifetime<'_> for Sealed {
+    type Changed<'to> = Sealed;
+}
+
+impl<'js> JsClass<'js> for Sealed {
+    const NAME: &'static str = "SealedKey";
+    type Mutable = Readable;
+
+    fn constructor(_: &Ctx<'js>) -> rquickjs::Result<Option<Constructor<'js>>> {
+        Ok(None)
+    }
+}
+
+impl<'js> IntoJs<'js> for Sealed {
+    fn into_js(self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        Class::instance(ctx.clone(), self)?.into_js(ctx)
+    }
 }
 
 // --- CSPRNG ------------------------------------------------------------------

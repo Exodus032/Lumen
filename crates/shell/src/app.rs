@@ -2202,7 +2202,7 @@ impl App {
             return;
         };
         if !active {
-            let _ = engine.send(msg::EngineCommand::FilesChosen(Vec::new()));
+            let _ = engine.send(msg::EngineCommand::FilesChosen(request.id, Vec::new()));
             return;
         }
         let owner = self
@@ -4691,6 +4691,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::WindowMessage { .. }
         | EngineEvent::NavigatePopup { .. }
         | EngineEvent::DocumentOrigin(_)
+        | EngineEvent::NavigationEntry { .. }
+        | EngineEvent::NavigationState(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.

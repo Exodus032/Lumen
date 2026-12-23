@@ -13,6 +13,7 @@
 //! state besides the clip stack. Text is shaped and rasterized through the
 //! shared [`TextSystem`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -24,8 +25,8 @@ use lumen_common::text::{
 };
 use tiny_skia::{
     BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient,
-    Mask, MaskType, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, Point, RadialGradient,
-    Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient, Transform,
+    Mask, MaskType, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, Point,
+    RadialGradient, Rect, Shader, SpreadMode, Stroke, StrokeDash, SweepGradient, Transform,
 };
 
 /// Pixel budget of one canvas bitmap (like images, 32 Mpx).
@@ -291,6 +292,7 @@ impl CanvasStore {
                 surf: &mut surf,
                 surfaces: &self.surfaces,
                 handle,
+                under: None,
                 text,
                 sources,
             };
@@ -900,6 +902,7 @@ impl FontSpec {
             style: self.style,
             scope: FontScope::NONE,
             script: Default::default(),
+            axes: None,
         }
     }
 }
@@ -1132,11 +1135,82 @@ struct OpCtx<'a> {
     surf: &'a mut Surface,
     surfaces: &'a HashMap<u32, Surface>,
     handle: u32,
+    /// The surface's pixels while a drawing goes to a layer above them.
+    under: Option<Pixmap>,
     text: &'a dyn TextSystem,
     sources: &'a mut dyn CanvasSources,
 }
 
-impl OpCtx<'_> {
+/// What `drawImage` and patterns draw (premultiplied).
+struct Picture<'a> {
+    width: u32,
+    height: u32,
+    pixels: Cow<'a, [u8]>,
+    origin_clean: bool,
+}
+
+impl<'a> OpCtx<'a> {
+    /// Run `draw` with the blend mode to use. The modes that change pixels
+    /// beside the shape too (`copy` clears them) act on everything within
+    /// the clip. `own`: the canvas is drawn onto itself.
+    fn composited(&mut self, blend: BlendMode, own: bool, draw: impl FnOnce(&mut Self, BlendMode)) {
+        let bounded = !matches!(
+            blend,
+            BlendMode::Source
+                | BlendMode::SourceIn
+                | BlendMode::SourceOut
+                | BlendMode::DestinationIn
+                | BlendMode::DestinationAtop
+        );
+        if bounded {
+            draw(self, blend);
+            return;
+        }
+        if blend == BlendMode::Source && !own {
+            self.fill_all(SkColor::TRANSPARENT, BlendMode::Source);
+            draw(self, BlendMode::SourceOver);
+        } else {
+            let Some(layer) = Pixmap::new(self.surf.width, self.surf.height) else {
+                return;
+            };
+            // (The clip applies to the layer as a whole.)
+            let clips = std::mem::take(&mut self.surf.clips);
+            self.surf.clip_dirty = true;
+            self.under = self.surf.pixmap.replace(layer);
+            draw(self, BlendMode::SourceOver);
+            let layer = std::mem::replace(&mut self.surf.pixmap, self.under.take());
+            self.surf.clips = clips;
+            self.surf.clip_dirty = true;
+            if let (Some(layer), (Some(pixmap), mask)) = (layer, self.surf.parts()) {
+                let paint = PixmapPaint {
+                    blend_mode: blend,
+                    ..PixmapPaint::default()
+                };
+                pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), mask);
+            }
+        }
+        if !self.surf.alpha {
+            self.fill_all(SkColor::BLACK, BlendMode::DestinationOver);
+        }
+    }
+
+    /// Fill everything within the clip.
+    fn fill_all(&mut self, color: SkColor, blend_mode: BlendMode) {
+        let (Some(pixmap), mask) = self.surf.parts() else {
+            return;
+        };
+        if let Some(rect) = Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
+        {
+            let paint = Paint {
+                shader: Shader::SolidColor(color),
+                blend_mode,
+                anti_alias: false,
+                ..Paint::default()
+            };
+            pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
+        }
+    }
+
     fn op(&mut self, r: &mut Reader<'_>) -> bool {
         let code = r.u8();
         match code {
@@ -1170,8 +1244,10 @@ impl OpCtx<'_> {
                 let blend = blend_mode(r.u8());
                 let path = r.path();
                 if let (Some(style), Some(path)) = (style, path) {
-                    self.shadow_path(&path, ctm, rule, None, &shadow, alpha, blend);
-                    self.draw(path, ctm, rule, None, &style, alpha, blend, None);
+                    self.composited(blend, false, |cx, blend| {
+                        cx.shadow_path(&path, ctm, rule, None, &shadow, alpha, blend);
+                        cx.draw(path, ctm, rule, None, &style, alpha, blend, None);
+                    });
                 }
             }
             5 => {
@@ -1183,26 +1259,7 @@ impl OpCtx<'_> {
                 let blend = blend_mode(r.u8());
                 let path = r.path();
                 if let (Some(style), Some(path)) = (style, path) {
-                    self.shadow_path(
-                        &path,
-                        ctm,
-                        FillRule::Winding,
-                        Some(&line),
-                        &shadow,
-                        alpha,
-                        blend,
-                    );
-                    let stroke = stroke_of(&line);
-                    self.draw(
-                        path,
-                        ctm,
-                        FillRule::Winding,
-                        Some(&stroke),
-                        &style,
-                        alpha,
-                        blend,
-                        None,
-                    );
+                    self.stroke_shape(path, ctm, &line, &style, &shadow, alpha, blend);
                 }
             }
             6 => {
@@ -1214,17 +1271,11 @@ impl OpCtx<'_> {
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
                 if let (Some(style), Some((x, y, w, h))) = (style, norm_rect(x, y, w, h)) {
                     let path = rect_path(x, y, w, h);
-                    self.shadow_path(&path, ctm, FillRule::Winding, None, &shadow, alpha, blend);
-                    self.draw(
-                        path,
-                        ctm,
-                        FillRule::Winding,
-                        None,
-                        &style,
-                        alpha,
-                        blend,
-                        None,
-                    );
+                    let rule = FillRule::Winding;
+                    self.composited(blend, false, |cx, blend| {
+                        cx.shadow_path(&path, ctm, rule, None, &shadow, alpha, blend);
+                        cx.draw(path, ctm, rule, None, &style, alpha, blend, None);
+                    });
                 }
             }
             7 => {
@@ -1237,26 +1288,7 @@ impl OpCtx<'_> {
                 let (x, y, w, h) = (r.f32(), r.f32(), r.f32(), r.f32());
                 if let (Some(style), Some((x, y, w, h))) = (style, norm_rect(x, y, w, h)) {
                     let path = rect_path(x, y, w, h);
-                    self.shadow_path(
-                        &path,
-                        ctm,
-                        FillRule::Winding,
-                        Some(&line),
-                        &shadow,
-                        alpha,
-                        blend,
-                    );
-                    let stroke = stroke_of(&line);
-                    self.draw(
-                        path,
-                        ctm,
-                        FillRule::Winding,
-                        Some(&stroke),
-                        &style,
-                        alpha,
-                        blend,
-                        None,
-                    );
+                    self.stroke_shape(path, ctm, &line, &style, &shadow, alpha, blend);
                 }
             }
             8 => {
@@ -1276,10 +1308,24 @@ impl OpCtx<'_> {
                 let shadow = r.shadow();
                 let alpha = alpha(r.f32());
                 let blend = blend_mode(r.u8());
-                self.draw_image(
-                    ctm, src_kind, src_id, sx, sy, sw, sh, dx, dy, dw, dh, smooth, &shadow, alpha,
-                    blend,
-                );
+                let own = src_kind == 1 && src_id == self.handle;
+                let from = norm_rect(sx, sy, sw, sh);
+                // (Negative sizes extend the other way, they do not mirror.)
+                let to = norm_rect(dx, dy, dw, dh);
+                if let (Some(from), Some(to)) = (from, to) {
+                    self.composited(blend, own, |cx, blend| {
+                        cx.draw_image(
+                            ctm,
+                            (src_kind, src_id),
+                            from,
+                            to,
+                            smooth,
+                            &shadow,
+                            alpha,
+                            blend,
+                        );
+                    });
+                }
             }
             10 => {
                 let x = r.u32() as i32;
@@ -1302,6 +1348,11 @@ impl OpCtx<'_> {
 
     fn clear_rect(&mut self, ctm: Transform, x: f32, y: f32, w: f32, h: f32) {
         let path = rect_path(x, y, w, h);
+        let color = if self.surf.alpha {
+            SkColor::TRANSPARENT
+        } else {
+            SkColor::BLACK
+        };
         let (pixmap, mask) = self.surf.parts();
         let Some(pixmap) = pixmap else {
             return;
@@ -1309,8 +1360,8 @@ impl OpCtx<'_> {
         pixmap.fill_path(
             &path,
             &Paint {
-                shader: Shader::SolidColor(SkColor::TRANSPARENT),
-                blend_mode: BlendMode::Clear,
+                shader: Shader::SolidColor(color),
+                blend_mode: BlendMode::Source,
                 anti_alias: false,
                 ..Paint::default()
             },
@@ -1318,6 +1369,25 @@ impl OpCtx<'_> {
             ctm,
             mask,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_shape(
+        &mut self,
+        path: Path,
+        ctm: Transform,
+        line: &Line,
+        style: &Style,
+        shadow: &Shadow,
+        alpha: f32,
+        blend: BlendMode,
+    ) {
+        let rule = FillRule::Winding;
+        self.composited(blend, false, |cx, blend| {
+            cx.shadow_path(&path, ctm, rule, Some(line), shadow, alpha, blend);
+            let stroke = stroke_of(line);
+            cx.draw(path, ctm, rule, Some(&stroke), style, alpha, blend, None);
+        });
     }
 
     /// Draw `path` (filled or stroked) with `style`.
@@ -1406,20 +1476,18 @@ impl OpCtx<'_> {
                     return;
                 };
                 self.surf.tainted |= !source.origin_clean;
-                let Some(size) = IntSize::from_wh(source.width, source.height) else {
+                let Some(pixmap) =
+                    PixmapRef::from_bytes(&source.pixels, source.width, source.height)
+                else {
                     return;
                 };
-                let Some(pixmap) = Pixmap::from_vec(source.pixels, size) else {
-                    return;
-                };
-                let pixmap_ref = pixmap.as_ref();
                 let spread = match repeat {
                     3 => SpreadMode::Pad,
                     _ => SpreadMode::Repeat,
                 };
                 let matrix = matrix.unwrap_or_else(Transform::identity);
                 let shader = Pattern::new(
-                    pixmap_ref,
+                    pixmap,
                     spread,
                     FilterQuality::Bilinear,
                     alpha.clamp(0.0, 1.0),
@@ -1497,13 +1565,40 @@ impl OpCtx<'_> {
         }
     }
 
-    fn resolve_source(&mut self, kind: u8, id: u32) -> Option<CanvasImage> {
-        match kind {
-            0 => self.sources.element(id),
-            1 if id == self.handle => self.surf.snapshot(),
-            1 if self.sources.surface(id) => self.surfaces.get(&id)?.snapshot(),
-            _ => None,
-        }
+    fn resolve_source(&mut self, kind: u8, id: u32) -> Option<Picture<'a>> {
+        let (pixmap, tainted) = match kind {
+            0 => {
+                let image = self.sources.element(id)?;
+                return Some(Picture {
+                    width: image.width,
+                    height: image.height,
+                    pixels: image.pixels.into(),
+                    origin_clean: image.origin_clean,
+                });
+            }
+            1 if id == self.handle => {
+                // (It changes while it is drawn: copy it.)
+                let pixmap = self.under.as_ref().or(self.surf.pixmap.as_ref())?;
+                return Some(Picture {
+                    width: pixmap.width(),
+                    height: pixmap.height(),
+                    pixels: pixmap.data().to_vec().into(),
+                    origin_clean: !self.surf.tainted,
+                });
+            }
+            1 if self.sources.surface(id) => {
+                let surfaces: &'a HashMap<u32, Surface> = self.surfaces;
+                let surface = surfaces.get(&id)?;
+                (surface.pixmap.as_ref()?, surface.tainted)
+            }
+            _ => return None,
+        };
+        Some(Picture {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            pixels: pixmap.data().into(),
+            origin_clean: !tainted,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1570,39 +1665,23 @@ impl OpCtx<'_> {
         );
     }
 
+    /// Draw the part `from` of an image to `to` (both `x, y, width, height`).
     #[allow(clippy::too_many_arguments)]
     fn draw_image(
         &mut self,
         ctm: Transform,
-        src_kind: u8,
-        src_id: u32,
-        sx: f32,
-        sy: f32,
-        sw: f32,
-        sh: f32,
-        dx: f32,
-        dy: f32,
-        dw: f32,
-        dh: f32,
+        (kind, id): (u8, u32),
+        from: (f32, f32, f32, f32),
+        to: (f32, f32, f32, f32),
         smooth: bool,
         shadow: &Shadow,
         alpha: f32,
         blend: BlendMode,
     ) {
-        if !sw.is_finite()
-            || !sh.is_finite()
-            || sw <= 0.0
-            || sh <= 0.0
-            || dw == 0.0
-            || dh == 0.0
-            || !dw.is_finite()
-            || !dh.is_finite()
-        {
-            return;
-        }
-        let Some(source) = self.resolve_source(src_kind, src_id) else {
+        let Some(source) = self.resolve_source(kind, id) else {
             return;
         };
+        let (sx, sy, sw, sh) = from;
         // A source rectangle beside the image draws nothing, so it does not
         // taint either; anything else does, even if clipped away.
         if sx >= source.width as f32
@@ -1613,71 +1692,61 @@ impl OpCtx<'_> {
             return;
         }
         self.surf.tainted |= !source.origin_clean;
-        // The part beside the image draws nothing.
-        let inside = |s: f32, size: f32, d: f32, to: f32, limit: u32| {
-            let (start, end) = (s.max(0.0), (s + size).min(limit as f32));
-            let scale = to / size;
-            (
-                start,
-                end - start,
-                d + (start - s) * scale,
-                (end - start) * scale,
-            )
-        };
-        let (sx, sw, dx, dw) = inside(sx, sw, dx, dw, source.width);
-        let (sy, sh, dy, dh) = inside(sy, sh, dy, dh, source.height);
-        let (mut x, mut y, mut w, mut h) = (dx, dy, dw, dh);
-        let flip_x = w < 0.0;
-        let flip_y = h < 0.0;
-        if flip_x {
-            x += w;
-            w = -w;
-        }
-        if flip_y {
-            y += h;
-            h = -h;
-        }
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        let dw_i = w.round().max(1.0) as u32;
-        let dh_i = h.round().max(1.0) as u32;
-        if u64::from(dw_i) * u64::from(dh_i) > MAX_CANVAS_PIXELS {
-            return;
-        }
-        // Resample the source rect into a destination-sized bitmap; drawing
-        // the result 1:1 (the transform only rotates/translates it) avoids
-        // tiny-skia's scaled pattern sampling.
-        let Some(scaled) =
-            resample_image(&source, sx, sy, sw, sh, dw_i, dh_i, flip_x, flip_y, smooth)
+        let Some(picture) = PixmapRef::from_bytes(&source.pixels, source.width, source.height)
         else {
             return;
         };
-        let (ox, oy) = (x.round() as i32, y.round() as i32);
+        // From image to canvas; the part beside the image draws nothing.
+        let (scale_x, scale_y) = (to.2 / sw, to.3 / sh);
+        let mut place = Transform::from_row(
+            scale_x,
+            0.0,
+            0.0,
+            scale_y,
+            to.0 - sx * scale_x,
+            to.1 - sy * scale_y,
+        );
+        let edges = |s: f32, size: f32, limit: u32, d: f32, scale: f32| {
+            let (start, end) = (s.max(0.0), (s + size).min(limit as f32));
+            (d + (start - s) * scale, (end - start) * scale)
+        };
+        let (x, w) = edges(sx, sw, source.width, to.0, scale_x);
+        let (y, h) = edges(sy, sh, source.height, to.1, scale_y);
+        let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+            return;
+        };
+        let path = PathBuilder::from_rect(rect);
+        let whole = ctm.pre_concat(place);
+        let exact = whole.is_identity()
+            || whole.is_translate() && whole.tx.fract() == 0.0 && whole.ty.fract() == 0.0;
+        let quality = if smooth && !exact {
+            if whole.is_translate() {
+                // (tiny-skia does not filter patterns that are only moved.)
+                place.sx *= 1.0 + 2.0 * f32::EPSILON;
+            }
+            FilterQuality::Bilinear
+        } else {
+            FilterQuality::Nearest
+        };
+        let paint = |alpha: f32, blend_mode| Paint {
+            shader: Pattern::new(picture, SpreadMode::Pad, quality, alpha, place),
+            blend_mode,
+            anti_alias: true,
+            ..Paint::default()
+        };
         if shadow.present && shadow.color.alpha() > 0.0 {
             let (width, height) = (self.surf.width, self.surf.height);
             if let Some(mut scratch) = Pixmap::new(width, height) {
-                scratch.draw_pixmap(ox, oy, scaled.as_ref(), &PixmapPaint::default(), ctm, None);
+                let paint = paint(1.0, BlendMode::SourceOver);
+                scratch.fill_path(&path, &paint, FillRule::Winding, ctm, None);
                 let mut mask = Mask::from_pixmap(scratch.as_ref(), MaskType::Alpha);
                 self.apply_shadow(&mut mask, ctm, shadow, alpha, blend);
             }
         }
-        let (pixmap, mask) = self.surf.parts();
-        let Some(pixmap) = pixmap else {
-            return;
-        };
-        pixmap.draw_pixmap(
-            ox,
-            oy,
-            scaled.as_ref(),
-            &PixmapPaint {
-                opacity: alpha.clamp(0.0, 1.0),
-                blend_mode: blend,
-                quality: FilterQuality::Nearest,
-            },
-            ctm,
-            mask,
-        );
+        if let (Some(pixmap), mask) = self.surf.parts() {
+            let paint = paint(alpha.clamp(0.0, 1.0), blend);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, ctm, mask);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1697,22 +1766,24 @@ impl OpCtx<'_> {
         let xscale = r.f32();
         let line = stroke.then(|| r.line());
         if let Some(style) = style {
-            self.fill_text(
-                ctm,
-                &style,
-                &shadow,
-                alpha,
-                blend,
-                font,
-                content,
-                x,
-                y,
-                align,
-                baseline,
-                direction,
-                xscale,
-                line.as_ref(),
-            );
+            self.composited(blend, false, |cx, blend| {
+                cx.fill_text(
+                    ctm,
+                    &style,
+                    &shadow,
+                    alpha,
+                    blend,
+                    font,
+                    content,
+                    x,
+                    y,
+                    align,
+                    baseline,
+                    direction,
+                    xscale,
+                    line.as_ref(),
+                );
+            });
         }
     }
 
@@ -2016,89 +2087,6 @@ fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Path {
         // An empty path paints nothing.
         None => PathBuilder::new().finish().expect("empty path"),
     }
-}
-
-/// Bilinear (or nearest) resample of a premultiplied image rect into
-/// `dw × dh` (flips mirror the destination).
-#[allow(clippy::too_many_arguments)]
-fn resample_image(
-    source: &CanvasImage,
-    sx: f32,
-    sy: f32,
-    sw: f32,
-    sh: f32,
-    dw: u32,
-    dh: u32,
-    flip_x: bool,
-    flip_y: bool,
-    smooth: bool,
-) -> Option<Pixmap> {
-    let mut out = Pixmap::new(dw, dh)?;
-    let data = &source.pixels;
-    if (sw, sh) == (dw as f32, dh as f32)
-        && (sx.fract(), sy.fract()) == (0.0, 0.0)
-        && !flip_x
-        && !flip_y
-    {
-        // Unscaled: whole rows.
-        let row = dw as usize * 4;
-        let from = data[(sy as usize * source.width as usize + sx as usize) * 4..]
-            .chunks(source.width as usize * 4);
-        for (to, from) in out.data_mut().chunks_exact_mut(row).zip(from) {
-            to.copy_from_slice(&from[..row]);
-        }
-        return Some(out);
-    }
-    let step_x = sw / dw.max(1) as f32;
-    let step_y = sh / dh.max(1) as f32;
-    let out_data = out.data_mut();
-    for y in 0..dh {
-        for x in 0..dw {
-            let fx = (x as f32 + 0.5) * step_x;
-            let fy = (y as f32 + 0.5) * step_y;
-            let u = if flip_x { sx + sw - fx } else { sx + fx };
-            let v = if flip_y { sy + sh - fy } else { sy + fy };
-            let pixel = if smooth {
-                // Between pixel centres. (Chrome too takes from beside the
-                // rectangle.)
-                let (u, v) = ((u - 0.5).max(0.0), (v - 0.5).max(0.0));
-                bilinear(data, source.width, source.height, u, v)
-            } else {
-                nearest(data, source.width, source.height, u, v)
-            };
-            let di = ((y * dw + x) * 4) as usize;
-            out_data[di..di + 4].copy_from_slice(&pixel);
-        }
-    }
-    Some(out)
-}
-
-fn pixel_at(data: &[u8], width: u32, height: u32, x: u32, y: u32) -> [u8; 4] {
-    let x = x.min(width.saturating_sub(1));
-    let y = y.min(height.saturating_sub(1));
-    let i = ((y * width + x) * 4) as usize;
-    [data[i], data[i + 1], data[i + 2], data[i + 3]]
-}
-
-fn nearest(data: &[u8], width: u32, height: u32, u: f32, v: f32) -> [u8; 4] {
-    pixel_at(data, width, height, u as u32, v as u32)
-}
-
-fn bilinear(data: &[u8], width: u32, height: u32, u: f32, v: f32) -> [u8; 4] {
-    let x0 = u.floor().max(0.0) as u32;
-    let y0 = v.floor().max(0.0) as u32;
-    let (fx, fy) = (u - x0 as f32, v - y0 as f32);
-    let p00 = pixel_at(data, width, height, x0, y0);
-    let p10 = pixel_at(data, width, height, x0 + 1, y0);
-    let p01 = pixel_at(data, width, height, x0, y0 + 1);
-    let p11 = pixel_at(data, width, height, x0 + 1, y0 + 1);
-    let mut out = [0u8; 4];
-    for (c, slot) in out.iter_mut().enumerate() {
-        let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
-        let bottom = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
-        *slot = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
-    }
-    out
 }
 
 fn shape_mask(

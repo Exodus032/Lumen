@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::net::{IpAddr, SocketAddr};
 
-use crate::hash::crc32;
+use ring::hmac;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -57,9 +57,21 @@ pub(crate) fn priority(kind: Kind, ip: IpAddr, relay: Option<RelayProtocol>) -> 
     kind << 24 | local << 8 | 255
 }
 
-pub(crate) fn foundation(kind: Kind, base: IpAddr, relay: Option<RelayProtocol>) -> String {
+/// The same for candidates of one kind, base and protocol, within one
+/// connection (RFC 8445 §5.1.1.3). `secret` is the connection's alone: the
+/// page and the peer see foundations, and there are few enough addresses to
+/// try them all against an open hash.
+pub(crate) fn foundation(
+    secret: &hmac::Key,
+    kind: Kind,
+    base: IpAddr,
+    relay: Option<RelayProtocol>,
+) -> String {
     let relay = relay.map_or("", RelayProtocol::as_str);
-    crc32(format!("{}{base}udp{relay}", kind.as_str()).as_bytes()).to_string()
+    let text = format!("{}{base}udp{relay}", kind.as_str());
+    let tag = hmac::sign(secret, text.as_bytes());
+    let short = tag.as_ref().iter().take(4);
+    short.fold(0u32, |n, b| n << 8 | u32::from(*b)).to_string()
 }
 
 /// A candidate of this side as the page sees it.

@@ -404,6 +404,10 @@ pub(crate) struct ParserRun {
     arrived: VecDeque<usize>,
     /// `async` scripts still being fetched.
     awaited: usize,
+    /// How many nodes the parser made (in document order; scripts add more).
+    parsed: usize,
+    /// The blocking script of the document that ran last.
+    reached: Option<NodeId>,
     jobs: Jobs<ScriptJob, Option<ScriptSource>>,
     /// The document has a script context for them.
     runs: bool,
@@ -457,6 +461,27 @@ impl ParserRun {
             }
     }
 
+    /// The script an incremental parser would wait for now: it has not seen
+    /// what comes after.
+    fn parser_at(&self) -> Option<NodeId> {
+        let next = &self.scripts[*self.order.front()?];
+        match next.depth {
+            _ if !next.blocking() => None,
+            0 => Some(next.node),
+            _ => self.reached,
+        }
+    }
+
+    /// Whether the parser waits for a script before `node`.
+    pub(crate) fn before(&self, node: NodeId) -> bool {
+        node.index() < self.parsed && self.parser_at().is_some_and(|at| at < node)
+    }
+
+    /// Whether the parser waits for a script at all.
+    pub(crate) fn blocked(&self) -> bool {
+        self.parser_at().is_some()
+    }
+
     /// The next script blocks the parser before `<body>`.
     pub(crate) fn blocks_rendering(&self) -> bool {
         self.order.front().is_some_and(|&next| {
@@ -487,6 +512,8 @@ impl Engine {
             order: VecDeque::new(),
             arrived: VecDeque::new(),
             awaited: 0,
+            parsed: state.as_ref().map_or(0, |s| s.borrow().doc.len()),
+            reached: None,
             jobs: Jobs::new(self.wake.clone(), move |job| match job {
                 ScriptJob::Fetch {
                     url,
@@ -588,6 +615,10 @@ impl Engine {
                 },
             };
             if let Some(next) = next {
+                let script = &run.scripts[next];
+                if script.depth == 0 && script.blocking() {
+                    run.reached = Some(script.node);
+                }
                 let written = self.run_parser_script(&run.scripts[next]);
                 run.scripts[next].source = None;
                 self.report_violations();

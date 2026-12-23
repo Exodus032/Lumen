@@ -380,6 +380,7 @@ struct MetricsKey {
     weight: u16,
     style: FontStyle,
     script: lumen_common::text::FontScript,
+    axes: Option<Arc<lumen_common::text::FontAxes>>,
 }
 
 /// Elements an `appearance` applies to (Chrome's effective appearance;
@@ -1514,6 +1515,7 @@ impl<'a> Traversal<'a> {
         let old: Vec<(PseudoElement, Arc<ComputedStyle>)> = if styles.has_pseudo_styles() {
             PSEUDOS
                 .iter()
+                .chain(styles.highlights())
                 .filter_map(|&k| styles.pseudo(id, k).map(|s| (k, s.clone())))
                 .collect()
         } else {
@@ -2787,7 +2789,19 @@ impl<'a> Ctx<'a> {
         }
         let cq = self.cq_ref(styles, id);
         let mut out = Vec::new();
-        for which in PSEUDOS {
+        // (Highlights in the order `StyleMap::highlights` lists them.)
+        let mut kinds: Vec<PseudoElement> = Vec::new();
+        for &which in styles.highlights() {
+            if found.iter().any(|(p, ..)| *p == which) {
+                kinds.push(which);
+            }
+        }
+        for &(p, ..) in &found {
+            if matches!(p, PseudoElement::Highlight(_)) && !kinds.contains(&p) {
+                kinds.push(p);
+            }
+        }
+        for which in PSEUDOS.into_iter().chain(kinds) {
             let mut buf: Vec<(u32, u32)> = found
                 .iter()
                 .filter(|(p, ..)| *p == which)
@@ -2816,7 +2830,7 @@ impl<'a> Ctx<'a> {
                 }
                 // Text controls and page text selections use author
                 // `::selection` styles.
-                PseudoElement::Selection => {
+                PseudoElement::Selection | PseudoElement::Highlight(_) => {
                     buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.
@@ -2906,6 +2920,7 @@ impl<'a> Ctx<'a> {
             weight: style.font_weight.0,
             style: style.font_style,
             script: style.font_script,
+            axes: style.font_axes.clone(),
         };
         if let Some(&m) = self.metrics.borrow().get(&key) {
             return m;
@@ -4555,6 +4570,13 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         };
         self.s.set_property_text(def.name, def.inherited, text);
+        if matches!(def.name, "font-variation-settings" | "font-optical-sizing") {
+            let text = |name| self.s.property_text(name).map(|t| &**t);
+            self.s.font_axes = lumen_common::text::FontAxes::parse(
+                text("font-variation-settings"),
+                text("font-optical-sizing"),
+            );
+        }
     }
 
     /// The computed form of the canonical specified `text` of `name`.

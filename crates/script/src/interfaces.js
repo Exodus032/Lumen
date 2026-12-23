@@ -1090,8 +1090,8 @@ function itemsOf(dt) {
     if (!o) { o = Object.create(DataTransferItem.prototype); o[KEY] = { dt, kind, type, file }; known.set(key, o); }
     return o;
   };
-  const files = k.drag && k.drag.fileDrag ? k.drag.files : k.files || [];
-  return [...dt.types.filter(t => t !== 'Files').map(t => item(t, 'string', t, null)), ...files.map(f => item(f, 'file', f.type, f))];
+  const files = k.files ? k.files.map(f => item(f, 'file', f.type, f)) : ((k.drag && k.drag.fileTypes) || []).map((type, i) => item(i, 'file', type, null));
+  return [...dt.types.filter(t => t !== 'Files').map(t => item(t, 'string', t, null)), ...files];
 }
 getters(DataTransferItemList.prototype, { length() { return itemsOf(this[KEY]).length; } });
 DataTransferItemList.prototype[Symbol.iterator] = function () { return itemsOf(this[KEY])[Symbol.iterator](); };
@@ -1315,7 +1315,7 @@ function listClass(name, kind) {
   const C = make(name);
   const read = l => {
     const s = l[KEY], text = N.getAttr(s.el[ID], s.name) || '';
-    if (text !== s.text) { s.text = text; s.items = kind.parse(text).map(v => kind.wrap(v, s.write)); }
+    if (text !== s.text) { s.text = text; s.items = kind.parse(text).map(v => kind.wrap(v, s.write, s.el, s.name)); }
     return s;
   };
   const at = (s, i, member, most = s.items.length - 1) => {
@@ -1349,11 +1349,13 @@ function listClass(name, kind) {
   });
   return [C, of];
 }
+I.svgListClass = listClass;
 const [SVGPointList, points] = listClass('SVGPointList', itemKind(G.SVGPoint, ['x', 'y']));
 const [SVGNumberList, numbers] = listClass('SVGNumberList', itemKind(SVGNumber, ['value']));
 const [SVGStringList, stringsOf] = listClass('SVGStringList', strings);
 I.svgPoints = el => points(el, 'points');
 I.svgStrings = stringsOf;
+I.svgNumbers = (el, name) => object(SVGAnimatedNumberList, [el, name]);
 
 // --- angles -----------------------------------------------------------------
 const SVGAngle = make('SVGAngle');
@@ -1433,7 +1435,7 @@ enumeration(SVGComponentTransferFunctionElement, 'SVG_FECOMPONENTTRANSFER_TYPE_'
 for (const c of ['R', 'G', 'B', 'A']) define(`Func${c}`, {}, SVGComponentTransferFunctionElement);
 defineProps(define('GaussianBlur', { ...box, in1, ...pair('stdDeviation'), edgeMode: keyword('edgeMode', EDGES, 3) }).prototype, deviation);
 enumeration(FILTERS.SVGFEGaussianBlurElement, 'SVG_EDGEMODE_', EDGES);
-define('Image', { ...box, href: string('href'), crossOrigin() { return N.getAttr(this[ID], 'crossorigin'); } });
+define('Image', { ...box, href: string('href'), preserveAspectRatio() { return Object.getOwnPropertyDescriptor(G.SVGImageElement.prototype, 'preserveAspectRatio').get.call(this); }, crossOrigin() { return N.getAttr(this[ID], 'crossorigin'); } });
 define('Merge', box);
 define('MergeNode', { in1 });
 enumeration(define('Morphology', { ...box, in1, operator: keyword('operator', ['erode', 'dilate']), ...pair('radius') }), 'SVG_MORPHOLOGY_OPERATOR_', ['erode', 'dilate']);

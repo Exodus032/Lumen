@@ -255,7 +255,9 @@ though. `JS_MarkAdopted()` flags such an object; when `JS_CallInternal()`
 enters a function of a `lumen:` file (`JSFunctionBytecode.is_platform`) with
 a flagged `this` whose owner property names another realm, that realm's hook
 (`JS_SetRealmHook()`) supplies the function to run instead. Other calls pay
-one bit test. `JS_CallRealmHook()` lets a realm ask another one's hook.
+one bit test. `JS_CallRealmHook()` lets a realm ask another one's hook; the
+call holds the hook and its realm. (Pinned by a test in
+`crates/script/src/realm.rs`.)
 Pinned by `crates/shell/tests/realms.rs`.
 
 ## Pinned array buffers

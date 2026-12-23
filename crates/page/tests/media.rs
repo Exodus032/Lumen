@@ -135,10 +135,11 @@ fn video_surface_layout_paint_and_controls() {
         h.media.player(0).calls.lock().unwrap()
     );
 
-    // Removing the element drops its surface from layout.
+    // A removed element has no box, but keeps its frames: canvases may draw
+    // it, and it may be inserted again.
     click(&h, point_of(&h, b));
     let _ = drain(&h, Duration::from_millis(50));
-    assert!(!h.layout.last().videos.contains(&v));
+    assert!(h.layout.last().videos.contains(&v));
     assert!(
         h.layout
             .last()

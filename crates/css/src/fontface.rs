@@ -1,6 +1,7 @@
 //! `@font-face` rules: the descriptors Lumen uses (`font-family`, `src`,
 //! `font-weight`, `font-style`, `unicode-range`, `font-display`,
-//! `size-adjust` and the metric overrides) parsed into [`FontFace`]; the
+//! `size-adjust`, the metric overrides and `font-variation-settings`) parsed
+//! into [`FontFace`]; the
 //! rest (`font-stretch`, feature descriptors) is ignored.
 
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use lumen_common::style::{
     FontDisplay, FontFace, FontFormat, FontMetricOverrides, FontSource, FontStyle, FontWeight,
 };
 
+use lumen_common::text::FontAxes;
+
 use crate::values::{PResult, fail, lower};
 
 #[derive(Default)]
@@ -25,6 +28,7 @@ struct Descriptors {
     unicode_range: Option<Vec<(u32, u32)>>,
     display: Option<FontDisplay>,
     overrides: FontMetricOverrides,
+    axes: FontAxes,
 }
 
 struct FaceParser<'a> {
@@ -50,6 +54,7 @@ pub(crate) fn parse_font_face(input: &mut Parser<'_>, base: &Url) -> Option<Font
         unicode_range: d.unicode_range.unwrap_or_default().into(),
         display: d.display.unwrap_or_default(),
         overrides: d.overrides,
+        axes: (d.axes != FontAxes::default()).then(|| Arc::new(d.axes)),
     })
 }
 
@@ -249,6 +254,23 @@ impl<'i> DeclarationParser<'i> for FaceParser<'_> {
                 })?;
                 d.unicode_range = Some(list);
             }
+            "font-variation-settings" => {
+                d.axes.settings = if input
+                    .try_parse(|i| i.expect_ident_matching("normal"))
+                    .is_ok()
+                {
+                    Vec::new()
+                } else {
+                    input.parse_comma_separated(|i| {
+                        let tag = i.expect_string_cloned()?;
+                        let value = i.expect_number()?;
+                        match tag.as_bytes().try_into() {
+                            Ok(tag) => Ok((tag, value.to_bits())),
+                            Err(_) => fail(),
+                        }
+                    })?
+                };
+            }
             "size-adjust" => d.overrides.size_adjust = parse_percentage(input)?,
             "ascent-override" => d.overrides.ascent = parse_override(input)?,
             "descent-override" => d.overrides.descent = parse_override(input)?,
@@ -313,7 +335,8 @@ mod tests {
                   url(a.ttf) format('truetype') tech(color-COLRv1), url(b.ttf);
              unicode-range: U+0000-00FF, U+0131, U+F0??; font-display: swap;
              size-adjust: 107.06%; ascent-override: 90.44%; descent-override: normal;
-             line-gap-override: 0%; line-gap-override: -1%",
+             line-gap-override: 0%; line-gap-override: -1%;
+             font-variation-settings: 'opsz' 30, \"wght\" 500; font-variation-settings: 'x' 1",
         )
         .unwrap();
         assert_eq!(
@@ -324,6 +347,10 @@ mod tests {
                 descent: None,
                 line_gap: Some(0.0),
             }
+        );
+        assert_eq!(
+            f.axes,
+            FontAxes::parse(Some("\"opsz\" 30, \"wght\" 500"), None)
         );
         assert_eq!(f.sources[0], FontSource::Local("Fira".into()));
         assert_eq!(&*f.family, "Fira Sans");

@@ -229,6 +229,74 @@ fn font_families_resolve_as_on_windows() {
     page.close();
 }
 
+/// Variable fonts are drawn at the font size on their optical size axis,
+/// unless `font-optical-sizing` or `font-variation-settings` (of the element,
+/// then of the rule) say otherwise. The font: `a` is 600 units wide, by
+/// `wght` 400–900 up to 200 more, by `opsz` 14–40 down to 300 less, bent by an
+/// `avar` table.
+#[test]
+fn variable_fonts_follow_size_and_settings() {
+    let font: String = include_bytes!("../../text/tests/fixtures/Axes.ttf")
+        .iter()
+        .map(|b| format!("%{b:02X}"))
+        .collect();
+    let src = format!("src:url(data:font/ttf,{font});font-weight:100 900");
+    let page = page(
+        &format!(
+            "@font-face{{font-family:X;{src}}}\
+             @font-face{{font-family:V;{src};font-variation-settings:'opsz' 30}}\
+             span{{font-family:X}}"
+        ),
+        "",
+    );
+    page.eval(
+        "window.w = css => { document.body.innerHTML = `<span id=m style='${css}'>aaaaaaaaaa</span>`; \
+         return Math.round(document.getElementById('m').getBoundingClientRect().width); }; 0",
+    );
+    for family in ["X", "V"] {
+        // (Until it is loaded the fallback font: 355 px.)
+        let width = format!("w('font-size:80px;font-family:{family}')");
+        for _ in 0..500 {
+            if page.eval(&width) != "355" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    let cases = [
+        ("font-size:8px", 56),
+        ("font-size:14px", 84),
+        ("font-size:20px", 99),
+        ("font-size:80px", 240),
+        ("font-size:80px;font-optical-sizing:none", 480),
+        ("font-size:80px;font-variation-settings:\"opsz\" 30", 286),
+        (
+            "font-size:80px;font-variation-settings:\"opsz\" 14,\"wght\" 900",
+            640,
+        ),
+        (
+            "font-size:80px;font-variation-settings:\"wght\" 500;font-weight:900",
+            272,
+        ),
+        ("font-size:80px;font-variation-settings:\"opsz\" 200", 240),
+        ("font-size:80px;font-weight:700", 336),
+        ("font-variation-settings:\"opsz\" 30;font:80px X", 240),
+        ("font-size:80px;font-family:V", 286),
+        (
+            "font-size:80px;font-family:V;font-variation-settings:\"opsz\" 14",
+            480,
+        ),
+    ];
+    for (css, width) in cases {
+        assert_eq!(
+            page.eval(&format!("w('{css}')")),
+            width.to_string(),
+            "{css}"
+        );
+    }
+    page.close();
+}
+
 /// A fallback font makes a line of `line-height: normal` taller.
 #[test]
 fn fallback_fonts_widen_normal_lines() {

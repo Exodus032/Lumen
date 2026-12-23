@@ -44,7 +44,7 @@ impl Pair {
                 let _ = tx.send(());
             });
             Side {
-                peer: Rtc.open(Configuration::default(), None, Some(waker)),
+                peer: Rtc::default().open(Configuration::default(), None, Some(waker)),
                 log: Vec::new(),
             }
         };
@@ -532,7 +532,7 @@ fn pictures_and_sound_travel_both_ways() {
 fn an_offer_from_chrome_gets_a_matching_answer() {
     loopback();
     let chrome = include_str!("chrome_offer.sdp").replace('\n', "\r\n");
-    let mut peer = Rtc.open(Configuration::default(), None, None);
+    let mut peer = Rtc::default().open(Configuration::default(), None, None);
     peer.set_remote(SdpKind::Offer, &chrome).unwrap();
     peer.set_local(None, "", SHOWN).unwrap();
     let (_, answer) = peer.description(Which::CurrentLocal).unwrap();

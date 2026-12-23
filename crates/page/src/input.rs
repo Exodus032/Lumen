@@ -13,7 +13,10 @@ use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineEvent, InputEvent, Key, KeyEvent,
     Modifiers, MouseButton, NamedKey,
 };
-use lumen_common::script::{DomEvent, EventDetail, EventTarget, MouseDetail, ScriptHost as _};
+use lumen_common::script::{
+    DomEvent, EventDetail, EventTarget, MouseDetail, NavigateEvent, NavigateResult, NavigationType,
+    ScriptHost as _,
+};
 use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
@@ -88,6 +91,8 @@ pub(crate) struct Hit {
 
 struct Link {
     url: Url,
+    /// The `<a>` or `<area>` (`None`: a link in a PDF).
+    element: Option<NodeId>,
     /// The `target` attribute.
     target: Option<String>,
     /// `rel=noopener`.
@@ -728,6 +733,15 @@ impl Engine {
                 (st.client(), st.doc.sandbox())
             };
             if self.download_allowed(sandbox) {
+                let nav = NavigateEvent {
+                    source: link.element,
+                    download: Some(&filename),
+                    user_initiated: true,
+                    ..NavigateEvent::new(NavigationType::Push, &link.url, false)
+                };
+                if self.navigate_event(&nav) == NavigateResult::Stop {
+                    return;
+                }
                 self.emit(EngineEvent::Download(DownloadRequest {
                     url: link.url,
                     filename,
@@ -749,7 +763,7 @@ impl Engine {
         let Some(disposition) = disposition(button, modifiers) else {
             let target = state.borrow().target_of(link.target.as_deref());
             let here = state.borrow().targets_itself(&target);
-            if here && self.follow_fragment(&link.url) {
+            if here && self.follow_fragment(&link.url, link.element) {
                 return;
             }
             let initiator = state.borrow().client().initiator;
@@ -811,6 +825,7 @@ impl Engine {
                 element,
                 link: url.map(|url| Link {
                     url,
+                    element: None,
                     target: None,
                     noopener: false,
                 }),
@@ -1320,6 +1335,7 @@ fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
         let url = doc.resolve_url(el.attr("href")?)?;
         Some(Link {
             url,
+            element: Some(id),
             target: el.attr("target").map(str::to_owned),
             noopener: crate::targets::opens_alone(el.attr("rel")),
         })

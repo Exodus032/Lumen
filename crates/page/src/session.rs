@@ -13,7 +13,10 @@
 
 use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::msg::{EngineEvent, SessionEntry};
-use lumen_common::script::{DomEvent, EventDetail, EventTarget, ScrollAlignment};
+use lumen_common::script::{
+    DomEvent, EventDetail, EventTarget, NavigateEvent, NavigateResult, NavigationType,
+    ScrollAlignment,
+};
 
 use lumen_common::{Point, Url};
 
@@ -53,6 +56,10 @@ impl DocState {
             self.entry.state = None;
         } else if !same {
             self.entry = self.entry.pushed(None);
+            self.entry.nav.push(url.clone());
+        }
+        if replace && !same {
+            self.entry.nav.replace(url.clone());
         }
         self.commit_same_document(url);
         self.out.emit(EngineEvent::HistoryUpdate {
@@ -82,14 +89,32 @@ impl DocState {
 impl Engine {
     /// The user follows a link to `url` in this tab: `true` when that was a
     /// fragment navigation (done here).
-    pub(crate) fn follow_fragment(&mut self, url: &Url) -> bool {
+    pub(crate) fn follow_fragment(&mut self, url: &Url, source: Option<NodeId>) -> bool {
+        let fragment = self
+            .state()
+            .is_some_and(|s| s.borrow().is_fragment_navigation(url));
+        let nav = NavigateEvent {
+            source,
+            user_initiated: true,
+            ..NavigateEvent::new(NavigationType::Push, url, fragment)
+        };
+        if self.navigate_event(&nav) == NavigateResult::Stop {
+            return true;
+        }
         let committed = self
             .state()
             .is_some_and(|s| s.borrow_mut().commit_fragment(url, false));
         if committed {
+            self.with_script(|ctx| ctx.navigated(NavigationType::Push));
             self.fragment_navigated();
         }
         committed
+    }
+
+    /// The `navigate` event of a page that uses the Navigation API.
+    pub(crate) fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
+        self.with_script(|ctx| ctx.navigate_event(nav))
+            .unwrap_or_default()
     }
 
     /// The shell navigates to `url` as the new entry `entry`: `true` when
@@ -98,11 +123,17 @@ impl Engine {
         let Some(state) = self.state() else {
             return false;
         };
+        if !state.borrow().is_fragment_navigation(url) {
+            return false;
+        }
+        // (The shell has committed it: nothing can stop it.)
+        self.navigate_event(&NavigateEvent {
+            user_initiated: true,
+            cancelable: false,
+            ..NavigateEvent::new(NavigationType::Push, url, true)
+        });
         let manual = {
             let mut st = state.borrow_mut();
-            if !st.is_fragment_navigation(url) {
-                return false;
-            }
             // Another entry of this document.
             st.entry = SessionEntry {
                 document: st.entry.document,
@@ -110,12 +141,15 @@ impl Engine {
                 ..entry.clone()
             };
             st.commit_same_document(url);
+            let (document, origin) = (st.entry.document, st.doc.origin());
+            st.entry.nav.show(url.clone(), document, origin);
             st.entry.manual_scroll
         };
         self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
         if manual {
             self.emit(EngineEvent::ScrollRestoration(true));
         }
+        self.with_script(|ctx| ctx.navigated(NavigationType::Push));
         self.fragment_navigated();
         true
     }
@@ -126,17 +160,31 @@ impl Engine {
         let Some(state) = self.state() else {
             return false;
         };
+        let same = {
+            let st = state.borrow();
+            !st.error_page && entry.document != 0 && entry.document == st.entry.document
+        };
+        let answer = self.navigate_event(&NavigateEvent {
+            user_initiated: true,
+            cancelable: false,
+            entry: entry.nav.current().map(|e| e.id),
+            ..NavigateEvent::new(NavigationType::Traverse, url, same)
+        });
+        if !same {
+            return false;
+        }
         let first = {
             let mut st = state.borrow_mut();
-            if st.error_page || entry.document == 0 || entry.document != st.entry.document {
-                return false;
-            }
             st.entry = entry.clone();
             st.commit_same_document(url);
             !entry.manual_scroll && !std::mem::replace(&mut st.scroll_restored, true)
         };
         self.emit(EngineEvent::NavigationCommitted { url: url.clone() });
+        self.with_script(|ctx| ctx.navigated(NavigationType::Traverse));
         self.dispatch(EventTarget::Window, popstate(true));
+        if answer == NavigateResult::KeepScroll {
+            return true;
+        }
         if !entry.manual_scroll {
             self.scroll_document_to(entry.scroll);
         }
