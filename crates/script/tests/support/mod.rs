@@ -1056,7 +1056,7 @@ impl HtmlParser for TestHtml {
 }
 
 /// Records whole requests (method, headers, credentials) and delegates to a
-/// [`MapFetcher`].
+/// [`MapFetcher`]; panics on requests for `/panic`.
 pub struct Recorder {
     pub inner: MapFetcher,
     pub seen: Mutex<Vec<Request>>,
@@ -1078,6 +1078,7 @@ impl Recorder {
 impl Fetcher for Recorder {
     fn fetch(&self, request: &Request) -> Result<Response> {
         self.seen.lock().unwrap().push(request.clone());
+        assert!(request.url.path() != "/panic", "a broken fetcher");
         self.inner.fetch(request)
     }
 

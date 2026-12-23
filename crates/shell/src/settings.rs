@@ -532,6 +532,8 @@ pub enum Request {
     /// `action=password-remove&origin=…&username=…`: forget one saved
     /// password.
     PasswordRemove { origin: String, username: String },
+    /// `action=address-remove&id=…`: forget one saved address.
+    AddressRemove(String),
     /// `action=never-remove&origin=…`: take a site off "Never saved".
     NeverRemove(String),
     /// A query the bridge does not understand: consumed, nothing changes.
@@ -581,6 +583,10 @@ impl Request {
                         origin: origin.to_owned(),
                         username: get("username").unwrap_or("").to_owned(),
                     },
+                    None => Request::Invalid,
+                },
+                "address-remove" => match get("id").filter(|i| !i.is_empty()) {
+                    Some(id) => Request::AddressRemove(id.to_owned()),
                     None => Request::Invalid,
                 },
                 "never-remove" => match get("origin").filter(|o| !o.is_empty()) {

@@ -451,6 +451,15 @@ pub enum EngineCommand {
         pos: Point,
         files: Vec<SelectedFile>,
     },
+    /// A drag that started in a document around this frame is over it (or,
+    /// with `files`, one from the OS): like [`EngineCommand::FileDrag`],
+    /// carrying `data`. Answered with [`EngineEvent::DragOperation`].
+    FrameDrag {
+        phase: FileDragPhase,
+        pos: Point,
+        data: Option<Arc<DragData>>,
+        files: Vec<SelectedFile>,
+    },
     /// Find in page (Ctrl+F): highlight every case-insensitive match of
     /// `query` in the rendered text and make one active (scrolled into
     /// view). A changed query starts from the top of the viewport; the same
@@ -472,9 +481,19 @@ pub enum EngineCommand {
         value: Option<String>,
         close: bool,
     },
+    /// Tab moved the keyboard focus into this frame: to its first stop, or
+    /// its last (`forward: false`).
+    FocusEdge {
+        forward: bool,
+    },
     /// Answer to [`EngineEvent::SelectPopup`]: the chosen index into its
-    /// `items`, or `None` when dismissed (Escape, click outside, tab switch).
-    SelectPopupReply(Option<usize>),
+    /// `items`, or `None` when dismissed (click outside, tab switch).
+    /// `click`: the user picked it (Enter, Tab, a click), rather than
+    /// closing the list after moving to it with the keyboard.
+    SelectPopupReply {
+        index: Option<usize>,
+        click: bool,
+    },
     /// Fill form fields from the profile's autofill data (a chosen
     /// suggestion, saved credentials on load).
     Autofill(crate::autofill::AutofillCommand),
@@ -584,6 +603,37 @@ pub struct PrintJob {
     pub pages: Vec<(f32, f32)>,
     /// The document title (else its URL): the print job's name.
     pub title: String,
+}
+
+/// What an HTML drag carries (`DataTransfer` as `dragstart` left it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DragData {
+    /// `(format, value)` in the order they were set.
+    pub items: Vec<(String, String)>,
+    /// `effectAllowed`.
+    pub effect_allowed: String,
+}
+
+impl DragData {
+    fn get(&self, format: &str) -> Option<&str> {
+        let (_, value) = self.items.iter().find(|(f, _)| f == format)?;
+        Some(value)
+    }
+
+    /// The text a field gets when this is dropped on it.
+    pub fn text(&self) -> Option<&str> {
+        self.get("text/plain").or_else(|| self.get("text/uri-list"))
+    }
+
+    pub fn is_url(&self) -> bool {
+        self.get("text/uri-list").is_some()
+    }
+
+    /// The markup of a dragged image (which has no plain text).
+    pub fn image(&self) -> Option<&str> {
+        self.get("text/html")
+            .filter(|_| self.get("text/plain").is_none())
+    }
 }
 
 /// Step of an OS file drag ([`EngineCommand::FileDrag`]).
@@ -768,6 +818,9 @@ pub enum EngineEvent {
     HistoryTraverse(i32),
     /// A `KeyDown` the page did not consume; the shell applies its default.
     KeyUnhandled(KeyEvent),
+    /// A frame's answer to [`EngineCommand::FrameDrag`]: what a drop there
+    /// would do. For the document around it, never the shell.
+    DragOperation(crate::script::DragOperation),
     /// Console output and uncaught script errors.
     Console(ConsoleMessage),
     /// A modal JavaScript dialog; answer with [`EngineCommand::DialogReply`].

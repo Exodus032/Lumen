@@ -700,7 +700,7 @@ pub enum WebSocketEvent {
 /// One live WebSocket: commands in, events out (polled by the tab thread).
 pub struct WebSocketConn {
     pub command: std::sync::mpsc::Sender<WebSocketCommand>,
-    pub events: std::sync::mpsc::Receiver<WebSocketEvent>,
+    pub events: crate::queue::Receiver<WebSocketEvent>,
 }
 
 /// An `EventSource` connection (`text/event-stream`); it reconnects itself.
@@ -737,7 +737,7 @@ pub enum EventSourceEvent {
 /// One live `EventSource`; dropping (or sending on) `command` stops it.
 pub struct EventSourceConn {
     pub command: std::sync::mpsc::Sender<()>,
-    pub events: std::sync::mpsc::Receiver<EventSourceEvent>,
+    pub events: crate::queue::Receiver<EventSourceEvent>,
 }
 
 /// Blocking resource loader shared by all tabs (one connection pool, cookie

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use lumen_common::forms::SelectedFile;
-use lumen_common::geom::Point;
 use lumen_common::msg::{EngineCommand, FileChooserRequest};
 use lumen_common::net::mime_from_extension;
 
@@ -171,8 +170,6 @@ pub struct OsDrop {
     /// The files of the drag over the window (empty: none), sent with
     /// every step so the page sees a drag that comes back in.
     pub files: Vec<SelectedFile>,
-    /// The last pointer position sent (window CSS px).
-    pub over: Option<Point>,
 }
 
 #[cfg(test)]

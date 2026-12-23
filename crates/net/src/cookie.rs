@@ -1,6 +1,8 @@
 //! The cookie jar (RFC 6265bis storage and retrieval with Chrome's
 //! `SameSite` rules) and the cookies importers hand to it.
 
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumen_common::fetch::SiteContext;
@@ -16,6 +18,22 @@ const LAX_UNSAFE_AGE: Duration = Duration::from_secs(120);
 /// ones are ignored), as in Chrome.
 const MAX_PAIR: usize = 4096;
 const MAX_PATH: usize = 1024;
+
+/// Most cookies of one site and of all, and how many are left when one more
+/// comes: Chrome's numbers.
+const SITE_LIMIT: Limit = Limit {
+    max: 180,
+    keep: 150,
+};
+const JAR_LIMIT: Limit = Limit {
+    max: 3300,
+    keep: 3000,
+};
+
+struct Limit {
+    max: usize,
+    keep: usize,
+}
 
 /// One cookie as browsers store it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +235,13 @@ struct Stored {
     cookie: CookieIn,
     /// Unix seconds.
     created: u64,
+    /// When a request last carried it (or it was last set), Unix seconds.
+    used: Cell<u64>,
+}
+
+/// The site whose share of the jar cookies for `domain` count against.
+fn site_of(domain: &str) -> &str {
+    site::registrable_domain(domain).unwrap_or(domain)
 }
 
 /// The profile's cookies, oldest first.
@@ -284,7 +309,8 @@ impl Jar {
     /// Replace the cookie of the same name, domain and path; an expired one
     /// only deletes it (`false`).
     fn put(&mut self, cookie: CookieIn, created: u64) -> bool {
-        let expired = cookie.expired(unix_now());
+        let now = unix_now();
+        let expired = cookie.expired(now);
         let old = self.cookies.iter().position(|s| s.cookie.is_same(&cookie));
         if let Some(i) = old {
             // Setting the same value again does not make it new.
@@ -295,9 +321,64 @@ impl Jar {
             self.cookies.remove(i);
         }
         if !expired {
-            self.cookies.push(Stored { cookie, created });
+            self.make_room(&cookie.domain, now);
+            self.cookies.push(Stored {
+                cookie,
+                created,
+                used: Cell::new(now),
+            });
         }
         !expired
+    }
+
+    /// Make room for a new cookie for `domain` when its site, or the jar,
+    /// is full.
+    fn make_room(&mut self, domain: &str, now: u64) {
+        let site = site_of(domain);
+        let of_site = |s: &Stored| s.cookie.domain == site || is_below(&s.cookie.domain, site);
+        let count = self.cookies.iter().filter(|s| of_site(s)).count();
+        if count >= SITE_LIMIT.max {
+            self.evict(count + 1 - SITE_LIMIT.keep, now, of_site);
+        }
+        if self.cookies.len() < JAR_LIMIT.max {
+            return;
+        }
+        // The sites with the most cookies pay, so that a flood does not
+        // drive out everyone else's.
+        while self.cookies.len() >= JAR_LIMIT.keep {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for s in &self.cookies {
+                *counts.entry(site_of(&s.cookie.domain)).or_default() += 1;
+            }
+            let largest = counts.into_iter().max_by_key(|(site, n)| (*n, *site));
+            let Some((site, count)) = largest else {
+                return;
+            };
+            let site = site.to_owned();
+            self.evict(count.div_ceil(10), now, |s| {
+                site_of(&s.cookie.domain) == site
+            });
+        }
+    }
+
+    /// Drop the `n` least valuable cookies of `among`: expired ones, then
+    /// (as Chrome) those without `Secure`, then the least recently used.
+    fn evict(&mut self, n: usize, now: u64, among: impl Fn(&Stored) -> bool) {
+        let mut found: Vec<(bool, bool, u64, usize)> = self
+            .cookies
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| among(s))
+            .map(|(i, s)| (!s.cookie.expired(now), s.cookie.secure, s.used.get(), i))
+            .collect();
+        found.sort_unstable();
+        found.truncate(n);
+        let gone: HashSet<usize> = found.into_iter().map(|(.., i)| i).collect();
+        let mut i = 0;
+        self.cookies.retain(|_| {
+            i += 1;
+            !gone.contains(&(i - 1))
+        });
     }
 
     /// The `Cookie` header of a request to `url`: `name=value; name=value`,
@@ -305,7 +386,7 @@ impl Jar {
     /// `document.cookie` shows.
     pub fn header(&self, url: &Url, context: SiteContext, http_only: bool) -> String {
         let now = unix_now();
-        let mut found: Vec<&CookieIn> = self
+        let mut found: Vec<&Stored> = self
             .cookies
             .iter()
             .filter(|s| {
@@ -324,11 +405,11 @@ impl Jar {
                     && !s.cookie.expired(now)
                     && s.cookie.matches(url)
             })
-            .map(|s| &s.cookie)
             .collect();
-        found.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        found.sort_by_key(|s| std::cmp::Reverse(s.cookie.path.len()));
         let mut out = String::new();
-        for cookie in found {
+        for Stored { cookie, used, .. } in found {
+            used.set(now);
             if !out.is_empty() {
                 out.push_str("; ");
             }
@@ -361,6 +442,59 @@ mod tests {
         let mut jar = Jar::default();
         jar.set(set, &url(from), SiteContext::Strict);
         jar.header(&url(there), SiteContext::Strict, true)
+    }
+
+    /// A site cannot fill the jar, from any of its hosts, and keeps its
+    /// secure and its used cookies when it tries.
+    #[test]
+    fn cookies_per_site_are_limited() {
+        let mut jar = Jar::default();
+        let page = url("https://a.flood.com/");
+        jar.set("safe=1; Secure", &page, SiteContext::Strict);
+        jar.set("read=1", &page, SiteContext::Strict);
+        jar.set("other=1", &url("https://ex.com/"), SiteContext::Strict);
+        for s in &jar.cookies[1..] {
+            s.used.set(5);
+        }
+        for i in 0..SITE_LIMIT.max - 2 {
+            let host = url(&format!("https://h{}.flood.com/", i % 7));
+            jar.set(&format!("n{i}=1"), &host, SiteContext::Strict);
+            jar.cookies.last().unwrap().used.set(1);
+        }
+        assert_eq!(jar.cookies.len(), SITE_LIMIT.max + 1);
+        jar.set_from_script("one=more", &page, SiteContext::Strict);
+        assert_eq!(jar.cookies.len(), SITE_LIMIT.keep + 1);
+        let left = jar.header(&page, SiteContext::Strict, true);
+        assert_eq!(left, "safe=1; read=1; one=more");
+        let other = jar.header(&url("https://ex.com/"), SiteContext::Strict, true);
+        assert_eq!(other, "other=1");
+    }
+
+    /// The whole jar is limited too (when a file is loaded as well), at the
+    /// expense of the sites with the most cookies.
+    #[test]
+    fn the_jar_is_limited() {
+        let cookie = |host: String, i: usize| CookieIn {
+            domain: host,
+            domain_suffixed: false,
+            path: "/".to_owned(),
+            name: format!("n{i}"),
+            value: "1".to_owned(),
+            expires: Some(unix_now() + 1000),
+            secure: true,
+            http_only: false,
+            same_site: SameSite::Unspecified,
+        };
+        let mut jar = Jar::default();
+        for site in 0..500 {
+            assert!(jar.insert(cookie(format!("small{site}.com"), 0)));
+        }
+        for i in 0..4_000 {
+            assert!(jar.insert(cookie(format!("flood{}.com", i / 170), i)));
+            assert!(jar.cookies.len() <= JAR_LIMIT.max);
+        }
+        let small = |s: &&Stored| s.cookie.domain.starts_with("small");
+        assert_eq!(jar.cookies.iter().filter(small).count(), 500);
     }
 
     #[test]
@@ -534,9 +668,17 @@ mod tests {
         let secure = url("https://www.ex.com/login/");
         let check = |set: &str, from: &str, expected: &str| {
             let mut jar = Jar::default();
-            jar.set("s=good; Secure; Domain=ex.com; Path=/login", &secure, SiteContext::Strict);
+            jar.set(
+                "s=good; Secure; Domain=ex.com; Path=/login",
+                &secure,
+                SiteContext::Strict,
+            );
             jar.set(set, &url(from), SiteContext::Strict);
-            assert_eq!(jar.header(&secure, SiteContext::Strict, true), expected, "{set}");
+            assert_eq!(
+                jar.header(&secure, SiteContext::Strict, true),
+                expected,
+                "{set}"
+            );
         };
         for set in [
             "s=evil; Domain=ex.com; Path=/login",
@@ -547,10 +689,18 @@ mod tests {
         ] {
             check(set, "http://www.ex.com/login/", "s=good");
         }
-        check("s=evil; Domain=ex.com; Path=/login", "http://evil.ex.com/", "s=good");
+        check(
+            "s=evil; Domain=ex.com; Path=/login",
+            "http://evil.ex.com/",
+            "s=good",
+        );
         // Not in its way: another name, or a path above the secure one's.
         check("t=1; Path=/", "http://www.ex.com/", "s=good; t=1");
         check("s=1; Path=/", "http://www.ex.com/", "s=good; s=1");
-        check("s=new; Secure; Domain=ex.com; Path=/login", "https://www.ex.com/", "s=new");
+        check(
+            "s=new; Secure; Domain=ex.com; Path=/login",
+            "https://www.ex.com/",
+            "s=new",
+        );
     }
 }

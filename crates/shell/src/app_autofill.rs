@@ -52,6 +52,10 @@ pub(super) struct AutofillUi {
     username_focused: bool,
     /// The bubble shows the password in clear.
     reveal: bool,
+    /// The pointer is over the list.
+    list_hover: bool,
+    /// The list row the page previews.
+    previewed: Option<usize>,
 }
 
 impl App {
@@ -80,14 +84,40 @@ impl App {
     /// Close the suggestion list; whether one was open.
     pub(super) fn close_suggestions(&mut self) -> bool {
         self.autofill.list_pressed = None;
-        let closed = self.autofill.list.take().is_some();
-        if closed {
+        let closed = self.autofill.list.take();
+        if let Some(list) = &closed {
+            self.preview_row(list, None);
             if automation_enabled() {
                 eprintln!("lumen-suggestions-closed");
             }
             self.request_redraw();
         }
-        closed
+        closed.is_some()
+    }
+
+    /// Have the page draw what row `row` of `list` would fill in (`None`:
+    /// its own values again).
+    fn preview_row(&mut self, list: &Suggestions, row: Option<usize>) {
+        if self.autofill.previewed == row {
+            return;
+        }
+        self.autofill.previewed = row;
+        self.send_to(
+            list.tab,
+            EngineCommand::Autofill(AutofillCommand::Preview {
+                origin: list.origin.clone(),
+                token: list.token,
+                fill: row.and_then(|i| list.rows.get(i)?.fill()),
+            }),
+        );
+    }
+
+    /// The list's highlight or rows changed: preview the highlighted row.
+    fn preview_highlight(&mut self) {
+        if let Some(list) = self.autofill.list.take() {
+            self.preview_row(&list, list.highlighted());
+            self.autofill.list = Some(list);
+        }
     }
 
     /// Engine events this module handles; `true` = consumed.
@@ -105,6 +135,11 @@ impl App {
                         self.autofill_stores
                             .entries
                             .record(&form.entries, now_secs());
+                        if !self.incognito {
+                            self.autofill_stores
+                                .addresses
+                                .record(&form.address, now_secs());
+                        }
                         // Incognito windows fill saved passwords but never
                         // write the profile: no save offers there.
                         if let Some(c) = form.credential.as_ref().filter(|_| !self.incognito) {
@@ -273,16 +308,18 @@ impl App {
         if query.trigger == lumen_common::autofill::Trigger::Refresh && !same {
             return;
         }
-        let rows = build_rows(
-            query,
-            &self.autofill_stores.entries,
-            &self.autofill_stores.passwords,
-        );
+        let rows = build_rows(query, &self.autofill_stores);
         if rows.is_empty() {
             self.close_suggestions();
             return;
         }
         let before = self.autofill.list.as_ref().map(Suggestions::marker);
+        // Other rows: the page shows its own values until one is
+        // highlighted again.
+        if let Some(list) = self.autofill.list.take() {
+            self.preview_row(&list, None);
+            self.autofill.list = Some(list);
+        }
         match self.autofill.list.as_mut().filter(|_| same) {
             Some(list) => list.update(query, rows),
             None => {
@@ -293,6 +330,7 @@ impl App {
         if automation_enabled() && before.as_ref() != Some(&list.marker()) {
             eprintln!("{}", list.marker());
         }
+        self.preview_highlight();
         self.request_redraw();
     }
 
@@ -321,33 +359,40 @@ impl App {
         }
         self.request_redraw();
         let Some(r) = list.rows.get(row) else { return };
-        let fill = match &r.kind {
-            RowKind::Entry => Fill::Entry,
-            RowKind::Datalist => Fill::Datalist,
-            RowKind::Credential { password } => {
-                if !self.incognito {
+        let Some((value, fill)) = r.fill() else {
+            self.preview_row(&list, None);
+            let section = if r.kind == RowKind::ManagePasswords {
+                "passwords"
+            } else {
+                "addresses"
+            };
+            if let Ok(url) = lumen_common::Url::parse(&format!("{SETTINGS_URL}#{section}")) {
+                self.tabs
+                    .open_tab(url, OpenMode::Foreground, None, Instant::now());
+            }
+            return;
+        };
+        // (Filling ends the page's preview.)
+        self.autofill.previewed = None;
+        if !self.incognito {
+            match &fill {
+                Fill::Credential { .. } => {
                     self.autofill_stores
                         .passwords
                         .touch(&list.origin, &r.value, now_secs());
                 }
-                Fill::Credential {
-                    password: password.clone(),
+                Fill::Address(address) => {
+                    self.autofill_stores.addresses.touch(address, now_secs());
                 }
+                Fill::Entry | Fill::Datalist => {}
             }
-            RowKind::ManagePasswords => {
-                if let Ok(url) = lumen_common::Url::parse(&format!("{SETTINGS_URL}#passwords")) {
-                    self.tabs
-                        .open_tab(url, OpenMode::Foreground, None, Instant::now());
-                }
-                return;
-            }
-        };
+        }
         self.send_to(
             list.tab,
             EngineCommand::Autofill(AutofillCommand::Accept {
                 origin: list.origin,
                 token: list.token,
-                value: r.value.clone(),
+                value,
                 fill,
             }),
         );
@@ -367,6 +412,11 @@ impl App {
             if automation_enabled() {
                 eprintln!("{}", list.marker());
             }
+            // The highlight now names another value.
+            let list = self.autofill.list.take().expect("still open");
+            self.preview_row(&list, None);
+            self.autofill.list = Some(list);
+            self.preview_highlight();
             self.request_redraw();
         } else {
             self.close_suggestions();
@@ -391,6 +441,7 @@ impl App {
         match list.key(key, m, Instant::now()) {
             SuggestInput::Pass => false,
             SuggestInput::Changed => {
+                self.preview_highlight();
                 self.request_page_redraw();
                 true
             }
@@ -525,17 +576,26 @@ impl App {
             self.request_redraw();
         }
         let mut taken = key_hover || bubble_hit.is_some();
-        if !taken
-            && let Some(g) = self.suggestions_geometry()
-            && g.rect.contains(p)
-        {
-            taken = true;
-            let row = Suggestions::row_at(&g, p);
-            if let Some(list) = self.autofill.list.as_mut()
-                && list.hover(row)
-            {
-                self.request_page_redraw();
+        if let Some(g) = self.suggestions_geometry() {
+            let over = !taken && g.rect.contains(p);
+            // Off the list no row is previewed (the highlight stays for the
+            // keys), as in Chrome.
+            let row = Suggestions::row_at(&g, p).filter(|_| over);
+            if over {
+                taken = true;
+                if let Some(list) = self.autofill.list.as_mut()
+                    && list.hover(row)
+                {
+                    self.request_page_redraw();
+                }
             }
+            if (over || self.autofill.list_hover)
+                && let Some(list) = self.autofill.list.take()
+            {
+                self.preview_row(&list, row);
+                self.autofill.list = Some(list);
+            }
+            self.autofill.list_hover = over;
         }
         if !taken {
             return false;

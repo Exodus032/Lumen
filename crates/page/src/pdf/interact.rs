@@ -11,10 +11,9 @@ use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect};
 use lumen_common::msg::{Disposition, EngineEvent, Modifiers, MouseButton};
 use lumen_common::script::ScriptHost as _;
-use lumen_common::style::{BlendMode, Color, Cursor, FilterOp};
+use lumen_common::style::{BlendMode, Color, Cursor, FilterOp, ObjectFit};
 
 use super::PdfView;
-use super::layout::TOOLBAR;
 use super::text::{Char, Link, PageText, SOFT_HYPHEN, Target};
 use super::worker::{Done, Match, Position, append_text, plain_quote};
 use crate::engine::Engine;
@@ -168,12 +167,12 @@ fn past_middle(chars: &[Char], i: usize, x: f32, y: f32, sx: f32, sy: f32) -> bo
 
 impl PdfView {
     /// The document rectangle of a box on page `page`.
-    fn page_box(&self, page: usize, b: (u16, u16, u16, u16)) -> Rect {
+    pub(super) fn page_box(&self, page: usize, b: (u16, u16, u16, u16)) -> Rect {
         let r = self.layout.pages.get(page).copied().unwrap_or_default();
         let (x0, x1, y0, y1) = b;
         let flip = |v: u16| u16::MAX - v;
         // The page as shown is turned clockwise.
-        let (x0, x1, y0, y1) = match self.rotation {
+        let (x0, x1, y0, y1) = match self.how.rotation {
             90 => (flip(y1), flip(y0), x0, x1),
             180 => (flip(x1), flip(x0), flip(y1), flip(y0)),
             270 => (y0, y1, flip(x1), flip(x0)),
@@ -193,15 +192,15 @@ impl PdfView {
     fn page_point(&self, p: Point, nearest: bool) -> Option<(usize, f32, f32, f32, f32)> {
         let pages = &self.layout.pages;
         let page = if nearest {
-            // Pages are stacked: the first ending below the point, or the
-            // one before when that is nearer.
-            let i = pages.partition_point(|r| r.max_y() < p.y);
-            let above = i.checked_sub(1);
-            match (pages.get(i), above) {
-                (Some(r), Some(a)) if r.y - p.y > p.y - pages[a].max_y() => a,
-                (Some(_), _) => i,
-                (None, a) => a?,
-            }
+            let away = |r: &Rect| {
+                let (dx, dy) = (
+                    (r.x - p.x).max(p.x - r.max_x()).max(0.0),
+                    (r.y - p.y).max(p.y - r.max_y()).max(0.0),
+                );
+                dx.hypot(dy)
+            };
+            let all = pages.iter().map(away).enumerate();
+            all.min_by(|a, b| a.1.total_cmp(&b.1))?.0
         } else {
             pages
                 .iter()
@@ -212,7 +211,7 @@ impl PdfView {
             return None;
         }
         let (u, v) = ((p.x - r.x) / r.width, (p.y - r.y) / r.height);
-        let (x, y, w, h) = match self.rotation {
+        let (x, y, w, h) = match self.how.rotation {
             90 => (v, 1.0 - u, r.height, r.width),
             180 => (1.0 - u, 1.0 - v, r.width, r.height),
             270 => (1.0 - v, u, r.height, r.width),
@@ -253,10 +252,10 @@ impl PdfView {
         text.links.iter().rev().find(inside).cloned()
     }
 
-    /// The web address `link` opens; none for other kinds of URLs (files,
+    /// The web address `target` opens; none for other kinds of URLs (files,
     /// scripts) and for places in the document.
-    fn link_url(&self, link: &Link) -> Option<Url> {
-        let Target::Url(s) = &link.target else {
+    fn web_url(&self, target: &Target) -> Option<Url> {
+        let Target::Url(s) = target else {
             return None;
         };
         let url = match Url::parse(s) {
@@ -274,7 +273,7 @@ impl PdfView {
             return None;
         }
         if let Some(link) = self.link_at(p) {
-            return Some((self.link_url(&link), Cursor::Pointer));
+            return Some((self.web_url(&link.target), Cursor::Pointer));
         }
         let over_text = self
             .page_point(p, false)
@@ -344,15 +343,54 @@ impl PdfView {
         out
     }
 
-    /// Ask for the text of the pages on screen.
-    pub(super) fn want_text(&self, shown: &[super::RenderKey]) {
-        self.text.want(shown.iter().map(|k| k.0));
+    /// Draw what goes over the page images into `list`: the tiles of large
+    /// pages, where form fields are, the find matches and the selection
+    /// (multiplied so the text shows through). Only pages whose text is at
+    /// hand (those on screen) have any. The form controls stay on top.
+    pub(crate) fn paint_over(&self, list: &mut DisplayList, focused: Option<NodeId>) {
+        let mut items = Vec::new();
+        for (key, place) in &self.tiles {
+            // After a change the old one stands in for the new.
+            if let Some(image) = self.renderer.lookup(key, true) {
+                items.push(DisplayItem::Image {
+                    rect: *place,
+                    image,
+                    fit: ObjectFit::Fill,
+                    position: Default::default(),
+                    opacity: 1.0,
+                });
+            }
+        }
+        self.field_highlights(focused, &mut items);
+        self.mark_text(&mut items);
+        if items.is_empty() {
+            return;
+        }
+        // After the last page's image, outside every clip.
+        let (mut depth, mut at) = (0, None);
+        for (i, item) in list.items.iter().enumerate() {
+            match item {
+                DisplayItem::PushFixed => break,
+                DisplayItem::PushClip { .. }
+                | DisplayItem::PushMask { .. }
+                | DisplayItem::PushGradientMask { .. }
+                | DisplayItem::PushTextMask { .. }
+                | DisplayItem::PushClipPolygon { .. }
+                | DisplayItem::PushFilter { .. } => depth += 1,
+                DisplayItem::PopClip => depth -= 1,
+                DisplayItem::Image { .. } => at = None,
+                _ => {}
+            }
+            if depth == 0 && at.is_none() {
+                at = Some(i + 1);
+            }
+        }
+        let at = at.unwrap_or(0);
+        list.items.splice(at..at, items);
     }
 
-    /// Draw the find matches and the selection over the page images: into
-    /// `list` before its fixed toolbar, multiplied so the text shows
-    /// through. Only pages whose text is at hand (those on screen) have any.
-    pub(crate) fn paint_highlights(&self, list: &mut DisplayList) {
+    /// The find matches and the selection.
+    fn mark_text(&self, over: &mut Vec<DisplayItem>) {
         let find = self.interaction.find.as_ref().filter(|f| f.total > 0);
         let selected = self.selected();
         if find.is_none() && selected.is_none() {
@@ -408,12 +446,7 @@ impl PdfView {
             },
         );
         items.push(DisplayItem::PopClip);
-        let toolbar = list
-            .items
-            .iter()
-            .position(|i| matches!(i, DisplayItem::PushFixed))
-            .unwrap_or(list.items.len());
-        list.items.splice(toolbar..toolbar, items);
+        over.append(&mut items);
     }
 }
 
@@ -489,23 +522,30 @@ impl Engine {
         let (scroll, viewport) = (self.scroll, self.viewport);
         let Some(state) = self.state() else { return };
         let known = state.borrow_mut().with_pdf(|view, st| {
+            // A locked document has no pages to search.
+            if view.sizes.is_empty() {
+                return None;
+            }
             let it = &mut view.interaction;
             if let Some(f) = it.find.as_mut().filter(|f| f.query == query) {
                 if next {
                     f.step(forward);
                     st.highlights_changed();
                 }
-                return f.finished || f.total > 0;
+                return Some(f.finished || f.total > 0);
             }
             st.highlights_changed();
             it.searches += 1;
             let needle =
                 normalize_query(&query).map(|q| q.chars().map(plain_quote).collect::<String>());
             // From the top of what is on screen.
-            let top = Point::new(scroll.x + viewport.width / 2.0, scroll.y + TOOLBAR);
+            let top = Point::new(
+                scroll.x + (view.how.left + viewport.width) / 2.0,
+                scroll.y + view.how.top,
+            );
             let from = view
                 .page_point(top, true)
-                .filter(|_| view.rotation == 0)
+                .filter(|_| view.how.rotation == 0)
                 .map_or((view.current, 0), |(page, _, y, ..)| {
                     (page, y.clamp(0.0, 65_535.0) as u16)
                 });
@@ -522,24 +562,29 @@ impl Engine {
             match needle {
                 Some(needle) => {
                     view.text.search(it.searches, needle, from.0);
-                    false
+                    Some(false)
                 }
                 None => {
                     view.text.stop_search();
-                    true
+                    Some(true)
                 }
             }
         });
         // A new search answers as its matches arrive (`pdf_text_poll`).
-        if known == Some(true) {
-            self.pdf_show_match();
+        match known.flatten() {
+            Some(true) => self.pdf_show_match(),
+            Some(false) => {}
+            None => self.emit(EngineEvent::FindReply {
+                matches: 0,
+                active: 0,
+            }),
         }
     }
 
     /// Tell the find bar the counts and scroll the active match into view.
     fn pdf_show_match(&mut self) {
         let Some(state) = self.state() else { return };
-        let (reply, rect) = {
+        let (reply, rect, bar, side) = {
             let st = state.borrow();
             let Some(view) = st.pdf.as_deref() else {
                 return;
@@ -551,17 +596,17 @@ impl Engine {
                 let m = f.pages[page][k];
                 view.page_box(page, (m.x0, m.x1, m.y0, m.y1))
             });
-            (f.reply(), rect)
+            (f.reply(), rect, view.how.top, view.how.left)
         };
         if let Some(r) = rect {
             let (scroll, v) = (self.scroll, self.viewport);
             let mut to = scroll;
-            if r.y < scroll.y + TOOLBAR || r.max_y() > scroll.y + v.height {
-                let middle = TOOLBAR + (v.height - TOOLBAR) / 2.0;
+            if r.y < scroll.y + bar || r.max_y() > scroll.y + v.height {
+                let middle = bar + (v.height - bar) / 2.0;
                 to.y = r.y + r.height / 2.0 - middle;
             }
-            if r.x < scroll.x || r.max_x() > scroll.x + v.width {
-                to.x = r.x + r.width / 2.0 - v.width / 2.0;
+            if r.x < scroll.x + side || r.max_x() > scroll.x + v.width {
+                to.x = r.x + r.width / 2.0 - (side + v.width) / 2.0;
             }
             if to != scroll {
                 self.pdf_scroll_to(to);
@@ -596,12 +641,21 @@ impl Engine {
     pub(super) fn pdf_text_poll(&mut self) {
         let Some(state) = self.state() else { return };
         let mut copied = None;
+        let (mut unlocked, mut files) = (None, Vec::new());
         let (mut arrived, mut found, mut chosen) = (false, false, false);
+        let mut changed = false;
         state.borrow_mut().with_pdf(|view, st| {
             for done in view.text.take_done() {
                 match done {
                     Done::Page => arrived = true,
                     Done::Copied(text) => copied = Some(text),
+                    Done::Unlocked(doc) => unlocked = Some(doc),
+                    Done::Overview(overview) => view.informed(st, *overview),
+                    Done::Changed { doc, saved } => {
+                        view.changed(doc, saved);
+                        changed = true;
+                    }
+                    Done::Attachment(index, data) => files.push((index, data)),
                     Done::Found {
                         id,
                         page,
@@ -621,10 +675,23 @@ impl Engine {
                     }
                 }
             }
+            if arrived {
+                view.place_fields(st);
+            }
             if arrived || found {
                 st.highlights_changed();
             }
         });
+        if let Some(doc) = unlocked {
+            self.pdf_unlocked(doc);
+        }
+        for (index, data) in files {
+            self.pdf_attachment(index, data);
+        }
+        if changed {
+            // Renders and fields of the pages on screen again.
+            self.pdf_scrolled();
+        }
         if let Some(text) = copied.filter(|t| !t.is_empty()) {
             self.emit(EngineEvent::SetClipboard(text));
         }
@@ -681,9 +748,14 @@ impl Engine {
             let Some(view) = st.pdf.as_deref_mut() else {
                 return false;
             };
-            let mut ancestors = std::iter::once(element).chain(st.doc.ancestors(element));
-            if ancestors.any(|n| n == view.toolbar) {
+            let menu = view.panel.menu_open(&st.doc);
+            if view.is_control(element) || view.panel.holds(&st.doc, element) {
                 return false;
+            }
+            if menu {
+                // The press only closes it.
+                view.panel.show_menu(&mut st.doc, None);
+                return true;
             }
             view.interaction.pressed = view.link_at(pos);
             view.interaction.pressed.is_some()
@@ -822,7 +894,7 @@ impl Engine {
         let Some(state) = self.state() else {
             return false;
         };
-        let (link, url) = {
+        let link = {
             let mut st = state.borrow_mut();
             let Some(view) = st.pdf.as_deref_mut() else {
                 return false;
@@ -834,11 +906,18 @@ impl Engine {
             if button == MouseButton::Left && pressed.as_ref() != Some(&link) {
                 return false;
             }
-            let url = view.link_url(&link);
-            (link, url)
+            link
         };
-        match link.target {
+        self.pdf_follow(&link.target, button, modifiers);
+        true
+    }
+
+    /// Go where a link or an outline item leads.
+    pub(super) fn pdf_follow(&mut self, to: &Target, button: MouseButton, modifiers: Modifiers) {
+        match to {
             Target::Url(_) => {
+                let Some(state) = self.state() else { return };
+                let url = state.borrow().pdf.as_deref().and_then(|v| v.web_url(to));
                 if let Some(url) = url {
                     let initiator = state.borrow().client().initiator;
                     self.emit(EngineEvent::OpenUrl {
@@ -851,11 +930,10 @@ impl Engine {
                 }
             }
             Target::Page { index, top } if button == MouseButton::Left => {
-                self.pdf_go_to_row(index as usize, top);
+                self.pdf_go_to_row(*index as usize, *top);
             }
             Target::Page { .. } => {}
         }
-        true
     }
 
     /// Show row `top` (units of [`Char`]) of page `index` below the
@@ -868,7 +946,7 @@ impl Engine {
         let y = self.state().and_then(|s| {
             let st = s.borrow();
             let v = st.pdf.as_deref()?;
-            Some(v.page_box(index, (0, 0, top, top)).y - TOOLBAR)
+            Some(v.page_box(index, (0, 0, top, top)).y - v.how.top)
         });
         if let Some(y) = y {
             self.pdf_scroll_to(Point::new(self.scroll.x, y));

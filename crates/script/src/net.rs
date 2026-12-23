@@ -190,7 +190,7 @@ pub(crate) fn stream_head(request: &Request, head: ResponseHead) -> crate::share
 
 /// Run `request` to completion and filter the response for script.
 pub(crate) fn execute(fetcher: &dyn Fetcher, request: &Request) -> Result<ScriptResponse, String> {
-    let resp = fetcher.fetch(request).map_err(|e| e.to_string())?;
+    let resp = guarded(|| fetcher.fetch(request))?.map_err(|e| e.to_string())?;
     let opaque = resp.tainting.is_opaque();
     Ok(ScriptResponse {
         redirected: !opaque && resp.url != request.url,
@@ -200,6 +200,13 @@ pub(crate) fn execute(fetcher: &dyn Fetcher, request: &Request) -> Result<Script
         body: if opaque { Vec::new() } else { resp.body },
         kind: resp.tainting,
     })
+}
+
+/// Run `work`; a panic in it is an error, so that whoever waits for the
+/// result hears of it.
+pub(crate) fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .map_err(|_| "the request failed unexpectedly".to_owned())
 }
 
 /// Reason phrase for `statusText`.

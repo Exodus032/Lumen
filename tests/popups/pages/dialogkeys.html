@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="openb">Open</button> <button id="menub" popovertarget="pop">Menu</button> <button id="after">after</button>
+<dialog id="dlg"><p>text</p><input id="i1"><button id="i2">two</button><button id="inner">nested</button></dialog>
+<dialog id="dlg2"><button id="n1" autofocus style="width:70px">close</button></dialog>
+<dialog id="empty"><p>nothing focusable</p></dialog>
+<div id="pop" popover><button id="p1">one</button><button id="p2">two</button></div>
+<button id="end">end</button>
+<script>
+openb.onclick=()=>dlg.showModal(); inner.onclick=()=>dlg2.showModal(); n1.onclick=()=>dlg2.close('n1');
+const at={eval:"document.activeElement.id||document.activeElement.localName"};
+const box=id=>({eval:"(()=>{const r=document.getElementById('"+id+"').getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(Math.round).join()})()"});
+window.__steps=[{click:'#openb'},at,box('dlg'),{key:'Tab'},at,{key:'Tab'},at,{key:'Tab'},at,{key:'Shift+Tab'},at,{click:'#inner'},at,box('dlg2'),{key:'Escape'},at,{key:'Escape'},at,
+ {click:'#menub'},at,box('pop'),{key:'Tab'},at,{key:'Tab'},at,{key:'Tab'},at,{key:'Shift+Tab'},at,{key:'Shift+Tab'},at,{key:'Shift+Tab'},at,{key:'Tab'},{key:'Escape'},at,
+ {eval:"empty.showModal();document.activeElement.id||document.activeElement.localName"},{key:'Tab'},at,{key:'Escape'},at,
+ {eval:"dlg.show();document.activeElement.id"},box('dlg'),{key:'Escape'},{eval:'dlg.open'},{click:'#end'},at];
+</script></body></html>

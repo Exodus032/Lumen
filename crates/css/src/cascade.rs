@@ -29,6 +29,7 @@ use lumen_common::Url;
 use lumen_common::dom::{
     ChangeLog, Document, DomChange, ElementData, ElementState, Namespace, NodeId,
 };
+use lumen_common::forms::InputType;
 use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
@@ -5577,6 +5578,18 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.display = Display::InlineBlock;
         }
         s.native_frame &= control;
+        // The native check box and radio button have no frame of their own:
+        // padding and border do not apply (`LayoutTheme::AdjustStyle`).
+        if control
+            && s.appearance == Appearance::Auto
+            && matches!(
+                InputType::of(self.el),
+                Some(InputType::Checkbox | InputType::Radio)
+            )
+        {
+            s.padding = Edges::all(LengthPercentage::ZERO);
+            s.border_width = Edges::all(0.0);
+        }
 
         // Text decorations propagate to in-flow, non-atomic descendants.
         let atomic = matches!(
