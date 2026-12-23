@@ -28,7 +28,11 @@ fn end(now: Instant) -> End {
     }
 }
 
-fn config(kind: MediaKind, send: Option<SendConfig>, receive: Option<ReceiveConfig>) -> MediaConfig {
+fn config(
+    kind: MediaKind,
+    send: Option<SendConfig>,
+    receive: Option<ReceiveConfig>,
+) -> MediaConfig {
     MediaConfig {
         transceiver: 1,
         mid: "0".into(),
@@ -118,7 +122,10 @@ impl Link {
                     quiet = false;
                     match out {
                         Out::Rtp(p) | Out::Repeat(p) => {
-                            self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            self.seed = self
+                                .seed
+                                .wrapping_mul(1_664_525)
+                                .wrapping_add(1_013_904_223);
                             if self.seed >> 24 < self.loss {
                                 self.lost += 1;
                             } else {
@@ -188,7 +195,11 @@ fn seen(reader: &TrackReader, want: usize) -> Vec<u8> {
         let Some(Sample::Video(f)) = reader.next(Duration::from_secs(20)) else {
             break;
         };
-        let mean = f.data[..320 * 180].iter().map(|b| u32::from(*b)).sum::<u32>() / (320 * 180);
+        let mean = f.data[..320 * 180]
+            .iter()
+            .map(|b| u32::from(*b))
+            .sum::<u32>()
+            / (320 * 180);
         out.push(((mean - 11 + 1) / 2) as u8);
     }
     out
@@ -229,16 +240,28 @@ fn an_outage_is_repaired_with_a_requested_key_frame() {
         camera.shoot(&mut link, false);
         link.run(Duration::from_millis(33));
     }
-    link.a.media.streams[0].sender.as_mut().unwrap().history.clear();
+    link.a.media.streams[0]
+        .sender
+        .as_mut()
+        .unwrap()
+        .history
+        .clear();
     link.loss = 0;
     camera.shoot(&mut link, false);
     link.run(Duration::from_millis(1500));
-    let asked = link.a.media.streams[0].sender.as_ref().unwrap().picture_losses;
+    let asked = link.a.media.streams[0]
+        .sender
+        .as_ref()
+        .unwrap()
+        .picture_losses;
     assert!(asked > 0);
     camera.shoot(&mut link, true);
     link.run(Duration::from_millis(200));
     let got = seen(&reader, 2);
-    assert!(got[1] >= 31, "{got:?}: nothing is shown before the key frame");
+    assert!(
+        got[1] >= 31,
+        "{got:?}: nothing is shown before the key frame"
+    );
 }
 
 #[test]
@@ -304,8 +327,7 @@ fn sound_is_decoded_and_paced() {
     b.media
         .configure(vec![config(MediaKind::Audio, None, Some(receive.clone()))]);
     assert!(receive.source.muted());
-    let mut opus =
-        kodecs_opus::Encoder::new(48_000, 2, kodecs_opus::Application::Voip).unwrap();
+    let mut opus = kodecs_opus::Encoder::new(48_000, 2, kodecs_opus::Application::Voip).unwrap();
     for n in 0..20u16 {
         let pcm: Vec<f32> = (0..1920)
             .map(|i| ((usize::from(n) * 960 + i / 2) as f32 * 0.05).sin() * 0.5)
@@ -349,7 +371,12 @@ fn hostile_media_packets_never_panic() {
         (seed >> 24) as u8
     };
     for n in 0..20_000u32 {
-        let mut p = vec![0x80, 96 + random() % 2 + random() % 2 * 128, random(), random()];
+        let mut p = vec![
+            0x80,
+            96 + random() % 2 + random() % 2 * 128,
+            random(),
+            random(),
+        ];
         p.extend([0, 0, random() % 3, random(), 0, 0, 0, random() % 8]);
         p.extend((0..random() % 40).map(|_| random()));
         if random() % 3 == 0 {

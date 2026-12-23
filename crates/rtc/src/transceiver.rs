@@ -22,7 +22,14 @@ const EXTENSIONS: [(u8, &str, bool); 3] = [
     (4, rtp::MID, true),
 ];
 
-fn codec(payload: u8, name: &str, clock: u32, channels: u8, params: &str, feedback: &[&str]) -> Codec {
+fn codec(
+    payload: u8,
+    name: &str,
+    clock: u32,
+    channels: u8,
+    params: &str,
+    feedback: &[&str],
+) -> Codec {
     Codec {
         payload,
         name: name.to_owned(),
@@ -414,7 +421,7 @@ impl Transceiver {
 
     /// What the media thread needs to know.
     pub fn config(&self, cname: &str) -> Option<MediaConfig> {
-        let (mid, current) = (self.mid.clone()?, self.current?);
+        let (mid, current) = (self.mid.clone()?, self.current.filter(|_| !self.stopping)?);
         let n = &self.negotiated;
         let repair = |of: u8| {
             n.codecs
@@ -423,17 +430,19 @@ impl Transceiver {
                 .map(|c| c.payload)
         };
         let first = n.codecs.iter().find_map(|c| Some((c.payload, coder(c)?)));
-        let send = first.filter(|_| current.sends()).map(|(payload, codec)| SendConfig {
-            ssrc: self.ssrc,
-            rtx: repair(payload).map(|p| (self.rtx, p)),
-            payload,
-            codec,
-            track: self.sender_track.clone(),
-            active: self.encoding.active,
-            max_bitrate: self.encoding.max_bitrate,
-            max_rate: self.encoding.max_rate,
-            scale: self.encoding.scale,
-        });
+        let send = first
+            .filter(|_| current.sends())
+            .map(|(payload, codec)| SendConfig {
+                ssrc: self.ssrc,
+                rtx: repair(payload).map(|p| (self.rtx, p)),
+                payload,
+                codec,
+                track: self.sender_track.clone(),
+                active: self.encoding.active,
+                max_bitrate: self.encoding.max_bitrate,
+                max_rate: self.encoding.max_rate,
+                scale: self.encoding.scale,
+            });
         let receive = current.receives().then(|| ReceiveConfig {
             payloads: n
                 .codecs
@@ -520,6 +529,12 @@ mod tests {
             ]
         );
         assert!(common(&theirs[..2], &local_codecs(MediaKind::Video)).is_empty());
-        assert!(common(&[codec(1, "opus", 48_000, 1, "", &[])], &local_codecs(MediaKind::Audio)).is_empty());
+        assert!(
+            common(
+                &[codec(1, "opus", 48_000, 1, "", &[])],
+                &local_codecs(MediaKind::Audio)
+            )
+            .is_empty()
+        );
     }
 }

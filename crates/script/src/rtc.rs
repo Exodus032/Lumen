@@ -13,7 +13,8 @@ use std::time::Duration;
 use lumen_common::permissions::{PermissionName, PermissionState};
 use lumen_common::rtc::{
     Certificate, ChannelInit, CodecInfo, Configuration, Direction, Encoding, Event, IceServer,
-    MediaKind, Peer, RtcError, SdpKind, Shown, Stat, StatValue, Transceiver, TransceiverInit, Which,
+    MediaKind, Peer, RtcError, SdpKind, Shown, Stat, StatValue, Transceiver, TransceiverInit,
+    Which,
 };
 use rquickjs::prelude::Rest;
 use rquickjs::{Array, ArrayBuffer, Ctx, Exception, Function, IntoJs, Object, Result, Value};
@@ -417,7 +418,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     def!("headerExtensions", |sh, kind: String| -> Vec<String> {
         let kind = MediaKind::parse(&kind).unwrap_or(MediaKind::Audio);
         let service = sh.services.fetcher.rtc();
-        service.map(|s| s.header_extensions(kind)).unwrap_or_default()
+        service
+            .map(|s| s.header_extensions(kind))
+            .unwrap_or_default()
     });
     def!("addTransceiver", |sh,
                             ctx: Ctx<'js>,
@@ -434,7 +437,9 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let track = crate::mstream::track(sh, handle.get()?);
         let init = TransceiverInit {
             direction: Direction::parse(&direction).unwrap_or_default(),
-            track: track.map(|t| Ok::<_, rquickjs::Error>((track_id.get()?, t))).transpose()?,
+            track: track
+                .map(|t| Ok::<_, rquickjs::Error>((track_id.get()?, t)))
+                .transpose()?,
             streams: streams.get()?,
             encoding: encoding_of(&encoding.get::<Vec<f64>>()?),
             by_track: by_track.get()?,
@@ -451,7 +456,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             .map(|t| vec![t.id.to_string(), t.kind.as_str().to_owned()])
             .collect()
     });
-    def!("transceiver", |sh, ctx: Ctx<'js>, id: u32, tid: u32| -> Result<Value<'js>> {
+    def!("transceiver", |sh,
+                         ctx: Ctx<'js>,
+                         id: u32,
+                         tid: u32|
+     -> Result<Value<'js>> {
         let Some(t) = find(sh, id, tid) else {
             return Ok(Value::new_null(ctx));
         };
@@ -465,7 +474,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         row.into_js(&ctx)
     });
     // `negotiated(id, tid)`: codecs, header extensions, CNAME.
-    def!("negotiated", |sh, ctx: Ctx<'js>, id: u32, tid: u32| -> Result<Array<'js>> {
+    def!("negotiated", |sh,
+                        ctx: Ctx<'js>,
+                        id: u32,
+                        tid: u32|
+     -> Result<Array<'js>> {
         let out = Array::new(ctx.clone())?;
         let t = find(sh, id, tid);
         let codecs = t.as_ref().map(|t| codec_rows(&t.codecs));
@@ -488,18 +501,28 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         let handle = crate::mstream::adopt(sh, track);
         vec![handle.to_string(), t.track_id]
     });
-    def!("setTrack", |sh, id: u32, tid: u32, handle: u32, track_id: String| {
+    def!("setTrack", |sh,
+                      id: u32,
+                      tid: u32,
+                      handle: u32,
+                      track_id: String| {
         let track = crate::mstream::track(sh, handle).map(|t| (track_id, t));
         peer!(sh, id, |p: &mut dyn Peer| p.set_track(tid, track));
     });
-    def!("setStreams", |sh, id: u32, tid: u32, streams: Vec<String>| {
+    def!("setStreams", |sh,
+                        id: u32,
+                        tid: u32,
+                        streams: Vec<String>| {
         peer!(sh, id, |p: &mut dyn Peer| p.set_streams(tid, streams));
     });
-    def!("setDirection", |sh, id: u32, tid: u32, direction: String| {
-        if let Some(d) = Direction::parse(&direction) {
-            peer!(sh, id, |p: &mut dyn Peer| p.set_direction(tid, d));
+    def!(
+        "setDirection",
+        |sh, id: u32, tid: u32, direction: String| {
+            if let Some(d) = Direction::parse(&direction) {
+                peer!(sh, id, |p: &mut dyn Peer| p.set_direction(tid, d));
+            }
         }
-    });
+    );
     def!("setEncoding", |sh, id: u32, tid: u32, numbers: Vec<f64>| {
         let encoding = encoding_of(&numbers);
         peer!(sh, id, |p: &mut dyn Peer| p.set_encoding(tid, encoding));

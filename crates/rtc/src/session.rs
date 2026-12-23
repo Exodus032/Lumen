@@ -9,11 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lumen_common::tracks::Track;
 use lumen_common::rtc::{
-    Direction, Encoding, MediaKind, SourceInfo, TrackChange, Transceiver as Info, TransceiverInit,
-    ChannelInit, Configuration, Event, Peer, Result, RtcError, SdpKind, Shown, Which,
+    ChannelInit, Configuration, Direction, Encoding, Event, MediaKind, Peer, Result, RtcError,
+    SdpKind, Shown, SourceInfo, TrackChange, Transceiver as Info, TransceiverInit, Which,
 };
+use lumen_common::tracks::Track;
 
 use crate::agent::{self, Command, Handle};
 use crate::candidate::Remote;
@@ -255,7 +255,8 @@ impl Session {
             }
             let mut m = self.data_section(s, creds, setup);
             let of = |t: &&Transceiver| {
-                t.mid.as_ref() == Some(&s.mid) || offer.is_none() && t.proposed.as_ref() == Some(&s.mid)
+                t.mid.as_ref() == Some(&s.mid)
+                    || offer.is_none() && t.proposed.as_ref() == Some(&s.mid)
             };
             if let Some(t) = self.transceivers.iter().find(of).filter(|_| !s.data) {
                 match offer.and_then(|o| o.media.iter().find(|m| m.mid == s.mid)) {
@@ -309,9 +310,8 @@ impl Session {
             // A rejected section is used again (RFC 9429 §5.2.2), once its
             // transceiver is gone.
             let negotiated = &self.sections;
-            let free = |s: &Section| {
-                s.rejected && negotiated.iter().any(|o| o.mid == s.mid && o.rejected)
-            };
+            let free =
+                |s: &Section| s.rejected && negotiated.iter().any(|o| o.mid == s.mid && o.rejected);
             match sections.iter_mut().find(|s| free(s)) {
                 Some(old) => *old = section,
                 None => sections.push(section),
@@ -566,16 +566,22 @@ impl Session {
         };
         let (local, remote) = (Arc::clone(&local.parsed), Arc::clone(&remote.parsed));
         self.transceivers.retain_mut(|t| {
-            let Some(mid) = &t.mid else { return !t.stopping };
+            let Some(mid) = &t.mid else {
+                return !t.stopping;
+            };
             let find = |d: &Description| d.media.iter().find(|m| m.mid == *mid).cloned();
             let (Some(ours), Some(theirs)) = (find(&local), find(&remote)) else {
                 return true;
             };
-            let open = !self
-                .sections
-                .iter()
-                .any(|s| s.mid == *mid && s.rejected);
+            let open = !self.sections.iter().any(|s| s.mid == *mid && s.rejected);
             if !open {
+                if t.announced {
+                    self.changes.push(TrackChange {
+                        transceiver: t.id,
+                        added: false,
+                        streams: std::mem::take(&mut t.remote_streams),
+                    });
+                }
                 t.end();
                 return false;
             }
@@ -1021,9 +1027,9 @@ impl Peer for Session {
             for t in &mut self.transceivers {
                 let proposed = t.proposed.take();
                 if t.mid.is_none()
-                    && proposed.as_ref().is_some_and(|p| {
-                        applied.parsed.media.iter().any(|m| m.mid == *p)
-                    })
+                    && proposed
+                        .as_ref()
+                        .is_some_and(|p| applied.parsed.media.iter().any(|m| m.mid == *p))
                 {
                     t.mid = proposed;
                 }
@@ -1207,8 +1213,7 @@ impl Peer for Session {
     }
 
     fn needs_negotiation(&self) -> bool {
-        if self.restart_wanted
-            || self.data && !self.sections.iter().any(|s| s.data && !s.rejected)
+        if self.restart_wanted || self.data && !self.sections.iter().any(|s| s.data && !s.rejected)
         {
             return true;
         }
@@ -1236,7 +1241,8 @@ impl Peer for Session {
         }
         self.next_transceiver += 1;
         let id = self.next_transceiver;
-        self.transceivers.push(Transceiver::new(id, kind, init, true));
+        self.transceivers
+            .push(Transceiver::new(id, kind, init, true));
         Ok(id)
     }
 
@@ -1264,7 +1270,6 @@ impl Peer for Session {
         };
         t.stopping = true;
         t.direction = Direction::Inactive;
-        t.current = t.mid.is_some().then_some(Direction::Inactive);
         t.end();
         self.transceivers.retain(|t| !t.stopping || t.mid.is_some());
         self.configure_media();

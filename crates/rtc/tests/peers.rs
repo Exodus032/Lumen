@@ -478,7 +478,9 @@ fn pictures_and_sound_travel_both_ways() {
     let decoded = p.sides[1].log.iter().any(|e| match e {
         Event::Stats(5, all) => all.iter().any(|s| {
             s.kind == "inbound-rtp"
-                && s.values.iter().any(|v| v.0 == "framesDecoded" && v.1 != StatValue::Number(0.0))
+                && s.values
+                    .iter()
+                    .any(|v| v.0 == "framesDecoded" && v.1 != StatValue::Number(0.0))
         }),
         _ => false,
     });
@@ -486,7 +488,9 @@ fn pictures_and_sound_travel_both_ways() {
 
     // Another camera without a new negotiation.
     let (other, _other_audio) = fake_tracks(40);
-    p.sides[0].peer.set_track(a_video, Some(("x".into(), other)));
+    p.sides[0]
+        .peer
+        .set_track(a_video, Some(("x".into(), other)));
     p.until(|_| luma(&at_b).is_some_and(|l| l.abs_diff(40) < 6));
 
     // One side stops sending: the other's track goes.
@@ -503,7 +507,10 @@ fn pictures_and_sound_travel_both_ways() {
     p.negotiate(1);
     assert!(!at_b.track().live() && !at_a.track().live());
     assert_eq!(p.sides[0].peer.transceivers().len(), 1);
-    p.sides[0].peer.add_transceiver(MediaKind::Video, TransceiverInit::default()).unwrap();
+    p.sides[0]
+        .peer
+        .add_transceiver(MediaKind::Video, TransceiverInit::default())
+        .unwrap();
     p.negotiate(0);
     let answer = p.sides[1].peer.description(Which::CurrentLocal).unwrap().1;
     assert_eq!(answer.matches("m=").count(), 2, "{answer}");

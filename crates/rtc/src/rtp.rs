@@ -17,12 +17,10 @@ pub(crate) struct ExtensionIds {
 }
 
 pub(crate) const MID: &str = "urn:ietf:params:rtp-hdrext:sdes:mid";
-pub(crate) const ABS_SEND_TIME: &str =
-    "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+pub(crate) const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
 pub(crate) const AUDIO_LEVEL: &str = "urn:ietf:params:rtp-hdrext:ssrc-audio-level";
 pub(crate) const RID: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
-pub(crate) const REPAIRED_RID: &str =
-    "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
+pub(crate) const REPAIRED_RID: &str = "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id";
 
 impl ExtensionIds {
     pub fn new(list: &[(u8, String)]) -> ExtensionIds {
@@ -554,7 +552,10 @@ mod tests {
         let mut raw = raw;
         raw[21] = 1;
         let p = Packet::parse(&raw, &ids).unwrap();
-        assert_eq!((p.mid.as_deref(), &p.payload[..]), (Some("x"), &[1, 7, 8, 9][..]));
+        assert_eq!(
+            (p.mid.as_deref(), &p.payload[..]),
+            (Some("x"), &[1, 7, 8, 9][..])
+        );
     }
 
     #[test]
@@ -590,7 +591,10 @@ mod tests {
                 seqs: vec![65_530, 65_535, 3, 40],
             },
             Rtcp::PictureLoss(6),
-            Rtcp::FullIntra { media: 6, number: 2 },
+            Rtcp::FullIntra {
+                media: 6,
+                number: 2,
+            },
             Rtcp::Remb {
                 bitrate: 2_500_096,
                 media: vec![6, 7],
@@ -618,7 +622,10 @@ mod tests {
         assert_eq!(joined, frame);
         // Every optional field present.
         let (d, data) = parse_vp8(&[0x90, 0xf0, 0x81, 2, 9, 0x60, 1, 2]).unwrap();
-        assert_eq!((d.picture, d.layer, data), (Some(258), Some((1, true)), &[1, 2][..]));
+        assert_eq!(
+            (d.picture, d.layer, data),
+            (Some(258), Some((1, true)), &[1, 2][..])
+        );
     }
 
     #[test]

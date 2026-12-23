@@ -252,9 +252,7 @@ impl Estimate {
         let sent = match self.last {
             None => i64::from(t),
             // 24 bits that wrap every 64 s.
-            Some((last, full)) => {
-                full + i64::from((t.wrapping_sub(last) << 8) as i32 >> 8)
-            }
+            Some((last, full)) => full + i64::from((t.wrapping_sub(last) << 8) as i32 >> 8),
         };
         self.last = Some((t, sent));
         let ms = (now - self.start).as_secs_f64() * 1000.0;
@@ -438,9 +436,7 @@ impl Media {
             let epoch = s.epoch;
             let out = move |frame| feed(id, epoch, Feed::Frame(frame));
             s.worker = match s.config.codec {
-                Codec::Audio(codec) => {
-                    AudioSender::start(track, codec, out).map(Sending::Audio)
-                }
+                Codec::Audio(codec) => AudioSender::start(track, codec, out).map(Sending::Audio),
                 Codec::Vp8 => VideoSender::start(track, START_RATE, out).map(Sending::Video),
             };
         }
@@ -641,9 +637,7 @@ impl Media {
                 !i.waiting.contains_key(&next)
                     && (i.waiting.len() > MAX_WAITING
                         || !i.waiting.is_empty()
-                            && i.missing
-                                .get(&next)
-                                .is_none_or(|m| now - m.since > GIVE_UP))
+                            && i.missing.get(&next).is_none_or(|m| now - m.since > GIVE_UP))
             });
             if hopeless {
                 // Go on behind the hole, from the next key frame.
@@ -1052,7 +1046,9 @@ impl Media {
         if let Some((_, s)) = self.sender_of(media) {
             s.picture_losses += 1;
             // Several requests for one loss make one key frame.
-            let due = s.last_key.is_none_or(|at| now - at > Duration::from_millis(300));
+            let due = s
+                .last_key
+                .is_none_or(|at| now - at > Duration::from_millis(300));
             if let (Some(Sending::Video(v)), true) = (&s.worker, due) {
                 s.last_key = Some(now);
                 v.control.key.store(true, Ordering::Release);
@@ -1126,9 +1122,9 @@ impl Media {
             } else if loss < 0.02 {
                 self.target = self.target * 1.05 + 1000.0;
             }
-            let top = self.limit.map_or(MAX_RATE.into(), |l| {
-                (l as f64 * 1.1).min(MAX_RATE.into())
-            });
+            let top = self
+                .limit
+                .map_or(MAX_RATE.into(), |l| (l as f64 * 1.1).min(MAX_RATE.into()));
             self.target = self.target.clamp(MIN_RATE.into(), top.max(MIN_RATE.into()));
             self.share_rate();
         }
@@ -1228,10 +1224,7 @@ impl Media {
                 ("trackIdentifier", Text(r.config.track_id.clone())),
                 ("packetsReceived", n(i.received)),
                 ("bytesReceived", n(i.bytes)),
-                (
-                    "packetsLost",
-                    Number(expected as f64 - i.received as f64),
-                ),
+                ("packetsLost", Number(expected as f64 - i.received as f64)),
                 ("jitter", Number(i.jitter / f64::from(i.clock))),
                 ("nackCount", n(r.nacks)),
             ]);
@@ -1250,11 +1243,11 @@ impl Media {
                 let samples = a.stats.samples.load(Ordering::Relaxed);
                 values.extend([
                     ("totalSamplesReceived", n(samples)),
-                    ("concealedSamples", n(a.stats.concealed.load(Ordering::Relaxed))),
                     (
-                        "totalSamplesDuration",
-                        Number(samples as f64 / 48_000.0),
+                        "concealedSamples",
+                        n(a.stats.concealed.load(Ordering::Relaxed)),
                     ),
+                    ("totalSamplesDuration", Number(samples as f64 / 48_000.0)),
                 ]);
             }
             out.push(stat);

@@ -39,7 +39,8 @@ fn page_with(engine: &ScriptEngine) -> Fixture {
     f
 }
 
-/// The JSON of what the promise `js` resolves with.
+/// The JSON of what the promise `js` resolves with (long texts are cut: use
+/// `out` in the page for those).
 fn result(f: &mut Fixture, js: &str) -> String {
     f.run(&format!(
         "globalThis.out = undefined; ({js}).then(v => {{ out = JSON.stringify(v); }}, \
@@ -60,10 +61,10 @@ fn result(f: &mut Fixture, js: &str) -> String {
 #[test]
 fn argument_checks_and_errors_match_chrome() {
     let mut f = page();
-    let ours = result(&mut f, include_str!("fixtures/rtc/api.js").trim());
+    result(&mut f, include_str!("fixtures/rtc/api.js").trim());
     let chrome = include_str!("fixtures/rtc/api_chrome.json");
     // What stays different: the engine's word for a missing `new`, random
-    // values, RSA certificates, and answers of a Chrome connection that an
+    // values, RSA certificates, two newer members of the configuration, and answers of a Chrome connection that an
     // earlier step of the script had broken for good.
     let different = [
         "noNew",
@@ -80,8 +81,11 @@ fn argument_checks_and_errors_match_chrome() {
         "aicnull",
         "closed7",
         "stats",
+        "urls11",
     ];
-    f.run(&format!("globalThis.a = {ours}; globalThis.b = {chrome};"));
+    f.run(&format!(
+        "globalThis.a = JSON.parse(out); globalThis.b = {chrome};"
+    ));
     let diff = f.eval(&format!(
         "Object.keys(b).filter(k => !{different:?}.includes(k) && \
          JSON.stringify(a[k]) !== JSON.stringify(b[k])) \
@@ -93,8 +97,8 @@ fn argument_checks_and_errors_match_chrome() {
 #[test]
 fn two_connections_run_the_same_events_as_chrome() {
     let mut f = page();
-    let ours = result(&mut f, include_str!("fixtures/rtc/flow.js").trim());
-    let ours = f.eval(&format!("({ours}).join('\\n')"));
+    result(&mut f, include_str!("fixtures/rtc/flow.js").trim());
+    let ours = f.eval("JSON.parse(out).join('\\n')");
     let chrome = include_str!("fixtures/rtc/flow_chrome.txt");
     // The events of each object, in order. (When ICE settles depends on the
     // network, and so does what overtakes what between objects.)
@@ -112,6 +116,47 @@ fn two_connections_run_the_same_events_as_chrome() {
     for line in chrome.lines().filter(own) {
         assert!(ours.lines().any(|l| l == line), "{line} in {ours}");
     }
+}
+
+#[test]
+fn transceivers_negotiate_like_chrome() {
+    let mut f = page();
+    f.services.canvas = f.canvas.clone();
+    result(&mut f, include_str!("fixtures/rtc/media.js").trim());
+    let ours: String = (0..)
+        .map(|i| {
+            f.eval(&format!(
+                "JSON.parse(out).slice({i} * 20, {i} * 20 + 20).join('\\n')"
+            ))
+        })
+        .take_while(|part| !part.is_empty())
+        .map(|part| part + "\n")
+        .collect();
+    // Left out: a second `removetrack` and a `track` event for the ended
+    // track, which only Chrome fires when a transceiver is stopped, and
+    // two objects that name codecs or differ in their members' order.
+    let skip = |l: &&str| {
+        !l.starts_with("= caps")
+            && !l.starts_with("= setparams3")
+            && !l.contains(" ended ")
+            && !l.contains("track video ended")
+    };
+    let chrome = include_str!("fixtures/rtc/media_chrome.txt");
+    // (When the first packet unmutes a track is up to the network.)
+    let lines = |log: &str| -> Vec<String> {
+        let muted = |l: &str| {
+            ["live", "ended"].iter().fold(l.to_owned(), |l, state| {
+                l.replace(&format!("/true/{state}/"), &format!("/{state}/"))
+                    .replace(&format!("/false/{state}/"), &format!("/{state}/"))
+            })
+        };
+        log.lines().filter(skip).map(muted).collect()
+    };
+    let (a, b) = (lines(&ours), lines(chrome));
+    for (i, line) in a.iter().enumerate() {
+        assert_eq!(Some(line), b.get(i), "{ours}");
+    }
+    assert_eq!(a.len(), b.len(), "{ours}");
 }
 
 #[test]

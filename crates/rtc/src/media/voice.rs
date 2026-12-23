@@ -51,7 +51,11 @@ fn from_ulaw(b: u8) -> i16 {
 
 fn to_alaw(s: i16) -> u8 {
     let sign = if s >= 0 { 0x80 } else { 0 };
-    let v = if s >= 0 { i32::from(s) } else { -i32::from(s) - 1 } >> 3;
+    let v = if s >= 0 {
+        i32::from(s)
+    } else {
+        -i32::from(s) - 1
+    } >> 3;
     let b = if v < 32 {
         (v >> 1) as u8
     } else {
@@ -97,7 +101,10 @@ fn level(pcm: &[f32]) -> (bool, u8) {
 enum Coder {
     Opus(Box<Encoder>),
     /// Low-pass state for 48 → 8 kHz.
-    G711 { ulaw: bool, last: [f32; 48] },
+    G711 {
+        ulaw: bool,
+        last: [f32; 48],
+    },
 }
 
 impl Coder {
@@ -134,9 +141,7 @@ impl Coder {
                     .map(|i| {
                         // Windowed sinc with its edge at 3.6 kHz.
                         let at = 6 * i;
-                        let sum: f32 = (0..48)
-                            .map(|k| joined[at + k] * lowpass(k))
-                            .sum();
+                        let sum: f32 = (0..48).map(|k| joined[at + k] * lowpass(k)).sum();
                         let s = (sum * 32_767.0).clamp(-32_768.0, 32_767.0) as i16;
                         if *ulaw { to_ulaw(s) } else { to_alaw(s) }
                     })
@@ -406,7 +411,11 @@ fn play(source: &TrackSource, rx: &Receiver<AudioPacket>, stats: &AudioStats) {
             continue;
         };
         // (After a long delay of this thread the schedule starts anew.)
-        let base = if now - at > Duration::from_millis(100) { now } else { at };
+        let base = if now - at > Duration::from_millis(100) {
+            now
+        } else {
+            at
+        };
         let mut channels = 2;
         let n = match buffer.pull() {
             Play::Nothing => {
@@ -475,8 +484,14 @@ mod tests {
 
     #[test]
     fn g711_matches_the_standard_and_round_trips() {
-        assert_eq!((to_ulaw(0), to_ulaw(-1), to_ulaw(32_767)), (0xff, 0x7f, 0x80));
-        assert_eq!((to_alaw(0), to_alaw(-1), to_alaw(32_767)), (0xd5, 0x55, 0xaa));
+        assert_eq!(
+            (to_ulaw(0), to_ulaw(-1), to_ulaw(32_767)),
+            (0xff, 0x7f, 0x80)
+        );
+        assert_eq!(
+            (to_alaw(0), to_alaw(-1), to_alaw(32_767)),
+            (0xd5, 0x55, 0xaa)
+        );
         assert_eq!((from_ulaw(0x80), from_ulaw(0)), (32_124, -32_124));
         assert_eq!((from_alaw(0xaa), from_alaw(0x2a)), (32_256, -32_256));
         for s in (-32_768..32_767).step_by(77) {

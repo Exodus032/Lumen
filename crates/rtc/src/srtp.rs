@@ -33,12 +33,8 @@ const fn sbox() -> [u8; 256] {
         if q & 0x80 != 0 {
             q ^= 0x09;
         }
-        out[p as usize] = q
-            ^ q.rotate_left(1)
-            ^ q.rotate_left(2)
-            ^ q.rotate_left(3)
-            ^ q.rotate_left(4)
-            ^ 0x63;
+        out[p as usize] =
+            q ^ q.rotate_left(1) ^ q.rotate_left(2) ^ q.rotate_left(3) ^ q.rotate_left(4) ^ 0x63;
         if p == 1 {
             break;
         }
@@ -324,7 +320,8 @@ impl Srtp {
                 let len = p.len().checked_sub(TAG).filter(|n| *n >= at)?;
                 let (head, body) = p.split_at_mut(at);
                 let nonce = gcm_nonce(salt, ssrc, roc, seq);
-                key.open_in_place(nonce, aead::Aad::from(&*head), body).ok()?;
+                key.open_in_place(nonce, aead::Aad::from(&*head), body)
+                    .ok()?;
                 p.truncate(len);
             }
             Cipher::Counter { key, auth, salt } => {
@@ -458,10 +455,17 @@ mod tests {
         let Some(Cipher::Counter { key, salt, .. }) = derive(CM_SHA1_80, &master, 0) else {
             panic!()
         };
-        assert_eq!(key.round[0].to_vec(), unhex("C61E7A93744F39EE10734AFE3FF7A087"));
+        assert_eq!(
+            key.round[0].to_vec(),
+            unhex("C61E7A93744F39EE10734AFE3FF7A087")
+        );
         assert_eq!(salt.to_vec(), unhex("30CBBC08863D8C85D49DB34A9AE1"));
         // RFC 3711, appendix B.2.
-        let aes = Aes128::new(&unhex("2B7E151628AED2A6ABF7158809CF4F3C").try_into().unwrap());
+        let aes = Aes128::new(
+            &unhex("2B7E151628AED2A6ABF7158809CF4F3C")
+                .try_into()
+                .unwrap(),
+        );
         let salt: [u8; 14] = unhex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD").try_into().unwrap();
         let mut stream = [0; 32];
         aes.counter(counter_iv(&salt, 0, 0), &mut stream);
@@ -508,7 +512,10 @@ mod tests {
                 let mut p = clear.clone();
                 a.protect(&mut p, false).unwrap();
                 assert_ne!(p[20..40], clear[20..40]);
-                assert!(a.protect(&mut clear.clone(), false).is_none(), "reused number");
+                assert!(
+                    a.protect(&mut clear.clone(), false).is_none(),
+                    "reused number"
+                );
                 if n == 535 {
                     late = Some((p, clear)); // from before the rollover
                     continue;
