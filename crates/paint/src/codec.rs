@@ -725,7 +725,7 @@ fn decode_gif_settled(bytes: &[u8]) -> Result<DecodedImage> {
     };
     check_dimensions(width, height)?;
 
-    let mut frame_buf = header.read_frame(&mut decoder)?;
+    let frame_buf = header.read_frame(&mut decoder)?;
     if frame_buf.len() < first.w as usize * first.h as usize * 4 {
         return Err(Error::Decode("GIF: short frame".to_owned()));
     }

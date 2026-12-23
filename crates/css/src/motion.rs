@@ -1080,8 +1080,8 @@ impl Motion {
     /// The element's style names animation `run`, whose `known` it did
     /// before.
     pub(crate) fn declare_anim(&mut self, node: NodeId, run: &AnimationRun, known: bool) {
-        let runs = self.anims.get_mut(&node).into_iter().flatten();
-        for a in runs.filter(|a| a.name == run.name) {
+        let mut runs = self.anims.get_mut(&node).into_iter().flatten();
+        if let Some(a) = runs.find(|a| a.name == run.name) {
             if a.drive != run.drive {
                 a.drive.clone_from(&run.drive);
             }

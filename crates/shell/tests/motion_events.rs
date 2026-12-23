@@ -1,11 +1,15 @@
 //! CSS animation/transition events through the real pipeline: the style
 //! engine reports starts, the page hands them to script, script fires the
 //! events after their delay and duration.
+mod support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumen_common::msg::{EngineCommand, EngineEvent, LoadKind, TabId, TabSpawner};
 use lumen_common::{EngineServices, Size, Url};
+
+use support::Page;
 
 struct Never;
 
@@ -128,7 +132,11 @@ fn canceled_runs_do_not_end() {
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while page.eval("String(done)") != "true" {
-        assert!(std::time::Instant::now() < deadline, "{}", page.eval("JSON.stringify(log)"));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            page.eval("JSON.stringify(log)")
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(page.eval("log.a.join()"), "transitionrun,transitioncancel");

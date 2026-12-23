@@ -656,6 +656,10 @@ fn chrome_fingerprint_headers_and_cookies() {
             "upgrade-insecure-requests",
             "user-agent",
             "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
             "accept-encoding",
             "accept-language",
             "cookie"
