@@ -629,14 +629,18 @@ fn chrome_fingerprint_headers_and_cookies() {
         })
     );
     let names: Vec<&str> = first.headers.iter().map(|(k, _)| k.as_str()).collect();
-    // A Lumen-UA navigation: Chrome's order without client hints/Fetch
-    // Metadata, then cookies.
+    // A Lumen-UA navigation: Chrome's order without client hints, then
+    // cookies.
     assert_eq!(
         names,
         [
             "upgrade-insecure-requests",
             "user-agent",
             "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
             "accept-encoding",
             "accept-language"
         ]
