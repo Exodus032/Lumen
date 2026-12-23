@@ -28,7 +28,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A finished subresource fetch, as `PerformanceResourceTiming` reports it.
 /// `start`/`end` are Instant values (the script engine converts them to
@@ -44,6 +44,56 @@ pub struct ResourceTiming {
     pub transfer_size: u64,
     pub encoded_body_size: u64,
     pub decoded_body_size: u64,
+    /// What the network layer knows (`None`: cached or not from the network).
+    pub fetch: Option<crate::net::FetchTiming>,
+}
+
+/// How the document came (`PerformanceNavigationTiming`).
+#[derive(Clone, Debug)]
+pub struct NavigationTiming {
+    pub kind: crate::msg::LoadKind,
+    /// When the navigation started: the document's time origin.
+    pub start: Instant,
+    /// When the document's bytes were there.
+    pub end: Instant,
+    pub fetch: Option<crate::net::FetchTiming>,
+    pub status: u16,
+    pub body_size: u64,
+}
+
+/// Something `PerformanceObserver` reports that only the page engine sees.
+#[derive(Clone, Debug)]
+pub enum Vital {
+    /// A larger paint of text or an image than any before.
+    LargestPaint {
+        element: NodeId,
+        size: f64,
+        image: bool,
+    },
+    LayoutShift {
+        value: f64,
+        recent_input: bool,
+        sources: Vec<ShiftSource>,
+    },
+    /// The engine was busy without a break.
+    LongTask { start: Instant, duration: Duration },
+}
+
+/// One custom highlight: its `::highlight()` and its ranges as
+/// `(start node, offset, end node, offset)`, in tree order each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomHighlight {
+    pub which: PseudoElement,
+    pub ranges: Vec<(NodeId, u32, NodeId, u32)>,
+}
+
+/// A box a layout shift moved: its visible part before and after, relative
+/// to the viewport.
+#[derive(Clone, Debug)]
+pub struct ShiftSource {
+    pub node: NodeId,
+    pub before: Rect,
+    pub after: Rect,
 }
 
 impl ResourceTiming {
@@ -63,8 +113,71 @@ impl ResourceTiming {
             transfer_size: encoded_body_size,
             encoded_body_size,
             decoded_body_size: encoded_body_size,
+            fetch: None,
         }
     }
+}
+
+/// `NavigateEvent.navigationType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationType {
+    Push,
+    Replace,
+    Reload,
+    Traverse,
+}
+
+impl NavigationType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NavigationType::Push => "push",
+            NavigationType::Replace => "replace",
+            NavigationType::Reload => "reload",
+            NavigationType::Traverse => "traverse",
+        }
+    }
+}
+
+/// A navigation as [`ScriptContext::navigate_event`] tells it.
+#[derive(Clone, Debug)]
+pub struct NavigateEvent<'a> {
+    pub kind: NavigationType,
+    pub url: &'a Url,
+    pub same_document: bool,
+    pub user_initiated: bool,
+    pub cancelable: bool,
+    /// The link followed.
+    pub source: Option<NodeId>,
+    /// `<a download>`: the suggested name.
+    pub download: Option<&'a str>,
+    /// Traversals: [`crate::msg::NavEntry::id`] of the destination.
+    pub entry: Option<u64>,
+}
+
+impl<'a> NavigateEvent<'a> {
+    pub fn new(kind: NavigationType, url: &'a Url, same_document: bool) -> NavigateEvent<'a> {
+        NavigateEvent {
+            kind,
+            url,
+            same_document,
+            user_initiated: false,
+            cancelable: true,
+            source: None,
+            download: None,
+            entry: None,
+        }
+    }
+}
+
+/// What the page's `navigate` listeners decided.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavigateResult {
+    #[default]
+    Proceed,
+    /// Canceled, or script carries it out (`intercept()`).
+    Stop,
+    /// Commit it; script restores the scroll offset when it is done.
+    KeepScroll,
 }
 
 use crate::canvas::CanvasImage;
@@ -524,6 +637,19 @@ pub trait ScriptHost {
 
     fn viewport(&self) -> ViewportInfo;
 
+    /// How this document came; `None` in hosts that do not load it.
+    fn navigation_timing(&self) -> Option<NavigationTiming> {
+        None
+    }
+
+    /// A page observes layout shifts from now on.
+    fn observe_layout_shifts(&mut self) {}
+
+    /// The custom highlights (`CSS.highlights`), lowest first.
+    fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
+        let _ = highlights;
+    }
+
     /// Whether an [`crate::msg::EngineEvent::PermissionPrompt`] reaches
     /// someone who answers it (the shell). Hosts that cannot show prompts
     /// (tests) get every undecided permission request settled at once as
@@ -662,6 +788,23 @@ pub trait ScriptHost {
     /// (`querySelector*`, `matches`, `closest`); every other form method
     /// syncs on its own.
     fn form_sync(&mut self) {}
+
+    /// The validity a form-associated custom element gave itself changed
+    /// ([`crate::forms::Internals`]): update the form flags.
+    fn internals_changed(&mut self) {}
+
+    /// The next submission of `form` sends `entries` (a `formdata` listener
+    /// changed them).
+    fn set_form_entries(&mut self, form: NodeId, entries: Vec<(String, crate::forms::EntryValue)>) {
+        let _ = (form, entries);
+    }
+
+    /// [`Self::form_sync`], also when `element` is in a tree that is not in
+    /// the document (yet).
+    fn form_sync_around(&mut self, element: NodeId) {
+        let _ = element;
+        self.form_sync();
+    }
 
     /// The `value` IDL attribute of an `<input>` (any mode), `<textarea>` or
     /// `<select>`; `None` for other elements.
@@ -858,6 +1001,12 @@ pub trait ScriptHost {
     /// the text, as browsers re-create the sheet) or the element is removed.
     fn set_sheet_override(&mut self, owner: NodeId, css: &str) {
         let _ = (owner, css);
+    }
+
+    /// `sheet.disabled` of the sheet of `<style>` or `<link>` element `owner`:
+    /// a disabled sheet stays loaded and applies nowhere.
+    fn set_sheet_disabled(&mut self, owner: NodeId, disabled: bool) {
+        let _ = (owner, disabled);
     }
 
     /// Create or replace the text of constructed sheet `sheet`
@@ -1240,6 +1389,27 @@ pub trait ScriptContext {
     /// check their targets in the next animation frame (sizes also change
     /// without script, e.g. when a stylesheet or font arrives).
     fn layout_changed(&mut self) {}
+
+    /// Entries for performance observers (the host is not borrowed).
+    fn vitals(&mut self, entries: Vec<Vital>) {
+        let _ = entries;
+    }
+
+    /// A frame was handed to the shell: pending event timings end here.
+    fn frame_sent(&mut self) {}
+
+    /// The `navigate` event of a navigation the page or the shell carries
+    /// out. Does nothing for pages that do not use the Navigation API.
+    fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
+        let _ = nav;
+        NavigateResult::Proceed
+    }
+
+    /// A same-document navigation of this type was committed (before its
+    /// `popstate`).
+    fn navigated(&mut self, kind: NavigationType) {
+        let _ = kind;
+    }
 
     /// A subresource the page loaded finished: record a
     /// `PerformanceResourceTiming` entry. The default ignores it.

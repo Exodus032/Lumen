@@ -1441,6 +1441,10 @@ impl Fetcher for ServiceWorkerFetcher {
         self.inner.fetch_stream(request, out)
     }
 
+    fn timing(&self, url: &Url) -> Option<lumen_common::net::FetchTiming> {
+        self.inner.timing(url)
+    }
+
     fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {
         self.inner.register_blob(url, content_type, bytes);
     }

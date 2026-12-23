@@ -181,13 +181,19 @@ impl ElementState {
     /// chosen autocomplete entry or saved credential) and not edited
     /// since; set by the page engine.
     pub const AUTOFILL: ElementState = ElementState(1 << 19);
+    /// A form-associated custom element (a form control whose value and
+    /// validity script gives through `ElementInternals`); set by script.
+    pub const FORM_ASSOCIATED: ElementState = ElementState(1 << 20);
+    /// The element has custom states (`:state(x)`); logged as changed for
+    /// every change of the set ([`Document::set_custom_states`]).
+    pub const CUSTOM_STATES: ElementState = ElementState(1 << 21);
     /// The document's content security policy refused the `style`
     /// attribute: it stays readable but declares nothing (no
     /// pseudo-class; see [`ElementData::inline_style`]).
-    pub const STYLE_REFUSED: ElementState = ElementState(1 << 20);
+    pub const STYLE_REFUSED: ElementState = ElementState(1 << 22);
 
     /// Number of flag bits (per-bit tables are this long).
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 23;
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -1394,6 +1400,33 @@ impl Document {
             self.record(DomChange::State {
                 element: id,
                 changed,
+            });
+        }
+    }
+
+    /// The custom states of `id` (`ElementInternals.states`).
+    pub fn custom_states(&self, id: NodeId) -> &[Box<str>] {
+        self.control(id)
+            .and_then(|c| c.internals.as_deref())
+            .map_or(&[], |i| &i.states)
+    }
+
+    /// Replace the custom states of `id`.
+    pub fn set_custom_states(&mut self, id: NodeId, states: Vec<Box<str>>) {
+        if self.custom_states(id) == states {
+            return;
+        }
+        let any = !states.is_empty();
+        self.control_mut(id).internals_mut().states = states;
+        if let Some(e) = self.nodes[id.index()].as_element_mut() {
+            e.state = if any {
+                e.state.union(ElementState::CUSTOM_STATES)
+            } else {
+                e.state.difference(ElementState::CUSTOM_STATES)
+            };
+            self.record(DomChange::State {
+                element: id,
+                changed: ElementState::CUSTOM_STATES,
             });
         }
     }

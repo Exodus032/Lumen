@@ -1515,6 +1515,7 @@ impl<'a> Traversal<'a> {
         let old: Vec<(PseudoElement, Arc<ComputedStyle>)> = if styles.has_pseudo_styles() {
             PSEUDOS
                 .iter()
+                .chain(styles.highlights())
                 .filter_map(|&k| styles.pseudo(id, k).map(|s| (k, s.clone())))
                 .collect()
         } else {
@@ -2788,7 +2789,19 @@ impl<'a> Ctx<'a> {
         }
         let cq = self.cq_ref(styles, id);
         let mut out = Vec::new();
-        for which in PSEUDOS {
+        // (Highlights in the order `StyleMap::highlights` lists them.)
+        let mut kinds: Vec<PseudoElement> = Vec::new();
+        for &which in styles.highlights() {
+            if found.iter().any(|(p, ..)| *p == which) {
+                kinds.push(which);
+            }
+        }
+        for &(p, ..) in &found {
+            if matches!(p, PseudoElement::Highlight(_)) && !kinds.contains(&p) {
+                kinds.push(p);
+            }
+        }
+        for which in PSEUDOS.into_iter().chain(kinds) {
             let mut buf: Vec<(u32, u32)> = found
                 .iter()
                 .filter(|(p, ..)| *p == which)
@@ -2817,7 +2830,7 @@ impl<'a> Ctx<'a> {
                 }
                 // Text controls and page text selections use author
                 // `::selection` styles.
-                PseudoElement::Selection => {
+                PseudoElement::Selection | PseudoElement::Highlight(_) => {
                     buf.iter().any(|&(r, _)| rules[r as usize].origin >= AUTHOR)
                 }
                 // Only top-layer elements have a backdrop.

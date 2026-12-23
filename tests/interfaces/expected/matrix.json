@@ -1,0 +1,286 @@
+[
+[
+"parse ",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse none",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse translate(10px, 20px)",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,10,20,0,1\"]"
+],
+[
+"parse translate(1in)",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,96,0,0,1\"]"
+],
+[
+"parse translateX(5px) rotate(90deg)",
+"[\"DOMMatrix\",true,\"0,1,0,0,-1,0,0,0,0,0,1,0,5,0,0,1\"]"
+],
+[
+"parse scale(2) skewX(45deg)",
+"[\"DOMMatrix\",true,\"2,0,0,0,2,2,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse scale(2, 3)",
+"[\"DOMMatrix\",true,\"2,0,0,0,0,3,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse scaleY(50%)",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,0.5,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse skew(10deg, 20deg)",
+"[\"DOMMatrix\",true,\"1,0.36397,0,0,0.176327,1,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse rotate(0.25turn)",
+"[\"DOMMatrix\",true,\"0,1,0,0,-1,0,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse rotate(1rad)",
+"[\"DOMMatrix\",true,\"0.540302,0.841471,0,0,-0.841471,0.540302,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse matrix(1, 2, 3, 4, 5, 6)",
+"[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]"
+],
+[
+"parse matrix(1 2 3 4 5 6)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Failed to parse 'matrix(1 2 3 4 5 6)'."
+],
+[
+"parse translate3d(1px, 2px, 3px)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1\"]"
+],
+[
+"parse translateZ(0px)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse rotate3d(1, 1, 0, 45deg)",
+"[\"DOMMatrix\",false,\"0.853553,0.146447,-0.5,0,0.146447,0.853553,0.5,0,0.5,-0.5,0.707107,0,0,0,0,1\"]"
+],
+[
+"parse rotateX(30deg)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,0.866025,0.5,0,0,-0.5,0.866025,0,0,0,0,1\"]"
+],
+[
+"parse rotateY(30deg)",
+"[\"DOMMatrix\",false,\"0.866025,0,-0.5,0,0,1,0,0,0.5,0,0.866025,0,0,0,0,1\"]"
+],
+[
+"parse rotateZ(30deg)",
+"[\"DOMMatrix\",true,\"0.866025,0.5,0,0,-0.5,0.866025,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse scale3d(1, 2, 3)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,2,0,0,0,0,3,0,0,0,0,1\"]"
+],
+[
+"parse scaleZ(1)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse perspective(100px)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,1,0,0,0,0,1,-0.01,0,0,0,1\"]"
+],
+[
+"parse matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1)",
+"[\"DOMMatrix\",false,\"1,0,0,0,0,1,0,0,0,0,1,0,1,2,3,1\"]"
+],
+[
+"parse translate(1em)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Values must be resolvable at parse time"
+],
+[
+"parse translate(10%)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Values must be resolvable at parse time"
+],
+[
+"parse translate(1)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Failed to parse 'translate(1)'."
+],
+[
+"parse translate(0)",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"]"
+],
+[
+"parse foo(1)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Failed to parse 'foo(1)'."
+],
+[
+"parse rotate(45)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Failed to parse 'rotate(45)'."
+],
+[
+"parse calc(1px)",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Failed to parse 'calc(1px)'."
+],
+[
+"parse translate(calc(1px + 2px))",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,3,0,0,1\"]"
+],
+[
+"parse initial",
+"DOMException SyntaxError: Failed to construct 'DOMMatrix': Failed to parse 'initial'."
+],
+[
+"parse TRANSLATE(1PX)",
+"[\"DOMMatrix\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,1,0,0,1\"]"
+],
+[
+"from array",
+"[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",false,\"0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\"]]"
+],
+[
+"from bad",
+"TypeError: Failed to construct 'DOMMatrix': The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix."
+],
+[
+"from dict",
+"[[\"DOMMatrix\",true,\"2,0,0,0,0,1,0,0,0,0,1,0,0,3,0,1\"],[\"DOMMatrix\",false,\"1,0,2,0,0,1,0,0,0,0,1,0,0,0,0,1\"],[\"DOMMatrixReadOnly\",true,\"1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1\"]]"
+],
+[
+"from dict bad",
+"TypeError: Failed to execute 'fromMatrix' on 'DOMMatrix': Property mismatch on matrix initialization."
+],
+[
+"from dict bad 2",
+"TypeError: Failed to execute 'fromMatrix' on 'DOMMatrix': The is2D member is set to true but the input matrix is a 3d matrix."
+],
+[
+"from floats",
+"[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrixReadOnly\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]"
+],
+[
+"translate",
+"[[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,12,16,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",false,\"1,2,0,0,3,4,0,0,0,0,1,0,12,16,3,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"scale",
+"[[[\"DOMMatrix\",true,\"2,4,0,0,6,8,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"2,4,0,0,9,12,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",false,\"2,4,0,0,9,12,0,0,0,0,4,0,-36,-52,-21,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"scale3d",
+"[[[\"DOMMatrix\",false,\"2,4,0,0,6,8,0,0,0,0,2,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",false,\"2,4,0,0,6,8,0,0,0,0,2,0,-2,-4,-3,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"rotate",
+"[[[\"DOMMatrix\",true,\"2.366025,3.732051,0,0,2.098076,2.464102,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",false,\"2.223337,3.506981,-0.34202,0,2.206723,2.648317,0.163176,0,0.432607,0.829158,0.925417,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",false,\"0.939693,1.879385,-0.34202,0,3.013814,4.058013,0.163176,0,-0.18412,-0.020945,0.925417,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"rotateFromVector",
+"[[[\"DOMMatrix\",true,\"2.828427,4.242641,0,0,1.414214,1.414214,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"rotateAxisAngle",
+"[[[\"DOMMatrix\",false,\"2.429152,3.760707,-0.293451,0,2.016712,2.367647,0.272059,0,0.179141,0.501333,0.916444,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"3,4,0,0,-1,-2,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"skewX",
+"[[[\"DOMMatrix\",true,\"1,2,0,0,3.176327,4.352654,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"skewY",
+"[[[\"DOMMatrix\",true,\"1.528981,2.705308,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"multiply",
+"[[[\"DOMMatrix\",true,\"2,4,0,0,6,8,0,0,0,0,1,0,9,12,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"3,6,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"translateSelf",
+"[[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,12,16,0,1\"]],[true,[\"DOMMatrix\",false,\"1,2,0,0,3,4,0,0,0,0,1,0,12,16,3,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"scaleSelf",
+"[[true,[\"DOMMatrix\",true,\"2,4,0,0,6,8,0,0,0,0,1,0,5,6,0,1\"]],[true,[\"DOMMatrix\",true,\"2,4,0,0,9,12,0,0,0,0,1,0,5,6,0,1\"]],[true,[\"DOMMatrix\",false,\"2,4,0,0,9,12,0,0,0,0,4,0,-36,-52,-21,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"scale3dSelf",
+"[[true,[\"DOMMatrix\",false,\"2,4,0,0,6,8,0,0,0,0,2,0,5,6,0,1\"]],[true,[\"DOMMatrix\",false,\"2,4,0,0,6,8,0,0,0,0,2,0,-2,-4,-3,1\"]]]"
+],
+[
+"rotateSelf",
+"[[true,[\"DOMMatrix\",true,\"2.366025,3.732051,0,0,2.098076,2.464102,0,0,0,0,1,0,5,6,0,1\"]],[true,[\"DOMMatrix\",false,\"2.223337,3.506981,-0.34202,0,2.206723,2.648317,0.163176,0,0.432607,0.829158,0.925417,0,5,6,0,1\"]],[true,[\"DOMMatrix\",false,\"0.939693,1.879385,-0.34202,0,3.013814,4.058013,0.163176,0,-0.18412,-0.020945,0.925417,0,5,6,0,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"rotateFromVectorSelf",
+"[[true,[\"DOMMatrix\",true,\"2.828427,4.242641,0,0,1.414214,1.414214,0,0,0,0,1,0,5,6,0,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"rotateAxisAngleSelf",
+"[[true,[\"DOMMatrix\",false,\"2.429152,3.760707,-0.293451,0,2.016712,2.367647,0.272059,0,0.179141,0.501333,0.916444,0,5,6,0,1\"]],[true,[\"DOMMatrix\",true,\"3,4,0,0,-1,-2,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"skewXSelf",
+"[[true,[\"DOMMatrix\",true,\"1,2,0,0,3.176327,4.352654,0,0,0,0,1,0,5,6,0,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"skewYSelf",
+"[[true,[\"DOMMatrix\",true,\"1.528981,2.705308,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"multiplySelf",
+"[[true,[\"DOMMatrix\",true,\"2,4,0,0,6,8,0,0,0,0,1,0,9,12,0,1\"]],[true,[\"DOMMatrix\",true,\"3,6,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"preMultiplySelf",
+"[[true,[\"DOMMatrix\",true,\"2,4,0,0,6,8,0,0,0,0,1,0,11,13,0,1\"]],[true,[\"DOMMatrix\",true,\"3,2,0,0,9,4,0,0,0,0,1,0,15,6,0,1\"]],[true,[\"DOMMatrix\",true,\"1,2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"]]]"
+],
+[
+"scaleNonUniform",
+"[\"DOMMatrix\",true,\"2,4,0,0,9,12,0,0,0,0,1,0,5,6,0,1\"]"
+],
+[
+"flip",
+"[[\"DOMMatrix\",true,\"-1,-2,0,0,3,4,0,0,0,0,1,0,5,6,0,1\"],[\"DOMMatrix\",true,\"1,2,0,0,-3,-4,0,0,0,0,1,0,5,6,0,1\"]]"
+],
+[
+"inverse",
+"[[\"DOMMatrix\",true,\"-2,1,0,0,1.5,-0.5,0,0,0,0,1,0,1,-2,0,1\"],[\"DOMMatrix\",false,\"0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\"],[\"DOMMatrix\",false,\"0.853553,0.146447,0.5,0,0.146447,0.853553,-0.5,0,-0.5,0.5,0.707107,0,-1,-2,-3,1\"]]"
+],
+[
+"invertSelf",
+"[true,[\"DOMMatrix\",true,\"-2,1,0,0,1.5,-0.5,0,0,0,0,1,0,1,-2,0,1\"],[\"DOMMatrix\",false,\"0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\"]]"
+],
+[
+"setMatrixValue",
+"[true,[\"DOMMatrix\",true,\"3,0,0,0,0,3,0,0,0,0,1,0,0,0,0,1\"]]"
+],
+[
+"setMatrixValue bad",
+"DOMException SyntaxError: Failed to execute 'setMatrixValue' on 'DOMMatrix': Failed to parse 'zz'."
+],
+[
+"set 3d",
+"[true,false,false,false]"
+],
+[
+"set",
+"[9,8,[\"DOMMatrix\",true,\"9,2,0,0,3,4,0,0,0,0,1,0,5,8,0,1\"]]"
+],
+[
+"point",
+"[\"DOMPoint\",12,16,0,1]"
+],
+[
+"strings",
+"[\"matrix(1, 2, 3, 4, 5, 6)\",\"matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 3, 1)\",\"{\\\"a\\\":1,\\\"b\\\":2,\\\"c\\\":3,\\\"d\\\":4,\\\"e\\\":5,\\\"f\\\":6,\\\"m11\\\":1,\\\"m12\\\":2,\\\"m13\\\":0,\\\"m14\\\":0,\\\"m21\\\":3,\\\"m22\\\":4,\\\"m23\\\":0,\\\"m24\\\":0,\\\"m31\\\":0,\\\"m32\\\":0,\\\"m33\\\":1,\\\"m34\\\":0,\\\"m41\\\":5,\\\"m42\\\":6,\\\"m43\\\":0,\\\"m44\\\":1,\\\"is2D\\\":true,\\\"isIdentity\\\":false}\",\"matrix(1.5, 1e-7, 1e+21, 0.1, 0.3333333333333333, 5)\"]"
+],
+[
+"string nan",
+"DOMException InvalidStateError: Failed to execute 'toString' on 'DOMMatrixReadOnly': DOMMatrix cannot be serialized with NaN or Infinity values."
+],
+[
+"members",
+"[\"a,b,c,constructor,d,e,f,invertSelf,m11,m12,m13,m14,m21,m22,m23,m24,m31,m32,m33,m34,m41,m42,m43,m44,multiplySelf,preMultiplySelf,rotateAxisAngleSelf,rotateFromVectorSelf,rotateSelf,scale3dSelf,scaleSelf,setMatrixValue,skewXSelf,skewYSelf,translateSelf\",\"a,b,c,constructor,d,e,f,flipX,flipY,inverse,is2D,isIdentity,m11,m12,m13,m14,m21,m22,m23,m24,m31,m32,m33,m34,m41,m42,m43,m44,multiply,rotate,rotateAxisAngle,rotateFromVector,scale,scale3d,scaleNonUniform,skewX,skewY,toFloat32Array,toFloat64Array,toJSON,toString,transformPoint,translate\"]"
+],
+[
+"table finished",
+"yes"
+]
+]

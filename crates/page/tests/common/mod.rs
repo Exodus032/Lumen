@@ -858,6 +858,8 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::ScrollTo(_) => "ScrollTo",
             EngineEvent::Exited => "Exited",
             EngineEvent::HistoryUpdate { .. } => "HistoryUpdate",
+            EngineEvent::NavigationEntry { .. } => "NavigationEntry",
+            EngineEvent::NavigationState(_) => "NavigationState",
             EngineEvent::ScrollRestoration(_) => "ScrollRestoration",
             EngineEvent::HistoryTraverse(_) => "HistoryTraverse",
             EngineEvent::KeyUnhandled(_) => "KeyUnhandled",

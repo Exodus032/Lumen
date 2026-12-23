@@ -749,7 +749,7 @@ fn performance_timeline_and_singleton_interfaces() {
     assert_eq!(
         f.host.borrow().logs(),
         [
-            "true|1|15|10|3|a,b|https://example.com/page.html,opt,a,ab,b|1",
+            "true|1|15|10|3|a,b|https://example.com/page.html,visible,opt,a,ab,b|1",
             "1|SyntaxError",
             "true|true|true|true|true|[object Navigator]"
         ],

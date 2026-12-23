@@ -7,8 +7,8 @@
 //! press or key in the document (Chrome's `PasswordValueGatekeeper`). The
 //! shell owns the stores and the list: see [`lumen_common::autofill`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::address::Address;
@@ -21,10 +21,10 @@ use lumen_common::forms::InputType;
 use lumen_common::geom::Rect;
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, NamedKey};
 use lumen_common::net::{
-    Client, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Request, Response,
-    WebSocketConn, WebSocketRequest,
+    Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Request,
+    Response, ResponseHead, WebSocketConn, WebSocketRequest,
 };
-use lumen_common::script::{DomEvent, EventDetail, EventTarget};
+use lumen_common::script::{DomEvent, EventDetail, EventTarget, ResourceTiming};
 use lumen_common::{Point, Url};
 
 use crate::address::{self, Put};
@@ -64,16 +64,56 @@ impl std::fmt::Debug for ScriptLogin {
 }
 
 /// The script realm's fetcher, counting finished requests (fetch, XHR,
-/// streams): the "a request finished" signal of script sign-ins.
+/// streams): the "a request finished" signal of script sign-ins. They also
+/// become `PerformanceResourceTiming` rows.
 pub(crate) struct CountingFetcher {
     pub inner: Arc<dyn Fetcher>,
     pub done: Arc<AtomicU64>,
+    pub timings: Arc<Mutex<Vec<ResourceTiming>>>,
+}
+
+impl CountingFetcher {
+    fn finished(&self, request: &Request, initiator: &str, start: Instant, size: Option<usize>) {
+        if let Some(size) = size
+            && matches!(request.url.scheme(), "http" | "https")
+        {
+            let initiator = match request.destination {
+                Destination::Script => "script",
+                _ => initiator,
+            };
+            crate::loader::record(
+                &self.timings,
+                &*self.inner,
+                &request.url,
+                initiator,
+                (start, Instant::now()),
+                size,
+            );
+        }
+        self.done.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Counts a body on its way to script.
+struct Measured<'a>(&'a mut dyn FetchStream, usize);
+
+impl FetchStream for Measured<'_> {
+    fn head(&mut self, head: ResponseHead) -> bool {
+        self.0.head(head)
+    }
+
+    fn chunk(&mut self, chunk: &[u8]) -> bool {
+        self.1 += chunk.len();
+        self.0.chunk(chunk)
+    }
 }
 
 impl Fetcher for CountingFetcher {
     fn fetch(&self, request: &Request) -> lumen_common::Result<Response> {
+        let start = Instant::now();
         let result = self.inner.fetch(request);
-        self.done.fetch_add(1, Ordering::AcqRel);
+        let size = result.as_ref().ok().map(|r| r.body.len());
+        self.finished(request, "xmlhttprequest", start, size);
         result
     }
 
@@ -82,9 +122,16 @@ impl Fetcher for CountingFetcher {
         request: &Request,
         out: &mut dyn FetchStream,
     ) -> lumen_common::Result<()> {
-        let result = self.inner.fetch_stream(request, out);
-        self.done.fetch_add(1, Ordering::AcqRel);
+        let start = Instant::now();
+        let mut out = Measured(out, 0);
+        let result = self.inner.fetch_stream(request, &mut out);
+        let size = result.is_ok().then_some(out.1);
+        self.finished(request, "fetch", start, size);
         result
+    }
+
+    fn timing(&self, url: &Url) -> Option<lumen_common::net::FetchTiming> {
+        self.inner.timing(url)
     }
 
     fn register_blob(&self, url: &Url, content_type: &str, bytes: Vec<u8>) {

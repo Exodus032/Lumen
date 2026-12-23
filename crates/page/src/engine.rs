@@ -20,7 +20,7 @@ use lumen_common::msg::{
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
 use lumen_common::script::{
-    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo,
+    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
 use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::style::{ColorScheme, MediaContext, StyleMap};
@@ -30,6 +30,7 @@ use crate::docs;
 use crate::input::Pointer;
 use crate::scripts::{FragmentMarks, MarkingParser};
 use crate::state::{DocState, Task};
+use crate::vitals::LONG_TASK;
 
 /// Most subresource fetches running at once per tab (PLAN.md §1.3).
 pub(crate) const MAX_PARALLEL: usize = 6;
@@ -435,6 +436,8 @@ pub(crate) struct Engine {
     /// Finished subresource fetches, handed to the script context as
     /// `PerformanceResourceTiming` entries.
     pub(crate) resource_timings: Arc<Mutex<Vec<ResourceTiming>>>,
+    /// When the navigation to the document loading or shown started.
+    pub(crate) navigation_start: Instant,
     /// Requests the script realm finished (autofill's script sign-ins).
     pub(crate) net_done: Arc<std::sync::atomic::AtomicU64>,
     pub content: Content,
@@ -559,6 +562,7 @@ impl Engine {
             scroll_pending: false,
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
+            navigation_start: Instant::now(),
             net_done: Arc::default(),
             content: Content::Blank,
             frame_dirty: false,
@@ -633,8 +637,13 @@ impl Engine {
                 }
                 let mut trace = TurnTrace::start();
                 let name = trace.on().then(|| command_name(&cmd));
+                let input = matches!(cmd, EngineCommand::Input(_));
+                let began = Instant::now();
                 self.new_task();
                 self.guarded(|e| e.handle(cmd));
+                if input {
+                    self.long_task(began);
+                }
                 if let Some(name) = name {
                     trace.mark(name);
                     trace.report("command");
@@ -912,6 +921,15 @@ impl Engine {
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
+                if matches!(
+                    event,
+                    InputEvent::MouseDown { .. }
+                        | InputEvent::KeyDown(_)
+                        | InputEvent::Wheel { .. }
+                ) && let Some(state) = self.state()
+                {
+                    state.borrow_mut().vitals.input(Instant::now());
+                }
                 if !matches!(event, InputEvent::MouseMove { .. })
                     && self.gc_cost < INPUT_GC_MAX_COST
                 {
@@ -1195,6 +1213,7 @@ impl Engine {
             fetcher: Arc::new(crate::autofill::CountingFetcher {
                 inner: self.services.fetcher.clone(),
                 done: Arc::clone(&self.net_done),
+                timings: Arc::clone(&self.resource_timings),
             }),
             ..self.services.clone()
         };
@@ -1330,6 +1349,25 @@ impl Engine {
     /// Everything due without a command: fetch completions, tasks, timers,
     /// the animation frame and the rendering update.
     fn turn(&mut self) {
+        let started = Instant::now();
+        self.turn_steps();
+        self.long_task(started);
+    }
+
+    /// Report the work since `started` when it was a long task.
+    fn long_task(&mut self, start: Instant) {
+        let duration = start.elapsed();
+        if duration >= LONG_TASK
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script
+                .borrow_mut()
+                .vitals(vec![Vital::LongTask { start, duration }]);
+        }
+    }
+
+    fn turn_steps(&mut self) {
         let mut trace = TurnTrace::start();
         self.poll_frame_inbox();
         self.poll_frames();
@@ -1626,9 +1664,13 @@ impl Engine {
         }
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
-        if st.highlights_key != Some(key) {
+        // (Custom highlights also change with the styles alone.)
+        if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
             let spans = st.highlight_spans();
-            st.layout.highlights = spans;
+            if st.layout.highlights != spans {
+                st.patch_roots = None;
+                st.layout.highlights = spans;
+            }
             st.highlights_key = Some(key);
         }
         st.layout.css_images = Arc::clone(&st.css_images);
@@ -1671,8 +1713,23 @@ impl Engine {
         self.last_list_len = list.items.len();
         let size = st.layout.document_size;
         st.paint_dirty = false;
+        let (scroll, viewport) = (self.scroll, self.viewport);
+        let vitals = {
+            let st = &mut *st;
+            st.vitals
+                .frame(&st.doc, &st.layout, st.layout_epoch, scroll, viewport)
+        };
         drop(st);
         self.send_frame(list, size);
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            let mut script = script.borrow_mut();
+            script.frame_sent();
+            if !vitals.is_empty() {
+                script.vitals(vitals);
+            }
+        }
         // The caret follows the frame that shows the new text.
         state.borrow_mut().sync_text_input();
         // Geometry changed: resize/intersection observers re-check.

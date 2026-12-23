@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lumen_common::msg::{MAX_SESSION_ENTRIES, PostData, SessionEntry};
+use lumen_common::msg::{MAX_SESSION_ENTRIES, NavEntry, NavList, PostData, SessionEntry};
 use lumen_common::net::Initiator;
 use lumen_common::{Point, Url};
 
@@ -34,11 +34,14 @@ pub struct Entry {
     pub post: Option<Arc<PostData>>,
     /// Who navigated here first; loading the entry again repeats it.
     pub initiator: Initiator,
+    /// What the Navigation API shows of it (`url` and `document`: above).
+    pub nav: NavEntry,
 }
 
 impl Entry {
     fn new(url: Url) -> Entry {
         Entry {
+            nav: NavEntry::new(url.clone(), 0),
             url,
             title: String::new(),
             document: 0,
@@ -56,6 +59,15 @@ impl Entry {
         self.document = NEXT.fetch_add(1, Ordering::Relaxed);
         self.state = None;
         self.manual_scroll = false;
+    }
+
+    /// The entry as the Navigation API sees it.
+    fn nav(&self) -> NavEntry {
+        NavEntry {
+            url: self.url.clone(),
+            document: self.document,
+            ..self.nav.clone()
+        }
     }
 
     /// The offset a load of this entry restores.
@@ -102,6 +114,10 @@ impl SessionHistory {
             manual_scroll: entry.manual_scroll,
             index: self.index as u32,
             length: self.entries.len() as u32,
+            nav: NavList {
+                entries: Arc::new(self.entries.iter().map(Entry::nav).collect()),
+                at: self.index,
+            },
         }
     }
 
@@ -160,6 +176,10 @@ impl SessionHistory {
             state,
             manual_scroll: current.manual_scroll,
             initiator: current.initiator.clone(),
+            nav: NavEntry {
+                origin: current.nav.origin.clone(),
+                ..NavEntry::new(url.clone(), current.document)
+            },
             ..Entry::new(url)
         };
         self.append(entry);
@@ -176,7 +196,17 @@ impl SessionHistory {
     /// `location.replace()`: the current entry becomes a fresh one for `url`;
     /// back/forward entries stay.
     pub fn replace_current(&mut self, url: Url) {
-        *self.current_mut() = Entry::new(url);
+        let key = self.current().nav.key;
+        let mut entry = Entry::new(url);
+        entry.nav.key = key;
+        *self.current_mut() = entry;
+    }
+
+    /// The page made or changed the entry at `index` (Navigation API).
+    pub fn set_nav(&mut self, index: u32, key: u64, id: u64, state: Option<Arc<str>>) {
+        if let Some(entry) = self.entries.get_mut(index as usize) {
+            (entry.nav.key, entry.nav.id, entry.nav.state) = (key, id, state);
+        }
     }
 
     /// `history.go(delta)`: move by `delta` entries, returning the new current

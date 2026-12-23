@@ -357,6 +357,15 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.host.borrow_mut().set_sheet_override(owner, &css);
         Ok(())
     });
+    def!("sheetDisabled", |sh,
+                           ctx: Ctx<'js>,
+                           raw: u32,
+                           disabled: bool|
+     -> Result<()> {
+        let owner = sh.with_doc(|d| node(&ctx, d, raw))?;
+        sh.host.borrow_mut().set_sheet_disabled(owner, disabled);
+        Ok(())
+    });
     def!("constructed", |sh, id: u32, css: String| -> () {
         sh.host.borrow_mut().set_constructed_sheet(id, &css);
     });

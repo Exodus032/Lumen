@@ -9,8 +9,8 @@ use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
 use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::script::{
-    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, PostedMessage,
-    ResourceTiming, ScriptContext, ScriptHost,
+    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, NavigateEvent,
+    NavigateResult, NavigationType, PostedMessage, ResourceTiming, ScriptContext, ScriptHost,
 };
 use lumen_common::{EngineServices, Url};
 use rquickjs::allocator::RustAllocator;
@@ -1457,8 +1457,14 @@ impl ScriptContext for JsContext {
         match (target, event.event_type) {
             (EventTarget::Node(NodeId::ROOT), "readystatechange") => {
                 s.ready_state.set(match s.ready_state.get() {
-                    ReadyState::Loading => ReadyState::Interactive,
-                    _ => ReadyState::Complete,
+                    ReadyState::Loading => {
+                        s.mark_nav_timing(4);
+                        ReadyState::Interactive
+                    }
+                    _ => {
+                        s.mark_nav_timing(5);
+                        ReadyState::Complete
+                    }
                 })
             }
             (EventTarget::Node(NodeId::ROOT), "DOMContentLoaded") => {
@@ -1582,52 +1588,73 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
+        if !self.shared.navigation_api.get() {
+            return NavigateResult::Proceed;
+        }
+        let answer = self.run(|ctx, i| {
+            let args = (
+                nav.kind.as_str(),
+                nav.url.as_str(),
+                nav.same_document,
+                nav.user_initiated,
+                nav.cancelable,
+                nav.source.map(|n| n.index() as u32),
+                vec![
+                    nav.download.map(str::to_owned),
+                    nav.entry.map(natives::nav_name),
+                ],
+            );
+            self.call::<_, i32>(ctx, i, "navigateEvent", args)
+                .unwrap_or(0)
+        });
+        match answer {
+            Some(1) => NavigateResult::Stop,
+            Some(2) => NavigateResult::KeepScroll,
+            _ => NavigateResult::Proceed,
+        }
+    }
+
+    fn navigated(&mut self, kind: NavigationType) {
+        if self.shared.navigation_api.get() {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "navigated", (kind.as_str(),)));
+        }
+    }
+
     fn resource_timing(&mut self, timing: &ResourceTiming) {
         let id = self.shared.record_perf_resource(timing);
         if !self.shared.perf_win_loaded.get() {
             return;
         }
-        let row = self
-            .shared
-            .perf_resources
-            .borrow()
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| {
-                (
-                    r.id,
-                    r.url.to_string(),
-                    r.initiator.to_string(),
-                    r.start,
-                    r.duration,
-                    r.transfer_size as f64,
-                    r.encoded_body_size as f64,
-                    r.decoded_body_size as f64,
-                )
-            });
-        let Some((id, url, initiator, start, duration, transfer, encoded, decoded)) = row else {
-            return;
-        };
         self.run(|ctx, i| {
-            let build = || -> rquickjs::Result<Array<'_>> {
-                let a = Array::new(ctx.clone())?;
-                a.set(0, id as f64)?;
-                a.set(1, url.as_str())?;
-                a.set(2, initiator.as_str())?;
-                a.set(3, start)?;
-                a.set(4, duration)?;
-                a.set(5, transfer)?;
-                a.set(6, encoded)?;
-                a.set(7, decoded)?;
-                Ok(a)
+            let build = || -> rquickjs::Result<Option<Array<'_>>> {
+                let rows = self.shared.perf_resources.borrow();
+                rows.iter()
+                    .find(|r| r.id == id)
+                    .map(|r| crate::vitals::resource_row(ctx, &self.shared, r))
+                    .transpose()
             };
             match build() {
-                Ok(a) => {
-                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (a,));
+                Ok(None) => {}
+                Ok(Some(row)) => {
+                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (row,));
                 }
                 Err(e) => self.report_error(ctx, i, e),
             }
         });
+    }
+
+    fn vitals(&mut self, entries: Vec<lumen_common::script::Vital>) {
+        let kinds = crate::vitals::record(&self.shared, entries);
+        if kinds & self.shared.vitals_wanted.get() != 0 {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "vitalsReady", ()));
+        }
+    }
+
+    fn frame_sent(&mut self) {
+        if self.shared.frame_wanted.replace(false) {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "frameSent", ()));
+        }
     }
 
     fn paint_timing(&mut self, first_paint: bool, first_contentful: bool) {
