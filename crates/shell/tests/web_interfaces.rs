@@ -169,7 +169,7 @@ fn custom_highlights_paint_their_ranges() {
 #[test]
 fn policy_violations_are_reported_to_observers() {
     let page = Page::open(
-        "<!doctype html><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><img src=https://a.example/early.png>",
+        "<!doctype html><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><script>started = 1</script><img src=https://a.example/early.png>",
     );
     page.eval("seen = []; new ReportingObserver(l => seen.push(...l), { buffered: true }).observe(); new Image().src = 'https://a.example/late.png'; 0");
     until(
