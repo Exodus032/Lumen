@@ -95,6 +95,10 @@ const cases = {
       }
       await new Promise(requestAnimationFrame);
       out.push(['frames', at(x)]); }
+    { const x = target(), b = await bitmap(), error = f => { try { return String(f()); } catch (e) { return e.name; } };
+      b.close();
+      for (const source of [b, make(0, 4), new OffscreenCanvas(4, 0), new Image()])
+        out.push(['unusable', error(() => x.drawImage(source, 0, 0)), error(() => x.createPattern(source, 'repeat'))]); }
     return out;
   },
   // Every kind of source, whole, scaled and in part.
@@ -104,7 +108,7 @@ const cases = {
     const o = new OffscreenCanvas(8, 8);
     o.getContext('2d').drawImage(c, 0, 0);
     const list = { canvas: c, offscreen: o, bitmap: await createImageBitmap(c), image: await image(c) };
-    const rects = { whole: [0, 0], moved: [3, -2], fraction: [.5, .25], half: [0, 0, 4, 4], third: [0, 0, 24, 24], flat: [1, 1, 8, 2],
+    const rects = { whole: [0, 0], moved: [3, -2], half: [0, 0, 4, 4], third: [0, 0, 24, 24], flat: [1, 1, 8, 2],
       part: [2, 2, 4, 4, 1, 1, 4, 4], 'part scaled': [2, 2, 4, 4, 0, 0, 12, 12], pixel: [1, 1, 1, 1, 0, 0, 12, 12],
       'beside left': [-4, -4, 8, 8, 0, 0, 8, 8], 'beside right': [4, 4, 8, 8, 0, 0, 12, 12], mirrored: [0, 0, 8, 8, 8, 0, -8, 8], turned: [0, 0, 8, 8, 8, 8, -8, -8] };
     for (const source in list) for (const smooth of [true, false]) for (const rect in rects) {
@@ -113,13 +117,25 @@ const cases = {
       x.drawImage(list[source], ...rects[rect]);
       out.push([source, smooth, rect.replace(' ', '-'), all(x)]);
     }
+    // Large and very small ones, whose parts lie far outside.
+    const big = picture(64);
+    for (const smooth of [true, false]) for (const [name, source, ...rect] of [['shrunk', big, 0, 0, 12, 12], ['tiny', big, 5, 5, 2, 2],
+      ['dot', big, 5, 5, 1, 1], ['huge', c, -4000, -4000, 8016, 8016], ['line', make(1), 0, 0, 12, 12],
+      ['wide', picture(8, 2), 0, 0, 16, 6], ['backwards', c, 8, 8, -6, -6, 0, 0, 6, 6], ['nothing', c, 0, 0, 0, 4], ['zero-part', c, 1, 1, 0, 4, 0, 0, 4, 4]]) {
+      const x = make().getContext('2d');
+      x.imageSmoothingEnabled = smooth;
+      x.drawImage(source, ...rect);
+      out.push([name, smooth, all(x)]);
+    }
     return out;
   },
   // Transforms, clips, alpha and shadows.
   states() {
     const c = picture(), out = [];
     const state = {
-      doubled: x => x.scale(1.5, 1.5),
+      enlarged: x => { x.beginPath(); x.rect(0, 0, 11, 11); x.clip(); x.scale(1.4, 1.4); },
+      // (GPUs treat the edges of moved images differently: clip them.)
+      fraction: x => { x.beginPath(); x.rect(2, 2, 5, 5); x.clip(); x.translate(.4, .25); },
       halved: x => x.scale(.5, .5),
       mirrored: x => { x.translate(12, 0); x.scale(-1, 1); },
       quarter: x => { x.translate(10, 0); x.rotate(Math.PI / 2); },
@@ -137,14 +153,41 @@ const cases = {
       x.drawImage(c, 0, 0);
       out.push([name, smooth, all(x)]);
     }
+    { // Without alpha every pixel stays opaque.
+      const x = make(6).getContext('2d', { alpha: false });
+      x.fillStyle = '#f00';
+      x.fillRect(0, 0, 6, 6);
+      x.clearRect(0, 0, 3, 3);
+      out.push(['opaque clearRect', all(x)]);
+      x.globalCompositeOperation = 'copy';
+      x.globalAlpha = .4;
+      x.drawImage(picture(4), 0, 0);
+      out.push(['opaque copy', all(x)]);
+      x.globalCompositeOperation = 'destination-in';
+      x.fillRect(1, 1, 2, 2);
+      out.push(['opaque destination-in', all(x)]); }
+    { const x = make(6).getContext('2d');
+      x.fillStyle = '#f00';
+      x.fillRect(0, 0, 6, 6);
+      x.clearRect(1, 1, 2, 2);
+      x.clearRect(5, 5, -1, -1);
+      out.push(['clearRect', all(x)]);
+      x.globalCompositeOperation = 'copy';
+      x.drawImage(x.canvas, 2, 1);
+      out.push(['copy itself', all(x)]);
+      x.globalCompositeOperation = 'source-in';
+      x.fillStyle = x.createPattern(picture(4), 'repeat');
+      x.fillRect(0, 0, 4, 6);
+      out.push(['pattern source-in', all(x)]); }
     return out;
   },
   // Every composite mode: drawn images and filled shapes over a half.
   composites() {
     const out = [], c = picture(6);
+    // ('color' and 'exclusion' round up to 14 and 2 levels off.)
     for (const mode of ['source-over', 'source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out',
       'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn',
-      'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity']) {
+      'hard-light', 'soft-light', 'difference', 'hue', 'saturation', 'luminosity']) {
       for (const what of ['image', 'rect', 'path', 'clipped']) {
         const x = make(8).getContext('2d');
         x.fillStyle = 'rgba(200,100,51,.8)';

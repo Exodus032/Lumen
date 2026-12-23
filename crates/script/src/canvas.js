@@ -1108,7 +1108,8 @@ defineProps(P, {
     if (image instanceof ImageData) throw new TypeError("Failed to execute 'createPattern': The provided value is not of type 'CanvasImageSource'.");
     flushAll();
     const info = sourceInfo(image);
-    if (!info || !info.id) return null;
+    usable(image, info, 'createPattern');
+    if (!info || !info.id || !(info.w > 0)) return null;
     let clean, id = info.id;
     if (info.kind === 1) {
       clean = C.clean(id);
@@ -1268,10 +1269,18 @@ function pathArgs(k, args) {
   return { path: path ? path[KEY] : k.path, rule };
 }
 
+// Closed bitmaps and canvases without pixels cannot be drawn.
+function usable(source, info, method) {
+  const why = source instanceof ImageBitmap ? !info && 'The image source is detached.'
+    : info && info.kind === 1 && !(info.w > 0 && info.h > 0) && `The image argument is a canvas element with a width or height of 0.`;
+  if (why) throw domErr('InvalidStateError', `Failed to execute '${method}' on 'CanvasRenderingContext2D': ${why}`);
+}
+
 function recordDrawImage(k, args) {
   // (Recorded draws take their sources as they are now.)
   flushAll();
   const info = sourceInfo(args[0]);
+  usable(args[0], info, 'drawImage');
   if (!info) throw new TypeError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The provided value is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData or OffscreenCanvas)'.");
   if (!(info.w > 0) || !(info.h > 0)) return;
   // (Arguments that are not finite draw nothing.)

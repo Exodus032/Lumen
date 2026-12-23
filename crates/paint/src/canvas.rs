@@ -1152,12 +1152,7 @@ impl<'a> OpCtx<'a> {
     /// Run `draw` with the blend mode to use. The modes that change pixels
     /// beside the shape too (`copy` clears them) act on everything within
     /// the clip. `own`: the canvas is drawn onto itself.
-    fn composited(
-        &mut self,
-        blend: BlendMode,
-        own: bool,
-        draw: impl FnOnce(&mut Self, BlendMode),
-    ) {
+    fn composited(&mut self, blend: BlendMode, own: bool, draw: impl FnOnce(&mut Self, BlendMode)) {
         let bounded = !matches!(
             blend,
             BlendMode::Source
@@ -1203,8 +1198,7 @@ impl<'a> OpCtx<'a> {
         let (Some(pixmap), mask) = self.surf.parts() else {
             return;
         };
-        if let Some(rect) =
-            Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
+        if let Some(rect) = Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
         {
             let paint = Paint {
                 shader: Shader::SolidColor(color),
@@ -1215,6 +1209,7 @@ impl<'a> OpCtx<'a> {
             pixmap.fill_rect(rect, &paint, Transform::identity(), mask);
         }
     }
+
     fn op(&mut self, r: &mut Reader<'_>) -> bool {
         let code = r.u8();
         match code {
@@ -1352,6 +1347,11 @@ impl<'a> OpCtx<'a> {
 
     fn clear_rect(&mut self, ctm: Transform, x: f32, y: f32, w: f32, h: f32) {
         let path = rect_path(x, y, w, h);
+        let color = if self.surf.alpha {
+            SkColor::TRANSPARENT
+        } else {
+            SkColor::BLACK
+        };
         let (pixmap, mask) = self.surf.parts();
         let Some(pixmap) = pixmap else {
             return;
@@ -1359,8 +1359,8 @@ impl<'a> OpCtx<'a> {
         pixmap.fill_path(
             &path,
             &Paint {
-                shader: Shader::SolidColor(SkColor::TRANSPARENT),
-                blend_mode: BlendMode::Clear,
+                shader: Shader::SolidColor(color),
+                blend_mode: BlendMode::Source,
                 anti_alias: false,
                 ..Paint::default()
             },
@@ -1697,7 +1697,7 @@ impl<'a> OpCtx<'a> {
         };
         // From image to canvas; the part beside the image draws nothing.
         let (scale_x, scale_y) = (to.2 / sw, to.3 / sh);
-        let place = Transform::from_row(
+        let mut place = Transform::from_row(
             scale_x,
             0.0,
             0.0,
@@ -1719,6 +1719,10 @@ impl<'a> OpCtx<'a> {
         let exact = whole.is_identity()
             || whole.is_translate() && whole.tx.fract() == 0.0 && whole.ty.fract() == 0.0;
         let quality = if smooth && !exact {
+            if whole.is_translate() {
+                // (tiny-skia does not filter patterns that are only moved.)
+                place.sx *= 1.0 + 2.0 * f32::EPSILON;
+            }
             FilterQuality::Bilinear
         } else {
             FilterQuality::Nearest
