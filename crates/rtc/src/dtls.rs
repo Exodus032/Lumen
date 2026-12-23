@@ -49,6 +49,11 @@ const MTU: usize = 1200;
 /// the next expected one messages are kept.
 const MAX_MESSAGE: usize = 32 * 1024;
 const MAX_AHEAD: u16 = 8;
+/// All messages of a handshake, both sides' (ours take a few KiB).
+const MAX_TRANSCRIPT: usize = 128 * 1024;
+/// How long a handshake may take from the peer's first message on. (Until
+/// then the peer may still wait for our description.)
+const HANDSHAKE_TIME: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(4);
 
@@ -161,6 +166,7 @@ pub(crate) struct Dtls {
     ephemeral: Option<(u16, agreement::EphemeralPrivateKey, Vec<u8>)>,
     peer_share: Option<(u16, Vec<u8>)>,
     wants_certificate: bool,
+    ticket: bool,
     master: Option<[u8; 48]>,
     keys: Option<Keys>,
     /// The next record number by epoch.
@@ -173,6 +179,8 @@ pub(crate) struct Dtls {
     retry_at: Option<Instant>,
     retry: Duration,
     sent_at: Option<Instant>,
+    /// When the handshake is given up.
+    deadline: Option<Instant>,
     out: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
 }
@@ -293,6 +301,7 @@ impl Dtls {
             ephemeral: None,
             peer_share: None,
             wants_certificate: false,
+            ticket: false,
             master: None,
             keys: None,
             out_seq: [0; 2],
@@ -304,6 +313,7 @@ impl Dtls {
             retry_at: None,
             retry: FIRST_RETRY,
             sent_at: None,
+            deadline: None,
             out: VecDeque::new(),
             events: VecDeque::new(),
         };
@@ -340,10 +350,14 @@ impl Dtls {
     }
 
     pub fn timeout(&self) -> Option<Instant> {
-        self.retry_at
+        self.retry_at.into_iter().chain(self.deadline).min()
     }
 
     pub fn on_timeout(&mut self, now: Instant) {
+        if self.deadline.is_some_and(|at| at <= now) {
+            self.fail("the handshake takes too long", None);
+            return;
+        }
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry = (self.retry * 2).min(LAST_RETRY);
             self.retry_at = Some(now + self.retry);
@@ -390,8 +404,13 @@ impl Dtls {
             let record = self.record(1, ALERT, &[1, 0]);
             self.out.push_back(record);
         }
+        self.die();
+    }
+
+    fn die(&mut self) {
         self.step = Step::Dead;
         self.retry_at = None;
+        self.deadline = None;
     }
 
     // ------------------------------------------------------------ records
@@ -494,8 +513,7 @@ impl Dtls {
                     return;
                 }
                 if code == 0 || self.connected() && level == 2 {
-                    self.step = Step::Dead;
-                    self.retry_at = None;
+                    self.die();
                     self.events.push_back(Event::Closed);
                 } else if level == 2 {
                     self.fail("the peer refused the handshake", None);
@@ -511,8 +529,7 @@ impl Dtls {
             let record = self.record(epoch, ALERT, &[2, code]);
             self.out.push_back(record);
         }
-        self.step = Step::Dead;
-        self.retry_at = None;
+        self.die();
         self.events.push_back(Event::Failed(why));
     }
 
@@ -600,7 +617,11 @@ impl Dtls {
         if (m.kind == FINISHED) != (m.epoch == 1) {
             return Err("handshake message in the wrong epoch");
         }
+        self.deadline.get_or_insert(now + HANDSHAKE_TIME);
         let before = self.transcript.len();
+        if before + m.data.len() > MAX_TRANSCRIPT {
+            return Err("the peer's handshake is too long");
+        }
         self.transcript
             .extend(Self::header(m.kind, m.data.len(), seq, 0, m.data.len()));
         self.transcript.extend_from_slice(&m.data);
@@ -619,7 +640,7 @@ impl Dtls {
             (Step::ServerHello, SERVER_HELLO) => self.on_server_hello(r)?,
             (Step::Certificate, CERTIFICATE) => self.on_certificate(r)?,
             (Step::ServerKey, SERVER_KEY) => self.on_server_key(&m.data)?,
-            (Step::HelloDone, CERTIFICATE_REQUEST) => {
+            (Step::HelloDone, CERTIFICATE_REQUEST) if !self.wants_certificate => {
                 on_certificate_request(r).ok_or(BROKEN)?;
                 self.wants_certificate = true;
             }
@@ -644,7 +665,9 @@ impl Dtls {
                 }
                 self.step = Step::Finished;
             }
-            (Step::Finished, NEW_TICKET) if self.role == Role::Client => {}
+            (Step::Finished, NEW_TICKET) if self.role == Role::Client && !self.ticket => {
+                self.ticket = true;
+            }
             (Step::Finished, FINISHED) => self.on_finished(before, &m.data, now)?,
             _ => return Err("unexpected handshake message"),
         }
@@ -1017,6 +1040,7 @@ impl Dtls {
         }
         self.step = Step::Done;
         self.retry_at = None;
+        self.deadline = None;
         match self.role {
             Role::Client => self.flight.clear(),
             Role::Server => {
@@ -1165,6 +1189,57 @@ pub(crate) mod tests {
                 Some(Event::Failed("the peer refused the handshake"))
             );
         }
+    }
+
+    /// A plaintext handshake message as a record of its own.
+    fn plain(kind: u8, seq: u16, body: &[u8]) -> Vec<u8> {
+        let mut d = vec![HANDSHAKE, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0];
+        put16(&mut d, seq);
+        let head = Dtls::header(kind, body.len(), seq, 0, body.len());
+        put_vec16(&mut d, &[&head, body].concat());
+        d
+    }
+
+    #[test]
+    fn a_peer_cannot_repeat_messages_or_stall_the_handshake() {
+        // Certificate requests until the hello is done, tickets before the
+        // server's Finished.
+        for (step, kind, body) in [
+            (
+                Step::HelloDone,
+                CERTIFICATE_REQUEST,
+                vec![1, 64, 0, 2, 4, 3, 0, 0],
+            ),
+            (Step::Finished, NEW_TICKET, vec![0; 8000]),
+        ] {
+            let now = Instant::now();
+            let (mut a, _) = pair(now);
+            a.step = step;
+            for seq in 0..2 {
+                assert_eq!(a.poll_event(), None, "{kind}");
+                a.handle(&plain(kind, seq, &body), now);
+            }
+            assert!(matches!(a.poll_event(), Some(Event::Failed(_))), "{kind}");
+        }
+        // Silence is no handshake; one that began has to end.
+        let mut now = Instant::now();
+        let (mut a, mut b) = pair(now);
+        for _ in 0..100 {
+            now += LAST_RETRY;
+            a.on_timeout(now);
+            b.on_timeout(now);
+        }
+        assert_eq!((a.poll_event(), b.poll_event()), (None, None));
+        while let Some(d) = a.poll_out() {
+            b.handle(&d, now);
+        }
+        let end = now + HANDSHAKE_TIME;
+        while let Some(at) = b.timeout().filter(|at| *at <= end) {
+            assert_eq!(b.poll_event(), None);
+            b.on_timeout(at);
+        }
+        assert!(matches!(b.poll_event(), Some(Event::Failed(_))));
+        assert_eq!(b.timeout(), None);
     }
 
     #[test]

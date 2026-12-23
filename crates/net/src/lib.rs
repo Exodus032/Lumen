@@ -40,7 +40,8 @@
 //!   `Cache-Control`/`Expires`, `Vary` and [`CacheMode`].
 //! * With a proxy (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`) everything goes
 //!   through it: HTTP over ureq's HTTP/1.1, WebSockets through a tunnel
-//!   (`proxy.rs`), no HTTP/3.
+//!   (`proxy.rs`), no HTTP/3, WebRTC only over TURN relays reached through
+//!   it by TCP or TLS.
 //!
 //! When a response carries no `Content-Type`, one is sniffed from the body
 //! (image magic bytes, HTML signatures, otherwise `text/plain`) and added.
@@ -112,6 +113,7 @@ pub struct NetFetcher {
     /// TLS for both agents and HTTP/3, and the HTTP/2 connection pool.
     tcp: Arc<tcp::Tcp>,
     proxy: Option<ureq::Proxy>,
+    rtc: lumen_rtc::Rtc,
     /// [`H3_TIMEOUT`] except in tests.
     h3_timeout: Duration,
     cache: Mutex<MemoryCache>,
@@ -152,6 +154,9 @@ impl NetFetcher {
         NetFetcher {
             agent: new_agent(&tcp, proxy.clone(), false),
             anonymous: OnceLock::new(),
+            rtc: proxy.clone().map_or_else(Default::default, |proxy| {
+                lumen_rtc::Rtc::through(proxy::tunnel(proxy, Arc::clone(&tcp)))
+            }),
             tcp,
             proxy,
             h3_timeout: H3_TIMEOUT,
@@ -1095,7 +1100,7 @@ impl NetFetcher {
 
 impl Fetcher for NetFetcher {
     fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
-        Some(&lumen_rtc::Rtc)
+        Some(&self.rtc)
     }
 
     fn fetch(&self, request: &Request) -> Result<Response> {

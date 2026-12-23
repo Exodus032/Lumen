@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,13 +27,17 @@ use crate::sctp::{self, Delivery, Sctp};
 use crate::servers::{self, ServerUrl};
 use crate::session::Waker;
 use crate::srtp::{self, Srtp};
-use crate::turn;
 use crate::wire::{Reader, put16, put32};
+use crate::{Tunnel, turn};
 
 /// Received bytes the page may lag behind before the peer is slowed down.
 pub(crate) const BACKLOG_STOP: usize = 512 * 1024;
-/// Datagrams waiting for the thread, in bytes; more are dropped.
+/// Received bytes waiting for the thread: more datagrams are dropped, and
+/// relay connections are not read until there is room.
 const MAX_QUEUED: usize = 4 << 20;
+/// All a page hears when a server cannot be used: it chooses the address, so
+/// the reason would tell it what is there.
+const UNREACHABLE: &str = "The server could not be reached.";
 /// Names of remote candidates looked up per connection.
 const MAX_LOOKUPS: usize = 32;
 const MAX_SERVERS: usize = 32;
@@ -90,6 +95,63 @@ enum Input {
     Media(u32, u32, Feed),
 }
 
+/// What `event` adds to the backlog until the page takes it: its data, and
+/// something for itself, or a peer could queue empty messages for ever.
+pub(crate) fn cost(event: &Event) -> usize {
+    const EVENT: usize = 128;
+    EVENT
+        + match event {
+            Event::ChannelMessage { data, .. } => data.len(),
+            Event::ChannelIncoming(_, _, init) => init.label.len() + init.protocol.len(),
+            _ => 0,
+        }
+}
+
+/// Bytes on their way from the reader threads to the agent.
+#[derive(Default)]
+struct Queued {
+    /// How many, and whether the agent is gone.
+    bytes: Mutex<(usize, bool)>,
+    room: Condvar,
+}
+
+impl Queued {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.bytes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Count a datagram; `false`: no room, drop it.
+    fn add(&self, n: usize) -> bool {
+        let mut q = self.lock();
+        let room = q.0 <= MAX_QUEUED;
+        if room {
+            q.0 += n;
+        }
+        room
+    }
+
+    /// Count bytes of a stream once there is room; `false`: too late.
+    fn add_waiting(&self, n: usize) -> bool {
+        let full = |q: &mut (usize, bool)| q.0 > MAX_QUEUED && !q.1;
+        let mut q = self
+            .room
+            .wait_while(self.lock(), full)
+            .unwrap_or_else(PoisonError::into_inner);
+        q.0 += n;
+        !q.1
+    }
+
+    fn remove(&self, n: usize) {
+        self.lock().0 -= n;
+        self.room.notify_all();
+    }
+
+    fn close(&self) {
+        self.lock().1 = true;
+        self.room.notify_all();
+    }
+}
+
 pub(crate) struct Start {
     pub creds: Credentials,
     pub controlling: bool,
@@ -97,6 +159,9 @@ pub(crate) struct Start {
     pub shown: Shown,
     pub cert: Arc<Certificate>,
     pub waker: Waker,
+    /// The way through a proxy, when there is one: then nothing else is
+    /// used, and nothing but relays over TCP and TLS works.
+    pub tunnel: Option<Tunnel>,
     pub backlog: Arc<AtomicUsize>,
 }
 
@@ -189,7 +254,7 @@ fn read_socket(
     udp: &UdpSocket,
     stop: &AtomicBool,
     tx: &Sender<Input>,
-    queued: &AtomicUsize,
+    queued: &Queued,
 ) {
     let mut buf = [0; 2048];
     let mut errors = 0;
@@ -202,10 +267,9 @@ fn read_socket(
             Ok((0, _)) => {}
             Ok((n, from)) => {
                 errors = 0;
-                if queued.load(Ordering::Relaxed) > MAX_QUEUED {
+                if !queued.add(n) {
                     continue;
                 }
-                queued.fetch_add(n, Ordering::Relaxed);
                 if tx
                     .send(Input::Packet(number, from, buf[..n].to_vec()))
                     .is_err()
@@ -298,8 +362,9 @@ struct Agent {
     tx: Sender<Input>,
     events: Sender<Event>,
     waker: Waker,
+    tunnel: Option<Tunnel>,
     backlog: Arc<AtomicUsize>,
-    queued: Arc<AtomicUsize>,
+    queued: Arc<Queued>,
     sockets: Vec<Socket>,
     _names: Vec<mdns::Name>,
     ice: Ice,
@@ -330,6 +395,12 @@ struct Agent {
     awake: bool,
 }
 
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.queued.close();
+    }
+}
+
 impl Agent {
     fn new(start: Start, tx: Sender<Input>, events: Sender<Event>) -> Agent {
         let now = Instant::now();
@@ -337,16 +408,18 @@ impl Agent {
         let feed = tx.clone();
         let feed = move |id, epoch, f| feed.send(Input::Media(id, epoch, f)).is_ok();
         let media = Media::new(Arc::new(feed), now);
+        let relay_only = start.config.relay_only || start.tunnel.is_some();
         let mut agent = Agent {
-            ice: Ice::new(start.controlling, start.creds, start.config.relay_only, now),
+            ice: Ice::new(start.controlling, start.creds, relay_only, now),
             config: start.config,
             cert: start.cert,
             ufrag,
             tx,
             events,
             waker: start.waker,
+            tunnel: start.tunnel,
             backlog: start.backlog,
-            queued: Arc::new(AtomicUsize::new(0)),
+            queued: Arc::default(),
             sockets: Vec::new(),
             _names: Vec::new(),
             servers: Vec::new(),
@@ -379,6 +452,7 @@ impl Agent {
     }
 
     fn emit(&mut self, event: Event) {
+        self.backlog.fetch_add(cost(&event), Ordering::AcqRel);
         let _ = self.events.send(event);
         self.awake = true;
     }
@@ -391,6 +465,9 @@ impl Agent {
     }
 
     fn open_sockets(&mut self, shown: Shown) {
+        if self.tunnel.is_some() {
+            return;
+        }
         for ip in local_addresses() {
             // Bound to every interface, like Chrome's: the candidate names
             // the default route's address, but a peer on another network
@@ -442,23 +519,36 @@ impl Agent {
                     .server_error(&server.url, 701, "The port is not allowed.");
                 continue;
             }
+            let datagrams = matches!(url.relay, None | Some(RelayProtocol::Udp));
+            let tunnel = self.tunnel.clone();
+            if datagrams && tunnel.is_some() {
+                continue;
+            }
             let number = self.servers.len();
             self.servers.push((url.clone(), server.clone()));
             self.ice.expect_server();
-            let tx = self.tx.clone();
+            let (tx, queued) = (self.tx.clone(), Arc::clone(&self.queued));
             let run = move || {
-                let addrs = url.resolve();
-                if matches!(url.relay, None | Some(RelayProtocol::Udp)) {
-                    let _ = tx.send(Input::Server(number, addrs));
+                if datagrams {
+                    let _ = tx.send(Input::Server(number, url.resolve()));
                     return;
                 }
-                let host = (url.relay == Some(RelayProtocol::Tls)).then_some(url.host.as_str());
-                let result = servers::run_stream(
-                    &addrs,
-                    host,
-                    |at, writer| tx.send(Input::StreamUp(number, at, writer)).is_ok(),
-                    |data| tx.send(Input::StreamData(number, data.to_vec())).is_ok(),
-                );
+                let connection = match tunnel {
+                    Some(dial) => dial(&url.host, url.port),
+                    None => servers::connect(&url.resolve()),
+                };
+                let secure = url.relay == Some(RelayProtocol::Tls);
+                let result = connection.and_then(|c| {
+                    servers::run_stream(
+                        c,
+                        secure.then(|| servers::tls_to(&url.host)).transpose()?,
+                        |at, writer| tx.send(Input::StreamUp(number, at, writer)).is_ok(),
+                        |data| {
+                            queued.add_waiting(data.len())
+                                && tx.send(Input::StreamData(number, data.to_vec())).is_ok()
+                        },
+                    )
+                });
                 let why = match result {
                     Ok(()) => "The TURN server closed the connection.".to_owned(),
                     Err(e) => format!("Cannot reach the TURN server: {e}"),
@@ -547,7 +637,7 @@ impl Agent {
             Input::Command(c) => self.command(c, now),
             Input::Close => {}
             Input::Packet(socket, from, data) => {
-                self.queued.fetch_sub(data.len(), Ordering::Relaxed);
+                self.queued.remove(data.len());
                 if let Some(data) = self.ice.handle(socket, from, &data, now) {
                     self.receive(data, now);
                 }
@@ -592,6 +682,7 @@ impl Agent {
                 self.ice.server_resolved();
             }
             Input::StreamData(number, data) => {
+                self.queued.remove(data.len());
                 let Some(relay) = self.streams.get(&number).map(|s| s.0) else {
                     return;
                 };
@@ -727,7 +818,7 @@ impl Agent {
         }
         if let Some(addr) = c.socket_address() {
             self.add_remote(&c, addr, true, now);
-        } else if mdns::is_name(&c.address) && self.lookups < MAX_LOOKUPS {
+        } else if self.tunnel.is_none() && mdns::is_name(&c.address) && self.lookups < MAX_LOOKUPS {
             self.lookups += 1;
             let tx = self.tx.clone();
             let _ = thread::Builder::new()
@@ -1055,7 +1146,6 @@ impl Agent {
         c.received.0 += 1;
         c.received.1 += data.len() as u64;
         let channel = c.id;
-        self.backlog.fetch_add(data.len(), Ordering::AcqRel);
         self.emit(Event::ChannelMessage {
             channel,
             text,
@@ -1201,6 +1291,15 @@ impl Agent {
                 if let Some((local, remote)) = self.ice.selected_lines() {
                     self.emit(Event::Selected(local, remote));
                 }
+            }
+            ice::Event::ServerError(url, 701, why) => {
+                eprintln!("WebRTC: {url}: {why}");
+                let text = UNREACHABLE.to_owned();
+                self.emit(Event::CandidateError {
+                    url,
+                    code: 701,
+                    text,
+                });
             }
             ice::Event::ServerError(url, code, text) => {
                 self.emit(Event::CandidateError { url, code, text });
@@ -1476,4 +1575,62 @@ fn base64(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_is_read_only_while_there_is_room() {
+        const PART: usize = 64 * 1024;
+        let queued = Arc::new(Queued::default());
+        let (tx, rx) = mpsc::channel();
+        let reader = {
+            let queued = Arc::clone(&queued);
+            thread::spawn(move || {
+                while queued.add_waiting(PART) {
+                    tx.send(PART).unwrap();
+                }
+            })
+        };
+        let mut taken = 0;
+        while taken <= MAX_QUEUED {
+            taken += rx.recv().unwrap();
+        }
+        assert!(!queued.add(1), "datagrams are dropped");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        queued.remove(PART);
+        assert_eq!(rx.recv(), Ok(PART));
+        queued.close();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn events_without_data_fill_the_window_too() {
+        let now = Instant::now();
+        let (events, rx) = mpsc::channel();
+        let backlog = Arc::new(AtomicUsize::new(0));
+        let nowhere: Tunnel = Arc::new(|_, _| Err(std::io::ErrorKind::Other.into()));
+        let start = Start {
+            creds: Credentials::random(),
+            controlling: true,
+            config: Configuration::default(),
+            shown: Shown { addresses: false },
+            cert: Arc::new(Certificate::generate(Duration::from_secs(60))),
+            waker: None,
+            tunnel: Some(nowhere),
+            backlog: Arc::clone(&backlog),
+        };
+        let mut agent = Agent::new(start, mpsc::channel().0, events);
+        agent.sctp = Some(Sctp::new(now));
+        let open = encode_open(&ChannelInit::default());
+        agent.message(1, PPID_CONTROL, open, now);
+        for _ in 0..BACKLOG_STOP / 100 {
+            agent.message(1, PPID_TEXT_EMPTY, vec![0], now);
+        }
+        assert!(agent.lag() > 2 * BACKLOG_STOP);
+        let taken: usize = rx.try_iter().map(|e| cost(&e)).sum();
+        assert_eq!(taken, backlog.load(Ordering::Acquire));
+    }
 }
