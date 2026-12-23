@@ -46,6 +46,12 @@ impl Handles {
         self.owned.contains(&handle) || self.lent.contains_key(&handle)
     }
 
+    /// The surface of `element`.
+    pub(crate) fn of_element(&self, element: NodeId) -> Option<u32> {
+        let found = self.lent.iter().find(|(_, e)| **e == Some(element));
+        found.map(|(&handle, _)| handle)
+    }
+
     /// `element`'s surface is now `handle`; its earlier one is gone.
     fn set_element(&mut self, element: NodeId, handle: Option<u32>) {
         if handle.is_some_and(|h| self.lent.get(&h) == Some(&Some(element))) {

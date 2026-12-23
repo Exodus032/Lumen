@@ -17,8 +17,8 @@ use crate::matrix::Projective;
 use crate::media::{VideoMap, VideoSurfaceRef};
 use crate::planes::{Planes, transformable};
 use crate::style::{
-    BlendMode, ComputedStyle, Contain, ContainerSize, Display, Float, Overflow, PointerEvents,
-    Position, StyleMap, Visibility, transform_mat4,
+    BlendMode, ComputedStyle, ContainerSize, Display, Float, Overflow, PointerEvents, Position,
+    StyleMap, Visibility, transform_mat4,
 };
 use crate::text::{FontKey, FontMetrics, TextSystem};
 
@@ -275,6 +275,10 @@ impl ScrollState {
     pub fn offset(&self, element: NodeId) -> Point {
         self.offsets.get(&element).copied().unwrap_or(Point::ZERO)
     }
+}
+
+fn is_table(style: &ComputedStyle) -> bool {
+    matches!(style.display, Display::Table | Display::InlineTable)
 }
 
 /// The layout result for a whole document.
@@ -626,7 +630,7 @@ impl LayoutTree {
             .iter()
             .enumerate()
             .filter(|(_, f)| own(f) && !(boxes && is_text(f)))
-            .map(|(i, f)| self.painted_in(i, &f.exact_rect(), geometry))
+            .map(|(i, _)| self.painted_in(i, &self.element_rect(i), geometry))
             .collect()
     }
 
@@ -684,24 +688,71 @@ impl LayoutTree {
     /// their viewport position plus `scroll`, so `rect - scroll` (the
     /// client rect) does not depend on how far the page is scrolled.
     pub fn document_rects(&self, node: NodeId, scroll: Point) -> Vec<Rect> {
-        self.document_rects_in(node, scroll, &GeometryTables::default())
+        self.document_rects_in(node, None, scroll, &GeometryTables::default())
     }
 
-    /// [`Self::document_rects`] with derived tables computed for this tree
-    /// and scroll state (by an earlier query or fresh).
+    /// The border box of the element whose own fragment is `i`, as laid out:
+    /// a table's includes its captions.
+    pub fn element_rect(&self, i: usize) -> Rect {
+        let f = &self.fragments[i];
+        if is_table(&f.style) {
+            // (The anonymous wrapper comes right before the grid and its
+            // captions.)
+            let id = FragmentId(i as u32);
+            let wrapper = self.fragments[..i]
+                .iter()
+                .rev()
+                .find(|w| w.children.contains(&id));
+            if let Some(w) = wrapper
+                && w.node.is_none()
+                && is_table(&w.style)
+            {
+                return w.exact_rect();
+            }
+        }
+        f.exact_rect()
+    }
+
+    /// The first box of `node` itself: with its computed style `style`.
+    /// `::before`/`::after` and marker boxes carry the node too, but their own
+    /// style (an inline element's absolutely positioned `::before` comes before
+    /// the element's box). Without such a box (or `style`) the first one
+    /// positioned alike.
+    pub fn own_fragment(&self, node: NodeId, style: Option<&Arc<ComputedStyle>>) -> Option<usize> {
+        let mut first = None;
+        for (i, f) in self.fragments.iter().enumerate() {
+            if f.node != Some(node) {
+                continue;
+            }
+            match style {
+                Some(style) if !Arc::ptr_eq(&f.style, style) => {
+                    // (A table's grid box is not positioned: its wrapper is.)
+                    if f.style.position == style.position || is_table(style) && is_table(&f.style) {
+                        first.get_or_insert(i);
+                    }
+                }
+                _ => return Some(i),
+            }
+        }
+        first
+    }
+
+    /// [`Self::document_rects`] of the element with computed style `style`,
+    /// with derived tables computed for this tree and scroll state (by an
+    /// earlier query or fresh).
     pub fn document_rects_in(
         &self,
         node: NodeId,
+        style: Option<&Arc<ComputedStyle>>,
         scroll: Point,
         geometry: &GeometryTables,
     ) -> Vec<Rect> {
-        // The element's own boxes share its style; `::before`/`::after`
-        // and marker boxes carry the node too but their own style, and
-        // are not part of the element's client rects.
-        let Some(own) = self.fragments.iter().find(|f| f.node == Some(node)) else {
+        // The boxes of the element's pseudo-elements are not part of its
+        // client rects.
+        let Some(own) = self.own_fragment(node, style) else {
             return Vec::new();
         };
-        let mut rects = self.visual_rects_in(node, &own.style, geometry);
+        let mut rects = self.visual_rects_in(node, &self.fragments[own].style, geometry);
         self.offset_fixed_in(node, scroll, &mut rects, geometry);
         rects
     }
@@ -766,9 +817,13 @@ impl LayoutTree {
     /// Used margins and paddings of `node`'s first box as
     /// `getComputedStyle()` reports them: lengths as computed, percentages
     /// on the 1/64 px grid.
-    pub fn used_edges(&self, node: NodeId) -> Option<(EdgeSizes, EdgeSizes)> {
+    pub fn used_edges(
+        &self,
+        node: NodeId,
+        style: Option<&Arc<ComputedStyle>>,
+    ) -> Option<(EdgeSizes, EdgeSizes)> {
         use crate::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
-        let i = self.fragments.iter().position(|f| f.node == Some(node))?;
+        let i = self.own_fragment(node, style)?;
         let f = &self.fragments[i];
         let m = &f.style.margin;
         let margin = |spec: Lpa, used: f32| match spec {
@@ -1022,9 +1077,8 @@ impl LayoutTree {
             {
                 return None;
             }
-            let clips_children = af.style.overflow_x != Overflow::Visible
-                || af.style.overflow_y != Overflow::Visible
-                || matches!(af.kind, FragmentKind::Control(..));
+            let clips_children =
+                af.style.clips_contents() || matches!(af.kind, FragmentKind::Control(..));
             if clips_children
                 && route.clips(&af.style)
                 && !af.padding_box().contains(ancestor_point)
@@ -2167,8 +2221,9 @@ pub fn overflow_areas(
         let scrolls =
             |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
-        let paint = s.contain.0 & (Contain::PAINT | Contain::STRICT | Contain::CONTENT) != 0;
-        let all = container || (is_box && paint) || matches!(f.kind, FragmentKind::Control(..));
+        let all = container
+            || (is_box && s.containment.paint)
+            || matches!(f.kind, FragmentKind::Control(..));
         let clip_x = all || (is_box && !viewport && s.overflow_x == Overflow::Clip);
         let clip_y = all || (is_box && !viewport && s.overflow_y == Overflow::Clip);
 

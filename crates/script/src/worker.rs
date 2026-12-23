@@ -1192,6 +1192,9 @@ impl WorkerThread {
             | HubEvent::Permission { .. }
             | HubEvent::NotificationEvent { .. }
             | HubEvent::Platform { .. }
+            | HubEvent::Track { .. }
+            | HubEvent::MediaDevices
+            | HubEvent::Recorder { .. }
             | HubEvent::WebGlEvicted => {}
         }
     }

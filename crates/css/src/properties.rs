@@ -2149,14 +2149,14 @@ fn font_family(input: &mut Parser<'_>) -> PResult<Arc<[FontFamily]>> {
         }
         if words.len() == 1 {
             let generic = match &*lower(&words[0]) {
-                "serif" | "ui-serif" => Some(FontFamily::Serif),
-                "sans-serif" | "ui-sans-serif" => Some(FontFamily::SansSerif),
-                "monospace" | "ui-monospace" => Some(FontFamily::Monospace),
+                "serif" => Some(FontFamily::Serif),
+                "sans-serif" => Some(FontFamily::SansSerif),
+                "monospace" => Some(FontFamily::Monospace),
                 "cursive" => Some(FontFamily::Cursive),
                 "fantasy" => Some(FontFamily::Fantasy),
-                "system-ui" | "ui-rounded" | "-apple-system" | "blinkmacsystemfont" => {
-                    Some(FontFamily::SystemUi)
-                }
+                // (`ui-serif`, `ui-sans-serif`, … and `-apple-system` name no
+                // font on Windows: the next family applies, as in Chrome.)
+                "system-ui" => Some(FontFamily::SystemUi),
                 "inherit" | "initial" | "unset" | "default" | "revert" => return fail(),
                 _ => None,
             };
@@ -3094,9 +3094,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             _ => None,
         })?),
         P::WillChange => {
-            // `auto` or a list of property names: stacking ones isolate (1),
-            // some also contain fixed boxes (2).
-            let mut contains = false;
+            // `auto` or a list of property names: stacking ones isolate.
             let mut isolates = false;
             let mut any = false;
             while !input.is_exhausted() {
@@ -3118,16 +3116,6 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
                         | "scale"
                         | "rotate"
                 );
-                contains |= matches!(
-                    id.as_str(),
-                    "transform"
-                        | "translate"
-                        | "scale"
-                        | "rotate"
-                        | "perspective"
-                        | "filter"
-                        | "backdrop-filter"
-                );
                 if input.try_parse(|i| i.expect_comma()).is_err() {
                     break;
                 }
@@ -3135,7 +3123,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             if !any {
                 return fail();
             }
-            V::Integer(i32::from(isolates) | i32::from(contains) << 1)
+            V::Integer(i32::from(isolates))
         }
         // The keywords as `lumen_common::style::Contain` bits.
         P::Contain => {

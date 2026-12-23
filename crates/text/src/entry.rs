@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use lumen_common::style::{Direction, FontFamily, FontStyle, FontWeight};
 use lumen_common::text::{
-    BreakOpportunity, FontDescriptor, FontKey, FontMetrics, FontScope, ShapedGlyph, ShapedText,
+    BreakOpportunity, FontDescriptor, FontKey, FontMetrics, FontScope, FontScript, ShapedGlyph,
+    ShapedText,
 };
 
 /// The per-glyph part of a [`ShapedGlyph`].
@@ -36,6 +37,7 @@ pub(crate) struct ShapeEntry {
     weight: FontWeight,
     style: FontStyle,
     scope: FontScope,
+    script: FontScript,
     direction: Direction,
     width: f32,
     metrics: FontMetrics,
@@ -94,6 +96,7 @@ impl ShapeEntry {
             weight: font.weight,
             style: font.style,
             scope: font.scope,
+            script: font.script,
             direction,
             width: shaped.width,
             metrics: shaped.metrics,
@@ -113,6 +116,7 @@ impl ShapeEntry {
         &*self.text == text
             && self.direction == direction
             && self.scope == font.scope
+            && self.script == font.script
             && self.size_bits == font.size.to_bits()
             && self.weight == font.weight
             && self.style == font.style
@@ -196,6 +200,7 @@ mod tests {
             weight: FontWeight(700),
             style: FontStyle::Italic,
             scope: FontScope(7),
+            script: Default::default(),
         }
     }
 

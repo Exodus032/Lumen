@@ -636,11 +636,15 @@ fn extremum(args: impl Iterator<Item = CalcVal>, is_min: bool) -> CalcVal {
             CalcVal::Num(n) => num = Some(num.map_or(n, |m| pick(m, n))),
             CalcVal::Len(l) => match l.constant() {
                 Some(c) => constant = Some(constant.map_or(c, |m| pick(m, c))),
-                None => {
-                    if variable.is_none() {
-                        variable = Some(l);
+                None => match &mut variable {
+                    None => variable = Some(l),
+                    // Of the same percentage: the smaller or larger number
+                    // of px decides (`min(100%, 100% - 2rem)`).
+                    Some(v) if v.pct == l.pct && !v.is_clamped() && !l.is_clamped() => {
+                        v.px = pick(v.px, l.px);
                     }
-                }
+                    Some(_) => {}
+                },
             },
         }
     }

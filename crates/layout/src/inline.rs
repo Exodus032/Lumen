@@ -160,9 +160,25 @@ pub(crate) struct TextRun {
     /// Prefix sums of spaced glyph advances (`len = glyphs + 1`).
     pub prefix: Box<[f32]>,
     pub metrics: FontMetrics,
+    /// Processed bytes in fallback fonts, with the extents of those fonts
+    /// around the baseline: they widen lines of `line-height: normal`.
+    pub fallbacks: Option<Box<Fallbacks>>,
     pub segs: Box<[Seg]>,
     /// UAX #9 embedding level (odd = right-to-left).
     pub level: u8,
+}
+
+/// (A box of its own: one pointer for the many runs without any.)
+#[derive(Debug)]
+pub(crate) struct Fallbacks(pub Vec<Fallback>);
+
+/// See [`TextRun::fallbacks`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fallback {
+    pub start: u32,
+    pub end: u32,
+    pub above: f32,
+    pub below: f32,
 }
 
 impl TextRun {
@@ -613,8 +629,10 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         None,
     );
     let n = tree.node(node);
-    let clips =
-        n.taffy.overflow.x.is_scroll_container() || n.taffy.overflow.y.is_scroll_container();
+    // (Not `taffy.overflow`, which also stands for other independent
+    // formatting contexts.)
+    let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+    let clips = scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y);
     let baseline = match &n.kind {
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
@@ -1301,10 +1319,18 @@ fn line_extent(
             include(bx.edge_root, bx.shift, bx.font.above(), bx.font.below());
         }
         match p.kind {
-            PieceKind::Text { run, .. } => {
+            PieceKind::Text { run, seg } => {
                 let r = &texts[run as usize];
                 let f = r.font();
                 include(ic.edge_root(r.parent), r.shift, f.above(), f.below());
+                if let Some(fallbacks) = &r.fallbacks {
+                    let seg = r.segs[seg as usize];
+                    for f in &fallbacks.0 {
+                        if f.start < seg.end && f.end > seg.start {
+                            include(ic.edge_root(r.parent), r.shift, f.above, f.below);
+                        }
+                    }
+                }
             }
             PieceKind::Atomic(a) => {
                 let atom = &atoms[a as usize];

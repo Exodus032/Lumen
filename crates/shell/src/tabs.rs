@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use lumen_common::capture_use;
 use lumen_common::fetch::check_local;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, Disposition, EngineCommand, EngineEvent, EventSink,
@@ -1506,7 +1507,7 @@ impl TabManager {
                 } else {
                     t.hidden_since
                 },
-                audible: t.audible,
+                audible: t.audible || capture_use::of(t.id).any(),
             })
             .collect()
     }
@@ -3099,6 +3100,24 @@ mod tests {
             h.mgr.tabs()[1].is_live(),
             "the visible tab is never discarded"
         );
+    }
+
+    #[test]
+    fn a_tab_in_a_call_is_never_discarded() {
+        use lumen_common::tracks::TrackKind;
+        let mut h = harness();
+        // (Uses are counted per process: an id no other test has.)
+        h.mgr.next_tab_id.set(880_001);
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        let call = capture_use::begin(h.mgr.tabs()[0].id(), TrackKind::Audio);
+        h.open("https://b.test/", OpenMode::Foreground);
+        h.loaded();
+        h.mgr.tick(h.now + Duration::from_secs(601));
+        assert!(h.mgr.tabs()[0].is_live());
+        drop(call);
+        h.mgr.tick(h.now + Duration::from_secs(602));
+        assert!(!h.mgr.tabs()[0].is_live());
     }
 
     #[test]

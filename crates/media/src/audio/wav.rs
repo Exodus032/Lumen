@@ -23,7 +23,7 @@ pub enum PcmFormat {
 }
 
 impl PcmFormat {
-    fn new(tag: u16, bits: u16) -> Option<PcmFormat> {
+    pub fn new(tag: u16, bits: u16) -> Option<PcmFormat> {
         Some(match (tag, bits) {
             (1, 1..=8) => PcmFormat::U8,
             (1, 9..=16) => PcmFormat::S16,

@@ -13,10 +13,11 @@ use lumen_common::msg::{
     EngineCommand, EngineEvent, InputEvent, LoadKind, Modifiers, MouseButton, TabId, TabSpawner,
 };
 use lumen_common::permissions::{
-    Answer, ClipboardCallback, DeviceServices, DevicesCallback, PermissionName, PermissionStore,
-    Position, PositionCallback,
+    Answer, CaptureCallback, CaptureRequest, ClipboardCallback, DeviceServices, DevicesCallback,
+    FormatsCallback, PermissionName, PermissionStore, Position, PositionCallback,
 };
-use lumen_common::{EngineServices, Point, Size, Url};
+use lumen_common::{EngineServices, Point, Size, Url, capture_use};
+use lumen_media::capture::fake;
 use lumen_shell::permissions::PromptQueue;
 
 struct Never;
@@ -27,7 +28,7 @@ impl lumen_common::dom::VisitedLinks for Never {
     }
 }
 
-/// A fixed position, no devices, no clipboard.
+/// A fixed position, the fake capture devices, no clipboard.
 struct Fixed;
 
 impl DeviceServices for Fixed {
@@ -42,11 +43,19 @@ impl DeviceServices for Fixed {
     }
 
     fn media_devices(&self, done: DevicesCallback) {
-        done(Vec::new());
+        done(fake::devices());
     }
 
     fn read_clipboard(&self, done: ClipboardCallback) {
         done(None);
+    }
+
+    fn camera_formats(&self, id: &str, done: FormatsCallback) {
+        done(fake::camera_formats(id));
+    }
+
+    fn capture(&self, request: CaptureRequest, done: CaptureCallback) {
+        done(fake::open(request));
     }
 }
 
@@ -74,11 +83,15 @@ struct Page {
 
 impl Page {
     fn open(store: &Arc<PermissionStore>) -> Page {
+        Page::open_as(store, PAGE, TabId(1))
+    }
+
+    fn open_as(store: &Arc<PermissionStore>, html: &str, tab: TabId) -> Page {
         let script = lumen_script::ScriptEngine::new()
             .with_permissions(store.clone())
             .with_devices(Arc::new(Fixed));
         let services = EngineServices {
-            fetcher: Arc::new(MapFetcher::new().with(&format!("{ORIGIN}/"), "text/html", PAGE)),
+            fetcher: Arc::new(MapFetcher::new().with(&format!("{ORIGIN}/"), "text/html", html)),
             html: Arc::new(lumen_html::Html5everParser::new()),
             style: Arc::new(lumen_css::CssEngine::new()),
             text: Arc::new(lumen_text::LumenTextSystem::new()),
@@ -93,7 +106,7 @@ impl Page {
         };
         let (tx_sink, rx) = std::sync::mpsc::channel();
         let tx = lumen_page::PageSpawner::new(services).spawn(
-            TabId(1),
+            tab,
             Arc::new(lumen_common::fakes::ChannelSink(tx_sink)),
         );
         tx.send(EngineCommand::Resize {
@@ -225,4 +238,52 @@ fn geolocation_prompt_answer_reaches_the_page_and_persists() {
     );
     drop(page);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Until `done` (the devices close on the page's thread), within 20 s.
+fn settle(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "still marked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The tab strip marks a tab that uses the camera or the microphone, in
+/// whichever of its frames, until the last of them stopped or went.
+#[test]
+fn a_tab_is_marked_while_any_of_its_frames_captures() {
+    const TAB: TabId = TabId(77);
+    let store = PermissionStore::in_memory();
+    let names = [PermissionName::Camera, PermissionName::Microphone];
+    store.answer(ORIGIN, &names, Answer::Allow, 0);
+    let inner = "<script>navigator.mediaDevices.getUserMedia({ audio: true }).then(s => { window.s = s; parent.step(); }, parent.fail);</script>";
+    // (`</script>` must not end the outer script.)
+    let inner = format!("{inner:?}").replace("</", "<\\/");
+    let html = format!(
+        "<body><script>\
+         let n = 0;\
+         const f = document.createElement('iframe'); f.srcdoc = {inner};\
+         window.fail = e => document.title = 'failed ' + e;\
+         window.step = async () => {{\
+           const v = await navigator.mediaDevices.getUserMedia({{ video: true }});\
+           document.title = 'both';\
+           await new Promise(r => onclick = r);\
+           f.remove(); document.title = 'camera';\
+           await new Promise(r => onclick = r);\
+           v.getTracks()[0].stop(); document.title = 'none';\
+         }};\
+         document.body.append(f);\
+         </script>"
+    );
+    let page = Page::open_as(&store, &html, TAB);
+    let now = || (capture_use::of(TAB).camera, capture_use::of(TAB).microphone);
+    page.title("both").expect("both devices");
+    assert_eq!(now(), (true, true));
+    page.click(200.0, 300.0);
+    page.title("camera").expect("the frame is gone");
+    settle(|| now() == (true, false));
+    page.click(200.0, 300.0);
+    page.title("none").expect("stopped");
+    settle(|| now() == (false, false));
 }

@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lumen_common::capture_use;
 use lumen_common::forms::SelectedFile;
 use lumen_common::prefs::EnginePrefs;
 
@@ -155,6 +156,9 @@ pub enum UserEvent {
     /// A media surface presented a new frame or controls state (coalesced:
     /// posted at most once per trailing edge of the flag).
     VideoFrame,
+    /// A tab started or stopped using a camera or microphone
+    /// (`capture_use`).
+    Capture(TabId),
     /// One line of the test-only stdin automation channel
     /// (`LUMEN_AUTOMATION=1`; see `automation.rs`).
     Automation(automation::Command),
@@ -3980,6 +3984,7 @@ impl App {
                     title: t.display_title(),
                     loading: t.is_loading(),
                     audible: t.audible(),
+                    capturing: capture_use::of(t.id()).any(),
                 })
                 .collect();
             let view = ChromeView {

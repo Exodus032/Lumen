@@ -6,17 +6,32 @@ use std::sync::Arc;
 
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
-    ComputedStyle, Direction, OverflowWrap, Position, TextTransform, VerticalAlign, WhiteSpace,
-    WordBreak,
+    ComputedStyle, Direction, LineHeight, OverflowWrap, Position, TextTransform, VerticalAlign,
+    WhiteSpace, WordBreak,
 };
 use lumen_common::text::{FontDescriptor, FontMetrics, ShapedGlyph, TextSystem};
 use taffy::NodeId;
 
 use crate::bidi;
-use crate::inline::{FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap};
+use crate::inline::{
+    Fallback, Fallbacks, FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap,
+};
 
-/// Tab stops every 8 space advances (`tab-size: 8`).
-const TAB_SIZE: usize = 8;
+/// Spaces between tab stops: `tab-size`, a length as the nearest number of
+/// spaces.
+fn tab_size(text: &dyn TextSystem, style: &ComputedStyle) -> usize {
+    let Some(size) = style.property_text("tab-size") else {
+        return 8;
+    };
+    let n = match size.strip_suffix("px").map(str::parse::<f32>) {
+        Some(Ok(px)) => {
+            let space = text.shape(" ", &FontDescriptor::from_style(style)).width;
+            if space > 0.0 { px / space } else { 0.0 }
+        }
+        _ => size.parse().unwrap_or(8.0),
+    };
+    n.round().clamp(0.0, 1000.0) as usize
+}
 
 pub(crate) fn font_info(text: &dyn TextSystem, style: &ComputedStyle) -> FontInfo {
     let m = text.font_metrics(&FontDescriptor::from_style(style));
@@ -191,6 +206,14 @@ impl<'t> RunBuilder<'t> {
         self.out_of_flow.push(node);
     }
 
+    /// `<br>`: a line break and an empty box in front of it, the element's
+    /// client rect.
+    pub fn push_br(&mut self, dom: DomId, style: &Arc<ComputedStyle>) {
+        self.open_box(dom, style, true);
+        self.close_box();
+        self.push_break();
+    }
+
     /// A forced line break (`<br>` or a preserved newline).
     pub fn push_break(&mut self) {
         self.content.items.push(Item::Break {
@@ -278,6 +301,7 @@ impl<'t> RunBuilder<'t> {
                 }
             }
         } else {
+            let mut tabs = None;
             for (i, ch) in src.char_indices() {
                 match ch {
                     '\n' => {
@@ -292,7 +316,12 @@ impl<'t> RunBuilder<'t> {
                     }
                     '\r' => {}
                     '\t' => {
-                        let n = TAB_SIZE - self.column % TAB_SIZE;
+                        let size = *tabs.get_or_insert_with(|| tab_size(self.text, style));
+                        let n = if size == 0 {
+                            0
+                        } else {
+                            size - self.column % size
+                        };
                         for _ in 0..n {
                             emit(&mut out, &mut map, ' ', i);
                         }
@@ -475,6 +504,7 @@ fn shape_run(text: &dyn TextSystem, p: PendingRun, level: u8, transient: bool) -
         &bounds,
         level,
     )
+    .with_fallbacks(text)
 }
 
 /// `overflow-wrap` cuts words wider than this many ems.
@@ -585,6 +615,7 @@ fn first_line(
                 &bounds,
                 r.level,
             )
+            .with_fallbacks(text)
         })
         .collect();
     let strut_style = first_line_style(container, container, fl);
@@ -700,11 +731,42 @@ impl TextRun {
             glyphs: glyphs.into_boxed_slice(),
             prefix: prefix.into_boxed_slice(),
             metrics,
+            fallbacks: None,
             segs: Box::default(),
             level,
         };
         run.segs = run.segments(bounds).into_boxed_slice();
         run
+    }
+
+    /// Records the fallback fonts of the run where they count.
+    fn with_fallbacks(mut self, text: &dyn TextSystem) -> TextRun {
+        if self.style.line_height != LineHeight::Normal || self.text.is_ascii() {
+            return self;
+        }
+        let mut out: Vec<Fallback> = Vec::new();
+        for glyphs in self.glyphs.chunk_by(|a, b| a.font == b.font) {
+            let start = glyphs[0].cluster;
+            if let Some(last) = out.last_mut()
+                && last.end == u32::MAX
+            {
+                last.end = start;
+            }
+            match text.face_metrics(glyphs[0].font, self.style.font_size) {
+                Some(m) if m != self.metrics => {
+                    let font = FontInfo::new(&m, &self.style);
+                    out.push(Fallback {
+                        start,
+                        end: u32::MAX,
+                        above: font.above(),
+                        below: font.below(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.fallbacks = (!out.is_empty()).then(|| Box::new(Fallbacks(out)));
+        self
     }
 
     /// Split into unbreakable segments at the given boundaries.

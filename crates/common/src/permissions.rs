@@ -28,6 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
+use crate::tracks::TrackSource;
+
 /// A permission the store keeps decisions for (Permissions API names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PermissionName {
@@ -745,15 +747,51 @@ impl MediaKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaDevice {
     pub kind: MediaKind,
-    /// The OS device id (scripts see a per-origin hash of it).
+    /// The OS device id (scripts see a per-origin hash of it, except of
+    /// `default` and `communications`: aliases of another entry).
     pub id: String,
     pub label: String,
+    /// Shared by the devices of one physical unit (a webcam and its
+    /// microphone); scripts see a hash of it.
+    pub group: String,
 }
+
+/// A picture format a camera delivers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraFormat {
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second.
+    pub rate: f64,
+}
+
+/// A device to open ([`DeviceServices::capture`]); `id` is
+/// [`MediaDevice::id`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaptureRequest {
+    Camera {
+        id: String,
+        format: CameraFormat,
+    },
+    Microphone {
+        id: String,
+        /// 1 or 2.
+        channels: u16,
+        /// Let the system remove echo and noise and level the volume (its
+        /// "communications" processing).
+        voice: bool,
+    },
+}
+
+/// An open device; it closes with the source's last track.
+pub type CaptureResult = Result<Arc<TrackSource>, String>;
 
 /// Callback types of [`DeviceServices`] (called on any thread).
 pub type PositionCallback = Box<dyn FnOnce(Result<Position, GeoError>) + Send>;
 pub type DevicesCallback = Box<dyn FnOnce(Vec<MediaDevice>) + Send>;
 pub type ClipboardCallback = Box<dyn FnOnce(Option<String>) + Send>;
+pub type FormatsCallback = Box<dyn FnOnce(Vec<CameraFormat>) + Send>;
+pub type CaptureCallback = Box<dyn FnOnce(CaptureResult) + Send>;
 
 /// Platform services behind granted permissions (implemented by the shell
 /// over Windows APIs; [`NoDevices`] elsewhere). Every call answers once,
@@ -765,6 +803,25 @@ pub trait DeviceServices: Send + Sync {
     fn media_devices(&self, done: DevicesCallback);
     /// The clipboard's text (`navigator.clipboard.readText`).
     fn read_clipboard(&self, done: ClipboardCallback);
+    /// The formats of camera `id` (none: it is gone or in use).
+    fn camera_formats(&self, id: &str, done: FormatsCallback) {
+        let _ = id;
+        done(Vec::new());
+    }
+    /// Open a camera or microphone. The caller has the user's permission.
+    fn capture(&self, request: CaptureRequest, done: CaptureCallback) {
+        let _ = request;
+        done(Err("capture is not available".to_owned()));
+    }
+    /// Call `changed` whenever a media device is plugged in or removed, until
+    /// the returned guard is dropped (`None`: never).
+    fn watch_media_devices(
+        &self,
+        changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let _ = changed;
+        None
+    }
 }
 
 /// No platform: no position, no devices, an empty clipboard.
