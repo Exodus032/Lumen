@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use super::{Link, PageText, Reader, SOFT_HYPHEN, Target};
+use super::{Link, OpenError, PageText, Reader, Refusal, SOFT_HYPHEN, Target};
 
 fn deflate(data: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -123,7 +123,7 @@ fn compressed(objects: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn read(bytes: Vec<u8>) -> Vec<PageText> {
-    let Some(mut r) = Reader::open(Arc::new(bytes)) else {
+    let Ok(mut r) = Reader::open(Arc::new(bytes), "") else {
         return Vec::new();
     };
     (0..r.pages.len()).map(|i| r.page(i)).collect()
@@ -217,12 +217,18 @@ fn damaged_cross_references_are_rebuilt() {
 }
 
 #[test]
-fn encrypted_and_foreign_files_have_no_text() {
+fn foreign_files_have_no_text() {
     let objects = document(&TWO);
     let locked = classic(&objects, "/Encrypt << /Filter /Standard /V 1 >>");
-    assert!(Reader::open(Arc::new(locked)).is_none());
+    assert_eq!(
+        Reader::open(Arc::new(locked), "").err(),
+        Some(OpenError::Encrypted(Refusal::Unsupported))
+    );
     for junk in [&b""[..], b"%PDF-1.4 /Page /Page", b"not a pdf"] {
-        assert!(Reader::open(Arc::new(junk.to_vec())).is_none());
+        assert_eq!(
+            Reader::open(Arc::new(junk.to_vec()), "").err(),
+            Some(OpenError::NoPdf)
+        );
     }
     // A page of pictures only.
     let image = document(&["q 200 0 0 100 0 0 cm /Im1 Do Q BI /W 1 /H 1 ID x EI"]);
@@ -451,7 +457,7 @@ fn small_files_cannot_ask_for_much() {
 #[test]
 fn a_page_without_work_left_spoils_no_other() {
     let file = classic(&document(&TWO), "");
-    let mut r = Reader::open(Arc::new(file)).unwrap();
+    let mut r = Reader::open(Arc::new(file), "").unwrap();
     r.file.begin();
     assert!(!r.file.charge(usize::MAX));
     let content = super::object::Obj::Ref(7);

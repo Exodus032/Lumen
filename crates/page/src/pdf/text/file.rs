@@ -2,11 +2,13 @@
 //! first), object streams, and the page tree. A file whose cross-reference
 //! data is missing or wrong is scanned for its objects instead.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::crypt::{ObjectKey, Refusal, Security};
 use super::filter;
 use super::object::{Dict, Lexer, Obj, Stream, is_space};
 
@@ -53,7 +55,37 @@ struct ObjectStream {
 struct Scan {
     entries: HashMap<u32, Entry>,
     root: Option<Obj>,
-    encrypted: bool,
+    trailer: Trailer,
+}
+
+/// What the newest trailer that has them says besides the catalog.
+#[derive(Clone, Default)]
+struct Trailer {
+    encrypt: Obj,
+    id: Obj,
+    info: Obj,
+}
+
+impl Trailer {
+    fn fill(&mut self, dict: &Dict) {
+        for (own, key) in [
+            (&mut self.encrypt, "Encrypt"),
+            (&mut self.id, "ID"),
+            (&mut self.info, "Info"),
+        ] {
+            if *own == Obj::Null {
+                *own = dict.get(key).clone();
+            }
+        }
+    }
+}
+
+/// Why a file has no text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    /// No page tree to be found.
+    NoPdf,
+    Encrypted(Refusal),
 }
 
 /// A page and the attributes it inherits.
@@ -79,6 +111,10 @@ pub(super) struct File {
     base: usize,
     entries: HashMap<u32, Entry>,
     root: Obj,
+    trailer: Trailer,
+    /// Where the newest cross-reference section is, if it was usable.
+    sections_at: Option<usize>,
+    security: Option<Security>,
     scanned: OnceCell<Scan>,
     scanning: Cell<bool>,
     objects: RefCell<(HashMap<u32, Obj>, usize)>,
@@ -106,9 +142,8 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 impl File {
-    /// Read the structure of `bytes`; `None` when it has no page tree or is
-    /// encrypted.
-    pub fn open(bytes: Arc<Vec<u8>>) -> Option<File> {
+    /// Read the structure of `bytes`, unlocked with `password`.
+    pub fn open(bytes: Arc<Vec<u8>>, password: &str) -> Result<File, OpenError> {
         let head = &bytes[..bytes.len().min(1024)];
         let base = find(head, b"%PDF").unwrap_or(0);
         let mut file = File {
@@ -116,6 +151,9 @@ impl File {
             base,
             entries: HashMap::new(),
             root: Obj::Null,
+            trailer: Trailer::default(),
+            sections_at: None,
+            security: None,
             scanned: OnceCell::new(),
             scanning: Cell::new(false),
             objects: RefCell::default(),
@@ -125,24 +163,89 @@ impl File {
             end_search: Cell::new((usize::MAX, 0)),
             work: Cell::new(0),
         };
-        let encrypted = file.read_sections();
-        if encrypted {
-            return None;
-        }
+        file.sections_at = file.read_sections();
+        file.unlock(password)?;
         if file.catalog().is_none() {
             // No usable cross-reference data.
+            file.sections_at = None;
             let scan = file.scan();
-            if scan.encrypted {
-                return None;
-            }
-            let (root, found) = (scan.root.clone()?, scan.entries.clone());
-            file.root = root;
+            let (root, found) = (scan.root.clone(), scan.entries.clone());
+            let trailer = scan.trailer.clone();
+            file.root = root.ok_or(OpenError::NoPdf)?;
             file.entries.extend(found);
-            file.objects = RefCell::default();
-            file.object_streams = RefCell::default();
-            file.catalog()?;
+            file.trailer = trailer;
+            file.unlock(password)?;
+            if file.catalog().is_none() {
+                // Object streams of an encrypted file could not be read
+                // before it was unlocked.
+                file.scanned = OnceCell::new();
+                file.objects = RefCell::default();
+                let found = file.scan().entries.clone();
+                file.entries.extend(found);
+                file.forget();
+                file.catalog().ok_or(OpenError::NoPdf)?;
+            }
         }
-        Some(file)
+        Ok(file)
+    }
+
+    /// Drop what was read so far (with other keys or entries).
+    fn forget(&mut self) {
+        self.objects = RefCell::default();
+        self.object_streams = RefCell::default();
+    }
+
+    /// Work out the keys of an encrypted file.
+    fn unlock(&mut self, password: &str) -> Result<(), OpenError> {
+        self.security = None;
+        self.forget();
+        let dict = self.resolve(&self.trailer.encrypt);
+        let Some(dict) = dict.dict() else {
+            return Ok(());
+        };
+        let id = self.resolve(&self.trailer.id);
+        let id = id.array().first().map(|o| self.resolve(o));
+        let id = id.as_ref().and_then(Obj::string).unwrap_or(&[]);
+        let value = |d: &Dict, key: &str| self.value(d, key);
+        let security =
+            Security::unlock(dict, value, id, password).map_err(OpenError::Encrypted)?;
+        self.security = Some(security);
+        self.forget();
+        Ok(())
+    }
+
+    pub fn security(&self) -> Option<&Security> {
+        self.security.as_ref()
+    }
+
+    /// Whether the file's own cross-reference data leads to its pages.
+    pub fn sound(&self) -> bool {
+        self.sections_at.is_some()
+    }
+
+    /// The raw data of `stream`, decrypted.
+    pub fn stream_data(&self, stream: &Stream) -> Option<Cow<'_, [u8]>> {
+        let raw = self.data().get(stream.start..stream.end)?;
+        let Some(security) = &self.security else {
+            return Some(raw.into());
+        };
+        let kind = stream.dict.get("Type");
+        let own_filter = || {
+            let filter = self.value(&stream.dict, "Filter");
+            filter.is_name("Crypt") || filter.array().first().is_some_and(|f| f.is_name("Crypt"))
+        };
+        if kind.is_name("XRef")
+            || kind.is_name("Metadata") && security.plain_metadata
+            || own_filter()
+        {
+            return Some(raw.into());
+        }
+        let key = ObjectKey {
+            security,
+            number: stream.number,
+            generation: stream.generation,
+        };
+        self.charge(raw.len()).then(|| key.stream(raw).into())
     }
 
     pub fn data(&self) -> &[u8] {
@@ -259,10 +362,15 @@ impl File {
         }
         let mut lexer = Lexer::new(data, offset);
         let number = lexer.object()?.index().filter(|&n| n <= MAX_OBJECT)?;
-        lexer.object()?.index()?;
+        let generation = lexer.object()?.index()? as u32;
         if !lexer.object()?.is_op("obj") {
             return None;
         }
+        lexer.key = self.security.as_ref().map(|security| ObjectKey {
+            security,
+            number: number as u32,
+            generation,
+        });
         let object = lexer.object()?;
         let Obj::Dict(dict) = object else {
             return Some((number as u32, object, lexer.pos));
@@ -279,7 +387,13 @@ impl File {
             start += 1;
         }
         let end = self.stream_end(&dict, start);
-        let stream = Stream { dict, start, end };
+        let stream = Stream {
+            number: number as u32,
+            generation,
+            dict,
+            start,
+            end,
+        };
         Some((number as u32, Obj::Stream(Rc::new(stream)), lexer.pos))
     }
 
@@ -355,21 +469,17 @@ impl File {
 
     // --- cross-reference sections ------------------------------------------
 
-    /// Follow the sections from `startxref`; whether the file is encrypted.
-    fn read_sections(&mut self) -> bool {
+    /// Follow the sections from `startxref`; where the first one is.
+    fn read_sections(&mut self) -> Option<usize> {
         let data = self.data();
         let tail = data.len().saturating_sub(4096);
-        let Some(start) = data[tail..]
+        let start = data[tail..]
             .windows(9)
             .rposition(|w| w == b"startxref")
             .and_then(|i| Lexer::new(data, tail + i + 9).object())
-            .and_then(|o| o.index())
-        else {
-            return false;
-        };
+            .and_then(|o| o.index())?;
         let mut queue = vec![start];
         let mut seen = HashSet::new();
-        let mut encrypted = false;
         while let Some(offset) = queue.pop() {
             if !seen.insert(offset) || seen.len() > MAX_SECTIONS {
                 continue;
@@ -380,12 +490,12 @@ impl File {
             if self.root == Obj::Null {
                 self.root = trailer.get("Root").clone();
             }
-            encrypted |= *trailer.get("Encrypt") != Obj::Null;
+            self.trailer.fill(&trailer);
             // The hybrid file's stream comes before the older sections.
             queue.extend(trailer.get("Prev").index());
             queue.extend(trailer.get("XRefStm").index());
         }
-        encrypted
+        (self.root != Obj::Null).then_some(start)
     }
 
     /// The section at `offset` (its entries fill gaps); its trailer.
@@ -501,7 +611,7 @@ impl File {
                     if let Some(o) = Lexer::new(data, at + 7).object()
                         && let Some(d) = o.dict()
                     {
-                        scan.trailer(d);
+                        scan.add_trailer(d);
                     }
                     continue;
                 }
@@ -524,7 +634,7 @@ impl File {
                 let Some(dict) = object.dict() else { continue };
                 let kind = dict.get("Type");
                 if kind.is_name("XRef") {
-                    scan.trailer(dict);
+                    scan.add_trailer(dict);
                 } else if kind.is_name("ObjStm") {
                     streams.push(number);
                 } else if kind.is_name("Catalog") && scan.root.is_none() {
@@ -654,11 +764,22 @@ impl File {
 }
 
 impl Scan {
-    fn trailer(&mut self, dict: &Dict) {
+    fn add_trailer(&mut self, dict: &Dict) {
         if *dict.get("Root") != Obj::Null {
             self.root = Some(dict.get("Root").clone());
         }
-        self.encrypted |= *dict.get("Encrypt") != Obj::Null;
+        // The last one counts.
+        let older = std::mem::take(&mut self.trailer);
+        self.trailer.fill(dict);
+        for (own, old) in [
+            (&mut self.trailer.encrypt, older.encrypt),
+            (&mut self.trailer.id, older.id),
+            (&mut self.trailer.info, older.info),
+        ] {
+            if *own == Obj::Null {
+                *own = old;
+            }
+        }
     }
 }
 

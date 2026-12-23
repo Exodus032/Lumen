@@ -5,6 +5,8 @@
 
 use std::rc::Rc;
 
+use super::crypt::ObjectKey;
+
 /// Deepest nesting of arrays and dictionaries.
 const MAX_DEPTH: u32 = 64;
 /// Most objects one [`Lexer::object`] call builds (each takes a couple of
@@ -30,9 +32,12 @@ pub(super) enum Obj {
     Op(Rc<[u8]>),
 }
 
-/// A stream object: its dictionary and where its raw data lies in the file.
+/// A stream object: its number and generation, its dictionary and where its
+/// raw data lies in the file.
 #[derive(Debug, PartialEq)]
 pub(super) struct Stream {
+    pub number: u32,
+    pub generation: u32,
     pub dict: Rc<Dict>,
     pub start: usize,
     pub end: usize,
@@ -139,6 +144,8 @@ pub(super) struct Lexer<'a> {
     refs: bool,
     nodes: u32,
     max_nodes: u32,
+    /// Strings are encrypted with this.
+    pub key: Option<ObjectKey<'a>>,
 }
 
 impl<'a> Lexer<'a> {
@@ -150,6 +157,7 @@ impl<'a> Lexer<'a> {
             refs: true,
             nodes: 0,
             max_nodes: MAX_NODES,
+            key: None,
         }
     }
 
@@ -199,7 +207,8 @@ impl<'a> Lexer<'a> {
                 }
                 b'(' => {
                     self.pos += 1;
-                    Obj::Str(self.literal().into())
+                    let s = self.literal();
+                    Obj::Str(self.decrypted(s))
                 }
                 b'<' if self.data.get(self.pos + 1) == Some(&b'<') => {
                     self.pos += 2;
@@ -211,7 +220,8 @@ impl<'a> Lexer<'a> {
                 }
                 b'<' => {
                     self.pos += 1;
-                    Obj::Str(self.hex_string().into())
+                    let s = self.hex_string();
+                    Obj::Str(self.decrypted(s))
                 }
                 b'[' => {
                     self.pos += 1;
@@ -240,6 +250,13 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
             });
+        }
+    }
+
+    fn decrypted(&self, s: Vec<u8>) -> Rc<[u8]> {
+        match &self.key {
+            Some(key) => key.string(s).into(),
+            None => s.into(),
         }
     }
 

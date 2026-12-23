@@ -247,7 +247,7 @@ impl Shared {
     }
 
     fn run(&self) {
-        let mut reader = Reader::open(self.bytes.clone());
+        let mut reader = Reader::open(self.bytes.clone(), "").ok();
         self.lock().unreadable = reader.is_none();
         while let Some(step) = self.next() {
             let page = match step {

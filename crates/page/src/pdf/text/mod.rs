@@ -3,12 +3,12 @@
 //! object counts, decoded sizes and the work per page are bounded, and
 //! whatever is malformed reads as missing.
 //!
-//! No text: encrypted files, scanned pages, and composite fonts without a
-//! ToUnicode map whose characters only Adobe's CID tables tell.
+//! No text: scanned pages, and files whose password is not known.
 
 mod assemble;
 mod cmap;
 mod content;
+mod crypt;
 mod file;
 mod filter;
 mod font;
@@ -22,6 +22,8 @@ use std::sync::Arc;
 use assemble::Assembler;
 use content::{Fonts, Interpreter, Matrix};
 use file::{File, MAX_STREAM, Page};
+pub(crate) use crypt::Refusal;
+pub(crate) use file::OpenError;
 pub(super) use links::{Link, Target};
 
 /// Stands for the hyphen at the end of a line inside a word: not part of
@@ -65,9 +67,8 @@ struct View {
 }
 
 impl Reader {
-    /// `None`: no text to be had (encrypted, or no PDF structure).
-    pub fn open(bytes: Arc<Vec<u8>>) -> Option<Reader> {
-        let file = File::open(bytes)?;
+    pub fn open(bytes: Arc<Vec<u8>>, password: &str) -> Result<Reader, OpenError> {
+        let file = File::open(bytes, password)?;
         let pages = file.pages();
         let numbers = pages
             .iter()
@@ -75,12 +76,16 @@ impl Reader {
             .filter(|(_, p)| p.number != 0)
             .map(|(i, p)| (p.number, i as u32))
             .collect();
-        Some(Reader {
+        Ok(Reader {
             file,
             pages,
             numbers,
             fonts: Fonts::default(),
         })
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
     }
 
     pub fn page(&mut self, index: usize) -> PageText {
