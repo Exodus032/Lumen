@@ -17,11 +17,11 @@
 //! - [`track_buffer`]: coded-frame buffers, buffering ranges and quota
 //! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
-//! - [`capture`]: cameras and microphones, real and fake
+//! - `capture`: cameras and microphones, real and fake
 //! - `live`: playback of live tracks (`srcObject`)
-//! - [`recorder`]: `MediaRecorder` (MP4, WebM/Matroska)
+//! - `recorder`: `MediaRecorder` (MP4, WebM/Matroska)
 //! - [`yuv`]: pixel formats of live tracks
-//! - [`encode`]: H.264 and AAC encoders (`MediaRecorder`, WebRTC)
+//! - `encode`: H.264 and AAC encoders
 //! - `player`: decode/present, audio and fetch threads
 //! - [`webaudio`]: Web Audio render graph, AudioParam automation, offline
 //!   rendering, `decodeAudioData` and the process-wide audio thread
@@ -60,8 +60,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use lumen_common::Error;
 use lumen_common::media::{
-    AudioEngine, CanPlay, MediaPlayer, MediaRecorder, MediaService, PdfDocument, PdfSource, PlayerSource,
-    RecorderEvent, RecorderOptions,
+    AudioEngine, CanPlay, MediaPlayer, MediaRecorder, MediaService, PdfDocument, PdfSource,
+    PlayerSource, RecorderEvent, RecorderOptions,
 };
 
 #[cfg(windows)]
