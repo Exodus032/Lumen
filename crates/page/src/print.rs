@@ -617,6 +617,7 @@ mod tests {
             padding: EdgeSizes::ZERO,
             kind,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         }
     }
@@ -629,6 +630,7 @@ mod tests {
             glyphs: Vec::new(),
             text_range: 0..0,
             bidi_level: 0,
+            turn: 0,
         })
     }
 

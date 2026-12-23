@@ -1159,7 +1159,7 @@ impl Engine {
         // translates.
         if let Content::Page(page) = &self.content {
             let mut st = page.state.borrow_mut();
-            if st.layout.has_sticky() || !st.layout.anchored.is_empty() {
+            if st.layout.has_sticky() || !st.layout.anchored.is_empty() || st.scroll_driven {
                 st.repaint_all();
                 drop(st);
                 self.frame_dirty = true;
@@ -1659,6 +1659,9 @@ impl Engine {
             return;
         }
         st.flush_layout();
+        if st.update_timelines() {
+            st.flush_layout();
+        }
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
         // (Custom highlights also change with the styles alone.)

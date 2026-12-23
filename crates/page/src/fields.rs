@@ -858,9 +858,9 @@ impl DocState {
         let mut clip = g.clip;
         // Editing geometry is untransformed; the shell draws in page space.
         if let Some(t) = self.layout.transform_of(el) {
-            caret = t.apply_rect(&caret);
+            caret = t.apply_bounds(&caret);
             caret.width = 1.0;
-            clip = t.apply_rect(&clip);
+            clip = t.apply_bounds(&clip);
         }
         Some(TextInputState {
             caret,
@@ -876,7 +876,7 @@ impl DocState {
     pub fn to_layout_space(&self, element: NodeId, pos: Point) -> Point {
         self.layout
             .transform_of(element)
-            .and_then(|t| t.invert(pos))
+            .and_then(|t| t.source(pos))
             .unwrap_or(pos)
     }
 

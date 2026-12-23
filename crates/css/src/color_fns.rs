@@ -665,10 +665,23 @@ impl Interpolation {
     }
 }
 
-/// `color-mix(in <space> [<hue> hue]?, <color> <p>?, <color> <p>?)`.
+/// `color-mix([in <space> [<hue> hue]?,]? <color> <p>?, <color> <p>?)`.
 pub(crate) fn color_mix(input: &mut Parser<'_>) -> PResult<ColorSpec> {
-    let Interpolation { space, method } = Interpolation::parse(input)?;
-    input.expect_comma()?;
+    // The space may be left out: oklab.
+    let start = input.state();
+    let Interpolation { space, method } = match Interpolation::parse(input) {
+        Ok(i) => {
+            input.expect_comma()?;
+            i
+        }
+        Err(_) => {
+            input.reset(&start);
+            Interpolation {
+                space: Space::Oklab,
+                method: HueMethod::Shorter,
+            }
+        }
+    };
     let (c1, p1) = mix_item(input)?;
     input.expect_comma()?;
     let (c2, p2) = mix_item(input)?;
