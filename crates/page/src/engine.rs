@@ -71,8 +71,8 @@ const COMMAND_BUDGET: Duration = Duration::from_millis(16);
 /// Page tasks run per turn at most this long (a single long task still
 /// runs to completion).
 const TASK_BUDGET: Duration = Duration::from_millis(50);
-/// Work that took this long gives way to waiting commands (a frame of
-/// 60 Hz with something to spare).
+/// Work that took this long gives way to waiting input (a frame of 60 Hz
+/// with something to spare).
 const INPUT_BUDGET: Duration = Duration::from_millis(12);
 
 /// The steps of a loop turn, in order (names as in the trace).
@@ -244,6 +244,18 @@ impl Commands {
             self.push(cmd);
         }
         !self.backlog.borrow().is_empty()
+    }
+
+    /// The user waits for one of the queued commands.
+    fn input_waiting(&self) -> bool {
+        while let Ok(cmd) = self.rx.try_recv() {
+            if let Some(cmd) = self.accept(cmd) {
+                self.push(cmd);
+            }
+        }
+        self.backlog.borrow().iter().any(|cmd| {
+            matches!(cmd, EngineCommand::Input(_) | EngineCommand::Resize { .. })
+        })
     }
 
     /// `cmd` as received; when it is a `Resize`, absorb the resizes queued
@@ -1294,9 +1306,10 @@ impl Engine {
     /// Everything due without a command: fetch completions, tasks, timers,
     /// the animation frame and the rendering update.
     ///
-    /// A turn that already took a while stops for commands that wait (each
-    /// step may be a long script); the next one goes on where it stopped,
-    /// so that no step starves.
+    /// A turn that already took a while stops for input (each step may be a
+    /// long script); the next one goes on where it stopped, so that no step
+    /// starves, and then runs the steps before that: they may have work from
+    /// the commands in between.
     fn turn(&mut self) {
         if self.redirecting() {
             self.poll_frame_inbox();
@@ -1305,11 +1318,13 @@ impl Engine {
         }
         let mut trace = TurnTrace::start();
         let started = Instant::now();
-        for step in std::mem::take(&mut self.next_step)..TURN_STEPS.len() {
+        let first = std::mem::take(&mut self.next_step);
+        for n in 1..=TURN_STEPS.len() {
+            let step = (first + n - 1) % TURN_STEPS.len();
             self.turn_step(TURN_STEPS[step]);
             trace.mark(TURN_STEPS[step]);
-            if step + 1 < TURN_STEPS.len() && self.yields(started) {
-                self.next_step = step + 1;
+            if n < TURN_STEPS.len() && self.yields(started) {
+                self.next_step = (step + 1) % TURN_STEPS.len();
                 break;
             }
         }
@@ -1322,9 +1337,10 @@ impl Engine {
     }
 
     /// The work that began at `started` has to stop: it took a while and
-    /// commands (input) are waiting.
+    /// input is waiting, or a command that ends the document is.
     pub(crate) fn yields(&self, started: Instant) -> bool {
-        started.elapsed() >= INPUT_BUDGET && self.cmds.queued()
+        (started.elapsed() >= INPUT_BUDGET && self.cmds.input_waiting())
+            || (self.cmds.queued() && self.cmds.cancel_pending())
     }
 
     fn turn_step(&mut self, step: &str) {
