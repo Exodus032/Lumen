@@ -564,6 +564,7 @@ class EventTarget {
     }
     type = String(type);
     if (type === 'storage' && t === G) N.storage(0, 7, '', '');
+    if (type === 'devicechange' && I.perm) I.perm.watchDevices(t);
     let list = map.get(type);
     if (!list) map.set(type, (list = []));
     const capture = !!o.capture;
@@ -1645,7 +1646,9 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
   + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
-  + 'ws WebSocket EventSource CloseEvent;' +
+  + 'ws WebSocket EventSource CloseEvent;'
+  + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
+  + 'recorder MediaRecorder BlobEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'
   + 'sw ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration;';
 // Element wrappers reach the `dom` chunk's members (style, classList,

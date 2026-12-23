@@ -9,6 +9,7 @@
 pub mod aac;
 pub mod camera;
 pub mod com;
+pub mod devices;
 pub mod encode;
 pub mod h264;
 pub mod mf_audio;

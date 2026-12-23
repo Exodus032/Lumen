@@ -20,7 +20,7 @@ use crate::dom::NodeId;
 use crate::geom::Rect;
 use crate::image::ImageRef;
 use crate::net::{Fetcher, Request};
-use crate::tracks::{Track, TrackSource};
+use crate::tracks::{Sample, Track, TrackReader, TrackSource};
 
 /// Largest frame a surface holds; bigger streams are refused by
 /// `is_type_supported` (width/height params) or downscaled 2:1.
@@ -757,6 +757,8 @@ impl AnalyserRing {
 /// a `MediaElementAudioSourceNode`. One tap per element; the player pushes,
 /// the render graph reads (both sides are cheap, lock-guarded deque ops).
 pub struct AudioTap {
+    /// A live tap's subscription ([`AudioTap::live`]).
+    reader: std::sync::OnceLock<TrackReader>,
     inner: Mutex<TapInner>,
     /// The element is playing (paused/ended elements feed silence).
     playing: std::sync::atomic::AtomicBool,
@@ -784,8 +786,47 @@ impl AudioTap {
     /// Capacity in source frames (~2 s at 48 kHz).
     const CAPACITY: usize = 96_000;
 
+    /// Sound that waits before a live tap catches up, and what then stays
+    /// (frames; 150 and 40 ms).
+    const LATE: usize = 7_200;
+    const CUSHION: usize = 1_920;
+
+    /// A tap fed by a live track, for as long as the tap exists. It stops
+    /// playing when the track ends.
+    pub fn live(track: &Arc<Track>) -> Arc<AudioTap> {
+        let tap = Arc::new(AudioTap::new());
+        tap.set_playing(track.live());
+        let weak = Arc::downgrade(&tap);
+        let reader = track.reader(
+            50,
+            Some(Arc::new(move || {
+                if let Some(tap) = weak.upgrade() {
+                    tap.drain();
+                }
+            })),
+        );
+        let _ = tap.reader.set(reader);
+        tap.drain();
+        tap
+    }
+
+    /// Take over what the track delivered.
+    fn drain(&self) {
+        let Some(reader) = self.reader.get() else {
+            return;
+        };
+        while let Some(Sample::Audio(block)) = reader.try_next() {
+            self.push(&block.samples, crate::tracks::AUDIO_RATE, block.channels);
+        }
+        self.catch_up(Self::LATE, Self::CUSHION);
+        if !reader.track().live() {
+            self.set_playing(false);
+        }
+    }
+
     pub fn new() -> AudioTap {
         AudioTap {
+            reader: std::sync::OnceLock::new(),
             inner: Mutex::new(TapInner {
                 samples: std::collections::VecDeque::new(),
                 rate: 0,

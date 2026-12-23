@@ -289,8 +289,13 @@ pub struct TrackSource {
     ended: AtomicBool,
     /// Last known picture size (`width << 32 | height`), 0 = unknown.
     size: AtomicU64,
-    on_idle: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// `None`: it has been idle.
+    on_idle: Mutex<Option<Vec<OnIdle>>>,
+    /// Readers there ever were.
+    subscriptions: AtomicU64,
 }
+
+type OnIdle = Box<dyn FnOnce() + Send>;
 
 impl fmt::Debug for TrackSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -312,8 +317,26 @@ impl TrackSource {
             muted: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             size: AtomicU64::new(0),
-            on_idle: Mutex::new(Some(Box::new(on_idle))),
+            on_idle: Mutex::new(Some(vec![Box::new(on_idle)])),
+            subscriptions: AtomicU64::new(0),
         })
+    }
+
+    /// Also run `then` when the source goes idle (now, if it has been).
+    pub fn when_idle(&self, then: impl FnOnce() + Send + 'static) {
+        let mut waiting = lock(&self.on_idle);
+        if let Some(waiting) = &mut *waiting {
+            waiting.push(Box::new(then));
+            return;
+        }
+        drop(waiting);
+        then();
+    }
+
+    /// Counts the readers there ever were: a producer that sends only changes
+    /// (a canvas) repeats its picture for a new one.
+    pub fn subscriptions(&self) -> u64 {
+        self.subscriptions.load(Ordering::Acquire)
     }
 
     pub fn kind(&self) -> TrackKind {
@@ -399,9 +422,9 @@ impl TrackSource {
     }
 
     fn idle(&self) {
-        let done = lock(&self.on_idle).take();
-        if let Some(done) = done {
-            done();
+        let waiting = lock(&self.on_idle).take();
+        for then in waiting.into_iter().flatten() {
+            then();
         }
     }
 
@@ -507,6 +530,10 @@ impl Track {
         *lock(&self.format) = format;
     }
 
+    pub fn video_format(&self) -> Option<VideoFormat> {
+        *lock(&self.format)
+    }
+
     /// The size this track's pictures have, once known.
     pub fn video_size(&self) -> Option<(u32, u32)> {
         match *lock(&self.format) {
@@ -533,6 +560,7 @@ impl Track {
         let mut out = lock(&self.out);
         if self.live() {
             self.source.readers.fetch_add(1, Ordering::AcqRel);
+            self.source.subscriptions.fetch_add(1, Ordering::AcqRel);
             out.queues.push(Arc::clone(&queue));
         }
         drop(out);
@@ -777,6 +805,11 @@ mod tests {
         drop((track, clone, reader));
         src.end();
         assert_eq!(idle.load(Ordering::SeqCst), 1);
+        let late = Arc::clone(&idle);
+        src.when_idle(move || {
+            late.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(idle.load(Ordering::SeqCst), 2, "told at once");
     }
 
     #[test]

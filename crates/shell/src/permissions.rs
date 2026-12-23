@@ -31,11 +31,12 @@ use std::time::Duration;
 
 use lumen_common::msg::TabId;
 use lumen_common::permissions::{
-    Answer, ClipboardCallback, DeviceServices, DevicesCallback, GeoError, MediaDevice, MediaKind,
-    NotificationRequest, PermissionName, PermissionPrompt, PermissionState, PermissionStore,
+    Answer, CaptureCallback, CaptureRequest, ClipboardCallback, DeviceServices, DevicesCallback,
+    FormatsCallback, GeoError, NotificationRequest, PermissionName, PermissionPrompt, PermissionState, PermissionStore,
     Position, PositionCallback, display_origin,
 };
 use lumen_common::{Point, Rect};
+use lumen_media::capture;
 
 /// A prompt waiting in a tab.
 #[derive(Clone, Debug)]
@@ -536,8 +537,8 @@ mod toast {
 /// desktop apps applies: off ⇒ `PERMISSION_DENIED`), unless
 /// `LUMEN_GEOLOCATION=<lat>,<lon>[,<accuracy>]` pins one (tests, like
 /// Chrome's geolocation override); automation runs never ask Windows
-/// unless `LUMEN_GEOLOCATION=system`. Devices come from
-/// `Windows.Devices.Enumeration`, clipboard text from the shell clipboard.
+/// unless `LUMEN_GEOLOCATION=system`. Cameras and microphones are those of
+/// [`lumen_media::capture`], clipboard text comes from the shell clipboard.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemDevices;
 
@@ -589,7 +590,27 @@ impl DeviceServices for SystemDevices {
     fn media_devices(&self, done: DevicesCallback) {
         let _ = std::thread::Builder::new()
             .name("lumen-devices".into())
-            .spawn(move || done(system_devices()));
+            .spawn(move || done(capture::devices()));
+    }
+
+    fn camera_formats(&self, id: &str, done: FormatsCallback) {
+        let id = id.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("lumen-camera-formats".into())
+            .spawn(move || done(capture::camera_formats(&id)));
+    }
+
+    fn capture(&self, request: CaptureRequest, done: CaptureCallback) {
+        let _ = std::thread::Builder::new()
+            .name("lumen-capture-open".into())
+            .spawn(move || done(capture::open(request)));
+    }
+
+    fn watch_media_devices(
+        &self,
+        changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        capture::watch(&changed)
     }
 
     fn read_clipboard(&self, done: ClipboardCallback) {
@@ -658,39 +679,6 @@ fn system_position(_: bool, _: Option<Duration>) -> Result<Position, GeoError> {
     Err(GeoError::Unavailable(
         "Position update is unavailable".to_owned(),
     ))
-}
-
-#[cfg(windows)]
-fn system_devices() -> Vec<MediaDevice> {
-    use windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
-    let mut out = Vec::new();
-    for (class, kind) in [
-        (DeviceClass::AudioCapture, MediaKind::AudioInput),
-        (DeviceClass::VideoCapture, MediaKind::VideoInput),
-        (DeviceClass::AudioRender, MediaKind::AudioOutput),
-    ] {
-        let Ok(list) = DeviceInformation::FindAllAsyncDeviceClass(class).and_then(|op| op.join())
-        else {
-            continue;
-        };
-        for i in 0..list.Size().unwrap_or(0) {
-            let Ok(d) = list.GetAt(i) else { continue };
-            if !d.IsEnabled().unwrap_or(true) {
-                continue;
-            }
-            out.push(MediaDevice {
-                kind,
-                id: d.Id().map(|s| s.to_string_lossy()).unwrap_or_default(),
-                label: d.Name().map(|s| s.to_string_lossy()).unwrap_or_default(),
-            });
-        }
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn system_devices() -> Vec<MediaDevice> {
-    Vec::new()
 }
 
 #[cfg(test)]

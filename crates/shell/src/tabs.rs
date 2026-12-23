@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use lumen_common::capture_use;
 use lumen_common::fetch::check_local;
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DialogReply, Disposition, EngineCommand, EngineEvent, EventSink,
@@ -1495,7 +1496,7 @@ impl TabManager {
                 } else {
                     t.hidden_since
                 },
-                audible: t.audible,
+                audible: t.audible || capture_use::of(t.id).any(),
             })
             .collect()
     }

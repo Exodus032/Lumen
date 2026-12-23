@@ -29,7 +29,7 @@ const BUFFER_HNS: i64 = 2_000_000; // 200 ms
 /// The endpoint id in a device interface path
 /// (`\\?\SWD#MMDEVAPI#{0.0.1.00000000}.{guid}#{interface}`), as Windows'
 /// device enumeration names microphones; an endpoint id stays as it is.
-fn endpoint_id(id: &str) -> &str {
+pub(super) fn endpoint_id(id: &str) -> &str {
     let Some((_, rest)) = id.split_once("MMDEVAPI#") else {
         return id;
     };

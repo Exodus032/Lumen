@@ -46,6 +46,9 @@ const STREAMS: &str = include_str!("streams.js");
 const CANVAS: &str = include_str!("canvas.js");
 /// The WebAssembly chunk (its own file: the namespace and its classes).
 const WASM: &str = include_str!("wasm.js");
+/// The media stream chunks (`mstream`: streams, tracks, capture devices;
+/// `recorder`: `MediaRecorder`).
+const MSTREAM: &str = include_str!("mstream.js");
 /// The WebSocket/EventSource chunk (its own file: only pages that use them
 /// pay for it).
 const WS: &str = include_str!("ws.js");
@@ -68,6 +71,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "canvas" => CANVAS,
         "wasm" => WASM,
         "ws" => WS,
+        "mstream" | "recorder" => MSTREAM,
         "webgl" => WEBGL,
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
@@ -4018,6 +4022,11 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // loads (see `media.rs`).
     def!("media", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
         crate::media::install(&ctx, &sh)
+    });
+    // Media stream natives, built when the `mstream` chunk first loads (see
+    // `mstream.rs`).
+    def!("mstream", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
+        crate::mstream::install(&ctx, &sh)
     });
     // Web Audio natives, built when the `audio` chunk first loads (see
     // `audio.rs`).
