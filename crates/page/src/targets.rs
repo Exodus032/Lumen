@@ -318,7 +318,8 @@ pub(crate) fn opens_alone(rel: Option<&str>) -> bool {
 /// The referrer policy an element that navigates has of its own.
 pub(crate) fn own_referrer_policy(el: &ElementData) -> Option<ReferrerPolicy> {
     let named = |t: &str| t.eq_ignore_ascii_case("noreferrer");
-    if el.attr("rel")
+    if el
+        .attr("rel")
         .is_some_and(|rel| rel.split_ascii_whitespace().any(named))
     {
         return Some(ReferrerPolicy::NoReferrer);

@@ -461,7 +461,11 @@ impl Timers {
     /// Remove and return the earliest timer due at `now` that existed when
     /// the batch started (`seq_limit`).
     pub fn pop_due(&mut self, now: Instant, seq_limit: u64, visible: bool) -> Option<Timer> {
-        if self.tasks.front().is_some_and(|&(_, seq, _)| seq <= seq_limit) {
+        if self
+            .tasks
+            .front()
+            .is_some_and(|&(_, seq, _)| seq <= seq_limit)
+        {
             return self.tasks.pop_front().map(|(_, _, id)| Timer {
                 id,
                 interval: None,

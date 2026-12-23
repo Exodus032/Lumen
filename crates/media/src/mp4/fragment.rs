@@ -427,9 +427,7 @@ fn resolve_mdat(
                 abs as u64
             }
             DataOffset::Absolute(abs) => abs,
-            DataOffset::Sequential => {
-                payload_abs + *sequential
-            }
+            DataOffset::Sequential => payload_abs + *sequential,
         };
         if abs < payload_abs {
             return Err("sample data before mdat".to_owned());
@@ -596,21 +594,45 @@ mod tests {
     /// A parser holding the init segment of the audio fixture, and its track.
     fn audio_parser() -> (SegmentParser, u32) {
         let mut parser = SegmentParser::new();
-        let init = parser.append(&fixture("tiny-frag-a.mp4")).expect("append").init;
+        let init = parser
+            .append(&fixture("tiny-frag-a.mp4"))
+            .expect("append")
+            .init;
         (parser, init.expect("init").tracks[0].id)
+    }
+
+    /// Frames do not wait for the end of their `mdat`.
+    #[test]
+    fn samples_come_as_their_data_does() {
+        let (mut parser, track) = audio_parser();
+        let segment = uniform_runs(track, 4, &[3], 12);
+        let (most, rest) = segment.split_at(segment.len() - 3);
+        assert_eq!(parser.append(most).expect("append").samples.len(), 2);
+        assert_eq!(parser.append(rest).expect("append").samples.len(), 1);
+        assert_eq!(parser.append(&segment).expect("append").samples.len(), 3);
     }
 
     #[test]
     fn field_less_runs_are_limited() {
         let (mut parser, track) = audio_parser();
-        let good = parser.append(&uniform_runs(track, 4, &[3], 12)).expect("append");
+        let good = parser
+            .append(&uniform_runs(track, 4, &[3], 12))
+            .expect("append");
         assert_eq!(good.samples.len(), 3);
-        assert!(parser.append(&uniform_runs(track, 4, &[u32::MAX], 12)).is_err());
+        assert!(
+            parser
+                .append(&uniform_runs(track, 4, &[u32::MAX], 12))
+                .is_err()
+        );
 
         // Each run alone is within the limit.
         let (mut parser, track) = audio_parser();
         let half = MAX_SAMPLES as u32 / 2 + 1;
-        assert!(parser.append(&uniform_runs(track, 4, &[half, half], 12)).is_err());
+        assert!(
+            parser
+                .append(&uniform_runs(track, 4, &[half, half], 12))
+                .is_err()
+        );
     }
 
     #[test]

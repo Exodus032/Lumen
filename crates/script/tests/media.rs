@@ -726,11 +726,20 @@ fn an_ended_source_opens_again() {
 fn bytes_that_are_no_media_end_the_source() {
     let media = FakeMedia::new();
     let mut f = source(&media);
-    media.player(0).fail_append.store(2, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(f.eval("attempt(() => sb.appendBuffer(new Uint8Array(4)))"), "ok");
+    media
+        .player(0)
+        .fail_append
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        f.eval("attempt(() => sb.appendBuffer(new Uint8Array(4)))"),
+        "ok"
+    );
     f.ctx.run_pending(Instant::now());
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("log.join()"), "updatestart*,error,updateend,sourceended");
+    assert_eq!(
+        f.eval("log.join()"),
+        "updatestart*,error,updateend,sourceended"
+    );
     assert_eq!(f.eval("ms.readyState + ' ' + v.error.code"), "ended 3");
 }
 
@@ -746,5 +755,8 @@ fn a_detached_source_is_closed() {
     f.run("v.src = URL.createObjectURL(ms);");
     f.ctx.run_pending(Instant::now());
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("ms.readyState + ' ' + log.join()"), "open sourceclose,sourceopen");
+    assert_eq!(
+        f.eval("ms.readyState + ' ' + log.join()"),
+        "open sourceclose,sourceopen"
+    );
 }

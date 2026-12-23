@@ -174,8 +174,13 @@ impl SegmentParser {
                     if let (Some(cluster), Some(header)) = (&self.cluster, &self.header) {
                         let mut blocks = Vec::new();
                         parse_blocks(id, payload, cluster.time, header, &mut blocks);
+                        blocks.retain(|b| header.track(b.track).is_some());
                         for block in blocks {
                             self.time_block(block, frames);
+                        }
+                        // (A seven-byte block can lace 256 empty frames.)
+                        if frames.len() > MAX_SAMPLES {
+                            return Err("too many samples in one append".to_owned());
                         }
                     }
                 }
@@ -219,7 +224,11 @@ impl SegmentParser {
             let track = self.header.as_ref().and_then(|h| h.track(block.track));
             let stated = track.map_or(0.0, |t| t.default_duration_ns as f64 / 1e9);
             let usual = known.as_ref().map(|(_, length)| *length);
-            block.duration = if stated > 0.0 { stated } else { usual.unwrap_or(0.02) };
+            block.duration = if stated > 0.0 {
+                stated
+            } else {
+                usual.unwrap_or(0.02)
+            };
         }
         match known {
             Some((_, length)) => *length = block.duration,

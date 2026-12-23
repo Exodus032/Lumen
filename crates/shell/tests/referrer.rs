@@ -120,12 +120,27 @@ fn told(body: &str, policy: &str) -> String {
 fn navigations_by_script_and_links_say_where_they_come_from() {
     for (go, from) in [
         ("location.href = '/target'", FROM),
-        ("location.replace('https://b.test/target')", "https://a.test/"),
-        ("link('https://b.test/target', {}).click()", "https://a.test/"),
+        (
+            "location.replace('https://b.test/target')",
+            "https://a.test/",
+        ),
+        (
+            "link('https://b.test/target', {}).click()",
+            "https://a.test/",
+        ),
         ("link('/target', { rel: 'noreferrer' }).click()", ""),
-        ("link('https://b.test/target', { rel: 'nofollow NoReferrer' }).click()", ""),
-        ("link('/target', { referrerpolicy: 'origin' }).click()", "https://a.test/"),
-        ("link('https://b.test/target', { referrerpolicy: 'unsafe-url' }).click()", FROM),
+        (
+            "link('https://b.test/target', { rel: 'nofollow NoReferrer' }).click()",
+            "",
+        ),
+        (
+            "link('/target', { referrerpolicy: 'origin' }).click()",
+            "https://a.test/",
+        ),
+        (
+            "link('https://b.test/target', { referrerpolicy: 'unsafe-url' }).click()",
+            FROM,
+        ),
     ] {
         let page = format!(
             "<body><script>function link(href, attributes) {{

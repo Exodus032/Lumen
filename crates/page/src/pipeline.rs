@@ -17,8 +17,8 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
 };
 use lumen_common::net::{
-    CacheMode, Client, Destination, Initiator, Method, ReferrerPolicy, Request, Response, Source, Tainting,
-    is_internal_page,
+    CacheMode, Client, Destination, Initiator, Method, ReferrerPolicy, Request, Response, Source,
+    Tainting, is_internal_page,
 };
 use lumen_common::script::{DomEvent, EventTarget, NavigationTiming};
 use lumen_common::security::{DocSecurity, PermissionsPolicy, Sandbox};

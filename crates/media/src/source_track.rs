@@ -235,7 +235,9 @@ impl SourceTrack {
         // Then what does not follow on the position, farthest first.
         while self.bytes + added > self.quota
             && let Some(group) = self.samples.iter().rposition(|s| s.keyframe)
-            && self.range_at(clock).is_none_or(|near| self.samples[group].pts > near.1)
+            && self
+                .range_at(clock)
+                .is_none_or(|near| self.samples[group].pts > near.1)
         {
             self.cut(group, self.samples.len());
         }
@@ -415,10 +417,7 @@ impl SourceTrack {
         let ranges = &self.ranges;
         let end = ranges.last().filter(|r| self.eos && t >= r.1);
         let found = ranges.iter().find(within);
-        found
-            .or_else(|| ranges.iter().find(ahead))
-            .or(end)
-            .copied()
+        found.or_else(|| ranges.iter().find(ahead)).or(end).copied()
     }
 
     /// The sample decoding has to start with to show `t`.
@@ -644,7 +643,10 @@ mod tests {
         let mut track = video();
         track.append(film(0..40, 1));
         for i in 0..25 {
-            assert_eq!(track.take().map(|s| (s.pts * 10.0).round()), Some(f64::from(i)));
+            assert_eq!(
+                track.take().map(|s| (s.pts * 10.0).round()),
+                Some(f64::from(i))
+            );
         }
         // The group under way is replaced too: its old frames go on.
         for chunk in film(20..40, 2).chunks(3) {
@@ -718,7 +720,14 @@ mod tests {
     fn sound_starts_at_the_packet_of_the_position() {
         let mut track = SourceTrack::new(Kind::Audio, 1 << 20);
         let sound = film(0..30, 1).into_iter();
-        track.append(sound.map(|s| Sample { keyframe: true, ..s }).collect());
+        track.append(
+            sound
+                .map(|s| Sample {
+                    keyframe: true,
+                    ..s
+                })
+                .collect(),
+        );
         track.seek(1.55);
         assert_eq!(read(&mut track), frames(15..30, 1));
     }

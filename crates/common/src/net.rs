@@ -346,8 +346,9 @@ impl ReferrerPolicy {
                 return None;
             }
             ReferrerPolicy::Origin | ReferrerPolicy::StrictOrigin => false,
-            ReferrerPolicy::OriginWhenCrossOrigin
-            | ReferrerPolicy::StrictOriginWhenCrossOrigin => same || to.scheme() == "about",
+            ReferrerPolicy::OriginWhenCrossOrigin | ReferrerPolicy::StrictOriginWhenCrossOrigin => {
+                same || to.scheme() == "about"
+            }
             ReferrerPolicy::SameOrigin
             | ReferrerPolicy::NoReferrerWhenDowngrade
             | ReferrerPolicy::UnsafeUrl => true,
@@ -390,7 +391,7 @@ pub struct Source {
     /// `form-action` applies on every hop.
     pub form: Option<Arc<str>>,
     /// The document's address and how much of it the target learns.
-    pub referrer: Option<(Url, ReferrerPolicy)>,
+    pub referrer: Option<Arc<(Url, ReferrerPolicy)>>,
 }
 
 impl From<Origin> for Source {
@@ -436,7 +437,7 @@ impl Initiator {
         match url.scheme() {
             "file" => Initiator::LocalFile,
             _ => Initiator::Origin(Source {
-                referrer: Some((url.clone(), ReferrerPolicy::default())),
+                referrer: Some(Arc::new((url.clone(), ReferrerPolicy::default()))),
                 ..url.origin().into()
             }),
         }
@@ -458,7 +459,7 @@ impl Initiator {
     /// [`Source::referrer`].
     pub fn referrer(&self) -> Option<&(Url, ReferrerPolicy)> {
         match self {
-            Initiator::Origin(source) => source.referrer.as_ref(),
+            Initiator::Origin(source) => source.referrer.as_deref(),
             Initiator::Browser | Initiator::LocalFile => None,
         }
     }
@@ -467,9 +468,9 @@ impl Initiator {
     /// `referrerpolicy`).
     pub fn refer_with(&mut self, own: ReferrerPolicy) {
         if let Initiator::Origin(source) = self
-            && let Some((_, policy)) = &mut source.referrer
+            && let Some(referrer) = &mut source.referrer
         {
-            *policy = own;
+            Arc::make_mut(referrer).1 = own;
         }
     }
 
@@ -512,7 +513,7 @@ impl Client {
     /// It is at `url`, and tells others so much of that.
     pub fn set_referrer(&mut self, url: Url, policy: ReferrerPolicy) {
         if let Initiator::Origin(source) = &mut self.initiator {
-            source.referrer = Some((url.clone(), policy));
+            source.referrer = Some(Arc::new((url.clone(), policy)));
         }
         self.url = url;
         self.referrer_policy = policy;
@@ -1207,7 +1208,10 @@ mod tests {
         }
         let default = ReferrerPolicy::default();
         assert_eq!(default.referrer(&url("about:blank"), &from), None);
-        assert_eq!(ReferrerPolicy::of_header("origin, nonsense"), Some(ReferrerPolicy::Origin));
+        assert_eq!(
+            ReferrerPolicy::of_header("origin, nonsense"),
+            Some(ReferrerPolicy::Origin)
+        );
         assert_eq!(ReferrerPolicy::of_header(""), None);
     }
 

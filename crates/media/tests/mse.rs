@@ -211,3 +211,145 @@ fn a_quality_switch_loses_no_frame() {
     );
     assert_eq!(state.video_size, Some((320, 180)));
 }
+
+const SOUND: &str = "audio/mp4; codecs=\"mp4a.40.2\"";
+const PICTURE: &str = "video/mp4; codecs=\"avc1.42E01E\"";
+
+/// Two seconds of picture and sound, appended again and again for other times.
+struct Film {
+    player: Player,
+    buffers: [(u32, Vec<u8>); 2],
+    progress: Progress,
+}
+
+impl Film {
+    fn new() -> Film {
+        let _ = lumen_media::MediaEngine::new().media_foundation_available();
+        let mut player = Player::open_media_source(true, None);
+        player.set_volume(0.0, true);
+        let mut add = |mime, file| (player.add_source_buffer(mime).expect(mime), fixture(file));
+        let buffers = [
+            add(PICTURE, "tiny-frag-v.mp4"),
+            add(SOUND, "tiny-frag-a.mp4"),
+        ];
+        Film {
+            player,
+            buffers,
+            progress: Progress::new(),
+        }
+    }
+
+    fn append(&mut self, at: f64) {
+        for (sb, bytes) in &self.buffers {
+            self.player.set_timestamp_offset(*sb, at);
+            self.player.append(*sb, bytes).expect("append");
+        }
+    }
+
+    /// Everything the player reports up to `last`.
+    fn until(&mut self, last: PlayerEvent) -> Vec<PlayerEvent> {
+        self.progress = Progress::new();
+        let mut events = Vec::new();
+        while !events.contains(&last) {
+            self.progress.check(&self.player);
+            let _ = self.player.surface().current_frame();
+            events.extend(self.player.take_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        events
+    }
+}
+
+const ENOUGH: PlayerEvent = PlayerEvent::ReadyState(ReadyState::HaveEnoughData);
+
+/// The clock waits where script has not appended anything yet, and goes on
+/// from there.
+#[test]
+fn playback_waits_for_what_is_missing() {
+    let mut film = Film::new();
+    film.player.set_duration(100.0);
+    film.append(0.0);
+    film.player.play();
+    film.until(ENOUGH);
+    film.until(PlayerEvent::ReadyState(ReadyState::HaveCurrentData));
+    let dry = film.player.state();
+    assert!((1.8..2.1).contains(&dry.current_time), "{dry:?}");
+    film.append(2.0);
+    film.until(ENOUGH);
+    let again = film.player.state();
+    assert!((1.8..2.6).contains(&again.current_time), "{again:?}");
+}
+
+/// Played media stays buffered; a seek is done once its position is there.
+#[test]
+fn a_seek_far_ahead_is_done_when_the_place_is_appended() {
+    let mut film = Film::new();
+    film.player.set_duration(100.0);
+    film.append(0.0);
+    film.player.play();
+    film.until(ENOUGH);
+    film.player.seek(51.0);
+    let events = film.player.take_events();
+    let nothing = PlayerEvent::ReadyState(ReadyState::HaveMetadata);
+    assert!(events.contains(&nothing), "{events:?}");
+    film.append(20.0);
+    film.append(50.0);
+    let events = film.until(ENOUGH);
+    assert!(events.contains(&PlayerEvent::Seeked), "{events:?}");
+    let state = film.player.state();
+    assert!((51.0..52.1).contains(&state.current_time), "{state:?}");
+    // Back into what was played.
+    let buffered = film.player.state().buffered;
+    assert!(
+        buffered.last().is_some_and(|r| r.0 < 50.2 && r.1 > 51.8),
+        "{buffered:?}"
+    );
+    film.player.seek(50.5);
+    let events = film.until(ENOUGH);
+    assert!(events.contains(&PlayerEvent::Seeked), "{events:?}");
+}
+
+/// Replay, and seeking back after the end, append to an ended source.
+#[test]
+fn an_ended_film_plays_again() {
+    let mut film = Film::new();
+    film.player.set_duration(32.0);
+    film.append(30.0);
+    film.player.end_of_stream();
+    film.player.seek(30.5);
+    film.player.play();
+    film.until(PlayerEvent::Ended);
+    film.player.seek(0.0);
+    film.player.play();
+    film.append(0.0);
+    let events = film.until(PlayerEvent::ReadyState(ReadyState::HaveCurrentData));
+    assert!(events.contains(&PlayerEvent::Seeked), "{events:?}");
+    assert!(film.player.current_time() < 2.1);
+    for (sb, _) in &film.buffers {
+        film.player.remove(*sb, 30.0, f64::INFINITY);
+    }
+    film.player.set_duration(4.0);
+    film.append(2.0);
+    film.player.end_of_stream();
+    film.until(PlayerEvent::Ended);
+}
+
+/// `HTMLMediaElement.buffered` is what every track has.
+#[test]
+fn buffered_is_what_all_tracks_have() {
+    let mut film = Film::new();
+    film.append(0.0);
+    let [(picture, _), (sound, _)] = film.buffers;
+    film.player.remove(sound, 1.0, 1.5);
+    let whole = film.player.buffered(picture);
+    assert_eq!(whole.len(), 1, "{whole:?}");
+    let mut common = film.player.buffered(sound);
+    assert_eq!(common.len(), 2, "{common:?}");
+    common[1].1 = common[1].1.min(whole[0].1);
+    assert_eq!(film.player.state().buffered, common);
+    // A removed one does not count, and makes room for another.
+    film.player.remove_source_buffer(sound);
+    assert_eq!(film.player.state().buffered, whole);
+    assert!(film.player.add_source_buffer(SOUND).is_some());
+    assert!(film.player.state().buffered.is_empty());
+}

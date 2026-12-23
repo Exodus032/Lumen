@@ -17,8 +17,8 @@ use lumen_common::dom::{
 use lumen_common::geom::Point;
 use lumen_common::msg::{ConsoleLevel, DialogKind, DialogRequest, Disposition, EngineEvent};
 use lumen_common::net::{
-    CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, ReferrerPolicy, Request, ResponseHead,
-    Tainting,
+    CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, ReferrerPolicy, Request,
+    ResponseHead, Tainting,
 };
 use lumen_common::script::CustomHighlight;
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
@@ -3059,8 +3059,11 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     });
 
     // --- document facts -------------------------------------------------------------------
-    def!("docReferrer", |sh| sh
-        .with_doc(|d| d.referrer.as_deref().unwrap_or_default().to_owned()));
+    def!("docReferrer", |sh| sh.with_doc(|d| d
+        .referrer
+        .as_deref()
+        .unwrap_or_default()
+        .to_owned()));
     // The next navigation has a referrer policy of its own (empty: no more).
     def!("referWith", |sh, policy: String| sh
         .refers_with
