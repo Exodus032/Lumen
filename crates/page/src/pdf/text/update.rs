@@ -66,6 +66,12 @@ impl<'a> Update<'a> {
         number
     }
 
+    pub fn add_object(&mut self, object: Obj) -> Obj {
+        let number = self.number();
+        self.objects.insert(number, Body::Object(object));
+        Obj::Ref(number)
+    }
+
     pub fn add_stream(&mut self, dict: String, data: Vec<u8>) -> u32 {
         let number = self.number();
         self.objects.insert(number, Body::Stream(dict, data));

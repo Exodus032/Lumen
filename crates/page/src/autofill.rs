@@ -582,7 +582,8 @@ impl DocState {
     /// The credential of the login form around `anchor` (a field or a
     /// button of it) as the user submitted it.
     fn capture_login(&self, anchor: NodeId) -> Option<(NodeId, SubmittedCredential)> {
-        origin(&self.doc)?;
+        // A PDF's password is never offered for saving.
+        origin(&self.doc).filter(|_| self.pdf.is_none())?;
         let doc = &self.doc;
         let form = login_form(doc, &scope_inputs(doc, anchor))?;
         let value = |n: NodeId| forms::raw_value(doc, n).into_owned();
@@ -670,7 +671,7 @@ impl DocState {
     /// `all`: a press on the datalist indicator (every option, whatever is
     /// typed).
     fn autofill_query(&mut self, trigger: Trigger, all: bool) -> Option<AutofillQuery> {
-        let el = self.doc.focused()?;
+        let el = self.doc.focused().filter(|_| self.pdf.is_none())?;
         let t = suggestion_type(&self.doc, el)?;
         let value = forms::raw_value(&self.doc, el).into_owned();
         let login = origin(&self.doc)
@@ -731,7 +732,7 @@ impl DocState {
 
     /// The document's first login form, reported once.
     fn take_login_form(&mut self) -> Option<String> {
-        if self.forms.autofill.login_reported {
+        if self.forms.autofill.login_reported || self.pdf.is_some() {
             return None;
         }
         let origin = origin(&self.doc)?;

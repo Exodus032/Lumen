@@ -16,6 +16,10 @@ pub(crate) const INSET_BOTTOM: f32 = 7.0;
 pub(crate) const INSET_SIDE: f32 = 5.0;
 /// Gap between one page's bottom inset and the next page's top inset.
 pub(crate) const SEPARATOR: f32 = 4.0;
+/// Half the gap between the pages of a spread (at zoom 1).
+pub(crate) const SPINE: f32 = 1.0;
+/// The sidebar and its border.
+pub(crate) const SIDEBAR: f32 = 301.0;
 /// The scrollbar Chrome leaves out of fit-to-width.
 const SCROLLBAR: f32 = 15.0;
 
@@ -35,6 +39,8 @@ pub(crate) enum Fit {
     Width,
     /// The current page fits the viewport below the toolbar.
     Page,
+    /// Its height does (presentation mode).
+    Height,
     /// A zoom the user chose.
     Fixed,
 }
@@ -48,8 +54,51 @@ pub(crate) fn rotated(size: Size, rotation: u16) -> Size {
     }
 }
 
-/// Where every page goes at `zoom`, and the document size, for a viewport
-/// `width` CSS px wide.
+/// How the pages are arranged, and what the viewer's own parts take of the
+/// viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Arrangement {
+    pub rotation: u16,
+    /// Two pages side by side.
+    pub spreads: bool,
+    /// Height of the toolbar and width of the sidebar, if they show.
+    pub top: f32,
+    pub left: f32,
+}
+
+impl Arrangement {
+    /// The viewport without the viewer's parts.
+    pub fn area(&self, viewport: Size) -> Size {
+        Size::new(
+            (viewport.width - self.left).max(1.0),
+            (viewport.height - self.top).max(1.0),
+        )
+    }
+
+    /// The pages next to `page`, itself included.
+    pub fn spread(&self, page: usize) -> std::ops::Range<usize> {
+        if self.spreads {
+            page / 2 * 2..page / 2 * 2 + 2
+        } else {
+            page..page + 1
+        }
+    }
+
+    /// Width of the pages and the space beside them (at zoom 1).
+    fn width(&self, sizes: &[Size]) -> f32 {
+        let widest = sizes
+            .iter()
+            .map(|&s| rotated(s, self.rotation).width)
+            .fold(0.0, f32::max);
+        if self.spreads {
+            2.0 * (widest + INSET_SIDE + SPINE)
+        } else {
+            widest + 2.0 * INSET_SIDE
+        }
+    }
+}
+
+/// Where every page goes at a zoom, and the document size.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Layout {
     /// Each page's rect (document px).
@@ -57,27 +106,34 @@ pub(crate) struct Layout {
     pub size: Size,
 }
 
-pub(crate) fn layout(sizes: &[Size], rotation: u16, zoom: f32, width: f32) -> Layout {
-    let widest = sizes
-        .iter()
-        .map(|&s| rotated(s, rotation).width)
-        .fold(0.0, f32::max);
-    let doc_width = (widest + 2.0 * INSET_SIDE) * zoom;
-    let span = width.max(doc_width);
-    let mut y = TOOLBAR;
+/// The layout at `zoom` for a viewport `width` CSS px wide.
+pub(crate) fn layout(sizes: &[Size], how: &Arrangement, zoom: f32, width: f32) -> Layout {
+    let doc_width = how.width(sizes) * zoom;
+    let middle = how.left + (width - how.left).max(doc_width) / 2.0;
+    let mut y = how.top;
     let mut pages = Vec::with_capacity(sizes.len());
-    for &s in sizes {
-        let s = rotated(s, rotation);
-        let (w, h) = (s.width * zoom, s.height * zoom);
+    let separator = if how.spreads { 0.0 } else { SEPARATOR };
+    for row in sizes.chunks(if how.spreads { 2 } else { 1 }) {
         y += INSET_TOP * zoom;
-        pages.push(Rect::new((span - w) / 2.0, y, w, h));
-        y += h + (INSET_BOTTOM + SEPARATOR) * zoom;
+        let mut height = 0.0f32;
+        for (i, &s) in row.iter().enumerate() {
+            let s = rotated(s, how.rotation);
+            let (w, h) = (s.width * zoom, s.height * zoom);
+            let x = match (how.spreads, i) {
+                (false, _) => middle - w / 2.0,
+                (true, 0) => middle - SPINE * zoom - w,
+                (true, _) => middle + SPINE * zoom,
+            };
+            pages.push(Rect::new(x, y, w, h));
+            height = height.max(h);
+        }
+        y += height + (INSET_BOTTOM + separator) * zoom;
     }
     // The last page ends with its bottom inset, not a separator.
-    let height = y - SEPARATOR * zoom;
+    let height = y - separator * zoom;
     Layout {
         pages,
-        size: Size::new(doc_width, height),
+        size: Size::new(how.left + doc_width, height),
     }
 }
 
@@ -86,26 +142,32 @@ pub(crate) fn layout(sizes: &[Size], rotation: u16, zoom: f32, width: f32) -> La
 pub(crate) fn fit_zoom(
     fit: Fit,
     sizes: &[Size],
-    rotation: u16,
+    how: &Arrangement,
     viewport: Size,
     page: usize,
     current_zoom: f32,
 ) -> f32 {
-    let widest = sizes
+    let area = how.area(viewport);
+    let across = (area.width - SCROLLBAR).max(1.0);
+    let width_zoom = across / how.width(sizes);
+    // The tallest page of the spread.
+    let shown = sizes.get(how.spread(page)).or(sizes.get(page..));
+    let shown = shown.unwrap_or_default();
+    let tallest = shown
         .iter()
-        .map(|&s| rotated(s, rotation).width)
+        .map(|&s| rotated(s, how.rotation).height)
         .fold(0.0, f32::max);
-    let width_zoom = (viewport.width - SCROLLBAR).max(1.0) / (widest + 2.0 * INSET_SIDE);
+    let height_zoom = area.height / (tallest + INSET_TOP + INSET_BOTTOM);
     let zoom = match fit {
         Fit::Fixed => current_zoom,
         Fit::Auto => width_zoom.min(1.0),
         Fit::Width => width_zoom,
+        Fit::Page if how.spreads => width_zoom.min(height_zoom),
         Fit::Page => {
-            let s = rotated(sizes.get(page).copied().unwrap_or_default(), rotation);
-            let w = (viewport.width - SCROLLBAR).max(1.0) / (s.width + 2.0 * INSET_SIDE);
-            let h = (viewport.height - TOOLBAR).max(1.0) / (s.height + INSET_TOP + INSET_BOTTOM);
-            w.min(h)
+            let s = rotated(sizes.get(page).copied().unwrap_or_default(), how.rotation);
+            (across / (s.width + 2.0 * INSET_SIDE)).min(height_zoom)
         }
+        Fit::Height => height_zoom,
     };
     if zoom.is_finite() {
         zoom.clamp(MIN_ZOOM, MAX_ZOOM)
@@ -145,10 +207,10 @@ pub(crate) fn parse_zoom(text: &str) -> Option<f32> {
     (n.is_finite() && n > 0.0).then(|| (n / 100.0).clamp(MIN_ZOOM, MAX_ZOOM))
 }
 
-/// The page showing the most of itself between the toolbar and the
-/// viewport's bottom at document scroll `top` (the first on ties).
-pub(crate) fn most_visible(layout: &Layout, top: f32, viewport_height: f32) -> usize {
-    let (lo, hi) = (top + TOOLBAR, top + viewport_height);
+/// The page showing the most of itself between the toolbar (`bar` high) and
+/// the viewport's bottom at document scroll `top` (the first on ties).
+pub(crate) fn most_visible(layout: &Layout, top: f32, bar: f32, viewport_height: f32) -> usize {
+    let (lo, hi) = (top + bar, top + viewport_height);
     let mut best = (0, 0.0);
     for (i, r) in layout.pages.iter().enumerate() {
         if r.y > hi {
@@ -164,11 +226,11 @@ pub(crate) fn most_visible(layout: &Layout, top: f32, viewport_height: f32) -> u
 
 /// The document scroll offset that puts page `index`'s top inset right
 /// below the toolbar.
-pub(crate) fn page_top(layout: &Layout, index: usize, zoom: f32) -> f32 {
+pub(crate) fn page_top(layout: &Layout, index: usize, zoom: f32, bar: f32) -> f32 {
     layout
         .pages
         .get(index)
-        .map_or(0.0, |r| (r.y - INSET_TOP * zoom - TOOLBAR).max(0.0))
+        .map_or(0.0, |r| (r.y - INSET_TOP * zoom - bar).max(0.0))
 }
 
 /// The pixel size the rasterizer renders a vector image drawn over
@@ -194,6 +256,10 @@ pub(crate) fn device_size(width: f32, height: f32, limit: u64) -> Option<(u32, u
 /// The `/Title` of the PDF's document information dictionary (the trailer's
 /// `/Info` object, when it is not inside a compressed object stream).
 pub(crate) fn info_title(bytes: &[u8]) -> Option<String> {
+    // Encrypted titles come with the overview, as others do for sure.
+    if rfind(bytes, b"/Encrypt").is_some() {
+        return None;
+    }
     let info = rfind(bytes, b"/Info")?;
     let refs = &bytes[info + 5..bytes.len().min(info + 40)];
     let text = std::str::from_utf8(refs.get(..refs.iter().position(|&b| b == b'R')?)?).ok()?;
@@ -319,6 +385,13 @@ fn decode_text_string(raw: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    const PLAIN: Arrangement = Arrangement {
+        rotation: 0,
+        spreads: false,
+        top: TOOLBAR,
+        left: 0.0,
+    };
+
     const LETTER: Size = Size::new(816.0, 1056.0);
     const A4_LANDSCAPE: Size = Size::new(1122.67, 793.33);
 
@@ -326,20 +399,65 @@ mod tests {
     fn pages_stack_with_chromes_insets() {
         // Chrome at 1280 px, 100 %: the Letter page spans x 232..1048, its
         // top 3 px below the 56 px toolbar, the next page 14 px lower.
-        let l = layout(&[LETTER, LETTER], 0, 1.0, 1280.0);
+        let l = layout(&[LETTER, LETTER], &PLAIN, 1.0, 1280.0);
         assert_eq!(l.pages[0], Rect::new(232.0, 59.0, 816.0, 1056.0));
         assert_eq!(l.pages[1].y - l.pages[0].max_y(), 14.0);
         assert_eq!(l.size, Size::new(826.0, 59.0 + 1056.0 * 2.0 + 14.0 + 7.0));
         // Insets scale with the zoom; narrower pages centre on the widest.
-        let l = layout(&[LETTER, A4_LANDSCAPE], 0, 0.5, 400.0);
+        let l = layout(&[LETTER, A4_LANDSCAPE], &PLAIN, 0.5, 400.0);
         assert_eq!(l.pages[0].y, 56.0 + 1.5);
         assert_eq!(l.size.width, (1122.67 + 10.0) * 0.5);
         let span = l.size.width;
         assert!((l.pages[0].x - (span - 408.0) / 2.0).abs() < 0.01);
         assert!((l.pages[1].x - 2.5).abs() < 0.01);
         // A quarter turn swaps every page's sides.
-        let l = layout(&[LETTER], 90, 1.0, 1280.0);
+        let l = layout(
+            &[LETTER],
+            &Arrangement {
+                rotation: 90,
+                ..PLAIN
+            },
+            1.0,
+            1280.0,
+        );
         assert_eq!(l.pages[0].size(), Size::new(1056.0, 816.0));
+    }
+
+    #[test]
+    fn spreads_and_the_sidebar_make_room() {
+        // Chrome at 1500 px with its sidebar, 50 %: page 1 spans x
+        // 492..899, page 2 starts at 901, the next row is 5 px lower.
+        let how = Arrangement {
+            spreads: true,
+            left: SIDEBAR,
+            ..PLAIN
+        };
+        let sizes = [LETTER, LETTER, LETTER, A4_LANDSCAPE, LETTER];
+        let l = layout(&sizes, &how, 0.5, 1500.0);
+        assert!((l.pages[0].x - 492.0).abs() < 1.0 && (l.pages[0].max_x() - 900.0).abs() < 1.0);
+        assert!((l.pages[1].x - 901.0).abs() < 1.0);
+        assert_eq!(l.pages[0].y, 57.5);
+        assert_eq!(l.pages[2].y, 57.5 + 528.0 + 5.0);
+        assert_eq!(l.pages[4].x, l.pages[0].x);
+        assert_eq!(l.size.height, l.pages[4].max_y() + 3.5);
+        // Fitted, both pages show.
+        let v = Size::new(1500.0, 900.0);
+        let z = fit_zoom(Fit::Page, &sizes, &how, v, 3, 1.0);
+        assert!((0.52..0.54).contains(&z), "{z}");
+        // One page beside the sidebar: x 382..1198 at 1280 px.
+        let how = Arrangement {
+            left: SIDEBAR,
+            ..PLAIN
+        };
+        let l = layout(&[LETTER], &how, 1.0, 1280.0);
+        assert_eq!(l.pages[0].x, 382.5);
+        // Presenting: the page fills the height.
+        let how = Arrangement {
+            top: 0.0,
+            ..PLAIN
+        };
+        let z = fit_zoom(Fit::Height, &[LETTER], &how, Size::new(1920.0, 1066.0), 0, 1.0);
+        assert_eq!(z, 1.0);
     }
 
     #[test]
@@ -348,17 +466,17 @@ mod tests {
         let wide = Size::new(1280.0, 724.0);
         // Auto: 100 % when the widest page fits, else fit to width; Chrome
         // shows this document at 1280 → 100 %, at 700 px → page 1 493.6 px.
-        assert_eq!(fit_zoom(Fit::Auto, &[LETTER], 0, wide, 0, 3.0), 1.0);
-        let z = fit_zoom(Fit::Auto, &sizes, 0, Size::new(700.0, 724.0), 0, 1.0);
+        assert_eq!(fit_zoom(Fit::Auto, &[LETTER], &PLAIN, wide, 0, 3.0), 1.0);
+        let z = fit_zoom(Fit::Auto, &sizes, &PLAIN, Size::new(700.0, 724.0), 0, 1.0);
         assert!((816.0 * z - 493.6).abs() < 0.5, "{z}");
         // Width ignores the 100 % cap; page fits the height below the bar.
-        let z = fit_zoom(Fit::Width, &[LETTER], 0, wide, 0, 1.0);
+        let z = fit_zoom(Fit::Width, &[LETTER], &PLAIN, wide, 0, 1.0);
         assert!((z - 1265.0 / 826.0).abs() < 1e-4);
-        let z = fit_zoom(Fit::Page, &[LETTER], 0, wide, 0, 1.0);
+        let z = fit_zoom(Fit::Page, &[LETTER], &PLAIN, wide, 0, 1.0);
         assert!((z - 668.0 / 1066.0).abs() < 1e-4);
-        assert_eq!(fit_zoom(Fit::Fixed, &sizes, 0, wide, 0, 2.5), 2.5);
+        assert_eq!(fit_zoom(Fit::Fixed, &sizes, &PLAIN, wide, 0, 2.5), 2.5);
         assert_eq!(
-            fit_zoom(Fit::Width, &[LETTER], 0, Size::new(20.0, 10.0), 0, 1.0),
+            fit_zoom(Fit::Width, &[LETTER], &PLAIN, Size::new(20.0, 10.0), 0, 1.0),
             MIN_ZOOM
         );
     }
@@ -380,15 +498,15 @@ mod tests {
 
     #[test]
     fn current_page_and_page_tops() {
-        let l = layout(&[LETTER; 3], 0, 1.0, 1280.0);
+        let l = layout(&[LETTER; 3], &PLAIN, 1.0, 1280.0);
         // At the top page 1 fills the viewport.
-        assert_eq!(most_visible(&l, 0.0, 724.0), 0);
+        assert_eq!(most_visible(&l, 0.0, TOOLBAR, 724.0), 0);
         // Scrolled so page 2 starts a third of the way down: page 2 shows more.
         let top = l.pages[1].y - 56.0 - 200.0;
-        assert_eq!(most_visible(&l, top, 724.0), 1);
-        assert_eq!(page_top(&l, 0, 1.0), 0.0);
-        assert_eq!(page_top(&l, 2, 1.0), l.pages[2].y - 3.0 - 56.0);
-        assert_eq!(most_visible(&l, page_top(&l, 2, 1.0), 724.0), 2);
+        assert_eq!(most_visible(&l, top, TOOLBAR, 724.0), 1);
+        assert_eq!(page_top(&l, 0, 1.0, TOOLBAR), 0.0);
+        assert_eq!(page_top(&l, 2, 1.0, TOOLBAR), l.pages[2].y - 3.0 - 56.0);
+        assert_eq!(most_visible(&l, page_top(&l, 2, 1.0, TOOLBAR), TOOLBAR, 724.0), 2);
     }
 
     #[test]

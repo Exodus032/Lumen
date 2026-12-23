@@ -280,7 +280,7 @@ fn encrypted_files_open_with_either_password() {
 /// whether it needs the password.
 fn repaired(bytes: &[u8], password: &str) -> (Vec<u8>, bool) {
     let r = Reader::open(Arc::new(bytes.to_vec()), password).unwrap();
-    let (update, needs_password) = r.repairs();
+    let (_, update, needs_password) = r.updates(false, false);
     ([bytes, &update].concat(), needs_password)
 }
 

@@ -13,8 +13,10 @@ mod crypt;
 mod file;
 mod filter;
 mod font;
+mod forms;
 mod links;
 mod object;
+mod overview;
 mod tables;
 mod update;
 
@@ -26,7 +28,9 @@ use content::{Fonts, Interpreter, Matrix};
 use file::{File, MAX_STREAM, Page};
 pub(crate) use crypt::Refusal;
 pub(crate) use file::OpenError;
+pub(crate) use forms::{Edits, Field, Kind, Value};
 pub(super) use links::{Link, Target};
+pub(crate) use overview::{OutlineItem, Overview};
 use update::Update;
 
 /// Stands for the hyphen at the end of a line inside a word: not part of
@@ -49,6 +53,10 @@ pub(super) struct Char {
 pub(super) struct PageText {
     pub chars: Box<[Char]>,
     pub links: Box<[Link]>,
+    pub fields: Box<[Field]>,
+    /// The page has annotations Windows' renderer draws differently from
+    /// Chrome ([`Reader::updates`]).
+    pub fix: bool,
 }
 
 /// An open document; lives on one thread.
@@ -58,6 +66,7 @@ pub(super) struct Reader {
     /// Page index by object number.
     numbers: HashMap<u32, u32>,
     fonts: Fonts,
+    edits: Edits,
 }
 
 /// A page box, turned as shown.
@@ -67,6 +76,17 @@ struct View {
     matrix: Matrix,
     width: f64,
     height: f64,
+}
+
+impl View {
+    /// User space as it is, one unit large.
+    fn unit() -> View {
+        View {
+            matrix: Matrix::IDENTITY,
+            width: 1.0,
+            height: 1.0,
+        }
+    }
 }
 
 impl Reader {
@@ -84,32 +104,24 @@ impl Reader {
             pages,
             numbers,
             fonts: Fonts::default(),
+            edits: Edits::new(),
         })
     }
 
-    /// What Windows' renderer needs appended to the file to load it, if
-    /// anything: usable cross-reference data, keys in a form it knows. The
-    /// flag says whether the password still has to go with it.
-    pub fn repairs(&self) -> (Vec<u8>, bool) {
-        let mut update = Update::new(&self.file);
-        let encrypt = self
-            .file
-            .security()
-            .filter(|s| s.revision == 6)
-            .and_then(|s| s.as_revision_5());
-        let own_key = encrypt.is_some();
-        if let Some(dict) = encrypt {
-            update.set_encrypt(dict);
-        }
-        let whole = !self.file.sound();
-        if update.is_empty() && !whole {
-            return (Vec::new(), true);
-        }
-        (update.finish(whole), !own_key)
+    /// The keys in a form Windows' renderer knows and opens without a
+    /// password; `false` when they are already.
+    fn own_key(&self, update: &mut Update) -> bool {
+        let security = self.file.security().filter(|s| s.revision == 6);
+        let Some(dict) = security.and_then(|s| s.as_revision_5()) else {
+            return false;
+        };
+        update.set_encrypt(dict);
+        true
     }
 
-    pub fn page_count(&self) -> usize {
-        self.pages.len()
+    /// What the user changed (`Reader::updates` stores it).
+    pub fn set_edits(&mut self, edits: Edits) {
+        self.edits = edits;
     }
 
     pub fn page(&mut self, index: usize) -> PageText {
@@ -150,9 +162,12 @@ impl Reader {
             &resources,
             view.matrix,
         );
+        let (fields, fix) = self.fields(&dict, &view);
         PageText {
             chars: assembler.finish().into(),
             links: self.links(&dict, &view).into(),
+            fields: fields.into(),
+            fix,
         }
     }
 

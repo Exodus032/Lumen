@@ -999,12 +999,11 @@ impl lumen_common::media::PdfDocument for TestPdf {
     }
     fn render(
         &self,
-        index: usize,
-        width: u32,
-        height: u32,
+        request: lumen_common::media::PdfRender,
         done: lumen_common::media::PdfRenderDone,
     ) {
-        self.renders.lock().unwrap().push((index, width, height));
+        let (width, height) = request.size();
+        self.renders.lock().unwrap().push((request.page, width, height));
         done(Some(vec![128; width as usize * height as usize * 4]));
     }
 }
@@ -1104,8 +1103,9 @@ impl MediaService for TestMedia {
     }
     fn open_pdf(
         &self,
-        bytes: Arc<Vec<u8>>,
+        source: &lumen_common::media::PdfSource,
     ) -> Option<Result<Arc<dyn lumen_common::media::PdfDocument>>> {
+        let bytes = &source.bytes;
         if !self.pdf.load(Ordering::SeqCst) {
             return None;
         }
