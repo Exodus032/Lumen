@@ -882,7 +882,7 @@ impl Assembly<'_, '_, '_> {
             projected.extend(vertices.clip.iter().map(|clip| ctx.window(*clip)));
         }
         // Clip and set up triangles.
-        let mut geoms: Vec<TriGeom> = Vec::with_capacity(tris.len());
+        let mut geoms: Vec<Triangle> = Vec::new();
         for tri in tris.iter() {
             clip_triangle(ctx, vertices, projected, *tri, &mut geoms);
         }
@@ -1033,13 +1033,26 @@ impl<'a> FragCtx<'a> {
             z: 0.0,
             iw: 0.0,
         };
-        for (i, plane) in PLANES.iter().enumerate() {
-            let d = distance(plane, &clip);
-            out.code |= u16::from(d < 0.0 || d.is_nan()) << i;
+        // (`PLANES`; NaN is outside.)
+        let [x, y, z, w] = clip;
+        let inside = [
+            w >= -z,
+            w >= z,
+            GUARD * w >= -x,
+            GUARD * w >= x,
+            GUARD * w >= -y,
+            GUARD * w >= y,
+        ];
+        for (i, inside) in inside.into_iter().enumerate() {
+            out.code |= u16::from(!inside) << i;
         }
         match self.project(clip) {
             Some((p, z, iw)) => {
-                out.p = p.map(|v| (v * SUBPIXEL).round() as i64);
+                // (To the nearest: `f64` holds the sum exactly.)
+                out.p = p.map(|v| {
+                    let v = f64::from(v * SUBPIXEL);
+                    (v + 0.5f64.copysign(v)) as i64
+                });
                 (out.z, out.iw) = (z, iw);
                 if iw > 0.0 {
                     let (x0, y0, x1, y1) = self.bounds;
@@ -1113,9 +1126,26 @@ struct Projected {
     iw: f32,
 }
 
-#[derive(Clone, Copy)]
+/// A triangle that may cover pixels. (Draws have many: it is small.)
+struct Triangle {
+    /// Fixed-point window positions (×256), CCW (positive area). The guard
+    /// band keeps them small.
+    p: [[i32; 2]; 3],
+    z: [f32; 3],
+    iw: [f32; 3],
+    /// Vertex indices (into the draw's vertex list), in CCW order.
+    v: [u32; 3],
+    /// Flat varyings come from this vertex.
+    provoking: u32,
+    offset: f32,
+    /// First and last column and row (targets have at most 8192).
+    x: [i16; 2],
+    y: [i16; 2],
+    front: bool,
+}
+
+/// A [`Triangle`] with what walking its pixels needs.
 struct TriGeom {
-    /// Fixed-point window positions (×256), CCW (positive area).
     p: [[i64; 2]; 3],
     inv_area: f64,
     /// Change of each edge function per pixel to the right.
@@ -1123,16 +1153,9 @@ struct TriGeom {
     /// Top-left-rule ownership of each edge (pixels exactly on it).
     owns: [bool; 3],
     z: [f32; 3],
-    iw: [f32; 3],
     front: bool,
     min_x: i32,
     max_x: i32,
-    min_y: i32,
-    max_y: i32,
-    /// Vertex indices (into the draw's vertex list), in CCW order.
-    v: [usize; 3],
-    /// Flat varyings come from this vertex.
-    provoking: usize,
     offset: f32,
 }
 
@@ -1143,7 +1166,7 @@ fn clip_triangle(
     verts: &mut Vertices,
     projected: &mut Vec<Projected>,
     tri: [usize; 3],
-    out: &mut Vec<TriGeom>,
+    out: &mut Vec<Triangle>,
 ) {
     let provoking = tri[2];
     let corners = tri.map(|v| projected[v]);
@@ -1195,7 +1218,7 @@ fn triangle_geom(
     corners: [Projected; 3],
     v: [usize; 3],
     provoking: usize,
-) -> Option<TriGeom> {
+) -> Option<Triangle> {
     if corners.iter().any(|c| c.code & UNPROJECTABLE != 0) {
         return None;
     }
@@ -1243,13 +1266,16 @@ fn triangle_geom(
         iw.swap(1, 2);
         v.swap(1, 2);
     }
-    let area = area.abs();
-    // Edge i is opposite vertex i: (p1,p2), (p2,p0), (p0,p1).
-    let owns = [(1, 2), (2, 0), (0, 1)].map(|(a, b): (usize, usize)| {
-        let d = [p[b][0] - p[a][0], p[b][1] - p[a][1]];
-        // Left edges (going down) and top edges (horizontal, going left).
-        d[1] < 0 || (d[1] == 0 && d[0] < 0)
-    });
+    // A box of one pixel often misses the pixel's centre.
+    if reach == 0 && (min_x, min_y) == (max_x, max_y) {
+        let centre = [min_x, min_y].map(|v| i64::from(v) * 256 + 128);
+        let covers = [(1, 2), (2, 0), (0, 1)]
+            .into_iter()
+            .all(|(a, b)| edge_fx(p[a], p[b], centre) >= i64::from(!owns_edge(p[a], p[b])));
+        if !covers {
+            return None;
+        }
+    }
     // Polygon offset: factor × max depth slope + units × 2⁻²⁴.
     let offset = if ctx.state.polygon_offset_fill {
         let (x0, y0) = (p[0][0] as f32 / SUBPIXEL, p[0][1] as f32 / SUBPIXEL);
@@ -1269,24 +1295,24 @@ fn triangle_geom(
     } else {
         0.0
     };
-    let mut geom = TriGeom {
-        p,
-        inv_area: 1.0 / area as f64,
-        step: [0.0; 3],
-        owns,
+    Some(Triangle {
+        p: p.map(|p| p.map(|v| v as i32)),
         z,
         iw,
-        front,
-        min_x,
-        max_x,
-        min_y,
-        max_y,
-        v,
-        provoking,
+        v: v.map(|v| v as u32),
+        provoking: provoking as u32,
         offset,
-    };
-    geom.step = geom.edge_steps().map(|s| s as f64);
-    Some(geom)
+        x: [min_x as i16, max_x as i16],
+        y: [min_y as i16, max_y as i16],
+        front,
+    })
+}
+
+/// Whether points on the edge from `a` to `b` belong to the triangle: left
+/// edges (going down) and top edges (horizontal, going left) do.
+#[inline]
+fn owns_edge(a: [i64; 2], b: [i64; 2]) -> bool {
+    b[1] < a[1] || (b[1] == a[1] && b[0] < a[0])
 }
 
 /// Shade `tris` in order. The rows are split into bands; each band walks
@@ -1295,18 +1321,19 @@ fn shade_triangles(
     ctx: &FragCtx<'_>,
     targets: &mut Targets<'_>,
     verts: &Vertices,
-    tris: &[TriGeom],
+    tris: &[Triangle],
 ) -> u64 {
-    let Some(mut min_y) = tris.iter().map(|t| t.min_y).min() else {
+    let Some(min_y) = tris.iter().map(|t| t.y[0]).min() else {
         return 0;
     };
-    let max_y = tris.iter().map(|t| t.max_y).max().unwrap_or(min_y);
+    let max_y = tris.iter().map(|t| t.y[1]).max().unwrap_or(min_y);
+    let (mut min_y, max_y) = (i32::from(min_y), i32::from(max_y));
     if ctx.quads {
         min_y &= !1;
     }
     let pixels: i64 = tris
         .iter()
-        .map(|t| (t.max_y - t.min_y + 1) as i64 * (t.max_x - t.min_x + 1) as i64 / 2)
+        .map(|t| i64::from(t.y[1] - t.y[0] + 1) * i64::from(t.x[1] - t.x[0] + 1) / 2)
         .sum();
     let rows = (max_y - min_y + 1) as usize;
     let per_pixel = f64::from(10.0 + ctx.program.fs.weight());
@@ -1326,8 +1353,8 @@ fn shade_triangles(
     let bands = Band::split(targets, min_y, max_y, per);
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); bands.len()];
     for (i, t) in tris.iter().enumerate() {
-        let from = (t.min_y - min_y) as usize / per;
-        let to = (t.max_y - min_y) as usize / per;
+        let from = (i32::from(t.y[0]) - min_y) as usize / per;
+        let to = (i32::from(t.y[1]) - min_y) as usize / per;
         for list in &mut lists[from..=to] {
             list.push(i as u32);
         }
@@ -1967,7 +1994,7 @@ enum Source {
 struct FragShader<'a> {
     ctx: &'a FragCtx<'a>,
     verts: &'a Vertices,
-    tris: &'a [TriGeom],
+    tris: &'a [Triangle],
     machine: Machine<'a>,
     /// Lanes in use.
     n: usize,
@@ -1992,7 +2019,7 @@ impl<'a> FragShader<'a> {
     fn new(
         ctx: &'a FragCtx<'a>,
         verts: &'a Vertices,
-        tris: &'a [TriGeom],
+        tris: &'a [Triangle],
         quads: bool,
     ) -> FragShader<'a> {
         FragShader {
@@ -2078,12 +2105,13 @@ impl<'a> FragShader<'a> {
 
     /// Add the fragments of triangle `i` that lie in `band`.
     fn triangle(&mut self, band: &mut Band<'_>, i: usize) {
-        let geom = &self.tris[i];
-        let first = geom.min_y.max(band.first_row);
-        let last = geom.max_y.min(band.first_row + band.rows - 1);
+        let tri = &self.tris[i];
+        let first = i32::from(tri.y[0]).max(band.first_row);
+        let last = i32::from(tri.y[1]).min(band.first_row + band.rows - 1);
         if first > last {
             return;
         }
+        let geom = &TriGeom::new(tri);
         self.begin(band, Source::Triangle(i as u32));
         let source = Source::Triangle(i as u32);
         if self.multi.is_some() {
@@ -2211,19 +2239,19 @@ impl<'a> FragShader<'a> {
             // Interpolate; the primitive's last vertex supplies `flat` ones.
             let provoking = match run.source {
                 Source::Triangle(t) => {
-                    let geom = &self.tris[t as usize];
+                    let tri = &self.tris[t as usize];
                     for (((w0, w1), w2), sum) in w0
                         .iter_mut()
                         .zip(w1.iter_mut())
                         .zip(w2.iter_mut())
                         .zip(sums.iter_mut())
                     {
-                        let (a, b, c) = (*w0 * geom.iw[0], *w1 * geom.iw[1], *w2 * geom.iw[2]);
+                        let (a, b, c) = (*w0 * tri.iw[0], *w1 * tri.iw[1], *w2 * tri.iw[2]);
                         let s = a + b + c;
                         let s = if s.abs() < 1e-30 { 1e-30 } else { s };
                         (*w0, *w1, *w2, *sum) = (a / s, b / s, c / s, s);
                     }
-                    let [a, b, c] = geom.v.map(|v| self.verts.vary(v));
+                    let [a, b, c] = tri.v.map(|v| self.verts.vary(v as usize));
                     for (i, reg) in &program.smooth {
                         let out = self.machine.regs[*reg as usize].as_flat_mut();
                         let (a, b, c) = (a[*i], b[*i], c[*i]);
@@ -2236,7 +2264,7 @@ impl<'a> FragShader<'a> {
                             *o = a * w0 + b * w1 + c * w2;
                         }
                     }
-                    geom.provoking
+                    tri.provoking as usize
                 }
                 Source::Line(a, b, provoking) => {
                     for ((w0, w1), sum) in w0.iter().zip(w1.iter()).zip(sums.iter_mut()) {
@@ -2495,6 +2523,24 @@ fn clip_line(ctx: &FragCtx<'_>, verts: &mut Vertices, a: usize, b: usize) -> Opt
 }
 
 impl TriGeom {
+    fn new(tri: &Triangle) -> TriGeom {
+        let p = tri.p.map(|p| p.map(i64::from));
+        // Edge i is opposite vertex i: (p1,p2), (p2,p0), (p0,p1).
+        let edges = [(1, 2), (2, 0), (0, 1)];
+        let mut geom = TriGeom {
+            p,
+            inv_area: 1.0 / edge_fx(p[0], p[1], p[2]) as f64,
+            step: [0.0; 3],
+            owns: edges.map(|(a, b): (usize, usize)| owns_edge(p[a], p[b])),
+            z: tri.z,
+            front: tri.front,
+            min_x: tri.x[0].into(),
+            max_x: tri.x[1].into(),
+            offset: tri.offset,
+        };
+        geom.step = geom.edge_steps().map(|s| s as f64);
+        geom
+    }
     /// Edge function values at the centre of pixel `(x, y)` (exact: they
     /// stay below 2⁵³).
     fn edges(&self, x: i32, y: i32) -> [f64; 3] {
@@ -2533,6 +2579,19 @@ impl TriGeom {
     #[inline]
     fn span_from(&self, start: [f64; 3]) -> (i32, i32) {
         let (mut from, mut to) = (i64::from(self.min_x), i64::from(self.max_x));
+        if to - from < 4 {
+            // Fewer pixels than divisions.
+            let inside = |x: &i32| {
+                let dx = f64::from(x - self.min_x);
+                let each = |k: usize| start[k] + self.step[k] * dx >= f64::from(!self.owns[k]);
+                each(0) && each(1) && each(2)
+            };
+            let mut columns = self.min_x..=self.max_x;
+            let Some(from) = columns.find(inside) else {
+                return (0, -1);
+            };
+            return (from, from + columns.take_while(inside).count() as i32);
+        }
         let steps = self.edge_steps();
         for k in 0..3 {
             // Pixels exactly on an edge belong to one of its triangles.
