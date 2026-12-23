@@ -20,7 +20,7 @@ use lumen_common::msg::{
     PrintSettings, SessionEntry, TabId, TabMemory,
 };
 use lumen_common::script::{
-    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo,
+    DomEvent, EventTarget, ResourceTiming, ScriptContext, ScriptHost, ViewportInfo, Vital,
 };
 use lumen_common::security::{Sandbox, parse_origin};
 use lumen_common::style::{ColorScheme, MediaContext, StyleMap};
@@ -30,6 +30,7 @@ use crate::docs;
 use crate::input::Pointer;
 use crate::scripts::{FragmentMarks, MarkingParser};
 use crate::state::{DocState, Task};
+use crate::vitals::LONG_TASK;
 
 /// Most subresource fetches running at once per tab (PLAN.md §1.3).
 pub(crate) const MAX_PARALLEL: usize = 6;
@@ -111,6 +112,11 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    #[cfg(test)]
+    pub(crate) fn new(sink: Arc<dyn EventSink>, tab: TabId) -> Outbox {
+        Outbox { sink, tab }
+    }
+
     pub fn emit(&self, event: EngineEvent) {
         self.sink.send(self.tab, event);
     }
@@ -154,6 +160,14 @@ impl Waker {
         Waker {
             tx,
             parent: parent.map(Arc::new),
+        }
+    }
+
+    /// Queue `command` for the engine from anywhere.
+    pub(crate) fn send(&self, command: EngineCommand) {
+        let _ = self.tx.send(command);
+        if let Some(parent) = &self.parent {
+            parent.wake();
         }
     }
 
@@ -422,6 +436,8 @@ pub(crate) struct Engine {
     /// Finished subresource fetches, handed to the script context as
     /// `PerformanceResourceTiming` entries.
     pub(crate) resource_timings: Arc<Mutex<Vec<ResourceTiming>>>,
+    /// When the navigation to the document loading or shown started.
+    pub(crate) navigation_start: Instant,
     /// Requests the script realm finished (autofill's script sign-ins).
     pub(crate) net_done: Arc<std::sync::atomic::AtomicU64>,
     pub content: Content,
@@ -476,10 +492,10 @@ pub(crate) struct Engine {
     /// Markup for the frame's initial `about:srcdoc` navigation (consumed by
     /// the pipeline instead of a fetch).
     pub(crate) frame_srcdoc: Option<String>,
+    /// Its browsing context among the tab's.
+    pub(crate) place: crate::targets::Place,
     /// This frame engine's parent link for `postMessage`/frame scripting.
     pub(crate) frame_parent: Option<crate::frames::FrameParent>,
-    /// The `<iframe name>` this frame engine started with (`window.name`).
-    pub(crate) frame_name: Option<String>,
     /// Origin of the document that opened this tab with `window.open`
     /// (`window.opener`), for every document the tab shows.
     pub(crate) opener: Option<String>,
@@ -503,6 +519,7 @@ impl Drop for Engine {
         self.frames.clear();
         self.focus_frame = None;
         self.hover_frame = None;
+        self.place.leave();
     }
 }
 
@@ -513,9 +530,11 @@ impl Engine {
         sink: Arc<dyn EventSink>,
         port: CommandPort,
     ) -> Engine {
+        let out = Outbox { sink, tab };
         Engine {
             services,
-            out: Outbox { sink, tab },
+            place: crate::targets::Place::of_tab(out.clone(), port.wake.clone()),
+            out,
             wake: port.wake,
             wake_pending: false,
             script_wake_queued: Arc::new(AtomicBool::new(false)),
@@ -543,6 +562,7 @@ impl Engine {
             scroll_pending: false,
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
+            navigation_start: Instant::now(),
             net_done: Arc::default(),
             content: Content::Blank,
             frame_dirty: false,
@@ -569,7 +589,6 @@ impl Engine {
             sandbox: Sandbox::NONE,
             frame_srcdoc: None,
             frame_parent: None,
-            frame_name: None,
             opener: None,
             frame_inbox: None,
             frame_early: None,
@@ -618,8 +637,13 @@ impl Engine {
                 }
                 let mut trace = TurnTrace::start();
                 let name = trace.on().then(|| command_name(&cmd));
+                let input = matches!(cmd, EngineCommand::Input(_));
+                let began = Instant::now();
                 self.new_task();
                 self.guarded(|e| e.handle(cmd));
+                if input {
+                    self.long_task(began);
+                }
                 if let Some(name) = name {
                     trace.mark(name);
                     trace.report("command");
@@ -699,6 +723,9 @@ impl Engine {
                 }
                 if st.loader.busy() {
                     at(now + POLL_INTERVAL);
+                }
+                if st.doc.csp.as_ref().is_some_and(|csp| csp.pending()) {
+                    at(now);
                 }
                 if self.visible {
                     if self.frame_dirty || st.needs_update() {
@@ -894,6 +921,15 @@ impl Engine {
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
+                if matches!(
+                    event,
+                    InputEvent::MouseDown { .. }
+                        | InputEvent::KeyDown(_)
+                        | InputEvent::Wheel { .. }
+                ) && let Some(state) = self.state()
+                {
+                    state.borrow_mut().vitals.input(Instant::now());
+                }
                 if !matches!(event, InputEvent::MouseMove { .. })
                     && self.gc_cost < INPUT_GC_MAX_COST
                 {
@@ -1007,7 +1043,21 @@ impl Engine {
                         .deliver_window_message(message, &origin, from);
                 }
             }
+            EngineCommand::ContextMessage {
+                message,
+                origin,
+                from,
+                target,
+            } => {
+                let target = (target != "*").then(|| parse_origin(&target));
+                if self.accepts_message(target.as_ref()) {
+                    self.with_script(|ctx| ctx.deliver_context_message(message, &origin, from));
+                }
+            }
             EngineCommand::PopupClosed(handle) => {
+                if let Some(state) = self.state() {
+                    state.borrow_mut().popups.retain(|_, h| *h != handle);
+                }
                 if let Content::Page(page) = &self.content
                     && let Some(script) = &page.script
                 {
@@ -1054,7 +1104,7 @@ impl Engine {
     /// The `<iframe name>` of this frame's element changed: `window.name`
     /// follows it (a browsing-context rename does not reload the frame).
     fn set_script_window_name(&mut self, name: String) {
-        self.frame_name = Some(name.clone());
+        self.place.set_name(&name);
         self.with_script(|ctx| ctx.set_window_name(&name));
     }
 
@@ -1109,7 +1159,7 @@ impl Engine {
         // translates.
         if let Content::Page(page) = &self.content {
             let mut st = page.state.borrow_mut();
-            if st.layout.has_sticky() || !st.layout.anchored.is_empty() {
+            if st.layout.has_sticky() || !st.layout.anchored.is_empty() || st.scroll_driven {
                 st.repaint_all();
                 drop(st);
                 self.frame_dirty = true;
@@ -1163,6 +1213,7 @@ impl Engine {
             fetcher: Arc::new(crate::autofill::CountingFetcher {
                 inner: self.services.fetcher.clone(),
                 done: Arc::clone(&self.net_done),
+                timings: Arc::clone(&self.resource_timings),
             }),
             ..self.services.clone()
         };
@@ -1187,8 +1238,9 @@ impl Engine {
             let origin = parent.container.parent.origin.ascii_serialization();
             ctx.set_frame_info(&origin, false);
         }
-        if let Some(name) = &self.frame_name {
-            ctx.set_window_name(name);
+        let name = self.place.name();
+        if !name.is_empty() {
+            ctx.set_window_name(&name);
         }
         if let Some(origin) = &self.opener {
             ctx.set_opener(Some(origin));
@@ -1281,7 +1333,9 @@ impl Engine {
     pub fn with_activation<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> R {
         let state = self.state();
         if let Some(state) = &state {
-            state.borrow_mut().user_activation = true;
+            let mut st = state.borrow_mut();
+            st.user_activation = true;
+            st.user_activated = true;
         }
         let result = f(self);
         if let Some(state) = &state {
@@ -1295,12 +1349,32 @@ impl Engine {
     /// Everything due without a command: fetch completions, tasks, timers,
     /// the animation frame and the rendering update.
     fn turn(&mut self) {
+        let started = Instant::now();
+        self.turn_steps();
+        self.long_task(started);
+    }
+
+    /// Report the work since `started` when it was a long task.
+    fn long_task(&mut self, start: Instant) {
+        let duration = start.elapsed();
+        if duration >= LONG_TASK
+            && let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            script
+                .borrow_mut()
+                .vitals(vec![Vital::LongTask { start, duration }]);
+        }
+    }
+
+    fn turn_steps(&mut self) {
         let mut trace = TurnTrace::start();
         self.poll_frame_inbox();
         self.poll_frames();
         trace.mark("frames");
         if let Some(state) = self.state() {
             state.borrow_mut().poll_loader();
+            self.report_violations();
             self.pdf_poll();
             self.deliver_resource_timings();
             trace.mark("loader");
@@ -1349,6 +1423,9 @@ impl Engine {
         trace.mark("render");
         self.autofill_script_login_check();
         self.sync_frames();
+        if let Some(state) = self.state() {
+            state.borrow_mut().follow_early();
+        }
         self.maybe_finish_load();
         self.local_due = self.frames_due();
         trace.mark("finish");
@@ -1427,9 +1504,9 @@ impl Engine {
                 }
                 Some(Task::JavascriptUrl { url, activation }) => {
                     if activation {
-                        self.run_javascript_url(&url);
+                        self.with_activation(|engine| engine.run_own_script_url(&url));
                     } else {
-                        self.with_script(|ctx| ctx.run_javascript_url(&url));
+                        self.run_own_script_url(&url);
                     }
                 }
                 Some(Task::MediaInserted(node)) => {
@@ -1582,11 +1659,18 @@ impl Engine {
             return;
         }
         st.flush_layout();
+        if st.update_timelines() {
+            st.flush_layout();
+        }
         st.plan_motion();
         let key = (st.layout_epoch, st.highlight_epoch);
-        if st.highlights_key != Some(key) {
+        // (Custom highlights also change with the styles alone.)
+        if st.highlights_key != Some(key) || !st.custom_highlights.is_empty() {
             let spans = st.highlight_spans();
-            st.layout.highlights = spans;
+            if st.layout.highlights != spans {
+                st.patch_roots = None;
+                st.layout.highlights = spans;
+            }
             st.highlights_key = Some(key);
         }
         st.layout.css_images = Arc::clone(&st.css_images);
@@ -1629,8 +1713,23 @@ impl Engine {
         self.last_list_len = list.items.len();
         let size = st.layout.document_size;
         st.paint_dirty = false;
+        let (scroll, viewport) = (self.scroll, self.viewport);
+        let vitals = {
+            let st = &mut *st;
+            st.vitals
+                .frame(&st.doc, &st.layout, st.layout_epoch, scroll, viewport)
+        };
         drop(st);
         self.send_frame(list, size);
+        if let Content::Page(page) = &self.content
+            && let Some(script) = &page.script
+        {
+            let mut script = script.borrow_mut();
+            script.frame_sent();
+            if !vitals.is_empty() {
+                script.vitals(vitals);
+            }
+        }
         // The caret follows the frame that shows the new text.
         state.borrow_mut().sync_text_input();
         // Geometry changed: resize/intersection observers re-check.

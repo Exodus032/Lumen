@@ -324,3 +324,203 @@ fn anchored_boxes_follow_their_anchor_when_it_scrolls() {
         .document_rects(page.el("ftip"), Point::new(0.0, 300.0));
     assert_eq!((rects[0].x, rects[0].y), (100.0, 870.0));
 }
+
+const TRY_PAGE: &str = r#"<!doctype html><style>
+* { margin: 0 } body { height: 760px }
+#a { position: absolute; left: 100px; top: 700px; width: 80px; height: 40px; anchor-name: --a }
+.t { position: absolute; position-anchor: --a; position-area: bottom; width: 50px; height: 60px }
+#t1 { position-try-fallbacks: --none, --side }
+@position-try --side { position-area: right; width: 70px; margin-left: 10px; color: red }
+#t2 { position-try-fallbacks: --above }
+@position-try --above { position-area: none; top: auto; bottom: anchor(top); left: anchor(left); height: 30px }
+#t3 { position-try-fallbacks: --beside flip-inline }
+@position-try --beside { position-area: right; width: 60px; margin-left: 12px }
+#no { position: absolute; position-anchor: --a; position-area: bottom; width: 30px; height: 300px;
+      position-visibility: no-overflow }
+</style><div id=a></div><div id=t1 class=t></div><div id=t2 class=t></div><div id=t3 class=t></div><div id=no></div>"#;
+
+#[test]
+fn position_try_rules_are_options() {
+    let page = load(TRY_PAGE);
+    page.at("t1", 190.0, 690.0, 70.0, 60.0);
+    page.at("t2", 100.0, 670.0, 50.0, 30.0);
+    page.at("t3", 28.0, 690.0, 60.0, 60.0);
+}
+
+/// Boxes that overflow every option, or whose anchor is scrolled or clipped
+/// away, are laid out but neither shown nor hit.
+#[test]
+fn position_visibility_hides_boxes() {
+    let page = load(TRY_PAGE);
+    page.at("no", 125.0, 740.0, 30.0, 300.0);
+    assert_ne!(
+        page.tree.hit_test(Point::new(140.0, 750.0)),
+        Some(page.el("no"))
+    );
+
+    let clipped = |top: u32, more: &str| {
+        load(&format!(
+            r#"<!doctype html><style>* {{ margin: 0 }}
+#clip {{ position: absolute; left: 600px; top: 10px; width: 100px; height: 50px; overflow: hidden }}
+#ca {{ position: absolute; top: {top}px; width: 20px; height: 20px; anchor-name: --c }}
+#cb {{ position: absolute; position-anchor: --c; position-area: bottom right; width: 30px; height: 30px; {more} }}
+</style><div id=clip><div id=ca></div></div><div id=cb></div>"#
+        ))
+    };
+    let shown = |page: &Page| {
+        let r = page.rect("cb");
+        page.tree.hit_test(Point::new(r.x + 5.0, r.y + 5.0)) == Some(page.el("cb"))
+    };
+    let page = clipped(200, "");
+    page.at("cb", 620.0, 230.0, 30.0, 30.0);
+    assert!(!shown(&page));
+    assert!(shown(&clipped(30, "")));
+    assert!(shown(&clipped(200, "position-visibility: always")));
+}
+
+#[test]
+fn anchor_scope_limits_names_to_a_subtree() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 }
+.li { position: absolute; left: 400px; width: 60px; height: 20px; anchor-scope: --n }
+.li i { position: absolute; left: 5px; top: 3px; width: 10px; height: 10px; anchor-name: --n }
+.li b { position: absolute; position-anchor: --n; left: anchor(right); top: anchor(bottom); width: 20px; height: 5px }
+</style><div class=li style="top: 10px"><i></i><b id=s1></b></div>
+<div class=li style="top: 60px"><i></i><b id=s2></b></div>"#,
+    );
+    page.at("s1", 415.0, 23.0, 20.0, 5.0);
+    page.at("s2", 415.0, 73.0, 20.0, 5.0);
+}
+
+/// `field-sizing: content`: controls are as large as what they show.
+#[test]
+fn field_sizing_fits_the_content() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font-size: 16px }
+input, textarea, select { field-sizing: content; font: inherit; border: 0; padding: 0; display: block }
+</style><input id=a value="Hello"><input id=b placeholder="Search here"><input id=c>
+<input id=d value="Hello" style="min-width: 100px"><textarea id=e></textarea>
+<textarea id=f>one
+three</textarea><div style="width: 80px"><textarea id=g>one two three four</textarea></div>"#,
+    );
+    let size = |id: &str| (page.rect(id).width, page.rect(id).height);
+    let (w, line) = (size("a").0 / 5.0, size("a").1);
+    assert_eq!(size("b"), (11.0 * w, line));
+    assert_eq!(size("c"), (1.0, line));
+    assert_eq!(size("d"), (100.0, line));
+    assert_eq!(size("e"), (1.0, line));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.1;
+    assert!(size("f").0 == 5.0 * w && near(size("f").1, 2.0 * line));
+    // Wrapped at the width it is given.
+    assert_eq!(size("g").0, 80.0);
+    assert!(near(size("g").1, 2.0 * line));
+}
+
+/// A textarea sits on the line with its bottom margin edge.
+#[test]
+fn textareas_align_by_their_bottom_edge() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 }</style>
+<div id=line><textarea id=t style="height: 60px; border: 0; padding: 0">x</textarea></div>"#,
+    );
+    assert!(page.rect("line").height > page.rect("t").height);
+}
+
+/// Content wider than its line sticks out to the left of right-to-left
+/// text, however it is aligned; a list item's box is its own, without the
+/// marker.
+#[test]
+fn right_to_left_boxes() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font-size: 16px }
+#o { width: 40px; margin-left: 200px; direction: rtl; white-space: nowrap } #c { text-align: center }
+</style><div id=o><span id=a>0123456789</span><div id=c><span id=b>0123456789</span></div></div>
+<ol dir=rtl style="width: 300px"><li id=li>one</li></ol>
+<ol style="width: 300px"><li id=l2>one</li></ol>"#,
+    );
+    let x = |id: &str| {
+        page.tree
+            .visual_rects(page.el(id))
+            .iter()
+            .map(|r| r.x)
+            .fold(f32::MAX, f32::min)
+    };
+    assert_eq!(x("a"), 160.0);
+    assert_eq!(x("b"), 160.0);
+    assert_eq!(
+        page.tree.visual_rects(page.el("li")),
+        [Rect::new(
+            0.0,
+            page.rect("li").y,
+            300.0,
+            page.rect("li").height
+        )]
+    );
+    assert_eq!((x("l2"), page.rect("l2").width), (40.0, 300.0));
+}
+
+/// Vertical text: lines run down and stack to the left (`vertical-rl`) or
+/// to the right (`vertical-lr`); sizes, margins and percentages keep their
+/// physical meaning (rects as in Chrome with 8 px wide characters).
+#[test]
+fn vertical_writing_modes() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font: 16px/20px X }
+.b { position: absolute; writing-mode: vertical-rl }
+</style>
+<div class=b id=a style="left: 10px; top: 10px">Label</div>
+<div class=b id=b style="left: 60px; top: 10px; height: 80px; padding: 5px 10px; border-left: 3px solid red"
+  >aaaa bbbb <b id=b1>cccc</b> dddd</div>
+<div class=b id=c style="left: 180px; top: 10px; height: 80px; writing-mode: vertical-lr">aaaa bbbb <b id=c1>cccc</b></div>
+<div class=b id=d style="left: 300px; top: 10px; height: 100px"><p id=d1 style="margin-block: 10px 5px">x</p
+  ><div id=d2 style="writing-mode: horizontal-tb; width: 60px">flat</div></div>
+<div class=b id=e style="left: 420px; top: 10px; writing-mode: sideways-lr"><b id=e1>ab</b>cd</div>
+<div id=f style="position: absolute; left: 500px; top: 10px; width: 200px">
+  <div id=f1 style="writing-mode: vertical-rl">block</div><div id=f2>next</div></div>"#,
+    );
+    page.at("a", 10.0, 10.0, 20.0, 40.0);
+    // "aaaa bbbb" is 72 px long, 2 lines of 20 px.
+    page.at("b", 60.0, 10.0, 63.0, 90.0);
+    page.at("b1", 75.0, 15.0, 16.0, 32.0);
+    page.at("c1", 202.0, 10.0, 16.0, 32.0);
+    page.at("d", 300.0, 10.0, 95.0, 100.0);
+    page.at("d1", 365.0, 10.0, 20.0, 100.0);
+    page.at("d2", 300.0, 10.0, 60.0, 20.0);
+    page.at("e", 420.0, 10.0, 20.0, 32.0);
+    page.at("e1", 422.0, 26.0, 16.0, 16.0);
+    page.at("f1", 500.0, 10.0, 20.0, 40.0);
+    page.at("f2", 500.0, 50.0, 200.0, 20.0);
+
+    // The text of "Label" is found along its line, top to bottom.
+    let text = page.doc.children(page.el("a")).next().unwrap();
+    let hit = |x: f32, y: f32| page.tree.hit_test(Point::new(x, y));
+    assert_eq!(hit(20.0, 45.0), Some(text));
+    let r = page.tree.visual_rects(text)[0];
+    assert_eq!((r.width, r.height), (20.0, 40.0));
+}
+
+/// Ideographs stand upright in vertical text, Latin letters lie; with
+/// `text-orientation: upright` letters stand below each other.
+#[test]
+fn upright_characters_in_vertical_text() {
+    use lumen_common::layout::FragmentKind;
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font: 16px/20px X }
+div { position: absolute; top: 0; writing-mode: vertical-rl }
+</style><div id=a>日ab</div><div id=u style="left: 100px; text-orientation: upright">ab</div>"#,
+    );
+    let turns = |id: &str| {
+        let text = page.doc.children(page.el(id)).next();
+        let of = page.tree.fragments.iter().filter(|f| f.node == text);
+        of.map(|f| match &f.kind {
+            FragmentKind::Text(t) => (t.turn, t.text_range.clone()),
+            _ => panic!(),
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(turns("a"), [(0, 0..3), (1, 3..5)]);
+    assert_eq!(turns("u"), [(0, 0..1), (0, 1..2)]);
+    let text = page.doc.children(page.el("u")).next().unwrap();
+    let r = page.tree.visual_rects(text);
+    assert!(r[1].y >= r[0].max_y(), "{r:?}");
+}

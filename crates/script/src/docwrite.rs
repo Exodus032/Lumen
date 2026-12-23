@@ -173,7 +173,11 @@ impl ScriptParser {
                     self.record(parsed, child, path, &by_src);
                     doc.append_child(live, root);
                     // (Scripts and sheets in template contents are inert.)
-                    created.extend(map.iter().map(|&(_, new)| new).filter(|&n| doc.is_connected(n)));
+                    created.extend(
+                        map.iter()
+                            .map(|&(_, new)| new)
+                            .filter(|&n| doc.is_connected(n)),
+                    );
                 }
             }
             path.pop();

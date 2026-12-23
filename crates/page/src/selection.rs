@@ -12,6 +12,7 @@ use std::sync::Arc;
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::geom::Point;
 use lumen_common::layout::{FragmentKind, HighlightSpan, TextFragment};
+use lumen_common::script::CustomHighlight;
 use lumen_common::style::{Color, Display, PseudoElement, UserSelect, Visibility};
 
 use lumen_common::msg::{EngineEvent, Key, KeyEvent, Modifiers, NamedKey};
@@ -920,18 +921,67 @@ impl DocState {
         map
     }
 
+    /// The spans of a custom highlight: each text's nearest style for it
+    /// (its own or an ancestor's); text without one shows nothing.
+    fn custom_spans(
+        &self,
+        highlight: &CustomHighlight,
+        frags: &HashMap<NodeId, Vec<usize>>,
+        out: &mut Vec<HighlightSpan>,
+    ) {
+        for &(a, start, b, end) in &highlight.ranges {
+            if !self.doc.is_connected(a) || !self.doc.is_connected(b) {
+                continue;
+            }
+            let start = Boundary {
+                node: a,
+                offset: start,
+            };
+            let end = Boundary {
+                node: b,
+                offset: end,
+            };
+            for_each_in_range(&self.doc, start, end, |node, range| {
+                let Some((lo, hi)) = range else { return };
+                let Some(list) = frags.get(&node) else { return };
+                let Some(style) = self
+                    .doc
+                    .ancestors(node)
+                    .find_map(|a| self.styles.pseudo(a, highlight.which))
+                else {
+                    return;
+                };
+                for &i in list {
+                    let mut span =
+                        self.fragment_span(i, lo..hi, style.background_color, Some(style.color));
+                    if let Some(span) = &mut span {
+                        span.underline = style.text_decoration_line.underline;
+                    }
+                    out.extend(span);
+                }
+            });
+        }
+    }
+
     /// Find matches and the text selection as painted (layout must be up
     /// to date); `None` when nothing is highlighted.
     pub(crate) fn highlight_spans(&self) -> Option<Arc<[HighlightSpan]>> {
         let selection = self.selection.filter(|s| !s.is_collapsed());
         let find = self.find.as_ref().filter(|f| !f.matches.is_empty());
-        if selection.is_none() && find.is_none() && self.ime.is_none() {
+        if selection.is_none()
+            && find.is_none()
+            && self.ime.is_none()
+            && self.custom_highlights.is_empty()
+        {
             return None;
         }
         let frags = self.text_fragments();
         let mut spans = Vec::new();
         // The IME composition's underline, under the other highlights.
         self.composition_spans(&frags, &mut spans);
+        for highlight in &self.custom_highlights {
+            self.custom_spans(highlight, &frags, &mut spans);
+        }
         if let Some(find) = find {
             for (k, m) in find.matches.iter().enumerate() {
                 let background = if Some(k) == find.active {

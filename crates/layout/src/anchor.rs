@@ -96,6 +96,8 @@ impl Area {
 struct Choice {
     perm: Perm,
     area: Option<PositionArea>,
+    /// The `@position-try` rule: its index in [`AnchorStyle::rules`].
+    rule: Option<usize>,
 }
 
 /// An anchor-positioned box placed during this layout.
@@ -103,6 +105,8 @@ struct Choice {
 struct Placed {
     /// Its taffy style as built (the own styles before any rewrite).
     base: taffy::Style,
+    /// The same for each of [`AnchorStyle::rules`].
+    rules: Vec<taffy::Style>,
     /// Position options in the order they are tried.
     order: Vec<Choice>,
     /// Inset-modified containing block of the option last prepared, in the
@@ -138,6 +142,8 @@ pub(crate) struct Anchors {
     /// The containing block (layout node) of each out-of-flow box placed
     /// so far: out-of-flow boxes are positioned relative to it.
     oof_owner: HashMap<NodeId, NodeId>,
+    /// Popovers and the elements that opened them, their implicit anchors.
+    pub invokers: Vec<(DomId, DomId)>,
     placed: HashMap<NodeId, Placed>,
 }
 
@@ -147,6 +153,18 @@ impl Anchors {
         self.placed
             .iter()
             .filter_map(|(&b, p)| Some((b, p.default_anchor?)))
+    }
+
+    /// The positioned boxes that stick out of their containing block
+    /// whatever option is taken.
+    pub fn overflowing(tree: &BoxTree) -> impl Iterator<Item = DomId> + '_ {
+        let placed = tree.anchors.as_ref().map(|st| &st.placed);
+        placed
+            .into_iter()
+            .flatten()
+            .map(|(&b, _)| b)
+            .filter(|&b| !fits(tree, b, &tree.node(b).layout))
+            .filter_map(|b| tree.node(b).dom)
     }
 
     /// `(positioned box, containing block box, [x, y, width, height])` of
@@ -231,28 +249,74 @@ fn prepare_with(
             .or_else(|| st.placed.get(&node).map(|p| &p.order))?;
         let choice = *list.get(option)?;
         let options = list.len();
+        let own = match choice.rule.and_then(|k| a.rules.get(k)) {
+            Some((_, s)) => s,
+            None => &style,
+        };
+        let centered = |s| s == Some(ItemAlignment::AnchorCenter);
+        let uses = choice.area.is_some()
+            || own.anchor.as_ref().is_some_and(|a| a.uses_anchor())
+            || centered(own.align_self)
+            || centered(own.justify_self);
+        let default = if choice.rule.is_some() {
+            ctx.default_of(own)
+        } else {
+            ctx.default
+        };
         (
             order,
             options,
             ctx.geometry(a, choice),
-            ctx.default.and_then(|(n, _)| n),
+            default.filter(|_| uses).and_then(|(n, _)| n),
         )
     };
-    let base = &tree.node(node).taffy;
-    let p = st.placed.entry(node).or_insert_with(|| Placed {
-        base: base.clone(),
-        order: Vec::new(),
-        imcb: [0.0; 4],
-        default_anchor: None,
-        area: None,
-    });
+    let choice_rule = {
+        let list = order.as_ref().or(st.placed.get(&node).map(|p| &p.order));
+        list.and_then(|l| l.get(option)?.rule)
+    };
+    if let std::collections::hash_map::Entry::Vacant(e) = st.placed.entry(node) {
+        let base = tree.node(node).taffy.clone();
+        let rules = a
+            .rules
+            .iter()
+            .map(|(_, s)| {
+                let role = crate::convert::Role {
+                    in_flow_parent: false,
+                    replaced: base.item_is_replaced,
+                };
+                let own = crate::convert::taffy_style(
+                    s,
+                    crate::convert::Inner::Flow,
+                    role,
+                    &mut tree.calcs,
+                );
+                taffy::Style {
+                    size: own.size,
+                    min_size: own.min_size,
+                    max_size: own.max_size,
+                    margin: own.margin,
+                    ..base.clone()
+                }
+            })
+            .collect();
+        e.insert(Placed {
+            base,
+            rules,
+            order: Vec::new(),
+            imcb: [0.0; 4],
+            default_anchor: None,
+            area: None,
+        });
+    }
+    let p = st.placed.get_mut(&node)?;
     if let Some(order) = order {
         p.order = order;
     }
     p.imcb = g.imcb;
     p.default_anchor = default_anchor;
     p.area = g.from_area.then_some((owner, g.region));
-    let rewritten = g.style(&p.base);
+    let base = choice_rule.and_then(|k| p.rules.get(k)).unwrap_or(&p.base);
+    let rewritten = g.style(base);
     if tree.node(node).taffy != rewritten {
         tree.node_mut(node).taffy = rewritten;
         tree.clear_layout_cache(node);
@@ -399,6 +463,7 @@ enum Pos {
 }
 
 /// Inputs of one box's placement.
+#[derive(Clone, Copy)]
 struct Ctx<'t> {
     tree: &'t BoxTree,
     st: &'t Anchors,
@@ -449,10 +514,34 @@ impl<'t> Ctx<'t> {
             own_rtl: style.direction == Direction::Rtl,
             default: None,
         };
-        if let Some(PositionAnchor::Name(n)) = style.anchor.as_ref().map(|a| &a.position_anchor) {
-            ctx.default = ctx.find(n);
-        }
+        ctx.default = ctx.default_of(style);
         ctx
+    }
+
+    /// The default anchor under `style`.
+    fn default_of(&self, style: &ComputedStyle) -> Option<(Option<DomId>, Area)> {
+        let a = style.anchor.as_ref()?;
+        match &a.position_anchor {
+            PositionAnchor::Name(n) => self.find(n),
+            PositionAnchor::Normal if a.area.is_none() => None,
+            PositionAnchor::None => None,
+            // The implicit anchor: the element that opened the popover.
+            PositionAnchor::Auto | PositionAnchor::Normal => {
+                let own = self.tree.node(self.node).dom?;
+                let &(_, by) = self.st.invokers.iter().find(|(p, _)| *p == own)?;
+                let b = self.tree.nodes.iter().position(|n| n.dom == Some(by))?;
+                Some((Some(by), self.rect_of(NodeId::from(b))?))
+            }
+        }
+    }
+
+    /// The nearest box around `b` (or itself) whose `anchor-scope` covers
+    /// `name`.
+    fn scope_of(&self, b: NodeId, name: &str) -> Option<NodeId> {
+        std::iter::successors(Some(b), |&b| self.st.parent[usize::from(b)]).find(|&b| {
+            let scope = self.tree.node(b).style.property_text("anchor-scope");
+            scope.is_some_and(|s| &**s == "all" || s.split(", ").any(|n| n == name))
+        })
     }
 
     /// The anchor element named `name` and its border box.
@@ -462,10 +551,12 @@ impl<'t> Ctx<'t> {
                 .as_ref()
                 .is_some_and(|a| a.names.iter().any(|n| &**n == name))
         };
+        let scope = self.scope_of(self.node, name);
         self.st.named.iter().rev().find_map(|&cand| match cand {
             Named::Box(b) => {
                 let n = self.tree.node(b);
-                (b != self.node && has(&n.style)).then_some(())?;
+                (b != self.node && has(&n.style) && self.scope_of(b, name) == scope)
+                    .then_some(())?;
                 Some((n.dom, self.rect_of(b)?))
             }
             Named::Inline(dom) => {
@@ -473,7 +564,8 @@ impl<'t> Ctx<'t> {
                 let BoxKind::Inline(ic) = &self.tree.node(ifc).kind else {
                     return None;
                 };
-                has(&ic.boxes[index as usize].style).then_some(())?;
+                (has(&ic.boxes[index as usize].style) && self.scope_of(ifc, name) == scope)
+                    .then_some(())?;
                 Some((Some(dom), self.inline_rect(ifc, ic, index)?))
             }
         })
@@ -548,23 +640,28 @@ impl<'t> Ctx<'t> {
         let mut list = vec![Choice {
             perm: IDENTITY,
             area: None,
+            rule: None,
         }];
         for o in a.try_fallbacks.iter() {
             match o {
                 TryOption::Area(area) => list.push(Choice {
                     perm: IDENTITY,
                     area: Some(*area),
-                }),
-                // `@position-try` rules are not supported: such options
-                // are skipped as if the rule did not exist.
-                TryOption::Tactics { rule: Some(_), .. } => {}
-                TryOption::Tactics {
                     rule: None,
-                    tactics,
-                } => list.push(Choice {
-                    perm: tactics.iter().fold(IDENTITY, |p, &t| compose(p, t)),
-                    area: None,
                 }),
+                TryOption::Tactics { rule, tactics } => {
+                    let found = rule
+                        .as_ref()
+                        .map(|name| a.rules.iter().position(|(n, _)| n == name));
+                    // Skipped when no such rule exists.
+                    if found != Some(None) {
+                        list.push(Choice {
+                            perm: tactics.iter().fold(IDENTITY, |p, &t| compose(p, t)),
+                            area: None,
+                            rule: found.flatten(),
+                        });
+                    }
+                }
             }
         }
         if a.try_order != TryOrder::Normal && list.len() > 1 {
@@ -618,6 +715,19 @@ impl<'t> Ctx<'t> {
     }
 
     fn geometry(&self, a: &AnchorStyle, choice: Choice) -> Geometry {
+        if let Some((_, style)) = choice.rule.and_then(|k| a.rules.get(k)) {
+            let own = AnchorStyle::default();
+            let under = Ctx {
+                style,
+                default: self.default_of(style),
+                ..*self
+            };
+            let choice = Choice {
+                rule: None,
+                ..choice
+            };
+            return under.geometry(style.anchor.as_deref().unwrap_or(&own), choice);
+        }
         let perm = choice.perm;
         let mut inv = IDENTITY;
         for s in 0..4 {

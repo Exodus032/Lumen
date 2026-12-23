@@ -202,6 +202,9 @@ fn zero_is_length(prop: &str) -> bool {
             | "text-indent"
             | "background-size"
             | "mask-size"
+            | "text-emphasis-position"
+            | "offset-position"
+            | "offset-anchor"
             | "object-position"
             | "transform-origin"
             | "perspective-origin"
@@ -607,6 +610,31 @@ fn fn_post(name: &str, prop: &str, inner: String) -> String {
         | "repeating-conic-gradient" => gradient_args(&inner),
         "color-mix" => color_mix_args(&inner),
         // Scale factors are numbers; these filters end at 1.
+        "path" => path_args(&inner),
+        "ray" => {
+            let words: Vec<&str> = split_top(&inner, ' ')
+                .into_iter()
+                .filter(|w| *w != "closest-side")
+                .collect();
+            words.join(" ")
+        }
+        "inset" => {
+            let (edges, round) = inner
+                .split_once(" round ")
+                .map_or((&*inner, None), |(e, r)| (e, Some(r)));
+            let edges = collapse_sides(edges);
+            match round {
+                Some(r) => {
+                    let r: Vec<String> = r.split(" / ").map(collapse_sides).collect();
+                    match &r[..] {
+                        [a] if a == "0px" => edges,
+                        [a, b] if a == b => format!("{edges} round {a}"),
+                        _ => format!("{edges} round {}", r.join(" / ")),
+                    }
+                }
+                None => edges,
+            }
+        }
         "scale" | "scalex" | "scaley" | "scalez" | "scale3d" => {
             let factor = |a: &str| match a.strip_suffix('%').map(str::parse::<f64>) {
                 Some(Ok(v)) => num(v / 100.0),
@@ -821,17 +849,135 @@ fn split_string(s: &str) -> (&str, &str) {
 /// `linear(0, 1)` → `linear(0 0%, 1 100%)` (stops without positions are
 /// spread evenly, as Chrome serializes them).
 fn linear_easing(inner: &str) -> String {
-    let stops = split_top(inner, ',');
-    if stops.len() < 2 || stops.iter().any(|s| s.contains(' ')) {
+    // (output, position in %) of every point; an item with two positions
+    // is two points.
+    let mut points: Vec<(&str, Option<f64>)> = Vec::new();
+    for item in split_top(inner, ',') {
+        let parts = split_top(item, ' ');
+        let pct = |p: &str| p.strip_suffix('%').and_then(|v| v.parse::<f64>().ok());
+        let Some(&value) = parts.iter().find(|p| pct(p).is_none()) else {
+            return inner.to_owned();
+        };
+        let at: Vec<f64> = parts.iter().filter_map(|p| pct(p)).collect();
+        if at.is_empty() {
+            points.push((value, None));
+        }
+        points.extend(at.into_iter().map(|p| (value, Some(p))));
+    }
+    let n = points.len();
+    if n < 2 {
         return inner.to_owned();
     }
-    let n = stops.len() - 1;
-    stops
+    points[0].1.get_or_insert(0.0);
+    let last = points[n - 1].1.unwrap_or(100.0);
+    points[n - 1].1 = Some(last);
+    // Positions never go back; points without one are spread evenly.
+    let mut from = 0;
+    for i in 1..n {
+        let Some(at) = points[i].1 else { continue };
+        let start = points[from].1.unwrap_or(0.0);
+        let at = at.max(start);
+        points[i].1 = Some(at);
+        for (k, p) in points[from..i].iter_mut().enumerate().skip(1) {
+            let t = k as f64 / (i - from) as f64;
+            p.1 = Some(start + (at - start) * t);
+        }
+        from = i;
+    }
+    points
         .iter()
-        .enumerate()
-        .map(|(i, s)| format!("{s} {}%", num(i as f64 * 100.0 / n as f64)))
+        .map(|(v, p)| format!("{v} {}%", num(p.unwrap_or(0.0))))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Up to four sides in their shortest form.
+fn collapse_sides(s: &str) -> String {
+    let c = split_top(s, ' ');
+    let at = |i: usize| c.get(i).copied();
+    let Some(top) = at(0) else {
+        return s.to_owned();
+    };
+    let right = at(1).unwrap_or(top);
+    let bottom = at(2).unwrap_or(top);
+    let left = at(3).unwrap_or(right);
+    if left != right {
+        format!("{top} {right} {bottom} {left}")
+    } else if bottom != top {
+        format!("{top} {right} {bottom}")
+    } else if right != top {
+        format!("{top} {right}")
+    } else {
+        top.to_owned()
+    }
+}
+
+/// The arguments of `path()` with its data one command per letter, spaced
+/// (`M0 0L5 5` → `M 0 0 L 5 5`).
+fn path_args(inner: &str) -> String {
+    let (rule, data) = match inner.find('"') {
+        Some(i) => inner.split_at(i),
+        None => return inner.to_owned(),
+    };
+    let Some(d) = unquote(data) else {
+        return inner.to_owned();
+    };
+    let rule = rule.trim_start_matches("nonzero, ");
+    let mut out: Vec<String> = Vec::new();
+    for s in svgtypes::PathParser::from(d.as_str()) {
+        use svgtypes::PathSegment as S;
+        let Ok(s) = s else { break };
+        let (c, abs, args): (char, bool, Vec<f64>) = match s {
+            S::MoveTo { abs, x, y } => ('m', abs, vec![x, y]),
+            S::LineTo { abs, x, y } => ('l', abs, vec![x, y]),
+            S::HorizontalLineTo { abs, x } => ('h', abs, vec![x]),
+            S::VerticalLineTo { abs, y } => ('v', abs, vec![y]),
+            S::CurveTo {
+                abs,
+                x1,
+                y1,
+                x2,
+                y2,
+                x,
+                y,
+            } => ('c', abs, vec![x1, y1, x2, y2, x, y]),
+            S::SmoothCurveTo { abs, x2, y2, x, y } => ('s', abs, vec![x2, y2, x, y]),
+            S::Quadratic { abs, x1, y1, x, y } => ('q', abs, vec![x1, y1, x, y]),
+            S::SmoothQuadratic { abs, x, y } => ('t', abs, vec![x, y]),
+            S::EllipticalArc {
+                abs,
+                rx,
+                ry,
+                x_axis_rotation,
+                large_arc,
+                sweep,
+                x,
+                y,
+            } => (
+                'a',
+                abs,
+                vec![
+                    rx,
+                    ry,
+                    x_axis_rotation,
+                    f64::from(large_arc),
+                    f64::from(sweep),
+                    x,
+                    y,
+                ],
+            ),
+            S::ClosePath { abs } => ('z', abs, Vec::new()),
+        };
+        // `Z` and `z` are the same command.
+        let c = if abs || c == 'z' {
+            c.to_ascii_uppercase()
+        } else {
+            c
+        };
+        out.push(c.to_string());
+        out.extend(args.into_iter().map(num));
+    }
+    format!("{rule}{}", quote(&out.join(" ")))
 }
 
 // ---------------------------------------------------------------- colors
@@ -1678,7 +1824,11 @@ fn post(prop: &str, s: String) -> String {
         | "object-position"
         | "perspective-origin"
         | "offset-anchor"
-        | "offset-position" => positions(&s),
+        | "offset-position"
+            if !matches!(s.as_str(), "auto" | "normal") =>
+        {
+            positions(&s)
+        }
         "transform-origin" => {
             let c: Vec<&str> = s.split(' ').collect();
             if c.len() == 3 && !V_KEYWORDS.contains(&c[1]) && !H_KEYWORDS.contains(&c[1]) {
@@ -1713,7 +1863,9 @@ fn post(prop: &str, s: String) -> String {
                 [a, axis @ ("x" | "y")] => format!("{axis} {a}"),
                 [x, y, z, a] | [a, x, y, z]
                     if a.ends_with(|c: char| c.is_ascii_alphabetic())
-                        && [x, y, z].iter().all(|v| v.trim_end_matches("deg").parse::<f64>().is_ok()) =>
+                        && [x, y, z]
+                            .iter()
+                            .all(|v| v.trim_end_matches("deg").parse::<f64>().is_ok()) =>
                 {
                     // A bare 0 among the axis numbers was read as an angle.
                     let n = |v: &str| v.trim_end_matches("deg").to_owned();
@@ -1729,12 +1881,50 @@ fn post(prop: &str, s: String) -> String {
         }
         "text-decoration-line" => {
             let order = ["underline", "overline", "line-through", "blink"];
-            let found: Vec<&str> = order
-                .into_iter()
-                .filter(|o| s.split(' ').any(|w| w == *o))
-                .collect();
-            if found.is_empty() { s } else { found.join(" ") }
+            in_order(&s, &order)
         }
+        "scroll-snap-type" => s.trim_end_matches(" proximity").to_owned(),
+        // The box a shape is drawn in by default.
+        "clip-path" => s
+            .strip_suffix(" border-box")
+            .filter(|t| t.ends_with(')'))
+            .map(str::to_owned)
+            .unwrap_or(s),
+        "border-image-slice" if s.starts_with("fill ") => format!("{} fill", &s[5..]),
+        "border-image-repeat" => match s.split_once(' ') {
+            Some((a, b)) if a == b => a.to_owned(),
+            _ => s,
+        },
+        "paint-order" if s != "normal" => {
+            const ORDER: [&str; 3] = ["fill", "stroke", "markers"];
+            let given = split_top(&s, ' ');
+            // The fewest leading words that still imply this order.
+            let complete = |n: usize| -> Vec<&str> {
+                let mut v = given[..n].to_vec();
+                v.extend(ORDER.iter().filter(|w| !given[..n].contains(w)));
+                v
+            };
+            let all = complete(given.len());
+            let n = (1..=given.len())
+                .find(|&n| complete(n) == all)
+                .unwrap_or(given.len());
+            given[..n].join(" ")
+        }
+        "font-size-adjust" => s.trim_start_matches("ex-height ").to_owned(),
+        "font-style" if s == "oblique 0deg" => "normal".into(),
+        "font-synthesis" => in_order(&s, &["weight", "style", "small-caps"]),
+        "text-underline-position" => in_order(&s, &["from-font", "under", "left", "right"]),
+        "text-indent" => {
+            let mut words = split_top(&s, ' ');
+            words.sort_by_key(|w| match *w {
+                "hanging" => 1,
+                "each-line" => 2,
+                _ => 0,
+            });
+            words.join(" ")
+        }
+        "position-area" => crate::properties::position_area_text(&s).unwrap_or(s),
+        "position-visibility" if s == "anchors-visible" => "anchor-visible".into(),
         "text-box-edge" if s == "text text" => "text".into(),
         "text-box" if s != "normal" => {
             let (mut trim, mut edge) = ("trim-both", Vec::new());
@@ -1764,11 +1954,7 @@ fn post(prop: &str, s: String) -> String {
         }
         "contain" => {
             let order = ["size", "inline-size", "layout", "style", "paint"];
-            let found: Vec<&str> = order
-                .into_iter()
-                .filter(|o| s.split(' ').any(|w| w == *o))
-                .collect();
-            if found.is_empty() { s } else { found.join(" ") }
+            in_order(&s, &order)
         }
         "box-shadow" | "text-shadow" => shadow(&s),
         "font-family" => split_top(&s, ',')
@@ -1858,6 +2044,20 @@ fn post(prop: &str, s: String) -> String {
         }),
         "stroke-dasharray" if !s.contains(',') => s.split(' ').collect::<Vec<_>>().join(", "),
         _ => s,
+    }
+}
+
+/// The keywords of `s` in the property's canonical `order`.
+fn in_order(s: &str, order: &[&str]) -> String {
+    let found: Vec<&str> = order
+        .iter()
+        .copied()
+        .filter(|o| s.split(' ').any(|w| w == *o))
+        .collect();
+    if found.is_empty() {
+        s.to_owned()
+    } else {
+        found.join(" ")
     }
 }
 

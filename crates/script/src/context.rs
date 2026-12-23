@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
+use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::script::{
-    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, PostedMessage,
-    ResourceTiming, ScriptContext, ScriptHost,
+    ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, NavigateEvent,
+    NavigateResult, NavigationType, PostedMessage, ResourceTiming, ScriptContext, ScriptHost,
 };
 use lumen_common::{EngineServices, Url};
 use rquickjs::allocator::RustAllocator;
@@ -292,10 +293,8 @@ impl JsContext {
                 let mut opts = EvalOptions::default();
                 opts.filename = Some("lumen:prelude".to_owned());
                 let i: Object = ctx.eval_with_options(PRELUDE_MIN.as_str(), opts)?;
-                let enforced = shared.with_doc(|d| {
-                    let inherit = parent.map(|p| &p.shared.trusted);
-                    shared.trusted.init(d, inherit).required_by.is_some()
-                });
+                natives::sync_policies(&ctx, &shared);
+                let enforced = shared.with_doc(|d| shared.trusted.of(d).required_by.is_some());
                 if enforced {
                     i.get::<_, Function>("loadChunk")?
                         .call::<_, ()>(("trusted",))?;
@@ -364,6 +363,7 @@ impl JsContext {
         }
         let out = enter(s, &self.context, |ctx| {
             let i = internals.clone().restore(&ctx).ok()?;
+            natives::sync_policies(&ctx, s);
             // The page may have changed the tree since the last entry:
             // live collections must not reuse their cached lists.
             self.call::<_, ()>(&ctx, &i, "mark", ());
@@ -582,7 +582,9 @@ impl JsContext {
             if s.net.borrow_mut().cancelled.remove(&done.id) {
                 continue;
             }
-            if let Err(e) = &done.result {
+            if let Err(e) = &done.result
+                && e != POLICY_REFUSAL
+            {
                 s.console(ConsoleLevel::Error, e, None);
             }
             let started = Instant::now();
@@ -610,7 +612,9 @@ impl JsContext {
                 }
                 Ok(Err(e)) => self.report_error(ctx, i, e),
                 Err(message) => {
-                    s.console(ConsoleLevel::Error, &message, None);
+                    if message != POLICY_REFUSAL {
+                        s.console(ConsoleLevel::Error, &message, None);
+                    }
                     self.call::<_, ()>(ctx, i, "netFail", (id,));
                 }
             }
@@ -738,7 +742,9 @@ impl JsContext {
                 );
             }
             FromWorker::LoadFailed(message) => {
-                s.console(ConsoleLevel::Error, &message, None);
+                if !message.is_empty() {
+                    s.console(ConsoleLevel::Error, &message, None);
+                }
                 self.call::<_, ()>(ctx, i, "workerLoadFailed", (id,));
             }
             FromWorker::Console(level, text) => {
@@ -871,7 +877,7 @@ impl Drop for JsContext {
         // Release every JS value held on the Rust side while the runtime lives.
         self.shared.rejections.borrow_mut().clear();
         self.shared
-            .trusted
+            .gate
             .clear(self.context.as_raw().as_ptr() as usize);
         self.patterns.borrow_mut().clear();
         self.internals = None;
@@ -1328,6 +1334,22 @@ impl ScriptContext for JsContext {
         .unwrap_or_else(|| Err("JavaScript context is unavailable".to_owned()))
     }
 
+    fn security_violation(&mut self, violation: &lumen_common::csp::Violation) {
+        let s = self.shared.clone();
+        self.run(|ctx, i| {
+            let (status, url) = s.with_doc(|d| {
+                let status = d.csp.as_ref().map_or(0, |csp| csp.status());
+                (status, d.url.to_string())
+            });
+            match crate::csp::event_init(ctx, violation, status, &url) {
+                Ok(args) => {
+                    self.call::<_, ()>(ctx, i, "cspViolation", args);
+                }
+                Err(e) => self.report_error(ctx, i, e),
+            }
+        });
+    }
+
     fn mute_script(&mut self, url: &Url) {
         self.run(|ctx, _| {
             if crate::muted::mute(ctx, url.as_str()).is_ok() {
@@ -1340,6 +1362,7 @@ impl ScriptContext for JsContext {
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
         let s = self.shared.clone();
         s.current_script.set(element);
+        remember_nonce(&s, element, url.as_str());
         let buffering = element.is_some() && s.ready_state.get() == ReadyState::Loading;
         *s.write_buffer.borrow_mut() = buffering.then(String::new);
         let strip = source.len() >= STRIP_SOURCE_MIN
@@ -1374,9 +1397,11 @@ impl ScriptContext for JsContext {
             inline.into()
         };
         let meta_url = url.as_str().to_owned();
+        remember_nonce(&s, element, &name);
         // Its imports start fetching in parallel before the loader asks.
+        let nonce = nonce_of(&s, &name);
         s.module_prefetch
-            .prefetch_imports(&module_fetch_context(&s), &meta_url, source);
+            .prefetch_imports(&module_fetch_context(&s), &meta_url, source, &nonce);
         self.run_with(self.shared.limits.script_timeout, |ctx, i| {
             let run = || -> rquickjs::Result<()> {
                 let m = Module::declare(ctx.clone(), name, source)?;
@@ -1432,8 +1457,14 @@ impl ScriptContext for JsContext {
         match (target, event.event_type) {
             (EventTarget::Node(NodeId::ROOT), "readystatechange") => {
                 s.ready_state.set(match s.ready_state.get() {
-                    ReadyState::Loading => ReadyState::Interactive,
-                    _ => ReadyState::Complete,
+                    ReadyState::Loading => {
+                        s.mark_nav_timing(4);
+                        ReadyState::Interactive
+                    }
+                    _ => {
+                        s.mark_nav_timing(5);
+                        ReadyState::Complete
+                    }
                 })
             }
             (EventTarget::Node(NodeId::ROOT), "DOMContentLoaded") => {
@@ -1557,52 +1588,73 @@ impl ScriptContext for JsContext {
         }
     }
 
+    fn navigate_event(&mut self, nav: &NavigateEvent<'_>) -> NavigateResult {
+        if !self.shared.navigation_api.get() {
+            return NavigateResult::Proceed;
+        }
+        let answer = self.run(|ctx, i| {
+            let args = (
+                nav.kind.as_str(),
+                nav.url.as_str(),
+                nav.same_document,
+                nav.user_initiated,
+                nav.cancelable,
+                nav.source.map(|n| n.index() as u32),
+                vec![
+                    nav.download.map(str::to_owned),
+                    nav.entry.map(natives::nav_name),
+                ],
+            );
+            self.call::<_, i32>(ctx, i, "navigateEvent", args)
+                .unwrap_or(0)
+        });
+        match answer {
+            Some(1) => NavigateResult::Stop,
+            Some(2) => NavigateResult::KeepScroll,
+            _ => NavigateResult::Proceed,
+        }
+    }
+
+    fn navigated(&mut self, kind: NavigationType) {
+        if self.shared.navigation_api.get() {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "navigated", (kind.as_str(),)));
+        }
+    }
+
     fn resource_timing(&mut self, timing: &ResourceTiming) {
         let id = self.shared.record_perf_resource(timing);
         if !self.shared.perf_win_loaded.get() {
             return;
         }
-        let row = self
-            .shared
-            .perf_resources
-            .borrow()
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| {
-                (
-                    r.id,
-                    r.url.to_string(),
-                    r.initiator.to_string(),
-                    r.start,
-                    r.duration,
-                    r.transfer_size as f64,
-                    r.encoded_body_size as f64,
-                    r.decoded_body_size as f64,
-                )
-            });
-        let Some((id, url, initiator, start, duration, transfer, encoded, decoded)) = row else {
-            return;
-        };
         self.run(|ctx, i| {
-            let build = || -> rquickjs::Result<Array<'_>> {
-                let a = Array::new(ctx.clone())?;
-                a.set(0, id as f64)?;
-                a.set(1, url.as_str())?;
-                a.set(2, initiator.as_str())?;
-                a.set(3, start)?;
-                a.set(4, duration)?;
-                a.set(5, transfer)?;
-                a.set(6, encoded)?;
-                a.set(7, decoded)?;
-                Ok(a)
+            let build = || -> rquickjs::Result<Option<Array<'_>>> {
+                let rows = self.shared.perf_resources.borrow();
+                rows.iter()
+                    .find(|r| r.id == id)
+                    .map(|r| crate::vitals::resource_row(ctx, &self.shared, r))
+                    .transpose()
             };
             match build() {
-                Ok(a) => {
-                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (a,));
+                Ok(None) => {}
+                Ok(Some(row)) => {
+                    let _ = self.call::<_, ()>(ctx, i, "perfResourceAdded", (row,));
                 }
                 Err(e) => self.report_error(ctx, i, e),
             }
         });
+    }
+
+    fn vitals(&mut self, entries: Vec<lumen_common::script::Vital>) {
+        let kinds = crate::vitals::record(&self.shared, entries);
+        if kinds & self.shared.vitals_wanted.get() != 0 {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "vitalsReady", ()));
+        }
+    }
+
+    fn frame_sent(&mut self) {
+        if self.shared.frame_wanted.replace(false) {
+            self.run(|ctx, i| self.call::<_, ()>(ctx, i, "frameSent", ()));
+        }
     }
 
     fn paint_timing(&mut self, first_paint: bool, first_contentful: bool) {
@@ -1797,6 +1849,17 @@ impl ScriptContext for JsContext {
         });
     }
 
+    fn deliver_context_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(
+                ctx,
+                i,
+                "deliverMessage",
+                (message.json(), origin, false, 0, from),
+            );
+        });
+    }
+
     fn document_complete(&mut self) {
         self.shared.ready_state.set(ReadyState::Complete);
         // No script ran while the page loaded: its inline handlers may name
@@ -1951,7 +2014,12 @@ impl Resolver for ModuleResolver {
             .filter(|u| u.scheme() != "lumen")
             .unwrap_or_else(|| shared.with_doc(|d| d.base_url()));
         if let Some(url) = shared.import_map.borrow().resolve(name, &base_url) {
-            return Ok(url.into());
+            let url = String::from(url);
+            let nonce = nonce_of(&shared, base);
+            if !nonce.is_empty() {
+                shared.module_nonces.borrow_mut().insert(url.clone(), nonce);
+            }
+            return Ok(url);
         }
         let msg = format!(
             "Failed to resolve module specifier \"{name}\". Relative references must start with either \"/\", \"./\", or \"../\" (or be mapped by an import map)."
@@ -1977,16 +2045,38 @@ fn module_fetch_context(s: &Shared) -> crate::modprefetch::FetchContext {
     }
 }
 
+/// The script `url` runs for `element`: what it imports has the element's
+/// nonce.
+fn remember_nonce(s: &Shared, element: Option<NodeId>, url: &str) {
+    let nonce = s.with_doc(|d| {
+        let nonce = element
+            .filter(|_| d.csp.is_some())
+            .map(|e| d.usable_nonce(e));
+        nonce.filter(|n| !n.is_empty()).map(str::to_owned)
+    });
+    if let Some(nonce) = nonce {
+        s.module_nonces.borrow_mut().insert(url.to_owned(), nonce);
+    }
+}
+
+/// The nonce of the script `url` (`""`: none).
+fn nonce_of(s: &Shared, url: &str) -> String {
+    let nonces = s.module_nonces.borrow();
+    nonces.get(url).cloned().unwrap_or_default()
+}
+
 /// The module script `name`: prefetched, or fetched now; its static imports
 /// start fetching in the background.
 fn fetch_module(s: &Shared, name: &str) -> Result<String, String> {
     let cx = module_fetch_context(s);
+    let nonce = nonce_of(s, name);
     let source = s.paused(|| {
         s.module_prefetch
             .take(name)
-            .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name))
+            .unwrap_or_else(|| crate::modprefetch::fetch(&cx, name, &nonce))
     })?;
-    s.module_prefetch.prefetch_imports(&cx, name, &source);
+    s.module_prefetch
+        .prefetch_imports(&cx, name, &source, &nonce);
     Ok(source)
 }
 

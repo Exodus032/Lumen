@@ -24,8 +24,8 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
-    ViewportInfo,
+    CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
+    PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -45,6 +45,7 @@ use crate::images::{self, ImageSource};
 use crate::loader::{FetchCx, Loader, Payload, Target, Work};
 use crate::scripts::{self, FragmentMarks};
 use crate::svg;
+use crate::vitals::Vitals;
 
 /// Layout/style passes for `@container` feedback (CSS Containment §4: the
 /// first pass assumes false, then layout-measured sizes are fed back; a
@@ -160,6 +161,8 @@ pub(crate) struct DocParts {
     pub viewport: ViewportInfo,
     pub reported_title: Option<String>,
     pub frame_bridge: Rc<FrameBridge>,
+    pub wake: crate::engine::Waker,
+    pub place: crate::targets::Place,
 }
 
 /// Most pending animation/transition starts kept for script.
@@ -191,6 +194,8 @@ pub(crate) struct DocState {
     /// CSSOM-modified `<style>` sheets: element → (its text when the
     /// override was set, the sheet's CSS). Used while the text is unchanged.
     sheet_overrides: HashMap<NodeId, (String, String)>,
+    /// Owners of sheets script disabled (`sheet.disabled`).
+    disabled_sheets: HashSet<NodeId>,
     /// Constructed sheets (`new CSSStyleSheet()`), parsed once each.
     constructed: HashMap<u32, Arc<dyn Stylesheet>>,
     /// `adoptedStyleSheets` per scope (document or shadow root).
@@ -295,6 +300,8 @@ pub(crate) struct DocState {
     pub motion: Vec<lumen_common::style::MotionStart>,
     /// The running CSS animations/transitions and which of them need frames.
     pub(crate) motion_plan: crate::motion::MotionPlan,
+    /// Scrolling drives some animation: it needs a rendering update.
+    pub(crate) scroll_driven: bool,
     /// `<link rel=preload|modulepreload|prefetch>`s that got their `load`.
     link_events: HashSet<NodeId>,
     /// The parser's stylesheet `<link>`s (fetched before scripts ran) and
@@ -329,6 +336,9 @@ pub(crate) struct DocState {
     /// only when their `href` changes).
     links: HashSet<NodeId>,
     pub tasks: VecDeque<Task>,
+    /// How the document came, and what performance observers want to know.
+    pub navigation_timing: Option<NavigationTiming>,
+    pub vitals: Vitals,
     /// The current session-history entry (`history.state` & co.).
     pub entry: SessionEntry,
     /// A traversal or the load restored a scroll offset in this document.
@@ -374,9 +384,21 @@ pub(crate) struct DocState {
     /// differs from `highlights_key`.
     pub layout_epoch: u64,
     pub highlight_epoch: u64,
+    /// The page's custom highlights (`CSS.highlights`), lowest first.
+    pub custom_highlights: Vec<CustomHighlight>,
     pub highlights_key: Option<(u64, u64)>,
     marks: Arc<Mutex<FragmentMarks>>,
     pub loader: Loader,
+    /// Wakes the engine.
+    wake: crate::engine::Waker,
+    /// Its browsing context.
+    pub(crate) place: crate::targets::Place,
+    /// Named windows this document opened, with their handles.
+    pub(crate) popups: HashMap<String, u32>,
+    /// Navigations of frames without an engine yet.
+    pub(crate) early_openings: Vec<crate::targets::Opening>,
+    /// The user clicked or typed in this document at some time.
+    pub(crate) user_activated: bool,
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
     /// still to come; taken when due or canceled.
     pub refresh: Option<crate::refresh::Refresh>,
@@ -512,6 +534,7 @@ impl DocState {
             scoped_sheets: Vec::new(),
             used_container_sizes: HashMap::new(),
             sheet_overrides: HashMap::new(),
+            disabled_sheets: HashSet::new(),
             constructed: HashMap::new(),
             adopted: HashMap::new(),
             svgs: HashMap::new(),
@@ -554,6 +577,7 @@ impl DocState {
             scroll_focus: None,
             motion: Vec::new(),
             motion_plan: Default::default(),
+            scroll_driven: false,
             link_events: HashSet::new(),
             parser_links,
             patch_roots: None,
@@ -569,6 +593,8 @@ impl DocState {
             started: HashSet::new(),
             links,
             tasks: VecDeque::new(),
+            navigation_timing: None,
+            vitals: Vitals::default(),
             entry: SessionEntry::default(),
             scroll_restored: false,
             hash_change: None,
@@ -590,9 +616,15 @@ impl DocState {
             pdf: None,
             layout_epoch: 0,
             highlight_epoch: 0,
+            custom_highlights: Vec::new(),
             highlights_key: None,
             marks: parts.marks,
             loader: Loader::new(parts.fetch),
+            wake: parts.wake,
+            place: parts.place,
+            popups: HashMap::new(),
+            early_openings: Vec::new(),
+            user_activated: false,
             refresh: None,
             refresh_declared: false,
             completely_loaded: false,
@@ -793,7 +825,7 @@ impl DocState {
     }
 
     /// Advance the animations of `nodes` (ascending; `None`: all).
-    fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
+    pub(crate) fn tick_motion(&mut self, nodes: Option<&[NodeId]>) {
         let input = StyleInput {
             document: &self.doc,
             author_sheets: &self.sheets,
@@ -1282,6 +1314,7 @@ impl DocState {
             if !self.doc.has_changes() {
                 break;
             }
+            self.sync_policies();
             let log = self.doc.take_changes();
             self.forms.log_drained();
             self.process(&log);
@@ -1489,9 +1522,15 @@ impl DocState {
                 }
             }
             "a" | "area" if self.links.insert(node) => self.mark_visited(node),
-            "base" => self.recheck_all_images(),
+            "base" => {
+                self.doc.vet_base();
+                self.recheck_all_images();
+            }
             "title" => self.title_dirty = true,
-            "meta" => self.meta_inserted(node),
+            "meta" => {
+                self.meta_policy(node);
+                self.meta_inserted(node);
+            }
             _ => {}
         }
     }
@@ -1549,7 +1588,11 @@ impl DocState {
                 self.links.insert(element);
                 self.mark_visited(element);
             }
-            ("base", "href") => self.recheck_all_images(),
+            ("base", "href") => {
+                self.doc.vet_base();
+                self.recheck_all_images();
+            }
+            ("meta", "content" | "http-equiv") => self.meta_policy(element),
             _ => {}
         }
     }
@@ -1607,6 +1650,7 @@ impl DocState {
         self.svgs.remove(&node);
         self.svg_checks.retain(|&n| n != node);
         self.sheet_overrides.remove(&node);
+        self.disabled_sheets.remove(&node);
         if self.adopted.remove(&node).is_some() {
             self.adopted_dirty = true;
         }
@@ -1668,7 +1712,6 @@ impl DocState {
             return;
         };
         let src = el.attr("src").map(str::to_owned);
-        let fetch = scripts::ScriptFetch::of(el, kind);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -1678,6 +1721,9 @@ impl DocState {
         if nomodule {
             return;
         }
+        let Some(fetch) = scripts::ScriptFetch::of(&self.doc, node, kind, false) else {
+            return;
+        };
         if kind == scripts::ScriptKind::ImportMap && src.is_some() {
             // External import maps are not supported by any browser.
             self.tasks.push_back(Task::Event(
@@ -1710,14 +1756,20 @@ impl DocState {
                     DomEvent::simple("error", false, false),
                 )),
             },
-            None => self.tasks.push_back(Task::Script(ReadyScript {
-                node,
-                kind,
-                url: self.doc.url.clone(),
-                source: self.doc.text_content(node),
-                muted: false,
-                external: false,
-            })),
+            None => {
+                let source = self.doc.text_content(node);
+                if !scripts::inline_allowed(&self.doc, node, &source, false) {
+                    return;
+                }
+                self.tasks.push_back(Task::Script(ReadyScript {
+                    node,
+                    kind,
+                    url: self.doc.url.clone(),
+                    source,
+                    muted: false,
+                    external: false,
+                }));
+            }
         }
     }
 
@@ -1731,7 +1783,7 @@ impl DocState {
         let doc = &self.doc;
         self.sheet_overrides
             .retain(|&el, (text, _)| doc.text_content(el) == *text);
-        let decls = css::sheet_decls(&self.doc, &self.sheet_overrides);
+        let decls = css::sheet_decls(&self.doc, &self.sheet_overrides, false);
         let base = self.doc.base_url();
         let mut old = std::mem::take(&mut self.sources);
         for decl in decls {
@@ -1790,7 +1842,9 @@ impl DocState {
                     }
                     vec![sheet]
                 }
-                SheetDecl::Link { url, media, .. } => {
+                SheetDecl::Link {
+                    url, media, asker, ..
+                } => {
                     self.loader.push(
                         Target::Sheet {
                             element,
@@ -1798,6 +1852,7 @@ impl DocState {
                             inline: false,
                         },
                         Work::Tree {
+                            asker,
                             url,
                             media,
                             fallback: self.encoding,
@@ -1814,24 +1869,33 @@ impl DocState {
                 sheets,
             });
         }
+        if let Some(csp) = &self.doc.csp {
+            for style in csp.take_refused_styles() {
+                self.tasks.push_back(Task::Event(
+                    EventTarget::Node(style),
+                    DomEvent::simple("error", false, false),
+                ));
+            }
+        }
         self.flatten_sheets();
     }
 
     /// Derive the cascade's sheet lists from `sources` and the adopted
     /// sheets; any difference from the current lists means `sheets_changed`.
     fn flatten_sheets(&mut self) {
-        let (sheets, scoped) = cascade_sheets(&self.doc, &self.sources, |scope| {
-            let registered = (scope == NodeId::ROOT)
-                .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
-                .flatten();
-            self.adopted
-                .get(&scope)
-                .into_iter()
-                .flatten()
-                .filter_map(|id| self.constructed.get(id).cloned())
-                .chain(registered)
-                .collect()
-        });
+        let (sheets, scoped) =
+            cascade_sheets(&self.doc, &self.sources, &self.disabled_sheets, |scope| {
+                let registered = (scope == NodeId::ROOT)
+                    .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
+                    .flatten();
+                self.adopted
+                    .get(&scope)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.constructed.get(id).cloned())
+                    .chain(registered)
+                    .collect()
+            });
         let same_list = |a: &[Arc<dyn Stylesheet>], b: &[Arc<dyn Stylesheet>]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
         };
@@ -2112,6 +2176,7 @@ impl DocState {
     /// usable source fires `error`, a source already fetched for this
     /// element fires its outcome again, one still loading fires on arrival.
     fn check_detached_image(&mut self, img: NodeId) {
+        self.sync_policies();
         let source =
             images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
         let known = self
@@ -2446,6 +2511,7 @@ impl DocState {
         }
         let metas: Vec<NodeId> = self.doc.elements_by_tag("meta").collect();
         for meta in metas {
+            self.doc.declare_meta_policy(meta, true);
             self.meta_inserted(meta);
         }
     }
@@ -2468,6 +2534,60 @@ impl DocState {
         if let Some(content) = el.attr("content").map(str::to_owned) {
             self.declare_refresh(&content);
         }
+    }
+
+    /// A `<meta>` script inserted or changed may carry a content security
+    /// policy.
+    fn meta_policy(&mut self, meta: NodeId) {
+        if !self.error_page {
+            self.doc.declare_meta_policy(meta, false);
+            self.sync_policies();
+        }
+    }
+
+    /// The document has the policies of new `<meta>`s, which script may have
+    /// inserted since the last look: the loader's requests obey them.
+    fn sync_policies(&mut self) {
+        let own = self.doc.csp.as_ref();
+        let known = self.loader.cx().client.csp.as_ref();
+        let same = match (own, known) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            self.policies_changed();
+            self.watch_policies();
+        }
+    }
+
+    /// A violation wakes the event loop, whoever found it.
+    pub(crate) fn watch_policies(&self) {
+        if let Some(csp) = &self.doc.csp {
+            let wake = self.wake.clone();
+            csp.set_waker(Arc::new(move || wake.wake()));
+        }
+    }
+
+    /// `upgrade-insecure-requests` also covers navigations to the document's
+    /// own host.
+    fn upgraded_navigation(&self, mut event: EngineEvent) -> EngineEvent {
+        if let Some(csp) = &self.doc.csp
+            && let EngineEvent::OpenUrl { url, .. } = &mut event
+            && url.host() == self.doc.url.host()
+            && let Some(secure) = csp.upgraded(url)
+        {
+            *url = secure;
+        }
+        event
+    }
+
+    /// The document got (more) content security policies: its fetches from
+    /// now on carry them.
+    pub(crate) fn policies_changed(&mut self) {
+        let mut client = self.loader.cx().client.clone();
+        client.set_policies(self.doc.csp.clone());
+        self.loader.set_client(client);
     }
 
     fn declare_refresh(&mut self, content: &str) {
@@ -2668,6 +2788,7 @@ impl DocState {
         if to == current {
             return Some(to);
         }
+        self.paint_dirty |= self.scroll_driven;
         Arc::make_mut(&mut self.layout.scroll)
             .offsets
             .insert(element, to);
@@ -2677,14 +2798,6 @@ impl DocState {
             self.scroll_events.push(element);
         }
         Some(to)
-    }
-
-    /// The first box of `element` itself, not of its pseudo-elements.
-    fn own_fragment(&self, element: NodeId) -> Option<&lumen_common::layout::Fragment> {
-        let i = self
-            .layout
-            .own_fragment(element, self.styles.get(element))?;
-        self.layout.fragments.get(i)
     }
 
     /// The raw (unscrolled, untransformed) border box of `element`'s
@@ -2991,7 +3104,10 @@ impl ScriptHost for DocState {
                 continue;
             }
             self.started.insert(node);
-            ready.push((node, self.doc.text_content(node)));
+            let source = self.doc.text_content(node);
+            if scripts::inline_allowed(&self.doc, node, &source, false) {
+                ready.push((node, source));
+            }
         }
         ready
     }
@@ -3113,7 +3229,7 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_style_query();
         self.flush_layout();
-        self.own_fragment(node).map(|f| (f.margin, f.padding))
+        self.layout.used_edges(node, self.styles.get(node))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
@@ -3134,6 +3250,9 @@ impl ScriptHost for DocState {
         // An inline element is all its boxes, block-level children included.
         let boxes = if is_inline {
             self.layout_rects(node)
+                .into_iter()
+                .map(|r| r.snapped())
+                .collect()
         } else {
             Vec::new()
         };
@@ -3144,7 +3263,7 @@ impl ScriptHost for DocState {
             return Some((rect, rect));
         };
         let f = &self.layout.fragments[first];
-        let mut rect = self.layout.element_rect(first);
+        let mut rect = self.layout.element_rect(first).snapped();
         let mut padding = rect.deflate(&f.border);
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
@@ -3326,6 +3445,21 @@ impl ScriptHost for DocState {
         self.scroll_into_view_all(element, block, inline)
     }
 
+    fn navigation_timing(&self) -> Option<NavigationTiming> {
+        self.navigation_timing.clone()
+    }
+
+    fn set_highlights(&mut self, highlights: Vec<CustomHighlight>) {
+        if self.custom_highlights != highlights {
+            self.custom_highlights = highlights;
+            self.highlights_changed();
+        }
+    }
+
+    fn observe_layout_shifts(&mut self) {
+        self.vitals.shifts = true;
+    }
+
     fn session_entry(&self) -> SessionEntry {
         self.entry.clone()
     }
@@ -3376,6 +3510,10 @@ impl ScriptHost for DocState {
         if self.doc.url.scheme() != "about" {
             client.url = crate::session::without_fragment(&self.doc.url);
         }
+        // (A policy script just inserted applies at once.)
+        if client.csp != self.doc.csp {
+            client.set_policies(self.doc.csp.clone());
+        }
         client
     }
 
@@ -3413,7 +3551,10 @@ impl ScriptHost for DocState {
                 url,
                 disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
                 ..
-            } if !self.user_activation => {
+            }
+            | EngineEvent::OpenPopup { url, .. }
+                if !self.user_activation =>
+            {
                 self.out.emit(EngineEvent::Console(ConsoleMessage {
                     level: ConsoleLevel::Warn,
                     text: format!(
@@ -3425,7 +3566,50 @@ impl ScriptHost for DocState {
             }
             _ => {}
         }
+        let opens = matches!(
+            &event,
+            EngineEvent::OpenPopup { .. }
+                | EngineEvent::OpenUrl {
+                    disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
+                    ..
+                }
+        );
+        let event = if opens {
+            let Some(event) = self.sandboxed_popup(event) else {
+                return;
+            };
+            event
+        } else {
+            self.upgraded_navigation(event)
+        };
+        if let EngineEvent::OpenPopup { handle, name, .. } = &event
+            && !name.is_empty()
+            && !self.place.is_frame()
+        {
+            self.popups.insert(name.clone(), *handle);
+        }
         self.out.emit(event);
+    }
+
+    fn navigate_target(
+        &mut self,
+        url: Option<Url>,
+        target: &str,
+    ) -> lumen_common::script::Targeted {
+        self.navigate_named(url, target)
+    }
+
+    fn frame_depth(&self) -> usize {
+        self.place.depth()
+    }
+
+    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+        self.place
+            .post(to, message, &self.doc.origin(), target_origin);
+    }
+
+    fn set_window_name(&mut self, name: &str) {
+        self.place.set_name(name);
     }
 
     fn dialog(&mut self, request: DialogRequest) -> DialogReply {
@@ -3455,8 +3639,24 @@ impl ScriptHost for DocState {
         self.sync_forms_pending();
     }
 
+    fn internals_changed(&mut self) {
+        self.sync_forms_flags();
+    }
+
+    fn set_form_entries(
+        &mut self,
+        form: NodeId,
+        entries: Vec<(String, lumen_common::forms::EntryValue)>,
+    ) {
+        self.forms.entries = Some((form, entries));
+    }
+
+    fn form_sync_around(&mut self, element: NodeId) {
+        self.sync_forms_around(element);
+    }
+
     fn control_value(&mut self, element: NodeId) -> Option<String> {
-        self.sync_forms_pending();
+        self.sync_forms_around(element);
         forms::value(&self.doc, element)
     }
 
@@ -3465,7 +3665,7 @@ impl ScriptHost for DocState {
     }
 
     fn set_checked(&mut self, element: NodeId, checked: bool) {
-        self.sync_forms_pending();
+        self.sync_forms_around(element);
         forms::set_checked(&mut self.doc, element, checked);
         self.sync_forms();
     }
@@ -3481,7 +3681,7 @@ impl ScriptHost for DocState {
     }
 
     fn validity(&mut self, element: NodeId) -> Validity {
-        self.sync_forms_pending();
+        self.sync_forms_around(element);
         let mut misses = Vec::new();
         let validity = forms::validity(&self.doc, element, &self.forms.patterns, &mut misses);
         self.forms.pattern_misses.extend(misses);
@@ -3593,6 +3793,17 @@ impl ScriptHost for DocState {
         let text = self.doc.text_content(owner);
         self.sheet_overrides.insert(owner, (text, css.to_owned()));
         self.sheets_dirty = true;
+    }
+
+    fn set_sheet_disabled(&mut self, owner: NodeId, disabled: bool) {
+        let changed = if disabled {
+            self.disabled_sheets.insert(owner)
+        } else {
+            self.disabled_sheets.remove(&owner)
+        };
+        if changed {
+            self.flatten_sheets();
+        }
     }
 
     fn set_constructed_sheet(&mut self, sheet: u32, css: &str) {
@@ -3714,14 +3925,6 @@ impl ScriptHost for DocState {
             .navigate_child(element, url, self.client().initiator)
     }
 
-    fn parent_navigate(&mut self, url: &str) -> bool {
-        let Some(url) = self.doc.resolve_url(url) else {
-            return false;
-        };
-        self.frame_bridge
-            .navigate_parent(url, self.client().initiator)
-    }
-
     fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {
         self.frame_bridge
             .post_to_parent(message, target_origin, &self.doc.origin())
@@ -3795,12 +3998,13 @@ const REGISTERED_PROPERTIES_SHEET: u32 = 0;
 pub(crate) fn cascade_sheets(
     doc: &Document,
     sources: &[SheetSource],
+    disabled: &HashSet<NodeId>,
     adopted: impl Fn(NodeId) -> Vec<Arc<dyn Stylesheet>>,
 ) -> (Vec<Arc<dyn Stylesheet>>, Vec<ScopedSheets>) {
     let list = |scope: NodeId| -> Vec<Arc<dyn Stylesheet>> {
         sources
             .iter()
-            .filter(|s| s.scope == scope)
+            .filter(|s| s.scope == scope && !disabled.contains(&s.element))
             .flat_map(|s| s.sheets.iter().cloned())
             .chain(adopted(scope))
             .collect()
@@ -4037,6 +4241,7 @@ fn stacks(s: &ComputedStyle) -> bool {
     s.opacity < 1.0
         || !s.mask_image.is_none()
         || s.transform.is_some()
+        || s.space.is_some()
         || !s.filter.is_empty()
         || s.clip_path.is_some()
         || s.isolate
@@ -4125,6 +4330,7 @@ mod tests {
             padding: EdgeSizes::ZERO,
             kind: FragmentKind::Box,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         }
     }
@@ -4141,6 +4347,7 @@ mod tests {
             unicode_range: Vec::new().into(),
             display: Default::default(),
             overrides: Default::default(),
+            axes: None,
         };
         let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
         let faces: Vec<FontFace> = [300, 400, 700, 800]
