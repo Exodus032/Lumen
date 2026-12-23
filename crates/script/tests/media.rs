@@ -165,6 +165,25 @@ fn pause_rejects_a_pending_play_promise() {
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
+/// Asked again while it waits for data: that promise waits, too.
+#[test]
+fn every_play_promise_waits_for_playback() {
+    let media = FakeMedia::new();
+    let mut f = media_fixture(media.clone());
+    start(&mut f);
+    f.run(
+        "var v = document.getElementById('v'); v.muted = true; window.r = [];
+         for (const n of [1, 2]) v.play().then(() => r.push(n));",
+    );
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("r.join()"), "");
+    media
+        .player(0)
+        .push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
+    f.ctx.run_pending(Instant::now());
+    assert_eq!(f.eval("r.join()"), "1,2");
+}
+
 #[test]
 fn preload_none_defers_until_play() {
     let media = FakeMedia::new();

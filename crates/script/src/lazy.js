@@ -4151,7 +4151,10 @@ function onPlayerEvents(el, s, events) {
 // --- play/pause ------------------------------------------------------------
 function play(el) {
   const s = stateOf(el);
-  if (!s.paused) return Promise.resolve();
+  if (!s.paused) {
+    if (s.playing) return Promise.resolve();
+    return new Promise((resolve, reject) => { s.playPromises.push({ resolve, reject }); });
+  }
   if (s.ended) { s.ended = false; setCurrentTime(el, s, 0); fillCaptures(s); }
   if (!s.player && !s.ms && (s.deferred || s.networkState === NET_EMPTY)) startLoad(el, s.deferred);
   if (s.select) s.select();
