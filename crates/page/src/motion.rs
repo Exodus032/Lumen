@@ -253,6 +253,11 @@ impl DocState {
         if t.layout {
             return true;
         }
+        if self.styles.get(t.node).is_none() {
+            // Script animates an element that is not in the document, or in
+            // a hidden part of it.
+            return false;
+        }
         if own.is_empty() {
             // Content of an inline `<svg>` shows as part of its image, and
             // of the images that `<use>` it; anything else without a box

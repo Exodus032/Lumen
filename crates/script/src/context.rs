@@ -1633,28 +1633,12 @@ impl ScriptContext for JsContext {
         self.shared.perf_paint.set(t);
     }
 
-    fn motion(&mut self, starts: &[lumen_common::style::MotionStart]) {
-        self.run(|ctx, i| {
-            let build = || -> rquickjs::Result<rquickjs::Array<'_>> {
-                let rows = rquickjs::Array::new(ctx.clone())?;
-                for (k, m) in starts.iter().enumerate() {
-                    let row = rquickjs::Array::new(ctx.clone())?;
-                    row.set(0, m.node.index() as u32)?;
-                    row.set(1, &*m.name)?;
-                    row.set(2, m.transition)?;
-                    row.set(3, m.delay)?;
-                    row.set(4, m.duration)?;
-                    row.set(5, m.iterations)?;
-                    rows.set(k, row)?;
-                }
-                Ok(rows)
-            };
-            match build() {
-                Ok(rows) => {
-                    self.call::<_, ()>(ctx, i, "motion", (rows,));
-                }
-                Err(e) => self.report_error(ctx, i, e),
+    fn motion(&mut self, events: &[lumen_common::style::MotionEvent]) {
+        self.run(|ctx, i| match crate::natives::motion_rows(ctx, events) {
+            Ok(rows) => {
+                self.call::<_, ()>(ctx, i, "motion", (rows,));
             }
+            Err(e) => self.report_error(ctx, i, e),
         });
     }
 

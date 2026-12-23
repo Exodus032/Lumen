@@ -123,9 +123,8 @@ mod tests {
     /// or a map's own.
     #[test]
     fn split_does_not_show() {
-        let entries = |n: usize| {
-            (0..n).map(|i| (Arc::from(format!("--p{i}")), Arc::from(format!("{i}"))))
-        };
+        let entries =
+            |n: usize| (0..n).map(|i| (Arc::from(format!("--p{i}")), Arc::from(format!("{i}"))));
         let root: CustomMap = entries(200).collect();
         assert!(root.own.is_empty(), "many properties are shared");
         let mut child = root.clone();

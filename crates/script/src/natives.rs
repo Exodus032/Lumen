@@ -1585,6 +1585,36 @@ macro_rules! define_natives {
     };
 }
 
+/// `[change, node, name, transition, delay, duration, iterations, paused]`
+/// per event (`I.motion`).
+pub(crate) fn motion_rows<'js>(
+    ctx: &Ctx<'js>,
+    events: &[lumen_common::style::MotionEvent],
+) -> Result<rquickjs::Array<'js>> {
+    use lumen_common::style::MotionChange as C;
+    let rows = rquickjs::Array::new(ctx.clone())?;
+    for (k, m) in events.iter().enumerate() {
+        let row = rquickjs::Array::new(ctx.clone())?;
+        row.set(
+            0,
+            match m.change {
+                C::Start => "start",
+                C::Cancel => "cancel",
+                C::Retime => "retime",
+            },
+        )?;
+        row.set(1, m.node.index() as u32)?;
+        row.set(2, &*m.name)?;
+        row.set(3, m.transition)?;
+        row.set(4, m.delay)?;
+        row.set(5, m.duration)?;
+        row.set(6, m.iterations)?;
+        row.set(7, m.paused)?;
+        rows.set(k, row)?;
+    }
+    Ok(rows)
+}
+
 /// Install every native function into `n` (once; `__ready` guards re-entry).
 fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
     define_natives!(ctx, n, s, $);
@@ -2750,6 +2780,106 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let parent = o.parent.map_or(-1.0, |p| p.index() as f64);
             vec![parent, px(r.x), px(r.y), px(r.width), px(r.height)]
         }))
+    });
+    // `Element.animate()`: animation `id` of `raw` with keyframes `[offset,
+    // declarations, easing, adds]` (null: as before) and its numbers
+    // `[duration, delay, iterations, iteration start, current time, rate]`
+    // (seconds).
+    def!("animate", |sh,
+                     ctx: Ctx<'js>,
+                     raw: u32,
+                     id: u32,
+                     frames: Option<Vec<rquickjs::Array<'js>>>,
+                     numbers: Vec<f64>,
+                     words: Vec<String>|
+     -> Result<()> {
+        use lumen_common::style as css;
+        let node = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let easing = |s: &str| css::TimingFunction::from_css(s).unwrap_or_default();
+        let frames = frames.map(|frames| {
+            let frame = |f: rquickjs::Array<'js>| -> Result<css::ScriptKeyframe> {
+                Ok(css::ScriptKeyframe {
+                    offset: f.get::<f64>(0)? as f32,
+                    css: f.get(1)?,
+                    easing: easing(&f.get::<String>(2)?),
+                    add: f.get(3)?,
+                })
+            };
+            frames.into_iter().map(frame).collect::<Result<Vec<_>>>()
+        });
+        let number = |i: usize| numbers.get(i).map_or(0.0, |v| *v as f32);
+        let word = |i: usize| words.get(i).map_or("", |w| w.as_str());
+        let animation = css::ScriptAnimation {
+            id,
+            node,
+            frames: frames.transpose()?,
+            run: css::AnimationRun {
+                name: "".into(),
+                duration: number(0),
+                delay: number(1),
+                iterations: number(2),
+                direction: css::AnimationDirection::from_css(word(0)).unwrap_or_default(),
+                fill: css::AnimationFillMode::from_css(word(1)).unwrap_or_default(),
+                timing: easing(word(2)),
+                paused: word(3) == "paused",
+                drive: None,
+            },
+            iteration_start: number(3),
+            time: number(4),
+            rate: number(5),
+        };
+        sh.host.borrow_mut().set_animation(animation);
+        Ok(())
+    });
+    def!("animateStop", |sh, raw: u32, id: u32| {
+        // (Its element may be gone: ids of freed nodes name nothing.)
+        let node = sh.with_doc(|d| {
+            let node = NodeId::from_index(raw as usize);
+            (raw as usize) < d.len() && d.node(node).is_element()
+        });
+        if node {
+            let node = NodeId::from_index(raw as usize);
+            sh.host.borrow_mut().remove_animation(node, id);
+        }
+    });
+    // A CSS animation or transition: `what` is `cancel`, `pause`, `run` or
+    // `seek` (to `to` seconds).
+    def!("motionControl", |sh,
+                           ctx: Ctx<'js>,
+                           raw: u32,
+                           name: String,
+                           transition: bool,
+                           what: String,
+                           to: f64|
+     -> Result<()> {
+        use lumen_common::style::MotionControl as C;
+        let node = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let control = match what.as_str() {
+            "cancel" => C::Cancel,
+            "pause" => C::Pause(true),
+            "run" => C::Pause(false),
+            _ => C::Seek(to as f32),
+        };
+        sh.host
+            .borrow_mut()
+            .control_motion(node, &name, transition, control);
+        Ok(())
+    });
+    // What bringing styles up to date does to animations (`I.motion` rows).
+    def!("takeMotion", |sh,
+                        ctx: Ctx<'js>|
+     -> Result<rquickjs::Array<'js>> {
+        let events = sh.host.borrow_mut().take_motion();
+        motion_rows(&ctx, &events)
+    });
+    def!("easing", |sh, text: String, t: f64| -> Option<f64> {
+        let _ = &sh;
+        let easing = lumen_common::style::TimingFunction::from_css(&text)?;
+        Some(if (0.0..=1.0).contains(&t) {
+            f64::from(easing.eval(t as f32))
+        } else {
+            t
+        })
     });
     // The CSS transform of an element inside an SVG image as
     // `[a, b, c, d, e, f]` (empty: none).

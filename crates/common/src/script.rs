@@ -314,6 +314,33 @@ pub trait ScriptHost {
         None
     }
 
+    /// `Element.animate()`: run or change an animation.
+    fn set_animation(&mut self, animation: crate::style::ScriptAnimation) {
+        let _ = animation;
+    }
+
+    /// Animation `id` of `node` has no effect any more.
+    fn remove_animation(&mut self, node: NodeId, id: u32) {
+        let _ = (node, id);
+    }
+
+    /// Change a running CSS animation or transition of `node`.
+    fn control_motion(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: crate::style::MotionControl,
+    ) {
+        let _ = (node, name, transition, control);
+    }
+
+    /// Bring styles up to date and return what that did to CSS animations
+    /// and transitions, as [`ScriptContext::motion`] gets it otherwise.
+    fn take_motion(&mut self) -> Vec<crate::style::MotionEvent> {
+        Vec::new()
+    }
+
     /// The CSS `transform` of the SVG element `node` (inside an image) as a
     /// map of its parent's user space; `None` without one.
     fn svg_transform(&mut self, node: NodeId) -> Option<crate::geom::Affine> {
@@ -1219,11 +1246,11 @@ pub trait ScriptContext {
         let _ = (first_paint, first_contentful);
     }
 
-    /// CSS animations/transitions started by the last style update: fire
-    /// their `animation*`/`transition*` events (start now, end after the
-    /// delay and duration).
-    fn motion(&mut self, starts: &[crate::style::MotionStart]) {
-        let _ = starts;
+    /// What the last style updates did to CSS animations and transitions:
+    /// fire their `animation*`/`transition*` events, now and when the rest
+    /// of each run comes to them.
+    fn motion(&mut self, events: &[crate::style::MotionEvent]) {
+        let _ = events;
     }
 
     /// Run the registered animation frame callbacks with

@@ -30,7 +30,8 @@ use lumen_common::style::{
 
 use crate::values::{
     AnchorFns, Calc, ColorSpec, L, L_NONNEG, LP, LP_NONNEG, Len, LenOpts, LenSpec, PResult, fail,
-    ident_lower, lower, parse_anchored, parse_angle, parse_color, parse_integer, parse_length, parse_number,
+    ident_lower, lower, parse_anchored, parse_angle, parse_color, parse_integer, parse_length,
+    parse_number,
 };
 
 macro_rules! props {

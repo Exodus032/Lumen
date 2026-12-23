@@ -31,7 +31,11 @@ pub(crate) enum KindSpec {
         y: PosSpec,
     },
     /// Start angle in degrees and center.
-    Conic { from: f32, x: PosSpec, y: PosSpec },
+    Conic {
+        from: f32,
+        x: PosSpec,
+        y: PosSpec,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,7 +167,6 @@ fn parse_conic_head(input: &mut Parser<'_>, space: &mut Option<Interpolation>) -
         })
         .unwrap_or_else(|_| default_conic())
 }
-
 
 /// `<side-or-corner>`: 1–2 of `left|right` and `top|bottom`. `legacy`: the
 /// keywords name the start (the gradient runs away from them).

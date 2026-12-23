@@ -393,7 +393,11 @@ impl CalcLength {
         }
         let list = list.into();
         let line = CalcLength::linear(self.px, self.percent);
-        line.or_envelope(if min { Envelope::Min(list) } else { Envelope::Max(list) })
+        line.or_envelope(if min {
+            Envelope::Min(list)
+        } else {
+            Envelope::Max(list)
+        })
     }
 }
 
@@ -1076,9 +1080,9 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     // Find s with bez(x1, x2, s) == t (the x curve is monotonic).
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     let mut s = t;
-    for _ in 0..12 {
+    for _ in 0..24 {
         let x = bez(x1, x2, s);
-        if (x - t).abs() < 1e-5 {
+        if (x - t).abs() < 1e-6 {
             break;
         }
         if x < t {
@@ -1088,7 +1092,8 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
         }
         s = (lo + hi) * 0.5;
     }
-    bez(y1, y2, s).clamp(0.0, 1.0)
+    // (`y` may leave `0..=1`: easings that overshoot.)
+    bez(y1, y2, s)
 }
 
 /// `animation-direction`.
@@ -1157,8 +1162,50 @@ pub struct AnimationRun {
     pub direction: AnimationDirection,
     pub fill: AnimationFillMode,
     pub timing: TimingFunction,
+    /// `animation-play-state: paused`.
+    pub paused: bool,
     /// Driven by scrolling instead of the clock (`animation-timeline`).
     pub drive: Option<Arc<crate::timeline::Drive>>,
+}
+
+/// One keyframe of a [`ScriptAnimation`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptKeyframe {
+    /// `0..=1`, ascending.
+    pub offset: f32,
+    /// Declarations.
+    pub css: String,
+    /// How the values go from here to the next keyframe.
+    pub easing: TimingFunction,
+    /// `composite: add`: on top of the element's own values.
+    pub add: bool,
+}
+
+/// `Element.animate()`: an animation as script last set it. Its values
+/// follow from the clock until script changes it again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptAnimation {
+    /// Names it among the document's; the higher of two wins.
+    pub id: u32,
+    pub node: NodeId,
+    /// `None`: as before.
+    pub frames: Option<Vec<ScriptKeyframe>>,
+    /// Its timing (`paused`: the current time stands still).
+    pub run: AnimationRun,
+    pub iteration_start: f32,
+    /// The current time now (seconds), and how fast it goes.
+    pub time: f32,
+    pub rate: f32,
+}
+
+/// What script does to a CSS animation or transition
+/// ([`StyleEngine::control_motion`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MotionControl {
+    Cancel,
+    /// Set the current time (seconds).
+    Seek(f32),
+    Pause(bool),
 }
 
 /// A running animation of `node` that scrolling drives.
@@ -1179,10 +1226,20 @@ pub struct TransitionItem {
     pub timing: TimingFunction,
 }
 
-/// An animation or transition that started on `node` during a style
-/// update: the page turns it into `animation*`/`transition*` events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionChange {
+    Start,
+    /// It is gone before its end.
+    Cancel,
+    /// Its timing is another one from now on.
+    Retime,
+}
+
+/// What a style update did to an animation or transition of `node`: script
+/// turns it into `animation*`/`transition*` events.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MotionStart {
+pub struct MotionEvent {
+    pub change: MotionChange,
     pub node: NodeId,
     /// `animationName`, or `propertyName` of a transition.
     pub name: Arc<str>,
@@ -1192,6 +1249,7 @@ pub struct MotionStart {
     pub duration: f32,
     /// Iterations (`f32::INFINITY`: never ends); 1 for transitions.
     pub iterations: f32,
+    pub paused: bool,
 }
 
 /// An element with running animations or transitions
@@ -3289,9 +3347,9 @@ pub struct StyleMap {
     /// Some computed value used the metrics of its font (`ex`, `ch`, the
     /// `lh` of a `normal` line height): a web font arriving must restyle.
     uses_font_metrics: bool,
-    /// Animations/transitions started by the last computation (drained by
-    /// the page with [`StyleMap::take_motion`]).
-    motion: Vec<MotionStart>,
+    /// What the last computations did to animations and transitions
+    /// (drained by the page with [`StyleMap::take_motion`]).
+    motion: Vec<MotionEvent>,
     /// What changed since [`StyleMap::record_changes`] (`None`: nobody
     /// asked).
     changes: Option<Vec<StyleChange>>,
@@ -3369,13 +3427,13 @@ impl StyleMap {
         }
     }
 
-    /// Record an animation/transition start (style engine).
-    pub fn push_motion(&mut self, m: MotionStart) {
-        self.motion.push(m);
+    /// Record what happened to animations and transitions (style engine).
+    pub fn extend_motion(&mut self, events: Vec<MotionEvent>) {
+        self.motion.extend(events);
     }
 
-    /// The starts recorded since the last call.
-    pub fn take_motion(&mut self) -> Vec<MotionStart> {
+    /// The events recorded since the last call.
+    pub fn take_motion(&mut self) -> Vec<MotionEvent> {
         std::mem::take(&mut self.motion)
     }
 
@@ -3869,6 +3927,31 @@ pub trait StyleEngine: Send + Sync {
     /// work.
     fn motion_targets(&self, _styles: &StyleMap) -> Vec<MotionTarget> {
         Vec::new()
+    }
+
+    /// [`Self::compute_styles`] of a document whose animations and
+    /// transitions in `old` go on.
+    fn recompute_styles(&self, input: &StyleInput<'_>, old: StyleMap) -> StyleMap {
+        drop(old);
+        self.compute_styles(input)
+    }
+
+    /// Start or change an animation of script's. The element's values
+    /// change with the next [`Self::tick_motion`] that names it.
+    fn set_animation(&self, _styles: &mut StyleMap, _base: &Url, _animation: ScriptAnimation) {}
+
+    /// Forget an animation of script's.
+    fn remove_animation(&self, _styles: &mut StyleMap, _node: NodeId, _id: u32) {}
+
+    /// Change a running CSS animation or transition as script asks.
+    fn control_motion(
+        &self,
+        _styles: &mut StyleMap,
+        _node: NodeId,
+        _name: &str,
+        _transition: bool,
+        _control: MotionControl,
+    ) {
     }
 
     /// The running animations that scrolling drives.

@@ -650,7 +650,8 @@ fn extremum(args: impl Iterator<Item = CalcVal>, is_min: bool) -> CalcVal {
             CalcVal::Len(l) => match l.constant() {
                 Some(c) => constant = Some(constant.map_or(c, |m| pick(m, c))),
                 None => {
-                    variable = Some(variable.map_or(l, |v| v.calc().extremum(l.calc(), is_min).into()));
+                    variable =
+                        Some(variable.map_or(l, |v| v.calc().extremum(l.calc(), is_min).into()));
                 }
             },
         }
@@ -794,7 +795,10 @@ fn parse_math_fn(name: &str, input: &mut Parser<'_>, fns: AnchorFns) -> PResult<
             Ok(match op {
                 op if op.keeps_kind() => (Calc::Func(op, args), kind),
                 MathOp::Sin | MathOp::Cos | MathOp::Tan if kind == Kind::Angle => {
-                    args = args.into_iter().map(|a| times(a, 1f32.to_radians())).collect();
+                    args = args
+                        .into_iter()
+                        .map(|a| times(a, 1f32.to_radians()))
+                        .collect();
                     (Calc::Func(op, args), Kind::Num)
                 }
                 MathOp::Asin | MathOp::Acos | MathOp::Atan | MathOp::Atan2 => {
@@ -1611,7 +1615,9 @@ fn parse_hue(input: &mut Parser<'_>) -> PResult<f32> {
         Token::Ident(id) if id.eq_ignore_ascii_case("none") => Ok(0.0),
         Token::Function(_) => {
             input.reset(&state);
-            input.try_parse(parse_number).or_else(|_| parse_angle(input))
+            input
+                .try_parse(parse_number)
+                .or_else(|_| parse_angle(input))
         }
         _ => fail(),
     }

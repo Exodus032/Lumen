@@ -292,9 +292,11 @@ pub(crate) struct DocState {
     /// Innermost scroll container of the last pointer press (or of the
     /// focused element): keyboard scrolling targets it first.
     pub scroll_focus: Option<NodeId>,
-    /// Animations/transitions started by style updates since the engine
-    /// last handed them to script.
-    pub motion: Vec<lumen_common::style::MotionStart>,
+    /// What style updates did to animations and transitions since the
+    /// engine last handed it to script.
+    pub motion: Vec<lumen_common::style::MotionEvent>,
+    /// Elements whose animations script changed since the last style update.
+    animated: Vec<NodeId>,
     /// The running CSS animations/transitions and which of them need frames.
     pub(crate) motion_plan: crate::motion::MotionPlan,
     /// Scrolling drives some animation: it needs a rendering update.
@@ -558,6 +560,7 @@ impl DocState {
             scroll_ended: Vec::new(),
             scroll_focus: None,
             motion: Vec::new(),
+            animated: Vec::new(),
             motion_plan: Default::default(),
             scroll_driven: false,
             link_events: HashSet::new(),
@@ -635,6 +638,7 @@ impl DocState {
             || !self.svg_checks.is_empty()
             || self.doc.has_changes()
             || self.sheets_changed
+            || !self.animated.is_empty()
     }
 
     /// New media (viewport, scale, color scheme): full restyle, and
@@ -729,7 +733,7 @@ impl DocState {
                 scroll,
                 ..LayoutTree::default()
             };
-            self.styles = StyleMap::new(0);
+            let old = std::mem::replace(&mut self.styles, StyleMap::new(0));
             let input = StyleInput {
                 document: &self.doc,
                 author_sheets: &self.sheets,
@@ -738,7 +742,8 @@ impl DocState {
                 media: &self.media,
                 text: self.services.text.as_ref(),
             };
-            self.styles = self.services.style.compute_styles(&input);
+            // (Which keeps of `old` only what runs.)
+            self.styles = self.services.style.recompute_styles(&input, old);
             self.check_restyled_svgs();
             self.invalidate_layout();
             self.css_scan = true;
@@ -769,6 +774,7 @@ impl DocState {
         let started = self.styles.take_motion();
         // New ones show their first value at once.
         let mut nodes: Vec<NodeId> = started.iter().map(|m| m.node).collect();
+        nodes.append(&mut self.animated);
         // Bounded: a page that never runs script must not accumulate.
         if self.motion.len() < MOTION_LIMIT {
             self.motion.extend(started);
@@ -3224,6 +3230,43 @@ impl ScriptHost for DocState {
             may && self.is_scroller(node)
         };
         crate::input::focus_target(&self.doc, &self.styles, node, kind)
+    }
+
+    fn set_animation(&mut self, animation: lumen_common::style::ScriptAnimation) {
+        if self.styles.engine_data_ref().is_none() {
+            // Nothing was styled yet.
+            self.update_style_query();
+        }
+        self.animated.push(animation.node);
+        let base = self.doc.base_url();
+        self.services
+            .style
+            .set_animation(&mut self.styles, &base, animation);
+    }
+
+    fn remove_animation(&mut self, node: NodeId, id: u32) {
+        self.animated.push(node);
+        self.services
+            .style
+            .remove_animation(&mut self.styles, node, id);
+    }
+
+    fn control_motion(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        transition: bool,
+        control: lumen_common::style::MotionControl,
+    ) {
+        self.animated.push(node);
+        self.services
+            .style
+            .control_motion(&mut self.styles, node, name, transition, control);
+    }
+
+    fn take_motion(&mut self) -> Vec<lumen_common::style::MotionEvent> {
+        self.update_style_query();
+        std::mem::take(&mut self.motion)
     }
 
     fn svg_transform(&mut self, node: NodeId) -> Option<lumen_common::geom::Affine> {

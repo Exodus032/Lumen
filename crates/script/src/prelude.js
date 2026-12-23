@@ -462,8 +462,7 @@ class Event {
   }
 }
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) { Event[n] = i; Event.prototype[n] = i; }
-// Event subclasses keep their fields as own read-only properties (no
-// per-field getter functions on the prototypes).
+// Event subclasses read their members from the event's state.
 const evClass = (Base, name, fields, extra) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
@@ -524,6 +523,7 @@ class EventTarget {
     }
     type = String(type);
     if (type === 'storage' && t === G) N.storage(0, 7, '', '');
+    if (type === 'animationiteration') I.iterationEvents = true;
     if (type === 'devicechange' && I.perm) I.perm.watchDevices(t);
     let list = map.get(type);
     if (!list) map.set(type, (list = []));
@@ -647,6 +647,7 @@ function getHandler(t, type) {
   return h ? h.fn : null;
 }
 function setHandler(t, type, v) {
+  if (type === 'animationiteration') I.iterationEvents = true;
   const h = handlerEntry(t, type, true);
   if (isElement(t)) h.attr = N.getAttr(t[ID], 'on' + type);
   else if (t === G && windowReflected(type)) { const b = N.body(); h.attr = b == null ? null : N.getAttr(b, 'on' + type); }
@@ -1314,7 +1315,7 @@ I.docFrames = () => N.frameList().filter(e => {
 // remove closing dialogs and toasts). Rows: [node, name, transition,
 // delay s, duration s, iterations].
 // (The `dom` chunk dispatches them.)
-I.motion = list => { loadChunk('dom'); I.motionEvents(list, addTimer); };
+I.motion = (rows, later) => { loadChunk('dom'); I.motionEvents(rows, { addTimer, clearTimer, makeTrusted, dispatch }, later); };
 I.userSelection = (a, ao, f, fo) => { loadChunk('range'); I.setUserSelection(a, ao, f, fo); };
 I.edit = (command, data, caret) => { loadChunk('editing'); return I.editCommand(command, data, caret); };
 I.print = () => { loadChunk('win'); I.printNow(); };
@@ -1588,7 +1589,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
-  + 'wc customElements ShadowRoot CSSStyleSheet Animation CustomElementRegistry ElementInternals StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
+  + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry ElementInternals StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
@@ -1731,7 +1732,7 @@ lazyLayer(Document.prototype, 'dom');
 lazyLayer(Node.prototype, 'dom');
 lazyLayer(SVGElement.prototype, 'svg');
 Object.assign(I, {
-  assign: Object.assign,
+  assign: Object.assign, addTimer, clearTimer,
   wrap, idOf, ID, EV, KEY, ST, LS, dispatch, evs, report, domErr, staticList, document, navigate, defineProps, getters,
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
