@@ -19,6 +19,7 @@ unsafe extern "C" {
         argc: i32,
         argv: *mut qjs::JSValueConst,
     ) -> qjs::JSValue;
+    fn JS_AskOtherRealms(ctx: *mut qjs::JSContext, question: qjs::JSValueConst) -> qjs::JSValue;
 }
 
 /// Install `hook` as the hook of this realm, document `doc`; nodes name their
@@ -45,6 +46,20 @@ pub(crate) fn set_hook<'js>(
 pub(crate) fn mark_adopted(node: &Value<'_>) {
     // SAFETY: a live value; the call only sets a flag.
     unsafe { JS_MarkAdopted(node.as_raw()) };
+}
+
+/// The first answer of the other realms' hooks to `question` that is not
+/// `undefined`.
+pub(crate) fn ask_others<'js>(ctx: &Ctx<'js>, question: &Value<'js>) -> Result<Value<'js>> {
+    // SAFETY: a live context and argument; the result is owned by us.
+    let value = unsafe {
+        let raw = JS_AskOtherRealms(ctx.as_raw().as_ptr(), question.as_raw());
+        Value::from_raw(ctx.clone(), raw)
+    };
+    if value.is_exception() {
+        return Err(Error::Exception);
+    }
+    Ok(value)
 }
 
 /// The answer of the hook of document `doc`'s realm to `question`;

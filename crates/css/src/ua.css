@@ -6,6 +6,7 @@ area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, 
   display: none;
 }
 [hidden]:not([hidden="until-found" i]) { display: none; }
+[hidden="until-found" i] { content-visibility: hidden; }
 input[type="hidden" i] { display: none !important; }
 dialog:not([open]) { display: none; }
 [popover]:not(:popover-open) { display: none; }

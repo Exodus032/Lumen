@@ -2205,6 +2205,10 @@ pub struct ComputedStyle {
     /// skews: [`ComputedStyle::transform`] keeps its translations and
     /// scales for layout and hit testing, painting applies the full map.
     pub transform_matrix: Option<Arc<[TransformOp]>>,
+    /// The box is the containing block of its absolutely positioned and
+    /// fixed descendants without being positioned itself: `transform`,
+    /// `perspective`, `filter`, `contain: paint`, `will-change: transform`, ….
+    pub contains_fixed: bool,
     /// `backface-visibility: hidden`.
     pub backface_hidden: bool,
     /// `display: flow-root` (a block establishing a block formatting
@@ -2538,6 +2542,7 @@ impl Default for ComputedStyle {
             transform_origin: TransformOrigin::CENTER,
             transform_flipped: false,
             transform_matrix: None,
+            contains_fixed: false,
             backface_hidden: false,
             isolate: false,
             flow_root: false,
@@ -2776,9 +2781,10 @@ impl ComputedStyle {
     }
 
     /// The [`PropertyText`] of `name`.
-    /// The box contains its absolutely positioned and fixed descendants.
-    pub fn contains_positioned(&self) -> bool {
-        self.transform.is_some() || self.containment.positioned
+    /// Whether a box of this style contains its absolutely positioned and
+    /// fixed descendants even when it is not positioned.
+    pub fn contains_out_of_flow(&self) -> bool {
+        self.transform.is_some() || self.contains_fixed
     }
 
     /// Something clips the box's contents at its padding box.
@@ -3477,8 +3483,8 @@ impl Contain {
     pub const CONTENT: u8 = 64;
 }
 
-/// The effects of `contain`, `content-visibility`, `container-type`,
-/// `will-change`, `perspective` and filters on layout and clipping.
+/// The effects of `contain`, `content-visibility` and `container-type` on
+/// layout and clipping.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Containment {
     /// The box is sized as if it had no contents but a box of
@@ -3491,9 +3497,7 @@ pub struct Containment {
     pub layout: bool,
     /// Nothing inside shows outside the padding box.
     pub paint: bool,
-    /// The containing block of absolutely positioned and fixed descendants,
-    /// like a transformed box.
-    pub positioned: bool,
+
     /// `content-visibility: hidden`: the contents make no boxes.
     pub skips_contents: bool,
 }

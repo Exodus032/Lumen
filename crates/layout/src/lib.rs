@@ -78,6 +78,7 @@ mod incremental;
 mod inline;
 mod inline_build;
 mod memo;
+mod subgrid;
 mod subtree;
 mod table;
 mod tree;

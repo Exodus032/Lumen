@@ -18927,6 +18927,33 @@ JSValue JS_CallRealmHook(JSContext *ctx, int32_t id, int argc, JSValueConst *arg
     return JS_Call(realm, realm->realm_hook, JS_UNDEFINED, argc, argv);
 }
 
+/* Asks the hooks of the runtime's other realms; the first answer that is not
+   undefined, or an exception. */
+JS_EXTERN JSValue JS_AskOtherRealms(JSContext *ctx, JSValueConst question);
+JSValue JS_AskOtherRealms(JSContext *ctx, JSValueConst question)
+{
+    JSValue ret = JS_UNDEFINED;
+    int32_t *ids;
+    int n = 0, count = 0;
+    struct list_head *el;
+
+    /* (A hook runs code: contexts may come and go.) */
+    list_for_each(el, &ctx->rt->context_list)
+        count++;
+    ids = js_malloc(ctx, sizeof(*ids) * max_int(count, 1));
+    if (!ids)
+        return JS_EXCEPTION;
+    list_for_each(el, &ctx->rt->context_list) {
+        JSContext *c = list_entry(el, JSContext, link);
+        if (c != ctx && !JS_IsUndefined(c->realm_hook))
+            ids[n++] = c->realm_id;
+    }
+    for (count = 0; count < n && JS_IsUndefined(ret); count++)
+        ret = JS_CallRealmHook(ctx, ids[count], 1, &question);
+    js_free(ctx, ids);
+    return ret;
+}
+
 /* The function to call instead of `func_obj` of `realm` on the adopted node
    `this_obj`: undefined for none (owned), or an exception. */
 static no_inline JSValue lumen_adopted_twin(JSContext *realm, JSValueConst func_obj,

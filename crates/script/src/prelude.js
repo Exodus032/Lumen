@@ -162,6 +162,7 @@ function adoptForeign(node) {
 // The wrappers of this realm's nodes `ids`, which another realm adopts (made
 // now if need be: with this realm's prototypes).
 function handOver(ids) {
+  epoch++;
   return ids.map(id => {
     const w = wrap(id);
     table.delete(id);
@@ -173,11 +174,20 @@ function handOver(ids) {
     return w;
   });
 }
+// Another realm posts `q.item`: if this one made it, what the message takes of
+// it (`I.offer` in `messaging.js`).
+function offerForeign(q) {
+  const v = q.item, S = I.streams;
+  const mine = (I.ImageBitmap && v instanceof I.ImageBitmap) || (I.ocState && I.ocState(v)) || (S && (v instanceof S.ReadableStream || v instanceof S.WritableStream || v instanceof S.TransformStream));
+  if (!mine) return undefined;
+  loadChunk('worker');
+  return I.offer(q);
+}
 // This realm's counterpart of `fn`, a function another realm's browser code
 // has on the prototypes of `w`, a node of this document.
 const twins = new WeakMap();
 function twinOf(fn, w) {
-  if (typeof fn !== 'function') return handOver(fn);
+  if (typeof fn !== 'function') return Array.isArray(fn) ? handOver(fn) : offerForeign(fn);
   let twin = twins.get(fn);
   if (twin === undefined) {
     const d = Object.getOwnPropertyDescriptor(fn, 'name'), name = d ? String(d.value) : '';

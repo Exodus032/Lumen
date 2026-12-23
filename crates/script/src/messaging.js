@@ -74,6 +74,56 @@ function transferList(arg, where) {
 
 const movePort = (k, ticket) => { k.neutered = true; ports_.delete(k.id); W.portMove(k.id, ticket); };
 
+// What a message takes of `q.item`, an object of the canvas or streams API of
+// this realm: its wire form, and for the `q.at`th of a transfer list (-1: a
+// clone; only of bitmaps) what moves it once the whole message was
+// serialized. `fail`, `ticket` and `undo` are the cloning realm's. Nothing for
+// other objects.
+I.offer = q => {
+  const { item, at, fail, ticket, undo } = q, S = I.streams;
+  const channel = () => {
+    const pair = W.portPair(), a = pair[0], b = pair[1], t = ticket();
+    push(undo, () => { W.portClose(a); W.portClose(b); });
+    return { port: makePort(a), t, move: () => W.portMove(b, t) };
+  };
+  if (I.ImageBitmap && item instanceof I.ImageBitmap) {
+    const s = item[KEY], copy = at < 0;
+    if (s.closed) fail(copy ? 'An ImageBitmap is detached and could not be cloned.' : `ImageBitmap at index ${at} is already detached.`);
+    if (!I.bitmapClean(item)) fail(`Non-origin-clean ImageBitmap cannot be ${copy ? 'cloned' : 'transferred'}.`);
+    const t = ticket();
+    if (copy) I.bitmapCopy(item, t);
+    return { wire: `["IB","${t}",${s.width},${s.height}]`, move: () => I.bitmapTransfer(item, t) };
+  }
+  if (at < 0) return undefined;
+  if (I.ocState && I.ocState(item)) {
+    const s = I.ocState(item);
+    if (s.neutralized) fail(`OffscreenCanvas at index ${at} is already detached.`);
+    const t = ticket();
+    return { wire: `["oc","${t}",${s.w},${s.h},${s.alpha ? 1 : 0}]`, move: () => I.ocTransfer(item, t) };
+  }
+  if (S && item instanceof S.ReadableStream) {
+    if (S.locked(item)) fail('Cannot transfer a locked stream.');
+    const { port, t, move } = channel();
+    return { wire: `["RS","${t}"]`, move: () => { sendReadable(item, port); move(); } };
+  }
+  if (S && item instanceof S.WritableStream) {
+    if (S.locked(item)) fail('Cannot transfer a locked stream.');
+    const { port, t, move } = channel();
+    return { wire: `["WS","${t}"]`, move: () => { receiveWritable(item, port); move(); } };
+  }
+  if (S && item instanceof S.TransformStream) {
+    const { readable, writable } = S.sides(item);
+    if (S.locked(readable) || S.locked(writable)) fail('Cannot transfer a locked stream.');
+    const r = channel(), w = channel();
+    return { wire: `["TS","${r.t}","${w.t}"]`, move: () => { sendReadable(readable, r.port); receiveWritable(writable, w.port); r.move(); w.move(); } };
+  }
+  return undefined;
+};
+// Also asks the other realms of this runtime (same-origin frames) about the
+// objects they made.
+const OFFERED = { __proto__: null, ImageBitmap: 1, OffscreenCanvas: 1, ReadableStream: 1, WritableStream: 1, TransformStream: 1 };
+const offerOf = q => I.offer(q) || (N.askRealms && OFFERED[tagOf(q.item)] ? N.askRealms(q) : undefined);
+
 // Clone `value` for another realm. `where` names the API in errors ("'x' on
 // 'Y'"), `source` is the port posting it. Nothing is transferred until the
 // whole value was serialized: a DataCloneError leaves the list usable.
@@ -89,11 +139,7 @@ function clone(value, transfer, where, source, many) {
   let ports = '', others = '';
   const ticket = () => { const t = W.ticket(); others += t; return t; };
   const run = fs => { for (let i = 0; i < fs.length; i++) fs[i](); };
-  const channel = () => {
-    const pair = W.portPair(), a = pair[0], b = pair[1], t = ticket();
-    push(undo, () => { W.portClose(a); W.portClose(b); });
-    return { port: makePort(a), t, move: () => W.portMove(b, t) };
-  };
+
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (!isObject(item)) throw new P.TypeError(`Failed to execute ${where}: Failed to convert value to 'object'.`);
@@ -118,44 +164,10 @@ function clone(value, transfer, where, source, many) {
       continue;
     }
     if (moved.has(item)) fail(`Value at index ${i} is a duplicate of an earlier value.`);
-    if (I.ocState && I.ocState(item)) {
-      const s = I.ocState(item);
-      if (s.neutralized) fail(`OffscreenCanvas at index ${i} is already detached.`);
-      const t = ticket();
-      moved.set(item, `["oc","${t}",${s.w},${s.h},${s.alpha ? 1 : 0}]`);
-      push(commits, () => I.ocTransfer(item, t));
-      continue;
-    }
-    if (I.ImageBitmap && item instanceof I.ImageBitmap) {
-      const s = item[KEY];
-      if (s.closed) fail(`ImageBitmap at index ${i} is already detached.`);
-      if (!I.bitmapClean(item)) fail('Non-origin-clean ImageBitmap cannot be transferred.');
-      const t = ticket();
-      moved.set(item, `["IB","${t}",${s.width},${s.height}]`);
-      push(commits, () => I.bitmapTransfer(item, t));
-      continue;
-    }
-    const S = I.streams;
-    if (S && item instanceof S.ReadableStream) {
-      if (S.locked(item)) fail('Cannot transfer a locked stream.');
-      const { port, t, move } = channel();
-      moved.set(item, `["RS","${t}"]`);
-      push(commits, () => { sendReadable(item, port); move(); });
-      continue;
-    }
-    if (S && item instanceof S.WritableStream) {
-      if (S.locked(item)) fail('Cannot transfer a locked stream.');
-      const { port, t, move } = channel();
-      moved.set(item, `["WS","${t}"]`);
-      push(commits, () => { receiveWritable(item, port); move(); });
-      continue;
-    }
-    if (S && item instanceof S.TransformStream) {
-      const { readable, writable } = S.sides(item);
-      if (S.locked(readable) || S.locked(writable)) fail('Cannot transfer a locked stream.');
-      const r = channel(), w = channel();
-      moved.set(item, `["TS","${r.t}","${w.t}"]`);
-      push(commits, () => { sendReadable(readable, r.port); receiveWritable(writable, w.port); r.move(); w.move(); });
+    const offer = offerOf({ __proto__: null, item, at: i, fail, ticket, undo });
+    if (offer) {
+      moved.set(item, offer.wire);
+      push(commits, offer.move);
       continue;
     }
     fail(`Value at index ${i} does not have a transferable type.`);
@@ -181,13 +193,8 @@ function clone(value, transfer, where, source, many) {
       if (k.port === true) fail('A MessagePort could not be cloned because it was not transferred.');
       if (k.blob === true) return typeof k.name === 'string' ? `["FI",${text(k.type)},${text(k.name)},${+k.lastModified},${base64(k.bytes)}]` : `["BL",${text(k.type)},${base64(k.bytes)}]`;
       if (P.isView(k.data) && k.width > 0 && k.height > 0) return `["ID",${+k.width},${+k.height},${ser(k.data)}]`;
-      if (I.ImageBitmap && v instanceof I.ImageBitmap && !many) {
-        if (k.closed) fail('An ImageBitmap is detached and could not be cloned.');
-        if (!I.bitmapClean(v)) fail('Non-origin-clean ImageBitmap cannot be cloned.');
-        const t = ticket();
-        I.bitmapCopy(v, t);
-        return `["IB","${t}",${k.width},${k.height}]`;
-      }
+      const offer = many ? undefined : offerOf({ __proto__: null, item: v, at: -1, fail, ticket, undo });
+      if (offer) return offer.wire;
       const name = geometryName(v);
       if (name) {
         const numbers = l => all(l.length, i => number(+l[i]));

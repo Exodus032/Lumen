@@ -7888,7 +7888,8 @@ class Animation extends EventTarget {
   get timeline() { return this[KEY].timeline; }
   get id() { return this[KEY].id; }
   set id(v) { this[KEY].id = String(v); }
-  get playState() { return this[KEY].state; }
+  // (Over at once without a duration, although the event comes later.)
+  get playState() { const s = this[KEY]; return s.state === 'running' && s.effect && endTime(s) <= 0 ? 'finished' : s.state; }
   get pending() { return false; }
   get replaceState() { return 'active'; }
   get playbackRate() { return 1; }
@@ -7905,7 +7906,7 @@ class Animation extends EventTarget {
     }
     schedule(this);
   }
-  get currentTime() { const s = this[KEY]; return s.state === 'running' ? performance.now() - s.start : s.state === 'idle' ? null : s.hold; }
+  get currentTime() { const s = this[KEY]; return s.state === 'running' ? Math.min(performance.now() - s.start, Math.max(endTime(s), 0)) : s.state === 'idle' ? null : s.hold; }
   set currentTime(v) { const s = this[KEY]; s.hold = +v || 0; if (s.state === 'running') { s.start = performance.now() - s.hold; schedule(this); } }
   get ready() { return Promise.resolve(this); }
   get finished() { return this[KEY].finished; }
@@ -7940,7 +7941,7 @@ class Animation extends EventTarget {
   persist() {}
   commitStyles() { applyEnd(this[KEY], false); }
 }
-Object.setPrototypeOf(Animation.prototype, I.handlerProxy);
+getters(Animation.prototype, Object.fromEntries(['finish', 'cancel', 'remove'].map(type => ['on' + type, [function () { return I.getHandler(this, type); }, function (f) { I.setHandler(this, type, f); }]])));
 function endTime(s) {
   const t = s.effect ? s.effect[KEY].timing : null;
   return t ? t.delay + t.duration * t.iterations + t.endDelay : 0;
@@ -8017,7 +8018,8 @@ function finishAnimation(a) {
   if ((fill === 'forwards' || fill === 'both') && !s.saved) applyEnd(s, true);
   if (fill !== 'forwards' && fill !== 'both') untrack(a);
   s.resolve(a);
-  dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() }));
+  // (After the reactions to `finished`.)
+  queueMicrotask(() => { dispatch(a, new AnimationPlaybackEvent('finish', { currentTime: s.hold, timelineTime: performance.now() })); });
 }
 function animate(el, keyframes, opts) {
   const a = new Animation(new KeyframeEffect(el, keyframes, opts), timeline);

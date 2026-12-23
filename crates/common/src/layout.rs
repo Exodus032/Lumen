@@ -903,7 +903,7 @@ impl LayoutTree {
             let here = inside || root_fixed;
             fixed[i] = here;
             any |= here;
-            let below_transformed = transformed || (is_box && f.style.contains_positioned());
+            let below_transformed = transformed || (is_box && f.style.contains_out_of_flow());
             for &c in f.children.iter().rev() {
                 stack.push((c, here, below_transformed));
             }
@@ -966,7 +966,7 @@ impl LayoutTree {
                 let cb = area.unwrap_or_else(|| {
                     ancestors()
                         .find(|a| {
-                            a.style.contains_positioned()
+                            a.style.contains_out_of_flow()
                                 || (!fixed && a.style.position != Position::Static)
                         })
                         .map_or(viewport, Fragment::padding_box)
@@ -1233,7 +1233,7 @@ impl LayoutTree {
             // scroll offsets; inside it (dialogs, popup menus) scroll
             // containers still move their content.
             let fixed_parent = p != u32::MAX && fixed.as_ref().is_some_and(|v| v[p as usize]);
-            let transformed = is_box && f.style.contains_positioned();
+            let transformed = is_box && f.style.contains_out_of_flow();
             let mut shift = if fixed_here && !fixed_parent {
                 pf
             } else if is_box && f.style.position == Position::Absolute {
@@ -1767,8 +1767,8 @@ impl ClipRoute {
     fn clips(self, style: &ComputedStyle) -> bool {
         match self {
             ClipRoute::Normal => true,
-            ClipRoute::Absolute => style.position != Position::Static || style.contains_positioned(),
-            ClipRoute::Fixed => style.contains_positioned(),
+            ClipRoute::Absolute => style.position != Position::Static || style.contains_out_of_flow(),
+            ClipRoute::Fixed => style.contains_out_of_flow(),
         }
     }
 }
@@ -1956,7 +1956,7 @@ pub fn overflow_areas(
             loop {
                 let a = &frags[to].style;
                 if a.position != Position::Static
-                    || a.contains_positioned()
+                    || a.contains_out_of_flow()
                     || a.transform_matrix.is_some()
                     || parent[to] == usize::MAX
                 {

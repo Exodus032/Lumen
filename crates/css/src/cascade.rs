@@ -1807,9 +1807,33 @@ const TRANSITIONABLE: &[(&str, Changed)] = &[
 ];
 
 /// Damage between two computed styles of one element.
-/// See [`Containment`]. Inline boxes contain nothing; the viewport's box is
-/// never a containing block of fixed boxes.
-fn containment(s: &ComputedStyle, is_root: bool) -> Containment {
+/// See [`ComputedStyle::contains_fixed`].
+fn contains_fixed(s: &ComputedStyle) -> bool {
+    let text = |name| s.property_text(name).map_or("", |t| &**t);
+    let promised = |name: &str| {
+        [
+            "transform",
+            "translate",
+            "rotate",
+            "scale",
+            "perspective",
+            "filter",
+            "backdrop-filter",
+            "contain",
+        ]
+        .iter()
+        .any(|p| name.trim().eq_ignore_ascii_case(p))
+    };
+    s.containment.layout
+        || s.containment.paint
+        || !s.filter.is_empty()
+        || !s.backdrop_filter.is_empty()
+        || !matches!(text("perspective"), "" | "none")
+        || text("will-change").split(',').any(promised)
+}
+
+/// See [`Containment`]. Inline boxes contain nothing.
+fn containment(s: &ComputedStyle) -> Containment {
     let text = |name| s.property_text(name).map_or("", |t| &**t);
     if matches!(s.display, Display::Inline | Display::Contents) {
         return Containment::default();
@@ -1828,20 +1852,6 @@ fn containment(s: &ComputedStyle, is_root: bool) -> Containment {
         let px = length.and_then(|l| l.strip_suffix("px"));
         px.and_then(|n| n.parse::<f32>().ok()).unwrap_or(0.0)
     };
-    let promised = |name: &str| {
-        [
-            "transform",
-            "translate",
-            "rotate",
-            "scale",
-            "perspective",
-            "filter",
-            "backdrop-filter",
-            "contain",
-        ]
-        .iter()
-        .any(|p| name.trim().eq_ignore_ascii_case(p))
-    };
     Containment {
         size,
         inline_size: size
@@ -1857,13 +1867,7 @@ fn containment(s: &ComputedStyle, is_root: bool) -> Containment {
         },
         layout,
         paint,
-        positioned: !is_root
-            && (layout
-                || paint
-                || !s.filter.is_empty()
-                || !s.backdrop_filter.is_empty()
-                || !matches!(text("perspective"), "" | "none")
-                || text("will-change").split(',').any(promised)),
+
         skips_contents: skips,
     }
 }
@@ -5681,7 +5685,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.outline_width = ((s.outline_width * dpr).floor() / dpr).max(1.0 / dpr);
         }
 
-        self.s.containment = containment(&self.s, self.is_root);
+        self.s.containment = containment(&self.s);
+        self.s.contains_fixed = !self.is_root && contains_fixed(&self.s);
         let grid = GridNames::build(
             self.f.rows.as_deref(),
             self.f.cols.as_deref(),

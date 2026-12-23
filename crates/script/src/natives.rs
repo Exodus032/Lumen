@@ -4251,6 +4251,13 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         crate::realm::ask(&ctx, doc, &question)
     });
 
+    def!("askRealms", |_sh,
+                       ctx: Ctx<'js>,
+                       question: Value<'js>|
+     -> Result<Value<'js>> {
+        crate::realm::ask_others(&ctx, &question)
+    });
+
     n.set("__ready", true)?;
     Ok(())
 }

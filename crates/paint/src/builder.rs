@@ -601,7 +601,7 @@ impl<'a> Builder<'a> {
         let positioned = is_box && style.position != Position::Static;
         // A transformed box (and others) contains its absolutely positioned
         // and fixed descendants (layout placed them against it).
-        let transformed = is_box && style.contains_positioned();
+        let transformed = is_box && style.contains_out_of_flow();
         let (pabs, pfix) = (parent_of(&self.abs_clip), parent_of(&self.fixed_clip));
         let (pabs_shift, pfix_shift) = (own_shift, own_shift);
         let child = self.child_clip[i];

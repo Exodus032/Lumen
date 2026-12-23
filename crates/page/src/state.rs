@@ -2798,7 +2798,7 @@ impl DocState {
         loop {
             let f = &fragments[i];
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
-            let transformed = is_box && f.style.contains_positioned();
+            let transformed = is_box && f.style.contains_out_of_flow();
             let contains = i != own
                 && match position {
                     Position::Fixed => transformed,

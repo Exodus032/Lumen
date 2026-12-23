@@ -15,8 +15,21 @@ use taffy::NodeId;
 use crate::bidi;
 use crate::inline::{FirstLine, FontInfo, InlineBox, InlineContent, Item, Seg, TextRun, Wrap};
 
-/// Tab stops every 8 space advances (`tab-size: 8`).
-const TAB_SIZE: usize = 8;
+/// Spaces between tab stops: `tab-size`, a length as the nearest number of
+/// spaces.
+fn tab_size(text: &dyn TextSystem, style: &ComputedStyle) -> usize {
+    let Some(size) = style.property_text("tab-size") else {
+        return 8;
+    };
+    let n = match size.strip_suffix("px").map(str::parse::<f32>) {
+        Some(Ok(px)) => {
+            let space = text.shape(" ", &FontDescriptor::from_style(style)).width;
+            if space > 0.0 { px / space } else { 0.0 }
+        }
+        _ => size.parse().unwrap_or(8.0),
+    };
+    n.round().clamp(0.0, 1000.0) as usize
+}
 
 pub(crate) fn font_info(text: &dyn TextSystem, style: &ComputedStyle) -> FontInfo {
     let m = text.font_metrics(&FontDescriptor::from_style(style));
@@ -286,6 +299,7 @@ impl<'t> RunBuilder<'t> {
                 }
             }
         } else {
+            let mut tabs = None;
             for (i, ch) in src.char_indices() {
                 match ch {
                     '\n' => {
@@ -300,7 +314,8 @@ impl<'t> RunBuilder<'t> {
                     }
                     '\r' => {}
                     '\t' => {
-                        let n = TAB_SIZE - self.column % TAB_SIZE;
+                        let size = *tabs.get_or_insert_with(|| tab_size(self.text, style));
+                        let n = if size == 0 { 0 } else { size - self.column % size };
                         for _ in 0..n {
                             emit(&mut out, &mut map, ' ', i);
                         }
