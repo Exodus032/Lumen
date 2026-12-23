@@ -459,3 +459,300 @@ fn embedded_pdfs_open_the_viewer_in_a_frame() {
     }
     h.shutdown();
 }
+
+fn click(h: &Harness, at: Point) {
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    h.input(InputEvent::MouseMove { pos: at });
+    h.input(InputEvent::MouseDown {
+        pos: at,
+        button,
+        modifiers,
+    });
+    h.input(InputEvent::MouseUp {
+        pos: at,
+        button,
+        modifiers,
+    });
+}
+
+/// Click the viewer's button or row that does `action`.
+fn choose(h: &Harness, action: &str) {
+    let node = until_layout(h, |l| l.actions.get(action).copied());
+    // It may be hidden until the layout after its menu opened.
+    for _ in 0..200 {
+        let last = h.layout.last();
+        if last.tree.first_fragment_for(node).is_some() {
+            return click(h, point_of(h, node));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{action} is not shown");
+}
+
+/// Waits for a layout `found` finds something in.
+fn until_layout<R>(h: &Harness, found: impl Fn(&LayoutCall) -> Option<R>) -> R {
+    for _ in 0..200 {
+        if let Some(r) = found(&h.layout.last()) {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("not laid out: {}", h.layout.last().text);
+}
+
+fn type_text(h: &Harness, text: &str) {
+    for c in text.chars() {
+        h.input(InputEvent::Text(c));
+    }
+}
+
+fn open(body: Vec<u8>) -> Harness {
+    let h = Harness::new(
+        Arc::new(MapFetcher::new().with(PDF, "application/pdf", body)),
+        vec![],
+    );
+    h.media.pdf.store(true, Ordering::SeqCst);
+    h.navigate(PDF);
+    h.until_loaded();
+    h
+}
+
+fn saved(h: &Harness) -> (String, Vec<u8>) {
+    let events = h.until(|e| matches!(e, EngineEvent::Download(_)));
+    let Some(EngineEvent::Download(d)) = events.last() else {
+        unreachable!()
+    };
+    (d.filename.clone(), d.body.as_deref().unwrap().clone())
+}
+
+#[test]
+fn locked_files_ask_for_their_password() {
+    let body = include_bytes!("../src/pdf/text/fixtures/r4.pdf");
+    let h = open(body.to_vec());
+    until_layout(&h, |l| l.text.contains("Password required").then_some(()));
+    assert!(h.media.pdf_renders.lock().unwrap().is_empty());
+    // Nothing to search or save yet.
+    find(&h, "Secret", true, false);
+    counted(&h, 0, 0);
+
+    // The field has the focus. A wrong password is said to be wrong, and
+    // typing replaces it.
+    type_text(&h, "nope");
+    h.input(key(NamedKey::Enter));
+    until_layout(&h, |l| l.text.contains("Incorrect password").then_some(()));
+    type_text(&h, "user");
+    h.input(key(NamedKey::Enter));
+    until_layout(&h, |l| (!l.text.contains("Password required")).then_some(()));
+    let mut shown = false;
+    for _ in 0..200 {
+        shown = !h.media.pdf_renders.lock().unwrap().is_empty();
+        if shown {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shown);
+    find(&h, "secret", true, false);
+    let events = counted(&h, 1, 1);
+    // The title inside the file is known now; the password is not offered
+    // for saving and stays in no control.
+    let titled = |e: &EngineEvent| *e == EngineEvent::TitleChanged("Locked".to_owned());
+    if !events.iter().any(titled) {
+        h.until(titled);
+    }
+    let last = h.layout.last();
+    assert!(last.controls.values().all(|c| c.value.as_deref() != Some("user")));
+    // A saved copy is still encrypted.
+    h.input(ctrl('s'));
+    assert_eq!(saved(&h), ("report.pdf".to_owned(), body.to_vec()));
+    let events = h.shutdown();
+    assert!(!events.iter().any(|e| matches!(e, EngineEvent::Autofill(_))));
+}
+
+/// A document with an outline, an attached file and a form.
+fn rich_pdf() -> Vec<u8> {
+    let mut objects: Vec<String> = [
+        "<< /Type /Catalog /#50ages 2 0 R /Outlines 7 0 R /AcroForm << /Fields [10 0 R 11 0 R 12 0 R]
+         /DA (/Helv 12 Tf 0 g) >> /Names << /EmbeddedFiles << /Names [(a) 13 0 R] >> >> >>",
+        "<< /Type /#50ages /Kids [3 0 R 5 0 R 6 0 R] /Count 3 /MediaBox [0 0 612 792] >>",
+        "<< /Type /Page /Parent 2 0 R /Annots [10 0 R 11 0 R 12 0 R] >>",
+        "<< /Title (Rich file) /Author (Ada) /CreationDate (D:20240102030405Z) >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /Type /Page /Parent 2 0 R >>",
+        "<< /First 8 0 R >>",
+        "<< /Title (Part one) /First 9 0 R /Dest [3 0 R] >>",
+        "<< /Title (Section) /Dest [5 0 R /XYZ 0 396 0] >>",
+        "<< /Subtype /Widget /FT /Tx /T (name) /V (old) /Rect [100 700 300 720] >>",
+        "<< /Subtype /Widget /FT /Btn /T (ok) /AS /Off /Rect [100 660 120 680]
+         /AP << /N << /Yes 15 0 R /Off 15 0 R >> >> >>",
+        "<< /Subtype /Widget /FT /Ch /Ff 131072 /T (pick) /V (b) /Opt [(a) (b)] /Rect [100 600 300 620] >>",
+        "<< /Type /Filespec /UF (../notes.txt) /EF << /F 14 0 R >> >>",
+        "<< /Length 5 >>\nstream\nhello\nendstream",
+        "<< /Subtype /Form /BBox [0 0 1 1] /Length 0 >>\nstream\n\nendstream",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let mut out = String::from("%PDF-1.6\n");
+    let mut table = String::new();
+    for (i, body) in objects.iter_mut().enumerate() {
+        table += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+    }
+    let (n, at) = (objects.len() + 1, out.len());
+    out += &format!(
+        "xref\n0 {n}\n0000000000 65535 f \n{table}trailer\n<< /Size {n} /Root 1 0 R /Info 4 0 R >>
+startxref\n{at}\n%%EOF"
+    );
+    out.into_bytes()
+}
+
+#[test]
+fn the_sidebar_leads_through_the_document() {
+    let h = open(rich_pdf());
+    // Outline rows open one level at a time and scroll to their place.
+    until_layout(&h, |l| l.text.contains("Part one").then_some(()));
+    assert!(!h.layout.last().text.contains("Section"));
+    choose(&h, "sidebar");
+    choose(&h, "tab:1");
+    choose(&h, "open:0");
+    choose(&h, "item:1");
+    let half = |e: &EngineEvent| matches!(e, EngineEvent::ScrollTo(p) if p.y > 1000.0);
+    h.until(half);
+    // A thumbnail goes to its page.
+    choose(&h, "tab:0");
+    choose(&h, "page:0");
+    h.until(|e| matches!(e, EngineEvent::ScrollTo(p) if p.y == 0.0));
+    let small = |r: &(usize, u32, u32)| r.1 == 108;
+    assert!(!h.media.pdf_renders.lock().unwrap().iter().any(small));
+
+    // Attached files are saved under a plain name.
+    choose(&h, "tab:2");
+    choose(&h, "file:0");
+    let (name, body) = saved(&h);
+    assert_eq!(body, b"hello");
+    assert!(name.ends_with("notes.txt") && !name.contains(['/', '\\']), "{name}");
+
+    // The properties, closed with Escape.
+    choose(&h, "more");
+    choose(&h, "properties");
+    let text = until_layout(&h, |l| {
+        l.text
+            .contains("Document properties")
+            .then(|| l.text.clone())
+            .filter(|t| t.contains("File name:"))
+    });
+    for fact in ["report.pdf", "Ada", "1/2/24, 3:04:05 AM", "1.6", "8.50 \u{D7} 11.00 in"] {
+        assert!(text.contains(fact), "{fact} is missing in {text}");
+    }
+    h.input(key(NamedKey::Escape));
+    until_layout(&h, |l| (!l.text.contains("File name:")).then_some(()));
+
+    // Two pages side by side: page 3 is in the second row, the rows are
+    // 10 px apart.
+    choose(&h, "more");
+    choose(&h, "spreads");
+    choose(&h, "tab:0");
+    choose(&h, "page:2");
+    let row = 1066.0 * auto_zoom();
+    h.until(|e| matches!(e, EngineEvent::ScrollTo(p) if (p.y - row).abs() < 1.0));
+    choose(&h, "page:1");
+    h.until(|e| matches!(e, EngineEvent::ScrollTo(p) if p.y == 0.0));
+    choose(&h, "more");
+    choose(&h, "spreads");
+
+    // Presenting fits the page's height; the space bar turns pages and
+    // Escape ends it.
+    choose(&h, "more");
+    choose(&h, "present");
+    let z = 600.0 / 1066.0;
+    assert!(rendered(
+        &h,
+        (0, (816.0f32 * z).round() as u32, (1056.0f32 * z).round() as u32)
+    ));
+    h.input(InputEvent::KeyDown(KeyEvent {
+        key: Key::Character(' '),
+        modifiers: Modifiers::default(),
+        repeat: false,
+    }));
+    let page = 1070.0 * z;
+    h.until(|e| matches!(e, EngineEvent::ScrollTo(p) if (p.y - page).abs() < 0.1));
+    h.input(key(NamedKey::Escape));
+    h.shutdown();
+}
+
+#[test]
+fn form_fields_are_filled_in_and_saved() {
+    let body = rich_pdf();
+    let h = open(body.clone());
+    let fields = until_layout(&h, |l| (l.fields.len() == 3).then(|| l.fields.clone()));
+    let before = h.media.pdf_updates.lock().unwrap().len();
+    let changed = |count: usize| {
+        for _ in 0..200 {
+            let updates = h.media.pdf_updates.lock().unwrap();
+            if updates.len() >= before + count {
+                return updates.last().unwrap().clone();
+            }
+            drop(updates);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the change did not reach the renderer");
+    };
+    // Typing in a text field; Enter makes it take effect.
+    click(&h, point_of(&h, fields[0]));
+    h.input(ctrl('a'));
+    type_text(&h, "Zo\u{EB}");
+    h.input(key(NamedKey::Enter));
+    let update = String::from_utf8_lossy(&changed(1)).into_owned();
+    // As UTF-16, and written out for the renderer.
+    assert!(update.contains("FEFF005A006F00EB") && update.contains("<5A6FEB> Tj"), "{update}");
+    // A check box.
+    click(&h, point_of(&h, fields[1]));
+    assert!(String::from_utf8_lossy(&changed(2)).contains("/AS /Yes"));
+
+    // Ctrl+S asks which version to save.
+    h.input(ctrl('s'));
+    choose(&h, "save-original");
+    assert_eq!(saved(&h).1, body);
+    h.input(ctrl('s'));
+    choose(&h, "save-changed");
+    let (name, copy) = saved(&h);
+    assert_eq!(name, "report.pdf");
+    assert!(copy.starts_with(&body) && copy.len() > body.len());
+    h.shutdown();
+    // The copy opens with the values, and is not changed any more.
+    let h = open(copy.clone());
+    let l = until_layout(&h, |l| (l.fields.len() == 3).then(|| l.clone()));
+    let name = l.controls.get(&l.fields[0]).and_then(|c| c.value.clone());
+    assert_eq!(name.as_deref(), Some("Zo\u{EB}"));
+    assert!(l.checked.contains(&l.fields[1]));
+    h.input(ctrl('s'));
+    assert_eq!(saved(&h).1, copy);
+    h.shutdown();
+}
+
+#[test]
+fn large_zooms_render_tiles_of_what_is_in_view() {
+    let h = open(PDF_BODY.to_vec());
+    h.media.pdf_renders.lock().unwrap().clear();
+    h.navigate(&format!("{PDF}#zoom=500"));
+    // 4080 × 5280 px would be 82 MB: a small backdrop and tiles instead.
+    assert!(rendered(&h, (0, 768, 768)));
+    std::thread::sleep(Duration::from_millis(100));
+    let renders = h.media.pdf_renders.lock().unwrap().clone();
+    assert!(renders.iter().all(|r| r.1 * r.2 <= 1 << 20), "{renders:?}");
+    // The 800 × 544 px in view touch four tiles at most.
+    let tiles = renders.iter().filter(|r| r.0 == 0 && r.1 <= 768 && r.2 <= 768);
+    assert!((1..=4).contains(&tiles.count()), "{renders:?}");
+    // They are drawn pixel for pixel.
+    let events = h.until(|e| {
+        let list = frames(std::slice::from_ref(e)).pop().map(|f| f.display_list.clone());
+        list.is_some_and(|l| {
+            l.items.iter().any(|i| {
+                matches!(i, DisplayItem::Image { rect, image, .. }
+                    if image.width == 768 && rect.width == 768.0 && rect.x.fract() == 0.0)
+            })
+        })
+    });
+    assert!(!events.is_empty());
+    h.shutdown();
+}
