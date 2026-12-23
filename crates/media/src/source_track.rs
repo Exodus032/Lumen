@@ -538,7 +538,8 @@ impl SourceTrack {
         if self.eos && last.is_none_or(|r| t >= r.1) {
             return f64::INFINITY;
         }
-        let led = t + EPS >= self.lead && t <= self.lead + LEAD;
+        // (The sound looks for its place a moment after the picture.)
+        let led = (t - self.lead).abs() <= LEAD;
         let here = |r: &&(f64, f64)| t < r.1 && (r.0 <= t + EPS || led && r.0 <= self.lead + LEAD);
         match self.ranges.iter().find(here) {
             Some(range) if self.eos && Some(range) == last => f64::INFINITY,
@@ -634,6 +635,7 @@ mod tests {
         track.append(film(203..230, 1)[7..].to_vec());
         track.seek(20.5);
         assert_eq!(track.reach(20.5), 23.0);
+        assert_eq!(track.reach(20.48), 23.0, "asked a moment before");
         assert_eq!(read(&mut track), frames(210..230, 1));
     }
 

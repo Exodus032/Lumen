@@ -2046,8 +2046,14 @@ fn run_audio(
                 let mut tracks = tracks.lock().unwrap_or_else(|e| e.into_inner());
                 for slot in tracks.iter_mut().filter(|s| s.kind == Kind::Audio) {
                     slot.buffer.seek(audio_base);
-                    if slot.buffer.peek().is_some_and(|s| s.span.is_some()) {
+                    let exact = slot.buffer.peek().map(|s| s.span.is_some());
+                    if exact == Some(true) {
                         slot.buffer.seek(audio_base - PREROLL);
+                    } else if let Some(first) = slot.buffer.peek().map(|s| s.pts) {
+                        // Appended sound that starts a little later.
+                        let frames = (first - audio_base).max(0.0) * f64::from(pcm.rate);
+                        let silence = frames as usize * usize::from(pcm.channels);
+                        pcm.samples.extend(std::iter::repeat_n(0.0, silence));
                     }
                 }
             }

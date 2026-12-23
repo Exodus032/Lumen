@@ -229,10 +229,11 @@ fn seeking_seeked_ended_and_loop() {
     assert_eq!(f.eval("log.join(',')"), "set,1,seeking,timeupdate");
     assert_eq!(f.eval("v.currentTime"), "5");
     let player = media.player(0);
+    f.run("v.addEventListener('seeked', () => { window.ready = v.readyState; })");
     player.push(PlayerEvent::Seeked);
     player.push(PlayerEvent::ReadyState(ReadyState::HaveEnoughData));
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("v.seeking"), "false");
+    assert_eq!(f.eval("v.seeking + ' ' + ready"), "false 4");
     assert_eq!(
         f.eval("log.slice(4).join(',')"),
         "timeupdate,seeked,canplay,canplaythrough"

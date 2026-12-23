@@ -4114,9 +4114,11 @@ function decide(el) {
 function onPlayerEvents(el, s, events) {
   track(el, s);
   reporting = true;
+  let before = '';
   for (const e of events) {
-    flush(el, s);
-    const tag = e[0];
+    // (`seeked` comes when what there is of the new position is known.)
+    if (before !== 'seeked') flush(el, s);
+    const tag = before = e[0];
     if (tag === 'ready') setReady(el, s, e[1]);
     else if (tag === 'duration') setDuration(el, s, e[1]);
     else if (tag === 'size') {
