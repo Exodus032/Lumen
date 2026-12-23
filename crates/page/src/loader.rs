@@ -390,6 +390,8 @@ pub(crate) struct Loader {
     epoch: u64,
     /// Images queued or in flight in the current epoch.
     images: HashSet<ImageSource>,
+    /// Scripts that script inserted, on their way.
+    scripts: usize,
     /// Links whose sheets are being fetched, once per fetch.
     sheets: Vec<NodeId>,
     /// `@font-face` fetches queued or in flight in the current epoch.
@@ -407,6 +409,7 @@ impl Loader {
             running: 0,
             epoch: 0,
             images: HashSet::new(),
+            scripts: 0,
             sheets: Vec::new(),
             fonts: 0,
         }
@@ -427,6 +430,7 @@ impl Loader {
                 self.images.insert(source.clone());
             }
             Target::Font { .. } => self.fonts += 1,
+            Target::Script { .. } => self.scripts += 1,
             Target::Sheet {
                 element,
                 inline: false,
@@ -486,6 +490,7 @@ impl Loader {
                     self.images.remove(source);
                 }
                 Target::Font { .. } => self.fonts = self.fonts.saturating_sub(1),
+                Target::Script { .. } => self.scripts = self.scripts.saturating_sub(1),
                 Target::Sheet {
                     element,
                     inline: false,
@@ -507,10 +512,14 @@ impl Loader {
         self.running > 0 || !self.queue.is_empty()
     }
 
-    /// Image, web-font and style-sheet fetches the document's `load` event
-    /// still waits for (fonts delay `load` in browsers too).
+    /// Image and web-font fetches (fonts delay `load` in browsers too).
     pub fn pending_images(&self) -> usize {
-        self.images.len() + self.fonts + self.sheets.len()
+        self.images.len() + self.fonts
+    }
+
+    /// The document's `load` event still waits for a fetch.
+    pub fn delays_load(&self) -> bool {
+        self.pending_images() + self.sheets.len() + self.scripts > 0
     }
 
     /// A link among the document's first `parsed` nodes waits for its sheet.
@@ -529,5 +538,6 @@ impl Loader {
         self.images.clear();
         self.fonts = 0;
         self.sheets.clear();
+        self.scripts = 0;
     }
 }

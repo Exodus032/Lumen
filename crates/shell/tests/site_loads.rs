@@ -46,7 +46,7 @@ impl Fetcher for Web {
             .lock()
             .unwrap()
             .push((url.to_string(), request.mode, request.credentials));
-        let walk = Walk::new(request)?;
+        let mut walk = Walk::new(request)?;
         let mut plain: Url = url.clone();
         plain.set_query(None);
         let body = self
@@ -111,13 +111,15 @@ fn escaped_quotes_in_selectors_start_no_string() {
 /// it was fetched for the page: without CORS its text would stay secret.
 #[test]
 fn function_sources_are_fetched_as_the_script_was() {
+    // (Functions of small scripts keep their source.)
+    let large = |code: &str| format!("{code}\n//{}", "x".repeat(20 << 10));
     let web = Arc::new(
         Web::new(
             "<script src='https://cors.test/a.js' crossorigin></script>\
              <script src='b.js'></script>",
         )
-        .file("https://cors.test/a.js", "function sum(a, b) { return a + b; }")
-        .file("https://a.test/b.js", "function own(x) { return x; }"),
+        .file("https://cors.test/a.js", &large("function sum(a, b) { return a + b; }"))
+        .file("https://a.test/b.js", &large("function own(x) { return x; }")),
     );
     let page = Page::visit(web.clone(), PAGE);
     assert_eq!(page.eval("String(sum)"), "function sum(a, b) { return a + b; }");
@@ -199,6 +201,25 @@ fn load_waits_for_sheets_scripts_add() {
     .file("https://a.test/a.css", "p{width:77px}");
     let page = Page::visit(Arc::new(web), PAGE);
     assert_eq!(page.eval("log"), "77px");
+    page.close();
+}
+
+/// Scripts that scripts add hold the window's `load` back until they ran
+/// (Google's sign-in button is set up there).
+#[test]
+fn load_waits_for_scripts_that_scripts_add() {
+    let web = Web::new(
+        "<script>onload = () => window.log = typeof added + typeof nested;\
+         addEventListener('DOMContentLoaded', () => {\
+         const s = document.createElement('script'); s.async = true; s.src = 'a.js'; document.head.append(s) })</script>x",
+    )
+    .file(
+        "https://a.test/a.js",
+        "var added = 1; const n = document.createElement('script'); n.src = 'n.js'; document.head.append(n)",
+    )
+    .file("https://a.test/n.js", "var nested = 1");
+    let page = Page::visit(Arc::new(web), PAGE);
+    assert_eq!(page.eval("log"), "numbernumber");
     page.close();
 }
 
