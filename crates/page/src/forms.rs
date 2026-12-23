@@ -1789,8 +1789,6 @@ pub(crate) fn plan_submission(
     boundary: &str,
     changed: Option<Vec<(String, EntryValue)>>,
 ) -> Option<Plan> {
-    let mut referrer = doc.url.clone();
-    referrer.set_fragment(None);
     let mut url = action(doc, form, submitter)?;
     let method = submitter_attr(doc, form, submitter, "method", "formmethod")
         .unwrap_or("")
@@ -1848,7 +1846,6 @@ pub(crate) fn plan_submission(
         post: Some(Arc::new(PostData {
             content_type,
             body,
-            referrer: Some(referrer),
         })),
     })
 }

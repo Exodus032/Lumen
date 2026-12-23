@@ -1307,29 +1307,6 @@ fn take_header(headers: &mut Vec<(String, String)>, name: &str) -> Option<String
     Some(headers.remove(i).1)
 }
 
-/// `Referer` value under the default `strict-origin-when-cross-origin` policy:
-/// full URL (no fragment/credentials) for same-origin requests, the origin for
-/// cross-origin ones, nothing on an HTTPS → HTTP downgrade or for non-HTTP
-/// referrers.
-fn referer_value(referrer: &Url, target: &Url) -> Option<String> {
-    if !matches!(referrer.scheme(), "http" | "https") {
-        return None;
-    }
-    if referrer.scheme() == "https" && target.scheme() != "https" {
-        return None;
-    }
-    if referrer.origin() == target.origin() {
-        let mut url = referrer.clone();
-        url.set_fragment(None);
-        // Infallible for http(s) URLs, which always have a host.
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        Some(url.into())
-    } else {
-        Some(format!("{}/", referrer.origin().ascii_serialization()))
-    }
-}
-
 /// The headers of one HTTP hop, shared by the HTTP/1.1, HTTP/2 and HTTP/3
 /// senders so all carry exactly the same set (lowercase names: HTTP/2 and
 /// HTTP/3 require them and header names are case-insensitive in HTTP/1.1),
@@ -1396,7 +1373,7 @@ fn request_headers(
         request
             .referrer
             .as_ref()
-            .and_then(|r| referer_value(r, url))
+            .and_then(|r| request.referrer_policy.referrer(r, url))
     });
     let origin = walk.origin_header();
     let site = walk.site.as_str();
@@ -1696,24 +1673,6 @@ mod tests {
         assert_eq!(without_fragment(&url("http://a/b?c#d")), "http://a/b?c");
         assert_eq!(without_fragment(&url("http://a/b#")), "http://a/b");
         assert_eq!(without_fragment(&url("http://a/b")), "http://a/b");
-    }
-
-    #[test]
-    fn referrer_policy() {
-        let page = url("https://user:pw@a.com/p?q#frag");
-        assert_eq!(
-            referer_value(&page, &url("https://a.com/x")).as_deref(),
-            Some("https://a.com/p?q")
-        );
-        assert_eq!(
-            referer_value(&page, &url("https://b.com/x")).as_deref(),
-            Some("https://a.com/")
-        );
-        assert_eq!(referer_value(&page, &url("http://a.com/x")), None);
-        assert_eq!(
-            referer_value(&url("about:blank"), &url("http://a.com/")),
-            None
-        );
     }
 
     /// Header lines of a request as `name: value`.

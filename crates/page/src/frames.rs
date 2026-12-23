@@ -29,7 +29,7 @@ use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::msg::{
     Disposition, EngineCommand, EngineEvent, EventSink, LoadKind, PostData, SessionEntry, TabId,
 };
-use lumen_common::net::Initiator;
+use lumen_common::net::{Initiator, ReferrerPolicy};
 use lumen_common::script::{ChildRealms, DomEvent, EventTarget, PostedMessage, ScriptHost as _};
 use lumen_common::security::{DocSecurity, FrameContainer, Sandbox, parse_origin};
 use lumen_common::{Origin, Url};
@@ -53,6 +53,8 @@ pub(crate) struct FrameSpec {
     sandbox: Sandbox,
     /// The `allow` attribute.
     allow: Option<String>,
+    /// Its own `referrerpolicy`.
+    referrer: Option<ReferrerPolicy>,
     loading: String,
     /// An `<object>` or `<embed>`.
     plugin: bool,
@@ -66,6 +68,7 @@ impl PartialEq for FrameSpec {
         self.src == other.src
             && self.srcdoc == other.srcdoc
             && self.sandbox == other.sandbox
+            && self.referrer == other.referrer
             && self.loading == other.loading
     }
 }
@@ -112,6 +115,7 @@ impl FrameSpec {
                 name: el.attr("name").unwrap_or("").to_owned(),
                 sandbox: Sandbox::NONE,
                 allow: None,
+                referrer: None,
                 loading: String::new(),
                 plugin: true,
             };
@@ -138,6 +142,7 @@ impl FrameSpec {
             name: el.attr("name").unwrap_or("").to_owned(),
             sandbox: el.attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
             allow: el.attr("allow").map(str::to_owned),
+            referrer: el.attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             loading: el.attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
             plugin: false,
         })
@@ -713,7 +718,13 @@ impl Engine {
                     url: url.clone(),
                     kind: LoadKind::Normal,
                     post: None,
-                    initiator: initiator.clone(),
+                    initiator: {
+                        let mut initiator = initiator.clone();
+                        if let Some(policy) = spec.referrer {
+                            initiator.refer_with(policy);
+                        }
+                        initiator
+                    },
                 });
                 slot.runtime = Some(FrameRuntime {
                     commands,

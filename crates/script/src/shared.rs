@@ -13,7 +13,8 @@ use lumen_common::dom::{Document, NodeId};
 use lumen_common::media::{MediaPlayer, VideoSurfaceRef};
 use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
 use lumen_common::net::{
-    Client, Destination, EventSourceEvent, Request, Tainting, WebSocketCommand, WebSocketEvent,
+    Client, Destination, EventSourceEvent, Initiator, ReferrerPolicy, Request, Tainting,
+    WebSocketCommand, WebSocketEvent,
 };
 use lumen_common::script::ScriptHost;
 use lumen_common::security::Sandbox;
@@ -369,6 +370,8 @@ pub(crate) struct Timer {
 #[derive(Debug, Default)]
 pub(crate) struct Timers {
     queue: BTreeMap<(Instant, u64), Timer>,
+    /// Tasks of the browser's own, with their time and place in `seq`.
+    tasks: VecDeque<(Instant, u64, u32)>,
     index: HashMap<u32, (Instant, u64)>,
     next_id: u32,
     seq: u64,
@@ -397,6 +400,14 @@ impl Timers {
             },
         );
         id
+    }
+
+    /// Schedule a task to run as soon as possible, also in a hidden tab.
+    pub fn add_task(&mut self, now: Instant) -> u32 {
+        self.next_id += 1;
+        self.seq += 1;
+        self.tasks.push_back((now, self.seq, self.next_id));
+        self.next_id
     }
 
     fn clamp(delay_ms: f64, nesting: u32) -> Duration {
@@ -437,6 +448,9 @@ impl Timers {
 
     /// The earliest due time, adjusted for hidden-tab throttling.
     pub fn next_due(&self, visible: bool) -> Option<Instant> {
+        if let Some(&(due, ..)) = self.tasks.front() {
+            return Some(due);
+        }
         let (due, _) = *self.queue.keys().next()?;
         Some(match (visible, self.last_hidden_batch) {
             (false, Some(last)) => due.max(last + Duration::from_secs(1)),
@@ -447,6 +461,13 @@ impl Timers {
     /// Remove and return the earliest timer due at `now` that existed when
     /// the batch started (`seq_limit`).
     pub fn pop_due(&mut self, now: Instant, seq_limit: u64, visible: bool) -> Option<Timer> {
+        if self.tasks.front().is_some_and(|&(_, seq, _)| seq <= seq_limit) {
+            return self.tasks.pop_front().map(|(_, _, id)| Timer {
+                id,
+                interval: None,
+                nesting: 0,
+            });
+        }
         if !visible
             && let Some(last) = self.last_hidden_batch
             && now < last + Duration::from_secs(1)
@@ -684,6 +705,8 @@ pub(crate) struct Shared {
     pub script_parser: RefCell<Option<crate::docwrite::ScriptParser>>,
     /// A trusted `click`/`keydown` is being dispatched (popups allowed).
     pub user_activation: Cell<bool>,
+    /// The referrer policy of the link script is following.
+    pub refers_with: Cell<Option<ReferrerPolicy>>,
     /// Files the user chose or dropped that script has seen: a `File`
     /// object holds its index here (its bytes are read on first use).
     pub host_files: RefCell<Vec<crate::forms::HostFile>>,
@@ -902,6 +925,7 @@ impl Shared {
             written_to_body: Cell::new(None),
             script_parser: RefCell::new(None),
             user_activation: Cell::new(false),
+            refers_with: Cell::new(None),
             host_files: RefCell::new(Vec::new()),
             clipboard_event: Cell::new(false),
             module_seq: Cell::new(0),
@@ -1068,6 +1092,15 @@ impl Shared {
     /// What this document's requests are made as.
     pub fn client(&self) -> Client {
         NetRealm::client(self)
+    }
+
+    /// Who the navigation script asks for comes from.
+    pub fn navigation_initiator(&self) -> Initiator {
+        let mut initiator = self.client().initiator;
+        if let Some(policy) = self.refers_with.get() {
+            initiator.refer_with(policy);
+        }
+        initiator
     }
 
     /// Whether the document's frame is sandboxed without

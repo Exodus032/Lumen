@@ -6,8 +6,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lumen_common::dom::ElementData;
 use lumen_common::msg::{Disposition, EngineCommand, EngineEvent, LoadKind, PostData};
-use lumen_common::net::Initiator;
+use lumen_common::net::{Initiator, ReferrerPolicy};
 use lumen_common::script::{PostedMessage, ScriptHost as _, Targeted};
 use lumen_common::security::Sandbox;
 use lumen_common::{Origin, Url, site};
@@ -312,6 +313,17 @@ pub(crate) fn opens_alone(rel: Option<&str>) -> bool {
         rel.split_ascii_whitespace()
             .any(|t| t.eq_ignore_ascii_case("noopener") || t.eq_ignore_ascii_case("noreferrer"))
     })
+}
+
+/// The referrer policy an element that navigates has of its own.
+pub(crate) fn own_referrer_policy(el: &ElementData) -> Option<ReferrerPolicy> {
+    let named = |t: &str| t.eq_ignore_ascii_case("noreferrer");
+    if el.attr("rel")
+        .is_some_and(|rel| rel.split_ascii_whitespace().any(named))
+    {
+        return Some(ReferrerPolicy::NoReferrer);
+    }
+    ReferrerPolicy::parse(el.attr("referrerpolicy")?)
 }
 
 /// A navigation some element or script asks for.

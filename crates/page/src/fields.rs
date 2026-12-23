@@ -25,7 +25,7 @@ use lumen_common::style::Color;
 use crate::editing::{self, History};
 use crate::forms::{self, Kind, PatternMiss, Patterns, Plan};
 use crate::state::{DocState, Task};
-use crate::targets::{Opening, opens_alone};
+use crate::targets::{Opening, opens_alone, own_referrer_policy};
 
 /// Attributes whose change can alter form-derived flags or values.
 const FORM_ATTRS: [&str; 19] = [
@@ -589,7 +589,11 @@ impl DocState {
                 if let Initiator::Origin(source) = &mut initiator {
                     source.form = Some(self.doc.url.as_str().into());
                 }
-                let rel = self.doc.element(form).and_then(|e| e.attr("rel"));
+                let element = self.doc.element(form);
+                if let Some(policy) = element.and_then(own_referrer_policy) {
+                    initiator.refer_with(policy);
+                }
+                let rel = element.and_then(|e| e.attr("rel"));
                 self.open(Opening {
                     url,
                     post,

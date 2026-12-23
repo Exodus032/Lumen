@@ -876,7 +876,6 @@ fn post_bodies_are_byte_exact() {
     let post = posted(&h.until(|e| matches!(e, EngineEvent::OpenUrl { .. })));
     assert_eq!(post.content_type, "application/x-www-form-urlencoded");
     assert_eq!(post.body, b"q=a+b&x=%C3%A9");
-    assert_eq!(post.referrer, Some(url_of(HOME)));
     h.shutdown();
 
     let (doc, go) = submit_page(&[
@@ -910,7 +909,6 @@ fn navigate_with_post_fetches_a_post() {
         post: Some(Arc::new(PostData {
             content_type: "application/x-www-form-urlencoded".into(),
             body: b"q=1".to_vec(),
-            referrer: Some(url_of("https://example.com/form")),
         })),
         initiator: lumen_common::net::Initiator::of(&url_of("https://example.com/form")),
     });

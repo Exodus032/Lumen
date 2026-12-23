@@ -3707,7 +3707,6 @@ mod tests {
         Arc::new(PostData {
             content_type: "application/x-www-form-urlencoded".into(),
             body: vec![b'q'; len],
-            referrer: Some(u("https://a.test/")),
         })
     }
 

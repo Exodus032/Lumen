@@ -536,6 +536,11 @@ pub struct Document {
     /// Its content security policies, if it has any: from the response, its
     /// `<meta>`s ([`Self::declare_meta_policy`]) or its creator.
     pub csp: Option<Arc<Csp>>,
+    /// `document.referrer`: what its request said about where it came from.
+    pub referrer: Option<Box<str>>,
+    /// How much its own requests and links say: from the response or a
+    /// `<meta name=referrer>`.
+    pub referrer_policy: crate::net::ReferrerPolicy,
     /// The HTTP status of its response (0: none).
     pub status: u16,
     pub quirks_mode: QuirksMode,
@@ -595,6 +600,8 @@ impl Document {
             fallback_base: None,
             security: None,
             csp: None,
+            referrer: None,
+            referrer_policy: Default::default(),
             status: 0,
             quirks_mode: QuirksMode::NoQuirks,
             font_scope: crate::text::FontScope::NONE,
@@ -626,7 +633,7 @@ impl Document {
         let Some(head) = self.head() else { return };
         let metas: Vec<NodeId> = self
             .descendants(head)
-            .filter(|&n| self.meta_policy(n).is_some())
+            .filter(|&n| self.meta_policy(n).is_some() || self.meta_referrer(n).is_some())
             .collect();
         for meta in metas {
             self.declare_meta_policy(meta, true);
@@ -721,11 +728,22 @@ impl Document {
         Some((e.attr("content")?.trim(), report_only))
     }
 
+    /// The policy of a `<meta name="referrer">`.
+    fn meta_referrer(&self, id: NodeId) -> Option<crate::net::ReferrerPolicy> {
+        let e = self.element(id).filter(|e| e.is("meta"))?;
+        let name = e.attr("name")?.trim();
+        name.eq_ignore_ascii_case("referrer")
+            .then(|| crate::net::ReferrerPolicy::of_meta(e.attr("content")?))?
+    }
+
     /// Put the policy of the connected element `id` in force if it is a
     /// `<meta http-equiv=content-security-policy>` in the head; whether it
     /// was a new one. `parsed`: the parser inserted it, what comes before it
     /// is not subject to it.
     pub fn declare_meta_policy(&mut self, id: NodeId, parsed: bool) -> bool {
+        if let Some(policy) = self.meta_referrer(id) {
+            self.referrer_policy = policy;
+        }
         let Some((content, report_only)) = self
             .meta_policy(id)
             .filter(|(content, _)| !content.is_empty())

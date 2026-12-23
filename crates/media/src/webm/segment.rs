@@ -7,9 +7,8 @@ use crate::mp4::fragment::{Append, FragTrack, Init, MAX_SAMPLES, ParsedSample};
 
 use super::ebml;
 use super::{
-    DEFAULT_TIMECODE_SCALE, Header, ID_CLUSTER, ID_CUES, ID_EBML, ID_INFO, ID_SEEK_HEAD,
-    ID_SEGMENT, ID_TRACKS, MAX_ELEMENT, MAX_PENDING, is_skippable_master, parse_cluster,
-    parse_info, parse_tracks,
+    BlockFrame, DEFAULT_TIMECODE_SCALE, Header, ID_CLUSTER, ID_CLUSTER_TIMECODE, ID_EBML, ID_INFO,
+    ID_SEGMENT, ID_TRACKS, MAX_ELEMENT, MAX_PENDING, parse_blocks, parse_info, parse_tracks,
 };
 
 /// Incremental WebM parser state (one per `SourceBuffer`).
@@ -18,12 +17,23 @@ pub struct SegmentParser {
     pending: Vec<u8>,
     header: Option<Header>,
     init: Option<Init>,
-    /// Bytes left in the enclosing known-size Segment, when there is one.
-    segment_remaining: Option<u64>,
+    /// The Cluster being read.
+    cluster: Option<Cluster>,
+    /// The last block of a track, if it does not say how long it lasts: the
+    /// next one tells.
+    held: Vec<BlockFrame>,
+    /// How long the last block of each track was.
+    lengths: Vec<(u64, f64)>,
     /// Added to every sample timestamp (seconds).
     pub timestamp_offset: f64,
     /// `[start, end)` in presentation seconds; samples outside are dropped.
     pub window: Option<(f64, f64)>,
+}
+
+struct Cluster {
+    /// Bytes left (`None`: until something else begins).
+    left: Option<usize>,
+    time: i64,
 }
 
 impl SegmentParser {
@@ -43,7 +53,8 @@ impl SegmentParser {
     /// `SourceBuffer.abort()`: discard the partial element, keep the init.
     pub fn reset(&mut self) {
         self.pending.clear();
-        self.segment_remaining = None;
+        self.cluster = None;
+        self.held.clear();
     }
 
     /// Drop the initialization segment (`SourceBuffer.changeType`).
@@ -53,7 +64,7 @@ impl SegmentParser {
     }
 
     /// Feed bytes; returns the init segment (when this append completed one)
-    /// and every sample whose cluster was completed.
+    /// and every sample that was.
     pub fn append(&mut self, bytes: &[u8]) -> Result<Append, String> {
         if bytes.is_empty() {
             return Ok(Append::default());
@@ -62,124 +73,164 @@ impl SegmentParser {
             return Err("WebM append exceeds the parser buffer budget".to_owned());
         }
         self.pending.extend_from_slice(bytes);
+        let pending = std::mem::take(&mut self.pending);
         let mut out = Append::default();
+        let mut frames = Vec::new();
+        let mut at = 0;
+        let result = self.complete_elements(&pending, &mut at, &mut out, &mut frames);
+        self.pending = pending;
+        // (Once per append: a block may have a few bytes.)
+        self.pending.drain(..at);
+        result?;
+        if let Some(header) = &self.header {
+            self.push_samples(&frames, header, &mut out.samples)?;
+        }
+        Ok(out)
+    }
 
-        loop {
-            if self.pending.len() < 2 {
-                break;
-            }
-            let Some(element) = ebml::read_element(&self.pending, 0) else {
+    /// Parse the complete elements of `pending` from `at` on, moving it
+    /// behind each one. Segments and Clusters are entered: their children
+    /// follow, however long they are.
+    fn complete_elements(
+        &mut self,
+        pending: &[u8],
+        at: &mut usize,
+        out: &mut Append,
+        frames: &mut Vec<BlockFrame>,
+    ) -> Result<(), String> {
+        while pending.len() - *at >= 2 {
+            let Some(element) = ebml::read_element(pending, *at) else {
                 // The ID/size bytes may straddle an append boundary; a header
                 // is at most 12 bytes (4-byte ID + 8-byte size).
-                if self.pending.len() < 12 {
+                if pending.len() - *at < 12 {
                     break;
                 }
                 return Err("invalid WebM element header".to_owned());
             };
-            let Some(size) = element.size else {
-                // Unknown-size masters we understand are Segment (children
-                // follow in the byte stream); anything else is unskippable.
-                if element.id == ID_SEGMENT {
-                    self.segment_remaining = None;
-                    self.pending.drain(..element.header);
+            let body = *at + element.header;
+            match element.id {
+                ID_SEGMENT => {
+                    *at = body;
                     continue;
                 }
-                return Err(format!("unknown-size WebM element 0x{:X}", element.id));
-            };
+                ID_CLUSTER => {
+                    if self.header.is_none() {
+                        return Err("WebM cluster before initialization segment".to_owned());
+                    }
+                    self.release_held(frames);
+                    self.cluster = Some(Cluster {
+                        left: element.size.map(|size| size as usize),
+                        time: 0,
+                    });
+                    *at = body;
+                    continue;
+                }
+                _ => {}
+            }
+            let size = element
+                .size
+                .ok_or_else(|| format!("unknown-size WebM element 0x{:X}", element.id))?;
             if size > MAX_ELEMENT {
                 return Err(format!("WebM element 0x{:X} too large", element.id));
             }
-            let total = element.header + size as usize;
+            let end = body + size as usize;
+            let Some(payload) = pending.get(body..end) else {
+                break;
+            };
             match element.id {
                 ID_EBML => {
-                    if self.pending.len() < total {
-                        break;
-                    }
                     // A new initialization segment starts here.
+                    self.release_held(frames);
+                    self.cluster = None;
+                    if let Some(header) = &self.header {
+                        self.push_samples(&std::mem::take(frames), header, &mut out.samples)?;
+                    }
+                    self.lengths.clear();
                     self.header = Some(Header {
                         timecode_scale: DEFAULT_TIMECODE_SCALE,
                         ..Header::default()
                     });
-                    self.segment_remaining = None;
-                    self.consume(total);
-                }
-                ID_SEGMENT => {
-                    // Process the Segment's children incrementally (its size
-                    // may cover the whole appended stream). The size counts
-                    // the payload only, so the header is not subtracted.
-                    self.segment_remaining = Some(size);
-                    self.pending.drain(..element.header);
                 }
                 ID_INFO | ID_TRACKS => {
-                    if self.pending.len() < total {
-                        break;
-                    }
-                    let payload = self.pending[element.header..total].to_vec();
                     let header = self.header.get_or_insert_with(|| Header {
                         timecode_scale: DEFAULT_TIMECODE_SCALE,
                         ..Header::default()
                     });
                     if element.id == ID_INFO {
-                        parse_info(&payload, header);
+                        parse_info(payload, header);
                     } else {
-                        header.tracks = parse_tracks(&payload);
+                        header.tracks = parse_tracks(payload);
                         let init = init_from(header);
                         self.init = Some(init.clone());
                         out.init = Some(init);
                     }
-                    self.consume(total);
                 }
-                ID_CLUSTER => {
-                    if self.pending.len() < total {
-                        break;
+                ID_CLUSTER_TIMECODE => {
+                    if let Some(cluster) = &mut self.cluster {
+                        cluster.time = ebml::uint(payload) as i64;
                     }
-                    let payload = self.pending[element.header..total].to_vec();
-                    let header = self
-                        .header
-                        .as_ref()
-                        .ok_or_else(|| "WebM cluster before initialization segment".to_owned())?;
-                    let mut frames = Vec::new();
-                    parse_cluster(&payload, header, &mut frames);
-                    self.push_samples(&frames, header, &mut out.samples)?;
-                    self.consume(total);
                 }
-                ID_SEEK_HEAD | ID_CUES => {
-                    if self.pending.len() < total {
-                        break;
+                id => {
+                    if let (Some(cluster), Some(header)) = (&self.cluster, &self.header) {
+                        let mut blocks = Vec::new();
+                        parse_blocks(id, payload, cluster.time, header, &mut blocks);
+                        for block in blocks {
+                            self.time_block(block, frames);
+                        }
                     }
-                    self.consume(total);
-                }
-                id if is_skippable_master(id) => {
-                    if self.pending.len() < total {
-                        break;
-                    }
-                    self.consume(total);
-                }
-                _ => {
-                    // Leaf/unknown element: skip it whole.
-                    if self.pending.len() < total {
-                        break;
-                    }
-                    self.consume(total);
                 }
             }
+            if let Some(left) = self.cluster.as_mut().and_then(|c| c.left.as_mut()) {
+                *left = left.saturating_sub(end - *at);
+                if *left == 0 {
+                    self.cluster = None;
+                    self.release_held(frames);
+                }
+            }
+            *at = end;
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn consume(&mut self, bytes: usize) {
-        self.pending.drain(..bytes);
-        if let Some(remaining) = self.segment_remaining.as_mut() {
-            *remaining = remaining.saturating_sub(bytes as u64);
-            if *remaining == 0 {
-                self.segment_remaining = None;
-            }
+    /// Hand `block` out once it is known how long it lasts.
+    fn time_block(&mut self, block: BlockFrame, out: &mut Vec<BlockFrame>) {
+        if let Some(i) = self.held.iter().position(|h| h.track == block.track) {
+            let mut before = self.held.swap_remove(i);
+            before.duration = block.time - before.time;
+            self.finish_block(before, out);
         }
+        if block.duration > 0.0 {
+            self.finish_block(block, out);
+        } else {
+            self.held.push(block);
+        }
+    }
+
+    /// No block follows in time to tell how long the held ones last.
+    fn release_held(&mut self, out: &mut Vec<BlockFrame>) {
+        for block in std::mem::take(&mut self.held) {
+            self.finish_block(block, out);
+        }
+    }
+
+    fn finish_block(&mut self, mut block: BlockFrame, out: &mut Vec<BlockFrame>) {
+        let known = self.lengths.iter_mut().find(|(t, _)| *t == block.track);
+        if block.duration <= 0.0 {
+            let track = self.header.as_ref().and_then(|h| h.track(block.track));
+            let stated = track.map_or(0.0, |t| t.default_duration_ns as f64 / 1e9);
+            let usual = known.as_ref().map(|(_, length)| *length);
+            block.duration = if stated > 0.0 { stated } else { usual.unwrap_or(0.02) };
+        }
+        match known {
+            Some((_, length)) => *length = block.duration,
+            None => self.lengths.push((block.track, block.duration)),
+        }
+        out.push(block);
     }
 
     fn push_samples(
         &self,
-        frames: &[super::BlockFrame],
+        frames: &[BlockFrame],
         header: &Header,
         out: &mut Vec<ParsedSample>,
     ) -> Result<(), String> {

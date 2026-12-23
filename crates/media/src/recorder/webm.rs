@@ -307,8 +307,9 @@ mod tests {
         }
         let mut parser = crate::webm::SegmentParser::new();
         let out = parser.append(&file).expect("valid");
-        let rows: Vec<_> = out
-            .samples
+        let mut samples = out.samples;
+        samples.sort_by(|a, b| a.dts.total_cmp(&b.dts));
+        let rows: Vec<_> = samples
             .iter()
             .map(|s| {
                 (

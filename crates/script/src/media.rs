@@ -310,6 +310,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             .and_then(|s| s.player.add_source_buffer(&mime));
         Nullable(sb)
     });
+    def!("removeSb", |sh, id: u32, sb: u32| -> () {
+        if let Some(slot) = sh.media.borrow_mut().players.get_mut(&id) {
+            slot.player.remove_source_buffer(sb);
+        }
+    });
     def!("append", |sh,
                     ctx: Ctx<'js>,
                     id: u32,

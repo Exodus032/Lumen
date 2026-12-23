@@ -14,7 +14,8 @@
 //!   Vorbis decoder
 //! - [`segment`]: MSE segment parser dispatch (MP4/WebM)
 //! - [`source`]: bounded `Range` progressive loading
-//! - [`track_buffer`]: coded-frame buffers, buffering ranges and quota
+//! - [`track_buffer`]: coded-frame buffers of files
+//! - [`source_track`]: coded frames of a `SourceBuffer`
 //! - [`convert`]: NV12 → RGBA (BT.601/709, crop, 2:1 downscale)
 //! - [`surface`]: the shared, double-buffered video surface
 //! - `capture`: cameras and microphones, real and fake
@@ -51,6 +52,7 @@ pub mod player;
 pub mod recorder;
 pub mod segment;
 pub mod source;
+pub mod source_track;
 pub mod surface;
 pub mod track_buffer;
 mod track_out;

@@ -13,6 +13,7 @@ use lumen_common::msg::{
     ContextMenuRequest, Disposition, DownloadRequest, EngineEvent, InputEvent, Key, KeyEvent,
     Modifiers, MouseButton, NamedKey,
 };
+use lumen_common::net::{Client, Initiator, ReferrerPolicy};
 use lumen_common::script::{
     DomEvent, EventDetail, EventTarget, MouseDetail, NavigateEvent, NavigateResult, NavigationType,
     ScriptHost as _,
@@ -97,6 +98,18 @@ struct Link {
     target: Option<String>,
     /// `rel=noopener`.
     noopener: bool,
+    /// `rel=noreferrer`, `referrerpolicy`.
+    referrer: Option<ReferrerPolicy>,
+}
+
+impl Link {
+    fn initiator(&self, client: Client) -> Initiator {
+        let mut initiator = client.initiator;
+        if let Some(policy) = self.referrer {
+            initiator.refer_with(policy);
+        }
+        initiator
+    }
 }
 
 pub(crate) fn button_bit(button: MouseButton) -> u16 {
@@ -657,15 +670,20 @@ impl Engine {
                 _ => Some(st.selection_text()),
             }
             .filter(|s| !s.is_empty());
+            let link = enclosing_link(doc, target);
+            let initiator = match &link {
+                Some(link) => link.initiator(st.client()),
+                None => st.client().initiator,
+            };
             ContextMenuRequest {
-                link: enclosing_link(doc, target).map(|l| l.url).or_else(|| {
+                link: link.map(|l| l.url).or_else(|| {
                     let pdf = st.pdf.as_deref()?;
                     pdf.hover(target, self.pointer.pos)?.0
                 }),
                 image,
                 selection,
                 editable,
-                initiator: st.client().initiator,
+                initiator,
                 sandbox: doc
                     .security
                     .as_ref()
@@ -766,7 +784,7 @@ impl Engine {
             if here && self.follow_fragment(&link.url, link.element) {
                 return;
             }
-            let initiator = state.borrow().client().initiator;
+            let initiator = link.initiator(state.borrow().client());
             self.with_activation(|_| {
                 state.borrow_mut().open(Opening {
                     url: link.url,
@@ -778,7 +796,7 @@ impl Engine {
             });
             return;
         };
-        let initiator = state.borrow().client().initiator;
+        let initiator = link.initiator(state.borrow().client());
         self.emit(EngineEvent::OpenUrl {
             url: link.url,
             disposition,
@@ -828,6 +846,7 @@ impl Engine {
                     element: None,
                     target: None,
                     noopener: false,
+                    referrer: None,
                 }),
                 cursor,
             });
@@ -1338,6 +1357,7 @@ fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
             element: Some(id),
             target: el.attr("target").map(str::to_owned),
             noopener: crate::targets::opens_alone(el.attr("rel")),
+            referrer: crate::targets::own_referrer_policy(el),
         })
     })
 }
