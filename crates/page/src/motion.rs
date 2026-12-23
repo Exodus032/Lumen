@@ -252,11 +252,12 @@ impl DocState {
                 base.y + origin.y.resolve(base.height),
             );
             let far = |a: f32, b: f32, o: f32| (a - o).abs().max((b - o).abs());
-            let distance = far(bounds.x, bounds.max_x(), origin.x)
-                .hypot(far(bounds.y, bounds.max_y(), origin.y));
-            let r = reach.scale * distance
-                + reach.px
-                + reach.percent * base.width.max(base.height);
+            let distance = far(bounds.x, bounds.max_x(), origin.x).hypot(far(
+                bounds.y,
+                bounds.max_y(),
+                origin.y,
+            ));
+            let r = reach.scale * distance + reach.px + reach.percent * base.width.max(base.height);
             bounds = Rect::new(origin.x - r, origin.y - r, 2.0 * r, 2.0 * r);
         }
         let view = &self.viewport;

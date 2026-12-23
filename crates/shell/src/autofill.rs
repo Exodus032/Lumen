@@ -6,8 +6,9 @@
 //! the window and `chrome` draws it.
 //!
 //! Stores, per profile (`%APPDATA%\Lumen`):
-//! - `autocomplete.tsv`: `name\tvalue\tcount\tlast_used` (escaped TSV),
-//!   at most [`MAX_ENTRIES`] entries, least recently used dropped first,
+//! - `autocomplete.tsv`: `e\tname\t<hex DPAPI blob of the value>\tcount\t
+//!   last_used` (escaped TSV); files of older versions hold
+//!   `name\tvalue\tcount\tlast_used` and are rewritten when read. At most [`MAX_ENTRIES`] entries, least recently used dropped first,
 //!   entries unused for [`RETENTION_SECS`] expire (Chrome: 13 months).
 //! - `passwords.tsv`: `p\torigin\t<hex DPAPI blob>\tlast_used` per
 //!   credential and `n\torigin` per "Never" site; the blob is
@@ -93,6 +94,25 @@ fn write_atomic(path: &Path, text: &str) {
     }
 }
 
+/// The lines of a store; one with damaged bytes stays a line of its own.
+fn read_lines(path: Option<&PathBuf>) -> Vec<String> {
+    let bytes = path.and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|line| {
+            String::from_utf8_lossy(line)
+                .trim_end_matches('\r')
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The text of a hex DPAPI blob; `None` for another Windows user's or a
+/// damaged one.
+fn decrypt(blob: &[u8]) -> Option<String> {
+    String::from_utf8(crate::sys::unprotect_data(blob)?).ok()
+}
+
 fn lower(s: &str) -> String {
     s.to_lowercase()
 }
@@ -105,6 +125,9 @@ struct Entry {
     value: String,
     count: u32,
     last_used: u64,
+    /// `value` as it is on disk (encrypting takes a round trip to the
+    /// system's key service, so each value is encrypted once).
+    sealed: Option<Box<[u8]>>,
 }
 
 /// Values typed into named fields of submitted forms (Chrome's
@@ -130,35 +153,55 @@ impl AutocompleteStore {
     }
 
     /// Load `path` (missing or damaged lines are skipped; expired entries
-    /// dropped).
+    /// dropped). A file of an older version, with values in clear text, is
+    /// rewritten at once.
     pub fn load(path: Option<PathBuf>) -> AutocompleteStore {
         let now = now_secs();
         let mut entries = Vec::new();
-        if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            for line in text.lines() {
-                let f: Vec<&str> = line.split('\t').collect();
-                let [name, value, count, used] = f.as_slice() else {
-                    continue;
-                };
-                let (Ok(count), Ok(last_used)) = (count.parse(), used.parse::<u64>()) else {
-                    continue;
-                };
-                if now.saturating_sub(last_used) > RETENTION_SECS {
-                    continue;
+        let mut clear_text = false;
+        for line in read_lines(path.as_ref()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let (name, value, count, used) = match f.as_slice() {
+                ["e", name, blob, count, used] => (name, Err(blob), count, used),
+                [name, value, count, used] => {
+                    clear_text = true;
+                    (name, Ok(value), count, used)
                 }
-                entries.push(Entry {
-                    name: unescape(name),
-                    value: unescape(value),
-                    count,
-                    last_used,
-                });
+                _ => continue,
+            };
+            let (Ok(count), Ok(last_used)) = (count.parse(), used.parse::<u64>()) else {
+                continue;
+            };
+            if now.saturating_sub(last_used) > RETENTION_SECS {
+                continue;
             }
+            let (value, sealed) = match value {
+                Ok(value) => (unescape(value), None),
+                Err(blob) => {
+                    let opened = unhex(blob).and_then(|b| Some((decrypt(&b)?, b)));
+                    let Some((value, blob)) = opened else {
+                        continue;
+                    };
+                    (value, Some(blob.into_boxed_slice()))
+                }
+            };
+            entries.push(Entry {
+                name: unescape(name),
+                value,
+                count,
+                last_used,
+                sealed,
+            });
         }
         entries.truncate(MAX_ENTRIES);
-        AutocompleteStore {
+        let store = AutocompleteStore {
             entries: Mutex::new(entries),
             path,
+        };
+        if clear_text {
+            store.save(&mut lock(&store.entries));
         }
+        store
     }
 
     /// Whether the store writes to disk.
@@ -195,6 +238,7 @@ impl AutocompleteStore {
                     value: value.clone(),
                     count: 1,
                     last_used: now,
+                    sealed: None,
                 }),
             }
         }
@@ -202,7 +246,7 @@ impl AutocompleteStore {
             entries.sort_by_key(|e| std::cmp::Reverse(e.last_used));
             entries.truncate(MAX_ENTRIES);
         }
-        self.save(&entries);
+        self.save(&mut entries);
     }
 
     /// Values of field `name` starting with `prefix` (case-insensitive),
@@ -229,7 +273,7 @@ impl AutocompleteStore {
         entries.retain(|e| !(e.name == name && e.value == value));
         let removed = entries.len() != before;
         if removed {
-            self.save(&entries);
+            self.save(&mut entries);
         }
         removed
     }
@@ -238,17 +282,22 @@ impl AutocompleteStore {
     pub fn clear(&self) {
         let mut entries = lock(&self.entries);
         entries.clear();
-        self.save(&entries);
+        self.save(&mut entries);
     }
 
-    fn save(&self, entries: &[Entry]) {
+    fn save(&self, entries: &mut [Entry]) {
         let Some(path) = &self.path else { return };
         let mut text = String::new();
         for e in entries {
+            if e.sealed.is_none() {
+                e.sealed = crate::sys::protect_data(e.value.as_bytes()).map(Vec::into_boxed_slice);
+            }
+            // Without an encrypted copy nothing of the entry is written.
+            let Some(blob) = &e.sealed else { continue };
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
+                "e\t{}\t{}\t{}\t{}\n",
                 escape(&e.name),
-                escape(&e.value),
+                hex(blob),
                 e.count,
                 e.last_used
             ));
@@ -323,40 +372,34 @@ impl PasswordStore {
     /// damaged lines) are skipped.
     pub fn load(path: Option<PathBuf>) -> PasswordStore {
         let mut inner = Passwords::default();
-        if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            let decrypt = |blob: &str| {
-                unhex(blob)
-                    .and_then(|b| crate::sys::unprotect_data(&b))
-                    .and_then(|p| String::from_utf8(p).ok())
-            };
-            for line in text.lines() {
-                let f: Vec<&str> = line.split('\t').collect();
-                let (origin, credential, used) = match f.as_slice() {
-                    ["p", origin, blob, used] => {
-                        let credential = decrypt(blob).and_then(|plain| {
-                            let (user, password) = plain.split_once('\t')?;
-                            Some((unescape(user), unescape(password)))
-                        });
-                        (origin, credential, used)
-                    }
-                    ["c", origin, username, blob, used] => {
-                        let credential = decrypt(blob).map(|p| (unescape(username), p));
-                        (origin, credential, used)
-                    }
-                    ["n", origin] => {
-                        inner.never.push(unescape(origin));
-                        continue;
-                    }
-                    _ => continue,
-                };
-                if let Some((username, password)) = credential {
-                    inner.credentials.push(Credential {
-                        origin: unescape(origin),
-                        username,
-                        password,
-                        last_used: used.parse().unwrap_or(0),
+        let decrypt = |blob: &str| unhex(blob).and_then(|b| decrypt(&b));
+        for line in read_lines(path.as_ref()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let (origin, credential, used) = match f.as_slice() {
+                ["p", origin, blob, used] => {
+                    let credential = decrypt(blob).and_then(|plain| {
+                        let (user, password) = plain.split_once('\t')?;
+                        Some((unescape(user), unescape(password)))
                     });
+                    (origin, credential, used)
                 }
+                ["c", origin, username, blob, used] => {
+                    let credential = decrypt(blob).map(|p| (unescape(username), p));
+                    (origin, credential, used)
+                }
+                ["n", origin] => {
+                    inner.never.push(unescape(origin));
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some((username, password)) = credential {
+                inner.credentials.push(Credential {
+                    origin: unescape(origin),
+                    username,
+                    password,
+                    last_used: used.parse().unwrap_or(0),
+                });
             }
         }
         PasswordStore {
@@ -1304,6 +1347,60 @@ mod tests {
         .unwrap();
         let store = AutocompleteStore::load(Some(path));
         assert_eq!(store.suggestions("a", "", 6), ["new"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn entry_values_are_encrypted_on_disk() {
+        let dir = temp("sealed");
+        let path = dir.join("autocomplete.tsv");
+        let now = now_secs();
+        // An old file: read once, rewritten without the clear text.
+        std::fs::write(
+            &path,
+            format!("user\tcarol\t3\t{now}\nuser\tc\\tdave\t1\t{now}\n"),
+        )
+        .unwrap();
+        let store = AutocompleteStore::load(Some(path.clone()));
+        assert_eq!(store.suggestions("user", "c", 6), ["carol", "c\tdave"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("carol") && !text.contains("dave"),
+            "rewritten when read: {text}"
+        );
+        store.record(&[("user".into(), "erin".into())], now);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("erin"), "{text}");
+        assert_eq!(text.lines().count(), 3);
+
+        // Damaged entries (a flipped digit, half a blob, bytes that are no
+        // UTF-8, a cut line) go; the others stay.
+        let lines: Vec<&str> = text.lines().collect();
+        let blob = lines[1].split('\t').nth(2).unwrap();
+        let flipped: String = blob
+            .chars()
+            .rev()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == 20 {
+                    if c == '0' { '1' } else { '0' }
+                } else {
+                    c
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let mut bytes = format!("{}\n", lines[0]).into_bytes();
+        bytes.extend(format!("e\tuser\t{flipped}\t1\t{now}\n").into_bytes());
+        bytes.extend(format!("e\tuser\t{}\t1\t{now}\n", &blob[..61]).into_bytes());
+        bytes.extend(b"e\tus\xFFer\t\xFF\xFE\t1\t1\n");
+        bytes.extend(format!("{}\ne\tuser", lines[2]).into_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let store = AutocompleteStore::load(Some(path));
+        assert_eq!(store.suggestions("user", "", 6), ["carol", "erin"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

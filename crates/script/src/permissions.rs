@@ -26,9 +26,9 @@ use std::time::Duration;
 use lumen_common::Url;
 use lumen_common::msg::EngineEvent;
 use lumen_common::permissions::{
-    Answer, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction, NotificationRequest,
-    PermissionName, PermissionPrompt, PermissionState, PermissionStore, Position, SiteEvent,
-    next_id, origin_key,
+    Answer, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction,
+    NotificationRequest, PermissionName, PermissionPrompt, PermissionState, PermissionStore,
+    Position, SiteEvent, next_id, origin_key,
 };
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 

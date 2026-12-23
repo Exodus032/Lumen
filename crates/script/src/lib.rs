@@ -119,6 +119,7 @@ mod canvas;
 mod code_cache;
 mod codec;
 mod context;
+mod csp;
 mod css;
 mod css_defaults;
 mod docwrite;
@@ -152,15 +153,15 @@ mod wc;
 /// Windows CNG backend (`bcrypt.dll`): the crate's crypto `unsafe` island.
 #[allow(unsafe_code)]
 mod webcrypto;
-mod webxml;
-mod xml;
-mod xpath;
 /// Software WebGL 1.0 (GLSL compiler, CPU rasterizer). Helpers that complete
 /// the GL/GLSL surface but are not called yet are kept for the next passes.
 #[allow(dead_code)]
 mod webgl;
+mod webxml;
 mod worker;
 mod worklet;
+mod xml;
+mod xpath;
 
 use std::cell::RefCell;
 use std::rc::Rc;

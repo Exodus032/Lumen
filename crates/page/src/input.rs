@@ -19,6 +19,7 @@ use lumen_common::security::Sandbox;
 use lumen_common::style::{Cursor, Display, Overflow, StyleMap, Visibility};
 
 use crate::engine::Engine;
+use crate::targets::Opening;
 
 /// Longest gap between two clicks of a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -81,8 +82,10 @@ pub(crate) struct Hit {
 
 struct Link {
     url: Url,
-    /// `target="_blank"`.
-    blank: bool,
+    /// The `target` attribute.
+    target: Option<String>,
+    /// `rel=noopener`.
+    noopener: bool,
 }
 
 fn button_bit(button: MouseButton) -> u16 {
@@ -712,15 +715,29 @@ impl Engine {
         }
         if link.url.scheme() == "javascript" {
             if button == MouseButton::Left {
-                self.with_script(|ctx| ctx.run_javascript_url(&link.url));
+                self.run_own_script_url(&link.url);
             }
             return;
         }
-        let disposition = disposition(button, modifiers, link.blank);
-        if disposition == Disposition::CurrentTab && self.follow_fragment(&link.url) {
-            return;
-        }
         let Some(state) = self.state() else { return };
+        let Some(disposition) = disposition(button, modifiers) else {
+            let target = state.borrow().target_of(link.target.as_deref());
+            let here = state.borrow().targets_itself(&target);
+            if here && self.follow_fragment(&link.url) {
+                return;
+            }
+            let initiator = state.borrow().client().initiator;
+            self.with_activation(|_| {
+                state.borrow_mut().open(Opening {
+                    url: link.url,
+                    post: None,
+                    target,
+                    noopener: link.noopener,
+                    initiator,
+                })
+            });
+            return;
+        };
         let initiator = state.borrow().client().initiator;
         self.emit(EngineEvent::OpenUrl {
             url: link.url,
@@ -766,7 +783,11 @@ impl Engine {
         if let Some((url, cursor)) = element.and_then(|e| st.pdf.as_deref()?.hover(e, pos)) {
             return Some(Hit {
                 element,
-                link: url.map(|url| Link { url, blank: false }),
+                link: url.map(|url| Link {
+                    url,
+                    target: None,
+                    noopener: false,
+                }),
                 cursor,
             });
         }
@@ -1179,10 +1200,7 @@ pub(crate) fn is_focusable(el: &ElementData) -> bool {
     if control && disabled {
         return false;
     }
-    if el
-        .attr("tabindex")
-        .is_some_and(|t| tab_index(t).is_some())
-    {
+    if el.attr("tabindex").is_some_and(|t| tab_index(t).is_some()) {
         return true;
     }
     if el.namespace != Namespace::Html {
@@ -1306,28 +1324,23 @@ fn enclosing_link(doc: &Document, node: NodeId) -> Option<Link> {
             return None;
         }
         let url = doc.resolve_url(el.attr("href")?)?;
-        let blank = el
-            .attr("target")
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"));
-        Some(Link { url, blank })
+        Some(Link {
+            url,
+            target: el.attr("target").map(str::to_owned),
+            noopener: crate::targets::opens_alone(el.attr("rel")),
+        })
     })
 }
 
 /// Ctrl/Cmd or middle click → background tab; with Shift → foreground tab;
-/// a plain click on a `target="_blank"` link → foreground tab.
-pub(crate) fn disposition(button: MouseButton, modifiers: Modifiers, blank: bool) -> Disposition {
+/// `None`: where the link's target says.
+pub(crate) fn disposition(button: MouseButton, modifiers: Modifiers) -> Option<Disposition> {
     let new_tab = button == MouseButton::Middle || modifiers.ctrl || modifiers.meta;
-    if new_tab {
-        if modifiers.shift {
-            Disposition::NewForegroundTab
-        } else {
-            Disposition::NewBackgroundTab
-        }
-    } else if blank {
+    new_tab.then_some(if modifiers.shift {
         Disposition::NewForegroundTab
     } else {
-        Disposition::CurrentTab
-    }
+        Disposition::NewBackgroundTab
+    })
 }
 
 #[cfg(test)]
@@ -1345,29 +1358,18 @@ mod tests {
             shift: true,
             ..none
         };
+        assert_eq!(disposition(MouseButton::Left, none), None);
         assert_eq!(
-            disposition(MouseButton::Left, none, false),
-            Disposition::CurrentTab
+            disposition(MouseButton::Left, ctrl),
+            Some(Disposition::NewBackgroundTab)
         );
         assert_eq!(
-            disposition(MouseButton::Left, ctrl, false),
-            Disposition::NewBackgroundTab
+            disposition(MouseButton::Left, ctrl_shift),
+            Some(Disposition::NewForegroundTab)
         );
         assert_eq!(
-            disposition(MouseButton::Left, ctrl_shift, false),
-            Disposition::NewForegroundTab
-        );
-        assert_eq!(
-            disposition(MouseButton::Middle, none, false),
-            Disposition::NewBackgroundTab
-        );
-        assert_eq!(
-            disposition(MouseButton::Left, none, true),
-            Disposition::NewForegroundTab
-        );
-        assert_eq!(
-            disposition(MouseButton::Left, ctrl, true),
-            Disposition::NewBackgroundTab
+            disposition(MouseButton::Middle, none),
+            Some(Disposition::NewBackgroundTab)
         );
     }
 

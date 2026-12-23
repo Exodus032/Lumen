@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::Origin;
 use lumen_common::Url;
+use lumen_common::csp::{Csp, Directive};
 use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
@@ -552,11 +553,14 @@ pub(crate) struct WorkerOptions {
 pub(crate) struct TopScript {
     source: String,
     url: Url,
+    /// The worker's content security policies: its response's, or its
+    /// creator's for a script without an address.
+    csp: Option<Arc<Csp>>,
 }
 
 impl TopScript {
-    pub(crate) fn new(source: String, url: Url) -> TopScript {
-        TopScript { source, url }
+    pub(crate) fn new(source: String, url: Url, csp: Option<Arc<Csp>>) -> TopScript {
+        TopScript { source, url, csp }
     }
 }
 
@@ -638,7 +642,7 @@ fn worker_client(url: &Url, creator: Client) -> Client {
     Client {
         url: url.clone(),
         initiator: if url.scheme() == "data" {
-            Initiator::Origin(Origin::new_opaque())
+            Initiator::Origin(Origin::new_opaque().into())
         } else {
             creator.initiator
         },
@@ -656,6 +660,8 @@ pub(crate) struct WorkerShared {
     user_agent: String,
     /// What this worker's requests are made as.
     client: Client,
+    /// What `eval` asks before it evaluates a string.
+    gate: Rc<crate::csp::Gate>,
     services: lumen_common::EngineServices,
     limits: ScriptLimits,
     sink: EventSink,
@@ -698,6 +704,10 @@ pub(crate) struct WorkerShared {
 }
 
 impl WorkerShared {
+    fn trusted_policy(&self) -> crate::trusted::Policy {
+        crate::trusted::Policy::of_csp(self.client.csp.as_deref())
+    }
+
     pub(crate) fn send(&self, event: FromWorker) {
         (self.sink)(event);
     }
@@ -783,6 +793,8 @@ pub(crate) fn worker_main_with(
     // Fetch the worker's own script first: no runtime is needed to fail
     // cleanly, and the response URL is the realm's location.
     let mut source = String::new();
+    // (A worklet has its document's.)
+    let mut csp = options.client.csp.as_ref().map(|c| Arc::new(c.inherited()));
     if worklet.is_none() {
         let script = options.source.take().unwrap_or_else(|| {
             fetch_top_script(&services, &options.client, &options.url, options.module)
@@ -791,6 +803,7 @@ pub(crate) fn worker_main_with(
             Ok(script) => {
                 source = script.source;
                 options.url = script.url;
+                csp = script.csp;
             }
             Err(e) => {
                 sink(FromWorker::LoadFailed(format!(
@@ -802,6 +815,8 @@ pub(crate) fn worker_main_with(
             }
         }
     }
+    let mut client = worker_client(&options.url, options.client.clone());
+    client.set_policies(csp);
     let shared = Rc::new(WorkerShared {
         user_agent: options.user_agent.clone(),
         caches: options.caches.clone(),
@@ -810,7 +825,8 @@ pub(crate) fn worker_main_with(
         origin: options.origin.clone(),
         module: options.module,
         name: options.name.clone(),
-        client: worker_client(&options.url, options.client.clone()),
+        client,
+        gate: Rc::default(),
         services,
         limits: options.limits,
         sink,
@@ -912,6 +928,8 @@ pub(crate) fn worker_main_with(
             let mut opts = EvalOptions::default();
             opts.filename = Some("lumen:worker".to_owned());
             let i: Object = ctx.eval_with_options(WORKER_PRELUDE_MIN.as_str(), opts)?;
+            // (The prelude reads the Trusted Types directives itself.)
+            shared.gate.set_policies(&ctx, shared.client.csp.clone());
             Ok::<_, rquickjs::Error>(Persistent::save(&ctx, i))
         })();
         match built {
@@ -1269,6 +1287,9 @@ impl Drop for WorkerThread {
         for handle in self.shared.canvas_handles.borrow_mut().take_owned() {
             self.shared.services.canvas.release(handle);
         }
+        self.shared
+            .gate
+            .clear(self.context.as_raw().as_ptr() as usize);
         self.internals = None;
         self.heap.store(0, Ordering::Relaxed);
     }
@@ -1293,10 +1314,51 @@ impl WorkerThread {
             self.settle(&ctx, &i);
             Some(r)
         });
+        self.report_violations();
         s.deadline.set(None);
         s.interrupted.set(false);
         self.measure_heap();
         out
+    }
+
+    /// Tell everybody about the violations of the worker's policies since
+    /// the last call.
+    fn report_violations(&self) {
+        let s = &self.shared;
+        let (Some(csp), Some(internals)) = (&s.client.csp, &self.internals) else {
+            return;
+        };
+        if !csp.pending() {
+            return;
+        }
+        let (notes, violations) = csp.take();
+        for note in notes {
+            s.console(4, note);
+        }
+        let mut reports = Vec::new();
+        for violation in &violations {
+            if let Some(message) = &violation.message {
+                let level = if violation.policy.report_only { 2 } else { 4 };
+                s.console(level, message.clone());
+            }
+            reports.extend(csp.reports(violation, &s.url));
+        }
+        lumen_common::csp::send_reports(s.services.fetcher.clone(), s.client.clone(), reports);
+        self.context.with(|ctx| {
+            let Ok(i) = internals.clone().restore(&ctx) else {
+                return;
+            };
+            for violation in &violations {
+                let url = s.url.as_str();
+                match crate::csp::event_init(&ctx, violation, csp.status(), url) {
+                    Ok(args) => {
+                        self.call::<_, ()>(&ctx, &i, "cspViolation", args);
+                    }
+                    Err(e) => self.report_error(&ctx, &i, e),
+                }
+            }
+            self.settle(&ctx, &i);
+        });
     }
 
     /// Publish the heap size. The engine walks every object for it, so a busy
@@ -1633,20 +1695,43 @@ pub(crate) fn script_text(body: &[u8]) -> String {
     String::from_utf8_lossy(strip_bom(body)).into_owned()
 }
 
-/// Fetch a classic script; returns its text, response URL and MIME essence,
-/// and whether its errors are muted (an opaque response).
+/// A fetched classic script.
+struct Classic {
+    text: String,
+    /// The URL that answered.
+    url: Url,
+    /// MIME essence.
+    mime: String,
+    /// Its errors are not for the page (an opaque response).
+    muted: bool,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+/// Fetch a classic script; `directive`: the one of a content security policy
+/// that decides.
 fn fetch_classic(
     services: &lumen_common::EngineServices,
     client: &Client,
     mode: Mode,
+    directive: Directive,
     url: &Url,
-) -> std::result::Result<(String, Url, String, bool), String> {
-    if url.scheme() == "data" {
-        let (mime, text) = data_url_script(url)?;
-        return Ok((text, url.clone(), essence(&mime), false));
-    }
+) -> std::result::Result<Classic, String> {
     let mut request = Request::from_client(url.clone(), Destination::Script, client);
     request.mode = mode;
+    request.amend_checks(|check| check.directive = directive);
+    if url.scheme() == "data" {
+        request.check_policies().map_err(|e| e.to_string())?;
+        let (mime, text) = data_url_script(url)?;
+        return Ok(Classic {
+            text,
+            url: url.clone(),
+            mime: essence(&mime),
+            muted: false,
+            status: 200,
+            headers: Vec::new(),
+        });
+    }
     let response = services
         .fetcher
         .fetch(&request)
@@ -1656,7 +1741,14 @@ fn fetch_classic(
     }
     let mime = essence(response.header("content-type").unwrap_or(""));
     let muted = response.tainting.is_opaque();
-    Ok((script_text(&response.body), response.url, mime, muted))
+    Ok(Classic {
+        text: script_text(&response.body),
+        url: response.url,
+        mime,
+        muted,
+        status: response.status,
+        headers: response.headers,
+    })
 }
 
 /// Fetch the script a worker is constructed with, on the calling thread. The
@@ -1668,28 +1760,40 @@ fn fetch_top_script(
     url: &Url,
     module: bool,
 ) -> std::result::Result<TopScript, String> {
-    let (source, final_url, mime, _) = fetch_classic(services, client, Mode::SameOrigin, url)?;
+    let script = fetch_classic(
+        services,
+        client,
+        Mode::SameOrigin,
+        Directive::WorkerSrc,
+        url,
+    )?;
+    let mime = &script.mime;
     let network = matches!(url.scheme(), "http" | "https");
-    if (network && is_blocked_script_mime(&mime)) || (module && !is_js_mime(&mime)) {
-        return Err(wrong_mime(&mime));
+    if (network && is_blocked_script_mime(mime)) || (module && !is_js_mime(mime)) {
+        return Err(wrong_mime(mime));
     }
-    Ok(TopScript {
-        source,
-        url: final_url,
-    })
+    let csp = if network {
+        Csp::of_response(&script.headers, &script.url, script.status)
+    } else {
+        client.csp.as_ref().map(|csp| csp.inherited())
+    };
+    Ok(TopScript::new(script.text, script.url, csp.map(Arc::new)))
 }
 
 /// Fetch an `importScripts()` script and whether its errors are muted: any
 /// origin, but only a JavaScript MIME type.
-fn fetch_import(
-    shared: &WorkerShared,
-    url: &Url,
-) -> std::result::Result<(String, bool), String> {
-    let (source, _, mime, muted) = fetch_classic(&shared.services, &shared.client, Mode::NoCors, url)?;
-    if matches!(url.scheme(), "http" | "https") && !is_js_mime(&mime) {
-        return Err(wrong_mime(&mime));
+fn fetch_import(shared: &WorkerShared, url: &Url) -> std::result::Result<(String, bool), String> {
+    let script = fetch_classic(
+        &shared.services,
+        &shared.client,
+        Mode::NoCors,
+        Directive::ScriptSrcElem,
+        url,
+    )?;
+    if matches!(url.scheme(), "http" | "https") && !is_js_mime(&script.mime) {
+        return Err(wrong_mime(&script.mime));
     }
-    Ok((source, muted))
+    Ok((script.text, script.muted))
 }
 
 /// Fetch an imported module (also `audioWorklet.addModule`): CORS applies to
@@ -1701,9 +1805,14 @@ pub(crate) fn fetch_module(
 ) -> std::result::Result<String, String> {
     let (source, mime) = match url.scheme() {
         "data" | "blob" => {
-            let (source, _, mime, _) =
-                fetch_classic(&shared.services, &shared.client, Mode::Cors, url)?;
-            (source, mime)
+            let script = fetch_classic(
+                &shared.services,
+                &shared.client,
+                Mode::Cors,
+                Directive::ScriptSrcElem,
+                url,
+            )?;
+            (script.text, script.mime)
         }
         _ => {
             let request = ScriptRequest {
@@ -1809,6 +1918,40 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
             let $sh = s.clone();
             n.set($name, Function::new(ctx.clone(), move |$($arg: $ty),*| $body)?)?;
         }};
+    }
+    crate::csp::install(ctx, &n, &s.gate)?;
+    {
+        let sh = s.clone();
+        n.set(
+            "trustedRequired",
+            Function::new(ctx.clone(), move || {
+                crate::natives::Nullable(sh.trusted_policy().required_by)
+            })?,
+        )?;
+    }
+    {
+        let sh = s.clone();
+        n.set(
+            "trusted",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Object<'js>> {
+                crate::trusted::install_types(&ctx, sh.trusted_policy(), &sh.gate)
+            })?,
+        )?;
+    }
+    {
+        let sh = s.clone();
+        n.set(
+            "trustedViolation",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, policy: String, kind: String, sample: String, name: String| {
+                    if let Some(csp) = &sh.client.csp {
+                        let at = crate::csp::caller(&ctx);
+                        crate::trusted::report(csp, &policy, &kind, sample, &name, at, None);
+                    }
+                },
+            )?,
+        )?;
     }
     def!("postMessage", |sh, wire: String| {
         sh.send(FromWorker::Message(Parcel::new(&sh.hub, wire)));

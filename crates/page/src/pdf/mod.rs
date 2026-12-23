@@ -741,9 +741,12 @@ impl Engine {
         modifiers: Modifiers,
         pos: Point,
     ) -> bool {
-        let on_page = self
-            .state()
-            .is_some_and(|s| s.borrow().pdf.as_deref().is_some_and(|v| v.pages.contains(&target)));
+        let on_page = self.state().is_some_and(|s| {
+            s.borrow()
+                .pdf
+                .as_deref()
+                .is_some_and(|v| v.pages.contains(&target))
+        });
         if on_page {
             return self.pdf_click_link(button, modifiers, pos);
         }

@@ -9,7 +9,7 @@ use lumen_common::Url;
 use lumen_common::display::{CornerRadii, DisplayItem, DisplayList};
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect};
-use lumen_common::msg::{EngineEvent, Modifiers, MouseButton};
+use lumen_common::msg::{Disposition, EngineEvent, Modifiers, MouseButton};
 use lumen_common::script::ScriptHost as _;
 use lumen_common::style::{BlendMode, Color, Cursor, FilterOp};
 
@@ -843,7 +843,8 @@ impl Engine {
                     let initiator = state.borrow().client().initiator;
                     self.emit(EngineEvent::OpenUrl {
                         url,
-                        disposition: crate::input::disposition(button, modifiers, false),
+                        disposition: crate::input::disposition(button, modifiers)
+                            .unwrap_or(Disposition::CurrentTab),
                         post: None,
                         initiator,
                     });

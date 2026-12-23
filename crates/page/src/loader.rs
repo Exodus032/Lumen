@@ -13,7 +13,8 @@ use std::time::Instant;
 
 use encoding_rs::Encoding;
 use lumen_common::Url;
-use lumen_common::dom::NodeId;
+use lumen_common::csp::{Digest, Directive};
+use lumen_common::dom::{Document, NodeId};
 use lumen_common::image::{ImageDecoder, ImageRef};
 use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
@@ -48,6 +49,47 @@ pub(crate) struct FetchCx {
     pub timings: Arc<Mutex<Vec<ResourceTiming>>>,
     /// Compiles fetched classic scripts off the tab thread.
     pub script: Option<Arc<dyn ScriptService>>,
+}
+
+/// The element a subresource is fetched for, as far as a content security
+/// policy cares (nothing is read without one).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Asker {
+    nonce: String,
+    integrity: Vec<Digest>,
+    parser_inserted: bool,
+    node: Option<NodeId>,
+}
+
+impl Asker {
+    /// `parsed`: the document's parser made `node`.
+    pub fn of(doc: &Document, node: NodeId, parsed: bool) -> Asker {
+        if doc.csp.is_none() {
+            return Asker::default();
+        }
+        Asker {
+            nonce: doc.usable_nonce(node).to_owned(),
+            integrity: doc
+                .element(node)
+                .and_then(|e| e.attr("integrity"))
+                .map_or_else(Vec::new, Digest::parse_integrity),
+            parser_inserted: parsed,
+            node: parsed.then_some(node),
+        }
+    }
+
+    fn sign(&self, request: &mut Request) {
+        request.amend_checks(|check| {
+            check.nonce.clone_from(&self.nonce);
+            check.integrity.clone_from(&self.integrity);
+            check.parser_inserted = self.parser_inserted;
+            if self.parser_inserted && check.directive == Directive::ScriptSrcElem {
+                // (The parser asked, no script.)
+                check.source.0.clear();
+            }
+            check.node = self.node;
+        });
+    }
 }
 
 /// `PerformanceResourceTiming.initiatorType` for a fetch destination.
@@ -93,7 +135,18 @@ impl FetchCx {
 
     /// GET `url` for `destination`; `None` on transport errors and non-2xx.
     pub fn get(&self, url: &Url, destination: Destination) -> Option<Response> {
-        self.send(Request::from_client(url.clone(), destination, &self.client))
+        self.get_for(&Asker::default(), url, destination)
+    }
+
+    /// [`Self::get`] for the element `asker`.
+    pub fn get_for(&self, asker: &Asker, url: &Url, destination: Destination) -> Option<Response> {
+        self.send(self.request(asker, url, destination))
+    }
+
+    pub fn request(&self, asker: &Asker, url: &Url, destination: Destination) -> Request {
+        let mut request = Request::from_client(url.clone(), destination, &self.client);
+        asker.sign(&mut request);
+        request
     }
 
     pub fn send(&self, mut request: Request) -> Option<Response> {
@@ -185,6 +238,7 @@ pub(crate) enum Work {
     },
     /// A `<link>` sheet and its imports.
     Tree {
+        asker: Asker,
         url: Url,
         media: Vec<String>,
         fallback: &'static Encoding,
@@ -233,13 +287,11 @@ impl Work {
                 Payload::Script(source)
             }
             Work::Tree {
+                asker,
                 url,
                 media,
                 fallback,
-            } => {
-                let mut chain = vec![url.clone()];
-                Payload::Sheets(css::fetch_tree(cx, &url, &media, fallback, &mut chain, 0))
-            }
+            } => Payload::Sheets(css::fetch_link(cx, &asker, &url, &media, fallback)),
             Work::Imports {
                 sheet,
                 media,
@@ -300,6 +352,11 @@ impl Loader {
 
     pub fn cx(&self) -> &FetchCx {
         &self.cx
+    }
+
+    /// The document's policies changed.
+    pub fn set_client(&mut self, client: Client) {
+        self.cx.client = client;
     }
 
     pub fn push(&mut self, target: Target, work: Work) {

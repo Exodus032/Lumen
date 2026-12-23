@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use lumen_common::EngineServices;
 use lumen_common::Url;
+use lumen_common::csp::Directive;
 use lumen_common::fetch::method_name;
 use lumen_common::net::{
     Client, Destination, EventSourceConn, EventSourceRequest, FetchStream, Fetcher, Method,
@@ -298,7 +299,7 @@ impl Registration {
         let (start_tx, start_rx) = mpsc::channel();
         let terminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let options = WorkerOptions {
-            source: Some(Ok(worker::TopScript::new(source, script_url.clone()))),
+            source: Some(Ok(worker::TopScript::new(source, script_url.clone(), None))),
             url: script_url.clone(),
             module,
             name: String::new(),
@@ -1102,9 +1103,18 @@ impl ServiceWorkers {
             .cloned()
     }
 
-    fn dispatch(&self, request: &Request) -> Option<Response> {
-        let reg = self.registration_for_request(request)?;
-        let runtime = reg.ensure_runtime()?;
+    fn dispatch(
+        &self,
+        request: &Request,
+    ) -> std::result::Result<Option<Response>, lumen_common::Error> {
+        let Some(reg) = self.registration_for_request(request) else {
+            return Ok(None);
+        };
+        // (A worker must not see what the document's policies refuse.)
+        request.check_policies()?;
+        let Some(runtime) = reg.ensure_runtime() else {
+            return Ok(None);
+        };
         let id = self.next_fetch.fetch_add(1, Ordering::Relaxed);
         let desc = SwRequestDesc {
             url: request.url.as_str().to_owned(),
@@ -1129,9 +1139,9 @@ impl ServiceWorkers {
             })
             .is_err()
         {
-            return None;
+            return Ok(None);
         }
-        match reply_rx.recv_timeout(FETCH_TIMEOUT) {
+        Ok(match reply_rx.recv_timeout(FETCH_TIMEOUT) {
             Ok(Some(reply)) => Some(Response {
                 url: request.url.clone(),
                 status: reply.status,
@@ -1150,7 +1160,7 @@ impl ServiceWorkers {
                 );
                 None
             }
-        }
+        })
     }
 
     // --- CacheStorage -----------------------------------------------------
@@ -1397,7 +1407,7 @@ impl ServiceWorkerFetcher {
 
 impl Fetcher for ServiceWorkerFetcher {
     fn fetch(&self, request: &Request) -> std::result::Result<Response, lumen_common::Error> {
-        if let Some(response) = self.sw.dispatch(request) {
+        if let Some(response) = self.sw.dispatch(request)? {
             return Ok(response);
         }
         self.inner.fetch(request)
@@ -1408,7 +1418,7 @@ impl Fetcher for ServiceWorkerFetcher {
         request: &Request,
         out: &mut dyn FetchStream,
     ) -> std::result::Result<(), lumen_common::Error> {
-        if let Some(response) = self.sw.dispatch(request) {
+        if let Some(response) = self.sw.dispatch(request)? {
             let head = ResponseHead {
                 url: response.url,
                 status: response.status,
@@ -1733,6 +1743,16 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
                         })
                     };
                     let (script, scope) = (parse("scriptURL", &script)?, parse("scope", &scope)?);
+                    let mut probe =
+                        Request::from_client(script.clone(), Destination::Script, &sh.client());
+                    probe.amend_checks(|check| check.directive = Directive::WorkerSrc);
+                    if probe.check_policies().is_err() {
+                        return Err(reject(
+                            &ctx,
+                            "SecurityError",
+                            &format!("Failed to register a ServiceWorker: The provided scriptURL ('{script}') violates the Content Security Policy."),
+                        ));
+                    }
                     let job = Job {
                         client: sh.sw_client_id(),
                         id: job,
@@ -1749,8 +1769,7 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
         out.set(
             "registrations",
             Function::new(ctx.clone(), move || -> Vec<Vec<String>> {
-                sh.sw
-                    .registrations_info(&sh.origin().ascii_serialization())
+                sh.sw.registrations_info(&sh.origin().ascii_serialization())
             })?,
         )?;
     }

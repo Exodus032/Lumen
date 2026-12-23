@@ -353,7 +353,7 @@ function keepLoading(id) {
   const w = e && (e.s || e.r.deref());
   if (w) loadingImgs.set(id, w);
 }
-function setAttr(id, name, value) {
+function setAttr(id, name, value, cssom) {
   value = String(value);
   if (observers.length) {
     const regs = interested('attributes', id, String(name).toLowerCase());
@@ -361,7 +361,7 @@ function setAttr(id, name, value) {
   }
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
-  if (N.setAttr(id, String(name), value)) keepLoading(id);
+  if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
   if (ce) ce(value);
   if (media) media(value);
   epoch++;
@@ -1413,7 +1413,7 @@ const console = lazyObject(() => lazyWin().console);
 // timers
 const timerCbs = new Map();
 function addTimer(cb, ms, args, repeat) {
-  if (typeof cb !== 'function') { const code = String(cb); cb = () => (0, eval)(code); }
+  if (typeof cb !== 'function') { const code = String(cb); cb = N.cspTimer(code) ? () => { N.evalPass(); (0, eval)(code); } : () => {}; }
   const id = N.timerAdd(+ms || 0, repeat);
   timerCbs.set(id, { cb, args, repeat });
   return id;
@@ -1447,8 +1447,8 @@ function navigate(url, replace, anchor) {
   if (/^\s*javascript:/i.test(url)) {
     let code = url.replace(/^\s*javascript:/i, '');
     try { code = decodeURIComponent(code); } catch (_) {}
-    if (I.trustedCode && (code = I.trustedCode(code)) === null) return;
-    setTimeout(() => (0, eval)(code), 0);
+    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
+    setTimeout(() => { N.evalPass(); (0, eval)(code); }, 0);
     return;
   }
   if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(); }
@@ -1458,7 +1458,7 @@ getters(G, {
   window() { return G; },
   self: [function () { return G; }, function () {}],
   frames() { I.syncNamedElements(); syncFrames(); return G; },
-  top() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.parentWindow().top; },
+  top() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.topWindow(); },
   parent() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.parentWindow(); },
   opener: [function () { loadChunk('win'); return I.openerGet(); }, function (v) { loadChunk('win'); I.openerSet(v); }],
   frameElement() { return N.frameElement(); },
@@ -1784,6 +1784,7 @@ I.mediaCloned = id => { const n = N.name(id); if ((n === 'video' || n === 'audio
 I.mediaInserted = id => { loadChunk('media'); if (I.mediaReady) I.mediaInserted(id); };
 I.mediaControl = (id, kind, value) => { loadChunk('media'); if (I.mediaReady) I.mediaControl(id, kind, value); };
 I.mediaEvents = (id, events) => { loadChunk('media'); if (I.mediaReady) I.mediaEvents(id, events); };
+I.cspViolation = (id, init) => { loadChunk('win'); I.violationEvent(id >= 0 && N.connected(id) ? wrap(id) : document, init); };
 // `message` events from another realm (`ScriptContext::deliver_message`).
 I.deliverMessage = (json, origin, fromParent, frame, sibling, win) => { loadChunk('win'); I.winDeliverMessage(json, origin, fromParent, frame, sibling, win); };
 I.popupClosed = h => { loadChunk('wc'); I.wcPopupClosed(h); };

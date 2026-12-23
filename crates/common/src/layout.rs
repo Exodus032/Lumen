@@ -1116,7 +1116,10 @@ impl LayoutTree {
             overflow_areas(&self.fragments, fixed.as_deref(), self.root)
         });
         let (area, padding) = (areas.get(i)?, self.fragments[i].padding_box());
-        Some(Size::new(area.max_x() - padding.x, area.max_y() - padding.y))
+        Some(Size::new(
+            area.max_x() - padding.x,
+            area.max_y() - padding.y,
+        ))
     }
 
     /// The scroll range of inner scroll-container `node`: the largest
@@ -1856,9 +1859,9 @@ pub fn overflow_areas(
     }
     let root = root.map(FragmentId::index);
     // The body's overflow is the viewport's unless the root has its own.
-    let propagates = root
-        .and_then(|r| frags.get(r))
-        .is_some_and(|f| f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible);
+    let propagates = root.and_then(|r| frags.get(r)).is_some_and(|f| {
+        f.style.overflow_x == Overflow::Visible && f.style.overflow_y == Overflow::Visible
+    });
     let is_fixed = |i: usize| fixed.and_then(|v| v.get(i)).copied().unwrap_or(false);
     let transform_of = |f: &Fragment| {
         let inline = matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
@@ -1867,7 +1870,9 @@ pub fn overflow_areas(
         }
         match (&f.style.transform_matrix, f.style.transform) {
             (Some(ops), _) => Some(transform_affine(ops, f.style.transform_origin, &f.rect)),
-            (None, Some(t)) => Some(Affine::of_axis(&t.resolve(f.style.transform_origin, &f.rect))),
+            (None, Some(t)) => Some(Affine::of_axis(
+                &t.resolve(f.style.transform_origin, &f.rect),
+            )),
             (None, None) => None,
         }
     };
@@ -1883,7 +1888,8 @@ pub fn overflow_areas(
         let s = &f.style;
         let is_box = matches!(f.kind, FragmentKind::Box);
         let viewport = Some(i) == root || (propagates && root == Some(parent[i]));
-        let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let scrolls =
+            |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
         let container = is_box && !viewport && (scrolls(s.overflow_x) || scrolls(s.overflow_y));
         let paint = s.contain.0 & (Contain::PAINT | Contain::STRICT | Contain::CONTENT) != 0;
         let all = container || (is_box && paint) || matches!(f.kind, FragmentKind::Control(..));
@@ -1923,8 +1929,8 @@ pub fn overflow_areas(
         let Some(direct) = Some(parent[i]).filter(|&p| p != usize::MAX) else {
             continue;
         };
-        let out_of_flow =
-            !matches!(f.kind, FragmentKind::Text(_)) && matches!(s.position, Position::Absolute | Position::Fixed);
+        let out_of_flow = !matches!(f.kind, FragmentKind::Text(_))
+            && matches!(s.position, Position::Absolute | Position::Fixed);
         // An absolutely positioned box's overflow belongs to its containing
         // block: scroll containers between it and that block do not get it
         // (Wikipedia's suggestion footer, positioned against the menu, made

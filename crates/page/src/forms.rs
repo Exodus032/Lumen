@@ -24,7 +24,7 @@ use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeData
 use lumen_common::forms::{
     ControlState, EntryValue, InputType, SelectedFile, TextSelection, Validity, ValidityFlags,
 };
-use lumen_common::msg::{Disposition, FileChooserRequest, PostData};
+use lumen_common::msg::{FileChooserRequest, PostData};
 
 use crate::editing;
 
@@ -1704,7 +1704,8 @@ pub(crate) fn new_boundary() -> String {
 pub(crate) enum Plan {
     Open {
         url: Url,
-        disposition: Disposition,
+        /// `target`, of the submitter, the form or the `<base>`.
+        target: String,
         post: Option<Arc<PostData>>,
     },
     /// A `javascript:` action: run it in the page.
@@ -1771,22 +1772,13 @@ pub(crate) fn plan_submission(
                 .find_map(|b| attr(doc, b, "target"))
         })
         .unwrap_or("")
-        .trim();
-    let disposition = if target.is_empty()
-        || ["_self", "_parent", "_top"]
-            .iter()
-            .any(|k| target.eq_ignore_ascii_case(k))
-    {
-        Disposition::CurrentTab
-    } else {
-        Disposition::NewForegroundTab
-    };
+        .to_owned();
     let entries = entry_list(doc, form, submitter, coords);
     if method != "post" {
         url.set_query(Some(&urlencoded(&entries)));
         return Some(Plan::Open {
             url,
-            disposition,
+            target,
             post: None,
         });
     }
@@ -1807,7 +1799,7 @@ pub(crate) fn plan_submission(
     };
     Some(Plan::Open {
         url,
-        disposition,
+        target,
         post: Some(Arc::new(PostData {
             content_type,
             body,

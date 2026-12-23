@@ -10,6 +10,7 @@
 
 use std::rc::Rc;
 
+use lumen_common::csp::Directive;
 use lumen_common::dom::NodeId;
 use lumen_common::media::{
     AppendError, MediaErrorCode, MediaPlayer, PlayerEvent, PlayerSource, ReadyState,
@@ -104,6 +105,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         };
         let mut request = Request::from_client(url, Destination::Other, &sh.client());
         request.cache = CacheMode::NoStore;
+        request.amend_checks(|check| check.directive = Directive::MediaSrc);
         (request.mode, request.credentials) = match cross_origin.as_deref() {
             None => (Mode::NoCors, Credentials::Include),
             Some("use-credentials") => (Mode::Cors, Credentials::Include),

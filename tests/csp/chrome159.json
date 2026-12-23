@@ -1,0 +1,1073 @@
+{
+ "script-basic": {
+  "lines": [
+   "ran own",
+   "good nonce",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-basic | 200 | at <script#i> | script-src 'self' 'nonce-h'",
+   "violation | script-src-elem | script-src-elem | {B}/js?n=other | enforce | \"\" |  | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-basic | 200 | at <script> | script-src 'self' 'nonce-h'"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Loading the script '{B}/js?n=other' violates the following Content Security Policy directive: \"script-src 'self' 'nonce-h'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-RgexDsSbJqrb832zcQ7NEFutW/GDf2jLYLxAS5+nmNU='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/script-basic",
+  "requests": [
+   "GET A/js?n=own"
+  ]
+ },
+ "script-default": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-default | 200 | at <script#i> | default-src 'nonce-h'",
+   "violation | script-src-elem | script-src-elem | {own}/js?n=own | enforce | \"\" |  | 200 | at document | default-src 'nonce-h'"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'default-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. Note also that 'script-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked.",
+   "error: Loading the script '{A}/js?n=own' violates the following Content Security Policy directive: \"default-src 'nonce-h'\". Note that 'script-src-elem' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/script-default",
+  "requests": []
+ },
+ "script-elem": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-elem | 200 | at <script> | script-src 'unsafe-inline' {B}; script-src-elem 'nonce-h'; script-src-attr 'none'",
+   "violation | script-src-elem | script-src-elem | {B}/js?n=b | enforce | \"\" |  | 200 | at document | script-src 'unsafe-inline' {B}; script-src-elem 'nonce-h'; script-src-attr 'none'",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" |  | 200 | at <p#p> | script-src 'unsafe-inline' {B}; script-src-elem 'nonce-h'; script-src-attr 'none'"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src-elem 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Loading the script '{B}/js?n=b' violates the following Content Security Policy directive: \"script-src-elem 'nonce-h'\". The action has been blocked.",
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src-attr 'none''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+  ],
+  "url": "{A}/case/script-elem",
+  "requests": []
+ },
+ "script-attr": {
+  "lines": [
+   "attr"
+  ],
+  "console": [],
+  "url": "{A}/case/script-attr",
+  "requests": []
+ },
+ "script-inline-ignored": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-inline-ignored | 200 | at <script> | script-src 'unsafe-inline' 'nonce-h'"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'unsafe-inline' 'nonce-h''. Note that 'unsafe-inline' is ignored if either a hash or nonce value is present in the source list. The action has been blocked."
+  ],
+  "url": "{A}/case/script-inline-ignored",
+  "requests": []
+ },
+ "script-hash": {
+  "lines": [
+   "hash",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-hash | 200 | at <script> | script-src 'nonce-h' 'sha256-CDGLcNcZknR+fgsdwXW86Nb2ZUav8VZzYbB6I91hAyc='"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' 'sha256-CDGLcNcZknR+fgsdwXW86Nb2ZUav8VZzYbB6I91hAyc=''. Either the 'unsafe-inline' keyword, a hash ('sha256-qgpnrZWMLz6WyjjNjmy2uV1JxDFJ/W0oFK8vr49V260='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/script-hash",
+  "requests": []
+ },
+ "script-hash-src": {
+  "lines": [
+   "ran h"
+  ],
+  "console": [],
+  "url": "{A}/case/script-hash-src",
+  "requests": [
+   "GET A/js?n=h"
+  ]
+ },
+ "script-unsafe-hashes": {
+  "lines": [
+   "hash",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" |  | 200 | at <p#q> | script-src 'nonce-h' 'unsafe-hashes' 'sha256-CDGLcNcZknR+fgsdwXW86Nb2ZUav8VZzYbB6I91hAyc='"
+  ],
+  "console": [
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-h' 'unsafe-hashes' 'sha256-CDGLcNcZknR+fgsdwXW86Nb2ZUav8VZzYbB6I91hAyc=''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/script-unsafe-hashes",
+  "requests": []
+ },
+ "strict-dynamic": {
+  "lines": [
+   "dynamic inline",
+   "violation | script-src-elem | script-src-elem | {own}/js?n=parser | enforce | \"\" |  | 200 | at document | script-src 'strict-dynamic' 'nonce-h' 'self' https:",
+   "violation | script-src-elem | script-src-elem | {own}/js?n=written | enforce | \"\" | {own}/case/strict-dynamic | 200 | at document | script-src 'strict-dynamic' 'nonce-h' 'self' https:",
+   "ran dynamic",
+   "dynamic load"
+  ],
+  "console": [
+   "error: Loading the script '{A}/js?n=parser' violates the following Content Security Policy directive: \"script-src 'strict-dynamic' 'nonce-h' 'self' https:\". Note that 'strict-dynamic' is present, so host-based allowlisting is disabled. Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Loading the script '{A}/js?n=written' violates the following Content Security Policy directive: \"script-src 'strict-dynamic' 'nonce-h' 'self' https:\". Note that 'strict-dynamic' is present, so host-based allowlisting is disabled. Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/strict-dynamic",
+  "requests": [
+   "GET B/js?n=dynamic"
+  ]
+ },
+ "script-dynamic": {
+  "lines": [
+   "after",
+   "nonce property",
+   "violation | script-src-elem | script-src-elem | {B}/js?n=dynamic | enforce | \"\" | {own}/case/script-dynamic | 200 | at document | script-src 'self' 'nonce-h'",
+   "dynamic error",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-dynamic | 200 | at <script#t> | script-src 'self' 'nonce-h'",
+   "ran nonce",
+   "nonce load"
+  ],
+  "console": [
+   "error: Loading the script '{B}/js?n=dynamic' violates the following Content Security Policy directive: \"script-src 'self' 'nonce-h'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-d/sRlSg8OA9ci/qxXe2I49iOHENvq4mNDme6QeQfvLU='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/script-dynamic",
+  "requests": [
+   "GET B/js?n=nonce"
+  ]
+ },
+ "script-redirect": {
+  "lines": [
+   "ran path",
+   "ran other",
+   "violation | script-src-elem | script-src-elem | {own}/js?n=direct | enforce | \"\" |  | 200 | at document | script-src 'nonce-h' {own}/redir {B}/raw.js"
+  ],
+  "console": [
+   "error: Loading the script '{A}/js?n=direct' violates the following Content Security Policy directive: \"script-src 'nonce-h' {A}/redir {B}/raw.js\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/script-redirect",
+  "requests": [
+   "GET A/js?n=path",
+   "GET A/redir?to=/js?n=path",
+   "GET A/redir?to={B}/js?n=other",
+   "GET B/js?n=other"
+  ]
+ },
+ "script-module": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/script-module | 200 | at <script> | script-src 'nonce-h' 'self'",
+   "violation | script-src-elem | script-src-elem | {B}/mod.js?n=ext | enforce | \"\" |  | 200 | at document | script-src 'nonce-h' 'self'",
+   "module own",
+   "module dyn",
+   "dyn ok"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' 'self''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Loading the script '{B}/mod.js?n=ext' violates the following Content Security Policy directive: \"script-src 'nonce-h' 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/script-module",
+  "requests": [
+   "GET A/mod.js?n=own",
+   "GET B/mod.js?n=dyn"
+  ]
+ },
+ "script-module-static": {
+  "lines": [
+   "module static",
+   "ran"
+  ],
+  "console": [],
+  "url": "{A}/case/script-module-static",
+  "requests": [
+   "GET B/mod.js?n=static"
+  ]
+ },
+ "script-data": {
+  "lines": [
+   "ran b",
+   "violation | script-src-elem | script-src-elem | data | enforce | \"\" |  | 200 | at document | script-src 'nonce-h' *"
+  ],
+  "console": [
+   "error: Loading the script 'data:text/javascript,log('data')' violates the following Content Security Policy directive: \"script-src 'nonce-h' *\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. Note that '*' matches only URLs with network schemes ('http', 'https', 'ws', 'wss'), or URLs whose scheme matches `self`'s scheme. The scheme 'data:' must be added explicitly. The action has been blocked."
+  ],
+  "url": "{A}/case/script-data",
+  "requests": [
+   "GET B/js?n=b"
+  ]
+ },
+ "script-data-ok": {
+  "lines": [
+   "data"
+  ],
+  "console": [],
+  "url": "{A}/case/script-data-ok",
+  "requests": []
+ },
+ "script-many": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | {own}/js?n=a | enforce | \"\" |  | 200 | at document | script-src 'nonce-h' {B}",
+   "violation | script-src-elem | script-src-elem | {own}/js?n=a | enforce | \"\" |  | 200 | at document | script-src 'nonce-h'",
+   "violation | script-src-elem | script-src-elem | {B}/js?n=b | enforce | \"\" |  | 200 | at document | script-src 'nonce-h' 'self'",
+   "violation | script-src-elem | script-src-elem | {B}/js?n=b | enforce | \"\" |  | 200 | at document | script-src 'nonce-h'"
+  ],
+  "console": [
+   "error: Loading the script '{A}/js?n=a' violates the following Content Security Policy directive: \"script-src 'nonce-h' {B}\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Loading the script '{A}/js?n=a' violates the following Content Security Policy directive: \"script-src 'nonce-h'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Loading the script '{B}/js?n=b' violates the following Content Security Policy directive: \"script-src 'nonce-h' 'self'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Loading the script '{B}/js?n=b' violates the following Content Security Policy directive: \"script-src 'nonce-h'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/script-many",
+  "requests": []
+ },
+ "handlers-dynamic": {
+  "lines": [
+   "object",
+   "property",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" | {own}/case/handlers-dynamic | 200 | at <div#d> | script-src 'self' 'nonce-h'",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" | {own}/case/handlers-dynamic | 200 | at <img#m> | script-src 'self' 'nonce-h'"
+  ],
+  "console": [
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+  ],
+  "url": "{A}/case/handlers-dynamic",
+  "requests": [
+   "GET A/img"
+  ]
+ },
+ "handlers-body": {
+  "lines": [
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" |  | 200 | at <body> | script-src 'self' 'nonce-h'",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/handlers-body | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/handlers-body | 200 | at document | script-src 'self' 'nonce-h'"
+  ],
+  "console": [
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Running the JavaScript URL violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Running the JavaScript URL violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+  ],
+  "url": "{A}/case/handlers-body",
+  "requests": []
+ },
+ "eval": {
+  "lines": [
+   "eval threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self' 'nonce-h'\".\n",
+   "indirect threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self' 'nonce-h'\".\n",
+   "Function threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self' 'nonce-h'\".\n",
+   "generator threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self' 'nonce-h'\".\n",
+   "object: Object",
+   "timer: number",
+   "interval: number",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/eval | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/eval | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/eval | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/eval | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/eval | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/eval | 200 | at document | script-src 'self' 'nonce-h'"
+  ],
+  "console": [
+   "error: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'self' 'nonce-h'\".\n The action has been blocked.",
+   "error: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'self' 'nonce-h'\".\n The action has been blocked."
+  ],
+  "url": "{A}/case/eval",
+  "requests": []
+ },
+ "eval-allowed": {
+  "lines": [
+   "eval: 2",
+   "Function: 3",
+   "timer"
+  ],
+  "console": [],
+  "url": "{A}/case/eval-allowed",
+  "requests": []
+ },
+ "eval-style-only": {
+  "lines": [
+   "eval: 2"
+  ],
+  "console": [],
+  "url": "{A}/case/eval-style-only",
+  "requests": []
+ },
+ "eval-report": {
+  "lines": [
+   "eval: 2",
+   "Function: 3",
+   "violation | script-src | script-src | eval | report | \"1+1\" | {own}/case/eval-report | 200 | at document | script-src 'nonce-h' 'report-sample'",
+   "violation | script-src | script-src | eval | report | \"(function anonymous(\\n) {\\nreturn 3\\n})\" | {own}/case/eval-report | 200 | at document | script-src 'nonce-h' 'report-sample'"
+  ],
+  "console": [
+   "info: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'nonce-h' 'report-sample'\".\n The policy is report-only, so the violation has been logged but no further action has been taken.",
+   "info: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: \"script-src 'nonce-h' 'report-sample'\".\n The policy is report-only, so the violation has been logged but no further action has been taken."
+  ],
+  "url": "{A}/case/eval-report",
+  "requests": []
+ },
+ "wasm": {
+  "lines": [
+   "module threw CompileError: WebAssembly.Module(): Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self' 'nonce-h'\".",
+   "true",
+   "CompileError: WebAssembly.compile(): Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self' 'nonce-h'\".",
+   "CompileError: WebAssembly.instantiate(): Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self' 'nonce-h'\".",
+   "violation | script-src | script-src | wasm-eval | enforce | \"\" | {own}/case/wasm | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | wasm-eval | enforce | \"\" | {own}/case/wasm | 200 | at document | script-src 'self' 'nonce-h'",
+   "violation | script-src | script-src | wasm-eval | enforce | \"\" | {own}/case/wasm | 200 | at document | script-src 'self' 'nonce-h'"
+  ],
+  "console": [],
+  "url": "{A}/case/wasm",
+  "requests": []
+ },
+ "wasm-allowed": {
+  "lines": [
+   "module: [object WebAssembly.Module]",
+   "eval threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'nonce-h' 'wasm-unsafe-eval'\".\n",
+   "violation | script-src | script-src | eval | enforce | \"\" | {own}/case/wasm-allowed | 200 | at document | script-src 'nonce-h' 'wasm-unsafe-eval'"
+  ],
+  "console": [],
+  "url": "{A}/case/wasm-allowed",
+  "requests": []
+ },
+ "sample": {
+  "lines": [
+   "eval threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'nonce-h' 'report-sample'\".\n",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"log('a long inline script text, longer t\" | {own}/case/sample | 200 | at <script> | script-src 'nonce-h' 'report-sample'; style-src 'report-sample'",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"log('handler text')\" |  | 200 | at <p> | script-src 'nonce-h' 'report-sample'; style-src 'report-sample'",
+   "violation | style-src-attr | style-src-attr | inline | enforce | \"color: red; background: blue; margin: 1p\" | {own}/case/sample | 200 | at <p> | script-src 'nonce-h' 'report-sample'; style-src 'report-sample'",
+   "violation | style-src-elem | style-src-elem | inline | enforce | \"p { color: green; background: yellow; ma\" | {own}/case/sample | 200 | at <style> | script-src 'nonce-h' 'report-sample'; style-src 'report-sample'",
+   "violation | script-src | script-src | eval | enforce | \"1+1 /* a long text that goes past forty\" | {own}/case/sample | 200 | at document | script-src 'nonce-h' 'report-sample'; style-src 'report-sample'"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' 'report-sample''. Either the 'unsafe-inline' keyword, a hash ('sha256-8nNM2qoPAslxh8ADD2qRPnJ4IYUSerPbgVecpkq3Wvs='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-h' 'report-sample''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'report-sample''. Either the 'unsafe-inline' keyword, a hash ('sha256-0vKGhYmSnxcX/ClQKgKz7hqOECizR8m0SaaVsmJpQMI='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'report-sample''. Either the 'unsafe-inline' keyword, a hash ('sha256-5W306F6mTRIAOtSwyqYJr3sS6+Gc4/4y8sznbUg5Q6o='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/sample",
+  "requests": []
+ },
+ "nonce-hiding": {
+  "lines": [
+   "1",
+   "[\"h\",\"\",\"<script id=\\\"n\\\" nonce=\\\"\\\">log(1)</script>\",0,\"h\"]",
+   "[\"z\",\"z\"]",
+   "[\"q\",null]",
+   "[\"r\",\"\"]"
+  ],
+  "console": [],
+  "url": "{A}/case/nonce-hiding",
+  "requests": []
+ },
+ "nonce-shown-without-csp": {
+  "lines": [
+   "1",
+   "[\"h\",\"h\"]"
+  ],
+  "console": [],
+  "url": "{A}/case/nonce-shown-without-csp",
+  "requests": []
+ },
+ "nonce-hiding-meta": {
+  "lines": [
+   "1",
+   "[\"h\",\"h\"]"
+  ],
+  "console": [],
+  "url": "{A}/case/nonce-hiding-meta",
+  "requests": []
+ },
+ "nonce-dangling": {
+  "lines": [
+   "ran ok",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/nonce-dangling | 200 | at <script> | script-src 'self' 'nonce-h'"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'self' 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-f+2CAq+D9Tqf+FundkM+O6mYcP+0lq4alVAgR8iPAJI='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/nonce-dangling",
+  "requests": [
+   "GET A/js?n=ok"
+  ]
+ },
+ "style-basic": {
+  "lines": [
+   "color a rgb(0, 0, 0)",
+   "color b rgb(9, 9, 9)",
+   "color c rgb(1, 2, 3)",
+   "color d rgb(0, 0, 0)",
+   "color e rgb(0, 0, 0)",
+   "null",
+   "3",
+   "color:rgb(9,9,9)",
+   "",
+   "violation | style-src-elem | style-src-elem | inline | enforce | \"\" | {own}/case/style-basic | 200 | at <style#st> | style-src 'self' 'nonce-s'",
+   "violation | style-src-elem | style-src-elem | {B}/css?n=d | enforce | \"\" | {own}/case/style-basic | 200 | at document | style-src 'self' 'nonce-s'",
+   "violation | style-src-attr | style-src-attr | inline | enforce | \"\" | {own}/case/style-basic | 200 | at <i#e> | style-src 'self' 'nonce-s'"
+  ],
+  "console": [
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'self' 'nonce-s''. Either the 'unsafe-inline' keyword, a hash ('sha256-ltl+4LcgUiUUEUvpC8m0WDks7MHNPdiZuH9bsmojBx4='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Loading the stylesheet '{B}/css?n=d' violates the following Content Security Policy directive: \"style-src 'self' 'nonce-s'\". Note that 'style-src-elem' was not explicitly set, so 'style-src' is used as a fallback. The action has been blocked.",
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'self' 'nonce-s''. Either the 'unsafe-inline' keyword, a hash ('sha256-F26dre7OD7qCYxx4q3+7KAyuumxT65fH6yZcQNvNgW8='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+  ],
+  "url": "{A}/case/style-basic",
+  "requests": [
+   "GET A/css?n=c"
+  ]
+ },
+ "style-attr-script": {
+  "lines": [
+   "color a rgb(0, 0, 0)",
+   "margin: 2px;",
+   "color a rgb(0, 0, 0)",
+   "color b rgb(9, 9, 9)",
+   "color b rgb(7, 7, 7)",
+   "color u rgb(0, 0, 0)",
+   "padding: 1px;",
+   "color d rgb(0, 0, 0)",
+   "color x rgb(7, 7, 7)",
+   "color a rgb(0, 0, 0)",
+   "null",
+   "color c rgb(6, 6, 6)",
+   "color b rgb(5, 5, 5)",
+   "color a rgb(4, 4, 4)",
+   "violation | style-src-attr | style-src-attr | inline | enforce | \"\" | {own}/case/style-attr-script | 200 | at <i#d> | style-src 'self' 'nonce-s'",
+   "violation | style-src-attr | style-src-attr | inline | enforce | \"\" | {own}/case/style-attr-script | 200 | at <i#a> | style-src 'self' 'nonce-s'",
+   "violation | style-src-attr | style-src-attr | inline | enforce | \"\" | {own}/case/style-attr-script | 200 | at <u#u> | style-src 'self' 'nonce-s'",
+   "violation | style-src-elem | style-src-elem | inline | enforce | \"\" | {own}/case/style-attr-script | 200 | at <style#dyn> | style-src 'self' 'nonce-s'",
+   "style error"
+  ],
+  "console": [
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'self' 'nonce-s''. Either the 'unsafe-inline' keyword, a hash ('sha256-/1aguBSr65JJrOeCnbdu3JW57kRADoWFBCrnWdVptbI='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'self' 'nonce-s''. Either the 'unsafe-inline' keyword, a hash ('sha256-F26dre7OD7qCYxx4q3+7KAyuumxT65fH6yZcQNvNgW8='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'self' 'nonce-s''. Either the 'unsafe-inline' keyword, a hash ('sha256-F26dre7OD7qCYxx4q3+7KAyuumxT65fH6yZcQNvNgW8='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src 'self' 'nonce-s''. Either the 'unsafe-inline' keyword, a hash ('sha256-JFQrOUQR4yxRomzIYhnLtDdT3lWRT/cUo55qLQPtj0s='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/style-attr-script",
+  "requests": []
+ },
+ "style-elem-attr": {
+  "lines": [
+   "color a rgb(9, 9, 9)",
+   "color b rgb(0, 0, 0)",
+   "violation | style-src-attr | style-src-attr | inline | enforce | \"\" | {own}/case/style-elem-attr | 200 | at <i#b> | style-src-elem 'unsafe-inline'; style-src-attr 'none'"
+  ],
+  "console": [
+   "error: Applying inline style violates the following Content Security Policy directive 'style-src-attr 'none''. Either the 'unsafe-inline' keyword, a hash ('sha256-F26dre7OD7qCYxx4q3+7KAyuumxT65fH6yZcQNvNgW8='), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+  ],
+  "url": "{A}/case/style-elem-attr",
+  "requests": []
+ },
+ "style-hash": {
+  "lines": [
+   "color a rgb(9, 9, 9)"
+  ],
+  "console": [],
+  "url": "{A}/case/style-hash",
+  "requests": []
+ },
+ "style-import": {
+  "lines": [
+   "violation | style-src-elem | style-src-elem | {B}/css?n=a | enforce | \"\" | {own}/case/style-import | 200 | at document | style-src 'nonce-s' 'self'",
+   "color a rgb(0, 0, 0)",
+   "color b rgb(1, 2, 3)"
+  ],
+  "console": [
+   "error: Loading the stylesheet '{B}/css?n=a' violates the following Content Security Policy directive: \"style-src 'nonce-s' 'self'\". Note that 'style-src-elem' was not explicitly set, so 'style-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/style-import",
+  "requests": [
+   "GET A/css?n=b"
+  ]
+ },
+ "img": {
+  "lines": [
+   "own",
+   "violation | img-src | img-src | {B}/img?x | enforce | \"\" | {own}/case/img | 200 | at document | img-src 'self'",
+   "other blocked",
+   "violation | img-src | img-src | data | enforce | \"\" | {own}/case/img | 200 | at document | img-src 'self'",
+   "data error",
+   "violation | img-src | img-src | {B}/img?new | enforce | \"\" |  | 200 | at document | img-src 'self'",
+   "new Image",
+   "violation | img-src | img-src | {B}/img?bg | enforce | \"\" | {own}/case/img | 200 | at document | img-src 'self'",
+   "violation | img-src | img-src | {own}/redir?to={B}/img?r | enforce | \"\" | {own}/case/img | 200 | at document | img-src 'self'",
+   "redirect"
+  ],
+  "console": [
+   "error: Loading the image '{B}/img?x' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked.",
+   "error: Loading the image 'data:image/png;base64,iVBORw0KGgo=' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked.",
+   "error: Loading the image '{B}/img?new' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked.",
+   "error: Loading the image '{B}/img?bg' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked.",
+   "error: Loading the image '{B}/img?r' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked."
+  ],
+  "url": "{A}/case/img",
+  "requests": [
+   "GET A/img?o",
+   "GET A/redir?to={B}/img?r",
+   "GET A/redir?to={B}/img?r"
+  ]
+ },
+ "img-data": {
+  "lines": [
+   "b",
+   "data",
+   "violation | img-src | img-src | {B}/imgs | enforce | \"\" | {own}/case/img-data | 200 | at document | img-src data: {B}/img",
+   "path"
+  ],
+  "console": [
+   "error: Loading the image '{B}/imgs' violates the following Content Security Policy directive: \"img-src data: {B}/img\". The action has been blocked."
+  ],
+  "url": "{A}/case/img-data",
+  "requests": [
+   "GET B/img?x"
+  ]
+ },
+ "font": {
+  "lines": [
+   "NetworkError: A network error occurred.",
+   "violation | font-src | font-src | {B}/font?ff | enforce | \"\" | {own}/case/font | 200 | at document | font-src 'self'",
+   "violation | font-src | font-src | {B}/font | enforce | \"\" |  | 200 | at document | font-src 'self'"
+  ],
+  "console": [
+   "error: Loading the font '{B}/font?ff' violates the following Content Security Policy directive: \"font-src 'self'\". The action has been blocked.",
+   "error: Loading the font '{B}/font' violates the following Content Security Policy directive: \"font-src 'self'\". The action has been blocked.",
+   "warn: Failed to decode downloaded font: {A}/font",
+   "warn: OTS parsing error: file less than 4 bytes"
+  ],
+  "url": "{A}/case/font",
+  "requests": [
+   "GET A/font"
+  ]
+ },
+ "connect": {
+  "lines": [
+   "send: undefined",
+   "sync threw NetworkError: Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{B}/text?sync'.",
+   "beacon: true",
+   "ws: 3",
+   "sse: 0",
+   "TypeError: Failed to fetch",
+   "violation | connect-src | connect-src | {B}/text | enforce | \"\" | {own}/case/connect | 200 | at document | connect-src 'self'",
+   "violation | connect-src | connect-src | {B}/text?xhr | enforce | \"\" | {own}/case/connect | 200 | at document | connect-src 'self'",
+   "xhr error 0",
+   "loadend",
+   "violation | connect-src | connect-src | {B}/text?sync | enforce | \"\" | {own}/case/connect | 200 | at document | connect-src 'self'",
+   "violation | connect-src | connect-src | {B}/text?beacon | enforce | \"\" | {own}/case/connect | 200 | at document | connect-src 'self'",
+   "violation | connect-src | connect-src | {WSB}/ws | enforce | \"\" | {own}/case/connect | 200 | at document | connect-src 'self'",
+   "ws error",
+   "violation | connect-src | connect-src | {B}/sse | enforce | \"\" | {own}/case/connect | 200 | at document | connect-src 'self'",
+   "sse error 2",
+   "own 200",
+   "redirect TypeError: Failed to fetch",
+   "violation | connect-src | connect-src | {own}/redir?to={B}/text | enforce | \"\" |  | 200 | at document | connect-src 'self'"
+  ],
+  "console": [
+   "error: Connecting to '{B}/text' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked.",
+   "error: Fetch API cannot load {B}/text. Refused to connect because it violates the document's Content Security Policy.",
+   "error: Connecting to '{B}/text?xhr' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked.",
+   "error: Connecting to '{B}/text?sync' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked.",
+   "error: Connecting to '{B}/text?beacon' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked.",
+   "error: Connecting to '{WSB}/ws' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked.",
+   "error: Connecting to '{B}/sse' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked.",
+   "error: Connecting to '{B}/text' violates the following Content Security Policy directive: \"connect-src 'self'\". The action has been blocked."
+  ],
+  "url": "{A}/case/connect",
+  "requests": [
+   "GET A/redir?to={B}/text",
+   "GET A/text"
+  ]
+ },
+ "connect-ping": {
+  "lines": [
+   "violation | connect-src | connect-src | {own}/text?ping | enforce | \"\" | {own}/case/connect-ping | 200 | at document | connect-src 'none'"
+  ],
+  "console": [
+   "error: Connecting to '{A}/text?ping' violates the following Content Security Policy directive: \"connect-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/connect-ping#x",
+  "requests": []
+ },
+ "media": {
+  "lines": [
+   "violation | media-src | media-src | {own}/vid | enforce | \"\" | {own}/case/media | 200 | at document | media-src 'none'",
+   "video error 4",
+   "violation | media-src | media-src | {own}/aud | enforce | \"\" | {own}/case/media | 200 | at document | media-src 'none'",
+   "violation | media-src | media-src | {own}/vtt | enforce | \"\" | {own}/case/media | 200 | at document | media-src 'none'"
+  ],
+  "console": [
+   "error: Loading media from  '{A}/vid' violates the following Content Security Policy directive: \"media-src 'none'\". The action has been blocked.",
+   "error: Loading media from  '{A}/aud' violates the following Content Security Policy directive: \"media-src 'none'\". The action has been blocked.",
+   "error: Loading media from  '{A}/vtt' violates the following Content Security Policy directive: \"media-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/media",
+  "requests": []
+ },
+ "manifest": {
+  "lines": [
+   "violation | manifest-src | manifest-src | {own}/manifest | enforce | \"\" |  | 200 | at document | manifest-src 'none'",
+   "violation | manifest-src | manifest-src | {own}/manifest | enforce | \"\" |  | 200 | at document | manifest-src 'none'"
+  ],
+  "console": [
+   "error: Loading a manifest from '{A}/manifest' violates the following Content Security Policy directive: \"manifest-src 'none'\". The action has been blocked.",
+   "error: Loading a manifest from '{A}/manifest' violates the following Content Security Policy directive: \"manifest-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/manifest",
+  "requests": []
+ },
+ "object": {
+  "lines": [
+   "violation | object-src | object-src | {own}/img | enforce | \"\" | {own}/case/object | 200 | at document | object-src 'none'",
+   "object error",
+   "violation | object-src | object-src | {own}/img | enforce | \"\" | {own}/case/object | 200 | at document | object-src 'none'"
+  ],
+  "console": [
+   "error: Loading plugin data from '{A}/img' violates the following Content Security Policy directive: \"object-src 'none'\". The action has been blocked.",
+   "error: Loading plugin data from '{A}/img' violates the following Content Security Policy directive: \"object-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/object",
+  "requests": []
+ },
+ "prefetch": {
+  "lines": [
+   "violation | default-src | default-src | {own}/text?pf | enforce | \"\" | {own}/case/prefetch | 200 | at document | script-src 'nonce-h'; default-src 'none'",
+   "violation | script-src-elem | script-src-elem | {own}/js?n=pl | enforce | \"\" | {own}/case/prefetch | 200 | at document | script-src 'nonce-h'; default-src 'none'",
+   "violation | img-src | img-src | {own}/img?pl | enforce | \"\" | {own}/case/prefetch | 200 | at document | script-src 'nonce-h'; default-src 'none'"
+  ],
+  "console": [
+   "error: Fetching content from '{A}/text?pf' violates the following Content Security Policy directive: \"default-src 'none'\". The action has been blocked.",
+   "error: Loading the script '{A}/js?n=pl' violates the following Content Security Policy directive: \"script-src 'nonce-h'\". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.",
+   "error: Loading the image '{A}/img?pl' violates the following Content Security Policy directive: \"default-src 'none'\". Note that 'img-src' was not explicitly set, so 'default-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/prefetch",
+  "requests": []
+ },
+ "worker": {
+  "lines": [
+   "worker: made",
+   "shared: made",
+   "SecurityError: Failed to register a ServiceWorker: The provided scriptURL ('http://A/worker.js') violates the Content Security Policy.",
+   "violation | worker-src | worker-src | {own}/worker.js | enforce | \"\" | {own}/case/worker | 200 | at document | worker-src 'none'",
+   "worker error undefined",
+   "violation | worker-src | worker-src | {own}/worker.js | enforce | \"\" | {own}/case/worker | 200 | at document | worker-src 'none'",
+   "shared error",
+   "violation | worker-src | worker-src | {own}/worker.js | enforce | \"\" | {own}/case/worker | 200 | at document | worker-src 'none'"
+  ],
+  "console": [
+   "error: Creating a worker from '{A}/worker.js' violates the following Content Security Policy directive: \"worker-src 'none'\". The action has been blocked.",
+   "error: Creating a worker from '{A}/worker.js' violates the following Content Security Policy directive: \"worker-src 'none'\". The action has been blocked.",
+   "error: Creating a worker from '{A}/worker.js' violates the following Content Security Policy directive: \"worker-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/worker",
+  "requests": []
+ },
+ "worker-fallback": {
+  "lines": [
+   "up"
+  ],
+  "console": [],
+  "url": "{A}/case/worker-fallback",
+  "requests": [
+   "GET A/worker.js"
+  ]
+ },
+ "worker-fallback-script": {
+  "lines": [
+   "violation | worker-src | worker-src | {own}/worker.js | enforce | \"\" | {own}/case/worker-fallback-script | 200 | at document | script-src 'nonce-h'",
+   "error"
+  ],
+  "console": [
+   "error: Creating a worker from '{A}/worker.js' violates the following Content Security Policy directive: \"script-src 'nonce-h'\". Note that 'worker-src' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked."
+  ],
+  "url": "{A}/case/worker-fallback-script",
+  "requests": []
+ },
+ "worker-blob": {
+  "lines": [
+   "EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'nonce-h' blob:\".\n",
+   "import NetworkError",
+   "fetch Failed to fetch",
+   "v script-src eval enforce blob",
+   "v connect-src http://127.0.0.1:P/text?w enforce blob",
+   "v script-src-elem http://127.0.0.1:P/raw.js?s=postMessage(1) enforce blob"
+  ],
+  "console": [],
+  "url": "{A}/case/worker-blob",
+  "requests": []
+ },
+ "worker-own-policy": {
+  "lines": [
+   "eval 1",
+   "b Failed to fetch",
+   "own ok"
+  ],
+  "console": [],
+  "url": "{A}/case/worker-own-policy",
+  "requests": [
+   "GET A/text?w",
+   "GET A/worker.js?csp=connect-src%20%27self%27&s=fetch(%27%2Ftext%3Fw%27).then(()%20%3D%3E%20postMessage(%27own%20ok%27)%2C%20e%20%3D%3E%20postMessage(%27own%20%27%20%2B%20e.message))%3B%20fetch(%27http%3A%2F%2F127.0.0.1%3A8182%2Ftext%3Fw%27).then(()%20%3D%3E%20postMessage(%27b%27)%2C%20e%20%3D%3E%20postMessage(%27b%20%27%20%2B%20e.message))%3B%20try%20%7B%20postMessage(%27eval%20%27%20%2B%20eval(%271%27))%20%7D%20catch%20(e)%20%7B%20postMessage(e.name)%20%7D"
+  ]
+ },
+ "frame": {
+  "lines": [
+   "violation | frame-src | frame-src | {B} | enforce | \"\" | {own}/case/frame | 200 | at document | frame-src 'self'",
+   "violation | frame-src | frame-src |  | enforce | \"\" | {own}/case/frame | 200 | at document | frame-src 'self'",
+   "message frame srcdoc",
+   "violation | frame-src | frame-src | {B} | enforce | \"\" | {own}/case/frame | 200 | at document | frame-src 'self'",
+   "message frame own",
+   "blocked load"
+  ],
+  "console": [
+   "error: Framing '{B}/' violates the following Content Security Policy directive: \"frame-src 'self'\". The request has been blocked.\n",
+   "error: Framing '' violates the following Content Security Policy directive: \"frame-src 'self'\". The request has been blocked.\n",
+   "error: Framing '{B}/' violates the following Content Security Policy directive: \"frame-src 'self'\". The request has been blocked.\n"
+  ],
+  "url": "{A}/case/frame",
+  "requests": [
+   "GET A/page?html=%3Cscript%3Eparent.postMessage(%27frame%20own%27,%20%27*%27)%3C/script%3E",
+   "GET A/redir?to={B}/page?html=%3Cscript%3Eparent.postMessage(%27frame%20redirected%27,%20%27*%27)%3C/script%3E"
+  ]
+ },
+ "frame-child-src": {
+  "lines": [
+   "violation | frame-src | frame-src | {own}/page | enforce | \"\" | {own}/case/frame-child-src | 200 | at document | child-src 'none'"
+  ],
+  "console": [
+   "error: Framing '{A}/page' violates the following Content Security Policy directive: \"child-src 'none'\". The request has been blocked. Note that 'frame-src' was not explicitly set, so 'child-src' is used as a fallback.\n"
+  ],
+  "url": "{A}/case/frame-child-src",
+  "requests": []
+ },
+ "frame-navigated": {
+  "lines": [
+   "violation | frame-src | frame-src | {B} | enforce | \"\" | {own}/page | 200 | at document | frame-src 'self'"
+  ],
+  "console": [
+   "error: Framing '{B}/' violates the following Content Security Policy directive: \"frame-src 'self'\". The request has been blocked.\n"
+  ],
+  "url": "{A}/case/frame-navigated",
+  "requests": [
+   "GET A/page?html=%3Cscript%3Elocation.href=%27{B}/page?gone%27%3C/script%3E"
+  ]
+ },
+ "inherit-srcdoc": {
+  "lines": [
+   "message nonce ran",
+   "message refused",
+   "message inner script-src-elem about inline",
+   "message inner connect-src about http://127.0.0.1/text?inner"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' blob:'. Either the 'unsafe-inline' keyword, a hash ('sha256-dik2+5CwReL9C2H6anRcmhOSnmKPOIwDOimj2HInN8Q='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Connecting to '{B}/text?inner' violates the following Content Security Policy directive: \"connect-src 'none'\". The action has been blocked.",
+   "error: Fetch API cannot load {B}/text?inner. Refused to connect because it violates the document's Content Security Policy."
+  ],
+  "url": "{A}/case/inherit-srcdoc",
+  "requests": []
+ },
+ "inherit-blob": {
+  "lines": [
+   "message nonce ran",
+   "message refused",
+   "message inner script-src-elem blob inline",
+   "message inner connect-src blob http://127.0.0.1/text?inner"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' blob:'. Either the 'unsafe-inline' keyword, a hash ('sha256-dik2+5CwReL9C2H6anRcmhOSnmKPOIwDOimj2HInN8Q='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Connecting to '{B}/text?inner' violates the following Content Security Policy directive: \"connect-src 'none'\". The action has been blocked.",
+   "error: Fetch API cannot load {B}/text?inner. Refused to connect because it violates the document's Content Security Policy."
+  ],
+  "url": "{A}/case/inherit-blob",
+  "requests": []
+ },
+ "inherit-data": {
+  "lines": [
+   "message nonce ran",
+   "message refused",
+   "message inner script-src-elem data inline",
+   "message inner connect-src data http://127.0.0.1/text?inner"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' blob:'. Either the 'unsafe-inline' keyword, a hash ('sha256-dik2+5CwReL9C2H6anRcmhOSnmKPOIwDOimj2HInN8Q='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Connecting to '{B}/text?inner' violates the following Content Security Policy directive: \"connect-src 'none'\". The action has been blocked.",
+   "error: Fetch API cannot load {B}/text?inner. Refused to connect because it violates the document's Content Security Policy."
+  ],
+  "url": "{A}/case/inherit-data",
+  "requests": []
+ },
+ "inherit-blank": {
+  "lines": [
+   "eval threw EvalError: Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'nonce-h' blob:\".\n",
+   "blank nonce"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' blob:'. Either the 'unsafe-inline' keyword, a hash ('sha256-RdS3YjKMT/uZtPkM6Zxkp4aLol41tlyJBSUGcX9NTNE='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/inherit-blank",
+  "requests": []
+ },
+ "base": {
+  "lines": [
+   "violation | base-uri | base-uri | {B}/x/ | enforce | \"\" | {own}/case/base | 200 | at document | base-uri 'self'",
+   "http://127.0.0.1/case/base",
+   "http://127.0.0.1/ok/"
+  ],
+  "console": [
+   "error: Setting the document's base URI to '{B}/x/' violates the following Content Security Policy directive: \"base-uri 'self'\". The action has been blocked.",
+   "error: Failed to load resource: net::ERR_EMPTY_RESPONSE"
+  ],
+  "url": "{A}/case/base",
+  "requests": []
+ },
+ "form": {
+  "lines": [
+   "violation | form-action | form-action | {B}/page?x= | enforce | \"\" | {own}/case/form | 200 | at document | form-action 'self'"
+  ],
+  "console": [
+   "error: Sending form data to '{B}/page?x=' violates the following Content Security Policy directive: \"form-action 'self'\". The request has been blocked.\n"
+  ],
+  "url": "{A}/case/form",
+  "requests": [
+   "GET A/page?x="
+  ]
+ },
+ "form-self": {
+  "lines": [
+   "violation | form-action | form-action | {own}/page?blocked | enforce | \"\" | {own}/case/form-self | 200 | at document | form-action 'none'",
+   "still here"
+  ],
+  "console": [
+   "error: Sending form data to '{A}/page?blocked' violates the following Content Security Policy directive: \"form-action 'none'\". The request has been blocked.\n"
+  ],
+  "url": "{A}/case/form-self",
+  "requests": []
+ },
+ "form-redirect": {
+  "lines": [
+   "violation | form-action | form-action | {own}/redir?to=http%3A%2F%2F127.0.0.1%3A8182%2Fpage%3Fredirected | enforce | \"\" | {own}/case/form-redirect | 200 | at document | form-action 'self'"
+  ],
+  "console": [
+   "error: Sending form data to '{A}/redir?to=http%3A%2F%2F127.0.0.1%3A8182%2Fpage%3Fredirected' violates the following Content Security Policy directive: \"form-action 'self'\". The request has been blocked.\n"
+  ],
+  "url": "{A}/case/form-redirect",
+  "requests": [
+   "GET A/redir?to=http%3A%2F%2F127.0.0.1%3A8182%2Fpage%3Fredirected"
+  ]
+ },
+ "form-javascript": {
+  "lines": [
+   "violation | form-action | form-action | javascript | enforce | \"\" | {own}/case/form-javascript | 200 | at document | form-action 'none'"
+  ],
+  "console": [
+   "error: Sending form data to 'javascript:log('ran')' violates the following Content Security Policy directive: \"form-action 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/form-javascript",
+  "requests": []
+ },
+ "meta": {
+  "lines": [
+   "before",
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/meta | 200 | at <script> | script-src 'nonce-h'; img-src 'none'; frame-ancestors 'none'; report-uri /report; sandbox",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" |  | 200 | at <img> | script-src 'nonce-h'; img-src 'none'; frame-ancestors 'none'; report-uri /report; sandbox",
+   "violation | img-src | img-src | {own}/img | enforce | \"\" | {own}/case/meta | 200 | at document | script-src 'nonce-h'; img-src 'none'; frame-ancestors 'none'; report-uri /report; sandbox"
+  ],
+  "console": [
+   "error: The Content Security Policy directive 'frame-ancestors' is ignored when delivered via a <meta> element.",
+   "error: The Content Security Policy directive 'report-uri' is ignored when delivered via a <meta> element.",
+   "error: The Content Security Policy directive 'sandbox' is ignored when delivered via a <meta> element.",
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-/RMfYn2xr6TM+aCC4/fDOZBqeBDjSI5PPJabU6HXFaw='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked.",
+   "error: Loading the image '{A}/img' violates the following Content Security Policy directive: \"img-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/meta",
+  "requests": []
+ },
+ "meta-script": {
+  "lines": [
+   "violation | img-src | img-src | {own}/img?1 | enforce | \"\" |  | 200 | at document | img-src 'none'",
+   "img blocked",
+   "violation | img-src | img-src | {own}/img?2 | enforce | \"\" |  | 200 | at document | img-src 'none'",
+   "still blocked"
+  ],
+  "console": [
+   "error: Loading the image '{A}/img?1' violates the following Content Security Policy directive: \"img-src 'none'\". The action has been blocked.",
+   "error: Loading the image '{A}/img?2' violates the following Content Security Policy directive: \"img-src 'none'\". The action has been blocked."
+  ],
+  "url": "{A}/case/meta-script",
+  "requests": []
+ },
+ "meta-body": {
+  "lines": [
+   "body meta ignored"
+  ],
+  "console": [
+   "error: The Content Security Policy 'script-src 'nonce-h'' was delivered via a <meta> element outside the document's <head>, which is disallowed. The policy has been ignored."
+  ],
+  "url": "{A}/case/meta-body",
+  "requests": []
+ },
+ "meta-report-only": {
+  "lines": [
+   "ran"
+  ],
+  "console": [
+   "error: The report-only Content Security Policy 'script-src 'nonce-h'' was delivered via a <meta> element, which is disallowed. The policy has been ignored."
+  ],
+  "url": "{A}/case/meta-report-only",
+  "requests": []
+ },
+ "sandbox": {
+  "lines": [
+   "null",
+   "storage threw SecurityError: Failed to read the 'localStorage' property from 'Window': The document is sandboxed and lacks the 'allow-same-origin' flag.",
+   "cookie threw SecurityError: Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag."
+  ],
+  "console": [],
+  "url": "{A}/case/sandbox",
+  "requests": []
+ },
+ "sandbox-none": {
+  "lines": null,
+  "console": [
+   "error: Blocked script execution in '{A}/case/sandbox-none' because the document's frame is sandboxed and the 'allow-scripts' permission is not set.",
+   "error: Blocked script execution in '{A}/case/sandbox-none' because the document's frame is sandboxed and the 'allow-scripts' permission is not set.",
+   "error: Blocked script execution in '{A}/case/sandbox-none' because the document's frame is sandboxed and the 'allow-scripts' permission is not set.",
+   "error: Blocked script execution in '{A}/case/sandbox-none' because the document's frame is sandboxed and the 'allow-scripts' permission is not set.",
+   "error: Blocked script execution in '{A}/case/sandbox-none' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+  ],
+  "url": "{A}/case/sandbox-none",
+  "requests": [
+   "GET A/img?noscript",
+   "GET A/js?n=never"
+  ]
+ },
+ "sandbox-forms": {
+  "lines": [
+   "true",
+   "undefined",
+   "false"
+  ],
+  "console": [
+   "warn: An iframe which has both allow-scripts and allow-same-origin for its sandbox attribute can escape its sandboxing.",
+   "error: Blocked form submission to '{A}/page?' because the form's frame is sandboxed and the 'allow-forms' permission is not set.",
+   "error: Ignored call to 'alert()'. The document is sandboxed, and the 'allow-modals' keyword is not set.",
+   "error: Ignored call to 'confirm()'. The document is sandboxed, and the 'allow-modals' keyword is not set."
+  ],
+  "url": "{A}/case/sandbox-forms",
+  "requests": []
+ },
+ "upgrade": {
+  "lines": [
+   "own loaded"
+  ],
+  "console": [
+   "GOTO Navigation timeout of 4000 ms exceeded"
+  ],
+  "url": "{A}/case/upgrade",
+  "requests": [
+   "GET A/img?own"
+  ]
+ },
+ "report-only": {
+  "lines": [
+   "inline",
+   "violation | img-src | img-src | {B}/img?x | report | \"\" | {own}/case/report-only | 200 | at document | script-src 'nonce-h'; img-src 'self'; report-uri /report?ro",
+   "loaded",
+   "violation | script-src-attr | script-src-attr | inline | report | \"\" |  | 200 | at <img> | script-src 'nonce-h'; img-src 'self'; report-uri /report?ro",
+   "violation | script-src-elem | script-src-elem | inline | report | \"\" | {own}/case/report-only | 200 | at <script> | script-src 'nonce-h'; img-src 'self'; report-uri /report?ro",
+   "violation | script-src-attr | script-src-attr | inline | report | \"\" | {own}/case/report-only | 200 | at <img> | script-src 'nonce-h'; img-src 'self'; report-uri /report?ro"
+  ],
+  "console": [
+   "info: Loading the image '{B}/img?x' violates the following Content Security Policy directive: \"img-src 'self'\". The policy is report-only, so the violation has been logged but no further action has been taken.",
+   "info: Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The policy is report-only, so the violation has been logged but no further action has been taken.",
+   "info: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The policy is report-only, so the violation has been logged but no further action has been taken.",
+   "info: Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The policy is report-only, so the violation has been logged but no further action has been taken."
+  ],
+  "url": "{A}/case/report-only",
+  "requests": [
+   "GET B/img?x",
+   "POST A/report?ro [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-only\",\"referrer\":\"\",\"violated-directive\":\"img-src\",\"effective-directive\":\"img-src\",\"original-policy\":\"script-src 'nonce-h'; img-src 'self'; report-uri /report?ro\",\"disposition\":\"report\",\"blocked-uri\":\"{B}/img?x\",\"line-number\":1,\"column-number\":155,\"source-file\":\"{A}/case/report-only\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST A/report?ro [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-only\",\"referrer\":\"\",\"violated-directive\":\"script-src-attr\",\"effective-directive\":\"script-src-attr\",\"original-policy\":\"script-src 'nonce-h'; img-src 'self'; report-uri /report?ro\",\"disposition\":\"report\",\"blocked-uri\":\"inline\",\"line-number\":1,\"column-number\":155,\"source-file\":\"{A}/case/report-only\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST A/report?ro [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-only\",\"referrer\":\"\",\"violated-directive\":\"script-src-attr\",\"effective-directive\":\"script-src-attr\",\"original-policy\":\"script-src 'nonce-h'; img-src 'self'; report-uri /report?ro\",\"disposition\":\"report\",\"blocked-uri\":\"inline\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST A/report?ro [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-only\",\"referrer\":\"\",\"violated-directive\":\"script-src-elem\",\"effective-directive\":\"script-src-elem\",\"original-policy\":\"script-src 'nonce-h'; img-src 'self'; report-uri /report?ro\",\"disposition\":\"report\",\"blocked-uri\":\"inline\",\"line-number\":1,\"column-number\":163,\"source-file\":\"{A}/case/report-only\",\"status-code\":200,\"script-sample\":\"\"}}"
+  ]
+ },
+ "report-uri": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"log('inline')\" | {own}/case/report-uri | 200 | at <script> | script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b",
+   "violation | img-src | img-src | {B}/img?x | enforce | \"\" | {own}/case/report-uri | 200 | at document | script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b",
+   "violation | img-src | img-src | {own}/redir?to={B}/img?y&secret=1 | enforce | \"\" |  | 200 | at document | script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' 'report-sample''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Loading the image '{B}/img?x' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked.",
+   "error: Loading the image '{B}/img?y' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked."
+  ],
+  "url": "{A}/case/report-uri",
+  "requests": [
+   "GET A/redir?to={B}/img?y&secret=1",
+   "GET A/redir?to={B}/img?y&secret=1",
+   "POST A/report?a [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-uri\",\"referrer\":\"\",\"violated-directive\":\"img-src\",\"effective-directive\":\"img-src\",\"original-policy\":\"script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b\",\"disposition\":\"enforce\",\"blocked-uri\":\"{A}/redir?to={B}/img?y&secret=1\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST A/report?a [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-uri\",\"referrer\":\"\",\"violated-directive\":\"img-src\",\"effective-directive\":\"img-src\",\"original-policy\":\"script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b\",\"disposition\":\"enforce\",\"blocked-uri\":\"{B}/img?x\",\"line-number\":1,\"column-number\":162,\"source-file\":\"{A}/case/report-uri\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST A/report?a [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-uri\",\"referrer\":\"\",\"violated-directive\":\"script-src-elem\",\"effective-directive\":\"script-src-elem\",\"original-policy\":\"script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b\",\"disposition\":\"enforce\",\"blocked-uri\":\"inline\",\"line-number\":1,\"column-number\":95,\"source-file\":\"{A}/case/report-uri\",\"status-code\":200,\"script-sample\":\"log('inline')\"}}",
+   "POST B/report?b [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-uri\",\"referrer\":\"\",\"violated-directive\":\"img-src\",\"effective-directive\":\"img-src\",\"original-policy\":\"script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b\",\"disposition\":\"enforce\",\"blocked-uri\":\"{A}/redir?to={B}/img?y&secret=1\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST B/report?b [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-uri\",\"referrer\":\"\",\"violated-directive\":\"img-src\",\"effective-directive\":\"img-src\",\"original-policy\":\"script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b\",\"disposition\":\"enforce\",\"blocked-uri\":\"{B}/img?x\",\"line-number\":1,\"column-number\":162,\"source-file\":\"{A}/case/report-uri\",\"status-code\":200,\"script-sample\":\"\"}}",
+   "POST B/report?b [application/csp-report] {\"csp-report\":{\"document-uri\":\"{A}/case/report-uri\",\"referrer\":\"\",\"violated-directive\":\"script-src-elem\",\"effective-directive\":\"script-src-elem\",\"original-policy\":\"script-src 'nonce-h' 'report-sample'; img-src 'self'; report-uri /report?a {B}/report?b\",\"disposition\":\"enforce\",\"blocked-uri\":\"inline\",\"line-number\":1,\"column-number\":95,\"source-file\":\"{A}/case/report-uri\",\"status-code\":200,\"script-sample\":\"log('inline')\"}}"
+  ]
+ },
+ "report-to": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/report-to | 200 | at <script> | script-src 'nonce-h'; report-to g; report-uri /report?uri"
+  ],
+  "console": [
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked."
+  ],
+  "url": "{A}/case/report-to",
+  "requests": []
+ },
+ "invalid": {
+  "lines": [
+   "violation | script-src-elem | script-src-elem | inline | enforce | \"\" | {own}/case/invalid | 200 | at <script> | script-src 'nonce-h' 'foo' unquoted' self 'none'; nonsense x; script-src 'none'; img-src 'none' 'self'; frame-ancestors 'self'; reflected-xss block",
+   "violation | script-src-attr | script-src-attr | inline | enforce | \"\" |  | 200 | at <img> | script-src 'nonce-h' 'foo' unquoted' self 'none'; nonsense x; script-src 'none'; img-src 'none' 'self'; frame-ancestors 'self'; reflected-xss block"
+  ],
+  "console": [
+   "error: The source list for the Content Security Policy directive 'script-src' contains an invalid source: ''foo''. It will be ignored.",
+   "error: The source list for the Content Security Policy directive 'script-src' contains an invalid source: 'unquoted''. It will be ignored.",
+   "error: The Content-Security-Policy directive 'script-src' contains the keyword 'none' alongside with other source expressions. The keyword 'none' must be the only source expression in the directive value, otherwise it is ignored.",
+   "error: Unrecognized Content-Security-Policy directive 'nonsense'.",
+   "error: Ignoring duplicate Content-Security-Policy directive 'script-src'.",
+   "error: The Content-Security-Policy directive 'img-src' contains the keyword 'none' alongside with other source expressions. The keyword 'none' must be the only source expression in the directive value, otherwise it is ignored.",
+   "error: Unrecognized Content-Security-Policy directive 'reflected-xss'.",
+   "error: Executing inline script violates the following Content Security Policy directive 'script-src 'nonce-h' 'foo' unquoted' self 'none''. Either the 'unsafe-inline' keyword, a hash ('sha256-Iqz2EnGc8V/Kwon1UobrB8C/hPAZmDSjThz0lQZ/tEA='), or a nonce ('nonce-...') is required to enable inline execution. The action has been blocked.",
+   "error: Executing inline event handler violates the following Content Security Policy directive 'script-src 'nonce-h' 'foo' unquoted' self 'none''. Either the 'unsafe-inline' keyword, a hash ('sha256-...'), or a nonce ('nonce-...') is required to enable inline execution. Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present. The action has been blocked."
+  ],
+  "url": "{A}/case/invalid",
+  "requests": [
+   "GET A/img"
+  ]
+ },
+ "no-policy": {
+  "lines": [
+   "color a rgb(9, 9, 9)",
+   "eval: 1",
+   "load",
+   "200"
+  ],
+  "console": [],
+  "url": "{A}/case/no-policy",
+  "requests": [
+   "GET B/text"
+  ]
+ },
+ "trusted-srcdoc": {
+  "lines": [
+   "TypeError",
+   "TypeError"
+  ],
+  "console": [
+   "error: Creating a TrustedTypePolicy named 'q' violates the following Content Security policy directive: \"trusted-types p\". The action has been blocked."
+  ],
+  "url": "{A}/case/trusted-srcdoc",
+  "requests": []
+ },
+ "trusted-worker": {
+  "lines": [
+   "EvalError: Evaluating a string as JavaScript violates this document's Trusted Type assignment requirements.",
+   "object"
+  ],
+  "console": [],
+  "url": "{A}/case/trusted-worker",
+  "requests": []
+ }
+}

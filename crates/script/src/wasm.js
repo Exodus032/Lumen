@@ -10,6 +10,7 @@ I.__lumenWasmRelease = W.release;
 // i64 <-> BigInt: wasm parameters/results are JS BigInts. The helper is
 // compiled in the global scope so the realm's state does not hold a closure
 // over this chunk (and thus back to the state).
+N.evalPass();
 W.setBigIntHelper((I.trustedFunction || Function)('', "return (v => { if (typeof v !== 'bigint') throw new TypeError('Cannot convert ' + typeof v + ' to a BigInt'); const u = BigInt.asUintN(64, v); return [Number(u & 0xffffffffn), Number(u >> 32n)] })")());
 const define = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
 const bytesOf = b => b instanceof ArrayBuffer ? new Uint8Array(b)
@@ -19,9 +20,12 @@ class CompileError extends Error { constructor(message) { super(message); this.n
 class LinkError extends Error { constructor(message) { super(message); this.name = 'LinkError'; } }
 class RuntimeError extends Error { constructor(message) { super(message); this.name = 'RuntimeError'; } }
 
+// (`bytes` may be compiled; `member` starts the error.)
+const permit = member => { const e = N.cspWasm(); if (e !== null) throw new CompileError(`WebAssembly.${member}(): ${e}`); };
 class Module {
   constructor(bytes) {
     if (new.target !== Module) throw new TypeError("Constructor WebAssembly.Module requires 'new'");
+    permit('Module');
     this.__id = W.compile(bytesOf(bytes));
   }
   // Spec statics plus the instance getters sites commonly expect.
@@ -32,6 +36,13 @@ class Module {
   get imports() { return W.moduleInfo(this.__id).imports; }
   customSections(name) { return W.customSections(this.__id, String(name)); }
 }
+
+const compiled = (bytes, member) => {
+  permit(member);
+  const m = Object.create(Module.prototype);
+  m.__id = W.compile(bytesOf(bytes));
+  return m;
+};
 
 const buffers = new WeakMap();
 // Externs re-exported by a module must be the same JS object as the one that
@@ -139,19 +150,19 @@ const responseOf = async source => {
 };
 
 const WebAssembly = {
-  compile(bytes) { return Promise.resolve().then(() => new Module(bytes)); },
+  compile(bytes) { return Promise.resolve().then(() => compiled(bytes, 'compile')); },
   validate(bytes) { try { return W.validate(bytesOf(bytes)); } catch (e) { return false; } },
   instantiate(source, imports) {
     return Promise.resolve().then(() => {
-      const module = source instanceof Module ? source : new Module(source);
+      const module = source instanceof Module ? source : compiled(source, 'instantiate');
       const instance = new Instance(module, imports);
       return source instanceof Module ? instance : { module, instance };
     });
   },
-  compileStreaming(source) { return responseOf(source).then(bytes => new Module(bytes)); },
+  compileStreaming(source) { return responseOf(source).then(bytes => compiled(bytes, 'compileStreaming')); },
   instantiateStreaming(source, imports) {
     return responseOf(source).then(bytes => {
-      const module = new Module(bytes);
+      const module = compiled(bytes, 'instantiateStreaming');
       return { module, instance: new Instance(module, imports) };
     });
   },

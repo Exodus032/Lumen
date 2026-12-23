@@ -691,7 +691,7 @@ impl SavedTab {
         let initiator = match fields.next() {
             None | Some("user") => Initiator::Browser,
             Some("file") => Initiator::LocalFile,
-            Some(origin) => Initiator::Origin(parse_origin(origin)),
+            Some(origin) => Initiator::Origin(parse_origin(origin).into()),
         };
         let bits = fields.next().map_or(Ok(0), str::parse).ok()?;
         Some(SavedTab {

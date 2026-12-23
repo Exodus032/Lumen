@@ -4,8 +4,11 @@
 //! [`Document::origin`](crate::dom::Document::origin) instead of deriving
 //! an origin from the document's URL.
 
+use std::sync::Arc;
+
 use url::{Origin, Url};
 
+use crate::csp::{Csp, Directive};
 use crate::permissions::PermissionName;
 
 /// Who a loaded document is ([`crate::dom::Document::security`]).
@@ -41,7 +44,7 @@ pub fn parse_origin(s: &str) -> Origin {
 /// its parent document's; windows it opens keep them unless
 /// `allow-popups-to-escape-sandbox`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Sandbox(u8);
+pub struct Sandbox(u16);
 
 impl Sandbox {
     /// Not sandboxed.
@@ -59,10 +62,16 @@ impl Sandbox {
     pub const POPUPS_INHERIT: Sandbox = Sandbox(1 << 4);
     /// No `allow-downloads`.
     pub const DOWNLOADS: Sandbox = Sandbox(1 << 5);
+    /// No `allow-top-navigation`.
+    pub const TOP_NAVIGATION: Sandbox = Sandbox(1 << 6);
+    /// Neither `allow-top-navigation-by-user-activation` nor the former.
+    pub const TOP_NAVIGATION_BY_USER: Sandbox = Sandbox(1 << 7);
+    /// No `allow-modals`.
+    pub const MODALS: Sandbox = Sandbox(1 << 8);
 
     /// The restrictions of a `sandbox` attribute value.
     pub fn parse(attr: &str) -> Sandbox {
-        let mut bits = 0b11_1111;
+        let mut bits = 0b1_1111_1111;
         for token in attr.split_ascii_whitespace() {
             let allowed = match token.to_ascii_lowercase().as_str() {
                 "allow-same-origin" => Sandbox::ORIGIN,
@@ -71,6 +80,9 @@ impl Sandbox {
                 "allow-popups" => Sandbox::POPUPS,
                 "allow-popups-to-escape-sandbox" => Sandbox::POPUPS_INHERIT,
                 "allow-downloads" => Sandbox::DOWNLOADS,
+                "allow-top-navigation" => Sandbox::TOP_NAVIGATION | Sandbox::TOP_NAVIGATION_BY_USER,
+                "allow-top-navigation-by-user-activation" => Sandbox::TOP_NAVIGATION_BY_USER,
+                "allow-modals" => Sandbox::MODALS,
                 _ => Sandbox::NONE,
             };
             bits &= !allowed.0;
@@ -88,11 +100,11 @@ impl Sandbox {
     }
 
     /// For storage: [`Self::from_bits`] reads it.
-    pub fn bits(self) -> u8 {
+    pub fn bits(self) -> u16 {
         self.0
     }
 
-    pub fn from_bits(bits: u8) -> Sandbox {
+    pub fn from_bits(bits: u16) -> Sandbox {
         Sandbox(bits & Sandbox::parse("").0)
     }
 
@@ -201,7 +213,10 @@ pub struct FrameContainer {
     pub allow: Option<String>,
     /// The parent document's content security policies, for the frame's
     /// documents without a response of their own.
-    pub csp: Vec<String>,
+    pub csp: Option<Arc<Csp>>,
+    /// Which of their directives decides what the frame may show:
+    /// `frame-src`, `object-src` for `<object>` and `<embed>`.
+    pub directive: Directive,
     /// The origin of the URL the element names (`'src'` in `allow`); the
     /// parent's for `about:blank` and `srcdoc`.
     pub src: Origin,
@@ -317,6 +332,12 @@ mod tests {
         let s = Sandbox::parse(" Allow-Scripts allow-same-origin\nunknown ");
         assert!(!s.contains(Sandbox::SCRIPTS) && !s.contains(Sandbox::ORIGIN));
         assert!(s.contains(Sandbox::POPUPS | Sandbox::POPUPS_INHERIT));
+        let top = Sandbox::TOP_NAVIGATION | Sandbox::TOP_NAVIGATION_BY_USER;
+        assert!(s.contains(top | Sandbox::MODALS));
+        assert!(!Sandbox::parse("allow-top-navigation").contains(Sandbox::TOP_NAVIGATION_BY_USER));
+        let by_user = Sandbox::parse("allow-top-navigation-by-user-activation");
+        assert!(by_user.contains(Sandbox::TOP_NAVIGATION) && !by_user.contains(top));
+        assert_eq!(Sandbox::from_bits(all.bits()), all);
         // A nested frame cannot give itself what its parent lacks.
         assert!((s | all).contains(Sandbox::ORIGIN));
     }

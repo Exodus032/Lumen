@@ -105,12 +105,18 @@ pub(crate) fn plan(client: &Client, base: &Url, req: ScriptRequest) -> Result<Re
     let url = base
         .join(req.url.trim())
         .map_err(|e| format!("invalid URL '{}': {e}", req.url))?;
+    let url = client
+        .csp
+        .as_ref()
+        .and_then(|csp| csp.upgraded(&url))
+        .unwrap_or(url);
     if !matches!(url.scheme(), "http" | "https" | "data" | "file" | "about") {
         return Err(format!("URL scheme '{}' is not supported", url.scheme()));
     }
     // (A `blob:` worker has no scheme of its own to go by.)
     let secure = client.url.scheme() == "https"
-        || matches!(&client.initiator, Initiator::Origin(Origin::Tuple(scheme, ..)) if scheme == "https");
+        || matches!(&client.initiator, Initiator::Origin(source)
+            if matches!(&source.origin, Origin::Tuple(scheme, ..) if scheme == "https"));
     if secure && !potentially_trustworthy(&url) {
         return Err(format!(
             "Mixed Content: the page at '{}' was loaded over HTTPS, but requested an insecure resource '{url}'; the request has been blocked",

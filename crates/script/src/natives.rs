@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lumen_common::csp::{Inline, is_handler_attribute};
 use lumen_common::dom::xml::{XML_DOCUMENT, XmlNode, split_name};
 use lumen_common::dom::{
     Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
@@ -799,7 +800,7 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
 /// document's realm exists. Bot checks compare them with the page's (a
 /// fresh frame's `Function.prototype.toString` is not the page's).
 #[allow(unsafe_code)]
-fn fresh_realm<'js>(ctx: &Ctx<'js>) -> Value<'js> {
+fn fresh_realm<'js>(ctx: &Ctx<'js>, gate: &Rc<crate::csp::Gate>) -> Value<'js> {
     // SAFETY: `raw` is the live context `ctx` borrows (inside
     // `Context::with`, the runtime lock is held, so no other thread touches
     // the runtime). `JS_NewContext` creates a realm in the same runtime;
@@ -814,6 +815,7 @@ fn fresh_realm<'js>(ctx: &Ctx<'js>) -> Value<'js> {
         if fresh.is_null() {
             return Value::new_undefined(ctx.clone());
         }
+        gate.cover(std::ptr::NonNull::new_unchecked(fresh));
         let global = rquickjs::qjs::JS_GetGlobalObject(fresh);
         rquickjs::qjs::JS_FreeContext(fresh);
         Value::from_raw(ctx.clone(), global)
@@ -856,6 +858,38 @@ fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
         .filter(|&f| start(f))
         .map(|f| f.index() as u32)
         .collect()
+}
+
+/// Ask the document's policies about the attribute script sets. A refused
+/// `style` declares nothing, a refused event handler is never compiled.
+/// `cssom`: the element's `style` object writes it.
+fn vet_attribute(d: &mut Document, id: NodeId, name: &str, value: &str, cssom: bool) {
+    let Some(csp) = d.csp.clone() else { return };
+    let ask = |kind, d: &Document| csp.allows_inline(kind, value, "", Some(id), d.url.as_str());
+    if name == "style" {
+        let refused = !cssom && !ask(Inline::StyleAttribute, d);
+        d.set_element_state(id, ElementState::STYLE_REFUSED, refused);
+    } else if is_handler_attribute(name) {
+        ask(Inline::Handler, d);
+    }
+}
+
+/// `added` became connected: a `<meta>` puts its policy in force before the
+/// inserting call returns, nonces disappear from their attributes.
+fn settle_policies(d: &mut Document, added: &[NodeId]) {
+    let hides = d.csp.as_ref().is_some_and(|csp| csp.hides_nonces());
+    for &id in added {
+        if !d.is_connected(id) {
+            return;
+        }
+        if hides {
+            let tree: Vec<NodeId> = std::iter::once(id)
+                .chain(d.shadow_including_descendants(id))
+                .collect();
+            tree.into_iter().for_each(|n| d.hide_nonce(n));
+        }
+        d.declare_meta_policy(id, false);
+    }
 }
 
 /// Run the inline classic scripts among `added` that the host starts now
@@ -1397,7 +1431,9 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
 /// normally served by the fetcher's memory cache, which holds the response
 /// the page ran. UTF-8 only (other encodings fail the caller's hash check).
 fn refetch_script(s: &Shared, url: &str) -> Option<String> {
-    let req = Request::from_client(Url::parse(url).ok()?, Destination::Script, &s.client());
+    let mut req = Request::from_client(Url::parse(url).ok()?, Destination::Script, &s.client());
+    // (It was allowed when it ran.)
+    req.checks.clear();
     let fetcher = s.services.fetcher.clone();
     let resp = s.paused(|| fetcher.fetch(&req)).ok()?;
     if !resp.is_success() {
@@ -1408,6 +1444,14 @@ fn refetch_script(s: &Shared, url: &str) -> Option<String> {
         body.drain(..3);
     }
     String::from_utf8(body).ok()
+}
+
+/// `eval` obeys the document's policies as they are now.
+pub(crate) fn sync_policies(ctx: &Ctx<'_>, s: &Shared) {
+    let stale = s.with_doc(|d| (!s.gate.is_current(d.csp.as_ref())).then(|| d.csp.clone()));
+    if let Some(csp) = stale {
+        s.gate.set_policies(ctx, csp);
+    }
 }
 
 /// Build the native object. Its members are installed by [`fill`] on first
@@ -1471,6 +1515,7 @@ macro_rules! define_natives {
 
 /// Install every native function into `n` (once; `__ready` guards re-entry).
 fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
+    crate::csp::install_document(ctx, n, s)?;
     define_natives!(ctx, n, s, $);
     macro_rules! doc_fn {
         ($name:literal, |$ctx:ident, $d:ident, $id:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
@@ -1841,6 +1886,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
             check_insert(&ctx, d, p, c, r.filter(|&r| r != c))?;
             let added = insert(d, p, c, r, move_children && is_fragment(d, c));
+            settle_policies(d, &added);
             let steps = if report.0.is_some() {
                 connected_steps(d, &added)
             } else {
@@ -1848,6 +1894,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             };
             Ok::<_, rquickjs::Error>((added, steps))
         })?;
+        sync_policies(&ctx, &sh);
         // Post-connection steps in tree order: inline scripts of the
         // inserted subtrees run, `about:blank` iframes get their browsing
         // context and fire `load` (`frame_loaded`), as in browsers.
@@ -1909,7 +1956,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                      ctx: Ctx<'js>,
                      raw: u32,
                      name: String,
-                     value: String|
+                     value: String,
+                     cssom: Opt<bool>|
      -> Result<bool> {
         if !valid_name(&name) {
             return Err(dom_err(
@@ -1921,6 +1969,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let changed = sh.with_doc_mut(|d| -> Result<Option<NodeId>> {
             let id = node(&ctx, d, raw)?;
             let name = attr_name(d, id, &name);
+            vet_attribute(d, id, &name, &value, cssom.0 == Some(true));
             if d.element(id).and_then(|e| e.attr(&name)) == Some(value.as_str()) {
                 return Ok(None);
             }
@@ -2924,6 +2973,23 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             1 => DialogKind::Confirm,
             _ => DialogKind::Prompt,
         };
+        if sh.with_doc(|d| d.is_sandboxed(Sandbox::MODALS)) {
+            let name = ["alert", "confirm", "prompt"][match kind {
+                DialogKind::Alert => 0,
+                DialogKind::Confirm => 1,
+                DialogKind::Prompt => 2,
+            }];
+            sh.console(
+                ConsoleLevel::Error,
+                &format!("Ignored call to '{name}()'. The document is sandboxed, and the 'allow-modals' keyword is not set."),
+                None,
+            );
+            return match kind {
+                DialogKind::Alert => Ok(Value::new_undefined(ctx)),
+                DialogKind::Confirm => false.into_js(&ctx),
+                DialogKind::Prompt => Ok(Value::new_null(ctx)),
+            };
+        }
         let reply = sh.paused(|| {
             sh.host.borrow_mut().dialog(DialogRequest {
                 kind,
@@ -3439,10 +3505,42 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             }));
         true
     });
+    // Navigate the browsing context `target` names to `href` (null: only find
+    // it): 0 this one (the caller navigates), 1 another in this tab, 2 not
+    // allowed, 3 there is none, 4 + handle a popup of this document.
+    def!("openTarget", |sh,
+                        href: Option<String>,
+                        target: String|
+     -> u32 {
+        use lumen_common::script::Targeted;
+        let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
+            Some(None) => return 2,
+            Some(url) => url,
+            None => None,
+        };
+        let done = sh.host.borrow_mut().navigate_target(url, &target);
+        match done {
+            Targeted::Here => 0,
+            Targeted::Frame => 1,
+            Targeted::Refused => 2,
+            Targeted::Missing => 3,
+            Targeted::Popup(handle) => handle.saturating_add(4),
+        }
+    });
+    // Where links go that name no target.
+    def!("baseTarget", |sh| sh.with_doc(|d| {
+        let base = d
+            .elements_by_tag("base")
+            .find_map(|b| d.element(b)?.attr("target"));
+        base.unwrap_or_default().to_owned()
+    }));
+    def!("frameTopOrigin", |sh| {
+        sh.client().top_level.origin().ascii_serialization()
+    });
+    def!("frameDepth", |sh| sh.host.borrow().frame_depth() as u32);
     // Script-opened windows (`window.open` with an opener): the shell opens
     // a tab and routes messages/close/navigation by handle.
-    def!("openPopup", |sh, href: String| {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    def!("openPopup", |sh, href: String, name: String| {
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return 0;
         };
@@ -3450,11 +3548,13 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return 0;
         }
-        let handle = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let handle = lumen_common::msg::next_popup_handle();
         let initiator = sh.client().initiator;
         sh.host.borrow_mut().emit(EngineEvent::OpenPopup {
             url,
             handle,
+            name,
+            post: None,
             initiator,
         });
         handle
@@ -3479,6 +3579,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.host.borrow_mut().emit(EngineEvent::NavigatePopup {
                 handle,
                 url,
+                post: None,
                 initiator,
             });
         }
@@ -4075,8 +4176,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         is_proxy(&value)
     });
     def!("freshRealm", |sh, ctx: Ctx<'js>| -> Value<'js> {
-        let _ = &sh;
-        fresh_realm(&ctx)
+        fresh_realm(&ctx, &sh.gate)
     });
     def!("frameParent", |sh, ctx: Ctx<'js>| -> Result<Value<'js>> {
         if let Some(window) = sh.parent_window.borrow().as_ref()
@@ -4125,6 +4225,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
     def!("frameName", |sh| sh.window_name.borrow().clone());
     def!("setFrameName", |sh, name: String| {
+        sh.host.borrow_mut().set_window_name(&name);
         *sh.window_name.borrow_mut() = name;
     });
     def!("frameParentOrigin", |sh| Nullable(
@@ -4162,13 +4263,9 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             )
         }
     );
-    // (-1: the parent document, for a `javascript:` URL.)
-    def!("frameNavigate", |sh, id: i64, url: String| {
-        let mut host = sh.host.borrow_mut();
-        match usize::try_from(id) {
-            Ok(id) => host.frame_navigate(NodeId::from_index(id), &url),
-            Err(_) => host.parent_navigate(&url),
-        }
+    def!("frameNavigate", |sh, id: u32, url: String| {
+        let id = NodeId::from_index(id as usize);
+        sh.host.borrow_mut().frame_navigate(id, &url)
     });
     def!("postToParent", |sh, json: String, target: String| {
         let message = posted(&sh, json);

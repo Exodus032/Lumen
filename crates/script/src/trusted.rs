@@ -1,21 +1,22 @@
 //! Trusted Types: the brand of `TrustedHTML`/`TrustedScript`/
-//! `TrustedScriptURL` values, the document's CSP directives about them and
-//! the `eval` hook (natives of the `trusted` chunk, `interfaces.js`).
+//! `TrustedScriptURL` values and the CSP directives about them (natives of the
+//! `trusted` chunk, `interfaces.js`); `csp.rs` has the `eval` hook.
 //!
 //! A value is an object of a native class, so nothing script can build
 //! (prototype, constructor, `toString`, proxy) passes for one, and values of
 //! another realm of the runtime (a same-origin frame) do.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::ptr::NonNull;
-use std::rc::{Rc, Weak};
+use std::collections::HashSet;
+use std::rc::Rc;
 
+use lumen_common::csp::Csp;
 use lumen_common::dom::{Document, NodeId};
 use rquickjs::class::{JsClass, Readable, Trace, Tracer};
 use rquickjs::function::Constructor;
-use rquickjs::{Class, Ctx, Function, JsLifetime, Object, Persistent, Result, Value, qjs};
+use rquickjs::{Class, Ctx, Function, JsLifetime, Object, Result, Value};
 
+use crate::csp::Gate;
 use crate::natives::Nullable;
 use crate::shared::Shared;
 
@@ -54,8 +55,8 @@ fn trusted_text(value: &Value<'_>, kind: u8) -> Option<String> {
     (value.kind == kind).then(|| value.text.clone())
 }
 
-/// What the document's CSP says about Trusted Types.
-#[derive(Debug, Default, PartialEq)]
+/// What the CSP of a document or worker says about Trusted Types.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Policy {
     /// `require-trusted-types-for 'script'`: the policy with it.
     pub required_by: Option<String>,
@@ -63,7 +64,7 @@ pub(crate) struct Policy {
     names: Vec<(Names, String)>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Names {
     any: bool,
     duplicates: bool,
@@ -71,6 +72,13 @@ struct Names {
 }
 
 impl Policy {
+    /// (Report-only policies are not looked at.)
+    pub fn of_csp(csp: Option<&Csp>) -> Policy {
+        csp.map_or_else(Policy::default, |csp| {
+            Policy::parse(csp.texts(false).iter().map(String::as_str))
+        })
+    }
+
     /// From `Content-Security-Policy` values, each a comma-separated list of
     /// policies.
     pub fn parse<'a>(values: impl IntoIterator<Item = &'a str>) -> Policy {
@@ -128,109 +136,107 @@ impl Policy {
     }
 }
 
-/// Per-realm Trusted Types state in [`Shared`].
+/// Per-document Trusted Types state in [`Shared`].
 #[derive(Default)]
 pub(crate) struct State {
-    policy: OnceCell<Rc<Policy>>,
-    /// The default policy's answer for a string about to be evaluated.
-    check: RefCell<Option<Persistent<Function<'static>>>>,
+    policy: OnceCell<Policy>,
     /// Scripts whose text no policy approved; they do not run.
     pub denied: RefCell<HashSet<NodeId>>,
 }
 
 impl State {
-    /// The realm's policy, read from the document on first use. `inherit`:
-    /// the creator's, for a frame without a response of its own.
-    pub fn init(&self, doc: &Document, inherit: Option<&State>) -> &Rc<Policy> {
-        self.policy.get_or_init(|| {
-            let parent = inherit.and_then(|p| p.policy.get());
-            match parent.filter(|_| doc.url.scheme() == "about") {
-                Some(p) => p.clone(),
-                None => Rc::new(Policy::parse(doc.csp_policies())),
-            }
-        })
+    /// The document's policy, read on first use.
+    pub fn of(&self, doc: &Document) -> &Policy {
+        self.policy
+            .get_or_init(|| Policy::of_csp(doc.csp.as_deref()))
     }
 
     pub fn enforced(&self) -> bool {
         self.policy.get().is_some_and(|p| p.required_by.is_some())
     }
-
-    /// The realm at `address` ends: drop the JavaScript value held here (the
-    /// runtime must still live).
-    pub fn clear(&self, address: usize) {
-        self.check.borrow_mut().take();
-        REALMS.with_borrow_mut(|r| r.remove(&address));
-    }
 }
 
-#[allow(unsafe_code)]
-mod hook {
-    use super::*;
-
-    type EvalHook = unsafe extern "C" fn(*mut qjs::JSContext, qjs::JSValueConst) -> qjs::JSValue;
-    unsafe extern "C" {
-        // The vendored QuickJS (`quickjs.c`, lumen patch).
-        fn JS_SetEvalHook(ctx: *mut qjs::JSContext, hook: Option<EvalHook>, strings: bool);
-    }
-
-    /// Ask [`source`] about every object given to this realm's `eval`, and
-    /// about every string if `strings`.
-    pub(super) fn install(ctx: &Ctx<'_>, strings: bool) {
-        // SAFETY: `ctx` is live; the hook is a plain function that finds its
-        // state through the context it is called with.
-        unsafe { JS_SetEvalHook(ctx.as_raw().as_ptr(), Some(eval_hook), strings) };
-    }
-
-    unsafe extern "C" fn eval_hook(
-        ctx: *mut qjs::JSContext,
-        value: qjs::JSValueConst,
-    ) -> qjs::JSValue {
-        let Some(raw) = NonNull::new(ctx) else {
-            return qjs::JS_EXCEPTION;
-        };
-        // SAFETY: QuickJS calls with its live context and a borrowed value:
-        // `value` owns a duplicate, the caller gets a reference of its own.
-        unsafe {
-            let ctx = Ctx::from_raw(raw);
-            let value = Value::from_raw(ctx.clone(), qjs::JS_DupValue(raw.as_ptr(), value));
-            match source(&ctx, value) {
-                // (`v` drops its own reference, and the context's it holds.)
-                Ok(v) => qjs::JS_DupValue(raw.as_ptr(), v.as_raw()),
-                Err(_) => qjs::JS_EXCEPTION,
-            }
-        }
-    }
+/// The text of `value` if it is a `TrustedScript`.
+pub(crate) fn script_text(value: &Value<'_>) -> Option<String> {
+    trusted_text(value, SCRIPT)
 }
 
-fn address(ctx: &Ctx<'_>) -> usize {
-    ctx.as_raw().as_ptr() as usize
+/// Queue the violation of the policy with the text `policy`: creating the
+/// policy `name` (`kind` is `"policy"`), or an assignment that needed the
+/// type `name`.
+pub(crate) fn report(
+    csp: &Csp,
+    policy: &str,
+    kind: &str,
+    sample: String,
+    name: &str,
+    source: (String, u32, u32),
+    element: Option<NodeId>,
+) {
+    let (directive, blocked, message) = if kind == "policy" {
+        let list = directive_text(policy, "trusted-types").unwrap_or("");
+        (
+            "trusted-types",
+            "trusted-types-policy",
+            format!(
+                "Creating a TrustedTypePolicy named '{name}' violates the following Content Security policy directive: \"{list}\". The action has been blocked."
+            ),
+        )
+    } else {
+        (
+            "require-trusted-types-for",
+            "trusted-types-sink",
+            format!("This document requires '{name}' assignment. The action has been blocked."),
+        )
+    };
+    csp.trusted_types_violation(
+        policy,
+        lumen_common::csp::Found {
+            directive,
+            blocked: blocked.to_owned(),
+            sample,
+            source,
+            element,
+            message: Some(message),
+        },
+    );
 }
 
-thread_local! {
-    /// The realms with a hook by context address, to find the state of the
-    /// realm an `eval` belongs to (removed when the realm ends).
-    static REALMS: RefCell<HashMap<usize, Weak<Shared>>> = RefCell::default();
+/// The directive `name` of the policy `text` as written.
+fn directive_text<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.split(';').map(str::trim).find(|d| {
+        d.split_ascii_whitespace()
+            .next()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    })
 }
 
-/// What `eval(value)` evaluates: a `TrustedScript`'s text, a string the
-/// default policy approved, anything else as it is.
-fn source<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Value<'js>> {
-    if !value.is_string() {
-        return match trusted_text(&value, SCRIPT) {
-            Some(text) => rquickjs::IntoJs::into_js(text, ctx),
-            None => Ok(value),
-        };
-    }
-    let realm = REALMS.with_borrow(|r| r.get(&address(ctx))?.upgrade());
-    let check = realm.and_then(|s| s.trusted.check.borrow().clone());
-    match check {
-        Some(check) => check.restore(ctx)?.call((value,)),
-        None => Ok(value),
-    }
-}
-
+/// The natives of a document's chunk.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
+    let policy = s.with_doc(|d| s.trusted.of(d).clone());
+    let o = install_types(ctx, policy, &s.gate)?;
+    // The inline script `raw` does not run when it is connected.
+    let sh = s.clone();
+    o.set(
+        "deny",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, raw: u32| -> Result<()> {
+            let id = sh.with_doc(|d| crate::natives::node(&ctx, d, raw))?;
+            sh.trusted.denied.borrow_mut().insert(id);
+            Ok(())
+        })?,
+    )?;
+    Ok(o)
+}
+
+/// The natives of the trusted types themselves, for a document or worker with
+/// `policy`.
+pub(crate) fn install_types<'js>(
+    ctx: &Ctx<'js>,
+    policy: Policy,
+    gate: &Rc<Gate>,
+) -> Result<Object<'js>> {
     let o = crate::natives::private_object(ctx)?;
+    let s = Rc::new((policy, gate.clone()));
     macro_rules! def {
         ($name:literal, |$sh:ident, $ctx:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let $sh = s.clone();
@@ -258,7 +264,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
     });
     // The CSP requiring trusted types, or null.
     def!("required", |sh, _ctx| -> Nullable<String> {
-        sh.with_doc(|d| Nullable(sh.trusted.init(d, None).required_by.clone()))
+        Nullable(sh.0.required_by.clone())
     });
     // `[reason, CSP]` when policy `name` may not be created.
     def!("rejects", |sh,
@@ -266,23 +272,12 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                      name: String,
                      exists: bool|
      -> Vec<String> {
-        sh.with_doc(|d| {
-            let policy = sh.trusted.init(d, None);
-            let r = policy.rejects(&name, exists);
-            r.map_or_else(Vec::new, |(why, csp)| vec![why.to_owned(), csp.to_owned()])
-        })
+        let r = sh.0.rejects(&name, exists);
+        r.map_or_else(Vec::new, |(why, csp)| vec![why.to_owned(), csp.to_owned()])
     });
     // Let `eval` run trusted scripts; `check`: and ask it about strings.
     def!("hook", |sh, ctx, check: Option<Function<'js>>| -> () {
-        REALMS.with_borrow_mut(|r| r.insert(address(&ctx), Rc::downgrade(&sh)));
-        hook::install(&ctx, check.is_some());
-        *sh.trusted.check.borrow_mut() = check.map(|f| Persistent::save(&ctx, f));
-    });
-    // The inline script `raw` does not run when it is connected.
-    def!("deny", |sh, ctx, raw: u32| -> Result<()> {
-        let id = sh.with_doc(|d| crate::natives::node(&ctx, d, raw))?;
-        sh.trusted.denied.borrow_mut().insert(id);
-        Ok(())
+        sh.1.set_check(&ctx, check);
     });
     Ok(o)
 }
