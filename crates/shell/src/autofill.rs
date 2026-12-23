@@ -6,9 +6,12 @@
 //! the window and `chrome` draws it.
 //!
 //! Stores, per profile (`%APPDATA%\Lumen`):
-//! - `autocomplete.tsv`: `name\tvalue\tcount\tlast_used` (escaped TSV),
+//! - `autocomplete.tsv`: `e\t<hex DPAPI blob>` of
+//!   `name\tvalue\tcount\tlast_used` lines (escaped TSV; files of older
+//!   versions hold the lines themselves and are encrypted by the next save),
 //!   at most [`MAX_ENTRIES`] entries, least recently used dropped first,
 //!   entries unused for [`RETENTION_SECS`] expire (Chrome: 13 months).
+//! - `addresses.tsv`: see [`crate::addresses`].
 //! - `passwords.tsv`: `p\torigin\t<hex DPAPI blob>\tlast_used` per
 //!   credential and `n\torigin` per "Never" site; the blob is
 //!   `username\tpassword` (escaped), encrypted for the Windows user with
@@ -26,9 +29,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lumen_common::autofill::{AutofillQuery, DatalistOption, LoginRole, Trigger};
+use lumen_common::address::Address;
+use lumen_common::autofill::{AutofillQuery, DatalistOption, Fill, LoginRole, Trigger};
 use lumen_common::msg::{Key, Modifiers, NamedKey, TabId};
 use lumen_common::{Point, Rect};
+
+use crate::addresses::{self, AddressStore};
 
 /// Autocomplete entries kept at most.
 pub const MAX_ENTRIES: usize = 2000;
@@ -44,12 +50,12 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `\`, tab and line breaks escaped for one TSV field.
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -63,7 +69,7 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -83,7 +89,7 @@ fn unescape(s: &str) -> String {
 }
 
 /// Write `text` to `path` through a temporary file (no half-written store).
-fn write_atomic(path: &Path, text: &str) {
+pub(crate) fn write_atomic(path: &Path, text: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -93,8 +99,21 @@ fn write_atomic(path: &Path, text: &str) {
     }
 }
 
-fn lower(s: &str) -> String {
+pub(crate) fn lower(s: &str) -> String {
     s.to_lowercase()
+}
+
+/// `plain` encrypted for the Windows user, in hex.
+pub(crate) fn encrypt(plain: &str) -> Option<String> {
+    crate::sys::protect_data(plain.as_bytes()).map(|b| hex(&b))
+}
+
+/// What [`encrypt`] made `blob` of; `None` for another user's or damaged
+/// data.
+pub(crate) fn decrypt(blob: &str) -> Option<String> {
+    unhex(blob)
+        .and_then(|b| crate::sys::unprotect_data(&b))
+        .and_then(|p| String::from_utf8(p).ok())
 }
 
 // --- autocomplete entries -----------------------------------------------------------------
@@ -134,7 +153,13 @@ impl AutocompleteStore {
     pub fn load(path: Option<PathBuf>) -> AutocompleteStore {
         let now = now_secs();
         let mut entries = Vec::new();
-        if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        if let Some(mut text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            // (A line of an old file has four parts.)
+            if let Some(("e", blob)) = text.trim_end().split_once('\t')
+                && !blob.contains('\t')
+            {
+                text = decrypt(blob).unwrap_or_default();
+            }
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 let [name, value, count, used] = f.as_slice() else {
@@ -253,7 +278,13 @@ impl AutocompleteStore {
                 e.last_used
             ));
         }
-        write_atomic(path, &text);
+        // Without an encrypted copy nothing is written.
+        let blob = if text.is_empty() {
+            None
+        } else {
+            encrypt(&text)
+        };
+        write_atomic(path, &blob.map(|b| format!("e\t{b}\n")).unwrap_or_default());
     }
 }
 
@@ -324,11 +355,6 @@ impl PasswordStore {
     pub fn load(path: Option<PathBuf>) -> PasswordStore {
         let mut inner = Passwords::default();
         if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            let decrypt = |blob: &str| {
-                unhex(blob)
-                    .and_then(|b| crate::sys::unprotect_data(&b))
-                    .and_then(|p| String::from_utf8(p).ok())
-            };
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 let (origin, credential, used) = match f.as_slice() {
@@ -503,13 +529,13 @@ impl PasswordStore {
         for c in &inner.credentials {
             // Without an encrypted copy nothing of the credential is written.
             let plain = format!("{}\t{}", escape(&c.username), escape(&c.password));
-            let Some(blob) = crate::sys::protect_data(plain.as_bytes()) else {
+            let Some(blob) = encrypt(&plain) else {
                 continue;
             };
             text.push_str(&format!(
                 "p\t{}\t{}\t{}\n",
                 escape(&c.origin),
-                hex(&blob),
+                blob,
                 c.last_used
             ));
         }
@@ -525,6 +551,7 @@ impl PasswordStore {
 pub struct Stores {
     pub entries: AutocompleteStore,
     pub passwords: std::sync::Arc<PasswordStore>,
+    pub addresses: std::sync::Arc<AddressStore>,
 }
 
 // --- the suggestion list --------------------------------------------------------------------
@@ -551,6 +578,10 @@ pub enum RowKind {
     },
     /// "Manage passwords" footer: opens the settings' Passwords section.
     ManagePasswords,
+    /// A saved address: fills the form's address fields.
+    Address(Address),
+    /// "Manage addresses" footer: opens the settings' Addresses section.
+    ManageAddresses,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -566,25 +597,45 @@ impl Row {
         if self.label.is_empty() { ROW_H } else { ROW2_H }
     }
 
-    /// The automation marker text of this row; a credential's username
-    /// stays out of it.
+    /// What choosing the row fills in; `None` for a footer.
+    pub fn fill(&self) -> Option<(String, Fill)> {
+        let fill = match &self.kind {
+            RowKind::Entry => Fill::Entry,
+            RowKind::Datalist => Fill::Datalist,
+            RowKind::Credential { password } => Fill::Credential {
+                password: password.clone(),
+            },
+            RowKind::Address(address) => Fill::Address(address.clone()),
+            RowKind::ManagePasswords | RowKind::ManageAddresses => return None,
+        };
+        Some((self.value.clone(), fill))
+    }
+
+    /// The automation marker text of this row; a credential's username and
+    /// an address stay out of it.
     pub fn marker(&self) -> String {
         match &self.kind {
             RowKind::Credential { .. } => "[password]".to_owned(),
             RowKind::ManagePasswords => "[Manage passwords]".to_owned(),
+            RowKind::Address(_) => "[address]".to_owned(),
+            RowKind::ManageAddresses => "[Manage addresses]".to_owned(),
             _ if self.label.is_empty() => self.value.clone(),
             _ => format!("{} ({})", self.value, self.label),
         }
     }
 }
 
-/// Rows for `query`: saved credentials on login fields, else autocomplete
-/// entries (minus datalist values) then the datalist, as Chrome's
-/// `AutofillExternalDelegate`. Empty: show nothing.
+/// Rows for `query`: saved credentials on login fields, else saved
+/// addresses on address fields, else autocomplete entries (minus datalist
+/// values) then the datalist, as Chrome's `AutofillExternalDelegate`.
+/// Empty: show nothing.
 pub fn build_rows(
     query: &AutofillQuery,
-    entries: &AutocompleteStore,
-    passwords: &PasswordStore,
+    Stores {
+        entries,
+        passwords,
+        addresses,
+    }: &Stores,
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     if matches!(query.login, Some(LoginRole::Username | LoginRole::Password)) {
@@ -608,6 +659,28 @@ pub fn build_rows(
                 value: "Manage passwords".to_owned(),
                 label: String::new(),
                 kind: RowKind::ManagePasswords,
+            });
+            return rows;
+        }
+    }
+    if let Some(field) = query.address {
+        for (value, address) in addresses.suggestions(field, &query.value) {
+            let row = Row {
+                label: addresses::summary(&address, Some(&value), 3),
+                value: value.replace('\n', ", "),
+                kind: RowKind::Address(address),
+            };
+            // (Completing what is typed in full offers nothing.)
+            let typed = query.trigger == Trigger::Typing && row.value == query.value;
+            if !typed && rows.len() < MAX_ENTRY_ROWS {
+                rows.push(row);
+            }
+        }
+        if !rows.is_empty() {
+            rows.push(Row {
+                value: "Manage addresses".to_owned(),
+                label: String::new(),
+                kind: RowKind::ManageAddresses,
             });
             return rows;
         }
@@ -740,7 +813,8 @@ impl Suggestions {
         i > 0
             && matches!(
                 (&self.rows[i - 1].kind, &self.rows[i].kind),
-                (RowKind::Entry, RowKind::Datalist) | (_, RowKind::ManagePasswords)
+                (RowKind::Entry, RowKind::Datalist)
+                    | (_, RowKind::ManagePasswords | RowKind::ManageAddresses)
             )
     }
 
@@ -1200,6 +1274,8 @@ impl std::fmt::Debug for RowKind {
             RowKind::Datalist => "Datalist",
             RowKind::Credential { .. } => "Credential",
             RowKind::ManagePasswords => "ManagePasswords",
+            RowKind::Address(_) => "Address",
+            RowKind::ManageAddresses => "ManageAddresses",
         })
     }
 }
@@ -1249,6 +1325,7 @@ mod tests {
             entries: true,
             datalist: Vec::new(),
             login: None,
+            address: None,
             trigger: Trigger::Click,
         }
     }
@@ -1263,6 +1340,7 @@ mod tests {
         store.record(&[("city".into(), "Prague".into())], t - 20);
         store.record(&[("city".into(), "Paris".into())], t - 10);
         store.record(&[("q".into(), "tab\there\nnewline".into())], t);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Paris"));
         let store = AutocompleteStore::load(Some(path));
         assert_eq!(
             store.suggestions("city", "p", 6),
@@ -1388,7 +1466,11 @@ mod tests {
             &[("b".into(), "Chrome".into()), ("b".into(), "Lynx".into())],
             1,
         );
-        let passwords = PasswordStore::in_memory();
+        let stores = Stores {
+            entries,
+            passwords: PasswordStore::in_memory().into(),
+            addresses: AddressStore::load(None).into(),
+        };
         let mut q = query("b", "");
         q.datalist = vec![
             DatalistOption {
@@ -1400,7 +1482,7 @@ mod tests {
                 label: "Microsoft Edge".into(),
             },
         ];
-        let rows = build_rows(&q, &entries, &passwords);
+        let rows = build_rows(&q, &stores);
         let v: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
         assert_eq!(
             v,
@@ -1416,21 +1498,60 @@ mod tests {
 
         // Only suggestion equal to the typed text: nothing.
         let q = query("b", "Lynx");
-        let only = build_rows(&q, &entries, &passwords);
+        let only = build_rows(&q, &stores);
         assert!(only.is_empty());
 
-        passwords.save("https://example.com", "alice", "pw", 1);
-        passwords.save("https://example.com", "bob", "pw2", 2);
+        stores
+            .passwords
+            .save("https://example.com", "alice", "pw", 1);
+        stores
+            .passwords
+            .save("https://example.com", "bob", "pw2", 2);
         let mut q = query("user", "a");
         q.login = Some(LoginRole::Username);
-        let rows = build_rows(&q, &entries, &passwords);
+        let rows = build_rows(&q, &stores);
         let v: Vec<&str> = rows.iter().map(|r| r.value.as_str()).collect();
         assert_eq!(v, ["bob", "alice", "Manage passwords"]);
         let v: Vec<String> = rows.iter().map(Row::marker).collect();
         assert_eq!(v, ["[password]", "[password]", "[Manage passwords]"]);
         q.trigger = Trigger::Typing;
-        let rows = build_rows(&q, &entries, &passwords);
+        let rows = build_rows(&q, &stores);
         assert_eq!(rows.len(), 2, "typing filters by username prefix");
+    }
+
+    #[test]
+    fn address_fields_offer_saved_addresses_instead_of_entries() {
+        use lumen_common::address::AddressField;
+        let stores = Stores {
+            entries: AutocompleteStore::in_memory(),
+            passwords: PasswordStore::in_memory().into(),
+            addresses: AddressStore::load(None).into(),
+        };
+        stores
+            .entries
+            .record(&[("who".into(), "Ada (entry)".into())], 1);
+        let mut ada = Address::default();
+        ada.add(AddressField::FullName, "Ada Lovelace".into());
+        ada.add(AddressField::City, "London".into());
+        ada.add(AddressField::Email, "ada@example.org".into());
+        stores.addresses.record(&ada, 1);
+        let mut q = query("who", "a");
+        q.address = Some(AddressField::FullName);
+        let rows = build_rows(&q, &stores);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].value, "Ada Lovelace");
+        assert_eq!(rows[0].label, "London, ada@example.org");
+        assert!(rows[0].fill() == Some(("Ada Lovelace".into(), Fill::Address(ada))));
+        assert!(rows[1].fill().is_none(), "the footer fills nothing");
+        let s = Suggestions::new(TabId(1), &q, rows, Instant::now());
+        assert_eq!(
+            s.marker(),
+            "lumen-suggestions: [address]|[Manage addresses]",
+            "no personal data in markers"
+        );
+        // Nobody by that name: the field's own entries.
+        q.value = "Ada (".into();
+        assert_eq!(build_rows(&q, &stores)[0].value, "Ada (entry)");
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub enum DisplayItem {
         fit: ObjectFit,
         position: (LengthPercentage, LengthPercentage),
         opacity: f32,
-        controls: bool,
+        controls: crate::media::ControlsBar,
     },
     /// One `box-shadow` layer: the shadow of a box's border box (rounded by
     /// `radii`), offset and spread (in CSS px) and blurred with `blur` (the
@@ -428,6 +428,18 @@ pub trait DisplayListBuilder: Send + Sync {
     fn build_with_capacity(&self, tree: &LayoutTree, capacity: usize) -> DisplayList {
         let _ = capacity;
         self.build(tree)
+    }
+
+    /// Only what the nodes `inside` accepts (whole subtrees) paint, on a
+    /// transparent canvas, and their border boxes' extent in the list
+    /// (`None`: they have none). For drag pictures; the default has none.
+    fn build_subset(
+        &self,
+        tree: &LayoutTree,
+        inside: &dyn Fn(NodeId) -> bool,
+    ) -> Option<(DisplayList, Rect)> {
+        let _ = (tree, inside);
+        None
     }
 
     /// `list` (built earlier from the same document) brought up to date

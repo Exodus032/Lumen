@@ -36,6 +36,7 @@ fn show_modal_focuses_inside_and_close_restores_focus() {
     let mut f = fixture();
     f.run(DIALOG);
     f.run("dlg.showModal(); seen.push('active=' + document.activeElement.id);");
+    settle(&mut f);
     let dlg = by_id(&f, "dlg");
     assert!(
         f.host
@@ -56,7 +57,7 @@ fn show_modal_focuses_inside_and_close_restores_focus() {
     settle(&mut f);
     assert_eq!(
         f.eval("seen.join()"),
-        "active=ok,after=opener rv=done open=false,toggle:open,close,toggle:closed",
+        "active=ok,toggle:open,after=opener rv=done open=false,close,toggle:closed",
         "{:?}",
         f.errors()
     );

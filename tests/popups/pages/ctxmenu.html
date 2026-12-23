@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>#menu{position:fixed;display:none;background:#fff;border:1px solid;z-index:9} #menu div{padding:6px 16px}</style></head><body>
+<div id="area" style="width:400px;height:200px;background:#def">right click here</div>
+<div id="menu"><div id="c1">Copy</div><div id="c2">Paste</div></div>
+<script>
+area.addEventListener('contextmenu',e=>{e.preventDefault();menu.style.display='block';menu.style.left=e.clientX+'px';menu.style.top=e.clientY+'px';L('APP ctx '+e.button)});
+document.addEventListener('mousedown',e=>{if(!menu.contains(e.target)&&menu.style.display==='block'){menu.style.display='none';L('APP ctx close')}});
+c2.onclick=()=>{L('APP c2');menu.style.display='none'};
+window.__steps=[{rclick:'#area'},{eval:"menu.style.display"},{click:'#c2'},{rclick:'#area'},{clickXY:[700,500]},{eval:"menu.style.display"}];
+</script></body></html>

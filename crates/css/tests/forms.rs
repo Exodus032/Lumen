@@ -7,10 +7,10 @@ use std::sync::Arc;
 use lumen_common::Url;
 use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::fakes::{DocBuilder, FixedWidthText};
-use lumen_common::geom::Size;
+use lumen_common::geom::{Edges, Size};
 use lumen_common::style::{
-    Appearance, BorderStyle, Color, ColorScheme, Cursor, Display, MediaContext, PseudoElement,
-    StyleDamage, StyleEngine, StyleInput, StyleMap, Stylesheet,
+    Appearance, BorderStyle, BoxSizing, Color, ColorScheme, Cursor, Display, MediaContext, PseudoElement,
+    LengthPercentage, StyleDamage, StyleEngine, StyleInput, StyleMap, Stylesheet,
 };
 use lumen_css::CssEngine;
 
@@ -256,6 +256,25 @@ fn placeholder_and_selection_pseudo_styles() {
         m.pseudo(find(&d, "div"), PseudoElement::Selection)
             .is_none()
     );
+}
+
+/// Chrome: a native check box or radio button takes neither padding nor a
+/// border from the page; without the native look both count inside its size.
+#[test]
+fn native_toggles_ignore_padding_and_border() {
+    let d = doc(&[
+        ("input", "native", &[("type", "radio")]),
+        ("input", "own", &[("type", "checkbox")]),
+    ]);
+    let css = "input { padding: 5px 7px; border: 4px solid red } #own { appearance: none }";
+    let styles = compute(&d, css, ColorScheme::Light);
+    let native = styles.get(find(&d, "native")).unwrap();
+    assert_eq!(native.padding, Edges::all(LengthPercentage::ZERO));
+    assert_eq!(native.border_width, Edges::all(0.0));
+    let own = styles.get(find(&d, "own")).unwrap();
+    assert_eq!(own.padding.left, LengthPercentage::Px(7.0));
+    assert_eq!(own.border_width, Edges::all(4.0));
+    assert_eq!(own.box_sizing, BoxSizing::BorderBox);
 }
 
 #[test]

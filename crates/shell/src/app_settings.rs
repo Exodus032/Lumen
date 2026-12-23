@@ -175,7 +175,7 @@ fn cleared_notice(what: ClearData) -> String {
         parts.push("passwords");
     }
     if what.autofill {
-        parts.push("autofill form data");
+        parts.push("autofill form data and addresses");
     }
     match parts.as_slice() {
         [] => "Nothing selected to clear.".to_owned(),
@@ -293,6 +293,7 @@ impl App {
                 }
                 if what.autofill {
                     self.autofill_stores.entries.clear();
+                    self.autofill_stores.addresses.clear();
                 }
                 Some(cleared_notice(what))
             }
@@ -320,6 +321,10 @@ impl App {
             Request::PasswordRemove { origin, username } => {
                 self.autofill_stores.passwords.remove(&origin, &username);
                 Some(format!("Removed the saved password for {origin}."))
+            }
+            Request::AddressRemove(id) => {
+                self.autofill_stores.addresses.remove(&id);
+                Some("Removed the saved address.".to_owned())
             }
             Request::NeverRemove(origin) => {
                 self.autofill_stores.passwords.remove_never(&origin);
@@ -797,7 +802,7 @@ mod tests {
                 autofill: true,
             }),
             "Cleared browsing history, cookies and site data, cached files, download history, \
-             site settings, passwords and autofill form data."
+             site settings, passwords and autofill form data and addresses."
         );
     }
 }

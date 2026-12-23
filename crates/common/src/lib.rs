@@ -44,6 +44,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod address;
 pub mod autofill;
 pub mod canvas;
 pub mod capture_use;
