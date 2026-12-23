@@ -543,3 +543,31 @@ fn svg_filters_are_found_and_followed() {
     engine.restyle(&input(&doc, with), &mut map, &log);
     assert_ne!(filter(&map), found);
 }
+
+/// Flow-relative properties set the side the text's direction and writing
+/// mode give them, in one cascade with the physical ones.
+#[test]
+fn logical_properties_follow_direction_and_writing_mode() {
+    use lumen_common::style::Float;
+    let px = LengthPercentageAuto::Px;
+    let s = one(
+        "direction: rtl; margin-inline-start: 1px; padding-inline: var(--none, 2px 3px); \
+         float: inline-start; inline-size: 10px; border-start-start-radius: 4px",
+    );
+    assert_eq!((s.margin.right, s.margin.left), (px(1.0), px(0.0)));
+    assert_eq!(s.padding.right, LengthPercentage::Px(2.0));
+    assert_eq!(s.padding.left, LengthPercentage::Px(3.0));
+    assert_eq!((s.float, s.width), (Float::Right, px(10.0)));
+    assert_eq!(s.border_radius[1].x, LengthPercentage::Px(4.0));
+    // The later declaration wins, whatever it is called.
+    let s = one("direction: rtl; margin-inline-start: 1px; margin-right: 5px");
+    assert_eq!(s.margin.right, px(5.0));
+    let s = one("direction: rtl; margin-right: 5px; margin-inline-start: 1px");
+    assert_eq!(s.margin.right, px(1.0));
+    // Inherited, and by the parent's list padding.
+    let (_, s) = styles("#p { direction: rtl } #x { margin-inline-end: 7px }");
+    assert_eq!(s.margin.left, px(7.0));
+    let s = one("writing-mode: vertical-rl; margin-block: 1px 2px; inline-size: 30px; min-block-size: 4px");
+    assert_eq!((s.margin.right, s.margin.left), (px(1.0), px(2.0)));
+    assert_eq!((s.height, s.min_width), (px(30.0), px(4.0)));
+}

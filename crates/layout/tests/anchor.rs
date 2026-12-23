@@ -422,3 +422,88 @@ fn textareas_align_by_their_bottom_edge() {
     );
     assert!(page.rect("line").height > page.rect("t").height);
 }
+
+/// Content wider than its line sticks out to the left of right-to-left
+/// text, however it is aligned; a list item's box is its own, without the
+/// marker.
+#[test]
+fn right_to_left_boxes() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font-size: 16px }
+#o { width: 40px; margin-left: 200px; direction: rtl; white-space: nowrap } #c { text-align: center }
+</style><div id=o><span id=a>0123456789</span><div id=c><span id=b>0123456789</span></div></div>
+<ol dir=rtl style="width: 300px"><li id=li>one</li></ol>
+<ol style="width: 300px"><li id=l2>one</li></ol>"#,
+    );
+    let x = |id: &str| page.tree.visual_rects(page.el(id)).iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    assert_eq!(x("a"), 160.0);
+    assert_eq!(x("b"), 160.0);
+    assert_eq!(page.tree.visual_rects(page.el("li")), [Rect::new(0.0, page.rect("li").y, 300.0, page.rect("li").height)]);
+    assert_eq!((x("l2"), page.rect("l2").width), (40.0, 300.0));
+}
+
+/// Vertical text: lines run down and stack to the left (`vertical-rl`) or
+/// to the right (`vertical-lr`); sizes, margins and percentages keep their
+/// physical meaning (rects as in Chrome with 8 px wide characters).
+#[test]
+fn vertical_writing_modes() {
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font: 16px/20px X }
+.b { position: absolute; writing-mode: vertical-rl }
+</style>
+<div class=b id=a style="left: 10px; top: 10px">Label</div>
+<div class=b id=b style="left: 60px; top: 10px; height: 80px; padding: 5px 10px; border-left: 3px solid red"
+  >aaaa bbbb <b id=b1>cccc</b> dddd</div>
+<div class=b id=c style="left: 180px; top: 10px; height: 80px; writing-mode: vertical-lr">aaaa bbbb <b id=c1>cccc</b></div>
+<div class=b id=d style="left: 300px; top: 10px; height: 100px"><p id=d1 style="margin-block: 10px 5px">x</p
+  ><div id=d2 style="writing-mode: horizontal-tb; width: 60px">flat</div></div>
+<div class=b id=e style="left: 420px; top: 10px; writing-mode: sideways-lr"><b id=e1>ab</b>cd</div>
+<div id=f style="position: absolute; left: 500px; top: 10px; width: 200px">
+  <div id=f1 style="writing-mode: vertical-rl">block</div><div id=f2>next</div></div>"#,
+    );
+    page.at("a", 10.0, 10.0, 20.0, 40.0);
+    // "aaaa bbbb" is 72 px long, 2 lines of 20 px.
+    page.at("b", 60.0, 10.0, 63.0, 90.0);
+    page.at("b1", 75.0, 15.0, 16.0, 32.0);
+    page.at("c1", 202.0, 10.0, 16.0, 32.0);
+    page.at("d", 300.0, 10.0, 95.0, 100.0);
+    page.at("d1", 365.0, 10.0, 20.0, 100.0);
+    page.at("d2", 300.0, 10.0, 60.0, 20.0);
+    page.at("e", 420.0, 10.0, 20.0, 32.0);
+    page.at("e1", 422.0, 26.0, 16.0, 16.0);
+    page.at("f1", 500.0, 10.0, 20.0, 40.0);
+    page.at("f2", 500.0, 50.0, 200.0, 20.0);
+
+    // The text of "Label" is found along its line, top to bottom.
+    let text = page.doc.children(page.el("a")).next().unwrap();
+    let hit = |x: f32, y: f32| page.tree.hit_test(Point::new(x, y));
+    assert_eq!(hit(20.0, 45.0), Some(text));
+    let r = page.tree.visual_rects(text)[0];
+    assert_eq!((r.width, r.height), (20.0, 40.0));
+}
+
+/// Ideographs stand upright in vertical text, Latin letters lie; with
+/// `text-orientation: upright` letters stand below each other.
+#[test]
+fn upright_characters_in_vertical_text() {
+    use lumen_common::layout::FragmentKind;
+    let page = load(
+        r#"<!doctype html><style>* { margin: 0 } body { font: 16px/20px X }
+div { position: absolute; top: 0; writing-mode: vertical-rl }
+</style><div id=a>日ab</div><div id=u style="left: 100px; text-orientation: upright">ab</div>"#,
+    );
+    let turns = |id: &str| {
+        let text = page.doc.children(page.el(id)).next();
+        let of = page.tree.fragments.iter().filter(|f| f.node == text);
+        of.map(|f| match &f.kind {
+            FragmentKind::Text(t) => (t.turn, t.text_range.clone()),
+            _ => panic!(),
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(turns("a"), [(0, 0..3), (1, 3..5)]);
+    assert_eq!(turns("u"), [(0, 0..1), (0, 1..2)]);
+    let text = page.doc.children(page.el("u")).next().unwrap();
+    let r = page.tree.visual_rects(text);
+    assert!(r[1].y >= r[0].max_y(), "{r:?}");
+}

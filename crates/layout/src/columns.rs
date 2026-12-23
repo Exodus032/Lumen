@@ -261,7 +261,11 @@ fn balance(items: &[Item], total: f32, count: u32) -> (Vec<(f32, f32)>, f32) {
         .min(total);
     let mut used = 0.0f32;
     for (i, &(start, lift)) in breaks.iter().enumerate() {
-        let end = breaks.get(i + 1).map_or(ink_end, |b| b.0);
+        // (Margins at a column break are cut off.)
+        let end = breaks.get(i + 1).map_or(ink_end, |b| {
+            let inside = items.iter().filter(|it| it.top < b.0 - EPS);
+            inside.map(|it| it.bottom).fold(start, f32::max).min(b.0)
+        });
         used = used.max(end - start - lift);
     }
     // A single unbreakable item taller than the balanced height overflows it

@@ -68,6 +68,14 @@ pub(crate) fn transformable(f: &Fragment) -> bool {
         && !(matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline)
 }
 
+/// The quarter turns of vertical text ([`crate::layout::TextFragment::turn`]).
+fn quarters(f: &Fragment) -> i8 {
+    match &f.kind {
+        FragmentKind::Text(t) => t.turn,
+        _ => 0,
+    }
+}
+
 impl Planes {
     /// The table for `tree`, whose fragments have the paint parents
     /// `parent`, reach their planes by `axis` and are moved by scrolling by
@@ -80,7 +88,9 @@ impl Planes {
     ) -> Option<Planes> {
         let frags = &tree.fragments;
         if tree.transforms.is_empty()
-            || !frags.iter().any(|f| f.style.transform_matrix.is_some())
+            || !frags
+                .iter()
+                .any(|f| f.style.transform_matrix.is_some() || quarters(f) != 0)
         {
             return None;
         }
@@ -96,6 +106,11 @@ impl Planes {
             let p = parent.get(i).copied().unwrap_or(NONE);
             let around = if p == NONE { 0 } else { out.of[p as usize] };
             out.of[i] = around;
+            let turn = quarters(f);
+            if turn != 0 {
+                out.turn_text(tree, i, turn, &axis_of(i), around);
+                continue;
+            }
             if !transformable(f) {
                 continue;
             }
@@ -186,6 +201,37 @@ impl Planes {
             }
         }
         (!out.list.is_empty() || !out.hidden.is_empty()).then_some(out)
+    }
+
+    /// The plane of the turned text `i`, whose box the axis transform `axis`
+    /// maps into the plane `around`.
+    fn turn_text(
+        &mut self,
+        tree: &LayoutTree,
+        i: usize,
+        turn: i8,
+        axis: &AxisTransform,
+        around: u32,
+    ) {
+        let r = axis.apply_rect(&tree.fragments[i].rect);
+        let middle = (
+            f64::from(r.x) + f64::from(r.width) / 2.0,
+            f64::from(r.y) + f64::from(r.height) / 2.0,
+        );
+        let turned = Mat4::rotate([0.0, 0.0, 1.0], f64::from(turn) * 90.0);
+        let layer = turned.about(middle.0, middle.1, 0.0).plane();
+        let map = match around {
+            0 => layer,
+            o => self.list[o as usize - 1].map.after(&layer),
+        };
+        self.list.push(Plane {
+            frag: i as u32,
+            layer,
+            map,
+            scene: NONE,
+            corners: [[0.0; 3]; 4],
+        });
+        self.of[i] = self.list.len() as u32;
     }
 
     /// The plane fragment `i` starts.

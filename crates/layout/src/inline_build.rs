@@ -667,8 +667,14 @@ impl TextRun {
         prefix.push(0.0f32);
         let mut acc = 0.0f32;
         let mut prev_cluster = u32::MAX;
+        // Characters standing below each other take their height.
+        let stacked = crate::turn::orientation(&style) == Some(crate::turn::Orientation::Upright);
         for g in &glyphs {
             let mut a = g.x_advance;
+            if stacked {
+                let first = g.cluster != prev_cluster;
+                a = if first { metrics.ascent + metrics.descent } else { 0.0 };
+            }
             if g.cluster != prev_cluster {
                 a += style.letter_spacing;
                 if bytes.get(g.cluster as usize) == Some(&b' ') {

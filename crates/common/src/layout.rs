@@ -76,6 +76,10 @@ pub struct TextFragment {
     /// UAX #9 embedding level of this run (even = LTR, odd = RTL); glyphs are
     /// already in visual order.
     pub bidi_level: u8,
+    /// Clockwise quarter turns about the middle of the fragment's `rect`
+    /// (vertical text): glyphs, baseline and `rect` are those of the text
+    /// lying horizontally.
+    pub turn: i8,
 }
 
 /// What a fragment is.
@@ -470,6 +474,11 @@ impl LayoutTree {
     pub fn resolve_transforms(&mut self) {
         self.transforms.clear();
         for (i, f) in self.fragments.iter().enumerate() {
+            if matches!(&f.kind, FragmentKind::Text(t) if t.turn != 0) {
+                let own = AxisTransform::IDENTITY;
+                self.transforms.push((FragmentId(i as u32), own));
+                continue;
+            }
             let Some(t) = f.style.transform.as_ref() else {
                 continue;
             };
@@ -608,10 +617,15 @@ impl LayoutTree {
         style: &Arc<ComputedStyle>,
         geometry: &GeometryTables,
     ) -> Vec<Rect> {
+        let own = |f: &&Fragment| f.node == Some(node) && Arc::ptr_eq(&f.style, style);
+        let is_text = |f: &Fragment| matches!(f.kind, FragmentKind::Text(_));
+        // The text of a list item's marker carries the item's node and
+        // style, but is no box of it.
+        let boxes = self.fragments.iter().find(own).is_some_and(|f| !is_text(f));
         self.fragments
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.node == Some(node) && Arc::ptr_eq(&f.style, style))
+            .filter(|(_, f)| own(f) && !(boxes && is_text(f)))
             .map(|(i, f)| self.painted_in(i, &f.exact_rect(), geometry))
             .collect()
     }

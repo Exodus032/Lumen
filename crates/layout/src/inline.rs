@@ -1710,6 +1710,8 @@ fn layout_lines(
         let mut extra = 0.0;
         let start_offset = if rtl { free } else { 0.0 };
         let offset = match ic.text_align {
+            // Content that does not fit sticks out at the end of the line.
+            _ if rtl && used > avail => avail - used,
             TextAlign::Left | TextAlign::WebkitLeft => 0.0,
             TextAlign::Right | TextAlign::WebkitRight => free,
             TextAlign::Start => start_offset,

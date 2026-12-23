@@ -488,8 +488,16 @@ impl<'a> Builder<'a> {
         // sits inside the mask node.
         let blend = style.mix_blend_mode != BlendMode::Normal;
         let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
-        let filter = (is_box && (!style.filter.is_empty() || blend || isolate || map.is_some()))
+        let filter = (map.is_some()
+            || is_box && (!style.filter.is_empty() || blend || isolate))
             .then(|| {
+                if !is_box {
+                    // Vertical text; glyphs may reach out of their line.
+                    let em = style.font_size;
+                    let around = f.rect.inflate(&EdgeSizes::new(em, em, em, em));
+                    let ops: Arc<[FilterOp]> = map.map(FilterOp::Map).into_iter().collect();
+                    return (ops, xf.apply_rect(&around));
+                }
                 let content = subtree_bounds(tree, i);
                 let reach = filter_reach(&style.filter);
                 let (placed, drawn) = place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));

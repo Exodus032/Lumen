@@ -4118,22 +4118,27 @@ impl<'b, 'a> Builder<'b, 'a> {
                     let w = if *w == Wide::Revert { Wide::Unset } else { *w };
                     self.apply_wide(prop, w);
                 }
-                // The line's start is on the right.
-                Value::Float(f) if decl.flow && self.s.direction == Direction::Rtl => {
-                    self.s.float = match f {
-                        Float::Left => Float::Right,
-                        Float::Right => Float::Left,
-                        Float::None => Float::None,
-                    };
-                }
-                Value::Clear(c) if decl.flow && self.s.direction == Direction::Rtl => {
-                    self.s.clear = match c {
-                        Clear::Left => Clear::Right,
-                        Clear::Right => Clear::Left,
-                        c => *c,
-                    };
-                }
                 v => self.apply(prop, v),
+            }
+            // `inline-start` is parsed as `left`.
+            if decl.flow && self.s.direction == Direction::Rtl {
+                match prop {
+                    Prop::Float => {
+                        self.s.float = match self.s.float {
+                            Float::Left => Float::Right,
+                            Float::Right => Float::Left,
+                            Float::None => Float::None,
+                        }
+                    }
+                    Prop::Clear => {
+                        self.s.clear = match self.s.clear {
+                            Clear::Left => Clear::Right,
+                            Clear::Right => Clear::Left,
+                            c => c,
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         self.motion_texts(&winners);
@@ -5991,6 +5996,12 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .collect();
         }
         let s = &mut self.s;
+
+        // Text in another writing mode is a box in its line (CSS Writing
+        // Modes 4 §3.1).
+        if s.display == Display::Inline && s.writing_mode != self.parent.writing_mode && !self.is_root {
+            s.display = Display::InlineBlock;
+        }
 
         // CSS Overflow 3 §3 (as Chrome computes it): `visible` beside an
         // axis that is neither `visible` nor `clip` computes to `auto`.

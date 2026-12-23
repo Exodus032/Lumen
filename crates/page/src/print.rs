@@ -630,6 +630,7 @@ mod tests {
             glyphs: Vec::new(),
             text_range: 0..0,
             bidi_level: 0,
+            turn: 0,
         })
     }
 

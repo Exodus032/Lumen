@@ -81,7 +81,7 @@ fn rebuild(input: &LayoutInput<'_>, tree: &LayoutTree, id: DomId) -> Option<Patc
     }
     let style = input.styles.get(id)?;
     // Its size follows the text.
-    if !style.is_displayed() || control::fits_content(style) {
+    if !style.is_displayed() || control::fits_content(style) || style.writing_mode.is_vertical() {
         return None;
     }
     // Pre-order: the element's first fragment is its control box; text

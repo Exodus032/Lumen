@@ -279,6 +279,9 @@ impl<'a> Emitter<'a> {
             let (top, bottom) = map.place(c0, top, bottom);
             (rect.y, rect.height) = (top, bottom - top);
         }
+        if matches!(self.tree.nodes[idx].kind, BoxKind::Turned(_)) {
+            return self.emit_turned(id, parent, rect);
+        }
         let node = &self.tree.nodes[idx];
         let kind = match &node.kind {
             BoxKind::Replaced(r) => match (&r.video, &r.image) {
@@ -374,6 +377,33 @@ impl<'a> Emitter<'a> {
             }
         }
         frag
+    }
+
+    /// Emit the box `id` of another writing mode, whose border box is
+    /// `rect`, and what is in it.
+    fn emit_turned(&mut self, id: NodeId, parent: Option<FragmentId>, rect: Rect) -> FragmentId {
+        let node = self.tree.node_mut(id);
+        let top_layer = node.top_layer;
+        let BoxKind::Turned(mut turned) = std::mem::replace(&mut node.kind, BoxKind::Block) else {
+            unreachable!("only for turned boxes")
+        };
+        let mut tree = std::mem::take(&mut turned.tree);
+        let pos = absolute_positions(&tree, turned.root, taffy::Point::ZERO);
+        crate::control::layout_inner(&mut tree, &pos);
+        let mut inner = Emitter::new(tree, pos, None);
+        inner.emit_box(turned.root, None);
+        let mut out = inner.into_tree();
+        // Carets are only placed in horizontal fields.
+        out.text_control = None;
+        turned.place(&mut out.fragments, &rect);
+        if let Some(first) = out.fragments.first_mut() {
+            first.margin = edges(self.tree.node(id).layout.margin);
+        }
+        let at = self.append(parent, out);
+        if top_layer {
+            self.top_layer.push(at);
+        }
+        at
     }
 
     /// Emit a multi-column container's children: each group's content is
@@ -895,6 +925,7 @@ impl<'a> Emitter<'a> {
                         glyphs,
                         text_range: 0..0,
                         bidi_level: u8::from(rtl),
+                        turn: 0,
                     }),
                     margin: EdgeSizes::ZERO,
                     sub: [0; 4],
@@ -969,6 +1000,7 @@ impl<'a> Emitter<'a> {
                     glyphs,
                     text_range: 0..0,
                     bidi_level: u8::from(marker.style.direction == Direction::Rtl),
+                    turn: 0,
                 }),
                 margin: EdgeSizes::ZERO,
                 sub: [0; 4],
@@ -1275,6 +1307,16 @@ impl<'a> Emitter<'a> {
                             // Only hanging spaces: nothing to paint.
                             continue;
                         }
+                        if let Some(o) = crate::turn::orientation(&r.style)
+                            && r.text.chars().any(|c| o.is_upright(c))
+                        {
+                            self.end_text(&mut current_text);
+                            let slot = Rect::new(px + dx, line_top + dy, 0.0, line.height);
+                            let glyphs = g0..g1;
+                            let end = self.emit_standing(r, glyphs, o, slot, text_baseline, parent);
+                            last_x = end - dx;
+                            continue;
+                        }
                         let extend = matches!(current_text, Some((cr, _)) if cr == run);
                         if !extend {
                             self.end_text(&mut current_text);
@@ -1343,6 +1385,7 @@ impl<'a> Emitter<'a> {
                                             glyphs: Vec::new(),
                                             text_range: range,
                                             bidi_level: r.level,
+                                            turn: 0,
                                         }),
                                         margin: EdgeSizes::ZERO,
                                         sub: [0; 4],
@@ -1419,6 +1462,7 @@ impl<'a> Emitter<'a> {
                             glyphs,
                             text_range: 0..0,
                             bidi_level: 0,
+                            turn: 0,
                         }),
                         margin: EdgeSizes::ZERO,
                         sub: [0; 4],
@@ -1427,6 +1471,103 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
+    }
+
+    /// Emit `glyphs` of `r`, some of which stand upright in the vertical
+    /// line `slot` (from its `x` on): these as fragments of their own,
+    /// turned back. Returns where they end.
+    fn emit_standing(
+        &mut self,
+        r: &crate::inline::TextRun,
+        glyphs: std::ops::Range<usize>,
+        orientation: crate::turn::Orientation,
+        slot: Rect,
+        baseline: f32,
+        parent: FragmentId,
+    ) -> f32 {
+        let upright = |gi: usize| {
+            let at = r.glyphs[gi].cluster as usize;
+            let c = r.text.get(at..).and_then(|t| t.chars().next());
+            c.is_some_and(|c| orientation.is_upright(c))
+        };
+        let mut order: Vec<usize> = glyphs.collect();
+        if r.rtl() {
+            order.reverse();
+        }
+        let (ascent, descent) = (r.metrics.ascent, r.metrics.descent);
+        let mut pen = slot.x;
+        let mut k = 0;
+        while k < order.len() {
+            let up = upright(order[k]);
+            let same = |&&gi: &&usize| {
+                let one = r.glyphs[gi].cluster == r.glyphs[order[k]].cluster;
+                if up { one } else { !upright(gi) }
+            };
+            let n = order[k..].iter().take_while(same).count().max(1);
+            let part = &order[k..k + n];
+            k += n;
+            let advance = |gi: usize| r.prefix[gi + 1] - r.prefix[gi];
+            let long: f32 = part.iter().map(|&gi| advance(gi)).sum();
+            // Lying: along the line. Standing: the character's own box about
+            // the middle of its place in the line.
+            let wide: f32 = part.iter().map(|&gi| r.glyphs[gi].x_advance).sum();
+            let middle = baseline - (ascent - descent) / 2.0;
+            let (rect, y) = if up {
+                let x = pen + (long - wide) / 2.0;
+                let high = ascent + descent;
+                let rect = Rect::new(x, middle - high / 2.0, wide, high);
+                (rect, middle - high / 2.0 + ascent)
+            } else {
+                (Rect::new(pen, slot.y, long, slot.height), baseline)
+            };
+            let sources = part.iter().map(|&gi| r.source_offset(r.glyphs[gi].cluster as usize));
+            let base = sources.clone().min().unwrap_or(0);
+            let last = part.iter().map(|&gi| r.glyphs[gi].cluster as usize).max();
+            let after = last.map_or(0, |at| {
+                at + r.text[at..].chars().next().map_or(0, char::len_utf8)
+            });
+            let mut x = rect.x;
+            let placed = part
+                .iter()
+                .zip(sources)
+                .map(|(&gi, source)| {
+                    let g = &r.glyphs[gi];
+                    let at = PositionedGlyph {
+                        font: g.font,
+                        glyph_id: g.glyph_id,
+                        cluster: (source - base).min(usize::from(u16::MAX)) as u16,
+                        x: x + g.x_offset,
+                        y: y + g.y_offset,
+                    };
+                    x += if up { g.x_advance } else { advance(gi) };
+                    at
+                })
+                .collect();
+            self.push(
+                Some(parent),
+                Fragment {
+                    node: Some(r.dom),
+                    style: r.style.clone(),
+                    rect,
+                    border: EdgeSizes::ZERO,
+                    padding: EdgeSizes::ZERO,
+                    kind: FragmentKind::Text(TextFragment {
+                        font_size: r.style.font_size,
+                        metrics: r.metrics,
+                        baseline: y,
+                        glyphs: placed,
+                        text_range: base..r.source_offset(after),
+                        bidi_level: r.level,
+                        turn: if up { -1 } else { 0 },
+                    }),
+                    margin: EdgeSizes::ZERO,
+                    sub: [0; 4],
+                    children: Vec::new(),
+                },
+            );
+            pen += long;
+        }
+        pen
     }
 
     /// The fragments in an exact-size arena (unsnapped) and the text
@@ -1551,6 +1692,26 @@ pub(crate) fn scroll_overflow(
 /// its rect and its baseline is rounded.
 pub(crate) fn snap(f: &mut Fragment) {
     let (r, exact) = (f.rect, f.exact_rect());
+    if let FragmentKind::Text(t) = &mut f.kind
+        && t.turn % 2 != 0
+    {
+        // A size with a middle that turns whole px into whole px.
+        let w = r.width.round();
+        let h = r.height.round();
+        let h = if (w + h) % 2.0 == 0.0 { h } else { h + 1.0 };
+        let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0);
+        f.rect = Rect::new((cx - w / 2.0).round(), (cy - h / 2.0).round(), w, h);
+        let dx = f.rect.x + w / 2.0 - cx;
+        let dy = f.rect.y + h / 2.0 - cy;
+        let baseline = (t.baseline + dy).round();
+        for g in &mut t.glyphs {
+            g.x += dx;
+            g.y += baseline - t.baseline;
+        }
+        t.baseline = baseline;
+        f.sub = sub_pixels(&exact, &f.rect);
+        return;
+    }
     (f.rect, f.border, f.padding) = snap_box(r, f.border, f.padding);
     // (A fragment snapped before keeps what it lost then.)
     f.sub = sub_pixels(&exact, &f.rect);

@@ -1231,7 +1231,11 @@ fn filter_functions_parse_and_resolve() {
         }]
     );
     // SVG filters are valid but not drawn; the other functions apply.
-    assert_eq!(&*s.get("c").filter, &[FilterOp::Blur(2.0)]);
+    // (The reference resolves to nothing.)
+    assert!(matches!(
+        &s.get("c").filter[..],
+        [FilterOp::Svg(_), FilterOp::Blur(2.0)]
+    ));
     assert_eq!(
         s.get("c").property_text("filter").map(|t| &**t),
         Some("url(\"#svg\") blur(2px)")

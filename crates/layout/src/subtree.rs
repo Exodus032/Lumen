@@ -158,6 +158,7 @@ fn candidate(doc: &Document, styles: &StyleMap, el: DomId, style: &ComputedStyle
         || matches!(style.display, Display::None | Display::Contents)
         || doc.document_element() == Some(el)
         || doc.has_shadow_roots()
+        || style.writing_mode.is_vertical()
     {
         return None;
     }
@@ -173,7 +174,8 @@ fn candidate(doc: &Document, styles: &StyleMap, el: DomId, style: &ComputedStyle
             | Display::TableCell
             | Display::TableCaption
     );
-    (flow_parent && counter_free_scope(doc, styles, el)).then_some(fixed_height)
+    let horizontal = !styles.get(parent)?.writing_mode.is_vertical();
+    (flow_parent && horizontal && counter_free_scope(doc, styles, el)).then_some(fixed_height)
 }
 
 /// `Some(fixed_height)` when the box's width and position cannot depend on
@@ -276,6 +278,7 @@ pub(crate) fn layout_boundary(
         input.images,
         input.css_images,
         input.videos,
+        input.viewport.height,
     );
     let node = builder.build_subtree(el, &style);
     let mut tree = builder.tree;

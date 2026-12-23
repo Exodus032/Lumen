@@ -109,6 +109,7 @@ impl TreeBuilder {
             }],
             text_range: 0..1,
             bidi_level: 0,
+            turn: 0,
         };
         self.add(
             Some(parent),

@@ -78,6 +78,8 @@ pub(crate) enum BoxKind {
     Columns(Box<crate::columns::ColumnData>),
     /// Row group or row: positioned by the table layout of its table.
     TablePart,
+    /// A box in another writing mode, laid out in a tree of its own.
+    Turned(Box<crate::turn::Turned>),
 }
 
 #[derive(Debug)]
@@ -200,6 +202,9 @@ pub(crate) struct BoxTree {
     /// Anchor positioning state; `None` when no box uses anchor
     /// positioning ([`crate::anchor`]).
     pub anchors: Option<Box<crate::anchor::Anchors>>,
+    /// The root of a [`crate::turn::Turned`] box: the containing block of
+    /// everything out of flow in it.
+    pub holds_all: Option<NodeId>,
     /// Some `text-box-trim` trims a line inside a descendant block: how
     /// that block lays out depends on its ancestors.
     pub trims_across: bool,
@@ -284,6 +289,15 @@ impl BoxTree {
                 BoxKind::TableWrapper => table::compute_wrapper(tree, id, inputs),
                 BoxKind::Table(_) => table::compute_table(tree, id, inputs),
                 BoxKind::Columns(_) => crate::columns::compute_columns(tree, id, inputs, ctx),
+                BoxKind::Turned(_) => {
+                    let taken = std::mem::replace(&mut tree.nodes[idx].kind, BoxKind::Block);
+                    let BoxKind::Turned(mut turned) = taken else {
+                        unreachable!("just matched")
+                    };
+                    let out = turned.compute(inputs);
+                    tree.nodes[idx].kind = BoxKind::Turned(turned);
+                    out
+                }
             };
             if inputs.run_mode == RunMode::PerformLayout {
                 tree.nodes[idx].first_baseline = output.baselines.first;
@@ -520,7 +534,7 @@ impl LayoutPartialTree for BoxTree {
         let node = self.node(id);
         ContainerStyle {
             style: &node.taffy,
-            transformed: node.style.contains_out_of_flow(),
+            transformed: node.style.contains_out_of_flow() || self.holds_all == Some(id),
         }
     }
 

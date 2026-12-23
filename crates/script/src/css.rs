@@ -2264,7 +2264,7 @@ mod tests {
 
         use lumen_common::style::{BoxShadow, TransitionItem};
         let mut s = ComputedStyle {
-            direction: Direction::Rtl,
+            direction: lumen_common::style::Direction::Rtl,
             ..ComputedStyle::default()
         };
         s.margin.right = LengthPercentageAuto::Px(7.0);
