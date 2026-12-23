@@ -866,6 +866,7 @@ fn a_blocked_upload_does_not_stop_reading() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let config = server_config(b"h2");
+    let (asked, start_upload) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let (sock, _) = listener.accept().unwrap();
         let tls = rustls::ServerConnection::new(config).unwrap();
@@ -893,6 +894,9 @@ fn a_blocked_upload_does_not_stop_reading() {
                         let (fields, _) = decoder.decode(block, 1 << 20).unwrap();
                         let get = fields.contains(&(":method".into(), "GET".into()));
                         *if get { &mut down } else { &mut up } = Some(stream);
+                        if get {
+                            asked.send(()).unwrap();
+                        }
                     }
                     Frame::Data { data, .. } => got += data.len(),
                     _ => {}
@@ -930,6 +934,8 @@ fn a_blocked_upload_does_not_stop_reading() {
         let mut request = get(url("up"));
         request.method = Method::Post;
         request.body = Some(vec![b'u'; UP]);
+        // The server writes from the first frame of the upload on.
+        start_upload.recv().unwrap();
         finishes(move || uploader.fetch(&request).map(|r| r.status))
     });
     let down = finishes(move || fetcher.fetch(&get(url("down"))).map(|r| r.body.len()));
