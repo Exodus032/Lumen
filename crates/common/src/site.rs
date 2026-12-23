@@ -130,6 +130,20 @@ pub fn same_site(a: &Origin, b: &Origin) -> bool {
         }
 }
 
+/// The schemeful site of `origin` as text without spaces, for partition
+/// keys: equal for origins that are [`same_site`], and one of its own for
+/// each opaque origin.
+pub fn site_key(origin: &Origin) -> String {
+    match origin {
+        Origin::Tuple(scheme, Host::Domain(host), _) => {
+            let site = registrable_domain(host).unwrap_or(host);
+            format!("{}://{site}", network_scheme(scheme))
+        }
+        Origin::Tuple(scheme, host, _) => format!("{}://{host}", network_scheme(scheme)),
+        Origin::Opaque(_) => format!("{origin:?}"),
+    }
+}
+
 /// Whether a request to `url` made for the top-level document `top_level`
 /// is third-party for third-party cookie blocking: the hosts' sites differ,
 /// whatever the scheme. Without a top-level host (`about:`, `data:`,

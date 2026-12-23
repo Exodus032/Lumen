@@ -80,6 +80,9 @@ static STATIC_TABLE: [(&str, &str); 61] = [
 
 /// Per-entry overhead in the table size accounting (RFC 7541 §4.1).
 const ENTRY_OVERHEAD: usize = 32;
+/// A header block this many times over the size limit is not decoded to its
+/// end.
+const GIVE_UP: usize = 64;
 
 /// The dynamic table (RFC 7541 §2.3.2): newest entry first.
 #[derive(Debug, Default)]
@@ -284,25 +287,34 @@ impl Decoder {
 
     /// Decode one complete header block. Returns the fields and the header
     /// list size (RFC 9113 §6.5.2: name + value + 32 per field).
+    ///
+    /// Fields past `max_list` are only applied to the table, not kept: one
+    /// byte can name an entry of 64 KiB.
     pub(crate) fn decode(
         &mut self,
         block: &[u8],
+        max_list: usize,
     ) -> Result<(Vec<(String, String)>, usize), DecodeError> {
         let mut fields = Vec::new();
         let mut list_size = 0;
         let mut pos = 0;
         while pos < block.len() {
+            if list_size / GIVE_UP > max_list {
+                return Err(DecodeError);
+            }
             let first = block[pos];
             if first & 0x80 != 0 {
                 let index = int(block, &mut pos, 7)?;
                 let (name, value) = self.table.get(index).ok_or(DecodeError)?;
                 list_size += name.len() + value.len() + ENTRY_OVERHEAD;
-                fields.push((name.to_owned(), value.to_owned()));
+                if list_size <= max_list {
+                    fields.push((name.to_owned(), value.to_owned()));
+                }
                 continue;
             }
             if first & 0xe0 == 0x20 {
                 // Dynamic table size update: only before the first field.
-                if !fields.is_empty() {
+                if list_size > 0 {
                     return Err(DecodeError);
                 }
                 let size = int(block, &mut pos, 5)?;
@@ -328,7 +340,9 @@ impl Decoder {
             if indexed {
                 self.table.insert(name.clone(), value.clone());
             }
-            fields.push((name, value));
+            if list_size <= max_list {
+                fields.push((name, value));
+            }
         }
         Ok((fields, list_size))
     }
@@ -360,6 +374,30 @@ fn string(block: &[u8], pos: &mut usize) -> Result<String, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LIST: usize = 1 << 18;
+
+    /// A block that names a large table entry again and again: fields stop
+    /// being kept at the limit, the table still follows, and a block without
+    /// end is an error.
+    #[test]
+    fn repeated_references_to_a_large_entry_are_bounded() {
+        let mut encoder = Encoder::new(65_536);
+        let mut decoder = Decoder::new(65_536);
+        let value = "v".repeat(60_000);
+        let mut block = Vec::new();
+        write_prefixed_int(0x20, 5, 65_536, &mut block);
+        encoder.encode([("n", value.as_str())], &mut block);
+        block.extend([0xbe; 9]);
+        let (fields, size) = decoder.decode(&block, LIST).unwrap();
+        assert_eq!((fields.len(), size), (4, 10 * 60_033));
+        let mut next = vec![0xbe; 5];
+        encoder.encode([("late", "1")], &mut next);
+        let (fields, _) = decoder.decode(&next, LIST).unwrap();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(table(&decoder)[0], ("late", "1"));
+        assert_eq!(decoder.decode(&[0xbf; 16_384], LIST), Err(DecodeError));
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -462,22 +500,27 @@ mod tests {
         // C.2.1 literal with indexing.
         let mut d = Decoder::new(4096);
         let (fields, size) = d
-            .decode(&hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"))
+            .decode(
+                &hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"),
+                LIST,
+            )
             .unwrap();
         assert_eq!(fields, pairs(&[("custom-key", "custom-header")]));
         assert_eq!(size, 55);
         assert_eq!(table(&d), [("custom-key", "custom-header")]);
         // C.2.2 without indexing, C.2.3 never indexed: the table is unchanged.
         let mut d = Decoder::new(4096);
-        let (fields, _) = d.decode(&hex("040c2f73616d706c652f70617468")).unwrap();
+        let (fields, _) = d
+            .decode(&hex("040c2f73616d706c652f70617468"), LIST)
+            .unwrap();
         assert_eq!(fields, pairs(&[(":path", "/sample/path")]));
         let (fields, _) = d
-            .decode(&hex("100870617373776f726406736563726574"))
+            .decode(&hex("100870617373776f726406736563726574"), LIST)
             .unwrap();
         assert_eq!(fields, pairs(&[("password", "secret")]));
         assert!(table(&d).is_empty());
         // C.2.4 indexed.
-        let (fields, _) = d.decode(&[0x82]).unwrap();
+        let (fields, _) = d.decode(&[0x82], LIST).unwrap();
         assert_eq!(fields, pairs(&[(":method", "GET")]));
     }
 
@@ -490,7 +533,7 @@ mod tests {
                 let mut out = Vec::new();
                 encoder.encode(fields.iter().copied(), &mut out);
                 assert_eq!(out, hex(expected), "encoder, huffman={huffman}");
-                let (decoded, _) = decoder.decode(&hex(expected)).unwrap();
+                let (decoded, _) = decoder.decode(&hex(expected), LIST).unwrap();
                 assert_eq!(decoded, pairs(fields), "decoder, huffman={huffman}");
             }
             // C.3.3/C.4.3: the final dynamic table, 164 bytes.
@@ -513,7 +556,7 @@ mod tests {
             let mut encoder = Encoder::with_policy(256, |_| true, huffman);
             let mut decoder = Decoder::new(256);
             for (i, (fields, expected)) in RESPONSES.iter().zip(examples).enumerate() {
-                let (decoded, _) = decoder.decode(&hex(expected)).unwrap();
+                let (decoded, _) = decoder.decode(&hex(expected), LIST).unwrap();
                 assert_eq!(decoded, pairs(fields), "decoder, huffman={huffman}");
                 let mut out = Vec::new();
                 encoder.encode(fields.iter().copied(), &mut out);
@@ -557,8 +600,8 @@ mod tests {
         // the dynamic table, :path a literal without indexing again.
         assert_eq!(second, [0x82, 0xbf, 0x87, 0x04, 0x02, b'/', b'a', 0xbe]);
         let mut decoder = Decoder::new(65_536);
-        assert_eq!(decoder.decode(&first).unwrap().0, pairs(&fields));
-        assert_eq!(decoder.decode(&second).unwrap().0, pairs(&fields));
+        assert_eq!(decoder.decode(&first, LIST).unwrap().0, pairs(&fields));
+        assert_eq!(decoder.decode(&second, LIST).unwrap().0, pairs(&fields));
     }
 
     #[test]
@@ -571,15 +614,18 @@ mod tests {
         // Smallest (0) then final (65536) size, then the field.
         assert_eq!(&out[..1], [0x20]);
         let mut decoder = Decoder::new(65_536);
-        assert_eq!(decoder.decode(&out).unwrap().0, pairs(&[("a", "b")]));
+        assert_eq!(decoder.decode(&out, LIST).unwrap().0, pairs(&[("a", "b")]));
         assert_eq!(decoder.table.max_size, 65_536);
         // A size update after a field, or above our limit, is an error.
-        assert_eq!(Decoder::new(4096).decode(&[0x82, 0x20]), Err(DecodeError));
+        assert_eq!(
+            Decoder::new(4096).decode(&[0x82, 0x20], LIST),
+            Err(DecodeError)
+        );
         let mut big = Vec::new();
         write_prefixed_int(0x20, 5, 70_000, &mut big);
-        assert_eq!(Decoder::new(65_536).decode(&big), Err(DecodeError));
+        assert_eq!(Decoder::new(65_536).decode(&big, LIST), Err(DecodeError));
         // Index 0 and indices past the table are errors.
-        assert_eq!(Decoder::new(4096).decode(&[0x80]), Err(DecodeError));
-        assert_eq!(Decoder::new(4096).decode(&[0xbe]), Err(DecodeError));
+        assert_eq!(Decoder::new(4096).decode(&[0x80], LIST), Err(DecodeError));
+        assert_eq!(Decoder::new(4096).decode(&[0xbe], LIST), Err(DecodeError));
     }
 }

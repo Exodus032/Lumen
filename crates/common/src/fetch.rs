@@ -54,6 +54,35 @@ pub fn check_local(initiator: &Initiator, url: &Url, destination: Destination) -
     }
 }
 
+/// "Bad ports" (Fetch standard §2.9): services of other protocols, which
+/// could take the text of a request for their own. Sorted.
+const BAD_PORTS: [u16; 83] = [
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+    102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427,
+    465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990,
+    993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667,
+    6668, 6669, 6679, 6697, 10080,
+];
+
+/// Whether no HTTP or WebSocket connection may go to `port`.
+pub fn is_bad_port(port: u16) -> bool {
+    BAD_PORTS.binary_search(&port).is_ok()
+}
+
+/// Refuses `http(s)` and `ws(s)` URLs with a [bad port](is_bad_port).
+pub fn check_port(url: &Url) -> Result<()> {
+    match url.port() {
+        Some(port)
+            if is_bad_port(port) && matches!(url.scheme(), "http" | "https" | "ws" | "wss") =>
+        {
+            Err(Error::Blocked(format!(
+                "Not allowed to use restricted network port: {url}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// How "same-site" a request is (RFC 6265bis §5.2), least first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SiteContext {
@@ -179,6 +208,7 @@ impl<'a> Walk<'a> {
             ..
         } = self.request;
         check_local(initiator, &self.url, *destination)?;
+        check_port(&self.url)?;
         if let Initiator::Origin(origin) = initiator {
             let target = self.url.origin();
             self.site = self.site.max(if *origin == target {
@@ -491,8 +521,18 @@ pub fn safelisted_request_header(name: &str, value: &str) -> bool {
     if value.len() > 128 {
         return false;
     }
+    // "CORS-unsafe request-header bytes".
+    let safe = || {
+        !value
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f || b"\"():<>?@[\\]{}".contains(&b))
+    };
     match name.to_ascii_lowercase().as_str() {
-        "accept" | "accept-language" | "content-language" => true,
+        "accept" => safe(),
+        "accept-language" | "content-language" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b)),
+        "content-type" if !safe() => false,
         "content-type" => {
             let essence = value.split(';').next().unwrap_or("").trim();
             [
@@ -678,6 +718,36 @@ mod tests {
         list.extend(headers(&[("access-control-allow-headers", "X-Token")]));
         assert!(walk.check_preflight(&names, 200, &list).is_ok());
         assert!(walk.check_preflight(&names, 302, &list).is_err());
+    }
+
+    /// The first request, every redirect and every local network host.
+    #[test]
+    fn bad_ports_are_refused_on_every_hop() {
+        assert!(BAD_PORTS.is_sorted());
+        for port in [0, 25, 6667, 10080] {
+            let target = format!("http://192.168.0.1:{port}/");
+            let request = by(A, &target, Destination::Image);
+            assert!(matches!(Walk::new(&request), Err(Error::Blocked(_))));
+            let request = by(A, "https://b.test/r", Destination::Image);
+            let mut walk = Walk::new(&request).unwrap();
+            assert!(walk.redirect(302, Some(&target)).is_err());
+        }
+        let ok = |s: &str| check_port(&url(s)).is_ok();
+        assert!(ok("http://a.test/") && ok("https://a.test:8443/") && ok("ws://a.test:80/"));
+        assert!(!ok("ws://a.test:25/") && !ok("wss://a.test:6000/"));
+    }
+
+    #[test]
+    fn unsafe_bytes_need_a_preflight() {
+        let safe = safelisted_request_header;
+        assert!(safe("Accept", "text/html, */*;q=0.8"));
+        assert!(safe("Content-Type", "text/plain;charset=UTF-8"));
+        assert!(safe("Accept-Language", "en-US,en;q=0.9"));
+        for value in ["x\r\nCookie: a=b", "a\"b", "a:b", "{}", "\x7f"] {
+            assert!(!safe("Accept", value), "{value:?}");
+            assert!(!safe("Accept-Language", value), "{value:?}");
+            assert!(!safe("Content-Type", &format!("text/plain;{value}")));
+        }
     }
 
     #[test]
