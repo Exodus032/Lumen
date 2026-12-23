@@ -22,6 +22,8 @@
 
 use std::hash::{DefaultHasher, Hasher};
 
+use lumen_common::net::Credentials;
+
 /// The stripped scripts of one context.
 #[derive(Debug, Default)]
 pub(crate) struct StrippedSources {
@@ -33,6 +35,9 @@ struct Stripped {
     url: Box<str>,
     len: usize,
     hash: u64,
+    /// Fetched with CORS (`crossorigin`): asked for in the same way, the
+    /// script comes from the memory cache.
+    cors: Option<Credentials>,
     text: Text,
 }
 
@@ -60,7 +65,7 @@ impl StrippedSources {
     /// a large one is also kept in the code cache directory, so later
     /// entries read it from disk instead of downloading it again. Returns
     /// the text's [`digest`].
-    pub(crate) fn add(&mut self, url: &str, source: &str) -> u64 {
+    pub(crate) fn add(&mut self, url: &str, source: &str, cors: Option<Credentials>) -> u64 {
         let hash = digest(source);
         let index = self
             .scripts
@@ -72,6 +77,7 @@ impl StrippedSources {
                 url: url.into(),
                 len: source.len(),
                 hash,
+                cors,
                 text: Text::Released,
             });
             self.scripts.len() - 1
@@ -94,13 +100,13 @@ impl StrippedSources {
         file: &str,
         line: u32,
         column: u32,
-        fetch: impl FnOnce(&str) -> Option<String>,
+        fetch: impl FnOnce(&str, Option<Credentials>) -> Option<String>,
     ) -> Option<&str> {
         let script = self.scripts.iter_mut().rev().find(|s| *s.url == *file)?;
         if matches!(script.text, Text::Released) {
             let kept = crate::code_cache::load_source(file, script.len, script.hash)
                 .filter(|t| t.len() == script.len && digest(t) == script.hash);
-            script.text = match kept.or_else(|| fetch(file)) {
+            script.text = match kept.or_else(|| fetch(file, script.cors)) {
                 Some(t) if t.len() == script.len && digest(&t) == script.hash => {
                     Text::Loaded(t.into_boxed_str())
                 }
@@ -540,7 +546,7 @@ mod tests {
     const B: &str = "!function () {}(), g(x => 1)";
     const C: &str = "function c() {}";
 
-    fn serve(url: &str) -> Option<String> {
+    fn serve(url: &str, _: Option<Credentials>) -> Option<String> {
         match url {
             "a.js" => Some(A.to_owned()),
             "b.js" => Some(B.to_owned()),
@@ -557,26 +563,26 @@ mod tests {
     #[test]
     fn positions_are_quickjs_byte_columns() {
         let mut s = StrippedSources::default();
-        s.add("a.js", A);
+        s.add("a.js", A, None);
         assert_eq!(
             source(&mut s, "a.js", 2, 9).as_deref(),
             Some("function () { return 'é'; }")
         );
         assert_eq!(source(&mut s, "a.js", 9, 1), None);
         // Line 1: 0-based columns, clamped to 1.
-        s.add("b.js", B);
+        s.add("b.js", B, None);
         assert_eq!(
             source(&mut s, "b.js", 1, 1).as_deref(),
             Some("function () {}")
         );
         assert_eq!(source(&mut s, "b.js", 1, 21).as_deref(), Some("x => 1"));
-        s.add("c.js", C);
+        s.add("c.js", C, None);
         assert_eq!(
             source(&mut s, "c.js", 1, 1).as_deref(),
             Some("function c() {}")
         );
         assert_eq!(source(&mut s, "b.js", 2, 5), None);
-        s.add("a.js", A);
+        s.add("a.js", A, None);
         assert_eq!(s.scripts.len(), 3);
     }
 
@@ -586,11 +592,11 @@ mod tests {
     #[test]
     fn text_is_fetched_once_per_entry_and_verified() {
         let mut s = StrippedSources::default();
-        s.add("a.js", A);
+        s.add("a.js", A, None);
         let fetches = std::cell::Cell::new(0);
-        let counted = |url: &str| {
+        let counted = |url: &str, cors: Option<Credentials>| {
             fetches.set(fetches.get() + 1);
-            serve(url)
+            serve(url, cors)
         };
         assert!(s.function_source("a.js", 2, 9, counted).is_some());
         assert_eq!(fetches.get(), 0, "the evaluating entry has the text");
@@ -602,7 +608,7 @@ mod tests {
         s.release();
 
         // A failed fetch is retried in the next entry.
-        assert_eq!(s.function_source("a.js", 2, 9, |_| None), None);
+        assert_eq!(s.function_source("a.js", 2, 9, |_, _| None), None);
         s.release();
         assert!(s.function_source("a.js", 2, 9, serve).is_some());
         s.release();
@@ -610,7 +616,7 @@ mod tests {
         // Changed text (same length too) is refused for good.
         let changed = A.replace("return", "RETURN");
         assert_eq!(
-            s.function_source("a.js", 2, 9, |_| Some(changed.clone())),
+            s.function_source("a.js", 2, 9, |_, _| Some(changed.clone())),
             None
         );
         s.release();

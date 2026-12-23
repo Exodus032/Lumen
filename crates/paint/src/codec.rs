@@ -242,6 +242,19 @@ impl VectorImage for Svg {
         Some(pixmap.take())
     }
 
+    fn render_part(&self, width: u32, height: u32, part: [u32; 4]) -> Option<Vec<u8>> {
+        let [x, y, w, h] = part;
+        if u64::from(w) * u64::from(h) > MAX_SVG_PIXELS {
+            return None;
+        }
+        let mut pixmap = tiny_skia::Pixmap::new(w, h)?;
+        let transform = self
+            .viewport_transform(width as f32, height as f32)
+            .post_translate(-(x as f32), -(y as f32));
+        resvg::render(&self.tree, transform, &mut pixmap.as_mut());
+        Some(pixmap.take())
+    }
+
     fn byte_size(&self) -> usize {
         self.source_len
     }

@@ -1341,7 +1341,19 @@ impl ScriptContext for JsContext {
             && element
                 .is_some_and(|el| s.with_doc(|d| d.element(el).is_some_and(|e| e.has_attr("src"))));
         // Before running: the script may stringify its own functions.
-        let strip = strip.then(|| s.stripped.borrow_mut().add(url.as_str(), source));
+        let strip = strip.then(|| {
+            let cors = element.and_then(|el| {
+                s.with_doc(|d| {
+                    let mode = d.element(el)?.attr("crossorigin")?;
+                    Some(if mode.eq_ignore_ascii_case("use-credentials") {
+                        lumen_common::net::Credentials::Include
+                    } else {
+                        lumen_common::net::Credentials::SameOrigin
+                    })
+                })
+            });
+            s.stripped.borrow_mut().add(url.as_str(), source, cors)
+        });
         self.eval_classic(source, url.as_str().to_owned(), strip);
         s.current_script.set(None);
         let written = s.write_buffer.borrow_mut().take();

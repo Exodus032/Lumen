@@ -471,6 +471,14 @@ pub trait VectorImage: Send + Sync {
     /// distorting); without one the image is scaled to the viewport.
     fn render(&self, width: u32, height: u32) -> Option<Vec<u8>>;
 
+    /// The pixels of [`Self::render`] in the rectangle `[x, y, width,
+    /// height]`, for viewports of which little shows; `None` when the image
+    /// only renders as a whole.
+    fn render_part(&self, width: u32, height: u32, part: [u32; 4]) -> Option<Vec<u8>> {
+        let _ = (width, height, part);
+        None
+    }
+
     /// Approximate bytes held by the parsed image.
     fn byte_size(&self) -> usize;
 

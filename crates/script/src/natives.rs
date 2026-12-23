@@ -1495,8 +1495,12 @@ fn insert_at(doc: &mut Document, parent: NodeId, node: NodeId, next: Option<Node
 /// The text of stripped script `url` again, for `toString` (`fnsource.rs`):
 /// normally served by the fetcher's memory cache, which holds the response
 /// the page ran. UTF-8 only (other encodings fail the caller's hash check).
-fn refetch_script(s: &Shared, url: &str) -> Option<String> {
-    let req = Request::from_client(Url::parse(url).ok()?, Destination::Script, &s.client());
+fn refetch_script(s: &Shared, url: &str, cors: Option<Credentials>) -> Option<String> {
+    let mut req = Request::from_client(Url::parse(url).ok()?, Destination::Script, &s.client());
+    if let Some(credentials) = cors {
+        req.mode = Mode::Cors;
+        req.credentials = credentials;
+    }
     let fetcher = s.services.fetcher.clone();
     let resp = s.paused(|| fetcher.fetch(&req)).ok()?;
     if !resp.is_success() {
@@ -2285,7 +2289,12 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .collect())
     });
     // `rects` of UTF-16 units `from..to` of a text node.
-    def!("textRects", |sh, ctx: Ctx<'js>, raw: u32, from: usize, to: usize| -> Result<Vec<f64>> {
+    def!("textRects", |sh,
+                       ctx: Ctx<'js>,
+                       raw: u32,
+                       from: usize,
+                       to: usize|
+     -> Result<Vec<f64>> {
         let (id, bytes) = sh.with_doc(|d| -> Result<_> {
             let id = node(&ctx, d, raw)?;
             let text = d.text(id).unwrap_or("");
@@ -3241,7 +3250,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let r = sh
             .stripped
             .borrow_mut()
-            .function_source(&file, line, column, |url| refetch_script(&sh, url))
+            .function_source(&file, line, column, |url, cors| {
+                refetch_script(&sh, url, cors)
+            })
             .map(str::to_owned);
         if *crate::profile::TRACE && started.elapsed().as_millis() >= 10 {
             eprintln!(
