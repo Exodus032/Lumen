@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use lumen_common::geom::Size;
-use lumen_common::media::{PdfDocument, PdfRenderDone};
+use lumen_common::media::{PdfDocument, PdfRender, PdfRenderDone, PdfSource};
 use lumen_common::{Error, Result};
 
 /// Largest page render accepted from a caller (pixels).
@@ -17,9 +17,7 @@ const MAX_RENDER_PIXELS: u64 = 64 * 1024 * 1024;
 const WORKER_STACK: usize = 1024 * 1024;
 
 struct Job {
-    index: usize,
-    width: u32,
-    height: u32,
+    request: PdfRender,
     done: PdfRenderDone,
 }
 
@@ -39,13 +37,8 @@ impl PdfDocument for WinPdf {
         self.sizes.get(index).copied().unwrap_or(Size::ZERO)
     }
 
-    fn render(&self, index: usize, width: u32, height: u32, done: PdfRenderDone) {
-        let job = Job {
-            index,
-            width,
-            height,
-            done,
-        };
+    fn render(&self, request: PdfRender, done: PdfRenderDone) {
+        let job = Job { request, done };
         // The callback may queue the next render: never run it under the lock.
         let sent = self
             .jobs
@@ -58,9 +51,10 @@ impl PdfDocument for WinPdf {
     }
 }
 
-/// Load `bytes` on a new worker thread; waits for the load (page count and
+/// Load `source` on a new worker thread; waits for the load (page count and
 /// sizes).
-pub(crate) fn open(bytes: Arc<Vec<u8>>) -> Result<Arc<dyn PdfDocument>> {
+pub(crate) fn open(source: PdfSource) -> Result<Arc<dyn PdfDocument>> {
+    let bytes = &source.bytes;
     if !bytes.starts_with(b"%PDF") && !bytes.windows(5).take(1024).any(|w| w == b"%PDF-") {
         return Err(Error::Decode("not a PDF document".to_owned()));
     }
@@ -71,7 +65,11 @@ pub(crate) fn open(bytes: Arc<Vec<u8>>) -> Result<Arc<dyn PdfDocument>> {
         .stack_size(WORKER_STACK)
         .spawn(move || {
             let _com = crate::sys::com::ComGuard::new();
-            let pdf = match crate::sys::pdf::Pdf::load(&bytes).and_then(|pdf| {
+            let pdf = match crate::sys::pdf::Pdf::load(
+                &[&source.bytes, &source.update],
+                source.password.as_str(),
+            )
+            .and_then(|pdf| {
                 let sizes = pdf.page_sizes()?;
                 Ok((pdf, sizes))
             }) {
@@ -84,15 +82,12 @@ pub(crate) fn open(bytes: Arc<Vec<u8>>) -> Result<Arc<dyn PdfDocument>> {
                     return;
                 }
             };
-            drop(bytes);
+            drop(source);
             for job in rx {
-                let pixels = u64::from(job.width) * u64::from(job.height);
-                let out = (job.width > 0 && job.height > 0 && pixels <= MAX_RENDER_PIXELS)
-                    .then(|| {
-                        let index = u32::try_from(job.index).ok()?;
-                        let bmp = pdf.render_bmp(index, job.width, job.height).ok()?;
-                        bmp_to_rgba(&bmp, job.width, job.height)
-                    })
+                let (width, height) = job.request.size();
+                let pixels = u64::from(width) * u64::from(height);
+                let out = (width > 0 && height > 0 && pixels <= MAX_RENDER_PIXELS)
+                    .then(|| bmp_to_rgba(&pdf.render_bmp(&job.request).ok()?, width, height))
                     .flatten();
                 (job.done)(out);
             }
@@ -226,16 +221,37 @@ mod tests {
         pdf.extend_from_slice(
             format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
         );
-        let doc = open(Arc::new(pdf)).expect("loads");
+        let source = |bytes| PdfSource {
+            bytes: Arc::new(bytes),
+            ..Default::default()
+        };
+        let doc = open(source(pdf)).expect("loads");
         assert_eq!(doc.page_count(), 1);
         assert_eq!(doc.page_size(0), Size::new(96.0, 48.0));
         let (tx, rx) = mpsc::channel();
-        doc.render(0, 40, 20, Box::new(move |px| tx.send(px).unwrap()));
-        let px = rx.recv().unwrap().expect("rendered");
+        let render = |part| {
+            let tx = tx.clone();
+            let request = PdfRender {
+                page: 0,
+                width: 40,
+                height: 20,
+                part,
+            };
+            doc.render(request, Box::new(move |px| tx.send(px).unwrap()));
+            rx.recv().unwrap().expect("rendered")
+        };
+        // The part around the square's right edge: pixel for pixel.
+        let part = render(Some([16, 5, 8, 4]));
+        assert_eq!(part.len(), 8 * 4 * 4);
+        for row in part.chunks_exact(8 * 4) {
+            assert_eq!(row[..4 * 4], [0, 0, 0, 255].repeat(4));
+            assert_eq!(row[4 * 4..], [255; 4 * 4]);
+        }
+        let px = render(None);
         assert_eq!(px.len(), 40 * 20 * 4);
         let at = |x: usize, y: usize| &px[(y * 40 + x) * 4..(y * 40 + x) * 4 + 4];
         assert_eq!(at(5, 10), [0, 0, 0, 255]);
         assert_eq!(at(35, 10), [255, 255, 255, 255]);
-        assert!(open(Arc::new(b"not a pdf".to_vec())).is_err());
+        assert!(open(source(b"not a pdf".to_vec())).is_err());
     }
 }

@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use lumen_common::Error;
 use lumen_common::media::{
-    AudioEngine, CanPlay, MediaPlayer, MediaService, PdfDocument, PlayerSource,
+    AudioEngine, CanPlay, MediaPlayer, MediaService, PdfDocument, PdfSource, PlayerSource,
 };
 
 #[cfg(windows)]
@@ -138,8 +138,8 @@ impl MediaService for MediaEngine {
     }
 
     #[cfg(windows)]
-    fn open_pdf(&self, bytes: Arc<Vec<u8>>) -> Option<lumen_common::Result<Arc<dyn PdfDocument>>> {
-        Some(crate::pdf::open(bytes))
+    fn open_pdf(&self, source: &PdfSource) -> Option<lumen_common::Result<Arc<dyn PdfDocument>>> {
+        Some(crate::pdf::open(source.clone()))
     }
 
     #[cfg(windows)]
