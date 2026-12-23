@@ -11,6 +11,8 @@ use crate::grid::{
 use crate::layers;
 use cssparser::{Parser, Token};
 use lumen_common::Url;
+use lumen_common::flow::{Flow, WritingMode};
+use lumen_common::matrix::Mat4;
 use lumen_common::style::{
     Appearance, BackgroundClip, BorderCollapse, BorderStyle, BoxShadow, BoxSizing, CaptionSide,
     Clear, Color, ColorScheme, ContainerType, ContentDistribution, CounterChange, Cursor,
@@ -212,6 +214,7 @@ props! {
     CaptionSide = "caption-side", true;
     TableLayout = "table-layout", false;
     Direction = "direction", true;
+    WritingMode = "writing-mode", true;
     UnicodeBidi = "unicode-bidi", false;
     Content = "content", false;
     CounterReset = "counter-reset", false;
@@ -674,6 +677,66 @@ pub(crate) fn lookup(name: &str) -> Option<PropName> {
     Some(PropName::Long(p))
 }
 
+/// Whether the (lowercase) longhand or shorthand `name` is flow-relative:
+/// [`lookup`] gives its properties in horizontal left-to-right text.
+pub(crate) fn is_flow_relative(name: &str) -> bool {
+    // (`inline-size` is a value of `contain`, not a prefix here.)
+    name.contains("block") && !name.starts_with("grid")
+        || name.contains("inline")
+        || matches!(
+            name,
+            "border-start-start-radius"
+                | "border-start-end-radius"
+                | "border-end-start-radius"
+                | "border-end-end-radius"
+        )
+}
+
+impl Prop {
+    /// The property a flow-relative declaration of `self` (what it sets in
+    /// horizontal left-to-right text) sets in `flow`.
+    pub fn in_flow(self, flow: Flow) -> Prop {
+        for group in [
+            &MARGIN,
+            &PADDING,
+            &INSET,
+            &BORDER_WIDTH,
+            &BORDER_STYLE,
+            &BORDER_COLOR,
+        ] {
+            if let Some(k) = group.iter().position(|p| *p == self) {
+                return group[flow.sides()[k]];
+            }
+        }
+        const RADII: [Prop; 4] = [
+            P::BorderTopLeftRadius,
+            P::BorderTopRightRadius,
+            P::BorderBottomRightRadius,
+            P::BorderBottomLeftRadius,
+        ];
+        if let Some(k) = RADII.iter().position(|p| *p == self) {
+            return RADII[flow.corner(k)];
+        }
+        if flow.mode.is_vertical() {
+            for (x, y) in [
+                (P::Width, P::Height),
+                (P::MinWidth, P::MinHeight),
+                (P::MaxWidth, P::MaxHeight),
+                (P::OverflowX, P::OverflowY),
+                (P::OverscrollBehaviorX, P::OverscrollBehaviorY),
+            ] {
+                if self == x {
+                    return y;
+                }
+                if self == y {
+                    return x;
+                }
+            }
+        }
+        self
+    }
+}
+
 /// CSS-wide keywords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wide {
@@ -895,6 +958,7 @@ pub(crate) enum Value {
     CaptionSide(CaptionSide),
     TableLayout(TableLayout),
     Direction(Direction),
+    WritingMode(WritingMode),
     UnicodeBidi(UnicodeBidi),
     GenContent(ContentSpec),
     /// `counter-*`; `None` = `none`.
@@ -906,8 +970,8 @@ pub(crate) enum Value {
     /// `transform`: the supported functions in order; `None` = `none` or a
     /// list with an unsupported function (rotations, skews, matrices, 3D).
     Transform(Option<Arc<[TransformFn]>>),
-    /// `transform-origin` (x, y; keywords as percentages, z dropped).
-    Origin(LenSpec, LenSpec),
+    /// `transform-origin` (x, y, z; keywords as percentages).
+    Origin(LenSpec, LenSpec, LenSpec),
     ObjectFit(ObjectFit),
     /// `object-position` (x, y).
     ObjectPos(layers::PosSpec, layers::PosSpec),
@@ -1004,17 +1068,36 @@ pub(crate) enum ClipPathSpec {
     Path(Arc<str>, Arc<[(f32, f32)]>),
 }
 
-/// SVG path data flattened to one polygon (px): curves (arcs come as
-/// curves) sampled by their control-polygon length, each subpath closed,
+/// SVG path data flattened to one polygon (px): each subpath closed,
 /// subpaths joined by bridges that are walked back at the end so they
 /// enclose nothing. Empty when nothing is drawn (the clip hides the box,
 /// as in Chrome); `None` for invalid data.
 fn flatten_path(d: &str) -> Option<Vec<(f32, f32)>> {
+    let subpaths: Vec<Vec<(f32, f32)>> = path_lines(d)?
+        .into_iter()
+        .map(|(points, _)| points)
+        .filter(|s| s.len() > 1)
+        .collect();
+    let mut out = Vec::new();
+    for sp in &subpaths {
+        out.extend_from_slice(sp);
+        out.push(sp[0]);
+    }
+    out.extend(subpaths.iter().rev().skip(1).map(|sp| sp[0]));
+    Some(out)
+}
+
+/// The subpaths of SVG path data as polylines (px), with whether each is
+/// closed: curves (arcs come as curves) are sampled by their
+/// control-polygon length. `None` for invalid data.
+#[allow(clippy::type_complexity)]
+pub(crate) fn path_lines(d: &str) -> Option<Vec<(Vec<(f32, f32)>, bool)>> {
     use svgtypes::{SimplePathSegment as S, SimplifyingPathParser};
-    let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
+    type Subpaths = Vec<(Vec<(f32, f32)>, bool)>;
+    let mut subpaths: Subpaths = Vec::new();
     let (mut cur, mut start, mut closed) = ((0.0f64, 0.0f64), (0.0f64, 0.0f64), true);
-    let sample = |subpaths: &mut Vec<Vec<(f32, f32)>>, n: usize, at: &dyn Fn(f64) -> (f64, f64)| {
-        if let Some(sp) = subpaths.last_mut() {
+    let sample = |subpaths: &mut Subpaths, n: usize, at: &dyn Fn(f64) -> (f64, f64)| {
+        if let Some((sp, _)) = subpaths.last_mut() {
             for k in 1..=n {
                 let (x, y) = at(k as f64 / n as f64);
                 sp.push((x as f32, y as f32));
@@ -1032,13 +1115,13 @@ fn flatten_path(d: &str) -> Option<Vec<(f32, f32)>> {
         let seg = seg.ok()?;
         if closed && !matches!(seg, S::MoveTo { .. } | S::ClosePath) {
             // Drawing after `Z` without `M` starts a subpath at the start.
-            subpaths.push(vec![(start.0 as f32, start.1 as f32)]);
+            subpaths.push((vec![(start.0 as f32, start.1 as f32)], false));
             cur = start;
             closed = false;
         }
         match seg {
             S::MoveTo { x, y } => {
-                subpaths.push(vec![(x as f32, y as f32)]);
+                subpaths.push((vec![(x as f32, y as f32)], false));
                 (cur, start, closed) = ((x, y), (x, y), false);
             }
             S::LineTo { x, y } => {
@@ -1079,17 +1162,13 @@ fn flatten_path(d: &str) -> Option<Vec<(f32, f32)>> {
             S::ClosePath => {
                 cur = start;
                 closed = true;
+                if let Some((_, closed)) = subpaths.last_mut() {
+                    *closed = true;
+                }
             }
         }
     }
-    let subpaths: Vec<Vec<(f32, f32)>> = subpaths.into_iter().filter(|s| s.len() > 1).collect();
-    let mut out = Vec::new();
-    for sp in &subpaths {
-        out.extend_from_slice(sp);
-        out.push(sp[0]);
-    }
-    out.extend(subpaths.iter().rev().skip(1).map(|sp| sp[0]));
-    Some(out)
+    Some(subpaths)
 }
 
 const GEOMETRY_BOXES: &[&str] = &[
@@ -1428,20 +1507,19 @@ pub(crate) enum FilterSpec {
     Op(FilterOp),
     Blur(LenSpec),
     DropShadow(ShadowSpec),
+    /// An SVG `<filter>`.
+    Url(Arc<str>),
 }
 
-/// `none | [ <filter-function> | <url> ]+`. A `url()` (SVG filter) is valid
-/// but not rendered: the other functions still apply, as in Chrome when the
-/// reference does not resolve.
+/// `none | [ <filter-function> | <url> ]+`.
 fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
     if try_kw(input, "none") {
         return Ok(Arc::from([]));
     }
     let mut out = Vec::new();
-    let mut urls = false;
     while !input.is_exhausted() {
-        if input.try_parse(|i| i.expect_url()).is_ok() {
-            urls = true;
+        if let Ok(url) = input.try_parse(|i| i.expect_url()) {
+            out.push(FilterSpec::Url(Arc::from(&*url)));
             continue;
         }
         let name = lower(&input.expect_function()?.clone()).to_string();
@@ -1488,7 +1566,7 @@ fn filter_list(input: &mut Parser<'_>) -> PResult<Arc<[FilterSpec]>> {
         })?;
         out.push(f);
     }
-    if out.is_empty() && !urls {
+    if out.is_empty() {
         return fail();
     }
     Ok(out.into())
@@ -1661,10 +1739,14 @@ fn text_overflow_kw(input: &mut Parser<'_>) -> PResult<TextOverflow> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TransformFn {
     Translate(LenSpec, LenSpec),
-    /// May be negative here; such transforms compute to `none`.
+    TranslateZ(LenSpec),
     Scale(f32, f32),
-    /// A rotation about the x or y axis showing the element's back.
-    Flip,
+    ScaleZ(f32),
+    /// Degrees about an axis other than z.
+    RotateAxis([f32; 3], f32),
+    /// `None` = `none`.
+    Perspective(Option<LenSpec>),
+    Matrix3d(Box<[f32; 16]>),
     /// A 2D rotation in degrees (kept as an angle so animations
     /// interpolate the turn, not the matrix).
     Rotate(f32),
@@ -1980,7 +2062,7 @@ fn size(input: &mut Parser<'_>, none_kw: bool) -> PResult<LenSpec> {
             "min-content" | "-webkit-min-content" => Ok(LenSpec::MinContent),
             "max-content" | "-webkit-max-content" => Ok(LenSpec::MaxContent),
             "fit-content" | "-webkit-fit-content" => Ok(LenSpec::FitContent),
-            "-webkit-fill-available" | "stretch" => Ok(LenSpec::Auto),
+            "-webkit-fill-available" | "stretch" => Ok(LenSpec::Stretch),
             "none" if none_kw => Ok(LenSpec::Auto),
             _ => fail(),
         };
@@ -2518,14 +2600,39 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
         P::TextOverflow => !one(&["clip", "ellipsis"]),
         P::WordBreak => one(&["auto-phrase"]),
         P::OutlineStyle => one(&[OUTLINE_AUTO]),
-        P::FlexBasis => one(&["content"]),
         P::FlexWrap => one(&["balance"]),
         P::TextTransform => one(&["math-auto"]),
         P::TextDecorationSkipInk => one(&["all"]),
         P::TextDecorationLine => has("blink") || has("-error"),
         P::TextUnderlinePosition => has("left") || has("right"),
         P::VerticalAlign => has("%") || has("-webkit-"),
-        P::FontStyle => has("oblique "),
+        P::FontStyle => has("oblique ") && !has("oblique 0"),
+        P::LetterSpacing | P::WordSpacing => has("%") && fixed(raw),
+        P::TextIndent => has("hanging") || has("each-line"),
+        // Layers without an image, image sets, and gradients whose
+        // spelling the computed form keeps.
+        P::BackgroundImage | P::MaskImage => {
+            let layers = crate::cssom_value::split_top(raw, ',');
+            let alone = |l: &&str| {
+                l.contains("gradient(")
+                    && !l.contains("-webkit-gradient(")
+                    && l.split_once('(').is_some_and(|(_, args)| {
+                        crate::cssom_value::split_top(args.trim_end_matches(')'), ',').len() == 1
+                    })
+            };
+            (fixed_images(raw))
+                && ((layers.len() > 1 && layers.iter().any(|l| l.eq_ignore_ascii_case("none")))
+                    || (prop == P::MaskImage && layers.len() > 1)
+                    || has("image-set(")
+                    || has("-webkit-linear-gradient(")
+                    || has("url()")
+                    || layers.iter().any(alone)
+                    || (has("linear-gradient(")
+                        && (has("(90deg") || has("(0deg") || has("(270deg")))
+                    || has("url(#")
+                    || has("url(\"#"))
+        }
+        P::Content => has("/ ") || has("/\"") || has("gradient(") || has("image-set("),
         P::BreakBefore | P::BreakAfter => !one(&["auto", "avoid", "page"]),
         P::BreakInside => has("avoid-"),
         // `normal` is also stored as zero.
@@ -2543,11 +2650,37 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
         P::Fill | P::Stroke => has("url(") || has("context-"),
         P::StrokeWidth => has("%"),
         P::Cursor => has("url("),
-        P::MaskImage | P::Filter | P::BackdropFilter => has("url(#") || has("url(\"#"),
-        P::BackgroundRepeat | P::MaskRepeat => has("space") || has("round"),
+        P::Filter | P::BackdropFilter => has("url(#") || has("url(\"#"),
+        P::BackgroundRepeat | P::MaskRepeat => has("space") || has("round") || has(","),
+        // `getComputedStyle()` lists every value, also without a layer.
+        P::BackgroundPositionX
+        | P::BackgroundPositionY
+        | P::BackgroundSize
+        | P::MaskPositionX
+        | P::MaskPositionY
+        | P::MaskSize => {
+            if !has(",") || !fixed(raw) {
+                return None;
+            }
+            let shown = |v: &str| match v {
+                "left" | "top" => "0%".to_owned(),
+                "center" => "50%".to_owned(),
+                "right" | "bottom" => "100%".to_owned(),
+                v => v.to_owned(),
+            };
+            let text = canon();
+            let list: Vec<String> = crate::cssom_value::split_top(&text, ',')
+                .into_iter()
+                .map(shown)
+                .collect();
+            return Some(list.join(", ").into());
+        }
         P::BorderImageRepeat => has("space") || has("round") || has("repeat"),
         P::BackgroundClip => has(","),
-        P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight => {
+        P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight | P::FlexBasis => {
+            if prop == P::FlexBasis && one(&["content"]) {
+                return Some("content".into());
+            }
             if one(&["stretch", "-webkit-fill-available"]) {
                 return Some("stretch".into());
             }
@@ -2568,6 +2701,10 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
             return (fixed(&t) && !positioned || t.starts_with("url(")).then(|| t.into());
         }
         P::AspectRatio => {
+            if has("calc(") {
+                let ratio = parse_number(&mut Parser::new(raw)).ok()?;
+                return Some(format!("{} / 1", crate::cssom_value::num(f64::from(ratio))).into());
+            }
             let auto = has("auto");
             let ratio = raw
                 .split_ascii_whitespace()
@@ -2601,11 +2738,35 @@ fn specified_text(prop: Prop, raw: &str, ctx: &ValueCtx<'_>) -> Option<Arc<str>>
         return None;
     }
     let text = canon();
-    if !text.contains("url(") {
+    let gradient = matches!(prop, P::BackgroundImage | P::MaskImage | P::Content)
+        && text.contains("gradient(");
+    if !text.contains("url(") && !gradient {
         return Some(text.into());
     }
-    let px = |_: &str| None;
-    Some(crate::other::computed(&text, &px, &px, ctx).into())
+    Some(crate::other::computed(&text, &|_| None, &crate::other::fixed_color, ctx).into())
+}
+
+/// Whether the lengths and colors of the images in `raw` need no element.
+fn fixed_images(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    ![
+        "calc(",
+        "currentcolor",
+        "light-dark(",
+        "em",
+        "rem",
+        "vw",
+        "vh",
+        "var(",
+    ]
+    .iter()
+    .any(|w| match *w {
+        // A unit follows a digit.
+        "em" | "rem" | "vw" | "vh" => lower
+            .match_indices(w)
+            .any(|(i, _)| i > 0 && lower.as_bytes()[i - 1].is_ascii_digit()),
+        w => lower.contains(w),
+    })
 }
 
 /// Whether `text` is one valid `<basic-shape>`.
@@ -2637,8 +2798,8 @@ fn expand_block(
     let mut out = Vec::with_capacity(sh.longhands().len());
     for (longhand, value) in values {
         if let Some(PropName::Long(p)) = lookup(longhand) {
-            let value = value.trim_start_matches(crate::cssom::IMPLICIT);
-            out.extend(parse_value_text(PropName::Long(p), value, ctx)?);
+            let value = value.replace(crate::cssom::IMPLICIT, "");
+            out.extend(parse_value_text(PropName::Long(p), &value, ctx)?);
         }
     }
     Ok(out)
@@ -2980,7 +3141,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             if !any {
                 return fail();
             }
-            V::Flag(isolates)
+            V::Integer(i32::from(isolates))
         }
         // The keywords as `lumen_common::style::Contain` bits.
         P::Contain => {
@@ -3222,6 +3383,7 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             "rtl" => Some(Direction::Rtl),
             _ => None,
         })?),
+        P::WritingMode => V::WritingMode(kw(input, WritingMode::from_css)?),
         P::UnicodeBidi => V::UnicodeBidi(kw(input, |s| {
             Some(match s {
                 "normal" => UnicodeBidi::Normal,
@@ -3327,17 +3489,13 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             let y = input
                 .try_parse(|i| parse_length(i, LP))
                 .unwrap_or(LenSpec::ZERO);
-            // A z length moves nothing without perspective.
-            let _ = input.try_parse(|i| {
-                parse_length(
-                    i,
-                    LenOpts {
-                        percent: false,
-                        negative: true,
-                    },
-                )
-            });
-            Some(Arc::from([TransformFn::Translate(x, y)]))
+            match input.try_parse(|i| parse_length(i, L)) {
+                Ok(z) => Some(Arc::from([
+                    TransformFn::Translate(x, y),
+                    TransformFn::TranslateZ(z),
+                ])),
+                Err(_) => Some(Arc::from([TransformFn::Translate(x, y)])),
+            }
         }),
         P::Rotate => V::Transform(if try_kw(input, "none") {
             None
@@ -3349,8 +3507,13 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
         } else {
             let x = scale_factor(input)?;
             let y = input.try_parse(scale_factor).unwrap_or(x);
-            let _ = input.try_parse(scale_factor);
-            Some(Arc::from([TransformFn::Scale(x, y)]))
+            match input.try_parse(scale_factor) {
+                Ok(z) => Some(Arc::from([
+                    TransformFn::Scale(x, y),
+                    TransformFn::ScaleZ(z),
+                ])),
+                Err(_) => Some(Arc::from([TransformFn::Scale(x, y)])),
+            }
         }),
         P::AnimationName
         | P::AnimationDuration
@@ -3366,8 +3529,8 @@ fn parse_model(prop: Prop, input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResul
             V::Anim(crate::keyframes::parse_transition_longhand(prop, input)?)
         }
         P::TransformOrigin => {
-            let (x, y) = transform_origin(input)?;
-            V::Origin(x, y)
+            let (x, y, z) = transform_origin(input)?;
+            V::Origin(x, y, z)
         }
     })
 }
@@ -3394,44 +3557,32 @@ fn rotate_property(input: &mut Parser<'_>) -> PResult<TransformFn> {
         Some(a) => a,
         None => input.try_parse(axis).unwrap_or([0.0, 0.0, 1.0]),
     };
-    Ok(if x == 0.0 && y == 0.0 {
-        rotation(if z < 0.0 { -deg } else { deg })
-    } else if half_turned(deg) {
-        TransformFn::Flip
-    } else {
-        TransformFn::Linear([1.0, 0.0, 0.0, 1.0])
-    })
+    Ok(rotation([x, y, z], deg))
 }
 
-/// A 2D rotation by `deg` clockwise (y down), kept as an angle: the
-/// cascade turns it into a matrix (quarter turns get exact sines and
-/// cosines, so `rotate(90deg)` paints as `matrix(0, 1, -1, 0, 0, 0)`) and
-/// animations interpolate the angle.
-fn rotation(deg: f32) -> TransformFn {
-    TransformFn::Rotate(deg)
-}
-
-/// `none | <transform-function>+` (see [`Value::Transform`]). 3D functions
-/// keep their x/y part (no perspective: z does not move or scale a box);
-/// rotations about the x or y axis only record whether they show the
-/// back; `perspective()` is ignored.
+/// `none | <transform-function>+` (see [`Value::Transform`]).
 fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
+    use TransformFn as F;
     if try_kw(input, "none") {
         return Ok(None);
     }
     let mut fns = Vec::new();
-    let mut any = false;
     while !input.is_exhausted() {
         let name = match input.next()? {
             Token::Function(name) => lower(name).into_owned(),
             _ => return fail(),
         };
-        any = true;
         input.parse_nested_block(|i| {
             let comma = |i: &mut Parser<'_>| i.try_parse(|i| i.expect_comma()).is_ok();
-            const Z: LenOpts = LenOpts {
-                percent: false,
-                negative: true,
+            let numbers = |i: &mut Parser<'_>, n: usize| -> PResult<Vec<f32>> {
+                let mut m = Vec::with_capacity(n);
+                for k in 0..n {
+                    if k > 0 {
+                        i.expect_comma()?;
+                    }
+                    m.push(parse_number(i)?);
+                }
+                Ok(m)
             };
             match name.as_str() {
                 "translate" => {
@@ -3441,67 +3592,50 @@ fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
                     } else {
                         LenSpec::ZERO
                     };
-                    fns.push(TransformFn::Translate(x, y));
+                    fns.push(F::Translate(x, y));
                 }
-                "translatex" => {
-                    fns.push(TransformFn::Translate(parse_length(i, LP)?, LenSpec::ZERO))
-                }
-                "translatey" => {
-                    fns.push(TransformFn::Translate(LenSpec::ZERO, parse_length(i, LP)?))
-                }
+                "translatex" => fns.push(F::Translate(parse_length(i, LP)?, LenSpec::ZERO)),
+                "translatey" => fns.push(F::Translate(LenSpec::ZERO, parse_length(i, LP)?)),
                 "translate3d" => {
                     let x = parse_length(i, LP)?;
                     i.expect_comma()?;
                     let y = parse_length(i, LP)?;
                     i.expect_comma()?;
-                    parse_length(i, Z)?;
-                    fns.push(TransformFn::Translate(x, y));
+                    fns.push(F::Translate(x, y));
+                    fns.push(F::TranslateZ(parse_length(i, L)?));
                 }
-                "translatez" => {
-                    parse_length(i, Z)?;
-                }
+                "translatez" => fns.push(F::TranslateZ(parse_length(i, L)?)),
                 "scale" => {
                     let x = scale_factor(i)?;
                     let y = if comma(i) { scale_factor(i)? } else { x };
-                    fns.push(TransformFn::Scale(x, y));
+                    fns.push(F::Scale(x, y));
                 }
-                "scalex" => fns.push(TransformFn::Scale(scale_factor(i)?, 1.0)),
-                "scaley" => fns.push(TransformFn::Scale(1.0, scale_factor(i)?)),
+                "scalex" => fns.push(F::Scale(scale_factor(i)?, 1.0)),
+                "scaley" => fns.push(F::Scale(1.0, scale_factor(i)?)),
                 "scale3d" => {
                     let x = scale_factor(i)?;
                     i.expect_comma()?;
                     let y = scale_factor(i)?;
                     i.expect_comma()?;
-                    scale_factor(i)?;
-                    fns.push(TransformFn::Scale(x, y));
+                    fns.push(F::Scale(x, y));
+                    fns.push(F::ScaleZ(scale_factor(i)?));
                 }
-                "scalez" => {
-                    scale_factor(i)?;
+                "scalez" => fns.push(F::ScaleZ(scale_factor(i)?)),
+                "matrix" => {
+                    let m = numbers(i, 6)?;
+                    plane_matrix(&[m[0], m[1], m[2], m[3], m[4], m[5]], &mut fns);
                 }
-                "matrix" | "matrix3d" => {
-                    let n = if name == "matrix" { 6 } else { 16 };
-                    let mut m = Vec::with_capacity(n);
-                    for k in 0..n {
-                        if k > 0 {
-                            i.expect_comma()?;
-                        }
-                        m.push(parse_number(i)?);
-                    }
-                    // (a, b, c, d, e, f) of the 2D part.
-                    let (a, b, c, d, e, f) = if n == 6 {
-                        (m[0], m[1], m[2], m[3], m[4], m[5])
+                "matrix3d" => {
+                    let m: [f32; 16] = numbers(i, 16)?
+                        .try_into()
+                        .map_err(|_| cssparser::ParseError::unexpected_token())?;
+                    if Mat4(m.map(f64::from)).is_2d() {
+                        plane_matrix(&[m[0], m[1], m[4], m[5], m[12], m[13]], &mut fns);
                     } else {
-                        (m[0], m[1], m[4], m[5], m[12], m[13])
-                    };
-                    let px = |v: f32| LenSpec::Len(crate::values::Len::px(v));
-                    fns.push(TransformFn::Translate(px(e), px(f)));
-                    if b.abs() < 1e-6 && c.abs() < 1e-6 {
-                        fns.push(TransformFn::Scale(a, d));
-                    } else {
-                        fns.push(TransformFn::Linear([a, b, c, d]));
+                        fns.push(F::Matrix3d(Box::new(m)));
                     }
                 }
-                "rotate" | "rotatez" => fns.push(rotation(parse_angle(i)?)),
+                "rotate" | "rotatez" => fns.push(F::Rotate(parse_angle(i)?)),
                 "skew" | "skewx" | "skewy" => {
                     let x = parse_angle(i)?;
                     let y = if name == "skew" && comma(i) {
@@ -3514,43 +3648,50 @@ fn transform(input: &mut Parser<'_>) -> PResult<Option<Arc<[TransformFn]>>> {
                     } else {
                         (x.to_radians().tan(), y.to_radians().tan())
                     };
-                    fns.push(TransformFn::Linear([1.0, ty, tx, 1.0]));
+                    fns.push(F::Linear([1.0, ty, tx, 1.0]));
                 }
-                "perspective" => while i.next().is_ok() {},
-                "rotatex" | "rotatey" => {
-                    if half_turned(parse_angle(i)?) {
-                        fns.push(TransformFn::Flip);
-                    }
-                }
+                "perspective" => fns.push(F::Perspective(if try_kw(i, "none") {
+                    None
+                } else {
+                    Some(parse_length(i, L_NONNEG)?)
+                })),
+                "rotatex" => fns.push(F::RotateAxis([1.0, 0.0, 0.0], parse_angle(i)?)),
+                "rotatey" => fns.push(F::RotateAxis([0.0, 1.0, 0.0], parse_angle(i)?)),
                 "rotate3d" => {
-                    let x = parse_number(i)?;
+                    let v = numbers(i, 3)?;
                     i.expect_comma()?;
-                    let y = parse_number(i)?;
-                    i.expect_comma()?;
-                    let z = parse_number(i)?;
-                    i.expect_comma()?;
-                    let deg = parse_angle(i)?;
-                    if x == 0.0 && y == 0.0 && z != 0.0 {
-                        fns.push(rotation(deg.copysign(z)));
-                    } else if half_turned(deg) {
-                        fns.push(TransformFn::Flip);
-                    }
+                    fns.push(rotation([v[0], v[1], v[2]], parse_angle(i)?));
                 }
                 _ => return fail(),
             }
             Ok(())
         })?;
     }
-    if !any {
+    if fns.is_empty() {
         return fail();
     }
     Ok(Some(fns.into()))
 }
 
+/// `matrix(a, b, c, d, e, f)` as a translation and a scale or linear part.
+fn plane_matrix(&[a, b, c, d, e, f]: &[f32; 6], fns: &mut Vec<TransformFn>) {
+    let px = |v: f32| LenSpec::Len(crate::values::Len::px(v));
+    fns.push(TransformFn::Translate(px(e), px(f)));
+    if b.abs() < 1e-6 && c.abs() < 1e-6 {
+        fns.push(TransformFn::Scale(a, d));
+    } else {
+        fns.push(TransformFn::Linear([a, b, c, d]));
+    }
+}
 
-/// A rotation that leaves the back facing the viewer.
-fn half_turned(deg: f32) -> bool {
-    deg.to_radians().cos() < -1e-4
+/// A rotation by `deg`, kept as an angle: animations interpolate it, and
+/// quarter turns get exact sines and cosines.
+fn rotation(axis: [f32; 3], deg: f32) -> TransformFn {
+    match axis {
+        [0.0, 0.0, 0.0] => TransformFn::Rotate(0.0),
+        [0.0, 0.0, z] => TransformFn::Rotate(deg * z.signum()),
+        axis => TransformFn::RotateAxis(axis, deg),
+    }
 }
 
 /// `<number> | <percentage>` of `scale()`.
@@ -3565,8 +3706,8 @@ fn scale_factor(input: &mut Parser<'_>) -> PResult<f32> {
 }
 
 /// `transform-origin`: one or two positions (keywords or
-/// `<length-percentage>`s) and an optional, ignored z `<length>`.
-fn transform_origin(input: &mut Parser<'_>) -> PResult<(LenSpec, LenSpec)> {
+/// `<length-percentage>`s) and an optional z `<length>`.
+fn transform_origin(input: &mut Parser<'_>) -> PResult<(LenSpec, LenSpec, LenSpec)> {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         X,
@@ -3592,9 +3733,9 @@ fn transform_origin(input: &mut Parser<'_>) -> PResult<(LenSpec, LenSpec)> {
     let (a, ak) = component(input)?;
     let Ok((b, bk)) = input.try_parse(component) else {
         return Ok(if ak == Kind::Y {
-            (center(), a)
+            (center(), a, LenSpec::ZERO)
         } else {
-            (a, center())
+            (a, center(), LenSpec::ZERO)
         });
     };
     let (x, y) = if ak == Kind::Y || bk == Kind::X {
@@ -3606,12 +3747,10 @@ fn transform_origin(input: &mut Parser<'_>) -> PResult<(LenSpec, LenSpec)> {
     } else {
         (a, b)
     };
-    const Z: LenOpts = LenOpts {
-        percent: false,
-        negative: true,
-    };
-    let _ = input.try_parse(|i| parse_length(i, Z));
-    Ok((x, y))
+    let z = input
+        .try_parse(|i| parse_length(i, L))
+        .unwrap_or(LenSpec::ZERO);
+    Ok((x, y, z))
 }
 
 fn flex_basis(input: &mut Parser<'_>) -> PResult<LenSpec> {
@@ -3856,6 +3995,14 @@ fn background(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Expanded> {
 }
 
 fn mask(input: &mut Parser<'_>, ctx: &ValueCtx<'_>) -> PResult<Expanded> {
+    let state = input.state();
+    let start = input.position();
+    while input.next_including_whitespace().is_ok() {}
+    let layers = crate::cssom_value::split_top(input.slice_from(start), ',').len();
+    input.reset(&state);
+    if layers > 1 {
+        return expand_block(Shorthand::Mask, "mask", input, ctx);
+    }
     let mut l = first_layer(input, |i| {
         layers::layer(
             i,
@@ -4649,6 +4796,13 @@ fn area_word(s: &str) -> Option<AreaWord> {
 /// `position-area` (one or two keywords; not `none`), canonicalized: a
 /// single axis keyword spans the whole other axis, a single generic
 /// keyword applies to both axes.
+/// The canonical text of a valid `position-area` other than `none`.
+pub(crate) fn position_area_text(text: &str) -> Option<String> {
+    let mut i = Parser::new(text);
+    let area = position_area(&mut i).ok()?;
+    i.is_exhausted().then(|| area.css_text())
+}
+
 pub(crate) fn position_area(input: &mut Parser<'_>) -> PResult<PositionArea> {
     use AreaWord as W;
     let first = kw(input, area_word)?;

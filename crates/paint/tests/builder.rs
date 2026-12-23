@@ -61,6 +61,7 @@ impl TreeBuilder {
             padding: EdgeSizes::ZERO,
             kind,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         });
         match parent {
@@ -108,6 +109,7 @@ impl TreeBuilder {
             }],
             text_range: 0..1,
             bidi_level: 0,
+            turn: 0,
         };
         self.add(
             Some(parent),
@@ -189,6 +191,7 @@ fn ops(list: &DisplayList) -> Vec<Op> {
             DisplayItem::Image { .. } => Op::Image,
             DisplayItem::TiledImage { tiling, .. } => Op::Tiled(tiling.tile),
             DisplayItem::PushMask { tiling, .. } => Op::Mask(tiling.tile),
+            DisplayItem::PushMaskLayers { layers } => Op::Mask(layers[0].tiling.tile),
             DisplayItem::PushClip { rect, .. } => Op::Push(*rect),
             DisplayItem::PopClip => Op::Pop,
             DisplayItem::Icon { icon, .. } => Op::Icon(*icon),
@@ -2098,6 +2101,7 @@ fn scale_around_the_transform_origin() {
     let top_left = TransformOrigin {
         x: LengthPercentage::ZERO,
         y: LengthPercentage::ZERO,
+        z: 0.0,
     };
     // Scaled ×2 from its top-left corner: (20, 20)–(60, 60).
     let red = transformed(
@@ -2476,6 +2480,7 @@ fn layers_cover_transformed_descendants() {
         transform_origin: TransformOrigin {
             x: LengthPercentage::ZERO,
             y: LengthPercentage::ZERO,
+            z: 0.0,
         },
         ..bg(RED)
     };
@@ -2498,6 +2503,30 @@ fn layers_cover_transformed_descendants() {
     assert_eq!(layers[1], Op::Filter(r(90.0, 5.0, 30.0, 70.0)));
 }
 
+/// A style with `transform: rotateY(<deg>)`, `preserve-3d` when `space`.
+fn turned(deg: f32, space: bool, style: ComputedStyle) -> ComputedStyle {
+    use lumen_common::style::{Space, Transform, TransformOp};
+    let half = LengthPercentage::Percent(0.5);
+    ComputedStyle {
+        transform: Some(Transform {
+            scale_x: 1.0,
+            scale_y: 1.0,
+            translate_x: LengthPercentage::ZERO,
+            translate_y: LengthPercentage::ZERO,
+        }),
+        transform_matrix: Some([TransformOp::RotateAxis([0.0, 1.0, 0.0], deg)].into()),
+        space: space.then(|| {
+            Arc::new(Space {
+                perspective: None,
+                origin_x: half,
+                origin_y: half,
+                preserve: true,
+            })
+        }),
+        ..style
+    }
+}
+
 /// A card flip: the face turned away with `backface-visibility: hidden`
 /// paints nothing, its subtree included; the flipped parent turns the back
 /// face toward the viewer.
@@ -2505,10 +2534,7 @@ fn layers_cover_transformed_descendants() {
 fn back_facing_hidden_faces_are_not_painted() {
     let mut tb = TreeBuilder::new();
     let html = root(&mut tb);
-    let flipper = ComputedStyle {
-        transform_flipped: true,
-        ..ComputedStyle::default()
-    };
+    let flipper = turned(180.0, true, bg(Color::TRANSPARENT));
     let card = tb.block(Some(html), flipper, r(0.0, 0.0, 100.0, 50.0));
     let face = |c| ComputedStyle {
         backface_hidden: true,
@@ -2516,12 +2542,63 @@ fn back_facing_hidden_faces_are_not_painted() {
     };
     let front = tb.block(Some(card), face(RED), r(0.0, 0.0, 100.0, 50.0));
     tb.block(Some(front), bg(GREEN), r(0.0, 0.0, 10.0, 10.0));
-    let back = ComputedStyle {
-        transform_flipped: true,
-        ..face(BLUE)
-    };
+    let back = turned(180.0, false, face(BLUE));
     tb.block(Some(card), back, r(0.0, 0.0, 100.0, 50.0));
-    assert_eq!(ops(&tb.build()), [Op::Fill(BLUE)]);
+    tb.tree.resolve_transforms();
+    let list = tb.build();
+    let fills: Vec<Op> = ops(&list)
+        .into_iter()
+        .filter(|op| matches!(op, Op::Fill(_)))
+        .collect();
+    assert_eq!(fills, [Op::Fill(BLUE)]);
+}
+
+/// The boxes of a 3D scene paint from the back to the front whatever their
+/// order in the document, also through a nested `preserve-3d` box; outside
+/// a scene depth does not count.
+#[test]
+fn scenes_paint_by_depth() {
+    use lumen_common::style::TransformOp;
+    let build = |preserve: bool| {
+        let mut tb = TreeBuilder::new();
+        let html = root(&mut tb);
+        let scene = tb.block(
+            Some(html),
+            turned(10.0, preserve, bg(Color::TRANSPARENT)),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
+        let at = |z: f32, inner: bool, c| ComputedStyle {
+            transform_matrix: Some([TransformOp::TranslateZ(z)].into()),
+            ..turned(0.0, inner, bg(c))
+        };
+        let near = tb.block(
+            Some(scene),
+            at(40.0, preserve, RED),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
+        // 40 - 90 = -50: the farthest.
+        tb.block(
+            Some(near),
+            at(-90.0, false, GREEN),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
+        tb.block(
+            Some(scene),
+            at(-20.0, false, BLUE),
+            r(0.0, 0.0, 100.0, 100.0),
+        );
+        tb.tree.resolve_transforms();
+        let list = tb.build();
+        ops(&list)
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Fill(c) => Some(c),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(build(true), [GREEN, BLUE, RED]);
+    assert_eq!(build(false), [RED, GREEN, BLUE]);
 }
 
 /// `isolation: isolate` keeps a negative z-index child above the box's

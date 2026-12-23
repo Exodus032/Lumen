@@ -6,10 +6,10 @@ use lumen_common::geom::Rect;
 use lumen_common::style::{
     BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow, ClipPath, Color,
     ColorOrigin, ColorSlot, ColorSpace, ComputedStyle, Content, ContentDistribution, ContentItem,
-    CornerRadius, CounterChange, DecorationThickness, Direction, Display,
-    FilterOp, FontFamily, GridAutoFlow, GridLine, ItemAlignment, LayerGeometry, LayerSize,
-    LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius,
-    SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign, transform_affine,
+    CornerRadius, CounterChange, DecorationThickness, Display, FilterOp, FontFamily, GridAutoFlow,
+    GridLine, ItemAlignment, LayerGeometry, LayerSize, LengthPercentage, LengthPercentageAuto,
+    LineHeight, MaskImage, ShapeRadius, SvgPaint, TimingFunction, TrackSize, TransformOrigin,
+    VerticalAlign, transform_mat4,
 };
 
 pub(crate) use crate::css_defaults::COMPUTED;
@@ -65,6 +65,15 @@ fn matrix(m: &[f32; 6]) -> String {
     format!("matrix({})", nums.join(", "))
 }
 
+/// `matrix()` for a flat matrix, else `matrix3d()`.
+fn matrix3d(m: &lumen_common::matrix::Mat4) -> String {
+    if m.is_2d() {
+        return matrix(&m.affine().0);
+    }
+    let nums: Vec<String> = m.0.iter().map(|v| g6(*v)).collect();
+    format!("matrix3d({})", nums.join(", "))
+}
+
 /// Six significant digits, formatted like C's `%.6g` (what Blink uses for
 /// computed matrix values): fixed notation for decimal exponents −4..=5,
 /// scientific otherwise, exponent always signed with at least two digits
@@ -109,13 +118,7 @@ pub(crate) fn color(c: Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
     } else {
-        format!(
-            "rgba({}, {}, {}, {})",
-            c.r,
-            c.g,
-            c.b,
-            alpha(c.a)
-        )
+        format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, alpha(c.a))
     }
 }
 
@@ -592,11 +595,6 @@ fn family(f: &FontFamily) -> String {
 /// The property a legacy name stands for.
 pub(crate) fn canonical(prop: &str) -> &str {
     match prop {
-        // The logical axes of horizontal text.
-        "overflow-block" => "overflow-y",
-        "overflow-inline" => "overflow-x",
-        "overscroll-behavior-block" => "overscroll-behavior-y",
-        "overscroll-behavior-inline" => "overscroll-behavior-x",
         "-webkit-box-decoration-break" => "box-decoration-break",
         "-webkit-writing-mode" => "writing-mode",
         "word-wrap" => "overflow-wrap",
@@ -608,7 +606,9 @@ pub(crate) fn canonical(prop: &str) -> &str {
         "page-break-inside" => "break-inside",
         _ => match prop.strip_prefix("-webkit-") {
             // Prefixed names Chrome computes are properties of their own.
-            Some(p) if !COMPUTED.iter().any(|(n, _)| *n == prop) && !p.starts_with("text-stroke") => {
+            Some(p)
+                if !COMPUTED.iter().any(|(n, _)| *n == prop) && !p.starts_with("text-stroke") =>
+            {
                 match p {
                     "mask-composite" | "line-clamp" | "text-decoration" => prop,
                     p => p,
@@ -622,16 +622,17 @@ pub(crate) fn canonical(prop: &str) -> &str {
 /// Resolved value of `prop` for an element with style `s` and (if rendered)
 /// first border box `rect`. `None` for unknown properties.
 pub(crate) fn value(s: &ComputedStyle, prop: &str, rect: Option<Rect>) -> Option<String> {
-    value_of(s, prop, rect, false)
+    value_of(s, prop, rect, None, false)
 }
 
 /// [`value`] for an element that may be replaced (`<img>`, `<video>`, form
 /// controls …): `width`/`height` resolve to used sizes even when it is
-/// `display: inline`.
+/// `display: inline`. `padding`: its used paddings.
 pub(crate) fn value_of(
     s: &ComputedStyle,
     prop: &str,
     rect: Option<Rect>,
+    padding: Option<lumen_common::geom::EdgeSizes>,
     replaced: bool,
 ) -> Option<String> {
     // Used sizes for rendered boxes (what browsers report for width/height).
@@ -639,21 +640,24 @@ pub(crate) fn value_of(
         if s.box_sizing == lumen_common::style::BoxSizing::BorderBox {
             return px(border_box);
         }
-        let pad = |e: LengthPercentage| match e {
+        let px_of = |e: LengthPercentage| match e {
             LengthPercentage::Px(p) => p,
             _ => 0.0,
         };
+        let pads = padding.unwrap_or_else(|| s.padding.map(px_of));
+        // Sizes are cut to the 1/64 px grid edge by edge.
+        let pad = lumen_common::layout::layout_unit;
         let (p0, p1, b0, b1) = if horizontal {
             (
-                pad(s.padding.left),
-                pad(s.padding.right),
+                pad(pads.left),
+                pad(pads.right),
                 s.border_width.left,
                 s.border_width.right,
             )
         } else {
             (
-                pad(s.padding.top),
-                pad(s.padding.bottom),
+                pad(pads.top),
+                pad(pads.bottom),
                 s.border_width.top,
                 s.border_width.bottom,
             )
@@ -662,15 +666,23 @@ pub(crate) fn value_of(
     };
     let legacy_break = prop.starts_with("page-break-");
     let prop = canonical(prop);
-    if let Some(text) = s.property_text(prop) {
+    if let Some(physical) = s.flow().physical_name(prop) {
+        return value_of(s, &physical, rect, padding, replaced);
+    }
+    // A list shorter than the background layers repeats.
+    let cut = |text: &str| {
+        matches!(
+            prop,
+            "background-position-x"
+                | "background-position-y"
+                | "background-size"
+                | "background-repeat"
+        ) && split_list(text).len() < background_layers(s)
+    };
+    if let Some(text) = s.property_text(prop).filter(|t| !cut(t)) {
         return Some(match prop {
             "perspective-origin" => perspective_origin(text, rect),
             "stroke-dasharray" | "stroke-dashoffset" => with_px(text),
-            "writing-mode" => match &**text {
-                "tb" | "tb-rl" => "vertical-rl".into(),
-                "lr" | "lr-tb" | "rl" | "rl-tb" => "horizontal-tb".into(),
-                t => t.to_owned(),
-            },
             _ => text.to_string(),
         });
     }
@@ -722,12 +734,13 @@ pub(crate) fn value_of(
                 let zero = TransformOrigin {
                     x: LengthPercentage::Px(0.0),
                     y: LengthPercentage::Px(0.0),
+                    z: 0.0,
                 };
-                // `transform_affine` takes document coordinates; the
+                // `transform_mat4` takes document coordinates; the
                 // serialized matrix is origin-free, so anchor the box at 0.
                 let box_rect = Rect::new(0.0, 0.0, r.width, r.height);
                 match (&s.transform_matrix, s.transform) {
-                    (Some(ops), _) => matrix(&transform_affine(ops, zero, &box_rect).0),
+                    (Some(ops), _) => matrix3d(&transform_mat4(ops, zero, &box_rect)),
                     (None, Some(t)) => matrix(&[
                         t.scale_x,
                         0.0,
@@ -783,13 +796,14 @@ pub(crate) fn value_of(
             value(s, "outline-style", rect)?,
             color_prop(s, ColorSlot::OutlineColor, s.outline_color)
         ),
-        "border-block-start" | "border-block-end" | "border-inline-start"
-        | "border-inline-end" => format!(
-            "{} {} {}",
-            value(s, &format!("{prop}-width"), rect)?,
-            value(s, &format!("{prop}-style"), rect)?,
-            value(s, &format!("{prop}-color"), rect)?
-        ),
+        "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" => {
+            format!(
+                "{} {} {}",
+                value(s, &format!("{prop}-width"), rect)?,
+                value(s, &format!("{prop}-style"), rect)?,
+                value(s, &format!("{prop}-color"), rect)?
+            )
+        }
         "border-block" | "border-inline" => {
             let start = value(s, &format!("{prop}-start"), rect)?;
             if value(s, &format!("{prop}-end"), rect)? == start {
@@ -807,11 +821,20 @@ pub(crate) fn value_of(
             }
             format!("{out} {}", value(s, "column-rule-color", rect)?)
         }
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline"
-        | "scroll-margin-block" | "scroll-margin-inline" | "scroll-padding-block"
-        | "scroll-padding-inline" | "contain-intrinsic-size" => {
+        "margin-block"
+        | "margin-inline"
+        | "padding-block"
+        | "padding-inline"
+        | "scroll-margin-block"
+        | "scroll-margin-inline"
+        | "scroll-padding-block"
+        | "scroll-padding-inline"
+        | "contain-intrinsic-size" => {
             let (a, b) = if prop == "contain-intrinsic-size" {
-                ("contain-intrinsic-width".into(), "contain-intrinsic-height".into())
+                (
+                    "contain-intrinsic-width".into(),
+                    "contain-intrinsic-height".into(),
+                )
             } else {
                 (format!("{prop}-start"), format!("{prop}-end"))
             };
@@ -829,11 +852,7 @@ pub(crate) fn value_of(
         ),
         "text-emphasis" => {
             let style = value(s, "text-emphasis-style", rect)?;
-            if style == "none" || s.property_text("text-emphasis-color").is_none() {
-                style
-            } else {
-                format!("{style} {}", value(s, "text-emphasis-color", rect)?)
-            }
+            format!("{style} {}", value(s, "text-emphasis-color", rect)?)
         }
         "font-variant" => {
             let parts: Vec<String> = [
@@ -954,6 +973,12 @@ pub(crate) fn value_of(
         "contain" => {
             use lumen_common::style::Contain as C;
             let bits = s.contain.0;
+            let content = C::LAYOUT | C::STYLE | C::PAINT;
+            let bits = match bits {
+                b if b == content => C::CONTENT,
+                b if b == content | C::SIZE => C::STRICT,
+                b => b,
+            };
             let names = [
                 (C::STRICT, "strict"),
                 (C::CONTENT, "content"),
@@ -981,6 +1006,7 @@ pub(crate) fn value_of(
                 "transition-duration",
                 "transition-timing-function",
                 "transition-delay",
+                "transition-behavior",
             ],
             rect,
             |p, _| {
@@ -988,7 +1014,11 @@ pub(crate) fn value_of(
                 if p[0] != "all" {
                     out.push(p[0]);
                 }
-                for (v, default) in [(p[1], "0s"), (p[2], "ease"), (p[3], "0s")] {
+                // The first time is the duration.
+                if p[1] != "0s" || p[3] != "0s" {
+                    out.push(p[1]);
+                }
+                for (v, default) in [(p[2], "ease"), (p[3], "0s"), (p[4], "normal")] {
                     if v != default {
                         out.push(v);
                     }
@@ -1201,9 +1231,12 @@ pub(crate) fn value_of(
             DecorationThickness::FromFont => "from-font".into(),
             DecorationThickness::Length(l) => lp(l),
         },
-        "text-decoration-skip-ink" => {
-            if s.text_decoration_ink { "none" } else { "auto" }.into()
+        "text-decoration-skip-ink" => if s.text_decoration_ink {
+            "none"
+        } else {
+            "auto"
         }
+        .into(),
         "text-underline-offset" => s.text_underline_offset.map_or("auto".into(), lp),
         "text-underline-position" => kebab(s.text_underline_position),
         // The initial `currentcolor` is stored as black.
@@ -1212,12 +1245,13 @@ pub(crate) fn value_of(
         {
             color(s.color)
         }
-        "column-rule-color" => {
-            color_prop(s, ColorSlot::ColumnRuleColor, s.column_rule_color)
+        "column-rule-color" => color_prop(s, ColorSlot::ColumnRuleColor, s.column_rule_color),
+        "print-color-adjust" => if s.print_color_adjust_exact {
+            "exact"
+        } else {
+            "economy"
         }
-        "print-color-adjust" => {
-            if s.print_color_adjust_exact { "exact" } else { "economy" }.into()
-        }
+        .into(),
         "break-before" => kebab(s.break_before),
         "break-after" => kebab(s.break_after),
         "-webkit-text-decorations-in-effect" => {
@@ -1316,7 +1350,7 @@ pub(crate) fn value_of(
             "{} {} {}",
             num(s.flex_grow),
             num(s.flex_shrink),
-            lpa(s.flex_basis, "auto")
+            value(s, "flex-basis", rect)?
         ),
         "flex-flow" => format!(
             "{} {}",
@@ -1330,9 +1364,7 @@ pub(crate) fn value_of(
         "align-self" => s.align_self.map_or("auto".into(), alignment),
         "justify-items" => alignment(s.justify_items),
         "justify-self" => s.justify_self.map_or("auto".into(), alignment),
-        "row-gap" if s.column_gap_normal && s.row_gap == LengthPercentage::Px(0.0) => {
-            "normal".into()
-        }
+        "row-gap" if s.row_gap == LengthPercentage::Px(0.0) => "normal".into(),
         "row-gap" => lp(s.row_gap),
         "column-gap" => {
             if s.column_gap_normal {
@@ -1455,6 +1487,7 @@ pub(crate) fn value_of(
         "grid-area" => grid_area_text(s),
         "grid-template-areas" => grid_areas(&s.grid_template_areas),
         "direction" => kebab(s.direction),
+        "writing-mode" => s.writing_mode.css_text().into(),
         "unicode-bidi" => kebab(s.unicode_bidi),
         // As specified (the used scheme is `s.color_scheme`).
         "color-scheme" => {
@@ -1481,13 +1514,17 @@ pub(crate) fn value_of(
             }
         }
         "content" => content(&s.content),
-        "background-position" => layers_of(s, |g| {
-            format!(
-                "{} {}",
-                lp(g.position_x),
-                lp(g.position_y)
-            )
-        }),
+        "background-position" => {
+            let (x, y) = (
+                value(s, "background-position-x", rect)?,
+                value(s, "background-position-y", rect)?,
+            );
+            let (x, y) = (split_list(&x), split_list(&y));
+            (0..x.len().max(y.len()))
+                .map(|i| format!("{} {}", x[i % x.len()], y[i % y.len()]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
         "background-position-x" => layers_of(s, |g| lp(g.position_x)),
         "background-position-y" => layers_of(s, |g| lp(g.position_y)),
         "background-size" => layers_of(s, layer_size),
@@ -1540,11 +1577,7 @@ pub(crate) fn value_of(
         }
         "mask-position" => {
             let g = s.mask_geometry();
-            format!(
-                "{} {}",
-                lp(g.position_x),
-                lp(g.position_y)
-            )
+            format!("{} {}", lp(g.position_x), lp(g.position_y))
         }
         "-webkit-mask-position-x" => lp(s.mask_geometry().position_x),
         "-webkit-mask-position-y" => lp(s.mask_geometry().position_y),
@@ -1587,7 +1620,15 @@ pub(crate) fn value_of(
         "fill" => svg_paint(s, s.fill),
         "stroke" => svg_paint(s, s.stroke),
         "stroke-width" => px(s.stroke_width.unwrap_or(1.0)),
-        "transform-origin" => origin(s.transform_origin.x, s.transform_origin.y, rect),
+        "transform-origin" => {
+            let o = s.transform_origin;
+            let flat = origin(o.x, o.y, rect);
+            if o.z == 0.0 {
+                flat
+            } else {
+                format!("{flat} {}", px(o.z))
+            }
+        }
         "perspective-origin" => origin(
             LengthPercentage::Percent(0.5),
             LengthPercentage::Percent(0.5),
@@ -1612,77 +1653,60 @@ pub(crate) fn value_of(
         "transition-duration" => return transitions(s, prop, |t| seconds(t.duration)),
         "transition-delay" => return transitions(s, prop, |t| seconds(t.delay)),
         "transition-timing-function" => return transitions(s, prop, |t| timing(t.timing)),
-        // Logical properties: horizontal writing mode, by `direction`.
-        "margin-block-start" => lpa(s.margin.top, "auto"),
-        "margin-block-end" => lpa(s.margin.bottom, "auto"),
-        "margin-inline-start" => lpa(inline_pair(s, s.margin.left, s.margin.right).0, "auto"),
-        "margin-inline-end" => lpa(inline_pair(s, s.margin.left, s.margin.right).1, "auto"),
-        "padding-block-start" => lp(s.padding.top),
-        "padding-block-end" => lp(s.padding.bottom),
-        "padding-inline-start" => lp(inline_pair(s, s.padding.left, s.padding.right).0),
-        "padding-inline-end" => lp(inline_pair(s, s.padding.left, s.padding.right).1),
         "inset" => collapse4([
             lpa(s.inset.top, "auto"),
             lpa(s.inset.right, "auto"),
             lpa(s.inset.bottom, "auto"),
             lpa(s.inset.left, "auto"),
         ]),
+        "marker" => {
+            let get = |end: &str| value(s, &format!("marker-{end}"), rect);
+            let (start, mid, end) = (get("start")?, get("mid")?, get("end")?);
+            let same = start == mid && mid == end;
+            if same { start } else { String::new() }
+        }
+        "animation-range" => list_shorthand(
+            s,
+            &["animation-range-start", "animation-range-end"],
+            rect,
+            |p, _| {
+                let named = !p[0].contains(['%', ' ']);
+                if p[1] == "normal" || p[0] == p[1] && named {
+                    p[0].to_owned()
+                } else {
+                    p.join(" ")
+                }
+            },
+        )?,
+        "scroll-timeline" | "view-timeline" => {
+            let of = |end: &str| format!("{prop}-{end}");
+            let (name, axis, inset) = (of("name"), of("axis"), of("inset"));
+            let all = [&*name, &*axis, &*inset];
+            let n = if prop == "view-timeline" { 3 } else { 2 };
+            list_shorthand(s, &all[..n], rect, |p, _| {
+                let rest = p[1..].iter().zip(["block", "auto"]);
+                let shown = rest.filter(|(v, initial)| *v != initial).map(|(v, _)| *v);
+                std::iter::once(p[0])
+                    .chain(shown)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })?
+        }
+        "offset" => {
+            let get = |p: &str| value(s, p, rect);
+            let (path, distance) = (get("offset-path")?, get("offset-distance")?);
+            let (rotate, anchor) = (get("offset-rotate")?, get("offset-anchor")?);
+            let mut out = format!("{path} {distance} {rotate}");
+            if anchor != "auto" {
+                out = format!("{out} / {anchor}");
+            }
+            out
+        }
         "inset-block" | "inset-inline" => {
-            let (a, b) = if prop == "inset-block" {
-                (s.inset.top, s.inset.bottom)
-            } else {
-                inline_pair(s, s.inset.left, s.inset.right)
-            };
-            let (a, b) = (lpa(a, "auto"), lpa(b, "auto"));
+            let side = |end: &str| value(s, &format!("{prop}-{end}"), rect);
+            let (a, b) = (side("start")?, side("end")?);
             if a == b { a } else { format!("{a} {b}") }
         }
-        "inset-block-start" => lpa(s.inset.top, "auto"),
-        "inset-block-end" => lpa(s.inset.bottom, "auto"),
-        "inset-inline-start" => lpa(inline_pair(s, s.inset.left, s.inset.right).0, "auto"),
-        "inset-inline-end" => lpa(inline_pair(s, s.inset.left, s.inset.right).1, "auto"),
-        "border-block-start-width" => px(s.border_width.top),
-        "border-block-end-width" => px(s.border_width.bottom),
-        "border-inline-start-width" => {
-            px(inline_pair(s, s.border_width.left, s.border_width.right).0)
-        }
-        "border-inline-end-width" => {
-            px(inline_pair(s, s.border_width.left, s.border_width.right).1)
-        }
-        "border-block-start-style" => border_style(s.border_style.top),
-        "border-block-end-style" => border_style(s.border_style.bottom),
-        "border-inline-start-style" => {
-            border_style(inline_pair(s, s.border_style.left, s.border_style.right).0)
-        }
-        "border-inline-end-style" => {
-            border_style(inline_pair(s, s.border_style.left, s.border_style.right).1)
-        }
-        "border-block-start-color" => color_prop(s, ColorSlot::BorderTop, s.border_color.top),
-        "border-block-end-color" => color_prop(s, ColorSlot::BorderBottom, s.border_color.bottom),
-        "border-inline-start-color" | "border-inline-end-color" => {
-            let start = prop == "border-inline-start-color";
-            let left = (s.direction == Direction::Ltr) == start;
-            if left {
-                color_prop(s, ColorSlot::BorderLeft, s.border_color.left)
-            } else {
-                color_prop(s, ColorSlot::BorderRight, s.border_color.right)
-            }
-        }
-        "border-start-start-radius" => radius(corner(s, 0, 1)),
-        "border-start-end-radius" => radius(corner(s, 1, 0)),
-        "border-end-end-radius" => radius(corner(s, 2, 3)),
-        "border-end-start-radius" => radius(corner(s, 3, 2)),
-        "inline-size" => match rect {
-            Some(r) if !inline_unrendered => used(r.width, true),
-            _ => lpa(s.width, "auto"),
-        },
-        "block-size" => match rect {
-            Some(r) if !inline_unrendered => used(r.height, false),
-            _ => lpa(s.height, "auto"),
-        },
-        "min-inline-size" => lpa(s.min_width, "auto"),
-        "min-block-size" => lpa(s.min_height, "auto"),
-        "max-inline-size" => lpa(s.max_width, "none"),
-        "max-block-size" => lpa(s.max_height, "none"),
         // Properties Lumen does not model: Chrome's value on a plain
         // element; colors that default to `currentColor` follow `color`.
         "text-emphasis-color" | "-webkit-text-stroke-color" | "row-rule-color" => color(s.color),
@@ -1737,17 +1761,20 @@ fn layers_of(s: &ComputedStyle, f: impl Fn(&LayerGeometry) -> String) -> String 
 
 /// `value` once per background layer (Chrome lists every layer).
 fn per_layer(s: &ComputedStyle, value: &str) -> String {
-    let n = usize::from(s.background_image.is_some())
+    repeat_list(value, background_layers(s))
+}
+
+/// Number of `background-image` layers with an image.
+fn background_layers(s: &ComputedStyle) -> usize {
+    usize::from(s.background_image.is_some())
         + s.background_layers.len()
-        + s.background_gradients.len();
-    repeat_list(value, n)
+        + s.background_gradients.len()
 }
 
 /// `value` repeated `n` times as a comma-separated list (once for `n` ≤ 1).
 fn repeat_list(value: &str, n: usize) -> String {
     vec![value; n.max(1)].join(", ")
 }
-
 
 fn layer_size(g: &LayerGeometry) -> String {
     match g.size {
@@ -1802,7 +1829,8 @@ fn filters(ops: &[FilterOp]) -> String {
     let parts: Vec<String> = ops
         .iter()
         .filter_map(|op| {
-            Some(match *op {
+            Some(match op.clone() {
+                FilterOp::Svg(f) => format!("url(\"{}\")", f.url),
                 FilterOp::Grayscale(v) => format!("grayscale({})", num(v)),
                 FilterOp::Sepia(v) => format!("sepia({})", num(v)),
                 FilterOp::Saturate(v) => format!("saturate({})", num(v)),
@@ -1820,7 +1848,7 @@ fn filters(ops: &[FilterOp]) -> String {
                 } => {
                     format!("drop-shadow({} {} {} {})", color(c), px(x), px(y), px(blur))
                 }
-                FilterOp::Blend(_) | FilterOp::Affine(_) => return None,
+                FilterOp::Blend(_) | FilterOp::Map(_) => return None,
             })
         })
         .collect();
@@ -1877,10 +1905,13 @@ fn clip_path(c: &ClipPath) -> String {
 /// rendered box: its used px (Chrome gives `auto` margins and percentages as
 /// px). `None` for other properties.
 pub(crate) fn used_edge(
+    s: &ComputedStyle,
     prop: &str,
     margin: lumen_common::geom::EdgeSizes,
     padding: lumen_common::geom::EdgeSizes,
 ) -> Option<String> {
+    let physical = s.flow().physical_name(prop);
+    let prop = physical.as_deref().unwrap_or(prop);
     let (edges, side) = match prop.split_once('-') {
         Some(("margin", side)) => (margin, side),
         Some(("padding", side)) => (padding, side),
@@ -1893,6 +1924,11 @@ pub(crate) fn used_edge(
         "right" => px(edges.right),
         "bottom" => px(edges.bottom),
         "left" => px(edges.left),
+        "block" | "inline" => {
+            let end = |end: &str| used_edge(s, &format!("{prop}-{end}"), margin, padding);
+            let (a, b) = (end("start")?, end("end")?);
+            if a == b { a } else { format!("{a} {b}") }
+        }
         "" => collapse4([
             px(edges.top),
             px(edges.right),
@@ -1913,6 +1949,8 @@ pub(crate) fn used_inset(
     prop: &str,
     insets: lumen_common::geom::Edges<Option<f32>>,
 ) -> Option<String> {
+    let physical = s.flow().physical_name(prop);
+    let prop = physical.as_deref().unwrap_or(prop);
     let side = |v: Option<f32>, computed: LengthPercentageAuto| {
         v.map_or_else(|| lpa(computed, "auto"), px)
     };
@@ -1920,20 +1958,16 @@ pub(crate) fn used_inset(
     let right = || side(insets.right, s.inset.right);
     let bottom = || side(insets.bottom, s.inset.bottom);
     let left = || side(insets.left, s.inset.left);
-    let pair = |a: String, b: String| if a == b { a } else { format!("{a} {b}") };
-    let inline = || inline_pair(s, left(), right());
     Some(match prop {
-        "top" | "inset-block-start" => top(),
+        "top" => top(),
         "right" => right(),
-        "bottom" | "inset-block-end" => bottom(),
+        "bottom" => bottom(),
         "left" => left(),
-        "inset-inline-start" => inline().0,
-        "inset-inline-end" => inline().1,
         "inset" => collapse4([top(), right(), bottom(), left()]),
-        "inset-block" => pair(top(), bottom()),
-        "inset-inline" => {
-            let (start, end) = inline();
-            pair(start, end)
+        "inset-block" | "inset-inline" => {
+            let end = |end: &str| used_inset(s, &format!("{prop}-{end}"), insets);
+            let (a, b) = (end("start")?, end("end")?);
+            if a == b { a } else { format!("{a} {b}") }
         }
         _ => return None,
     })
@@ -2045,25 +2079,6 @@ fn transitions(
         Some(list) if !list.is_empty() => Some(list.iter().map(f).collect::<Vec<_>>().join(", ")),
         _ => chrome_default(prop),
     }
-}
-
-/// `(inline-start, inline-end)` of a physical `(left, right)` pair.
-fn inline_pair<T>(s: &ComputedStyle, left: T, right: T) -> (T, T) {
-    if s.direction == Direction::Rtl {
-        (right, left)
-    } else {
-        (left, right)
-    }
-}
-
-/// The physical corner (`border_radius` index: tl, tr, br, bl) of a
-/// logical one: `ltr` in left-to-right text, `rtl` otherwise.
-fn corner(s: &ComputedStyle, ltr: usize, rtl: usize) -> CornerRadius {
-    s.border_radius[if s.direction == Direction::Rtl {
-        rtl
-    } else {
-        ltr
-    }]
 }
 
 /// Every `background-image` layer in list order (Chrome's serialization:
@@ -2319,7 +2334,7 @@ mod tests {
 
         use lumen_common::style::{BoxShadow, TransitionItem};
         let mut s = ComputedStyle {
-            direction: Direction::Rtl,
+            direction: lumen_common::style::Direction::Rtl,
             ..ComputedStyle::default()
         };
         s.margin.right = LengthPercentageAuto::Px(7.0);
@@ -2336,6 +2351,17 @@ mod tests {
             "rgb(255, 0, 0) 1px 2px 3px 0px inset"
         );
         assert_eq!(value(&s, "margin-inline-start", None).unwrap(), "7px");
+        let mut text = |name, v: &str| s.set_property_text(name, false, Some(v.into()));
+        text("view-timeline-name", "--a, --b");
+        text("view-timeline-axis", "block, inline");
+        text("animation-range-start", "entry 10%");
+        text("animation-range-end", "exit 20%");
+        assert_eq!(value(&s, "view-timeline", None).unwrap(), "--a, --b inline");
+        assert_eq!(
+            value(&s, "animation-range", None).unwrap(),
+            "entry 10% exit 20%"
+        );
+        assert_eq!(value(&s, "marker", None).unwrap(), "none");
         assert_eq!(value(&s, "background-position", None).unwrap(), "0% 0%");
         assert_eq!(value(&s, "transition-duration", None).unwrap(), "0s");
         assert_eq!(value(&s, "will-change", None).unwrap(), "auto");

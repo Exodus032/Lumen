@@ -277,6 +277,7 @@ fn css_triangles_from_transparent_side_borders() {
 #[test]
 fn affine_layers_rotate_their_content() {
     use lumen_common::geom::Affine;
+    use lumen_common::matrix::Projective;
     use lumen_common::style::FilterOp;
     // A quarter turn clockwise about (20, 20).
     let m = Affine::translate(20.0, 20.0)
@@ -285,7 +286,7 @@ fn affine_layers_rotate_their_content() {
     let items = vec![
         rect(0.0, 0.0, 40.0, 40.0, Color::rgb(255, 255, 255)),
         DisplayItem::PushFilter {
-            ops: vec![FilterOp::Affine(m)].into(),
+            ops: vec![FilterOp::Map(Projective::of_affine(&m))].into(),
             bounds: Rect::new(10.0, 18.0, 20.0, 4.0),
         },
         rect(10.0, 18.0, 20.0, 4.0, Color::rgb(0, 0, 200)),
@@ -297,6 +298,171 @@ fn affine_layers_rotate_their_content() {
     // The unrotated bar's ends are backdrop again.
     assert_close(buf.at(12, 20), [255, 255, 255], 0);
     assert_close(buf.at(28, 20), [255, 255, 255], 0);
+}
+
+/// A layer seen in perspective: the side turned away is narrower, what lies
+/// behind the viewer is not drawn, and content outside the target counts
+/// when the map brings it in.
+#[test]
+fn projected_layers_shrink_with_distance() {
+    use lumen_common::matrix::Mat4;
+    use lumen_common::style::FilterOp;
+    let turn = |deg: f64| {
+        Mat4::perspective(100.0)
+            .after(&Mat4::rotate([0.0, 1.0, 0.0], deg))
+            .about(50.0, 50.0, 0.0)
+            .plane()
+    };
+    let draw = |map, bounds: Rect| {
+        let items = vec![
+            DisplayItem::PushFilter {
+                ops: vec![FilterOp::Map(map)].into(),
+                bounds,
+            },
+            rect(
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                Color::rgb(0, 0, 200),
+            ),
+            DisplayItem::PopClip,
+        ];
+        render(items, 100, 100)
+    };
+    let filled = |buf: &Buf, x: u32| {
+        (0..100)
+            .filter(|&y| channels(buf.at(x, y))[0] < 128)
+            .count()
+    };
+    let buf = draw(turn(45.0), Rect::new(20.0, 20.0, 60.0, 60.0));
+    // The right edge at x = 30·cos 45° goes back: 60 / (1 + 0.212) tall.
+    let left = filled(&buf, 25);
+    let right = filled(&buf, 66);
+    assert!((72..=77).contains(&left), "near side {left}");
+    assert!((48..=52).contains(&right), "far side {right}");
+    assert_eq!(
+        channels(buf.at(69, 50))[0],
+        255,
+        "ends at 50 + 21.2 / 1.212"
+    );
+    // Moved in from far outside the target.
+    let far = Mat4::translate(-1000.0, 0.0, 0.0)
+        .after(&Mat4::rotate([1.0, 0.0, 0.0], 0.0))
+        .plane();
+    let buf = draw(far, Rect::new(1010.0, 10.0, 20.0, 20.0));
+    assert_close(buf.at(20, 20), [0, 0, 200], 0);
+    // Turned past the viewer: only the part in front shows, none mirrored.
+    let buf = draw(turn(-89.0), Rect::new(50.0, 40.0, 400.0, 20.0));
+    assert!(filled(&buf, 20) == 0, "nothing on the other side");
+}
+
+/// Mask layers combine by `mask-composite`: `exclude` of a box and the one
+/// inside it leaves the frame between them.
+#[test]
+fn mask_layers_are_composited() {
+    use lumen_common::display::{MaskPaint, MaskSource};
+    use lumen_common::style::{ColorStop, Gradient, GradientKind, LinearDirection, MaskComposite};
+    let layer = |area: Rect, composite| MaskPaint {
+        source: MaskSource::Gradient(Arc::new(solid_gradient())),
+        tiling: ImageTiling {
+            area,
+            tile: area,
+            repeat_x: true,
+            repeat_y: true,
+        },
+        composite,
+    };
+    fn solid_gradient() -> Gradient {
+        let stop = || ColorStop {
+            color: Color::BLACK,
+            position: None,
+        };
+        Gradient {
+            kind: GradientKind::Linear(LinearDirection::Angle(180.0)),
+            stops: vec![stop(), stop()],
+            repeating: false,
+            hints: Vec::new(),
+            interpolation: None,
+        }
+    }
+    let draw = |composite| {
+        let layers = [
+            layer(Rect::new(20.0, 20.0, 10.0, 10.0), composite),
+            layer(Rect::new(10.0, 10.0, 30.0, 30.0), MaskComposite::Add),
+        ];
+        let buf = render(
+            vec![
+                DisplayItem::PushMaskLayers {
+                    layers: layers.into(),
+                },
+                rect(0.0, 0.0, 50.0, 50.0, Color::rgb(200, 0, 0)),
+                DisplayItem::PopClip,
+            ],
+            50,
+            50,
+        );
+        [(5, 5), (15, 25), (25, 25)].map(|(x, y)| channels(buf.at(x, y))[1] < 128)
+    };
+    assert_eq!(draw(MaskComposite::Exclude), [false, true, false]);
+    assert_eq!(draw(MaskComposite::Add), [false, true, true]);
+    assert_eq!(draw(MaskComposite::Intersect), [false, false, true]);
+    assert_eq!(draw(MaskComposite::Subtract), [false, false, false]);
+}
+
+/// An SVG filter draws in its region around the box, in the page's px at
+/// any scale; a missing one leaves the box as it is.
+#[test]
+fn svg_filters_run_on_layers() {
+    use lumen_common::dom::{Attribute, Document, ElementData, Namespace, NodeData};
+    use lumen_common::filter::SvgFilter;
+    use lumen_common::style::FilterOp;
+    let mut doc = Document::new(lumen_common::Url::parse("https://example.com/").unwrap());
+    let mut add = |parent, name: &str, attrs: &[(&str, &str)]| {
+        let attrs = attrs.iter().map(|&(n, v)| Attribute::new(n, v)).collect();
+        let mut e = ElementData::new(name, attrs);
+        e.namespace = Namespace::Svg;
+        let n = doc.create_node(NodeData::Element(e));
+        doc.append_child(parent, n);
+        n
+    };
+    let region = [("x", "0"), ("y", "0"), ("width", "1.5"), ("height", "1")];
+    let f = add(
+        lumen_common::dom::NodeId::from_index(0),
+        "filter",
+        &[&[("id", "f")][..], &region].concat(),
+    );
+    add(f, "feOffset", &[("dx", "15"), ("dy", "5")]);
+    let swap = "0 0 1 0 0  0 1 0 0 0  1 0 0 0 0  0 0 0 1 0";
+    add(f, "feColorMatrix", &[("values", swap)]);
+    let filter = |url: &str| SvgFilter::find(&doc, &url.into());
+    let area = Rect::new(10.0, 10.0, 20.0, 20.0);
+    assert!(filter("#g").place(&area, &area).is_none());
+
+    let (placed, drawn) = filter("#f").place(&area, &area).unwrap();
+    assert_eq!(drawn, Rect::new(10.0, 10.0, 30.0, 20.0));
+    let items = vec![
+        DisplayItem::PushFilter {
+            ops: vec![FilterOp::Svg(Arc::new(placed))].into(),
+            bounds: drawn,
+        },
+        rect(10.0, 10.0, 20.0, 20.0, Color::rgb(200, 0, 0)),
+        DisplayItem::PopClip,
+    ];
+    let buf = render(items, 50, 50);
+    // Moved by (15, 5), cut at the region's right and bottom edges.
+    for (x, y, on) in [
+        (12, 12, false),
+        (24, 20, false),
+        (26, 14, false),
+        (26, 16, true),
+        (39, 29, true),
+        (41, 20, false),
+        (30, 31, false),
+    ] {
+        let want = if on { [0, 0, 200] } else { [255; 3] };
+        assert_close(buf.at(x, y), want, 1);
+    }
 }
 
 /// `blur()` spreads the content past its edge; `drop-shadow()` paints a

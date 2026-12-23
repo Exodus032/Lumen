@@ -2602,10 +2602,11 @@ defineProps(HTMLElement.prototype, {
   showPopover(options) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
-    if (force !== null && typeof force === 'object') force = 'force' in force ? !!force.force : undefined;
+    let by;
+    if (force !== null && typeof force === 'object') { by = force.source; force = 'force' in force ? !!force.force : undefined; }
     const open = popoverOpen(this);
     const want = force === undefined ? !open : !!force;
-    if (want !== open) setPopover(this, want, true);
+    if (want !== open) setPopover(this, want, true, by);
     return popoverOpen(this);
   },
 });
