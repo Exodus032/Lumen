@@ -134,6 +134,11 @@ impl Page {
         self.f.eval("__out").split_off(1)
     }
 
+    /// [`Self::answer`] of a body that must end well.
+    fn setup(&mut self, body: &str) {
+        assert_eq!(self.answer(&format!("{body}; return ''")), "");
+    }
+
     /// Run pending work until `expr` holds.
     fn wait(&mut self, expr: &str) {
         for _ in 0..400 {
@@ -262,12 +267,12 @@ fn requests_fail_like_chromes() {
 #[test]
 fn a_device_closes_with_its_last_track_its_permission_and_its_document() {
     let mut p = page();
-    p.answer(
+    p.setup(
         "globalThis.s = await md.getUserMedia({ audio: true, video: true });\n\
          globalThis.log = [];\n\
          s.oninactive = () => log.push('inactive');\n\
          for (const t of s.getTracks()) t.onended = () => log.push('ended ' + t.kind);\n\
-         globalThis.copy = s.getVideoTracks()[0].clone(); return ''",
+         globalThis.copy = s.getVideoTracks()[0].clone()",
     );
     assert_eq!(p.devices.in_use(), 2);
     p.f.run("s.getVideoTracks()[0].stop();");
@@ -283,7 +288,7 @@ fn a_device_closes_with_its_last_track_its_permission_and_its_document() {
     // A document that goes takes its devices along.
     p.store
         .answer(ORIGIN, &[PermissionName::Microphone], Answer::Allow, 0);
-    p.answer("globalThis.keep = await md.getUserMedia({ audio: true }); return ''");
+    p.setup("globalThis.keep = await md.getUserMedia({ audio: true })");
     assert_eq!(p.devices.in_use(), 1);
     drop(p.f);
     assert_eq!(p.devices.in_use(), 0);
@@ -317,11 +322,11 @@ OverconstrainedError::The track is not connected to any source"#;
 #[test]
 fn an_element_plays_a_stream_and_follows_its_tracks() {
     let mut p = page();
-    p.answer(
+    p.setup(
         "globalThis.ev = []; globalThis.v = document.createElement('video'); v.muted = true;\n\
          for (const n of ['loadstart', 'durationchange', 'resize', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'play', 'playing', 'suspend', 'ended', 'seeking']) v.addEventListener(n, () => ev.push(n));\n\
          globalThis.s = await md.getUserMedia({ video: { width: 320, height: 240 } });\n\
-         v.srcObject = s; return ''",
+         v.srcObject = s",
     );
     p.wait("v.readyState === 4");
     assert_eq!(
@@ -332,11 +337,11 @@ fn an_element_plays_a_stream_and_follows_its_tracks() {
         p.f.eval("[v.srcObject === s, v.videoWidth, v.videoHeight, v.duration, v.paused, v.networkState, v.currentSrc === '', v.seekable.length].join()"),
         "true,320,240,Infinity,true,2,true,0"
     );
-    p.answer("ev.length = 0; await v.play(); v.currentTime = 50; v.playbackRate = 2; return ''");
+    p.setup("ev.length = 0; await v.play(); v.currentTime = 50; v.playbackRate = 2");
     assert_eq!(p.f.eval("ev.join() + v.playbackRate"), "play,playing1");
     // The picture is the camera's, and readable.
-    p.answer(
-        "const c = document.createElement('canvas'), x = c.getContext('2d'); x.drawImage(v, 0, 0); return ''",
+    p.setup(
+        "const c = document.createElement('canvas'), x = c.getContext('2d'); x.drawImage(v, 0, 0)",
     );
     p.f.run("s.getTracks()[0].stop();");
     p.wait("ev.includes('suspend')");
@@ -362,14 +367,14 @@ fn devicechange_tells_of_what_the_page_may_see() {
     };
     for (granted, want) in [(true, "1"), (false, "0")] {
         let mut p = if granted { page() } else { page_undecided() };
-        p.answer("globalThis.n = 0; md.ondevicechange = () => n++; await md.enumerateDevices(); await sleep(0); return ''");
+        p.setup("globalThis.n = 0; md.ondevicechange = () => n++; await md.enumerateDevices(); await sleep(0)");
         p.devices.more.lock().unwrap().push(microphone.clone());
         let changed = p.devices.listener.lock().unwrap().clone().unwrap();
         changed();
         // Twice: one change is one event.
         changed();
         for _ in 0..3 {
-            p.answer("await md.enumerateDevices(); return ''");
+            p.setup("await md.enumerateDevices()");
         }
         assert_eq!(p.f.eval("n"), want);
     }
@@ -378,10 +383,10 @@ fn devicechange_tells_of_what_the_page_may_see() {
 #[test]
 fn a_canvas_capture_shows_what_is_drawn_until_it_is_tainted() {
     let mut p = page();
-    p.answer(
+    p.setup(
         "globalThis.c = document.createElement('canvas'); c.width = 64; c.height = 48;\n\
          globalThis.x = c.getContext('2d'); x.fillStyle = 'rgb(255,0,0)'; x.fillRect(0, 0, 64, 48);\n\
-         globalThis.s = c.captureStream(); globalThis.v = document.createElement('video'); v.muted = true; v.srcObject = s; await v.play(); return ''",
+         globalThis.s = c.captureStream(); globalThis.v = document.createElement('video'); v.muted = true; v.srcObject = s; await v.play()",
     );
     assert_eq!(
         p.f.eval(
@@ -482,16 +487,17 @@ fn a_recorder_offers_only_what_it_can_encode() {
 #[test]
 fn an_elements_capture_has_its_tracks_while_it_plays() {
     let mut p = page();
-    p.answer(
-        "globalThis.v = document.createElement('video'); v.muted = true; v.src = 'https://example.com/clip.mp4';\n\
+    p.setup(
+        "globalThis.v = document.createElement('video'); v.muted = v.loop = true; v.src = 'https://example.com/clip.mp4';\n\
          globalThis.s = v.captureStream(); globalThis.log = [s.getTracks().length];\n\
          s.onaddtrack = e => log.push('+' + e.track.kind); s.onremovetrack = e => log.push('-' + e.track.kind + ' ' + e.track.readyState);\n\
          await v.play();\n\
          const t = s.getVideoTracks()[0], g = t.getSettings();\n\
          log.push([t.readyState, g.width, g.height, v.captureStream().getTracks().length].join());\n\
-         globalThis.copy = document.createElement('video'); copy.muted = true; copy.srcObject = s; return ''",
+         globalThis.copy = document.createElement('video'); copy.muted = true; copy.srcObject = s",
     );
     p.wait("copy.videoWidth === 320 && copy.videoHeight === 240");
+    p.f.run("v.loop = false;");
     p.wait("v.ended && log.length > 5");
     assert_eq!(
         p.f.eval("log.join('|')"),
@@ -503,14 +509,14 @@ fn an_elements_capture_has_its_tracks_while_it_plays() {
 #[test]
 fn media_of_another_site_cannot_be_captured() {
     let mut p = page();
-    p.answer("globalThis.v = document.createElement('video'); v.muted = true; v.src = 'https://other.example/clip.mp4'; return ''");
+    p.setup("globalThis.v = document.createElement('video'); v.muted = true; v.src = 'https://other.example/clip.mp4'");
     p.wait("v.readyState >= 1");
     assert_eq!(
         p.answer("v.captureStream()"),
         "SecurityError::Failed to execute 'captureStream' on 'HTMLMediaElement': Cannot capture from element with cross-origin data"
     );
     // Nor when the capture began before the media came.
-    p.answer("v.pause(); globalThis.w = document.createElement('video'); w.muted = true; globalThis.s = w.captureStream(); w.src = 'https://other.example/clip.mp4'; return ''");
+    p.setup("v.pause(); globalThis.w = document.createElement('video'); w.muted = true; globalThis.s = w.captureStream(); w.src = 'https://other.example/clip.mp4'");
     p.wait("w.readyState >= 1");
     assert_eq!(p.f.eval("s.getTracks().length"), "0");
 }
