@@ -6642,6 +6642,21 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.display = Display::InlineBlock;
         }
 
+        // A vertical `-webkit-box` with a clamp is a block container, whose
+        // children stay inline (as Chrome computes it).
+        if s.line_clamp > 0 && s.box_orient_vertical {
+            let display = match s.property_text("display").map(|t| &**t) {
+                Some("-webkit-box") => Some(Display::Block),
+                Some("-webkit-inline-box") => Some(Display::InlineBlock),
+                _ => None,
+            };
+            if let Some(display) = display {
+                s.display = display;
+                s.flow_root = true;
+                s.set_property_text("display", false, None);
+            }
+        }
+
         // CSS Overflow 3 §3 (as Chrome computes it): `visible` beside an
         // axis that is neither `visible` nor `clip` computes to `auto`.
         let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);

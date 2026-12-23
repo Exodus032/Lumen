@@ -1437,17 +1437,47 @@ impl<'a> Builder<'a> {
             in_flow_parent: parent == ParentKind::Flow,
             replaced: false,
         };
-        let ts = self.taffy_style(ps, Inner::Flow, role);
-        let mut run = RunBuilder::new(self.text, ps);
-        if !content.is_empty() {
-            run.push_generated(el, content, ps);
+        let inner = convert::inner_display(ps);
+        let mut ts = self.taffy_style(ps, inner, role);
+        if inner == Inner::Table && role.in_flow_parent {
+            // No margin collapses through it, even when it is empty (the
+            // classic clearfix).
+            ts.overflow = taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Clip,
+            };
         }
-        let kind = if run.significant {
+        // In a flex or grid container the text is an anonymous item.
+        let items = matches!(inner, Inner::Flex | Inner::Grid);
+        let style = if items {
+            anon_style(ps, Display::Block)
+        } else {
+            ps.clone()
+        };
+        let mut run = RunBuilder::new(self.text, &style);
+        if !content.is_empty() {
+            run.push_generated(el, content, &style);
+        }
+        let mut kind = if run.significant {
             BoxKind::Inline(Box::new(self.finish_run(run)))
         } else {
             BoxKind::Block
         };
-        self.tree.push(BoxNode::new(kind, Some(el), ps.clone(), ts))
+        let mut children = Vec::new();
+        if items {
+            if matches!(kind, BoxKind::Inline(_)) {
+                let ts = convert::anonymous_block();
+                children.push(self.tree.push(BoxNode::new(kind, None, style, ts)));
+            }
+            kind = if inner == Inner::Grid {
+                BoxKind::Grid
+            } else {
+                BoxKind::Flex
+            };
+        }
+        let mut node = BoxNode::new(kind, Some(el), ps.clone(), ts);
+        node.children = children;
+        self.tree.push(node)
     }
 
     fn collect(&mut self, child: DomId, parent_style: &Arc<ComputedStyle>, flow: &mut Flow<'a>) {

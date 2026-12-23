@@ -338,6 +338,9 @@ struct BlockItem {
     /// Items that are tables don't have stretch sizing applied to them
     is_table: bool,
 
+    /// Whether the item is a block container (not a flex or grid container)
+    is_block: bool,
+
     /// Compressible replaced items resolve an auto width to their intrinsic size rather than
     /// being stretch-sized <https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width>
     is_compressible_replaced: bool,
@@ -1001,6 +1004,7 @@ fn generate_item_list(
                 node_id: child_node_id,
                 order: order as u32,
                 is_table,
+                is_block,
                 is_compressible_replaced,
                 min_content_width_cap,
                 is_in_same_bfc,
@@ -1908,10 +1912,10 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 baselines.first = child_baseline.map(to_container);
             }
             // Lumen patch: its last baseline (what an inline-block sits on) is that of its last child with
-            // one; scroll containers have the bottom edge, tables none.
+            // one; block scroll containers have the bottom edge, tables none.
             let last = if item.is_table {
                 None
-            } else if item.overflow.y.is_scroll_container() && !item.is_compressible_replaced {
+            } else if item.is_block && item.overflow.y.is_scroll_container() && !item.is_compressible_replaced {
                 Some(item_layout.size.height)
             } else {
                 of_child.last.or(of_child.first)

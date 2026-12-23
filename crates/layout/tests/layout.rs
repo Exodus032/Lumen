@@ -2506,8 +2506,10 @@ fn webkit_line_clamp_cuts_lines_and_ends_in_an_ellipsis() {
     });
     let styles = styles(&doc, |id, _, s| {
         if id == "c" || id == "short" {
-            // `display: -webkit-box; -webkit-box-orient: vertical`.
-            s.display = Display::Flex;
+            // What the cascade makes of `display: -webkit-box;
+            // -webkit-box-orient: vertical`.
+            s.display = Display::Block;
+            s.flow_root = true;
             s.box_orient_vertical = true;
             s.line_clamp = 2;
             s.width = px(48.0);
