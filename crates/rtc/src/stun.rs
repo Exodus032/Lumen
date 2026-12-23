@@ -47,8 +47,6 @@ pub(crate) enum Attr<'a> {
     XorRelayed(SocketAddr),
     /// REQUESTED-TRANSPORT; 17 is UDP.
     Transport(u8),
-    /// REQUESTED-ADDRESS-FAMILY; 2 is IPv6.
-    Family(u8),
     Priority(u32),
     UseCandidate,
     Controlled(u64),
@@ -317,10 +315,6 @@ pub(crate) fn encode(
             Attr::Transport(p) => {
                 value.extend([p, 0, 0, 0]);
                 0x0019
-            }
-            Attr::Family(f) => {
-                value.extend([f, 0, 0, 0]);
-                0x0017
             }
             Attr::XorMapped(at) => {
                 put_xor(&mut value, at, tx);

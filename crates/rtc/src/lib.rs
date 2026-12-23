@@ -19,6 +19,8 @@ mod hash;
 mod ice;
 mod mdns;
 mod media;
+#[cfg(test)]
+mod relay_tests;
 mod rtp;
 mod sctp;
 mod sdp;
