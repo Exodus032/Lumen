@@ -177,6 +177,8 @@ fn loops_out_of_view_tick_slowly() {
         const placeholder = canvas(document.body), offscreen = placeholder.transferControlToOffscreen();
         const w = new Worker(URL.createObjectURL(new Blob([
           'const draw = ' + draw + '; onmessage = ({ data }) => { const g = data.getContext("webgl"); const loop = () => { draw(g); postMessage(0); requestAnimationFrame(loop); }; loop(); };'])));
+        let error = 'no error';
+        w.onerror = e => { error = e.message; };
         w.onmessage = () => counts.worker++;
         w.postMessage(offscreen, [offscreen]);
         every('plain');
@@ -197,14 +199,14 @@ fn loops_out_of_view_tick_slowly() {
         box.scrollTop = 3000;
         scrollTo(0, 100000);
         await frames(20);
-        out.push(['below', await count()]);
+        out.push(['below', await count()], [error]);
         w.terminate();
         return out;
       } };"#;
     assert_eq!(
         run(script, "views"),
         "above plain runs,below ticks,inner ticks,worker ticks,copied runs,shown runs\n\
-         below plain runs,below runs,inner ticks,worker runs,copied runs,shown ticks"
+         below plain runs,below runs,inner ticks,worker runs,copied runs,shown ticks\nno error"
     );
 }
 

@@ -669,7 +669,7 @@ const internals = {
   },
   watch(p) { p.then(null, report); },
 };
-for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted', 'cspViolation']) internals[k] = (...args) => I[k](...args);
+for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted', 'glWake', 'cspViolation']) internals[k] = (...args) => I[k](...args);
 for (const k of ['wsOpen', 'wsText', 'wsBinary', 'wsError', 'wsClose', 'esOpen', 'esMessage', 'esError', 'esFatal']) internals[k] = (...args) => I[k](...args);
 // A service worker global: the extra chunks define `self.registration`,
 // `clients`, the `fetch` event and the lifecycle hooks on `internals`.
