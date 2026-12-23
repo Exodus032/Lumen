@@ -21,7 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).parent
-CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
+CASES = ["reflect", "elements", "internals", "rules", "typed", "matrix", "observable", "navigation", "vitals", "xpath", "xml", "urlpattern", "trusted", "trusted-open", "violations", "interfaces"]
 # Tables that list what each browser has, compared as sets.
 LISTS = ["names", "members"]
 POLICY = {"Content-Security-Policy": "require-trusted-types-for 'script'; trusted-types a b default 'allow-duplicates'"}
@@ -142,6 +142,7 @@ def main():
     a.add_argument("--chromium", required=True)
     a.add_argument("--work", required=True, type=pathlib.Path)
     a.add_argument("case", nargs="*", default=["names", *CASES])
+    a.add_argument("--record", action="store_true", help="write the rows both agree on to expected/<case>.json (crates/shell/tests/web_interfaces.rs)")
     a = a.parse_args()
     a.work = a.work.resolve()
     a.work.mkdir(parents=True, exist_ok=True)
@@ -153,6 +154,10 @@ def main():
         want = chromium(a.chromium, url, a.work)
         known[:] = [n for n, _ in want] if case in LISTS else []
         got = lumen(a.lumen, url, a.work)
+        if a.record:
+            agreed = [w for w, g in zip(want, got) if w == g]
+            (HERE / "expected").mkdir(exist_ok=True)
+            (HERE / "expected" / f"{case}.json").write_text(json.dumps(agreed, indent=0), encoding="utf-8", newline="\n")
         (a.work / f"{case}.json").write_text(json.dumps({"chromium": want, "lumen": got}, indent=1), encoding="utf-8")
         if case in LISTS:
             w, g = {n for n, _ in want}, {n for n, _ in got}

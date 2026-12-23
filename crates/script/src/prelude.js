@@ -595,6 +595,7 @@ class EventTarget {
     const i = list.findIndex(l => l.cb === cb && l.capture === capture && !l.handler);
     if (i >= 0) { list[i].removed = true; list.splice(i, 1); }
   }
+  when(type, options) { if (!arguments.length) throw new TypeError("Failed to execute 'when' on 'EventTarget': 1 argument required, but only 0 present."); loadChunk('observable'); return I.when(this == null ? G : this, type, options); }
   dispatchEvent(ev) {
     const s = evs(ev);
     if (s.dispatching) throw domErr('InvalidStateError', 'The event is already being dispatched.');
@@ -1688,6 +1689,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'vitals PerformanceEventTiming LargestContentfulPaint LayoutShift LayoutShiftAttribution PerformanceLongTaskTiming TaskAttributionTiming VisibilityStateEntry;'
   + 'highlight Highlight HighlightRegistry;'
   + 'typed CSSStyleValue CSSNumericValue CSSUnitValue CSSNumericArray CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSKeywordValue CSSVariableReferenceValue CSSUnparsedValue CSSImageValue CSSTransformComponent CSSTranslate CSSScale CSSRotate CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent CSSTransformValue StylePropertyMapReadOnly StylePropertyMap;'
+  + 'observable Observable Subscriber;'
   + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'

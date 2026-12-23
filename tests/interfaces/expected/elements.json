@@ -1,0 +1,114 @@
+[
+[
+"selected",
+"[true,false,true,true]"
+],
+[
+"selected in select",
+"[1,true]"
+],
+[
+"innerHTML muted",
+true
+],
+[
+"own desc",
+"[\"object\",\"object\",\"object\"]"
+],
+[
+"own desc2",
+"[\"object\",\"object\",\"object\",\"object\"]"
+],
+[
+"style on",
+"rgb(1, 2, 3)"
+],
+[
+"sheet disabled",
+"[\"rgb(0, 0, 0)\",true,false]"
+],
+[
+"enabled",
+"rgb(1, 2, 3)"
+],
+[
+"constructed media",
+"rgb(1, 2, 3)"
+],
+[
+"c2",
+"rgb(9, 9, 9)"
+],
+[
+"c2 off",
+"rgb(1, 2, 3)"
+],
+[
+"table",
+"[\"<table id=\\\"t\\\"><caption>cap</caption><thead><tr><th>h</th></tr><tr></tr><tr><td>b</td><td>a</td></tr></thead><tfoot><tr></tr></tfoot><tbody></tbody></table>\",2,1,2,1,4,1]"
+],
+[
+"table del",
+"<table id=\"t\"><thead><tr></tr><tr><td>b</td><td>a</td></tr></thead><tbody></tbody></table>"
+],
+[
+"table err",
+"DOMException IndexSizeError: Failed to execute 'insertRow' on 'HTMLTableElement': The index provided (9) is greater than the number of rows in the table (2)."
+],
+[
+"table err2",
+"DOMException IndexSizeError: Failed to execute 'deleteRow' on 'HTMLTableElement': The index provided (9) is greater than the number of rows in the table (2)."
+],
+[
+"table err3",
+"DOMException IndexSizeError: Failed to execute 'deleteCell' on 'HTMLTableRowElement': The value provided (7) is outside the range [0, 0)."
+],
+[
+"row err",
+"DOMException IndexSizeError: Failed to execute 'insertCell' on 'HTMLTableRowElement': The value provided (-2) is outside the range [-1, 0]."
+],
+[
+"head",
+"[\"<table id=\\\"t\\\"><thead></thead><tbody></tbody></table>\",true]"
+],
+[
+"tfoot bad",
+"DOMException HierarchyRequestError: Failed to set the 'tFoot' property on 'HTMLTableElement': Not a tfoot element."
+],
+[
+"svg lengths",
+"[[\"16.00\",3,1,\"1em\"],[\"5.00\",1,5,\"5\"],[\"50.00\",2,50,\"50%\"],[\"37.80\",7,10,\"10mm\"]]"
+],
+[
+"svg set",
+"[\"25%\",\"25px\",\"2em\"]"
+],
+[
+"svg list",
+"[3,2,\"9 2 3 7px\",4]"
+],
+[
+"svg misc",
+"TypeError: Cannot read properties of null (reading 'x2')"
+],
+[
+"svg default",
+"[\"-10%\",\"120%\"]"
+],
+[
+"hits",
+"[2,true,true]"
+],
+[
+"meter",
+"[1,0.25,1,-1]"
+],
+[
+"output",
+"[\"x\",\"y\",\"z\",\"y\",\"z\",\"z\"]"
+],
+[
+"table finished",
+"yes"
+]
+]

@@ -1,0 +1,94 @@
+[
+[
+"nested",
+"[[\"CSSStyleRule\",1,\"[object CSSStyleRule]\",\".a {\\n  color: red;\\n  &:hover { color: blue; }\\n  .b & { top: 1px; }\\n  & > c { left: 2px; }\\n  & b { right: 3px; }\\n  margin: 0px;\\n  @media print {\\n  color: green;\\n  & i { color: black; }\\n}\\n  --x: {a:b}; padding: 1px;\\n}\"]]"
+],
+[
+"nested rules",
+"[3,[[\"CSSStyleRule\",1,\"[object CSSStyleRule]\",\"&:hover { color: blue; }\"],[\"CSSNestedDeclarations\",0,\"[object CSSNestedDeclarations]\",\"margin: 0px;\"],[\"CSSMediaRule\",4,\"[object CSSMediaRule]\",\"@media print {\\n  color: green;\\n  & i { color: black; }\\n}\"]],1,true,true,[[\"CSSNestedDeclarations\",0,\"[object CSSNestedDeclarations]\",\"color: green;\"],[\"CSSStyleRule\",1,\"[object CSSStyleRule]\",\"& i { color: black; }\"]],\"&:hover\"]"
+],
+[
+"nested insert",
+"[0,\".a {\\n  color: red; margin: 1px;\\n  & b { top: 1px; }\\n  & i { left: 1px; }\\n}\",\".a {\\n  color: red; margin: 1px;\\n  & i { left: 5px; }\\n}\",1]"
+],
+[
+"nested errors",
+"DOMException IndexSizeError: Failed to execute 'insertRule' on 'CSSStyleRule': the index 3 must be less than or equal to the length of the rule list."
+],
+[
+"nested errors 2",
+"DOMException IndexSizeError: Failed to execute 'deleteRule' on 'CSSStyleRule': the index 0 is greater than the length of the rule list."
+],
+[
+"nested applies",
+"[\"rgb(1, 2, 3)\",\"rgb(4, 5, 6)\",\"rgb(7, 8, 9)\",\"rgb(1, 2, 3)\"]"
+],
+[
+"starting style",
+"[[\"CSSStartingStyleRule\",0,\"[object CSSStartingStyleRule]\",\"@starting-style {\\n  a { opacity: 0; }\\n}\"],[\"CSSStyleRule\",1,\"[object CSSStyleRule]\",\"a {\\n  @starting-style {\\n  opacity: 0;\\n}\\n}\"]]"
+],
+[
+"counter style",
+"[[\"CSSCounterStyleRule\",11,\"[object CSSCounterStyleRule]\",\"@counter-style th { system: cyclic; symbols: \\\"a\\\" \\\"b\\\"; suffix: \\\" \\\"; }\"]]"
+],
+[
+"counter style fields",
+"[\"th\",\"cyclic\",\"\\\"a\\\" \\\"b\\\"\",\"\\\" \\\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"]"
+],
+[
+"font palette",
+"[[\"CSSFontPaletteValuesRule\",0,\"[object CSSFontPaletteValuesRule]\",\"@font-palette-values --p { font-family: Bixa; base-palette: 3; override-colors: 0 red; }\"]]"
+],
+[
+"font palette fields",
+"[\"--p\",\"Bixa\",\"3\",\"0 red\"]"
+],
+[
+"view transition",
+"[[\"CSSViewTransitionRule\",0,\"[object CSSViewTransitionRule]\",\"@view-transition { navigation: auto; types: a b; }\"]]"
+],
+[
+"view transition fields",
+"[\"auto\",[\"a\",\"b\"],true]"
+],
+[
+"position try",
+"[[\"CSSPositionTryRule\",0,\"[object CSSPositionTryRule]\",\"@position-try --t { top: 1px; margin: 2px; }\"]]"
+],
+[
+"namespace",
+"[[\"CSSNamespaceRule\",10,\"[object CSSNamespaceRule]\",\"@namespace svg url(\\\"http://www.w3.org/2000/svg\\\");\"],[\"CSSNamespaceRule\",10,\"[object CSSNamespaceRule]\",\"@namespace url(\\\"http://x\\\");\"]]"
+],
+[
+"namespace fields",
+"[[\"svg\",\"http://www.w3.org/2000/svg\"],[\"\",\"http://x\"]]"
+],
+[
+"layer",
+"[[\"CSSLayerStatementRule\",0,\"[object CSSLayerStatementRule]\",\"@layer a, b;\"],[\"CSSLayerBlockRule\",0,\"[object CSSLayerBlockRule]\",\"@layer a {\\n  p { top: 0px; }\\n}\"],[\"CSSLayerBlockRule\",0,\"[object CSSLayerBlockRule]\",\"@layer {\\n  p { top: 0px; }\\n}\"]]"
+],
+[
+"import",
+"[\"x\",\"display: grid\",\"screen\"]"
+],
+[
+"import plain",
+"[null,null,\"\"]"
+],
+[
+"container",
+"[\"box\",\"(min-width: 1px)\",\"box (min-width: 1px)\",0]"
+],
+[
+"constants",
+"[[\"CHARSET_RULE\",2,2],[\"COUNTER_STYLE_RULE\",11,11],[\"FONT_FACE_RULE\",5,5],[\"FONT_FEATURE_VALUES_RULE\",14,14],[\"IMPORT_RULE\",3,3],[\"KEYFRAMES_RULE\",7,7],[\"KEYFRAME_RULE\",8,8],[\"MARGIN_RULE\",9,9],[\"MEDIA_RULE\",4,4],[\"NAMESPACE_RULE\",10,10],[\"PAGE_RULE\",6,6],[\"STYLE_RULE\",1,1],[\"SUPPORTS_RULE\",12,12]]"
+],
+[
+"group",
+"[\"@media (min-width: 1px) {\\n  a { top: 0px; }\\n  b { left: 0px; }\\n}\",\"(min-width: 1px)\",\"(min-width: 1px)\"]"
+],
+[
+"table finished",
+"yes"
+]
+]

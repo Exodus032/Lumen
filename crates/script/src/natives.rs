@@ -78,7 +78,7 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" => INTERFACES,
         "elements" | "svgparts" | "internals" => ELEMENTS,
-        "navigation" | "vitals" | "highlight" | "typed" => WEBAPIS,
+        "navigation" | "vitals" | "highlight" | "typed" | "observable" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.

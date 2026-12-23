@@ -1,0 +1,374 @@
+[
+[
+"map",
+"[\"[object StylePropertyMap]\",true,17,true,false,\"width,height,opacity,color\",true]"
+],
+[
+"get width",
+"[\"CSSUnitValue\",\"50%\"]"
+],
+[
+"get height",
+"[\"CSSUnitValue\",\"20px\"]"
+],
+[
+"get opacity",
+"[\"CSSUnitValue\",\"0.5\"]"
+],
+[
+"get color",
+"[\"CSSStyleValue\",\"red\"]"
+],
+[
+"get margin-top",
+"[\"CSSUnitValue\",\"1px\"]"
+],
+[
+"get margin",
+"[\"CSSStyleValue\",\"1px 2px\"]"
+],
+[
+"get --x",
+"[\"CSSUnparsedValue\",\"1px var(--y, 2px)\"]"
+],
+[
+"get transform",
+"[\"CSSTransformValue\",\"translate(10px, 20%) rotate(45deg)\"]"
+],
+[
+"get background-image",
+"[\"CSSImageValue\",\"url(\\\"a.png\\\")\"]"
+],
+[
+"get font-size",
+"[\"CSSUnitValue\",\"2em\"]"
+],
+[
+"get line-height",
+"[\"CSSUnitValue\",\"1.5\"]"
+],
+[
+"get transition-duration",
+"[\"CSSUnitValue\",\"1s\"]"
+],
+[
+"get display",
+"[\"CSSKeywordValue\",\"flex\"]"
+],
+[
+"get z-index",
+"[\"CSSUnitValue\",\"3\"]"
+],
+[
+"get bottom",
+"undefined"
+],
+[
+"get WIDTH",
+"[\"CSSUnitValue\",\"50%\"]"
+],
+[
+"get bad",
+"TypeError: Failed to execute 'get' on 'StylePropertyMapReadOnly': Invalid propertyName: nope"
+],
+[
+"getAll",
+"[[[\"CSSUnitValue\",\"1s\"],[\"CSSUnitValue\",\"200ms\"]],[]]"
+],
+[
+"unit",
+"[50,\"percent\"]"
+],
+[
+"set bad",
+"TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid type for property"
+],
+[
+"set bad 2",
+"TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid type for property"
+],
+[
+"set bad 3",
+"TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid propertyName: nope"
+],
+[
+"set none",
+"TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid type for property"
+],
+[
+"set list",
+"1s, 2ms"
+],
+[
+"append",
+"1s, 2ms, 3s"
+],
+[
+"append bad",
+"TypeError: Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values"
+],
+[
+"delete",
+"[\"\",false]"
+],
+[
+"set opacity",
+"0.25"
+],
+[
+"set opacity 2",
+"[\"0.75\",0.75,\"number\"]"
+],
+[
+"set keyword",
+"none"
+],
+[
+"set custom",
+"a var(--q, 1)"
+],
+[
+"unparsed",
+"[2,\"1px \",\"--y\",\" 2px\",2,\" 2px\"]"
+],
+[
+"set transform",
+"translate(1px, 2px) rotate(3deg) scale(2, 3) skew(1deg, 2deg) perspective(5px)"
+],
+[
+"transform parts",
+"[5,false,[[\"CSSTranslate\",false,\"translate3d(1px, 2px, 3px)\"],[\"CSSScale\",true,\"scale(2, 2)\"],[\"CSSRotate\",true,\"rotate(1deg)\"],[\"CSSSkewX\",true,\"skewX(3deg)\"],[\"CSSMatrixComponent\",true,\"matrix(1, 0, 0, 1, 5, 6)\"]],3,2]"
+],
+[
+"to matrix",
+"[\"matrix(2, 0, 0, 3, 1, 2)\",\"matrix(0, 1, -1, 0, 0, 0)\"]"
+],
+[
+"parse",
+"[[\"CSSUnitValue\",\"10px\"],[\"CSSStyleValue\",\"blue\"],[\"CSSStyleValue\",\"1px 2px\"],[[\"CSSUnitValue\",\"1s\"],[\"CSSUnitValue\",\"2s\"]]]"
+],
+[
+"parse bad",
+"TypeError: Failed to execute 'parse' on 'CSSStyleValue': The value provided ('red') could not be parsed as a 'width'."
+],
+[
+"parse bad 2",
+"TypeError: Failed to execute 'parse' on 'CSSStyleValue': Invalid property name"
+],
+[
+"numeric parse",
+"[[\"CSSUnitValue\",\"10px\"],[\"CSSMathSum\",\"calc(1px + 2em)\"],[\"CSSMathSum\",\"calc(3px)\"],[\"CSSMathMin\",\"min(1px, 2em)\"],[\"CSSUnitValue\",\"5%\"],[\"CSSMathSum\",\"calc(6px)\"],[\"CSSMathSum\",\"calc(1px - 2em)\"],[\"CSSMathSum\",\"calc(3em)\"]]"
+],
+[
+"numeric parse bad",
+"DOMException SyntaxError: Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression"
+],
+[
+"add",
+"TypeError: Failed to execute 'add' on 'CSSNumericValue': Incompatible types"
+],
+[
+"add mixed",
+"[[\"CSSMathSum\",\"calc(1px + 2em + 3px)\"],[\"CSSMathSum\",\"calc(1px + -2em)\"],[\"CSSUnitValue\",\"12px\"],[\"CSSUnitValue\",\"3px\"],[\"CSSMathProduct\",\"calc(6px * 2em)\"],[\"CSSMathProduct\",\"calc(6px / 2em)\"]]"
+],
+[
+"add bad",
+"TypeError: Failed to execute 'add' on 'CSSNumericValue': Incompatible types"
+],
+[
+"div zero",
+"RangeError: Failed to execute 'div' on 'CSSNumericValue': Can't divide-by-zero"
+],
+[
+"min max",
+"[[\"CSSUnitValue\",\"0px\"],[\"CSSMathMax\",\"max(1px, 2em)\"],[\"CSSMathClamp\",\"clamp(1px, 2px, 3px)\"]]"
+],
+[
+"to",
+"[[\"CSSUnitValue\",\"96px\"],[\"CSSUnitValue\",\"3.14159rad\"],[\"CSSUnitValue\",\"1000ms\"],[\"CSSUnitValue\",\"1in\"],[\"CSSUnitValue\",\"5%\"]]"
+],
+[
+"to bad",
+"TypeError: Failed to execute 'to' on 'CSSNumericValue': Cannot convert to s"
+],
+[
+"to bad 2",
+"TypeError: Failed to execute 'to' on 'CSSNumericValue': Cannot convert to px"
+],
+[
+"to bad 3",
+"DOMException SyntaxError: Failed to execute 'to' on 'CSSNumericValue': Invalid unit for conversion"
+],
+[
+"toSum",
+"[\"calc(289px + 2em)\",2,289]"
+],
+[
+"type",
+"[{\"length\":1},{\"percent\":1},{},{\"length\":1,\"time\":1},{\"flex\":1},{\"resolution\":1},{\"frequency\":1}]"
+],
+[
+"equals",
+"[true,false,false,true,true]"
+],
+[
+"math",
+"[\"calc(1px - 2em + 3%)\",\"sum\",3,\"negate\",\"calc(2 * 1px / 4)\",\"product\",\"invert\",\"min(1px, 2em)\",\"calc(-1px)\",\"calc(1 / 2)\",3,\"[object CSSNumericArray]\"]"
+],
+[
+"math bad",
+"TypeError: Failed to construct 'CSSMathSum': Incompatible types"
+],
+[
+"math none",
+"DOMException SyntaxError: Failed to construct 'CSSMathSum': Arguments can't be empty"
+],
+[
+"unit value",
+"[5,\"px\",\"5px\",\"6.5px\",\"5%\",\"5\",\"1.23457\",\"1e-07px\",\"-0.5px\"]"
+],
+[
+"unit bad",
+"TypeError: Failed to construct 'CSSUnitValue': Invalid unit: zz"
+],
+[
+"unit bad 2",
+"TypeError: Failed to construct 'CSSUnitValue': The provided double value is non-finite."
+],
+[
+"keyword",
+"[\"none\",\"none\"]"
+],
+[
+"keyword bad",
+"TypeError: Failed to construct 'CSSKeywordValue': CSSKeywordValue does not support empty strings"
+],
+[
+"variable bad",
+"TypeError: Failed to construct 'CSSVariableReferenceValue': Invalid custom property name"
+],
+[
+"transform bad",
+"TypeError: Failed to construct 'CSSTransformValue': CSSTransformValue must have at least one component"
+],
+[
+"translate bad",
+"TypeError: Failed to construct 'CSSTranslate': Must pass length or percentage to X and Y of CSSTranslate"
+],
+[
+"illegal",
+"[\"Failed to construct 'CSSStyleValue': Illegal constructor\",\"Failed to construct 'CSSNumericValue': Illegal constructor\",\"Failed to construct 'CSSMathValue': Illegal constructor\",\"Failed to construct 'CSSImageValue': Illegal constructor\",\"Failed to construct 'StylePropertyMap': Illegal constructor\",\"Failed to construct 'StylePropertyMapReadOnly': Illegal constructor\",\"Failed to construct 'CSSTransformComponent': Illegal constructor\",\"Failed to construct 'CSSNumericArray': Illegal constructor\"]"
+],
+[
+"factories",
+"2 2% 2em 2ex 2ch 2ic 2rem 2lh 2rlh 2vw 2vh 2vmin 2vmax 2cm 2mm 2in 2pt 2pc 2px 2q 2deg 2grad 2rad 2turn 2s 2ms 2hz 2khz 2dpi 2dpcm 2dppx 2fr 2dvh 2svw 2cqw 2cap"
+],
+[
+"computed",
+"[\"[object StylePropertyMapReadOnly]\",false,true]"
+],
+[
+"computed width",
+"[\"CSSUnitValue\",\"50%\"]"
+],
+[
+"computed height",
+"[\"CSSKeywordValue\",\"auto\"]"
+],
+[
+"computed color",
+"[\"CSSStyleValue\",\"rgb(255, 0, 0)\"]"
+],
+[
+"computed font-size",
+"[\"CSSUnitValue\",\"20px\"]"
+],
+[
+"computed margin-left",
+"[\"CSSUnitValue\",\"40px\"]"
+],
+[
+"computed opacity",
+"[\"CSSUnitValue\",\"0.5\"]"
+],
+[
+"computed display",
+"[\"CSSKeywordValue\",\"block\"]"
+],
+[
+"computed --k",
+"[\"CSSUnparsedValue\",\"1px\"]"
+],
+[
+"computed position",
+"[\"CSSKeywordValue\",\"static\"]"
+],
+[
+"computed z-index",
+"[\"CSSKeywordValue\",\"auto\"]"
+],
+[
+"computed top",
+"[\"CSSKeywordValue\",\"auto\"]"
+],
+[
+"computed line-height",
+"[\"CSSKeywordValue\",\"normal\"]"
+],
+[
+"computed min-width",
+"[\"CSSKeywordValue\",\"auto\"]"
+],
+[
+"computed background-image",
+"[\"CSSKeywordValue\",\"none\"]"
+],
+[
+"computed float",
+"[\"CSSKeywordValue\",\"none\"]"
+],
+[
+"computed flex-grow",
+"[\"CSSUnitValue\",\"0\"]"
+],
+[
+"computed transition-duration",
+"[\"CSSUnitValue\",\"0s\"]"
+],
+[
+"computed font-weight",
+"[\"CSSUnitValue\",\"400\"]"
+],
+[
+"computed padding-top",
+"[\"CSSUnitValue\",\"0px\"]"
+],
+[
+"computed max-width",
+"[\"CSSKeywordValue\",\"none\"]"
+],
+[
+"computed live",
+"[\"CSSUnitValue\",\"12px\"]"
+],
+[
+"rule map",
+"[[\"CSSUnitValue\",\"5px\"],\".zz { width: 8px; }\",1]"
+],
+[
+"iterate",
+"[[[\"width\",[[\"CSSUnitValue\",\"1px\"]]],[\"top\",[[\"CSSUnitValue\",\"2px\"]]]],2,2]"
+],
+[
+"for each",
+"[[\"width\",1,true],[\"top\",1,true]]"
+],
+[
+"clear",
+"[0,\"\"]"
+],
+[
+"table finished",
+"yes"
+]
+]

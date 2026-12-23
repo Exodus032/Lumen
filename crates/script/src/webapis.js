@@ -1115,3 +1115,218 @@ const classes = { CSSStyleValue, CSSNumericValue, CSSUnitValue, CSSNumericArray,
 for (const [name, C] of Object.entries(classes)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
 ({ ...classes });
 }
+//# chunk observable
+'use strict';
+{
+const { I } = this;
+I.loadChunk('win');
+// Observables (WICG): one active subscriber per observable, shared by its
+// observers.
+const { KEY, report, defineProps } = I;
+const G = globalThis;
+const illegal = name => { throw new TypeError(`Failed to construct '${name}': Illegal constructor`); };
+const call = (f, ...args) => { try { f(...args); } catch (e) { report(e); } };
+const func = (f, where, n = 1) => { if (typeof f !== 'function') throw new TypeError(`Failed to execute '${where}' on 'Observable': parameter ${n} is not of type 'Function'.`); return f; };
+const close = (s, reason) => {
+  const k = s[KEY];
+  if (!k.active) return;
+  k.active = false;
+  k.controller.abort(reason);
+  for (const f of k.teardowns.splice(0).reverse()) call(f);
+};
+class Subscriber {
+  constructor() { illegal('Subscriber'); }
+  get active() { return this[KEY].active; }
+  get signal() { return this[KEY].controller.signal; }
+  next(value) { const k = this[KEY]; if (k.active) for (const o of [...k.observers]) o.next(value); }
+  error(error) {
+    const k = this[KEY];
+    if (!k.active) { report(error); return; }
+    const all = k.observers.splice(0);
+    close(this, error);
+    for (const o of all) o.error(error);
+  }
+  complete() {
+    const k = this[KEY];
+    if (!k.active) return;
+    const all = k.observers.splice(0);
+    close(this);
+    for (const o of all) o.complete();
+  }
+  addTeardown(f) {
+    if (typeof f !== 'function') throw new TypeError("Failed to execute 'addTeardown' on 'Subscriber': parameter 1 is not of type 'Function'.");
+    if (this[KEY].active) this[KEY].teardowns.push(f); else call(f);
+  }
+}
+const nothing = () => {};
+// `o`: { next, error, complete }, all functions that do not throw.
+const watch = (source, o, signal) => {
+  const k = source[KEY];
+  let s = k.subscriber, start = false;
+  if (!s || !s[KEY].active) {
+    s = k.subscriber = Object.create(Subscriber.prototype);
+    s[KEY] = { active: true, observers: [], teardowns: [], controller: new G.AbortController() };
+    start = true;
+  }
+  const { observers } = s[KEY];
+  observers.push(o);
+  if (signal) {
+    const leave = () => {
+      const i = observers.indexOf(o);
+      if (i < 0) return;
+      observers.splice(i, 1);
+      if (!observers.length) close(s, signal.reason);
+    };
+    if (signal.aborted) leave();
+    else { signal.addEventListener('abort', leave, { once: true }); s[KEY].teardowns.unshift(() => signal.removeEventListener('abort', leave)); }
+  }
+  if (start) try { k.callback(s); } catch (e) { s.error(e); }
+};
+// An observable whose observer forwards to `s` what `handlers` leaves out.
+const pipe = (source, handlers) => new Observable(s => {
+  const h = handlers(s);
+  const guard = f => v => { try { f(v); } catch (e) { s.error(e); } };
+  watch(source, { next: h.next ? guard(h.next) : v => s.next(v), error: h.error ? guard(h.error) : e => s.error(e), complete: h.complete ? guard(h.complete) : () => s.complete() }, s.signal);
+});
+// A promise for what `handlers(resolve, reject)` finds; settling ends the
+// subscription.
+const settle = (source, options, handlers) => new Promise((resolve, reject) => {
+  const own = new G.AbortController(), given = options && options.signal;
+  const signal = given ? G.AbortSignal.any([own.signal, given]) : own.signal;
+  if (signal.aborted) { reject(signal.reason); return; }
+  signal.addEventListener('abort', () => reject(signal.reason));
+  const done = f => v => { f(v); own.abort(); };
+  const yes = done(resolve), no = done(reject), h = handlers(yes, no);
+  watch(source, { next: v => { try { h.next(v); } catch (e) { no(e); } }, error: no, complete: () => { try { h.complete(); } catch (e) { no(e); } } }, signal);
+});
+const none = () => new RangeError('No values in Observable');
+const count = n => { n = Math.trunc(Number(n)); return n > 0 ? n : 0; };
+class Observable {
+  constructor(callback) {
+    if (!arguments.length) throw new TypeError("Failed to construct 'Observable': 1 argument required, but only 0 present.");
+    if (typeof callback !== 'function') throw new TypeError("Failed to construct 'Observable': parameter 1 is not of type 'Function'.");
+    this[KEY] = { callback, subscriber: null };
+  }
+  static from(value) {
+    if (value instanceof Observable) return value;
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) {
+      if (value[Symbol.asyncIterator] != null) return new Observable(s => {
+        const it = value[Symbol.asyncIterator]();
+        let ended = false;
+        s.addTeardown(() => { if (!ended && it.return) Promise.resolve(it.return()).catch(nothing); });
+        const step = () => Promise.resolve(it.next()).then(r => {
+          if (!s.active) return;
+          if (r.done) { ended = true; s.complete(); } else { s.next(r.value); if (s.active) step(); }
+        }).catch(e => { ended = true; s.error(e); });
+        step();
+      });
+      if (value[Symbol.iterator] != null) return new Observable(s => {
+        for (const v of value) { if (!s.active) return; s.next(v); if (!s.active) return; }
+        s.complete();
+      });
+      if (value instanceof Promise) return new Observable(s => { value.then(v => { s.next(v); s.complete(); }, e => s.error(e)); });
+    }
+    throw new TypeError("Failed to execute 'from' on 'Observable': Cannot convert value to an Observable. Input value must be an Observable, async iterable, iterable, or Promise.");
+  }
+  subscribe(observer = {}, options) {
+    if (typeof observer === 'function') observer = { next: observer };
+    const f = k => { const v = observer && observer[k]; return typeof v === 'function' ? a => call(v.bind(observer), a) : null; };
+    watch(this, { next: f('next') || nothing, error: f('error') || report, complete: f('complete') || nothing }, options && options.signal);
+  }
+  map(f) { func(f, 'map'); return pipe(this, s => { let i = 0; return { next: v => s.next(f(v, i++)) }; }); }
+  filter(f) { func(f, 'filter'); return pipe(this, s => { let i = 0; return { next: v => { if (f(v, i++)) s.next(v); } }; }); }
+  take(n) {
+    n = count(n);
+    return new Observable(s => {
+      let left = n;
+      if (!left) { s.complete(); return; }
+      watch(this, { next: v => { s.next(v); if (!--left) s.complete(); }, error: e => s.error(e), complete: () => s.complete() }, s.signal);
+    });
+  }
+  drop(n) { n = count(n); return pipe(this, s => { let left = n; return { next: v => { if (left) left--; else s.next(v); } }; }); }
+  flatMap(f) {
+    func(f, 'flatMap');
+    return pipe(this, s => {
+      let i = 0, busy = false, ended = false;
+      const queue = [];
+      const run = v => {
+        busy = true;
+        watch(Observable.from(f(v, i++)), { next: x => s.next(x), error: e => s.error(e), complete: () => {
+          if (queue.length) { try { run(queue.shift()); } catch (e) { s.error(e); } } else { busy = false; if (ended) s.complete(); }
+        } }, s.signal);
+      };
+      return { next: v => { if (busy) queue.push(v); else run(v); }, complete: () => { ended = true; if (!busy) s.complete(); } };
+    });
+  }
+  switchMap(f) {
+    func(f, 'switchMap');
+    return pipe(this, s => {
+      let i = 0, inner = null, ended = false;
+      return {
+        next: v => {
+          if (inner) inner.abort();
+          const mine = inner = new G.AbortController();
+          watch(Observable.from(f(v, i++)), { next: x => s.next(x), error: e => s.error(e), complete: () => { if (inner === mine) inner = null; if (ended && !inner) s.complete(); } }, G.AbortSignal.any([mine.signal, s.signal]));
+        },
+        complete: () => { ended = true; if (!inner) s.complete(); },
+      };
+    });
+  }
+  takeUntil(other) {
+    const until = Observable.from(other);
+    return new Observable(s => {
+      watch(until, { next: () => s.complete(), error: () => s.complete(), complete: nothing }, s.signal);
+      if (s.active) watch(this, { next: v => s.next(v), error: e => s.error(e), complete: () => s.complete() }, s.signal);
+    });
+  }
+  inspect(what = {}) {
+    if (typeof what === 'function') what = { next: what };
+    const { subscribe, next, error, complete, abort } = what;
+    return new Observable(s => {
+      let over = false;
+      const tell = (f, v) => { if (typeof f !== 'function') return true; try { f(v); return true; } catch (e) { over = true; s.error(e); return false; } };
+      if (typeof abort === 'function') s.signal.addEventListener('abort', () => { if (!over) call(abort, s.signal.reason); });
+      if (!tell(subscribe)) return;
+      watch(this, {
+        next: v => { if (tell(next, v)) s.next(v); },
+        error: e => { over = true; if (tell(error, e)) s.error(e); },
+        complete: () => { over = true; if (tell(complete)) s.complete(); },
+      }, s.signal);
+    });
+  }
+  catch(f) {
+    func(f, 'catch');
+    return new Observable(s => {
+      watch(this, { next: v => s.next(v), error: e => {
+        try { watch(Observable.from(f(e)), { next: v => s.next(v), error: x => s.error(x), complete: () => s.complete() }, s.signal); } catch (x) { s.error(x); }
+      }, complete: () => s.complete() }, s.signal);
+    });
+  }
+  finally(f) { func(f, 'finally'); return new Observable(s => { s.addTeardown(f); watch(this, { next: v => s.next(v), error: e => s.error(e), complete: () => s.complete() }, s.signal); }); }
+  toArray(options) { return settle(this, options, yes => { const out = []; return { next: v => out.push(v), complete: () => yes(out) }; }); }
+  forEach(f, options) { func(f, 'forEach'); return settle(this, options, yes => { let i = 0; return { next: v => { f(v, i++); }, complete: () => yes() }; }); }
+  every(f, options) { func(f, 'every'); return settle(this, options, yes => { let i = 0; return { next: v => { if (!f(v, i++)) yes(false); }, complete: () => yes(true) }; }); }
+  some(f, options) { func(f, 'some'); return settle(this, options, yes => { let i = 0; return { next: v => { if (f(v, i++)) yes(true); }, complete: () => yes(false) }; }); }
+  find(f, options) { func(f, 'find'); return settle(this, options, yes => { let i = 0; return { next: v => { if (f(v, i++)) yes(v); }, complete: () => yes(undefined) }; }); }
+  first(options) { return settle(this, options, (yes, no) => ({ next: yes, complete: () => no(none()) })); }
+  last(options) { return settle(this, options, (yes, no) => { let any = false, last; return { next: v => { any = true; last = v; }, complete: () => (any ? yes(last) : no(none())) }; }); }
+  reduce(f, ...rest) {
+    func(f, 'reduce');
+    return settle(this, rest[1], (yes, no) => {
+      let any = rest.length > 0, acc = rest[0], i = 0;
+      return { next: v => { if (any) acc = f(acc, v, i); else { any = true; acc = v; } i++; }, complete: () => (any ? yes(acc) : no(new TypeError('Reduce of empty array with no initial value'))) };
+    });
+  }
+}
+I.when = (target, type, options) => {
+  const { capture = false, passive } = options || {};
+  type = String(type);
+  return new Observable(s => { target.addEventListener(type, e => s.next(e), { capture, signal: s.signal, ...(passive === undefined ? {} : { passive }) }); });
+};
+for (const C of [Subscriber, Observable]) {
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(C.prototype))) if (k !== 'constructor') Object.defineProperty(C.prototype, k, { ...d, enumerable: true });
+  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+}
+defineProps(Observable, { from: Observable.from });
+({ Observable, Subscriber });
+}
