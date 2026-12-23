@@ -520,7 +520,7 @@ impl LayoutTree {
             .iter()
             .enumerate()
             .filter(|(_, f)| f.node == Some(node) && Arc::ptr_eq(&f.style, style))
-            .map(|(i, f)| {
+            .map(|(i, _)| {
                 let rect = shift_rect(&self.element_rect(i), shifts.as_ref().and_then(|s| s.get(i)));
                 acc.as_ref().map_or(rect, |a| a[i].apply_rect(&rect))
             })
