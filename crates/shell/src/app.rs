@@ -107,6 +107,7 @@ fn rendered_nothing(frame: &lumen_common::msg::Frame) -> bool {
         | DisplayItem::Frame { .. }
         | DisplayItem::TiledImage { .. }
         | DisplayItem::PushMask { .. }
+        | DisplayItem::PushMaskLayers { .. }
         | DisplayItem::PushGradientMask { .. }
         | DisplayItem::Icon { .. }
         | DisplayItem::BoxShadow { .. }
@@ -5351,6 +5352,7 @@ fn list_damage(old: &DisplayList, new: &DisplayList) -> ListDamage {
         match &a[prefix] {
             item @ (DisplayItem::PushClip { .. }
             | DisplayItem::PushMask { .. }
+            | DisplayItem::PushMaskLayers { .. }
             | DisplayItem::PushGradientMask { .. }
             | DisplayItem::PushTextMask { .. }
             | DisplayItem::PushFilter { .. }
@@ -5384,6 +5386,7 @@ fn list_damage(old: &DisplayList, new: &DisplayList) -> ListDamage {
             let r = match item {
                 item @ (DisplayItem::PushClip { .. }
                 | DisplayItem::PushMask { .. }
+                | DisplayItem::PushMaskLayers { .. }
                 | DisplayItem::PushGradientMask { .. }
                 | DisplayItem::PushTextMask { .. }
                 | DisplayItem::PushFilter { .. }
@@ -5463,7 +5466,18 @@ fn scope_area(item: &DisplayItem) -> Rect {
         DisplayItem::PushMask { tiling, .. } | DisplayItem::PushGradientMask { tiling, .. } => {
             tiling.area
         }
-        DisplayItem::PushFilter { bounds, .. } => *bounds,
+        DisplayItem::PushMaskLayers { layers } => layers
+            .iter()
+            .map(|l| l.tiling.area)
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or(Rect::ZERO),
+        DisplayItem::PushFilter { ops, bounds } => match ops.last() {
+            // Drawn elsewhere than its items say.
+            Some(lumen_common::style::FilterOp::Map(map)) => {
+                bounds.union(&map.apply_bounds(bounds))
+            }
+            _ => *bounds,
+        },
         DisplayItem::PushClipPolygon { points } => points
             .iter()
             .map(|p| Rect::new(p.x, p.y, 0.0, 0.0))
@@ -5510,6 +5524,7 @@ fn item_bounds(item: &DisplayItem) -> Option<Rect> {
         } => glyph_bounds(*font_size, glyphs),
         DisplayItem::PushClip { .. }
         | DisplayItem::PushMask { .. }
+        | DisplayItem::PushMaskLayers { .. }
         | DisplayItem::PushGradientMask { .. }
         | DisplayItem::PushTextMask { .. }
         | DisplayItem::PushFilter { .. }
