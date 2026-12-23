@@ -6,7 +6,7 @@
 //! something happens or a timer is due. Dropping the [`Handle`] ends it all.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -149,7 +149,12 @@ impl Drop for Socket {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         // Wakes the reader.
-        let _ = self.udp.send_to(&[], self.local);
+        let own: IpAddr = if self.local.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::LOCALHOST.into()
+        };
+        let _ = self.udp.send_to(&[], (own, self.local.port()));
     }
 }
 
@@ -387,12 +392,21 @@ impl Agent {
 
     fn open_sockets(&mut self, shown: Shown) {
         for ip in local_addresses() {
-            let Ok(udp) = UdpSocket::bind((ip, 0)) else {
+            // Bound to every interface, like Chrome's: the candidate names
+            // the default route's address, but a peer on another network
+            // (beside a VPN, say) is still reached from there.
+            let any: IpAddr = match ip {
+                _ if ip.is_loopback() => ip,
+                IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+                IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+            };
+            let Ok(udp) = UdpSocket::bind((any, 0)) else {
                 continue;
             };
-            let Ok(local) = udp.local_addr() else {
+            let Ok(port) = udp.local_addr().map(|a| a.port()) else {
                 continue;
             };
+            let local = SocketAddr::new(ip, port);
             let (udp, stop) = (Arc::new(udp), Arc::new(AtomicBool::new(false)));
             let number = self.sockets.len();
             let reader = {

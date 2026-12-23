@@ -990,7 +990,9 @@ impl Media {
             r.need_key = false;
             if r.video.is_none() {
                 let feed = Arc::clone(&feed);
-                let lost = move || drop(feed(id, 0, Feed::KeyWanted));
+                let lost = move || {
+                    feed(id, 0, Feed::KeyWanted);
+                };
                 r.video = VideoReceiver::start(Arc::clone(&r.config.source), lost);
             }
             if r.video.as_ref().is_some_and(|v| !v.push(frame)) {

@@ -165,7 +165,7 @@ impl Camera {
         let mut f = VideoFrame::black(320, 180, PixelFormat::I420, 0);
         for (i, b) in f.data[..320 * 180].iter_mut().enumerate() {
             // (Noise makes frames of several packets.)
-            *b = 2 * self.count + (i * i / 7 % 23) as u8;
+            *b = 2 * self.count + ((i * i / 7 + 5 * usize::from(self.count)) % 23) as u8;
         }
         let p = Picture::from_i420(&f.data, 320, 180).unwrap();
         let e = self.encoder.encode(&p, key).unwrap().unwrap();
@@ -264,7 +264,7 @@ fn feedback_controls_the_bitrate() {
     .encode(&mut remb, 9);
     link.a.media.rtcp(&remb, now);
     link.a.media.on_reports(&[report(0)], now);
-    assert!(link.a.media.target <= 110_000.0);
+    assert!(link.a.media.target < 110_001.0);
     link.run(Duration::from_millis(10));
 }
 

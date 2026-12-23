@@ -39,7 +39,7 @@ const STACK: usize = 512 * 1024;
 fn to_ulaw(s: i16) -> u8 {
     let sign = if s < 0 { 0x80 } else { 0 };
     let v = i32::from(s).abs().min(32_635) + 132;
-    let exp = 23 - (v as u32).leading_zeros() as i32;
+    let exp = 24 - (v as u32).leading_zeros() as i32;
     !(sign | (exp as u8) << 4 | (v >> (exp + 3) & 15) as u8)
 }
 

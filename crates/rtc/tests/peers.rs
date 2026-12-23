@@ -6,7 +6,11 @@ use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use lumen_common::rtc::{
-    ChannelInit, Configuration, Event, Peer, RtcService, SdpKind, Shown, Which,
+    ChannelInit, Configuration, Direction, Event, MediaKind, Peer, RtcService, SdpKind, Shown,
+    StatValue, TransceiverInit, Which,
+};
+use lumen_common::tracks::{
+    AudioBlock, PixelFormat, Sample, Track, TrackKind, TrackReader, TrackSource, VideoFrame, now_us,
 };
 use lumen_rtc::Rtc;
 
@@ -373,4 +377,150 @@ fn a_changed_fingerprint_never_connects() {
     x.peer.set_remote(kind, &answer).unwrap();
     p.until(|s| s.iter().all(|s| s.has(&Event::Connection("failed"))));
     assert!(!p.sides[0].has(&Event::ChannelOpen(a)));
+}
+
+/// A camera and microphone that do not exist: a grey picture of brightness
+/// `luma` and a tone, on a thread until the tracks are gone.
+fn fake_tracks(luma: u8) -> (Arc<Track>, Arc<Track>) {
+    let video = TrackSource::new(TrackKind::Video, || {});
+    let audio = TrackSource::new(TrackKind::Audio, || {});
+    let tracks = (Track::new(&video), Track::new(&audio));
+    let live = (Arc::downgrade(&tracks.0), Arc::downgrade(&tracks.1));
+    std::thread::spawn(move || {
+        let start = now_us();
+        let mut n = 0i64;
+        while live.0.strong_count() + live.1.strong_count() > 0 {
+            let at = start + n * 10_000;
+            let samples = (0..480)
+                .map(|i| ((n * 480 + i) as f32 * 0.06).sin() * 0.5)
+                .collect();
+            audio.push_audio(Arc::new(AudioBlock {
+                channels: 1,
+                timestamp_us: at,
+                samples,
+            }));
+            if n % 4 == 0 {
+                let mut f = VideoFrame::black(320, 240, PixelFormat::I420, at);
+                f.data[..320 * 240].fill(luma);
+                video.push_video(Arc::new(f));
+            }
+            n += 1;
+            let wait = start + n * 10_000 - now_us();
+            std::thread::sleep(Duration::from_micros(wait.max(0) as u64));
+        }
+    });
+    tracks
+}
+
+fn luma(reader: &TrackReader) -> Option<u8> {
+    match reader.latest() {
+        Some(Sample::Video(f)) => Some(f.data[f.data.len() / 3]),
+        _ => None,
+    }
+}
+
+fn loud(reader: &TrackReader) -> bool {
+    std::iter::from_fn(|| reader.try_next()).any(|s| match s {
+        Sample::Audio(b) => b.samples.iter().any(|s| s.abs() > 0.3),
+        Sample::Video(_) => false,
+    })
+}
+
+#[test]
+fn pictures_and_sound_travel_both_ways() {
+    let mut p = Pair::new();
+    let (video, audio) = fake_tracks(180);
+    let add = |p: &mut Pair, side: usize, kind, track: &Arc<Track>| {
+        let init = TransceiverInit {
+            track: Some(("own-id".into(), Arc::clone(track))),
+            streams: vec!["stream".into()],
+            by_track: true,
+            ..TransceiverInit::default()
+        };
+        p.sides[side].peer.add_transceiver(kind, init).unwrap()
+    };
+    let a_video = add(&mut p, 0, MediaKind::Video, &video);
+    add(&mut p, 0, MediaKind::Audio, &audio);
+    let (back, _back_audio) = fake_tracks(80);
+    let b_video = add(&mut p, 1, MediaKind::Video, &back);
+    assert!(p.sides[0].peer.needs_negotiation());
+    p.negotiate(0);
+    assert!(!p.sides[0].peer.needs_negotiation());
+    // The answerer's own video took the offered section; the sound got a new
+    // transceiver that only receives.
+    let b = p.sides[1].peer.transceivers();
+    assert_eq!(b.len(), 2);
+    let of = |kind| b.iter().find(|t| t.kind == kind).unwrap().clone();
+    assert_eq!(of(MediaKind::Video).id, b_video);
+    assert_eq!(of(MediaKind::Video).current, Some(Direction::SendRecv));
+    assert_eq!(of(MediaKind::Audio).current, Some(Direction::RecvOnly));
+    let changes = p.sides[1].peer.take_track_changes();
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|c| c.added && c.streams == ["stream"]));
+    let offer = p.sides[0].peer.description(Which::CurrentLocal).unwrap().1;
+    assert!(offer.contains("a=msid:stream own-id\r\n"), "{offer}");
+
+    let reader = |p: &Pair, side: usize, id: u32| {
+        let track = p.sides[side].peer.received_track(id).unwrap();
+        assert!(track.live());
+        track.reader(100, None)
+    };
+    let at_b = reader(&p, 1, b_video);
+    let sound = reader(&p, 1, of(MediaKind::Audio).id);
+    let at_a = reader(&p, 0, a_video);
+    assert!(at_b.track().muted());
+    p.until(|_| luma(&at_b).is_some_and(|l| l.abs_diff(180) < 6));
+    p.until(|_| luma(&at_a).is_some_and(|l| l.abs_diff(80) < 6));
+    p.until(|_| loud(&sound));
+    assert!(!at_b.track().muted());
+    p.sides[1].peer.request_stats(5);
+    p.until(|s| s[1].log.iter().any(|e| matches!(e, Event::Stats(5, _))));
+    let decoded = p.sides[1].log.iter().any(|e| match e {
+        Event::Stats(5, all) => all.iter().any(|s| {
+            s.kind == "inbound-rtp"
+                && s.values.iter().any(|v| v.0 == "framesDecoded" && v.1 != StatValue::Number(0.0))
+        }),
+        _ => false,
+    });
+    assert!(decoded, "{:?}", p.sides[1].log);
+
+    // Another camera without a new negotiation.
+    let (other, _other_audio) = fake_tracks(40);
+    p.sides[0].peer.set_track(a_video, Some(("x".into(), other)));
+    p.until(|_| luma(&at_b).is_some_and(|l| l.abs_diff(40) < 6));
+
+    // One side stops sending: the other's track goes.
+    p.sides[0].peer.set_direction(a_video, Direction::RecvOnly);
+    assert!(p.sides[0].peer.needs_negotiation());
+    p.negotiate(0);
+    let changes = p.sides[1].peer.take_track_changes();
+    assert_eq!((changes.len(), changes[0].added), (1, false));
+    assert!(at_b.track().muted() && at_b.track().live());
+
+    // A stopped transceiver ends the tracks of both and frees its section.
+    p.sides[1].peer.stop_transceiver(b_video);
+    assert!(p.sides[1].peer.needs_negotiation());
+    p.negotiate(1);
+    assert!(!at_b.track().live() && !at_a.track().live());
+    assert_eq!(p.sides[0].peer.transceivers().len(), 1);
+    p.sides[0].peer.add_transceiver(MediaKind::Video, TransceiverInit::default()).unwrap();
+    p.negotiate(0);
+    let answer = p.sides[1].peer.description(Which::CurrentLocal).unwrap().1;
+    assert_eq!(answer.matches("m=").count(), 2, "{answer}");
+}
+
+#[test]
+fn an_offer_from_chrome_gets_a_matching_answer() {
+    loopback();
+    let chrome = include_str!("chrome_offer.sdp").replace('\n', "\r\n");
+    let mut peer = Rtc.open(Configuration::default(), None, None);
+    peer.set_remote(SdpKind::Offer, &chrome).unwrap();
+    peer.set_local(None, "", SHOWN).unwrap();
+    let (_, answer) = peer.description(Which::CurrentLocal).unwrap();
+    let has = |l: &str| answer.lines().any(|a| a == l);
+    assert!(has("m=audio 9 UDP/TLS/RTP/SAVPF 111 0 8"), "{answer}");
+    assert!(has("m=video 9 UDP/TLS/RTP/SAVPF 96 97"));
+    assert!(has("a=group:BUNDLE 0 1") && has("a=setup:active") && has("a=rtpmap:96 VP8/90000"));
+    assert!(has("a=rtcp-fb:96 nack pli") && !answer.contains("transport-cc"));
+    assert_eq!(answer.lines().filter(|l| *l == "a=recvonly").count(), 2);
 }
