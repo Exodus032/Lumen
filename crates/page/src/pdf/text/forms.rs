@@ -77,6 +77,8 @@ pub(crate) struct Field {
     pub x1: u16,
     pub y0: u16,
     pub y1: u16,
+    /// Its text runs up or down the page.
+    pub turned: bool,
     pub label: String,
     pub read_only: bool,
     pub style: Style,
@@ -482,6 +484,7 @@ impl Reader {
             x1: across(a.0.max(b.0)),
             y0: down(a.1.max(b.1)),
             y1: down(a.1.min(b.1)),
+            turned: (view.matrix.0[0] == 0.0) != (frame.turn % 180 == 90),
             label,
             read_only: has(1) || flags & 64 != 0,
             style: Style {

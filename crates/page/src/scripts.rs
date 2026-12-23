@@ -14,13 +14,14 @@ use std::time::Instant;
 
 use encoding_rs::Encoding;
 use lumen_common::Url;
+use lumen_common::csp::Inline;
 use lumen_common::dom::{Document, ElementData, HtmlParser, NodeId};
-use lumen_common::net::{Credentials, Destination, Mode, Request};
+use lumen_common::net::{Credentials, Destination, Mode};
 use lumen_common::script::{DomEvent, EventTarget, ScriptContext};
 
 use crate::engine::Engine;
 use crate::load::{FIRST_FRAME_DELAY, Jobs, Load, SCRIPT_BUDGET};
-use crate::loader::FetchCx;
+use crate::loader::{Asker, FetchCx};
 
 /// Deepest nesting of `document.write` output that itself writes scripts.
 const MAX_WRITE_DEPTH: usize = 16;
@@ -83,6 +84,7 @@ impl HtmlParser for MarkingParser {
 
     fn parse_fragment(&self, doc: &mut Document, context: NodeId, html: &str) -> Vec<NodeId> {
         let nodes = self.inner.parse_fragment(doc, context, html);
+        doc.vet_parsed(&nodes, Some(context));
         let scripts: Vec<NodeId> = nodes
             .iter()
             .flat_map(|&n| iter::once(n).chain(doc.descendants(n)))
@@ -168,20 +170,38 @@ pub(crate) struct ScriptFetch {
     /// A CORS request with these credentials: module scripts, and classic
     /// ones with `crossorigin`.
     cors: Option<Credentials>,
+    asker: Asker,
 }
 
 impl ScriptFetch {
-    pub fn of(el: &ElementData, kind: ScriptKind) -> ScriptFetch {
+    /// `parsed`: the parser inserted `node`.
+    pub fn of(doc: &Document, node: NodeId, kind: ScriptKind, parsed: bool) -> Option<ScriptFetch> {
+        let el = doc.element(node)?;
         let cors = match el.attr("crossorigin") {
             Some(v) if v.eq_ignore_ascii_case("use-credentials") => Some(Credentials::Include),
             None if kind != ScriptKind::Module => None,
             _ => Some(Credentials::SameOrigin),
         };
-        ScriptFetch {
+        Some(ScriptFetch {
             charset: el.attr("charset").map(str::to_owned),
             cors,
-        }
+            asker: Asker::of(doc, node, parsed),
+        })
     }
+}
+
+/// Whether the content security policy lets the inline script `node` with
+/// this text run; `parsed`: the parser inserted it.
+pub(crate) fn inline_allowed(doc: &Document, node: NodeId, text: &str, parsed: bool) -> bool {
+    doc.csp.as_ref().is_none_or(|csp| {
+        csp.allows_inline(
+            Inline::Script { dynamic: !parsed },
+            text,
+            doc.usable_nonce(node),
+            Some(node),
+            doc.url.as_str(),
+        )
+    })
 }
 
 /// Fetch and decode an external script: `charset` attribute →
@@ -192,7 +212,7 @@ pub(crate) fn fetch_script(
     fetch: &ScriptFetch,
     fallback: &'static Encoding,
 ) -> Option<ScriptSource> {
-    let mut request = Request::from_client(url.clone(), Destination::Script, &cx.client);
+    let mut request = cx.request(&fetch.asker, url, Destination::Script);
     if let Some(credentials) = fetch.cors {
         request.mode = Mode::Cors;
         request.credentials = credentials;
@@ -313,21 +333,27 @@ impl ParserScript {
             ScriptKind::ImportMap => None,
             _ => doc.resolve_url(s).filter(|_| !s.trim().is_empty()),
         });
+        let source = src.is_none().then(|| ScriptSource {
+            text: doc.text_content(node),
+            muted: false,
+        });
+        if let Some(source) = &source
+            && !inline_allowed(doc, node, &source.text, true)
+        {
+            return None;
+        }
         Some(ParserScript {
             node,
             kind,
             is_async: el.has_attr("async"),
             defer: el.has_attr("defer"),
-            source: src.is_none().then(|| ScriptSource {
-                text: doc.text_content(node),
-                muted: false,
-            }),
+            source,
             fetched: !matches!(src, Some(Some(_))),
             in_head: doc
                 .ancestors(node)
                 .any(|a| doc.element(a).is_some_and(|e| e.is("head"))),
             src,
-            fetch: ScriptFetch::of(el, kind),
+            fetch: ScriptFetch::of(doc, node, kind, true)?,
             depth: 0,
             line: 1,
         })
@@ -564,6 +590,7 @@ impl Engine {
             if let Some(next) = next {
                 let written = self.run_parser_script(&run.scripts[next]);
                 run.scripts[next].source = None;
+                self.report_violations();
                 self.queue_written(&mut run, next, written);
             }
             // Input, timers and frames in between.

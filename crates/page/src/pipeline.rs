@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use encoding_rs::{Encoding, UTF_8};
+use lumen_common::csp::{Csp, Directive, FetchCheck};
 use lumen_common::dom::{Document, ElementState, NodeId};
 use lumen_common::fetch::check_local;
 use lumen_common::geom::Point;
@@ -16,7 +17,7 @@ use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, DownloadRequest, EngineEvent, LoadKind, PostData, SessionEntry,
 };
 use lumen_common::net::{
-    CacheMode, Client, Destination, Initiator, Method, Request, Response, Tainting,
+    CacheMode, Client, Destination, Initiator, Method, Request, Response, Source, Tainting,
     is_internal_page,
 };
 use lumen_common::script::{DomEvent, EventTarget};
@@ -33,7 +34,7 @@ use crate::forms;
 use crate::frames::FrameMessage;
 use crate::framing;
 use crate::load::{Jobs, Load};
-use crate::loader::FetchCx;
+use crate::loader::{Asker, FetchCx};
 use crate::scripts::{self, FragmentMarks};
 use crate::session::{fragment_element, without_fragment};
 use crate::state::{DocParts, DocState, SheetSource};
@@ -56,7 +57,7 @@ pub(crate) struct Navigation {
 
 /// One style sheet fetch of a load, with its import tree.
 pub(crate) enum SheetJob {
-    Tree(Url, Vec<String>),
+    Tree(Asker, Url, Vec<String>),
     Imports(Arc<dyn Stylesheet>, Vec<String>),
 }
 
@@ -200,15 +201,29 @@ impl Engine {
         self.with_activation(|engine| engine.with_script(|ctx| ctx.run_javascript_url(url)));
     }
 
+    /// The page navigates itself to a `javascript:` URL, if its policies let
+    /// it.
+    pub(crate) fn run_own_script_url(&mut self, url: &Url) {
+        let allowed = self.state().is_some_and(|s| {
+            let doc = &s.borrow().doc;
+            doc.csp
+                .as_ref()
+                .is_none_or(|csp| csp.allows_script_url(url, doc.url.as_str()))
+        });
+        if allowed {
+            self.with_script(|ctx| ctx.run_javascript_url(url));
+        }
+    }
+
     /// Another window (`initiator`) navigates this one to a `javascript:`
     /// URL. It runs only if the document showing now has the initiator's
     /// origin; nothing else of the navigation remains.
     pub(crate) fn script_url_from(&mut self, url: &Url, initiator: &Initiator) {
         let same_origin = matches!(initiator, Initiator::Origin(origin) if self
             .state()
-            .is_some_and(|s| s.borrow().doc.origin() == *origin));
+            .is_some_and(|s| *origin == s.borrow().doc.origin()));
         if url.scheme() == "javascript" && same_origin {
-            self.with_script(|ctx| ctx.run_javascript_url(url));
+            self.run_own_script_url(url);
         }
     }
 
@@ -219,16 +234,72 @@ impl Engine {
             .map_or(self.sandbox, |p| p.container.sandbox)
     }
 
+    /// What the policies of the document this frame is in, and those of the
+    /// form being submitted, ask of the navigation to `url` (upgraded here
+    /// if they say so).
+    fn navigation_checks(
+        &self,
+        url: &mut Url,
+        kind: LoadKind,
+        initiator: &Initiator,
+    ) -> Vec<FetchCheck> {
+        let mut checks = Vec::new();
+        if let Some(parent) = &self.frame_parent
+            && let Some(csp) = &parent.container.csp
+            && url.scheme() != "about"
+        {
+            if let Some(secure) = csp.upgraded(url) {
+                *url = secure;
+            }
+            let mut check = FetchCheck::new(csp.clone(), parent.container.directive);
+            check.source.0 = self
+                .frame_referrer
+                .as_ref()
+                .map_or_else(String::new, |r| r.to_string());
+            checks.push(check);
+        }
+        if let Initiator::Origin(source) = initiator
+            && let Some(document) = &source.form
+            && kind == LoadKind::Normal
+            && let Some(csp) = &source.csp
+        {
+            let mut check = FetchCheck::new(csp.clone(), Directive::FormAction);
+            check.source.0 = document.to_string();
+            checks.push(check);
+        }
+        checks
+    }
+
+    /// The content security policies of the document `response` becomes: its
+    /// own, or its creator's when it has no address of its own.
+    fn document_csp(&self, response: &Response, initiator: &Initiator) -> Option<Csp> {
+        let url = &response.url;
+        let container = self
+            .frame_parent
+            .as_ref()
+            .and_then(|p| p.container.csp.as_ref());
+        let creator = match (url.scheme(), initiator) {
+            ("about", _) if url.path() == "srcdoc" => container,
+            // (A local file's frames are not told by their initiator.)
+            ("about" | "blob" | "data", Initiator::LocalFile) => container,
+            ("about" | "blob" | "data", _) => initiator.csp(),
+            _ => return Csp::of_response(&response.headers, url, response.status),
+        };
+        creator.map(|csp| csp.inherited())
+    }
+
     /// Who the document loaded from `url` is; `policy`: its
-    /// `Permissions-Policy` header.
+    /// `Permissions-Policy` header, `restrictions`: of its `sandbox`
+    /// directive.
     fn document_security(
         &self,
         url: &Url,
         initiator: &Initiator,
         policy: Option<&str>,
+        restrictions: Sandbox,
     ) -> DocSecurity {
         let container = self.frame_parent.as_ref().map(|p| &p.container);
-        let sandbox = self.document_sandbox();
+        let sandbox = self.document_sandbox() | restrictions;
         let origin = if sandbox.contains(Sandbox::ORIGIN) {
             Origin::new_opaque()
         } else if url.scheme() == "about" && !is_internal_page(url) {
@@ -236,7 +307,7 @@ impl Engine {
             // the document the frame is in.
             match (initiator, container) {
                 (_, Some(c)) if url.path() == "srcdoc" => c.parent.origin.clone(),
-                (Initiator::Origin(origin), _) => origin.clone(),
+                (Initiator::Origin(source), _) => source.origin.clone(),
                 // A blank frame of a local file.
                 (Initiator::LocalFile, Some(c)) if !c.parent.origin.is_tuple() => {
                     c.parent.origin.clone()
@@ -301,9 +372,11 @@ impl Engine {
             );
             return;
         }
-        let fetch_url = view_source.clone().unwrap_or_else(|| url.clone());
+        let mut fetch_url = view_source.clone().unwrap_or_else(|| url.clone());
+        let checks = self.navigation_checks(&mut fetch_url, kind, &initiator);
         let mut request = Request::get(without_fragment(&fetch_url), self.destination());
         request.initiator = initiator.clone();
+        request.checks = checks;
         request.cache = if kind.is_reload() {
             CacheMode::Reload
         } else {
@@ -460,22 +533,26 @@ impl Engine {
             final_url.set_fragment(url.fragment());
         }
         let policy = response.header("permissions-policy").map(str::to_owned);
-        let security = self.document_security(&final_url, &initiator, policy.as_deref());
+        // (Pages the browser makes itself have none.)
+        let csp = match (&view_source, &pdf) {
+            (None, None) => self.document_csp(&response, &initiator),
+            _ => None,
+        };
+        let restrictions = csp.as_ref().map_or(Sandbox::NONE, Csp::sandbox);
+        let security =
+            self.document_security(&final_url, &initiator, policy.as_deref(), restrictions);
         self.commit(&final_url, &security.origin);
 
         // JavaScript is decided once per navigation; the document keeps it
         // (the PDF viewer never runs script).
-        let scripting = self.scripting_for(&final_url) && pdf.is_none();
+        let scripting = self.scripting_for(&final_url)
+            && pdf.is_none()
+            && !security.sandbox.contains(Sandbox::SCRIPTS);
 
         // Step 1. The response body is consumed (and freed) here.
         let charset = response.charset().map(str::to_owned);
         let refresh_header = response.header("refresh").map(str::to_owned);
-        let csp = response
-            .headers
-            .iter()
-            .filter(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
-            .map(|(_, v)| v.clone())
-            .collect();
+        let status = response.status;
         let built = match self.build_document(response, &final_url, scripting, pdf) {
             Ok(built) => built,
             Err(error) => {
@@ -491,13 +568,15 @@ impl Engine {
             script_lines,
             pdf,
         } = built;
-        // A frame's document without a response of its own has the policies of
-        // the one it is in (which its script may not reach: sandboxed).
-        doc.csp = match &self.frame_parent {
-            Some(parent) if final_url.scheme() == "about" => parent.container.csp.clone(),
-            _ => csp,
-        };
         doc.security = Some(Box::new(security));
+        // Images, media and text are shown in documents of the browser's own.
+        if html {
+            doc.status = status;
+            doc.csp = csp.map(Arc::new);
+            doc.declare_meta_policies();
+            doc.vet_parsed(&[NodeId::ROOT], None);
+            doc.vet_base();
+        }
         let title = title.or_else(|| doc.title());
         if let Some(title) = &title {
             self.emit(EngineEvent::TitleChanged(title.clone()));
@@ -519,8 +598,8 @@ impl Engine {
         let (sources, wanted) = stylesheets(&doc, &cx);
         let fetch = cx.clone();
         let jobs = Jobs::new(self.wake.clone(), move |job| match job {
-            SheetJob::Tree(url, media) => {
-                css::fetch_tree(&fetch, &url, &media, encoding, &mut vec![url.clone()], 0)
+            SheetJob::Tree(asker, url, media) => {
+                css::fetch_link(&fetch, &asker, &url, &media, encoding)
             }
             SheetJob::Imports(sheet, media) => {
                 css::imports_of(&fetch, &sheet, &media, encoding, &mut Vec::new(), 0)
@@ -598,6 +677,7 @@ impl Engine {
         );
         if let Some(state) = self.state() {
             let mut st = state.borrow_mut();
+            st.watch_policies();
             st.forms.pattern_misses = pattern_misses;
             st.scan_refresh(refresh_header.as_deref());
             st.pdf = pdf;
@@ -667,6 +747,7 @@ impl Engine {
             EventTarget::Node(NodeId::ROOT),
             DomEvent::simple("readystatechange", false, false),
         );
+        self.report_violations();
         self.dispatch(EventTarget::Window, DomEvent::simple("load", false, false));
         self.autofill_login_check();
         if let Some(state) = self.state() {
@@ -688,6 +769,7 @@ impl Engine {
 
     /// Tell the parent document who the frame's document is.
     fn report_origin(&self, url: &Url, origin: &Origin) {
+        self.place.set_document(url, origin, self.opener.is_none());
         if let Some(parent) = &self.frame_parent {
             parent.send(FrameMessage::Committed {
                 url: url.clone(),
@@ -841,13 +923,17 @@ impl Engine {
         } else if url.scheme() == "file" && !security.sandbox.contains(Sandbox::ORIGIN) {
             Initiator::LocalFile
         } else {
-            Initiator::Origin(origin)
+            Initiator::Origin(Source {
+                csp: doc.csp.clone(),
+                ..origin.into()
+            })
         };
         Client {
             initiator,
             top_level: self.frame_top.clone().unwrap_or_else(|| url.clone()),
             cross_site_ancestor: self.cross_site_ancestor(),
             url,
+            csp: doc.csp.clone(),
         }
     }
 
@@ -886,6 +972,8 @@ impl Engine {
             viewport: self.viewport_info(),
             reported_title,
             frame_bridge: Rc::new(crate::frames::FrameBridge::new(self.frame_parent.clone())),
+            wake: self.wake.clone(),
+            place: self.place.clone(),
         }
     }
 
@@ -967,15 +1055,14 @@ impl Engine {
     ) -> Result<Built, Error> {
         if let Some(opened) = pdf {
             let framed = self.frame_parent.is_some();
-            let (doc, images, view) =
-                crate::pdf::viewer(
-                    url,
-                    opened,
-                    self.viewport,
-                    framed,
-                    self.services.media.clone(),
-                    self.pdf_waker(),
-                );
+            let (doc, images, view) = crate::pdf::viewer(
+                url,
+                opened,
+                self.viewport,
+                framed,
+                self.services.media.clone(),
+                self.pdf_waker(),
+            );
             return Ok(Built {
                 doc,
                 images,
@@ -1068,7 +1155,7 @@ fn stylesheets(doc: &Document, cx: &FetchCx) -> (Vec<SheetSource>, Vec<(usize, S
     let base = doc.base_url();
     let mut sources = Vec::new();
     let mut jobs = Vec::new();
-    for decl in css::sheet_decls(doc, &HashMap::new()) {
+    for decl in css::sheet_decls(doc, &HashMap::new(), true) {
         let (element, key, scope) = (decl.element(), decl.key(), decl.scope());
         let link = decl_link(&decl);
         let sheets = match decl {
@@ -1084,8 +1171,10 @@ fn stylesheets(doc: &Document, cx: &FetchCx) -> (Vec<SheetSource>, Vec<(usize, S
                 }
                 vec![sheet]
             }
-            SheetDecl::Link { url, media, .. } => {
-                jobs.push((sources.len(), SheetJob::Tree(url, media)));
+            SheetDecl::Link {
+                url, media, asker, ..
+            } => {
+                jobs.push((sources.len(), SheetJob::Tree(asker, url, media)));
                 Vec::new()
             }
         };
@@ -1108,7 +1197,7 @@ fn shares_parent_realm(url: &Url, initiator: &Initiator, parent: &Origin) -> boo
         && match url.path() {
             "srcdoc" => true,
             "blank" => match initiator {
-                Initiator::Origin(origin) => origin == parent,
+                Initiator::Origin(origin) => origin.origin == *parent,
                 Initiator::LocalFile => !parent.is_tuple(),
                 Initiator::Browser => false,
             },

@@ -13,7 +13,7 @@ use lumen_common::dom::{Document, NodeId};
 use lumen_common::media::{MediaPlayer, VideoSurfaceRef};
 use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
 use lumen_common::net::{
-    Client, EventSourceEvent, Request, Tainting, WebSocketCommand, WebSocketEvent,
+    Client, Destination, EventSourceEvent, Request, Tainting, WebSocketCommand, WebSocketEvent,
 };
 use lumen_common::script::ScriptHost;
 use lumen_common::security::Sandbox;
@@ -260,8 +260,15 @@ impl NetRealm for Shared {
     }
 
     fn blob(&self, href: &str) -> Option<ScriptResponse> {
+        let client = self.client();
+        // (Another realm's goes through the fetcher, which asks the policies.)
+        let own = self.blobs.borrow().contains_key(href);
+        if own && let Some(url) = client.csp.as_ref().and_then(|_| Url::parse(href).ok()) {
+            let request = Request::from_client(url, Destination::Other, &client);
+            request.check_policies().ok()?;
+        }
         crate::natives::blob_response(self, href)
-            .or_else(|| crate::net::fetch_blob(&*self.services.fetcher, &self.client(), href))
+            .or_else(|| crate::net::fetch_blob(&*self.services.fetcher, &client, href))
     }
 
     fn paused<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -307,6 +314,8 @@ pub(crate) struct EsConn {
 pub(crate) struct SocketState {
     pub ws: HashMap<u32, WsConn>,
     pub sources: HashMap<u32, EsConn>,
+    /// WebRTC connections and what waits for their page (`rtc.rs`).
+    pub rtc: crate::rtc::RtcState,
     next_id: u32,
 }
 
@@ -317,7 +326,7 @@ impl SocketState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ws.is_empty() && self.sources.is_empty()
+        self.ws.is_empty() && self.sources.is_empty() && self.rtc.is_empty()
     }
 
     /// The realm is going away: a polite `away` close, then the senders die
@@ -331,6 +340,7 @@ impl SocketState {
             });
         }
         self.sources.clear();
+        self.rtc = crate::rtc::RtcState::default();
     }
 }
 
@@ -655,6 +665,11 @@ pub(crate) struct Shared {
     pub module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
     pub rejections: Rc<RefCell<Rejections>>,
     pub trusted: crate::trusted::State,
+    /// What `eval` asks before it evaluates a string.
+    pub gate: Rc<crate::csp::Gate>,
+    /// The nonces module scripts were allowed by, by URL: their imports have
+    /// them too. Empty without a content security policy.
+    pub module_nonces: RefCell<HashMap<String, String>>,
     /// The merged import map (`<script type="importmap">`).
     pub import_map: RefCell<crate::importmap::ImportMap>,
     /// One source copy per script compiled without function source.
@@ -844,6 +859,8 @@ impl Shared {
             module_prefetch: Arc::default(),
             rejections: Rc::new(RefCell::new(Vec::new())),
             trusted: Default::default(),
+            gate: Rc::default(),
+            module_nonces: RefCell::default(),
             stripped: RefCell::new(StrippedSources::default()),
             muted_scripts: RefCell::default(),
             import_map: RefCell::default(),

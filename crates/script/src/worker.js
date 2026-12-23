@@ -311,6 +311,15 @@ const WORKER_PARTS = {
   locks: ['', 'I.locks = Object.create(LockManager.prototype);\n({ Lock, LockManager });'],
   connection: ['', 'I.connection = Object.create(NetworkInformation.prototype);\n({ NetworkInformation });'],
   storage: ['const permChunk = () => ({ persisted: () => false });', 'delete StorageManager.prototype.persist;\nI.storageManager = storageManager;\n({ StorageManager });'],
+  violation: ['const { evClass } = I;', '({ SecurityPolicyViolationEvent });'],
+  trustedtypes: ["const ID = I.ID, NS = ['http://www.w3.org/1999/xhtml', 'http://www.w3.org/2000/svg'];",
+    `T.hook(required === null ? null : checkEval);
+if (required !== null) I.sink = {
+  url: (v, iface, member) => trust(URL, v, \`\${iface} \${member}\`, execute(iface, member)),
+  worker: (v, iface) => trust(URL, v, \`\${iface} constructor\`, \`Failed to construct '\${iface}': \`),
+  timer: (v, member) => trust(SCRIPT, v, \`WorkerGlobalScope \${member}\`, execute('WorkerGlobalScope', member)),
+};
+({ TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, trustedTypes });`],
   uadata: ["const CHROME_MAJOR = (/ Chrome\\/(\\d+)/.exec(N.meta()[3]) || [])[1];", '}\nI.uaData = uaData;\n({ NavigatorUAData });'],
 };
 function loadChunk(name) {
@@ -328,7 +337,8 @@ function loadChunk(name) {
   }
   expose(exports);
 }
-const I = { __proto__: null, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
+const evaluate = eval;
+const I = { __proto__: null, NativeFunction: Function, assign: Object.assign, KEY, EV, ID: Symbol('id'), Event, EventTarget, MessageEvent, ErrorEvent, ProgressEvent, dispatch, evs, domErr, illegal, evClass, defineProps, getters, report, handlerProxy, getHandler, setHandler, loadChunk, serialize: null, deserialize: null, netDone: null };
 // Names a chunk defines on first use, so only workers that use them pay.
 const lazy = (chunk, names) => {
   for (const k of names.split(' ')) {
@@ -357,6 +367,9 @@ lazy('locks', 'Lock LockManager');
 lazy('connection', 'NetworkInformation');
 lazy('storage', 'StorageManager');
 lazy('uadata', 'NavigatorUAData');
+lazy('violation', 'SecurityPolicyViolationEvent');
+lazy('trustedtypes', 'trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory');
+I.cspViolation = (_, init) => { loadChunk('violation'); I.violationEvent(G, init); };
 // (The engine's own versions would hide the scope's; without cross-origin
 // isolation there is no `SharedArrayBuffer`.)
 for (const k of ['performance', 'queueMicrotask', 'atob', 'btoa', 'navigator', 'SharedArrayBuffer']) delete G[k];
@@ -405,8 +418,8 @@ const console = {
 };
 const timers = new Map();
 function addTimer(fn, delay, repeat, args) {
-  const src = typeof fn === 'function' ? null : String(fn);
-  const run = src === null ? () => { Reflect.apply(fn, G, args); } : () => { (0, eval)(src); };
+  const src = typeof fn === 'function' ? null : I.sink ? I.sink.timer(fn, repeat ? 'setInterval' : 'setTimeout') : String(fn);
+  const run = src === null ? () => { Reflect.apply(fn, G, args); } : W.cspTimer(src) ? () => { W.evalPass(); evaluate(src); } : () => {};
   const id = W.setTimer(Number(delay) || 0, repeat);
   timers.set(id, { run, repeat });
   return id;
@@ -505,7 +518,7 @@ function close() {
 }
 function importScripts(...urls) {
   if (meta[5]) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
-  for (const u of urls) W.importScript(String(u));
+  for (const u of urls) W.importScript(I.sink ? I.sink.url(u, 'WorkerGlobalScope', 'importScripts') : String(u));
 }
 const needArgs = (n, name) => { if (!n) throw new TypeError(`Failed to execute '${name}' on 'WorkerGlobalScope': 1 argument required, but only 0 present.`); };
 function structuredClone(value, options) {
@@ -624,7 +637,7 @@ const internals = {
   },
   watch(p) { p.then(null, report); },
 };
-for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted']) internals[k] = (...args) => I[k](...args);
+for (const k of ['netDone', 'netHead', 'netFail', 'workerMessage', 'workerError', 'workerLoadFailed', 'workerClosed', 'portMessage', 'portDone', 'broadcastMessage', 'glEvicted', 'cspViolation']) internals[k] = (...args) => I[k](...args);
 for (const k of ['wsOpen', 'wsText', 'wsBinary', 'wsError', 'wsClose', 'esOpen', 'esMessage', 'esError', 'esFatal']) internals[k] = (...args) => I[k](...args);
 // A service worker global: the extra chunks define `self.registration`,
 // `clients`, the `fetch` event and the lifecycle hooks on `internals`.
@@ -638,5 +651,6 @@ if (W.workletInfo) {
   loadChunk('audioworklet');
   I.initWorklet(internals);
 }
+if (W.trustedRequired() !== null) loadChunk('trustedtypes');
 internals;
 }

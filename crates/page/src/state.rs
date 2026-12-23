@@ -160,6 +160,8 @@ pub(crate) struct DocParts {
     pub viewport: ViewportInfo,
     pub reported_title: Option<String>,
     pub frame_bridge: Rc<FrameBridge>,
+    pub wake: crate::engine::Waker,
+    pub place: crate::targets::Place,
 }
 
 /// Most pending animation/transition starts kept for script.
@@ -379,6 +381,16 @@ pub(crate) struct DocState {
     pub highlights_key: Option<(u64, u64)>,
     marks: Arc<Mutex<FragmentMarks>>,
     pub loader: Loader,
+    /// Wakes the engine.
+    wake: crate::engine::Waker,
+    /// Its browsing context.
+    pub(crate) place: crate::targets::Place,
+    /// Named windows this document opened, with their handles.
+    pub(crate) popups: HashMap<String, u32>,
+    /// Navigations of frames without an engine yet.
+    pub(crate) early_openings: Vec<crate::targets::Opening>,
+    /// The user clicked or typed in this document at some time.
+    pub(crate) user_activated: bool,
     /// The declared refresh (`<meta http-equiv=refresh>`, `Refresh` header)
     /// still to come; taken when due or canceled.
     pub refresh: Option<crate::refresh::Refresh>,
@@ -596,6 +608,11 @@ impl DocState {
             highlights_key: None,
             marks: parts.marks,
             loader: Loader::new(parts.fetch),
+            wake: parts.wake,
+            place: parts.place,
+            popups: HashMap::new(),
+            early_openings: Vec::new(),
+            user_activated: false,
             refresh: None,
             refresh_declared: false,
             completely_loaded: false,
@@ -1345,6 +1362,7 @@ impl DocState {
             if !self.doc.has_changes() {
                 break;
             }
+            self.sync_policies();
             let log = self.doc.take_changes();
             self.forms.log_drained();
             self.process(&log);
@@ -1552,9 +1570,15 @@ impl DocState {
                 }
             }
             "a" | "area" if self.links.insert(node) => self.mark_visited(node),
-            "base" => self.recheck_all_images(),
+            "base" => {
+                self.doc.vet_base();
+                self.recheck_all_images();
+            }
             "title" => self.title_dirty = true,
-            "meta" => self.meta_inserted(node),
+            "meta" => {
+                self.meta_policy(node);
+                self.meta_inserted(node);
+            }
             _ => {}
         }
     }
@@ -1612,7 +1636,11 @@ impl DocState {
                 self.links.insert(element);
                 self.mark_visited(element);
             }
-            ("base", "href") => self.recheck_all_images(),
+            ("base", "href") => {
+                self.doc.vet_base();
+                self.recheck_all_images();
+            }
+            ("meta", "content" | "http-equiv") => self.meta_policy(element),
             _ => {}
         }
     }
@@ -1731,7 +1759,6 @@ impl DocState {
             return;
         };
         let src = el.attr("src").map(str::to_owned);
-        let fetch = scripts::ScriptFetch::of(el, kind);
         let nomodule = kind == scripts::ScriptKind::Classic && el.has_attr("nomodule");
         if src.is_none() && self.doc.children(node).next().is_none() {
             // Empty inline script: not started; text inserted later runs it.
@@ -1741,6 +1768,9 @@ impl DocState {
         if nomodule {
             return;
         }
+        let Some(fetch) = scripts::ScriptFetch::of(&self.doc, node, kind, false) else {
+            return;
+        };
         if kind == scripts::ScriptKind::ImportMap && src.is_some() {
             // External import maps are not supported by any browser.
             self.tasks.push_back(Task::Event(
@@ -1773,14 +1803,20 @@ impl DocState {
                     DomEvent::simple("error", false, false),
                 )),
             },
-            None => self.tasks.push_back(Task::Script(ReadyScript {
-                node,
-                kind,
-                url: self.doc.url.clone(),
-                source: self.doc.text_content(node),
-                muted: false,
-                external: false,
-            })),
+            None => {
+                let source = self.doc.text_content(node);
+                if !scripts::inline_allowed(&self.doc, node, &source, false) {
+                    return;
+                }
+                self.tasks.push_back(Task::Script(ReadyScript {
+                    node,
+                    kind,
+                    url: self.doc.url.clone(),
+                    source,
+                    muted: false,
+                    external: false,
+                }));
+            }
         }
     }
 
@@ -1794,7 +1830,7 @@ impl DocState {
         let doc = &self.doc;
         self.sheet_overrides
             .retain(|&el, (text, _)| doc.text_content(el) == *text);
-        let decls = css::sheet_decls(&self.doc, &self.sheet_overrides);
+        let decls = css::sheet_decls(&self.doc, &self.sheet_overrides, false);
         let base = self.doc.base_url();
         let mut old = std::mem::take(&mut self.sources);
         for decl in decls {
@@ -1853,7 +1889,9 @@ impl DocState {
                     }
                     vec![sheet]
                 }
-                SheetDecl::Link { url, media, .. } => {
+                SheetDecl::Link {
+                    url, media, asker, ..
+                } => {
                     self.loader.push(
                         Target::Sheet {
                             element,
@@ -1861,6 +1899,7 @@ impl DocState {
                             inline: false,
                         },
                         Work::Tree {
+                            asker,
                             url,
                             media,
                             fallback: self.encoding,
@@ -1876,6 +1915,14 @@ impl DocState {
                 link,
                 sheets,
             });
+        }
+        if let Some(csp) = &self.doc.csp {
+            for style in csp.take_refused_styles() {
+                self.tasks.push_back(Task::Event(
+                    EventTarget::Node(style),
+                    DomEvent::simple("error", false, false),
+                ));
+            }
         }
         self.flatten_sheets();
     }
@@ -2171,6 +2218,7 @@ impl DocState {
     /// usable source fires `error`, a source already fetched for this
     /// element fires its outcome again, one still loading fires on arrival.
     fn check_detached_image(&mut self, img: NodeId) {
+        self.sync_policies();
         let source =
             images::element_source(&self.doc, img, &self.media, self.services.style.as_ref());
         let known = self
@@ -2505,6 +2553,7 @@ impl DocState {
         }
         let metas: Vec<NodeId> = self.doc.elements_by_tag("meta").collect();
         for meta in metas {
+            self.doc.declare_meta_policy(meta, true);
             self.meta_inserted(meta);
         }
     }
@@ -2527,6 +2576,60 @@ impl DocState {
         if let Some(content) = el.attr("content").map(str::to_owned) {
             self.declare_refresh(&content);
         }
+    }
+
+    /// A `<meta>` script inserted or changed may carry a content security
+    /// policy.
+    fn meta_policy(&mut self, meta: NodeId) {
+        if !self.error_page {
+            self.doc.declare_meta_policy(meta, false);
+            self.sync_policies();
+        }
+    }
+
+    /// The document has the policies of new `<meta>`s, which script may have
+    /// inserted since the last look: the loader's requests obey them.
+    fn sync_policies(&mut self) {
+        let own = self.doc.csp.as_ref();
+        let known = self.loader.cx().client.csp.as_ref();
+        let same = match (own, known) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            self.policies_changed();
+            self.watch_policies();
+        }
+    }
+
+    /// A violation wakes the event loop, whoever found it.
+    pub(crate) fn watch_policies(&self) {
+        if let Some(csp) = &self.doc.csp {
+            let wake = self.wake.clone();
+            csp.set_waker(Arc::new(move || wake.wake()));
+        }
+    }
+
+    /// `upgrade-insecure-requests` also covers navigations to the document's
+    /// own host.
+    fn upgraded_navigation(&self, mut event: EngineEvent) -> EngineEvent {
+        if let Some(csp) = &self.doc.csp
+            && let EngineEvent::OpenUrl { url, .. } = &mut event
+            && url.host() == self.doc.url.host()
+            && let Some(secure) = csp.upgraded(url)
+        {
+            *url = secure;
+        }
+        event
+    }
+
+    /// The document got (more) content security policies: its fetches from
+    /// now on carry them.
+    pub(crate) fn policies_changed(&mut self) {
+        let mut client = self.loader.cx().client.clone();
+        client.set_policies(self.doc.csp.clone());
+        self.loader.set_client(client);
     }
 
     fn declare_refresh(&mut self, content: &str) {
@@ -3054,7 +3157,10 @@ impl ScriptHost for DocState {
                 continue;
             }
             self.started.insert(node);
-            ready.push((node, self.doc.text_content(node)));
+            let source = self.doc.text_content(node);
+            if scripts::inline_allowed(&self.doc, node, &source, false) {
+                ready.push((node, source));
+            }
         }
         ready
     }
@@ -3439,6 +3545,10 @@ impl ScriptHost for DocState {
         if self.doc.url.scheme() != "about" {
             client.url = crate::session::without_fragment(&self.doc.url);
         }
+        // (A policy script just inserted applies at once.)
+        if client.csp != self.doc.csp {
+            client.set_policies(self.doc.csp.clone());
+        }
         client
     }
 
@@ -3476,7 +3586,10 @@ impl ScriptHost for DocState {
                 url,
                 disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
                 ..
-            } if !self.user_activation => {
+            }
+            | EngineEvent::OpenPopup { url, .. }
+                if !self.user_activation =>
+            {
                 self.out.emit(EngineEvent::Console(ConsoleMessage {
                     level: ConsoleLevel::Warn,
                     text: format!(
@@ -3488,7 +3601,50 @@ impl ScriptHost for DocState {
             }
             _ => {}
         }
+        let opens = matches!(
+            &event,
+            EngineEvent::OpenPopup { .. }
+                | EngineEvent::OpenUrl {
+                    disposition: Disposition::NewBackgroundTab | Disposition::NewForegroundTab,
+                    ..
+                }
+        );
+        let event = if opens {
+            let Some(event) = self.sandboxed_popup(event) else {
+                return;
+            };
+            event
+        } else {
+            self.upgraded_navigation(event)
+        };
+        if let EngineEvent::OpenPopup { handle, name, .. } = &event
+            && !name.is_empty()
+            && !self.place.is_frame()
+        {
+            self.popups.insert(name.clone(), *handle);
+        }
         self.out.emit(event);
+    }
+
+    fn navigate_target(
+        &mut self,
+        url: Option<Url>,
+        target: &str,
+    ) -> lumen_common::script::Targeted {
+        self.navigate_named(url, target)
+    }
+
+    fn frame_depth(&self) -> usize {
+        self.place.depth()
+    }
+
+    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+        self.place
+            .post(to, message, &self.doc.origin(), target_origin);
+    }
+
+    fn set_window_name(&mut self, name: &str) {
+        self.place.set_name(name);
     }
 
     fn dialog(&mut self, request: DialogRequest) -> DialogReply {
@@ -3775,14 +3931,6 @@ impl ScriptHost for DocState {
         };
         self.frame_bridge
             .navigate_child(element, url, self.client().initiator)
-    }
-
-    fn parent_navigate(&mut self, url: &str) -> bool {
-        let Some(url) = self.doc.resolve_url(url) else {
-            return false;
-        };
-        self.frame_bridge
-            .navigate_parent(url, self.client().initiator)
     }
 
     fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {

@@ -308,7 +308,7 @@ fn openers_reach_only_documents_of_their_origin() {
     run("bank", site("https://a.test/"));
     run(
         "bank-opaque",
-        Initiator::Origin(lumen_common::Origin::new_opaque()),
+        Initiator::Origin(lumen_common::Origin::new_opaque().into()),
     );
     run("bank-file", Initiator::LocalFile);
     run("bank-own", site("https://bank.test/x"));
@@ -597,7 +597,7 @@ fn traversed_blank_pages_keep_their_creators_origin() {
             kind,
             post: None,
             initiator: by.map_or(Initiator::Browser, |by| {
-                Initiator::Origin(Url::parse(by).unwrap().origin())
+                Initiator::Origin(Url::parse(by).unwrap().origin().into())
             }),
         })
         .unwrap();

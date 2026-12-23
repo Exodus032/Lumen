@@ -106,6 +106,7 @@ mod memory;
 mod motion;
 mod pdf;
 mod pipeline;
+mod policy;
 mod print;
 mod refresh;
 mod richtext;
@@ -115,6 +116,7 @@ mod selects;
 mod session;
 mod state;
 mod svg;
+mod targets;
 mod view_source;
 
 use std::sync::Arc;

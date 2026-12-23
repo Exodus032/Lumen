@@ -119,6 +119,7 @@ mod canvas;
 mod code_cache;
 mod codec;
 mod context;
+mod csp;
 mod css;
 mod css_defaults;
 mod docwrite;
@@ -143,6 +144,7 @@ mod profile;
 #[allow(unsafe_code)]
 mod realm;
 mod shared;
+mod rtc;
 mod socket;
 mod storage;
 mod sw;
