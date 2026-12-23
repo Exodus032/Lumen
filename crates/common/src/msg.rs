@@ -439,9 +439,10 @@ pub enum EngineCommand {
     /// Clipboard text for the paste the engine asked for with
     /// [`EngineEvent::RequestPaste`] (empty when the clipboard has no text).
     Paste(String),
-    /// Answer to [`EngineEvent::FileChooser`]: the chosen files (empty: the
-    /// user canceled; the input gets a `cancel` event).
-    FilesChosen(Vec<SelectedFile>),
+    /// Answer to [`EngineEvent::FileChooser`]: the number of the request and
+    /// the chosen files (empty: the user canceled; the input gets a `cancel`
+    /// event). They reach the input that asked or none.
+    FilesChosen(u64, Vec<SelectedFile>),
     /// Files dragged from the OS over the page area (`pos` in document px):
     /// HTML drag events with `DataTransfer.types` = `["Files"]`. `files`
     /// starts the drag (with `Over`, or `Drop` without a preceding `Over`)
@@ -660,6 +661,9 @@ pub enum FileDragPhase {
 /// A file input asks for files ([`EngineEvent::FileChooser`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileChooserRequest {
+    /// Given back in [`EngineCommand::FilesChosen`]; new per request, in all
+    /// tabs and frames.
+    pub id: u64,
     /// `multiple`: allow several files.
     pub multiple: bool,
     /// `webkitdirectory`: pick a folder; every file below it is chosen.

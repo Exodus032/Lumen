@@ -1271,7 +1271,7 @@ impl Engine {
             }
             // The answer (`FilesChosen`) goes back to this frame.
             EngineEvent::FileChooser(request) => {
-                self.chooser_frame = Some(element);
+                self.chooser_frames.push((request.id, element));
                 self.emit(EngineEvent::FileChooser(request));
             }
             // Answered through the profile's permission store, which
@@ -1371,7 +1371,7 @@ impl Engine {
         self.frames.clear();
         self.focus_frame = None;
         self.hover_frame = None;
-        self.chooser_frame = None;
+        self.chooser_frames.clear();
     }
 
     /// Translate and forward a pointer/key event into the frame under it.
@@ -1570,17 +1570,19 @@ impl Engine {
 
     /// Forward the shell's file chooser answer to the frame that asked
     /// (dropped when it is gone).
-    pub(crate) fn files_to_frame(&mut self, files: Vec<lumen_common::forms::SelectedFile>) {
-        let Some(element) = self.chooser_frame.take() else {
-            return;
-        };
+    pub(crate) fn files_to_frame(
+        &self,
+        element: NodeId,
+        id: u64,
+        files: Vec<lumen_common::forms::SelectedFile>,
+    ) {
         if let Some(rt) = self
             .frames
             .iter()
             .find(|s| s.element == element)
             .and_then(|s| s.runtime.as_ref())
         {
-            let _ = rt.commands.send(EngineCommand::FilesChosen(files));
+            let _ = rt.commands.send(EngineCommand::FilesChosen(id, files));
         }
     }
 

@@ -658,3 +658,49 @@ fn what_is_dragged_stays_secret_until_the_drop() {
     let _ = std::fs::remove_dir_all(dir);
     page.close();
 }
+
+/// A frame and the page around it ask for files at the same time: each gets
+/// the answer to its own request, and nobody what is left over.
+#[test]
+fn chosen_files_go_to_the_input_that_asked() {
+    let page = open(
+        "<input type=file id=up style='position:absolute;left:0;top:0;width:200px;height:30px'>\
+         <iframe id=fr style='position:absolute;left:0;top:100px;width:300px;height:100px;border:0' srcdoc='<body style=margin:0><input type=file id=up style=width:200px;height:30px>'></iframe>\
+         <script>const tell = (who, input) => { input.onchange = () => L(who + ' ' + input.files[0].name); input.oncancel = () => L(who + ' canceled') };\
+         tell('top', up); fr.onload = () => { tell('frame', fr.contentDocument.getElementById('up')); L('loaded') }</script>",
+    );
+    until(&page, "LOG.splice(0).join()", "loaded");
+    let ask = |y: f32| {
+        click(&page, 20.0, y);
+        match page.until(|e| matches!(e, EngineEvent::FileChooser(_))) {
+            EngineEvent::FileChooser(request) => request.id,
+            e => panic!("{e:?}"),
+        }
+    };
+    let answer = |id: u64, names: &[&str]| {
+        let file = |n: &&str| lumen_common::forms::SelectedFile {
+            name: (*n).to_owned(),
+            ..Default::default()
+        };
+        page.send(EngineCommand::FilesChosen(
+            id,
+            names.iter().map(file).collect(),
+        ));
+    };
+    let frame = ask(115.0);
+    let top = ask(15.0);
+    // A window has one dialog: the second request is refused at once.
+    answer(top, &[]);
+    answer(frame, &["private.txt"]);
+    until(&page, "LOG.length + ''", "2");
+    assert_eq!(
+        page.eval("LOG.splice(0).sort().join()"),
+        "frame private.txt,top canceled"
+    );
+    answer(frame, &["late.txt"]);
+    let id = ask(15.0);
+    answer(id + 1000, &["stray.txt"]);
+    answer(id, &["mine.txt"]);
+    until(&page, "LOG.join()", "top mine.txt");
+    page.close();
+}
