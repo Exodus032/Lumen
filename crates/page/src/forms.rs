@@ -250,9 +250,7 @@ pub(crate) fn is_disabled(doc: &Document, id: NodeId) -> bool {
         | Kind::Select
         | Kind::Button
         | Kind::Fieldset
-        | Kind::Custom => {
-            has(doc, id, "disabled") || in_disabled_fieldset(doc, id)
-        }
+        | Kind::Custom => has(doc, id, "disabled") || in_disabled_fieldset(doc, id),
         _ => false,
     }
 }
@@ -1271,11 +1269,7 @@ pub(crate) fn sync(doc: &mut Document, patterns: &Patterns) -> Vec<PatternMiss> 
 
 /// [`sync`] for the tree of `root`: the document, or a tree script built and
 /// has not inserted yet.
-pub(crate) fn sync_tree(
-    doc: &mut Document,
-    root: NodeId,
-    patterns: &Patterns,
-) -> Vec<PatternMiss> {
+pub(crate) fn sync_tree(doc: &mut Document, root: NodeId, patterns: &Patterns) -> Vec<PatternMiss> {
     // Controls inside shadow trees participate too (`descendants` alone is
     // light-DOM); form owner/`form`-id lookup is scoped per tree below.
     let controls: Vec<(NodeId, Kind)> = std::iter::once(root)
@@ -2136,7 +2130,8 @@ mod tests {
                 .close()
         });
         sync(&mut doc, &Patterns::default());
-        let Some(Plan::Open { url, post, .. }) = plan_submission(&doc, form, None, (0, 0), "B", None)
+        let Some(Plan::Open { url, post, .. }) =
+            plan_submission(&doc, form, None, (0, 0), "B", None)
         else {
             panic!("plan")
         };

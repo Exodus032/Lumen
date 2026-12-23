@@ -380,7 +380,11 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
             let value: Value<'js> = flat.get(i + 1)?;
             let value = if let Some(handle) = value.as_int() {
                 let known = sh.host_files.borrow();
-                EntryValue::File(usize::try_from(handle).ok().and_then(|h| known.get(h).cloned()))
+                EntryValue::File(
+                    usize::try_from(handle)
+                        .ok()
+                        .and_then(|h| known.get(h).cloned()),
+                )
             } else if let Some(parts) = value.as_array() {
                 EntryValue::Blob(std::sync::Arc::new(ScriptFile {
                     name: parts.get(0)?,
@@ -400,7 +404,10 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
         sh.host.borrow_mut().internals_changed();
         Ok(())
     });
-    def!("associated", |sh, ctx: Ctx<'js>, raw: u32| -> Result<bool> {
+    def!("associated", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32|
+     -> Result<bool> {
         sh.with_doc(|d| {
             Ok(d.element_state(node(&ctx, d, raw)?)
                 .contains(ElementState::FORM_ASSOCIATED))

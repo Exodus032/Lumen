@@ -175,7 +175,11 @@ pub(crate) fn navigation_row<'js>(ctx: &Ctx<'js>, sh: &Shared) -> Result<Option<
     )?;
     row.set(1, sh.since_origin(t.end))?;
     row.set(2, t.status)?;
-    let encoded = t.fetch.as_ref().and_then(|f| f.encoded).unwrap_or(t.body_size);
+    let encoded = t
+        .fetch
+        .as_ref()
+        .and_then(|f| f.encoded)
+        .unwrap_or(t.body_size);
     row.set(3, (encoded + HEADER_SIZE) as f64)?;
     row.set(4, encoded as f64)?;
     row.set(5, t.body_size as f64)?;

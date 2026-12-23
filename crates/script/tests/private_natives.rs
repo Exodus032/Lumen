@@ -24,6 +24,8 @@ fn member_names() -> String {
         include_str!("../src/lazy.js"),
         include_str!("../src/messaging.js"),
         include_str!("../src/canvas.js"),
+        include_str!("../src/elements.js"),
+        include_str!("../src/webapis.js"),
         include_str!("../src/interfaces.js"),
         include_str!("../src/streams.js"),
         include_str!("../src/sw.js"),
@@ -35,7 +37,9 @@ fn member_names() -> String {
     let mut names = BTreeSet::new();
     names.insert("__lumenChunk".to_owned());
     for source in sources {
-        for object in ["I.", "N.", "W.", "C.", "CV.", "X.", "T.", "P.", "M.", "A.", "F.", "S."] {
+        for object in [
+            "I.", "N.", "W.", "C.", "CV.", "X.", "T.", "P.", "M.", "A.", "F.", "S.",
+        ] {
             for (at, _) in source.match_indices(object) {
                 let before = source[..at].chars().next_back().unwrap_or(' ');
                 if before.is_alphanumeric() || matches!(before, '_' | '.' | '$') {
@@ -52,7 +56,14 @@ fn member_names() -> String {
         }
     }
     // Accessors for these would break property descriptors themselves.
-    for name in ["get", "set", "value", "writable", "enumerable", "configurable"] {
+    for name in [
+        "get",
+        "set",
+        "value",
+        "writable",
+        "enumerable",
+        "configurable",
+    ] {
         names.remove(name);
     }
     assert!(names.len() > 300, "{}", names.len());
@@ -194,7 +205,9 @@ fn tampered_builtins_never_see_the_worker_natives() {
     let logs = f.host.borrow().logs();
     assert_eq!(
         logs.first().map(String::as_str),
-        Some("done object object function object function function object object object \
-              function function function function function function function function |")
+        Some(
+            "done object object function object function function object object object \
+              function function function function function function function function |"
+        )
     );
 }

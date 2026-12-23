@@ -443,9 +443,9 @@ impl FrameBridge {
     /// `parent.location = "javascript:…"`: the parent's engine runs it if
     /// its document has the initiator's origin.
     pub fn navigate_parent(&self, url: Url, initiator: Initiator) -> bool {
-        self.parent.as_ref().is_some_and(|parent| {
-            parent.send(FrameMessage::Navigate { url, initiator })
-        })
+        self.parent
+            .as_ref()
+            .is_some_and(|parent| parent.send(FrameMessage::Navigate { url, initiator }))
     }
 }
 

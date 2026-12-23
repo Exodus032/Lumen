@@ -1484,3 +1484,30 @@ fn cookies_do_not_forge_lines_of_the_cookie_file() {
     assert_eq!(again.document_cookies(&bank), "old=1");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The last response's timing and headers, by the URL requested.
+#[test]
+fn responses_leave_their_timing() {
+    let server = Server::start(|req| match req.path.as_str() {
+        "/moved" => reply(302, &[("Location", "/end")], b""),
+        _ => reply(
+            200,
+            &[
+                ("Content-Type", "text/plain"),
+                ("Server-Timing", "db;dur=5"),
+                ("Timing-Allow-Origin", "*"),
+            ],
+            b"ok",
+        ),
+    });
+    let fetcher = NetFetcher::new();
+    let url = server.url("/moved");
+    assert_eq!(fetcher.timing(&url), None);
+    fetcher.fetch(&get(url.clone())).unwrap();
+    let t = fetcher.timing(&url).expect("the response was seen");
+    assert_eq!((t.protocol, t.status, t.redirects), ("http/1.1", 200, 1));
+    assert_eq!(t.content_type.as_deref(), Some("text/plain"));
+    assert_eq!(t.server_timing.as_deref(), Some("db;dur=5"));
+    assert_eq!(t.allow_origin.as_deref(), Some("*"));
+    assert!(t.request <= t.response);
+}

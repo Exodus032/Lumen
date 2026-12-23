@@ -28,9 +28,9 @@ use lumen_common::{EngineServices, Error, Origin, Url};
 
 use crate::docs;
 use crate::input::Pointer;
-use crate::vitals::LONG_TASK;
 use crate::scripts::{FragmentMarks, MarkingParser};
 use crate::state::{DocState, Task};
+use crate::vitals::LONG_TASK;
 
 /// Most subresource fetches running at once per tab (PLAN.md §1.3).
 pub(crate) const MAX_PARALLEL: usize = 6;
@@ -894,7 +894,9 @@ impl Engine {
                 self.last_input = Some(Instant::now());
                 if matches!(
                     event,
-                    InputEvent::MouseDown { .. } | InputEvent::KeyDown(_) | InputEvent::Wheel { .. }
+                    InputEvent::MouseDown { .. }
+                        | InputEvent::KeyDown(_)
+                        | InputEvent::Wheel { .. }
                 ) && let Some(state) = self.state()
                 {
                     state.borrow_mut().vitals.input(Instant::now());

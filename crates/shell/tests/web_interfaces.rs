@@ -59,3 +59,69 @@ tables! {
     matrices: "matrix",
     observables: "observable",
 }
+
+/// Evaluate `source` until it is `want`.
+fn until(page: &Page, source: &str, want: &str) {
+    let mut last = String::new();
+    for _ in 0..1000 {
+        last = page.eval(source);
+        if last == want {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{source}\n  want {want}\n  got  {last}");
+}
+
+const OBSERVE: &str = "<script>const seen = {};\
+    for (const type of ['largest-contentful-paint', 'layout-shift', 'longtask', 'first-input', 'event'])\
+      new PerformanceObserver(l => (seen[type] ||= []).push(...l.getEntries())).observe({ type, buffered: true, durationThreshold: 16 });\
+    const last = type => (seen[type] || []).at(-1);</script>";
+
+#[test]
+fn observers_hear_of_paints_shifts_and_long_tasks() {
+    let page = Page::open(&format!(
+        "<!doctype html><body style='margin:0'><p id=first>some text</p><div id=box style='width:300px;height:300px;background:red'></div>{OBSERVE}"
+    ));
+    until(&page, "last('largest-contentful-paint')?.id", "first");
+    page.eval("{ const b = document.createElement('p'); b.id = 'second'; b.style.fontSize = '50px'; b.textContent = 'much larger text'; document.body.append(b); } 0");
+    until(
+        &page,
+        "last('largest-contentful-paint').element.id",
+        "second",
+    );
+    page.eval(
+        "seen['layout-shift'] = []; document.getElementById('first').style.height = '200px'; 0",
+    );
+    until(
+        &page,
+        "(e => e && [e.value > 0.01, e.value < 1, e.hadRecentInput, e.sources.some(s => s.node.id === 'box' && s.currentRect.y > s.previousRect.y)].join())(last('layout-shift')) || ''",
+        "true,true,false,true",
+    );
+    page.eval("setTimeout(() => { const end = performance.now() + 80; while (performance.now() < end); }, 0); 0");
+    until(
+        &page,
+        "seen.longtask?.some(e => e.duration >= 79 && e.name === 'self')",
+        "true",
+    );
+    page.close();
+}
+
+#[test]
+fn events_are_counted_and_timed() {
+    let page = Page::open(&format!(
+        "<!doctype html><body>{OBSERVE}<script>addEventListener('keydown', () => {{ const end = performance.now() + 40; while (performance.now() < end); }});</script>"
+    ));
+    page.tab(false);
+    until(&page, "last('first-input')?.name", "keydown");
+    until(
+        &page,
+        "(e => e && [e.duration >= 40, e.processingEnd - e.processingStart >= 39, e.interactionId > 0, e.duration % 8].join())(seen.event?.find(e => e.name === 'keydown')) || ''",
+        "true,true,true,0",
+    );
+    assert_eq!(
+        page.eval("[performance.eventCounts.get('keydown'), performance.eventCounts.get('click'), performance.interactionCount].join()"),
+        "1,0,1"
+    );
+    page.close();
+}

@@ -1197,10 +1197,7 @@ pub(crate) fn is_focusable(el: &ElementData) -> bool {
     if control && disabled {
         return false;
     }
-    if el
-        .attr("tabindex")
-        .is_some_and(|t| tab_index(t).is_some())
-    {
+    if el.attr("tabindex").is_some_and(|t| tab_index(t).is_some()) {
         return true;
     }
     if el.namespace != Namespace::Html {

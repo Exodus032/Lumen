@@ -68,8 +68,8 @@ pub use lumen_common::fetch::MAX_REDIRECTS;
 use lumen_common::fetch::{Walk, method_name};
 use lumen_common::net::{
     CHROME_UA_BRANDS, CacheMode, Client, Destination, EventSourceConn, EventSourceRequest,
-    FetchStream, FetchTiming, Fetcher, Method, Mode, Request, Response, ResponseHead, SameSite, Tainting,
-    WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
+    FetchStream, FetchTiming, Fetcher, Method, Mode, Request, Response, ResponseHead, SameSite,
+    Tainting, WebSocketConn, WebSocketRequest, user_agent_for, uses_chrome_ua,
 };
 use lumen_common::prefs::{EnginePrefs, Prefs};
 use lumen_common::{Error, Result, Url, site};
@@ -264,9 +264,10 @@ impl NetFetcher {
         for line in reader.lines().map_while(std::result::Result::ok) {
             let cols: Vec<&str> = line.split('\t').collect();
             // Files of older versions have no `SameSite` column.
-            let (Ok([domain, path, name, value, expires, secure, http_only]), same_site) =
-                (<[&str; 7]>::try_from(&cols[..cols.len().min(7)]), &cols[cols.len().min(7)..])
-            else {
+            let (Ok([domain, path, name, value, expires, secure, http_only]), same_site) = (
+                <[&str; 7]>::try_from(&cols[..cols.len().min(7)]),
+                &cols[cols.len().min(7)..],
+            ) else {
                 continue;
             };
             let flag = |s: &str| match s {

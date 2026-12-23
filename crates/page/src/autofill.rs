@@ -7,8 +7,8 @@
 //! press or key in the document (Chrome's `PasswordValueGatekeeper`). The
 //! shell owns the stores and the list: see [`lumen_common::autofill`].
 
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumen_common::autofill::{

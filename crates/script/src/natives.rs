@@ -19,8 +19,8 @@ use lumen_common::net::{
     CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, Request, ResponseHead,
     Tainting,
 };
-use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 use lumen_common::script::CustomHighlight;
+use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 use lumen_common::style::{Display, MediaContext, PseudoElement};
 use lumen_common::{Error, Url};
 use rquickjs::context::EvalOptions;
@@ -632,7 +632,9 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "marker" => Some(PseudoElement::Marker),
         "first-line" => Some(PseudoElement::FirstLine),
         "first-letter" => Some(PseudoElement::FirstLetter),
-        name => PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim()),
+        name => {
+            PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim())
+        }
     }
 }
 
@@ -3043,13 +3045,16 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.host.borrow_mut().set_highlights(list);
         Ok(())
     });
-    def!("navInfo", |sh, ctx: Ctx<'js>| crate::vitals::navigation_row(
-        &ctx, &sh
+    def!(
+        "navInfo",
+        |sh, ctx: Ctx<'js>| crate::vitals::navigation_row(&ctx, &sh)
+    );
+    def!("vitals", |sh, ctx: Ctx<'js>, after: f64| {
+        crate::vitals::rows(&ctx, &sh, after)
+    });
+    def!("vitalsWant", |sh, kinds: u8| crate::vitals::want(
+        &sh, kinds
     ));
-    def!("vitals", |sh, ctx: Ctx<'js>, after: f64| crate::vitals::rows(
-        &ctx, &sh, after
-    ));
-    def!("vitalsWant", |sh, kinds: u8| crate::vitals::want(&sh, kinds));
     def!("frameWant", |sh| sh.frame_wanted.set(true));
     // Resource timing rows (`vitals::resource_row`), oldest first. The JS `performance`
     // implementation mirrors them into PerformanceResourceTiming entries.
@@ -3629,7 +3634,6 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             replace,
             state,
         });
-        report_entry(&sh, &mut *host);
         Ok(())
     });
     // The Navigation API: `[index of the current entry, key, id, url,
@@ -3655,6 +3659,10 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         }
         Ok(out)
     });
+    def!("navReport", |sh| report_entry(
+        &sh,
+        &mut *sh.host.borrow_mut()
+    ));
     // From now on `navigate` events are asked for, and the shell learns the
     // names of the entries this document made.
     def!("navUse", |sh| {

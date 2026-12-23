@@ -2402,7 +2402,10 @@ fn var_keeps_lazy_globals() {
     );
     f.run("(0, eval)('var Path2D = Path2D || 5'); console.log(typeof Path2D);");
     assert!(f.errors().is_empty(), "{:?}", f.errors());
-    assert_eq!(f.host.borrow().logs(), ["function function undefined", "function"]);
+    assert_eq!(
+        f.host.borrow().logs(),
+        ["function function undefined", "function"]
+    );
 }
 
 /// Template children are parented to the template's content fragment: a
@@ -3307,11 +3310,8 @@ fn muted_script_errors_tell_nothing() {
         if expected.starts_with("Script error.") {
             f.ctx.mute_script(&url);
         }
-        f.ctx.run_classic(
-            "throw new TypeError('boom');",
-            &url,
-            Some(script),
-        );
+        f.ctx
+            .run_classic("throw new TypeError('boom');", &url, Some(script));
         assert_eq!(f.eval("seen"), expected, "{url}");
     }
 }
@@ -3359,7 +3359,10 @@ fn muted_script_errors_run_no_page_code() {
         "Uncaught secret",
         "Uncaught (in promise) Error: secret",
     ] {
-        assert!(errors.iter().any(|l| l.contains(shown)), "{shown}: {errors:?}");
+        assert!(
+            errors.iter().any(|l| l.contains(shown)),
+            "{shown}: {errors:?}"
+        );
     }
 }
 
@@ -3377,4 +3380,52 @@ fn muted_scripts_read_their_own_stacks() {
         Some(script),
     );
     assert_eq!(f.eval("head"), "RangeError: own");
+}
+
+/// Another origin's resource shows its protocol, sizes and steps only with
+/// `Timing-Allow-Origin`.
+#[test]
+fn resource_details_of_other_origins_need_permission() {
+    let mut f = fixture();
+    let now = Instant::now();
+    let mut add = |url: &str, allow: Option<&str>| {
+        f.ctx
+            .resource_timing(&lumen_common::script::ResourceTiming {
+                url: url.to_owned(),
+                initiator: "script".to_owned(),
+                start: now,
+                end: now + Duration::from_millis(5),
+                transfer_size: 10,
+                encoded_body_size: 10,
+                decoded_body_size: 30,
+                fetch: Some(lumen_common::net::FetchTiming {
+                    protocol: "h2",
+                    request: now + Duration::from_millis(1),
+                    response: now + Duration::from_millis(3),
+                    redirects: 0,
+                    status: 200,
+                    content_type: Some("text/javascript; charset=utf-8".into()),
+                    server_timing: Some("a;dur=2;desc=\"x, y\", b".into()),
+                    allow_origin: allow.map(str::to_owned),
+                    encoded: Some(12),
+                }),
+            });
+    };
+    add("https://example.com/own.js", None);
+    add(
+        "https://cdn.example/closed.js",
+        Some("https://other.example"),
+    );
+    add(
+        "https://cdn.example/open.js",
+        Some("https://a.example, https://example.com"),
+    );
+    let row = "performance.getEntriesByType('resource').map(e => [e.nextHopProtocol, e.responseStatus, e.contentType, e.transferSize, \
+               e.encodedBodySize, e.decodedBodySize, e.requestStart > 0, e.responseStart > e.requestStart, e.responseEnd > 0, \
+               e.serverTiming.map(t => t.name + t.duration + t.description).join('+')].join(' ')).join('|')";
+    let open = "h2 200 text/javascript 312 12 30 true true true a2x, y+b0";
+    assert_eq!(
+        f.eval(row),
+        format!("{open}| 0  0 0 0 false false true |{open}")
+    );
 }

@@ -994,7 +994,10 @@ impl Shared {
         if let Some(parent) = parent.and_then(|doc| self.realms.shared_of_doc(doc)) {
             return parent.origin();
         }
-        self.opaque_origin.borrow_mut().get_or_insert(origin).clone()
+        self.opaque_origin
+            .borrow_mut()
+            .get_or_insert(origin)
+            .clone()
     }
 
     /// What this document's requests are made as.

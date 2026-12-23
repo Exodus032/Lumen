@@ -216,6 +216,7 @@ let transition = null;
 function navigated(type) {
   const before = list[current] || null, nav = ongoing;
   if (nav && !nav.committed) type = nav.type;
+  if (type === 'push' || type === 'replace') N.navReport();
   if (nav && nav.api && !nav.intercepted && nav.state !== null && type !== 'traverse' && type !== 'reload') N.navState(nav.state, false);
   const gone = sync();
   if (nav && nav.api) nav.api.entry = list[current];

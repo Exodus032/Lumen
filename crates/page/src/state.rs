@@ -24,8 +24,8 @@ use lumen_common::msg::{
 };
 use lumen_common::net::Client;
 use lumen_common::script::{
-    CustomHighlight, NavigationTiming,    DomEvent, ElementScroll, EventTarget, ImageState, PostedMessage, ScriptHost, ScrollAlignment,
-    ViewportInfo,
+    CustomHighlight, DomEvent, ElementScroll, EventTarget, ImageState, NavigationTiming,
+    PostedMessage, ScriptHost, ScrollAlignment, ViewportInfo,
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
@@ -1818,18 +1818,19 @@ impl DocState {
     /// Derive the cascade's sheet lists from `sources` and the adopted
     /// sheets; any difference from the current lists means `sheets_changed`.
     fn flatten_sheets(&mut self) {
-        let (sheets, scoped) = cascade_sheets(&self.doc, &self.sources, &self.disabled_sheets, |scope| {
-            let registered = (scope == NodeId::ROOT)
-                .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
-                .flatten();
-            self.adopted
-                .get(&scope)
-                .into_iter()
-                .flatten()
-                .filter_map(|id| self.constructed.get(id).cloned())
-                .chain(registered)
-                .collect()
-        });
+        let (sheets, scoped) =
+            cascade_sheets(&self.doc, &self.sources, &self.disabled_sheets, |scope| {
+                let registered = (scope == NodeId::ROOT)
+                    .then(|| self.constructed.get(&REGISTERED_PROPERTIES_SHEET).cloned())
+                    .flatten();
+                self.adopted
+                    .get(&scope)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| self.constructed.get(id).cloned())
+                    .chain(registered)
+                    .collect()
+            });
         let same_list = |a: &[Arc<dyn Stylesheet>], b: &[Arc<dyn Stylesheet>]| {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
         };
@@ -2598,12 +2599,9 @@ impl DocState {
         let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
         // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
         // the hit on the `<svg>`.
-        let ignored = self
-            .styles
-            .get(target)
-            .is_some_and(|s| {
-                s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
-            });
+        let ignored = self.styles.get(target).is_some_and(|s| {
+            s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
+        });
         (!ignored).then_some(target)
     }
 
@@ -3270,7 +3268,10 @@ impl ScriptHost for DocState {
         self.update_style_query();
         self.flush_layout();
         let at = DocState::caret_at(self, point, self.viewport.scroll)?;
-        self.doc.text(at.node).is_some().then_some((at.node, at.offset))
+        self.doc
+            .text(at.node)
+            .is_some()
+            .then_some((at.node, at.offset))
     }
 
     fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {
