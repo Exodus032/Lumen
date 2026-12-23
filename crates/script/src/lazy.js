@@ -2089,10 +2089,10 @@ function px(v) { return parseFloat(v) || 0; }
 I.offsetIn = (target, x, y) => {
   let el = target;
   for (let p; (p = el.parentElement); el = p) {
-    if (el instanceof SVGElement ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
+    if (N.ns(el[ID]) === 1 ? !el.ownerSVGElement : N.cs(el[ID], null, 'display') !== 'inline' || /^(img|input|select|textarea|video|canvas|iframe|embed|object|audio)$/.test(el.localName)) break;
   }
   const r = el.getBoundingClientRect(), [, , , w, h] = N.offsets(el[ID]);
-  const own = target instanceof SVGElement ? el : target;
+  const own = N.ns(target[ID]) === 1 ? el : target;
   const edge = side => px(N.cs(own[ID], null, `border-${side}-width`));
   return [(x - r.left) / (w ? r.width / w : 1) - edge('left'), (y - r.top) / (h ? r.height / h : 1) - edge('top')];
 };
@@ -7711,7 +7711,7 @@ function ensureRules(s) {
   if (s.rules) return s.rules;
   let text = s.src;
   if (s.kind === 'link') {
-    if (s.linkText === undefined) s.linkText = W.linkText(s.href);
+    if (s.linkText === undefined) s.linkText = W.linkText(s.href, s.owner == null ? null : N.getAttr(s.owner, 'crossorigin'));
     if (s.linkText === null) throw domErr('SecurityError', "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules");
     text = s.linkText;
   }

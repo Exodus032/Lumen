@@ -138,6 +138,9 @@ mod offsets;
 mod permissions;
 mod precompile;
 mod profile;
+// Asks the engine to run another realm's functions on adopted nodes.
+#[allow(unsafe_code)]
+mod realm;
 mod shared;
 mod socket;
 mod storage;

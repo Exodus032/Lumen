@@ -34,7 +34,7 @@ use lumen_common::style::{
     AnchorLength, AnchorStyle, AnimationDirection, AnimationFillMode, AnimationRun, Appearance,
     AppliedDecoration, BorderImage, BorderImageLength, BorderImageSource, BorderStyle, BoxShadow,
     CalcLength, ClipPath, Color, ColorScheme, ColorSlot, ColorStop, ComputedStyle, ContainerSize,
-    ContainerType, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
+    ContainerType, Contain, Containment, Content, ContentItem, CornerRadius, DecorationThickness, Display, FilterOp,
     Float, FontStyle, FontWeight, Gradient, GradientInterpolation, GradientKind, GradientLayer, GridLineName, ImageLayer, LayerGeometry,
     LayerSize, LengthPercentage, LengthPercentageAuto, LineHeight, MediaContext, MotionStart, MotionTarget,
     Overflow, Position, PseudoElement, RadialSize, ShapeRadius, StyleDamage, StyleInput, StyleMap,
@@ -1807,6 +1807,67 @@ const TRANSITIONABLE: &[(&str, Changed)] = &[
 ];
 
 /// Damage between two computed styles of one element.
+/// See [`Containment`]. Inline boxes contain nothing; the viewport's box is
+/// never a containing block of fixed boxes.
+fn containment(s: &ComputedStyle, is_root: bool) -> Containment {
+    let text = |name| s.property_text(name).map_or("", |t| &**t);
+    if matches!(s.display, Display::Inline | Display::Contents) {
+        return Containment::default();
+    }
+    let bits = s.contain.0;
+    let has = |flags: u8| bits & (flags | Contain::STRICT) != 0;
+    let visibility = text("content-visibility");
+    let skips = visibility == "hidden";
+    let skippable = skips || visibility == "auto";
+    let size = has(Contain::SIZE) || s.container_type == ContainerType::Size || skips;
+    let layout = has(Contain::LAYOUT | Contain::CONTENT) || skippable;
+    let paint = has(Contain::PAINT | Contain::CONTENT) || skippable;
+    // `auto 300px`: the remembered size, before the first rendering 300px.
+    let intrinsic = |name| {
+        let length = text(name).rsplit(' ').next();
+        let px = length.and_then(|l| l.strip_suffix("px"));
+        px.and_then(|n| n.parse::<f32>().ok()).unwrap_or(0.0)
+    };
+    let promised = |name: &str| {
+        [
+            "transform",
+            "translate",
+            "rotate",
+            "scale",
+            "perspective",
+            "filter",
+            "backdrop-filter",
+            "contain",
+        ]
+        .iter()
+        .any(|p| name.trim().eq_ignore_ascii_case(p))
+    };
+    Containment {
+        size,
+        inline_size: size
+            || has(Contain::INLINE_SIZE)
+            || s.container_type == ContainerType::InlineSize,
+        intrinsic: if size {
+            (
+                intrinsic("contain-intrinsic-width"),
+                intrinsic("contain-intrinsic-height"),
+            )
+        } else {
+            (0.0, 0.0)
+        },
+        layout,
+        paint,
+        positioned: !is_root
+            && (layout
+                || paint
+                || !s.filter.is_empty()
+                || !s.backdrop_filter.is_empty()
+                || !matches!(text("perspective"), "" | "none")
+                || text("will-change").split(',').any(promised)),
+        skips_contents: skips,
+    }
+}
+
 pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage {
     if old == new {
         return StyleDamage::None;
@@ -5620,6 +5681,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             s.outline_width = ((s.outline_width * dpr).floor() / dpr).max(1.0 / dpr);
         }
 
+        self.s.containment = containment(&self.s, self.is_root);
         let grid = GridNames::build(
             self.f.rows.as_deref(),
             self.f.cols.as_deref(),

@@ -285,6 +285,14 @@ pub trait TextSystem: Send + Sync {
         ))
     }
 
+    /// Register the installed font with the full or PostScript name `name`
+    /// (case-insensitive) as `face`, like [`Self::register_web_font`]
+    /// (`src: local(name)`). `false` when no such font is installed.
+    fn register_local_font(&self, scope: FontScope, face: &FontFace, name: &str) -> bool {
+        let _ = (scope, face, name);
+        false
+    }
+
     /// Free every web font of `scope` and the caches derived from them (the
     /// page calls this when the document goes away). Idempotent.
     fn drop_font_scope(&self, scope: FontScope) {

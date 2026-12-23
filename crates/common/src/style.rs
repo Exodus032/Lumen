@@ -2006,24 +2006,60 @@ pub enum FontFormat {
     Collection,
 }
 
-/// One usable `url()` entry of an `@font-face` `src` list.
+/// One usable entry of an `@font-face` `src` list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FontSource {
-    /// Absolute.
-    pub url: Url,
-    /// `None` = no `format()` hint (the bytes are sniffed anyway).
-    pub format: Option<FontFormat>,
+pub enum FontSource {
+    /// `local()`: an installed font by its full or PostScript name.
+    Local(Arc<str>),
+    Url {
+        /// Absolute.
+        url: Url,
+        /// `None` = no `format()` hint (the bytes are sniffed anyway).
+        format: Option<FontFormat>,
+    },
+}
+
+impl FontSource {
+    pub fn url(&self) -> Option<&Url> {
+        match self {
+            FontSource::Local(_) => None,
+            FontSource::Url { url, .. } => Some(url),
+        }
+    }
+}
+
+/// The metric descriptors of an `@font-face` rule (`100%` = 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontMetricOverrides {
+    /// `size-adjust`: scales the glyphs and every metric.
+    pub size_adjust: f32,
+    /// `ascent-override`, `descent-override` and `line-gap-override`, of the
+    /// adjusted font size; `None` = `normal`, the font's own.
+    pub ascent: Option<f32>,
+    pub descent: Option<f32>,
+    pub line_gap: Option<f32>,
+}
+
+impl Default for FontMetricOverrides {
+    fn default() -> FontMetricOverrides {
+        FontMetricOverrides {
+            size_adjust: 1.0,
+            ascent: None,
+            descent: None,
+            line_gap: None,
+        }
+    }
 }
 
 /// A parsed `@font-face` rule (see [`Stylesheet::font_faces`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FontFace {
     /// `font-family`, unquoted, as written.
     pub family: Arc<str>,
     /// The `src` entries Lumen can load, in order: try each until one
     /// registers. Entries with an unsupported `format()` (e.g.
-    /// `embedded-opentype`, `svg`) or `tech()`, and `local()` entries, are
-    /// dropped at parse time; a rule left without sources is dropped.
+    /// `embedded-opentype`, `svg`) or `tech()` are dropped at parse time; a
+    /// rule left without sources is dropped.
     pub sources: Arc<[FontSource]>,
     /// `font-weight` range, inclusive (`400 700`; a single value `a` is
     /// `a..=a`); `None` = `auto` (the initial value): a variable font's own
@@ -2034,6 +2070,7 @@ pub struct FontFace {
     /// `unicode-range` as inclusive code point ranges; empty = all.
     pub unicode_range: Arc<[(u32, u32)]>,
     pub display: FontDisplay,
+    pub overrides: FontMetricOverrides,
 }
 
 /// How well a face of a family matches a request (lower = better); the
@@ -2230,6 +2267,8 @@ pub struct ComputedStyle {
     /// `contain` keywords as specified (for `getComputedStyle`; paint
     /// containment is folded into `isolate`).
     pub contain: Contain,
+    /// What the box contains, from every property that says so.
+    pub containment: Containment,
 
     // --- anchor positioning --------------------------------------------------
     /// CSS Anchor Positioning properties and the anchor functions in insets,
@@ -2526,6 +2565,7 @@ impl Default for ComputedStyle {
             container_type: ContainerType::Normal,
             container_name: Arc::from([]),
             contain: Contain::default(),
+            containment: Containment::default(),
             anchor: None,
             object_fit: ObjectFit::Fill,
             object_position: (
@@ -2736,6 +2776,19 @@ impl ComputedStyle {
     }
 
     /// The [`PropertyText`] of `name`.
+    /// The box contains its absolutely positioned and fixed descendants.
+    pub fn contains_positioned(&self) -> bool {
+        self.transform.is_some() || self.containment.positioned
+    }
+
+    /// Something clips the box's contents at its padding box.
+    pub fn clips_contents(&self) -> bool {
+        self.overflow_x != Overflow::Visible
+            || self.overflow_y != Overflow::Visible
+            || self.containment.paint
+    }
+
+    /// The text of a property layout does not model, if not initial.
     pub fn property_text(&self, name: &str) -> Option<&Arc<str>> {
         let texts = self.texts.as_deref()?;
         let i = texts.binary_search_by(|t| t.name.cmp(name)).ok()?;
@@ -3422,6 +3475,27 @@ impl Contain {
     pub const PAINT: u8 = 16;
     pub const STRICT: u8 = 32;
     pub const CONTENT: u8 = 64;
+}
+
+/// The effects of `contain`, `content-visibility`, `container-type`,
+/// `will-change`, `perspective` and filters on layout and clipping.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Containment {
+    /// The box is sized as if it had no contents but a box of
+    /// `intrinsic` size (`contain-intrinsic-size`).
+    pub size: bool,
+    /// The same for its min- and max-content widths only.
+    pub inline_size: bool,
+    pub intrinsic: (f32, f32),
+    /// An independent formatting context without a baseline.
+    pub layout: bool,
+    /// Nothing inside shows outside the padding box.
+    pub paint: bool,
+    /// The containing block of absolutely positioned and fixed descendants,
+    /// like a transformed box.
+    pub positioned: bool,
+    /// `content-visibility: hidden`: the contents make no boxes.
+    pub skips_contents: bool,
 }
 
 /// `color-scheme` as specified: `LIGHT`/`DARK` listed (0 = `normal`),

@@ -177,6 +177,17 @@ impl Shared {
         }
     }
 
+    /// `scope` got a font: remember to drop it, and shape its text again.
+    fn new_web_font(&self, scope: FontScope) {
+        {
+            let mut scopes = lock(&self.web_scopes);
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+        self.forget_shapes(scope);
+    }
+
     /// Drops the cached shapes of `scope`.
     fn forget_shapes(&self, scope: FontScope) {
         lock(&self.shapes).retain(|_, entry| entry.scope() != scope);
@@ -379,14 +390,16 @@ impl TextSystem for LumenTextSystem {
             .fonts()
             .register_web_font(scope, face, data)
             .map_err(lumen_common::Error::Other)?;
-        {
-            let mut scopes = lock(&self.shared.web_scopes);
-            if !scopes.contains(&scope) {
-                scopes.push(scope);
-            }
-        }
-        self.shared.forget_shapes(scope);
+        self.shared.new_web_font(scope);
         Ok(())
+    }
+
+    fn register_local_font(&self, scope: FontScope, face: &FontFace, name: &str) -> bool {
+        if !self.shared.fonts().register_local_font(scope, face, name) {
+            return false;
+        }
+        self.shared.new_web_font(scope);
+        true
     }
 
     fn drop_font_scope(&self, scope: FontScope) {

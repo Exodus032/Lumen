@@ -179,12 +179,13 @@ impl StyleEngine for FakeStyle {
                     family: family.into(),
                     sources: words
                         .filter_map(|u| base_url.join(u).ok())
-                        .map(|url| FontSource { url, format: None })
+                        .map(|url| FontSource::Url { url, format: None })
                         .collect(),
                     weight: None,
                     style: FontStyle::default(),
                     unicode_range: Arc::new([]),
                     display: Default::default(),
+                    overrides: Default::default(),
                 })
             })
             .collect();

@@ -191,6 +191,14 @@ impl<'t> RunBuilder<'t> {
         self.out_of_flow.push(node);
     }
 
+    /// `<br>`: a line break and an empty box in front of it, the element's
+    /// client rect.
+    pub fn push_br(&mut self, dom: DomId, style: &Arc<ComputedStyle>) {
+        self.open_box(dom, style, true);
+        self.close_box();
+        self.push_break();
+    }
+
     /// A forced line break (`<br>` or a preserved newline).
     pub fn push_break(&mut self) {
         self.content.items.push(Item::Break {

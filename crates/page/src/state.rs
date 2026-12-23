@@ -29,9 +29,9 @@ use lumen_common::script::{
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
-    Color, ComputedStyle, ContainerSize, Display, FontFace, FontStyle, FontWeight, MediaContext,
-    Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage, StyleInput,
-    StyleMap, Stylesheet,
+    Color, ComputedStyle, ContainerSize, Display, FontFace, FontSource, FontStyle, FontWeight,
+    MediaContext, Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage,
+    StyleInput, StyleMap, Stylesheet,
 };
 use lumen_common::text::FontScope;
 use lumen_common::{EngineServices, Url};
@@ -440,7 +440,12 @@ impl DocState {
         for b in blocks {
             for r in self
                 .layout
-                .document_rects_in(b, self.viewport.scroll, &self.geometry)
+                .document_rects_in(
+                    b,
+                    self.styles.get(b),
+                    self.viewport.scroll,
+                    &self.geometry,
+                )
             {
                 out.push(match container {
                     Some(c) => Rect::new(c.x, r.y, c.width, r.height),
@@ -752,8 +757,9 @@ impl DocState {
         }
         self.motion_plan.stale |= !nodes.is_empty();
         // Running CSS animations and transitions advance once per frame; the
-        // ones nobody sees when script asks for a value (at most as often: a
-        // read/write loop must not re-cascade each time).
+        // ones nobody sees when script asks for a value (once per task, as
+        // Chrome's timeline stands still inside one: a read/write loop must
+        // not re-cascade each time).
         if !frame && self.motion_plan.behind(now, self.viewport.visible) {
             // What shows keeps the values of the last frame.
             nodes.extend(self.motion_plan.hidden());
@@ -2342,9 +2348,29 @@ impl DocState {
             .collect();
         for (key, face) in jobs {
             self.fonts_requested.insert(key);
-            let url = face.sources[0].url.clone();
-            self.loader
-                .push(Target::Font { face, source: 0 }, Work::Font(url));
+            self.load_font(face, 0);
+        }
+    }
+
+    /// Load `face` from its first source from `source` on that may work:
+    /// installed fonts (`local()`) at once, others from the network.
+    fn load_font(&mut self, face: FontFace, mut source: usize) {
+        while let Some(from) = face.sources.get(source) {
+            match from {
+                FontSource::Local(name) => {
+                    let text = &self.services.text;
+                    if text.register_local_font(self.doc.font_scope, &face, name) {
+                        self.font_registered(face);
+                        return;
+                    }
+                }
+                FontSource::Url { url, .. } => {
+                    let work = Work::Font(url.clone());
+                    self.loader.push(Target::Font { face, source }, work);
+                    return;
+                }
+            }
+            source += 1;
         }
     }
 
@@ -2359,24 +2385,19 @@ impl DocState {
                 .is_ok()
         });
         if registered {
-            // Text changes only where the new face is the best match.
-            let loaded: Vec<&FontFace> = self.fonts_loaded.iter().collect();
-            if font_matters(&face, &loaded, &self.styles.used_fonts()) {
-                self.web_font_registered();
-            }
-            self.fonts_loaded.push(face);
-            return;
+            self.font_registered(face);
+        } else {
+            self.load_font(face, source + 1);
         }
-        if let Some(next) = face.sources.get(source + 1) {
-            let url = next.url.clone();
-            self.loader.push(
-                Target::Font {
-                    face,
-                    source: source + 1,
-                },
-                Work::Font(url),
-            );
+    }
+
+    /// `face` can draw text now, which changes where it is the best match.
+    fn font_registered(&mut self, face: FontFace) {
+        let loaded: Vec<&FontFace> = self.fonts_loaded.iter().collect();
+        if font_matters(&face, &loaded, &self.styles.used_fonts()) {
+            self.web_font_registered();
         }
+        self.fonts_loaded.push(face);
     }
 
     /// A web font was registered: text using it relays out.
@@ -2652,6 +2673,12 @@ impl DocState {
         Some(to)
     }
 
+    /// The first box of `element` itself, not of its pseudo-elements.
+    fn own_fragment(&self, element: NodeId) -> Option<&lumen_common::layout::Fragment> {
+        let i = self.layout.own_fragment(element, self.styles.get(element))?;
+        self.layout.fragments.get(i)
+    }
+
     /// The raw (unscrolled, untransformed) border box of `element`'s
     /// fragments, unioned.
     pub(crate) fn raw_rect(&self, element: NodeId) -> Option<Rect> {
@@ -2771,7 +2798,7 @@ impl DocState {
         loop {
             let f = &fragments[i];
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
-            let transformed = is_box && f.style.transform.is_some();
+            let transformed = is_box && f.style.contains_positioned();
             let contains = i != own
                 && match position {
                     Position::Fixed => transformed,
@@ -3063,9 +3090,12 @@ impl ScriptHost for DocState {
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
         self.update_style_query();
         self.flush_layout();
-        let rects = self
-            .layout
-            .document_rects_in(node, self.viewport.scroll, &self.geometry);
+        let rects = self.layout.document_rects_in(
+            node,
+            self.styles.get(node),
+            self.viewport.scroll,
+            &self.geometry,
+        );
         self.with_block_in_inline_boxes(node, rects)
     }
 
@@ -3075,25 +3105,19 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_style_query();
         self.flush_layout();
-        self.layout
-            .first_fragment_for(node)
-            .map(|f| (f.margin, f.padding))
+        self.own_fragment(node).map(|f| (f.margin, f.padding))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
         self.update_style_query();
         self.flush_layout();
-        self.layout.first_fragment_for(node).map(|f| f.rect)
+        self.own_fragment(node).map(|f| f.rect)
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
         self.update_style_query();
         self.flush_layout();
-        let found = self
-            .layout
-            .fragments
-            .iter()
-            .position(|f| f.node == Some(node));
+        let found = self.layout.own_fragment(node, self.styles.get(node));
         let is_inline = found.is_none_or(|i| {
             let f = &self.layout.fragments[i];
             f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
@@ -3756,10 +3780,13 @@ fn face_key(face: &FontFace) -> u64 {
     let mut hasher = DefaultHasher::new();
     face.family.hash(&mut hasher);
     for source in face.sources.iter() {
-        source.url.as_str().hash(&mut hasher);
+        match source {
+            FontSource::Local(name) => name.hash(&mut hasher),
+            FontSource::Url { url, .. } => url.as_str().hash(&mut hasher),
+        }
     }
     face.unicode_range.hash(&mut hasher);
-    format!("{:?}{:?}", face.weight, face.style).hash(&mut hasher);
+    format!("{:?}{:?}{:?}", face.weight, face.style, face.overrides).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -4068,6 +4095,7 @@ mod tests {
             style,
             unicode_range: Vec::new().into(),
             display: Default::default(),
+            overrides: Default::default(),
         };
         let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
         let faces: Vec<FontFace> = [300, 400, 700, 800]

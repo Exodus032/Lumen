@@ -129,18 +129,11 @@ function wrap(id) {
 }
 // Cross-document move (adoptNode / appendChild of a node from another
 // same-origin realm): clone into this document, detach the source subtree,
-// then re-key every existing wrapper (identity preserved) and give it this
-// realm's prototypes.
-function collectWrappers(node, out) {
-  out.push(node);
-  for (const c of node.childNodes) collectWrappers(c, out);
-  if (node.localName === 'template' && node.content) collectWrappers(node.content, out);
-}
+// then re-key every existing wrapper. Identity and prototypes are kept, as in
+// Chrome; the prototypes' functions belong to the realm that made the node
+// and are replaced per call by this realm's (`twinOf`, patched QuickJS).
 function reown(w, newId) {
   const old = w[ID];
-  const kind = w.nodeType;
-  const name = kind === 1 ? w.localName : null;
-  const ns = kind === 1 ? N.ns(newId) : 0;
   w[ID] = newId;
   w[OWNER] = DOCID;
   // `old` numbers a node of the other document: this table's entry under
@@ -153,26 +146,59 @@ function reown(w, newId) {
   registry.register(w, t);
   N.wrap(newId);
   table.set(newId, { s: w, r: new WeakRef(w), t });
-  if (kind === 1) Object.setPrototypeOf(w, elementProto(name, ns));
-  else if (kind === 3) Object.setPrototypeOf(w, Text.prototype);
-  else if (kind === 8) Object.setPrototypeOf(w, Comment.prototype);
-  else if (kind === 11) Object.setPrototypeOf(w, DocumentFragment.prototype);
+  sweepDirty = true;
+  if (w[LS]) listenerIds.add(newId);
+  N.markAdopted(w);
 }
 function adoptForeign(node) {
   if (node == null || typeof node !== 'object') return node;
   const owner = node[OWNER];
   if (owner == null || owner === DOCID) return node;
-  const wrappers = [];
-  collectWrappers(node, wrappers);
   const pairs = N.adopt(owner, node[ID]);
-  const byOld = new Map();
-  for (const [oldId, newId] of pairs) byOld.set(oldId, newId);
-  for (const w of wrappers) {
-    const newId = byOld.get(w[ID]);
-    if (newId != null) reown(w, newId);
-  }
+  const wrappers = N.askRealm(owner, pairs.map(p => p[0]));
+  if (wrappers) for (let i = 0; i < pairs.length; i++) if (wrappers[i]) reown(wrappers[i], pairs[i][1]);
   return node;
 }
+// The wrappers of this realm's nodes `ids`, which another realm adopts (made
+// now if need be: with this realm's prototypes).
+function handOver(ids) {
+  return ids.map(id => {
+    const w = wrap(id);
+    table.delete(id);
+    weakIds.delete(id);
+    listenerIds.delete(id);
+    if (!w || w[OWNER] !== DOCID) return null;
+    // Objects made for the old id (`childNodes`, `style`, …).
+    delete w[CACHE];
+    return w;
+  });
+}
+// This realm's counterpart of `fn`, a function another realm's browser code
+// has on the prototypes of `w`, a node of this document.
+const twins = new WeakMap();
+function twinOf(fn, w) {
+  if (typeof fn !== 'function') return handOver(fn);
+  let twin = twins.get(fn);
+  if (twin === undefined) {
+    const d = Object.getOwnPropertyDescriptor(fn, 'name'), name = d ? String(d.value) : '';
+    const kind = name.startsWith('get ') ? 'get' : name.startsWith('set ') ? 'set' : 'value';
+    const key = kind === 'value' ? name : name.slice(4);
+    twin = null;
+    if (key in NODE_TRAPS) twin = NODE_TRAPS[key];
+    else if (key) {
+      const id = w[ID], k = N.kind(id);
+      const top = k === 1 ? elementProto(N.name(id), N.ns(id)) : k === 3 ? Text.prototype : k === 8 ? Comment.prototype : k === 11 ? DocumentFragment.prototype : Node.prototype;
+      // (`in` loads the chunk that defines it.)
+      if (key in top) for (let p = top; p && !twin; p = Object.getPrototypeOf(p)) {
+        const own = Object.getOwnPropertyDescriptor(p, key);
+        if (own && typeof own[kind] === 'function') twin = own[kind];
+      }
+    }
+    twins.set(fn, twin);
+  }
+  return twin === null || twin === fn ? undefined : twin;
+}
+N.realmHook(OWNER, twinOf);
 function importForeign(node) {
   const owner = node[OWNER];
   if (owner == null || owner === DOCID) return node;
@@ -181,10 +207,10 @@ function importForeign(node) {
 }
 // `<form>` wrappers expose their controls by index and by name/id, over
 // their own members (LegacyOverrideBuiltIns): `form.q`, `form[0]`.
-const formNamed = (t, k) => { loadChunk('forms'); return I.formNamed(t, k); };
+function formNamed(k) { loadChunk('forms'); return I.formNamed(this, k); }
 const formHandler = {
-  get(t, k, r) { if (typeof k === 'string') { const v = formNamed(t, k); if (v !== undefined) return v; } return Reflect.get(t, k, r); },
-  has(t, k) { return (typeof k === 'string' && formNamed(t, k) !== undefined) || Reflect.has(t, k); },
+  get(t, k, r) { if (typeof k === 'string') { const v = formNamed.call(t, k); if (v !== undefined) return v; } return Reflect.get(t, k, r); },
+  has(t, k) { return (typeof k === 'string' && formNamed.call(t, k) !== undefined) || Reflect.has(t, k); },
 };
 const wrapAll = ids => ids.map(wrap);
 function idOf(n, what) {
@@ -291,6 +317,13 @@ I.disconnect = mo => {
 // An `about:blank` frame the insertion started fires `load` (inside it).
 const frameLoaded = id => { I.dispatchTrusted(id, 'load', false, false, 'plain'); };
 function insertNode(parent, node, ref) {
+  if (node != null && node[OWNER] != null && node[OWNER] !== DOCID && node.nodeType === 11) {
+    // A fragment of another realm stays there; its children move.
+    const own = document.createDocumentFragment();
+    for (const c of [...node.childNodes]) insertNode(own, c, null);
+    insertNode(parent, own, ref);
+    return node;
+  }
   node = I.adoptForeign(node);
   ref = I.adoptForeign(ref);
   const pid = idOf(parent), nid = idOf(node, 'node');
@@ -656,7 +689,7 @@ function syncAttrHandler(t, type) {
     if (!windowReflected(type)) return;
     elId = N.body();
     if (elId == null) return;
-  } else if (t instanceof Element) {
+  } else if (isElement(t)) {
     if (t.localName === 'body' && windowReflected(type)) return;
     elId = t[ID];
   } else return;
@@ -678,6 +711,8 @@ function syncAttrHandler(t, type) {
 // (`t`: the handler proxy's target; a property it owns is not an attribute.
 // `on` alone is no type: the list has no empty entry.)
 const handlerType = (k, t) => (typeof k === 'string' && k.startsWith('on') && !k.includes(' ') && HANDLER_EVENTS.includes(' ' + k.slice(2) + ' ') && !Object.hasOwn(t, k) ? k.slice(2) : null);
+// (Not `instanceof`: an adopted node has another realm's prototypes.)
+const isElement = t => t !== G && ID in t && N.kind(t[ID]) === 1;
 function getHandler(t, type) {
   syncAttrHandler(t, type);
   const h = handlerEntry(t, type, false);
@@ -685,7 +720,7 @@ function getHandler(t, type) {
 }
 function setHandler(t, type, v) {
   const h = handlerEntry(t, type, true);
-  if (t !== G && t instanceof Element) h.attr = N.getAttr(t[ID], 'on' + type);
+  if (isElement(t)) h.attr = N.getAttr(t[ID], 'on' + type);
   else if (t === G && windowReflected(type)) { const b = N.body(); h.attr = b == null ? null : N.getAttr(b, 'on' + type); }
   h.fromAttr = false;
   h.fn = typeof v === 'function' || (v !== null && typeof v === 'object') ? v : null;
@@ -695,9 +730,13 @@ function setHandler(t, type, v) {
 // proxy. A property defined on the proxy (it has no defineProperty trap, so
 // it lands on the target) replaces the handler attribute, as redefining
 // Chrome's prototype accessor does.
+function handlerOf(type) { return getHandler(this, type); }
+function setHandlerOf(type, v) { setHandler(this, type, v); }
+// What proxies run on nodes, for `twinOf`.
+const NODE_TRAPS = { __proto__: null, formNamed, handlerOf, setHandlerOf };
 const handlerProxy = new Proxy(EventTarget.prototype, {
-  get(t, k, r) { const y = handlerType(k, t); return y ? getHandler(r, y) : Reflect.get(t, k, r); },
-  set(t, k, v, r) { const y = handlerType(k, t); if (!y) return Reflect.set(t, k, v, r); setHandler(r, y, v); return true; },
+  get(t, k, r) { const y = handlerType(k, t); return y ? handlerOf.call(r, y) : Reflect.get(t, k, r); },
+  set(t, k, v, r) { const y = handlerType(k, t); if (!y) return Reflect.set(t, k, v, r); setHandlerOf.call(r, y, v); return true; },
   has(t, k) { return handlerType(k, t) !== null || Reflect.has(t, k); },
   // Accessor pairs as in Chrome (`win` chunk): code walks prototypes for the
   // own `onerror` and calls its getter.

@@ -42,6 +42,10 @@ pub(crate) struct MotionPlan {
     /// script did.
     ticked: Option<Instant>,
     asked: Option<Instant>,
+    /// A question of the running task advanced them: it sees one instant,
+    /// however long it runs (cloudflare.com's scroll effects ask hundreds of
+    /// times per frame, each longer than a tick when every one advances).
+    answered: bool,
     /// Runs that ended before this have settled for script.
     settled: Option<Instant>,
 }
@@ -63,7 +67,8 @@ impl MotionPlan {
     /// Computed values are behind (animations nobody sees are not
     /// advanced): advance everything before answering script.
     pub(crate) fn behind(&self, now: Instant, page_visible: bool) -> bool {
-        elapsed(self.asked, now)
+        !self.answered
+            && elapsed(self.asked, now)
             && if page_visible {
                 self.targets.iter().any(|(_, shows)| !shows)
             } else {
@@ -93,6 +98,11 @@ impl MotionPlan {
         hidden.map(|(t, _)| t.node).collect()
     }
 
+    /// Another task starts.
+    pub(crate) fn new_task(&mut self) {
+        self.answered = false;
+    }
+
     /// Some animations advanced to `now`: in a frame, or for script (then
     /// the ones that show still wait for their frame).
     pub(crate) fn ticked(&mut self, now: Instant, frame: bool) {
@@ -102,6 +112,7 @@ impl MotionPlan {
             &mut self.asked
         };
         *at = Some(now);
+        self.answered |= !frame;
         // A finished run leaves the list; a new transition only shows
         // whatever it does during its first frames.
         self.stale |= self

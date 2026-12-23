@@ -2449,7 +2449,10 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         sh.services
             .style
             .parse_font_face(&body, &base)
-            .map(|f| f.sources.iter().map(|s| s.url.to_string()).collect())
+            .map(|f| {
+                let urls = f.sources.iter().filter_map(|s| s.url());
+                urls.map(|u| u.to_string()).collect()
+            })
             .unwrap_or_default()
     });
     def!("addFontFace", |sh,
@@ -4226,6 +4229,26 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             dst.document_mut().clone_foreign(src.document(), id)
         };
         map.first().map_or(0, |(_, new)| new.index() as u32)
+    });
+
+    // Nodes keep the prototypes of the realm that made them when another
+    // realm's document adopts them (`realm.rs`).
+    def!("realmHook", |sh,
+                       ctx: Ctx<'js>,
+                       owner: Value<'js>,
+                       hook: Value<'js>|
+     -> Result<()> {
+        crate::realm::set_hook(&ctx, sh.doc_id, &owner, &hook)
+    });
+    def!("markAdopted", |_sh, node: Value<'js>| {
+        crate::realm::mark_adopted(&node)
+    });
+    def!("askRealm", |_sh,
+                      ctx: Ctx<'js>,
+                      doc: u32,
+                      question: Value<'js>|
+     -> Result<Value<'js>> {
+        crate::realm::ask(&ctx, doc, &question)
     });
 
     n.set("__ready", true)?;

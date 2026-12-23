@@ -599,9 +599,9 @@ impl<'a> Builder<'a> {
             own
         };
         let positioned = is_box && style.position != Position::Static;
-        // A transformed box contains its absolutely positioned and
-        // fixed descendants (layout placed them against it).
-        let transformed = is_box && style.transform.is_some();
+        // A transformed box (and others) contains its absolutely positioned
+        // and fixed descendants (layout placed them against it).
+        let transformed = is_box && style.contains_positioned();
         let (pabs, pfix) = (parent_of(&self.abs_clip), parent_of(&self.fixed_clip));
         let (pabs_shift, pfix_shift) = (own_shift, own_shift);
         let child = self.child_clip[i];
@@ -2684,7 +2684,7 @@ fn arrow_area(font_size: f32) -> f32 {
 }
 
 fn clips_overflow(style: &ComputedStyle) -> bool {
-    style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible
+    style.clips_contents()
 }
 
 /// Used radii of `f`'s border box: `border-radius` resolved against the

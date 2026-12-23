@@ -614,8 +614,10 @@ fn measure_atom(tree: &mut BoxTree, node: NodeId, parent: Option<u32>, sizing: S
         None,
     );
     let n = tree.node(node);
-    let clips =
-        n.taffy.overflow.x.is_scroll_container() || n.taffy.overflow.y.is_scroll_container();
+    // (Not `taffy.overflow`, which also stands for other independent
+    // formatting contexts.)
+    let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+    let clips = scrolls(n.style.overflow_x) || scrolls(n.style.overflow_y);
     let baseline = match &n.kind {
         BoxKind::Replaced(_) => None,
         BoxKind::Control(_) => out.baselines.first,
