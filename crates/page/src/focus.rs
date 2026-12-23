@@ -52,7 +52,8 @@ struct Radios {
 
 impl Radios {
     fn is_stop(&mut self, doc: &Document, node: NodeId) -> bool {
-        if self.focused == Some(node) || forms::kind(doc, node) != Some(Kind::Input(InputType::Radio))
+        if self.focused == Some(node)
+            || forms::kind(doc, node) != Some(Kind::Input(InputType::Radio))
         {
             return true;
         }
@@ -239,10 +240,7 @@ impl Engine {
         self.move_focus(Some(element), false);
         self.focus_frame = Some(element);
         if self.focused {
-            self.dispatch(
-                EventTarget::Window,
-                DomEvent::simple("blur", false, false),
-            );
+            self.dispatch(EventTarget::Window, DomEvent::simple("blur", false, false));
             self.send_to_frame(element, EngineCommand::SetFocus(true));
         }
     }
@@ -255,10 +253,7 @@ impl Engine {
         if self.focused {
             self.send_to_frame(element, EngineCommand::SetFocus(false));
             self.run_frame(element);
-            self.dispatch(
-                EventTarget::Window,
-                DomEvent::simple("focus", false, false),
-            );
+            self.dispatch(EventTarget::Window, DomEvent::simple("focus", false, false));
         }
     }
 

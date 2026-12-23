@@ -443,9 +443,9 @@ impl FrameBridge {
     /// `parent.location = "javascript:…"`: the parent's engine runs it if
     /// its document has the initiator's origin.
     pub fn navigate_parent(&self, url: Url, initiator: Initiator) -> bool {
-        self.parent.as_ref().is_some_and(|parent| {
-            parent.send(FrameMessage::Navigate { url, initiator })
-        })
+        self.parent
+            .as_ref()
+            .is_some_and(|parent| parent.send(FrameMessage::Navigate { url, initiator }))
     }
 }
 
@@ -1176,8 +1176,8 @@ impl Engine {
             EngineEvent::TextInput(mut text) => {
                 if self.focus_frame == Some(element) {
                     if let Some(t) = &mut text {
-                        t.caret = self.from_frame(element, t.caret);
-                        t.clip = self.from_frame(element, t.clip);
+                        t.caret = self.frame_to_page(element, t.caret);
+                        t.clip = self.frame_to_page(element, t.clip);
                     }
                     self.emit(EngineEvent::TextInput(text));
                 }
@@ -1186,7 +1186,7 @@ impl Engine {
             EngineEvent::SelectPopup(mut popup) => {
                 if self.focus_frame == Some(element) {
                     if let Some(p) = &mut popup {
-                        p.anchor = self.from_frame(element, p.anchor);
+                        p.anchor = self.frame_to_page(element, p.anchor);
                     }
                     self.emit(EngineEvent::SelectPopup(popup));
                 }
@@ -1194,7 +1194,7 @@ impl Engine {
             EngineEvent::Picker(mut picker) => {
                 if self.focus_frame == Some(element) {
                     if let Some(p) = &mut picker {
-                        p.anchor = self.from_frame(element, p.anchor);
+                        p.anchor = self.frame_to_page(element, p.anchor);
                     }
                     self.emit(EngineEvent::Picker(picker));
                 }
@@ -1250,7 +1250,7 @@ impl Engine {
             EngineEvent::ValidationMessage(mut msg) => {
                 if self.focus_frame == Some(element) {
                     if let Some(m) = &mut msg {
-                        m.anchor = self.from_frame(element, m.anchor);
+                        m.anchor = self.frame_to_page(element, m.anchor);
                     }
                     self.emit(EngineEvent::ValidationMessage(msg));
                 }
@@ -1477,17 +1477,11 @@ impl Engine {
                     // Script moved the focus out of the frame.
                     self.leave_frame();
                 }
-                if self.focus_frame.is_none() {
-                    if focused.is_some_and(|f| {
-                        self.frames
-                            .iter()
-                            .any(|s| s.element == f && s.runtime.is_some())
-                    }) {
-                        self.focus_frame = focused;
-                        if let Some(frame) = focused {
-                            self.send_to_frame(frame, EngineCommand::SetFocus(self.focused));
-                        }
-                    }
+                if self.focus_frame.is_none()
+                    && let Some(frame) = focused.filter(|&f| self.runtime_of(f).is_some())
+                {
+                    self.focus_frame = focused;
+                    self.send_to_frame(frame, EngineCommand::SetFocus(self.focused));
                 }
                 let Some(element) = self.focus_frame else {
                     return false;
@@ -1632,12 +1626,17 @@ impl Engine {
     }
 
     /// A rectangle of the frame's document in this one's space.
-    fn from_frame(&self, element: NodeId, rect: Rect) -> Rect {
+    fn frame_to_page(&self, element: NodeId, rect: Rect) -> Rect {
         let Some(slot) = self.frames.iter().find(|s| s.element == element) else {
             return rect;
         };
         let origin = self.frame_local_point(slot, Point::ZERO);
-        Rect::new(rect.x - origin.x, rect.y - origin.y, rect.width, rect.height)
+        Rect::new(
+            rect.x - origin.x,
+            rect.y - origin.y,
+            rect.width,
+            rect.height,
+        )
     }
 
     /// `pos` of this document in the space of the frame's.

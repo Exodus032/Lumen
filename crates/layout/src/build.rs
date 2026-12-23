@@ -304,7 +304,10 @@ impl<'a> Builder<'a> {
         if !style.is_displayed() {
             return None;
         }
-        if matches!(style.display, Display::Block | Display::Flex | Display::Grid) {
+        if matches!(
+            style.display,
+            Display::Block | Display::Flex | Display::Grid
+        ) {
             self.hoisted = self.top_layer();
         }
         let root = self.build_box(html, &style, ParentKind::Flow);
@@ -332,14 +335,21 @@ impl<'a> Builder<'a> {
     /// The rendered elements of the top layer that are out of flow, unless
     /// the root is one.
     fn top_layer(&self) -> Vec<DomId> {
-        let shown = |n: DomId| self.styles.get(n).is_some_and(|s| s.display != Display::None);
+        let shown = |n: DomId| {
+            self.styles
+                .get(n)
+                .is_some_and(|s| s.display != Display::None)
+        };
         self.doc
             .top_layer()
             .iter()
             .map(|e| e.node)
             .filter(|&n| {
                 self.doc.is_connected(n)
-                    && self.doc.element(n).is_some_and(|e| is_top_layer(self.doc, n, e))
+                    && self
+                        .doc
+                        .element(n)
+                        .is_some_and(|e| is_top_layer(self.doc, n, e))
                     && self.styles.get(n).is_some_and(|s| {
                         s.is_displayed()
                             && !s.anchor_positioned()
@@ -922,8 +932,8 @@ impl<'a> Builder<'a> {
         let pseudo = self.pseudo(id, PseudoElement::Marker);
         let ms = pseudo.clone().unwrap_or_else(|| style.clone());
         // An inline-level list item's marker is always inside.
-        let outside = style.list_style_position == ListStylePosition::Outside
-            && !style.inline_list_item;
+        let outside =
+            style.list_style_position == ListStylePosition::Outside && !style.inline_list_item;
         let generated = matches!(
             pseudo.as_ref().map(|p| &p.content),
             Some(Content::None | Content::Items(_))
@@ -982,7 +992,6 @@ impl<'a> Builder<'a> {
         .filter(|t| !t.is_empty())?;
         Some((text, ms))
     }
-
 
     fn build_flow_children(
         &mut self,

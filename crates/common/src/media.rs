@@ -983,9 +983,7 @@ impl ScriptBridge {
     /// Graph side: an empty input block (`input_channels` vectors).
     pub fn take_input(&self) -> Vec<Vec<f32>> {
         let mut block = lock(&self.inner).free.pop().unwrap_or_default();
-        block.resize_with(self.input_channels, || {
-            Vec::with_capacity(self.buffer_size)
-        });
+        block.resize_with(self.input_channels, || Vec::with_capacity(self.buffer_size));
         for channel in &mut block {
             channel.clear();
         }
@@ -1348,11 +1346,7 @@ pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
         Rect::ZERO
     };
     let mute = take(button);
-    let volume = if wide {
-        take(VOLUME_WIDTH)
-    } else {
-        Rect::ZERO
-    };
+    let volume = if wide { take(VOLUME_WIDTH) } else { Rect::ZERO };
     let inset = 8.0_f32.min((bar.width - 2.0 * button) / 2.0).max(0.0);
     let track_x = play.x + button + inset;
     let track_w = (end - inset - track_x).max(0.0);

@@ -569,7 +569,11 @@ impl DocState {
     /// Draw `value` in `element` until [`Self::end_preview`]; its real value
     /// stays. (Fields holding a suggested credential show that already.)
     fn preview_value(&mut self, element: NodeId, value: &str) {
-        if self.doc.control(element).is_some_and(|c| c.suggested.is_some()) {
+        if self
+            .doc
+            .control(element)
+            .is_some_and(|c| c.suggested.is_some())
+        {
             return;
         }
         let had = self
@@ -1196,42 +1200,42 @@ impl DocState {
             return None;
         }
         Some(match fill {
-                Fill::Datalist | Fill::Entry => {
-                    // `<input type=email multiple>`: the choice replaces the
-                    // address being typed (after the last comma).
-                    let multiple = forms::kind(doc, el) == Some(Kind::Input(InputType::Email))
-                        && doc.element(el).is_some_and(|e| e.has_attr("multiple"));
-                    let current = forms::raw_value(doc, el);
-                    let value = match current.rfind(',') {
-                        Some(i) if multiple => format!("{},{value}", &current[..i]),
-                        _ => value,
-                    };
-                    vec![(el, Put::Text(value))]
+            Fill::Datalist | Fill::Entry => {
+                // `<input type=email multiple>`: the choice replaces the
+                // address being typed (after the last comma).
+                let multiple = forms::kind(doc, el) == Some(Kind::Input(InputType::Email))
+                    && doc.element(el).is_some_and(|e| e.has_attr("multiple"));
+                let current = forms::raw_value(doc, el);
+                let value = match current.rfind(',') {
+                    Some(i) if multiple => format!("{},{value}", &current[..i]),
+                    _ => value,
+                };
+                vec![(el, Put::Text(value))]
+            }
+            // Only what the user can see is filled (a page cannot have
+            // hidden fields collect the rest of the address), and
+            // nothing they typed is replaced but the chosen field.
+            Fill::Address(address) => address::fields(doc, el)
+                .into_iter()
+                .filter(|&(n, _)| {
+                    n == el
+                        || (self.field_visible(n)
+                            && (forms::kind(doc, n) == Some(Kind::Select)
+                                || forms::raw_value(doc, n).is_empty()))
+                })
+                .filter_map(|(n, f)| Some((n, address::put(doc, n, f, &address)?)))
+                .collect(),
+            Fill::Credential { password } => {
+                let form = login_form(doc, &scope_inputs(doc, el))?;
+                let mut out = Vec::new();
+                if let Some(u) = form.username.filter(|&u| suggestion_type(doc, u).is_some()) {
+                    out.push((u, Put::Text(value)));
                 }
-                // Only what the user can see is filled (a page cannot have
-                // hidden fields collect the rest of the address), and
-                // nothing they typed is replaced but the chosen field.
-                Fill::Address(address) => address::fields(doc, el)
-                    .into_iter()
-                    .filter(|&(n, _)| {
-                        n == el
-                            || (self.field_visible(n)
-                                && (forms::kind(doc, n) == Some(Kind::Select)
-                                    || forms::raw_value(doc, n).is_empty()))
-                    })
-                    .filter_map(|(n, f)| Some((n, address::put(doc, n, f, &address)?)))
-                    .collect(),
-                Fill::Credential { password } => {
-                    let form = login_form(doc, &scope_inputs(doc, el))?;
-                    let mut out = Vec::new();
-                    if let Some(u) = form.username.filter(|&u| suggestion_type(doc, u).is_some()) {
-                        out.push((u, Put::Text(value)));
-                    }
-                    if let Some(&p) = form.current.first() {
-                        out.push((p, Put::Text(password)));
-                    }
-                    out
+                if let Some(&p) = form.current.first() {
+                    out.push((p, Put::Text(password)));
                 }
+                out
+            }
         })
     }
 }

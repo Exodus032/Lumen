@@ -476,12 +476,18 @@ fn a_drag_carries_its_picture() {
     };
     drag(&page, (10.0, 10.0), &[(200.0, 200.0)]);
     let own = picture(&page);
-    assert!(own.contains("r: 1, g: 2, b: 3") && !own.contains("r: 9, g: 8, b: 7"), "{own}");
+    assert!(
+        own.contains("r: 1, g: 2, b: 3") && !own.contains("r: 9, g: 8, b: 7"),
+        "{own}"
+    );
     pointer(&page, 200.0, 200.0, Some(false));
     page.eval("own = 1");
     drag(&page, (10.0, 10.0), &[(200.0, 200.0)]);
     let set = picture(&page);
-    assert!(set.contains("r: 9, g: 8, b: 7") && !set.contains("r: 1, g: 2, b: 3"), "{set}");
+    assert!(
+        set.contains("r: 9, g: 8, b: 7") && !set.contains("r: 1, g: 2, b: 3"),
+        "{set}"
+    );
     page.close();
 }
 
@@ -500,7 +506,12 @@ fn drops_reach_child_frames() {
     until(&page, "LOG.splice(0).join()", "loaded");
     drag(&page, (10.0, 10.0), &[(50.0, 130.0), (51.0, 130.0)]);
     // The frame's document answers what a drop would do there.
-    page.until(|e| matches!(e, EngineEvent::CursorChanged(lumen_common::style::Cursor::Copy)));
+    page.until(|e| {
+        matches!(
+            e,
+            EngineEvent::CursorChanged(lumen_common::style::Cursor::Copy)
+        )
+    });
     pointer(&page, 51.0, 130.0, Some(false));
     until(&page, "LOG.join()", "drop 30payload,end copy");
     page.eval("LOG.length = 0");

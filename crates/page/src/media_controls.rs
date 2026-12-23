@@ -106,9 +106,7 @@ impl Engine {
         }
         let Some(state) = self.state() else { return };
         let mut st = state.borrow_mut();
-        let last = st
-            .media_layout(element)
-            .and_then(|l| l.parts().next_back());
+        let last = st.media_layout(element).and_then(|l| l.parts().next_back());
         st.focus_media_part(element, last, true);
     }
 

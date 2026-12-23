@@ -420,10 +420,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>
                 }
             });
         }
-        let handles = chosen
-            .iter()
-            .map(|f| file_handle(&sh, f.clone()))
-            .collect();
+        let handles = chosen.iter().map(|f| file_handle(&sh, f.clone())).collect();
         sh.host.borrow_mut().set_selected_files(el, chosen);
         Ok(handles)
     });

@@ -85,10 +85,10 @@ use lumen_common::display::{
 use lumen_common::dom::{ElementState, NodeId};
 use lumen_common::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
-use lumen_common::media::ControlsBar;
 use lumen_common::layout::{
     Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
 };
+use lumen_common::media::ControlsBar;
 use lumen_common::style::{
     AppliedDecoration, BackgroundClip, BlendMode, BorderImageLength, BorderImageSource,
     BorderStyle, BoxShadow, ClipShape, Color, ColorScheme, ComputedStyle, DecorationThickness,
@@ -155,7 +155,10 @@ pub(crate) fn build_subset(
             b.paint_stacking_context(i);
         }
         let shift = b.frag_shift(i);
-        let xf = b.transforms.as_ref().map_or(AxisTransform::IDENTITY, |t| t[i as usize]);
+        let xf = b
+            .transforms
+            .as_ref()
+            .map_or(AxisTransform::IDENTITY, |t| t[i as usize]);
         let r = xf.apply_rect(&f.rect);
         let r = Rect::new(r.x + shift.x, r.y + shift.y, r.width, r.height);
         extent = Some(extent.map_or(r, |e| e.union(&r)));
@@ -1673,7 +1676,10 @@ impl<'a> Builder<'a> {
         if rect.is_empty() {
             return;
         }
-        if video.surface.current_frame().is_none() && video.poster.is_none() && video.controls == ControlsBar::None {
+        if video.surface.current_frame().is_none()
+            && video.poster.is_none()
+            && video.controls == ControlsBar::None
+        {
             return;
         }
         let mut clip = self.self_clip[i as usize];
@@ -1805,12 +1811,7 @@ impl<'a> Builder<'a> {
                     self.emit(
                         clip,
                         DisplayItem::Rect {
-                            rect: Rect::new(
-                                span.x0,
-                                underline,
-                                span.x1 - span.x0,
-                                thickness,
-                            ),
+                            rect: Rect::new(span.x0, underline, span.x1 - span.x0, thickness),
                             color: span.color.with_opacity(op),
                             radii: CornerRadii::ZERO,
                         },
@@ -2453,7 +2454,12 @@ fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
         shadows.fold(f.rect, |a, s| {
             let reach = s.spread + 1.5 * s.blur;
             let r = f.rect.inflate(&EdgeSizes::all(reach));
-            a.union(&Rect::new(r.x + s.offset_x, r.y + s.offset_y, r.width, r.height))
+            a.union(&Rect::new(
+                r.x + s.offset_x,
+                r.y + s.offset_y,
+                r.width,
+                r.height,
+            ))
         })
     };
     let subtree = &tree.fragments[i..end];

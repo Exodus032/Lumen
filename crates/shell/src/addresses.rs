@@ -39,7 +39,10 @@ impl std::fmt::Debug for AddressStore {
 
 /// Values compared without case, spaces and punctuation.
 fn key(value: &str) -> String {
-    lower(value).chars().filter(|c| c.is_alphanumeric()).collect()
+    lower(value)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 /// Whether `new` describes the address `old` (every field both know is the
@@ -71,8 +74,15 @@ pub fn id(address: &Address) -> String {
 pub fn summary(address: &Address, except: Option<&str>, parts: usize) -> String {
     use AddressField as F;
     let mut shown: Vec<String> = Vec::new();
-    for field in [F::FullName, F::Line1, F::City, F::PostalCode, F::Email, F::Tel, F::Organization]
-    {
+    for field in [
+        F::FullName,
+        F::Line1,
+        F::City,
+        F::PostalCode,
+        F::Email,
+        F::Tel,
+        F::Organization,
+    ] {
         if let Some(v) = address.get(field)
             && Some(v.as_str()) != except
             && !shown.contains(&v)
@@ -159,7 +169,10 @@ impl AddressStore {
 
     /// Every saved address, most recently used first.
     pub fn all(&self) -> Vec<Address> {
-        lock(&self.saved).iter().map(|s| s.address.clone()).collect()
+        lock(&self.saved)
+            .iter()
+            .map(|s| s.address.clone())
+            .collect()
     }
 
     /// The address was filled in: it becomes the most recent one.

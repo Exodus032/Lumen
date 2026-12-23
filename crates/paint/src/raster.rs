@@ -35,9 +35,9 @@ use lumen_common::image::{ImageRef, VectorImage};
 use lumen_common::layout::PositionedGlyph;
 use lumen_common::media::{ControlsBar, ControlsState, MediaPart, VideoSurfaceRef};
 use lumen_common::style::{
-    BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer,
-    LayerSize, LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape,
-    RadialSize, TextDecorationStyle, UnderlinePosition,
+    BlendMode, BorderStyle, Color, FilterOp, Gradient, GradientKind, GradientLayer, LayerSize,
+    LengthPercentage, LengthPercentageAuto, LinearDirection, ObjectFit, RadialShape, RadialSize,
+    TextDecorationStyle, UnderlinePosition,
 };
 use lumen_common::text::{GlyphFormat, GlyphImage, GlyphKey, TextSystem};
 use tiny_skia::{
@@ -2305,9 +2305,7 @@ impl Ctx<'_> {
         let solid = width.floor().max(1.0);
         let wavy = deco.style == TextDecorationStyle::Wavy;
         let gap = (width / 2.0).ceil().max(1.0);
-        let offset = deco
-            .underline_offset
-            .map(|o| o.resolve(deco.font_size) * s);
+        let offset = deco.underline_offset.map(|o| o.resolve(deco.font_size) * s);
         // The line's top edge, and where a double line's second one goes.
         let (y, second) = match run.line {
             DecorationLine::Underline => {
@@ -2327,10 +2325,9 @@ impl Ctx<'_> {
                 baseline - ascent - if wavy { width } else { solid },
                 -(width + 1.0),
             ),
-            DecorationLine::LineThrough => (
-                baseline - ascent / 3.0 - width / 2.0,
-                (width + 1.0).floor(),
-            ),
+            DecorationLine::LineThrough => {
+                (baseline - ascent / 3.0 - width / 2.0, (width + 1.0).floor())
+            }
         };
         let top = y.round();
         // Wave geometry: period, control point distance, axis.
@@ -2608,7 +2605,8 @@ impl Ctx<'_> {
             let (arm, thick, half) = (4.0, 2.0, 7.0);
             let (cx, cy) = (r.x + r.width * 0.5, r.y + r.height * 0.5);
             for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let edge = |c: f32, s: f32, len: f32| if s < 0.0 { c - half } else { c + half - len };
+                let edge =
+                    |c: f32, s: f32, len: f32| if s < 0.0 { c - half } else { c + half - len };
                 let across = Rect::new(edge(cx, sx, arm), edge(cy, sy, thick), arm, thick);
                 let down = Rect::new(edge(cx, sx, thick), edge(cy, sy, arm), thick, arm);
                 self.rect(clip, &across, white, &CornerRadii::ZERO);
@@ -2616,7 +2614,11 @@ impl Ctx<'_> {
             }
         }
         // The control with the keyboard focus.
-        if let Some(r) = state.focused.map(|p: MediaPart| l.part(p)).filter(|r| !r.is_empty()) {
+        if let Some(r) = state
+            .focused
+            .map(|p: MediaPart| l.part(p))
+            .filter(|r| !r.is_empty())
+        {
             let r = Rect::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
             for side in [
                 Rect::new(r.x, r.y, r.width, 2.0),
@@ -3207,7 +3209,10 @@ fn from_zero(stops: Vec<Stop>, repeating: bool) -> Option<(Vec<GradientStop>, f3
         return Some((sk_stops(&[(0.0, last.1), (1.0, last.1)]), 1.0));
     }
     let turned = repeated(&stops, period);
-    Some((sk_stops(&window(&turned, 0.0, period, 1.0 / period)), period))
+    Some((
+        sk_stops(&window(&turned, 0.0, period, 1.0 / period)),
+        period,
+    ))
 }
 
 /// The stops of `stops` repeated every `period` to cover `0..=period`.

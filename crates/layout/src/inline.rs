@@ -11,8 +11,7 @@ use std::sync::Arc;
 use lumen_common::dom::NodeId as DomId;
 use lumen_common::style::{
     BorderStyle, ComputedStyle, Direction, LengthPercentage, LengthPercentageAuto, Overflow,
-    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle,
-    VerticalAlign, WhiteSpace,
+    TextAlign, TextEdgeOver, TextEdgeUnder, TextOverflow, TextWrapStyle, VerticalAlign, WhiteSpace,
 };
 use lumen_common::text::{FontMetrics, ShapedGlyph, ShapedText};
 use taffy::{
@@ -1422,8 +1421,7 @@ fn box_offsets(ic: &InlineContent, content_w: f32, content_h: Option<f32>) -> Ve
 /// font's `text-box-edge` (`cap`: its cap height; `alphabetic`: the
 /// baseline; `text`/`auto`: its ascent/descent).
 fn text_box_trims(ic: &InlineContent, lines: &[LineOut]) -> (f32, f32) {
-    let (Some(first), Some(last), true) =
-        (lines.first(), lines.last(), ic.trim != (false, false))
+    let (Some(first), Some(last), true) = (lines.first(), lines.last(), ic.trim != (false, false))
     else {
         return (0.0, 0.0);
     };

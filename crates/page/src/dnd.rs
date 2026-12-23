@@ -172,7 +172,11 @@ impl Engine {
         let mouse = MouseDetail {
             pos,
             button: MouseButton::Left,
-            buttons: if foreign == 0 { self.pointer.buttons } else { 0 },
+            buttons: if foreign == 0 {
+                self.pointer.buttons
+            } else {
+                0
+            },
             modifiers: Modifiers::default(),
             related: None,
             click_count: 0,
@@ -337,11 +341,7 @@ impl Engine {
                     .map_or(value.len(), |o| o as usize);
                 st.select_text(field, TextSelection::caret(editing::to_u32(at)));
                 st.forms.clipboard = Some(text.to_owned());
-                (
-                    prepare_insert(&st, field, text),
-                    max_length(&st, field),
-                    at,
-                )
+                (prepare_insert(&st, field, text), max_length(&st, field), at)
             };
             if prepared.is_empty() && !text.is_empty() {
                 // Not a number: Chrome tells the page, the value stays.

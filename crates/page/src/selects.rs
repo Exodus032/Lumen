@@ -171,7 +171,10 @@ impl DocState {
             .children
             .iter()
             .map(|c| &self.layout.fragments[c.index()])
-            .find(|f| f.node.is_some_and(|n| shown(n, "option") || shown(n, "optgroup")))?;
+            .find(|f| {
+                f.node
+                    .is_some_and(|n| shown(n, "option") || shown(n, "optgroup"))
+            })?;
         let mut rows = Vec::new();
         for c in self.doc.children(select) {
             if shown(c, "option") {
@@ -330,11 +333,7 @@ impl Engine {
             return Some(self.listbox_key(el, key));
         }
         if key.key == Key::Named(NamedKey::F(4))
-            || (m.alt
-                && matches!(
-                    key.key,
-                    Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp)
-                ))
+            || (m.alt && matches!(key.key, Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp)))
         {
             self.open_popup(el);
             return Some(true);
@@ -345,10 +344,7 @@ impl Engine {
         let target = {
             let st = state.borrow();
             let rows = Rows::of(&st, el);
-            let at = st
-                .selected_options(el)
-                .first()
-                .and_then(|&o| rows.index(o));
+            let at = st.selected_options(el).first().and_then(|&o| rows.index(o));
             let (after, before) = (at.unwrap_or(-1), at.unwrap_or(rows.len()));
             match key.key {
                 Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => rows.next(after, 1, 1),

@@ -279,7 +279,11 @@ impl AutocompleteStore {
             ));
         }
         // Without an encrypted copy nothing is written.
-        let blob = if text.is_empty() { None } else { encrypt(&text) };
+        let blob = if text.is_empty() {
+            None
+        } else {
+            encrypt(&text)
+        };
         write_atomic(path, &blob.map(|b| format!("e\t{b}\n")).unwrap_or_default());
     }
 }
@@ -1497,8 +1501,12 @@ mod tests {
         let only = build_rows(&q, &stores);
         assert!(only.is_empty());
 
-        stores.passwords.save("https://example.com", "alice", "pw", 1);
-        stores.passwords.save("https://example.com", "bob", "pw2", 2);
+        stores
+            .passwords
+            .save("https://example.com", "alice", "pw", 1);
+        stores
+            .passwords
+            .save("https://example.com", "bob", "pw2", 2);
         let mut q = query("user", "a");
         q.login = Some(LoginRole::Username);
         let rows = build_rows(&q, &stores);

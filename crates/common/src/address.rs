@@ -132,7 +132,9 @@ impl Address {
 
 impl std::fmt::Debug for Address {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|(k, _)| k)).finish()
+        f.debug_list()
+            .entries(self.0.iter().map(|(k, _)| k))
+            .finish()
     }
 }
 
@@ -158,7 +160,10 @@ mod tests {
         b.add(AddressField::GivenName, "Ada".into());
         b.add(AddressField::FamilyName, "Lovelace".into());
         b.add(AddressField::Line1, "12 Dock St".into());
-        assert_eq!(b.get(AddressField::FullName).as_deref(), Some("Ada Lovelace"));
+        assert_eq!(
+            b.get(AddressField::FullName).as_deref(),
+            Some("Ada Lovelace")
+        );
         assert_eq!(b.get(AddressField::Street).as_deref(), Some("12 Dock St"));
     }
 }

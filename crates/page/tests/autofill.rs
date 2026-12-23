@@ -775,7 +775,9 @@ fn a_saved_address_previews_unseen_and_fills_the_form() {
     click(&h, point_of(&h, c));
     type_text(&h, "Paris");
     click(&h, point_of(&h, n));
-    h.until(|e| matches!(e, EngineEvent::Autofill(AutofillEvent::Query(q)) if q.name == "fullname"));
+    h.until(
+        |e| matches!(e, EngineEvent::Autofill(AutofillEvent::Query(q)) if q.name == "fullname"),
+    );
     type_text(&h, "A");
     let q = last_query(&h);
     assert_eq!(q.address, Some(AddressField::FullName));
@@ -799,16 +801,18 @@ fn a_saved_address_previews_unseen_and_fills_the_form() {
     assert_eq!(shown(card), None);
     let value = |call: &LayoutCall, el| {
         let c = call.controls.get(&el);
-        c.and_then(|c| c.value.clone()).unwrap_or_default().to_string()
+        c.and_then(|c| c.value.clone())
+            .unwrap_or_default()
+            .to_string()
     };
     assert_eq!((value(&call, n), value(&call, e)), ("A".into(), "".into()));
     assert_eq!(shared.log().len(), before, "no event tells the page");
     let call = preview(None);
-    assert!([n, e, z].iter().all(|el| {
-        call.controls
-            .get(el)
-            .is_none_or(|c| c.suggested.is_none())
-    }));
+    assert!(
+        [n, e, z]
+            .iter()
+            .all(|el| { call.controls.get(el).is_none_or(|c| c.suggested.is_none()) })
+    );
 
     let (value_, fill) = fill();
     h.send(EngineCommand::Autofill(AutofillCommand::Accept {
@@ -819,8 +823,14 @@ fn a_saved_address_previews_unseen_and_fills_the_form() {
     }));
     drain(&h, Duration::from_millis(150));
     let call = h.layout.last();
-    let got: Vec<String> = [n, e, c, z, card].iter().map(|&el| value(&call, el)).collect();
-    assert_eq!(got, ["Ada Lovelace", "ada@example.org", "Paris", "EC1A 1BB", ""]);
+    let got: Vec<String> = [n, e, c, z, card]
+        .iter()
+        .map(|&el| value(&call, el))
+        .collect();
+    assert_eq!(
+        got,
+        ["Ada Lovelace", "ada@example.org", "Paris", "EC1A 1BB", ""]
+    );
     assert!(call.checked.contains(&gb), "the country is picked");
     assert_eq!(
         events_for(&shared, "#e"),
@@ -835,7 +845,10 @@ fn a_submitted_address_is_reported_without_card_fields() {
     let ids = ["n", "e", "c", "card"].map(|i| id(&doc, i));
     let go = id(&doc, "go");
     let (h, _, _) = with_js(doc);
-    for (el, text) in ids.into_iter().zip(["Ada", "a@b.org", "London", "4111111111111111"]) {
+    for (el, text) in ids
+        .into_iter()
+        .zip(["Ada", "a@b.org", "London", "4111111111111111"])
+    {
         click(&h, point_of(&h, el));
         type_text(&h, text);
     }

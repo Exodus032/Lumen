@@ -2271,11 +2271,21 @@ fn video_controls_ring_the_focused_part() {
             ..ControlsState::default()
         };
         let rect = Rect::new(0.0, 0.0, 300.0, 36.0);
-        let item = video(rect, still.shared(), None, ObjectFit::Contain, ControlsBar::Video);
+        let item = video(
+            rect,
+            still.shared(),
+            None,
+            ObjectFit::Contain,
+            ControlsBar::Video,
+        );
         render(vec![item], 300, 36)
     };
     // Just inside the top left corners of the play and mute buttons.
-    let (plain, play, mute) = (bar(None), bar(Some(MediaPart::Play)), bar(Some(MediaPart::Mute)));
+    let (plain, play, mute) = (
+        bar(None),
+        bar(Some(MediaPart::Play)),
+        bar(Some(MediaPart::Mute)),
+    );
     let bright = |c: u32| channels(c).iter().all(|&c| c > 200);
     assert!(!bright(plain.at(3, 3)) && !bright(plain.at(231, 3)));
     assert!(bright(play.at(3, 3)) && !bright(play.at(231, 3)));

@@ -248,9 +248,9 @@ impl Engine {
                 .filter(|&n| st.doc.node(n).is_element())
                 .find(|&n| st.layout.scroll_overflow.contains_key(&n))
         });
-        around_focus.or(st.scroll_focus.filter(|&n| {
-            st.doc.is_connected(n) && st.layout.scroll_overflow.contains_key(&n)
-        }))
+        around_focus.or(st
+            .scroll_focus
+            .filter(|&n| st.doc.is_connected(n) && st.layout.scroll_overflow.contains_key(&n)))
     }
 
     /// Default scrolling for an unconsumed key: arrows/Page/Space scroll the
@@ -676,14 +676,14 @@ impl Engine {
                 (st.doc.element(n).is_some_and(|e| e.is("option"))
                     && crate::forms::is_disabled(&st.doc, n))
                     || matches!(
-                    crate::forms::kind(&st.doc, n),
-                    Some(
-                        crate::forms::Kind::Input(_)
-                            | crate::forms::Kind::Button
-                            | crate::forms::Kind::Select
-                            | crate::forms::Kind::Textarea
-                    )
-                ) && crate::forms::is_disabled(&st.doc, n)
+                        crate::forms::kind(&st.doc, n),
+                        Some(
+                            crate::forms::Kind::Input(_)
+                                | crate::forms::Kind::Button
+                                | crate::forms::Kind::Select
+                                | crate::forms::Kind::Textarea
+                        )
+                    ) && crate::forms::is_disabled(&st.doc, n)
             })
         })
     }
@@ -885,13 +885,12 @@ impl Engine {
                 Key::Named(NamedKey::Tab) if plain => {
                     return engine.focus_step(!key.modifiers.shift);
                 }
-                Key::Named(NamedKey::Enter) => {
-                    // (A link acts on `keydown`: no `keypress`.)
+                // (A link acts on `keydown`: no `keypress`.)
+                Key::Named(NamedKey::Enter)
                     if engine.enter_activation(key.modifiers)
-                        || engine.dispatch(target, key_event("keypress", key))
-                    {
-                        return true;
-                    }
+                        || engine.dispatch(target, key_event("keypress", key)) =>
+                {
+                    return true;
                 }
                 _ => {}
             }
@@ -978,9 +977,9 @@ impl Engine {
                 let toggle = {
                     let mut st = state.borrow_mut();
                     let tasks = &mut st.tasks;
-                    let at = tasks.iter().position(
-                        |t| matches!(t, Task::Event(_, e) if e.event_type == "toggle"),
-                    );
+                    let at = tasks
+                        .iter()
+                        .position(|t| matches!(t, Task::Event(_, e) if e.event_type == "toggle"));
                     at.and_then(|i| tasks.remove(i))
                 };
                 let Some(Task::Event(target, event)) = toggle else {
@@ -1220,10 +1219,7 @@ pub(crate) fn is_focusable(el: &ElementData) -> bool {
     if control && disabled {
         return false;
     }
-    if el
-        .attr("tabindex")
-        .is_some_and(|t| tab_index(t).is_some())
-    {
+    if el.attr("tabindex").is_some_and(|t| tab_index(t).is_some()) {
         return true;
     }
     if el.namespace != Namespace::Html {
