@@ -78,11 +78,7 @@ fn load(html: &str) -> Page {
         css_images: None,
         videos: lumen_common::media::empty_video_map(),
     });
-    Page {
-        doc,
-        styles,
-        tree,
-    }
+    Page { doc, styles, tree }
 }
 
 /// The acceptance case: a hidden sticky header moved up by its own height
@@ -165,19 +161,48 @@ fn transformed_box_contains_fixed_and_absolute_descendants() {
     assert_eq!(page.rect("#plain"), Rect::new(20.0, 10.0, 5.0, 5.0));
 }
 
-/// Rotations cannot be drawn axis-aligned: they are dropped, the rest of
-/// the list (here the translation) still applies.
+/// Client rects are the bounds of what is painted, and points map back
+/// through the whole transform: rotations, perspective from the parent and
+/// `preserve-3d`.
 #[test]
-fn rotation_is_dropped_but_translation_applies() {
+fn rotated_and_projected_boxes_have_bounds_and_hits() {
     let page = load(
         r#"<!doctype html>
 <style>
   body { margin: 0 }
   #r { width: 10px; height: 10px; transform: translateX(5px) rotate(45deg) }
+  #p { position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; perspective: 100px }
+  #q { width: 100px; height: 100px; transform: translateZ(50px) }
+  #s { position: absolute; left: 300px; top: 100px; width: 100px; height: 100px;
+       transform-style: preserve-3d; transform: rotateY(180deg) }
+  #s div { position: absolute; width: 100px; height: 50px; backface-visibility: hidden }
+  #back { transform: rotateY(180deg) }
 </style>
-<div id="r"></div>"#,
+<div id="r"></div><div id="p"><div id="q"></div></div>
+<div id="s"><div id="front"></div><div id="back"></div></div>"#,
     );
-    assert_eq!(page.rect("#r"), Rect::new(5.0, 0.0, 10.0, 10.0));
+    let close = |a: Rect, b: Rect| {
+        let near = |x: f32, y: f32| (x - y).abs() < 0.01;
+        assert!(
+            near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) && near(a.height, b.height),
+            "{a:?} is not {b:?}"
+        );
+    };
+    let half = 5.0 * std::f32::consts::SQRT_2;
+    close(
+        page.rect("#r"),
+        Rect::new(10.0 - half, 5.0 - half, 2.0 * half, 2.0 * half),
+    );
+    let hit = |x: f32, y: f32| page.tree.hit_test(Point::new(x, y));
+    // The corner of the bounds is outside the diamond.
+    assert_ne!(hit(4.0, 1.0), Some(page.el("#r")));
+    assert_eq!(hit(10.0, 11.0), Some(page.el("#r")));
+    // Half way to the viewer: twice as large about the parent's center.
+    close(page.rect("#q"), Rect::new(50.0, 50.0, 200.0, 200.0));
+    assert_eq!(hit(60.0, 240.0), Some(page.el("#q")));
+    // The flipped card shows its back; the front is not there.
+    assert_eq!(hit(350.0, 120.0), Some(page.el("#back")));
+    close(page.rect("#front"), Rect::new(300.0, 100.0, 100.0, 50.0));
 }
 
 /// Client rects are the element's own boxes: a tall absolutely positioned

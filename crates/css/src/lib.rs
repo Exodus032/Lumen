@@ -96,6 +96,7 @@ use std::sync::{Arc, Mutex};
 
 use cssparser::Parser;
 use lumen_common::dom::{ChangeLog, Document, NodeId};
+use lumen_common::style::DrivenAnimation;
 use lumen_common::style::{
     ComputedStyle, CssDecl, FontFace, MediaContext, MotionTarget, PageStyle, StyleDamage,
     StyleEngine, StyleInput, StyleMap, StyleOrigin, Stylesheet,
@@ -309,6 +310,19 @@ impl StyleEngine for CssEngine {
 
     fn motion_targets(&self, styles: &StyleMap) -> Vec<MotionTarget> {
         cascade::motion_targets(styles)
+    }
+
+    fn driven_animations(&self, styles: &StyleMap) -> Vec<DrivenAnimation> {
+        cascade::driven_animations(styles)
+    }
+
+    fn set_animation_positions(
+        &self,
+        styles: &mut StyleMap,
+        animations: &[DrivenAnimation],
+        positions: &[Option<f32>],
+    ) -> Vec<NodeId> {
+        cascade::set_animation_positions(styles, animations, positions)
     }
 
     fn tick_motion(

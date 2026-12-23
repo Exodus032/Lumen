@@ -39,6 +39,8 @@ pub(crate) struct ColumnRule {
 pub(crate) struct ColumnGroup {
     pub wrapper: NodeId,
     pub breaks: Vec<f32>,
+    /// Per column, what `text-box-trim` removes above its first line.
+    pub lifts: Vec<f32>,
     pub height: f32,
 }
 
@@ -95,6 +97,9 @@ pub(crate) fn is_multicol(style: &ComputedStyle) -> bool {
 struct Item {
     top: f32,
     bottom: f32,
+    /// What a column that starts with it leaves out above it
+    /// (`text-box-trim` of the container).
+    lift: f32,
 }
 
 fn lp(v: LengthPercentage, basis: f32) -> f32 {
@@ -118,7 +123,13 @@ fn lpa(v: LengthPercentageAuto, basis: f32) -> Option<f32> {
 
 /// The collection of unbreakable y ranges under `id`, in wrapper border-box
 /// coordinates.
-fn collect_items(tree: &BoxTree, pos: &[taffy::Point<f32>], id: NodeId, out: &mut Vec<Item>) {
+fn collect_items(
+    tree: &BoxTree,
+    pos: &[taffy::Point<f32>],
+    id: NodeId,
+    trim: bool,
+    out: &mut Vec<Item>,
+) {
     let node = tree.node(id);
     let top = pos[usize::from(id)].y;
     // `break-inside: avoid` (and all atomic boxes) cannot be fragmented.
@@ -140,6 +151,7 @@ fn collect_items(tree: &BoxTree, pos: &[taffy::Point<f32>], id: NodeId, out: &mu
             out.push(Item {
                 top,
                 bottom: top + h,
+                lift: 0.0,
             });
         }
         return;
@@ -147,12 +159,18 @@ fn collect_items(tree: &BoxTree, pos: &[taffy::Point<f32>], id: NodeId, out: &mu
     match &node.kind {
         BoxKind::Inline(ic) => {
             if let Some(res) = &ic.result {
-                let base = top + node.layout.border.top + node.layout.padding.top;
+                let base = top + node.layout.border.top + node.layout.padding.top - res.trim_start;
+                let end = top + node.layout.size.height;
                 for line in &res.lines {
                     let t = base + line.top;
                     out.push(Item {
                         top: t,
-                        bottom: t + line.height,
+                        bottom: (t + line.height).min(end.max(t)),
+                        lift: if trim {
+                            crate::inline::over_trim(ic, line)
+                        } else {
+                            0.0
+                        },
                     });
                 }
             }
@@ -165,7 +183,7 @@ fn collect_items(tree: &BoxTree, pos: &[taffy::Point<f32>], id: NodeId, out: &mu
                 if is_out_of_flow(&child.taffy) {
                     continue;
                 }
-                collect_items(tree, pos, c, out);
+                collect_items(tree, pos, c, trim, out);
             }
             if out.len() == before {
                 let h = node.layout.size.height;
@@ -173,6 +191,7 @@ fn collect_items(tree: &BoxTree, pos: &[taffy::Point<f32>], id: NodeId, out: &mu
                     out.push(Item {
                         top,
                         bottom: top + h,
+                        lift: 0.0,
                     });
                 }
             }
@@ -181,43 +200,43 @@ fn collect_items(tree: &BoxTree, pos: &[taffy::Point<f32>], id: NodeId, out: &mu
     }
 }
 
-/// Fill `horiz`-tall columns greedily; returns the column start offsets.
-fn greedy(items: &[Item], total: f32, h: f32) -> Vec<f32> {
-    let mut starts = vec![0.0f32];
-    let mut start = 0.0f32;
+/// Fill `h`-tall columns greedily; returns the column start offsets, each
+/// with its lift ([`Item::lift`]).
+fn greedy(items: &[Item], h: f32) -> Vec<(f32, f32)> {
+    let mut starts = vec![(0.0f32, 0.0f32)];
+    let (mut start, mut lift) = (0.0f32, 0.0f32);
     let h = h.max(EPS);
     let mut i = 0;
     while i < items.len() {
-        if items[i].bottom <= start + h + EPS {
+        if items[i].bottom <= start + lift + h + EPS {
             i += 1;
             continue;
         }
         if items[i].top > start + EPS {
-            start = items[i].top;
-            starts.push(start);
+            (start, lift) = (items[i].top, items[i].lift);
+            starts.push((start, lift));
             continue;
         }
         // Taller than a whole column: it must overflow this one.
         i += 1;
         if i < items.len() {
-            start = items[i].top.max(start);
-            starts.push(start);
+            (start, lift) = (items[i].top.max(start), items[i].lift);
+            starts.push((start, lift));
         }
     }
-    let _ = total;
     starts
 }
 
 /// The smallest breakable height ≥ `total / count` that fits in `count`
 /// columns, Chrome's balancing; returns the break offsets and used height.
-fn balance(items: &[Item], total: f32, count: u32) -> (Vec<f32>, f32) {
+fn balance(items: &[Item], total: f32, count: u32) -> (Vec<(f32, f32)>, f32) {
     if count <= 1 || total <= EPS {
-        return (vec![0.0], total.max(0.0));
+        return (vec![(0.0, 0.0)], total.max(0.0));
     }
     let mut h = total / count as f32;
     let mut result = None;
     for _ in 0..4096 {
-        let breaks = greedy(items, total, h);
+        let breaks = greedy(items, h);
         if breaks.len() <= count as usize {
             result = Some(breaks);
             break;
@@ -231,12 +250,12 @@ fn balance(items: &[Item], total: f32, count: u32) -> (Vec<f32>, f32) {
             }
         }
         if !next.is_finite() {
-            result = Some(greedy(items, total, h));
+            result = Some(greedy(items, h));
             break;
         }
         h = next;
     }
-    let breaks = result.unwrap_or_else(|| vec![0.0]);
+    let breaks = result.unwrap_or_else(|| vec![(0.0, 0.0)]);
     // The last column ends at the last unbreakable item, not at the trailing
     // margin (Chrome's balanced column height excludes it).
     let ink_end = items
@@ -245,9 +264,13 @@ fn balance(items: &[Item], total: f32, count: u32) -> (Vec<f32>, f32) {
         .fold(0.0f32, f32::max)
         .min(total);
     let mut used = 0.0f32;
-    for (i, &start) in breaks.iter().enumerate() {
-        let end = breaks.get(i + 1).copied().unwrap_or(ink_end);
-        used = used.max(end - start);
+    for (i, &(start, lift)) in breaks.iter().enumerate() {
+        // (Margins at a column break are cut off.)
+        let end = breaks.get(i + 1).map_or(ink_end, |b| {
+            let inside = items.iter().filter(|it| it.top < b.0 - EPS);
+            inside.map(|it| it.bottom).fold(start, f32::max).min(b.0)
+        });
+        used = used.max(end - start - lift);
     }
     // A single unbreakable item taller than the balanced height overflows it
     // (a one-line block in three columns is one line tall, not 1/3 line).
@@ -373,17 +396,18 @@ fn layout(
     // column height, and every following child moves up by the difference.
     let mut total_delta = 0.0f32;
     let single_group = data.groups.len() == 1;
+    let trim = tree.nodes[idx].style.text_box_trim.start();
     let container_children: Vec<NodeId> = tree.nodes[idx].children.clone();
     for g in &mut data.groups {
         let wrapper = g.wrapper;
         let tall_h = tree.node(wrapper).layout.size.height.max(0.0);
         let pos = absolute_positions(tree, wrapper, taffy::Point::ZERO);
         let mut items = Vec::new();
-        collect_items(tree, &pos, wrapper, &mut items);
+        collect_items(tree, &pos, wrapper, trim, &mut items);
         items.sort_by(|a, b| a.top.total_cmp(&b.top).then(a.bottom.total_cmp(&b.bottom)));
         let total = tall_h;
         let (breaks, height) = match fixed_h {
-            Some(h) if single_group => (greedy(&items, total, h), h),
+            Some(h) if single_group => (greedy(&items, h), h),
             _ => balance(&items, total, count),
         };
         let delta = height - tall_h;
@@ -400,7 +424,7 @@ fn layout(
         }
         let wnode = tree.node_mut(wrapper);
         wnode.layout.size.height = height;
-        g.breaks = breaks;
+        (g.breaks, g.lifts) = breaks.into_iter().unzip();
         g.height = height;
     }
     if fixed_h.is_none() || data.groups.len() != 1 {
@@ -431,6 +455,8 @@ pub(crate) struct ColumnMap {
     pub gap: f32,
     /// Column start offsets in content-box coordinates (ascending, `[0] == 0`).
     pub breaks: Vec<f32>,
+    /// [`ColumnGroup::lifts`].
+    pub lifts: Vec<f32>,
     /// `direction: rtl`: the group wrapper sits at the inline-start (right)
     /// edge and further columns progress leftwards.
     pub rtl: bool,
@@ -451,7 +477,23 @@ impl ColumnMap {
     }
 
     pub fn y_shift(&self, c: usize) -> f32 {
-        -self.breaks.get(c).copied().unwrap_or(0.0)
+        -self.breaks.get(c).copied().unwrap_or(0.0) - self.lift(c)
+    }
+
+    fn lift(&self, c: usize) -> f32 {
+        self.lifts.get(c).copied().unwrap_or(0.0)
+    }
+
+    /// `[top, bottom]` of a box in column `c`, moved there: it starts below
+    /// the space the column leaves out above its first line.
+    pub fn place(&self, c: usize, top: f32, bottom: f32) -> (f32, f32) {
+        let dy = self.y_shift(c);
+        let top = if self.lift(c) > 0.0 {
+            (top + dy).max(self.base_y)
+        } else {
+            top + dy
+        };
+        (top, (bottom + dy).max(top))
     }
 
     /// Absolute content-box start/end y of column `c`.

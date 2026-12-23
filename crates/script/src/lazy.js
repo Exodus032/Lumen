@@ -565,6 +565,11 @@ async function fetch(input, init = undefined) {
   });
 }
 
+// A web font for `FontFace` (`font-src` decides, not `connect-src`).
+I.fetchFont = url => new Promise((resolve, reject) => {
+  pending.set(N.netStart(describe(new Request(url)[KEY], { font: true })), res => (res.error != null ? reject(res.error) : resolve(responseFrom(res))));
+});
+
 // --- XMLHttpRequest ---------------------------------------------------------
 class XMLHttpRequestEventTarget extends EventTarget {}
 class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
@@ -1752,13 +1757,13 @@ class CSSStyleDeclaration {
   constructor() { illegal(); }
 }
 const declOps = {
-  list(t) { const k = t[KEY]; return k.computed ? N.csAll(k.id, k.pseudo) : inlineDecls(N.getAttr(k.id, 'style') || ''); },
+  list(t) { const k = t[KEY]; return k.computed ? N.csAll(k.id, k.pseudo) : inlineDecls(N.inlineStyle(k.id) || ''); },
   write(t, list) {
     const k = t[KEY];
     if (k.computed) throw domErr('NoModificationAllowedError', 'computed style is read-only');
     const text = cssBlock.text(list);
     declMemo = { text, list };
-    setAttr(k.id, 'style', text);
+    setAttr(k.id, 'style', text, true);
     // Inline-style writes on elements with a filled animation (see the
     // `wc` chunk's `restore`).
     const w = I.styleWrites;
@@ -1770,7 +1775,7 @@ const declOps = {
   get(t, name) {
     const k = t[KEY];
     if (k.computed) return N.cs(k.id, k.pseudo, name);
-    return cssBlock.get(inlineDecls(N.getAttr(k.id, 'style') || ''), name);
+    return cssBlock.get(inlineDecls(N.inlineStyle(k.id) || ''), name);
   },
 };
 getters(CSSStyleDeclaration.prototype, {
@@ -2240,9 +2245,9 @@ function followLink(a) {
   const href = a.href;
   if (!href) return;
   if (a.hasAttribute('download') && N.download(href, a.getAttribute('download'))) return;
-  const target = (a.getAttribute('target') || '').toLowerCase();
-  if (target === '_blank') { G.open(href); return; }
-  navigate(href, false, true);
+  const target = a.getAttribute('target') ?? N.baseTarget();
+  if (target === '' || /^javascript:/i.test(href)) { navigate(href, false, true); return; }
+  I.winOpen(href, target, /^_blank$/i.test(target) || /(^|\s)(noopener|noreferrer)(\s|$)/i.test(a.getAttribute('rel') || '') ? 'noopener' : '');
 }
 const urlParts = p => {
   for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin', 'username', 'password']) {
@@ -2476,7 +2481,8 @@ for (const prop of ['role', 'ariaAtomic', 'ariaAutoComplete', 'ariaBrailleLabel'
   const a = prop === 'role' ? 'role' : 'aria-' + prop.slice(4).toLowerCase();
   getters(Element.prototype, { [prop]: [function () { return N.getAttr(nid(this), a); }, function (v) { if (v === null) removeAttr(nid(this), a); else setAttr(nid(this), a, String(v)); }] });
 }
-reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['hidden', 'hidden', 'bool'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['nonce'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
+getters(HTMLElement.prototype, { nonce: [function () { return N.nonce(nid(this)); }, function (v) { N.setNonce(nid(this), String(v)); }] });
+reflect(HTMLElement.prototype, [['title'], ['lang'], ['dir'], ['hidden', 'hidden', 'bool'], ['accessKey', 'accesskey'], ['autofocus', 'autofocus', 'bool'], ['translate'], ['inert', 'inert', 'bool'], ['enterKeyHint', 'enterkeyhint'], ['inputMode', 'inputmode'], ['popover']]);
 // `draggable`: the attribute's state, else true for images and links.
 getters(HTMLElement.prototype, { draggable: [function () { const v = (this.getAttribute('draggable') || '').toLowerCase(); return v === 'true' || (v !== 'false' && (this.localName === 'img' || (this.localName === 'a' && this.hasAttribute('href')))); }, function (v) { this.setAttribute('draggable', v ? 'true' : 'false'); }] });
 getters(HTMLElement.prototype, {
@@ -2601,10 +2607,11 @@ defineProps(HTMLElement.prototype, {
   showPopover(options) { setPopover(this, true, true, options && options.source instanceof HTMLElement ? options.source : null); },
   hidePopover() { setPopover(this, false, true); },
   togglePopover(force) {
-    if (force !== null && typeof force === 'object') force = 'force' in force ? !!force.force : undefined;
+    let by;
+    if (force !== null && typeof force === 'object') { by = force.source; force = 'force' in force ? !!force.force : undefined; }
     const open = popoverOpen(this);
     const want = force === undefined ? !open : !!force;
-    if (want !== open) setPopover(this, want, true);
+    if (want !== open) setPopover(this, want, true, by);
     return popoverOpen(this);
   },
 });
@@ -2668,7 +2675,7 @@ htmlClass('HTMLImageElement', ['img'], p => {
   });
 });
 htmlClass('HTMLScriptElement', ['script'], p => {
-  reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for'], ['nonce']]);
+  reflect(p, [['src', 'src', 'url'], ['type'], ['defer', 'defer', 'bool'], ['noModule', 'nomodule', 'bool'], ['charset'], ['crossOrigin', 'crossorigin', 'cors'], ['integrity'], ['referrerPolicy', 'referrerpolicy'], ['event'], ['htmlFor', 'for']]);
   getters(p, {
     async: [function () { return this.hasAttribute('async') || !N.connected(nid(this)); }, function (v) { this.toggleAttribute('async', !!v); }],
     text: [function () { return N.text(nid(this)); }, function (v) { this.textContent = v; }],
@@ -2858,9 +2865,10 @@ async function loadFace(face) {
     let data = k.bytes;
     if (!data) {
       const urls = N.fontFaceUrls(faceBody(k));
+      I.loadChunk('net');
       if (!urls.length) throw domErr('SyntaxError', 'Could not parse the font source.');
       for (const u of urls) {
-        try { const r = await G.fetch(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
+        try { const r = await I.fetchFont(u); if (r.ok) { data = await r.arrayBuffer(); break; } } catch (e) {}
       }
       if (!data) throw domErr('NetworkError', 'A network error occurred.');
     }
@@ -5204,7 +5212,9 @@ I.compileHandler = (t, elId, type, src) => {
   const form = /^(input|button|select|textarea|fieldset|output|object|label)$/.test(N.name(elId)) ? el.form || null : null;
   const params = t === G && type === 'error' ? 'event, source, lineno, colno, error' : 'event';
   try {
-    const make = (I.trustedFunction || Function)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
+    if (!N.cspHandler(src)) return null;
+    N.evalPass();
+    const make = (I.trustedFunction || I.NativeFunction)('document', 'form', 'element', `with (document) { with (form || {}) { with (element) { return function on${type}(${params}) {\n${src}\n}; } } }`);
     return make.call(t, I.document, form, el);
   } catch (e) {
     I.report(e);
@@ -5362,7 +5372,15 @@ const DragEvent = evClass(MouseEvent, 'DragEvent', { dataTransfer: null });
 const BeforeUnloadEvent = evClass(Event, 'BeforeUnloadEvent', { returnValue: '' });
 const FormDataEvent = evClass(Event, 'FormDataEvent', { formData: null });
 const MediaQueryListEvent = evClass(Event, 'MediaQueryListEvent', { media: '', matches: false });
+//# part violation
 const SecurityPolicyViolationEvent = evClass(Event, 'SecurityPolicyViolationEvent', { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
+// A violation the browser found, at `target`.
+I.violationEvent = (target, init) => {
+  const ev = new SecurityPolicyViolationEvent('securitypolicyviolation', init);
+  I.evs(ev).trusted = true;
+  dispatch(target, ev);
+};
+//# end part
 // Permissions, media devices, notifications and geolocation live in the
 // `perm` chunk.
 const permChunk = () => (I.loadChunk('perm'), I.perm);
@@ -6282,14 +6300,23 @@ getters(G, {
   sessionStorage() { return sessionStorageObj || (N.storage(1, 5, '', ''), (sessionStorageObj = makeStorage(1))); },
 });
 // A `message` event delivered from another realm (frame `postMessage`).
-// `window.open`: `_self`-like targets navigate; otherwise a new tab, with a
+// `window.open`: the browsing context `target` names, or a new tab with a
 // WindowProxy routed through the shell unless `noopener`/`noreferrer`.
 I.winOpen = (url, target, features) => {
-  const u = url === undefined || url === '' ? 'about:blank' : N.resolve(String(url)) ?? String(url);
+  const given = url !== undefined && url !== '';
+  const u = given ? N.resolve(String(url)) ?? String(url) : 'about:blank';
   const t = target === undefined ? '_blank' : String(target);
-  if (t === '_self' || t === '_top' || t === '_parent') { navigate(u, false); return G; }
-  if (/(^|[\s,])(noopener|noreferrer)([\s,=]|$)/i.test(String(features ?? ''))) { N.openWindow(u); return null; }
-  const h = N.openPopup(u);
+  const alone = /(^|[\s,])(noopener|noreferrer)([\s,=]|$)/i.test(String(features ?? ''));
+  if (t !== '' && !/^_blank$/i.test(t)) {
+    const found = N.openTarget(given ? u : null, t);
+    if (found === 0) { if (given) navigate(u, false); return alone ? null : G; }
+    if (found === 2) return null;
+    if (alone && found !== 3) return null;
+    if (found === 1) { I.loadChunk('wc'); return I.namedWindow(t); }
+    if (found > 3) { I.loadChunk('wc'); return I.popupWindow(found - 4, u); }
+  }
+  if (alone) { N.openWindow(u); return null; }
+  const h = N.openPopup(u, t === '' || /^_blank$/i.test(t) ? '' : t);
   if (!h) return null;
   I.loadChunk('wc');
   return I.popupWindow(h, u);
@@ -6325,6 +6352,7 @@ I.winDeliverMessage = (wire, origin, fromParent, frame, sibling, win) => {
   let source = G;
   if (win !== undefined) { I.loadChunk('wc'); source = win < 0 ? I.openerWindow() : I.popupWindow(win); }
   else if (typeof sibling === 'string') { I.loadChunk('wc'); source = I.siblingWindow(sibling); }
+  else if (sibling !== undefined) { I.loadChunk('wc'); source = sibling ? I.contextWindow(sibling) : G.top; }
   else if (fromParent) source = G.parent;
   else if (Number(frame) > 0) { I.loadChunk('wc'); source = I.frameWindowById(Number(frame) - 1); }
   const ev = new MessageEvent('message', { [I.KEY]: 1, data, ports, origin: origin || '', source });
@@ -7968,6 +7996,7 @@ function sheetOf(el) {
   if (!N.connected(id) && !(el.getRootNode() instanceof Document)) return null;
   const name = N.name(id);
   if (name === 'link' && !/(^|\s)stylesheet(\s|$)/i.test(N.getAttr(id, 'rel') || '')) return null;
+  if (name === 'style' && !W.styleAllowed(id)) return null;
   return memo(el, 'sheet', () => newSheet(name === 'link'
     ? { owner: id, kind: 'link', href: N.resolve(N.getAttr(id, 'href') || '') ?? '' }
     : { owner: id, kind: 'style', src: N.text(id) }));
@@ -8662,26 +8691,39 @@ function parentWindow() {
   // window as `source`).
   const own = N.frameParent();
   if (own !== undefined) return own;
-  return memo(G, 'parentWin', () => {
-    const origin = N.frameParentOrigin();
+  return memo(G, 'parentWin', () => outerWindow('_parent', N.frameParentOrigin()));
+}
+// `window.top`: the parent, or the window that is the parent's `top`.
+function topWindow() {
+  if (!N.frameIsFrame()) return G;
+  const own = N.frameParent();
+  if (own !== undefined) return own.top;
+  if (N.frameDepth() < 2) return parentWindow();
+  return memo(G, 'topWin', () => outerWindow('_top', N.frameTopOrigin()));
+}
+// The stand-in for the parent's or the top window on another engine.
+function outerWindow(which, origin) {
+    const top = which === '_top';
     // Unreachable parent: cross-origin (Chrome's WindowProxy subset; other
     // members throw) or same-origin on another engine (lenient stand-in).
     const cross = origin === 'null' || origin !== N.origin();
     const go = v => {
       v = String(v);
-      if (!isScriptUrl(v)) N.navigate(v, false);
-      else if (cross) throw blocked();
-      else N.frameNavigate(-1, v);
+      if (cross && isScriptUrl(v)) throw blocked();
+      const url = N.resolve(v) ?? v;
+      if (N.openTarget(url, which) === 2) throw domErr('SecurityError', `Failed to set a named property 'href' on 'Location': The current window does not have permission to navigate the target frame to '${url}'.`);
     };
     const loc = cross ? crossLocation(go, blocked) : { get href() { return ''; }, set href(v) { go(v); }, assign: go, replace: go, reload() {} };
-    const send = (data, target, transfer) => { N.postToParent(msgWire(data, target, transfer), msgTarget(target)); };
+    const send = (data, target, transfer) => { const wire = msgWire(data, target, transfer); if (top) N.postToFrame(0, wire, msgTarget(target)); else N.postToParent(wire, msgTarget(target)); };
     let p;
     p = new Proxy({}, {
       get(t, k) {
         if (k === 'postMessage') return send;
         if (k === 'window' || k === 'self') return p;
         if (k === 'frames') return parentFramesObject();
-        if (k === 'parent' || k === 'top') return p;
+        if (k === 'top') return topWindow();
+        // (Windows between the parent and the top are out of sight.)
+        if (k === 'parent') return top || N.frameDepth() < 2 ? p : topWindow();
         if (k === 'closed') return false;
         if (k === 'length') return 0;
         if (k === 'frameElement') return null;
@@ -8704,7 +8746,6 @@ function parentWindow() {
       },
     });
     return p;
-  });
 }
 // `window.parent.frames` from a frame realm: the parent's frame collection.
 // `parent.frames[window.name]` is this frame's own window, as in Chrome;
@@ -8739,6 +8780,16 @@ function popupWindow(h, url) {
   return w;
 }
 I.popupWindow = popupWindow;
+I.topWindow = topWindow;
+// The window of a browsing context of this tab `openTarget` found by `name`.
+I.namedWindow = name => {
+  if (/^_parent$/i.test(name)) return parentWindow();
+  if (/^_top$/i.test(name)) return topWindow();
+  // (The parser's newest frames may have no list entry yet.)
+  for (const f of N.byTag(0, 'iframe')) if (N.getAttr(f, 'name') === name) return frameWindowById(f);
+  for (const f of N.frameList()) if (f.name === name) return frameWindowById(f.element);
+  return siblingWindow(name);
+};
 I.wcPopupClosed = h => { const w = popupWindows.get(h); if (w) w[KEY].markClosed(); };
 let openerProxy = null;
 I.openerWindow = () => openerProxy || (openerProxy = (() => {
@@ -8763,6 +8814,17 @@ function siblingWindow(key) {
   return w;
 }
 I.siblingWindow = siblingWindow;
+// A browsing context of this tab that sent a message from further away.
+const contextWindows = new Map();
+I.contextWindow = id => {
+  let w = contextWindows.get(id);
+  if (!w) {
+    w = { postMessage(data, ...[target, transfer]) { N.postToFrame(id, msgWire(data, target, transfer), msgTarget(target)); }, closed: false, opener: null, length: 0 };
+    w.window = w; w.self = w; w.frames = w; w.parent = G.top; w.top = G.top;
+    contextWindows.set(id, w);
+  }
+  return w;
+};
 function parentFramesObject() {
   const own = N.frameName();
   const sibling = siblingWindow;

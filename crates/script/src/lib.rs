@@ -119,6 +119,7 @@ mod canvas;
 mod code_cache;
 mod codec;
 mod context;
+mod csp;
 mod css;
 mod css_defaults;
 mod docwrite;

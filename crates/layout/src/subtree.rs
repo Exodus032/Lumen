@@ -70,6 +70,8 @@ pub(crate) struct Frame {
     /// Used margins of the box: the boundary is positioned by this frame,
     /// but the fragment carries the margin a full layout would give it.
     margin: EdgeSizes,
+    /// [`Fragment::sub`] of the box; a free bottom edge has the top's.
+    sub: [i8; 4],
 }
 
 impl Frame {
@@ -88,6 +90,10 @@ impl Frame {
                 _ => unreachable!("free-height boundary with a relative bottom padding"),
             };
         }
+        let mut sub = emit::sub_pixels(&f.exact_rect(), &r);
+        if !fixed_height {
+            sub[3] = sub[1];
+        }
         Frame {
             x: r.x,
             y: r.y,
@@ -96,6 +102,7 @@ impl Frame {
             border,
             padding,
             margin: f.margin,
+            sub,
         }
     }
 }
@@ -151,6 +158,7 @@ fn candidate(doc: &Document, styles: &StyleMap, el: DomId, style: &ComputedStyle
         || matches!(style.display, Display::None | Display::Contents)
         || doc.document_element() == Some(el)
         || doc.has_shadow_roots()
+        || style.writing_mode.is_vertical()
         // Top-layer boxes are laid out below the root.
         || doc
             .top_layer()
@@ -171,7 +179,8 @@ fn candidate(doc: &Document, styles: &StyleMap, el: DomId, style: &ComputedStyle
             | Display::TableCell
             | Display::TableCaption
     );
-    (flow_parent && counter_free_scope(doc, styles, el)).then_some(fixed_height)
+    let horizontal = !styles.get(parent)?.writing_mode.is_vertical();
+    (flow_parent && horizontal && counter_free_scope(doc, styles, el)).then_some(fixed_height)
 }
 
 /// `Some(fixed_height)` when the box's width and position cannot depend on
@@ -274,6 +283,7 @@ pub(crate) fn layout_boundary(
         input.images,
         input.css_images,
         input.videos,
+        input.viewport.height,
     );
     let node = builder.build_subtree(el, &style);
     let mut tree = builder.tree;
@@ -356,6 +366,7 @@ pub(crate) fn layout_boundary(
         // it); the full layout's margin goes on the fragment so the
         // scrollable overflow of its ancestors matches a full layout.
         first.margin = frame.margin;
+        first.sub = frame.sub;
     }
     Some(out)
 }

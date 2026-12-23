@@ -526,6 +526,15 @@ pub enum EngineCommand {
         from: Option<u32>,
         target: String,
     },
+    /// `top.postMessage` from a frame that is not a child of this document,
+    /// or an answer to one: like [`EngineCommand::WindowMessage`], from the
+    /// browsing context `from` of this tab ([`crate::script::ScriptHost::post_to_frame`]).
+    ContextMessage {
+        message: crate::script::PostedMessage,
+        origin: String,
+        from: u32,
+        target: String,
+    },
     /// The tab was opened from a sandboxed frame: every document it shows
     /// has the frame's restrictions.
     SetSandbox(Sandbox),
@@ -698,6 +707,12 @@ pub enum Disposition {
     NewForegroundTab,
 }
 
+/// A name for a window script opens, unique in the process.
+pub fn next_popup_handle() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Engine → shell. For one navigation the order is:
 /// `LoadStarted` → `NavigationCommitted` → `TitleChanged`? → `FrameReady`+ →
 /// (`LoadFinished` | `LoadFailed`). A `LoadFailed` caused by a fetch or
@@ -769,10 +784,14 @@ pub enum EngineEvent {
     DocumentOrigin(Origin),
     /// `window.open(url, …)` with an opener (user gesture): the shell opens
     /// `url` in a new foreground tab whose `window.opener` is this document;
-    /// `handle` names that window in later window events.
+    /// `handle` ([`next_popup_handle`]) names that window in later window
+    /// events, `name` is its `window.name`. Also a link or form (`post`)
+    /// whose target names no window yet.
     OpenPopup {
         url: Url,
         handle: u32,
+        name: String,
+        post: Option<Arc<PostData>>,
         initiator: Initiator,
     },
     /// `postMessage` to another window: this document's opener (`to:
@@ -787,10 +806,12 @@ pub enum EngineEvent {
     /// `popup.close()` (`Some(handle)`) or `window.close()` (`None`; only
     /// a script-opened tab closes).
     CloseWindow(Option<u32>),
-    /// `popup.location = url`.
+    /// `popup.location = url`, or a link or form whose target is the name of
+    /// a popup of this document.
     NavigatePopup {
         handle: u32,
         url: Url,
+        post: Option<Arc<PostData>>,
         initiator: Initiator,
     },
     /// Scroll so that this document point is at the top of the viewport
