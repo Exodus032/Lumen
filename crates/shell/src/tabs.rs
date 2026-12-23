@@ -3076,8 +3076,13 @@ mod tests {
         h.loaded();
         h.mgr.tick(h.now + Duration::from_secs(601));
         assert!(h.mgr.tabs()[0].is_live());
+        // Without a microphone, connected to a peer.
+        let peer = rtc::InUse::new(h.mgr.tabs()[0].id());
         drop(call);
         h.mgr.tick(h.now + Duration::from_secs(602));
+        assert!(h.mgr.tabs()[0].is_live());
+        drop(peer);
+        h.mgr.tick(h.now + Duration::from_secs(603));
         assert!(!h.mgr.tabs()[0].is_live());
     }
 
