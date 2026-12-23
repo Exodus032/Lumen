@@ -105,6 +105,8 @@ pub(crate) enum HubEvent {
     Permission { dismissed: Option<u64> },
     /// A WebGL context of the realm was lost to a newer one of its tab.
     WebGlEvicted,
+    /// Loops that draw WebGL may run sooner than they were told.
+    WebGlPace,
     /// Media track `id` was muted, unmuted or ended by its source.
     Track { id: u32 },
     /// The media devices changed.
@@ -314,6 +316,11 @@ impl Hub {
         Box::new(move || hub.send_to(realm, HubEvent::WebGlEvicted))
     }
 
+    pub fn pace_notice(self: &Arc<Hub>, realm: u64) -> Box<dyn Fn() + Send> {
+        let hub = self.clone();
+        Box::new(move || hub.send_to(realm, HubEvent::WebGlPace))
+    }
+
     /// Register a realm by its event sink; returns its id.
     pub fn register(&self, sink: RealmSink) -> u64 {
         self.with(|st| {
@@ -326,6 +333,7 @@ impl Hub {
 
     /// A realm is gone, and its ports and broadcast subscriptions with it.
     pub fn unregister(&self, realm: u64) {
+        self.gl_tabs.leave(realm);
         self.with(|st| {
             st.realms.remove(&realm);
             let ports: Vec<u64> = st

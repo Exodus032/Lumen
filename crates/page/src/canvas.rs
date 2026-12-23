@@ -12,8 +12,10 @@ use std::sync::Arc;
 
 use lumen_common::canvas::CanvasImage;
 use lumen_common::dom::NodeId;
+use lumen_common::geom::Rect;
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::FragmentKind;
+use lumen_common::script::ScriptHost;
 
 use crate::images;
 use crate::state::DocState;
@@ -27,6 +29,38 @@ pub(crate) struct CanvasEntry {
 }
 
 impl DocState {
+    /// Every canvas by its surface: whether any of it shows in `view` (of
+    /// the document), `None` when it is not in the document.
+    pub(crate) fn canvas_views(&mut self, view: Rect) -> Vec<(u32, Option<bool>)> {
+        let canvases: Vec<_> = self.canvases.iter().map(|(n, e)| (*n, e.handle)).collect();
+        canvases
+            .into_iter()
+            .map(|(node, handle)| {
+                let connected = self.doc.is_connected(node);
+                (handle, connected.then(|| self.shows_in(node, view)))
+            })
+            .collect()
+    }
+
+    /// Whether a box of `node` is inside `view` and all scroll containers
+    /// around it.
+    fn shows_in(&mut self, node: NodeId, view: Rect) -> bool {
+        let boxes = self.layout_rects(node);
+        let Some(area) = boxes.into_iter().reduce(|a, b| a.union(&b)) else {
+            return false;
+        };
+        let mut area = area.intersection(&view);
+        let mut parent = self.doc.flat_parent(node);
+        while let (Some(rect), Some(p)) = (area, parent) {
+            if self.layout.scroll_overflow.contains_key(&p) {
+                let clip = self.layout_rects(p).into_iter().reduce(|a, b| a.union(&b));
+                area = clip.and_then(|clip| rect.intersection(&clip));
+            }
+            parent = self.doc.flat_parent(p);
+        }
+        area.is_some_and(|r| r.width > 0.0 && r.height > 0.0)
+    }
+
     /// The canvas element's surface, created at its bitmap size on first use.
     pub(crate) fn canvas_element(
         &mut self,

@@ -575,6 +575,33 @@ I.setScope = (kind, own, types) => {
   members(G, own);
   handlers(G, types);
 };
+// Dedicated workers animate too (frames at ~60 Hz on timers). Callbacks that
+// callbacks drawing WebGL asked for (`drawing`) are paced by `I.glLoop`.
+const rafs = new Map(), drawing = new Map();
+let rafSeq = 0;
+const armFrame = (id, ms) => { rafs.get(id).timer = setTimeout(() => runFrame(id), ms); };
+function runFrame(id) {
+  const loop = drawing.get(id) || 0, gl = I.glLoop;
+  const wait = loop ? gl.wait(loop) : 0;
+  if (wait > 0) { armFrame(id, Math.ceil(wait)); return; }
+  const { callback } = rafs.get(id), before = rafSeq;
+  rafs.delete(id);
+  drawing.delete(id);
+  if (gl) gl.start();
+  try { callback(G.performance.now()); } finally {
+    const next = gl ? gl.finish(loop) : 0;
+    if (next) {
+      let waits = false;
+      for (let n = before + 1; n <= rafSeq; n++) if (rafs.has(n)) { drawing.set(n, next); waits = true; }
+      if (!waits) gl.end(next);
+    }
+  }
+}
+// They may run sooner than their timer says.
+I.glWake = () => {
+  if (I.glLoop) I.glLoop.woken();
+  for (const id of drawing.keys()) { clearTimer(rafs.get(id).timer); armFrame(id, 0); }
+};
 const POST = "'postMessage' on 'DedicatedWorkerGlobalScope'";
 if (meta[6] === 'dedicated') {
   replaceable(G, 'name', () => meta[2]);
@@ -584,9 +611,14 @@ if (meta[6] === 'dedicated') {
       W.postMessage(I.packMessage(message, transfer, POST, null));
     },
     close,
-    // Dedicated workers animate too (frames at ~60 Hz on timers).
-    requestAnimationFrame(callback) { return setTimeout(() => callback(G.performance.now()), 16); },
-    cancelAnimationFrame(id) { clearTimer(id); },
+    requestAnimationFrame(callback) {
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': parameter 1 is not of type 'Function'.");
+      const id = ++rafSeq;
+      rafs.set(id, { callback, timer: 0 });
+      armFrame(id, 16);
+      return id;
+    },
+    cancelAnimationFrame(id) { id = +id; if (rafs.has(id)) { clearTimer(rafs.get(id).timer); rafs.delete(id); if (drawing.has(id)) { I.glLoop.end(drawing.get(id)); drawing.delete(id); } } },
   }, ['message', 'messageerror']);
 } else if (meta[6] === 'shared') {
   replaceable(G, 'name', () => meta[2]);

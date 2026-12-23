@@ -150,6 +150,14 @@ pub(crate) fn next_wakeup(sh: &Shared) -> Option<Instant> {
         .min()
 }
 
+/// Whether a canvas is being captured.
+pub(crate) fn captures_canvases(sh: &Shared) -> bool {
+    let streams = sh.mstream.borrow();
+    streams
+        .as_ref()
+        .is_some_and(|s| s.canvases.borrow().iter().any(|c| c.source.wanted()))
+}
+
 /// Send the captured canvases that changed.
 pub(crate) fn run(sh: &Shared) {
     let Some(streams) = sh.mstream.borrow().clone() else {

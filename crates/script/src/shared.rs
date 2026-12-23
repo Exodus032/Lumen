@@ -298,6 +298,11 @@ impl crate::webgl::Host for Rc<Shared> {
         self.hub.eviction_notice(self.hub_realm())
     }
 
+    fn pace_notice(&self) -> Box<dyn Fn() -> crate::webgl::pace::Notify> {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.pace_notice(realm))
+    }
+
     fn warn(&self, text: &str) {
         self.console(ConsoleLevel::Warn, text, None);
     }
@@ -632,6 +637,10 @@ pub(crate) struct Shared {
     pub last_pending: Cell<Option<Instant>>,
     pub time_origin: Instant,
     pub raf_wanted: Cell<bool>,
+    /// The animation frame loops that draw WebGL.
+    pub gl_pace: crate::webgl::pace::Pace,
+    /// The document has a fullscreen element.
+    pub fullscreen: Cell<bool>,
     /// Intersection/resize observers have targets (layout changes then
     /// request an animation frame so they re-check).
     pub observers_active: Cell<bool>,
@@ -866,6 +875,8 @@ impl Shared {
             last_pending: Cell::new(None),
             time_origin,
             raf_wanted: Cell::new(false),
+            gl_pace: Default::default(),
+            fullscreen: Cell::new(false),
             observers_active: Cell::new(false),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),

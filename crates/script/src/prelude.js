@@ -1429,13 +1429,30 @@ I.runTimer = id => {
 };
 const rafs = new Map();
 let rafSeq = 0;
+// Callbacks that callbacks drawing WebGL asked for, with the loop they are
+// (`I.glLoop` paces it).
+const drawing = new Map();
+const undraw = id => {
+  const loop = drawing.get(id);
+  if (drawing.delete(id) && ![...drawing.values()].includes(loop)) I.glLoop.end(loop);
+};
 I.runFrame = ts => {
-  const list = [...rafs];
-  rafs.clear();
+  const list = [...rafs].filter(([id]) => !drawing.has(id) || !(I.glLoop.wait(drawing.get(id)) > 0));
+  for (const [id] of list) rafs.delete(id);
   N.rafWanted(false);
-  for (const [, cb] of list) {
+  for (const [id, cb] of list) {
+    const before = rafSeq, loop = drawing.get(id) || 0, gl = I.glLoop;
+    drawing.delete(id);
+    if (gl) gl.start();
     try { cb(ts); } catch (e) { report(e); }
+    const next = gl ? gl.finish(loop) : 0;
+    if (!next) continue;
+    let waits = false;
+    for (let n = before + 1; n <= rafSeq; n++) if (rafs.has(n)) { drawing.set(n, next); waits = true; }
+    if (!waits) gl.end(next);
   }
+  // (Those have their own time.)
+  if (drawing.size && drawing.size === rafs.size) N.rafWanted(false);
   // Intersection observers (`extra` chunk) after the callbacks.
   if (I.ioUpdate) I.ioUpdate();
 };
@@ -1500,7 +1517,11 @@ const windowFns = {
   clearInterval(id) { clearTimer(id); },
   requestAnimationFrame(cb) { if (typeof cb !== 'function') throw new TypeError('callback is not a function'); const id = ++rafSeq; rafs.set(id, cb); N.rafWanted(true); return id; },
   // (Observers may still want the frame: running it with no callbacks is harmless.)
-  cancelAnimationFrame(id) { rafs.delete(+id); if (!rafs.size && !I.ioUpdate) N.rafWanted(false); },
+  cancelAnimationFrame(id) {
+    rafs.delete(+id);
+    undraw(+id);
+    if (!rafs.size && !I.ioUpdate) N.rafWanted(false);
+  },
   requestIdleCallback(cb, opts) { const start = N.now(); return addTimer(() => { loadChunk('win'); cb(I.idleDeadline(start)); }, 1, [], false); },
   cancelIdleCallback(id) { clearTimer(id); },
   queueMicrotask: typeof G.queueMicrotask === 'function' ? G.queueMicrotask : cb => { Promise.resolve().then(cb); },

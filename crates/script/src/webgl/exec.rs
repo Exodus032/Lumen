@@ -828,7 +828,25 @@ impl<'a> Machine<'a> {
     }
 
     /// Run the lanes of `mask`; returns those that were not discarded.
+    #[allow(unsafe_code)]
     pub fn run(&mut self, mask: Mask) -> Mask {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2.
+            return unsafe { self.run_avx2(mask) };
+        }
+        self.run_blocks(mask)
+    }
+
+    /// The same code with vectors twice as wide (and the same results).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn run_avx2(&mut self, mask: Mask) -> Mask {
+        self.run_blocks(mask)
+    }
+
+    #[inline(always)]
+    fn run_blocks(&mut self, mask: Mask) -> Mask {
         let p = self.p;
         let mut alive = mask;
         let mut mask = mask;
@@ -1117,12 +1135,14 @@ fn derivatives(v: &Lanes, mask: Mask, quads: bool) -> [Lanes; 2] {
     if !quads {
         return [dx, dy];
     }
-    for (q, v) in v.0.iter().enumerate() {
+    let out_x = dx.as_flat_mut().as_chunks_mut::<4>().0;
+    let out_y = dy.as_flat_mut().as_chunks_mut::<4>().0;
+    for (q, v) in v.as_flat().as_chunks::<4>().0.iter().enumerate() {
         let part = mask >> (4 * q) & 15;
         let (x, y) = ([v[1] - v[0], v[3] - v[2]], [v[2] - v[0], v[3] - v[1]]);
         if part == 15 {
-            dx.0[q] = [x[0], x[0], x[1], x[1]];
-            dy.0[q] = [y[0], y[1], y[0], y[1]];
+            out_x[q] = [x[0], x[0], x[1], x[1]];
+            out_y[q] = [y[0], y[1], y[0], y[1]];
             continue;
         }
         let both = |a: u32, b: u32| part & (1 << a | 1 << b) == (1 << a | 1 << b);
@@ -1141,8 +1161,8 @@ fn derivatives(v: &Lanes, mask: Mask, quads: bool) -> [Lanes; 2] {
             choose(col0, col1, y[0], y[1]),
             choose(col1, col0, y[1], y[0]),
         );
-        dx.0[q] = [x0, x0, x1, x1];
-        dy.0[q] = [y0, y1, y0, y1];
+        out_x[q] = [x0, x0, x1, x1];
+        out_y[q] = [y0, y1, y0, y1];
     }
     [dx, dy]
 }
