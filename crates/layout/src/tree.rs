@@ -520,7 +520,7 @@ impl LayoutPartialTree for BoxTree {
         let node = self.node(id);
         ContainerStyle {
             style: &node.taffy,
-            transformed: node.style.transform.is_some(),
+            transformed: node.style.contains_out_of_flow(),
         }
     }
 
@@ -541,7 +541,7 @@ impl LayoutPartialTree for BoxTree {
 }
 
 /// A box's taffy style as a containing block: a transformed box (CSS
-/// Transforms §2) is the containing block of its absolutely positioned and
+/// Transforms §2), and one with a `filter`, `contain: paint` or the like, is the containing block of its absolutely positioned and
 /// fixed descendants. Everything else is the taffy style's.
 #[derive(Clone, Copy)]
 pub(crate) struct ContainerStyle<'a> {

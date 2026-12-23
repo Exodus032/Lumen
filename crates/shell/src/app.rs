@@ -5438,7 +5438,11 @@ fn scope_area(item: &DisplayItem) -> Rect {
         DisplayItem::PushMask { tiling, .. } | DisplayItem::PushGradientMask { tiling, .. } => {
             tiling.area
         }
-        DisplayItem::PushFilter { bounds, .. } => *bounds,
+        DisplayItem::PushFilter { ops, bounds } => match ops.last() {
+            // Drawn elsewhere than its items say.
+            Some(lumen_common::style::FilterOp::Map(map)) => bounds.union(&map.apply_bounds(bounds)),
+            _ => *bounds,
+        },
         DisplayItem::PushClipPolygon { points } => points
             .iter()
             .map(|p| Rect::new(p.x, p.y, 0.0, 0.0))

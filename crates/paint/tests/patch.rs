@@ -345,6 +345,7 @@ fn flatten(root: &Spec) -> LayoutTree {
             padding: EdgeSizes::ZERO,
             kind,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         });
         if let Some(t) = s.transform {

@@ -19,7 +19,7 @@ use lumen_common::dom::{Document, ElementData, Namespace, NodeData, NodeId};
 use lumen_common::geom::{Affine, Rect};
 use lumen_common::style::{
     Color, ComputedStyle, Display, FontFamily, FontStyle, StyleMap, SvgPaint, Visibility,
-    transform_affine,
+    transform_mat4,
 };
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -772,7 +772,7 @@ pub(crate) fn own_transform(
         .or_else(view_box)
         .unwrap_or_default();
     Some(match (&s.transform_matrix, s.transform) {
-        (Some(ops), _) => transform_affine(ops, s.transform_origin, &rect),
+        (Some(ops), _) => transform_mat4(ops, s.transform_origin, &rect).affine(),
         (None, Some(t)) => Affine::of_axis(&t.resolve(s.transform_origin, &rect)),
         (None, None) => return None,
     })

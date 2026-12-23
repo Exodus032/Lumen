@@ -1070,6 +1070,7 @@ fn query_len_ctx(media: &MediaContext, root_font: f32) -> LenCtx {
         rem: root_font,
         ex: root_font * 0.5,
         ch: root_font * 0.5,
+        cap: root_font * 0.7,
         vw: media.viewport.width,
         vh: media.viewport.height,
         // Query conditions have no containing query container of their own:

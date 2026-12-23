@@ -164,6 +164,7 @@ const SHORTHANDS: &[Sh] = &[
     sh!("container": "container-name" "container-type"),
     sh!("text-emphasis": "text-emphasis-style" "text-emphasis-color"),
     sh!("contain-intrinsic-size": "contain-intrinsic-width" "contain-intrinsic-height"),
+    sh!("marker": "marker-start" "marker-mid" "marker-end"),
     sh!("offset": "offset-position" "offset-path" "offset-distance" "offset-rotate" "offset-anchor"),
 ];
 
@@ -219,6 +220,7 @@ pub(crate) fn alias(name: &str) -> &str {
         "-webkit-max-logical-width" => "max-inline-size",
         "-webkit-max-logical-height" => "max-block-size",
         "-webkit-box-decoration-break" => "box-decoration-break",
+        "-webkit-app-region" => "app-region",
         "word-wrap" => "overflow-wrap",
         "grid-gap" => "gap",
         "grid-row-gap" => "row-gap",
@@ -712,6 +714,9 @@ fn split_comps<'a, 'b>(c: &'b [Comp<'a>], sep: &str) -> Vec<&'b [Comp<'a>]> {
 }
 
 fn is_color(c: &Comp<'_>) -> bool {
+    if c.g == "-webkit-focus-ring-color" {
+        return true;
+    }
     !is_wide(&c.g) && declaration_valid("color", c.raw) == Some(true)
 }
 
@@ -906,6 +911,13 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         | "overscroll-behavior"
         | "gap"
         | "border-spacing" => pair(c, &[]),
+        // A baseline is no inline alignment: the second value is `start`.
+        "place-content"
+            if c.last().is_some_and(|x| x.g == "baseline")
+                && c.iter().filter(|x| !matches!(x.g.as_str(), "first" | "last")).count() == 1 =>
+        {
+            Some(vec![Slot::Done(join(c)), Slot::Done("start".into())])
+        }
         "place-content" | "place-items" | "place-self" => {
             pair(c, &["safe", "unsafe", "first", "last", "legacy"])
         }
@@ -975,6 +987,8 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
             for x in c {
                 if x.g == "auto" {
                     continue;
+                } else if x.g == "0" && w.is_none() {
+                    w = Some("0px".to_owned());
                 } else if is_number(&x.g) && n.is_none() {
                     n = Some(x.raw.to_owned());
                 } else if is_length(&x.g) && w.is_none() {
@@ -1025,6 +1039,9 @@ fn shorthand_slots(sh: &Sh, c: &[Comp<'_>]) -> Option<Vec<Slot>> {
         "grid" => grid(c),
         "list-style" => list_style(c),
         "text-decoration" => text_decoration(c),
+        "marker" => plain(c).then_some(()).filter(|()| c.len() == 1).map(|()| {
+            vec![raw(&c[0]), raw(&c[0]), raw(&c[0])]
+        }),
         "transition" => transition(c),
         "animation" => animation(c),
         "white-space" => white_space(c),
@@ -2296,6 +2313,7 @@ fn fold(sh: &Sh, vals: &[&str]) -> Option<String> {
                     .join(", "),
             )
         }
+        "marker" => (t[0] == t[1] && t[1] == t[2]).then(|| t[0].to_owned()),
         "white-space" => match (t[0], t[1]) {
             ("collapse", "wrap") => Some("normal".into()),
             ("preserve", "nowrap") => Some("pre".into()),

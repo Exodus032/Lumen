@@ -151,6 +151,7 @@ fn rebuild(input: &LayoutInput<'_>, tree: &LayoutTree, id: DomId) -> Option<Patc
         return None;
     }
     control.children.clear();
+    control.sub = old.sub;
     Some(Patch {
         at,
         old: old.children.len(),

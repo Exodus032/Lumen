@@ -1434,30 +1434,56 @@ fn individual_translate_and_scale_compose_before_transform() {
     assert_eq!((b.scale_x, b.scale_y), (1.5, 0.5));
 }
 
+/// 3D functions keep their parts: the in-plane translations stay in the
+/// axis transform, the whole list becomes the matrix, and depth that does
+/// nothing leaves none.
 #[test]
-fn half_turns_flip_and_backface_visibility() {
+fn transforms_in_space() {
+    use lumen_common::geom::Rect;
+    use lumen_common::style::transform_mat4;
+    let ids = ["a", "b", "c", "d", "e"];
     let doc = page(|b| {
-        b.open("div", &[("id", "a")])
-            .close()
-            .open("div", &[("id", "b")])
-            .close()
-            .open("div", &[("id", "c")])
-            .close()
+        ids.iter()
+            .fold(b, |b, id| b.open("div", &[("id", id)]).close())
     });
     let s = style(
         doc,
         &[
             "#a{transform:rotateY(180deg);-webkit-backface-visibility:hidden} \
            #b{transform:rotateX(.5turn) rotateY(180deg) translateX(5px);backface-visibility:hidden} \
-           #c{transform:rotate3d(0,1,0,90deg)}",
+           #c{transform:translate3d(1px,2px,0) scale3d(2,2,1)} \
+           #d{perspective:500px;transform-style:preserve-3d;transform:perspective(100px) translateZ(50px)} \
+           #e{transform-style:preserve-3d;opacity:.5;will-change:transform}",
         ],
     );
-    let (a, b, c) = (s.get("a"), s.get("b"), s.get("c"));
-    assert!(a.transform_flipped && a.backface_hidden);
+    let back = |id: &str| {
+        let s = s.get(id);
+        let m = s.transform_matrix.as_ref().unwrap();
+        transform_mat4(m, s.transform_origin, &Rect::new(0.0, 0.0, 10.0, 10.0)).back_facing()
+    };
+    assert!(back("a") && s.get("a").backface_hidden);
     // Two half turns face the viewer again; the translation still applies.
-    assert!(!b.transform_flipped && b.backface_hidden);
-    assert_eq!(b.transform.map(|t| t.translate_x.resolve(0.0)), Some(5.0));
-    assert!(!c.transform_flipped && !c.backface_hidden);
+    assert!(!back("b"));
+    let moved = s.get("b").transform.map(|t| t.translate_x.resolve(0.0));
+    assert_eq!(moved, Some(5.0));
+    let c = s.get("c");
+    assert!(c.transform_matrix.is_none() && c.space.is_none());
+    assert_eq!(c.transform.map(|t| t.scale_x), Some(2.0));
+    let d = s.get("d");
+    let space = d.space.as_ref().unwrap();
+    assert!(space.preserve && space.perspective == Some(500.0));
+    assert!(d.contains_fixed);
+    // Half way to a viewer 100px away everything doubles.
+    let m = transform_mat4(
+        d.transform_matrix.as_ref().unwrap(),
+        d.transform_origin,
+        &Rect::default(),
+    );
+    let p = m.plane().apply(lumen_common::geom::Point::new(10.0, 0.0));
+    assert_eq!(p.map(|p| p.x), Some(20.0));
+    // Opacity flattens; `will-change: transform` contains fixed boxes.
+    let e = s.get("e");
+    assert!(e.space.is_none() && e.contains_fixed && e.transform.is_none());
 }
 
 /// `@property` initial values apply where nothing sets the property, and a

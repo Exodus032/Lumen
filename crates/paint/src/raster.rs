@@ -26,12 +26,13 @@ use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, FrameBufferMut, GlyphRun,
     Icon, ImageTiling, RasterParams,
 };
-use lumen_common::geom::{Affine, EdgeSizes, Edges, Point, Rect};
+use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::codec::fit_vector_size;
 use lumen_common::image::{ImageRef, VectorImage};
+use lumen_common::matrix::Projective;
 use lumen_common::layout::PositionedGlyph;
 use lumen_common::media::{ControlsState, VideoSurfaceRef};
 use lumen_common::style::{
@@ -712,6 +713,30 @@ struct Ctx<'a> {
     text: &'a dyn TextSystem,
 }
 
+/// The index of the `PopClip` closing the scope `items[start]` opens (the
+/// end of the list when none does).
+fn scope_end(items: &[DisplayItem], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, item) in items.iter().enumerate().skip(start) {
+        match item {
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PushMask { .. }
+            | DisplayItem::PushGradientMask { .. }
+            | DisplayItem::PushTextMask { .. }
+            | DisplayItem::PushFilter { .. }
+            | DisplayItem::PushClipPolygon { .. } => depth += 1,
+            DisplayItem::PopClip => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    items.len()
+}
+
 fn solid_paint(color: Color, anti_alias: bool) -> Paint<'static> {
     let mut paint = Paint {
         anti_alias,
@@ -777,7 +802,20 @@ impl Ctx<'_> {
     }
 
     fn draw_items(&mut self, items: &[DisplayItem]) {
-        for item in items {
+        // Items up to here belong to a layer already drawn through its map.
+        let mut done = 0;
+        for (i, item) in items.iter().enumerate() {
+            if i < done {
+                continue;
+            }
+            if let DisplayItem::PushFilter { ops, bounds } = item
+                && let Some(&FilterOp::Map(map)) = ops.last()
+            {
+                let end = scope_end(items, i);
+                self.mapped_layer(&items[i + 1..end], ops, bounds, map);
+                done = end + 1;
+                continue;
+            }
             let clip = self.clip();
             match item {
                 DisplayItem::PushClip { rect, radii } => self.push_clip(rect, radii),
@@ -1051,15 +1089,6 @@ impl Ctx<'_> {
             buf.extend_from_slice(&data[y * stride + x0..y * stride + x0 + w * 4]);
         }
         apply_filters(&mut buf, w, h, &ops, self.scale);
-        if let Some(&FilterOp::Affine(m)) = ops.last() {
-            for (row, y) in saved.chunks_exact(w * 4).zip(region.y0 as usize..) {
-                data[y * stride + x0..y * stride + x0 + w * 4].copy_from_slice(row);
-            }
-            // The layer's own clip is on top of the stack; draw within its parent's.
-            let dest = self.clips[self.clips.len().saturating_sub(2)].rect;
-            self.draw_affine(&buf, region, m, dest);
-            return;
-        }
         match ops.last() {
             Some(&FilterOp::Blend(BlendMode::PlusLighter)) => {
                 // Premultiplied saturating sum (Leaflet map tiles).
@@ -1094,30 +1123,141 @@ impl Ctx<'_> {
         }
     }
 
-    /// Draw the premultiplied layer pixels `buf` (covering device `region`)
-    /// through the document-space map `m`, source-over, within `clip`
-    /// (bilinear sampling, so rotated edges come out anti-aliased).
-    fn draw_affine(&mut self, buf: &[u8], region: IRect, m: Affine, clip: IRect) {
-        let s = self.scale;
-        let device = Affine([s, 0.0, 0.0, s, self.ox, self.oy]);
-        let Some(undevice) = device.invert() else {
+    /// Paint `items` (a layer covering `bounds`) flat into a buffer of their
+    /// own, run the layer's other `ops` on it and draw it through `map`
+    /// within the clip.
+    fn mapped_layer(
+        &mut self,
+        items: &[DisplayItem],
+        ops: &[FilterOp],
+        bounds: &Rect,
+        map: Projective,
+    ) {
+        let clip = self.clip();
+        // The map in device px.
+        let device = |s: f32, x: f32, y: f32| {
+            Projective::of_axis(&AxisTransform {
+                scale_x: s,
+                scale_y: s,
+                offset_x: x,
+                offset_y: y,
+            })
+        };
+        let to_device = device(self.scale, self.ox, self.oy);
+        let map = to_device.after(&map);
+        let shown = map.apply_bounds(bounds);
+        let region = FRect {
+            x0: shown.x,
+            y0: shown.y,
+            x1: shown.max_x(),
+            y1: shown.max_y(),
+        }
+        .bounds()
+        .intersect(clip.rect);
+        let Some(inverse) = map.invert().filter(|_| !region.is_empty()) else {
             return;
         };
-        let md = device.after(&m).after(&undevice);
-        let Some(inv) = md.invert() else {
-            return;
+        // The part of the layer that shows, in document px: all of it when
+        // some of it lies behind the viewer.
+        let whole = Rect::new(
+            region.x0 as f32,
+            region.y0 as f32,
+            (region.x1 - region.x0) as f32,
+            (region.y1 - region.y0) as f32,
+        );
+        let cut = inverse.outline(&whole);
+        let source = if cut.len() == 4 {
+            inverse.apply_bounds(&whole).intersection(bounds)
+        } else {
+            Some(*bounds)
         };
-        let (w, h) = (region.x1 - region.x0, region.y1 - region.y0);
-        let src = Rect::new(region.x0 as f32, region.y0 as f32, w as f32, h as f32);
-        let b = md.apply_bounds(&src);
-        let x0 = (b.x.floor() as i32).max(clip.x0);
-        let y0 = (b.y.floor() as i32).max(clip.y0);
-        let x1 = (b.max_x().ceil() as i32).min(clip.x1);
-        let y1 = (b.max_y().ceil() as i32).min(clip.y1);
-        if x0 >= x1 || y0 >= y1 {
+        let Some(source) = source else { return };
+        // As many pixels as the map shows of it, within reason: large
+        // layers get coarser, not cut.
+        let middle = Point::new(
+            source.x + source.width * 0.5,
+            source.y + source.height * 0.5,
+        );
+        let grown = map.scale_at(middle) / self.scale;
+        let mut scale = self.scale
+            * if (0.98..1.02).contains(&grown) {
+                1.0
+            } else {
+                grown.clamp(0.125, 4.0)
+            };
+        let most = 4.0 * (self.window.x1 as f32 * self.window.y1 as f32).max(1.0e6);
+        let area = source.width * source.height * scale * scale;
+        if area > most {
+            scale *= (most / area).sqrt();
+        }
+        let (x0, y0) = ((source.x * scale).floor() - 1.0, (source.y * scale).floor() - 1.0);
+        let w = (source.max_x() * scale - x0).ceil() + 1.0;
+        let h = (source.max_y() * scale - y0).ceil() + 1.0;
+        if !(w >= 1.0 && h >= 1.0 && w * h <= 2.0 * most + 1.0e6) {
             return;
         }
         let (w, h) = (w as usize, h as usize);
+        let mut buf = vec![0u8; w * h * 4];
+        let Some(pixmap) = PixmapMut::from_bytes(&mut buf, w as u32, h as u32) else {
+            return;
+        };
+        let full = IRect {
+            x0: 0,
+            y0: 0,
+            x1: w as i32,
+            y1: h as i32,
+        };
+        let mut scratch = Scratch::default();
+        scratch.clips.push(Clip {
+            rect: full,
+            geo: full,
+            shapes: 0,
+            id: 0,
+        });
+        let mut inner = Ctx {
+            pixmap,
+            layers: Vec::new(),
+            mask_buf: &mut scratch.mask,
+            mask: None,
+            mask_key: None,
+            mask_y0: 0,
+            clips: &mut scratch.clips,
+            shapes: &mut scratch.shapes,
+            vectors: self.vectors,
+            next_id: 1,
+            full,
+            window: full,
+            scale,
+            ox: -x0,
+            oy: -y0,
+            base: (-x0, -y0),
+            fixed_origin: (-x0, -y0),
+            fixed_depth: 0,
+            text: self.text,
+        };
+        inner.draw_items(items);
+        drop(inner);
+        apply_filters(&mut buf, w, h, ops, scale);
+        let mode = ops.iter().find_map(|op| match op {
+            FilterOp::Blend(mode) => Some(*mode),
+            _ => None,
+        });
+        // Device px to buffer px.
+        let back = device(scale, -x0, -y0).after(&inverse);
+        self.draw_mapped(&buf, (w, h), &back, region, mode);
+    }
+
+    /// Draw the premultiplied `buf` (`w`×`h`) where `back` finds it for the
+    /// device pixels of `region` (bilinear sampling, so slanted edges come
+    /// out anti-aliased).
+    fn draw_mapped(
+        &mut self,
+        buf: &[u8],
+        (w, h): (usize, usize),
+        back: &Projective,
+        region: IRect,
+        mode: Option<BlendMode>,
+    ) {
         let texel = |x: i64, y: i64| -> [u32; 4] {
             if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
                 return [0; 4];
@@ -1130,13 +1270,36 @@ impl Ctx<'_> {
                 u32::from(buf[i + 3]),
             ]
         };
+        let clip = self.clip();
+        let rounded = clip.shapes > 0;
+        let mut coverage = vec![255u8; if rounded { region.x1 as usize } else { 0 }];
+        let [a, b, c, d, e, f, g, k, i] = back.0;
         let stride = self.pixmap.width() as usize * 4;
         let data = self.pixmap.data_mut();
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let p = inv.apply(Point::new(x as f32 + 0.5, y as f32 + 0.5));
-                let (sx, sy) = (p.x - region.x0 as f32 - 0.5, p.y - region.y0 as f32 - 0.5);
-                if sx <= -1.0 || sy <= -1.0 || sx >= w as f32 || sy >= h as f32 {
+        for y in region.y0..region.y1 {
+            if rounded {
+                coverage.fill(255);
+                let row = IRect {
+                    x0: region.x0,
+                    y0: 0,
+                    x1: region.x1,
+                    y1: 1,
+                };
+                for shape in &self.shapes[..clip.shapes as usize] {
+                    shape.apply(&mut coverage, region.x1 as usize, row, y);
+                }
+            }
+            let py = f64::from(y) + 0.5;
+            for x in region.x0..region.x1 {
+                let px = f64::from(x) + 0.5;
+                let q = g * px + k * py + i;
+                // Behind the viewer.
+                if q <= 0.0 {
+                    continue;
+                }
+                let sx = ((a * px + b * py + c) / q - 0.5) as f32;
+                let sy = ((d * px + e * py + f) / q - 0.5) as f32;
+                if !(sx > -1.0 && sy > -1.0 && sx < w as f32 && sy < h as f32) {
                     continue;
                 }
                 let (fx, fy) = (sx.floor(), sy.floor());
@@ -1148,20 +1311,35 @@ impl Ctx<'_> {
                     texel(ix, iy + 1),
                     texel(ix + 1, iy + 1),
                 );
-                let mut px = [0u32; 4];
+                let mut px = [0u8; 4];
                 for k in 0..4 {
                     let top = p00[k] * (256 - tx) + p10[k] * tx;
                     let bottom = p01[k] * (256 - tx) + p11[k] * tx;
-                    px[k] = (top * (256 - ty) + bottom * ty + (1 << 15)) >> 16;
+                    px[k] = ((top * (256 - ty) + bottom * ty + (1 << 15)) >> 16) as u8;
+                }
+                if rounded {
+                    let c = u32::from(coverage[x as usize]);
+                    px = px.map(|v| div255(u32::from(v) * c) as u8);
                 }
                 if px[3] == 0 {
                     continue;
                 }
-                let i = y as usize * stride + x as usize * 4;
-                let back = &mut data[i..i + 4];
-                let inv_a = 255 - px[3].min(255);
-                for k in 0..4 {
-                    back[k] = (px[k] + div255(u32::from(back[k]) * inv_a)).min(255) as u8;
+                let at = y as usize * stride + x as usize * 4;
+                let under = &mut data[at..at + 4];
+                match mode {
+                    Some(BlendMode::PlusLighter) => {
+                        for k in 0..4 {
+                            under[k] = under[k].saturating_add(px[k]);
+                        }
+                    }
+                    Some(mode) if under[3] != 0 => blend_pixel(mode, &px, under),
+                    _ => {
+                        let inv = 255 - u32::from(px[3]);
+                        for k in 0..4 {
+                            under[k] = (u32::from(px[k]) + div255(u32::from(under[k]) * inv))
+                                .min(255) as u8;
+                        }
+                    }
                 }
             }
         }
@@ -3764,7 +3942,7 @@ fn apply_filters(buf: &mut [u8], w: usize, h: usize, ops: &[FilterOp], scale: f3
                 }
             }
             // Applied when compositing (`composite_filter`).
-            FilterOp::Blend(_) | FilterOp::Affine(_) => {}
+            FilterOp::Blend(_) | FilterOp::Map(_) => {}
             FilterOp::Opacity(a) => {
                 let a = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
                 for v in buf.iter_mut() {

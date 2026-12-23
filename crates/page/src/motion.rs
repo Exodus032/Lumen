@@ -220,7 +220,9 @@ impl DocState {
         let rotated = layout.fragments[..end]
             .iter()
             .enumerate()
-            .any(|(i, f)| f.style.transform_matrix.is_some() && crosses(i));
+            .any(|(i, f)| {
+                (f.style.transform_matrix.is_some() || f.style.space.is_some()) && crosses(i)
+            });
         // Bounds of what the subtree paints: as painted, or before its own
         // transform when that one animates.
         let mut bounds: Option<Rect> = None;

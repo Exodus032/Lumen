@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 use lumen_common::dom::{Document, NodeId};
 use lumen_common::style::{
     AnimationDirection, AnimationFillMode, AnimationRun, CalcLength, Color, LengthPercentage,
-    LengthPercentageAuto, MotionTarget, TimingFunction, TransformReach, Visibility,
+    LengthPercentageAuto, MotionTarget, TimingFunction, TransformOp, TransformOrigin,
+    TransformReach, Visibility, transform_mat4,
 };
+use lumen_common::matrix::Mat4;
 
 use crate::values::Lin;
 
@@ -36,9 +38,30 @@ pub(crate) enum MOp {
     Rotate(f32),
     /// The linear part `(a, b, c, d)` of a skew or `matrix()`.
     Linear([f32; 4]),
+    /// px.
+    TranslateZ(f32),
+    ScaleZ(f32),
+    /// Degrees about an axis other than z.
+    RotateAxis([f32; 3], f32),
+    /// One over the distance (0 = `none`).
+    Perspective(f32),
+    Matrix3d([f32; 16]),
 }
 
 impl MOp {
+    /// Moves nothing out of the plane.
+    fn is_flat(&self) -> bool {
+        matches!(
+            self,
+            MOp::Translate(..) | MOp::Scale(..) | MOp::Rotate(_) | MOp::Linear(_)
+        )
+    }
+
+    /// A depth function that does nothing (`translate3d(x, y, 0)`).
+    fn is_idle_depth(&self) -> bool {
+        matches!(self, MOp::TranslateZ(0.0) | MOp::ScaleZ(1.0) | MOp::Perspective(0.0))
+    }
+
     /// The identity function of the same kind.
     fn identity(self) -> MOp {
         match self {
@@ -46,6 +69,11 @@ impl MOp {
             MOp::Scale(..) => MOp::Scale(1.0, 1.0),
             MOp::Rotate(_) => MOp::Rotate(0.0),
             MOp::Linear(_) => MOp::Linear([1.0, 0.0, 0.0, 1.0]),
+            MOp::TranslateZ(_) => MOp::TranslateZ(0.0),
+            MOp::ScaleZ(_) => MOp::ScaleZ(1.0),
+            MOp::RotateAxis(axis, _) => MOp::RotateAxis(axis, 0.0),
+            MOp::Perspective(_) => MOp::Perspective(0.0),
+            MOp::Matrix3d(_) => MOp::Matrix3d(Mat4::IDENTITY.0.map(|v| v as f32)),
         }
     }
 }
@@ -251,6 +279,13 @@ pub(crate) fn transform_reach<'a>(
                 MOp::Rotate(_) => TransformReach::IDENTITY,
                 MOp::Linear(m) => TransformReach {
                     scale: m.iter().map(|v| v * v).sum::<f32>().sqrt().max(1.0),
+                    ..TransformReach::IDENTITY
+                },
+                MOp::RotateAxis(..) | MOp::ScaleZ(_) => TransformReach::IDENTITY,
+                op if op.is_idle_depth() => TransformReach::IDENTITY,
+                // Depth can bring anything to any size.
+                MOp::TranslateZ(_) | MOp::Perspective(_) | MOp::Matrix3d(_) => TransformReach {
+                    scale: 1e6,
                     ..TransformReach::IDENTITY
                 },
             };
@@ -806,6 +841,20 @@ pub(crate) fn lerp_ops(a: &[MOp], b: &[MOp], t: f32) -> Vec<MOp> {
                 out.push(MOp::Scale(lerp(ax, bx, t), lerp(ay, by, t)));
             }
             (MOp::Rotate(ad), MOp::Rotate(bd)) => out.push(MOp::Rotate(lerp(ad, bd, t))),
+            (MOp::TranslateZ(a), MOp::TranslateZ(b)) => out.push(MOp::TranslateZ(lerp(a, b, t))),
+            (MOp::ScaleZ(a), MOp::ScaleZ(b)) => out.push(MOp::ScaleZ(lerp(a, b, t))),
+            (MOp::RotateAxis(axis, a), MOp::RotateAxis(other, b))
+                if axis == other || a == 0.0 || b == 0.0 =>
+            {
+                let axis = if a == 0.0 { other } else { axis };
+                out.push(MOp::RotateAxis(axis, lerp(a, b, t)));
+            }
+            (MOp::Perspective(a), MOp::Perspective(b)) => {
+                out.push(MOp::Perspective(lerp(a, b, t)));
+            }
+            (MOp::Matrix3d(m), MOp::Matrix3d(k)) => {
+                out.push(MOp::Matrix3d(std::array::from_fn(|i| lerp(m[i], k[i], t))));
+            }
             (MOp::Linear(m), MOp::Linear(k)) => out.push(MOp::Linear([
                 lerp(m[0], k[0], t),
                 lerp(m[1], k[1], t),
@@ -820,6 +869,19 @@ pub(crate) fn lerp_ops(a: &[MOp], b: &[MOp], t: f32) -> Vec<MOp> {
     }
     if compatible {
         return out;
+    }
+    let idle = |l: &[MOp]| l.iter().any(MOp::is_idle_depth);
+    if idle(a) || idle(b) {
+        let keep = |l: &[MOp]| -> Vec<MOp> {
+            l.iter().filter(|o| !o.is_idle_depth()).copied().collect()
+        };
+        return lerp_ops(&keep(a), &keep(b), t);
+    }
+    if !a.iter().chain(b).all(MOp::is_flat) {
+        // Lists of different shapes that leave the plane: their matrices
+        // (percentages count as zero).
+        let (a, b) = (matrix_of(a), matrix_of(b));
+        return vec![MOp::Matrix3d(std::array::from_fn(|i| lerp(a[i], b[i], t)))];
     }
     // Fallback: interpolate the composed affine maps.
     let (la, ta) = compose(a);
@@ -836,7 +898,76 @@ pub(crate) fn lerp_ops(a: &[MOp], b: &[MOp], t: f32) -> Vec<MOp> {
     ]
 }
 
-/// Compose a transform list to `p ↦ L·p + T`.
+/// The point `distance` along the subpaths `lines` (with whether each is
+/// closed) and the direction there in degrees. Percentages are of the whole
+/// length; a closed path goes round, an open one ends.
+pub(crate) fn along(lines: &[(Vec<(f32, f32)>, bool)], distance: Lin) -> Option<(f32, f32, f32)> {
+    let mut segments: Vec<((f32, f32), (f32, f32), f32)> = Vec::new();
+    for (points, closed) in lines {
+        let last = closed.then(|| [*points.last()?, *points.first()?].into()).flatten();
+        let pairs = points.windows(2).map(|w| [w[0], w[1]]).chain(last);
+        for [a, b] in pairs {
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            if len > 0.0 {
+                segments.push((a, b, len));
+            }
+        }
+    }
+    let total: f32 = segments.iter().map(|s| s.2).sum();
+    let Some(&(a, ..)) = segments.first() else {
+        let &(x, y) = lines.first()?.0.first()?;
+        return Some((x, y, 0.0));
+    };
+    let mut at = distance.resolve(total);
+    at = if matches!(lines, [(_, true)]) {
+        at.rem_euclid(total)
+    } else {
+        at.clamp(0.0, total)
+    };
+    let mut place = (a.0, a.1, 0.0);
+    for ((x0, y0), (x1, y1), len) in segments {
+        let t = (at / len).clamp(0.0, 1.0);
+        let angle = (y1 - y0).atan2(x1 - x0).to_degrees();
+        place = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, angle);
+        if at < len {
+            break;
+        }
+        at -= len;
+    }
+    Some(place)
+}
+
+/// The computed form of `ops`.
+pub(crate) fn computed_ops(ops: &[MOp]) -> Vec<TransformOp> {
+    ops.iter()
+        .filter(|op| !op.is_idle_depth())
+        .map(|op| match *op {
+            MOp::Translate(x, y) => TransformOp::Translate(lin_to_lp(x), lin_to_lp(y)),
+            MOp::Scale(a, b) => TransformOp::Scale(a, b),
+            MOp::Rotate(deg) => TransformOp::Linear(crate::cascade::rotation_matrix(deg)),
+            MOp::Linear(m) => TransformOp::Linear(m),
+            MOp::TranslateZ(z) => TransformOp::TranslateZ(z),
+            MOp::ScaleZ(s) => TransformOp::ScaleZ(s),
+            MOp::RotateAxis(axis, deg) => TransformOp::RotateAxis(axis, deg),
+            MOp::Perspective(k) => TransformOp::Perspective(k),
+            MOp::Matrix3d(m) => TransformOp::Matrix3d(Box::new(m)),
+        })
+        .collect()
+}
+
+fn matrix_of(ops: &[MOp]) -> [f32; 16] {
+    let origin = TransformOrigin {
+        x: LengthPercentage::ZERO,
+        y: LengthPercentage::ZERO,
+        z: 0.0,
+    };
+    let empty = lumen_common::geom::Rect::default();
+    transform_mat4(&computed_ops(ops), origin, &empty)
+        .0
+        .map(|v| v as f32)
+}
+
+/// Compose a flat transform list to `p ↦ L·p + T`.
 fn compose(ops: &[MOp]) -> ([f32; 4], (Lin, Lin)) {
     let mut l = [1.0, 0.0, 0.0, 1.0];
     let mut t = (Lin::linear(0.0, 0.0), Lin::linear(0.0, 0.0));
@@ -856,6 +987,8 @@ fn compose(ops: &[MOp]) -> ([f32; 4], (Lin, Lin)) {
                 l = mul(l, [c, s, -s, c]);
             }
             MOp::Linear(m) => l = mul(l, *m),
+            // `lerp_ops` composes flat lists only.
+            _ => {}
         }
     }
     (l, t)

@@ -8,7 +8,7 @@ use lumen_common::dom::NodeId as DomId;
 use lumen_common::geom::{EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::layout::{
     Backdrop, Fragment, FragmentId, FragmentKind, GridTracks, LayoutTree, PositionedGlyph,
-    TextControlGeometry, TextFragment, VideoFragment, overflow_areas,
+    TextControlGeometry, TextFragment, VideoFragment, layout_unit, overflow_areas,
 };
 use lumen_common::style::{
     BorderStyle, ComputedStyle, ContainerSize, ContainerType, CornerRadius, Direction, Display,
@@ -300,6 +300,7 @@ impl<'a> Emitter<'a> {
             padding: edges(layout.padding),
             kind,
             margin: edges(layout.margin),
+            sub: [0; 4],
             children: Vec::new(),
         };
         // A top-layer root is emitted here, never from a boundary subtree:
@@ -335,6 +336,7 @@ impl<'a> Emitter<'a> {
                     padding: EdgeSizes::default(),
                     kind: FragmentKind::Box,
                     margin: EdgeSizes::default(),
+                    sub: [0; 4],
                     children: Vec::new(),
                 },
             );
@@ -426,6 +428,7 @@ impl<'a> Emitter<'a> {
                             padding: EdgeSizes::ZERO,
                             kind: FragmentKind::Box,
                             margin: EdgeSizes::ZERO,
+                            sub: [0; 4],
                             children: Vec::new(),
                         },
                     );
@@ -541,6 +544,7 @@ impl<'a> Emitter<'a> {
                     border,
                     padding,
                     kind: fkind,
+                    sub: [0; 4],
                     margin: EdgeSizes {
                         top: if start > rect.y + 0.01 {
                             0.0
@@ -571,6 +575,7 @@ impl<'a> Emitter<'a> {
                     padding: edges(layout.padding),
                     kind: content_kind,
                     margin: edges(layout.margin),
+                    sub: [0; 4],
                     children: Vec::new(),
                 },
             );
@@ -779,6 +784,7 @@ impl<'a> Emitter<'a> {
                                 padding: EdgeSizes::ZERO,
                                 kind: FragmentKind::Box,
                                 margin: EdgeSizes::ZERO,
+                                sub: [0; 4],
                                 children: Vec::new(),
                             },
                         );
@@ -833,6 +839,7 @@ impl<'a> Emitter<'a> {
                     padding: EdgeSizes::ZERO,
                     kind: FragmentKind::Box,
                     margin: EdgeSizes::ZERO,
+                    sub: [0; 4],
                     children: Vec::new(),
                 },
             );
@@ -881,6 +888,7 @@ impl<'a> Emitter<'a> {
                         bidi_level: u8::from(rtl),
                     }),
                     margin: EdgeSizes::ZERO,
+                    sub: [0; 4],
                     children: Vec::new(),
                 },
             );
@@ -954,6 +962,7 @@ impl<'a> Emitter<'a> {
                     bidi_level: u8::from(marker.style.direction == Direction::Rtl),
                 }),
                 margin: EdgeSizes::ZERO,
+                sub: [0; 4],
                 children: Vec::new(),
             },
         );
@@ -1013,6 +1022,7 @@ impl<'a> Emitter<'a> {
                 padding: EdgeSizes::ZERO,
                 kind: FragmentKind::Box,
                 margin: EdgeSizes::ZERO,
+                sub: [0; 4],
                 children: Vec::new(),
             },
         );
@@ -1054,6 +1064,7 @@ impl<'a> Emitter<'a> {
                 },
                 kind: FragmentKind::Box,
                 margin: EdgeSizes::ZERO,
+                sub: [0; 4],
                 children: Vec::new(),
             },
         );
@@ -1325,6 +1336,7 @@ impl<'a> Emitter<'a> {
                                             bidi_level: r.level,
                                         }),
                                         margin: EdgeSizes::ZERO,
+                                        sub: [0; 4],
                                         children: Vec::new(),
                                     },
                                 );
@@ -1400,6 +1412,7 @@ impl<'a> Emitter<'a> {
                             bidi_level: 0,
                         }),
                         margin: EdgeSizes::ZERO,
+                        sub: [0; 4],
                         children: Vec::new(),
                     },
                 );
@@ -1528,8 +1541,10 @@ pub(crate) fn scroll_overflow(
 /// in absolute coordinates, so adjacent boxes stay seamless; text moves with
 /// its rect and its baseline is rounded.
 pub(crate) fn snap(f: &mut Fragment) {
-    let r = f.rect;
+    let (r, exact) = (f.rect, f.exact_rect());
     (f.rect, f.border, f.padding) = snap_box(r, f.border, f.padding);
+    // (A fragment snapped before keeps what it lost then.)
+    f.sub = sub_pixels(&exact, &f.rect);
     if let FragmentKind::Text(t) = &mut f.kind {
         let dx = f.rect.x - r.x;
         let baseline = t.baseline.round();
@@ -1540,6 +1555,18 @@ pub(crate) fn snap(f: &mut Fragment) {
             g.y += dy;
         }
     }
+}
+
+/// [`Fragment::sub`] of a box laid out as `r` and snapped to `snapped`.
+pub(crate) fn sub_pixels(r: &Rect, snapped: &Rect) -> [i8; 4] {
+    let (x0, y0) = (layout_unit(r.x), layout_unit(r.y));
+    [
+        x0 - snapped.x,
+        y0 - snapped.y,
+        x0 + layout_unit(r.width) - snapped.max_x(),
+        y0 + layout_unit(r.height) - snapped.max_y(),
+    ]
+    .map(|d| (d * 64.0).round() as i8)
 }
 
 /// A border box `r` with border `b` and padding `p`, every edge on whole CSS

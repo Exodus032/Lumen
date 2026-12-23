@@ -3049,6 +3049,7 @@ fn hit_test_uses_transformed_geometry() {
             s.transform_origin = lumen_common::style::TransformOrigin {
                 x: LengthPercentage::Percent(0.0),
                 y: LengthPercentage::Percent(0.0),
+                z: 0.0,
             };
         }
         _ => {}

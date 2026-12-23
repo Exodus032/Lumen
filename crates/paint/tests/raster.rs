@@ -277,6 +277,7 @@ fn css_triangles_from_transparent_side_borders() {
 #[test]
 fn affine_layers_rotate_their_content() {
     use lumen_common::geom::Affine;
+    use lumen_common::matrix::Projective;
     use lumen_common::style::FilterOp;
     // A quarter turn clockwise about (20, 20).
     let m = Affine::translate(20.0, 20.0)
@@ -285,7 +286,7 @@ fn affine_layers_rotate_their_content() {
     let items = vec![
         rect(0.0, 0.0, 40.0, 40.0, Color::rgb(255, 255, 255)),
         DisplayItem::PushFilter {
-            ops: vec![FilterOp::Affine(m)].into(),
+            ops: vec![FilterOp::Map(Projective::of_affine(&m))].into(),
             bounds: Rect::new(10.0, 18.0, 20.0, 4.0),
         },
         rect(10.0, 18.0, 20.0, 4.0, Color::rgb(0, 0, 200)),
@@ -297,6 +298,49 @@ fn affine_layers_rotate_their_content() {
     // The unrotated bar's ends are backdrop again.
     assert_close(buf.at(12, 20), [255, 255, 255], 0);
     assert_close(buf.at(28, 20), [255, 255, 255], 0);
+}
+
+/// A layer seen in perspective: the side turned away is narrower, what lies
+/// behind the viewer is not drawn, and content outside the target counts
+/// when the map brings it in.
+#[test]
+fn projected_layers_shrink_with_distance() {
+    use lumen_common::matrix::Mat4;
+    use lumen_common::style::FilterOp;
+    let turn = |deg: f64| {
+        Mat4::perspective(100.0)
+            .after(&Mat4::rotate([0.0, 1.0, 0.0], deg))
+            .about(50.0, 50.0, 0.0)
+            .plane()
+    };
+    let draw = |map, bounds: Rect| {
+        let items = vec![
+            DisplayItem::PushFilter {
+                ops: vec![FilterOp::Map(map)].into(),
+                bounds,
+            },
+            rect(bounds.x, bounds.y, bounds.width, bounds.height, Color::rgb(0, 0, 200)),
+            DisplayItem::PopClip,
+        ];
+        render(items, 100, 100)
+    };
+    let filled = |buf: &Buf, x: u32| (0..100).filter(|&y| channels(buf.at(x, y))[0] < 128).count();
+    let buf = draw(turn(45.0), Rect::new(20.0, 20.0, 60.0, 60.0));
+    // The right edge at x = 30·cos 45° goes back: 60 / (1 + 0.212) tall.
+    let left = filled(&buf, 25);
+    let right = filled(&buf, 66);
+    assert!((72..=77).contains(&left), "near side {left}");
+    assert!((48..=52).contains(&right), "far side {right}");
+    assert_eq!(channels(buf.at(69, 50))[0], 255, "ends at 50 + 21.2 / 1.212");
+    // Moved in from far outside the target.
+    let far = Mat4::translate(-1000.0, 0.0, 0.0)
+        .after(&Mat4::rotate([1.0, 0.0, 0.0], 0.0))
+        .plane();
+    let buf = draw(far, Rect::new(1010.0, 10.0, 20.0, 20.0));
+    assert_close(buf.at(20, 20), [0, 0, 200], 0);
+    // Turned past the viewer: only the part in front shows, none mirrored.
+    let buf = draw(turn(-89.0), Rect::new(50.0, 40.0, 400.0, 20.0));
+    assert!(filled(&buf, 20) == 0, "nothing on the other side");
 }
 
 /// `blur()` spreads the content past its edge; `drop-shadow()` paints a

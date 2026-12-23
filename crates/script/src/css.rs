@@ -8,7 +8,7 @@ use lumen_common::style::{
     CornerRadius, CounterChange, DecorationThickness, Direction, Display,
     FilterOp, FontFamily, GridAutoFlow, GridLine, ItemAlignment, LayerGeometry, LayerSize,
     LengthPercentage, LengthPercentageAuto, LineHeight, MaskImage, ShapeRadius,
-    SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign, transform_affine,
+    SvgPaint, TimingFunction, TrackSize, TransformOrigin, VerticalAlign, transform_mat4,
 };
 
 pub(crate) use crate::css_defaults::COMPUTED;
@@ -62,6 +62,15 @@ fn ratio(r: f32) -> String {
 fn matrix(m: &[f32; 6]) -> String {
     let nums: Vec<String> = m.iter().map(|v| g6(f64::from(*v))).collect();
     format!("matrix({})", nums.join(", "))
+}
+
+/// `matrix()` for a flat matrix, else `matrix3d()`.
+fn matrix3d(m: &lumen_common::matrix::Mat4) -> String {
+    if m.is_2d() {
+        return matrix(&m.affine().0);
+    }
+    let nums: Vec<String> = m.0.iter().map(|v| g6(*v)).collect();
+    format!("matrix3d({})", nums.join(", "))
 }
 
 /// Six significant digits, formatted like C's `%.6g` (what Blink uses for
@@ -598,16 +607,17 @@ pub(crate) fn canonical(prop: &str) -> &str {
 /// Resolved value of `prop` for an element with style `s` and (if rendered)
 /// first border box `rect`. `None` for unknown properties.
 pub(crate) fn value(s: &ComputedStyle, prop: &str, rect: Option<Rect>) -> Option<String> {
-    value_of(s, prop, rect, false)
+    value_of(s, prop, rect, None, false)
 }
 
 /// [`value`] for an element that may be replaced (`<img>`, `<video>`, form
 /// controls …): `width`/`height` resolve to used sizes even when it is
-/// `display: inline`.
+/// `display: inline`. `padding`: its used paddings.
 pub(crate) fn value_of(
     s: &ComputedStyle,
     prop: &str,
     rect: Option<Rect>,
+    padding: Option<lumen_common::geom::EdgeSizes>,
     replaced: bool,
 ) -> Option<String> {
     // Used sizes for rendered boxes (what browsers report for width/height).
@@ -615,21 +625,24 @@ pub(crate) fn value_of(
         if s.box_sizing == lumen_common::style::BoxSizing::BorderBox {
             return px(border_box);
         }
-        let pad = |e: LengthPercentage| match e {
+        let px_of = |e: LengthPercentage| match e {
             LengthPercentage::Px(p) => p,
             _ => 0.0,
         };
+        let pads = padding.unwrap_or_else(|| s.padding.map(px_of));
+        // Sizes are cut to the 1/64 px grid edge by edge.
+        let pad = lumen_common::layout::layout_unit;
         let (p0, p1, b0, b1) = if horizontal {
             (
-                pad(s.padding.left),
-                pad(s.padding.right),
+                pad(pads.left),
+                pad(pads.right),
                 s.border_width.left,
                 s.border_width.right,
             )
         } else {
             (
-                pad(s.padding.top),
-                pad(s.padding.bottom),
+                pad(pads.top),
+                pad(pads.bottom),
                 s.border_width.top,
                 s.border_width.bottom,
             )
@@ -638,7 +651,17 @@ pub(crate) fn value_of(
     };
     let legacy_break = prop.starts_with("page-break-");
     let prop = canonical(prop);
-    if let Some(text) = s.property_text(prop) {
+    // A list shorter than the background layers repeats.
+    let cut = |text: &str| {
+        matches!(
+            prop,
+            "background-position-x"
+                | "background-position-y"
+                | "background-size"
+                | "background-repeat"
+        ) && split_list(text).len() < background_layers(s)
+    };
+    if let Some(text) = s.property_text(prop).filter(|t| !cut(t)) {
         return Some(match prop {
             "perspective-origin" => perspective_origin(text, rect),
             "stroke-dasharray" | "stroke-dashoffset" => with_px(text),
@@ -698,12 +721,13 @@ pub(crate) fn value_of(
                 let zero = TransformOrigin {
                     x: LengthPercentage::Px(0.0),
                     y: LengthPercentage::Px(0.0),
+                    z: 0.0,
                 };
-                // `transform_affine` takes document coordinates; the
+                // `transform_mat4` takes document coordinates; the
                 // serialized matrix is origin-free, so anchor the box at 0.
                 let box_rect = Rect::new(0.0, 0.0, r.width, r.height);
                 match (&s.transform_matrix, s.transform) {
-                    (Some(ops), _) => matrix(&transform_affine(ops, zero, &box_rect).0),
+                    (Some(ops), _) => matrix3d(&transform_mat4(ops, zero, &box_rect)),
                     (None, Some(t)) => matrix(&[
                         t.scale_x,
                         0.0,
@@ -805,11 +829,7 @@ pub(crate) fn value_of(
         ),
         "text-emphasis" => {
             let style = value(s, "text-emphasis-style", rect)?;
-            if style == "none" || s.property_text("text-emphasis-color").is_none() {
-                style
-            } else {
-                format!("{style} {}", value(s, "text-emphasis-color", rect)?)
-            }
+            format!("{style} {}", value(s, "text-emphasis-color", rect)?)
         }
         "font-variant" => {
             let parts: Vec<String> = [
@@ -930,6 +950,12 @@ pub(crate) fn value_of(
         "contain" => {
             use lumen_common::style::Contain as C;
             let bits = s.contain.0;
+            let content = C::LAYOUT | C::STYLE | C::PAINT;
+            let bits = match bits {
+                b if b == content => C::CONTENT,
+                b if b == content | C::SIZE => C::STRICT,
+                b => b,
+            };
             let names = [
                 (C::STRICT, "strict"),
                 (C::CONTENT, "content"),
@@ -957,6 +983,7 @@ pub(crate) fn value_of(
                 "transition-duration",
                 "transition-timing-function",
                 "transition-delay",
+                "transition-behavior",
             ],
             rect,
             |p, _| {
@@ -964,7 +991,11 @@ pub(crate) fn value_of(
                 if p[0] != "all" {
                     out.push(p[0]);
                 }
-                for (v, default) in [(p[1], "0s"), (p[2], "ease"), (p[3], "0s")] {
+                // The first time is the duration.
+                if p[1] != "0s" || p[3] != "0s" {
+                    out.push(p[1]);
+                }
+                for (v, default) in [(p[2], "ease"), (p[3], "0s"), (p[4], "normal")] {
                     if v != default {
                         out.push(v);
                     }
@@ -1292,7 +1323,7 @@ pub(crate) fn value_of(
             "{} {} {}",
             num(s.flex_grow),
             num(s.flex_shrink),
-            lpa(s.flex_basis, "auto")
+            value(s, "flex-basis", rect)?
         ),
         "flex-flow" => format!(
             "{} {}",
@@ -1306,7 +1337,7 @@ pub(crate) fn value_of(
         "align-self" => s.align_self.map_or("auto".into(), alignment),
         "justify-items" => alignment(s.justify_items),
         "justify-self" => s.justify_self.map_or("auto".into(), alignment),
-        "row-gap" if s.column_gap_normal && s.row_gap == LengthPercentage::Px(0.0) => {
+        "row-gap" if s.row_gap == LengthPercentage::Px(0.0) => {
             "normal".into()
         }
         "row-gap" => lp(s.row_gap),
@@ -1457,13 +1488,17 @@ pub(crate) fn value_of(
             }
         }
         "content" => content(&s.content),
-        "background-position" => layers_of(s, |g| {
-            format!(
-                "{} {}",
-                lp(g.position_x),
-                lp(g.position_y)
-            )
-        }),
+        "background-position" => {
+            let (x, y) = (
+                value(s, "background-position-x", rect)?,
+                value(s, "background-position-y", rect)?,
+            );
+            let (x, y) = (split_list(&x), split_list(&y));
+            (0..x.len().max(y.len()))
+                .map(|i| format!("{} {}", x[i % x.len()], y[i % y.len()]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
         "background-position-x" => layers_of(s, |g| lp(g.position_x)),
         "background-position-y" => layers_of(s, |g| lp(g.position_y)),
         "background-size" => layers_of(s, layer_size),
@@ -1563,7 +1598,15 @@ pub(crate) fn value_of(
         "fill" => svg_paint(s, s.fill),
         "stroke" => svg_paint(s, s.stroke),
         "stroke-width" => px(s.stroke_width.unwrap_or(1.0)),
-        "transform-origin" => origin(s.transform_origin.x, s.transform_origin.y, rect),
+        "transform-origin" => {
+            let o = s.transform_origin;
+            let flat = origin(o.x, o.y, rect);
+            if o.z == 0.0 {
+                flat
+            } else {
+                format!("{flat} {}", px(o.z))
+            }
+        }
         "perspective-origin" => origin(
             LengthPercentage::Percent(0.5),
             LengthPercentage::Percent(0.5),
@@ -1713,10 +1756,14 @@ fn layers_of(s: &ComputedStyle, f: impl Fn(&LayerGeometry) -> String) -> String 
 
 /// `value` once per background layer (Chrome lists every layer).
 fn per_layer(s: &ComputedStyle, value: &str) -> String {
-    let n = usize::from(s.background_image.is_some())
+    repeat_list(value, background_layers(s))
+}
+
+/// Number of `background-image` layers with an image.
+fn background_layers(s: &ComputedStyle) -> usize {
+    usize::from(s.background_image.is_some())
         + s.background_layers.len()
-        + s.background_gradients.len();
-    repeat_list(value, n)
+        + s.background_gradients.len()
 }
 
 /// `value` repeated `n` times as a comma-separated list (once for `n` ≤ 1).
@@ -1796,7 +1843,7 @@ fn filters(ops: &[FilterOp]) -> String {
                 } => {
                     format!("drop-shadow({} {} {} {})", color(c), px(x), px(y), px(blur))
                 }
-                FilterOp::Blend(_) | FilterOp::Affine(_) => return None,
+                FilterOp::Blend(_) | FilterOp::Map(_) => return None,
             })
         })
         .collect();
@@ -1853,6 +1900,7 @@ fn clip_path(c: &ClipPath) -> String {
 /// rendered box: its used px (Chrome gives `auto` margins and percentages as
 /// px). `None` for other properties.
 pub(crate) fn used_edge(
+    s: &ComputedStyle,
     prop: &str,
     margin: lumen_common::geom::EdgeSizes,
     padding: lumen_common::geom::EdgeSizes,
@@ -1869,6 +1917,19 @@ pub(crate) fn used_edge(
         "right" => px(edges.right),
         "bottom" => px(edges.bottom),
         "left" => px(edges.left),
+        "block-start" => px(edges.top),
+        "block-end" => px(edges.bottom),
+        "inline-start" => px(inline_pair(s, edges.left, edges.right).0),
+        "inline-end" => px(inline_pair(s, edges.left, edges.right).1),
+        "block" | "inline" => {
+            let (a, b) = if side == "block" {
+                (edges.top, edges.bottom)
+            } else {
+                inline_pair(s, edges.left, edges.right)
+            };
+            let (a, b) = (px(a), px(b));
+            if a == b { a } else { format!("{a} {b}") }
+        }
         "" => collapse4([
             px(edges.top),
             px(edges.right),

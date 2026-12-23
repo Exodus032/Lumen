@@ -45,6 +45,8 @@ pub(crate) enum Unit {
     Ex,
     /// Advance of "0" in the element's first available font.
     Ch,
+    /// Height of its capital letters.
+    Cap,
     Vw,
     Vh,
     Vmin,
@@ -98,6 +100,7 @@ impl Len {
             Unit::Rem => self.v * ctx.rem,
             Unit::Ex => self.v * ctx.ex,
             Unit::Ch => self.v * ctx.ch,
+            Unit::Cap => self.v * ctx.cap,
             Unit::Vw => self.v * ctx.vw / 100.0,
             Unit::Vh => self.v * ctx.vh / 100.0,
             Unit::Vmin => self.v * ctx.vw.min(ctx.vh) / 100.0,
@@ -123,9 +126,8 @@ pub(crate) fn len_from_dimension(value: f32, unit: &str) -> Option<Len> {
         "rem" => l(value, Unit::Rem),
         "ex" => l(value, Unit::Ex),
         "ch" => l(value, Unit::Ch),
-        // Approximations: cap height ≈ 0.7em, `ic` ≈ 1em, root-relative
-        // `rex`/`rch` ≈ 0.5rem.
-        "cap" => l(value * 0.7, Unit::Em),
+        "cap" => l(value, Unit::Cap),
+        // Approximations: `ic` ≈ 1em, root-relative `rex`/`rch` ≈ 0.5rem.
         "ic" => l(value, Unit::Em),
         "rex" | "rch" => l(value * 0.5, Unit::Rem),
         "lh" => l(value, Unit::Lh),
@@ -163,6 +165,8 @@ pub(crate) struct LenCtx {
     pub ex: f32,
     /// px per `ch`; only meaningful when the value [`LenSpec::needs_metrics`].
     pub ch: f32,
+    /// px per `cap`; only meaningful when the value [`LenSpec::needs_metrics`].
+    pub cap: f32,
     pub vw: f32,
     pub vh: f32,
     /// px reference for `cqw`/`cqi`: the nearest inline-axis query
@@ -186,6 +190,7 @@ impl LenCtx {
             rem: em,
             ex: em * 0.5,
             ch: em * 0.5,
+            cap: em * 0.7,
             vw,
             vh,
             cqw: vw,
@@ -571,7 +576,7 @@ impl Calc {
     fn needs_metrics(&self) -> bool {
         match self {
             Calc::Num(_) => false,
-            Calc::Len(l) => matches!(l.unit, Unit::Ex | Unit::Ch | Unit::Lh | Unit::Rlh),
+            Calc::Len(l) => needs_metrics(l.unit),
             Calc::Add(a, b) | Calc::Mul(a, b) | Calc::Div(a, b) => {
                 a.needs_metrics() || b.needs_metrics()
             }
@@ -608,6 +613,11 @@ impl Calc {
             Calc::Anchor(f) => f.fallback.as_ref().is_some_and(Calc::uses_cq_units),
         }
     }
+}
+
+/// Whether `unit` is measured on a font.
+fn needs_metrics(unit: Unit) -> bool {
+    matches!(unit, Unit::Ex | Unit::Ch | Unit::Cap | Unit::Lh | Unit::Rlh)
 }
 
 /// Whether `unit` is a container query length unit.
@@ -666,6 +676,7 @@ const DUMMY_CTX: LenCtx = LenCtx {
     rem: 16.0,
     ex: 8.0,
     ch: 8.0,
+    cap: 11.2,
     vw: 0.0,
     vh: 0.0,
     cqw: 0.0,
@@ -1032,6 +1043,8 @@ pub(crate) enum LenSpec {
     MinContent,
     MaxContent,
     FitContent,
+    /// `stretch`: the containing block's size less the box's margins.
+    Stretch,
 }
 
 impl LenSpec {
@@ -1040,14 +1053,18 @@ impl LenSpec {
     /// A multiple of a font's size (as `font-size` value: `calc()` is not
     /// looked into).
     pub fn is_font_relative(&self) -> bool {
-        use Unit::{Ch, Em, Ex, Lh, Percent, Rem, Rlh};
-        matches!(self, LenSpec::Len(l) if matches!(l.unit, Em | Rem | Ex | Ch | Lh | Rlh | Percent))
+        use Unit::{Cap, Ch, Em, Ex, Lh, Percent, Rem, Rlh};
+        matches!(self, LenSpec::Len(l) if matches!(l.unit, Em | Rem | Ex | Ch | Cap | Lh | Rlh | Percent))
     }
 
     /// The clamped linear value; `None` for `auto` and intrinsic keywords.
     pub fn eval(&self, ctx: &LenCtx) -> Option<Lin> {
         Some(match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => {
                 return None;
             }
             LenSpec::Len(l) => l.resolve(ctx),
@@ -1070,10 +1087,14 @@ impl LenSpec {
     /// Whether evaluation needs `ex`/`ch` (font metrics) in the context.
     pub fn needs_metrics(&self) -> bool {
         match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => {
                 false
             }
-            LenSpec::Len(l) => matches!(l.unit, Unit::Ex | Unit::Ch | Unit::Lh | Unit::Rlh),
+            LenSpec::Len(l) => needs_metrics(l.unit),
             LenSpec::Calc(c) => c.needs_metrics(),
         }
     }
@@ -1081,7 +1102,11 @@ impl LenSpec {
     /// Whether evaluation uses `lh`/`rlh` (line-height relative).
     pub fn uses_lh_units(&self) -> bool {
         match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => {
                 false
             }
             LenSpec::Len(l) => matches!(l.unit, Unit::Lh | Unit::Rlh),
@@ -1093,7 +1118,11 @@ impl LenSpec {
     /// depends on layout).
     pub fn uses_cq_units(&self) -> bool {
         match self {
-            LenSpec::Auto | LenSpec::MinContent | LenSpec::MaxContent | LenSpec::FitContent => {
+            LenSpec::Auto
+            | LenSpec::MinContent
+            | LenSpec::MaxContent
+            | LenSpec::FitContent
+            | LenSpec::Stretch => {
                 false
             }
             LenSpec::Len(l) => is_cq_unit(l.unit),
@@ -1390,7 +1419,7 @@ impl SystemColor {
                 S::LinkText => rgb(0, 0x66, 0xCC),
                 S::Link => rgb(0, 0, 0xEE),
                 S::VisitedText => rgb(0x55, 0x1A, 0x8B),
-                S::ActiveText => rgb(0xEE, 0, 0),
+                S::ActiveText => rgb(0xFF, 0, 0),
                 S::ButtonFace => rgb(0xF0, 0xF0, 0xF0),
                 S::ButtonBorder => rgb(0x76, 0x76, 0x76),
                 S::AccentColor => rgb(0, 0x75, 0xFF),
@@ -1774,6 +1803,7 @@ mod tests {
             rem: 16.0,
             ex: 4.0,
             ch: 6.0,
+            cap: 7.0,
             vw: 1000.0,
             vh: 500.0,
             // A 400×300 query container, distinct from the viewport.

@@ -1662,8 +1662,13 @@ fn transform_ops_from_style(style: &ComputedStyle) -> Vec<MOp> {
                 TransformOp::Translate(x, y) => {
                     MOp::Translate(crate::motion::lp_to_lin(*x), crate::motion::lp_to_lin(*y))
                 }
-                TransformOp::Scale(a, d) => MOp::Scale(*a, *d),
+                TransformOp::Scale(a, b) => MOp::Scale(*a, *b),
                 TransformOp::Linear(m) => linear_op(*m),
+                TransformOp::TranslateZ(z) => MOp::TranslateZ(*z),
+                TransformOp::ScaleZ(s) => MOp::ScaleZ(*s),
+                TransformOp::RotateAxis(axis, deg) => MOp::RotateAxis(*axis, *deg),
+                TransformOp::Perspective(k) => MOp::Perspective(*k),
+                TransformOp::Matrix3d(m) => MOp::Matrix3d(**m),
             })
             .collect();
     }
@@ -1695,9 +1700,79 @@ fn transform_ops_from_style(style: &ComputedStyle) -> Vec<MOp> {
     out
 }
 
+/// The slot of a sizing property in `Flags::stretch`.
+fn stretch_slot(prop: Prop) -> usize {
+    [
+        Prop::Width,
+        Prop::Height,
+        Prop::MinWidth,
+        Prop::MinHeight,
+        Prop::MaxWidth,
+        Prop::MaxHeight,
+    ]
+    .iter()
+    .position(|p| *p == prop)
+    .unwrap_or(0)
+}
+
+/// `stretch` for the sizing property in slot `k`: the margin box fills the
+/// containing block (percentage margins and paddings count as zero).
+fn stretch_size(s: &mut ComputedStyle, k: usize) {
+    let horizontal = k % 2 == 0;
+    let margin = |m: LengthPercentageAuto| match m {
+        LengthPercentageAuto::Px(v) => v,
+        _ => 0.0,
+    };
+    let padding = |p: LengthPercentage| match p {
+        LengthPercentage::Px(v) => v,
+        _ => 0.0,
+    };
+    let (m, p, b) = (&s.margin, &s.padding, &s.border_width);
+    let mut around = if horizontal {
+        margin(m.left) + margin(m.right)
+    } else {
+        margin(m.top) + margin(m.bottom)
+    };
+    if s.box_sizing == lumen_common::style::BoxSizing::ContentBox {
+        around += if horizontal {
+            padding(p.left) + padding(p.right) + b.left + b.right
+        } else {
+            padding(p.top) + padding(p.bottom) + b.top + b.bottom
+        };
+    }
+    let size = if around == 0.0 {
+        LengthPercentageAuto::Percent(1.0)
+    } else {
+        LengthPercentageAuto::Calc(CalcLength::linear(-around, 1.0))
+    };
+    *match k {
+        0 => &mut s.width,
+        1 => &mut s.height,
+        2 => &mut s.min_width,
+        3 => &mut s.min_height,
+        4 => &mut s.max_width,
+        _ => &mut s.max_height,
+    } = size;
+}
+
+/// A length and percentage as computed text.
+fn lin_text(l: Lin) -> String {
+    use crate::cssom_value::num;
+    let (px, pct) = (num(f64::from(l.px)), num(f64::from(l.pct * 100.0)));
+    if l.pct == 0.0 {
+        format!("{px}px")
+    } else if l.px == 0.0 {
+        format!("{pct}%")
+    } else if l.px < 0.0 {
+        format!("calc({pct}% - {}px)", num(f64::from(-l.px)))
+    } else {
+        format!("calc({pct}% + {px}px)")
+    }
+}
+
 /// The linear part of a 2D rotation by `deg` (quarter turns exact, as
 /// Chrome serializes them).
-fn rotation_matrix(deg: f32) -> [f32; 4] {
+pub(crate) fn rotation_matrix(deg: f32) -> [f32; 4] {
     let (sin, cos) = if deg % 90.0 == 0.0 {
         match ((deg / 90.0) as i64).rem_euclid(4) {
             0 => (0.0, 1.0),
@@ -1851,8 +1926,10 @@ pub(crate) fn classify(old: &ComputedStyle, new: &ComputedStyle) -> StyleDamage 
     t.clip_path.clone_from(&old.clip_path);
     t.clip = old.clip;
     t.mix_blend_mode = old.mix_blend_mode;
-    t.transform_flipped = old.transform_flipped;
     t.backface_hidden = old.backface_hidden;
+    if t.space.is_some() == old.space.is_some() {
+        t.space.clone_from(&old.space);
+    }
     t.isolate = old.isolate;
     t.animations.clone_from(&old.animations);
     t.transitions.clone_from(&old.transitions);
@@ -1901,7 +1978,7 @@ struct Ctx<'a> {
     root_line_height: Cell<f32>,
     cache: HashMap<ShareKey<'a>, (Arc<ComputedStyle>, Aux)>,
     pseudo_cache: HashMap<PseudoKey, Option<Arc<ComputedStyle>>>,
-    metrics: RefCell<HashMap<MetricsKey, (f32, f32, f32)>>,
+    metrics: RefCell<HashMap<MetricsKey, (f32, f32, f32, f32)>>,
     /// A computed value used font metrics (`ex`/`ch`, `lh` of a `normal`
     /// line height): see [`StyleMap::set_uses_font_metrics`].
     uses_metrics: Cell<bool>,
@@ -2481,17 +2558,17 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    /// `(ex, ch, normal line height)` in px for the primary font of
+    /// `(ex, ch, normal line height, cap)` in px for the primary font of
     /// `style`. The normal line height is the font's ascent + descent +
     /// line gap, like Chrome's used line spacing for `line-height: normal`.
-    fn font_metrics(&self, style: &ComputedStyle) -> (f32, f32, f32) {
+    fn font_metrics(&self, style: &ComputedStyle) -> (f32, f32, f32, f32) {
         self.uses_metrics.set(true);
         self.metrics_of(style)
     }
 
     /// [`Self::font_metrics`] without marking the styles as depending on
     /// them (the root line height kept for `rlh`, which marks on use).
-    fn metrics_of(&self, style: &ComputedStyle) -> (f32, f32, f32) {
+    fn metrics_of(&self, style: &ComputedStyle) -> (f32, f32, f32, f32) {
         let key = MetricsKey {
             families: ptr(&style.font_family),
             size: style.font_size.to_bits(),
@@ -2514,6 +2591,11 @@ impl<'a> Ctx<'a> {
                 normal
             } else {
                 style.font_size * 1.2
+            },
+            if metrics.cap_height > 0.0 {
+                metrics.cap_height
+            } else {
+                style.font_size * 0.7
             },
         );
         self.metrics.borrow_mut().insert(key, m);
@@ -2573,11 +2655,10 @@ impl<'a> Ctx<'a> {
         cq: Option<(f32, f32)>,
         spec: &LenSpec,
     ) -> LenCtx {
-        let (ex, ch) = if spec.needs_metrics() {
-            let (ex, ch, _) = self.font_metrics(style);
-            (ex, ch)
+        let (ex, ch, _, cap) = if spec.needs_metrics() {
+            self.font_metrics(style)
         } else {
-            (style.font_size * 0.5, style.font_size * 0.5)
+            (0.0, 0.0, 0.0, 0.0)
         };
         let (vw, vh) = (self.media.viewport.width, self.media.viewport.height);
         let (cqw, cqh) = if spec.uses_cq_units() {
@@ -2612,6 +2693,7 @@ impl<'a> Ctx<'a> {
             },
             ex,
             ch,
+            cap,
             vw,
             vh,
             cqw,
@@ -2957,6 +3039,11 @@ struct Flags {
     /// `isolation`, `will-change` and `contain` each asking for a
     /// stacking context (combined into `ComputedStyle::isolate`).
     isolate_parts: [bool; 3],
+    /// Sizes given as `stretch` ([`stretch_slot`]).
+    stretch: [bool; 6],
+    /// `will-change` names a property that makes the box contain its fixed
+    /// descendants.
+    will_contain: bool,
 }
 
 struct Builder<'b, 'a> {
@@ -3615,6 +3702,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 bg_lists: [None, None, None, None],
                 transform_parts: [None, None, None, None],
                 isolate_parts: [false; 3],
+                stretch: [false; 6],
+                will_contain: false,
             },
             used_attr: Cell::new(false),
             cq,
@@ -3853,11 +3942,11 @@ impl<'b, 'a> Builder<'b, 'a> {
             ),
         ];
         for (props, modelled, specified) in groups {
-            if modelled == specified {
-                continue;
-            }
             for &p in props {
-                let Some(l) = list(p) else { continue };
+                let Some(l) = list(p).filter(|l| modelled != specified || l.len() != modelled)
+                else {
+                    continue;
+                };
                 let text = l
                     .iter()
                     .map(|v| crate::keyframes::item_text(p, v))
@@ -3960,10 +4049,73 @@ impl<'b, 'a> Builder<'b, 'a> {
                 };
                 return pct.into();
             }
+            // Only the user agent puts elements into the top layer.
+            "overlay" => return "none".into(),
+            "text-emphasis-style" => {
+                let open = text.split(' ').any(|w| w == "open");
+                let shape = text.split(' ').find(|w| !matches!(*w, "open" | "filled"));
+                return match (shape, open) {
+                    _ if text == "none" || text.starts_with('"') => text.into(),
+                    (shape, true) => format!("open {}", shape.unwrap_or("dot")).into(),
+                    (shape, false) => shape.unwrap_or("dot").into(),
+                };
+            }
+            "text-emphasis-position" => return text.trim_end_matches(" right").into(),
+            "text-size-adjust" if text == "none" => return "100%".into(),
+            "baseline-shift" if text == "baseline" => return "0px".into(),
+            "offset-rotate" => {
+                let words: Vec<&str> = text.split(' ').collect();
+                let angle = words
+                    .iter()
+                    .filter_map(|w| {
+                        crate::gradient::parse_angle(&mut cssparser::Parser::new(w)).ok()
+                    })
+                    .sum::<f32>();
+                let turned = if words.contains(&"reverse") { 180.0 } else { 0.0 };
+                let auto = if turned > 0.0 || words.contains(&"auto") { "auto " } else { "" };
+                return format!("{auto}{}deg", num(f64::from(angle + turned))).into();
+            }
+            "offset-anchor" | "offset-position" | "perspective-origin"
+                if !matches!(text, "auto" | "normal") =>
+            {
+                return self.position_text(text).into();
+            }
+            "math-depth" => {
+                if let Some(n) = text.strip_prefix("add(").and_then(|t| t.strip_suffix(')')) {
+                    let own = |t: &str| t.trim().parse::<i32>().unwrap_or(0);
+                    let parent = self.parent.property_text(name).map_or(0, |t| own(t));
+                    return (parent + own(n)).to_string().into();
+                }
+            }
+            "font-size-adjust" if text.ends_with("from-font") => {
+                let metric = text.trim_end_matches("from-font").trim();
+                let (ex, ch, _, cap) = self.ctx.font_metrics(&self.s);
+                let size = self.s.font_size.max(1e-3);
+                let value = match metric {
+                    "cap-height" => cap,
+                    "ch-width" => ch,
+                    "ic-width" | "ic-height" => size,
+                    _ => ex,
+                } / size;
+                let value = num(f64::from(value));
+                return if metric.is_empty() {
+                    value.into()
+                } else {
+                    format!("{metric} {value}").into()
+                };
+            }
+            // Tags in alphabetic order, the last setting of each.
+            "font-feature-settings" | "font-variation-settings" if text != "normal" => {
+                let mut list = crate::cssom_value::split_top(text, ',');
+                list.reverse();
+                list.sort_by_key(|f| f.split(' ').next().unwrap_or_default());
+                list.dedup_by_key(|f| f.split(' ').next().unwrap_or_default());
+                return list.join(", ").into();
+            }
             "zoom" => {
                 return match text.strip_suffix('%').map(str::parse::<f64>) {
                     Some(Ok(v)) => num(v / 100.0).into(),
-                    _ if text == "normal" => "1".into(),
+                    _ if matches!(text, "normal" | "0") => "1".into(),
                     _ => text.into(),
                 };
             }
@@ -3998,7 +4150,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 )
             })
         };
-        let colored = name.ends_with("color");
+        let colored = name.ends_with("color") || text.contains("-gradient(");
         let color = |part: &str| {
             if !colored {
                 return None;
@@ -4014,6 +4166,30 @@ impl<'b, 'a> Builder<'b, 'a> {
             ))
         };
         crate::other::computed(text, &px, &color, &ValueCtx { base }).into()
+    }
+
+    /// A `<position>` with its keywords as percentages (`left 10px` stays
+    /// a sum of both).
+    fn position_text(&self, text: &str) -> String {
+        let Some((x, y)) = crate::cssom_value::position(text) else {
+            return text.to_owned();
+        };
+        let axis = |part: &str| {
+            let (side, offset) = part.split_once(' ').unwrap_or((part, ""));
+            let far = matches!(side, "right" | "bottom");
+            let length = |t: &str| crate::other::length_of(t).and_then(|l| self.lin(&l));
+            let lin = match side {
+                "left" | "top" => Lin::linear(0.0, 0.0),
+                "right" | "bottom" => Lin::linear(0.0, 1.0),
+                "center" => Lin::linear(0.0, 0.5),
+                t => return length(t).map_or_else(|| t.to_owned(), lin_text),
+            };
+            match length(offset) {
+                Some(o) => lin_text(lin.add(if far { o.scale(-1.0) } else { o })),
+                None => lin_text(lin),
+            }
+        };
+        format!("{} {}", axis(&x), axis(&y))
     }
 
     /// Apply running animations and transitions (the interpolation origin
@@ -4227,7 +4403,15 @@ impl<'b, 'a> Builder<'b, 'a> {
                 TransformFn::Scale(a, b) => Some(MOp::Scale(*a, *b)),
                 TransformFn::Rotate(deg) => Some(MOp::Rotate(*deg)),
                 TransformFn::Linear(m) => Some(MOp::Linear(*m)),
-                TransformFn::Flip => None,
+                TransformFn::TranslateZ(z) => {
+                    Some(MOp::TranslateZ(self.lin(z).unwrap_or(zero).resolve(0.0)))
+                }
+                TransformFn::ScaleZ(s) => Some(MOp::ScaleZ(*s)),
+                TransformFn::RotateAxis(axis, deg) => Some(MOp::RotateAxis(*axis, *deg)),
+                TransformFn::Perspective(d) => Some(MOp::Perspective(d.as_ref().map_or(0.0, |d| {
+                    1.0 / self.lin(d).unwrap_or(zero).resolve(0.0).max(1.0)
+                }))),
+                TransformFn::Matrix3d(m) => Some(MOp::Matrix3d(**m)),
             })
             .collect()
     }
@@ -4276,7 +4460,6 @@ impl<'b, 'a> Builder<'b, 'a> {
                 let (transform, matrix) = self.ops_to_transform(&ops);
                 self.s.transform = transform;
                 self.s.transform_matrix = matrix;
-                self.s.transform_flipped = false;
             }
             (MotionProp::Width, MotionValue::LengthAuto(v)) => self.s.width = v,
             (MotionProp::Height, MotionValue::LengthAuto(v)) => self.s.height = v,
@@ -4298,7 +4481,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
     }
 
-    /// The computed transform fields of an interpolated list.
+    /// The computed transform fields of a list: the translations and scales
+    /// composed left to right (`p ↦ S·p + T`, each translation scaled by
+    /// the scales before it), and the whole list when it does more.
     fn ops_to_transform(&self, ops: &[MOp]) -> (Option<Transform>, Option<Arc<[TransformOp]>>) {
         let (mut sx, mut sy) = (1.0f32, 1.0f32);
         let (mut tx, mut ty) = (Lin::linear(0.0, 0.0), Lin::linear(0.0, 0.0));
@@ -4310,34 +4495,31 @@ impl<'b, 'a> Builder<'b, 'a> {
                     ty = ty.add(y.scale(sy));
                 }
                 MOp::Scale(a, b) => {
-                    if *a < 0.0 || *b < 0.0 {
-                        general = true;
-                    }
+                    general |= *a < 0.0 || *b < 0.0;
                     sx *= a;
                     sy *= b;
                 }
                 MOp::Rotate(deg) => general |= deg.rem_euclid(360.0) != 0.0,
                 MOp::Linear(_) => general = true,
+                MOp::Matrix3d(m) => {
+                    general = true;
+                    tx = tx.add(Lin::linear(m[12] * sx, 0.0));
+                    ty = ty.add(Lin::linear(m[13] * sy, 0.0));
+                }
+                MOp::RotateAxis(_, deg) => general |= *deg != 0.0,
+                MOp::TranslateZ(z) => general |= *z != 0.0,
+                MOp::ScaleZ(s) => general |= *s != 1.0,
+                MOp::Perspective(k) => general |= *k != 0.0,
             }
         }
-        let transform = (sx >= 0.0 && sy >= 0.0).then(|| Transform {
-            scale_x: sx,
-            scale_y: sy,
+        let transform = Transform {
+            scale_x: sx.abs(),
+            scale_y: sy.abs(),
             translate_x: lin_to_lp(tx),
             translate_y: lin_to_lp(ty),
-        });
-        let matrix = general.then(|| {
-            ops.iter()
-                .map(|op| match op {
-                    MOp::Translate(x, y) => TransformOp::Translate(lin_to_lp(*x), lin_to_lp(*y)),
-                    MOp::Scale(a, b) => TransformOp::Scale(*a, *b),
-                    MOp::Rotate(deg) => TransformOp::Linear(rotation_matrix(*deg)),
-                    MOp::Linear(m) => TransformOp::Linear(*m),
-                })
-                .collect::<Vec<_>>()
-                .into()
-        });
-        (transform, matrix)
+        };
+        let matrix = general.then(|| crate::motion::computed_ops(ops).into());
+        (Some(transform), matrix)
     }
 
     fn resolve_unparsed(
@@ -4428,70 +4610,14 @@ impl<'b, 'a> Builder<'b, 'a> {
         spec.eval(&self.lctx_for(spec))
     }
 
-    /// Computed `transform` of the supported functions: composed left to
-    /// right into one scale and one translation (`p ↦ S·p + T`, each
-    /// translation scaled by the scales before it); `None` (= `none`) for
-    /// a negative scale.
-    fn transform(&self, fns: &[TransformFn]) -> Option<Transform> {
-        let zero = Lin::linear(0.0, 0.0);
-        let (mut sx, mut sy) = (1.0f32, 1.0f32);
-        let (mut tx, mut ty) = (zero, zero);
-        for f in fns {
-            match f {
-                TransformFn::Translate(x, y) => {
-                    tx = tx.add(self.lin(x).unwrap_or(zero).scale(sx));
-                    ty = ty.add(self.lin(y).unwrap_or(zero).scale(sy));
-                }
-                TransformFn::Scale(a, b) => {
-                    if *a < 0.0 || *b < 0.0 {
-                        return None;
-                    }
-                    sx *= a;
-                    sy *= b;
-                }
-                TransformFn::Flip | TransformFn::Linear(_) | TransformFn::Rotate(_) => {}
-            }
-        }
-        Some(Transform {
-            scale_x: sx,
-            scale_y: sy,
-            translate_x: lin_to_lp(tx),
-            translate_y: lin_to_lp(ty),
-        })
-    }
-
-    /// The whole list as painted when it rotates, skews or mirrors (see
-    /// [`ComputedStyle::transform_matrix`]); `None` for axis-aligned lists.
-    fn transform_ops(&self, fns: &[TransformFn]) -> Option<Arc<[TransformOp]>> {
-        let general = fns.iter().any(|f| match f {
-            TransformFn::Linear(_) | TransformFn::Rotate(_) => true,
-            TransformFn::Scale(a, b) => *a < 0.0 || *b < 0.0,
-            _ => false,
-        });
-        if !general {
-            return None;
-        }
-        let zero = Lin::linear(0.0, 0.0);
-        let lp = |l: &LenSpec| lin_to_lp(self.lin(l).unwrap_or(zero));
-        Some(
-            fns.iter()
-                .filter_map(|f| match f {
-                    TransformFn::Translate(x, y) => Some(TransformOp::Translate(lp(x), lp(y))),
-                    TransformFn::Scale(a, b) => Some(TransformOp::Scale(*a, *b)),
-                    TransformFn::Rotate(deg) => Some(TransformOp::Linear(rotation_matrix(*deg))),
-                    TransformFn::Linear(m) => Some(TransformOp::Linear(*m)),
-                    TransformFn::Flip => None,
-                })
-                .collect(),
-        )
-    }
-
     /// `<length-percentage> | auto` → computed.
     fn lpa(&self, spec: &LenSpec) -> LengthPercentageAuto {
         match spec {
             LenSpec::MinContent => return LengthPercentageAuto::MinContent,
             LenSpec::MaxContent => return LengthPercentageAuto::MaxContent,
             LenSpec::FitContent => return LengthPercentageAuto::FitContent,
+            // `finish` takes the margins off.
+            LenSpec::Stretch => return LengthPercentageAuto::Percent(1.0),
             _ => {}
         }
         if let LenSpec::Len(l) = spec
@@ -4675,6 +4801,11 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         let i = side(prop);
         let scheme = self.s.color_scheme;
+        if let (P::Width | P::Height | P::MinWidth | P::MinHeight | P::MaxWidth | P::MaxHeight, V::Length(l)) =
+            (prop, v)
+        {
+            self.f.stretch[stretch_slot(prop)] = *l == LenSpec::Stretch;
+        }
         match (prop, v) {
             (P::Display, V::Display(d, flow_root)) => {
                 self.s.display = *d;
@@ -4738,7 +4869,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             (P::BackfaceVisibility, V::Flag(hidden)) => self.s.backface_hidden = *hidden,
             (P::Isolation, V::Flag(f)) => self.f.isolate_parts[0] = *f,
-            (P::WillChange, V::Flag(f)) => self.f.isolate_parts[1] = *f,
+            (P::WillChange, V::Integer(bits)) => {
+                self.f.isolate_parts[1] = bits & 1 != 0;
+                self.f.will_contain = bits & 2 != 0;
+            }
             (P::Contain, V::Integer(bits)) => {
                 use lumen_common::style::Contain as C;
                 let bits = *bits as u8;
@@ -4747,21 +4881,19 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.s.contain = C(bits);
             }
             (P::Transform, V::Transform(t)) => {
-                self.s.transform = t.as_deref().and_then(|fns| self.transform(fns));
-                self.s.transform_matrix = t.as_deref().and_then(|fns| self.transform_ops(fns));
-                self.s.transform_flipped = t.as_deref().is_some_and(|fns| {
-                    fns.iter()
-                        .filter(|f| matches!(f, TransformFn::Flip))
-                        .count()
-                        % 2
-                        == 1
-                });
                 self.f.transform_parts[3] = t.clone();
             }
             (P::Translate, V::Transform(t)) => {
                 self.f.transform_parts[0] = t.clone();
-                if let Some([TransformFn::Translate(x, y)]) = t.as_deref() {
+                if let Some([TransformFn::Translate(x, y), z @ ..]) = t.as_deref() {
+                    let z = match z {
+                        [TransformFn::TranslateZ(z)] => self.lp(z),
+                        _ => LengthPercentage::ZERO,
+                    };
                     let text = match (self.lp(x), self.lp(y)) {
+                        (x, y) if z != LengthPercentage::ZERO => {
+                            format!("{} {} {}", lp_text(x), lp_text(y), lp_text(z))
+                        }
                         (x, LengthPercentage::Px(0.0)) => lp_text(x),
                         (x, y) => format!("{} {}", lp_text(x), lp_text(y)),
                     };
@@ -4771,10 +4903,11 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             (P::Rotate, V::Transform(t)) => self.f.transform_parts[1] = t.clone(),
             (P::Scale, V::Transform(t)) => self.f.transform_parts[2] = t.clone(),
-            (P::TransformOrigin, V::Origin(x, y)) => {
+            (P::TransformOrigin, V::Origin(x, y, z)) => {
                 self.s.transform_origin = TransformOrigin {
                     x: self.lp(x),
                     y: self.lp(y),
+                    z: self.lin(z).map_or(0.0, |l| l.resolve(0.0)),
                 }
             }
             (P::Top | P::Right | P::Bottom | P::Left, V::Length(l)) => {
@@ -4985,11 +5118,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             (P::FontFamily, V::FontFamily(f)) => self.s.font_family = f.clone(),
             (P::FontSize, V::Length(l)) => {
                 let pf = self.parent.font_size;
-                let (ex, ch) = if l.needs_metrics() {
-                    let (ex, ch, _) = self.ctx.font_metrics(self.parent);
-                    (ex, ch)
+                let (ex, ch, _, cap) = if l.needs_metrics() {
+                    self.ctx.font_metrics(self.parent)
                 } else {
-                    (pf * 0.5, pf * 0.5)
+                    (0.0, 0.0, 0.0, 0.0)
                 };
                 let (cqw, cqh) = self.cq_units(l);
                 let lctx = LenCtx {
@@ -5001,6 +5133,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                     },
                     ex,
                     ch,
+                    cap,
                     vw: self.ctx.media.viewport.width,
                     vh: self.ctx.media.viewport.height,
                     cqw,
@@ -5463,27 +5596,123 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
     }
 
+    /// `offset-path: path()` as transform functions about the
+    /// `transform-origin`: the box's anchor point moves to the point at
+    /// `offset-distance` (the path starts at the box's top-left corner) and
+    /// turns with the path (`offset-rotate`). Paths laid out in the
+    /// containing block (`ray()`, shapes, boxes) are not followed.
+    fn offset_ops(&self) -> Vec<MOp> {
+        let text = |name: &str| self.s.property_text(name).map(|t| &**t);
+        let path = text("offset-path")
+            .and_then(|t| t.strip_prefix("path(")?.split_once(')'))
+            .and_then(|(d, _)| crate::cssom_value::unquote(&d[d.find('"')?..]))
+            .and_then(|d| crate::properties::path_lines(&d));
+        let Some(lines) = path else { return Vec::new() };
+        let distance = text("offset-distance")
+            .and_then(crate::other::length_of)
+            .and_then(|l| self.lin(&l))
+            .unwrap_or(Lin::linear(0.0, 0.0));
+        let Some((x, y, angle)) = crate::motion::along(&lines, distance) else {
+            return Vec::new();
+        };
+        let turn = text("offset-rotate").map_or(angle, |t| {
+            let fixed = t
+                .trim_start_matches("auto ")
+                .trim_end_matches("deg")
+                .parse()
+                .unwrap_or(0.0);
+            fixed + if t.starts_with("auto") { angle } else { 0.0 }
+        });
+        let origin = self.s.transform_origin;
+        let (ox, oy) = (
+            crate::motion::lp_to_lin(origin.x),
+            crate::motion::lp_to_lin(origin.y),
+        );
+        let less = |a: Lin, b: Lin| a.add(b.scale(-1.0));
+        let to = MOp::Translate(
+            less(Lin::linear(x, 0.0), ox),
+            less(Lin::linear(y, 0.0), oy),
+        );
+        let mut ops = vec![to, MOp::Rotate(turn)];
+        let anchor = text("offset-anchor").and_then(|t| {
+            let (x, y) = t.split_once(' ')?;
+            let at = |t: &str| self.lin(&crate::other::length_of(t)?);
+            Some((at(x)?, at(y)?))
+        });
+        if let Some((ax, ay)) = anchor {
+            ops.push(MOp::Translate(less(ox, ax), less(oy, ay)));
+        }
+        ops
+    }
+
+    /// `perspective` and `transform-style`, and whether the box contains its
+    /// out-of-flow descendants.
+    fn finish_space(&mut self) {
+        use lumen_common::style::{Contain as C, Space};
+        let s = &mut self.s;
+        let contain = s.contain.0 & (C::PAINT | C::LAYOUT | C::STRICT | C::CONTENT) != 0;
+        s.contains_fixed = contain
+            || self.f.will_contain
+            || !s.filter.is_empty()
+            || !s.backdrop_filter.is_empty();
+        if s.texts.is_none() {
+            return;
+        }
+        let s = &self.s;
+        let length = |t: &str| Some(lin_to_lp(self.lin(&crate::other::length_of(t)?)?));
+        let perspective = s
+            .property_text("perspective")
+            .and_then(|t| length(t))
+            .map(|l| l.resolve(0.0));
+        // Whatever groups its contents flattens them.
+        let shown = |o: Overflow| matches!(o, Overflow::Visible | Overflow::Clip);
+        let preserve = s
+            .property_text("transform-style")
+            .is_some_and(|t| &**t == "preserve-3d")
+            && shown(s.overflow_x)
+            && shown(s.overflow_y)
+            && s.opacity >= 1.0
+            && s.filter.is_empty()
+            && s.clip_path.is_none()
+            && s.clip.is_none()
+            && s.mask_image.is_none()
+            && s.mix_blend_mode == lumen_common::style::BlendMode::Normal
+            && !self.f.isolate_parts[0]
+            && s.contain.0 & (C::PAINT | C::STRICT | C::CONTENT) == 0;
+        let space = (perspective.is_some() || preserve).then(|| {
+            let center = LengthPercentage::Percent(0.5);
+            let origin = s.property_text("perspective-origin").and_then(|t| {
+                let (x, y) = crate::cssom_value::position(t)?;
+                Some((length(&x)?, length(&y)?))
+            });
+            let (origin_x, origin_y) = origin.unwrap_or((center, center));
+            Arc::new(Space {
+                perspective,
+                origin_x,
+                origin_y,
+                preserve,
+            })
+        });
+        self.s.contains_fixed |= space.is_some();
+        self.s.space = space;
+    }
+
     fn finish(mut self) -> (ComputedStyle, Option<GridNames>) {
         let parent = self.parent;
         self.s.isolate = self.f.isolate_parts.iter().any(|&f| f);
-        if let [t, r, s, fns] = &self.f.transform_parts
-            && (t.is_some() || r.is_some() || s.is_some())
-        {
-            // `translate`, `rotate`, `scale`, then `transform`.
-            let all: Vec<TransformFn> = [t, r, s, fns]
-                .into_iter()
-                .flatten()
-                .flat_map(|l| l.iter().cloned())
-                .collect();
-            self.s.transform = self.transform(&all);
-            self.s.transform_matrix = self.transform_ops(&all);
-            self.s.transform_flipped = all
-                .iter()
-                .filter(|f| matches!(f, TransformFn::Flip))
-                .count()
-                % 2
-                == 1;
+        let offset = self.offset_ops();
+        if self.f.transform_parts.iter().any(Option::is_some) || !offset.is_empty() {
+            // `translate`, `rotate`, `scale`, the offset path, `transform`.
+            let mut all: Vec<MOp> = Vec::new();
+            for (k, part) in self.f.transform_parts.iter().enumerate() {
+                if k == 3 {
+                    all.extend(&offset);
+                }
+                all.extend(self.transform_fn_ops(part.as_deref().unwrap_or(&[])));
+            }
+            (self.s.transform, self.s.transform_matrix) = self.ops_to_transform(&all);
         }
+        self.finish_space();
         if let Some(extras) = self.f.image_extras.take() {
             let layers: Vec<ImageLayer> = extras
                 .layers
@@ -5508,6 +5737,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 .iter()
                 .map(|s| Arc::new(self.gradient_layer(s)))
                 .collect();
+        }
+        for (k, _) in self.f.stretch.iter().enumerate().filter(|(_, on)| **on) {
+            stretch_size(&mut self.s, k);
         }
         let s = &mut self.s;
 

@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::dom::{ChangeLog, Document, NodeId};
 use crate::geom::{Affine, AxisTransform, Edges, Rect, Size};
+use crate::matrix::{Mat4, Projective};
 use crate::text::TextSystem;
 use crate::{Error, Result, Url};
 
@@ -412,41 +413,85 @@ impl Transform {
     }
 }
 
-/// One function of a `transform` list that rotates or skews (see
-/// [`ComputedStyle::transform_matrix`]).
+/// One function of a `transform` list that does more than move and grow
+/// the box along its axes (see [`ComputedStyle::transform_matrix`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
     Translate(LengthPercentage, LengthPercentage),
     Scale(f32, f32),
     /// The linear part `(a, b, c, d)` of a rotation, skew or `matrix()`.
     Linear([f32; 4]),
+    /// `translateZ()` in px.
+    TranslateZ(f32),
+    ScaleZ(f32),
+    /// A rotation about an axis other than z, in degrees.
+    RotateAxis([f32; 3], f32),
+    /// `perspective()`: one over the distance in px (0 = `none`).
+    Perspective(f32),
+    Matrix3d(Box<[f32; 16]>),
 }
 
-/// The full 2D map of a `transform` list `ops` of an element with border
-/// box `rect` (document px) about `origin`.
-pub fn transform_affine(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Affine {
-    let ox = rect.x + origin.x.resolve(rect.width);
-    let oy = rect.y + origin.y.resolve(rect.height);
-    let mut m = Affine::translate(ox, oy);
+/// The matrix of a `transform` list `ops` of an element with border box
+/// `rect` (document px) about `origin`.
+pub fn transform_mat4(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Mat4 {
+    let mut m = Mat4::IDENTITY;
     for op in ops {
         let step = match op {
-            TransformOp::Translate(x, y) => {
-                Affine::translate(x.resolve(rect.width), y.resolve(rect.height))
+            TransformOp::Translate(x, y) => Mat4::translate(
+                f64::from(x.resolve(rect.width)),
+                f64::from(y.resolve(rect.height)),
+                0.0,
+            ),
+            TransformOp::Scale(a, d) => Mat4::scale(f64::from(*a), f64::from(*d), 1.0),
+            TransformOp::Linear([a, b, c, d]) => {
+                Mat4::of_affine(&Affine([*a, *b, *c, *d, 0.0, 0.0]))
             }
-            TransformOp::Scale(a, d) => Affine([*a, 0.0, 0.0, *d, 0.0, 0.0]),
-            TransformOp::Linear([a, b, c, d]) => Affine([*a, *b, *c, *d, 0.0, 0.0]),
+            TransformOp::TranslateZ(z) => Mat4::translate(0.0, 0.0, f64::from(*z)),
+            TransformOp::ScaleZ(s) => Mat4::scale(1.0, 1.0, f64::from(*s)),
+            TransformOp::RotateAxis(axis, deg) => {
+                Mat4::rotate(axis.map(f64::from), f64::from(*deg))
+            }
+            TransformOp::Perspective(k) if *k <= 0.0 => continue,
+            TransformOp::Perspective(k) => Mat4::perspective(1.0 / f64::from(*k)),
+            TransformOp::Matrix3d(m) => Mat4(m.map(f64::from)),
         };
         m = m.after(&step);
     }
-    m.after(&Affine::translate(-ox, -oy))
+    let ox = rect.x + origin.x.resolve(rect.width);
+    let oy = rect.y + origin.y.resolve(rect.height);
+    m.about(f64::from(ox), f64::from(oy), f64::from(origin.z))
 }
 
-/// Computed `transform-origin` against the border box (the z component
-/// is ignored).
+/// What an element does to its children in space: `perspective`,
+/// `perspective-origin` and `transform-style`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    /// `None` = `none`.
+    pub perspective: Option<f32>,
+    pub origin_x: LengthPercentage,
+    pub origin_y: LengthPercentage,
+    /// The used `transform-style` is `preserve-3d` (grouping properties
+    /// such as `opacity` flatten).
+    pub preserve: bool,
+}
+
+impl Space {
+    /// The perspective matrix of an element with border box `rect`.
+    pub fn matrix(&self, rect: &Rect) -> Option<Mat4> {
+        let x = rect.x + self.origin_x.resolve(rect.width);
+        let y = rect.y + self.origin_y.resolve(rect.height);
+        let m = Mat4::perspective(f64::from(self.perspective?));
+        Some(m.about(f64::from(x), f64::from(y), 0.0))
+    }
+}
+
+/// Computed `transform-origin` against the border box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransformOrigin {
     pub x: LengthPercentage,
     pub y: LengthPercentage,
+    /// px.
+    pub z: f32,
 }
 
 impl TransformOrigin {
@@ -454,6 +499,7 @@ impl TransformOrigin {
     pub const CENTER: TransformOrigin = TransformOrigin {
         x: LengthPercentage::Percent(0.5),
         y: LengthPercentage::Percent(0.5),
+        z: 0.0,
     };
 }
 
@@ -1220,12 +1266,12 @@ pub enum FilterOp {
     Brightness(f32),
     Contrast(f32),
     /// Not a filter: the layer composites onto its backdrop with this
-    /// `mix-blend-mode` (the last op but an [`FilterOp::Affine`]).
+    /// `mix-blend-mode` (the last op but an [`FilterOp::Map`]).
     Blend(BlendMode),
     /// Not a filter: the layer is drawn through this map (device-independent
-    /// document coordinates; a `transform` that rotates or skews; always
-    /// the last op).
-    Affine(Affine),
+    /// document coordinates; a `transform` that rotates, skews or leaves
+    /// the plane; always the last op).
+    Map(Projective),
     /// Gaussian blur; the value is the standard deviation.
     Blur(f32),
     DropShadow {
@@ -2155,19 +2201,20 @@ pub struct ComputedStyle {
     /// `None` = `auto`.
     pub z_index: Option<i32>,
     /// `transform` (see [`Transform`] for the supported subset); `None` =
-    /// `none`. Not `none` makes the element a stacking context and the
-    /// containing block of its absolutely positioned and fixed
-    /// descendants.
+    /// `none`. Not `none` makes the element a stacking context.
     pub transform: Option<Transform>,
     pub transform_origin: TransformOrigin,
-    /// The transform turns the element's back to the viewer (an odd number
-    /// of half turns about the x or y axis; such rotations are otherwise
-    /// not rendered).
-    pub transform_flipped: bool,
-    /// The whole `translate`/`scale`/`transform` list when it rotates or
-    /// skews: [`ComputedStyle::transform`] keeps its translations and
-    /// scales for layout and hit testing, painting applies the full map.
+    /// The whole `translate`/`rotate`/`scale`/offset/`transform` list when
+    /// it does more than translate and scale up from zero:
+    /// [`ComputedStyle::transform`] keeps those parts for painting in place,
+    /// the rest is a map applied to the painted box ([`crate::planes`]).
     pub transform_matrix: Option<Arc<[TransformOp]>>,
+    /// `perspective` and `transform-style: preserve-3d`; `None` = neither.
+    pub space: Option<Arc<Space>>,
+    /// The box is the containing block of its absolutely positioned and
+    /// fixed descendants without being positioned itself: `transform`,
+    /// `perspective`, `filter`, `contain: paint`, `will-change: transform`, ….
+    pub contains_fixed: bool,
     /// `backface-visibility: hidden`.
     pub backface_hidden: bool,
     /// `display: flow-root` (a block establishing a block formatting
@@ -2497,7 +2544,8 @@ impl Default for ComputedStyle {
             z_index: None,
             transform: None,
             transform_origin: TransformOrigin::CENTER,
-            transform_flipped: false,
+            space: None,
+            contains_fixed: false,
             transform_matrix: None,
             backface_hidden: false,
             isolate: false,
@@ -2733,6 +2781,12 @@ impl ComputedStyle {
         }
         let kept: Vec<PropertyText> = texts.iter().filter(|t| t.inherited).cloned().collect();
         (!kept.is_empty()).then(|| kept.into())
+    }
+
+    /// Whether a box of this style contains its absolutely positioned and
+    /// fixed descendants even when it is not positioned.
+    pub fn contains_out_of_flow(&self) -> bool {
+        self.transform.is_some() || self.contains_fixed
     }
 
     /// The [`PropertyText`] of `name`.

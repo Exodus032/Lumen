@@ -56,7 +56,6 @@ const RADIUS: &str = "auto | <length-percentage[0]>";
 
 /// Sorted by name.
 pub(crate) const OTHERS: &[Other] = &[
-    own("-webkit-app-region", "none | drag | no-drag"),
     own(
         "-webkit-box-align",
         "stretch | start | end | center | baseline",
@@ -692,6 +691,10 @@ pub(crate) fn computed(
         }
         let first = part.as_bytes()[0];
         let numeric = first.is_ascii_digit() || matches!(first, b'-' | b'.' | b'+');
+        if is_image_fn(part) {
+            out.push_str(&image(part, color, ctx));
+            continue;
+        }
         let done = if numeric || part.ends_with(')') {
             px(part)
         } else {
@@ -703,6 +706,55 @@ pub(crate) fn computed(
         }
     }
     out
+}
+
+fn is_image_fn(part: &str) -> bool {
+    let name = part.split('(').next().unwrap_or_default();
+    part.ends_with(')')
+        && (name.ends_with("-gradient") || matches!(name, "image-set" | "-webkit-image-set"))
+}
+
+/// A canonical gradient or `image-set()` with computed colors, absolute
+/// URLs and resolutions in `dppx`.
+fn image(part: &str, color: &dyn Fn(&str) -> Option<String>, ctx: &ValueCtx<'_>) -> String {
+    let Some((name, args)) = part.strip_suffix(')').and_then(|p| p.split_once('(')) else {
+        return part.to_owned();
+    };
+    let word = |w: &str| {
+        if is_image_fn(w) {
+            return image(w, color, ctx);
+        }
+        let resolution = w.strip_suffix('x').filter(|n| n.parse::<f64>().is_ok());
+        match resolution {
+            Some(n) if name.ends_with("image-set") => format!("{n}dppx"),
+            _ => color(w)
+                .or_else(|| url(w, ctx))
+                .unwrap_or_else(|| w.to_owned()),
+        }
+    };
+    let args: Vec<String> = crate::cssom_value::split_top(args, ',')
+        .into_iter()
+        .map(|a| {
+            let words = crate::cssom_value::split_top(a, ' ');
+            words.into_iter().map(word).collect::<Vec<_>>().join(" ")
+        })
+        .collect();
+    format!("{name}({})", args.join(", "))
+}
+
+/// The computed text of a color that needs no element.
+pub(crate) fn fixed_color(part: &str) -> Option<String> {
+    use crate::values::ColorSpec;
+    let mut i = Parser::new(part);
+    match parse_color(&mut i).ok()? {
+        ColorSpec::Rgba(c) if i.is_exhausted() => Some(crate::cssom_value::rgb_text(
+            f64::from(c.r),
+            f64::from(c.g),
+            f64::from(c.b),
+            f64::from(c.a) / 255.0,
+        )),
+        _ => None,
+    }
 }
 
 /// `url(…)` as `getComputedStyle()` prints it: absolute, but a fragment

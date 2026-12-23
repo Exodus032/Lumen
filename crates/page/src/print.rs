@@ -617,6 +617,7 @@ mod tests {
             padding: EdgeSizes::ZERO,
             kind,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         }
     }

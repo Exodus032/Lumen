@@ -70,6 +70,8 @@ pub(crate) struct Frame {
     /// Used margins of the box: the boundary is positioned by this frame,
     /// but the fragment carries the margin a full layout would give it.
     margin: EdgeSizes,
+    /// [`Fragment::sub`] of the box; a free bottom edge has the top's.
+    sub: [i8; 4],
 }
 
 impl Frame {
@@ -88,6 +90,10 @@ impl Frame {
                 _ => unreachable!("free-height boundary with a relative bottom padding"),
             };
         }
+        let mut sub = emit::sub_pixels(&f.exact_rect(), &r);
+        if !fixed_height {
+            sub[3] = sub[1];
+        }
         Frame {
             x: r.x,
             y: r.y,
@@ -96,6 +102,7 @@ impl Frame {
             border,
             padding,
             margin: f.margin,
+            sub,
         }
     }
 }
@@ -351,6 +358,7 @@ pub(crate) fn layout_boundary(
         // it); the full layout's margin goes on the fragment so the
         // scrollable overflow of its ancestors matches a full layout.
         first.margin = frame.margin;
+        first.sub = frame.sub;
     }
     Some(out)
 }

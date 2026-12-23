@@ -470,6 +470,7 @@ impl FakeLayout {
                 padding: EdgeSizes::ZERO,
                 kind,
                 margin: EdgeSizes::ZERO,
+                sub: [0; 4],
                 children: Vec::new(),
             });
             tree.root.get_or_insert(fid);

@@ -2295,7 +2295,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         // (Inline boxes keep their specified margins, as in Chrome.)
         let edges = if pseudo.is_none()
             && style.display != lumen_common::style::Display::Inline
-            && (prop.starts_with("margin") || prop.starts_with("padding"))
+            && (prop.starts_with("margin")
+                || prop.starts_with("padding")
+                || matches!(&*prop, "width" | "height" | "inline-size" | "block-size"))
         {
             sh.host.borrow_mut().layout_edges(id)
         } else {
@@ -2324,9 +2326,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             }
             Some(t) => css::with_line_names(&t.rows, &style, false),
             None => edges
-                .and_then(|(m, p)| css::used_edge(&prop, m, p))
+                .and_then(|(m, p)| css::used_edge(&style, &prop, m, p))
                 .or_else(|| insets.and_then(|i| css::used_inset(&style, &prop, i)))
-                .or_else(|| css::value_of(&style, &prop, rect, replaced))
+                .or_else(|| css::value_of(&style, &prop, rect, edges.map(|(_, p)| p), replaced))
                 .unwrap_or_default(),
         };
         let item = || flex_or_grid_item(&sh, id);
@@ -2382,9 +2384,9 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                     }
                     (Some(t), "grid-template-rows") => css::with_line_names(&t.rows, &style, false),
                     _ => edges
-                        .and_then(|(m, pad)| css::used_edge(p, m, pad))
+                        .and_then(|(m, pad)| css::used_edge(&style, p, m, pad))
                         .or_else(|| insets.and_then(|i| css::used_inset(&style, p, i)))
-                        .or_else(|| css::value_of(&style, p, rect, replaced))
+                        .or_else(|| css::value_of(&style, p, rect, edges.map(|(_, pad)| pad), replaced))
                         .unwrap_or_default(),
                 };
                 vec![

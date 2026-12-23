@@ -2771,7 +2771,7 @@ impl DocState {
         loop {
             let f = &fragments[i];
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
-            let transformed = is_box && f.style.transform.is_some();
+            let transformed = is_box && f.style.contains_out_of_flow();
             let contains = i != own
                 && match position {
                     Position::Fixed => transformed,
@@ -3075,15 +3075,13 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_style_query();
         self.flush_layout();
-        self.layout
-            .first_fragment_for(node)
-            .map(|f| (f.margin, f.padding))
+        self.layout.used_edges(node)
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
         self.update_style_query();
         self.flush_layout();
-        self.layout.first_fragment_for(node).map(|f| f.rect)
+        self.layout.first_fragment_for(node).map(|f| f.exact_rect())
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
@@ -3101,6 +3099,9 @@ impl ScriptHost for DocState {
         // An inline element is all its boxes, block-level children included.
         let boxes = if is_inline {
             self.layout_rects(node)
+                .into_iter()
+                .map(|r| r.snapped())
+                .collect()
         } else {
             Vec::new()
         };
@@ -3965,6 +3966,7 @@ fn stacks(s: &ComputedStyle) -> bool {
     s.opacity < 1.0
         || !s.mask_image.is_none()
         || s.transform.is_some()
+        || s.space.is_some()
         || !s.filter.is_empty()
         || s.clip_path.is_some()
         || s.isolate
@@ -4053,6 +4055,7 @@ mod tests {
             padding: EdgeSizes::ZERO,
             kind: FragmentKind::Box,
             margin: EdgeSizes::ZERO,
+            sub: [0; 4],
             children: Vec::new(),
         }
     }

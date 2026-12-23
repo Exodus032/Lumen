@@ -11,12 +11,14 @@ use std::sync::Arc;
 
 use crate::Url;
 use crate::dom::{Document, NodeId};
-use crate::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
+use crate::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
+use crate::matrix::Projective;
+use crate::planes::{Planes, transformable};
 use crate::image::ImageRef;
 use crate::media::{VideoMap, VideoSurfaceRef};
 use crate::style::{
     BlendMode, ComputedStyle, Contain, ContainerSize, Display, Float, Overflow, PointerEvents,
-    Position, StyleMap, Visibility, transform_affine,
+    Position, StyleMap, Visibility, transform_mat4,
 };
 use crate::text::{FontKey, FontMetrics, TextSystem};
 
@@ -210,6 +212,11 @@ pub struct Fragment {
     /// Used margins (px) resolved by layout; the scrollable overflow of an
     /// ancestor includes this fragment's margin box (CSS Overflow 3).
     pub margin: EdgeSizes,
+    /// How far the border box's edges as laid out (left, top, right,
+    /// bottom) are from those of [`Self::rect`], in 1/64 px: `rect` is
+    /// snapped to whole px, script reads the box itself
+    /// ([`Self::exact_rect`]).
+    pub sub: [i8; 4],
     /// In paint (document) order.
     pub children: Vec<FragmentId>,
 }
@@ -222,6 +229,23 @@ impl Fragment {
     pub fn content_box(&self) -> Rect {
         self.padding_box().deflate(&self.padding)
     }
+
+    /// The border box before snapping, on Chrome's 1/64 px grid.
+    pub fn exact_rect(&self) -> Rect {
+        let [x0, y0, x1, y1] = self.sub.map(|v| f32::from(v) / 64.0);
+        Rect::new(
+            self.rect.x + x0,
+            self.rect.y + y0,
+            self.rect.width + x1 - x0,
+            self.rect.height + y1 - y0,
+        )
+    }
+}
+
+/// `v` cut to the 1/64 px grid (Chrome's `LayoutUnit`), tolerating the
+/// error of `f32` sums.
+pub fn layout_unit(v: f32) -> f32 {
+    (v * 64.0 + 0.05).floor() / 64.0
 }
 
 /// Width of the classic scrollbar Lumen paints (Chrome on Windows reserves
@@ -365,13 +389,14 @@ pub struct LayoutTree {
     /// Editing geometry of the focused text control, if any (phase 3).
     pub text_control: Option<Box<TextControlGeometry>>,
     /// CSS transforms: `(fragment, its own transform)` for every fragment
-    /// of an element whose `transform` is not `none`, ascending by
-    /// fragment, resolved by [`crate::style::Transform::resolve`] against
+    /// of an element whose `transform` does something, ascending by
+    /// fragment, the axis-aligned part resolved by [`crate::style::Transform::resolve`] against
     /// the fragment's `rect`. All geometry in the tree (rects, glyphs, caret
     /// geometry) is untransformed layout geometry; a fragment is painted
     /// and hit where its own and all its ancestors' transforms (innermost
-    /// first) map it — see [`LayoutTree::accumulated_transforms`]. Empty
-    /// on pages without transforms.
+    /// first) map it — see [`LayoutTree::plane_transforms`]; what is not
+    /// axis-aligned in them comes on top ([`crate::planes`]). Empty on
+    /// pages without transforms.
     pub transforms: Vec<(FragmentId, AxisTransform)>,
     /// Per inner scroll-container element: its **scrollable overflow rect**
     /// in absolute document px — the padding box grown to cover the margin
@@ -445,41 +470,59 @@ impl LayoutTree {
             let Some(t) = f.style.transform.as_ref() else {
                 continue;
             };
-            let inline_box =
-                matches!(f.kind, FragmentKind::Box) && f.style.display == Display::Inline;
-            if f.node.is_none() || matches!(f.kind, FragmentKind::Text(_)) || inline_box {
+            if !transformable(f) {
                 continue;
             }
             let own = t.resolve(f.style.transform_origin, &f.rect);
-            if !own.is_identity() {
+            if !own.is_identity() || f.style.transform_matrix.is_some() {
                 self.transforms.push((FragmentId(i as u32), own));
             }
         }
     }
 
-    /// The transform mapping each fragment's layout geometry to where it is
-    /// painted (index = fragment): its own [`Self::transforms`] entry, then
-    /// its ancestors' outwards. `None` when nothing is transformed.
-    pub fn accumulated_transforms(&self) -> Option<Vec<AxisTransform>> {
+    /// Every fragment's parent in painting (index = fragment): top-layer
+    /// roots are independent of their DOM ancestors.
+    fn paint_parents(&self, parent: &mut Vec<u32>) {
+        let n = self.fragments.len();
+        parent.clear();
+        parent.resize(n, NO_PARENT);
+        for (i, f) in self.fragments.iter().enumerate() {
+            for c in &f.children {
+                if c.index() > i && c.index() < n {
+                    parent[c.index()] = i as u32;
+                }
+            }
+        }
+        for &root in &self.top_layer {
+            if let Some(slot) = parent.get_mut(root.index()) {
+                *slot = NO_PARENT;
+            }
+        }
+    }
+
+    /// The axis-aligned map from each fragment's layout geometry to its
+    /// plane (index = fragment): its own [`Self::transforms`] entry, the
+    /// scroll translation `shifts` ([`Self::scroll_shifts`]) and its
+    /// ancestors' outwards. `None` when nothing is transformed (then only
+    /// `shifts` applies). `parent`: [`Self::paint_parents`].
+    pub fn plane_transforms(
+        &self,
+        parent: &[u32],
+        shifts: Option<&[Point]>,
+    ) -> Option<Vec<AxisTransform>> {
         if self.transforms.is_empty() {
             return None;
         }
-        let n = self.fragments.len();
-        let mut acc = vec![AxisTransform::IDENTITY; n];
+        let mut acc: Vec<AxisTransform> = Vec::with_capacity(self.fragments.len());
         let mut own = self.transforms.iter().peekable();
-        for i in 0..n {
-            if let Some(&&(id, t)) = own.peek()
-                && id.index() == i
-            {
-                acc[i] = t.then_outer(&acc[i]);
-                own.next();
-            }
-            let a = acc[i];
-            for c in &self.fragments[i].children {
-                if c.index() > i && c.index() < n {
-                    acc[c.index()] = a;
-                }
-            }
+        for (i, &p) in parent.iter().enumerate() {
+            let own = own.next_if(|(id, _)| id.index() == i).map(|(_, t)| t);
+            let base = if p == NO_PARENT {
+                AxisTransform::IDENTITY
+            } else {
+                acc[p as usize]
+            };
+            acc.push(plane_transform(i, p, own, &base, shifts));
         }
         Some(acc)
     }
@@ -508,18 +551,11 @@ impl LayoutTree {
         style: &Arc<ComputedStyle>,
         geometry: &GeometryTables,
     ) -> Vec<Rect> {
-        let acc = geometry
-            .transforms
-            .get_or_init(|| self.accumulated_transforms());
-        let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
         self.fragments
             .iter()
             .enumerate()
             .filter(|(_, f)| f.node == Some(node) && Arc::ptr_eq(&f.style, style))
-            .map(|(i, f)| {
-                let rect = shift_rect(&f.rect, shifts.as_ref().and_then(|s| s.get(i)));
-                acc.as_ref().map_or(rect, |a| a[i].apply_rect(&rect))
-            })
+            .map(|(i, f)| self.painted_in(i, &f.exact_rect(), geometry))
             .collect()
     }
 
@@ -535,12 +571,22 @@ impl LayoutTree {
 
     /// Fragment `i`'s border box as painted.
     pub fn painted_rect_in(&self, i: usize, geometry: &GeometryTables) -> Rect {
-        let rect = self.shifted_rect_in(i, geometry);
-        geometry
-            .transforms
-            .get_or_init(|| self.accumulated_transforms())
-            .as_ref()
-            .map_or(rect, |a| a[i].apply_rect(&rect))
+        self.painted_in(i, &self.fragments[i].rect, geometry)
+    }
+
+    /// The bounds of `rect`, in fragment `i`'s layout coordinates, as
+    /// painted.
+    fn painted_in(&self, i: usize, rect: &Rect, geometry: &GeometryTables) -> Rect {
+        let (axis, planes) = geometry.maps(self);
+        let shifts = geometry.shifts.get_or_init(|| self.scroll_shifts());
+        let rect = match axis {
+            Some(axis) => axis[i].apply_rect(rect),
+            None => shift_rect(rect, shifts.as_ref().and_then(|s| s.get(i))),
+        };
+        match planes.and_then(|p| p.plane_of(i)) {
+            Some(plane) => plane.map.apply_bounds(&rect),
+            None => rect,
+        }
     }
 
     /// Whether fragment `i` is fixed to the viewport.
@@ -639,33 +685,83 @@ impl LayoutTree {
             .fragments
             .iter()
             .position(|f| f.node == Some(node) && Arc::ptr_eq(&f.style, style))?;
-        let rect = self.fragments[i].rect;
-        let rect = shift_rect(&rect, self.scroll_shifts().as_ref().and_then(|s| s.get(i)));
-        Some(
-            self.accumulated_transforms()
-                .map_or(rect, |a| a[i].apply_rect(&rect)),
-        )
+        Some(self.painted_in(i, &self.fragments[i].exact_rect(), &GeometryTables::default()))
     }
 
-    /// The accumulated transform of `node`'s first fragment; `None` when
-    /// it is untransformed or not rendered.
-    pub fn transform_of(&self, node: NodeId) -> Option<AxisTransform> {
-        let acc = self.accumulated_transforms()?;
+    /// Used margins and paddings of `node`'s first box as
+    /// `getComputedStyle()` reports them: lengths as computed, percentages
+    /// on the 1/64 px grid.
+    pub fn used_edges(&self, node: NodeId) -> Option<(EdgeSizes, EdgeSizes)> {
+        use crate::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
         let i = self.fragments.iter().position(|f| f.node == Some(node))?;
-        Some(acc[i]).filter(|t| !t.is_identity())
+        let f = &self.fragments[i];
+        let m = &f.style.margin;
+        let margin = |spec: Lpa, used: f32| match spec {
+            Lpa::Px(_) => used,
+            _ => layout_unit(used),
+        };
+        let margin = Edges::new(
+            margin(m.top, f.margin.top),
+            margin(m.right, f.margin.right),
+            margin(m.bottom, f.margin.bottom),
+            margin(m.left, f.margin.left),
+        );
+        let p = &f.style.padding;
+        let relative = |v: Lp| !matches!(v, Lp::Px(_));
+        let basis = [p.top, p.right, p.bottom, p.left]
+            .into_iter()
+            .any(relative)
+            .then(|| self.fragments[..i].iter().rposition(|a| a.children.iter().any(|c| c.index() == i)))
+            .flatten()
+            .map(|a| {
+                let a = &self.fragments[a];
+                a.exact_rect().width - a.border.horizontal() - a.padding.horizontal()
+            });
+        // The fragment's padding is snapped; the value it came from is
+        // within a pixel (a table cell's or a control's own is not).
+        let padding = |spec: Lp, used: f32| {
+            let exact = match (spec, basis) {
+                (Lp::Px(v), _) => v,
+                (v, Some(b)) => layout_unit(v.resolve(b)),
+                _ => return used,
+            };
+            if (exact - used).abs() < 1.01 { exact } else { used }
+        };
+        let padding = Edges::new(
+            padding(p.top, f.padding.top),
+            padding(p.right, f.padding.right),
+            padding(p.bottom, f.padding.bottom),
+            padding(p.left, f.padding.left),
+        );
+        Some((margin, padding))
+    }
+
+    /// The map from the layout coordinates of `node`'s first fragment to
+    /// where it is painted, without scrolling; `None` when it is
+    /// untransformed or not rendered.
+    pub fn transform_of(&self, node: NodeId) -> Option<Projective> {
+        if self.transforms.is_empty() {
+            return None;
+        }
+        let i = self.fragments.iter().position(|f| f.node == Some(node))?;
+        let mut parent = Vec::new();
+        self.paint_parents(&mut parent);
+        let axis = self.plane_transforms(&parent, None)?;
+        let planes = Planes::new(self, &parent, Some(&axis), None);
+        if axis[i].is_identity() && planes.as_ref().is_none_or(|p| p.plane_of(i).is_none()) {
+            return None;
+        }
+        let map = Projective::of_axis(&axis[i]);
+        Some(match planes.as_ref().and_then(|p| p.plane_of(i)) {
+            Some(plane) => plane.map.after(&map),
+            None => map,
+        })
     }
 
     /// The border box of `node`'s first fragment as painted.
     pub fn visual_rect(&self, node: NodeId) -> Option<Rect> {
         let i = self.fragments.iter().position(|f| f.node == Some(node))?;
-        let mut rect = self.fragments[i].rect;
-        if let Some(shift) = self.scroll_shifts().as_ref().and_then(|s| s.get(i)) {
-            rect = shift_rect(&rect, Some(shift));
-        }
-        Some(
-            self.transform_of(node)
-                .map_or(rect, |t| t.apply_rect(&rect)),
-        )
+        Some(self.painted_rect_in(i, &GeometryTables::default()))
     }
 
     /// The topmost DOM node at `point` (document px) in **painting order**:
@@ -701,7 +797,6 @@ impl LayoutTree {
             return None;
         }
         let fixed = self.viewport_fixed();
-        let acc = self.accumulated_transforms();
         HIT_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
             let HitScratch {
@@ -717,22 +812,16 @@ impl LayoutTree {
             let scroll_shifts = self
                 .scroll_shifts_into(shifts, scroll_scratch)
                 .then_some(shifts.as_slice());
-            // Parent links, as the display-list builder builds them.
-            parent.clear();
-            parent.resize(n, NO_PARENT);
-            for (i, f) in self.fragments.iter().enumerate() {
-                for c in &f.children {
-                    if c.index() > i && c.index() < n {
-                        parent[c.index()] = i as u32;
-                    }
-                }
-            }
-            // Top-layer roots are independent of their DOM ancestors.
-            for &root in &self.top_layer {
-                if let Some(slot) = parent.get_mut(root.index()) {
-                    *slot = NO_PARENT;
-                }
-            }
+            self.paint_parents(parent);
+            let axis = self.plane_transforms(parent, scroll_shifts);
+            let planes = Planes::new(self, parent, axis.as_deref(), scroll_shifts);
+            let maps = PointMaps {
+                scroll,
+                fixed: fixed.as_deref(),
+                axis: axis.as_deref(),
+                shifts: scroll_shifts,
+                planes: planes.as_ref(),
+            };
             // Fragments in painting order (bottom to top), duplicates allowed:
             // a fragment's own box, content or widget is tested where it is
             // painted. Top-layer roots paint after everything else.
@@ -741,6 +830,7 @@ impl LayoutTree {
                 let mut walk = PaintOrder {
                     tree: self,
                     parent,
+                    planes: planes.as_ref(),
                     order,
                     buffers,
                     entries,
@@ -768,15 +858,8 @@ impl LayoutTree {
                         local: point,
                     });
                 }
-                if let Some(local) = self.point_in_fragment(
-                    i,
-                    point,
-                    scroll,
-                    fixed.as_deref(),
-                    acc.as_deref(),
-                    scroll_shifts,
-                    parent,
-                ) && let Some(node) = self.fragments[i].node
+                if let Some(local) = self.point_in_fragment(i, point, &maps, parent)
+                    && let Some(node) = self.fragments[i].node
                 {
                     return Some(FragmentHit {
                         node,
@@ -793,15 +876,11 @@ impl LayoutTree {
     /// inside its transformed border box, its own `clip-path` and every
     /// clipping ancestor. `Some(the point in the fragment's layout
     /// coordinates)` when it does.
-    #[allow(clippy::too_many_arguments)]
     fn point_in_fragment(
         &self,
         i: usize,
         point: Point,
-        scroll: Point,
-        fixed: Option<&[bool]>,
-        acc: Option<&[AxisTransform]>,
-        scroll_shifts: Option<&[Point]>,
+        maps: &PointMaps<'_>,
         parent: &[u32],
     ) -> Option<Point> {
         let f = &self.fragments[i];
@@ -812,7 +891,10 @@ impl LayoutTree {
         {
             return None;
         }
-        let local = local_point(i, point, scroll, fixed, acc, scroll_shifts)?;
+        if maps.planes.is_some_and(|p| p.is_hidden(i as u32)) {
+            return None;
+        }
+        let local = maps.local(i, point)?;
         if !f.rect.contains(local) {
             return None;
         }
@@ -832,7 +914,18 @@ impl LayoutTree {
             let Some(af) = self.fragments.get(ai) else {
                 break;
             };
-            let ancestor_point = local_point(ai, point, scroll, fixed, acc, scroll_shifts)?;
+            // The back of a flat box hides what is inside it.
+            if maps.planes.is_some_and(|p| p.is_hidden(a) && p.scene_of(a).is_none()) {
+                return None;
+            }
+            // Beside a 3D box, not on it: nothing of it clips.
+            let in_space = maps.planes.is_some_and(|p| p.scene_of(a).is_some());
+            if in_space {
+                route = ClipRoute::of(&af.style);
+                a = parent[ai];
+                continue;
+            }
+            let ancestor_point = maps.local(ai, point)?;
             if let Some(shape) = &af.style.clip_path
                 && !clip_shape_contains(&shape.resolve(af.rect), ancestor_point)
             {
@@ -880,7 +973,7 @@ impl LayoutTree {
             let here = inside || root_fixed;
             fixed[i] = here;
             any |= here;
-            let below_transformed = transformed || (is_box && f.style.transform.is_some());
+            let below_transformed = transformed || (is_box && f.style.contains_out_of_flow());
             for &c in f.children.iter().rev() {
                 stack.push((c, here, below_transformed));
             }
@@ -943,7 +1036,7 @@ impl LayoutTree {
                 let cb = area.unwrap_or_else(|| {
                     ancestors()
                         .find(|a| {
-                            a.style.transform.is_some()
+                            a.style.contains_out_of_flow()
                                 || (!fixed && a.style.position != Position::Static)
                         })
                         .map_or(viewport, Fragment::padding_box)
@@ -1210,7 +1303,7 @@ impl LayoutTree {
             // scroll offsets; inside it (dialogs, popup menus) scroll
             // containers still move their content.
             let fixed_parent = p != u32::MAX && fixed.as_ref().is_some_and(|v| v[p as usize]);
-            let transformed = is_box && f.style.transform.is_some();
+            let transformed = is_box && f.style.contains_out_of_flow();
             let mut shift = if fixed_here && !fixed_parent {
                 pf
             } else if is_box && f.style.position == Position::Absolute {
@@ -1466,6 +1559,19 @@ const ROLE_REPLACED_CONTENT: u8 = 5;
 const ROLE_CONTROL_CONTENT: u8 = 6;
 const ROLE_ATOMIC: u8 = 7;
 
+/// A painting step of a 3D scene, ordered by depth as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenePart {
+    /// The background, border and image of a `preserve-3d` box.
+    Own,
+    /// Its flat contents.
+    Contents,
+    /// A stacking context without a 3D scene inside.
+    Context,
+    /// A positioned box that is no stacking context.
+    Atomic,
+}
+
 /// Produces fragment indices in display-list painting order, mirroring the
 /// paint builder's CSS 2.2 Appendix E traversal (`paint_stacking_context` /
 /// `paint_contents` / `paint_atomically`). A fragment may appear more than
@@ -1474,6 +1580,7 @@ const ROLE_ATOMIC: u8 = 7;
 struct PaintOrder<'a> {
     tree: &'a LayoutTree,
     parent: &'a [u32],
+    planes: Option<&'a Planes>,
     order: &'a mut Vec<u32>,
     buffers: &'a mut Vec<Vec<u32>>,
     entries: &'a mut Vec<Vec<(u32, u8)>>,
@@ -1510,6 +1617,7 @@ impl<'a> PaintOrder<'a> {
         if style.opacity < 1.0
             || !style.mask_image.is_none()
             || style.transform.is_some()
+            || style.space.is_some()
             || !style.filter.is_empty()
             || style.mix_blend_mode != BlendMode::Normal
             || style.clip_path.is_some()
@@ -1558,6 +1666,21 @@ impl<'a> PaintOrder<'a> {
 
     /// Steps 1–7 for a stacking context rooted at `i`.
     fn emit_stacking_context(&mut self, i: u32) {
+        if let Some(planes) = self.planes
+            && planes.scene_of(i).is_some()
+        {
+            let mut parts = Vec::new();
+            self.scene_parts(i, &mut parts);
+            for (c, step) in planes.sort(parts) {
+                match step {
+                    ScenePart::Own => self.order.push(c),
+                    ScenePart::Contents => self.emit_contents(c),
+                    ScenePart::Context => self.emit_stacking_context(c),
+                    ScenePart::Atomic => self.emit_atomically(c),
+                }
+            }
+            return;
+        }
         // Step 1: own background, border, image/video/frame or widget.
         self.order.push(i);
         let mut negative = self.take_buffer();
@@ -1583,6 +1706,33 @@ impl<'a> PaintOrder<'a> {
         self.give_buffer(negative);
         self.give_buffer(zero);
         self.give_buffer(positive);
+    }
+
+    /// The painting steps of the `preserve-3d` stacking context `i`, nested
+    /// ones taken apart, in document painting order.
+    fn scene_parts(&mut self, i: u32, parts: &mut Vec<(u32, ScenePart)>) {
+        let (mut negative, mut zero, mut positive) = (Vec::new(), Vec::new(), Vec::new());
+        self.collect_layers(i, &mut negative, &mut zero, &mut positive);
+        negative.sort_by_key(|&c| self.z_index(c));
+        positive.sort_by_key(|&c| self.z_index(c));
+        parts.push((i, ScenePart::Own));
+        for c in negative {
+            self.scene_part(c, parts);
+        }
+        parts.push((i, ScenePart::Contents));
+        for c in zero.into_iter().chain(positive) {
+            self.scene_part(c, parts);
+        }
+    }
+
+    fn scene_part(&mut self, c: u32, parts: &mut Vec<(u32, ScenePart)>) {
+        if !self.is_stacking_context(c) {
+            parts.push((c, ScenePart::Atomic));
+        } else if self.planes.is_some_and(|p| p.scene_of(c).is_some()) {
+            self.scene_parts(c, parts);
+        } else {
+            parts.push((c, ScenePart::Context));
+        }
     }
 
     /// Step 1 then steps 3–5 for a float, inline-block or `z-index: auto`
@@ -1744,32 +1894,64 @@ impl ClipRoute {
     fn clips(self, style: &ComputedStyle) -> bool {
         match self {
             ClipRoute::Normal => true,
-            ClipRoute::Absolute => style.position != Position::Static || style.transform.is_some(),
-            ClipRoute::Fixed => style.transform.is_some(),
+            ClipRoute::Absolute => {
+                style.position != Position::Static || style.contains_out_of_flow()
+            }
+            ClipRoute::Fixed => style.contains_out_of_flow(),
         }
     }
 }
 
-/// Where `point` falls in fragment `i`'s untransformed layout box: the
-/// viewport-fixed scroll shift, then the fragment's accumulated transform.
-fn local_point(
+/// The axis-aligned map of fragment `i` to its plane: its own transform
+/// `own`, moved by its scroll shift relative to its parent `p`, then the
+/// parent's map `base`.
+pub fn plane_transform(
     i: usize,
-    point: Point,
+    p: u32,
+    own: Option<&AxisTransform>,
+    base: &AxisTransform,
+    shifts: Option<&[Point]>,
+) -> AxisTransform {
+    let mut t = own.copied().unwrap_or(AxisTransform::IDENTITY);
+    if let Some(shifts) = shifts {
+        let outer = if p == NO_PARENT {
+            Point::ZERO
+        } else {
+            shifts[p as usize]
+        };
+        t.offset_x += shifts[i].x - outer.x;
+        t.offset_y += shifts[i].y - outer.y;
+    }
+    t.then_outer(base)
+}
+
+/// How page positions map back to the fragments painted there.
+struct PointMaps<'a> {
     scroll: Point,
-    fixed: Option<&[bool]>,
-    acc: Option<&[AxisTransform]>,
-    scroll_shifts: Option<&[Point]>,
-) -> Option<Point> {
-    let mut p = point;
-    if let Some(shifts) = scroll_shifts {
-        p = Point::new(p.x - shifts[i].x, p.y - shifts[i].y);
-    }
-    if fixed.is_some_and(|fixed| fixed[i]) {
-        p = Point::new(p.x - scroll.x, p.y - scroll.y);
-    }
-    match acc {
-        None => Some(p),
-        Some(a) => a[i].invert(p),
+    /// [`LayoutTree::viewport_fixed`].
+    fixed: Option<&'a [bool]>,
+    /// [`LayoutTree::plane_transforms`].
+    axis: Option<&'a [AxisTransform]>,
+    /// [`LayoutTree::scroll_shifts`].
+    shifts: Option<&'a [Point]>,
+    planes: Option<&'a Planes>,
+}
+
+impl PointMaps<'_> {
+    /// Where `point` falls in fragment `i`'s untransformed layout box.
+    fn local(&self, i: usize, point: Point) -> Option<Point> {
+        let mut p = point;
+        if self.fixed.is_some_and(|fixed| fixed[i]) {
+            p = Point::new(p.x - self.scroll.x, p.y - self.scroll.y);
+        }
+        if let Some(plane) = self.planes.and_then(|t| t.plane_of(i)) {
+            p = plane.map.source(p)?;
+        }
+        match (self.axis, self.shifts) {
+            (Some(axis), _) => axis[i].invert(p),
+            (None, Some(shifts)) => Some(Point::new(p.x - shifts[i].x, p.y - shifts[i].y)),
+            (None, None) => Some(p),
+        }
     }
 }
 
@@ -1866,8 +2048,10 @@ pub fn overflow_areas(
             return None;
         }
         match (&f.style.transform_matrix, f.style.transform) {
-            (Some(ops), _) => Some(transform_affine(ops, f.style.transform_origin, &f.rect)),
-            (None, Some(t)) => Some(Affine::of_axis(&t.resolve(f.style.transform_origin, &f.rect))),
+            (Some(ops), _) => Some(transform_mat4(ops, f.style.transform_origin, &f.rect).plane()),
+            (None, Some(t)) => {
+                Some(Projective::of_axis(&t.resolve(f.style.transform_origin, &f.rect)))
+            }
             (None, None) => None,
         }
     };
@@ -1934,8 +2118,7 @@ pub fn overflow_areas(
             loop {
                 let a = &frags[to].style;
                 if a.position != Position::Static
-                    || a.transform.is_some()
-                    || a.transform_matrix.is_some()
+                    || a.contains_out_of_flow()
                     || parent[to] == usize::MAX
                 {
                     break;
@@ -1957,17 +2140,46 @@ pub fn overflow_areas(
 }
 
 /// Per-fragment geometry derived from a [`LayoutTree`] and its scroll state
-/// ([`LayoutTree::accumulated_transforms`], [`LayoutTree::scroll_shifts`],
-/// [`LayoutTree::viewport_fixed`]), each computed on first use. Valid until
+/// ([`LayoutTree::plane_transforms`], [`Planes`],
+/// [`LayoutTree::scroll_shifts`], [`LayoutTree::viewport_fixed`]), each computed on first use. Valid until
 /// the tree's fragments, transforms or scroll state change: a page answering
 /// a run of geometry queries in between (`getBoundingClientRect` in a loop)
 /// keeps one instead of redoing passes over every fragment per call.
 #[derive(Default)]
 pub struct GeometryTables {
-    transforms: std::cell::OnceCell<Option<Vec<AxisTransform>>>,
+    maps: std::cell::OnceCell<(Option<Vec<AxisTransform>>, Option<Planes>)>,
     shifts: std::cell::OnceCell<Option<Vec<Point>>>,
     fixed: std::cell::OnceCell<Option<Vec<bool>>>,
     overflow: std::cell::OnceCell<Vec<Rect>>,
+}
+
+impl GeometryTables {
+    /// [`LayoutTree::plane_transforms`] and the planes of `tree`.
+    fn maps(&self, tree: &LayoutTree) -> (Option<&[AxisTransform]>, Option<&Planes>) {
+        let (axis, planes) = self.maps.get_or_init(|| {
+            if tree.transforms.is_empty() {
+                return (None, None);
+            }
+            let shifts = self.shifts.get_or_init(|| tree.scroll_shifts()).as_deref();
+            let mut parent = Vec::new();
+            tree.paint_parents(&mut parent);
+            let axis = tree.plane_transforms(&parent, shifts);
+            let planes = Planes::new(tree, &parent, axis.as_deref(), shifts);
+            (axis, planes)
+        });
+        (axis.as_deref(), planes.as_ref())
+    }
+
+    /// [`Self::planes`], kept.
+    pub fn into_planes(self, tree: &LayoutTree) -> Option<Planes> {
+        self.maps(tree);
+        self.maps.into_inner()?.1
+    }
+
+    /// The planes of `tree`.
+    pub fn planes(&self, tree: &LayoutTree) -> Option<&Planes> {
+        self.maps(tree).1
+    }
 }
 
 /// `rect` moved by a paint translation ([`LayoutTree::scroll_shifts`]).
