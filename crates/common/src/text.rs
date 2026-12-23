@@ -80,6 +80,41 @@ impl FontScript {
     }
 }
 
+/// `font-variation-settings` and `font-optical-sizing` when not initial.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FontAxes {
+    /// Axis tag and value (its `f32` bits), in order: the last of a tag
+    /// applies.
+    pub settings: Vec<([u8; 4], u32)>,
+    /// `font-optical-sizing: none`.
+    pub no_optical_sizing: bool,
+}
+
+impl FontAxes {
+    /// From the computed texts of the two properties; `None` for the initial
+    /// values.
+    pub fn parse(variation: Option<&str>, optical_sizing: Option<&str>) -> Option<Arc<FontAxes>> {
+        let mut axes = FontAxes {
+            settings: Vec::new(),
+            no_optical_sizing: optical_sizing == Some("none"),
+        };
+        let mut rest = variation.unwrap_or_default();
+        // `"wght" 500, "opsz" 30`
+        while let Some((_, tagged)) = rest.split_once('"') {
+            let Some((tag, after)) = tagged.split_at_checked(4) else {
+                break;
+            };
+            let after = after.strip_prefix('"').unwrap_or(after);
+            let (value, next) = after.split_once(',').unwrap_or((after, ""));
+            if let (Ok(tag), Ok(value)) = (tag.as_bytes().try_into(), value.trim().parse::<f32>()) {
+                axes.settings.push((tag, value.to_bits()));
+            }
+            rest = next;
+        }
+        (axes != FontAxes::default()).then(|| Arc::new(axes))
+    }
+}
+
 /// What font to use: the CSS font properties relevant for matching.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontDescriptor {
@@ -93,6 +128,7 @@ pub struct FontDescriptor {
     pub scope: FontScope,
     /// Which platform fonts the generic families are.
     pub script: FontScript,
+    pub axes: Option<Arc<FontAxes>>,
 }
 
 impl FontDescriptor {
@@ -104,6 +140,7 @@ impl FontDescriptor {
             style: style.font_style,
             scope: style.font_scope,
             script: style.font_script,
+            axes: style.font_axes.clone(),
         }
     }
 }

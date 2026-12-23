@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use lumen_common::Url;
 use lumen_common::style::{FontDisplay, FontFace, FontFamily, FontStyle, FontWeight};
-use lumen_common::text::{FontDescriptor, FontScope, GlyphKey, TextSystem};
+use lumen_common::text::{FontAxes, FontDescriptor, FontScope, GlyphKey, TextSystem};
 use lumen_text::LumenTextSystem;
 
 const ALFA_WOFF2: &[u8] = include_bytes!("fixtures/AlfaSlabOne.woff2");
@@ -26,6 +26,7 @@ fn face(family: &str, weight: (u16, u16), style: FontStyle, ranges: &[(u32, u32)
         unicode_range: Arc::from(ranges),
         display: FontDisplay::Auto,
         overrides: Default::default(),
+        axes: None,
     }
 }
 
@@ -37,6 +38,7 @@ fn desc(family: &str, scope: FontScope) -> FontDescriptor {
         style: FontStyle::Normal,
         scope,
         script: Default::default(),
+        axes: None,
     }
 }
 
@@ -244,4 +246,40 @@ fn auto_weight_variable_faces_follow_the_requested_weight() {
     };
     assert!(width(None, 700) > width(None, 400) + 1.0);
     assert_eq!(width(Some((400, 400)), 700), width(Some((400, 400)), 400));
+}
+
+/// Each optical size and variation setting is its own instance: its metrics
+/// and outlines go together, and a setting outside the axis is clamped.
+#[test]
+fn variable_faces_take_sizes_and_settings() {
+    let text = LumenTextSystem::new();
+    let scope = FontScope::new_unique();
+    let f = face("Axes", (100, 900), FontStyle::Normal, &[]);
+    text.register_web_font(scope, &f, include_bytes!("fixtures/Axes.ttf").to_vec())
+        .expect("the variable font registers");
+    let glyph = |size: f32, settings: Option<&str>| {
+        let d = FontDescriptor {
+            size,
+            axes: FontAxes::parse(settings, None),
+            ..desc("Axes", scope)
+        };
+        let g = text.shape("a", &d).glyphs[0];
+        let image = text.rasterize_glyph(&GlyphKey::new(g.font, g.glyph_id, size, 0));
+        // The box of `a` is its advance less 0.05 em on each side.
+        (
+            g.x_advance,
+            image.expect("an image").width as f32 + 0.1 * size,
+        )
+    };
+    for (settings, advance) in [
+        (None, 24.0),
+        (Some("\"opsz\" 14"), 48.0),
+        (Some("\"opsz\" 900"), 24.0),
+        (Some("\"wght\" 900, \"opsz\" 14"), 64.0),
+    ] {
+        let (got, drawn) = glyph(80.0, settings);
+        assert!((got - advance).abs() < 0.1, "{settings:?}: {got}");
+        assert!((drawn - advance).abs() < 2.5, "{settings:?}: {drawn}");
+    }
+    text.drop_font_scope(scope);
 }

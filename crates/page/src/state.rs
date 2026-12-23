@@ -4294,6 +4294,7 @@ mod tests {
             unicode_range: Vec::new().into(),
             display: Default::default(),
             overrides: Default::default(),
+            axes: None,
         };
         let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
         let faces: Vec<FontFace> = [300, 400, 700, 800]
