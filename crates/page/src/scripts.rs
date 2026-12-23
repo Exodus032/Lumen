@@ -49,9 +49,9 @@ const JS_TYPES: [&str; 16] = [
 /// Scripts created by fragment parsing, reported by [`MarkingParser`].
 #[derive(Debug, Default)]
 pub(crate) struct FragmentMarks {
-    /// While a parser-inserted classic script runs: its parent, the context
-    /// `document.write` output is parsed with.
-    pub write_context: Option<NodeId>,
+    /// A parser-inserted classic script runs: `document.write` adds to the
+    /// document.
+    pub writer: bool,
     /// `<script>`s from `innerHTML` & co.: never executed.
     pub started: Vec<NodeId>,
     /// `<script>`s from `document.write`: run right after the writer.
@@ -64,7 +64,7 @@ fn lock(marks: &Mutex<FragmentMarks>) -> std::sync::MutexGuard<'_, FragmentMarks
 
 /// The HTML parser handed to the script context. Fragment parsing reports
 /// the `<script>` elements it created: those parsed for `document.write`
-/// (context = the running parser script's parent) run next, all others are
+/// ([`Document::is_writing`]) run next, all others are
 /// "already started" and never run (per spec for `innerHTML`).
 pub(crate) struct MarkingParser {
     pub inner: Arc<dyn HtmlParser>,
@@ -92,7 +92,7 @@ impl HtmlParser for MarkingParser {
             .collect();
         if !scripts.is_empty() {
             let mut marks = lock(&self.marks);
-            if marks.write_context == Some(context) {
+            if doc.is_writing() {
                 marks.written.extend(scripts);
             } else {
                 marks.started.extend(scripts);
@@ -739,7 +739,7 @@ impl Engine {
             _ => return Vec::new(),
         };
         if script.kind == ScriptKind::Classic {
-            lock(&marks).write_context = state.borrow().doc.node(script.node).parent();
+            lock(&marks).writer = true;
         }
         let node = Some(script.node);
         let muted = source.muted;
@@ -754,7 +754,7 @@ impl Engine {
         let fetched = fetched.unwrap_or(true);
         let written = {
             let mut marks = lock(&marks);
-            marks.write_context = None;
+            marks.writer = false;
             std::mem::take(&mut marks.written)
         };
         if script.external() || !fetched {

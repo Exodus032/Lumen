@@ -1547,9 +1547,9 @@ pub(crate) fn flush_document_write(s: &Shared, script: NodeId, markup: &str) {
     };
     let in_head = doc.element(parent).is_some_and(|e| e.is("head"));
     let body = doc.body().filter(|_| in_head);
-    doc.defer_vetting(true);
+    doc.set_writing(true);
     let nodes = html.parse_fragment(doc, body.unwrap_or(parent), markup);
-    doc.defer_vetting(false);
+    doc.set_writing(false);
     let tail = |cell: &std::cell::Cell<Option<NodeId>>, doc: &Document, parent| {
         cell.get().filter(|&t| doc.node(t).parent() == Some(parent))
     };

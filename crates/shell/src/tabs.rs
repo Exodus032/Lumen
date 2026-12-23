@@ -3814,9 +3814,14 @@ mod tests {
             h.open(page, OpenMode::Foreground);
             h.loaded();
             for event in events {
-                h.inject(event);
+                if let EngineEvent::OpenUrl { url, .. } = &event {
+                    let url = url.clone();
+                    h.inject(event);
+                    h.inject(EngineEvent::LoadStarted { url });
+                } else {
+                    h.inject(event);
+                }
             }
-            h.inject(EngineEvent::LoadStarted { url: u(committed) });
             h.inject(EngineEvent::NavigationCommitted { url: u(committed) });
             assert_eq!(got(&h).as_deref(), want, "{committed}");
         }

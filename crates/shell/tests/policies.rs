@@ -496,6 +496,19 @@ fn written_documents_obey() {
     assert_eq!(server.requests("GET a /other.js"), Vec::<String>::new());
 }
 
+/// Scripts that a script in the head writes run like those of the body.
+#[test]
+fn a_head_script_writes_scripts() {
+    let page = head(3)
+        + "<script nonce=h>document.write('<script nonce=h>say(\"inline\")</' + 'script><script src=/x.js></' + 'script><script src=/x.js nonce=h></' + 'script>')</script><body>";
+    let (_server, _tab, said) = visit(
+        "script-src 'nonce-h' 'strict-dynamic'",
+        &page,
+        &[("/x.js", "", JS, "say('external')")],
+    );
+    assert_eq!(said, "external | inline | script-src-elem own/x.js");
+}
+
 /// A `<meta>` policy spares what came before it, but not what script does to
 /// those elements later.
 #[test]

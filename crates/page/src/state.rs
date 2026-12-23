@@ -3194,7 +3194,7 @@ impl ScriptHost for DocState {
     }
 
     fn parser_script(&self) -> bool {
-        lock(&self.marks).write_context.is_some()
+        lock(&self.marks).writer
     }
 
     fn detached_image_changed(&mut self, element: NodeId) {

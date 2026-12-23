@@ -577,8 +577,8 @@ pub struct Document {
     /// `nonce` where it differs from the attribute (set by script, or
     /// hidden: see [`Self::hide_nonce`]).
     nonces: HashMap<NodeId, String>,
-    /// See [`Self::defer_vetting`].
-    vetting_deferred: bool,
+    /// See [`Self::set_writing`].
+    writing: bool,
     /// XML-only node facts (see [`xml`]); `None` on ordinary pages.
     xml: Option<Box<xml::XmlTables>>,
     /// See [`Self::tree_version`].
@@ -615,7 +615,7 @@ impl Document {
             template_contents: HashMap::new(),
             template_hosts: HashMap::new(),
             nonces: HashMap::new(),
-            vetting_deferred: false,
+            writing: false,
             xml: None,
             // Distinct ranges, so a version never matches another document's.
             tree_version: NEXT_VERSIONS.fetch_add(1 << 40, Ordering::Relaxed),
@@ -642,7 +642,7 @@ impl Document {
     /// handlers again when they are compiled.) `context`: script had the
     /// markup parsed as the content of this element.
     pub fn vet_parsed(&mut self, roots: &[NodeId], context: Option<NodeId>) {
-        if self.vetting_deferred {
+        if self.writing {
             return;
         }
         let Some(csp) = self.csp.clone() else { return };
@@ -666,10 +666,14 @@ impl Document {
         }
     }
 
-    /// `deferred`: [`Self::vet_written`] follows once the nodes being parsed
-    /// are in the document.
-    pub fn defer_vetting(&mut self, deferred: bool) {
-        self.vetting_deferred = deferred;
+    /// Whether the fragments parsed from now on are `document.write`'s:
+    /// [`Self::vet_written`] follows once they are in the document.
+    pub fn set_writing(&mut self, writing: bool) {
+        self.writing = writing;
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.writing
     }
 
     /// [`Self::vet_parsed`] for what `document.write` just put into the
