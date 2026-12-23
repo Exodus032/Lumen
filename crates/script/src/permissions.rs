@@ -26,9 +26,9 @@ use std::time::Duration;
 use lumen_common::Url;
 use lumen_common::msg::EngineEvent;
 use lumen_common::permissions::{
-    Answer, CameraFormat, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction, NotificationRequest,
-    PermissionName, PermissionPrompt, PermissionState, PermissionStore, Position, SiteEvent,
-    next_id, origin_key,
+    Answer, CameraFormat, DeviceServices, GeoError, MediaDevice, MediaKind, NotificationAction,
+    NotificationRequest, PermissionName, PermissionPrompt, PermissionState, PermissionStore,
+    Position, SiteEvent, next_id, origin_key,
 };
 use lumen_common::tracks::Track;
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
@@ -82,7 +82,8 @@ impl Perms {
 pub(crate) enum PlatformAnswer {
     Position(std::result::Result<Position, GeoError>),
     Devices(Vec<MediaDevice>),
-    /// For `mstream.rs`: every device, a camera's formats, an opened device.
+    /// For `mstream.rs`: every device (it remembers them and shows script
+    /// what it may see), a camera's formats, an opened device.
     Known(Vec<MediaDevice>),
     Formats(Vec<CameraFormat>),
     Track(std::result::Result<Arc<Track>, String>),
@@ -183,7 +184,7 @@ pub(crate) fn device_ids(sh: &Shared, device: &MediaDevice) -> (String, String) 
 /// The devices this realm may see: all of a kind once its capture permission
 /// is granted (speakers go with the microphone); before that one row without
 /// id and label per kind present, as Chrome lists them.
-fn visible_devices(sh: &Shared, list: Vec<MediaDevice>) -> Vec<[String; 4]> {
+pub(crate) fn visible_devices(sh: &Shared, list: &[MediaDevice]) -> Vec<[String; 4]> {
     let mut rows = Vec::new();
     for (kind, permission) in [
         (MediaKind::AudioInput, PermissionName::Microphone),
@@ -237,7 +238,7 @@ pub(crate) fn answer_to_js<'js>(
         }
         PlatformAnswer::Devices(list) => {
             let rows = Array::new(ctx.clone())?;
-            for (i, device) in visible_devices(sh, list).into_iter().enumerate() {
+            for (i, device) in visible_devices(sh, &list).into_iter().enumerate() {
                 rows.set(i, Vec::from(device))?;
             }
             rows.into_value()

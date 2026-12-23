@@ -264,6 +264,46 @@ fn requests_fail_like_chromes() {
     assert!(p.devices.opened.lock().unwrap().is_empty());
 }
 
+/// Whatever a page does to its builtins, it learns of devices only what it
+/// may at that moment.
+#[test]
+fn a_request_shows_no_device_before_the_grant() {
+    const SPY: &str = "{ const { apply } = Reflect, isArray = Array.isArray;\n\
+         globalThis.seen = ''; let busy = false;\n\
+         const note = (v, deep) => { if (typeof v === 'string') seen += v + '|'; else if (v && typeof v === 'object' && deep < 3) for (const k in v) note(v[k], deep + 1); };\n\
+         const look = (...all) => { if (busy) return; busy = true; try { for (let i = 0; i < all.length; i++) note(all[i], 0); } finally { busy = false; } };\n\
+         for (const [o, names] of [[Array.prototype, ['map', 'some', 'filter', 'push', 'forEach', 'includes']], [Promise.prototype, ['then']]]) for (const k of names) {\n\
+           const f = o[k]; o[k] = function (...a) { look(this, a); const r = apply(f, this, a); look(r); return r; }; }\n\
+         const then = Promise.prototype.then;\n\
+         Promise.prototype.then = function (f, g) { return apply(then, this, [typeof f === 'function' ? v => { look(v); return f(v); } : f, g]); };\n\
+         for (let i = 0; i < 8; i++) Object.defineProperty(Array.prototype, i, { configurable: true, get() {}, set(v) { look(v); Object.defineProperty(this, i, { value: v, writable: true, enumerable: true, configurable: true }); } });\n\
+       }";
+    let mut p = page_undecided();
+    p.f.run(SPY);
+    p.f.run(
+        "md.getUserMedia({ audio: true, video: true }).catch(e => { globalThis.no = err(e); });",
+    );
+    for _ in 0..8 {
+        p.f.ctx.run_pending(Instant::now());
+    }
+    let names = "[/fake/i.test(seen), /[0-9a-f]{64}/.test(seen)].join()";
+    assert_eq!(p.f.eval(names), "false,false", "{}", p.f.eval("seen"));
+    let both = [PermissionName::Camera, PermissionName::Microphone];
+    p.store.answer(ORIGIN, &both, Answer::Block, 0);
+    p.wait("globalThis.no !== undefined");
+    assert_eq!(p.f.eval("no"), "NotAllowedError::Permission denied");
+    assert_eq!(p.f.eval(names), "false,false", "{}", p.f.eval("seen"));
+    // One kind allowed says nothing of the other.
+    p.store
+        .answer(ORIGIN, &[PermissionName::Microphone], Answer::Allow, 0);
+    p.f.run(
+        "md.getUserMedia({ audio: true }).then(s => { globalThis.got = s.getTracks()[0].label; });",
+    );
+    p.wait("globalThis.got !== undefined");
+    assert_eq!(p.f.eval("got"), "Fake Default Audio Input");
+    assert_eq!(p.f.eval("/fake_device/.test(seen)"), "false");
+}
+
 #[test]
 fn a_device_closes_with_its_last_track_its_permission_and_its_document() {
     let mut p = page();
@@ -408,6 +448,21 @@ fn a_canvas_capture_shows_what_is_drawn_until_it_is_tainted() {
     }
     p.f.run("c.width = 100;");
     p.wait("v.videoWidth === 100");
+}
+
+/// The size a page gives a canvas or asks for is not the size of a buffer.
+#[test]
+fn a_giant_canvas_gives_ordinary_pictures() {
+    let mut p = page();
+    let got = p.answer(
+        "globalThis.c = document.createElement('canvas'); c.width = 100000; c.height = 100000;\n\
+         globalThis.s = c.captureStream(); const t = s.getTracks()[0], g = t.getSettings();\n\
+         const no = await t.applyConstraints({ width: { exact: 50000 }, height: { exact: 50000 } }).catch(e => e.constraint);\n\
+         return [g.width, g.height, no].join()",
+    );
+    assert_eq!(got, "4096,4096,width");
+    p.setup("globalThis.v = document.createElement('video'); v.muted = true; v.srcObject = s; await v.play()");
+    p.wait("v.videoWidth === 4096");
 }
 
 #[test]
