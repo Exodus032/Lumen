@@ -558,10 +558,16 @@ impl JsContext {
         });
     }
 
-    /// Deliver finished buffered requests and streaming response heads.
-    fn deliver_network<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+    /// Deliver finished buffered requests and streaming response heads, each
+    /// as a task of the page's event loop; those left after `until` wait for
+    /// the next turn.
+    fn deliver_network<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
         let s = &self.shared;
         loop {
+            if Instant::now() >= until {
+                s.wake();
+                return;
+            }
             let Ok(done) = s.net.borrow().rx.try_recv() else {
                 break;
             };
@@ -622,6 +628,10 @@ impl JsContext {
             if s.interrupted.get() {
                 break;
             }
+            if Instant::now() >= until {
+                s.wake();
+                break;
+            }
         }
     }
 
@@ -655,11 +665,13 @@ impl JsContext {
         let s = &self.shared;
         let started = Instant::now();
         while let Some(event) = s.next_event() {
+            let task = Instant::now();
             match event {
                 PageEvent::Hub(event) => self.deliver_hub(ctx, i, event),
                 PageEvent::Worker(id, event) => self.deliver_worker(ctx, i, id, event),
             }
             self.drain(ctx, i);
+            crate::profile::callback("message", task.elapsed());
             if s.interrupted.get() || started.elapsed() >= EVENT_BUDGET {
                 break;
             }
@@ -699,6 +711,8 @@ impl JsContext {
             HubEvent::WebGlEvicted => {
                 self.call::<_, ()>(ctx, i, "glEvicted", ());
             }
+            // (The page asks for the next frame's time again.)
+            HubEvent::WebGlPace => s.gl_pace.borrow_mut().woken(),
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
@@ -780,7 +794,7 @@ impl JsContext {
         let started = Instant::now();
         loop {
             // A fast peer must not keep the page from input and rendering.
-            if started.elapsed() >= TIMER_BUDGET {
+            if started.elapsed() >= TURN_BUDGET {
                 s.wake();
                 break;
             }
@@ -801,17 +815,17 @@ impl JsContext {
         }
     }
 
-    /// Run due timers (only those that existed when the batch started).
-    fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant) {
+    /// Run due timers (only those that existed when the batch started) until
+    /// `until`, but at least one.
+    fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant, until: Instant) {
         let s = &self.shared;
         let limit = s.timers.borrow().seq();
         let visible = s.timers_unthrottled();
         let mut ran = false;
-        let started = Instant::now();
         loop {
             // Due timers left after the budget run next turn, after input
             // and a rendering update (Chrome runs one task per loop turn).
-            if s.interrupted.get() || started.elapsed() >= TIMER_BUDGET {
+            if s.interrupted.get() || (ran && Instant::now() >= until) {
                 break;
             }
             let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, visible) else {
@@ -823,9 +837,8 @@ impl JsContext {
                 t.current_nesting = timer.nesting;
                 t.running = Some((timer.id, false));
             }
-            let started = Instant::now();
+            let task = Instant::now();
             self.call::<_, ()>(ctx, i, "runTimer", (timer.id,));
-            crate::profile::callback("timer", started.elapsed());
             let cleared = {
                 let mut t = s.timers.borrow_mut();
                 t.current_nesting = 0;
@@ -835,6 +848,7 @@ impl JsContext {
                 s.timers.borrow_mut().rearm(now, timer);
             }
             self.drain(ctx, i);
+            crate::profile::callback("timer", task.elapsed());
         }
         if ran && !visible {
             s.timers.borrow_mut().last_hidden_batch = Some(now);
@@ -1056,12 +1070,17 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
     }
 }
 
+/// Heaps beyond 2/3 of this are not collected at the end of a load: that
+/// takes 100 ms and more.
+const LOAD_GC_MAX_THRESHOLD: rquickjs::qjs::size_t = 36 << 20;
+
 /// Worker, port and channel events run per loop turn at most this long.
 const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Due timers run per loop turn at most this long (one long callback still
-/// runs to completion); the rest wait for the next turn.
-const TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+/// Finished requests and due timers run per loop turn at most this long
+/// together (one long callback still runs to completion); the rest wait for
+/// the next turn.
+const TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Best-effort text of a thrown value.
 fn describe(v: &Value<'_>) -> String {
@@ -1363,7 +1382,9 @@ impl ScriptContext for JsContext {
         let s = self.shared.clone();
         s.current_script.set(element);
         remember_nonce(&s, element, url.as_str());
-        let buffering = element.is_some() && s.ready_state.get() == ReadyState::Loading;
+        let buffering = element.is_some()
+            && s.ready_state.get() == ReadyState::Loading
+            && s.host.borrow().parser_script();
         *s.write_buffer.borrow_mut() = buffering.then(String::new);
         s.written.set(None);
         let strip = source.len() >= STRIP_SOURCE_MIN
@@ -1544,7 +1565,8 @@ impl ScriptContext for JsContext {
         s.clock.set(Some(now));
         s.last_pending.set(Some(now));
         self.run(|ctx, i| {
-            self.deliver_network(ctx, i);
+            let until = started + TURN_BUDGET;
+            self.deliver_network(ctx, i, until);
             self.deliver_media(ctx, i);
             self.deliver_events(ctx, i);
             if crate::audio::pending(&s) {
@@ -1553,7 +1575,7 @@ impl ScriptContext for JsContext {
             }
             self.deliver_service_worker(ctx, i);
             self.deliver_sockets(ctx, i);
-            self.run_timers(ctx, i, now);
+            self.run_timers(ctx, i, now, until);
         });
         crate::mstream::run(&s);
         s.clock.set(None);
@@ -1569,7 +1591,8 @@ impl ScriptContext for JsContext {
         let after = |interval| {
             s.last_pending
                 .get()
-                .map_or_else(Instant::now, |t| t + interval)
+                // (Not `now` either: that is always after the caller's.)
+                .map_or(s.time_origin, |t| t + interval)
         };
         let media = s.media.borrow().any_active().then(|| after(MEDIA_POLL));
         // Worker, fetch and socket helper threads wake this loop through
@@ -1592,7 +1615,49 @@ impl ScriptContext for JsContext {
     }
 
     fn wants_animation_frame(&self) -> bool {
-        self.shared.raf_wanted.get() && self.shared.visible.get()
+        self.animation_frame_due()
+            .is_some_and(|due| due <= Instant::now())
+    }
+
+    fn animation_frame_due(&self) -> Option<Instant> {
+        let s = &self.shared;
+        if !s.visible.get() {
+            return None;
+        }
+        let now = Instant::now();
+        if s.raf_wanted.get() {
+            return Some(now);
+        }
+        s.gl_pace.borrow_mut().due(None, now)
+    }
+
+    fn paces_canvases(&self) -> bool {
+        let tab = self.shared.host.borrow().tab();
+        tab.is_some_and(|tab| self.shared.hub.gl_tabs.find(tab).is_some())
+    }
+
+    fn canvas_views(&mut self, visible: bool, views: &[(u32, Option<bool>)]) {
+        let s = &self.shared;
+        let tab = s.host.borrow().tab();
+        let Some(tab) = tab.and_then(|tab| s.hub.gl_tabs.find(tab)) else {
+            return;
+        };
+        let held = s.fullscreen.get() || crate::mstream::captures_canvases(s);
+        let mut shown = Vec::with_capacity(views.len());
+        for &(surface, view) in views {
+            match view {
+                Some(view) => shown.push((surface, view)),
+                None => tab.watch.forget(surface),
+            }
+        }
+        tab.watch.set(s.hub_realm(), !visible, held, &shown);
+    }
+
+    fn user_input(&mut self) {
+        let tab = self.shared.host.borrow().tab();
+        if let Some(tab) = tab.and_then(|tab| self.shared.hub.gl_tabs.find(tab)) {
+            tab.watch.input(Instant::now());
+        }
     }
 
     fn layout_changed(&mut self) {
@@ -1753,6 +1818,9 @@ impl ScriptContext for JsContext {
         if visible {
             self.shared.timers.borrow_mut().last_hidden_batch = None;
         }
+        for slot in self.shared.media.borrow_mut().players.values_mut() {
+            slot.player.set_visible(visible && slot.seen);
+        }
         self.dispatch_event(
             EventTarget::Node(NodeId::ROOT),
             &DomEvent::simple("visibilitychange", true, false),
@@ -1786,6 +1854,20 @@ impl ScriptContext for JsContext {
             self.runtime.run_gc();
         }
         collected.set(Some((realm, Instant::now())));
+    }
+
+    fn collect_load_garbage(&mut self) {
+        // QuickJS sets the threshold to 1.5 times what its last own
+        // collection left. (Measuring the heap costs as much as collecting.)
+        // SAFETY: the context and its runtime are alive.
+        #[allow(unsafe_code)]
+        let threshold = unsafe {
+            let raw = self.context.as_raw().as_ptr();
+            rquickjs::qjs::JS_GetGCThreshold(rquickjs::qjs::JS_GetRuntime(raw))
+        };
+        if threshold < LOAD_GC_MAX_THRESHOLD {
+            self.collect_garbage();
+        }
     }
 
     fn heap_bytes(&self) -> usize {

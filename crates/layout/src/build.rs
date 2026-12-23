@@ -386,9 +386,9 @@ impl<'a> Builder<'a> {
     /// parent builds it in a full layout: as an item of a flex or grid
     /// container with style `item_of`, else in a block container. The same
     /// box when no counter crosses its edge ([`Self::counters_missed`],
-    /// [`BoxNode::counters_cross`]), no ancestor's
-    /// `::first-line`/`::first-letter` is pending and no quote is used
-    /// ([`Self::quotes_used`]; see [`crate::memo`]).
+    /// [`BoxNode::counters_cross`], which quotes inside set as well) and no
+    /// ancestor's `::first-line`/`::first-letter` is pending (see
+    /// [`crate::memo`]).
     pub fn build_element(
         &mut self,
         el: DomId,
@@ -399,11 +399,6 @@ impl<'a> Builder<'a> {
             None => self.build_box(el, style, ParentKind::Flow),
             Some(_) => self.build_box(el, style, ParentKind::Item),
         }
-    }
-
-    /// Some generated content used a quote.
-    pub fn quotes_used(&self) -> bool {
-        self.counters.quotes_used
     }
 
     /// Some counter operation found no instance in scope (in a box built

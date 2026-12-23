@@ -1305,6 +1305,15 @@ class IntersectionObserver {
   disconnect() { foreignForget(this); this[KEY].targets.clear(); observing.delete(this); N.observing(observing.size + resizing.size > 0); }
   takeRecords() { return this[KEY].records.splice(0); }
 }
+// For the browser itself (videos play only on screen): `seen(element, bool)`
+// at first and on every change. Page script cannot get at the observer.
+{
+  const { observe, unobserve } = IntersectionObserver.prototype;
+  I.watchSeen = seen => {
+    const o = new IntersectionObserver(entries => { for (const e of entries) seen(e[KEY].target, e[KEY].isIntersecting); });
+    return { add: el => observe.call(o, el), remove: el => unobserve.call(o, el) };
+  };
+}
 function IntersectionObserverEntry() { throw new TypeError('Illegal constructor'); }
 I.getters(IntersectionObserverEntry.prototype, Object.fromEntries(
   ['time', 'rootBounds', 'boundingClientRect', 'intersectionRect', 'isIntersecting', 'intersectionRatio', 'target'].map(k => [k, function () { return this[KEY][k]; }])));
@@ -3736,7 +3745,11 @@ function stateOf(el) {
       seeking: false, seekingTo: null, volume: 1, muted: null, rate: 1, defaultRate: 1,
       preservesPitch: true, playPromises: [], playing: false, select: null, startAt: 0,
       tick: 0, current: 0, error: null, vfc: [], vfcSeq: 1, vfcTimer: 0, presented: 0, deferred: false,
-      stream: null, unwatch: null, captures: null, captured: null };
+      stream: null, unwatch: null, captures: null, captured: null,
+      // On screen (`undefined`: not known yet); observed; the player that knows.
+      seen: undefined, watched: false, told: 0,
+      // Played by `autoplay`, so only on screen; script or the user decided.
+      auto: false, decided: false };
     states.set(node, s);
   }
   return s;
@@ -3966,6 +3979,8 @@ function startLoad(el, force) {
   rejectPlays(el, s, 'AbortError', 'The play() request was interrupted by a new load request.');
   s.paused = true;
   s.playing = false;
+  s.auto = false;
+  s.decided = false;
   s.ended = false;
   s.seeking = false;
   s.seekingTo = null;
@@ -4059,9 +4074,7 @@ function setReady(el, s, r) {
     if (!s.paused) fire(el, 'waiting');
   }
   maybePlaying(el, s);
-  if (s.paused && has(el, 'autoplay') && (isMuted(el) || M.activated()) && s.networkState !== NET_EMPTY) {
-    play(el).then(undefined, report);
-  }
+  autoplay(el, s);
 }
 function onEnded(el, s) {
   if (has(el, 'loop')) {
@@ -4080,7 +4093,47 @@ function onEnded(el, s) {
   fire(el, 'timeupdate');
   fire(el, 'ended');
 }
+// Videos on screen (Chrome): a muted one that `autoplay` started plays only
+// there, and a player nobody sees lets its decoded frames go.
+let seenWatch = null;
+function track(el, s) {
+  if (!s.player || !isVideoNode(s.node)) return;
+  if (!N.connected(s.node)) onSeen(el, s, false);
+  else if (!s.watched) {
+    s.watched = true;
+    if (!seenWatch) { I.loadChunk('extra'); seenWatch = I.watchSeen((el, seen) => onSeen(el, stateOf(el), seen)); }
+    seenWatch.add(el);
+  }
+  if (s.seen === false && s.told !== s.player) tellSeen(s);
+}
+function tellSeen(s) {
+  s.told = s.player;
+  if (s.player) M.seen(s.player, s.seen !== false || s.vfc.length > 0);
+}
+function onSeen(el, s, seen) {
+  if (s.seen === seen) return;
+  s.seen = seen;
+  tellSeen(s);
+  if (!s.auto) return;
+  if (seen && s.paused) autoStart(el);
+  else if (!seen && !s.paused) pause(el);
+}
+const autoStart = el => { play(el).then(undefined, () => {}); };
+function autoplay(el, s) {
+  if (!s.paused || s.decided || s.networkState === NET_EMPTY || !has(el, 'autoplay')) return;
+  if (M.activated() || !isVideoNode(s.node)) { if (isMuted(el) || M.activated()) play(el).then(undefined, report); return; }
+  if (!isMuted(el)) return;
+  s.auto = true;
+  if (s.seen) autoStart(el);
+}
+// `play()` and `pause()` of script or the user.
+function decide(el) {
+  const s = stateOf(el);
+  s.auto = false;
+  s.decided = true;
+}
 function onPlayerEvents(el, s, events) {
+  track(el, s);
   for (const e of events) {
     const tag = e[0];
     if (tag === 'ready') setReady(el, s, e[1]);
@@ -4583,8 +4636,8 @@ const mediaProto = p => {
     }],
   });
   defineProps(p, {
-    play() { return play(this); },
-    pause() { pause(this); },
+    play() { decide(this); return play(this); },
+    pause() { decide(this); pause(this); },
     // An explicit `load()` ignores `preload="none"` (Chrome's
     // `ignore_preload_none_`): Apple's hero video loads, then plays on
     // `canplay`.
@@ -4632,6 +4685,7 @@ const videoInit = p => {
       const id = s.vfcSeq++;
       s.vfc.push({ id, cb });
       startVfc(this, s);
+      tellSeen(s);
       return id;
     },
     cancelVideoFrameCallback(id) {
@@ -4680,9 +4734,16 @@ I.mediaPlayer = el => {
 // A media element left the document and is not back by the end of the task.
 I.mediaRemoved = id => {
   const s = states.get(id);
-  if (!s || s.paused) return;
+  if (!s || (s.paused && !s.watched)) return;
   const el = wrap(id);
-  setTimeout(() => { if (!N.connected(id)) pause(el); }, 0);
+  setTimeout(() => {
+    if (N.connected(id)) return;
+    pause(el);
+    if (!s.watched) return;
+    s.watched = false;
+    seenWatch.remove(el);
+    onSeen(el, s, false);
+  }, 0);
 };
 // Elements whose wrapper is gone, but not the tree they are in.
 const loose = new Set();
@@ -4725,6 +4786,7 @@ I.mediaInserted = id => {
   if (!el) return;
   const s = states.get(id);
   if (!s || s.networkState === NET_EMPTY) startLoad(el);
+  else track(el, s);
 };
 I.mediaEvents = (id, events) => {
   const node = byPlayer.get(id);
@@ -4739,6 +4801,7 @@ I.mediaControl = (id, kind, value) => {
   if (!el) return;
   const s = stateOf(el);
   if (kind === 0) {
+    decide(el);
     if (s.paused) play(el).then(undefined, report);
     else pause(el);
   } else if (kind === 1) {

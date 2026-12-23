@@ -17,7 +17,7 @@ use std::collections::BinaryHeap;
 
 use super::lanes::{self, Code, LOG2, Lanes, Mask, N, bits, from_i32, to_i32};
 use super::lower::{self, Input, K, NONE, Ssa, Term, V, Wiring};
-use super::tex::{self, Dim, Sampler, cube_face};
+use super::tex::{self, Dim, Sampler, Texels, cube_face};
 use super::vm::{Compiled, SamplerRet, TexCall, TexOp};
 
 /// Blocks one batch may execute before its shader counts as stuck.
@@ -828,7 +828,25 @@ impl<'a> Machine<'a> {
     }
 
     /// Run the lanes of `mask`; returns those that were not discarded.
+    #[allow(unsafe_code)]
     pub fn run(&mut self, mask: Mask) -> Mask {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has AVX2.
+            return unsafe { self.run_avx2(mask) };
+        }
+        self.run_blocks(mask)
+    }
+
+    /// The same code with vectors twice as wide (and the same results).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn run_avx2(&mut self, mask: Mask) -> Mask {
+        self.run_blocks(mask)
+    }
+
+    #[inline(always)]
+    pub(super) fn run_blocks(&mut self, mask: Mask) -> Mask {
         let p = self.p;
         let mut alive = mask;
         let mut mask = mask;
@@ -1048,6 +1066,9 @@ impl<'a> Machine<'a> {
         let offset = call.offset.then(|| t.offset.map(|r| *self.reg(r)));
         if call.op == TexOp::Fetch {
             let lod = self.reg(t.lod);
+            if offset.is_none() && fetch_plain(sampler, &coord, lod, mask, out) {
+                return;
+            }
             for l in bits(mask) {
                 let o = offset.map_or([0; 3], |o| o.map(|o| to_i32(o.get(l))));
                 let p = [0, 1, 2].map(|k| to_i32(coord[k].get(l)).wrapping_add(o[k]));
@@ -1096,6 +1117,66 @@ impl<'a> Machine<'a> {
     }
 }
 
+/// `texelFetch` from the first level of a 2D texture with four channels (what
+/// passes over a frame do many times per pixel); `false`: it is another kind.
+fn fetch_plain(
+    sampler: &Sampler<'_>,
+    coord: &[Lanes; 4],
+    lod: &Lanes,
+    mask: Mask,
+    out: &mut [Lanes; 4],
+) -> bool {
+    let Some(image) = sampler.levels.first() else {
+        return false;
+    };
+    let format = image.format;
+    if sampler.dim != Dim::D2
+        || format.channels != 4
+        || format.srgb
+        || !lod.as_flat().iter().all(|l| l.to_bits() == 0)
+    {
+        return false;
+    }
+    let size = (image.w, image.h);
+    match &image.data {
+        Texels::F32(values) => {
+            let texels = values.as_chunks::<4>().0;
+            fetch_each(size, coord, mask, out, |i| texels[i]);
+        }
+        Texels::U8(bytes) => {
+            let texels = bytes.as_chunks::<4>().0;
+            let level = |v| f32::from(v) * (1.0 / 255.0);
+            fetch_each(size, coord, mask, out, |i| texels[i].map(level));
+        }
+    }
+    true
+}
+
+#[inline]
+fn fetch_each(
+    (w, h): (u32, u32),
+    [x, y, ..]: &[Lanes; 4],
+    mask: Mask,
+    [r, g, b, a]: &mut [Lanes; 4],
+    texel: impl Fn(usize) -> [f32; 4],
+) {
+    let (r, g) = (r.as_flat_mut(), g.as_flat_mut());
+    let (b, a) = (b.as_flat_mut(), a.as_flat_mut());
+    for (l, (x, y)) in x.as_flat().iter().zip(y.as_flat()).enumerate() {
+        if mask >> l & 1 == 0 {
+            continue;
+        }
+        // (Negative ones are large as `u32`.)
+        let (x, y) = (x.to_bits(), y.to_bits());
+        let v = if x < w && y < h {
+            texel(y as usize * w as usize + x as usize)
+        } else {
+            [0.0; 4]
+        };
+        [r[l], g[l], b[l], a[l]] = v;
+    }
+}
+
 #[inline]
 fn store(out: &mut [Lanes; 4], lane: usize, v: [f32; 4]) {
     for (o, v) in out.iter_mut().zip(v) {
@@ -1117,12 +1198,14 @@ fn derivatives(v: &Lanes, mask: Mask, quads: bool) -> [Lanes; 2] {
     if !quads {
         return [dx, dy];
     }
-    for (q, v) in v.0.iter().enumerate() {
+    let out_x = dx.as_flat_mut().as_chunks_mut::<4>().0;
+    let out_y = dy.as_flat_mut().as_chunks_mut::<4>().0;
+    for (q, v) in v.as_flat().as_chunks::<4>().0.iter().enumerate() {
         let part = mask >> (4 * q) & 15;
         let (x, y) = ([v[1] - v[0], v[3] - v[2]], [v[2] - v[0], v[3] - v[1]]);
         if part == 15 {
-            dx.0[q] = [x[0], x[0], x[1], x[1]];
-            dy.0[q] = [y[0], y[1], y[0], y[1]];
+            out_x[q] = [x[0], x[0], x[1], x[1]];
+            out_y[q] = [y[0], y[1], y[0], y[1]];
             continue;
         }
         let both = |a: u32, b: u32| part & (1 << a | 1 << b) == (1 << a | 1 << b);
@@ -1141,8 +1224,8 @@ fn derivatives(v: &Lanes, mask: Mask, quads: bool) -> [Lanes; 2] {
             choose(col0, col1, y[0], y[1]),
             choose(col1, col0, y[1], y[0]),
         );
-        dx.0[q] = [x0, x0, x1, x1];
-        dy.0[q] = [y0, y1, y0, y1];
+        out_x[q] = [x0, x0, x1, x1];
+        out_y[q] = [y0, y1, y0, y1];
     }
     [dx, dy]
 }

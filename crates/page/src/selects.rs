@@ -121,7 +121,7 @@ impl DocState {
             self.doc
                 .set_element_state(o, ElementState::CHECKED, chosen.contains(&o));
         }
-        self.sync_forms();
+        self.sync_control(select);
         before != self.selected_options(select)
     }
 

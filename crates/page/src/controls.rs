@@ -264,7 +264,7 @@ impl Engine {
         for ((id, pattern, value), result) in misses.into_iter().zip(results) {
             st.forms.patterns.store(id, pattern, value, result);
         }
-        st.sync_forms();
+        st.sync_forms_flags();
         true
     }
 
@@ -965,7 +965,7 @@ impl Engine {
         let before = forms::value(&st.doc, el);
         forms::set_value(&mut st.doc, el, &forms::format_number(value));
         let after = forms::value(&st.doc, el);
-        st.sync_forms();
+        st.sync_control(el);
         before != after
     }
 
@@ -1172,7 +1172,7 @@ impl Engine {
                 forms::set_checked(&mut st.doc, el, !checked);
                 st.doc
                     .set_element_state(el, lumen_common::dom::ElementState::INDETERMINATE, false);
-                st.sync_forms();
+                st.sync_forms_flags();
                 Pre::Checkbox {
                     checked,
                     indeterminate,
@@ -1185,7 +1185,7 @@ impl Engine {
                     .find(|&r| forms::is_checked(&st.doc, r));
                 let was = previous == Some(el);
                 forms::set_checked(&mut st.doc, el, true);
-                st.sync_forms();
+                st.sync_forms_flags();
                 Pre::Radio { previous, was }
             }
             _ => Pre::None,
@@ -1210,14 +1210,14 @@ impl Engine {
                         lumen_common::dom::ElementState::INDETERMINATE,
                         indeterminate,
                     );
-                    st.sync_forms();
+                    st.sync_forms_flags();
                 }
                 Pre::Radio { previous, .. } => {
                     match previous {
                         Some(p) => forms::set_checked(&mut st.doc, p, true),
                         None => forms::set_checked(&mut st.doc, act, false),
                     }
-                    st.sync_forms();
+                    st.sync_forms_flags();
                 }
                 Pre::None => {}
             }

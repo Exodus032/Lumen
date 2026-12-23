@@ -6996,6 +6996,54 @@ mod tests {
         f.assert_fresh(&map);
     }
 
+    /// A state restyles what a rule can style because of it, not everything
+    /// its last selector part names: here there is no toolbar.
+    #[test]
+    fn a_state_restyles_only_where_the_whole_selector_can_match() {
+        let mut f = Fixture::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let css = ".toolbar .panel:active span { color: red } span { color: blue }";
+        f.sheets = vec![f.engine.parse_stylesheet(css, &base, &[])];
+        let div = f.doc.node(f.spans()[3]).parent().unwrap();
+        let body = f.doc.node(div).parent().unwrap();
+        f.doc.set_attribute(body, "class", "panel");
+        f.doc.take_changes();
+        let mut map = f.compute();
+        styled();
+        for el in [f.root(), body, div] {
+            f.doc.set_element_state(el, ElementState::ACTIVE, true);
+        }
+        f.restyle(&mut map);
+        let n = styled();
+        assert!(n <= 4, "{n} elements restyled");
+        f.assert_fresh(&map);
+    }
+
+    /// Many rules with `:has()` in front of their subject look through the
+    /// document together, not each on its own (CNN has hundreds).
+    #[test]
+    fn has_rules_search_their_subjects_together() {
+        let mut f = Fixture::new();
+        let base = Url::parse("https://example.com/").unwrap();
+        let css: String = (0..100)
+            .map(|i| format!("body:has(.a{i}) .b{i} {{ color: red }} "))
+            .collect();
+        f.sheets = vec![f.engine.parse_stylesheet(&css, &base, &[])];
+        let spans = f.spans();
+        f.doc.set_attribute(spans[7], "class", "b7");
+        f.doc.take_changes();
+        let mut map = f.compute();
+        let new = f
+            .doc
+            .create_element("i", vec![lumen_common::dom::Attribute::new("class", "a7")]);
+        f.doc.append_child(spans[3], new);
+        crate::deps::WALKED.take();
+        f.restyle(&mut map);
+        let walked = crate::deps::WALKED.take();
+        assert!(walked <= 2 * f.doc.len(), "{walked} of {}", f.doc.len());
+        f.assert_fresh(&map);
+    }
+
     #[test]
     fn cascade_layers_lose_to_unlayered_and_reverse_for_important() {
         let engine = CssEngine::new();

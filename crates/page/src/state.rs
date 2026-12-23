@@ -276,6 +276,8 @@ pub(crate) struct DocState {
     /// `dirty_subtrees` and `dirty_controls` changed and `flush_layout`
     /// tries the incremental relayouts.
     full_layout: bool,
+    /// Who asked for it (`LUMEN_TRACE_ENGINE`).
+    full_layout_at: Option<&'static std::panic::Location<'static>>,
     /// Elements whose descendants changed (children, text, attributes,
     /// styles), for `relayout_subtrees`.
     dirty_subtrees: Vec<NodeId>,
@@ -344,6 +346,8 @@ pub(crate) struct DocState {
     /// only when their `href` changes).
     links: HashSet<NodeId>,
     pub tasks: VecDeque<Task>,
+    /// Tasks for elements behind a script the parser waits for.
+    pub(crate) unreached_tasks: Vec<Task>,
     /// How the document came, and what performance observers want to know.
     pub navigation_timing: Option<NavigationTiming>,
     pub vitals: Vitals,
@@ -578,6 +582,7 @@ impl DocState {
             preloaded: Vec::new(),
             layout_dirty: true,
             full_layout: true,
+            full_layout_at: None,
             dirty_subtrees: Vec::new(),
             inserted_elements: Vec::new(),
             dirty_controls: Vec::new(),
@@ -606,6 +611,7 @@ impl DocState {
             started: HashSet::new(),
             links,
             tasks: VecDeque::new(),
+            unreached_tasks: Vec::new(),
             navigation_timing: None,
             vitals: Vitals::default(),
             entry: SessionEntry::default(),
@@ -738,10 +744,25 @@ impl DocState {
     fn restyle(&mut self, asked: Option<Asked>) {
         let started = std::time::Instant::now();
         let full = self.restyle_all || self.pending.overflowed || self.sheets_dirty;
+        let why = (*crate::engine::TRACE_ENGINE).then(|| {
+            self.collect_changes();
+            let mut why = format!(
+                "sheets {} containers {} changes {}:",
+                self.sheets_changed,
+                self.containers_changed,
+                self.pending.changes.len()
+            );
+            for change in self.pending.changes.iter().take(6) {
+                why.push_str(&format!(" {change:?}"));
+            }
+            why
+        });
         self.restyle_inner(asked);
-        if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
+        if let Some(why) = why
+            && started.elapsed().as_millis() >= 20
+        {
             eprintln!(
-                "lumen-engine: style {} {} ms",
+                "lumen-engine: style {} {} ms ({why})",
                 if full { "full" } else { "incremental" },
                 started.elapsed().as_millis()
             );
@@ -901,6 +922,20 @@ impl DocState {
             return;
         }
         self.refresh_fragments(&changes);
+        for c in &changes {
+            // The text and parts inside a control have styles derived from
+            // the control's by layout.
+            let differs = match c.pseudo {
+                None => content_paint_differs(c.old.as_deref(), self.styles.get(c.node)),
+                Some(_) => true,
+            };
+            if differs
+                && !matches!(c.damage, StyleDamage::None | StyleDamage::Relayout)
+                && draws_its_content(&self.doc, c.node)
+            {
+                self.invalidate_control(c.node);
+            }
+        }
         if changes.iter().any(|c| c.damage == StyleDamage::Transform) {
             self.layout.resolve_transforms();
             // Transformed boxes count towards the overflow around them.
@@ -1066,11 +1101,26 @@ impl DocState {
     /// One layout computation, incrementally when possible.
     fn layout_pass(&mut self) {
         let started = std::time::Instant::now();
+        let why = (*crate::engine::TRACE_ENGINE).then(|| {
+            if let (true, Some(at)) = (self.full_layout, self.full_layout_at) {
+                return format!("asked for in {}:{}", at.file(), at.line());
+            }
+            let name = |&n: &NodeId| {
+                let e = self.doc.element(n);
+                e.map_or(String::new(), |e| {
+                    format!("{}.{}", e.name, e.attr("class").unwrap_or(""))
+                })
+            };
+            let roots: Vec<String> = self.dirty_subtrees.iter().map(name).collect();
+            format!("roots {roots:?} controls {}", self.dirty_controls.len())
+        });
         let patched = self.layout_pass_inner();
         self.layout_epoch += 1;
-        if *crate::engine::TRACE_ENGINE && started.elapsed().as_millis() >= 20 {
+        if let Some(why) = why
+            && started.elapsed().as_millis() >= 10
+        {
             eprintln!(
-                "lumen-engine: layout {} {} ms ({} fragments)",
+                "lumen-engine: layout {} {} ms ({} fragments, {why})",
                 if patched { "patch" } else { "full" },
                 started.elapsed().as_millis(),
                 self.layout.fragments.len()
@@ -1222,7 +1272,11 @@ impl DocState {
 
     /// Something beyond confined subtree and text-control changes: full
     /// layout.
+    #[track_caller]
     pub fn invalidate_layout(&mut self) {
+        if !self.needs_full_layout() {
+            self.full_layout_at = Some(std::panic::Location::caller());
+        }
         self.layout_dirty = true;
         self.full_layout = true;
         self.dirty_subtrees.clear();
@@ -1255,6 +1309,14 @@ impl DocState {
         } else {
             self.layout_dirty = true;
             self.dirty_subtrees.push(element);
+        }
+    }
+
+    /// The size or content of `element`'s own box may have changed.
+    fn invalidate_box(&mut self, element: NodeId) {
+        match self.doc.node(element).parent() {
+            Some(parent) => self.invalidate_subtree(parent),
+            None => self.invalidate_layout(),
         }
     }
 
@@ -1318,10 +1380,10 @@ impl DocState {
 
     /// Only text control `element`'s value, selection, scroll, focus or
     /// flags changed: its fragments can be relaid out alone, unless a full
-    /// layout is pending anyway. Other controls relayout fully.
+    /// layout is pending anyway. Other controls relayout with their parent.
     pub fn invalidate_control(&mut self, element: NodeId) {
         if !forms::is_text_control(&self.doc, element) {
-            self.invalidate_layout();
+            self.invalidate_box(element);
         } else if !self.needs_full_layout() && !self.dirty_controls.contains(&element) {
             self.layout_dirty = true;
             self.dirty_controls.push(element);
@@ -1973,11 +2035,7 @@ impl DocState {
                                 "error"
                             }
                         };
-                        // The image's size only affects its parent's subtree.
-                        match self.doc.node(node).parent() {
-                            Some(parent) => self.invalidate_subtree(parent),
-                            None => self.invalidate_layout(),
-                        }
+                        self.invalidate_box(node);
                         // A poster is not the `<video>`'s resource: no event.
                         if self.doc.element(node).is_some_and(|e| e.is("img")) {
                             self.tasks.push_back(Task::Event(
@@ -2172,7 +2230,7 @@ impl DocState {
             self.failed_images.remove(&img);
             if let Some(image) = shared {
                 self.images.insert(img, image);
-                self.invalidate_layout();
+                self.invalidate_box(img);
                 if is_img {
                     self.tasks.push_back(Task::Event(
                         EventTarget::Node(img),
@@ -3134,6 +3192,10 @@ impl ScriptHost for DocState {
         &mut self.doc
     }
 
+    fn parser_script(&self) -> bool {
+        lock(&self.marks).write_context.is_some()
+    }
+
     fn detached_image_changed(&mut self, element: NodeId) {
         if self.doc.element(element).is_some_and(|e| e.is("img")) {
             self.image_checks.push(element);
@@ -3246,7 +3308,7 @@ impl ScriptHost for DocState {
             }
         }
         // The replaced box's intrinsic size (or the frame) may have changed.
-        self.invalidate_layout();
+        self.invalidate_box(element);
     }
 
     fn computed_style(
@@ -3825,7 +3887,7 @@ impl ScriptHost for DocState {
     fn set_checked(&mut self, element: NodeId, checked: bool) {
         self.sync_forms_around(element);
         forms::set_checked(&mut self.doc, element, checked);
-        self.sync_forms();
+        self.sync_forms_flags();
     }
 
     fn selection(&mut self, element: NodeId) -> Option<TextSelection> {
@@ -3880,7 +3942,7 @@ impl ScriptHost for DocState {
         element: NodeId,
         files: Vec<lumen_common::forms::SelectedFile>,
     ) {
-        if forms::kind(&self.doc, element) == Some(forms::Kind::Input(InputType::File)) {
+        if forms::kind(&self.doc, element) == Some(Kind::Input(InputType::File)) {
             forms::set_files(&mut self.doc, element, files);
             self.sync_control(element);
         }
@@ -4380,6 +4442,36 @@ fn refresh_fragments(
         }
     }
     (painted, everywhere)
+}
+
+/// `node` is a form control whose text or parts layout makes from its
+/// value, not from child elements.
+fn draws_its_content(doc: &Document, node: NodeId) -> bool {
+    matches!(
+        forms::kind(doc, node),
+        Some(
+            Kind::Input(_)
+                | Kind::Textarea
+                | Kind::Select
+                | Kind::OptionEl
+                | Kind::Optgroup
+                | Kind::Progress
+        )
+    )
+}
+
+/// The styles differ in how the text and parts inside a control paint.
+fn content_paint_differs(old: Option<&ComputedStyle>, new: Option<&Arc<ComputedStyle>>) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return false;
+    };
+    old.color != new.color
+        || old.text_fill_color != new.text_fill_color
+        || old.text_shadow != new.text_shadow
+        || old.visibility != new.visibility
+        || old.decorations != new.decorations
+        || old.color_scheme != new.color_scheme
+        || old.accent_color != new.accent_color
 }
 
 /// The styles differ only in the colors, shadows and outline the element's

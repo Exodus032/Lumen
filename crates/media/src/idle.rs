@@ -1,0 +1,87 @@
+//! When a video player lets its decoder and its decoded frames go.
+
+use std::time::{Duration, Instant};
+
+/// A playing video whose pictures nobody asked for in this long is not on
+/// screen (another tab, scrolled away): only its clock and sound go on.
+const UNREAD: Duration = Duration::from_secs(2);
+/// A paused one keeps its decoder this long while it is on screen (as in
+/// Chrome), so playing on is instant…
+const PAUSED: Duration = Duration::from_secs(15);
+/// …and this long when it is not.
+const PAUSED_UNSEEN: Duration = Duration::from_secs(1);
+
+/// What decides, at one moment.
+#[derive(Clone, Copy, Debug)]
+pub struct Use {
+    pub playing: bool,
+    /// The element is in the viewport of a visible tab.
+    pub visible: bool,
+    /// Somebody looked at a picture lately, or gets every one
+    /// (`captureStream()`).
+    pub read: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Idle {
+    /// Unused since then, playing or not.
+    since: Option<(Instant, bool)>,
+    resting: bool,
+}
+
+impl Idle {
+    /// Whether the player should hold no decoder now.
+    pub fn rests(&mut self, now: Instant, use_: Use) -> bool {
+        // A paused video needs no decoder to be looked at, only to go on.
+        if !use_.playing && self.resting {
+            return true;
+        }
+        if use_.playing && use_.read {
+            self.since = None;
+        }
+        let start = match self.since {
+            Some((start, playing)) if playing == use_.playing => start,
+            _ => {
+                self.since = Some((now, use_.playing));
+                now
+            }
+        };
+        let limit = match (use_.playing, use_.visible) {
+            (true, _) => UNREAD,
+            (false, true) => PAUSED,
+            (false, false) => PAUSED_UNSEEN,
+        };
+        self.resting = now.duration_since(start) >= limit;
+        self.resting
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_player_rests_when_nobody_looks() {
+        let start = Instant::now();
+        let at = |s: f64| start + Duration::from_secs_f64(s);
+        let video = |playing, visible, read| Use {
+            playing,
+            visible,
+            read,
+        };
+        let mut idle = Idle::default();
+        assert!(!idle.rests(at(0.0), video(true, true, true)));
+        assert!(!idle.rests(at(1.9), video(true, true, false)));
+        assert!(idle.rests(at(2.1), video(true, true, false)));
+        // The next look wakes it.
+        assert!(!idle.rests(at(2.2), video(true, true, true)));
+        // Paused on screen, then scrolled away.
+        assert!(!idle.rests(at(10.0), video(false, true, false)));
+        assert!(!idle.rests(at(24.0), video(false, true, false)));
+        assert!(idle.rests(at(25.0), video(false, true, false)));
+        assert!(idle.rests(at(25.1), video(false, true, true)), "a repaint");
+        assert!(!idle.rests(at(25.2), video(true, true, false)), "played on");
+        assert!(!idle.rests(at(26.0), video(false, false, false)));
+        assert!(idle.rests(at(27.0), video(false, false, false)));
+    }
+}

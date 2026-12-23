@@ -178,10 +178,7 @@ fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
         CodecName::Vp8 | CodecName::Vp9 => container == Container::Webm && kind == Kind::Video,
         // An audio codec listed on a `video/webm` type is legal (as one of
         // two entries); only the full list decides.
-        CodecName::Opus => matches!(
-            container,
-            Container::Webm | Container::Mp4 | Container::Ogg
-        ),
+        CodecName::Opus => matches!(container, Container::Webm | Container::Mp4 | Container::Ogg),
         CodecName::Vorbis => matches!(container, Container::Webm | Container::Ogg),
         CodecName::Flac => matches!(container, Container::Mp4 | Container::Ogg),
         CodecName::Pcm => container == Container::Wav,
@@ -192,6 +189,22 @@ fn fits_container(container: Container, kind: Kind, codec: CodecName) -> bool {
 static VPX: LazyLock<bool> = LazyLock::new(decode::vp9_available);
 /// Opus decoder availability, probed once per process.
 static OPUS: LazyLock<bool> = LazyLock::new(decode::opus_available);
+
+/// Probe the decoders on a thread of their own, so that whoever asks later
+/// waits for the rest of it only.
+#[cfg(windows)]
+pub(crate) fn prepare() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("lumen-codecs".to_owned())
+            .spawn(|| {
+                let _com = crate::sys::com::ComGuard::new();
+                LazyLock::force(&VPX);
+                LazyLock::force(&OPUS);
+            });
+    });
+}
 
 /// Whether the runtime has a decoder for this codec (MP4's H.264/AAC are
 /// gated at the engine level by `MediaEngine::media_foundation_available`).

@@ -115,11 +115,10 @@ fn scripts_run_in_document_order() {
     h.navigate(HOME);
     let events = h.until_loaded();
     assert_eq!(consoles(&events), ["a", "d", "b", "e", "h", "c"]);
-    // First frame after DOMContentLoaded, before the async scripts.
+    // The page shows while scripts are fetched, at the latest before the
+    // async ones run.
     let frame = position(&events, |e| matches!(e, EngineEvent::FrameReady(_)));
-    assert!(
-        position(&events, is_console("e")) < frame && frame < position(&events, is_console("h"))
-    );
+    assert!(frame < position(&events, is_console("h")));
     assert!(
         fetcher.peak.load(Ordering::SeqCst) >= 2,
         "external scripts fetched in parallel"
@@ -156,6 +155,21 @@ fn scripts_run_in_document_order() {
     assert!(shared.has("event load #d"));
     assert_eq!(shared.contexts.load(Ordering::SeqCst), 1);
     h.shutdown();
+}
+
+/// The decoders are looked up in the background as soon as a script that
+/// asks for them is fetched, not when it runs.
+#[test]
+fn scripts_that_ask_for_codecs_prepare_them() {
+    for (text, prepared) in [("log a", false), ("log isTypeSupported", true)] {
+        let doc = page(|b| b.open("script", &[("src", "a.js")]).close());
+        let fetcher = html_fetcher().with("https://example.com/a.js", "text/javascript", text);
+        let (h, _) = scripted(Arc::new(fetcher), vec![doc]);
+        h.navigate(HOME);
+        h.until_loaded();
+        assert_eq!(h.media.prepared.load(Ordering::SeqCst), prepared, "{text}");
+        h.shutdown();
+    }
 }
 
 #[test]
@@ -697,15 +711,12 @@ fn dialog_blocks_until_reply_and_queues_commands() {
     }));
     let events = h.until_loaded();
     assert_eq!(consoles(&events), ["reply:true", "after"]);
-    assert_eq!(
-        frames(&events)[0].document_size.width,
-        800.0,
-        "Resize applied after the script"
-    );
-    let EngineEvent::FrameReady(frame) = h.next() else {
-        panic!("expected the resize frame")
-    };
-    assert_eq!(frame.document_size.width, 640.0);
+    // The queued resize applied after the script.
+    let resized =
+        |e: &EngineEvent| matches!(e, EngineEvent::FrameReady(f) if f.document_size.width == 640.0);
+    if !events.iter().any(resized) {
+        h.until(resized);
+    }
     h.shutdown();
 }
 

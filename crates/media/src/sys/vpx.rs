@@ -14,7 +14,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
     MFVideoFormat_NV12, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
@@ -22,7 +22,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use super::com::ComGuard;
-use super::nv12::{Geometry, select_output};
+use super::nv12::{Geometry, OutputBuffer, read_frame, select_output};
 use crate::convert::Nv12Frame;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +136,7 @@ pub struct VpxDecoder {
     #[allow(dead_code)]
     kind: VpxKind,
     pending: Option<IMFSample>,
+    output: OutputBuffer,
     started: bool,
     drained: bool,
     _com: ComGuard,
@@ -176,6 +177,7 @@ impl VpxDecoder {
             geometry,
             kind,
             pending: None,
+            output: OutputBuffer::default(),
             started: false,
             drained: false,
             _com: com,
@@ -255,20 +257,11 @@ impl VpxDecoder {
                 .info
                 .cbSize
                 .max(self.geometry.stride as u32 * self.geometry.height * 3 / 2);
-            let buffer = unsafe { MFCreateMemoryBuffer(size) }
-                .map_err(|e| Error::Decode(format!("MFCreateMemoryBuffer: {e}")))?;
-            let sample = unsafe { MFCreateSample() }
-                .map_err(|e| Error::Decode(format!("MFCreateSample: {e}")))?;
-            unsafe {
-                sample
-                    .AddBuffer(&buffer)
-                    .map_err(|e| Error::Decode(format!("AddBuffer: {e}")))?;
-            }
-            Some(sample)
+            Some(self.output.sample(size)?)
         };
         let mut outputs = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
-            pSample: ManuallyDrop::new(ours.clone()),
+            pSample: ManuallyDrop::new(ours),
             dwStatus: 0,
             pEvents: ManuallyDrop::new(None),
         }];
@@ -280,7 +273,10 @@ impl VpxDecoder {
         let _events = unsafe { ManuallyDrop::take(&mut outputs[0].pEvents) };
         match result {
             Ok(()) => {}
-            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                self.output.unused(produced);
+                return Ok(None);
+            }
             Err(e)
                 if e.code() == MF_E_TRANSFORM_STREAM_CHANGE
                     || e.code() == MF_E_TRANSFORM_TYPE_NOT_SET =>
@@ -307,44 +303,12 @@ impl VpxDecoder {
         let dur = unsafe { sample.GetSampleDuration() }
             .map(|t| t as f64 / 10_000_000.0)
             .unwrap_or(0.0);
-        self.read_frame(&sample, pts, dur).map(Some)
+        read_frame(&sample, &self.geometry, pts, dur).map(Some)
     }
 
-    fn read_frame(&self, sample: &IMFSample, pts: f64, dur: f64) -> Result<Nv12Frame, Error> {
-        // SAFETY: COM buffer access; the copy happens under the lock.
-        let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-            .map_err(|e| Error::Decode(format!("ConvertToContiguousBuffer: {e}")))?;
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut max = 0u32;
-        let mut current = 0u32;
-        // SAFETY: valid out-pointers; `Unlock` below always runs.
-        unsafe { buffer.Lock(&mut ptr, Some(&mut max), Some(&mut current)) }
-            .map_err(|e| Error::Decode(format!("media buffer lock: {e}")))?;
-        if ptr.is_null() {
-            let _ = unsafe { buffer.Unlock() };
-            return Err(Error::Decode("media buffer has no data".to_owned()));
-        }
-        let needed = self.geometry.stride * self.geometry.height as usize * 3 / 2;
-        let len = (current as usize).min(needed);
-        // SAFETY: the MFT promises `current` valid bytes at `ptr`.
-        let data = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        // SAFETY: matches the successful `Lock`.
-        let _ = unsafe { buffer.Unlock() };
-        if data.len() < needed {
-            return Err(Error::Decode(format!(
-                "short NV12 frame: {} < {needed}",
-                data.len()
-            )));
-        }
-        Ok(Nv12Frame {
-            width: self.geometry.width,
-            height: self.geometry.height,
-            stride: self.geometry.stride,
-            crop: self.geometry.crop,
-            data,
-            pts,
-            dur,
-        })
+    /// A frame the caller is done with: its memory serves the next one.
+    pub fn recycle(&mut self, frame: Nv12Frame) {
+        self.output.recycle(frame);
     }
 
     /// Signal end of stream; the caller drains with [`Self::pull`] until `None`.
@@ -367,23 +331,6 @@ impl VpxDecoder {
 
     pub fn is_drained(&self) -> bool {
         self.drained
-    }
-
-    /// Flush after a seek.
-    pub fn flush(&mut self) {
-        self.pending = None;
-        self.drained = false;
-        // SAFETY: MFT message without pointer payload. Restart streaming (and
-        // re-select the output type, which the flush may have cleared).
-        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
-        self.started = false;
-        if select_output(&self.transform, self.kind.label()).is_ok() {
-            let (geometry, info) = select_output(&self.transform, self.kind.label())
-                .unwrap_or((self.geometry, self.info));
-            self.geometry = geometry;
-            self.info = info;
-        }
-        let _ = self.begin_streaming();
     }
 }
 

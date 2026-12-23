@@ -1,0 +1,211 @@
+//! Incremental restyles equal full ones: random trees, random selectors and
+//! random batches of class, id, attribute, state and child list changes.
+//! `LUMEN_RESTYLE_SEEDS=<n>` runs more documents.
+
+use std::collections::HashMap;
+
+use lumen_common::Url;
+use lumen_common::dom::{Document, ElementState, NodeId};
+use lumen_common::fakes::{DocBuilder, FixedWidthText};
+use lumen_common::geom::Size;
+use lumen_common::style::{ColorScheme, MediaContext, StyleEngine, StyleInput, StyleMap};
+use lumen_css::CssEngine;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
+}
+
+const TAGS: [&str; 3] = ["div", "p", "span"];
+const CLASSES: [&str; 4] = ["a", "b", "c", "d"];
+const STATES: [(&str, ElementState); 4] = [
+    (":hover", ElementState::HOVER),
+    (":active", ElementState::ACTIVE),
+    (":focus-within", ElementState::FOCUS_WITHIN),
+    (":checked", ElementState::CHECKED),
+];
+
+fn simple(r: &mut Rng, depth: usize) -> String {
+    match r.below(if depth == 0 { 13 } else { 9 }) {
+        0..=3 => format!(".{}", r.pick(&CLASSES)),
+        4 => r.pick(&["#i", "#j"]).to_owned(),
+        5 | 6 => STATES[r.below(STATES.len())].0.to_owned(),
+        7 => r.pick(&["[k]", "[k=x]", "[class^=a]"]).to_owned(),
+        8 => r
+            .pick(&[":first-child", ":last-child", ":nth-child(2n)", ":empty"])
+            .to_owned(),
+        9 => format!(":not({})", compound(r, 1)),
+        10 => format!(":is({}, {})", complex(r, 1), compound(r, 1)),
+        11 => format!(":has({})", compound(r, 1)),
+        _ => format!(":nth-child(1 of {})", compound(r, 1)),
+    }
+}
+
+fn compound(r: &mut Rng, depth: usize) -> String {
+    let mut s = match r.below(3) {
+        0 => r.pick(&TAGS).to_owned(),
+        1 => "*".to_owned(),
+        _ => String::new(),
+    };
+    for _ in 0..r.below(3) + usize::from(s.is_empty()) {
+        s.push_str(&simple(r, depth));
+    }
+    s
+}
+
+fn complex(r: &mut Rng, depth: usize) -> String {
+    let mut s = compound(r, depth);
+    for _ in 0..r.below(3) {
+        s.push_str(r.pick(&[" ", " ", " > ", " + ", " ~ "]));
+        s.push_str(&compound(r, depth));
+    }
+    s
+}
+
+fn change(r: &mut Rng, doc: &mut Document, body: NodeId) {
+    let all: Vec<NodeId> = doc
+        .descendants(body)
+        .filter(|&n| doc.element(n).is_some())
+        .collect();
+    let el = all[r.below(all.len())];
+    match r.below(12) {
+        0..=3 => {
+            let mut list: Vec<&str> = CLASSES.to_vec();
+            list.retain(|_| r.below(3) == 0);
+            doc.set_attribute(el, "class", list.join(" "));
+        }
+        4 => {
+            let id = r.pick(&["i", "j", ""]);
+            doc.set_attribute(el, "id", id);
+        }
+        5 => {
+            if r.below(2) == 0 {
+                doc.set_attribute(el, "k", r.pick(&["x", "y"]));
+            } else {
+                doc.remove_attribute(el, "k");
+            }
+        }
+        6..=9 => {
+            let (_, state) = STATES[r.below(STATES.len())];
+            // As the page does it: the element and its ancestors.
+            let on = r.below(2) == 0;
+            let chain: Vec<NodeId> = std::iter::once(el)
+                .chain(doc.ancestors(el).filter(|&a| doc.element(a).is_some()))
+                .collect();
+            for n in chain {
+                doc.set_element_state(n, state, on);
+            }
+        }
+        10 => {
+            let new = doc.create_element(r.pick(&TAGS), Vec::new());
+            doc.set_attribute(new, "class", r.pick(&CLASSES));
+            match doc.node(el).parent() {
+                Some(p) if r.below(2) == 0 => doc.insert_before(p, new, el),
+                _ => doc.append_child(el, new),
+            }
+        }
+        _ if all.len() > 8 + doc.descendants(el).count() => doc.detach(el),
+        _ => {}
+    }
+}
+
+fn document(r: &mut Rng) -> Document {
+    let mut b = DocBuilder::new("https://a.test/")
+        .open("html", &[])
+        .open("body", &[]);
+    let mut depth = 0;
+    for _ in 0..30 {
+        while depth > 0 && r.below(5) < 2 {
+            b = b.close();
+            depth -= 1;
+        }
+        let class = format!("{} {}", r.pick(&CLASSES), r.pick(&CLASSES));
+        b = b.open(r.pick(&TAGS), &[("class", &class)]);
+        depth += 1;
+    }
+    for _ in 0..depth {
+        b = b.close();
+    }
+    b.close().close().finish()
+}
+
+fn run(seed: u64) {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut doc = document(&mut r);
+    doc.set_change_tracking(true);
+    let rules: Vec<String> = (0..12)
+        .map(|i| format!("{} {{ outline-width: {}px }}", complex(&mut r, 0), i + 1))
+        .collect();
+    let engine = CssEngine::new();
+    let sheets = [engine.parse_stylesheet(
+        &rules.join("\n"),
+        &Url::parse("https://a.test/").unwrap(),
+        &[],
+    )];
+    let sizes = HashMap::new();
+    let media = MediaContext {
+        viewport: Size::new(800.0, 600.0),
+        device_pixel_ratio: 1.0,
+        color_scheme: ColorScheme::Light,
+        scripting: false,
+        print: false,
+    };
+    let body = doc.elements_by_tag("body").next().unwrap();
+    let mut styles: Option<StyleMap> = None;
+    for step in 0..12 {
+        if step > 0 {
+            for _ in 0..1 + r.below(4) {
+                change(&mut r, &mut doc, body);
+            }
+        }
+        let changes = doc.take_changes();
+        let input = StyleInput {
+            document: &doc,
+            author_sheets: &sheets,
+            scoped_sheets: &[],
+            container_sizes: &sizes,
+            media: &media,
+            text: &FixedWidthText,
+        };
+        let full = engine.compute_styles(&input);
+        let styles = match &mut styles {
+            Some(styles) => {
+                engine.restyle(&input, styles, &changes);
+                styles
+            }
+            none => none.insert(engine.compute_styles(&input)),
+        };
+        for id in doc.ids().filter(|&n| doc.is_connected(n)) {
+            assert_eq!(
+                styles.get(id).map(|s| s.outline_width),
+                full.get(id).map(|s| s.outline_width),
+                "seed {seed} step {step} {id:?} {:?}\nchanges {:?}\n{}",
+                doc.element(id),
+                changes.changes,
+                rules.join("\n")
+            );
+        }
+        doc.release_recycled();
+    }
+}
+
+#[test]
+fn incremental_restyles_equal_full_ones() {
+    let seeds = std::env::var("LUMEN_RESTYLE_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(150);
+    for seed in std::env::var("LUMEN_RESTYLE_FROM").map_or(1, |v| v.parse().unwrap())..=seeds {
+        run(seed);
+    }
+}
