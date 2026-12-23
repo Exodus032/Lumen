@@ -1,0 +1,17 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="b">before</button>
+<select id="s"><option>Alpha</option><option disabled>Beta</option><optgroup label="G"><option>Gamma</option><option>Giraffe</option></optgroup><optgroup label="H" disabled><option>Hidden</option></optgroup><option>Zeta</option></select>
+<select id="lb" size="4"><option>one</option><option>two</option><option disabled>three</option><option>four</option><option>five</option><option>six</option></select>
+<select id="mu" multiple size="4"><option>one</option><option>two</option><option>three</option><option>four</option><option>five</option></select>
+<script>
+for(const e of [s,lb,mu]){e.addEventListener('input',()=>L('input@'+e.id+' '+[...e.selectedOptions].map(o=>o.text)));for(const t of ['keydown','keypress','keyup'])e.addEventListener(t,v=>L(t+' '+v.key));}
+const at={eval:"document.activeElement.id+' '+[s,lb,mu].map(e=>[...e.selectedOptions].map(o=>o.text)).join('|')"};
+window.__steps=[{click:'#b'},{key:'Tab'}];
+const keys=(...ks)=>{for(const k of ks)__steps.push({key:k},at)};
+keys('ArrowDown','ArrowDown','ArrowRight','ArrowUp','ArrowLeft','End','Home','PageDown','PageUp','z','a');
+__steps.push({wait:1200});keys('g','g');__steps.push({wait:1200});
+keys('Space','ArrowDown','Escape','Alt+ArrowDown','ArrowUp','Enter','F4','End','Tab');
+keys('ArrowDown','ArrowDown','ArrowDown','End','Home','PageDown','f','Space','Enter','Tab');
+keys('ArrowDown','Shift+ArrowDown','Shift+ArrowDown','Shift+ArrowUp','Ctrl+ArrowDown','Ctrl+Space','End','Shift+Home','Ctrl+a');
+__steps.push({click:'#lb',fy:.4},at,{click:'#mu',fy:.1},at,{down:'#mu',fy:.1},{move:'#mu',fy:.6},{up:'#mu',fy:.6},at);
+</script></body></html>

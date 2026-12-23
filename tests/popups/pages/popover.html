@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>#pop{padding:16px;border:1px solid} #pop button{display:block}</style></head><body>
+<button id="toggler" popovertarget="pop">Menu</button><button id="other" style="margin-left:300px">Other</button>
+<div id="pop" popover><button id="item1">Item 1</button><button id="item2">Item 2</button></div>
+<script>
+item1.onclick=()=>{L('APP item1');pop.hidePopover()};
+item2.onclick=()=>L('APP item2');
+other.onclick=()=>L('APP other');
+window.__steps=[{click:'#toggler'},{eval:"pop.matches(':popover-open')"},{click:'#item2'},{eval:"pop.matches(':popover-open')"},{click:'#item1'},{eval:"pop.matches(':popover-open')"},{click:'#toggler'},{click:'#other'},{eval:"pop.matches(':popover-open')"},{click:'#toggler'},{click:'#toggler'},{eval:"pop.matches(':popover-open')"}];
+</script></body></html>

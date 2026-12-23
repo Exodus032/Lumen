@@ -1,0 +1,6 @@
+<!doctype html><body style="margin:0"><div id="drop" style="height:100px;background:#cfc">drop here</div>
+<script>
+const say=m=>parent.postMessage(m,'*');
+for(const t of ['dragenter','dragleave','drop'])document.addEventListener(t,e=>say(t+'@'+(e.target.id||e.target.nodeName)+' '+[...e.dataTransfer.types].join()));
+for(const t of ['dragenter','dragover','drop'])drop.addEventListener(t,e=>{e.preventDefault();if(t==='drop')say('data '+e.dataTransfer.getData('text/plain')+' files '+[...e.dataTransfer.files].map(f=>f.name+':'+f.size))});
+</script></body>

@@ -720,21 +720,23 @@ impl LayoutGridContainer for BoxTree {
 }
 
 /// Resolve a `position: relative` offset for box `id` placed by our own
-/// layout (inline or table) inside a containing block of size `cb`.
+/// layout (inline or table) inside a containing block of this content size;
+/// percentages of an indefinite height are `auto`.
 pub(crate) fn relative_offset(
     tree: &BoxTree,
     id: NodeId,
-    cb: taffy::Size<f32>,
+    width: f32,
+    height: Option<f32>,
 ) -> taffy::Point<f32> {
     let style = &tree.node(id).taffy;
     if style.position != taffy::Position::Relative {
         return taffy::Point::ZERO;
     }
     let calc = |v, b| tree.resolve_calc_value(v, b);
-    let left = style.inset.left.maybe_resolve(Some(cb.width), calc);
-    let right = style.inset.right.maybe_resolve(Some(cb.width), calc);
-    let top = style.inset.top.maybe_resolve(Some(cb.height), calc);
-    let bottom = style.inset.bottom.maybe_resolve(Some(cb.height), calc);
+    let left = style.inset.left.maybe_resolve(Some(width), calc);
+    let right = style.inset.right.maybe_resolve(Some(width), calc);
+    let top = style.inset.top.maybe_resolve(height, calc);
+    let bottom = style.inset.bottom.maybe_resolve(height, calc);
     taffy::Point {
         x: left.or(right.map(|r| -r)).unwrap_or(0.0),
         y: top.or(bottom.map(|b| -b)).unwrap_or(0.0),
