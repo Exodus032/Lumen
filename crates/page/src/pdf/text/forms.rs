@@ -19,6 +19,8 @@ const MAX_OPTIONS: usize = 10_000;
 const MAX_VALUE: usize = 1 << 16;
 /// Parents followed.
 const MAX_PARENTS: usize = 16;
+/// What writing one appearance counts as at least, in bytes of work.
+const APPEARANCE_WORK: usize = 16 << 10;
 /// The font sizes PDFium chooses from when a field leaves it open.
 const SIZES: [f32; 25] = [
     4.0, 6.0, 8.0, 9.0, 10.0, 12.0, 14.0, 18.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0,
@@ -279,7 +281,10 @@ impl Reader {
             let own = array.array().iter().take(4);
             own.filter_map(|o| self.file.resolve(o).num()).collect()
         };
-        let (stroke, fill) = (color(&components("BC"), true), color(&components("BG"), false));
+        let (stroke, fill) = (
+            color(&components("BC"), true),
+            color(&components("BG"), false),
+        );
         let style = self.file.value(widget, "BS");
         let border = style
             .dict()
@@ -454,7 +459,15 @@ impl Reader {
             .find(|l| !l.is_empty())
             .unwrap_or_default();
         let (_, size, components) = self.default_appearance(dict);
-        let lines = |kind: &Kind| matches!(kind, Kind::Text { multiline: true, .. });
+        let lines = |kind: &Kind| {
+            matches!(
+                kind,
+                Kind::Text {
+                    multiline: true,
+                    ..
+                }
+            )
+        };
         let size = if size > 0.0 {
             size
         } else if lines(&kind) || matches!(kind, Kind::Choice { combo: false, .. }) {
@@ -606,12 +619,21 @@ impl Reader {
                     o.dict()
                         .is_some_and(|d| self.file.value(d, "Subtype").is_name("Widget"))
                 };
-                let kept = listed.array().iter().take(MAX_ANNOTATIONS).filter(is_widget);
-                let kept = Obj::Array(Rc::new(kept.cloned().collect()));
+                let kept = listed
+                    .array()
+                    .iter()
+                    .take(MAX_ANNOTATIONS)
+                    .filter(is_widget);
+                let kept: Vec<Obj> = kept.cloned().collect();
+                // Written once for every page that lists them.
+                if !self.file.charge(16 * (kept.len() + dict.0.len())) {
+                    break;
+                }
+                let kept = Obj::Array(Rc::new(kept));
                 update.set(page.number, with(&dict, &[("Annots", kept)]));
             }
             for (number, dict) in self.annotations(&dict) {
-                if number == 0 {
+                if number == 0 || !self.file.charge(256) {
                     continue;
                 }
                 let subtype = self.file.value(&dict, "Subtype");
@@ -662,6 +684,9 @@ impl Reader {
 
     /// An appearance for the text or choice field widget `number`.
     fn appearance(&self, update: &mut Update, widget: u32) -> Option<Obj> {
+        if !self.file.charge(APPEARANCE_WORK) {
+            return None;
+        }
         let object = self.file.resolve(&Obj::Ref(widget));
         let dict = object.dict()?;
         let frame = self.frame(dict)?;
@@ -830,6 +855,9 @@ impl Reader {
             270 => format!("/Matrix [0 -1 1 0 0 {w}]"),
             _ => String::new(),
         };
+        if !self.file.charge(out.len()) {
+            return None;
+        }
         let stream = update.add_stream(
             format!(
                 "/Type /XObject /Subtype /Form /BBox [0 0 {w} {h}] {matrix} \
@@ -846,7 +874,9 @@ impl Reader {
         let plain = name
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'.'));
-        let name = std::str::from_utf8(name).ok().filter(|_| plain && !name.is_empty());
+        let name = std::str::from_utf8(name)
+            .ok()
+            .filter(|_| plain && !name.is_empty());
         let own = name.and_then(|name| {
             let form = self.acro_form();
             let resources = form.map(|f| self.file.value(&f, "DR"));
