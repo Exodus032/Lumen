@@ -282,6 +282,18 @@ impl crate::canvas::CanvasService for NoCanvas {
         None
     }
 
+    fn compose(&self, _handle: u32) -> Option<crate::canvas::CanvasImage> {
+        None
+    }
+
+    fn shown(&self, _handle: u32) -> u64 {
+        0
+    }
+
+    fn write(&self, _handle: u32, _write: &mut dyn FnMut(&mut [u8])) -> u64 {
+        0
+    }
+
     fn image_data(&self, _handle: u32) -> Option<crate::canvas::CanvasImage> {
         None
     }

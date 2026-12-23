@@ -339,6 +339,7 @@ impl PageWorklet {
             caches: None,
             limits: s.limits,
             waker: s.waker.borrow().clone(),
+            tab: None,
             hub: s.hub.clone(),
             storage: s.storage().clone(),
             shared: false,

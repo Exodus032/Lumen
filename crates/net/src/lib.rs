@@ -1135,6 +1135,10 @@ impl NetFetcher {
 }
 
 impl Fetcher for NetFetcher {
+    fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
+        Some(&lumen_rtc::Rtc)
+    }
+
     fn fetch(&self, request: &Request) -> Result<Response> {
         let walk = Walk::new(request)?;
         let tainting = walk.tainting;

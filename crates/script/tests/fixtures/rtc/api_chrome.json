@@ -1,0 +1,374 @@
+{
+"noNew": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnection': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+],
+"cfgnum": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnection': The provided value is not of type 'RTCConfiguration'."
+],
+"urls1": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': 'foo' is not a valid URL."
+],
+"urls2": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': 'http:foo' is not a valid stun or turn URL."
+],
+"urls3": [
+"DOMException",
+"InvalidAccessError",
+"Failed to construct 'RTCPeerConnection': Both username and credential are required when the URL scheme is \"turn\" or \"turns\"."
+],
+"urls4": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnection': Malformed RTCIceServer"
+],
+"urls5": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': ICE server parsing failed: Empty uri."
+],
+"urls6": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': 'stun:foo?transport=udp' is not a valid stun or turn URL."
+],
+"urls7": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': ICE server parsing failed: Invalid port"
+],
+"urls8": "undefined",
+"urls9": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': ICE server parsing failed: Invalid hostname format"
+],
+"urls10": [
+"DOMException",
+"SyntaxError",
+"Failed to construct 'RTCPeerConnection': ICE server parsing failed: Transport parameter should always be udp or tcp."
+],
+"urls11": {
+"alwaysNegotiateDataChannels": false,
+"bundlePolicy": "balanced",
+"certificates": [],
+"encodedInsertableStreams": false,
+"iceCandidatePoolSize": 0,
+"iceServers": [
+{
+"credential": "b",
+"urls": [
+"turn:foo"
+],
+"username": "a"
+},
+{
+"credential": "",
+"urls": [
+"stun:y"
+],
+"username": ""
+}
+],
+"iceTransportPolicy": "all",
+"rtcpMuxPolicy": "require"
+},
+"urls12": [
+"DOMException",
+"InvalidAccessError",
+"Failed to construct 'RTCPeerConnection': ICE server parsing failed: TURN server with empty username or password"
+],
+"pol": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnection': Failed to read the 'iceTransportPolicy' property from 'RTCConfiguration': The provided value 'x' is not a valid enum value of type RTCIceTransportPolicy."
+],
+"bun": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnection': Failed to read the 'bundlePolicy' property from 'RTCConfiguration': The provided value 'x' is not a valid enum value of type RTCBundlePolicy."
+],
+"mux": "undefined",
+"pool": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnection': Failed to read the 'iceCandidatePoolSize' property from 'RTCConfiguration': Value is outside the 'octet' value range."
+],
+"dc0": [
+"TypeError",
+"TypeError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': 1 argument required, but only 0 present."
+],
+"dcboth": [
+"TypeError",
+"TypeError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannel cannot have both max retransmits and max lifetime"
+],
+"dcneg": [
+"TypeError",
+"TypeError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannel must have id set if negotiated is true"
+],
+"dcneg65535": [
+"TypeError",
+"TypeError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannel cannot have id > 65534"
+],
+"dcid": null,
+"dcid1023": 1024,
+"dclong": [
+"TypeError",
+"TypeError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannel label too long"
+],
+"dcproto": [
+"TypeError",
+"TypeError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannel protocol too long"
+],
+"dcdup": [
+"DOMException",
+"OperationError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': RTCDataChannel creation failed"
+],
+"send0": [
+"TypeError",
+"TypeError",
+"Failed to execute 'send' on 'RTCDataChannel': 1 argument required, but only 0 present."
+],
+"sendc": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'"
+],
+"bt": "arraybuffer",
+"bt2": "blob",
+"thr": 4294967295,
+"sld0": [
+"TypeError",
+"TypeError",
+"Failed to execute 'setLocalDescription' on 'RTCPeerConnection': Failed to read the 'type' property from 'RTCSessionDescriptionInit': The provided value 'foo' is not a valid enum value of type RTCSdpType."
+],
+"sld1": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'setLocalDescription' on 'RTCPeerConnection': The type of the description does not match the expected signaling state."
+],
+"sld2": "undefined",
+"sldjunk": [
+"DOMException",
+"OperationError",
+"Failed to execute 'setLocalDescription' on 'RTCPeerConnection': Failed to parse SessionDescription. junk Expect line: v="
+],
+"srd0": [
+"TypeError",
+"TypeError",
+"Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': 1 argument required, but only 0 present."
+],
+"srd1": [
+"DOMException",
+"OperationError",
+"Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': Failed to parse SessionDescription.  "
+],
+"srdanswer": [
+"DOMException",
+"InvalidAccessError",
+"Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': Failed to set remote answer sdp: Failed to apply the description for m= section with mid='0': Answerer must use either active or passive value for setup attribute."
+],
+"srdjunk": [
+"DOMException",
+"OperationError",
+"Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': Failed to parse SessionDescription. junk Expect line: v="
+],
+"srdrb": [
+"DOMException",
+"OperationError",
+"Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': Failed to set remote rollback sdp: Session error code: ERROR_CONTENT. Session error description: Failed to apply the description for m= section with mid='0': Answerer must use either active or passive value for setup attribute.."
+],
+"sldrb": [
+"DOMException",
+"OperationError",
+"Failed to execute 'setLocalDescription' on 'RTCPeerConnection': Session error code: ERROR_CONTENT. Session error description: Failed to apply the description for m= section with mid='0': Answerer must use either active or passive value for setup attribute.."
+],
+"ca": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'createAnswer' on 'RTCPeerConnection': PeerConnection cannot create an answer in a state other than have-remote-offer or have-local-pranswer."
+],
+"aic0": "undefined",
+"aicn": [
+"TypeError",
+"TypeError",
+"Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Candidate missing values for both sdpMid and sdpMLineIndex"
+],
+"aicu": "undefined",
+"aicnull": "undefined",
+"cand0": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCIceCandidate': sdpMid and sdpMLineIndex are both null."
+],
+"cand1": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCIceCandidate': sdpMid and sdpMLineIndex are both null."
+],
+"cand2": "{\"candidate\":\"\",\"sdpMid\":\"0\",\"usernameFragment\":\"\"}",
+"cand3": [
+"1",
+"rtcp",
+7,
+"1.2.3.4",
+"tcp",
+5,
+"srflx",
+"passive",
+"1.1.1.1",
+6,
+null,
+null,
+null
+],
+"cand4": [
+null,
+null,
+null,
+null,
+null,
+null,
+null
+],
+"sd0": {},
+"sd1": {
+"type": "offer",
+"sdp": ""
+},
+"sd2": {},
+"err": [
+"OperationError",
+"m",
+0,
+"sctp-failure",
+3,
+null,
+true,
+"OperationError: m"
+],
+"err0": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCError': Failed to read the 'errorDetail' property from 'RTCErrorInit': Required member is undefined."
+],
+"cert": [
+true,
+[
+{
+"algorithm": "sha-256",
+"value": "6f:24:d7:b2:cf:e4:9c:67:4f:8f:ec:0c:fc:55:0c:a7:90:8f:24:1d:ff:a7:10:4b:04:f0:11:ea:7e:86:74:65"
+}
+]
+],
+"certrsa": "sha-256",
+"certbad": [
+"DOMException",
+"NotSupportedError",
+"Failed to execute 'generateCertificate' on 'RTCPeerConnection': The 1st argument provided is an AlgorithmIdentifier with a supported algorithm name, but the parameters are not supported."
+],
+"certbad2": [
+"TypeError",
+"TypeError",
+"Failed to execute 'generateCertificate' on 'RTCPeerConnection': EcKeyGenParams: namedCurve: Missing or not a string"
+],
+"certbad3": [
+"DOMException",
+"NotSupportedError",
+"Failed to execute 'generateCertificate' on 'RTCPeerConnection': Algorithm: Unrecognized name"
+],
+"certcfg": [
+false,
+"v=0\r\no=- 6447387760203384361 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\n"
+],
+"same": [
+true,
+"RTCSessionDescription",
+true,
+null,
+null
+],
+"empty": [
+"Object",
+"v=0\r\no=- 1385058690048952403 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\n",
+null,
+"new"
+],
+"closed1": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'createOffer' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'."
+],
+"closed2": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'createDataChannel' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'."
+],
+"closed3": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'setConfiguration' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'."
+],
+"closed4": "undefined",
+"closed5": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'addIceCandidate' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'."
+],
+"closed6": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'setRemoteDescription' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'."
+],
+"closed7": [
+"closed",
+"closed",
+"closed",
+"gathering",
+"connecting"
+],
+"closed8": [
+"DOMException",
+"InvalidStateError",
+"Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'"
+],
+"stats": [
+1,
+"[object RTCStatsReport]",
+"function"
+],
+"ev": [
+null,
+null,
+"",
+701,
+"",
+""
+],
+"ev2": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCPeerConnectionIceErrorEvent': 2 arguments required, but only 1 present."
+],
+"ev3": [
+"TypeError",
+"TypeError",
+"Failed to construct 'RTCDataChannelEvent': 2 arguments required, but only 1 present."
+],
+"ev4": null,
+"ev5": ""
+}

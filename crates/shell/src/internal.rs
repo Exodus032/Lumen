@@ -598,6 +598,10 @@ impl Fetcher for Pages {
     ) -> Result<EventSourceConn> {
         self.inner.clone().event_source(request)
     }
+
+    fn rtc(&self) -> Option<&dyn lumen_common::rtc::RtcService> {
+        self.inner.rtc()
+    }
 }
 
 impl Pages {

@@ -1,0 +1,54 @@
+before  connecting 
+a signaling have-local-offer
+sld have-local-offer offer connecting Infinity
+a gathering gathering
+b signaling have-remote-offer
+srd have-remote-offer
+b signaling stable
+answer stable answer active
+b gathering gathering
+a signaling stable
+stable stable  262144
+b ice checking
+b connection connecting
+a ice checking
+a connection connecting
+b gathering complete
+b ice connected
+a ice connected
+a gathering complete
+b connection connected
+a> chat open open 0 
+a connection connected
+b datachannel chat open 1 true 9 p false
+b< chat open open 0 
+up connected connected   1
+buffered 15
+a> chat bufferedamountlow open 0 
+b< chat message "hello" true
+b< chat message "" true
+b< chat message ArrayBuffer 3 true
+b< chat message ArrayBuffer 0 true
+b< chat message "€😀" true
+a> chat bufferedamountlow open 0 
+b< chat message Blob 4 true
+buffered 200000
+a> chat bufferedamountlow open 0 
+b< chat message Blob 200000 true
+TypeError Failed to execute 'send' on 'RTCDataChannel': Trying to send message larger than max-message-size
+b< chat bufferedamountlow open 0 
+a> chat message "back" true
+a datachannel two open 0 false   false
+a< two open open 0 
+b> two open open 0 
+closing closing
+a> chat closing closing 0 
+b< chat close closed 0 
+a> chat close closed 0 
+candidate-pair,certificate,data-channel,local-candidate,peer-connection,remote-candidate,transport
+closed closed open offer
+a< two closing closing 0 
+a< two close closed 0 
+b> two closing closing 0 
+b> two error closed 0 sctp-failure 12 User-Initiated Abort, reason=Close called
+b> two close closed 0 

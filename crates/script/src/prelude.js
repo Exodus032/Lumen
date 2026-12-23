@@ -1656,6 +1656,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
+  + 'rtc RTCPeerConnection webkitRTCPeerConnection RTCSessionDescription RTCIceCandidate RTCDataChannel RTCDataChannelEvent RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCCertificate RTCStatsReport RTCSctpTransport RTCDtlsTransport RTCIceTransport RTCError RTCErrorEvent RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent MediaStreamEvent;'
   + 'mstream MediaStream webkitMediaStream MediaStreamTrack MediaStreamTrackEvent OverconstrainedError CanvasCaptureMediaStreamTrack;'
   + 'recorder MediaRecorder BlobEvent;' +
   'webgl WebGLRenderingContext WebGL2RenderingContext WebGLObject WebGLBuffer WebGLTexture WebGLShader WebGLProgram WebGLFramebuffer WebGLRenderbuffer WebGLUniformLocation WebGLActiveInfo WebGLShaderPrecisionFormat WebGLVertexArrayObject WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback;'

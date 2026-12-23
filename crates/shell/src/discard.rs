@@ -21,8 +21,9 @@ pub struct TabActivity {
     pub last_used: Instant,
     /// When the tab was last hidden (`None` while visible).
     pub hidden_since: Option<Instant>,
-    /// Playing audio or using a camera or microphone: never discarded (a
-    /// page would stop making sound, a call would end).
+    /// Playing audio, using a camera or microphone or connected to a WebRTC
+    /// peer: never discarded (a page would stop making sound, a call would
+    /// end).
     pub audible: bool,
 }
 

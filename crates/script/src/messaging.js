@@ -92,12 +92,13 @@ I.offer = q => {
     if (!I.bitmapClean(item)) fail(`Non-origin-clean ImageBitmap cannot be ${copy ? 'cloned' : 'transferred'}.`);
     const t = ticket();
     if (copy) I.bitmapCopy(item, t);
-    return { wire: `["IB","${t}",${s.width},${s.height}]`, move: () => I.bitmapTransfer(item, t) };
+    return { wire: `["IB","${t}",${s.width},${s.height},${s.straight ? 1 : 0}]`, move: () => I.bitmapTransfer(item, t) };
   }
   if (at < 0) return undefined;
   if (I.ocState && I.ocState(item)) {
     const s = I.ocState(item);
     if (s.neutralized) fail(`OffscreenCanvas at index ${at} is already detached.`);
+    if (s.ctx) fail('An OffscreenCanvas could not be transferred because it had a rendering context.', 'InvalidStateError');
 
     const t = ticket();
     return { wire: `["oc","${t}",${s.w},${s.h},${s.alpha ? 1 : 0}]`, move: () => I.ocTransfer(item, t) };
@@ -130,7 +131,7 @@ const offerOf = q => I.offer(q) || (N.askRealms && OFFERED[tagOf(q.item)] ? N.as
 // whole value was serialized: a DataCloneError leaves the list usable.
 // `many`: several realms will read the result, so it can hold no handles.
 function clone(value, transfer, where, source, many) {
-  const fail = message => { throw domErr('DataCloneError', `Failed to execute ${where}: ${message}`); };
+  const fail = (message, name = 'DataCloneError') => { throw domErr(name, `Failed to execute ${where}: ${message}`); };
   const cannot = what => fail(`${what} could not be cloned.`);
   const list = transferList(transfer, where);
   // Transferred object -> its wire form (`null`: as a clone of it).
@@ -318,7 +319,7 @@ function deserialize(text, ports) {
       case 'FI': return put(new I.File([bytesOf(w[4])], w[2], { type: w[1], lastModified: w[3] }));
       case 'FL': return late(() => I.fileList(list(w[1], de)));
       case 'ID': return late(() => { if (!I.ImageData) I.loadChunk('canvas'); return new I.ImageData(de(w[3]), w[1], w[2]); });
-      case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3]));
+      case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3], w[4] !== 0));
       case 'G': {
         if (!I.geometry) I.loadChunk('dom');
         const o = put(create(I.geometry[w[1]].prototype));

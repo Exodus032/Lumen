@@ -14,7 +14,7 @@ use support::*;
 const MARKERS: &str = "loadChunk chunk __initN bitmapFromPixels texData createMse checkedAmong \
      readClipboard wavShape sheetOwners portPair sendBinary asciiCompare numResolved \
      memoryGeneration registrations swInfo importScript doctypeIds rejects \
-     captureCanvas recorderDo wrapTrack";
+     captureCanvas recorderDo wrapTrack dropCertificate";
 
 /// Every member name platform scripts use on a capitalised (private) object:
 /// a page accessor on `Object.prototype` for such a name would see that
@@ -32,6 +32,7 @@ fn member_names() -> String {
         include_str!("../src/sw.js"),
         include_str!("../src/wasm.js"),
         include_str!("../src/ws.js"),
+        include_str!("../src/rtc.js"),
         include_str!("../src/webgl.js"),
         include_str!("../src/mstream.js"),
         include_str!("../src/worker.js"),
@@ -150,7 +151,7 @@ fn spy() -> String {
 const TOUCH_DOCUMENT: &str = "\
     const chunks = 'ReadableStream AudioParam caches URL MutationObserver customElements Intl \
       ImageData WebAssembly Range Worker DOMRect MediaError RadioNodeList PermissionStatus CSS \
-      SVGRect XPathResult trustedTypes URLPattern Touch SVGAngle indexedDB WebSocket WebGLRenderingContext ServiceWorker MediaStream MediaRecorder'.split(/ +/); \
+      SVGRect XPathResult trustedTypes URLPattern Touch SVGAngle indexedDB WebSocket WebGLRenderingContext ServiceWorker RTCPeerConnection MediaStream MediaRecorder'.split(/ +/); \
     globalThis.kinds = ''; \
     for (let i = 0; i < chunks.length; i++) kinds += typeof globalThis[chunks[i]] + ' '; \
     document.queryCommandSupported('copy'); \
@@ -164,6 +165,9 @@ const TOUCH_DOCUMENT: &str = "\
     localStorage.setItem('a', '1'); (12.5).toLocaleString(); new Date(0).toLocaleDateString(); \
     new MessageChannel().port1.postMessage({ a: [1] }); structuredClone({ a: new Map([[1, 2]]) }); \
     try { new WebSocket('wss://example.com/x'); } catch (_) {} \
+    try { const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:x' }] }); pc.createDataChannel('x'); \
+      pc.addTransceiver('audio'); pc.setLocalDescription(); pc.getStats(); } catch (_) {} \
+    RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' }).catch(() => {}); RTCRtpSender.getCapabilities('audio'); \
     document.createElement('video').canPlayType('video/mp4'); \
     try { new AudioContext(); } catch (_) {} \
     const cap = cv.captureStream(), tr = cap.getTracks()[0]; tr.enabled = false; tr.getSettings(); tr.applyConstraints({ width: 2 }); tr.clone().stop(); \

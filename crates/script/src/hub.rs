@@ -308,6 +308,12 @@ impl Hub {
         }
     }
 
+    /// Tells `realm` that it lost a WebGL context.
+    pub fn eviction_notice(self: &Arc<Hub>, realm: u64) -> Box<dyn Fn() + Send> {
+        let hub = self.clone();
+        Box::new(move || hub.send_to(realm, HubEvent::WebGlEvicted))
+    }
+
     /// Register a realm by its event sink; returns its id.
     pub fn register(&self, sink: RealmSink) -> u64 {
         self.with(|st| {
