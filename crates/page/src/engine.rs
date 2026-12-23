@@ -246,13 +246,18 @@ impl Commands {
         !self.backlog.borrow().is_empty()
     }
 
-    /// The user waits for one of the queued commands.
-    fn input_waiting(&self) -> bool {
+    /// Take in everything the shell sent so far: a command that matters may
+    /// be behind one that does not.
+    fn receive_all(&self) {
         while let Ok(cmd) = self.rx.try_recv() {
             if let Some(cmd) = self.accept(cmd) {
                 self.push(cmd);
             }
         }
+    }
+
+    /// The user waits for one of the commands received.
+    fn input_waiting(&self) -> bool {
         self.backlog
             .borrow()
             .iter()
@@ -1345,8 +1350,9 @@ impl Engine {
     /// The work that began at `started` has to stop: it took a while and
     /// input is waiting, or a command that ends the document is.
     pub(crate) fn yields(&self, started: Instant) -> bool {
-        (started.elapsed() >= INPUT_BUDGET && self.cmds.input_waiting())
-            || (self.cmds.queued() && self.cmds.cancel_pending())
+        self.cmds.receive_all();
+        self.cmds.cancel_pending()
+            || (started.elapsed() >= INPUT_BUDGET && self.cmds.input_waiting())
     }
 
     fn turn_step(&mut self, step: &str) {
@@ -1952,6 +1958,18 @@ mod tests {
             viewport: Size::new(w, h),
             scale: 1.0,
         }
+    }
+
+    #[test]
+    fn a_cancel_is_seen_behind_other_commands() {
+        let (tx, cmds) = commands();
+        tx.send(EngineCommand::Wake).unwrap();
+        assert!(cmds.queued());
+        tx.send(EngineCommand::Stop).unwrap();
+        cmds.receive_all();
+        assert!(cmds.cancel_pending());
+        assert_eq!(cmds.pop(), Some(EngineCommand::Wake), "in order");
+        assert_eq!(cmds.pop(), Some(EngineCommand::Stop));
     }
 
     #[test]
