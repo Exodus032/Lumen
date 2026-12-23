@@ -1259,6 +1259,7 @@ dependencies = [
  "cookie",
  "flate2",
  "lumen-common",
+ "lumen-rtc",
  "ring",
  "rustls",
  "ruzstd",
@@ -1294,6 +1295,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-rtc"
+version = "0.1.0"
+dependencies = [
+ "kodecs-opus",
+ "lumen-common",
+ "ring",
+ "rustls",
+ "vp8-decoder",
+ "vp8-encoder",
+ "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lumen-script"
 version = "0.1.0"
 dependencies = [
@@ -1301,6 +1316,7 @@ dependencies = [
  "lumen-common",
  "lumen-css",
  "lumen-media",
+ "lumen-rtc",
  "rquickjs",
  "wasmi",
  "wat",

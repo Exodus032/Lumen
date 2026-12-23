@@ -18,6 +18,7 @@ members = [
     "crates/page",
     "crates/import",
     "crates/script",
+    "crates/rtc",
     "crates/shell",
 ]
 
@@ -40,6 +41,7 @@ lumen-media = { path = "crates/media" }
 lumen-paint = { path = "crates/paint" }
 lumen-page = { path = "crates/page" }
 lumen-script = { path = "crates/script" }
+lumen-rtc = { path = "crates/rtc" }
 lumen-import = { path = "crates/import" }
 
 # --- third-party (the ONLY sanctioned versions; see PLAN.md §3) -------------
@@ -158,8 +160,14 @@ windows = { version = "0.101.0", default-features = false, features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     # Built-in PDF viewer (lumen-media `sys::pdf`): Windows.Data.Pdf over
-    # in-memory WinRT streams.
+    # in-memory WinRT streams, drawing on a software Direct3D device.
     "Data_Pdf",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT_Pdf",
     "Foundation",
     "Storage_Streams",
     # Site permissions (lumen-shell `permissions.rs`): toast notifications,

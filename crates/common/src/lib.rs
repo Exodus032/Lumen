@@ -69,6 +69,7 @@ pub mod permissions;
 pub mod planes;
 pub mod prefs;
 pub mod queue;
+pub mod rtc;
 pub mod script;
 pub mod security;
 pub mod site;
