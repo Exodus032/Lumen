@@ -14,7 +14,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_INFO, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
     MFVideoFormat_NV12, MFVideoFormat_VP80, MFVideoFormat_VP90, MFVideoInterlace_Progressive,
@@ -331,23 +331,6 @@ impl VpxDecoder {
 
     pub fn is_drained(&self) -> bool {
         self.drained
-    }
-
-    /// Flush after a seek.
-    pub fn flush(&mut self) {
-        self.pending = None;
-        self.drained = false;
-        // SAFETY: MFT message without pointer payload. Restart streaming (and
-        // re-select the output type, which the flush may have cleared).
-        let _ = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
-        self.started = false;
-        if select_output(&self.transform, self.kind.label()).is_ok() {
-            let (geometry, info) = select_output(&self.transform, self.kind.label())
-                .unwrap_or((self.geometry, self.info));
-            self.geometry = geometry;
-            self.info = info;
-        }
-        let _ = self.begin_streaming();
     }
 }
 

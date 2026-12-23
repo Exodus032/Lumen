@@ -67,7 +67,11 @@ fn main() {
         std::thread::sleep(Duration::from_millis(16));
     }
     let now = private_mb() - before;
-    println!("{:.1} MB now, {most:.1} MB at most, {:?}", now, player.state());
+    println!(
+        "{:.1} MB now, {most:.1} MB at most, {:?}",
+        now,
+        player.state()
+    );
     drop(player);
     std::thread::sleep(Duration::from_millis(500));
     println!("{:.1} MB after", private_mb() - before);

@@ -93,13 +93,6 @@ impl VideoDecoder {
             VideoDecoder::Vpx(decoder) => decoder.signal_eos(),
         }
     }
-
-    pub fn flush(&mut self) {
-        match self {
-            VideoDecoder::H264(decoder) => decoder.flush(),
-            VideoDecoder::Vpx(decoder) => decoder.flush(),
-        }
-    }
 }
 
 /// One audio decoder for the track's codec family. Except for AAC, the PCM
@@ -145,9 +138,7 @@ impl AudioDecoder {
             } => match Layout::parse(codec_private) {
                 Some(layout) => MultistreamDecoder::new(layout, codec_private)
                     .map(|decoder| AudioDecoder::OpusSurround(decoder, None)),
-                None => {
-                    OpusDecoder::new(codec_private, *rate, *channels).map(AudioDecoder::Opus)
-                }
+                None => OpusDecoder::new(codec_private, *rate, *channels).map(AudioDecoder::Opus),
             },
             Codec::Flac {
                 rate,

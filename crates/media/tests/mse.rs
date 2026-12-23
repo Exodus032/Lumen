@@ -173,3 +173,41 @@ fn mse_webm_init_and_media_segments_play_to_end() {
     assert_eq!(state.video_size, Some((320, 180)));
     assert!((state.current_time - 1.0).abs() < 0.1, "{state:?}");
 }
+
+/// Another quality appended behind the first: every frame of both comes out
+/// of its decoder, also those the first one still held.
+#[test]
+fn a_quality_switch_loses_no_frame() {
+    let _ = lumen_media::MediaEngine::new().media_foundation_available();
+    let mut player = Player::open_media_source(true, None);
+    let sb = player
+        .add_source_buffer("video/mp4; codecs=\"avc1.42E01E\"")
+        .expect("video SourceBuffer");
+    let frames = |bytes: &[u8]| {
+        let mut parser = lumen_media::mp4::SegmentParser::new();
+        parser.append(bytes).expect("fixture").samples.len() as u32
+    };
+    let (low, high) = (fixture("tiny-frag-v.mp4"), fixture("tiny-frag-v2.mp4"));
+    player.append(sb, &low).expect("append");
+    let end = player.buffered(sb)[0].1;
+    player.set_timestamp_offset(sb, end);
+    player.append(sb, &high).expect("append");
+    let end = player.buffered(sb).last().expect("both").1;
+    player.set_duration(end);
+    player.end_of_stream();
+    player.set_volume(0.0, true);
+    player.play();
+    let mut progress = Progress::new();
+    while !player.take_events().contains(&PlayerEvent::Ended) {
+        progress.check(&player);
+        let _ = player.surface().current_frame();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state = player.state();
+    assert_eq!(
+        state.frames_decoded,
+        frames(&low) + frames(&high),
+        "{state:?}"
+    );
+    assert_eq!(state.video_size, Some((320, 180)));
+}

@@ -453,7 +453,11 @@ mod tests {
                 ..Nv12Frame::default()
             };
             let mut out = Vec::new();
-            convert(&frame, Options::default(), &mut out);
+            let opts = Options {
+                matrix: Matrix::Bt709,
+                ..Options::default()
+            };
+            convert(&frame, opts, &mut out);
             // BT.709, limited range, in 1/256.
             for (i, got) in out.chunks_exact(4).enumerate() {
                 let (px, py) = (x as usize + i % width as usize, 1 + i / width as usize);

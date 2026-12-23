@@ -1154,8 +1154,14 @@ fn run_decode(
             anchor_wall = Instant::now();
             shared.started.store(false, Ordering::Release);
             shared.set_clock(target);
-            if let Some(decoder) = decoder.as_mut() {
-                decoder.flush();
+            match &mut decoder {
+                Some(crate::decode::VideoDecoder::H264(decoder)) => decoder.flush(),
+                // This one keeps its old frames next to the new ones (22 MB
+                // at 1080p, after each loop's first): start over.
+                _ => {
+                    decoder = None;
+                    decoder_codec = None;
+                }
             }
             queue.clear();
             skipped = None;
