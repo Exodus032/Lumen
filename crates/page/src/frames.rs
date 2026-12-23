@@ -850,6 +850,19 @@ impl Engine {
         self.deadline()
     }
 
+    /// Let a frame of this origin act on what it was sent before this
+    /// document goes on, as in a browser where both share the event loop.
+    pub(crate) fn run_frame(&mut self, element: NodeId) {
+        let local = self
+            .frames
+            .iter_mut()
+            .find(|s| s.element == element)
+            .and_then(|s| s.runtime.as_mut()?.local.as_mut());
+        if let Some(local) = local {
+            local.step();
+        }
+    }
+
     /// Drain child events. Run at the start of every loop turn.
     pub(crate) fn poll_frames(&mut self) {
         if self.frames.is_empty() {

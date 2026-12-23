@@ -11,7 +11,7 @@
 }
 for(const t of ['play','pause','volumechange'])a.addEventListener(t,()=>L(t+'@a'));
 for(const t of ['keydown','keypress','keyup'])a.addEventListener(t,e=>L(t+'@a '+e.key));
-const at={eval:"document.activeElement.id+' '+[a.paused,a.muted,Math.round(a.volume*100)/100,a.paused?Math.round(a.currentTime*10)/10:""].join()"};
+const at={eval:"document.activeElement.id+' '+[a.paused,a.muted,Math.round(a.volume*100)/100,a.paused?Math.round(a.currentTime*10)/10:'playing'].join()"};
 window.__steps=[{click:'#before'},{key:'Tab'},{wait:300},at];
 for(const k of ['ArrowRight','ArrowLeft','End','Home','ArrowDown','ArrowUp','PageUp','PageDown'])__steps.push({key:k},{wait:300},at);
 __steps.push({key:'Space'},{key:'Space'},{eval:'a.paused'},{key:'Enter'},{eval:'a.paused'});

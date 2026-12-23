@@ -21,7 +21,7 @@ use crate::editing;
 use crate::engine::{Content, Engine};
 use crate::fields::{self, Drag};
 use crate::forms::{self, ButtonType, Kind};
-use crate::input::{browser_chord, is_focusable, key_event};
+use crate::input::{browser_chord, focus_rendered, is_focusable, key_event};
 use crate::state::DocState;
 
 /// Computes the replaced range and the inserted text from the current
@@ -1439,7 +1439,7 @@ impl Engine {
 
     // --- autofocus -----------------------------------------------------------------------
 
-    /// After `DOMContentLoaded`: focus the first connected focusable
+    /// After `DOMContentLoaded`: focus the first rendered focusable
     /// `[autofocus]` element unless something has focus or the URL targets
     /// a fragment.
     pub(crate) fn autofocus(&mut self) {
@@ -1447,13 +1447,20 @@ impl Engine {
         let candidate = {
             let mut st = state.borrow_mut();
             st.sync_forms_pending();
-            let doc = &st.doc;
-            if doc.focused().is_some() || doc.target().is_some() {
+            if st.doc.focused().is_some() || st.doc.target().is_some() {
                 return;
             }
-            forms::autofocus_candidates(doc)
-                .into_iter()
-                .find(|&n| doc.element(n).is_some_and(is_focusable))
+            let candidates = forms::autofocus_candidates(&st.doc);
+            if candidates.is_empty() {
+                return;
+            }
+            st.set_media(self.media());
+            st.update_style();
+            let st = &*st;
+            candidates.into_iter().find(|&n| {
+                st.doc.element(n).is_some_and(is_focusable)
+                    && focus_rendered(&st.doc, &st.styles, n)
+            })
         };
         if let Some(el) = candidate {
             self.move_focus(Some(el), true);

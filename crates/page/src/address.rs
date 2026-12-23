@@ -35,6 +35,8 @@ const WORDS: &[(&[&str], Option<AddressField>)] = &[
         None,
     ),
     (&["email", "mailaddress"], Some(AddressField::Email)),
+    // (Before the words `fname` and `lname`, which are in it.)
+    (&["fullname", "yourname"], Some(AddressField::FullName)),
     (
         &["phone", "telefon", "mobilenumber", "telnumber"],
         Some(AddressField::Tel),
@@ -68,7 +70,6 @@ const WORDS: &[(&[&str], Option<AddressField>)] = &[
         &["street", "address1", "addressline1", "addr1", "line1", "address"],
         Some(AddressField::Line1),
     ),
-    (&["fullname", "yourname"], Some(AddressField::FullName)),
 ];
 
 fn words(text: &str) -> String {
@@ -255,6 +256,7 @@ mod tests {
         assert_eq!(field("e-mail"), Some(AddressField::Email));
         assert_eq!(field("email_address"), Some(AddressField::Email));
         assert_eq!(field("name"), Some(AddressField::FullName));
+        assert_eq!(field("fullname"), Some(AddressField::FullName));
         for other in ["username", "name on card", "cc-number", "q", "comment"] {
             assert_eq!(field(other), None, "{other}");
         }

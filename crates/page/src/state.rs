@@ -1340,6 +1340,10 @@ impl DocState {
                     {
                         self.invalidate_control(*element);
                     }
+                    // (Also when only the order in the top layer changed.)
+                    if changed.intersects(ElementState::MODAL | ElementState::POPOVER_OPEN) {
+                        self.invalidate_layout();
+                    }
                 }
                 DomChange::Recycled { node } => self.purge(*node),
                 // Covered by the parent's `Children` entry recorded just before.

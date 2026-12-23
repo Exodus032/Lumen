@@ -254,6 +254,7 @@ impl Engine {
         };
         if self.focused {
             self.send_to_frame(element, EngineCommand::SetFocus(false));
+            self.run_frame(element);
             self.dispatch(
                 EventTarget::Window,
                 DomEvent::simple("focus", false, false),

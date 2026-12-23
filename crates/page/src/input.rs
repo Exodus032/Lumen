@@ -1092,7 +1092,7 @@ pub(crate) fn key_event(event_type: &'static str, key: KeyEvent) -> DomEvent {
 /// Whether the focused element `f` is still rendered and focusable: it
 /// and its flat-tree ancestors have computed styles, none is
 /// `display: none`, `f` is visible and not a disabled form control.
-fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
+pub(crate) fn focus_rendered(doc: &Document, styles: &StyleMap, f: NodeId) -> bool {
     let Some(style) = styles.get(f) else {
         return false;
     };

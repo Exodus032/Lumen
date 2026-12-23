@@ -296,12 +296,12 @@ class Lumen:
 
 
 def ordered(log):
-    """`log` with neighbouring `close`, `toggle` and `keyup` lines sorted:
-    they are tasks of different sources, which run in either order."""
+    """`log` with neighbouring `close`, `toggle`, `volumechange` and `keyup`
+    lines sorted: tasks of different sources, which run in either order."""
     log = list(log)
     for i in range(1, len(log)):
         a, b = log[i - 1], log[i]
-        if (b.startswith("close@") and a.startswith("toggle@")) or (b.startswith("toggle@") and a.startswith("keyup")):
+        if (b.startswith("close@") and a.startswith("toggle@")) or (b.startswith(("toggle@", "volumechange@")) and a.startswith("keyup")):
             log[i - 1 : i + 1] = log[i], log[i - 1]
     return log
 

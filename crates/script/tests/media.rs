@@ -589,7 +589,7 @@ fn cloned_sounds_overlap_and_are_released() {
     let media = FakeMedia::new();
     loaded(&media);
     let mut f = media_fixture(media.clone());
-    f.run("var a = new Audio('s.mp4'); a.muted = true;");
+    f.run("var a = new Audio('s.mp4'); a.defaultMuted = true;");
     f.run(
         "for (let i = 0; i < 50; i++) {
            const c = a.cloneNode();

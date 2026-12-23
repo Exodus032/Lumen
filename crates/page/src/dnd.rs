@@ -305,6 +305,8 @@ impl Engine {
             }
             Some(DropTarget::Frame(f)) => {
                 self.send_frame_drag(f, FileDragPhase::Drop, pos, data.cloned(), files.to_vec());
+                // (`drop` there comes before `dragend` here.)
+                self.run_frame(f);
                 false
             }
             None => true,

@@ -2533,7 +2533,7 @@ function setPopover(el, open, strict, invoker) {
   const st = ownState(el);
   if (open) {
     st.popPrev = N.focused();
-    const auto = el.hasAttribute('autofocus') ? el : el.querySelector('[autofocus]');
+    const auto = el.hasAttribute('autofocus') ? el : [...el.getElementsByTagName('*')].find(e => e.hasAttribute('autofocus'));
     if (auto) focusElement(auto);
   } else {
     const f = N.focused();
