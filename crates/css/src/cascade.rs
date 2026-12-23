@@ -1837,7 +1837,7 @@ fn stretch_slot(prop: Prop) -> usize {
 /// `stretch` for the sizing property in slot `k`: the margin box fills the
 /// containing block (percentage margins and paddings count as zero).
 fn stretch_size(s: &mut ComputedStyle, k: usize) {
-    let horizontal = k % 2 == 0;
+    let horizontal = k.is_multiple_of(2);
     let margin = |m: LengthPercentageAuto| match m {
         LengthPercentageAuto::Px(v) => v,
         _ => 0.0,
@@ -4331,7 +4331,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 }
                 let name = PropName::Long(*prop);
                 let ctx = ValueCtx {
-                    base: Some(&self.ctx.base),
+                    base: Some(self.ctx.base),
                 };
                 for (p, v) in parse_value_text(name, &items[k % items.len()], &ctx)
                     .into_iter()
@@ -4343,7 +4343,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             let nth = |l: &[LayerBox]| l.get(k % l.len().max(1)).copied().unwrap_or_default();
             layers.push(MaskLayer {
                 image: self.s.mask_image.clone(),
-                geometry: self.s.mask_geometry().clone(),
+                geometry: *self.s.mask_geometry(),
                 origin: nth(&origins),
                 clip: nth(&clips),
                 composite: match composites.get(k % composites.len().max(1)).map(|c| &**c) {
@@ -4868,26 +4868,22 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// A specified transform list as interpolable functions.
     fn transform_fn_ops(&self, fns: &[TransformFn]) -> Vec<MOp> {
         let zero = Lin::linear(0.0, 0.0);
+        let px = |l: &LenSpec| self.lin(l).unwrap_or(zero).resolve(0.0);
         fns.iter()
-            .filter_map(|f| match f {
-                TransformFn::Translate(x, y) => Some(MOp::Translate(
-                    self.lin(x).unwrap_or(zero),
-                    self.lin(y).unwrap_or(zero),
-                )),
-                TransformFn::Scale(a, b) => Some(MOp::Scale(*a, *b)),
-                TransformFn::Rotate(deg) => Some(MOp::Rotate(*deg)),
-                TransformFn::Linear(m) => Some(MOp::Linear(*m)),
-                TransformFn::TranslateZ(z) => {
-                    Some(MOp::TranslateZ(self.lin(z).unwrap_or(zero).resolve(0.0)))
+            .map(|f| match f {
+                TransformFn::Translate(x, y) => {
+                    MOp::Translate(self.lin(x).unwrap_or(zero), self.lin(y).unwrap_or(zero))
                 }
-                TransformFn::ScaleZ(s) => Some(MOp::ScaleZ(*s)),
-                TransformFn::RotateAxis(axis, deg) => Some(MOp::RotateAxis(*axis, *deg)),
+                TransformFn::Scale(a, b) => MOp::Scale(*a, *b),
+                TransformFn::Rotate(deg) => MOp::Rotate(*deg),
+                TransformFn::Linear(m) => MOp::Linear(*m),
+                TransformFn::TranslateZ(z) => MOp::TranslateZ(px(z)),
+                TransformFn::ScaleZ(s) => MOp::ScaleZ(*s),
+                TransformFn::RotateAxis(axis, deg) => MOp::RotateAxis(*axis, *deg),
                 TransformFn::Perspective(d) => {
-                    Some(MOp::Perspective(d.as_ref().map_or(0.0, |d| {
-                        1.0 / self.lin(d).unwrap_or(zero).resolve(0.0).max(1.0)
-                    })))
+                    MOp::Perspective(d.as_ref().map_or(0.0, |d| 1.0 / px(d).max(1.0)))
                 }
-                TransformFn::Matrix3d(m) => Some(MOp::Matrix3d(**m)),
+                TransformFn::Matrix3d(m) => MOp::Matrix3d(**m),
             })
             .collect()
     }

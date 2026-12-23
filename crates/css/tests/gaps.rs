@@ -551,7 +551,7 @@ fn svg_filters_are_found_and_followed() {
     let by_id = |doc: &lumen_common::dom::Document, id: &str| doc.element_by_id(id).unwrap();
     let engine = CssEngine::new();
     let base = Url::parse("https://example.com/").unwrap();
-    let sheets = vec![engine.parse_stylesheet("#x { filter: url(#f) blur(2px) }", &base, &[])];
+    let sheets = [engine.parse_stylesheet("#x { filter: url(#f) blur(2px) }", &base, &[])];
     let media = MediaContext {
         viewport: Size::new(800.0, 600.0),
         device_pixel_ratio: 1.0,
@@ -698,7 +698,7 @@ fn individual_transforms_animate() {
     let css = "#x { transform: translateX(7px); animation: k 1s linear both; animation-timeline: scroll() }
         @keyframes k { to { rotate: 90deg; scale: 3 } }
         #x { transition: height 1s } #x.tall { height: 9px }";
-    let sheets = vec![engine.parse_stylesheet(css, &base, &[])];
+    let sheets = [engine.parse_stylesheet(css, &base, &[])];
     let media = MediaContext {
         viewport: Size::new(800.0, 600.0),
         device_pixel_ratio: 1.0,

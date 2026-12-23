@@ -274,7 +274,7 @@ fn prepare_with(
         let list = order.as_ref().or(st.placed.get(&node).map(|p| &p.order));
         list.and_then(|l| l.get(option)?.rule)
     };
-    if !st.placed.contains_key(&node) {
+    if let std::collections::hash_map::Entry::Vacant(e) = st.placed.entry(node) {
         let base = tree.node(node).taffy.clone();
         let rules = a
             .rules
@@ -299,17 +299,14 @@ fn prepare_with(
                 }
             })
             .collect();
-        st.placed.insert(
-            node,
-            Placed {
-                base,
-                rules,
-                order: Vec::new(),
-                imcb: [0.0; 4],
-                default_anchor: None,
-                area: None,
-            },
-        );
+        e.insert(Placed {
+            base,
+            rules,
+            order: Vec::new(),
+            imcb: [0.0; 4],
+            default_anchor: None,
+            area: None,
+        });
     }
     let p = st.placed.get_mut(&node)?;
     if let Some(order) = order {

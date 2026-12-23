@@ -878,9 +878,9 @@ fn linear_easing(inner: &str) -> String {
         let start = points[from].1.unwrap_or(0.0);
         let at = at.max(start);
         points[i].1 = Some(at);
-        for k in from + 1..i {
-            let t = (k - from) as f64 / (i - from) as f64;
-            points[k].1 = Some(start + (at - start) * t);
+        for (k, p) in points[from..i].iter_mut().enumerate().skip(1) {
+            let t = k as f64 / (i - from) as f64;
+            p.1 = Some(start + (at - start) * t);
         }
         from = i;
     }

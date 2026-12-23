@@ -2396,7 +2396,7 @@ mod tests {
         assert_eq!(s.rules[0].container[0].name.as_deref(), Some("card"));
         let q = &s.rules[0].container[0];
         assert!(in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 600.0,
                 height: 400.0
@@ -2405,7 +2405,7 @@ mod tests {
             16.0
         ));
         assert!(!in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 400.0,
                 height: 500.0
@@ -2415,7 +2415,7 @@ mod tests {
         ));
         let q = &s.rules[1].container[0];
         assert!(in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 500.0,
                 height: 100.0
@@ -2424,7 +2424,7 @@ mod tests {
             16.0
         ));
         assert!(!in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 800.0,
                 height: 100.0
@@ -2434,7 +2434,7 @@ mod tests {
         ));
         let q = &s.rules[2].container[0];
         assert!(in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 150.0,
                 height: 10.0
@@ -2443,7 +2443,7 @@ mod tests {
             16.0
         ));
         assert!(!in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 50.0,
                 height: 10.0
@@ -2465,7 +2465,7 @@ mod tests {
         let s = sheet("@container (min-width: 100px) and (max-height: 50px) { a { color: red } }");
         let q = &s.rules[0].container[0];
         assert!(in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 150.0,
                 height: 40.0
@@ -2474,7 +2474,7 @@ mod tests {
             16.0
         ));
         assert!(!in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 90.0,
                 height: 40.0
@@ -2483,7 +2483,7 @@ mod tests {
             16.0
         ));
         assert!(!in_size(
-            &q,
+            q,
             ContainerSize {
                 width: 150.0,
                 height: 60.0

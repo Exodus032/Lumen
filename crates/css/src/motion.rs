@@ -975,11 +975,13 @@ pub(crate) fn lerp_ops(a: &[MOp], b: &[MOp], t: f32) -> Vec<MOp> {
     ]
 }
 
+type Dot = (f32, f32);
+
 /// The point `distance` along the subpaths `lines` (with whether each is
 /// closed) and the direction there in degrees. Percentages are of the whole
 /// length; a closed path goes round, an open one ends.
 pub(crate) fn along(lines: &[(Vec<(f32, f32)>, bool)], distance: Lin) -> Option<(f32, f32, f32)> {
-    let mut segments: Vec<((f32, f32), (f32, f32), f32)> = Vec::new();
+    let mut segments: Vec<(Dot, Dot, f32)> = Vec::new();
     for (points, closed) in lines {
         let last = closed
             .then(|| [*points.last()?, *points.first()?].into())
