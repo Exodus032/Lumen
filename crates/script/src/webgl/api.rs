@@ -260,7 +260,6 @@ pub fn resize(sh: &Realm, handle: u32, surface: u32, width: u32, height: u32) {
     if let Some(mut c) = context(sh, handle) {
         c.surface = usable(sh, surface);
         c.resize(width, height);
-        c.settle();
     }
 }
 

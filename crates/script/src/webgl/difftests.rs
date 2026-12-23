@@ -572,6 +572,89 @@ fn three_standard(w: u32, h: u32) -> Option<Scene> {
     Some(scene)
 }
 
+/// Draws dumped from MapLibre's world map, when there are some
+/// (`LUMEN_MAP_DUMP` = directory with one directory per draw: `vs.glsl`,
+/// `fs.glsl`, 16-bit `indices.bin`, the attribute buffers and `desc.txt`,
+/// whose lines are a uniform, attribute, constant attribute or the
+/// stencil/depth state).
+fn map_draws(w: u32, h: u32) -> Vec<Scene> {
+    let Some(dir) = std::env::var_os("LUMEN_MAP_DUMP") else {
+        return Vec::new();
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let dirs = (0..).map(|i| dir.join(i.to_string()));
+    dirs.take_while(|d| d.exists())
+        .map(|dir| {
+            let text = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+            let bytes = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            let mut s = Scene::new(&text("vs.glsl"), &text("fs.glsl"), w, h)
+                .texture(0, pattern_texture(64, e::LINEAR, e::LINEAR));
+            let data = bytes("indices.bin");
+            s.call.count = data.len() as i32 / 2;
+            s.call.elements = Some((e::UNSIGNED_SHORT, 0));
+            s.vao.element_buffer = 100;
+            let buffer = |data, kind| Buffer {
+                data,
+                usage: g::STATIC_DRAW,
+                kind,
+            };
+            s.buffers.insert(100, buffer(data, 1));
+            for line in text("desc.txt").lines() {
+                let mut words = line.split(' ');
+                let (what, rest) = (words.next().unwrap(), words.collect::<Vec<_>>());
+                let n = |i: usize| rest[i].parse::<f32>().unwrap();
+                let u = |i: usize| n(i) as u32;
+                let location = |s: &Scene| {
+                    let found = s.program.attributes.iter().find(|a| a.name == rest[0]);
+                    found.unwrap().location as usize
+                };
+                match what {
+                    "u" if u(1) == 35678 => {}
+                    "u" => {
+                        let values: Vec<f32> = (2..rest.len()).map(n).collect();
+                        s.set_uniform(rest[0], &values);
+                    }
+                    "a" => {
+                        let (at, id) = (location(&s), s.buffers.len() as u32);
+                        s.buffers.insert(id, buffer(bytes(rest[6]), 0));
+                        s.vao.enabled[at] = true;
+                        s.vao.pointers[at] = Some(AttribPointer {
+                            buffer: id,
+                            size: u(1),
+                            ty: u(2),
+                            normalized: u(3) != 0,
+                            integer: false,
+                            stride: u(4) as i32,
+                            offset: i64::from(u(5)),
+                        });
+                    }
+                    "c" => {
+                        let at = location(&s);
+                        s.state.attrib_values[at] = [n(1), n(2), n(3), n(4)];
+                    }
+                    _ => {
+                        s.state.stencil_test = true;
+                        for face in &mut s.state.stencil {
+                            face.func = u(0);
+                            face.reference = 1;
+                            (face.fail, face.zfail, face.zpass) = (u(3), u(4), u(5));
+                        }
+                        s.state.depth_test = true;
+                        s.state.depth_func = u(6);
+                        s.state.depth_mask = u(7) != 0;
+                        s.state.depth_range = [n(8); 2];
+                    }
+                }
+            }
+            s.with(|s| {
+                s.blend = true;
+                (s.blend_src_rgb, s.blend_dst_rgb) = (g::ONE, g::ONE_MINUS_SRC_ALPHA);
+                (s.blend_src_alpha, s.blend_dst_alpha) = (g::ONE, g::ONE_MINUS_SRC_ALPHA);
+            })
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "micro-benchmark"]
 fn bench_scenes() {
@@ -636,6 +719,12 @@ fn bench_scenes() {
             120,
         ));
     }
+    for (name, scene) in ["map line", "map line 2", "map line 3", "map fill", "map outline"]
+        .into_iter()
+        .zip(map_draws(490, 327))
+    {
+        table.push((name, vec![scene], 490, 327));
+    }
     for threads in [1, usize::MAX] {
         raster::THREADS.store(threads, std::sync::atomic::Ordering::Relaxed);
         println!(
@@ -652,7 +741,11 @@ fn bench_scenes() {
         );
         for (name, scenes, w, h) in table.iter().filter(|t| t.0.contains(&only)) {
             let scenes: Vec<&Scene> = scenes.iter().collect();
-            let frame = Frame::new(*w, *h);
+            let mut frame = Frame::new(*w, *h);
+            if name.starts_with("map ") && *h == 327 {
+                // (Within the tile's mask.)
+                frame.stencil.fill(1);
+            }
             let (old, new) = alternate(&scenes, &frame, runs);
             let mut target = frame.clone();
             let draws = scenes.iter().map(|s| s.draw(&mut target, NEW).samples);

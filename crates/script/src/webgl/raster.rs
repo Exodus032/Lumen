@@ -641,17 +641,36 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
     // cache): meshes share each vertex between ~6 triangles.
     let mut slots: Vec<u32> = Vec::new();
     let mut fetch: Vec<u32> = Vec::new();
-    if let Some(list) = &indices {
-        let max = list
-            .iter()
-            .copied()
-            .filter(|v| Some(*v) != restart_value)
-            .max()
-            .unwrap_or(0) as usize;
-        slots.reserve(list.len());
-        if max < list.len() * 4 + 4096 {
+    // The vertices are those from `range.start` on.
+    let mut range = 0..0;
+    let mut restarts = false;
+    let indexed = indices.is_some();
+    if let Some(mut list) = indices {
+        let (mut min, mut max) = (u32::MAX, 0);
+        for &index in &list {
+            if Some(index) == restart_value {
+                restarts = true;
+            } else {
+                (min, max) = (min.min(index), max.max(index));
+            }
+        }
+        let used = u64::from(max) + 1 - u64::from(min.min(max));
+        let max = max as usize;
+        if used <= list.len() as u64 {
+            // Meshes usually use all vertices of a range.
+            for index in &mut list {
+                *index = if Some(*index) == restart_value {
+                    u32::MAX
+                } else {
+                    *index - min
+                };
+            }
+            slots = list;
+            range = min..max as u32 + 1;
+        } else if max < list.len() * 4 + 4096 {
+            slots.reserve(list.len());
             let mut remap = vec![u32::MAX; max + 1];
-            for &index in list {
+            for &index in &list {
                 if Some(index) == restart_value {
                     slots.push(u32::MAX);
                     continue;
@@ -664,8 +683,9 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
                 slots.push(*slot);
             }
         } else {
+            slots.reserve(list.len());
             let mut remap = HashMap::with_capacity(list.len());
-            for &index in list {
+            for &index in &list {
                 if Some(index) == restart_value {
                     slots.push(u32::MAX);
                     continue;
@@ -678,8 +698,13 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
             }
         }
     }
-    let indexed = indices.is_some();
-    let per_instance = if indexed { fetch.len() } else { vertex_count };
+    let per_instance = if !indexed {
+        vertex_count
+    } else if range.is_empty() {
+        fetch.len()
+    } else {
+        range.len()
+    };
     let instances = call.instances as usize;
     let shade_count = per_instance * instances;
     if shade_count == 0 || shade_count > 32_000_000 {
@@ -690,22 +715,26 @@ pub fn draw(req: &DrawRequest<'_>, targets: &mut Targets<'_>, call: &DrawCall) -
         result.out_of_memory = true;
         return result;
     }
-    let first = call.first.max(0) as u32;
+    let first = if indexed {
+        range.start
+    } else {
+        call.first.max(0) as u32
+    };
     let vertices = shade_vertices(
         req,
         &program.vs,
         call.draw_id,
         shade_count,
         per_instance,
-        |k| if indexed { fetch[k] } else { first + k as u32 },
+        |k| fetch.get(k).copied().unwrap_or(first + k as u32),
     );
     // Primitive assembly: segments split at restart indices.
     let mut segments: Vec<Range<usize>> = Vec::new();
     {
         let mut start = 0;
         #[allow(clippy::needless_range_loop)] // `slots` is empty when not indexed
-        for i in 0..vertex_count {
-            if indexed && slots[i] == u32::MAX {
+        for i in 0..if restarts { vertex_count } else { 0 } {
+            if slots[i] == u32::MAX {
                 segments.push(start..i);
                 start = i + 1;
             }
@@ -950,8 +979,11 @@ impl<'a> FragCtx<'a> {
         let early = !fs.writes_frag_depth;
         let stencil_writes = state.stencil_test
             && state.stencil.iter().any(|f| {
+                // Replacing a value by the reference it equals keeps it.
+                let equal = f.func == g::EQUAL && f.write_mask & !f.value_mask & 0xFF == 0;
+                let keeps = |op: u32| op == g::KEEP || op == g::REPLACE && equal;
                 f.write_mask & 0xFF != 0
-                    && [f.fail, f.zfail, f.zpass].iter().any(|op| *op != g::KEEP)
+                    && (f.fail != g::KEEP || !keeps(f.zfail) || !keeps(f.zpass))
             });
         let v = &state.viewport;
         let (sx, sy) = (req.scale_x, req.scale_y);
@@ -1003,12 +1035,22 @@ impl<'a> FragCtx<'a> {
         };
         for (i, plane) in PLANES.iter().enumerate() {
             let d = distance(plane, &clip);
-            out.code |= u8::from(d < 0.0 || d.is_nan()) << i;
+            out.code |= u16::from(d < 0.0 || d.is_nan()) << i;
         }
         match self.project(clip) {
             Some((p, z, iw)) => {
                 out.p = p.map(|v| (v * SUBPIXEL).round() as i64);
                 (out.z, out.iw) = (z, iw);
+                if iw > 0.0 {
+                    let (x0, y0, x1, y1) = self.bounds;
+                    // Before the first and behind the last sample.
+                    let low = |v: i32| i64::from(v) * 256 + 128 - self.reach;
+                    let high = |v: i32| i64::from(v) * 256 + 128 + self.reach;
+                    out.code |= u16::from(out.p[0] < low(x0)) << 7
+                        | u16::from(out.p[0] > high(x1)) << 8
+                        | u16::from(out.p[1] < low(y0)) << 9
+                        | u16::from(out.p[1] > high(y1)) << 10;
+                }
             }
             None => out.code |= UNPROJECTABLE,
         }
@@ -1055,13 +1097,16 @@ fn distance(plane: &[f32; 4], c: &[f32; 4]) -> f32 {
 }
 
 /// Bit of [`Projected::code`]: the position has no place in the window.
-const UNPROJECTABLE: u8 = 1 << 6;
+const UNPROJECTABLE: u16 = 1 << 6;
+/// Its bits that call for clipping; the ones above only say on which sides
+/// of the visible pixels the vertex is.
+const CLIPPED: u16 = 0x7F;
 
 /// A vertex in window space.
 #[derive(Clone, Copy)]
 struct Projected {
     /// The planes the vertex is outside of, one bit each.
-    code: u8,
+    code: u16,
     /// Fixed-point position (×256).
     p: [i64; 2],
     z: f32,
@@ -1106,7 +1151,7 @@ fn clip_triangle(
     if a & b & c != 0 {
         return;
     }
-    if a | b | c == 0 {
+    if (a | b | c) & CLIPPED == 0 {
         out.extend(triangle_geom(ctx, corners, tri, provoking));
         return;
     }
@@ -1155,6 +1200,24 @@ fn triangle_geom(
         return None;
     }
     let mut p = corners.map(|c| c.p);
+    let (bx0, by0, bx1, by1) = ctx.bounds;
+    // Pixels whose centre (or a sample) lies within the corners' box: most
+    // triangles of a fine mesh have none.
+    let reach = ctx.reach;
+    let range = |k: usize, low: i32, high: i32| {
+        let [a, b, c] = p.map(|p| p[k]);
+        let first = (a.min(b).min(c) + 127 - reach) >> 8;
+        let last = (a.max(b).max(c) - 128 + reach) >> 8;
+        (
+            first.max(i64::from(low)) as i32,
+            last.min(i64::from(high)) as i32,
+        )
+    };
+    let (min_x, max_x) = range(0, bx0, bx1);
+    let (min_y, max_y) = range(1, by0, by1);
+    if max_x < min_x || max_y < min_y {
+        return None;
+    }
     let mut z = corners.map(|c| c.z);
     let mut iw = corners.map(|c| c.iw);
     let mut v = v;
@@ -1187,23 +1250,6 @@ fn triangle_geom(
         // Left edges (going down) and top edges (horizontal, going left).
         d[1] < 0 || (d[1] == 0 && d[0] < 0)
     });
-    let (bx0, by0, bx1, by1) = ctx.bounds;
-    // Pixels whose centre (or a sample) lies within the corners' box.
-    let reach = ctx.reach;
-    let range = |k: usize, low: i32, high: i32| {
-        let [a, b, c] = p.map(|p| p[k]);
-        let first = (a.min(b).min(c) + 127 - reach) >> 8;
-        let last = (a.max(b).max(c) - 128 + reach) >> 8;
-        (
-            first.max(i64::from(low)) as i32,
-            last.min(i64::from(high)) as i32,
-        )
-    };
-    let (min_x, max_x) = range(0, bx0, bx1);
-    let (min_y, max_y) = range(1, by0, by1);
-    if max_x < min_x || max_y < min_y {
-        return None;
-    }
     // Polygon offset: factor × max depth slope + units × 2⁻²⁴.
     let offset = if ctx.state.polygon_offset_fill {
         let (x0, y0) = (p[0][0] as f32 / SUBPIXEL, p[0][1] as f32 / SUBPIXEL);

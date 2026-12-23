@@ -837,10 +837,9 @@ pub struct ContextOptions {
 }
 
 impl GlContext {
-    /// Memory of the drawing buffer, textures, renderbuffers and buffers.
+    /// Memory of the textures, renderbuffers and buffers (that of the
+    /// drawing buffer is small: `MAX_INTERNAL_PIXELS`).
     fn bytes(&self) -> u64 {
-        let own = [Some(&self.color), self.samples.as_ref(), Some(&self.depth_buf)];
-        let own: u64 = own.into_iter().flatten().map(|i| i.bytes()).sum();
         let textures = self
             .textures
             .values()
@@ -848,7 +847,7 @@ impl GlContext {
         let renderbuffers = self.renderbuffers.values().filter_map(|r| r.image.as_ref());
         let images: u64 = textures.chain(renderbuffers).map(|i| i.bytes()).sum();
         let buffers: u64 = self.buffers.values().map(|b| b.data.len() as u64).sum();
-        own + images + buffers
+        images + buffers
     }
 
     /// For the memory the running native allocates.
@@ -954,7 +953,6 @@ impl GlContext {
         self.state.viewport = [0, 0, width as i32, height as i32];
         self.state.scissor = [0, 0, width as i32, height as i32];
         self.presented = 0;
-        self.metered = true;
         self.dirty = true;
     }
 
