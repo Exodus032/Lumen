@@ -42,8 +42,7 @@ margin-bottom:24px}\
 .tab.on{color:#8ab4f8}\
 .tab.on::before{content:'';position:absolute;left:0;top:0;width:4px;height:36px;background:#8ab4f8;\
 border-radius:0 4px 4px 0}\
-.panel{flex:1 1 0;min-width:0;height:100%;box-sizing:border-box;overflow:auto;\
-scrollbar-color:#9aa0a6 transparent}\
+.panel{flex:1 1 0;min-width:0;height:100%;box-sizing:border-box;overflow:auto}\
 #thumbs{padding-bottom:24px}\
 #tabs:not([hidden])~#thumbs{padding-right:28px}\
 .thumb{padding-top:24px;text-align:center;line-height:13px}\
