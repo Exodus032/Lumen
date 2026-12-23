@@ -4,13 +4,22 @@
 //! over QUIC for `ma` seconds (default one day, capped at seven). The entry is
 //! consulted before the next request to that origin; a failed QUIC attempt
 //! removes it so later requests stay on the HTTP/1.1 path.
+//!
+//! Entries belong to the top-level site they were learned under (as Chrome's
+//! do): a host or port made for one user would otherwise follow them around.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumen_common::Url;
+use lumen_common::fetch::is_bad_port;
 
+/// Most entries kept; the ones that expire first go.
+const MAX_ENTRIES: usize = 1000;
+/// A QUIC attempt without any answer says nothing about the network when
+/// another one worked this recently.
+const RECENT_SUCCESS: Duration = Duration::from_secs(300);
 /// Default alternative-service lifetime when `ma` is absent.
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(86_400);
 /// Longest lifetime honoured (clients cap this; we use a week).
@@ -39,7 +48,8 @@ impl AltSvc {
 /// Origins mapped to their advertised HTTP/3 alternative service.
 #[derive(Debug, Default)]
 pub(crate) struct AltSvcCache {
-    entries: HashMap<String, AltSvc>,
+    /// By top-level site and origin.
+    entries: HashMap<(String, String), AltSvc>,
     /// Origins whose QUIC attempt failed recently; skip them for a while even
     /// if a later HTTP/1.1 response advertises `h3` again (a blackholed UDP
     /// path would otherwise cost the connect timeout on every request).
@@ -48,11 +58,13 @@ pub(crate) struct AltSvcCache {
     /// path is probably blocked for the whole network, so stop trying every
     /// origin (falls back to HTTP/1.1 immediately) for a short while.
     global_until: Option<Instant>,
+    /// When a QUIC attempt last worked.
+    worked_at: Option<Instant>,
 }
 
 impl AltSvcCache {
-    /// Cache key: `scheme://host:port` with the scheme's default port filled
-    /// in. Only HTTPS can be upgraded.
+    /// `scheme://host:port` with the scheme's default port filled in. Only
+    /// HTTPS can be upgraded.
     fn key(url: &Url) -> Option<String> {
         if url.scheme() != "https" {
             return None;
@@ -62,8 +74,9 @@ impl AltSvcCache {
         Some(format!("https://{host}:{port}"))
     }
 
-    /// The unexpired alternative service for `url`, if any.
-    pub fn get(&mut self, url: &Url, now: Instant) -> Option<AltSvc> {
+    /// The unexpired alternative service for `url` under the top-level site
+    /// `top`, if any.
+    pub fn get(&mut self, top: &str, url: &Url, now: Instant) -> Option<AltSvc> {
         let key = Self::key(url)?;
         if self.global_until.is_some_and(|until| until > now) {
             return None;
@@ -74,6 +87,7 @@ impl AltSvcCache {
             }
             self.cooldowns.remove(&key);
         }
+        let key = (top.to_owned(), key);
         match self.entries.get(&key) {
             Some(entry) if entry.expires > now => Some(entry.clone()),
             Some(_) => {
@@ -88,21 +102,54 @@ impl AltSvcCache {
     /// before `until`, and drop the stale alternative service.
     pub fn fail(&mut self, url: &Url, until: Instant) {
         if let Some(key) = Self::key(url) {
-            self.entries.remove(&key);
+            self.entries.retain(|(_, origin), _| *origin != key);
+            if self.cooldowns.len() >= MAX_ENTRIES {
+                self.cooldowns.clear();
+            }
             self.cooldowns.insert(key, until);
         }
     }
 
-    /// A QUIC attempt to an origin got no packet back at all: assume the whole
-    /// UDP path is unusable and pause HTTP/3 for every origin until `until`.
-    pub fn fail_all(&mut self, until: Instant) {
-        self.global_until = Some(until);
+    /// A QUIC attempt got its response.
+    pub fn worked(&mut self, now: Instant) {
+        self.worked_at = Some(now);
     }
 
-    /// Learn `Alt-Svc` from a response's headers. Non-`h3` protocols
-    /// (`h3-29`, `h2`, …) are ignored; `ma=0` and `clear` remove the entry.
+    /// A QUIC attempt to an origin got no packet back at all: assume the whole
+    /// UDP path is unusable and pause HTTP/3 for every origin until `until`,
+    /// unless it worked a moment ago (then it is that server's doing).
+    pub fn fail_all(&mut self, now: Instant, until: Instant) {
+        if self.worked_at.is_none_or(|at| now - at > RECENT_SUCCESS) {
+            self.global_until = Some(until);
+        }
+    }
+
+    /// Forget every alternative service.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.cooldowns.clear();
+    }
+
+    fn insert(&mut self, key: (String, String), entry: AltSvc) {
+        if self.entries.len() >= MAX_ENTRIES
+            && !self.entries.contains_key(&key)
+            && let Some(first) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&first);
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Learn `Alt-Svc` from the headers of a response received under the
+    /// top-level site `top`. Non-`h3` protocols (`h3-29`, `h2`, …) and bad
+    /// ports are ignored; `ma=0` and `clear` remove the entry.
     pub fn learn<'a>(
         &mut self,
+        top: &str,
         url: &Url,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         now: Instant,
@@ -110,6 +157,7 @@ impl AltSvcCache {
         let Some(key) = Self::key(url) else {
             return false;
         };
+        let key = (top.to_owned(), key);
         let mut changed = false;
         for (name, value) in headers {
             if !name.eq_ignore_ascii_case("alt-svc") {
@@ -153,6 +201,9 @@ impl AltSvcCache {
                     continue;
                 }
                 let (host, port) = parse_authority(authority.trim());
+                if is_bad_port(port) {
+                    continue;
+                }
                 let entry = AltSvc {
                     host,
                     port,
@@ -164,25 +215,25 @@ impl AltSvcCache {
                     .entries
                     .get(&key)
                     .is_none_or(|old| old.host != entry.host || old.port != entry.port);
-                self.entries.insert(key.clone(), entry);
+                self.insert(key.clone(), entry);
                 changed |= notable;
             }
         }
         changed
     }
 
-    /// Persist unexpired entries as tab-separated `origin host port expiry`
-    /// lines (Chrome keeps Alt-Svc across restarts too).
+    /// Persist unexpired entries as tab-separated `origin host port expiry
+    /// top-level-site` lines (Chrome keeps Alt-Svc across restarts too).
     pub fn save(&self, path: &Path, now: Instant) {
         let mut text = String::new();
         let unix_now = unix_seconds();
-        for (origin, entry) in &self.entries {
+        for ((top, origin), entry) in &self.entries {
             if entry.expires <= now {
                 continue;
             }
             let remaining = entry.expires.saturating_duration_since(now).as_secs();
             text.push_str(&format!(
-                "{origin}\t{}\t{}\t{}\n",
+                "{origin}\t{}\t{}\t{}\t{top}\n",
                 entry.host.as_deref().unwrap_or(""),
                 entry.port,
                 unix_now + remaining,
@@ -206,12 +257,17 @@ impl AltSvcCache {
         let unix_now = unix_seconds();
         for line in text.lines() {
             let mut cols = line.split('\t');
-            let (Some(origin), Some(host), Some(port), Some(expires)) =
-                (cols.next(), cols.next(), cols.next(), cols.next())
-            else {
+            // (Files of older versions do not name the top-level site.)
+            let (Some(origin), Some(host), Some(port), Some(expires), Some(top)) = (
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+                cols.next(),
+            ) else {
                 continue;
             };
-            let Ok(port) = port.parse::<u16>() else {
+            let Some(port) = port.parse::<u16>().ok().filter(|p| !is_bad_port(*p)) else {
                 continue;
             };
             let Ok(expires) = expires.parse::<u64>() else {
@@ -226,12 +282,12 @@ impl AltSvcCache {
             let Some(key) = Self::key(&url) else {
                 continue;
             };
-            self.entries.insert(
-                key,
+            self.insert(
+                (top.to_owned(), key),
                 AltSvc {
                     host: (!host.is_empty()).then(|| host.to_owned()),
                     port,
-                    expires: now + Duration::from_secs(expires - unix_now),
+                    expires: now + Duration::from_secs(expires - unix_now).min(MAX_MAX_AGE),
                 },
             );
         }
@@ -283,8 +339,49 @@ fn parse_authority(authority: &str) -> (Option<String>, u16) {
 mod tests {
     use super::*;
 
+    /// The top-level site of the tests below.
+    const TOP: &str = "https://top.test";
+
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    /// Entries stay with the top-level site they were learned under, on disk
+    /// too; there are only so many, and `clear` drops them all.
+    #[test]
+    fn entries_are_partitioned_bounded_and_cleared() {
+        let mut cache = AltSvcCache::default();
+        let now = Instant::now();
+        let cdn = url("https://cdn.test/x");
+        let header = [("alt-svc", "h3=\"user-17.cdn.test:4433\"; ma=600")];
+        assert!(cache.learn(TOP, &cdn, header, now));
+        assert!(cache.get(TOP, &cdn, now).is_some());
+        assert!(cache.get("https://other.test", &cdn, now).is_none());
+        let dir = std::env::temp_dir().join(format!("lumen-altsvc-top-{}", std::process::id()));
+        let path = dir.join("altsvc.tsv");
+        cache.save(&path, now);
+        let mut loaded = AltSvcCache::default();
+        loaded.load(&path, now);
+        assert!(loaded.get(TOP, &cdn, now).is_some());
+        assert!(loaded.get("https://other.test", &cdn, now).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..2 * MAX_ENTRIES {
+            let host = url(&format!("https://h{i}.cdn.test/"));
+            cache.learn(TOP, &host, [("alt-svc", "h3=\":443\"; ma=900")], now);
+        }
+        assert_eq!(cache.entries.len(), MAX_ENTRIES);
+        assert!(cache.get(TOP, &cdn, now).is_none(), "it expired first");
+        cache.clear();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn bad_ports_are_ignored() {
+        let mut cache = AltSvcCache::default();
+        let now = Instant::now();
+        let page = url("https://example.com/");
+        cache.learn(TOP, &page, [("alt-svc", "h3=\":6667\"; ma=600")], now);
+        assert!(cache.get(TOP, &page, now).is_none());
     }
 
     #[test]
@@ -293,15 +390,20 @@ mod tests {
         let now = Instant::now();
         let page = url("https://www.google.com/search?q=x");
         cache.learn(
+            TOP,
             &page,
             [("alt-svc", "h3=\":443\"; ma=600, h3-29=\":443\"; ma=600")],
             now,
         );
-        let entry = cache.get(&page, now + Duration::from_secs(1)).unwrap();
+        let entry = cache.get(TOP, &page, now + Duration::from_secs(1)).unwrap();
         assert_eq!(entry.host, None);
         assert_eq!(entry.port, 443);
         assert_eq!(entry.connect_host(&page), "www.google.com");
-        assert!(cache.get(&page, now + Duration::from_secs(601)).is_none());
+        assert!(
+            cache
+                .get(TOP, &page, now + Duration::from_secs(601))
+                .is_none()
+        );
     }
 
     #[test]
@@ -310,18 +412,19 @@ mod tests {
         let now = Instant::now();
         let page = url("https://example.com/");
         cache.learn(
+            TOP,
             &page,
             [("alt-svc", "h3=\"alt.example.net:8443\"; ma=60")],
             now,
         );
-        let entry = cache.get(&page, now).unwrap();
+        let entry = cache.get(TOP, &page, now).unwrap();
         assert_eq!(entry.host.as_deref(), Some("alt.example.net"));
         assert_eq!(entry.port, 8443);
         assert_eq!(entry.connect_host(&page), "alt.example.net");
-        cache.learn(&page, [("alt-svc", "clear")], now);
-        assert!(cache.get(&page, now).is_none());
-        cache.learn(&page, [("alt-svc", "h3=\":443\"; ma=0")], now);
-        assert!(cache.get(&page, now).is_none());
+        cache.learn(TOP, &page, [("alt-svc", "clear")], now);
+        assert!(cache.get(TOP, &page, now).is_none());
+        cache.learn(TOP, &page, [("alt-svc", "h3=\":443\"; ma=0")], now);
+        assert!(cache.get(TOP, &page, now).is_none());
     }
 
     #[test]
@@ -329,11 +432,11 @@ mod tests {
         let mut cache = AltSvcCache::default();
         let now = Instant::now();
         let insecure = url("http://example.com/");
-        cache.learn(&insecure, [("alt-svc", "h3=\":443\"")], now);
-        assert!(cache.get(&insecure, now).is_none());
+        cache.learn(TOP, &insecure, [("alt-svc", "h3=\":443\"")], now);
+        assert!(cache.get(TOP, &insecure, now).is_none());
         let secure = url("https://example.com/");
-        cache.learn(&secure, [("alt-svc", "h2=\":443\"; ma=60")], now);
-        assert!(cache.get(&secure, now).is_none());
+        cache.learn(TOP, &secure, [("alt-svc", "h2=\":443\"; ma=60")], now);
+        assert!(cache.get(TOP, &secure, now).is_none());
     }
 
     #[test]
@@ -341,20 +444,28 @@ mod tests {
         let mut cache = AltSvcCache::default();
         let now = Instant::now();
         let page = url("https://example.com/");
-        cache.learn(&page, [("alt-svc", "h3=\":443\"; ma=600")], now);
-        assert!(cache.get(&page, now).is_some());
-        cache.fail(&page, now + Duration::from_secs(300));
-        assert!(cache.get(&page, now).is_none());
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let header = [("alt-svc", "h3=\":443\"; ma=6000")];
+        cache.learn(TOP, &page, header, now);
+        assert!(cache.get(TOP, &page, now).is_some());
+        cache.fail(&page, later(300));
+        assert!(cache.get(TOP, &page, now).is_none());
         // A fresh advertisement during the cooldown does not re-enable it.
-        cache.learn(&page, [("alt-svc", "h3=\":443\"; ma=600")], now);
-        assert!(cache.get(&page, now).is_none());
-        assert!(cache.get(&page, now + Duration::from_secs(301)).is_some());
+        cache.learn(TOP, &page, header, now);
+        assert!(cache.get(TOP, &page, now).is_none());
+        assert!(cache.get(TOP, &page, later(301)).is_some());
         // A network-wide timeout pauses every origin.
-        cache.fail_all(now + Duration::from_secs(60));
+        cache.fail_all(now, later(60));
         let other = url("https://other.example/");
-        cache.learn(&other, [("alt-svc", "h3=\":443\"; ma=600")], now);
-        assert!(cache.get(&other, now).is_none());
-        assert!(cache.get(&other, now + Duration::from_secs(61)).is_some());
+        cache.learn(TOP, &other, header, now);
+        assert!(cache.get(TOP, &other, now).is_none());
+        assert!(cache.get(TOP, &other, later(61)).is_some());
+        // A silent server is no such thing when another one just answered.
+        cache.worked(later(70));
+        cache.fail_all(later(80), later(140));
+        assert!(cache.get(TOP, &other, later(81)).is_some());
+        cache.fail_all(later(500), later(560));
+        assert!(cache.get(TOP, &other, later(501)).is_none());
     }
 
     #[test]
@@ -369,11 +480,11 @@ mod tests {
         let now = Instant::now();
         let mut cache = AltSvcCache::default();
         let page = url("https://example.com/x");
-        assert!(cache.learn(&page, [("alt-svc", "h3=\":443\"; ma=600")], now));
+        assert!(cache.learn(TOP, &page, [("alt-svc", "h3=\":443\"; ma=600")], now));
         cache.save(&path, now);
         let mut loaded = AltSvcCache::default();
         loaded.load(&path, now);
-        let entry = loaded.get(&page, now).expect("restored");
+        let entry = loaded.get(TOP, &page, now).expect("restored");
         assert_eq!((entry.host.as_deref(), entry.port), (None, 443));
         assert!(entry.expires > now);
         let _ = std::fs::remove_dir_all(&dir);
@@ -384,8 +495,8 @@ mod tests {
         let mut cache = AltSvcCache::default();
         let now = Instant::now();
         let page = url("https://example.com/x");
-        cache.learn(&page, [("alt-svc", "h3=\"alt.example.com\"")], now);
-        let entry = cache.get(&page, now).unwrap();
+        cache.learn(TOP, &page, [("alt-svc", "h3=\"alt.example.com\"")], now);
+        let entry = cache.get(TOP, &page, now).unwrap();
         assert_eq!(entry.host.as_deref(), Some("alt.example.com"));
         assert_eq!(entry.port, 443);
         assert_eq!(entry.expires, now + DEFAULT_MAX_AGE);

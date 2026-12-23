@@ -1,15 +1,16 @@
 //! WebSocket and EventSource connections.
 //!
 //! Both run on their own thread (blocking IO) and hand events to the tab
-//! thread over `std::sync::mpsc` channels; the scripting context polls them
-//! next to fetch results. One thread per socket: a WebSocket reads with a
-//! short socket timeout so close/commands are noticed promptly; an
+//! thread over [`lumen_common::queue`] channels; the scripting context polls
+//! them next to fetch results. While [`QUEUE_LIMIT`] bytes wait there, the
+//! thread does not read its socket. One thread per socket: a WebSocket reads
+//! with a short socket timeout so close/commands are noticed promptly; an
 //! `EventSource` drives the shared [`Fetcher::fetch_stream`] path and parses
 //! `text/event-stream` incrementally, reconnecting per the EventSource rules.
 
 use std::io::ErrorKind;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,17 +20,17 @@ use lumen_common::net::{
     WebSocketEvent, WebSocketRequest, user_agent_for,
 };
 use lumen_common::prefs::EnginePrefs;
-use lumen_common::{Error, Url};
+use lumen_common::{Error, Url, fetch, queue};
 use tungstenite::client::{ClientRequestBuilder, IntoClientRequest, client_with_config};
-use tungstenite::client_tls_with_config;
 use tungstenite::protocol::frame::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{Message, WebSocketConfig};
 use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Connector, client_tls_with_config};
 use tungstenite::{Error as WsError, HandshakeError};
 
 use crate::cookie::Jar;
-use crate::{TIMEOUT, blocks_cookies};
+use crate::{TIMEOUT, blocks_cookies, proxy, tcp};
 
 /// How long a blocking WebSocket read waits before commands are checked.
 const WS_POLL: Duration = Duration::from_millis(250);
@@ -39,25 +40,38 @@ const WS_MAX_MESSAGE: usize = 16 << 20;
 const WS_BUFFER: usize = 8 << 10;
 /// How long a locally initiated close waits for the peer's close frame.
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-/// EventSource reconnection delay when the server sends no `retry`.
+/// Bytes of events that may wait for the tab thread before the socket is no
+/// longer read (one more message can follow).
+const QUEUE_LIMIT: usize = 16 << 20;
+/// What an event takes in the queue besides its text.
+const EVENT_OVERHEAD: usize = 128;
+/// EventSource reconnection delay when the server sends no `retry`, and the
+/// range of what it may ask for. Failures in a row double the delay.
 const EVENT_SOURCE_RETRY: Duration = Duration::from_secs(3);
+const MIN_EVENT_SOURCE_RETRY: Duration = Duration::from_secs(1);
+const MAX_EVENT_SOURCE_BACKOFF: Duration = Duration::from_secs(60);
+/// Largest event (or line) of an EventSource stream.
+const MAX_SSE_EVENT: usize = 16 << 20;
 
 /// Event sender that wakes the tab thread after queueing (script passes the
 /// host's waker in the request; `None` in tests and headless probes).
 struct Events<T> {
-    tx: Sender<T>,
+    tx: queue::Sender<T>,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<T> Events<T> {
-    fn send(&self, event: T) -> std::result::Result<(), ()> {
-        if self.tx.send(event).is_err() {
-            return Err(());
-        }
+    /// Queue `event`, which holds about `bytes` bytes.
+    fn send_sized(&self, event: T, bytes: usize) -> std::result::Result<(), ()> {
+        self.tx.send(event, bytes + EVENT_OVERHEAD).map_err(drop)?;
         if let Some(waker) = &self.waker {
             waker();
         }
         Ok(())
+    }
+
+    fn send(&self, event: T) -> std::result::Result<(), ()> {
+        self.send_sized(event, 0)
     }
 }
 
@@ -70,27 +84,35 @@ fn ws_config() -> WebSocketConfig {
     config
 }
 
+/// What a WebSocket needs of its fetcher.
+pub(crate) struct Profile {
+    pub jar: Arc<Mutex<Jar>>,
+    pub prefs: Arc<EnginePrefs>,
+    pub tcp: Arc<tcp::Tcp>,
+    pub proxy: Option<ureq::Proxy>,
+}
+
 /// Open a WebSocket: returns immediately, the handshake and IO run on the
 /// socket thread. Failures arrive as `Error` + `Close` events.
-pub(crate) fn websocket(
-    request: WebSocketRequest,
-    jar: Arc<Mutex<Jar>>,
-    prefs: Arc<EnginePrefs>,
-) -> WebSocketConn {
+pub(crate) fn websocket(request: WebSocketRequest, profile: Profile) -> WebSocketConn {
     let (command, commands) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    let (tx, rx) = queue::channel(QUEUE_LIMIT);
+    let failed = Events {
+        tx: tx.clone(),
+        waker: None,
+    };
     let sender = Events {
-        tx: events.clone(),
+        tx,
         waker: request.waker.clone(),
     };
     let spawned = std::thread::Builder::new()
         .name("lumen-websocket".into())
-        .spawn(move || ws_thread(&request, &jar, &prefs, &commands, &sender));
+        .spawn(move || ws_thread(&request, &profile, &commands, &sender));
     if let Err(e) = spawned {
-        let _ = events.send(WebSocketEvent::Error(format!(
+        let _ = failed.send(WebSocketEvent::Error(format!(
             "cannot start WebSocket thread: {e}"
         )));
-        let _ = events.send(WebSocketEvent::Close {
+        let _ = failed.send(WebSocketEvent::Close {
             code: 1006,
             reason: String::new(),
             was_clean: false,
@@ -104,12 +126,15 @@ pub(crate) fn websocket(
 
 fn ws_thread(
     request: &WebSocketRequest,
-    jar: &Mutex<Jar>,
-    prefs: &EnginePrefs,
+    profile: &Profile,
     commands: &Receiver<WebSocketCommand>,
     events: &Events<WebSocketEvent>,
 ) {
-    if let Err(message) = ws_session(request, jar, prefs, commands, events) {
+    // The tab hears of the end however the session ends.
+    let session = AssertUnwindSafe(|| ws_session(request, profile, commands, events));
+    let result = catch_unwind(session)
+        .unwrap_or_else(|_| Err("the WebSocket failed unexpectedly".to_owned()));
+    if let Err(message) = result {
         let _ = events.send(WebSocketEvent::Error(message));
         let _ = events.send(WebSocketEvent::Close {
             code: 1006,
@@ -121,8 +146,7 @@ fn ws_thread(
 
 fn ws_session(
     request: &WebSocketRequest,
-    jar: &Mutex<Jar>,
-    prefs: &EnginePrefs,
+    profile: &Profile,
     commands: &Receiver<WebSocketCommand>,
     events: &Events<WebSocketEvent>,
 ) -> Result<(), String> {
@@ -136,19 +160,24 @@ fn ws_session(
     if !tls && (client.url.scheme() == "https" || client.top_level.scheme() == "https") {
         return Err("mixed content: ws: from an HTTPS document is blocked".to_owned());
     }
+    fetch::check_port(url).map_err(|e| e.to_string())?;
     let host = url
         .host_str()
         .ok_or_else(|| "WebSocket URL has no host".to_owned())?;
     let port = url
         .port_or_known_default()
         .unwrap_or(if tls { 443 } else { 80 });
-    let stream = connect(host.trim_matches(['[', ']']), port)
-        .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
-    let _ = stream.set_nodelay(true);
+    let stream = proxy::connect(
+        profile.proxy.as_ref(),
+        &profile.tcp,
+        host.trim_matches(['[', ']']),
+        port,
+    )
+    .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
 
-    let blocked = blocks_cookies(prefs.get(), client, url);
+    let blocked = blocks_cookies(profile.prefs.get(), client, url);
     let context = client.site_context(url);
-    let lock = || jar.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = || profile.jar.lock().unwrap_or_else(PoisonError::into_inner);
     let cookies = if blocked {
         String::new()
     } else {
@@ -173,8 +202,10 @@ fn ws_session(
     // Bound a handshake that stalls after TCP connect (watchdog shuts the
     // socket down); the handshake itself runs without read timeouts because
     // tungstenite's blocking handshake treats a timeout as "would block".
+    let _ = stream.socket().set_read_timeout(None);
+    let _ = stream.socket().set_write_timeout(None);
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watchdog = stream.try_clone().ok().map(|sock| {
+    let watchdog = stream.socket().try_clone().ok().map(|sock| {
         let done = done.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + TIMEOUT;
@@ -188,7 +219,8 @@ fn ws_session(
         })
     });
     let handshake_result = if tls {
-        client_tls_with_config(handshake, stream, Some(ws_config()), None)
+        let connector = Connector::Rustls(profile.tcp.websocket_config());
+        client_tls_with_config(handshake, stream, Some(ws_config()), Some(connector))
     } else {
         client_with_config(handshake, MaybeTlsStream::Plain(stream), Some(ws_config()))
     };
@@ -220,7 +252,13 @@ fn ws_session(
     let extensions = header("sec-websocket-extensions");
     drop(response);
 
-    set_timeouts(ws.get_mut(), Some(WS_POLL), Some(Duration::from_secs(10)));
+    let sock = match ws.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream.socket(),
+        MaybeTlsStream::Rustls(tls) => tls.sock.socket(),
+        _ => return Err("unknown WebSocket stream".to_owned()),
+    };
+    let _ = sock.set_read_timeout(Some(WS_POLL));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(10)));
     if let Ok(WebSocketCommand::Close { code, reason }) = commands.try_recv() {
         let _ = ws.close(Some(CloseFrame {
             code: CloseCode::from(code),
@@ -281,17 +319,23 @@ fn ws_session(
             });
             return Ok(());
         }
+        // Script gets no more messages once it called `close()`: they are
+        // read past, whatever is waiting, until the server's close frame.
+        let closing = close_deadline.is_some();
+        if !closing && !events.tx.wait_for_room(WS_POLL) {
+            continue;
+        }
         match ws.read() {
+            Ok(Message::Text(_) | Message::Binary(_)) if closing => {}
             Ok(Message::Text(text)) => {
-                if events
-                    .send(WebSocketEvent::Text(text.as_str().to_owned()))
-                    .is_err()
-                {
+                let event = WebSocketEvent::Text(text.as_str().to_owned());
+                if events.send_sized(event, text.len()).is_err() {
                     return Ok(());
                 }
             }
             Ok(Message::Binary(bytes)) => {
-                if events.send(WebSocketEvent::Binary(bytes.to_vec())).is_err() {
+                let event = WebSocketEvent::Binary(bytes.to_vec());
+                if events.send_sized(event, bytes.len()).is_err() {
                     return Ok(());
                 }
             }
@@ -385,36 +429,6 @@ fn describe_handshake(e: WsError, url: &Url) -> String {
     }
 }
 
-fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    let addrs = (host, port).to_socket_addrs()?;
-    let mut last = std::io::Error::new(ErrorKind::NotFound, "no address");
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
-}
-
-fn set_timeouts(
-    stream: &mut MaybeTlsStream<TcpStream>,
-    read: Option<Duration>,
-    write: Option<Duration>,
-) {
-    match stream {
-        MaybeTlsStream::Plain(sock) => {
-            let _ = sock.set_read_timeout(read);
-            let _ = sock.set_write_timeout(write);
-        }
-        MaybeTlsStream::Rustls(tls) => {
-            let _ = tls.sock.set_read_timeout(read);
-            let _ = tls.sock.set_write_timeout(write);
-        }
-        _ => {}
-    }
-}
-
 /// Open an `EventSource` (`text/event-stream`). The returned connection
 /// reconnects on its own; sending on `command` (or dropping it) stops it.
 pub(crate) fn event_source(
@@ -422,9 +436,13 @@ pub(crate) fn event_source(
     request: EventSourceRequest,
 ) -> EventSourceConn {
     let (command, commands) = mpsc::channel();
-    let (events, rx) = mpsc::channel();
+    let (tx, rx) = queue::channel(QUEUE_LIMIT);
+    let failed = Events {
+        tx: tx.clone(),
+        waker: None,
+    };
     let sender = Events {
-        tx: events.clone(),
+        tx,
         waker: request.waker.clone(),
     };
     let spawned = std::thread::Builder::new()
@@ -434,9 +452,16 @@ pub(crate) fn event_source(
             let mut state = SseState {
                 last_event_id: String::new(),
                 retry: EVENT_SOURCE_RETRY,
+                failures: 0,
             };
             loop {
-                match sse_connection(&fetcher, &request, &commands, &events, &mut state) {
+                let connection = AssertUnwindSafe(|| {
+                    sse_connection(&fetcher, &request, &commands, &events, &mut state)
+                });
+                let outcome = catch_unwind(connection).unwrap_or_else(|_| {
+                    SseOutcome::Fatal("the EventSource failed unexpectedly".to_owned())
+                });
+                match outcome {
                     SseOutcome::Closed => return,
                     SseOutcome::Fatal(message) => {
                         let _ = events.send(EventSourceEvent::Fatal(message));
@@ -446,7 +471,7 @@ pub(crate) fn event_source(
                         if events.send(EventSourceEvent::Error(message)).is_err() {
                             return;
                         }
-                        if !sleep_interruptible(&commands, state.retry) {
+                        if !sleep_interruptible(&commands, state.next_delay()) {
                             return;
                         }
                     }
@@ -454,7 +479,7 @@ pub(crate) fn event_source(
             }
         });
     if let Err(e) = spawned {
-        let _ = events.send(EventSourceEvent::Fatal(format!(
+        let _ = failed.send(EventSourceEvent::Fatal(format!(
             "cannot start EventSource thread: {e}"
         )));
     }
@@ -468,6 +493,18 @@ pub(crate) fn event_source(
 struct SseState {
     last_event_id: String,
     retry: Duration,
+    /// Connections in a row that brought no event.
+    failures: u32,
+}
+
+impl SseState {
+    /// How long to wait before the next connection.
+    fn next_delay(&mut self) -> Duration {
+        let retry = self.retry.max(MIN_EVENT_SOURCE_RETRY);
+        let delay = retry.saturating_mul(1 << self.failures.min(6));
+        self.failures += 1;
+        delay.min(MAX_EVENT_SOURCE_BACKOFF.max(retry))
+    }
 }
 
 enum SseOutcome {
@@ -530,10 +567,14 @@ fn sse_connection(
         failure: None,
         fatal: None,
         closed: false,
+        got_event: false,
     };
     let result = fetcher.fetch_stream(&req, &mut sink);
     state.last_event_id = sink.last_event_id.clone();
     state.retry = sink.retry;
+    if sink.got_event {
+        state.failures = 0;
+    }
     if sink.closed {
         return SseOutcome::Closed;
     }
@@ -561,6 +602,7 @@ struct SseSink<'a> {
     failure: Option<String>,
     fatal: Option<String>,
     closed: bool,
+    got_event: bool,
 }
 
 impl SseSink<'_> {
@@ -593,19 +635,27 @@ impl FetchStream for SseSink<'_> {
             return false;
         }
         for event in self.parser.feed(chunk) {
+            while !self.events.tx.wait_for_room(WS_POLL) {
+                if self.is_closed() {
+                    return false;
+                }
+            }
+            self.got_event = true;
             self.last_event_id = event.last_event_id.clone();
-            if self
-                .events
-                .send(EventSourceEvent::Message {
-                    event: event.event,
-                    data: event.data,
-                    last_event_id: event.last_event_id,
-                })
-                .is_err()
-            {
+            let bytes = event.event.len() + event.data.len() + event.last_event_id.len();
+            let message = EventSourceEvent::Message {
+                event: event.event,
+                data: event.data,
+                last_event_id: event.last_event_id,
+            };
+            if self.events.send_sized(message, bytes).is_err() {
                 self.closed = true;
                 return false;
             }
+        }
+        if self.parser.pending() > MAX_SSE_EVENT {
+            self.failure = Some("EventSource event is too large".to_owned());
+            return false;
         }
         if let Some(retry) = self.parser.take_retry() {
             self.retry = retry;
@@ -650,6 +700,8 @@ struct SseEvent {
 #[derive(Default)]
 struct SseParser {
     buf: Vec<u8>,
+    /// How much of `buf` is known to hold no line end.
+    scanned: usize,
     data: Option<String>,
     event: Option<String>,
     pending_id: Option<String>,
@@ -658,11 +710,16 @@ struct SseParser {
 }
 
 impl SseParser {
+    /// Bytes held of the event and line that are not complete yet.
+    fn pending(&self) -> usize {
+        self.buf.len() + self.data.as_ref().map_or(0, String::len)
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         let mut start = 0;
-        let mut i = 0;
+        let mut i = self.scanned;
         while i < self.buf.len() {
             let byte = self.buf[i];
             if byte != b'\n' && byte != b'\r' {
@@ -683,6 +740,7 @@ impl SseParser {
             self.line(&line, &mut out);
         }
         self.buf.drain(..start);
+        self.scanned = i - start;
         out
     }
 
@@ -772,6 +830,39 @@ mod tests {
         let events = parser.feed(b"\n\r\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "x");
+    }
+
+    /// A line that arrives byte by byte is looked at once, not once per
+    /// chunk, and the parser says how much it holds.
+    #[test]
+    fn long_lines_are_scanned_once() {
+        let mut parser = SseParser::default();
+        for i in 1..=10_000 {
+            assert!(parser.feed(b"x").is_empty());
+            assert_eq!((parser.scanned, parser.pending()), (i, i));
+        }
+        assert!(parser.feed(b"\r").is_empty());
+        assert_eq!(parser.scanned, 10_000, "the CR may be half of a CRLF");
+        assert!(parser.feed(b"\ndata: a\ndata: b").is_empty());
+        assert_eq!(parser.pending(), "a\n".len() + "data: b".len());
+        assert_eq!(parser.feed(b"\n\n")[0].data, "a\nb");
+        assert_eq!((parser.scanned, parser.pending()), (0, 0));
+    }
+
+    #[test]
+    fn reconnection_delays_have_a_minimum_and_grow() {
+        let mut state = SseState {
+            last_event_id: String::new(),
+            retry: Duration::ZERO,
+            failures: 0,
+        };
+        let delays: Vec<u64> = (0..8).map(|_| state.next_delay().as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+        // A server may ask for more than the backoff ever takes.
+        state.retry = Duration::from_secs(600);
+        assert_eq!(state.next_delay(), state.retry);
+        state.retry = Duration::MAX;
+        assert_eq!(state.next_delay(), state.retry);
     }
 
     #[test]
