@@ -300,6 +300,8 @@ pub struct TabView<'a> {
     pub loading: bool,
     /// The tab is playing audio: a speaker shows before the title.
     pub audible: bool,
+    /// The tab uses a camera or microphone: a red dot shows there instead.
+    pub capturing: bool,
 }
 
 /// Everything the chrome shows.
@@ -484,7 +486,14 @@ fn draw_tabs(
         } else {
             theme.tab_text_inactive
         };
-        if tab.audible && !tab.loading {
+        if tab.capturing {
+            list.push(DisplayItem::Rect {
+                rect: Rect::new(title_x, rect.y + 10.0, 10.0, 10.0),
+                color: theme.capture,
+                radii: CornerRadii::uniform(5.0),
+            });
+            title_x += 18.0;
+        } else if tab.audible && !tab.loading {
             list.push(DisplayItem::Icon {
                 rect: Rect::new(rect.x + 12.0, rect.y + 9.0, 12.0, 12.0),
                 icon: Icon::Speaker,
@@ -2491,11 +2500,13 @@ mod tests {
                         title: "Example",
                         loading: true,
                         audible: false,
+                        capturing: false,
                     },
                     TabView {
                         title: "Other",
                         loading: false,
                         audible: false,
+                        capturing: false,
                     },
                 ],
                 active: 0,
@@ -2558,6 +2569,44 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_captures_shows_a_dot_even_while_it_loads() {
+        let l = ChromeLayout::new(800.0, 1, &LayoutOptions::default());
+        let o = Omnibox::new();
+        let fonts = Fonts::default();
+        let dots = |loading, capturing| {
+            let view = ChromeView {
+                tabs: vec![TabView {
+                    title: "Call",
+                    loading,
+                    audible: true,
+                    capturing,
+                }],
+                active: 0,
+                can_back: false,
+                can_forward: false,
+                loading,
+                omnibox: &o,
+                url_text: "",
+                hover: Hit::None,
+                theme: &THEME,
+                caption: CaptionState::default(),
+                bookmarks: &[],
+                download_progress: None,
+                downloads_open: false,
+                bookmarked: None,
+            };
+            build_chrome(&l, &view, &FixedWidthText, &fonts)
+                .items
+                .iter()
+                .filter(|i| matches!(i, DisplayItem::Rect { color, .. } if *color == THEME.capture))
+                .count()
+        };
+        assert_eq!(dots(false, true), 1);
+        assert_eq!(dots(true, true), 1);
+        assert_eq!(dots(false, false), 0);
+    }
+
+    #[test]
     fn audible_tab_draws_a_speaker_before_the_title() {
         let l = ChromeLayout::new(800.0, 1, &LayoutOptions::default());
         let o = Omnibox::new();
@@ -2567,6 +2616,7 @@ mod tests {
                 title: "Playing",
                 loading: false,
                 audible,
+                capturing: false,
             }]
         };
         let view = |audible| ChromeView {
@@ -2879,6 +2929,7 @@ mod tests {
                 title: "Tab",
                 loading: false,
                 audible: false,
+                capturing: false,
             }],
             active: 0,
             can_back: false,
@@ -2984,6 +3035,7 @@ mod tests {
                                 title,
                                 loading: title == "A",
                                 audible: false,
+                                capturing: false,
                             })
                             .to_vec(),
                         active: 0,

@@ -1153,7 +1153,7 @@ impl MediaService for TestMedia {
     fn create_player(&self, source: PlayerSource, video: bool) -> Result<Box<dyn MediaPlayer>> {
         let request = match source {
             PlayerSource::Url { request, .. } => Some(request),
-            PlayerSource::MediaSource => None,
+            PlayerSource::MediaSource | PlayerSource::Stream => None,
         };
         self.created.lock().unwrap().push(match &request {
             Some(request) => format!("url {} video={video}", request.url),

@@ -689,10 +689,22 @@ impl JsContext {
             HubEvent::Permission { dismissed } => {
                 // Prompt ids start at 1; 0 = nothing dismissed.
                 let dismissed = dismissed.map_or(0.0, |d| d as f64);
+                crate::mstream::permission_changed(s);
                 self.call::<_, ()>(ctx, i, "permChanged", (dismissed,));
             }
             HubEvent::WebGlEvicted => {
                 self.call::<_, ()>(ctx, i, "glEvicted", ());
+            }
+            HubEvent::Track { id } => {
+                self.call::<_, ()>(ctx, i, "trackChanged", (id,));
+            }
+            HubEvent::MediaDevices => {
+                self.call::<_, ()>(ctx, i, "devicesChanged", ());
+            }
+            HubEvent::Recorder { id, event } => {
+                if let Ok((kind, value)) = crate::mstream::recorder_event(ctx, event) {
+                    self.call::<_, ()>(ctx, i, "recorderEvent", (id, kind, value));
+                }
             }
             HubEvent::NotificationEvent { id, click } => {
                 self.call::<_, ()>(ctx, i, "notificationEvent", (id as f64, click));
@@ -820,6 +832,7 @@ impl JsContext {
 
 impl Drop for JsContext {
     fn drop(&mut self) {
+        crate::mstream::close(&self.shared);
         self.shared.leave_hub();
         // Frame links hold `Persistent`s into other contexts of this
         // runtime: release them while both sides are still alive.
@@ -1492,6 +1505,7 @@ impl ScriptContext for JsContext {
             self.deliver_sockets(ctx, i);
             self.run_timers(ctx, i, now);
         });
+        crate::mstream::run(&s);
         s.clock.set(None);
         crate::profile::report("timers/network", started.elapsed());
     }
@@ -1524,7 +1538,8 @@ impl ScriptContext for JsContext {
                 || !sockets.sources.is_empty()
         };
         let poll = helpers.then(|| after(NET_POLL));
-        [timer, media, poll].into_iter().flatten().min()
+        let canvases = crate::mstream::next_wakeup(s);
+        [timer, media, poll, canvases].into_iter().flatten().min()
     }
 
     fn wants_animation_frame(&self) -> bool {

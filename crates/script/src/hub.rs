@@ -105,6 +105,15 @@ pub(crate) enum HubEvent {
     Permission { dismissed: Option<u64> },
     /// A WebGL context of the realm was lost to a newer one of its tab.
     WebGlEvicted,
+    /// Media track `id` was muted, unmuted or ended by its source.
+    Track { id: u32 },
+    /// The media devices changed.
+    MediaDevices,
+    /// What recording `id` reports.
+    Recorder {
+        id: u32,
+        event: lumen_common::media::RecorderEvent,
+    },
     /// Notification `id` was clicked (`click: true`) or closed.
     NotificationEvent { id: u64, click: bool },
     /// A platform answer for this realm (`permissions.rs`): a position
