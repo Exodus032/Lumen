@@ -212,6 +212,11 @@ I.webglContext = function (el, type, opts) {
   return ctx;
 };
 I.hasGlContext = el => STATES.has(el);
+// The animation frame loops that draw (natives: `webgl/pace.rs`).
+I.glLoop = {
+  start: () => C.paceStart(), finish: id => C.paceFinish(id), end: id => C.paceEnd(id),
+  wait: id => C.paceWait(id), woken: () => C.paceWoken(),
+};
 // A surface with what reading the canvas gives now: its drawing buffer,
 // which is empty once the page showed its frame (unless it is preserved).
 I.glFrame = function (el) {

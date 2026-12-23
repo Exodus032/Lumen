@@ -1771,6 +1771,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                         old: Option<u32>,
                         new: Option<u32>|
      -> Result<()> {
+        sh.fullscreen.set(new.is_some());
         sh.with_doc_mut(|d| {
             for (raw, on) in [(old, false), (new, true)] {
                 let Some(raw) = raw else { continue };
@@ -4616,6 +4617,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             canvas: sh.services.canvas.clone(),
             handles: sh.canvas_handles.clone(),
             deadline: sh.deadline.clone(),
+            pace: sh.gl_pace.clone(),
             host: Box::new(sh.clone()),
         };
         crate::webgl::install(&ctx, realm)

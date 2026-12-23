@@ -157,6 +157,59 @@ fn page_and_workers_share_a_budget() {
     );
 }
 
+/// Loops that draw WebGL out of view tick once a second, in the page and in
+/// a worker, and run again in view; other callbacks run all the time.
+#[test]
+fn loops_out_of_view_tick_slowly() {
+    let script = r#"
+      const draw = g => { g.clearColor(1, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); };
+      const cases = { async views() {
+        document.body.innerHTML = '<div style="height:200px;overflow:auto" id=box><div style="height:3000px"></div></div><div style="height:3000px"></div>';
+        const box = document.getElementById('box');
+        const counts = { plain: 0, below: 0, inner: 0, worker: 0, copied: 0, shown: 0 };
+        const every = (name, f) => { const loop = () => { counts[name]++; f?.(); requestAnimationFrame(loop); }; loop(); };
+        const canvas = parent => { const c = document.createElement('canvas'); c.width = c.height = 8; parent?.append(c); return c; };
+        const context = c => c.getContext('webgl');
+        const below = context(canvas(document.body)), inner = context(canvas(box)), copied = context(canvas(document.body));
+        const shown = canvas();
+        document.body.prepend(shown);
+        const visible = context(shown), target = canvas().getContext('2d');
+        const placeholder = canvas(document.body), offscreen = placeholder.transferControlToOffscreen();
+        const w = new Worker(URL.createObjectURL(new Blob([
+          'const draw = ' + draw + '; onmessage = ({ data }) => { const g = data.getContext("webgl"); const loop = () => { draw(g); postMessage(0); requestAnimationFrame(loop); }; loop(); };'])));
+        let error = 'no error';
+        w.onerror = e => { error = e.message; };
+        w.onmessage = () => counts.worker++;
+        w.postMessage(offscreen, [offscreen]);
+        every('plain');
+        every('below', () => draw(below));
+        every('inner', () => draw(inner));
+        every('shown', () => draw(visible));
+        every('copied', () => { draw(copied); target.drawImage(copied.canvas, 0, 0); });
+        const frames = async n => { for (const end = counts.plain + n; counts.plain < end;) await new Promise(r => setTimeout(r, 5)); };
+        while (!counts.worker) await frames(1);
+        await frames(20);
+        const count = async () => {
+          const before = { ...counts }, start = performance.now();
+          await frames(150);
+          const ticks = 2 + (performance.now() - start) / 1000;
+          return Object.keys(counts).map(k => k + ' ' + (counts[k] - before[k] <= ticks ? 'ticks' : counts[k] - before[k] > 60 ? 'runs' : counts[k] - before[k])).join();
+        };
+        const out = [['above', await count()]];
+        box.scrollTop = 3000;
+        scrollTo(0, 100000);
+        await frames(20);
+        out.push(['below', await count()], [error]);
+        w.terminate();
+        return out;
+      } };"#;
+    assert_eq!(
+        run(script, "views"),
+        "above plain runs,below ticks,inner ticks,worker ticks,copied runs,shown runs\n\
+         below plain runs,below runs,inner ticks,worker runs,copied runs,shown ticks\nno error"
+    );
+}
+
 #[test]
 fn multisampling() {
     check("multisampling");

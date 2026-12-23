@@ -769,6 +769,11 @@ impl crate::webgl::Host for Rc<WorkerShared> {
         self.hub.eviction_notice(self.hub_realm())
     }
 
+    fn pace_notice(&self) -> Box<dyn Fn() -> crate::webgl::pace::Notify> {
+        let (hub, realm) = (self.hub.clone(), self.hub_realm());
+        Box::new(move || hub.pace_notice(realm))
+    }
+
     fn warn(&self, text: &str) {
         self.console(3, text.to_owned());
     }
@@ -1249,6 +1254,9 @@ impl WorkerThread {
             | HubEvent::Recorder { .. } => {}
             HubEvent::WebGlEvicted => {
                 self.call::<_, ()>(ctx, i, "glEvicted", ());
+            }
+            HubEvent::WebGlPace => {
+                self.call::<_, ()>(ctx, i, "glWake", ());
             }
         }
     }
@@ -2065,6 +2073,7 @@ fn install_worker<'js>(ctx: &Ctx<'js>, s: &Rc<WorkerShared>) -> Result<Object<'j
                     canvas: sh.services.canvas.clone(),
                     handles: sh.canvas_handles.clone(),
                     deadline: sh.deadline.clone(),
+                    pace: Default::default(),
                     host: Box::new(sh.clone()),
                 };
                 crate::webgl::install(&ctx, realm)

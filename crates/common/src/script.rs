@@ -1397,8 +1397,29 @@ pub trait ScriptContext {
     /// in flight. `None` = nothing scheduled.
     fn next_wakeup(&self) -> Option<Instant>;
 
-    /// `requestAnimationFrame` callbacks are registered.
+    /// `requestAnimationFrame` callbacks are registered and may run now.
     fn wants_animation_frame(&self) -> bool;
+
+    /// When they may run (`None`: there are none). Loops that draw WebGL
+    /// are held back while nobody sees them or uses the page.
+    fn animation_frame_due(&self) -> Option<Instant> {
+        self.wants_animation_frame().then(Instant::now)
+    }
+
+    /// The tab has WebGL canvases: [`Self::canvas_views`] and
+    /// [`Self::user_input`] matter.
+    fn paces_canvases(&self) -> bool {
+        false
+    }
+
+    /// Whether the tab is visible, and which canvases (by surface) are in
+    /// view; `None`: it is not in the document.
+    fn canvas_views(&mut self, visible: bool, views: &[(u32, Option<bool>)]) {
+        let _ = (visible, views);
+    }
+
+    /// The user moved, clicked, scrolled or typed in the page.
+    fn user_input(&mut self) {}
 
     /// Run an editing command in the focused `contenteditable` host at the
     /// current selection (`command` is an `InputEvent.inputType` such as

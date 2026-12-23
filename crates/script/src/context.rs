@@ -711,6 +711,8 @@ impl JsContext {
             HubEvent::WebGlEvicted => {
                 self.call::<_, ()>(ctx, i, "glEvicted", ());
             }
+            // (The page asks for the next frame's time again.)
+            HubEvent::WebGlPace => s.gl_pace.borrow_mut().woken(),
             HubEvent::Track { id } => {
                 self.call::<_, ()>(ctx, i, "trackChanged", (id,));
             }
@@ -1613,7 +1615,49 @@ impl ScriptContext for JsContext {
     }
 
     fn wants_animation_frame(&self) -> bool {
-        self.shared.raf_wanted.get() && self.shared.visible.get()
+        self.animation_frame_due()
+            .is_some_and(|due| due <= Instant::now())
+    }
+
+    fn animation_frame_due(&self) -> Option<Instant> {
+        let s = &self.shared;
+        if !s.visible.get() {
+            return None;
+        }
+        let now = Instant::now();
+        if s.raf_wanted.get() {
+            return Some(now);
+        }
+        s.gl_pace.borrow_mut().due(None, now)
+    }
+
+    fn paces_canvases(&self) -> bool {
+        let tab = self.shared.host.borrow().tab();
+        tab.is_some_and(|tab| self.shared.hub.gl_tabs.find(tab).is_some())
+    }
+
+    fn canvas_views(&mut self, visible: bool, views: &[(u32, Option<bool>)]) {
+        let s = &self.shared;
+        let tab = s.host.borrow().tab();
+        let Some(tab) = tab.and_then(|tab| s.hub.gl_tabs.find(tab)) else {
+            return;
+        };
+        let held = s.fullscreen.get() || crate::mstream::captures_canvases(s);
+        let mut shown = Vec::with_capacity(views.len());
+        for &(surface, view) in views {
+            match view {
+                Some(view) => shown.push((surface, view)),
+                None => tab.watch.forget(surface),
+            }
+        }
+        tab.watch.set(s.hub_realm(), !visible, held, &shown);
+    }
+
+    fn user_input(&mut self) {
+        let tab = self.shared.host.borrow().tab();
+        if let Some(tab) = tab.and_then(|tab| self.shared.hub.gl_tabs.find(tab)) {
+            tab.watch.input(Instant::now());
+        }
     }
 
     fn layout_changed(&mut self) {

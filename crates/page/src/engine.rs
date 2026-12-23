@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use lumen_common::display::{DisplayItem, DisplayList, Repaint};
 use lumen_common::dom::{Document, NodeId};
-use lumen_common::geom::{Point, Size};
+use lumen_common::geom::{Point, Rect, Size};
 use lumen_common::layout::{ImageMap, LayoutInput, LayoutTree};
 use lumen_common::msg::{
     DialogReply, Disposition, EngineCommand, EngineEvent, EventSink, Frame, InputEvent,
@@ -454,6 +454,9 @@ pub(crate) struct Engine {
     /// seconds per full collection; QuickJS's own threshold still runs).
     gc_cost: Duration,
     pub last_raf: Option<Instant>,
+    /// What [`Engine::watch_canvases`] last looked at: the last frame, the
+    /// scroll position, whether the tab was visible, the canvases.
+    canvases_seen: Option<(Option<Instant>, Point, bool, usize)>,
     /// A `scroll` event is owed at the next animation frame.
     pub scroll_pending: bool,
     /// `performance.now()` origin of the current document.
@@ -589,6 +592,7 @@ impl Engine {
             last_input: None,
             gc_cost: Duration::ZERO,
             last_raf: None,
+            canvases_seen: None,
             scroll_pending: false,
             time_origin: Instant::now(),
             resource_timings: Arc::new(Mutex::new(Vec::new())),
@@ -802,8 +806,10 @@ impl Engine {
                     if let Some(t) = ctx.next_wakeup() {
                         at(t);
                     }
-                    if animates && ctx.wants_animation_frame() {
-                        at(raf_at);
+                    if animates
+                        && let Some(due) = ctx.animation_frame_due()
+                    {
+                        at(raf_at.max(due));
                     }
                 }
             }
@@ -966,6 +972,11 @@ impl Engine {
             EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
             EngineCommand::Input(event) => {
                 self.last_input = Some(Instant::now());
+                if let Content::Page(page) = &self.content
+                    && let Some(script) = &page.script
+                {
+                    script.borrow_mut().user_input();
+                }
                 if matches!(
                     event,
                     InputEvent::MouseDown { .. }
@@ -1506,6 +1517,7 @@ impl Engine {
                     self.render(false);
                 }
                 self.wake_lazy_images();
+                self.watch_canvases();
             }
             _ => {
                 self.autofill_script_login_check();
@@ -1538,6 +1550,40 @@ impl Engine {
                 self.gc_cost = start.elapsed();
             }
         }
+    }
+
+    /// Tell script which WebGL canvases the user can see: loops that draw
+    /// the others are slowed down.
+    fn watch_canvases(&mut self) {
+        let Content::Page(page) = &self.content else {
+            return;
+        };
+        let Some(script) = &page.script else { return };
+        if !script.borrow().paces_canvases() {
+            self.canvases_seen = None;
+            return;
+        }
+        let mut st = page.state.borrow_mut();
+        let now = (
+            self.last_frame,
+            self.scroll,
+            self.visible,
+            st.canvases.len(),
+        );
+        let changed = self.canvases_seen.replace(now) != Some(now);
+        let views = if changed && self.visible {
+            let view = Rect::new(
+                self.scroll.x,
+                self.scroll.y,
+                self.viewport.width,
+                self.viewport.height,
+            );
+            st.canvas_views(view)
+        } else {
+            Vec::new()
+        };
+        drop(st);
+        script.borrow_mut().canvas_views(self.visible, &views);
     }
 
     /// Script runs next: animations it asks about move on to now.

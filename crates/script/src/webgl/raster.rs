@@ -15,6 +15,7 @@
 //! internal pixels. Edge functions use 8-bit sub-pixel fixed point, so
 //! shared edges are hit exactly once.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -444,6 +445,16 @@ fn note_wait(waited: Duration) {
     WAIT.store(mean, Relaxed);
 }
 
+thread_local! {
+    /// What other threads worked for this one ([`take_helper_time`]).
+    static HELPERS: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Time other threads spent on this one's drawing since the last call.
+pub fn take_helper_time() -> Duration {
+    HELPERS.take()
+}
+
 /// Run every item of `work` on `threads` threads; each takes the next one
 /// when it is done. `start` makes a thread's state.
 fn run_parallel<T: Send, S, R: Send>(
@@ -471,18 +482,24 @@ fn run_parallel<T: Send, S, R: Send>(
         }
     };
     let mut results: Vec<(usize, R)> = Vec::with_capacity(count);
+    let timed = || {
+        let start = Instant::now();
+        (worker(), start.elapsed())
+    };
     std::thread::scope(|scope| {
-        let others: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(timed)).collect();
         results.extend(worker());
         let start = Instant::now();
+        let mut helped = Duration::ZERO;
         for handle in others {
-            results.extend(
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            );
+            let (done, took) = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            results.extend(done);
+            helped += took;
         }
         note_wait(start.elapsed());
+        HELPERS.set(HELPERS.get() + helped);
     });
     results.sort_unstable_by_key(|(i, _)| *i);
     results.into_iter().map(|(_, r)| r).collect()

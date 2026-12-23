@@ -31,6 +31,7 @@ pub(crate) mod exec;
 pub(crate) mod glsl;
 pub(crate) mod lanes;
 pub(crate) mod lower;
+pub(crate) mod pace;
 pub(crate) mod raster;
 #[cfg(test)]
 mod reference;
@@ -60,6 +61,9 @@ pub(crate) trait Host {
     fn warn(&self, text: &str);
     /// A frame reached a canvas surface.
     fn painted(&self);
+    /// Makes what tells the realm (from any thread) that its animation frame
+    /// loops may run sooner.
+    fn pace_notice(&self) -> Box<dyn Fn() -> pace::Notify>;
 }
 
 /// A realm as its WebGL natives see it.
@@ -70,6 +74,7 @@ pub(crate) struct Realm {
     pub handles: Rc<RefCell<Handles>>,
     /// Interrupt deadline of the running entry.
     pub deadline: Rc<Cell<Option<Instant>>>,
+    pub pace: pace::Pace,
     pub host: Box<dyn Host>,
 }
 
@@ -101,9 +106,13 @@ fn def<'js>(obj: &Object<'js>, name: &str, f: Function<'js>) -> Result<()> {
 fn gpu_work<T>(sh: &Realm, f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let out = f();
+    let taken = start.elapsed();
     if let Some(deadline) = sh.deadline.get() {
-        sh.deadline.set(Some(deadline + start.elapsed()));
+        sh.deadline.set(Some(deadline + taken));
     }
+    sh.pace
+        .borrow_mut()
+        .spend(taken + raster::take_helper_time());
     out
 }
 
@@ -148,17 +157,37 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, realm: Realm) -> Result<Object<'js>> 
                     height: u32| {
         api::resize(&sh, handle, surface, width, height);
     });
+    // Animation frame loops (`pace.rs`).
+    def!("paceStart", |sh| {
+        sh.pace.borrow_mut().start(Instant::now());
+    });
+    def!("paceFinish", |sh, id: u32| -> u32 {
+        sh.pace.borrow_mut().finish(id)
+    });
+    def!("paceEnd", |sh, id: u32| {
+        sh.pace.borrow_mut().end(id);
+    });
+    // Milliseconds until the next callback of loop `id` may run.
+    def!("paceWait", |sh, id: u32| -> f64 {
+        let now = Instant::now();
+        let due = sh.pace.borrow_mut().due(Some(id), now).unwrap_or(now);
+        due.saturating_duration_since(now).as_secs_f64() * 1000.0
+    });
+    def!("paceWoken", |sh| {
+        sh.pace.borrow_mut().woken();
+    });
     def!("upload", |sh, handle: u32| {
-        api::upload(&sh, handle);
+        gpu_work(&sh, || api::upload(&sh, handle));
     });
     // Bring `surface`, the canvas's, up to date for a reader of the canvas;
     // `false`: the drawing buffer was cleared after its frame was shown.
     def!("frame", |sh, handle: u32, surface: u32| -> bool {
-        api::frame(&sh, handle, surface)
+        sh.pace.borrow_mut().read(surface, Instant::now());
+        gpu_work(&sh, || api::frame(&sh, handle, surface))
     });
     // `transferToImageBitmap`: the drawing buffer moves to `surface`.
     def!("take", |sh, handle: u32, surface: u32| {
-        api::take(&sh, handle, surface);
+        gpu_work(&sh, || api::take(&sh, handle, surface));
     });
     // Handles of this realm's contexts lost to newer ones (gone natively).
     def!("evicted", |sh| -> Vec<u32> {

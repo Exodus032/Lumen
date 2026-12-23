@@ -17,12 +17,12 @@ use super::tex::{f16_to_f32, f32_to_f16};
 /// Invocations a program runs at once (8 quads).
 pub const N: usize = 32;
 /// Lanes per SIMD chunk.
-const W: usize = 4;
+const W: usize = 8;
 const CHUNKS: usize = N / W;
 
 /// One value of every lane.
 #[derive(Clone, Copy)]
-#[repr(C, align(16))]
+#[repr(C, align(32))]
 pub struct Lanes(pub [[f32; W]; CHUNKS]);
 
 impl Lanes {
@@ -441,6 +441,7 @@ pub fn pow(x: f32, y: f32) -> f32 {
 }
 
 /// `r[d] = pow(r[a], r[b])`.
+#[inline(always)]
 pub fn map_pow(r: &mut [Lanes], d: u32, a: u32, b: u32) {
     let (x, y) = (r[a as usize], r[b as usize]);
     let mut o = Lanes::ZERO;
