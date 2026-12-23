@@ -2923,6 +2923,10 @@ impl ScriptHost for DocState {
         &mut self.doc
     }
 
+    fn parser_script(&self) -> bool {
+        lock(&self.marks).write_context.is_some()
+    }
+
     fn detached_image_changed(&mut self, element: NodeId) {
         if self.doc.element(element).is_some_and(|e| e.is("img")) {
             self.image_checks.push(element);

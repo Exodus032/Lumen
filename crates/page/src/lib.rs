@@ -97,6 +97,7 @@ mod framing;
 mod images;
 mod ime;
 mod input;
+mod load;
 mod loader;
 mod memory;
 mod motion;

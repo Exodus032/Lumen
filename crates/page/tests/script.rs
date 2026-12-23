@@ -115,11 +115,10 @@ fn scripts_run_in_document_order() {
     h.navigate(HOME);
     let events = h.until_loaded();
     assert_eq!(consoles(&events), ["a", "d", "b", "e", "h", "c"]);
-    // First frame after DOMContentLoaded, before the async scripts.
+    // The page shows while scripts are fetched, at the latest before the
+    // async ones run.
     let frame = position(&events, |e| matches!(e, EngineEvent::FrameReady(_)));
-    assert!(
-        position(&events, is_console("e")) < frame && frame < position(&events, is_console("h"))
-    );
+    assert!(frame < position(&events, is_console("h")));
     assert!(
         fetcher.peak.load(Ordering::SeqCst) >= 2,
         "external scripts fetched in parallel"

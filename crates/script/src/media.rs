@@ -65,6 +65,7 @@ fn ready_index(r: ReadyState) -> u8 {
 
 /// Build `M`.
 pub(crate) fn install<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object<'js>> {
+    s.services.media.prepare();
     let m = crate::natives::private_object(ctx)?;
     macro_rules! def {
         ($name:literal, |$sh:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{

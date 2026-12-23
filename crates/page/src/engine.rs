@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use lumen_common::{EngineServices, Error, Origin, Url};
 
 use crate::docs;
 use crate::input::Pointer;
+use crate::load::Load;
 use crate::scripts::{FragmentMarks, MarkingParser};
 use crate::state::{DocState, Task};
 
@@ -97,11 +98,6 @@ const GC_INPUT_QUIET: Duration = Duration::from_millis(500);
 /// long after the document's own images (a stalled ad frame must not keep
 /// the tab loading forever).
 pub(crate) const FRAME_LOAD_WAIT: Duration = Duration::from_secs(10);
-
-/// Marker: the current load was abandoned (Stop, new Navigate, Shutdown,
-/// or the shell dropped the command sender).
-#[derive(Debug)]
-pub(crate) struct Cancelled;
 
 /// The shell side of the event channel.
 #[derive(Clone)]
@@ -433,6 +429,10 @@ pub(crate) struct Engine {
     pub(crate) painted_contentful: bool,
     /// URL of the load in flight (final URL once committed).
     pub loading: Option<Url>,
+    /// What that load does next, until its scripts ran.
+    pub(crate) load: Option<Load>,
+    /// Commands waiting for the document that is loading.
+    pub(crate) held: Vec<EngineCommand>,
     /// The load in flight has rendered and waits for its images (step 8).
     pub awaiting_images: bool,
     /// Until when the finished load still waits for child frames.
@@ -481,8 +481,8 @@ pub(crate) struct Engine {
     pub(crate) opener: Option<String>,
     /// Messages from the parent realm (cross-origin child engines).
     pub(crate) frame_inbox: Option<Receiver<crate::frames::FrameMessage>>,
-    /// Taken from `frame_inbox` by [`Engine::due`], not yet processed.
-    pub(crate) frame_early: Option<crate::frames::FrameMessage>,
+    /// Taken from `frame_inbox`, not yet processed.
+    pub(crate) frame_early: VecDeque<crate::frames::FrameMessage>,
     /// When a same-thread child frame next needs [`Engine::poll_frames`]
     /// (as of the end of the last turn).
     pub(crate) local_due: Option<Instant>,
@@ -545,6 +545,8 @@ impl Engine {
             painted: false,
             painted_contentful: false,
             loading: None,
+            load: None,
+            held: Vec::new(),
             awaiting_images: false,
             frames_deadline: None,
             load_scrolled: None,
@@ -566,7 +568,7 @@ impl Engine {
             frame_name: None,
             opener: None,
             frame_inbox: None,
-            frame_early: None,
+            frame_early: VecDeque::new(),
             local_due: None,
             context_factory: None,
         }
@@ -678,6 +680,12 @@ impl Engine {
         let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
         let frame_at = self.last_frame.map_or(now, |t| t + FRAME_INTERVAL);
         let raf_at = self.last_raf.map_or(now, |t| t + FRAME_INTERVAL);
+        // While a load holds frames back, the load itself brings the next
+        // turn: `load_ready`, or the fetch it waits for wakes the engine.
+        let animates = self.visible && !self.render_blocked();
+        if self.load_ready() {
+            at(now);
+        }
         match &self.content {
             Content::Blank => {}
             Content::Crashed(_) => {
@@ -693,7 +701,7 @@ impl Engine {
                 if st.loader.busy() {
                     at(now + POLL_INTERVAL);
                 }
-                if self.visible {
+                if animates {
                     if self.frame_dirty || st.needs_update() {
                         at(frame_at);
                     }
@@ -710,7 +718,7 @@ impl Engine {
                 if let Some(t) = self.frames_deadline {
                     at(t);
                 }
-                if self.visible
+                if animates
                     && (self.scroll_pending
                         || !st.scroll_events.is_empty()
                         || !st.scroll_ended.is_empty()
@@ -727,7 +735,7 @@ impl Engine {
                     if let Some(t) = ctx.next_wakeup() {
                         at(t);
                     }
-                    if self.visible && ctx.wants_animation_frame() {
+                    if animates && ctx.wants_animation_frame() {
                         at(raf_at);
                     }
                 }
@@ -860,7 +868,11 @@ impl Engine {
         }
     }
 
-    fn handle(&mut self, cmd: EngineCommand) {
+    pub(crate) fn handle(&mut self, cmd: EngineCommand) {
+        if self.holds(&cmd) {
+            self.held.push(cmd);
+            return;
+        }
         match cmd {
             EngineCommand::SetSessionEntry(entry) => self.next_entry = Some(entry),
             EngineCommand::Navigate {
@@ -1271,6 +1283,9 @@ impl Engine {
         self.poll_frame_inbox();
         self.poll_frames();
         trace.mark("frames");
+        self.advance_load();
+        self.release_held();
+        trace.mark("load");
         if let Some(state) = self.state() {
             state.borrow_mut().poll_loader();
             self.pdf_poll();
@@ -1313,7 +1328,9 @@ impl Engine {
             self.reconcile_focus_events();
             self.declarative_refresh(now);
         }
-        self.render(false);
+        if !self.frame_held() {
+            self.render(false);
+        }
         trace.mark("render");
         self.autofill_script_login_check();
         self.sync_frames();
@@ -1404,7 +1421,10 @@ impl Engine {
     /// `scrollend` and `requestAnimationFrame` callbacks, at most every 16 ms
     /// and only while visible.
     fn animation_frame(&mut self, now: Instant) {
-        if !self.visible || self.last_raf.is_some_and(|t| now < t + FRAME_INTERVAL) {
+        if !self.visible
+            || self.render_blocked()
+            || self.last_raf.is_some_and(|t| now < t + FRAME_INTERVAL)
+        {
             return;
         }
         let (state, script) = match &self.content {
@@ -1685,6 +1705,7 @@ impl Engine {
     fn crash(&mut self, message: String) {
         // Drops the script context and the document (whole JS heap).
         self.content = Content::Crashed(message.clone());
+        self.load = None;
         self.pointer = Pointer::default();
         self.awaiting_images = false;
         self.frames_deadline = None;
@@ -1708,130 +1729,8 @@ impl Engine {
         }
     }
 
-    // --- cancellation -----------------------------------------------------
-
-    /// A command arrived while a load is running: state changes apply now,
-    /// everything else is processed once the load settles.
-    fn absorb(&mut self, cmd: EngineCommand) {
-        match cmd {
-            EngineCommand::Resize { viewport, scale } => self.set_viewport(viewport, scale),
-            EngineCommand::SetVisible(visible) => self.set_visible(visible),
-            EngineCommand::SetWindowName(name) => self.set_script_window_name(name),
-            EngineCommand::SetOpener(origin) => self.set_opener(origin),
-            EngineCommand::ScrollPosition(pos) => self.set_scroll(pos),
-            EngineCommand::SetColorScheme(scheme) => {
-                self.color_scheme = scheme;
-                self.push_viewport();
-            }
-            EngineCommand::Input(InputEvent::MouseMove { pos }) => {
-                // Only the latest pointer position matters.
-                let mut backlog = self.cmds.backlog.borrow_mut();
-                if let Some(EngineCommand::Input(InputEvent::MouseMove { pos: last })) =
-                    backlog.back_mut()
-                {
-                    *last = pos;
-                } else {
-                    backlog.push_back(EngineCommand::Input(InputEvent::MouseMove { pos }));
-                }
-            }
-            other => self.cmds.push(other),
-        }
-    }
-
     pub fn shutting_down(&self) -> bool {
         self.cmds.shutting_down()
-    }
-
-    /// Absorb pending commands; `Err` if the load must be abandoned.
-    pub fn checkpoint(&mut self) -> Result<(), Cancelled> {
-        loop {
-            match self.cmds.rx.try_recv() {
-                Ok(cmd) => {
-                    if let Some(cmd) = self.cmds.accept(cmd) {
-                        self.absorb(cmd);
-                    }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.cmds.disconnected.set(true);
-                    break;
-                }
-            }
-        }
-        if self.cmds.cancel_pending() {
-            Err(Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Run `work(0..jobs)` on up to [`MAX_PARALLEL`] scoped helper threads
-    /// while this thread keeps absorbing commands. On cancellation no new
-    /// jobs start, running ones finish and all results are discarded.
-    pub fn parallel<T, F>(&mut self, jobs: usize, work: F) -> Result<Vec<T>, Cancelled>
-    where
-        T: Send,
-        F: Fn(usize) -> T + Sync,
-    {
-        self.checkpoint()?;
-        if jobs == 0 {
-            return Ok(Vec::new());
-        }
-        let workers = jobs.min(MAX_PARALLEL);
-        let next = AtomicUsize::new(0);
-        let finished = AtomicUsize::new(0);
-        let cancel = AtomicBool::new(false);
-        let results: Mutex<Vec<Option<T>>> = Mutex::new((0..jobs).map(|_| None).collect());
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    // Counts this worker as finished even if `work` panics, so
-                    // the polling loop below ends and the scope re-raises it.
-                    let _done = DoneGuard(&finished);
-                    while !cancel.load(Ordering::Relaxed) {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= jobs {
-                            break;
-                        }
-                        let value = work(i);
-                        results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(value);
-                    }
-                });
-            }
-            while finished.load(Ordering::Acquire) < workers {
-                match self.cmds.rx.recv_timeout(POLL_INTERVAL) {
-                    Ok(cmd) => {
-                        if let Some(cmd) = self.cmds.accept(cmd) {
-                            self.absorb(cmd);
-                        }
-                        if self.cmds.cancel_pending() {
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        self.cmds.disconnected.set(true);
-                        cancel.store(true, Ordering::Relaxed);
-                        // Nothing more can arrive; let the scope join the workers.
-                        break;
-                    }
-                }
-            }
-        });
-        self.checkpoint()?;
-        let results = results.into_inner().unwrap_or_else(|e| e.into_inner());
-        Ok(results
-            .into_iter()
-            .map(|r| r.expect("uncancelled job always completes"))
-            .collect())
-    }
-}
-
-struct DoneGuard<'a>(&'a AtomicUsize);
-
-impl Drop for DoneGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Release);
     }
 }
 

@@ -15,6 +15,7 @@ use encoding_rs::Encoding;
 use lumen_common::Url;
 use lumen_common::dom::NodeId;
 use lumen_common::image::{ImageDecoder, ImageRef};
+use lumen_common::media::MediaService;
 use lumen_common::net::{
     CacheMode, Client, Credentials, Destination, Fetcher, Mode, Request, Response, Tainting,
 };
@@ -28,7 +29,7 @@ use crate::scripts;
 
 /// Stack reserved for a fetch helper (stylesheet parsing recurses);
 /// address space, only touched pages are committed.
-const FETCH_STACK_SIZE: usize = 4 * 1024 * 1024;
+pub(crate) const FETCH_STACK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Shared services and request defaults for subresource fetches.
 #[derive(Clone)]
@@ -48,6 +49,7 @@ pub(crate) struct FetchCx {
     pub timings: Arc<Mutex<Vec<ResourceTiming>>>,
     /// Compiles fetched classic scripts off the tab thread.
     pub script: Option<Arc<dyn ScriptService>>,
+    pub media: Arc<dyn MediaService>,
 }
 
 /// `PerformanceResourceTiming.initiatorType` for a fetch destination.

@@ -133,6 +133,11 @@ impl MediaService for MediaEngine {
     }
 
     #[cfg(windows)]
+    fn prepare(&self) {
+        crate::mime::prepare();
+    }
+
+    #[cfg(windows)]
     fn audio_engine(&self) -> Option<Arc<dyn AudioEngine>> {
         Some(self.web_audio())
     }

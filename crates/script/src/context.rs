@@ -558,10 +558,16 @@ impl JsContext {
         });
     }
 
-    /// Deliver finished buffered requests and streaming response heads.
-    fn deliver_network<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>) {
+    /// Deliver finished buffered requests and streaming response heads, each
+    /// as a task of the page's event loop; those left after `until` wait for
+    /// the next turn.
+    fn deliver_network<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, until: Instant) {
         let s = &self.shared;
         loop {
+            if Instant::now() >= until {
+                s.wake();
+                return;
+            }
             let Ok(done) = s.net.borrow().rx.try_recv() else {
                 break;
             };
@@ -618,6 +624,10 @@ impl JsContext {
             if s.interrupted.get() {
                 break;
             }
+            if Instant::now() >= until {
+                s.wake();
+                break;
+            }
         }
     }
 
@@ -651,11 +661,13 @@ impl JsContext {
         let s = &self.shared;
         let started = Instant::now();
         while let Some(event) = s.next_event() {
+            let task = Instant::now();
             match event {
                 PageEvent::Hub(event) => self.deliver_hub(ctx, i, event),
                 PageEvent::Worker(id, event) => self.deliver_worker(ctx, i, id, event),
             }
             self.drain(ctx, i);
+            crate::profile::callback("message", task.elapsed());
             if s.interrupted.get() || started.elapsed() >= EVENT_BUDGET {
                 break;
             }
@@ -777,17 +789,17 @@ impl JsContext {
         }
     }
 
-    /// Run due timers (only those that existed when the batch started).
-    fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant) {
+    /// Run due timers (only those that existed when the batch started) until
+    /// `until`, but at least one.
+    fn run_timers<'js>(&self, ctx: &Ctx<'js>, i: &Object<'js>, now: Instant, until: Instant) {
         let s = &self.shared;
         let limit = s.timers.borrow().seq();
         let visible = s.timers_unthrottled();
         let mut ran = false;
-        let started = Instant::now();
         loop {
             // Due timers left after the budget run next turn, after input
             // and a rendering update (Chrome runs one task per loop turn).
-            if s.interrupted.get() || started.elapsed() >= TIMER_BUDGET {
+            if s.interrupted.get() || (ran && Instant::now() >= until) {
                 break;
             }
             let Some(timer) = s.timers.borrow_mut().pop_due(now, limit, visible) else {
@@ -799,9 +811,8 @@ impl JsContext {
                 t.current_nesting = timer.nesting;
                 t.running = Some((timer.id, false));
             }
-            let started = Instant::now();
+            let task = Instant::now();
             self.call::<_, ()>(ctx, i, "runTimer", (timer.id,));
-            crate::profile::callback("timer", started.elapsed());
             let cleared = {
                 let mut t = s.timers.borrow_mut();
                 t.current_nesting = 0;
@@ -811,6 +822,7 @@ impl JsContext {
                 s.timers.borrow_mut().rearm(now, timer);
             }
             self.drain(ctx, i);
+            crate::profile::callback("timer", task.elapsed());
         }
         if ran && !visible {
             s.timers.borrow_mut().last_hidden_batch = Some(now);
@@ -1034,9 +1046,10 @@ fn run_bytecode<'js>(ctx: &Ctx<'js>, obj: rquickjs::qjs::JSValue) -> rquickjs::R
 /// Worker, port and channel events run per loop turn at most this long.
 const EVENT_BUDGET: std::time::Duration = std::time::Duration::from_millis(5);
 
-/// Due timers run per loop turn at most this long (one long callback still
-/// runs to completion); the rest wait for the next turn.
-const TIMER_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+/// Finished requests and due timers run per loop turn at most this long
+/// together (one long callback still runs to completion); the rest wait for
+/// the next turn.
+const TURN_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Best-effort text of a thrown value.
 fn describe(v: &Value<'_>) -> String {
@@ -1317,7 +1330,9 @@ impl ScriptContext for JsContext {
     fn run_classic(&mut self, source: &str, url: &Url, element: Option<NodeId>) {
         let s = self.shared.clone();
         s.current_script.set(element);
-        let buffering = element.is_some() && s.ready_state.get() == ReadyState::Loading;
+        let buffering = element.is_some()
+            && s.ready_state.get() == ReadyState::Loading
+            && s.host.borrow().parser_script();
         *s.write_buffer.borrow_mut() = buffering.then(String::new);
         let strip = source.len() >= STRIP_SOURCE_MIN
             && element
@@ -1477,7 +1492,8 @@ impl ScriptContext for JsContext {
         s.clock.set(Some(now));
         s.last_pending.set(Some(now));
         self.run(|ctx, i| {
-            self.deliver_network(ctx, i);
+            let until = started + TURN_BUDGET;
+            self.deliver_network(ctx, i, until);
             self.deliver_media(ctx, i);
             self.deliver_events(ctx, i);
             if crate::audio::pending(&s) {
@@ -1486,7 +1502,7 @@ impl ScriptContext for JsContext {
             }
             self.deliver_service_worker(ctx, i);
             self.deliver_sockets(ctx, i);
-            self.run_timers(ctx, i, now);
+            self.run_timers(ctx, i, now, until);
         });
         s.clock.set(None);
         crate::profile::report("timers/network", started.elapsed());

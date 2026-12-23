@@ -1571,6 +1571,28 @@ impl TabManager {
             // behind it cancels the dialog (and drops an open select list).
             return false;
         }
+        if t.pending != Pending::None {
+            // The old document lives until the new one commits: it scrolls
+            // and repaints, but the session entry is the new one's already.
+            match &event {
+                EngineEvent::TitleChanged(_)
+                | EngineEvent::HistoryUpdate { .. }
+                | EngineEvent::ScrollRestoration(_)
+                | EngineEvent::HistoryTraverse(_) => return false,
+                EngineEvent::FrameReady(frame) => {
+                    if visible {
+                        t.frame = Some(frame.clone());
+                        t.scroll = t.clamp(t.scroll, viewport);
+                    }
+                    return visible;
+                }
+                EngineEvent::ScrollTo(p) => {
+                    t.scroll = t.clamp(*p, viewport);
+                    return visible;
+                }
+                _ => {}
+            }
+        }
         match event {
             EngineEvent::LoadStarted { .. } => unreachable!("handled above"),
             EngineEvent::NavigationCommitted { url } => {
@@ -3122,6 +3144,33 @@ mod tests {
             h.now,
         );
         assert_eq!(h.mgr.active().unwrap().url().as_str(), "https://a.test/");
+    }
+
+    /// The page being left repaints and scrolls until the new one commits,
+    /// but its title and history belong to an entry that is not current.
+    #[test]
+    fn the_old_page_shows_until_the_next_one_commits() {
+        let mut h = harness();
+        h.open("https://a.test/", OpenMode::Foreground);
+        h.loaded();
+        let generation = |h: &Harness| h.mgr.active().unwrap().frame().unwrap().generation;
+        h.mgr.navigate(u("https://b.test/"));
+        let started = EngineEvent::LoadStarted {
+            url: u("https://b.test/"),
+        };
+        page_event(&mut h, 0, started);
+        assert!(page_event(&mut h, 0, EngineEvent::FrameReady(frame(50))));
+        assert_eq!(generation(&h), 50);
+        page_event(&mut h, 0, EngineEvent::ScrollTo(Point::new(0.0, 300.0)));
+        assert_eq!(h.mgr.active().unwrap().scroll().y, 300.0);
+        page_event(&mut h, 0, EngineEvent::TitleChanged("old".into()));
+        assert_ne!(h.mgr.active().unwrap().session().current().title, "old");
+        let committed = EngineEvent::NavigationCommitted {
+            url: u("https://b.test/"),
+        };
+        page_event(&mut h, 0, committed);
+        page_event(&mut h, 0, EngineEvent::FrameReady(frame(51)));
+        assert_eq!(h.mgr.active().unwrap().scroll(), Point::ZERO);
     }
 
     #[test]

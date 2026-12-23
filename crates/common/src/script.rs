@@ -544,6 +544,14 @@ pub trait ScriptHost {
         false
     }
 
+    /// The script about to run is the parser's own: its `document.write`
+    /// output goes into the document right after it. Scripts inserted by
+    /// other scripts cannot write (browsers ignore them, too), although the
+    /// parser may still be waiting for one of its own when they run.
+    fn parser_script(&self) -> bool {
+        true
+    }
+
     /// `src`, `srcset` or `sizes` of the disconnected `<img>` `element` was
     /// set or removed (`new Image()` preloads). The change log skips
     /// disconnected nodes, so script reports it here; the host fetches the

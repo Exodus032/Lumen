@@ -777,15 +777,11 @@ impl Engine {
         let Some(inbox) = self.frame_inbox.as_ref() else {
             return;
         };
-        let mut messages: Vec<FrameMessage> = self.frame_early.take().into_iter().collect();
-        loop {
-            match inbox.try_recv() {
-                Ok(message) => messages.push(message),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break,
-            }
+        self.frame_early.extend(inbox.try_iter());
+        if !self.takes_messages() {
+            return;
         }
-        for message in messages {
+        for message in std::mem::take(&mut self.frame_early) {
             match message {
                 FrameMessage::Post {
                     message,
@@ -821,6 +817,16 @@ impl Engine {
         }
     }
 
+    /// The queued parent messages can be processed: they wait for the
+    /// document that is loading, unless one of them ends that load.
+    fn takes_messages(&self) -> bool {
+        !self.load_settling()
+            || self
+                .frame_early
+                .iter()
+                .any(|m| matches!(m, FrameMessage::Navigate { .. }))
+    }
+
     /// Whether the current document may get a message for `target`. Asked on
     /// delivery: a message waits while the receiver may navigate.
     pub(crate) fn accepts_message(&self, target: Option<&Origin>) -> bool {
@@ -841,10 +847,10 @@ impl Engine {
     /// now with a message or command queued, else its own deadline (its
     /// [`Waker`] wakes the parent too).
     fn due(&mut self) -> Option<Instant> {
-        if self.frame_early.is_none() {
-            self.frame_early = self.frame_inbox.as_ref().and_then(|i| i.try_recv().ok());
+        if let Some(inbox) = &self.frame_inbox {
+            self.frame_early.extend(inbox.try_iter());
         }
-        if self.frame_early.is_some() || self.cmds.queued() {
+        if (!self.frame_early.is_empty() && self.takes_messages()) || self.cmds.queued() {
             return Some(Instant::now());
         }
         self.deadline()
