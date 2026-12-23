@@ -1,7 +1,7 @@
 //! Same-origin realms of one runtime sharing nodes: a node another realm's
 //! document adopted keeps its prototypes, and the engine replaces the
 //! functions found on them by the owning realm's (`JS_SetRealmHook`, see
-//! `README-patch.md` of the vendored QuickJS; `twinOf` in `prelude.js`).
+//! `README-patch.md` of the vendored QuickJS; `twinOf` in the `realms` chunk).
 
 use rquickjs::{Ctx, Error, Result, Value, qjs};
 

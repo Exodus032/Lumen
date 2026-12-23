@@ -161,13 +161,13 @@ fn inline_details_match() {
     let page = page(
         "#p::before{content:'';position:absolute;left:300px;top:200px;width:50px;height:50px}",
         "<div id=a style=display:flex>one<br>two</div>\
-         <p style='tab-size:4;white-space:pre;margin:0'><span id=t>&#9;a&#9;b</span></p><a id=p>link</a>",
+         <p style='font-family:Courier New;tab-size:4;white-space:pre;margin:0'><span id=t>&#9;a&#9;b</span></p><a id=p>link</a>",
     );
     check(
         &page,
         &[
             ("size('a')", "600x40"),
-            ("box('t').split(',')[2]", "44"),
+            ("box('t').split(',')[2]", "86"),
             ("box('p').split(',')[0]", "0"),
         ],
     );
