@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>
+#modal{position:fixed;top:60px;left:100px;width:360px;height:300px;overflow:auto;background:#fff;border:1px solid;z-index:10}
+#modal button{display:block;margin:6px;width:300px}
+</style></head><body>
+<div style="height:2000px">page content <button id="pg" style="margin-top:500px">page btn</button></div>
+<div id="modal"></div>
+<script>
+for(let i=0;i<30;i++){const b=document.createElement('button');b.id='mb'+i;b.textContent='Option '+i;b.onclick=()=>L('APP '+b.id);modal.appendChild(b)}
+window.__steps=[{click:'#mb2'},{wheel:['#modal',400]},{eval:"modal.scrollTop+' '+scrollY"},{click:'#mb12'},{wheel:['#modal',3000]},{click:'#mb29'},{wheel:['#modal',300]},{eval:"modal.scrollTop+' '+scrollY"}];
+</script></body></html>

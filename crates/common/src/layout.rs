@@ -115,7 +115,7 @@ pub enum FragmentKind {
 pub struct VideoFragment {
     pub surface: VideoSurfaceRef,
     pub poster: Option<ImageRef>,
-    pub controls: bool,
+    pub controls: crate::media::ControlsBar,
 }
 
 /// The natively drawn part of a form control (only with `appearance:

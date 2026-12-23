@@ -966,12 +966,12 @@ fn build_text(
             }
         })
         .filter(|p| !p.is_empty());
-    // A suggested value (credentials filled before any user interaction)
-    // shows in place of an empty value, as generated text like the
-    // placeholder: it is no part of the value.
+    // A suggested value (credentials filled before any user interaction,
+    // the preview of an autofill suggestion) shows in place of the value,
+    // as generated text like the placeholder: it is no part of the value.
     let suggested = cs
         .and_then(|s| s.suggested.as_deref())
-        .filter(|s| value.is_empty() && !multiline && !s.is_empty());
+        .filter(|s| !multiline && !s.is_empty());
     let shows_placeholder = value.is_empty() && placeholder.is_some() && suggested.is_none();
     let mut edit = TextEdit {
         element: id,
@@ -992,7 +992,7 @@ fn build_text(
             backward: sel.backward,
         };
         let mut highlight = None;
-        if !selection.is_collapsed() && !shows_placeholder {
+        if !selection.is_collapsed() && !edit.placeholder {
             let (ua_bg, ua_text) = highlight_colors(style.color_scheme);
             let (bg, text) = match cx.styles.pseudo(id, PseudoElement::Selection) {
                 Some(p) if !p.background_color.is_transparent() => (p.background_color, p.color),

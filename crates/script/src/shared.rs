@@ -629,7 +629,7 @@ pub(crate) struct Shared {
     pub user_activation: Cell<bool>,
     /// Files the user chose or dropped that script has seen: a `File`
     /// object holds its index here (its bytes are read on first use).
-    pub host_files: RefCell<Vec<lumen_common::forms::SelectedFile>>,
+    pub host_files: RefCell<Vec<crate::forms::HostFile>>,
     /// A trusted `copy`/`cut` is being dispatched (`clipboardData.setData`
     /// in a canceled one writes the clipboard).
     pub clipboard_event: Cell<bool>,

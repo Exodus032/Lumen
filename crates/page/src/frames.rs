@@ -443,9 +443,9 @@ impl FrameBridge {
     /// `parent.location = "javascript:…"`: the parent's engine runs it if
     /// its document has the initiator's origin.
     pub fn navigate_parent(&self, url: Url, initiator: Initiator) -> bool {
-        self.parent.as_ref().is_some_and(|parent| {
-            parent.send(FrameMessage::Navigate { url, initiator })
-        })
+        self.parent
+            .as_ref()
+            .is_some_and(|parent| parent.send(FrameMessage::Navigate { url, initiator }))
     }
 }
 
@@ -850,6 +850,19 @@ impl Engine {
         self.deadline()
     }
 
+    /// Let a frame of this origin act on what it was sent before this
+    /// document goes on, as in a browser where both share the event loop.
+    pub(crate) fn run_frame(&mut self, element: NodeId) {
+        let local = self
+            .frames
+            .iter_mut()
+            .find(|s| s.element == element)
+            .and_then(|s| s.runtime.as_mut()?.local.as_mut());
+        if let Some(local) = local {
+            local.step();
+        }
+    }
+
     /// Drain child events. Run at the start of every loop turn.
     pub(crate) fn poll_frames(&mut self) {
         if self.frames.is_empty() {
@@ -1154,23 +1167,35 @@ impl Engine {
             EngineEvent::CursorChanged(cursor) => self.emit(EngineEvent::CursorChanged(cursor)),
             EngineEvent::Console(message) => self.emit(EngineEvent::Console(message)),
             EngineEvent::AudioPlaying(on) => self.emit(EngineEvent::AudioPlaying(on)),
+            EngineEvent::DragOperation(operation) => self.frame_drag_operation(element, operation),
             EngineEvent::KeyUnhandled(key) => {
                 if self.focus_frame == Some(element) {
-                    self.emit(EngineEvent::KeyUnhandled(key));
+                    self.frame_key_unhandled(key);
                 }
             }
-            EngineEvent::TextInput(text) => {
+            EngineEvent::TextInput(mut text) => {
                 if self.focus_frame == Some(element) {
+                    if let Some(t) = &mut text {
+                        t.caret = self.frame_to_page(element, t.caret);
+                        t.clip = self.frame_to_page(element, t.clip);
+                    }
                     self.emit(EngineEvent::TextInput(text));
                 }
             }
-            EngineEvent::SelectPopup(popup) => {
+            // Their anchors move into this document's space.
+            EngineEvent::SelectPopup(mut popup) => {
                 if self.focus_frame == Some(element) {
+                    if let Some(p) = &mut popup {
+                        p.anchor = self.frame_to_page(element, p.anchor);
+                    }
                     self.emit(EngineEvent::SelectPopup(popup));
                 }
             }
-            EngineEvent::Picker(picker) => {
+            EngineEvent::Picker(mut picker) => {
                 if self.focus_frame == Some(element) {
+                    if let Some(p) = &mut picker {
+                        p.anchor = self.frame_to_page(element, p.anchor);
+                    }
                     self.emit(EngineEvent::Picker(picker));
                 }
             }
@@ -1222,8 +1247,11 @@ impl Engine {
                     AutofillEvent::ScriptLogin { .. } => self.emit(EngineEvent::Autofill(event)),
                 }
             }
-            EngineEvent::ValidationMessage(msg) => {
+            EngineEvent::ValidationMessage(mut msg) => {
                 if self.focus_frame == Some(element) {
+                    if let Some(m) = &mut msg {
+                        m.anchor = self.frame_to_page(element, m.anchor);
+                    }
                     self.emit(EngineEvent::ValidationMessage(msg));
                 }
             }
@@ -1349,12 +1377,44 @@ impl Engine {
     /// Translate and forward a pointer/key event into the frame under it.
     /// Returns `true` when the event was consumed by a frame.
     pub(crate) fn route_to_frame(&mut self, event: &lumen_common::msg::InputEvent) -> bool {
-        use lumen_common::msg::InputEvent;
+        use lumen_common::msg::{InputEvent, MouseButton};
+        // A drag keeps the pointer and the keyboard (Escape).
+        if self.pointer.drag.is_some() {
+            return false;
+        }
         match *event {
             InputEvent::MouseMove { pos }
             | InputEvent::MouseDown { pos, .. }
             | InputEvent::MouseUp { pos, .. } => {
-                let Some(index) = self.frame_at(pos) else {
+                // Whoever got the press gets what follows until the release.
+                if let InputEvent::MouseDown { button, .. } = event {
+                    // (A new press of a button ends one whose release was
+                    // lost.)
+                    self.pointer.buttons &= !crate::input::button_bit(*button);
+                    self.pointer.press_frame = None;
+                }
+                if self.pointer.buttons != 0 {
+                    return false;
+                }
+                let pressed = self.pointer.press_frame.and_then(|f| {
+                    let at = self.frames.iter().position(|s| s.element == f)?;
+                    self.frames[at].runtime.is_some().then_some(at)
+                });
+                match event {
+                    InputEvent::MouseUp {
+                        button: MouseButton::Left,
+                        ..
+                    } => self.pointer.press_frame = None,
+                    InputEvent::MouseDown {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        let frame = self.frame_at(pos).map(|i| self.frames[i].element);
+                        self.pointer.press_frame = frame;
+                    }
+                    _ => {}
+                }
+                let Some(index) = pressed.or_else(|| self.frame_at(pos)) else {
                     if matches!(event, InputEvent::MouseMove { .. })
                         && let Some(previous) = self.hover_frame.take()
                         && let Some(slot) = self.frames.iter().find(|s| s.element == previous)
@@ -1371,13 +1431,14 @@ impl Engine {
                 let Some(rt) = slot.runtime.as_ref() else {
                     return false;
                 };
+                let element = slot.element;
                 let _ = rt
                     .commands
                     .send(EngineCommand::Input(translate(event, local)));
                 if matches!(event, InputEvent::MouseDown { .. }) {
-                    self.focus_frame = Some(slot.element);
+                    self.enter_frame(element);
                 }
-                self.hover_frame = Some(slot.element);
+                self.hover_frame = Some(element);
                 true
             }
             InputEvent::MouseLeave => {
@@ -1411,17 +1472,16 @@ impl Engine {
             | InputEvent::Text(_)
             | InputEvent::Composition { .. }
             | InputEvent::CompositionEnd { .. } => {
+                let focused = self.state().and_then(|s| s.borrow().doc.focused());
+                if self.focus_frame != focused {
+                    // Script moved the focus out of the frame.
+                    self.leave_frame();
+                }
                 if self.focus_frame.is_none()
-                    && let Some(state) = self.state()
+                    && let Some(frame) = focused.filter(|&f| self.runtime_of(f).is_some())
                 {
-                    let focused = state.borrow().doc.focused();
-                    if focused.is_some_and(|f| {
-                        self.frames
-                            .iter()
-                            .any(|s| s.element == f && s.runtime.is_some())
-                    }) {
-                        self.focus_frame = focused;
-                    }
+                    self.focus_frame = focused;
+                    self.send_to_frame(frame, EngineCommand::SetFocus(self.focused));
                 }
                 let Some(element) = self.focus_frame else {
                     return false;
@@ -1531,7 +1591,7 @@ impl Engine {
     pub(crate) fn autofill_frame(&mut self, cmd: &lumen_common::autofill::AutofillCommand) -> bool {
         use lumen_common::autofill::AutofillCommand;
         match cmd {
-            AutofillCommand::Accept { .. } => {
+            AutofillCommand::Accept { .. } | AutofillCommand::Preview { .. } => {
                 let Some(element) = self.focus_frame else {
                     return false;
                 };
@@ -1562,6 +1622,52 @@ impl Engine {
                 }
                 false
             }
+        }
+    }
+
+    /// A rectangle of the frame's document in this one's space.
+    fn frame_to_page(&self, element: NodeId, rect: Rect) -> Rect {
+        let Some(slot) = self.frames.iter().find(|s| s.element == element) else {
+            return rect;
+        };
+        let origin = self.frame_local_point(slot, Point::ZERO);
+        Rect::new(
+            rect.x - origin.x,
+            rect.y - origin.y,
+            rect.width,
+            rect.height,
+        )
+    }
+
+    /// `pos` of this document in the space of the frame's.
+    pub(crate) fn to_frame(&self, element: NodeId, pos: Point) -> Point {
+        self.frames
+            .iter()
+            .find(|s| s.element == element)
+            .map_or(pos, |slot| self.frame_local_point(slot, pos))
+    }
+
+    /// The iframe element whose document is at `pos`.
+    pub(crate) fn frame_element_at(&self, pos: Point) -> Option<NodeId> {
+        self.frame_at(pos).map(|i| self.frames[i].element)
+    }
+
+    fn runtime_of(&self, element: NodeId) -> Option<&FrameRuntime> {
+        self.frames
+            .iter()
+            .find(|s| s.element == element)?
+            .runtime
+            .as_ref()
+    }
+
+    /// Whether the frame `element` shows a document of its own.
+    pub(crate) fn has_child_engine(&self, element: NodeId) -> bool {
+        self.runtime_of(element).is_some()
+    }
+
+    pub(crate) fn send_to_frame(&self, element: NodeId, command: EngineCommand) {
+        if let Some(rt) = self.runtime_of(element) {
+            let _ = rt.commands.send(command);
         }
     }
 

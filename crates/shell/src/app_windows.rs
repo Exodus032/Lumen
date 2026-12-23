@@ -120,6 +120,7 @@ impl Profile {
         let autofill = Arc::new(crate::autofill::Stores {
             entries: crate::autofill::AutocompleteStore::in_memory(),
             passwords: Arc::clone(&normal.autofill.passwords),
+            addresses: Arc::clone(&normal.autofill.addresses),
         });
         Profile {
             incognito: true,
@@ -230,8 +231,11 @@ impl Browser {
             passwords: Arc::new(crate::autofill::PasswordStore::load(
                 crate::autofill::PasswordStore::default_path(),
             )),
+            addresses: Arc::new(crate::addresses::AddressStore::load(
+                crate::addresses::AddressStore::default_path(),
+            )),
         });
-        deps.pages.set_passwords(Arc::clone(&autofill.passwords));
+        deps.pages.set_autofill(Arc::clone(&autofill));
         let normal = Profile {
             incognito: false,
             pages: deps.pages,

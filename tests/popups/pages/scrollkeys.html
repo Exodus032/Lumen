@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="b">before</button>
+<div id="sc" style="width:200px;height:200px;overflow:auto"><div style="width:700px;height:1500px">scroller</div></div>
+<div style="height:2500px"></div>
+<script>
+const at={eval:"[Math.round(sc.scrollTop),Math.round(sc.scrollLeft),Math.round(scrollY),document.activeElement.id].join()"};
+window.__steps=[{click:'#b'},{key:'Tab'},{wait:300},at];
+for(const k of ['ArrowDown','ArrowRight','ArrowUp','ArrowLeft','PageDown','PageUp','Space','Shift+Space','End','Home'])__steps.push({key:k},{wait:500},at);
+__steps.push({key:'Tab'},at);
+</script></body></html>

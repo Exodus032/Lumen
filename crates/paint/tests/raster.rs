@@ -2136,7 +2136,7 @@ fn radial_gradient_paints_a_center() {
 // --- media (video) items ---------------------------------------------------
 
 use lumen_common::fakes::StillSurface;
-use lumen_common::media::{ControlsState, VideoSurfaceRef};
+use lumen_common::media::{ControlsBar, ControlsState, MediaPart, VideoSurfaceRef};
 use lumen_common::style::ObjectFit;
 
 fn video(
@@ -2144,7 +2144,7 @@ fn video(
     surface: VideoSurfaceRef,
     poster: Option<Arc<DecodedImage>>,
     fit: ObjectFit,
-    controls: bool,
+    controls: ControlsBar,
 ) -> DisplayItem {
     DisplayItem::Video {
         rect,
@@ -2174,7 +2174,7 @@ fn video_contain_letterboxes_the_frame() {
             surface,
             None,
             ObjectFit::Contain,
-            false,
+            ControlsBar::None,
         )],
         100,
         100,
@@ -2197,7 +2197,7 @@ fn video_uses_the_poster_before_the_first_frame() {
             surface,
             Some(poster),
             ObjectFit::Contain,
-            false,
+            ControlsBar::None,
         )],
         100,
         100,
@@ -2215,7 +2215,7 @@ fn video_without_frame_or_poster_draws_nothing() {
             surface,
             None,
             ObjectFit::Contain,
-            false,
+            ControlsBar::None,
         )],
         100,
         100,
@@ -2231,6 +2231,7 @@ fn video_controls_draw_the_bottom_bar() {
         muted: false,
         position: 1.0,
         duration: 4.0,
+        ..ControlsState::default()
     };
     let surface = still.shared();
     let buf = render(
@@ -2239,7 +2240,7 @@ fn video_controls_draw_the_bottom_bar() {
             surface,
             None,
             ObjectFit::Contain,
-            true,
+            ControlsBar::Video,
         )],
         100,
         100,
@@ -2258,6 +2259,37 @@ fn video_controls_draw_the_bottom_bar() {
         track.iter().all(|&c| c > 130),
         "played part of the track is lighter: {track:?}"
     );
+}
+
+/// The control with the keyboard focus has a ring, the others none.
+#[test]
+fn video_controls_ring_the_focused_part() {
+    let bar = |focused| {
+        let mut still = StillSurface::new(None, None);
+        still.state = ControlsState {
+            focused,
+            ..ControlsState::default()
+        };
+        let rect = Rect::new(0.0, 0.0, 300.0, 36.0);
+        let item = video(
+            rect,
+            still.shared(),
+            None,
+            ObjectFit::Contain,
+            ControlsBar::Video,
+        );
+        render(vec![item], 300, 36)
+    };
+    // Just inside the top left corners of the play and mute buttons.
+    let (plain, play, mute) = (
+        bar(None),
+        bar(Some(MediaPart::Play)),
+        bar(Some(MediaPart::Mute)),
+    );
+    let bright = |c: u32| channels(c).iter().all(|&c| c > 200);
+    assert!(!bright(plain.at(3, 3)) && !bright(plain.at(231, 3)));
+    assert!(bright(play.at(3, 3)) && !bright(play.at(231, 3)));
+    assert!(!bright(mute.at(3, 3)) && bright(mute.at(231, 3)));
 }
 
 // --- image object-fit ------------------------------------------------------

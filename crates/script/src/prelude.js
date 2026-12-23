@@ -797,6 +797,8 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
     const sp = scrollPos();
     init = { clientX: d.x - sp[0], clientY: d.y - sp[1], screenX: d.x - sp[0], screenY: d.y - sp[1], button: d.button, buttons: d.buttons, ctrlKey: d.ctrl, shiftKey: d.shift, altKey: d.alt, metaKey: d.meta, relatedTarget: wrap(d.related), detail: d.detail, which: d.button + 1 };
     C = type === 'click' || type === 'auxclick' || type === 'contextmenu' || type.startsWith('pointer') ? PointerEvent : MouseEvent;
+    // Keyboard activation: no pointer made this click.
+    if (type === 'click' && !d.detail) { init.pointerId = -1; init.pointerType = ''; }
     const ptype = POINTER_OF[type];
     if (type === 'mousedown' || type === 'mouseup') I.ptrButtons = d.buttons;
     if (ptype && targetId >= 0) {
@@ -816,7 +818,7 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   if ((kind !== 'plain' && kind !== 'submit') || type === 'input') init.composed = true;
   const ev = makeTrusted(C, type, bubbles, cancelable, init);
   const ok = dispatch(target, ev);
-  if (kind === 'drag') return I.dragDone(type, ev, !ok);
+  if (kind === 'drag') return I.dragDone(type, ev, !ok, targetId);
   // `<form method=dialog>` closes its dialog (dom chunk).
   if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); }
   if ((type === 'load' || type === 'error') && targetId >= 0) loadingImgs.delete(targetId);

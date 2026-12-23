@@ -1,0 +1,6 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<x-popup id="xp"></x-popup>
+<script>
+customElements.define('x-popup',class extends HTMLElement{constructor(){super();const r=this.attachShadow({mode:'open'});r.innerHTML='<style>.box{position:fixed;top:100px;left:100px;padding:20px;background:#fee;border:1px solid}</style><div class="box"><slot></slot><button id="sb">Shadow btn <b id="sbb">bold</b></button><button id="close">Close</button></div>';r.getElementById('sb').onclick=e=>L('APP shadow sb target='+__desc(e.target));r.getElementById('close').onclick=()=>{this.remove();L('APP closed')}}});
+window.__steps=[{click:'#xp >>> #sbb'},{click:'#xp >>> #sb',fx:0.1},{eval:"document.activeElement&&document.activeElement.id"},{click:'#xp >>> #close'},{eval:"!!document.getElementById('xp')"}];
+</script></body></html>

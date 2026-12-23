@@ -609,7 +609,7 @@ fn popovers_toggle_state_and_events() {
             "function true",
             "true toggle",
             "function function true",
-            "toggle open true",
+            // Opened and closed in one task: one event.
             "toggle closed true",
         ]
     );
