@@ -674,14 +674,15 @@ impl Document {
         fallback.join(href.trim()).ok()
     }
 
-    /// `content` of a `<meta>` with a policy. (Report-only ones come in
-    /// headers only.)
-    fn meta_policy(&self, id: NodeId) -> Option<&str> {
+    /// `(content, report-only)` of a `<meta>` with a policy.
+    fn meta_policy(&self, id: NodeId) -> Option<(&str, bool)> {
         let e = self.element(id).filter(|e| e.is("meta"))?;
         let kind = e.attr("http-equiv")?.trim();
-        kind.eq_ignore_ascii_case("content-security-policy")
-            .then(|| e.attr("content"))?
-            .map(str::trim)
+        let report_only = kind.eq_ignore_ascii_case("content-security-policy-report-only");
+        if !report_only && !kind.eq_ignore_ascii_case("content-security-policy") {
+            return None;
+        }
+        Some((e.attr("content")?.trim(), report_only))
     }
 
     /// Put the policy of the connected element `id` in force if it is a
@@ -689,9 +690,9 @@ impl Document {
     /// was a new one. `parsed`: the parser inserted it, what comes before it
     /// is not subject to it.
     pub fn declare_meta_policy(&mut self, id: NodeId, parsed: bool) -> bool {
-        let Some(content) = self
+        let Some((content, report_only)) = self
             .meta_policy(id)
-            .filter(|content| !content.is_empty())
+            .filter(|(content, _)| !content.is_empty())
         else {
             return false;
         };
@@ -701,8 +702,12 @@ impl Document {
         let csp = self
             .csp
             .get_or_insert_with(|| Arc::new(Csp::of_document(&self.url, self.status)));
+        if report_only {
+            csp.note_meta(&content, format!("The report-only Content Security Policy '{content}' was delivered via a <meta> element, which is disallowed. The policy has been ignored."));
+            return false;
+        }
         if !in_head {
-            csp.note(format!("The Content Security Policy '{content}' was delivered via a <meta> element outside the document's <head>, which is disallowed. The policy has been ignored."));
+            csp.note_meta(&content, format!("The Content Security Policy '{content}' was delivered via a <meta> element outside the document's <head>, which is disallowed. The policy has been ignored."));
             return false;
         }
         let since = if parsed { id } else { NodeId::ROOT };

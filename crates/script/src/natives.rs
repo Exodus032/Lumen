@@ -160,12 +160,14 @@ pub(crate) fn eval_private<'js>(
 /// own: the lines between `//# part <name>` and the next `//# end part`.
 pub(crate) fn part_source(name: &str) -> Option<&'static str> {
     let marker = format!("//# part {name}");
-    let at = LAZY
-        .match_indices(&marker)
-        .map(|(i, _)| i + marker.len())
-        .find(|&i| LAZY[i..].starts_with(['\r', '\n']))?;
-    let rest = &LAZY[at..];
-    Some(&rest[..rest.find("//# end part")?])
+    [LAZY, INTERFACES].into_iter().find_map(|file| {
+        let at = file
+            .match_indices(&marker)
+            .map(|(i, _)| i + marker.len())
+            .find(|&i| file[i..].starts_with(['\r', '\n']))?;
+        let rest = &file[at..];
+        Some(&rest[..rest.find("//# end part")?])
+    })
 }
 
 /// The prelude statement listing the lazy globals: `'chunk Name …;'` strings.
@@ -4278,6 +4280,14 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     def!("postToParent", |sh, json: String, target: String| {
         let message = posted(&sh, json);
         sh.host.borrow_mut().post_to_parent(message, &target)
+    });
+    // (0: the top window.)
+    def!("postToFrame", |sh,
+                         to: u32,
+                         json: String,
+                         target: String| {
+        let message = posted(&sh, json);
+        sh.host.borrow_mut().post_to_frame(to, message, &target);
     });
     def!("postToSibling", |sh,
                            key: String,

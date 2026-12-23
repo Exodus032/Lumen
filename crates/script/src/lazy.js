@@ -6169,6 +6169,7 @@ I.winDeliverMessage = (wire, origin, fromParent, frame, sibling, win) => {
   let source = G;
   if (win !== undefined) { I.loadChunk('wc'); source = win < 0 ? I.openerWindow() : I.popupWindow(win); }
   else if (typeof sibling === 'string') { I.loadChunk('wc'); source = I.siblingWindow(sibling); }
+  else if (sibling !== undefined) { I.loadChunk('wc'); source = sibling ? I.contextWindow(sibling) : G.top; }
   else if (fromParent) source = G.parent;
   else if (Number(frame) > 0) { I.loadChunk('wc'); source = I.frameWindowById(Number(frame) - 1); }
   const ev = new MessageEvent('message', { [I.KEY]: 1, data, ports, origin: origin || '', source });
@@ -8512,7 +8513,7 @@ function outerWindow(which, origin) {
       if (N.openTarget(url, which) === 2) throw domErr('SecurityError', `Failed to set a named property 'href' on 'Location': The current window does not have permission to navigate the target frame to '${url}'.`);
     };
     const loc = cross ? crossLocation(go, blocked) : { get href() { return ''; }, set href(v) { go(v); }, assign: go, replace: go, reload() {} };
-    const send = (data, target, transfer) => { N.postToParent(msgWire(data, target, transfer), msgTarget(target)); };
+    const send = (data, target, transfer) => { const wire = msgWire(data, target, transfer); if (top) N.postToFrame(0, wire, msgTarget(target)); else N.postToParent(wire, msgTarget(target)); };
     let p;
     p = new Proxy({}, {
       get(t, k) {
@@ -8612,6 +8613,17 @@ function siblingWindow(key) {
   return w;
 }
 I.siblingWindow = siblingWindow;
+// A browsing context of this tab that sent a message from further away.
+const contextWindows = new Map();
+I.contextWindow = id => {
+  let w = contextWindows.get(id);
+  if (!w) {
+    w = { postMessage(data, ...[target, transfer]) { N.postToFrame(id, msgWire(data, target, transfer), msgTarget(target)); }, closed: false, opener: null, length: 0 };
+    w.window = w; w.self = w; w.frames = w; w.parent = G.top; w.top = G.top;
+    contextWindows.set(id, w);
+  }
+  return w;
+};
 function parentFramesObject() {
   const own = N.frameName();
   const sibling = siblingWindow;

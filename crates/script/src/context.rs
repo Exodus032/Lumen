@@ -5,9 +5,9 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::dom::NodeId;
 use lumen_common::msg::{ConsoleLevel, Key, KeyEvent, MouseButton, NamedKey};
+use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::script::{
     ChildRealms, DomEvent, EventDetail, EventTarget, InputKind, MediaControl, PostedMessage,
     ResourceTiming, ScriptContext, ScriptHost,
@@ -1790,6 +1790,17 @@ impl ScriptContext for JsContext {
                 i,
                 "deliverMessage",
                 (message.json(), origin, true, 0, name),
+            );
+        });
+    }
+
+    fn deliver_context_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
+        self.run(|ctx, i| {
+            self.call::<_, ()>(
+                ctx,
+                i,
+                "deliverMessage",
+                (message.json(), origin, false, 0, from),
             );
         });
     }

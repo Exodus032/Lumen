@@ -504,6 +504,15 @@ pub enum EngineCommand {
         from: Option<u32>,
         target: String,
     },
+    /// `top.postMessage` from a frame that is not a child of this document,
+    /// or an answer to one: like [`EngineCommand::WindowMessage`], from the
+    /// browsing context `from` of this tab ([`crate::script::ScriptHost::post_to_frame`]).
+    ContextMessage {
+        message: crate::script::PostedMessage,
+        origin: String,
+        from: u32,
+        target: String,
+    },
     /// The tab was opened from a sandboxed frame: every document it shows
     /// has the frame's restrictions.
     SetSandbox(Sandbox),

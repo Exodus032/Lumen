@@ -178,16 +178,13 @@ pub(crate) fn report(
         (
             "trusted-types",
             "trusted-types-policy",
-            format!(
+            Some(format!(
                 "Creating a TrustedTypePolicy named '{name}' violates the following Content Security policy directive: \"{list}\". The action has been blocked."
-            ),
+            )),
         )
     } else {
-        (
-            "require-trusted-types-for",
-            "trusted-types-sink",
-            format!("This document requires '{name}' assignment. The action has been blocked."),
-        )
+        // (The exception says it.)
+        ("require-trusted-types-for", "trusted-types-sink", None)
     };
     csp.trusted_types_violation(
         policy,
@@ -197,7 +194,7 @@ pub(crate) fn report(
             sample,
             source,
             element,
-            message: Some(message),
+            message,
         },
     );
 }

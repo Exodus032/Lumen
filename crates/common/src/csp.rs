@@ -1078,6 +1078,19 @@ impl Csp {
         self.announce();
     }
 
+    /// [`Self::note`] about a `<meta>` that was ignored, said once.
+    pub fn note_meta(&self, content: &str, text: String) {
+        let mut metas = lock(&self.metas);
+        // (No policy starts like this: one that counts later still does.)
+        let key = format!("ignored: {content}");
+        if metas.contains(&key) {
+            return;
+        }
+        metas.push(key);
+        drop(metas);
+        self.note(text);
+    }
+
     fn policies(&self) -> RwLockReadGuard<'_, Vec<Active>> {
         self.active.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1206,7 +1219,7 @@ impl Csp {
                 sample: String::new(),
                 // (Script's place is forgotten once the request is out.)
                 source: match from {
-                    Some(_) if !navigation => Default::default(),
+                    Some(_) if directive == Directive::ConnectSrc => Default::default(),
                     _ => check.source.clone(),
                 },
                 element: None,

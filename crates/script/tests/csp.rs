@@ -53,7 +53,10 @@ fn strings_are_not_evaluated_without_unsafe_eval() {
 
 #[test]
 fn unsafe_eval_and_other_policies_leave_eval_alone() {
-    for policy in ["script-src 'unsafe-eval'", "img-src 'none'; style-src 'self'"] {
+    for policy in [
+        "script-src 'unsafe-eval'",
+        "img-src 'none'; style-src 'self'",
+    ] {
         let mut f = under(policy);
         assert_eq!(f.eval("attempt(() => eval('1 + 1'))"), "2", "{policy}");
         assert_eq!(violations(&mut f), "");
@@ -65,9 +68,8 @@ fn unsafe_eval_and_other_policies_leave_eval_alone() {
 #[test]
 fn an_approved_handler_does_not_unlock_eval() {
     // The hash is `R.push(1)`'s.
-    let mut f = under(
-        "script-src 'unsafe-hashes' 'sha256-/Rh+6zzVuhX48pB04S9gun35novjs8Rz8Cb2F1jOUpE='",
-    );
+    let mut f =
+        under("script-src 'unsafe-hashes' 'sha256-/Rh+6zzVuhX48pB04S9gun35novjs8Rz8Cb2F1jOUpE='");
     f.run("var R = []; const d = document.createElement('div'); d.setAttribute('onclick', 'R.push(1)'); d.click();");
     f.run("d.setAttribute('onclick', 'R.push(2)'); d.click();");
     assert_eq!(f.eval("R.join()"), "1");
@@ -79,7 +81,8 @@ fn string_timers_need_unsafe_eval() {
     let mut f = under("script-src 'self'");
     f.run("var R = []; R.push(typeof setTimeout('R.push(1)', 0)); setTimeout(() => R.push('end'), 0);");
     while f.eval("R.length") == "1" {
-        f.ctx.run_pending(std::time::Instant::now() + std::time::Duration::from_millis(5));
+        f.ctx
+            .run_pending(std::time::Instant::now() + std::time::Duration::from_millis(5));
     }
     assert_eq!(f.eval("R.join()"), "number,end");
 }
@@ -124,14 +127,18 @@ fn refused_style_attributes_declare_nothing() {
          p.style.margin = '1px'; R.push(p.getAttribute('style'));",
     );
     assert_eq!(f.eval("R.join('|')"), "color: red||margin: 1px;");
-    assert_eq!(violations(&mut f), "style-src-attr inline  https://example.com/page.html 0 true");
+    assert_eq!(
+        violations(&mut f),
+        "style-src-attr inline  https://example.com/page.html 0 true"
+    );
 }
 
 /// Nonces leave the attribute, where selectors could read them, once the
 /// element is connected; `element.nonce` keeps them.
 #[test]
 fn nonces_are_hidden_from_attributes() {
-    let read = "const s = document.createElement('script'); s.setAttribute('nonce', 'abc'); s.type = 'x';
+    let read =
+        "const s = document.createElement('script'); s.setAttribute('nonce', 'abc'); s.type = 'x';
         document.body.append(s); var R = [s.nonce, s.getAttribute('nonce')];";
     let mut f = under("script-src 'nonce-abc'");
     f.run(read);

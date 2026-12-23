@@ -27,10 +27,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::Origin;
 use lumen_common::Url;
 use lumen_common::csp::{Csp, Directive};
+use lumen_common::net::POLICY_REFUSAL;
 use lumen_common::net::{Client, Destination, Initiator, Mode, Redirect, Request};
 use rquickjs::allocator::RustAllocator;
 use rquickjs::context::EvalOptions;
@@ -1529,7 +1529,9 @@ impl WorkerThread {
                 }
                 Ok(Err(e)) => self.report_error(ctx, i, e),
                 Err(message) => {
-                    s.console(4, message);
+                    if message != POLICY_REFUSAL {
+                        s.console(4, message);
+                    }
                     self.call::<_, ()>(ctx, i, "netFail", (id,));
                 }
             }

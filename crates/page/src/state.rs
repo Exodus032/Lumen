@@ -3526,6 +3526,11 @@ impl ScriptHost for DocState {
         self.place.depth()
     }
 
+    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+        self.place
+            .post(to, message, &self.doc.origin(), target_origin);
+    }
+
     fn set_window_name(&mut self, name: &str) {
         self.place.set_name(name);
     }

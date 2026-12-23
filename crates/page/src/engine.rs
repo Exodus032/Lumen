@@ -489,8 +489,6 @@ pub(crate) struct Engine {
     pub(crate) place: crate::targets::Place,
     /// This frame engine's parent link for `postMessage`/frame scripting.
     pub(crate) frame_parent: Option<crate::frames::FrameParent>,
-    /// The `<iframe name>` this frame engine started with (`window.name`).
-    pub(crate) frame_name: Option<String>,
     /// Origin of the document that opened this tab with `window.open`
     /// (`window.opener`), for every document the tab shows.
     pub(crate) opener: Option<String>,
@@ -581,7 +579,6 @@ impl Engine {
             sandbox: Sandbox::NONE,
             frame_srcdoc: None,
             frame_parent: None,
-            frame_name: None,
             opener: None,
             frame_inbox: None,
             frame_early: None,
@@ -1000,6 +997,17 @@ impl Engine {
                         .deliver_window_message(message, &origin, from);
                 }
             }
+            EngineCommand::ContextMessage {
+                message,
+                origin,
+                from,
+                target,
+            } => {
+                let target = (target != "*").then(|| parse_origin(&target));
+                if self.accepts_message(target.as_ref()) {
+                    self.with_script(|ctx| ctx.deliver_context_message(message, &origin, from));
+                }
+            }
             EngineCommand::PopupClosed(handle) => {
                 if let Some(state) = self.state() {
                     state.borrow_mut().popups.retain(|_, h| *h != handle);
@@ -1050,7 +1058,6 @@ impl Engine {
     /// The `<iframe name>` of this frame's element changed: `window.name`
     /// follows it (a browsing-context rename does not reload the frame).
     fn set_script_window_name(&mut self, name: String) {
-        self.frame_name = Some(name.clone());
         self.place.set_name(&name);
         self.with_script(|ctx| ctx.set_window_name(&name));
     }
@@ -1184,8 +1191,9 @@ impl Engine {
             let origin = parent.container.parent.origin.ascii_serialization();
             ctx.set_frame_info(&origin, false);
         }
-        if let Some(name) = &self.frame_name {
-            ctx.set_window_name(name);
+        let name = self.place.name();
+        if !name.is_empty() {
+            ctx.set_window_name(&name);
         }
         if let Some(origin) = &self.opener {
             ctx.set_opener(Some(origin));

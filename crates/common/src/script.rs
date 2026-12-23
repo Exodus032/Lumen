@@ -876,6 +876,12 @@ pub trait ScriptHost {
         false
     }
 
+    /// `postMessage` to the browsing context `to` of this tab: 0 is
+    /// `window.top`, others are the `from` of an earlier message.
+    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+        let _ = (to, message, target_origin);
+    }
+
     /// `window.parent.frames[key].postMessage` from a frame to a sibling
     /// frame (`key`: its index or name in the parent's frame list).
     fn post_to_sibling(&mut self, key: &str, message: PostedMessage, target_origin: &str) -> bool {
@@ -1259,6 +1265,12 @@ pub trait ScriptContext {
     /// This document's popup `handle` was closed (`popup.closed`).
     fn popup_closed(&mut self, handle: u32) {
         let _ = handle;
+    }
+
+    /// Deliver a `message` event from the browsing context `from` of this tab,
+    /// neither this document's parent nor its child.
+    fn deliver_context_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
+        let _ = (message, origin, from);
     }
 
     /// Deliver a `message` event relayed from the sibling frame `name`

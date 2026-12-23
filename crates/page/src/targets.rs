@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lumen_common::msg::{Disposition, EngineCommand, EngineEvent, LoadKind, PostData};
 use lumen_common::net::Initiator;
-use lumen_common::script::{ScriptHost as _, Targeted};
+use lumen_common::script::{PostedMessage, ScriptHost as _, Targeted};
 use lumen_common::security::Sandbox;
 use lumen_common::{Origin, Url, site};
 
@@ -104,13 +104,42 @@ impl Place {
         }
     }
 
+    pub fn name(&self) -> String {
+        let nodes = self.tree.lock();
+        nodes
+            .iter()
+            .find(|n| n.id == self.id)
+            .map_or_else(String::new, |n| n.name.clone())
+    }
+
+    /// Deliver `message` of a document of `origin` here to the context `to`.
+    pub fn post(&self, to: u32, message: PostedMessage, origin: &Origin, target: &str) {
+        let origin = origin.ascii_serialization();
+        let target = match target {
+            "" | "/" => origin.clone(),
+            target => target.to_owned(),
+        };
+        if let Some(node) = self.tree.lock().iter().find(|n| n.id == to) {
+            node.engine.send(EngineCommand::ContextMessage {
+                message,
+                origin,
+                from: self.id,
+                target,
+            });
+        }
+    }
+
     pub fn set_name(&self, name: &str) {
         self.update(|n| name.clone_into(&mut n.name));
     }
 
-    /// It shows a document at `url` of `origin` now.
-    pub fn set_document(&self, url: &Url, origin: &Origin) {
+    /// It shows a document at `url` of `origin` now. `fresh`: another site in
+    /// a tab nobody opened does not learn its `window.name`.
+    pub fn set_document(&self, url: &Url, origin: &Origin, fresh: bool) {
         self.update(|n| {
+            if fresh && n.id == 0 && n.origin.is_tuple() && !site::same_site(&n.origin, origin) {
+                n.name.clear();
+            }
             n.url = url.clone();
             n.origin = origin.clone();
         });
@@ -203,6 +232,14 @@ impl Place {
         let top = to == 0;
         // (Any `sandbox` restricts navigation to the frame's own subtree.)
         if sandbox != Sandbox::NONE {
+            // (Chromium's console says nothing about opaque origins.)
+            let refuse = |why: &str| {
+                if sandbox.contains(Sandbox::ORIGIN) {
+                    Err(String::new())
+                } else {
+                    refuse(why)
+                }
+            };
             if top {
                 if sandbox.contains(Sandbox::TOP_NAVIGATION | Sandbox::TOP_NAVIGATION_BY_USER) {
                     return refuse(
@@ -403,7 +440,9 @@ impl DocState {
                 self.user_activated,
             )
         {
-            self.console_error(why);
+            if !why.is_empty() {
+                self.console_error(why);
+            }
             return Err(());
         }
         Ok(found)
@@ -537,13 +576,13 @@ mod tests {
 
     fn frame(parent: &Place, name: &str, url: &str) -> Place {
         let place = parent.of_frame(name, Origin::new_opaque(), waker());
-        place.set_document(&Url::parse(url).unwrap(), &origin(url));
+        place.set_document(&Url::parse(url).unwrap(), &origin(url), true);
         place
     }
 
     fn tab(url: &str) -> Place {
         let place = Place::of_tab(Outbox::new(Arc::new(Nobody), TabId(1)), waker());
-        place.set_document(&Url::parse(url).unwrap(), &origin(url));
+        place.set_document(&Url::parse(url).unwrap(), &origin(url), true);
         place
     }
 

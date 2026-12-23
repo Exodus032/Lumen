@@ -623,7 +623,7 @@ impl Engine {
 
     /// Tell the parent document who the frame's document is.
     fn report_origin(&self, url: &Url, origin: &Origin) {
-        self.place.set_document(url, origin);
+        self.place.set_document(url, origin, self.opener.is_none());
         if let Some(parent) = &self.frame_parent {
             parent.send(FrameMessage::Committed {
                 url: url.clone(),

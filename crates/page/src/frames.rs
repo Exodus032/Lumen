@@ -1847,7 +1847,6 @@ fn spawn_local(
         wake: parent_wake,
         container,
     });
-    engine.frame_name = Some(frame_name);
     engine.frame_inbox = Some(frame_inbox);
     engine.context_factory = Some(factory);
     engine.viewport = viewport;
@@ -1910,7 +1909,6 @@ fn spawn_child(
                 wake,
                 container,
             });
-            engine.frame_name = Some(frame_name);
             engine.frame_inbox = Some(frame_inbox);
             engine.viewport = viewport;
             engine.scale = scale;
