@@ -143,6 +143,7 @@ mod profile;
 #[allow(unsafe_code)]
 mod realm;
 mod shared;
+mod rtc;
 mod socket;
 mod storage;
 mod sw;
