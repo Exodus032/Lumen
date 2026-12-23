@@ -1067,6 +1067,7 @@ impl<'a> Builder<'a> {
         data.groups.push(crate::columns::ColumnGroup {
             wrapper,
             breaks: vec![0.0],
+            lifts: vec![0.0],
             height: 0.0,
         });
         boxes.push(wrapper);

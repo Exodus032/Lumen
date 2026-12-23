@@ -276,7 +276,8 @@ impl<'a> Emitter<'a> {
             origin.x += dx;
             origin.y += dy;
             rect.x += dx;
-            rect.y += dy;
+            let (top, bottom) = map.place(c0, top, bottom);
+            (rect.y, rect.height) = (top, bottom - top);
         }
         let node = &self.tree.nodes[idx];
         let kind = match &node.kind {
@@ -439,6 +440,7 @@ impl<'a> Emitter<'a> {
                 width: cd.width,
                 gap: cd.gap,
                 breaks: g.breaks.clone(),
+                lifts: g.lifts.clone(),
                 rtl: cd.rtl,
             });
             self.emit_group_wrapper(child, frag, gx, gy, gw);
@@ -452,8 +454,8 @@ impl<'a> Emitter<'a> {
         &mut self,
         wrapper: NodeId,
         frag: FragmentId,
-        _cx: f32,
-        _cy: f32,
+        cx: f32,
+        cy: f32,
         content_w: f32,
     ) {
         let idx = usize::from(wrapper);
@@ -461,7 +463,10 @@ impl<'a> Emitter<'a> {
         let kind = std::mem::replace(&mut node.kind, BoxKind::Block);
         let children = std::mem::take(&mut node.children);
         match kind {
-            BoxKind::Inline(ic) => self.emit_lines_mapped(&ic, frag, _cx, _cy, content_w),
+            BoxKind::Inline(ic) => {
+                let trim = ic.result.as_ref().map_or(0.0, |r| r.trim_start);
+                self.emit_lines_mapped(&ic, frag, cx, cy - trim, content_w);
+            }
             _ => {
                 for c in children {
                     self.emit_box(c, Some(frag));
@@ -535,12 +540,15 @@ impl<'a> Emitter<'a> {
                 Fragment {
                     node: dom,
                     style: style.clone(),
-                    rect: Rect::new(
-                        rect.x + map.x_shift(c),
-                        start + map.y_shift(c),
-                        layout.size.width,
-                        end - start,
-                    ),
+                    rect: {
+                        let (top, bottom) = map.place(c, start, end);
+                        Rect::new(
+                            rect.x + map.x_shift(c),
+                            top,
+                            layout.size.width,
+                            bottom - top,
+                        )
+                    },
                     border,
                     padding,
                     kind: fkind,
@@ -590,7 +598,8 @@ impl<'a> Emitter<'a> {
         }
         match &mut kind {
             BoxKind::Inline(ic) => {
-                let base_y = origin.y + layout.border.top + layout.padding.top;
+                let trim = ic.result.as_ref().map_or(0.0, |r| r.trim_start);
+                let base_y = origin.y + layout.border.top + layout.padding.top - trim;
                 let base_x = origin.x + layout.border.left + layout.padding.left;
                 let content_w = layout.content_box_width();
                 let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
@@ -602,7 +611,7 @@ impl<'a> Emitter<'a> {
                             .enumerate()
                             .filter(|(_, l)| {
                                 let top = base_y + l.top;
-                                top >= start - 0.01 && top < end - 0.01
+                                top >= start - 0.01 - trim && top < end - 0.01
                             })
                             .map(|(i, _)| i)
                             .collect();
