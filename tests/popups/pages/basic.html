@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>#b2:hover{background:rgb(255,0,0)} #b2:active{background:rgb(0,0,255)}</style></head><body>
+<button id="b1"><span id="b1s">Span inside</span></button>
+<button id="b2">Hover me</button>
+<button id="b3" disabled>Disabled</button>
+<label id="lab"><input type="checkbox" id="cb"> Check label</label>
+<input id="txt" value="text">
+<a href="#x" id="lnk">a link</a>
+<div id="divbtn" role="button" tabindex="0" style="display:inline-block;padding:8px;border:1px solid">div button</div>
+<script>
+b1.onclick=()=>L('APP b1 clicked');
+document.getElementById('b3').onclick=()=>L('APP b3 clicked (BAD)');
+cb.onchange=()=>L('APP cb='+cb.checked);
+divbtn.onclick=()=>L('APP divbtn');
+window.__steps=[{click:'#b1s'},{click:'#b1',fx:0.1},{move:'#b2'},{eval:"getComputedStyle(b2).backgroundColor"},{down:'#b2'},{eval:"getComputedStyle(b2).backgroundColor"},{up:'#b2'},{click:'#b3'},{click:'#lab',fx:0.8},{click:'#cb'},{click:'#txt'},{eval:"document.activeElement.id"},{click:'#divbtn'},{eval:"document.activeElement.id"}];
+</script></body></html>

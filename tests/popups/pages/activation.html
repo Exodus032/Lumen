@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<button id="btn">button</button> <input type="checkbox" id="cb"> <input type="radio" name="r" id="r1"><input type="radio" name="r" id="r2">
+<a id="lnk" href="#hash">link</a> <details id="d"><summary id="sum">summary</summary>body</details>
+<div id="div" tabindex="0">div</div> <button id="kd">prevents keydown</button> <button id="kp">prevents keypress</button> <button id="ku">prevents keyup</button>
+<form id="f"><input id="txt"><button id="sub">submit</button></form>
+<script>
+for(const t of ['keydown','keypress','keyup'])document.addEventListener(t,e=>{L(t+' '+e.key+'@'+__desc(e.target));if({keydown:'kd',keypress:'kp',keyup:'ku'}[t]===e.target.id&&e.key!=='Tab')e.preventDefault()});
+document.addEventListener('click',e=>L('click '+[e.detail,e.isTrusted,e.pointerType]+' '+(e.submitter||'')));
+f.onsubmit=e=>{e.preventDefault();L('submitter '+__desc(e.submitter))};
+window.__steps=[];
+for(const id of ['btn','cb','r1','lnk','sum','div','kd','kp','ku','txt'])__steps.push({eval:"document.getElementById('"+id+"').focus();document.activeElement.id"},{key:'Space'},{key:'Enter'});
+__steps.push({eval:"[cb.checked,r1.checked,r2.checked,location.hash,d.open,txt.value].join()"},{eval:"r1.focus();0"});
+for(const k of ['ArrowDown','ArrowDown','ArrowUp','ArrowLeft','ArrowRight'])__steps.push({key:k},{eval:"document.activeElement.id+[r1.checked,r2.checked]"});
+</script></body></html>

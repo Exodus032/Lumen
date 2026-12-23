@@ -465,16 +465,25 @@ fn detached_audio_loads_plays_and_replays() {
     *player.current.lock().unwrap() = 10.0;
     f.ctx.run_pending(Instant::now());
     let events = f.host.borrow().events.clone();
-    assert!(events.contains(&EngineEvent::AudioPlaying(true)), "{events:?}");
+    assert!(
+        events.contains(&EngineEvent::AudioPlaying(true)),
+        "{events:?}"
+    );
     player.push(PlayerEvent::Ended);
     f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("log.join(',')"), "play,playing,ended");
-    assert_eq!(f.eval("[a.ended, a.paused, a.currentTime] + ''"), "true,true,10");
+    assert_eq!(
+        f.eval("[a.ended, a.paused, a.currentTime] + ''"),
+        "true,true,10"
+    );
 
     f.run("log = []; a.play()");
     player.push(PlayerEvent::Seeked);
     f.ctx.run_pending(Instant::now());
-    assert_eq!(f.eval("[a.ended, a.paused, a.currentTime] + ''"), "false,false,0");
+    assert_eq!(
+        f.eval("[a.ended, a.paused, a.currentTime] + ''"),
+        "false,false,0"
+    );
     assert_eq!(f.eval("log.includes('playing')"), "true");
     let calls = player.calls();
     assert_eq!(calls, ["rate 1", "play", "seek 0", "play"]);
@@ -524,7 +533,8 @@ fn unreferenced_audio_plays_to_the_end() {
     f.ctx.run_pending(Instant::now());
     assert_eq!(f.eval("log.slice(-2).join(',')"), "ended,by audio");
     // The stopped `timeupdate` timer was the last to know it.
-    f.ctx.run_pending(Instant::now() + Duration::from_millis(300));
+    f.ctx
+        .run_pending(Instant::now() + Duration::from_millis(300));
     f.ctx.collect_garbage();
     assert!(!alive(&media, 0));
     assert!(f.errors().is_empty(), "{:?}", f.errors());
@@ -589,7 +599,7 @@ fn cloned_sounds_overlap_and_are_released() {
     let media = FakeMedia::new();
     loaded(&media);
     let mut f = media_fixture(media.clone());
-    f.run("var a = new Audio('s.mp4'); a.muted = true;");
+    f.run("var a = new Audio('s.mp4'); a.defaultMuted = true;");
     f.run(
         "for (let i = 0; i < 50; i++) {
            const c = a.cloneNode();

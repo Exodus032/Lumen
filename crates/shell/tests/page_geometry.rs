@@ -33,6 +33,41 @@ fn svgs_shrink_in_flex_rows() {
     assert_eq!(sizes, ["12x12", "200x200", "0x20", "40x20", "0x0"]);
 }
 
+/// Vertical percentage offsets of relative inline-level boxes and floats
+/// resolve against a definite containing block height and are `auto`
+/// otherwise (an image grid shows one part of a picture per tile).
+#[test]
+fn relative_inline_boxes_resolve_vertical_percentages() {
+    let page = Page::open(
+        "<!doctype html><style>body{margin:0}.w{width:100px;height:80px;position:relative}\
+         img{width:400%;height:400%}.w>*{position:relative;left:-100%}</style>\
+         <div class=w><img style=top:-100%></div>\
+         <div class=w><b style='display:inline-block;bottom:50%'>x</b></div>\
+         <div class=w><i style='display:block;float:left;width:9px;height:25%;top:100%'></i>x</div>\
+         <div class=w style=height:auto><img style='top:-100%;height:20px'></div>\
+         <div class=w style='font:16px/80px serif'><span id=s style=left:0;top:0>x</span></div>\
+         <div class=w style='font:16px/80px serif'><span id=t style=left:0;top:-50%>x</span></div>",
+    );
+    let rel = "(i => { const e = document.querySelectorAll('.w')[i], c = e.firstElementChild, \
+               r = c.getBoundingClientRect(), p = e.getBoundingClientRect(); \
+               return [r.x - p.x, r.y - p.y, r.width, r.height].join(); })";
+    check(
+        &page,
+        &[
+            (&format!("{rel}(0)"), "-100,-80,400,320"),
+            (&format!("{rel}(1).split(',')[1]"), "-40"),
+            (&format!("{rel}(2)"), "-100,80,9,20"),
+            (&format!("{rel}(3)"), "-100,0,400,20"),
+            (
+                "['s', 't'].map(i => document.getElementById(i)).map(e => \
+                 e.getBoundingClientRect().y - e.parentNode.getBoundingClientRect().y).reduce((a, b) => a - b) + ''",
+                "40",
+            ),
+        ],
+    );
+    page.close();
+}
+
 /// `offset*` and `client*` are layout geometry: no transform, no scrolling.
 #[test]
 fn offsets_ignore_transforms_and_scrolling() {

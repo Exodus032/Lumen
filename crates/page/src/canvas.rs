@@ -232,6 +232,15 @@ impl DocState {
         })
     }
 
+    /// The picture of an `<img>` or `<canvas>` for a drag (not of vector
+    /// images, which layout paints).
+    pub(crate) fn drag_picture(&self, element: NodeId) -> Option<ImageRef> {
+        let el = self.doc.element(element)?;
+        (el.is("img") || el.is("canvas"))
+            .then(|| self.drawable(element))
+            .flatten()
+    }
+
     /// Bytes held by this document's canvas bitmaps.
     pub(crate) fn canvas_bytes(&self) -> u64 {
         self.canvases
