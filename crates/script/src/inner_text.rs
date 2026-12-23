@@ -56,7 +56,9 @@ pub(crate) fn inner_text(sh: &Shared, id: NodeId) -> String {
             },
         );
         sh.with_doc(|d| {
-            if d.element(n).is_some_and(|e| !hides_content(e) && !is_select(e)) {
+            if d.element(n)
+                .is_some_and(|e| !hides_content(e) && !is_select(e))
+            {
                 stack.extend(rendered_children(d, n).filter(|&c| d.node(c).is_element()));
             }
         });
@@ -88,8 +90,16 @@ fn hides_content(e: &ElementData) -> bool {
     e.namespace == Namespace::Html
         && matches!(
             e.name.as_str(),
-            "audio" | "canvas" | "embed" | "iframe" | "img" | "input" | "meter" | "progress"
-                | "textarea" | "video"
+            "audio"
+                | "canvas"
+                | "embed"
+                | "iframe"
+                | "img"
+                | "input"
+                | "meter"
+                | "progress"
+                | "textarea"
+                | "video"
         )
 }
 
@@ -175,7 +185,8 @@ impl Collector<'_> {
             }
             return;
         }
-        if e.namespace == Namespace::Svg && matches!(e.name.as_str(), "title" | "desc" | "metadata") {
+        if e.namespace == Namespace::Svg && matches!(e.name.as_str(), "title" | "desc" | "metadata")
+        {
             return;
         }
         let atomic = match style.display {
@@ -184,7 +195,9 @@ impl Collector<'_> {
             | Display::InlineFlex
             | Display::InlineGrid
             | Display::InlineTable => true,
-            Display::Inline => hides_content(e) || (e.namespace == Namespace::Svg && e.name == "svg"),
+            Display::Inline => {
+                hides_content(e) || (e.namespace == Namespace::Svg && e.name == "svg")
+            }
             _ => false,
         };
         let block = match style.display {

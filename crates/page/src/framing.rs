@@ -1,7 +1,8 @@
 //! Whether a response may be shown in a frame: `X-Frame-Options` (HTML
 //! §7.6) and the `frame-ancestors` directive of `Content-Security-Policy`
-//! (CSP3 §6.4.2), the only directive Lumen enforces.
+//! (CSP3 §6.4.2).
 
+use lumen_common::csp::check_ancestors;
 use lumen_common::{Origin, Url};
 
 /// Check the response `headers` of `url` for a frame inside documents of
@@ -22,30 +23,8 @@ pub(crate) fn check(
             .map(str::trim)
     };
     let own = url.origin();
-    let mut by_policy = false;
-    for policy in values("content-security-policy") {
-        let Some(sources) = policy.split(';').find_map(|directive| {
-            let mut words = directive.split_ascii_whitespace();
-            words
-                .next()?
-                .eq_ignore_ascii_case("frame-ancestors")
-                .then_some(words)
-        }) else {
-            continue;
-        };
-        by_policy = true;
-        if !ancestors
-            .iter()
-            .all(|ancestor| sources.clone().any(|s| source_matches(s, ancestor, &own)))
-        {
-            return Err(format!(
-                "Refused to frame '{url}' because an ancestor violates the following Content Security Policy directive: \"frame-ancestors {}\".",
-                sources.collect::<Vec<_>>().join(" ")
-            ));
-        }
-    }
     // `frame-ancestors` obsoletes the header.
-    if by_policy {
+    if check_ancestors(headers, url, ancestors)? {
         return Ok(());
     }
     let mut options: Vec<String> = values("x-frame-options")
@@ -71,63 +50,6 @@ pub(crate) fn check(
             options.join(", ")
         ))
     }
-}
-
-/// Whether the CSP source expression `source` of a document with origin
-/// `own` matches the origin `ancestor`.
-fn source_matches(source: &str, ancestor: &Origin, own: &Origin) -> bool {
-    let Origin::Tuple(scheme, host, port) = ancestor else {
-        return false;
-    };
-    let host = host.to_string();
-    let default_port = |p: u16| p == if scheme == "https" { 443 } else { 80 };
-    // An `http` expression also covers the upgraded scheme.
-    let scheme_matches = |wanted: &str| scheme == wanted || (wanted == "http" && scheme == "https");
-    if source == "*" {
-        return true;
-    }
-    if source.eq_ignore_ascii_case("'self'") {
-        return ancestor == own
-            || matches!(own, Origin::Tuple(own_scheme, own_host, own_port)
-                if scheme_matches(own_scheme)
-                    && own_host.to_string() == host
-                    && *own_port == 80
-                    && default_port(*port));
-    }
-    let source = source.to_ascii_lowercase();
-    if let Some(wanted) = source.strip_suffix(':') {
-        return scheme_matches(wanted);
-    }
-    let (wanted_scheme, rest) = match source.split_once("://") {
-        Some((wanted, rest)) => (Some(wanted), rest),
-        None => (None, source.as_str()),
-    };
-    let authority = rest.split('/').next().unwrap_or(rest);
-    // IPv6 hosts are not in the grammar.
-    let (wanted_host, wanted_port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    let scheme_ok = match (wanted_scheme, own) {
-        (Some(wanted), _) => scheme_matches(wanted),
-        (None, Origin::Tuple(own_scheme, ..)) => scheme_matches(own_scheme),
-        (None, Origin::Opaque(_)) => false,
-    };
-    let host_ok = wanted_host == "*"
-        || match wanted_host.strip_prefix("*.") {
-            Some(parent) => host
-                .strip_suffix(parent)
-                .is_some_and(|below| below.ends_with('.')),
-            None => host == wanted_host,
-        };
-    let port_ok = match wanted_port {
-        None => default_port(*port),
-        Some("*") => true,
-        Some(wanted) => wanted
-            .parse::<u16>()
-            .is_ok_and(|p| p == *port || (p == 80 && scheme == "https" && *port == 443)),
-    };
-    scheme_ok && host_ok && port_ok
 }
 
 #[cfg(test)]

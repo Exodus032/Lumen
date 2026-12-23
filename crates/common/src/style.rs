@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::dom::{ChangeLog, Document, NodeId};
 use crate::geom::{Affine, AxisTransform, Edges, Rect, Size};
+use crate::matrix::{Mat4, Projective};
 use crate::text::TextSystem;
 use crate::{Error, Result, Url};
 
@@ -412,41 +413,85 @@ impl Transform {
     }
 }
 
-/// One function of a `transform` list that rotates or skews (see
-/// [`ComputedStyle::transform_matrix`]).
+/// One function of a `transform` list that does more than move and grow
+/// the box along its axes (see [`ComputedStyle::transform_matrix`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransformOp {
     Translate(LengthPercentage, LengthPercentage),
     Scale(f32, f32),
     /// The linear part `(a, b, c, d)` of a rotation, skew or `matrix()`.
     Linear([f32; 4]),
+    /// `translateZ()` in px.
+    TranslateZ(f32),
+    ScaleZ(f32),
+    /// A rotation about an axis other than z, in degrees.
+    RotateAxis([f32; 3], f32),
+    /// `perspective()`: one over the distance in px (0 = `none`).
+    Perspective(f32),
+    Matrix3d(Box<[f32; 16]>),
 }
 
-/// The full 2D map of a `transform` list `ops` of an element with border
-/// box `rect` (document px) about `origin`.
-pub fn transform_affine(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Affine {
-    let ox = rect.x + origin.x.resolve(rect.width);
-    let oy = rect.y + origin.y.resolve(rect.height);
-    let mut m = Affine::translate(ox, oy);
+/// The matrix of a `transform` list `ops` of an element with border box
+/// `rect` (document px) about `origin`.
+pub fn transform_mat4(ops: &[TransformOp], origin: TransformOrigin, rect: &Rect) -> Mat4 {
+    let mut m = Mat4::IDENTITY;
     for op in ops {
         let step = match op {
-            TransformOp::Translate(x, y) => {
-                Affine::translate(x.resolve(rect.width), y.resolve(rect.height))
+            TransformOp::Translate(x, y) => Mat4::translate(
+                f64::from(x.resolve(rect.width)),
+                f64::from(y.resolve(rect.height)),
+                0.0,
+            ),
+            TransformOp::Scale(a, d) => Mat4::scale(f64::from(*a), f64::from(*d), 1.0),
+            TransformOp::Linear([a, b, c, d]) => {
+                Mat4::of_affine(&Affine([*a, *b, *c, *d, 0.0, 0.0]))
             }
-            TransformOp::Scale(a, d) => Affine([*a, 0.0, 0.0, *d, 0.0, 0.0]),
-            TransformOp::Linear([a, b, c, d]) => Affine([*a, *b, *c, *d, 0.0, 0.0]),
+            TransformOp::TranslateZ(z) => Mat4::translate(0.0, 0.0, f64::from(*z)),
+            TransformOp::ScaleZ(s) => Mat4::scale(1.0, 1.0, f64::from(*s)),
+            TransformOp::RotateAxis(axis, deg) => {
+                Mat4::rotate(axis.map(f64::from), f64::from(*deg))
+            }
+            TransformOp::Perspective(k) if *k <= 0.0 => continue,
+            TransformOp::Perspective(k) => Mat4::perspective(1.0 / f64::from(*k)),
+            TransformOp::Matrix3d(m) => Mat4(m.map(f64::from)),
         };
         m = m.after(&step);
     }
-    m.after(&Affine::translate(-ox, -oy))
+    let ox = rect.x + origin.x.resolve(rect.width);
+    let oy = rect.y + origin.y.resolve(rect.height);
+    m.about(f64::from(ox), f64::from(oy), f64::from(origin.z))
 }
 
-/// Computed `transform-origin` against the border box (the z component
-/// is ignored).
+/// What an element does to its children in space: `perspective`,
+/// `perspective-origin` and `transform-style`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Space {
+    /// `None` = `none`.
+    pub perspective: Option<f32>,
+    pub origin_x: LengthPercentage,
+    pub origin_y: LengthPercentage,
+    /// The used `transform-style` is `preserve-3d` (grouping properties
+    /// such as `opacity` flatten).
+    pub preserve: bool,
+}
+
+impl Space {
+    /// The perspective matrix of an element with border box `rect`.
+    pub fn matrix(&self, rect: &Rect) -> Option<Mat4> {
+        let x = rect.x + self.origin_x.resolve(rect.width);
+        let y = rect.y + self.origin_y.resolve(rect.height);
+        let m = Mat4::perspective(f64::from(self.perspective?));
+        Some(m.about(f64::from(x), f64::from(y), 0.0))
+    }
+}
+
+/// Computed `transform-origin` against the border box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransformOrigin {
     pub x: LengthPercentage,
     pub y: LengthPercentage,
+    /// px.
+    pub z: f32,
 }
 
 impl TransformOrigin {
@@ -454,6 +499,7 @@ impl TransformOrigin {
     pub const CENTER: TransformOrigin = TransformOrigin {
         x: LengthPercentage::Percent(0.5),
         y: LengthPercentage::Percent(0.5),
+        z: 0.0,
     };
 }
 
@@ -989,6 +1035,16 @@ pub struct AnimationRun {
     pub direction: AnimationDirection,
     pub fill: AnimationFillMode,
     pub timing: TimingFunction,
+    /// Driven by scrolling instead of the clock (`animation-timeline`).
+    pub drive: Option<Arc<crate::timeline::Drive>>,
+}
+
+/// A running animation of `node` that scrolling drives.
+#[derive(Clone, Debug)]
+pub struct DrivenAnimation {
+    pub node: NodeId,
+    pub name: Arc<str>,
+    pub drive: Arc<crate::timeline::Drive>,
 }
 
 /// One `transition` item (`property` lowercase; `all` for every property).
@@ -1209,7 +1265,7 @@ impl ClipPath {
 
 /// One `filter` function (amounts as fractions, angles in degrees,
 /// lengths in px).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FilterOp {
     Grayscale(f32),
     Sepia(f32),
@@ -1220,12 +1276,14 @@ pub enum FilterOp {
     Brightness(f32),
     Contrast(f32),
     /// Not a filter: the layer composites onto its backdrop with this
-    /// `mix-blend-mode` (the last op but an [`FilterOp::Affine`]).
+    /// `mix-blend-mode` (the last op but an [`FilterOp::Map`]).
     Blend(BlendMode),
     /// Not a filter: the layer is drawn through this map (device-independent
-    /// document coordinates; a `transform` that rotates or skews; always
-    /// the last op).
-    Affine(Affine),
+    /// document coordinates; a `transform` that rotates, skews or leaves
+    /// the plane; always the last op).
+    Map(Projective),
+    /// A `<filter>` element of the document (`url(#id)`).
+    Svg(Arc<crate::filter::SvgFilter>),
     /// Gaussian blur; the value is the standard deviation.
     Blur(f32),
     DropShadow {
@@ -1795,6 +1853,36 @@ impl Default for LayerGeometry {
     }
 }
 
+/// The box a mask layer is placed in or cut to (`mask-origin`,
+/// `mask-clip`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerBox {
+    #[default]
+    Border,
+    Padding,
+    Content,
+}
+
+/// `mask-composite`: a layer with the ones below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskComposite {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+/// One layer of a `mask` that takes more than its image and geometry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskLayer {
+    pub image: MaskImage,
+    pub geometry: LayerGeometry,
+    pub origin: LayerBox,
+    pub clip: LayerBox,
+    pub composite: MaskComposite,
+}
+
 /// Computed `mask-image` (first layer).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum MaskImage {
@@ -2194,19 +2282,16 @@ pub struct ComputedStyle {
     /// `None` = `auto`.
     pub z_index: Option<i32>,
     /// `transform` (see [`Transform`] for the supported subset); `None` =
-    /// `none`. Not `none` makes the element a stacking context and the
-    /// containing block of its absolutely positioned and fixed
-    /// descendants.
+    /// `none`. Not `none` makes the element a stacking context.
     pub transform: Option<Transform>,
     pub transform_origin: TransformOrigin,
-    /// The transform turns the element's back to the viewer (an odd number
-    /// of half turns about the x or y axis; such rotations are otherwise
-    /// not rendered).
-    pub transform_flipped: bool,
-    /// The whole `translate`/`scale`/`transform` list when it rotates or
-    /// skews: [`ComputedStyle::transform`] keeps its translations and
-    /// scales for layout and hit testing, painting applies the full map.
+    /// The whole `translate`/`rotate`/`scale`/offset/`transform` list when
+    /// it does more than translate and scale up from zero:
+    /// [`ComputedStyle::transform`] keeps those parts for painting in place,
+    /// the rest is a map applied to the painted box ([`crate::planes`]).
     pub transform_matrix: Option<Arc<[TransformOp]>>,
+    /// `perspective` and `transform-style: preserve-3d`; `None` = neither.
+    pub space: Option<Arc<Space>>,
     /// The box is the containing block of its absolutely positioned and
     /// fixed descendants without being positioned itself: `transform`,
     /// `perspective`, `filter`, `contain: paint`, `will-change: transform`, ….
@@ -2285,6 +2370,9 @@ pub struct ComputedStyle {
     /// `mask-image` (also `-webkit-mask-image`); not `None` makes the
     /// element a stacking context.
     pub mask_image: MaskImage,
+    /// Every layer, the topmost first, where there are several or one with
+    /// a `mask-origin` or `mask-clip`; painted instead of `mask_image`.
+    pub mask_layers: Option<Arc<Vec<MaskLayer>>>,
     /// `mask-size/position/repeat`; `None` = initial values (see
     /// [`ComputedStyle::mask_geometry`]). Positioned in and clipped to the
     /// border box.
@@ -2468,6 +2556,8 @@ pub struct ComputedStyle {
     // --- bidi ----------------------------------------------------------------
     /// Inherited; the `dir` attribute maps to it as a presentational hint.
     pub direction: Direction,
+    /// `writing-mode`. Inherited.
+    pub writing_mode: crate::flow::WritingMode,
     pub unicode_bidi: UnicodeBidi,
 
     // --- generated content -----------------------------------------------------
@@ -2546,7 +2636,7 @@ impl Default for ComputedStyle {
             z_index: None,
             transform: None,
             transform_origin: TransformOrigin::CENTER,
-            transform_flipped: false,
+            space: None,
             transform_matrix: None,
             contains_fixed: false,
             backface_hidden: false,
@@ -2587,6 +2677,7 @@ impl Default for ComputedStyle {
             stroke: SvgPaint::None,
             stroke_width: None,
             mask_image: MaskImage::None,
+            mask_layers: None,
             mask_geometry: None,
             color: Color::BLACK,
             color_origins: None,
@@ -2677,6 +2768,7 @@ impl Default for ComputedStyle {
             caption_side: CaptionSide::Top,
             table_layout: TableLayout::Auto,
             direction: Direction::Ltr,
+            writing_mode: crate::flow::WritingMode::HorizontalTb,
             unicode_bidi: UnicodeBidi::Normal,
             content: Content::Normal,
             counter_reset: None,
@@ -2770,6 +2862,7 @@ impl ComputedStyle {
             border_spacing: parent.border_spacing,
             caption_side: parent.caption_side,
             direction: parent.direction,
+            writing_mode: parent.writing_mode,
             color_scheme: parent.color_scheme,
             color_scheme_spec: parent.color_scheme_spec,
             accent_color: parent.accent_color,
@@ -2790,7 +2883,6 @@ impl ComputedStyle {
         (!kept.is_empty()).then(|| kept.into())
     }
 
-    /// The [`PropertyText`] of `name`.
     /// Whether a box of this style contains its absolutely positioned and
     /// fixed descendants even when it is not positioned.
     pub fn contains_out_of_flow(&self) -> bool {
@@ -2943,6 +3035,11 @@ impl ComputedStyle {
             .iter()
             .chain(self.background_layers.iter().map(|l| &l.url))
             .chain(self.mask_image.url())
+            .chain(
+                self.mask_layers
+                    .iter()
+                    .flat_map(|l| l.iter().filter_map(|l| l.image.url())),
+            )
             .chain(self.content_image())
             .chain(self.border_image_url())
     }
@@ -3658,6 +3755,23 @@ pub trait StyleEngine: Send + Sync {
         Vec::new()
     }
 
+    /// The running animations that scrolling drives.
+    fn driven_animations(&self, _styles: &StyleMap) -> Vec<DrivenAnimation> {
+        Vec::new()
+    }
+
+    /// Set how far each of `animations` is on its timeline's range (`None`:
+    /// the timeline is inactive); returns the elements (ascending) whose
+    /// animated values change, to be refreshed by [`Self::tick_motion`].
+    fn set_animation_positions(
+        &self,
+        _styles: &mut StyleMap,
+        _animations: &[DrivenAnimation],
+        _positions: &[Option<f32>],
+    ) -> Vec<NodeId> {
+        Vec::new()
+    }
+
     /// Advance the running animations and transitions of `nodes` (`None`:
     /// all) to now and restyle only the elements they affect.
     fn tick_motion(
@@ -4161,22 +4275,40 @@ pub struct AnchorStyle {
     pub size: [Option<AnchorLength>; 6],
     /// `margin-top`, `-right`, `-bottom`, `-left` using `anchor-size()`.
     pub margin: [Option<AnchorLength>; 4],
+    /// The box's style under each `@position-try` rule that
+    /// `try_fallbacks` names.
+    pub rules: Arc<[(Arc<str>, Arc<ComputedStyle>)]>,
 }
 
 impl AnchorStyle {
-    /// Whether an absolutely positioned box with this style is placed
-    /// against an anchor: a default anchor, a position area or an anchor
-    /// function in its insets, sizes or margins.
-    pub fn positions(&self) -> bool {
-        matches!(self.position_anchor, PositionAnchor::Name(_))
-            || self.area.is_some()
+    /// Whether the box is placed or sized by an anchor, not only offered one.
+    pub fn uses_anchor(&self) -> bool {
+        self.area.is_some()
             || self.inset.iter().any(Option::is_some)
             || self.size.iter().any(Option::is_some)
             || self.margin.iter().any(Option::is_some)
     }
+
+    /// Whether an absolutely positioned box with this style is placed
+    /// against an anchor: a default anchor, a position area or an anchor
+    /// function in its insets, sizes or margins.
+    pub fn positions(&self) -> bool {
+        matches!(
+            self.position_anchor,
+            PositionAnchor::Name(_) | PositionAnchor::Auto
+        ) || self.uses_anchor()
+    }
 }
 
 impl ComputedStyle {
+    /// Where its flow-relative directions point.
+    pub fn flow(&self) -> crate::flow::Flow {
+        crate::flow::Flow {
+            mode: self.writing_mode,
+            direction: self.direction,
+        }
+    }
+
     /// An absolutely positioned or fixed box placed by anchor positioning.
     pub fn anchor_positioned(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed)

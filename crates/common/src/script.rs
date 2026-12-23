@@ -121,6 +121,21 @@ pub struct FrameInfo {
     pub loaded: bool,
 }
 
+/// What became of a navigation with a target ([`ScriptHost::navigate_target`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Targeted {
+    /// The target is this document's own browsing context.
+    Here,
+    /// Another one in this tab; it navigates.
+    Frame,
+    /// The popup with this handle; it navigates.
+    Popup(u32),
+    /// There is one, but this document may not navigate it.
+    Refused,
+    /// `_blank`, or no context has this name.
+    Missing,
+}
+
 /// Viewport facts script can observe (`innerWidth`, `scrollY`,
 /// `devicePixelRatio`, `document.visibilityState`, `document.hasFocus()`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -522,6 +537,30 @@ pub trait ScriptHost {
         None
     }
 
+    /// Navigate the browsing context named `target` (a name or `_parent` …)
+    /// to `url` (`None`: only look it up). The caller does what is left to do
+    /// ([`Targeted::Here`], [`Targeted::Missing`]). Hosts without frames have
+    /// only this one.
+    fn navigate_target(&mut self, url: Option<Url>, target: &str) -> Targeted {
+        let _ = url;
+        let own = ["", "_self", "_parent", "_top"];
+        if own.iter().any(|k| target.eq_ignore_ascii_case(k)) {
+            Targeted::Here
+        } else {
+            Targeted::Missing
+        }
+    }
+
+    /// How many documents this one is nested in.
+    fn frame_depth(&self) -> usize {
+        0
+    }
+
+    /// Script set `window.name`.
+    fn set_window_name(&mut self, name: &str) {
+        let _ = name;
+    }
+
     /// A thread-safe closure that wakes the tab thread's event loop (an
     /// engine command). Worker and network helper threads call it after
     /// queueing an event, so idle pages need no polling. `None` in hosts
@@ -859,14 +898,6 @@ pub trait ScriptHost {
         false
     }
 
-    /// `parent.location = "javascript:…"` from a frame whose parent realm is
-    /// not reachable: it runs there if the parent document has this one's
-    /// origin.
-    fn parent_navigate(&mut self, url: &str) -> bool {
-        let _ = url;
-        false
-    }
-
     /// `iframe.contentWindow.location = url`: navigate the child frame.
     fn frame_navigate(&mut self, element: NodeId, url: &str) -> bool {
         let _ = (element, url);
@@ -878,6 +909,12 @@ pub trait ScriptHost {
     fn post_to_parent(&mut self, message: PostedMessage, target_origin: &str) -> bool {
         let _ = (message, target_origin);
         false
+    }
+
+    /// `postMessage` to the browsing context `to` of this tab: 0 is
+    /// `window.top`, others are the `from` of an earlier message.
+    fn post_to_frame(&mut self, to: u32, message: PostedMessage, target_origin: &str) {
+        let _ = (to, message, target_origin);
     }
 
     /// `window.parent.frames[key].postMessage` from a frame to a sibling
@@ -1116,6 +1153,11 @@ impl DomEvent {
 /// Every entry point runs the microtask queue (promise jobs) to completion
 /// before returning.
 pub trait ScriptContext {
+    /// Fire `securitypolicyviolation` for `violation`.
+    fn security_violation(&mut self, violation: &crate::csp::Violation) {
+        let _ = violation;
+    }
+
     /// Run a classic script. `url` is the script URL (inline: the document
     /// URL); `element` is the `<script>` element (`document.currentScript`),
     /// `None` for synthetic scripts.
@@ -1293,6 +1335,12 @@ pub trait ScriptContext {
     /// This document's popup `handle` was closed (`popup.closed`).
     fn popup_closed(&mut self, handle: u32) {
         let _ = handle;
+    }
+
+    /// Deliver a `message` event from the browsing context `from` of this tab,
+    /// neither this document's parent nor its child.
+    fn deliver_context_message(&mut self, message: PostedMessage, origin: &str, from: u32) {
+        let _ = (message, origin, from);
     }
 
     /// Deliver a `message` event relayed from the sibling frame `name`

@@ -194,6 +194,15 @@ pub(crate) struct ControlBox {
     pub list: Option<Box<ListBox>>,
     /// Whether the box has a text baseline (else: bottom margin edge).
     pub baseline: bool,
+    /// `field-sizing: content`: the natural size is the inner text's.
+    pub fits_text: bool,
+}
+
+/// `field-sizing: content`.
+pub(crate) fn fits_content(style: &ComputedStyle) -> bool {
+    style
+        .property_text("field-sizing")
+        .is_some_and(|t| &**t == "content")
 }
 
 /// Editing data of a text control.
@@ -445,7 +454,9 @@ pub(crate) fn build(
         text: None,
         list: None,
         baseline: true,
+        fits_text: false,
     };
+    let fits = fits_content(style);
     let stored_value = doc.control(id).and_then(|s| s.value.as_deref());
     let mut content: Option<InlineContent> = None;
     match kind {
@@ -492,6 +503,8 @@ pub(crate) fn build(
         }
         ControlKind::TextArea => {
             cb.center = false;
+            // A scroll container: aligned by its bottom margin edge.
+            cb.baseline = false;
             content = build_text(cx, id, e, style, &mut cb, true, false);
         }
         ControlKind::DateTime(kind) => {
@@ -641,6 +654,9 @@ pub(crate) fn build(
             // The widest label only matters without a fixed CSS width.
             let widest = if matches!(style.width, LengthPercentageAuto::Px(_)) {
                 0.0
+            } else if fits {
+                // Only the label shown.
+                selected.map_or(0.0, |o| cx.text.shape(&option_label(doc, o), &font).width)
             } else {
                 options()
                     .map(|o| cx.text.shape(&option_label(doc, o), &font).width)
@@ -675,9 +691,24 @@ pub(crate) fn build(
                 .iter()
                 .map(|r| r.indent + r.shaped.width + ROW_PADDING)
                 .fold(0.0, f32::max);
-            cb.natural = (widest, list_box_rows(e) as f32 * line);
+            let rows = if fits {
+                list.rows.len()
+            } else {
+                list_box_rows(e) as usize
+            };
+            cb.natural = (widest, rows as f32 * line);
             cb.list = Some(Box::new(list));
         }
+    }
+    if fits && matches!(kind, ControlKind::Text { .. } | ControlKind::TextArea) {
+        // The caret takes a pixel.
+        cb.natural = (1.0, line);
+        if e.attr("type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("number"))
+        {
+            cb.end_reserve = SPIN_BUTTON;
+        }
+        cb.fits_text = true;
     }
     let node = cx.tree.push(BoxNode::new(
         BoxKind::Control(Box::new(cb)),
@@ -897,6 +928,9 @@ fn datalist_indicator(
         focused: false,
     };
 }
+
+/// Width of the spin button inside a number field.
+const SPIN_BUTTON: f32 = 15.0;
 
 /// Chrome's menu-list internal paddings (inline start, block start/end).
 const MENU_LIST_START: f32 = 4.0;
@@ -1190,12 +1224,19 @@ pub(crate) fn compute_control(
     id: NodeId,
     inputs: TaffyInput,
 ) -> taffy::LayoutOutput {
+    let mut natural = None;
+    if let BoxKind::Control(cb) = &tree.node(id).kind
+        && cb.fits_text
+        && let Some(inner) = cb.inner
+    {
+        natural = Some(text_size(tree, id, inputs, inner));
+    }
     let t: &BoxTree = tree;
     let node = t.node(id);
     let BoxKind::Control(cb) = &node.kind else {
         unreachable!("compute_control on a non-control box")
     };
-    let mut out = replaced_size(t, id, inputs, cb.natural, None);
+    let mut out = replaced_size(t, id, inputs, natural.unwrap_or(cb.natural), None);
     if cb.baseline {
         let s = &node.taffy;
         let calc = |v, b| t.resolve_calc_value(v, b);
@@ -1212,6 +1253,55 @@ pub(crate) fn compute_control(
         out.baselines.first = Some(top + off + cb.strut.above());
     }
     out
+}
+
+/// The size of the text `inner` of control `id` (`field-sizing: content`):
+/// its widest line within the available width, and as high as it gets in the
+/// width used.
+fn text_size(tree: &mut BoxTree, id: NodeId, inputs: TaffyInput, inner: NodeId) -> (f32, f32) {
+    let measure = |tree: &mut BoxTree, width: AvailableSpace| {
+        let known = match width {
+            AvailableSpace::Definite(w) => Some(w),
+            _ => None,
+        };
+        let size = |width| taffy::Size {
+            width,
+            height: None,
+        };
+        let space = taffy::Size {
+            width,
+            height: AvailableSpace::MaxContent,
+        };
+        tree.compute_node(
+            inner,
+            inline::input(size(known), size(known), space, RunMode::ComputeSize),
+            None,
+        )
+        .size
+    };
+    let widest = measure(tree, AvailableSpace::MaxContent);
+    let s = &tree.node(id).taffy;
+    let calc = |v, b| tree.resolve_calc_value(v, b);
+    let basis = inputs.parent_size.width;
+    let border = s.border.resolve_or_zero(basis, calc);
+    let padding = s.padding.resolve_or_zero(basis, calc);
+    let around = border.left + border.right + padding.left + padding.right;
+    let reserve = match &tree.node(id).kind {
+        BoxKind::Control(cb) => cb.end_reserve,
+        _ => 0.0,
+    };
+    let mut width = widest.width.max(1.0) + reserve;
+    if let AvailableSpace::Definite(w) = inputs.available_space.width {
+        width = width.min((w - around).max(1.0));
+    }
+    let used = replaced_size(tree, id, inputs, (width, widest.height), None);
+    let content = (used.size.width - around - reserve).max(0.0);
+    let height = if content + 0.01 < widest.width {
+        measure(tree, AvailableSpace::Definite(content)).height
+    } else {
+        widest.height
+    };
+    (width, height)
 }
 
 /// Lay out every control's inner text box with the control's final content

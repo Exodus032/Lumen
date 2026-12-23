@@ -82,19 +82,24 @@ use lumen_common::display::{
     CornerRadii, DecorationLine, DecorationRun, DisplayItem, DisplayList, GlyphRun, Icon,
     ImageTiling,
 };
+use lumen_common::display::{MaskPaint, MaskSource};
 use lumen_common::dom::{ElementState, NodeId};
-use lumen_common::geom::{Affine, AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
+use lumen_common::geom::{AxisTransform, EdgeSizes, Edges, Point, Rect, Size};
 use lumen_common::image::{DecodedImage, ImageRef};
 use lumen_common::layout::{
-    Fragment, FragmentId, FragmentKind, LayoutTree, PositionedGlyph, TextFragment, Widget,
+    Fragment, FragmentId, FragmentKind, GeometryTables, LayoutTree, PositionedGlyph, ScenePart,
+    TextFragment, Widget, plane_transform,
 };
+use lumen_common::matrix::Projective;
+use lumen_common::planes::Planes;
+use lumen_common::style::LayerBox;
 use lumen_common::media::ControlsBar;
 use lumen_common::style::{
     AppliedDecoration, BackgroundClip, BlendMode, BorderImageLength, BorderImageSource,
     BorderStyle, BoxShadow, ClipShape, Color, ColorScheme, ComputedStyle, DecorationThickness,
     Direction, Display, FilterOp, Float, Gradient, GradientLayer, LayerGeometry, LayerSize,
     LengthPercentage, LengthPercentageAuto, MaskImage, Overflow, Position, ScrollbarWidth,
-    Visibility, transform_affine,
+    Visibility, transform_mat4,
 };
 
 /// Default canvas color when the root's used color scheme is dark.
@@ -220,6 +225,10 @@ enum ClipKind {
         gradient: Arc<Gradient>,
         tiling: ImageTiling,
     },
+    /// Masks composited with each other.
+    Masks {
+        layers: Arc<[MaskPaint]>,
+    },
     /// `background-clip: text`: the glyphs (already mapped).
     Text {
         runs: Arc<[GlyphRun]>,
@@ -239,6 +248,8 @@ enum ClipKind {
 enum MaskLayer {
     None,
     /// Image missing or empty: paint nothing (transparent black mask).
+    /// Several, the topmost first.
+    Layers(Vec<MaskPaint>),
     Hidden,
     Layer(ImageRef, ImageTiling),
     Gradient(Arc<Gradient>, ImageTiling),
@@ -317,9 +328,18 @@ struct Builder<'a> {
     /// Clip nodes currently pushed, outermost first.
     active: Vec<u32>,
     chain: Vec<u32>,
-    /// Accumulated transform per initialized fragment (`None`: nothing
+    /// The axis-aligned map to its plane per initialized fragment, scroll
+    /// shifts included ([`LayoutTree::plane_transforms`]; `None`: nothing
     /// transformed).
     transforms: Option<Vec<AxisTransform>>,
+    /// The layers drawn through a map.
+    planes: Option<Planes>,
+    /// Fragments hidden by `position-visibility`.
+    out_of_sight: Vec<u32>,
+    /// Inside a 3D scene, whose parts are not recorded one by one.
+    in_scene: bool,
+    /// Scenes painted so far.
+    scenes: u32,
     /// Transform of the fragment being painted, applied by [`Self::emit`].
     xf: AxisTransform,
     /// Painting calls (see [`UnitKind`]) in completion order.
@@ -373,6 +393,10 @@ impl<'a> Builder<'a> {
             active: Vec::new(),
             chain: Vec::new(),
             transforms: (!tree.transforms.is_empty()).then(|| vec![AxisTransform::IDENTITY; n]),
+            out_of_sight: tree.hidden_by_anchor(&GeometryTables::default()),
+            planes: GeometryTables::default().into_planes(tree),
+            in_scene: false,
+            scenes: 0,
             xf: AxisTransform::IDENTITY,
             units: Vec::new(),
             pushes: Vec::new(),
@@ -465,20 +489,12 @@ impl<'a> Builder<'a> {
         } else {
             parent_opacity
         };
-        if is_box && style.backface_hidden {
-            // Turned away from the viewer by its own and its ancestors' half
-            // turns about the x/y axis (card flips): hidden with its subtree.
-            let mut flipped = style.transform_flipped;
-            let mut a = p;
-            while a != NONE {
-                flipped ^= tree.fragments[a as usize].style.transform_flipped;
-                a = self.parent[a as usize];
-            }
-            if flipped {
-                self.opacity[i] = 0.0;
-            }
+        let frag = i as u32;
+        let planes = self.planes.as_ref();
+        if planes.is_some_and(|t| t.is_hidden(frag)) || self.out_of_sight.contains(&frag) {
+            self.opacity[i] = 0.0;
         }
-        let (base, xf) = match &mut self.transforms {
+        let xf = match &mut self.transforms {
             Some(t) => {
                 let base = if p == NONE {
                     AxisTransform::IDENTITY
@@ -486,26 +502,33 @@ impl<'a> Builder<'a> {
                     t[p as usize]
                 };
                 let at = tree.transforms.partition_point(|(id, _)| id.index() < i);
-                t[i] = match tree.transforms.get(at) {
-                    Some((id, own)) if id.index() == i => own.then_outer(&base),
-                    _ => base,
-                };
-                (base, t[i])
+                let own = tree.transforms.get(at).filter(|(id, _)| id.index() == i);
+                t[i] = plane_transform(i, p, own.map(|(_, t)| t), &base, self.shift.as_deref());
+                t[i]
             }
-            None => (AxisTransform::IDENTITY, AxisTransform::IDENTITY),
+            None => AxisTransform::IDENTITY,
         };
-        // A rotating or skewing `transform`: its subtree is painted with the
-        // axis-aligned part layout applied (`xf`), then drawn through the
-        // map turning that into the full transform under the ancestors'.
-        let affine = style
-            .transform_matrix
-            .as_ref()
-            .filter(|_| is_box)
-            .and_then(|ops| {
-                let full = transform_affine(ops, style.transform_origin, &f.rect);
-                let undo = Affine::of_axis(&xf).invert()?;
-                Some(Affine::of_axis(&base).after(&full).after(&undo))
-            });
+        // A plane of its own: its subtree is painted flat (`xf`) into a
+        // layer, which is then drawn through the plane's map.
+        let plane = planes.and_then(|t| t.started_by(frag));
+        let map = plane.map(|p| p.layer);
+        // Beside the 3D box around it, not inside: only what applies to
+        // the scene's root applies to it.
+        let scene = plane.map(|p| p.scene).filter(|&r| r != NONE);
+        if let Some(root) = scene {
+            let hidden = planes.is_some_and(|t| t.is_hidden(frag));
+            let outer = self.parent[root as usize];
+            let around = if outer == NONE {
+                1.0
+            } else {
+                self.opacity[outer as usize]
+            };
+            self.opacity[i] = if hidden {
+                0.0
+            } else {
+                around * style.opacity.clamp(0.0, 1.0)
+            };
+        }
         let mask = match is_box.then(|| mask_layer(tree, f)) {
             Some(MaskLayer::Layer(image, tiling)) => Some(ClipKind::Mask {
                 image,
@@ -514,6 +537,15 @@ impl<'a> Builder<'a> {
             Some(MaskLayer::Gradient(gradient, tiling)) => Some(ClipKind::GradientMask {
                 gradient,
                 tiling: map_tiling(&xf, tiling),
+            }),
+            Some(MaskLayer::Layers(layers)) => Some(ClipKind::Masks {
+                layers: layers
+                    .into_iter()
+                    .map(|l| MaskPaint {
+                        tiling: map_tiling(&xf, l.tiling),
+                        ..l
+                    })
+                    .collect(),
             }),
             Some(MaskLayer::Hidden) => {
                 self.opacity[i] = 0.0;
@@ -525,25 +557,33 @@ impl<'a> Builder<'a> {
         // sits inside the mask node.
         let blend = style.mix_blend_mode != BlendMode::Normal;
         let isolate = self.isolate.as_ref().is_some_and(|v| v[i]);
-        let filter = (is_box && (!style.filter.is_empty() || blend || isolate || affine.is_some()))
+        let filter = (map.is_some() || is_box && (!style.filter.is_empty() || blend || isolate))
             .then(|| {
+                if !is_box {
+                    // Vertical text; glyphs may reach out of their line.
+                    let em = style.font_size;
+                    let around = f.rect.inflate(&EdgeSizes::new(em, em, em, em));
+                    let ops: Arc<[FilterOp]> = map.map(FilterOp::Map).into_iter().collect();
+                    return (ops, xf.apply_rect(&around));
+                }
                 let content = subtree_bounds(tree, i);
                 let reach = filter_reach(&style.filter);
-                let ops = if blend || affine.is_some() {
+                let (placed, drawn) =
+                    place_filters(&style.filter, &f.rect, &xf.apply_rect(&f.rect));
+                let ops = if blend || map.is_some() {
                     // The blend mode and the map ride on the layer as its last ops.
-                    let mut ops = style.filter.to_vec();
+                    let mut ops = placed.to_vec();
                     if blend {
                         ops.push(FilterOp::Blend(style.mix_blend_mode));
                     }
-                    ops.extend(affine.map(FilterOp::Affine));
+                    ops.extend(map.map(FilterOp::Map));
                     ops.into()
                 } else {
-                    style.filter.clone()
+                    placed
                 };
-                (
-                    ops,
-                    xf.apply_rect(&content.inflate(&EdgeSizes::new(reach, reach, reach, reach))),
-                )
+                let bounds =
+                    xf.apply_rect(&content.inflate(&EdgeSizes::new(reach, reach, reach, reach)));
+                (ops, drawn.map_or(bounds, |d| bounds.union(&d)))
             });
         let clip_path =
             style
@@ -575,12 +615,12 @@ impl<'a> Builder<'a> {
                     radii: Default::default(),
                 }
             });
-        let base = match (is_box, style.position) {
+        let around = match (is_box, style.position) {
             (true, Position::Fixed) => parent_of(&self.fixed_clip),
             (true, Position::Absolute) => parent_of(&self.abs_clip),
             _ => parent_of(&self.child_clip),
         };
-        let frag = i as u32;
+        let base = scene.map_or(around, |root| self.scene_base(root));
         // Effects over the element and all descendants, including
         // positioned ones whose clip chains bypass this box (one node per
         // effect and distinct parent chain), outermost first: `mask-image`,
@@ -684,6 +724,19 @@ impl<'a> Builder<'a> {
         };
     }
 
+    /// The clip node around the 3D scene of `root`.
+    fn scene_base(&self, root: u32) -> u32 {
+        let p = self.parent[root as usize];
+        if p == NONE {
+            return NONE;
+        }
+        match self.frag(root).style.position {
+            Position::Fixed => self.fixed_clip[p as usize],
+            Position::Absolute => self.abs_clip[p as usize],
+            _ => self.child_clip[p as usize],
+        }
+    }
+
     /// Pop the remaining clips and remember the painting for [`patch`].
     fn finish_recorded(mut self) -> DisplayList {
         for _ in self.active.drain(..) {
@@ -694,6 +747,7 @@ impl<'a> Builder<'a> {
             self.tree.fragments.len(),
             self.units,
             self.pushes,
+            self.scenes,
         ));
         self.list
     }
@@ -714,6 +768,9 @@ impl<'a> Builder<'a> {
     /// (started by [`Self::begin`]) emitted the items from `start` to the
     /// current end of the list.
     fn record(&mut self, i: u32, kind: UnitKind, (start, seq): (usize, u32)) {
+        if self.in_scene {
+            return;
+        }
         self.units.push(Unit {
             frag: i,
             end_frag: self.subtree_end(i),
@@ -757,6 +814,7 @@ impl<'a> Builder<'a> {
         if style.opacity < 1.0
             || !style.mask_image.is_none()
             || style.transform.is_some()
+            || style.space.is_some()
             || !style.filter.is_empty()
             || style.mix_blend_mode != BlendMode::Normal
             || style.clip_path.is_some()
@@ -790,6 +848,19 @@ impl<'a> Builder<'a> {
             // re-pushes what it needs.
             self.emit(NONE, DisplayItem::PushFixed);
         }
+        if !self.in_scene
+            && self
+                .planes
+                .as_ref()
+                .is_some_and(|p| p.scene_of(i).is_some())
+        {
+            self.paint_scene(i);
+            if fixed {
+                self.emit(NONE, DisplayItem::PopFixed);
+            }
+            self.record(i, UnitKind::Sc, start);
+            return;
+        }
         let (mut negative, zero, mut positive) = self.collect_layers(i);
         negative.sort_by_key(|&c| self.z_index(c));
         positive.sort_by_key(|&c| self.z_index(c));
@@ -813,6 +884,60 @@ impl<'a> Builder<'a> {
             self.emit(NONE, DisplayItem::PopFixed);
         }
         self.record(i, UnitKind::Sc, start);
+    }
+
+    /// The 3D scene of the `preserve-3d` box `i`: its boxes and theirs from
+    /// the back to the front.
+    fn paint_scene(&mut self, i: u32) {
+        self.scenes += 1;
+        self.in_scene = true;
+        let mut parts = Vec::new();
+        self.scene_parts(i, &mut parts);
+        if let Some(planes) = &self.planes {
+            parts = planes.sort(parts);
+        }
+        for (c, part) in parts {
+            match part {
+                ScenePart::Own => self.paint_own(c),
+                ScenePart::Contents => self.paint_contents(c),
+                ScenePart::Context => {
+                    // A flat box may hold a scene of its own.
+                    self.in_scene = false;
+                    let units = self.units.len();
+                    self.paint_stacking_context(c);
+                    self.units.truncate(units);
+                    self.in_scene = true;
+                }
+                ScenePart::Atomic => self.paint_atomically(c),
+            }
+        }
+        self.in_scene = false;
+    }
+
+    /// The painting steps of the `preserve-3d` box `i`, nested ones taken
+    /// apart, in document painting order.
+    fn scene_parts(&self, i: u32, parts: &mut Vec<(u32, ScenePart)>) {
+        let (mut negative, zero, mut positive) = self.collect_layers(i);
+        negative.sort_by_key(|&c| self.z_index(c));
+        positive.sort_by_key(|&c| self.z_index(c));
+        let part = |c: u32, parts: &mut Vec<(u32, ScenePart)>| {
+            let scene = |t: &Planes| t.scene_of(c).is_some();
+            if !self.is_stacking_context(c) {
+                parts.push((c, ScenePart::Atomic));
+            } else if self.planes.as_ref().is_some_and(scene) {
+                self.scene_parts(c, parts);
+            } else {
+                parts.push((c, ScenePart::Context));
+            }
+        };
+        parts.push((i, ScenePart::Own));
+        for c in negative {
+            part(c, parts);
+        }
+        parts.push((i, ScenePart::Contents));
+        for c in zero.into_iter().chain(positive) {
+            part(c, parts);
+        }
     }
 
     /// Whether `i` starts a viewport-fixed subtree (the outermost
@@ -1142,6 +1267,10 @@ impl<'a> Builder<'a> {
     /// The paint translation of fragment `i` (inner scroll offsets and
     /// sticky displacements of it and its ancestors).
     fn frag_shift(&self, i: u32) -> Point {
+        // The axis maps include it.
+        if self.transforms.is_some() {
+            return Point::ZERO;
+        }
         self.shift
             .as_ref()
             .and_then(|s| s.get(i as usize))
@@ -1194,7 +1323,7 @@ impl<'a> Builder<'a> {
                 DisplayItem::BackdropFilter {
                     rect: f.rect,
                     radii,
-                    ops: style.backdrop_filter.clone(),
+                    ops: place_filters(&style.backdrop_filter, &f.rect, &f.rect).0,
                 },
             );
         }
@@ -2216,6 +2345,9 @@ fn push_item(node: &ClipNode) -> DisplayItem {
             image: image.clone(),
             tiling: *tiling,
         },
+        ClipKind::Masks { layers } => DisplayItem::PushMaskLayers {
+            layers: layers.clone(),
+        },
         ClipKind::GradientMask { gradient, tiling } => DisplayItem::PushGradientMask {
             gradient: gradient.clone(),
             tiling: *tiling,
@@ -2302,6 +2434,15 @@ fn map_item(xf: &AxisTransform, item: &mut DisplayItem) {
         | DisplayItem::PushGradientMask { tiling, .. }
         | DisplayItem::Gradient { tiling, .. } => {
             *tiling = map_tiling(xf, *tiling);
+        }
+        DisplayItem::PushMaskLayers { layers } => {
+            *layers = layers
+                .iter()
+                .map(|l| MaskPaint {
+                    tiling: map_tiling(xf, l.tiling),
+                    ..l.clone()
+                })
+                .collect();
         }
         DisplayItem::PushTextMask { runs } => {
             *runs = map_runs(xf, runs);
@@ -2413,6 +2554,43 @@ fn composition_line(text: &TextFragment) -> (f32, f32) {
 /// The fragment's mask layer (masks are positioned in and clipped to the
 /// border box).
 fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
+    if let Some(layers) = &f.style.mask_layers {
+        let area = |b: LayerBox| match b {
+            LayerBox::Border => f.rect,
+            LayerBox::Padding => f.padding_box(),
+            LayerBox::Content => f.content_box(),
+        };
+        let mut any = false;
+        let layers: Vec<MaskPaint> = layers
+            .iter()
+            .filter_map(|l| {
+                any |= !l.image.is_none();
+                let (origin, clip) = (area(l.origin), area(l.clip));
+                let (source, tiling) = match &l.image {
+                    MaskImage::Gradient(g) => (
+                        MaskSource::Gradient(g.clone()),
+                        gradient_tiling(&l.geometry, origin, clip)?,
+                    ),
+                    MaskImage::Url(url) => {
+                        let image = tree.css_images.get(&**url)?;
+                        let tiling = layer_tiling(&l.geometry, image, origin, clip)?;
+                        (MaskSource::Image(image.clone()), tiling)
+                    }
+                    MaskImage::None | MaskImage::Unsupported => return None,
+                };
+                Some(MaskPaint {
+                    source,
+                    tiling,
+                    composite: l.composite,
+                })
+            })
+            .collect();
+        return match (any, layers.is_empty()) {
+            (false, _) => MaskLayer::None,
+            (true, true) => MaskLayer::Hidden,
+            (true, false) => MaskLayer::Layers(layers),
+        };
+    }
     let url = match &f.style.mask_image {
         MaskImage::Url(url) => url,
         MaskImage::Gradient(g) => {
@@ -2430,6 +2608,31 @@ fn mask_layer(tree: &LayoutTree, f: &Fragment) -> MaskLayer {
         Some(tiling) => MaskLayer::Layer(image.clone(), tiling),
         None => MaskLayer::Hidden,
     }
+}
+
+/// `ops` for the box `border` painted at `painted`, and what their SVG
+/// filters draw in.
+fn place_filters(
+    ops: &Arc<[FilterOp]>,
+    border: &Rect,
+    painted: &Rect,
+) -> (Arc<[FilterOp]>, Option<Rect>) {
+    if !ops.iter().any(|op| matches!(op, FilterOp::Svg(_))) {
+        return (ops.clone(), None);
+    }
+    let mut drawn: Option<Rect> = None;
+    let ops = ops
+        .iter()
+        .filter_map(|op| match op {
+            FilterOp::Svg(f) => {
+                let (f, area) = f.place(border, painted)?;
+                drawn = Some(drawn.map_or(area, |d| d.union(&area)));
+                Some(FilterOp::Svg(Arc::new(f)))
+            }
+            op => Some(op.clone()),
+        })
+        .collect();
+    (ops, drawn)
 }
 
 /// How far `filter` can spread painting past the content (blur tails,
@@ -2469,7 +2672,7 @@ fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
         || subtree[1..]
             .iter()
             .any(|f| f.style.transform_matrix.is_some());
-    let mut maps = vec![Affine::of_axis(&AxisTransform::IDENTITY); if moved { end - i } else { 0 }];
+    let mut maps = vec![Projective::IDENTITY; if moved { end - i } else { 0 }];
     let mut bounds = covered(&subtree[0]);
     for (k, f) in subtree.iter().enumerate() {
         let mut area = covered(f);
@@ -2478,8 +2681,10 @@ fn subtree_bounds(tree: &LayoutTree, i: usize) -> Rect {
             let matrix = f.style.transform_matrix.as_ref();
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
             let map = match (matrix.filter(|_| is_box && k > 0), axis) {
-                (Some(ops), _) => Some(transform_affine(ops, f.style.transform_origin, &f.rect)),
-                (None, Some((_, t))) => Some(Affine::of_axis(t)),
+                (Some(ops), _) => {
+                    Some(transform_mat4(ops, f.style.transform_origin, &f.rect).plane())
+                }
+                (None, Some((_, t))) => Some(Projective::of_axis(t)),
                 (None, None) => None,
             };
             if let Some(map) = map {
