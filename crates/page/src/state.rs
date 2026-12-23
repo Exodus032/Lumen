@@ -295,6 +295,8 @@ pub(crate) struct DocState {
     /// What style updates did to animations and transitions since the
     /// engine last handed it to script.
     pub motion: Vec<lumen_common::style::MotionEvent>,
+    /// Some of it came since the last rendering turn.
+    pub(crate) motion_waits: bool,
     /// Elements whose animations script changed since the last style update.
     animated: Vec<NodeId>,
     /// The running CSS animations/transitions and which of them need frames.
@@ -560,6 +562,7 @@ impl DocState {
             scroll_ended: Vec::new(),
             scroll_focus: None,
             motion: Vec::new(),
+            motion_waits: false,
             animated: Vec::new(),
             motion_plan: Default::default(),
             scroll_driven: false,
@@ -639,8 +642,7 @@ impl DocState {
             || self.doc.has_changes()
             || self.sheets_changed
             || !self.animated.is_empty()
-            // (Waiting for their events.)
-            || !self.motion.is_empty()
+            || self.motion_waits
     }
 
     /// New media (viewport, scale, color scheme): full restyle, and
@@ -778,6 +780,7 @@ impl DocState {
         let mut nodes: Vec<NodeId> = started.iter().map(|m| m.node).collect();
         nodes.append(&mut self.animated);
         // Bounded: a page that never runs script must not accumulate.
+        self.motion_waits |= !started.is_empty();
         if self.motion.len() < MOTION_LIMIT {
             self.motion.extend(started);
         }
@@ -828,7 +831,11 @@ impl DocState {
             .style
             .tick_motion(&input, &mut self.styles, nodes);
         // (It may be the pass that sees a changed attribute.)
-        self.motion.extend(self.styles.take_motion());
+        let events = self.styles.take_motion();
+        self.motion_waits |= !events.is_empty();
+        if self.motion.len() < MOTION_LIMIT {
+            self.motion.extend(events);
+        }
         self.apply_style_damage(damage);
     }
 

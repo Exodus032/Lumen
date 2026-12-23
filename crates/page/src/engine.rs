@@ -1558,12 +1558,15 @@ impl Engine {
         if self.refresh_patterns() {
             state.borrow_mut().update_style();
         }
-        let started = std::mem::take(&mut state.borrow_mut().motion);
-        if !started.is_empty()
-            && let Content::Page(page) = &self.content
+        state.borrow_mut().motion_waits = false;
+        // (What ran before there is a script waits for it.)
+        if let Content::Page(page) = &self.content
             && let Some(script) = &page.script
         {
-            script.borrow_mut().motion(&started);
+            let events = std::mem::take(&mut state.borrow_mut().motion);
+            if !events.is_empty() {
+                script.borrow_mut().motion(&events);
+            }
         }
         self.focus_fixup();
         let mut st = state.borrow_mut();
