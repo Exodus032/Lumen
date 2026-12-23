@@ -24,7 +24,7 @@ use lumen_common::dom::{Document, ElementData, ElementState, Namespace, NodeData
 use lumen_common::forms::{
     ControlState, EntryValue, InputType, SelectedFile, TextSelection, Validity, ValidityFlags,
 };
-use lumen_common::msg::{Disposition, FileChooserRequest, PostData};
+use lumen_common::msg::{FileChooserRequest, PostData};
 
 use crate::editing;
 
@@ -54,6 +54,8 @@ pub(crate) enum Kind {
     Progress,
     /// An editing host (`contenteditable`).
     Editable,
+    /// A form-associated custom element.
+    Custom,
 }
 
 impl Kind {
@@ -68,6 +70,7 @@ impl Kind {
                 | Kind::Fieldset
                 | Kind::Output
                 | Kind::Object
+                | Kind::Custom
         )
     }
 
@@ -152,6 +155,7 @@ pub(crate) fn kind_of(el: &ElementData) -> Option<Kind> {
         "optgroup" => Kind::Optgroup,
         "form" => Kind::Form,
         "progress" => Kind::Progress,
+        _ if el.state.contains(ElementState::FORM_ASSOCIATED) => Kind::Custom,
         _ if el
             .attr("contenteditable")
             .is_some_and(|v| !v.trim().eq_ignore_ascii_case("false")) =>
@@ -241,9 +245,12 @@ pub(crate) fn is_disabled(doc: &Document, id: NodeId) -> bool {
                     .is_some_and(|p| is_el(doc, p, "optgroup") && has(doc, p, "disabled"))
         }
         Kind::Optgroup => has(doc, id, "disabled"),
-        Kind::Input(_) | Kind::Textarea | Kind::Select | Kind::Button | Kind::Fieldset => {
-            has(doc, id, "disabled") || in_disabled_fieldset(doc, id)
-        }
+        Kind::Input(_)
+        | Kind::Textarea
+        | Kind::Select
+        | Kind::Button
+        | Kind::Fieldset
+        | Kind::Custom => has(doc, id, "disabled") || in_disabled_fieldset(doc, id),
         _ => false,
     }
 }
@@ -257,7 +264,7 @@ fn in_datalist(doc: &Document, id: NodeId) -> bool {
 
 // --- form owner ---------------------------------------------------------------------
 
-fn tree_root(doc: &Document, id: NodeId) -> NodeId {
+pub(crate) fn tree_root(doc: &Document, id: NodeId) -> NodeId {
     doc.root_node(id)
 }
 
@@ -291,9 +298,11 @@ pub(crate) fn form_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     {
         return Some(form);
     }
-    doc.ancestors(id)
-        .take_while(|&a| a != root)
-        .find(|&a| is_el(doc, a, "form"))
+    // (A form outside the document is its tree's root itself.)
+    let within = doc.ancestors(id).take_while(|&a| a != root);
+    within
+        .chain(std::iter::once(root))
+        .find(|&a| a != id && is_el(doc, a, "form"))
 }
 
 /// The form's listed elements in tree order (`form.elements`, which leaves
@@ -366,7 +375,7 @@ fn is_labelable(doc: &Document, id: NodeId) -> bool {
     match el.name.as_str() {
         "button" | "meter" | "output" | "progress" | "select" | "textarea" => true,
         "input" => InputType::of(el) != Some(InputType::Hidden),
-        _ => false,
+        _ => el.state.contains(ElementState::FORM_ASSOCIATED),
     }
 }
 
@@ -736,6 +745,7 @@ fn reset_control(doc: &mut Document, id: NodeId) {
     let kept = ControlState {
         parser_form: state.parser_form,
         custom_validity: state.custom_validity.clone(),
+        internals: state.internals.clone(),
         ..ControlState::default()
     };
     if kept.is_default() {
@@ -923,7 +933,7 @@ pub(crate) type PatternMiss = (NodeId, String, String);
 fn is_candidate(doc: &Document, id: NodeId, k: Kind, disabled: bool) -> bool {
     let submittable = match k {
         Kind::Input(t) => !matches!(t, InputType::Hidden | InputType::Reset | InputType::Button),
-        Kind::Select | Kind::Textarea => true,
+        Kind::Select | Kind::Textarea | Kind::Custom => true,
         Kind::Button => doc
             .element(id)
             .is_some_and(|e| button_type(e) == ButtonType::Submit),
@@ -932,7 +942,8 @@ fn is_candidate(doc: &Document, id: NodeId, k: Kind, disabled: bool) -> bool {
     submittable
         && !disabled
         // Chrome: `readonly` bars every input type, not only editable ones.
-        && !(matches!(k, Kind::Input(_) | Kind::Textarea) && has(doc, id, "readonly"))
+        && !(matches!(k, Kind::Input(_) | Kind::Textarea | Kind::Custom)
+            && has(doc, id, "readonly"))
         && !in_datalist(doc, id)
 }
 
@@ -970,6 +981,11 @@ fn constraint_flags(
         return flags;
     };
     let state = doc.control(id);
+    if k == Kind::Custom {
+        return state
+            .and_then(|c| c.internals.as_ref())
+            .map_or(flags, |i| i.flags);
+    }
     if state
         .and_then(|c| c.custom_validity.as_deref())
         .is_some_and(|m| !m.is_empty())
@@ -1115,6 +1131,11 @@ pub(crate) fn message(doc: &Document, id: NodeId, flags: ValidityFlags) -> Strin
             .trim()
             .to_owned()
     };
+    if !flags.is_valid()
+        && let Some(internals) = doc.control(id).and_then(|c| c.internals.as_ref())
+    {
+        return internals.message.to_string();
+    }
     if flags.contains(ValidityFlags::CUSTOM_ERROR) {
         return doc
             .control(id)
@@ -1243,10 +1264,16 @@ pub(crate) fn invalid_controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
 /// real flag changes are recorded). Returns the pattern checks the engine
 /// should run.
 pub(crate) fn sync(doc: &mut Document, patterns: &Patterns) -> Vec<PatternMiss> {
+    sync_tree(doc, NodeId::ROOT, patterns)
+}
+
+/// [`sync`] for the tree of `root`: the document, or a tree script built and
+/// has not inserted yet.
+pub(crate) fn sync_tree(doc: &mut Document, root: NodeId, patterns: &Patterns) -> Vec<PatternMiss> {
     // Controls inside shadow trees participate too (`descendants` alone is
     // light-DOM); form owner/`form`-id lookup is scoped per tree below.
-    let controls: Vec<(NodeId, Kind)> = doc
-        .shadow_including_descendants(NodeId::ROOT)
+    let controls: Vec<(NodeId, Kind)> = std::iter::once(root)
+        .chain(doc.shadow_including_descendants(root))
         .filter_map(|id| Some((id, kind(doc, id)?)))
         .collect();
     let mut misses = Vec::new();
@@ -1495,7 +1522,7 @@ pub(crate) fn entry_list(
         let Some(el) = doc.element(id) else { continue };
         if !matches!(
             k,
-            Kind::Input(_) | Kind::Textarea | Kind::Select | Kind::Button
+            Kind::Input(_) | Kind::Textarea | Kind::Select | Kind::Button | Kind::Custom
         ) || in_datalist(doc, id)
             || is_disabled(doc, id)
             || (is_button(k) && Some(id) != submitter)
@@ -1505,6 +1532,16 @@ pub(crate) fn entry_list(
         }
         let name = el.attr("name").unwrap_or("");
         let text = |v: String| EntryValue::Text(v);
+        if k == Kind::Custom {
+            let value = doc.control(id).and_then(|c| c.internals.as_ref());
+            for (own, v) in value.map_or(&[][..], |i| &i.value) {
+                let key = own.as_deref().unwrap_or(name);
+                if own.is_some() || !key.is_empty() {
+                    out.push((key.to_owned(), v.clone()));
+                }
+            }
+            continue;
+        }
         if k == Kind::Input(InputType::Image) {
             let (x, y) = if name.is_empty() {
                 ("x".to_owned(), "y".to_owned())
@@ -1613,6 +1650,7 @@ fn entry_text(value: &EntryValue) -> &str {
     match value {
         EntryValue::Text(t) => t,
         EntryValue::File(f) => f.as_ref().map_or("", |f| &f.name),
+        EntryValue::Blob(f) => &f.name,
     }
 }
 
@@ -1661,8 +1699,16 @@ pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec
                 out.extend_from_slice(b"\r\n\r\n");
                 out.extend_from_slice(crlf(t).as_bytes());
             }
-            EntryValue::File(file) => {
-                let (filename, mime) = file.as_ref().map_or(("", ""), |f| (&*f.name, &*f.mime));
+            EntryValue::File(_) | EntryValue::Blob(_) => {
+                let (filename, mime, bytes) = match value {
+                    EntryValue::Blob(f) => (&*f.name, &*f.mime, Cow::Borrowed(&f.bytes)),
+                    EntryValue::File(Some(f)) => (
+                        &*f.name,
+                        &*f.mime,
+                        Cow::Owned(f.read().unwrap_or_default()),
+                    ),
+                    _ => ("", "", Cow::Owned(Vec::new())),
+                };
                 let mime = if mime.is_empty() {
                     "application/octet-stream"
                 } else {
@@ -1673,11 +1719,7 @@ pub(crate) fn multipart(entries: &[(String, EntryValue)], boundary: &str) -> Vec
                 out.extend_from_slice(b"\"\r\nContent-Type: ");
                 out.extend_from_slice(mime.as_bytes());
                 out.extend_from_slice(b"\r\n\r\n");
-                if let Some(f) = file
-                    && let Ok(bytes) = f.read()
-                {
-                    out.extend_from_slice(&bytes);
-                }
+                out.extend_from_slice(&bytes);
             }
         }
         out.extend_from_slice(b"\r\n");
@@ -1704,7 +1746,8 @@ pub(crate) fn new_boundary() -> String {
 pub(crate) enum Plan {
     Open {
         url: Url,
-        disposition: Disposition,
+        /// `target`, of the submitter, the form or the `<base>`.
+        target: String,
         post: Option<Arc<PostData>>,
     },
     /// A `javascript:` action: run it in the page.
@@ -1742,6 +1785,7 @@ pub(crate) fn plan_submission(
     submitter: Option<NodeId>,
     coords: (i32, i32),
     boundary: &str,
+    changed: Option<Vec<(String, EntryValue)>>,
 ) -> Option<Plan> {
     let mut referrer = doc.url.clone();
     referrer.set_fragment(None);
@@ -1771,22 +1815,13 @@ pub(crate) fn plan_submission(
                 .find_map(|b| attr(doc, b, "target"))
         })
         .unwrap_or("")
-        .trim();
-    let disposition = if target.is_empty()
-        || ["_self", "_parent", "_top"]
-            .iter()
-            .any(|k| target.eq_ignore_ascii_case(k))
-    {
-        Disposition::CurrentTab
-    } else {
-        Disposition::NewForegroundTab
-    };
-    let entries = entry_list(doc, form, submitter, coords);
+        .to_owned();
+    let entries = changed.unwrap_or_else(|| entry_list(doc, form, submitter, coords));
     if method != "post" {
         url.set_query(Some(&urlencoded(&entries)));
         return Some(Plan::Open {
             url,
-            disposition,
+            target,
             post: None,
         });
     }
@@ -1807,7 +1842,7 @@ pub(crate) fn plan_submission(
     };
     Some(Plan::Open {
         url,
-        disposition,
+        target,
         post: Some(Arc::new(PostData {
             content_type,
             body,
@@ -2087,7 +2122,8 @@ mod tests {
                 .close()
         });
         sync(&mut doc, &Patterns::default());
-        let Some(Plan::Open { url, post, .. }) = plan_submission(&doc, form, None, (0, 0), "B")
+        let Some(Plan::Open { url, post, .. }) =
+            plan_submission(&doc, form, None, (0, 0), "B", None)
         else {
             panic!("plan")
         };

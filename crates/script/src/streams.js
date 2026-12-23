@@ -6,6 +6,8 @@ const { KEY, defineProps, getters, domErr } = I;
 const G = globalThis;
 const S = Symbol('lumen.stream');
 const C = Symbol('lumen.ctrl');
+// The transform behind a text or codec stream.
+const ENDS = Symbol('ends');
 
 const isObject = v => v !== null && (typeof v === 'object' || typeof v === 'function');
 const isFn = f => typeof f === 'function';
@@ -642,13 +644,16 @@ class TransformStream {
 }
 
 // --- Queuing strategies ----------------------------------------------------------
+const { size: byteSize } = { size(chunk) { return chunk.byteLength; } }, { size: countSize } = { size() { return 1; } };
 class ByteLengthQueuingStrategy {
-  constructor(init) { if (!init || init.highWaterMark === undefined) throw typeErr("Failed to construct 'ByteLengthQueuingStrategy': required member highWaterMark is undefined"); this.highWaterMark = Number(init.highWaterMark); }
-  size(chunk) { return chunk.byteLength; }
+  constructor(init) { if (!init || init.highWaterMark === undefined) throw typeErr("Failed to construct 'ByteLengthQueuingStrategy': required member highWaterMark is undefined"); this[KEY] = Number(init.highWaterMark); }
+  get highWaterMark() { return this[KEY]; }
+  get size() { return byteSize; }
 }
 class CountQueuingStrategy {
-  constructor(init) { if (!init || init.highWaterMark === undefined) throw typeErr("Failed to construct 'CountQueuingStrategy': required member highWaterMark is undefined"); this.highWaterMark = Number(init.highWaterMark); }
-  size() { return 1; }
+  constructor(init) { if (!init || init.highWaterMark === undefined) throw typeErr("Failed to construct 'CountQueuingStrategy': required member highWaterMark is undefined"); this[KEY] = Number(init.highWaterMark); }
+  get highWaterMark() { return this[KEY]; }
+  get size() { return countSize; }
 }
 
 // --- async pipeTo ------------------------------------------------------------------
@@ -705,8 +710,7 @@ class TextEncoderStream {
         if (pending.high) { const b = enc.encode('\uFFFD'); c.enqueue(b); pending.high = ''; }
       },
     });
-    this.readable = ts.readable;
-    this.writable = ts.writable;
+    this[ENDS] = ts;
   }
   get encoding() { return 'utf-8'; }
 }
@@ -724,15 +728,12 @@ class TextDecoderStream {
         if (s.length) c.enqueue(s);
       },
     });
-    this.readable = ts.readable;
-    this.writable = ts.writable;
-    this._encoding = dec.encoding;
-    this._fatal = dec.fatal;
-    this._ignoreBOM = dec.ignoreBOM;
+    this[ENDS] = ts;
+    this[KEY] = dec;
   }
-  get encoding() { return this._encoding; }
-  get fatal() { return this._fatal; }
-  get ignoreBOM() { return this._ignoreBOM; }
+  get encoding() { return this[KEY].encoding; }
+  get fatal() { return this[KEY].fatal; }
+  get ignoreBOM() { return this[KEY].ignoreBOM; }
 }
 
 // --- compression -------------------------------------------------------------------
@@ -790,18 +791,18 @@ class CompressionStream {
   constructor(format) {
     if (!FORMATS.includes(format)) throw typeErr(`Unsupported compression format: '${format}'`);
     const ts = codecStream(format, true);
-    this.readable = ts.readable;
-    this.writable = ts.writable;
+    this[ENDS] = ts;
   }
 }
 class DecompressionStream {
   constructor(format) {
     if (!FORMATS.includes(format)) throw typeErr(`Unsupported compression format: '${format}'`);
     const ts = codecStream(format, false);
-    this.readable = ts.readable;
-    this.writable = ts.writable;
+    this[ENDS] = ts;
   }
 }
+
+for (const T of [TextEncoderStream, TextDecoderStream, CompressionStream, DecompressionStream]) getters(T.prototype, { readable() { return this[ENDS].readable; }, writable() { return this[ENDS].writable; } });
 
 // --- helpers for the net/body chunks -------------------------------------------------
 function streamFromBytes(bytes) {

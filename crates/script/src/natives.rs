@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lumen_common::csp::{Inline, is_handler_attribute};
 use lumen_common::dom::xml::{XML_DOCUMENT, XmlNode, split_name};
 use lumen_common::dom::{
     Document, ElementData, ElementState, FRAGMENT, Namespace, NodeData, NodeId,
@@ -19,6 +20,7 @@ use lumen_common::net::{
     CacheMode, Credentials, Destination, FetchStream, Mode, Redirect, Request, ResponseHead,
     Tainting,
 };
+use lumen_common::script::CustomHighlight;
 use lumen_common::security::{DOWNLOAD_SANDBOXED, Sandbox};
 use lumen_common::style::{Display, MediaContext, PseudoElement};
 use lumen_common::{Error, Url};
@@ -36,7 +38,7 @@ use crate::shared::{
 };
 use crate::storage::{Change, QuotaExceeded};
 use crate::{base64, css};
-use lumen_common::script::PostedMessage;
+use lumen_common::script::{PostedMessage, ScriptHost};
 
 /// Lazily evaluated prelude chunks (`lazy.js`, split at `//# chunk <name>`).
 const LAZY: &str = include_str!("lazy.js");
@@ -66,6 +68,10 @@ const MESSAGING: &str = include_str!("messaging.js");
 /// Rarely used interfaces, a chunk per feature: XML documents and XPath,
 /// Trusted Types, URLPattern and small ones.
 const INTERFACES: &str = include_str!("interfaces.js");
+/// APIs of modern Chrome that few pages use, a chunk per feature.
+const WEBAPIS: &str = include_str!("webapis.js");
+/// The rarer members of element interfaces.
+const ELEMENTS: &str = include_str!("elements.js");
 
 pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
     let src = match name {
@@ -79,6 +85,8 @@ pub(crate) fn chunk_source(name: &str) -> Option<&'static str> {
         "sw" | "swglobal" => SW,
         "worker" => MESSAGING,
         "xml" | "trusted" | "urlpattern" | "misc" | "svgmore" | "realms" => INTERFACES,
+        "elements" | "svgparts" | "internals" => ELEMENTS,
+        "navigation" | "vitals" | "highlight" | "typed" | "observable" | "reporting" => WEBAPIS,
         _ => LAZY,
     };
     // Tolerate CRLF: shared JS files are edited by several agents.
@@ -166,12 +174,14 @@ pub(crate) fn eval_private<'js>(
 /// own: the lines between `//# part <name>` and the next `//# end part`.
 pub(crate) fn part_source(name: &str) -> Option<&'static str> {
     let marker = format!("//# part {name}");
-    let at = LAZY
-        .match_indices(&marker)
-        .map(|(i, _)| i + marker.len())
-        .find(|&i| LAZY[i..].starts_with(['\r', '\n']))?;
-    let rest = &LAZY[at..];
-    Some(&rest[..rest.find("//# end part")?])
+    [LAZY, INTERFACES].into_iter().find_map(|file| {
+        let at = file
+            .match_indices(&marker)
+            .map(|(i, _)| i + marker.len())
+            .find(|&i| file[i..].starts_with(['\r', '\n']))?;
+        let rest = &file[at..];
+        Some(&rest[..rest.find("//# end part")?])
+    })
 }
 
 /// The prelude statement listing the lazy globals: `'chunk Name …;'` strings.
@@ -632,7 +642,9 @@ fn pseudo(p: Option<&str>) -> Option<PseudoElement> {
         "marker" => Some(PseudoElement::Marker),
         "first-line" => Some(PseudoElement::FirstLine),
         "first-letter" => Some(PseudoElement::FirstLetter),
-        _ => None,
+        name => {
+            PseudoElement::highlight(name.strip_prefix("highlight(")?.strip_suffix(')')?.trim())
+        }
     }
 }
 
@@ -806,7 +818,7 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
 /// document's realm exists. Bot checks compare them with the page's (a
 /// fresh frame's `Function.prototype.toString` is not the page's).
 #[allow(unsafe_code)]
-fn fresh_realm<'js>(ctx: &Ctx<'js>) -> Value<'js> {
+fn fresh_realm<'js>(ctx: &Ctx<'js>, gate: &Rc<crate::csp::Gate>) -> Value<'js> {
     // SAFETY: `raw` is the live context `ctx` borrows (inside
     // `Context::with`, the runtime lock is held, so no other thread touches
     // the runtime). `JS_NewContext` creates a realm in the same runtime;
@@ -821,6 +833,7 @@ fn fresh_realm<'js>(ctx: &Ctx<'js>) -> Value<'js> {
         if fresh.is_null() {
             return Value::new_undefined(ctx.clone());
         }
+        gate.cover(std::ptr::NonNull::new_unchecked(fresh));
         let global = rquickjs::qjs::JS_GetGlobalObject(fresh);
         rquickjs::qjs::JS_FreeContext(fresh);
         Value::from_raw(ctx.clone(), global)
@@ -863,6 +876,38 @@ fn start_frames(sh: &Shared, frames: Vec<NodeId>) -> Vec<u32> {
         .filter(|&f| start(f))
         .map(|f| f.index() as u32)
         .collect()
+}
+
+/// Ask the document's policies about the attribute script sets. A refused
+/// `style` declares nothing, a refused event handler is never compiled.
+/// `cssom`: the element's `style` object writes it.
+fn vet_attribute(d: &mut Document, id: NodeId, name: &str, value: &str, cssom: bool) {
+    let Some(csp) = d.csp.clone() else { return };
+    let ask = |kind, d: &Document| csp.allows_inline(kind, value, "", Some(id), d.url.as_str());
+    if name == "style" {
+        let refused = !cssom && !ask(Inline::StyleAttribute, d);
+        d.set_element_state(id, ElementState::STYLE_REFUSED, refused);
+    } else if is_handler_attribute(name) && !d.is_inert(id) {
+        ask(Inline::Handler, d);
+    }
+}
+
+/// `added` became connected: a `<meta>` puts its policy in force before the
+/// inserting call returns, nonces disappear from their attributes.
+fn settle_policies(d: &mut Document, added: &[NodeId]) {
+    let hides = d.csp.as_ref().is_some_and(|csp| csp.hides_nonces());
+    for &id in added {
+        if !d.is_connected(id) {
+            return;
+        }
+        if hides {
+            let tree: Vec<NodeId> = std::iter::once(id)
+                .chain(d.shadow_including_descendants(id))
+                .collect();
+            tree.into_iter().for_each(|n| d.hide_nonce(n));
+        }
+        d.declare_meta_policy(id, false);
+    }
 }
 
 /// Run the inline classic scripts among `added` that the host starts now
@@ -959,6 +1004,36 @@ pub(crate) fn is_proxy(value: &Value<'_>) -> bool {
 #[allow(unsafe_code)]
 fn mark_htmldda(ctx: &Ctx<'_>, value: &Value<'_>) {
     unsafe { rquickjs::qjs::JS_SetIsHTMLDDA(ctx.as_raw().as_ptr(), value.as_raw()) };
+}
+
+/// A Navigation API entry's `key` or `id`: a UUID.
+pub(crate) fn nav_name(n: u64) -> String {
+    let m = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (n >> 29);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        n >> 32,
+        (n >> 16) & 0xffff,
+        n & 0xfff,
+        0x8000 | ((n >> 12) & 0x3) << 12 | (m >> 48) & 0xfff,
+        m & 0xffff_ffff_ffff,
+    )
+}
+
+/// Tell the shell the names and state of the current entry, which this
+/// document made or changed (pages without the Navigation API never saw them).
+fn report_entry(sh: &Shared, host: &mut dyn ScriptHost) {
+    if !sh.navigation_api.get() {
+        return;
+    }
+    let entry = host.session_entry();
+    if let Some(e) = entry.nav.current() {
+        host.emit(EngineEvent::NavigationEntry {
+            index: entry.index,
+            key: e.key,
+            id: e.id,
+            state: e.state.clone(),
+        });
+    }
 }
 
 /// Bytes of a JS BufferSource (`ArrayBuffer` or any typed-array view).
@@ -1504,6 +1579,8 @@ fn refetch_script(s: &Shared, url: &str, cors: Option<Credentials>) -> Option<St
         req.mode = Mode::Cors;
         req.credentials = credentials;
     }
+    // (It was allowed when it ran.)
+    req.checks.clear();
     let fetcher = s.services.fetcher.clone();
     let resp = s.paused(|| fetcher.fetch(&req)).ok()?;
     if !resp.is_success() {
@@ -1514,6 +1591,14 @@ fn refetch_script(s: &Shared, url: &str, cors: Option<Credentials>) -> Option<St
         body.drain(..3);
     }
     String::from_utf8(body).ok()
+}
+
+/// `eval` obeys the document's policies as they are now.
+pub(crate) fn sync_policies(ctx: &Ctx<'_>, s: &Shared) {
+    let stale = s.with_doc(|d| (!s.gate.is_current(d.csp.as_ref())).then(|| d.csp.clone()));
+    if let Some(csp) = stale {
+        s.gate.set_policies(ctx, csp);
+    }
 }
 
 /// Build the native object. Its members are installed by [`fill`] on first
@@ -1617,6 +1702,7 @@ pub(crate) fn motion_rows<'js>(
 
 /// Install every native function into `n` (once; `__ready` guards re-entry).
 fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
+    crate::csp::install_document(ctx, n, s)?;
     define_natives!(ctx, n, s, $);
     macro_rules! doc_fn {
         ($name:literal, |$ctx:ident, $d:ident, $id:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
@@ -1987,6 +2073,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             let r = reference.map(|r| node(&ctx, d, r)).transpose()?;
             check_insert(&ctx, d, p, c, r.filter(|&r| r != c))?;
             let added = insert(d, p, c, r, move_children && is_fragment(d, c));
+            settle_policies(d, &added);
             let steps = if report.0.is_some() {
                 connected_steps(d, &added)
             } else {
@@ -1994,6 +2081,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             };
             Ok::<_, rquickjs::Error>((added, steps))
         })?;
+        sync_policies(&ctx, &sh);
         // Post-connection steps in tree order: inline scripts of the
         // inserted subtrees run, `about:blank` iframes get their browsing
         // context and fire `load` (`frame_loaded`), as in browsers.
@@ -2055,7 +2143,8 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
                      ctx: Ctx<'js>,
                      raw: u32,
                      name: String,
-                     value: String|
+                     value: String,
+                     cssom: Opt<bool>|
      -> Result<bool> {
         if !valid_name(&name) {
             return Err(dom_err(
@@ -2067,6 +2156,7 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         let changed = sh.with_doc_mut(|d| -> Result<Option<NodeId>> {
             let id = node(&ctx, d, raw)?;
             let name = attr_name(d, id, &name);
+            vet_attribute(d, id, &name, &value, cssom.0 == Some(true));
             if d.element(id).and_then(|e| e.attr(&name)) == Some(value.as_str()) {
                 return Ok(None);
             }
@@ -2515,6 +2605,22 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
         } else {
             value
         })
+    });
+    // The computed (not the used) value of a property.
+    def!("csComputed", |sh,
+                        ctx: Ctx<'js>,
+                        raw: u32,
+                        prop: String|
+     -> Result<String> {
+        let id = sh.with_doc(|d| node(&ctx, d, raw))?;
+        let mut host = sh.host.borrow_mut();
+        if prop.starts_with("--") {
+            return Ok(host.custom_property(id, &prop).unwrap_or_default());
+        }
+        let style = host.computed_style(id, None);
+        Ok(style
+            .and_then(|s| css::value(&s, &prop, None))
+            .unwrap_or_default())
     });
     def!("csAll", |sh,
                    ctx: Ctx<'js>,
@@ -3216,6 +3322,23 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             1 => DialogKind::Confirm,
             _ => DialogKind::Prompt,
         };
+        if sh.with_doc(|d| d.is_sandboxed(Sandbox::MODALS)) {
+            let name = ["alert", "confirm", "prompt"][match kind {
+                DialogKind::Alert => 0,
+                DialogKind::Confirm => 1,
+                DialogKind::Prompt => 2,
+            }];
+            sh.console(
+                ConsoleLevel::Error,
+                &format!("Ignored call to '{name}()'. The document is sandboxed, and the 'allow-modals' keyword is not set."),
+                None,
+            );
+            return match kind {
+                DialogKind::Alert => Ok(Value::new_undefined(ctx)),
+                DialogKind::Confirm => false.into_js(&ctx),
+                DialogKind::Prompt => Ok(Value::new_null(ctx)),
+            };
+        }
         let reply = sh.paused(|| {
             sh.host.borrow_mut().dialog(DialogRequest {
                 kind,
@@ -3260,21 +3383,45 @@ fn fill<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<()> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
     });
-    // Resource timing rows `[id, url, initiator, start, duration, transfer,
-    // encodedBodySize, decodedBodySize]`, oldest first. The JS `performance`
+    // `CSS.highlights`, lowest first: names and flat ranges
+    // `[node, offset, node, offset, …]`.
+    def!("setHighlights", |sh,
+                           ctx: Ctx<'js>,
+                           names: Vec<String>,
+                           ranges: Vec<Vec<u32>>|
+     -> Result<()> {
+        let list = sh.with_doc(|d| {
+            let list = names.iter().zip(&ranges).filter_map(|(name, flat)| {
+                let which = PseudoElement::highlight(name)?;
+                let ranges = flat.chunks_exact(4).map(|r| {
+                    let (a, b) = (node(&ctx, d, r[0])?, node(&ctx, d, r[2])?);
+                    Ok((a, r[1], b, r[3]))
+                });
+                let ranges = ranges.collect::<Result<_>>();
+                Some(ranges.map(|ranges| CustomHighlight { which, ranges }))
+            });
+            list.collect::<Result<Vec<_>>>()
+        })?;
+        sh.host.borrow_mut().set_highlights(list);
+        Ok(())
+    });
+    def!(
+        "navInfo",
+        |sh, ctx: Ctx<'js>| crate::vitals::navigation_row(&ctx, &sh)
+    );
+    def!("vitals", |sh, ctx: Ctx<'js>, after: f64| {
+        crate::vitals::rows(&ctx, &sh, after)
+    });
+    def!("vitalsWant", |sh, kinds: u8| crate::vitals::want(
+        &sh, kinds
+    ));
+    def!("frameWant", |sh| sh.frame_wanted.set(true));
+    // Resource timing rows (`vitals::resource_row`), oldest first. The JS `performance`
     // implementation mirrors them into PerformanceResourceTiming entries.
     def!("perfResources", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
         let out = Array::new(ctx.clone())?;
         for (i, r) in sh.perf_resources.borrow().iter().enumerate() {
-            let row = Array::new(ctx.clone())?;
-            row.set(0, r.id as f64)?;
-            row.set(1, &*r.url)?;
-            row.set(2, &*r.initiator)?;
-            row.set(3, r.start)?;
-            row.set(4, r.duration)?;
-            row.set(5, r.transfer_size as f64)?;
-            row.set(6, r.encoded_body_size as f64)?;
-            row.set(7, r.decoded_body_size as f64)?;
+            let row = crate::vitals::resource_row(&ctx, &sh, r)?;
             out.set(i, row)?;
         }
         Ok(out)
@@ -3454,8 +3601,14 @@ pub(crate) fn install_net<'js, R: NetRealm>(
     define_natives!(ctx, n, s, $);
     // --- network ---------------------------------------------------------------------------------------
     def!("netStart", |sh, desc: Object<'js>| -> Result<u32> {
-        let req = script_request(&desc, Destination::Other)?;
-        Ok(net_start(&*sh, req))
+        // (`FontFace.load()`.)
+        let font = desc.get::<_, Option<bool>>("font")? == Some(true);
+        let destination = if font {
+            Destination::Font
+        } else {
+            Destination::Other
+        };
+        Ok(net_start(&*sh, script_request(&desc, destination)?))
     });
     def!("netStreamStart", |sh, desc: Object<'js>| -> Result<u32> {
         let req = script_request(&desc, Destination::Other)?;
@@ -3504,7 +3657,9 @@ pub(crate) fn install_net<'js, R: NetRealm>(
             let fetcher = sh.services().fetcher.clone();
             sh.paused(|| net::execute(&*fetcher, &plan))
         });
-        if let Err(e) = &result {
+        if let Err(e) = &result
+            && e != lumen_common::net::POLICY_REFUSAL
+        {
             sh.console_error(e);
         }
         net_result(&ctx, &*sh, result)
@@ -3733,10 +3888,42 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             }));
         true
     });
+    // Navigate the browsing context `target` names to `href` (null: only find
+    // it): 0 this one (the caller navigates), 1 another in this tab, 2 not
+    // allowed, 3 there is none, 4 + handle a popup of this document.
+    def!("openTarget", |sh,
+                        href: Option<String>,
+                        target: String|
+     -> u32 {
+        use lumen_common::script::Targeted;
+        let url = match href.map(|href| sh.with_doc(|d| d.resolve_url(&href))) {
+            Some(None) => return 2,
+            Some(url) => url,
+            None => None,
+        };
+        let done = sh.host.borrow_mut().navigate_target(url, &target);
+        match done {
+            Targeted::Here => 0,
+            Targeted::Frame => 1,
+            Targeted::Refused => 2,
+            Targeted::Missing => 3,
+            Targeted::Popup(handle) => handle.saturating_add(4),
+        }
+    });
+    // Where links go that name no target.
+    def!("baseTarget", |sh| sh.with_doc(|d| {
+        let base = d
+            .elements_by_tag("base")
+            .find_map(|b| d.element(b)?.attr("target"));
+        base.unwrap_or_default().to_owned()
+    }));
+    def!("frameTopOrigin", |sh| {
+        sh.client().top_level.origin().ascii_serialization()
+    });
+    def!("frameDepth", |sh| sh.host.borrow().frame_depth() as u32);
     // Script-opened windows (`window.open` with an opener): the shell opens
     // a tab and routes messages/close/navigation by handle.
-    def!("openPopup", |sh, href: String| {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    def!("openPopup", |sh, href: String, name: String| {
         let Some(url) = sh.with_doc(|d| d.resolve_url(&href)) else {
             return 0;
         };
@@ -3744,11 +3931,13 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.console(ConsoleLevel::Warn, &format!("Blocked opening '{url}' in a new window because the request was made outside a user gesture."), None);
             return 0;
         }
-        let handle = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let handle = lumen_common::msg::next_popup_handle();
         let initiator = sh.client().initiator;
         sh.host.borrow_mut().emit(EngineEvent::OpenPopup {
             url,
             handle,
+            name,
+            post: None,
             initiator,
         });
         handle
@@ -3773,6 +3962,7 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             sh.host.borrow_mut().emit(EngineEvent::NavigatePopup {
                 handle,
                 url,
+                post: None,
                 initiator,
             });
         }
@@ -3837,8 +4027,10 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
         let mut entry = host.session_entry();
         if replace {
             entry.state = state.clone();
+            entry.nav.replace(url.clone());
         } else {
             entry = entry.pushed(state.clone());
+            entry.nav.push(url.clone());
         }
         host.set_session_entry(entry);
         host.document_mut().url = url.clone();
@@ -3848,6 +4040,91 @@ fn fill_platform<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result
             state,
         });
         Ok(())
+    });
+    // The Navigation API: `[index of the current entry, key, id, url,
+    // same document, state, …]`, the entries this document may see (a frame
+    // only its own: it has no place in the tab's list).
+    def!("navEntries", |sh, ctx: Ctx<'js>| -> Result<Array<'js>> {
+        let host = sh.host.borrow();
+        let entry = host.session_entry();
+        let origin = host.document().origin();
+        let visible = match sh.is_frame.get() {
+            true if entry.nav.current().is_some() => entry.nav.at..entry.nav.at + 1,
+            true => 0..0,
+            false => entry.nav.visible(&origin),
+        };
+        let out = Array::new(ctx.clone())?;
+        out.set(0, entry.nav.at as i32 - visible.start as i32)?;
+        for (i, e) in entry.nav.entries[visible].iter().enumerate() {
+            out.set(5 * i + 1, nav_name(e.key))?;
+            out.set(5 * i + 2, nav_name(e.id))?;
+            out.set(5 * i + 3, e.url.as_str())?;
+            out.set(5 * i + 4, e.document == entry.document)?;
+            out.set(5 * i + 5, Nullable(e.state.as_deref()))?;
+        }
+        Ok(out)
+    });
+    def!("navReport", |sh| report_entry(
+        &sh,
+        &mut *sh.host.borrow_mut()
+    ));
+    // From now on `navigate` events are asked for, and the shell learns the
+    // names of the entries this document made.
+    def!("navUse", |sh| {
+        if !sh.navigation_api.replace(true) {
+            let mut host = sh.host.borrow_mut();
+            let entry = host.session_entry();
+            let start = entry.index as usize + 1 - (entry.nav.at + 1).min(entry.index as usize + 1);
+            for (i, e) in entry.nav.entries.iter().enumerate() {
+                host.emit(EngineEvent::NavigationEntry {
+                    index: (start + i) as u32,
+                    key: e.key,
+                    id: e.id,
+                    state: e.state.clone(),
+                });
+            }
+        }
+    });
+    // The state of the current entry, or of the one the next navigation makes.
+    def!("navState", |sh,
+                      ctx: Ctx<'js>,
+                      json: Option<String>,
+                      next: bool|
+     -> Result<()> {
+        if json
+            .as_ref()
+            .is_some_and(|j| j.len() > MAX_HISTORY_STATE_BYTES)
+        {
+            return Err(dom_err(
+                &ctx,
+                "DataCloneError",
+                "The navigation state object is larger than 64 KiB.",
+            ));
+        }
+        let state: Option<std::sync::Arc<str>> = json.map(Into::into);
+        let mut host = sh.host.borrow_mut();
+        if next {
+            if let Some(state) = state {
+                host.emit(EngineEvent::NavigationState(state));
+            }
+            return Ok(());
+        }
+        let mut entry = host.session_entry();
+        if let Some(e) = entry.nav.current_mut() {
+            e.state = state;
+        }
+        host.set_session_entry(entry);
+        report_entry(&sh, &mut *host);
+        Ok(())
+    });
+    // The offset the user left the current entry at (nothing: it is not
+    // restored).
+    def!("navScroll", |sh| {
+        let entry = sh.host.borrow().session_entry();
+        if entry.manual_scroll {
+            return Vec::new();
+        }
+        vec![f64::from(entry.scroll.x), f64::from(entry.scroll.y)]
     });
     def!("historyState", |sh| {
         let state = sh.host.borrow().session_entry().state;
@@ -4385,8 +4662,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
         is_proxy(&value)
     });
     def!("freshRealm", |sh, ctx: Ctx<'js>| -> Value<'js> {
-        let _ = &sh;
-        fresh_realm(&ctx)
+        fresh_realm(&ctx, &sh.gate)
     });
     def!("frameParent", |sh, ctx: Ctx<'js>| -> Result<Value<'js>> {
         if let Some(window) = sh.parent_window.borrow().as_ref()
@@ -4435,6 +4711,7 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     });
     def!("frameName", |sh| sh.window_name.borrow().clone());
     def!("setFrameName", |sh, name: String| {
+        sh.host.borrow_mut().set_window_name(&name);
         *sh.window_name.borrow_mut() = name;
     });
     def!("frameParentOrigin", |sh| Nullable(
@@ -4472,17 +4749,21 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
             )
         }
     );
-    // (-1: the parent document, for a `javascript:` URL.)
-    def!("frameNavigate", |sh, id: i64, url: String| {
-        let mut host = sh.host.borrow_mut();
-        match usize::try_from(id) {
-            Ok(id) => host.frame_navigate(NodeId::from_index(id), &url),
-            Err(_) => host.parent_navigate(&url),
-        }
+    def!("frameNavigate", |sh, id: u32, url: String| {
+        let id = NodeId::from_index(id as usize);
+        sh.host.borrow_mut().frame_navigate(id, &url)
     });
     def!("postToParent", |sh, json: String, target: String| {
         let message = posted(&sh, json);
         sh.host.borrow_mut().post_to_parent(message, &target)
+    });
+    // (0: the top window.)
+    def!("postToFrame", |sh,
+                         to: u32,
+                         json: String,
+                         target: String| {
+        let message = posted(&sh, json);
+        sh.host.borrow_mut().post_to_frame(to, message, &target);
     });
     def!("postToSibling", |sh,
                            key: String,

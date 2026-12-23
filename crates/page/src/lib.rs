@@ -106,6 +106,7 @@ mod lazy_images;
 mod motion;
 mod pdf;
 mod pipeline;
+mod policy;
 mod print;
 mod refresh;
 mod richtext;
@@ -115,8 +116,10 @@ mod selects;
 mod session;
 mod state;
 mod svg;
+mod targets;
 mod timelines;
 mod view_source;
+mod vitals;
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;

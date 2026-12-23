@@ -13,7 +13,7 @@ use lumen_common::dom::{Document, NodeId};
 use lumen_common::media::{MediaPlayer, VideoSurfaceRef};
 use lumen_common::msg::{ConsoleLevel, ConsoleMessage, EngineEvent};
 use lumen_common::net::{
-    Client, EventSourceEvent, Request, Tainting, WebSocketCommand, WebSocketEvent,
+    Client, Destination, EventSourceEvent, Request, Tainting, WebSocketCommand, WebSocketEvent,
 };
 use lumen_common::script::ScriptHost;
 use lumen_common::security::Sandbox;
@@ -50,6 +50,14 @@ pub(crate) struct PerfResource {
     pub transfer_size: u64,
     pub encoded_body_size: u64,
     pub decoded_body_size: u64,
+    pub fetch: Option<lumen_common::net::FetchTiming>,
+}
+
+/// A [`lumen_common::script::Vital`] at time `at` (ms since the origin).
+pub(crate) struct VitalRow {
+    pub id: u64,
+    pub at: f64,
+    pub vital: lumen_common::script::Vital,
 }
 
 /// One finished network request.
@@ -260,8 +268,15 @@ impl NetRealm for Shared {
     }
 
     fn blob(&self, href: &str) -> Option<ScriptResponse> {
+        let client = self.client();
+        // (Another realm's goes through the fetcher, which asks the policies.)
+        let own = self.blobs.borrow().contains_key(href);
+        if own && let Some(url) = client.csp.as_ref().and_then(|_| Url::parse(href).ok()) {
+            let request = Request::from_client(url, Destination::Other, &client);
+            request.check_policies().ok()?;
+        }
         crate::natives::blob_response(self, href)
-            .or_else(|| crate::net::fetch_blob(&*self.services.fetcher, &self.client(), href))
+            .or_else(|| crate::net::fetch_blob(&*self.services.fetcher, &client, href))
     }
 
     fn paused<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -624,7 +639,16 @@ pub(crate) struct Shared {
     pub ready_state: Cell<ReadyState>,
     /// `performance.now()` at the start and end of `DOMContentLoaded` and
     /// window `load` dispatch (0 = not yet): `performance.timing`.
-    pub nav_timing: Cell<[f64; 4]>,
+    pub nav_timing: Cell<[f64; 6]>,
+    /// Largest paints, layout shifts and long tasks, oldest first, as
+    /// `[kind, …]` rows (see `context.rs`), and the kinds observers wait
+    /// for (bits).
+    pub vitals: RefCell<std::collections::VecDeque<VitalRow>>,
+    pub vitals_wanted: Cell<u8>,
+    /// Script wants to know when the next frame is out (event timing).
+    pub frame_wanted: Cell<bool>,
+    /// The page uses the Navigation API (`navigation` chunk).
+    pub navigation_api: Cell<bool>,
     /// Finished subresources (PerformanceResourceTiming), newest last:
     /// bounded by `perf_limit` (250 like browsers by default).
     pub perf_resources: RefCell<VecDeque<PerfResource>>,
@@ -662,6 +686,11 @@ pub(crate) struct Shared {
     pub module_prefetch: Arc<crate::modprefetch::ModulePrefetch>,
     pub rejections: Rc<RefCell<Rejections>>,
     pub trusted: crate::trusted::State,
+    /// What `eval` asks before it evaluates a string.
+    pub gate: Rc<crate::csp::Gate>,
+    /// The nonces module scripts were allowed by, by URL: their imports have
+    /// them too. Empty without a content security policy.
+    pub module_nonces: RefCell<HashMap<String, String>>,
     /// The merged import map (`<script type="importmap">`).
     pub import_map: RefCell<crate::importmap::ImportMap>,
     /// One source copy per script compiled without function source.
@@ -752,6 +781,11 @@ impl Shared {
         }
     }
 
+    /// Milliseconds from the time origin to `at`.
+    pub fn since_origin(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.time_origin).as_secs_f64() * 1000.0
+    }
+
     /// Record a finished subresource and return its row id. Oldest rows are
     /// dropped beyond [`Shared::perf_limit`] (like the browser resource
     /// timing buffer).
@@ -778,6 +812,7 @@ impl Shared {
             transfer_size: resource.transfer_size,
             encoded_body_size: resource.encoded_body_size,
             decoded_body_size: resource.decoded_body_size,
+            fetch: resource.fetch.clone(),
         });
         let limit = self.perf_limit.get();
         while rows.len() > limit {
@@ -805,6 +840,10 @@ impl Shared {
         let realms = Rc::new(RealmRegistry::new());
         let doc_id = realms.register(host.clone());
         let (events_tx, events) = channel();
+        let time_origin = host
+            .borrow()
+            .navigation_timing()
+            .map_or_else(Instant::now, |t| t.start);
         Shared {
             host,
             services,
@@ -829,12 +868,16 @@ impl Shared {
             interrupted: Rc::new(Cell::new(false)),
             clock: Cell::new(None),
             last_pending: Cell::new(None),
-            time_origin: Instant::now(),
+            time_origin,
             raf_wanted: Cell::new(false),
             observers_active: Cell::new(false),
             visible: Cell::new(visible),
             ready_state: Cell::new(ReadyState::Loading),
-            nav_timing: Cell::new([0.0; 4]),
+            nav_timing: Cell::new([0.0; 6]),
+            vitals: RefCell::default(),
+            vitals_wanted: Cell::new(0),
+            frame_wanted: Cell::new(false),
+            navigation_api: Cell::new(false),
             perf_resources: RefCell::new(VecDeque::new()),
             perf_next_id: Cell::new(1),
             perf_limit: Cell::new(250),
@@ -853,6 +896,8 @@ impl Shared {
             module_prefetch: Arc::default(),
             rejections: Rc::new(RefCell::new(Vec::new())),
             trusted: Default::default(),
+            gate: Rc::default(),
+            module_nonces: RefCell::default(),
             stripped: RefCell::new(StrippedSources::default()),
             muted_scripts: RefCell::default(),
             import_map: RefCell::default(),

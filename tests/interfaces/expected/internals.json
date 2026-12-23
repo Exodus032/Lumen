@@ -1,0 +1,134 @@
+[
+[
+"upgrade",
+"ctor,attr v,connected,assoc fo,disabled true"
+],
+[
+"state",
+"[true,1,false,true,false,2,0]"
+],
+[
+"enable",
+"[\"disabled false\",true,true,\"[[\\\"n\\\",\\\"v\\\"]]\"]"
+],
+[
+"valid",
+"[true,true,true,\"\"]"
+],
+[
+"invalid",
+"[false,true,true,false,false,false,3,true,true,\"bad\",\"[object ValidityState]\"]"
+],
+[
+"no message",
+"TypeError: Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true."
+],
+[
+"bad anchor",
+"DOMException NotFoundError: Failed to execute 'setValidity' on 'ElementInternals': The Element argument should be a shadow-including inclusive descendant of the target element."
+],
+[
+"clear",
+"[true,\"\"]"
+],
+[
+"formdata value",
+"[[\"a\",\"1\"],[\"b\",\"f.txt3text/plain\"]]"
+],
+[
+"file value",
+"[[\"n\",\"g3\"]]"
+],
+[
+"null value",
+"0"
+],
+[
+"reset",
+"reset"
+],
+[
+"form attr",
+"[\"assoc other\",\"assoc fo\",true]"
+],
+[
+"remove",
+"[\"disconnected,assoc null\",\"connected,assoc other\"]"
+],
+[
+"own disabled",
+"disabled true"
+],
+[
+"states",
+"[true,\"rgb(1, 2, 3)\",false,\"rgb(0, 0, 0)\",0,\"[object CustomStateSet]\",[\"q\"]]"
+],
+[
+"again",
+"DOMException NotSupportedError: Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached."
+],
+[
+"div",
+"DOMException NotSupportedError: Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements."
+],
+[
+"unknown",
+"DOMException NotSupportedError: Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements."
+],
+[
+"plain",
+"DOMException NotSupportedError: Failed to read the 'form' property from 'ElementInternals': The target element is not a form-associated custom element."
+],
+[
+"plain2",
+"DOMException NotSupportedError: Failed to execute 'setFormValue' on 'ElementInternals': The target element is not a form-associated custom element."
+],
+[
+"plain3",
+"DOMException NotSupportedError: Failed to execute 'checkValidity' on 'ElementInternals': The target element is not a form-associated custom element."
+],
+[
+"plain states",
+true
+],
+[
+"aria",
+"[\"x\",\"button\",null,false,null]"
+],
+[
+"new",
+"ctor,connected,assoc fo"
+],
+[
+"create",
+"[\"ctor,assoc dd\",\"connected\"]"
+],
+[
+"disabled feature",
+"DOMException NotSupportedError: Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field."
+],
+[
+"formdata event",
+"[\"[[\\\"a\\\",\\\"1\\\"],[\\\"more\\\",\\\"2\\\"]]\",\"true,true,true\"]"
+],
+[
+"aria refs",
+"[null,null,\"z2,z1\",true,true,\"\",\"z1\",\"\",1,0,1,false]"
+],
+[
+"aria bad",
+"TypeError: Failed to set the 'ariaLabelledByElements' property on 'Element': The provided value cannot be converted to a sequence."
+],
+[
+"aria bad2",
+"TypeError: Failed to set the 'ariaActiveDescendantElement' property on 'Element': Failed to convert value to 'Element'."
+],
+[
+"aria bad3",
+"TypeError: Failed to set the 'ariaLabelledByElements' property on 'Element': The provided value cannot be converted to a sequence."
+],
+[
+"table finished",
+"yes"
+]
+]

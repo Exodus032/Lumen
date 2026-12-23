@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
+use lumen_common::csp::{Csp, Directive};
 use lumen_common::display::FrameContentRef;
 use lumen_common::dom::NodeId;
 use lumen_common::geom::{Point, Rect, Size};
@@ -34,6 +35,7 @@ use lumen_common::security::{DocSecurity, FrameContainer, Sandbox, parse_origin}
 use lumen_common::{Origin, Url};
 
 use crate::engine::{Content, Engine, Waker};
+use crate::targets::Place;
 
 /// How far beyond the viewport a `loading=lazy` frame may sit before it is
 /// allowed to load (the browser's lazy-load margin).
@@ -52,6 +54,8 @@ pub(crate) struct FrameSpec {
     /// The `allow` attribute.
     allow: Option<String>,
     loading: String,
+    /// An `<object>` or `<embed>`.
+    plugin: bool,
 }
 
 impl PartialEq for FrameSpec {
@@ -109,6 +113,7 @@ impl FrameSpec {
                 sandbox: Sandbox::NONE,
                 allow: None,
                 loading: String::new(),
+                plugin: true,
             };
             return Some(spec);
         }
@@ -134,6 +139,7 @@ impl FrameSpec {
             sandbox: el.attr("sandbox").map(Sandbox::parse).unwrap_or_default(),
             allow: el.attr("allow").map(str::to_owned),
             loading: el.attr("loading").unwrap_or("").trim().to_ascii_lowercase(),
+            plugin: false,
         })
     }
 
@@ -143,12 +149,17 @@ impl FrameSpec {
     }
 
     /// What the frame's documents inherit in a document of `parent`.
-    fn container(&self, parent: &DocSecurity, csp: Vec<String>) -> FrameContainer {
+    fn container(&self, parent: &DocSecurity, csp: Option<Arc<Csp>>) -> FrameContainer {
         let inherits = self.srcdoc.is_some() || self.about_blank();
         FrameContainer {
             sandbox: parent.sandbox | self.sandbox,
             allow: self.allow.clone(),
             csp,
+            directive: if self.plugin {
+                Directive::ObjectSrc
+            } else {
+                Directive::FrameSrc
+            },
             src: if inherits {
                 parent.origin.clone()
             } else {
@@ -157,11 +168,6 @@ impl FrameSpec {
             parent: parent.clone(),
         }
     }
-}
-
-/// What frames inherit of `doc`'s content security policies.
-fn inherited_csp(doc: &lumen_common::dom::Document) -> Vec<String> {
-    doc.csp_policies().map(str::to_owned).collect()
 }
 
 /// The security facts of a loaded document.
@@ -232,8 +238,7 @@ pub(crate) enum FrameMessage {
         origin: String,
         target: Option<Origin>,
     },
-    /// Navigate the frame (`contentWindow.location`); from a child:
-    /// `parent.location = "javascript:…"`.
+    /// Navigate the frame (`contentWindow.location`).
     Navigate { url: Url, initiator: Initiator },
     /// Child → parent: the frame shows a document at `url` of `origin` now.
     Committed { url: Url, origin: Origin },
@@ -438,14 +443,6 @@ impl FrameBridge {
                 target: post_target(target, sender),
             })
         })
-    }
-
-    /// `parent.location = "javascript:…"`: the parent's engine runs it if
-    /// its document has the initiator's origin.
-    pub fn navigate_parent(&self, url: Url, initiator: Initiator) -> bool {
-        self.parent
-            .as_ref()
-            .is_some_and(|parent| parent.send(FrameMessage::Navigate { url, initiator }))
     }
 }
 
@@ -658,7 +655,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let csp = inherited_csp(&state.borrow().doc);
+                let csp = state.borrow().doc.csp.clone();
                 let container = slot.spec.container(&security, csp);
                 let (commands, events, messages, from_child, local) = match factory {
                     Some(factory) => spawn_local(
@@ -674,6 +671,7 @@ impl Engine {
                         srcdoc,
                         container,
                         slot.spec.name.clone(),
+                        &self.place,
                         factory,
                     ),
                     None => {
@@ -695,6 +693,7 @@ impl Engine {
                             srcdoc,
                             container,
                             slot.spec.name.clone(),
+                            &self.place,
                         );
                         (c, e, m, f, None)
                     }
@@ -913,9 +912,6 @@ impl Engine {
                         });
                     }
                 }
-                FrameMessage::Navigate { url, initiator } => {
-                    self.script_url_from(&url, &initiator);
-                }
                 FrameMessage::Committed { url, origin } => {
                     if let Some(slot) = self.frames.iter_mut().find(|s| s.element == element) {
                         slot.url = url;
@@ -942,7 +938,7 @@ impl Engine {
                     }
                 }
                 // Only ever sent parent → child.
-                FrameMessage::SiblingPost { .. } => {}
+                FrameMessage::SiblingPost { .. } | FrameMessage::Navigate { .. } => {}
             }
         }
         for (element, event) in events {
@@ -990,8 +986,9 @@ impl Engine {
             self.scale,
             None,
             slot.spec
-                .container(&security, inherited_csp(&state.borrow().doc)),
+                .container(&security, state.borrow().doc.csp.clone()),
             slot.spec.name.clone(),
+            &self.place,
         );
         for command in [
             EngineCommand::Resize {
@@ -1154,11 +1151,16 @@ impl Engine {
             } => self.open_from_frame(sandbox, url, disposition, post, initiator),
             // A frame's popup opens as a plain new tab (the frame realm is
             // not reachable through the shell's window routing).
-            EngineEvent::OpenPopup { url, initiator, .. } => {
+            EngineEvent::OpenPopup {
+                url,
+                post,
+                initiator,
+                ..
+            } => {
                 let Some(i) = index(self) else { return };
                 let sandbox = self.frames[i].sandbox;
                 let disposition = Disposition::NewForegroundTab;
-                self.open_from_frame(sandbox, url, disposition, None, initiator);
+                self.open_from_frame(sandbox, url, disposition, post, initiator);
             }
             EngineEvent::WindowMessage { .. }
             | EngineEvent::CloseWindow(_)
@@ -1321,7 +1323,7 @@ impl Engine {
                     let _ = rt.commands.send(EngineCommand::Navigate {
                         initiator: match url.scheme() {
                             "file" => Initiator::LocalFile,
-                            _ => Initiator::Origin(self.frames[i].origin.clone()),
+                            _ => Initiator::Origin(self.frames[i].origin.clone().into()),
                         },
                         url,
                         kind: LoadKind::ScriptReload,
@@ -1334,6 +1336,8 @@ impl Engine {
             | EngineEvent::TitleChanged(_)
             | EngineEvent::LoadStarted { .. }
             | EngineEvent::DocumentOrigin(_)
+            | EngineEvent::NavigationEntry { .. }
+            | EngineEvent::NavigationState(_)
             | EngineEvent::Exited => {}
             // Only produced for an automation `@frame` eval.
             EngineEvent::EvalResult(result) => self.emit(EngineEvent::EvalResult(result)),
@@ -1748,6 +1752,7 @@ pub(crate) struct StartEnv {
     scale: f32,
     visible: bool,
     color_scheme: lumen_common::style::ColorScheme,
+    place: Place,
 }
 
 impl StartEnv {
@@ -1761,6 +1766,7 @@ impl StartEnv {
             scale: engine.scale,
             visible: engine.visible,
             color_scheme: engine.color_scheme,
+            place: engine.place.clone(),
         }
     }
 }
@@ -1787,6 +1793,7 @@ pub(crate) fn install_frame_starter(
         scale,
         visible,
         color_scheme,
+        place,
     } = env;
     let starter: Rc<dyn Fn(NodeId) -> bool> = Rc::new(move |element| {
         let Some(state) = weak.upgrade() else {
@@ -1828,8 +1835,9 @@ pub(crate) fn install_frame_starter(
             size,
             scale,
             Some(String::new()),
-            spec.container(&security, inherited_csp(&state.borrow().doc)),
+            spec.container(&security, state.borrow().doc.csp.clone()),
             spec.name.clone(),
+            &place,
             factory,
         );
         let Some(mut local) = local else {
@@ -1877,7 +1885,7 @@ pub(crate) fn install_frame_starter(
 /// in `ancestors`.
 fn ancestors_within(parent: &Initiator, ancestors: &[Origin]) -> Vec<Origin> {
     let parent = match parent {
-        Initiator::Origin(origin) => origin.clone(),
+        Initiator::Origin(source) => source.origin.clone(),
         Initiator::Browser | Initiator::LocalFile => Origin::new_opaque(),
     };
     std::iter::once(parent)
@@ -1911,6 +1919,7 @@ fn spawn_local(
     srcdoc: Option<String>,
     container: FrameContainer,
     frame_name: String,
+    place: &Place,
     factory: ContextFactory,
 ) -> (
     Sender<EngineCommand>,
@@ -1933,7 +1942,9 @@ fn spawn_local(
         // Same thread: the parent owns both `commands` and the engine.
         gone: None,
     };
+    let place = place.of_frame(&frame_name, container.src.clone(), port.wake.clone());
     let mut engine = Engine::new(services, tab, sink, port);
+    engine.place = place;
     engine.frame_top = Some(top);
     engine.frame_referrer = Some(referrer);
     engine.frame_ancestors = ancestors;
@@ -1944,7 +1955,6 @@ fn spawn_local(
         wake: parent_wake,
         container,
     });
-    engine.frame_name = Some(frame_name);
     engine.frame_inbox = Some(frame_inbox);
     engine.context_factory = Some(factory);
     engine.viewport = viewport;
@@ -1973,6 +1983,7 @@ fn spawn_child(
     srcdoc: Option<String>,
     container: FrameContainer,
     frame_name: String,
+    place: &Place,
 ) -> (
     Sender<EngineCommand>,
     Receiver<EngineEvent>,
@@ -1980,6 +1991,7 @@ fn spawn_child(
     Receiver<FrameMessage>,
 ) {
     let (commands, port) = crate::engine::command_channel("lumen-frame");
+    let place = place.of_frame(&frame_name, container.src.clone(), port.wake.clone());
     let (events, event_rx) = mpsc::channel::<EngineEvent>();
     let (messages, frame_inbox) = mpsc::channel::<FrameMessage>();
     let (parent_tx, from_child) = mpsc::channel::<FrameMessage>();
@@ -1994,6 +2006,7 @@ fn spawn_child(
         .stack_size(crate::TAB_STACK_SIZE)
         .spawn(move || {
             let mut engine = Engine::new(services, tab, sink, port);
+            engine.place = place;
             engine.frame_top = Some(child_top);
             engine.frame_referrer = Some(child_referrer);
             engine.frame_ancestors = ancestors;
@@ -2004,7 +2017,6 @@ fn spawn_child(
                 wake,
                 container,
             });
-            engine.frame_name = Some(frame_name);
             engine.frame_inbox = Some(frame_inbox);
             engine.viewport = viewport;
             engine.scale = scale;

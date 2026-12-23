@@ -1,0 +1,84 @@
+// The Navigation API within one document.
+window.AFTER_LOAD = true;
+async function run() {
+  const later = (ms = 0) => new Promise(r => setTimeout(r, ms));
+  const log = [], take = () => log.splice(0).join(' ');
+  const cls = o => Object.prototype.toString.call(o);
+  const short = u => (u ? u.replace(/^https?:\/\/[^/]+/, '') : u);
+  const work = document.getElementById('work');
+  let plan = null;
+  navigation.onnavigate = e => {
+    log.push(`navigate:${e.navigationType}:${short(e.destination.url)}:${[e.canIntercept, e.cancelable, e.hashChange, e.userInitiated, e.destination.sameDocument].map(Number).join('')}:${e.info}`);
+    if (plan) plan(e);
+  };
+  navigation.addEventListener('navigatesuccess', () => log.push('success'));
+  navigation.addEventListener('navigateerror', e => log.push(`error:${e.error && e.error.name}:${e.message}`));
+  navigation.addEventListener('currententrychange', e => log.push(`change:${e.navigationType}:${short(e.from.url)}>${short(navigation.currentEntry.url)}`));
+  addEventListener('popstate', e => log.push(`popstate:${JSON.stringify(e.state)}`));
+  addEventListener('hashchange', () => log.push('hashchange'));
+  const step = async (label, f) => { let v; try { v = await f(); } catch (e) { v = failure(e); } await later(60); results.push([label, show([v === undefined ? null : v, take()])]); };
+  const settled = async r => { const one = p => Promise.race([p.then(e => short(e.url), e => `${e.name}: ${e.message}`), later(300).then(() => 'pending')]); return [await one(r.committed), await one(r.finished)]; };
+  const start = navigation.currentEntry;
+
+  t('objects', () => [cls(navigation), navigation instanceof EventTarget, cls(start), start.index, start.url === location.href, start.sameDocument, start.getState(), /^[0-9a-f-]{36}$/.test(start.key), start.id === start.key, navigation.canGoBack, navigation.canGoForward, navigation.transition, navigation.entries().length, navigation.entries()[0] === start, cls(navigation.activation), navigation.activation.navigationType, navigation.activation.entry === start]);
+  t('constructors', () => [Navigation, NavigationHistoryEntry, NavigationDestination, NavigationTransition].map(C => { try { new C(); } catch (e) { return failure(e); } }));
+  t('NavigateEvent', () => new NavigateEvent('navigate', { signal: AbortSignal.abort() }).type);
+  await step('pushState', () => { history.pushState({ a: 1 }, '', '/p1'); });
+  t('after push', () => [navigation.currentEntry.index, navigation.canGoBack, navigation.entries().length, start.index, navigation.currentEntry !== start]);
+  await step('replaceState', () => { const { key, id } = navigation.currentEntry; history.replaceState(2, '', '/p2'); return [navigation.currentEntry.key === key, navigation.currentEntry.id === id]; });
+  await step('hash', () => { location.hash = 'x'; });
+  await step('same hash', () => { location.href = '#x'; });
+  await step('navigate fragment', () => settled(navigation.navigate('#y', { state: { s: 1 }, info: 'hi' })));
+  t('state', () => navigation.currentEntry.getState());
+  await step('update state', () => { navigation.updateCurrentEntry({ state: { s: 2 } }); return navigation.currentEntry.getState(); });
+  await step('back', () => settled(navigation.back({ info: 'b' })));
+  await step('history.back', async () => { history.back(); await later(120); return [short(location.href), navigation.currentEntry.index]; });
+  await step('forward', () => settled(navigation.forward()));
+  await step('traverseTo', () => settled(navigation.traverseTo(start.key)));
+  await step('traverseTo itself', () => settled(navigation.traverseTo(start.key)));
+  await step('traverseTo nothing', () => settled(navigation.traverseTo('nope')));
+  await step('back at the start', () => settled(navigation.back()));
+  const old = navigation.entries()[1];
+  old.ondispose = () => log.push('dispose');
+  await step('push disposes', () => { history.pushState(null, '', '/q'); return [navigation.entries().length, old.index, old.url, old.key]; });
+
+  plan = e => e.preventDefault();
+  await step('prevented hash', () => { location.hash = 'no'; return short(location.href); });
+  await step('prevented pushState', () => { history.pushState(null, '', '/no'); return short(location.href); });
+  await step('prevented navigate', () => settled(navigation.navigate('/no2')));
+  await step('prevented back', async () => { const r = await settled(navigation.back()); return [r, short(location.href)]; });
+
+  plan = e => e.intercept({ handler() { log.push(`handler:${short(location.href)}:${cls(navigation.transition)}`); return later(20).then(() => { log.push('done'); }); } });
+  await step('intercept navigate', () => settled(navigation.navigate('/i1', { state: 5 })));
+  t('intercepted state', () => [navigation.currentEntry.getState(), history.state, navigation.transition]);
+  await step('intercept location', async () => { location.href = '/i2'; const a = short(location.href); await later(80); return a; });
+  await step('intercept pushState', async () => { history.pushState('st', '', '/i3'); const a = [short(location.href), history.state]; await later(80); return a; });
+  await step('intercept back', () => settled(navigation.back()));
+  await step('intercept reload', () => settled(navigation.reload({ info: 'r' })));
+  await step('intercept link', async () => { work.innerHTML = '<a id="l" href="/i4">x</a>'; document.getElementById('l').click(); await later(80); return short(location.href); });
+  await step('intercept form', async () => { work.innerHTML = '<form id="f" action="/i5"><input name="q" value="a b"></form>'; document.getElementById('f').requestSubmit(); await later(80); return short(location.href); });
+  await step('intercept post', async () => { plan = e => { log.push(String(e.formData && [...e.formData])); e.intercept(); }; work.innerHTML = '<form id="f" action="/i6" method="post"><input name="q" value="a b"></form>'; document.getElementById('f').submit(); await later(80); return short(location.href); });
+  plan = e => e.intercept({ handler: () => Promise.reject(new RangeError('bad')) });
+  await step('failing handler', () => settled(navigation.navigate('/f1')));
+  plan = e => e.intercept({ handler: () => new Promise(() => {}) });
+  let slow;
+  await step('interrupted', async () => { slow = navigation.navigate('/s1'); await later(20); plan = null; history.pushState(null, '', '/s2'); return settled(slow); });
+  plan = e => e.intercept({ async precommitHandler(c) { log.push(`pre:${short(location.href)}`); await later(10); if (e.destination.url.endsWith('r')) c.redirect('/redirected'); }, handler() { log.push(`post:${short(location.href)}`); } });
+  await step('precommit', () => settled(navigation.navigate('/c1')));
+  await step('precommit redirect', () => settled(navigation.navigate('/cr')));
+  plan = e => e.intercept({ precommitHandler: () => Promise.reject(new Error('stop')) });
+  await step('precommit fails', async () => [await settled(navigation.navigate('/c2')), short(location.href)]);
+  plan = null;
+  await step('bad url', () => settled(navigation.navigate('http://[')));
+  await step('bad state', () => settled(navigation.navigate('#z', { state() {} })));
+  await step('bad history', () => navigation.navigate('#z', { history: 'x' }));
+  await step('no arguments', () => navigation.navigate());
+  await step('update nothing', () => navigation.updateCurrentEntry({}));
+  await step('late intercept', async () => { let ev; plan = e => { ev = e; }; location.hash = 'late'; plan = null; ev.intercept(); });
+  plan = e => { e.preventDefault(); e.intercept(); };
+  await step('intercept canceled', () => { location.hash = 'late2'; });
+  plan = e => { log.push(`${e.canIntercept}`); e.preventDefault(); };
+  await step('other origin', () => { location.href = 'http://example.invalid/'; });
+  plan = null;
+  history.replaceState(null, '', '/navigation');
+}

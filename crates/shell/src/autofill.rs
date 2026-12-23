@@ -26,7 +26,7 @@
 //! store, so nothing of it reaches the disk.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use lumen_common::address::Address;
@@ -124,13 +124,47 @@ struct Entry {
     value: String,
     count: u32,
     last_used: u64,
+    /// Its line in the file ([`encrypt`]ed), while that is current.
+    sealed: Option<String>,
+}
+
+impl Entry {
+    /// The entry of a clear line `name \t value \t count \t last_used`.
+    fn parse(line: &str) -> Option<Entry> {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [name, value, count, used] = f.as_slice() else {
+            return None;
+        };
+        Some(Entry {
+            name: unescape(name),
+            value: unescape(value),
+            count: count.parse().ok()?,
+            last_used: used.parse().ok()?,
+            sealed: None,
+        })
+    }
+
+    fn seal(&mut self) -> Option<&str> {
+        if self.sealed.is_none() {
+            self.sealed = encrypt(&format!(
+                "{}\t{}\t{}\t{}",
+                escape(&self.name),
+                escape(&self.value),
+                self.count,
+                self.last_used
+            ));
+        }
+        self.sealed.as_deref()
+    }
 }
 
 /// Values typed into named fields of submitted forms (Chrome's
 /// "Autocomplete entries"), keyed by field name across sites.
 #[derive(Debug)]
 pub struct AutocompleteStore {
-    entries: Mutex<Vec<Entry>>,
+    /// Read by a thread of its own (Windows takes 0.2 ms to decrypt one);
+    /// whoever needs them earlier waits.
+    entries: Arc<OnceLock<Mutex<Vec<Entry>>>>,
     /// `None`: memory only (incognito, tests).
     path: Option<PathBuf>,
 }
@@ -143,47 +177,64 @@ impl AutocompleteStore {
 
     pub fn in_memory() -> AutocompleteStore {
         AutocompleteStore {
-            entries: Mutex::default(),
+            entries: Arc::default(),
             path: None,
         }
     }
 
-    /// Load `path` (missing or damaged lines are skipped; expired entries
-    /// dropped).
+    /// Load `path` (damaged lines are skipped, expired entries dropped). A
+    /// file of an older version, with clear lines or all entries in one, is
+    /// rewritten at once.
     pub fn load(path: Option<PathBuf>) -> AutocompleteStore {
+        let entries = Arc::<OnceLock<_>>::default();
+        if let Some(path) = path.clone() {
+            let read = Arc::clone(&entries);
+            let start = move || {
+                read.get_or_init(|| Mutex::new(AutocompleteStore::read(&path)));
+            };
+            let thread = std::thread::Builder::new().name("lumen-autofill".to_owned());
+            // (Without a thread it is read at the first use.)
+            let _ = thread.spawn(start);
+        }
+        AutocompleteStore { entries, path }
+    }
+
+    fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
+        lock(self.entries.get_or_init(|| {
+            Mutex::new(
+                self.path
+                    .as_deref()
+                    .map(AutocompleteStore::read)
+                    .unwrap_or_default(),
+            )
+        }))
+    }
+
+    fn read(path: &Path) -> Vec<Entry> {
         let now = now_secs();
         let mut entries = Vec::new();
-        if let Some(mut text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            // (A line of an old file has four parts.)
-            if let Some(("e", blob)) = text.trim_end().split_once('\t')
-                && !blob.contains('\t')
-            {
-                text = decrypt(blob).unwrap_or_default();
-            }
-            for line in text.lines() {
-                let f: Vec<&str> = line.split('\t').collect();
-                let [name, value, count, used] = f.as_slice() else {
-                    continue;
-                };
-                let (Ok(count), Ok(last_used)) = (count.parse(), used.parse::<u64>()) else {
-                    continue;
-                };
-                if now.saturating_sub(last_used) > RETENTION_SECS {
-                    continue;
+        let mut old = false;
+        let file = std::fs::read(path).unwrap_or_default();
+        for line in String::from_utf8_lossy(&file).lines() {
+            let sealed = line.strip_prefix("e\t").filter(|l| !l.contains('\t'));
+            let clear = match sealed {
+                Some(blob) => decrypt(blob).unwrap_or_default(),
+                None => line.to_owned(),
+            };
+            let single = sealed.filter(|_| !clear.contains('\n'));
+            old |= single.is_none();
+            for mut entry in clear.lines().filter_map(Entry::parse) {
+                if now.saturating_sub(entry.last_used) <= RETENTION_SECS {
+                    entry.sealed = single.map(str::to_owned);
+                    entries.push(entry);
                 }
-                entries.push(Entry {
-                    name: unescape(name),
-                    value: unescape(value),
-                    count,
-                    last_used,
-                });
             }
         }
         entries.truncate(MAX_ENTRIES);
-        AutocompleteStore {
-            entries: Mutex::new(entries),
-            path,
+        if old {
+            AutocompleteStore::save(path, &mut entries);
         }
+        entries
     }
 
     /// Whether the store writes to disk.
@@ -192,7 +243,7 @@ impl AutocompleteStore {
     }
 
     pub fn len(&self) -> usize {
-        lock(&self.entries).len()
+        self.entries().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -205,7 +256,7 @@ impl AutocompleteStore {
         if pairs.is_empty() {
             return;
         }
-        let mut entries = lock(&self.entries);
+        let mut entries = self.entries();
         for (name, value) in pairs {
             match entries
                 .iter_mut()
@@ -214,12 +265,14 @@ impl AutocompleteStore {
                 Some(e) => {
                     e.count = e.count.saturating_add(1);
                     e.last_used = now;
+                    e.sealed = None;
                 }
                 None => entries.push(Entry {
                     name: name.clone(),
                     value: value.clone(),
                     count: 1,
                     last_used: now,
+                    sealed: None,
                 }),
             }
         }
@@ -227,14 +280,14 @@ impl AutocompleteStore {
             entries.sort_by_key(|e| std::cmp::Reverse(e.last_used));
             entries.truncate(MAX_ENTRIES);
         }
-        self.save(&entries);
+        self.save_all(&mut entries);
     }
 
     /// Values of field `name` starting with `prefix` (case-insensitive),
     /// most used first, at most `limit`.
     pub fn suggestions(&self, name: &str, prefix: &str, limit: usize) -> Vec<String> {
         let prefix = lower(prefix);
-        let entries = lock(&self.entries);
+        let entries = self.entries();
         let mut found: Vec<&Entry> = entries
             .iter()
             .filter(|e| e.name == name && lower(&e.value).starts_with(&prefix))
@@ -249,42 +302,40 @@ impl AutocompleteStore {
 
     /// Shift+Delete on a suggestion.
     pub fn remove(&self, name: &str, value: &str) -> bool {
-        let mut entries = lock(&self.entries);
+        let mut entries = self.entries();
         let before = entries.len();
         entries.retain(|e| !(e.name == name && e.value == value));
         let removed = entries.len() != before;
         if removed {
-            self.save(&entries);
+            self.save_all(&mut entries);
         }
         removed
     }
 
     /// "Clear browsing data" → autofill form data.
     pub fn clear(&self) {
-        let mut entries = lock(&self.entries);
+        let mut entries = self.entries();
         entries.clear();
-        self.save(&entries);
+        self.save_all(&mut entries);
     }
 
-    fn save(&self, entries: &[Entry]) {
-        let Some(path) = &self.path else { return };
+    fn save_all(&self, entries: &mut [Entry]) {
+        if let Some(path) = &self.path {
+            AutocompleteStore::save(path, entries);
+        }
+    }
+
+    fn save(path: &Path, entries: &mut [Entry]) {
         let mut text = String::new();
         for e in entries {
-            text.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
-                escape(&e.name),
-                escape(&e.value),
-                e.count,
-                e.last_used
-            ));
+            // Without an encrypted copy an entry is not written.
+            if let Some(blob) = e.seal() {
+                text.push_str("e\t");
+                text.push_str(blob);
+                text.push('\n');
+            }
         }
-        // Without an encrypted copy nothing is written.
-        let blob = if text.is_empty() {
-            None
-        } else {
-            encrypt(&text)
-        };
-        write_atomic(path, &blob.map(|b| format!("e\t{b}\n")).unwrap_or_default());
+        write_atomic(path, &text);
     }
 }
 
@@ -1354,6 +1405,33 @@ mod tests {
             "keyed by name"
         );
         assert!(store.remove("city", "Paris"));
+        assert_eq!(store.suggestions("city", "", 6), ["Prague"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Files of older versions (a clear line per entry; one encrypted line
+    /// with all) are encrypted entry by entry when they are first read, and a
+    /// damaged line loses only itself.
+    #[test]
+    fn older_entry_files_are_rewritten_and_damage_stays_small() {
+        let dir = temp("older-entries");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("autocomplete.tsv");
+        let t = now_secs();
+        let clear = format!("city\tParis\t2\t{t}\nnonsense\ncity\tPrague\t1\t{t}\n");
+        let whole = format!("e\t{}\n", encrypt(&clear).unwrap());
+        for old in [clear, whole] {
+            std::fs::write(&path, old).unwrap();
+            let store = AutocompleteStore::load(Some(path.clone()));
+            assert_eq!(store.suggestions("city", "", 6), ["Paris", "Prague"]);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("Paris"), "{text}");
+            assert_eq!(text.lines().count(), 2);
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[40..44].copy_from_slice(b"\xff\xffzz");
+        std::fs::write(&path, bytes).unwrap();
+        let store = AutocompleteStore::load(Some(path));
         assert_eq!(store.suggestions("city", "", 6), ["Prague"]);
         let _ = std::fs::remove_dir_all(dir);
     }

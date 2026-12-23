@@ -8,14 +8,16 @@
 
 use std::ops::Range;
 
+use lumen_common::csp::{Directive, FetchCheck};
 use lumen_common::dom::{ChangeLog, Document, DomChange, ElementState, NodeId};
-use lumen_common::forms::{InputType, TextSelection};
+use lumen_common::forms::{EntryValue, InputType, TextSelection};
 use lumen_common::geom::{Point, Rect};
 use lumen_common::layout::{CaretLine, TextControlGeometry};
 use lumen_common::msg::{
     ConsoleLevel, ConsoleMessage, EngineEvent, SelectPopup, SelectPopupItem, TextInputState,
     ValidationMessage,
 };
+use lumen_common::net::Initiator;
 use lumen_common::script::{DomEvent, EventDetail, EventTarget, ScriptHost};
 use lumen_common::security::Sandbox;
 use lumen_common::style::Color;
@@ -23,6 +25,7 @@ use lumen_common::style::Color;
 use crate::editing::{self, History};
 use crate::forms::{self, Kind, PatternMiss, Patterns, Plan};
 use crate::state::{DocState, Task};
+use crate::targets::{Opening, opens_alone};
 
 /// Attributes whose change can alter form-derived flags or values.
 const FORM_ATTRS: [&str; 19] = [
@@ -108,6 +111,9 @@ pub(crate) struct FormUi {
     pub submitting: Option<NodeId>,
     /// `form.submit()` was called during that event.
     pub deferred_submit: bool,
+    /// What the next submission of a form sends instead of its controls'
+    /// entries (a `formdata` listener changed them).
+    pub entries: Option<(NodeId, Vec<(String, EntryValue)>)>,
     pub select: crate::selects::SelectUi,
     /// The native control with the keyboard focus inside the focused media
     /// element.
@@ -270,7 +276,7 @@ impl DocState {
         self.invalidate_control(element);
     }
 
-    fn sync_forms_flags(&mut self) {
+    pub(crate) fn sync_forms_flags(&mut self) {
         let misses = forms::sync(&mut self.doc, &self.forms.patterns);
         self.forms.pattern_misses.extend(misses);
         self.mark_log_seen();
@@ -296,6 +302,17 @@ impl DocState {
         let misses = forms::sync(&mut self.doc, &self.forms.patterns);
         self.forms.pattern_misses.extend(misses);
         self.mark_log_seen();
+    }
+
+    /// [`Self::sync_forms_pending`], and the tree `element` is in when script
+    /// has not inserted it yet (its changes are not logged).
+    pub fn sync_forms_around(&mut self, element: NodeId) {
+        self.sync_forms_pending();
+        if !self.doc.is_connected(element) {
+            let root = forms::tree_root(&self.doc, element);
+            let misses = forms::sync_tree(&mut self.doc, root, &self.forms.patterns);
+            self.forms.pattern_misses.extend(misses);
+        }
     }
 
     fn needs_form_sync(&self, log: &ChangeLog) -> bool {
@@ -546,27 +563,48 @@ impl DocState {
             return;
         }
         let boundary = forms::new_boundary();
-        match forms::plan_submission(&self.doc, form, submitter, coords, &boundary) {
-            Some(Plan::Open {
-                url,
-                disposition,
-                post,
-            }) => {
+        let changed = self.forms.entries.take().filter(|(f, _)| *f == form);
+        let changed = changed.map(|(_, entries)| entries);
+        match forms::plan_submission(&self.doc, form, submitter, coords, &boundary, changed) {
+            Some(Plan::Open { url, target, post }) => {
+                let mut url = url;
+                if let Some(csp) = self.doc.csp.clone() {
+                    let mut check = FetchCheck::new(csp.clone(), Directive::FormAction);
+                    check.source.0 = self.doc.url.to_string();
+                    if !check.allows(&url, None) {
+                        return;
+                    }
+                    url = csp.upgraded(&url).unwrap_or(url);
+                }
                 let gesture = self.forms.autofill.submitted();
                 if let Some(submitted) = crate::autofill::submitted(&self.doc, form, gesture) {
                     self.out.emit(EngineEvent::Autofill(
                         lumen_common::autofill::AutofillEvent::Submitted(submitted),
                     ));
                 }
-                let initiator = self.client().initiator;
-                self.emit(EngineEvent::OpenUrl {
+                let mut initiator = self.client().initiator;
+                if let Initiator::Origin(source) = &mut initiator {
+                    source.form = Some(self.doc.url.as_str().into());
+                }
+                let rel = self.doc.element(form).and_then(|e| e.attr("rel"));
+                self.open(Opening {
                     url,
-                    disposition,
                     post,
+                    target,
+                    noopener: opens_alone(rel),
                     initiator,
-                })
+                });
             }
-            Some(Plan::JavaScript(url)) => self.queue_script_url(url),
+            Some(Plan::JavaScript(url)) => {
+                let allowed = self
+                    .doc
+                    .csp
+                    .as_ref()
+                    .is_none_or(|csp| csp.allows_script_action(&url, self.doc.url.as_str()));
+                if allowed {
+                    self.queue_script_url(url);
+                }
+            }
             Some(Plan::Note(text)) => self.out.emit(EngineEvent::Console(ConsoleMessage {
                 level: ConsoleLevel::Info,
                 text,
@@ -679,7 +717,12 @@ impl DocState {
     pub fn show_bubble(&mut self, element: NodeId) {
         let mut misses = Vec::new();
         let text = forms::validity(&self.doc, element, &self.forms.patterns, &mut misses).message;
-        let Some(anchor) = self.border_box(element) else {
+        let at = self
+            .doc
+            .control(element)
+            .and_then(|c| c.internals.as_ref()?.anchor)
+            .unwrap_or(element);
+        let Some(anchor) = self.border_box(at) else {
             return;
         };
         self.out.emit(EngineEvent::Console(ConsoleMessage {

@@ -233,6 +233,7 @@ fn shape_hash(text: &str, font: &FontDescriptor, direction: Direction) -> u64 {
     font.style.hash(&mut hasher);
     font.scope.hash(&mut hasher);
     font.script.hash(&mut hasher);
+    font.axes.hash(&mut hasher);
     direction.hash(&mut hasher);
     hasher.finish()
 }

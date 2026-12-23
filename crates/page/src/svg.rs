@@ -261,7 +261,7 @@ fn write_subtree(
                 for attr in &el.attrs {
                     let name = attr.name.as_str();
                     if name == "style" {
-                        own_style = Some(attr.value.as_str());
+                        own_style = el.inline_style();
                         continue;
                     }
                     // The root's box paints with these.

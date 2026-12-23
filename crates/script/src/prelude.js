@@ -48,6 +48,10 @@ const memo = (o, k, make) => {
 };
 const KEY = Symbol('key');
 const I = { __proto__: null };
+// The realm's own, whatever script puts in their place (`N.evalPass` lets the
+// next string through).
+const evaluate = eval;
+I.NativeFunction = Function;
 // `window.event` (non-standard): the event whose listeners are running.
 let winEvent;
 const defineProps = (o, props) => {
@@ -72,7 +76,7 @@ const getters = (proto, map) => {
     }
   }
 };
-const illegal = () => { throw new TypeError('Illegal constructor'); };
+const illegal = name => { throw new TypeError(name ? `Failed to construct '${name}': Illegal constructor` : 'Illegal constructor'); };
 const domErr = (name, msg) => name === 'QuotaExceededError' ? (loadChunk('misc'), new I.QuotaExceededError(msg)) : new DOMException(msg || name, name);
 const str = v => (v === null ? 'null' : String(v));
 const nstr = v => (v == null ? '' : String(v));
@@ -306,7 +310,7 @@ function keepLoading(id) {
   const w = e && (e.s || e.r.deref());
   if (w) loadingImgs.set(id, w);
 }
-function setAttr(id, name, value) {
+function setAttr(id, name, value, cssom = false) {
   value = String(value);
   if (observers.length) {
     const regs = interested('attributes', id, String(name).toLowerCase());
@@ -314,7 +318,7 @@ function setAttr(id, name, value) {
   }
   const ce = I.ceAttr && I.ceAttr(id, String(name).toLowerCase());
   const media = I.mediaAttr && I.mediaAttr(id, String(name).toLowerCase());
-  if (N.setAttr(id, String(name), value)) keepLoading(id);
+  if (N.setAttr(id, String(name), value, cssom)) keepLoading(id);
   if (ce) ce(value);
   if (media) media(value);
   epoch++;
@@ -462,22 +466,27 @@ class Event {
   }
 }
 for (const [i, n] of ['NONE', 'CAPTURING_PHASE', 'AT_TARGET', 'BUBBLING_PHASE'].entries()) { Event[n] = i; Event.prototype[n] = i; }
-// Event subclasses read their members from the event's state.
+// Event subclasses keep their fields in the event's private state, as `$name`,
+// behind getters on the prototype (`'key' in KeyboardEvent.prototype`).
+const eventGetters = (proto, keys) => { for (const k of keys) { const f = '$' + k; getters(proto, { [k]() { return evs(this)[f]; } }); } };
+// Those of the classes below wait for the first event or the first use of
+// a class by name.
+let eventMembers = [];
+function installEvents() { const l = eventMembers; eventMembers = null; for (let i = 0; i < l.length; i += 2) eventGetters(l[i], l[i + 1]); }
 const evClass = (Base, name, fields, extra) => {
   const keys = Object.keys(fields);
   const C = { [name]: class extends Base {
     constructor(type, init) {
       super(type, init);
       init = init || {};
-      const s = this[EV], f = s.fields || (s.fields = { __proto__: null });
       // (Platform events pass `[KEY]`: their members are exact, so a message
       // whose data is `undefined` keeps it.)
-      for (const k of keys) f[k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
+      if (eventMembers) installEvents();
+      const s = this[EV];
+      for (const k of keys) s['$' + k] = init[k] !== undefined || (init[KEY] && k in init) ? init[k] : fields[k];
     }
   } }[name];
-  // On the prototype, as in browsers: `JSON.stringify(event)` does not see
-  // them (`view` is the whole window).
-  for (const k of keys) Object.defineProperty(C.prototype, k, { get() { return evs(this).fields[k]; }, enumerable: true, configurable: true });
+  if (eventMembers) eventMembers.push(C.prototype, keys); else eventGetters(C.prototype, keys);
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   Object.defineProperty(C, 'length', { value: 1 });
   if (extra) defineProps(C.prototype, extra);
@@ -506,8 +515,9 @@ getters(MouseEvent.prototype, {
 const PointerEvent = evClass(MouseEvent, 'PointerEvent', { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, pointerType: 'mouse', isPrimary: true });
 const KeyboardEvent = evClass(UIEvent, 'KeyboardEvent', { key: '', code: '', location: 0, repeat: false, isComposing: false, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, keyCode: 0, charCode: 0 }, { getModifierState: modState });
 const CustomEvent = evClass(Event, 'CustomEvent', { detail: null }, {
-  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); evs(this).fields.detail = detail; },
+  initCustomEvent(type, bubbles, cancelable, detail) { this.initEvent(type, bubbles, cancelable); evs(this).$detail = detail; },
 });
+for (const [i, k] of ['STANDARD', 'LEFT', 'RIGHT', 'NUMPAD'].entries()) for (const o of [KeyboardEvent, KeyboardEvent.prototype]) Object.defineProperty(o, 'DOM_KEY_LOCATION_' + k, { value: i, enumerable: true });
 // The rarer event classes live in the `win` chunk (loaded before any use).
 
 function flatten(opts) { return typeof opts === 'boolean' ? { capture: opts } : opts || {}; }
@@ -523,7 +533,7 @@ class EventTarget {
     }
     type = String(type);
     if (type === 'storage' && t === G) N.storage(0, 7, '', '');
-    if (type === 'animationiteration') I.iterationEvents = true;
+    if (type === 'animationiteration' || type === 'webkitAnimationIteration') I.iterationEvents = true;
     if (type === 'devicechange' && I.perm) I.perm.watchDevices(t);
     let list = map.get(type);
     if (!list) map.set(type, (list = []));
@@ -547,6 +557,7 @@ class EventTarget {
     const i = list.findIndex(l => l.cb === cb && l.capture === capture && !l.handler);
     if (i >= 0) { list[i].removed = true; list.splice(i, 1); }
   }
+  when(type, options) { if (!arguments.length) throw new TypeError("Failed to execute 'when' on 'EventTarget': 1 argument required, but only 0 present."); loadChunk('observable'); return I.when(this == null ? G : this, type, options); }
   dispatchEvent(ev) {
     const s = evs(ev);
     if (s.dispatching) throw domErr('InvalidStateError', 'The event is already being dispatched.');
@@ -557,9 +568,13 @@ class EventTarget {
 
 // Event handler content/IDL attributes (`onclick`, `window.onload`, …).
 // Space-delimited name lists (cheaper than Sets of strings).
-const HANDLER_EVENTS = ' abort afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
+const HANDLER_EVENTS = ' abort beforetoggle command emptied gotpointercapture lostpointercapture selectstart transitionrun transitionstart webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend afterprint animationend animationiteration animationstart auxclick beforeinput beforeprint beforeunload blur cancel canplay canplaythrough change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange ended error focus focusin focusout formdata fullscreenchange fullscreenerror hashchange input invalid keydown keypress keyup languagechange load loadeddata loadedmetadata loadend loadstart message messageerror mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup offline online open pagehide pageshow paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup popstate progress ratechange readystatechange rejectionhandled reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange slotchange stalled storage submit suspend timeout timeupdate toggle transitionend unhandledrejection unload visibilitychange volumechange waiting webkitfullscreenchange webkitfullscreenerror wheel ';
 const WINDOW_REFLECTED = ' afterprint beforeprint beforeunload blur error focus hashchange languagechange load message messageerror offline online pagehide pageshow popstate rejectionhandled resize scroll storage unhandledrejection unload ';
 const windowReflected = type => WINDOW_REFLECTED.includes(' ' + type + ' ');
+// The old names a trusted event reaches listeners by that have none for the
+// real one: `webkitAnimationEnd` & co.
+const LEGACY_EVENTS = ['webkitAnimationEnd', 'webkitAnimationIteration', 'webkitAnimationStart', 'webkitTransitionEnd'];
+const legacyEvent = type => (type.startsWith('animation') || type === 'transitionend') && LEGACY_EVENTS.find(e => e.slice(6).toLowerCase() === type);
 function handlerEntry(t, type, create) {
   let hs = t[HS];
   if (!hs) {
@@ -573,8 +588,9 @@ function handlerEntry(t, type, create) {
     const target = t;
     h.l = { cb(ev) { return callHandler(target, h, ev); }, capture: false, once: false, passive: false, removed: false, handler: true };
     hs.set(type, h);
-    EventTarget.prototype.addEventListener.call(t, type, h.l.cb);
-    const list = t[LS].get(type);
+    const event = type.startsWith('webkit') && LEGACY_EVENTS.find(e => e.toLowerCase() === type) || type;
+    EventTarget.prototype.addEventListener.call(t, event, h.l.cb);
+    const list = t[LS].get(event);
     list[list.length - 1] = h.l;
   }
   return h;
@@ -688,8 +704,14 @@ function eventPath(target, type, ids) {
 function invoke(t, ev, phase, wantCapture) {
   const s = ev[EV];
   syncAttrHandler(t, s.type);
-  const list = t[LS] && t[LS].get(s.type);
-  if (!list || !list.length) return;
+  if (!t[LS]) return;
+  const type = s.type;
+  let list = t[LS].get(type);
+  if (!list || !list.length) {
+    const old = s.trusted && legacyEvent(type);
+    if (!old || !(list = t[LS].get(old)) || !list.length) return;
+    s.type = old;
+  }
   s.current = t;
   s.phase = phase;
   for (const l of list.slice()) {
@@ -706,7 +728,10 @@ function invoke(t, ev, phase, wantCapture) {
     s.passive = false;
     if (s.stopImm) break;
   }
+  s.type = type;
 }
+I.installEvents = () => { if (eventMembers) installEvents(); };
+I.listens = (t, type) => { syncAttrHandler(t, type); const list = t[LS] && t[LS].get(type); return !!list && list.length > 0; };
 function dispatch(target, ev) {
   const s = ev[EV];
   s.dispatching = true;
@@ -784,11 +809,14 @@ I.dispatchTrusted = (targetId, type, bubbles, cancelable, kind, d) => {
   }
   if ((kind !== 'plain' && kind !== 'submit') || type === 'input') init.composed = true;
   const ev = makeTrusted(C, type, bubbles, cancelable, init);
-  const ok = dispatch(target, ev);
+  let ok = dispatch(target, ev);
   if (kind === 'drag') return I.dragDone(type, ev, !ok, targetId);
   // `<form method=dialog>` closes its dialog (dom chunk).
-  if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); }
+  if (ok && type === 'submit' && targetId >= 0) { loadChunk('dom'); I.dialogSubmit(target, d.submitter); loadChunk('forms'); ok = I.formDataStep(target, d.submitter); }
+  if (ok && type === 'reset' && I.formReset) I.formReset(target);
   if ((type === 'load' || type === 'error') && targetId >= 0) loadingImgs.delete(targetId);
+  // (The legacy event after `beforeinput`; React listens to it.)
+  if (ok && type === 'beforeinput' && d.data && I.textInput) ok = I.textInput(target, d.data);
   if (type === 'resize' && I.checkMediaLists) I.checkMediaLists();
   if (I.ioEvent) I.ioEvent(type);
   if (!ok && kind === 'clipboard' && type !== 'paste') I.clipboardCommit(ev);
@@ -1124,15 +1152,14 @@ function htmlClass(name) {
     C = { [name]: class extends HTMLElement {} }[name];
     HTML_CLASSES[name] = C;
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
-    defineProps(G, { [name]: C });
     // Media classes need the `media` chunk (which loads `dom` itself).
     if (name === 'HTMLVideoElement' || name === 'HTMLAudioElement') loadChunk('media');
     const init = htmlInits[name];
     if (init) init(C.prototype);
     // (A layer of its own: `'sandbox' in iframe` must see what the chunk
     // adds to this prototype.)
-    else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!loaded.has('forms')) lazyLayer(C.prototype, 'forms'); }
-    else if (!loaded.has('dom')) lazyLayer(C.prototype, 'dom');
+    else if (FORM_CLASSES.includes(' ' + name + ' ')) { if (!('forms' in loaded)) lazyLayer(C.prototype, 'forms'); }
+    else if (!('dom' in loaded)) lazyLayer(C.prototype, 'dom');
   }
   return C;
 }
@@ -1149,10 +1176,17 @@ const HTML_CLASS_ENTRIES = 'HTMLAnchorElement:a HTMLAreaElement:area HTMLImageEl
   'HTMLPreElement:pre,listing,xmp HTMLBRElement:br HTMLHRElement:hr HTMLTableCaptionElement:caption HTMLTableColElement:col,colgroup ' +
   'HTMLPictureElement:picture HTMLMapElement:map HTMLLegendElement:legend HTMLDataListElement:datalist HTMLOptGroupElement:optgroup ' +
   'HTMLMenuElement:menu HTMLTrackElement:track HTMLParamElement:param HTMLUnknownElement: HTMLMediaElement: HTMLMarqueeElement:marquee ' +
-  'HTMLFrameSetElement:frameset';
+  'HTMLFrameSetElement:frameset HTMLFrameElement:frame HTMLDirectoryElement:dir HTMLFontElement:font';
 for (const entry of HTML_CLASS_ENTRIES.split(' ')) {
   const name = entry.slice(0, entry.indexOf(':'));
-  Object.defineProperty(G, name, { get() { return htmlClass(name); }, configurable: true });
+  // (Script that names a class may read its prototype's own properties: they
+  // are installed first.)
+  Object.defineProperty(G, name, { get() {
+    const C = htmlClass(name);
+    loadChunk(FORM_CLASSES.includes(` ${name} `) ? 'forms' : 'dom');
+    defineProps(G, { [name]: C });
+    return C;
+  }, configurable: true });
 }
 // Tag → class name, built on first element wrapper (an empty context keeps
 // only the compact entry table).
@@ -1384,7 +1418,7 @@ const console = lazyObject(() => lazyWin().console);
 // timers
 const timerCbs = new Map();
 function addTimer(cb, ms, args, repeat) {
-  if (typeof cb !== 'function') { const code = String(cb); cb = () => (0, eval)(code); }
+  if (typeof cb !== 'function') { const code = String(cb); cb = N.cspTimer(code) ? () => { N.evalPass(); evaluate(code); } : () => {}; }
   const id = N.timerAdd(+ms || 0, repeat);
   timerCbs.set(id, { cb, args, repeat });
   return id;
@@ -1418,18 +1452,19 @@ function navigate(url, replace, anchor) {
   if (/^\s*javascript:/i.test(url)) {
     let code = url.replace(/^\s*javascript:/i, '');
     try { code = decodeURIComponent(code); } catch (_) {}
-    if (I.trustedCode && (code = I.trustedCode(code)) === null) return;
-    setTimeout(() => (0, eval)(code), 0);
+    if (!N.cspUrl(code) || (I.trustedCode && (code = I.trustedCode(code)) === null)) return;
+    setTimeout(() => { N.evalPass(); evaluate(code); }, 0);
     return;
   }
-  if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(); }
+  if (I.navigateHook && !I.navigateHook(url, !!replace)) return;
+  if (N.navigate(url, !!replace, !!anchor)) { loadChunk('dom'); I.fragmentNavigated(replace); }
 }
 const viewportProp = i => () => N.viewport()[i];
 getters(G, {
   window() { return G; },
   self: [function () { return G; }, function () {}],
   frames() { I.syncNamedElements(); syncFrames(); return G; },
-  top() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.parentWindow().top; },
+  top() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.topWindow(); },
   parent() { if (!N.frameIsFrame()) return G; loadChunk('wc'); return I.parentWindow(); },
   opener: [function () { loadChunk('win'); return I.openerGet(); }, function (v) { loadChunk('win'); I.openerSet(v); }],
   frameElement() { return N.frameElement(); },
@@ -1572,10 +1607,16 @@ Object.defineProperty(G, 'globalThis', { value: G, writable: true, configurable:
 }
 defineProps(G, {
   console, navigator, performance,
-  EventTarget, Event, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent,
-  Node, CharacterData, Text, Comment, DocumentType, DocumentFragment, Element, HTMLElement, SVGElement, MathMLElement,
-  Document, HTMLDocument, NodeList, HTMLCollection, Window,
+  EventTarget, Event,
+  CharacterData, Text, Comment, DocumentType, DocumentFragment, SVGElement, MathMLElement,
+  HTMLDocument, NodeList, HTMLCollection, Window,
 });
+// Naming one of these installs the `dom` chunk's members first (scripts copy
+// and wrap their prototypes' own property descriptors).
+for (const C of [Node, Element, HTMLElement, Document, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, CustomEvent]) {
+  const { name } = C;
+  Object.defineProperty(G, name, { get() { if (!name.endsWith('Event')) loadChunk('dom'); else if (eventMembers) installEvents(); defineProps(G, { [name]: C }); return C; }, set(v) { defineProps(G, { [name]: v }); }, configurable: true });
+}
 // Chrome-UA pages (site interventions) have Chrome's `window.chrome`.
 if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // (HTML*Element globals are defined lazily by htmlClass().)
@@ -1585,11 +1626,11 @@ if (RAW_N.__chromeUa) G.chrome = lazyObject(() => lazyWin().chromeObj);
 // Names by chunk. (`natives::lazy_globals` cuts this statement out of the
 // script and answers `N.lazyOf(name)` from it: the table is not in the heap.)
 const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader WritableStream WritableStreamDefaultWriter TransformStream ReadableStreamDefaultController ReadableByteStreamController ReadableStreamBYOBRequest WritableStreamDefaultController TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextEncoderStream TextDecoderStream CompressionStream DecompressionStream;'
-  + 'audio AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
+  + 'audio AudioProcessingEvent OfflineAudioCompletionEvent Worklet AudioWorklet AudioParamMap AudioParam AudioNode AudioScheduledSourceNode AudioDestinationNode AudioListener PeriodicWave AudioBuffer BaseAudioContext AudioContext webkitAudioContext OfflineAudioContext webkitOfflineAudioContext GainNode OscillatorNode AudioBufferSourceNode ConstantSourceNode AnalyserNode BiquadFilterNode IIRFilterNode DelayNode DynamicsCompressorNode StereoPannerNode PannerNode ConvolverNode WaveShaperNode ChannelSplitterNode ChannelMergerNode MediaElementAudioSourceNode MediaStreamAudioSourceNode MediaStreamAudioDestinationNode ScriptProcessorNode AudioWorkletNode;'
   + 'net Cache CacheStorage caches fetch Headers Request Response XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload FormData Blob File FileReader AbortController AbortSignal TaskSignal TaskController Scheduler scheduler;'
   + 'url URL URLSearchParams TextEncoder TextDecoder;'
   + 'extra MutationObserver MutationRecord DOMParser XMLSerializer IntersectionObserver IntersectionObserverEntry PerformanceObserver PerformanceObserverEntryList ResizeObserver ResizeObserverEntry Gamepad GamepadButton GamepadHapticActuator GamepadPose GamepadEvent;'
-  + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry ElementInternals StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
+  + 'wc customElements ShadowRoot CSSStyleSheet Animation CSSAnimation CSSTransition CustomElementRegistry StyleSheet StyleSheetList CSSRuleList CSSRule CSSStyleRule CSSGroupingRule CSSMediaRule CSSSupportsRule CSSImportRule CSSFontFaceRule CSSKeyframesRule CSSKeyframeRule CSSPageRule CSSNamespaceRule CSSLayerBlockRule CSSLayerStatementRule CSSContainerRule MediaList AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline;'
   + 'intl Intl;'
   + 'xml XMLDocument XPathEvaluator XPathExpression XPathResult;'
   + 'urlpattern URLPattern;'
@@ -1601,7 +1642,7 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'extra ResizeObserverSize WebKitMutationObserver;'
   + 'forms HTMLAllCollection HTMLFormControlsCollection HTMLOptionsCollection;'
   + 'media TextTrack TextTrackCue TextTrackCueList TextTrackList TrackEvent VTTCue;'
-  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule;'
+  + 'wc AnimationPlaybackEvent CSSConditionRule CSSPropertyRule CSSScopeRule CSSNestedDeclarations CSSStartingStyleRule CSSCounterStyleRule CSSFontPaletteValuesRule CSSViewTransitionRule CSSPositionTryRule;'
   + 'svg SVGAnimatedEnumeration SVGAnimatedNumber SVGAnimatedTransformList SVGMetadataElement SVGPreserveAspectRatio SVGTransformList;'
   + 'svgmore SVGAngle SVGAnimatedBoolean SVGAnimatedInteger SVGAnimatedNumberList SVGNumber SVGNumberList SVGPointList SVGStringList SVGUnitTypes SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement;'
   + 'trusted trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory;'
@@ -1614,7 +1655,16 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
   + 'forms RadioNodeList ValidityState;'
   + 'perm PermissionStatus Permissions MediaDevices MediaDeviceInfo InputDeviceInfo Notification Geolocation GeolocationPosition GeolocationCoordinates GeolocationPositionError ClipboardItem;'
   + 'win CompositionEvent DragEvent BeforeUnloadEvent FormDataEvent MediaQueryListEvent SecurityPolicyViolationEvent VisualViewport visualViewport Navigator PluginArray MimeTypeArray NavigatorUAData Screen Crypto Performance PerformanceEntry PerformanceMark PerformanceMeasure Storage MediaQueryList matchMedia localStorage sessionStorage screen crypto CSS structuredClone postMessage getSelection location history Location History WheelEvent PageTransitionEvent ProgressEvent MessageEvent SubmitEvent StorageEvent ClipboardEvent DataTransfer AnimationEvent TransitionEvent cookieStore CookieStore CookieChangeEvent ScreenOrientation SpeechSynthesis SpeechSynthesisUtterance speechSynthesis External external BarProp locationbar menubar personalbar scrollbars statusbar toolbar Clipboard StorageManager PerformanceNavigation NetworkInformation MediaMetadata MediaSession Lock LockManager UserActivation BatteryManager CredentialsContainer MediaCapabilities WakeLock Scheduling;'
-  + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement;'
+  + 'svg SVGSVGElement SVGGraphicsElement SVGGeometryElement SVGTextContentElement SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGLength SVGRect SVGPoint SVGMatrix SVGTransform SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolylineElement SVGPolygonElement SVGGElement SVGUseElement SVGTextElement SVGTSpanElement SVGTextPathElement SVGImageElement SVGAElement SVGDefsElement SVGSymbolElement SVGMarkerElement SVGGradientElement SVGLinearGradientElement SVGRadialGradientElement SVGStopElement SVGPatternElement SVGClipPathElement SVGMaskElement SVGFilterElement SVGForeignObjectElement SVGTitleElement SVGDescElement SVGStyleElement SVGScriptElement SVGViewElement SVGSwitchElement SVGAnimateElement SVGAnimateTransformElement SVGAnimateMotionElement SVGSetElement SVGAnimationElement SVGMPathElement SVGTextPositioningElement;'
+  + 'internals ElementInternals CustomStateSet;'
+  + 'navigation navigation Navigation NavigateEvent NavigationActivation NavigationCurrentEntryChangeEvent NavigationDestination NavigationHistoryEntry NavigationPrecommitController NavigationTransition;'
+  + 'vitals PerformanceEventTiming LargestContentfulPaint LayoutShift LayoutShiftAttribution PerformanceLongTaskTiming TaskAttributionTiming VisibilityStateEntry;'
+  + 'highlight Highlight HighlightRegistry;'
+  + 'typed CSSStyleValue CSSNumericValue CSSUnitValue CSSNumericArray CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSKeywordValue CSSVariableReferenceValue CSSUnparsedValue CSSImageValue CSSTransformComponent CSSTranslate CSSScale CSSRotate CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent CSSTransformValue StylePropertyMapReadOnly StylePropertyMap;'
+  + 'observable Observable Subscriber;'
+  + 'reporting ReportingObserver ReportBody CSPViolationReportBody;'
+  + 'win EventCounts PerformanceServerTiming InputDeviceCapabilities TextEvent;'
+  + 'svgparts SVGLengthList SVGAnimatedLengthList SVGAnimatedAngle SVGAnimatedPreserveAspectRatio;'
   + 'idb indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBVersionChangeEvent;'
   + 'ws WebSocket EventSource CloseEvent;'
   + 'rtc RTCPeerConnection webkitRTCPeerConnection RTCSessionDescription RTCIceCandidate RTCDataChannel RTCDataChannelEvent RTCPeerConnectionIceEvent RTCPeerConnectionIceErrorEvent RTCCertificate RTCStatsReport RTCSctpTransport RTCDtlsTransport RTCIceTransport RTCError RTCErrorEvent RTCRtpSender RTCRtpReceiver RTCRtpTransceiver RTCTrackEvent MediaStreamEvent;'
@@ -1629,21 +1679,24 @@ const LAZY = 'streams ReadableStream ReadableStreamDefaultReader ReadableStreamB
 // removes the proxy again. Form-associated classes get such a layer for
 // the `forms` chunk when they are created.
 const layers = [];
-function lazyLayer(upper, chunk) {
+// `only`: the names (between spaces) that load it.
+function lazyLayer(upper, chunk, only) {
   const lower = Object.getPrototypeOf(upper);
-  const missing = k => typeof k === 'string' && !loaded.has(chunk) && !(k in lower);
-  layers.push([upper, lower, chunk]);
-  Object.setPrototypeOf(upper, new Proxy(lower, {
+  const missing = k => typeof k === 'string' && !(chunk in loaded) && (!only || only.includes(` ${k} `)) && !(k in lower);
+  const layer = new Proxy(lower, {
     get(t, k, r) { if (missing(k)) { loadChunk(chunk); return r[k]; } return Reflect.get(t, k, r); },
     set(t, k, v, r) { if (missing(k)) { loadChunk(chunk); r[k] = v; return true; } return Reflect.set(t, k, v, r); },
     has(t, k) { if (missing(k)) { loadChunk(chunk); return k in upper; } return Reflect.has(t, k); },
     getPrototypeOf() { return lower; },
-  }));
+  });
+  layers.push([upper, lower, chunk, layer]);
+  Object.setPrototypeOf(upper, layer);
 }
-const loaded = new Set();
+// (No `Set`: the page may have replaced its methods.)
+const loaded = { __proto__: null };
 function loadChunk(name) {
-  if (loaded.has(name)) return;
-  loaded.add(name);
+  if (name in loaded) return;
+  loaded[name] = true;
   const exports = N.chunk(name, I, N);
   // Chunks must never replace a global that already exists: the page may
   // have overridden a lazy API (keeping its own reference), or an earlier
@@ -1655,7 +1708,7 @@ function loadChunk(name) {
     if (proto && !Object.prototype.hasOwnProperty.call(proto, Symbol.toStringTag)) Object.defineProperty(proto, Symbol.toStringTag, { value: v.name, configurable: true });
     if (!Object.prototype.hasOwnProperty.call(G, k)) defineProps(G, { [k]: v });
   }
-  for (const [upper, lower, chunk] of layers) if (chunk === name) Object.setPrototypeOf(upper, lower);
+  for (const [upper, lower, chunk, layer] of layers) if (chunk === name && Object.getPrototypeOf(upper) === layer) Object.setPrototypeOf(upper, lower);
   if (name !== 'util') { loadChunk('util'); I.fixShapes(); }
 }
 // The lazy globals resolve through one proxy spliced in below
@@ -1689,7 +1742,7 @@ function loadChunk(name) {
     },
     has(t, k) {
       const chunk = lazy(k);
-      return (chunk && (!loaded.has(chunk) || Object.prototype.hasOwnProperty.call(G, k))) || Reflect.has(t, k);
+      return (chunk && (!(chunk in loaded) || Object.prototype.hasOwnProperty.call(G, k))) || Reflect.has(t, k);
     },
     getPrototypeOf() { return lower; },
   }));
@@ -1737,14 +1790,14 @@ Object.assign(I, {
   Event, EventTarget, Node, MutationRecordProto, mark() { epoch++; }, getHandler, setHandler, evClass,
   memo, illegal, nstr, toIndex, setAttr, removeAttr, nid, insertNode, removeNode, replaceChildrenWith, liveElements, pin,
   scrollPos, scrollToPoint, PointerEvent, ownState, HTMLElement, SVGElement, Element,
-  DocumentFragment, Document, HTML_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
+  DocumentFragment, Document, HTML_CLASSES, FORM_CLASSES, htmlInits, URLI, NS, promote, childListRecord, observed: () => observers.length > 0, adopt,
   adoptForeign, foreign, DOCID, OWNER, CACHE, table, weakIds, listenerIds, registry,
   HTMLDocument, liveNodes, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, docScope, CharacterData, Text, setData, NodeList, HTMLCollection, liveList, epoch: () => epoch,
   // Saved before page scripts run: `pattern_matches` must not use page code.
   RE: RegExp, reExec: RegExp.prototype.exec,
   dirty() { sweepDirty = true; },
   handlerProxy, elementProto, NODE_TRAPS, Comment,
-  loadChunk,
+  loadChunk, lazyLayer, addTimer,
   watch(p) { p.then(null, report); },
 });
 // Media element state lives in the `media` chunk: these stubs load it on the
@@ -1761,6 +1814,7 @@ I.mediaCloned = id => { const n = N.name(id); if ((n === 'video' || n === 'audio
 I.mediaInserted = id => { loadChunk('media'); if (I.mediaReady) I.mediaInserted(id); };
 I.mediaControl = (id, kind, value) => { loadChunk('media'); if (I.mediaReady) I.mediaControl(id, kind, value); };
 I.mediaEvents = (id, events) => { loadChunk('media'); if (I.mediaReady) I.mediaEvents(id, events); };
+I.cspViolation = (id, init) => { loadChunk('win'); I.violationEvent(id >= 0 && N.connected(id) ? wrap(id) : document, init); };
 // `message` events from another realm (`ScriptContext::deliver_message`).
 I.deliverMessage = (json, origin, fromParent, frame, sibling, win) => { loadChunk('win'); I.winDeliverMessage(json, origin, fromParent, frame, sibling, win); };
 I.popupClosed = h => { loadChunk('wc'); I.wcPopupClosed(h); };

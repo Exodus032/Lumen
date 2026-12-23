@@ -118,7 +118,11 @@ impl Header {
             String::from_utf8(bytes).ok()
         };
         let name = text()?;
-        let origin = if format == FORMAT { Some(text()?) } else { None };
+        let origin = if format == FORMAT {
+            Some(text()?)
+        } else {
+            None
+        };
         let len = file.stream_position().ok()?;
         Some(Header { name, origin, len })
     }

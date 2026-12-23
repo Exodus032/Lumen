@@ -2751,7 +2751,7 @@ impl App {
                 url,
                 initiator,
                 sandbox,
-            } => self.tabs.open_link(url, initiator, sandbox, now),
+            } => self.tabs.open_link(url, *initiator, sandbox, now),
             MenuAction::CopyAddress(url) => self.tabs.copy_to_clipboard(url.as_str()),
             MenuAction::Search(query) => {
                 let url = omnibox::search_url(&query, self.settings.search_template());
@@ -4691,6 +4691,8 @@ fn engine_redraw(event: &EngineEvent) -> Redraw {
         | EngineEvent::WindowMessage { .. }
         | EngineEvent::NavigatePopup { .. }
         | EngineEvent::DocumentOrigin(_)
+        | EngineEvent::NavigationEntry { .. }
+        | EngineEvent::NavigationState(_)
         | EngineEvent::EvalResult(_) => Redraw::None,
         // The tab-strip speaker: chrome changes only when the state flips,
         // which `TabManager` reports via `handled`.

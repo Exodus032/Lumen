@@ -2339,6 +2339,8 @@ pub struct FontFace {
     pub unicode_range: Arc<[(u32, u32)]>,
     pub display: FontDisplay,
     pub overrides: FontMetricOverrides,
+    /// `font-variation-settings`: under those of the element.
+    pub axes: Option<Arc<crate::text::FontAxes>>,
 }
 
 /// How well a face of a family matches a request (lower = better); the
@@ -2596,6 +2598,8 @@ pub struct ComputedStyle {
     pub font_scope: crate::text::FontScope,
     /// Of the closest `lang` attribute.
     pub font_script: crate::text::FontScript,
+    /// `font-variation-settings` and `font-optical-sizing`.
+    pub font_axes: Option<Arc<crate::text::FontAxes>>,
     pub line_height: LineHeight,
     /// px; `normal` = 0.
     pub letter_spacing: f32,
@@ -2865,6 +2869,7 @@ impl Default for ComputedStyle {
             font_style: FontStyle::Normal,
             font_scope: crate::text::FontScope::NONE,
             font_script: crate::text::FontScript::Common,
+            font_axes: None,
             line_height: LineHeight::Normal,
             letter_spacing: 0.0,
             word_spacing: 0.0,
@@ -3006,6 +3011,7 @@ impl ComputedStyle {
             font_style: parent.font_style,
             font_scope: parent.font_scope,
             font_script: parent.font_script,
+            font_axes: parent.font_axes.clone(),
             fill: parent.fill,
             stroke: parent.stroke,
             stroke_width: parent.stroke_width,
@@ -3282,9 +3288,30 @@ pub enum PseudoElement {
     ColorSwatchWrapper,
     /// `::-webkit-color-swatch`: `border` (width, color) and `border-radius`.
     ColorSwatch,
+    /// `::highlight(name)`: a custom highlight ([`Self::highlight`]).
+    Highlight(u16),
 }
 
+/// The names of custom highlights, in the order they were first met.
+static HIGHLIGHT_NAMES: std::sync::Mutex<Vec<Box<str>>> = std::sync::Mutex::new(Vec::new());
+/// Most names kept (they are never forgotten); further ones match nothing.
+const MAX_HIGHLIGHT_NAMES: usize = 4096;
+
 impl PseudoElement {
+    /// `::highlight(name)`; `None` when there are too many names.
+    pub fn highlight(name: &str) -> Option<PseudoElement> {
+        let mut names = HIGHLIGHT_NAMES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let i = names.iter().position(|n| **n == *name).or_else(|| {
+            (names.len() < MAX_HIGHLIGHT_NAMES && name.len() <= 256).then(|| {
+                names.push(name.into());
+                names.len() - 1
+            })
+        })?;
+        Some(PseudoElement::Highlight(i as u16))
+    }
+
     /// Every pseudo-element a [`StyleMap`] may hold a style of.
     pub const ALL: [PseudoElement; 12] = [
         PseudoElement::Before,
@@ -3338,6 +3365,8 @@ pub struct StyleMap {
     /// One bit per node index: the element has entries in `pseudo`. Most
     /// lookups are for elements without any; the bit spares them the hash.
     pseudo_owners: Vec<u64>,
+    /// The custom highlights some element has a style for.
+    highlights: Vec<PseudoElement>,
     engine: Option<Box<dyn Any + Send + Sync>>,
     /// Some applicable rule is gated by `@container`: the page must feed
     /// layout-measured container sizes back into the style engine and may
@@ -3373,6 +3402,7 @@ impl Clone for StyleMap {
             styles: self.styles.clone(),
             pseudo: self.pseudo.clone(),
             pseudo_owners: self.pseudo_owners.clone(),
+            highlights: self.highlights.clone(),
             engine: None,
             has_container_queries: self.has_container_queries,
             uses_font_metrics: self.uses_font_metrics,
@@ -3389,6 +3419,7 @@ impl StyleMap {
             styles: vec![None; node_count],
             pseudo: HashMap::new(),
             pseudo_owners: Vec::new(),
+            highlights: Vec::new(),
             engine: None,
             has_container_queries: false,
             uses_font_metrics: false,
@@ -3541,6 +3572,9 @@ impl StyleMap {
             self.pseudo_owners.resize(word + 1, 0);
         }
         self.pseudo_owners[word] |= 1 << (element.index() % 64);
+        if matches!(which, PseudoElement::Highlight(_)) && !self.highlights.contains(&which) {
+            self.highlights.push(which);
+        }
         let old = self.pseudo.insert((element, which), style);
         self.changed(element, Some(which), old, damage);
     }
@@ -3561,7 +3595,17 @@ impl StyleMap {
                     self.changed(element, Some(which), Some(old), StyleDamage::Relayout);
                 }
             }
+            for which in self.highlights.clone() {
+                if let Some(old) = self.pseudo.remove(&(element, which)) {
+                    self.changed(element, Some(which), Some(old), StyleDamage::Repaint);
+                }
+            }
         }
+    }
+
+    /// The custom highlights (`::highlight()`) with styles.
+    pub fn highlights(&self) -> &[PseudoElement] {
+        &self.highlights
     }
 
     /// Whether any pseudo-element style exists (lets layout skip lookups).

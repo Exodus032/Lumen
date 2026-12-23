@@ -234,3 +234,15 @@ fn keyframes_ease_one_by_one() {
     ]);
     page.close();
 }
+
+/// The serialized `animation` shorthand parses again: later writes to the same
+/// `style` count.
+#[test]
+fn inline_animations_change_again() {
+    let page = page("", "<div id=a></div>");
+    check(&page, &[
+        ("a.setAttribute('style', 'animation: 0.4s ease 0s 1 normal none running k; width: 1px'); a.style.animation = 'none'; a.style.length + ' ' + getComputedStyle(a).animationName", "12 none"),
+        ("a.style.animation = ''; a.getAttribute('style')", "width: 1px;"),
+    ]);
+    page.close();
+}
