@@ -159,7 +159,10 @@ fn font_shorthand_and_text_metrics() {
          const m = c.measureText('abcd'); \
          return [d, set, c.font, m.width, m.fontBoundingBoxAscent, m.actualBoundingBoxLeft].join('|'); })()",
     );
-    assert_eq!(out, "10px sans-serif|italic bold 20px Arial, sans-serif|italic bold 20px Arial, sans-serif|40|16|0");
+    assert_eq!(
+        out,
+        "10px sans-serif|italic bold 20px Arial, sans-serif|italic bold 20px Arial, sans-serif|40|16|0"
+    );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -313,7 +316,9 @@ fn offscreen_canvas_transfers_to_a_worker() {
     );
     // The sender is neutered once transferred.
     assert_eq!(
-        f.eval("(() => { try { off.getContext('2d'); return 'ok'; } catch (e) { return e.name; } })()"),
+        f.eval(
+            "(() => { try { off.getContext('2d'); return 'ok'; } catch (e) { return e.name; } })()"
+        ),
         "InvalidStateError"
     );
     let handle = {
@@ -386,9 +391,7 @@ fn create_image_bitmap_from_canvas() {
 #[test]
 fn to_data_url_and_to_blob() {
     let mut f = fixture();
-    let url = f.eval(
-        "(document.createElement('canvas').toDataURL('image/png'))",
-    );
+    let url = f.eval("(document.createElement('canvas').toDataURL('image/png'))");
     assert!(url.starts_with("data:image/png;base64,"), "{url}");
     assert_eq!(
         f.eval("(document.createElement('canvas').toDataURL('image/webp'))"),
@@ -465,15 +468,21 @@ fn tainted_canvases_cannot_be_read() {
     let tainted = "The canvas has been tainted by cross-origin data.";
     assert_eq!(
         f.eval("why(() => c.getImageData(0, 0, 1, 1))"),
-        format!("SecurityError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': {tainted}")
+        format!(
+            "SecurityError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': {tainted}"
+        )
     );
     assert_eq!(
         f.eval("why(() => c.getImageData(0, 0, 0, 1))"),
-        format!("SecurityError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': {tainted}")
+        format!(
+            "SecurityError: Failed to execute 'getImageData' on 'CanvasRenderingContext2D': {tainted}"
+        )
     );
     assert_eq!(
         f.eval("why(() => oc.getImageData(0, 0, 1, 1))"),
-        format!("SecurityError: Failed to execute 'getImageData' on 'OffscreenCanvasRenderingContext2D': {tainted}")
+        format!(
+            "SecurityError: Failed to execute 'getImageData' on 'OffscreenCanvasRenderingContext2D': {tainted}"
+        )
     );
     for (call, method) in [
         ("el.toDataURL()", "toDataURL"),
@@ -482,7 +491,9 @@ fn tainted_canvases_cannot_be_read() {
     ] {
         assert_eq!(
             f.eval(&format!("why(() => {call})")),
-            format!("SecurityError: Failed to execute '{method}' on 'HTMLCanvasElement': Tainted canvases may not be exported.")
+            format!(
+                "SecurityError: Failed to execute '{method}' on 'HTMLCanvasElement': Tainted canvases may not be exported."
+            )
         );
     }
     f.run(
@@ -498,8 +509,14 @@ fn tainted_canvases_cannot_be_read() {
          DataCloneError: Failed to execute 'structuredClone' on 'Window': Non-origin-clean ImageBitmap cannot be cloned.\n\
          DataCloneError: Failed to execute 'postMessage' on 'MessagePort': Non-origin-clean ImageBitmap cannot be transferred."
     );
-    assert_eq!(f.eval("why(() => c.putImageData(new ImageData(1, 1), 0, 0))"), "ok");
-    assert_eq!(f.eval("(el.width = 8, why(() => c.getImageData(0, 0, 1, 1)))"), "ok");
+    assert_eq!(
+        f.eval("why(() => c.putImageData(new ImageData(1, 1), 0, 0))"),
+        "ok"
+    );
+    assert_eq!(
+        f.eval("(el.width = 8, why(() => c.getImageData(0, 0, 1, 1)))"),
+        "ok"
+    );
     assert!(f.errors().is_empty(), "{:?}", f.errors());
 }
 
@@ -586,10 +603,7 @@ fn handles_of_other_documents_are_refused() {
     ));
     f.ctx.run_pending(Instant::now());
     f.ctx.run_pending(Instant::now());
-    assert_eq!(
-        f.eval("out.join()"),
-        "0,Error,TypeError,refused"
-    );
+    assert_eq!(f.eval("out.join()"), "0,Error,TypeError,refused");
     assert!(
         f.canvas.size(foreign).is_some(),
         "the other document's surface is still there"
@@ -629,8 +643,10 @@ fn clean_bitmaps_cross_realms() {
 fn taint_survives_every_message_path() {
     let mut f = fixture_waking();
     f.run(
-        "globalThis.o = new OffscreenCanvas(1, 1); o.getContext('2d'); \
-         globalThis.p = new OffscreenCanvas(1, 1); p.getContext('2d');",
+        // (A canvas with a context cannot be transferred: `o` gets its
+        // surface by being drawn.)
+        "globalThis.o = new OffscreenCanvas(1, 1); \
+         globalThis.p = new OffscreenCanvas(1, 1); p.getContext('2d').drawImage(o, 0, 0);",
     );
     for s in f.canvas.model.lock().unwrap().surfaces.values_mut() {
         s.tainted = true;
@@ -649,7 +665,9 @@ fn taint_survives_every_message_path() {
          const s = new ReadableStream({ start(c) { c.enqueue(b); } }); \
          structuredClone(s, { transfer: [s] }).getReader().read().then(() => console.log('stream ok'), e => console.log('stream ' + e.name));",
     );
-    f.pump_until(Duration::from_secs(5), |f| f.host.borrow().logs().len() >= 3);
+    f.pump_until(Duration::from_secs(5), |f| {
+        f.host.borrow().logs().len() >= 3
+    });
     let mut logs = f.host.borrow().logs();
     logs.sort();
     assert_eq!(

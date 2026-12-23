@@ -107,8 +107,20 @@ pub trait CanvasService: Send + Sync {
     /// needs them too.
     fn origin_clean(&self, handle: u32) -> bool;
 
-    /// Premultiplied copy of the bitmap (painting the element).
+    /// Premultiplied copy of the bitmap.
     fn snapshot(&self, handle: u32) -> Option<CanvasImage>;
+
+    /// [`Self::snapshot`] for painting the element: the page now shows what
+    /// the surface holds (see [`Self::shown`]).
+    fn compose(&self, handle: u32) -> Option<CanvasImage>;
+
+    /// The newest revision of the surface a page showed (0: none yet). A
+    /// WebGL drawing buffer is cleared once its frame was shown.
+    fn shown(&self, handle: u32) -> u64;
+
+    /// Let `write` replace the bitmap: premultiplied RGBA8 rows, top row
+    /// first. Returns the new [`Self::revision`], 0 for an unknown handle.
+    fn write(&self, handle: u32, write: &mut dyn FnMut(&mut [u8])) -> u64;
 
     /// Straight-alpha pixels (`getImageData`).
     fn image_data(&self, handle: u32) -> Option<CanvasImage>;

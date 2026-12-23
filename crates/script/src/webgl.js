@@ -3,6 +3,7 @@
 {
 const { I, N } = this;
 I.loadChunk('dom');
+I.loadChunk('canvas');
 const { domErr, defineProps, getters, nid } = I;
 const C = I.GL || (I.GL = N.webgl());
 const CV = I.CV || (I.CV = N.canvas());
@@ -19,13 +20,24 @@ const attrDim = (el, name, def) => {
 function schedule() {
   if (!scheduled) { scheduled = true; Promise.resolve().then(flush); }
 }
-function markDirty(s) { DIRTY.add(s); schedule(); }
+function markDirty(s) {
+  dropBlank(s);
+  if (s.visible) { DIRTY.add(s); schedule(); }
+}
 function flush() {
   scheduled = false;
   if (!DIRTY.size) return;
+  // (2D drawing that reads the surfaces comes before their next frames.)
+  I.canvasFlush();
   const list = [...DIRTY];
   DIRTY.clear();
   for (const s of list) C.upload(s.glid);
+}
+// The canvas's surface, made when something first needs it.
+const surface = s => (s.offscreen ? I.ocSurface(s.el)
+  : CV.element(nid(s.el), attrDim(s.el, 'width', 300) >>> 0, attrDim(s.el, 'height', 150) >>> 0, s.alpha)) || 0;
+function dropBlank(s) {
+  if (s.blank) { I.canvasFlush(); CV.release(s.blank); s.blank = 0; }
 }
 
 const CONSTANTS = {DEPTH_BUFFER_BIT:256,STENCIL_BUFFER_BIT:1024,COLOR_BUFFER_BIT:16384,POINTS:0,LINES:1,LINE_LOOP:2,LINE_STRIP:3,TRIANGLES:4,TRIANGLE_STRIP:5,TRIANGLE_FAN:6,ZERO:0,ONE:1,SRC_COLOR:768,ONE_MINUS_SRC_COLOR:769,SRC_ALPHA:770,ONE_MINUS_SRC_ALPHA:771,DST_ALPHA:772,ONE_MINUS_DST_ALPHA:773,DST_COLOR:774,ONE_MINUS_DST_COLOR:775,SRC_ALPHA_SATURATE:776,FUNC_ADD:32774,BLEND_EQUATION:32777,BLEND_EQUATION_RGB:32777,BLEND_EQUATION_ALPHA:34877,FUNC_SUBTRACT:32778,FUNC_REVERSE_SUBTRACT:32779,BLEND_DST_RGB:32968,BLEND_SRC_RGB:32969,BLEND_DST_ALPHA:32970,BLEND_SRC_ALPHA:32971,CONSTANT_COLOR:32769,ONE_MINUS_CONSTANT_COLOR:32770,CONSTANT_ALPHA:32771,ONE_MINUS_CONSTANT_ALPHA:32772,BLEND_COLOR:32773,ARRAY_BUFFER:34962,ELEMENT_ARRAY_BUFFER:34963,ARRAY_BUFFER_BINDING:34964,ELEMENT_ARRAY_BUFFER_BINDING:34965,STREAM_DRAW:35040,STATIC_DRAW:35044,DYNAMIC_DRAW:35048,BUFFER_SIZE:34660,BUFFER_USAGE:34661,CURRENT_VERTEX_ATTRIB:34342,FRONT:1028,BACK:1029,FRONT_AND_BACK:1032,TEXTURE_2D:3553,CULL_FACE:2884,BLEND:3042,DITHER:3024,STENCIL_TEST:2960,DEPTH_TEST:2929,SCISSOR_TEST:3089,POLYGON_OFFSET_FILL:32823,SAMPLE_ALPHA_TO_COVERAGE:32926,SAMPLE_COVERAGE:32928,NO_ERROR:0,INVALID_ENUM:1280,INVALID_VALUE:1281,INVALID_OPERATION:1282,OUT_OF_MEMORY:1285,CW:2304,CCW:2305,LINE_WIDTH:2849,ALIASED_POINT_SIZE_RANGE:33901,ALIASED_LINE_WIDTH_RANGE:33902,CULL_FACE_MODE:2885,FRONT_FACE:2886,DEPTH_RANGE:2928,DEPTH_WRITEMASK:2930,DEPTH_CLEAR_VALUE:2931,DEPTH_FUNC:2932,STENCIL_CLEAR_VALUE:2961,STENCIL_FUNC:2962,STENCIL_FAIL:2964,STENCIL_PASS_DEPTH_FAIL:2965,STENCIL_PASS_DEPTH_PASS:2966,STENCIL_REF:2967,STENCIL_VALUE_MASK:2963,STENCIL_WRITEMASK:2968,STENCIL_BACK_FUNC:34816,STENCIL_BACK_FAIL:34817,STENCIL_BACK_PASS_DEPTH_FAIL:34818,STENCIL_BACK_PASS_DEPTH_PASS:34819,STENCIL_BACK_REF:36003,STENCIL_BACK_VALUE_MASK:36004,STENCIL_BACK_WRITEMASK:36005,VIEWPORT:2978,SCISSOR_BOX:3088,COLOR_CLEAR_VALUE:3106,COLOR_WRITEMASK:3107,UNPACK_ALIGNMENT:3317,PACK_ALIGNMENT:3333,MAX_TEXTURE_SIZE:3379,MAX_VIEWPORT_DIMS:3386,SUBPIXEL_BITS:3408,RED_BITS:3410,GREEN_BITS:3411,BLUE_BITS:3412,ALPHA_BITS:3413,DEPTH_BITS:3414,STENCIL_BITS:3415,POLYGON_OFFSET_UNITS:10752,POLYGON_OFFSET_FACTOR:32824,TEXTURE_BINDING_2D:32873,SAMPLE_BUFFERS:32936,SAMPLES:32937,SAMPLE_COVERAGE_VALUE:32938,SAMPLE_COVERAGE_INVERT:32939,COMPRESSED_TEXTURE_FORMATS:34467,DONT_CARE:4352,FASTEST:4353,NICEST:4354,GENERATE_MIPMAP_HINT:33170,BYTE:5120,UNSIGNED_BYTE:5121,SHORT:5122,UNSIGNED_SHORT:5123,INT:5124,UNSIGNED_INT:5125,FLOAT:5126,DEPTH_COMPONENT:6402,ALPHA:6406,RGB:6407,RGBA:6408,LUMINANCE:6409,LUMINANCE_ALPHA:6410,UNSIGNED_SHORT_4_4_4_4:32819,UNSIGNED_SHORT_5_5_5_1:32820,UNSIGNED_SHORT_5_6_5:33635,FRAGMENT_SHADER:35632,VERTEX_SHADER:35633,MAX_VERTEX_ATTRIBS:34921,MAX_VERTEX_UNIFORM_VECTORS:36347,MAX_VARYING_VECTORS:36348,MAX_COMBINED_TEXTURE_IMAGE_UNITS:35661,MAX_VERTEX_TEXTURE_IMAGE_UNITS:35660,MAX_TEXTURE_IMAGE_UNITS:34930,MAX_FRAGMENT_UNIFORM_VECTORS:36349,SHADER_TYPE:35663,DELETE_STATUS:35712,LINK_STATUS:35714,VALIDATE_STATUS:35715,ATTACHED_SHADERS:35717,ACTIVE_UNIFORMS:35718,ACTIVE_ATTRIBUTES:35721,SHADING_LANGUAGE_VERSION:35724,CURRENT_PROGRAM:35725,NEVER:512,LESS:513,EQUAL:514,LEQUAL:515,GREATER:516,NOTEQUAL:517,GEQUAL:518,ALWAYS:519,KEEP:7680,REPLACE:7681,INCR:7682,DECR:7683,INVERT:5386,INCR_WRAP:34055,DECR_WRAP:34056,VENDOR:7936,RENDERER:7937,VERSION:7938,NEAREST:9728,LINEAR:9729,NEAREST_MIPMAP_NEAREST:9984,LINEAR_MIPMAP_NEAREST:9985,NEAREST_MIPMAP_LINEAR:9986,LINEAR_MIPMAP_LINEAR:9987,TEXTURE_MAG_FILTER:10240,TEXTURE_MIN_FILTER:10241,TEXTURE_WRAP_S:10242,TEXTURE_WRAP_T:10243,TEXTURE:5890,TEXTURE_CUBE_MAP:34067,TEXTURE_BINDING_CUBE_MAP:34068,TEXTURE_CUBE_MAP_POSITIVE_X:34069,TEXTURE_CUBE_MAP_NEGATIVE_X:34070,TEXTURE_CUBE_MAP_POSITIVE_Y:34071,TEXTURE_CUBE_MAP_NEGATIVE_Y:34072,TEXTURE_CUBE_MAP_POSITIVE_Z:34073,TEXTURE_CUBE_MAP_NEGATIVE_Z:34074,MAX_CUBE_MAP_TEXTURE_SIZE:34076,TEXTURE0:33984,TEXTURE1:33985,TEXTURE2:33986,TEXTURE3:33987,TEXTURE4:33988,TEXTURE5:33989,TEXTURE6:33990,TEXTURE7:33991,TEXTURE8:33992,TEXTURE9:33993,TEXTURE10:33994,TEXTURE11:33995,TEXTURE12:33996,TEXTURE13:33997,TEXTURE14:33998,TEXTURE15:33999,TEXTURE16:34000,TEXTURE17:34001,TEXTURE18:34002,TEXTURE19:34003,TEXTURE20:34004,TEXTURE21:34005,TEXTURE22:34006,TEXTURE23:34007,TEXTURE24:34008,TEXTURE25:34009,TEXTURE26:34010,TEXTURE27:34011,TEXTURE28:34012,TEXTURE29:34013,TEXTURE30:34014,TEXTURE31:34015,ACTIVE_TEXTURE:34016,REPEAT:10497,CLAMP_TO_EDGE:33071,MIRRORED_REPEAT:33648,FLOAT_VEC2:35664,FLOAT_VEC3:35665,FLOAT_VEC4:35666,INT_VEC2:35667,INT_VEC3:35668,INT_VEC4:35669,BOOL:35670,BOOL_VEC2:35671,BOOL_VEC3:35672,BOOL_VEC4:35673,FLOAT_MAT2:35674,FLOAT_MAT3:35675,FLOAT_MAT4:35676,SAMPLER_2D:35678,SAMPLER_CUBE:35680,VERTEX_ATTRIB_ARRAY_ENABLED:34338,VERTEX_ATTRIB_ARRAY_SIZE:34339,VERTEX_ATTRIB_ARRAY_STRIDE:34340,VERTEX_ATTRIB_ARRAY_TYPE:34341,VERTEX_ATTRIB_ARRAY_NORMALIZED:34922,VERTEX_ATTRIB_ARRAY_POINTER:34373,VERTEX_ATTRIB_ARRAY_BUFFER_BINDING:34975,IMPLEMENTATION_COLOR_READ_TYPE:35738,IMPLEMENTATION_COLOR_READ_FORMAT:35739,COMPILE_STATUS:35713,LOW_FLOAT:36336,MEDIUM_FLOAT:36337,HIGH_FLOAT:36338,LOW_INT:36339,MEDIUM_INT:36340,HIGH_INT:36341,FRAMEBUFFER:36160,RENDERBUFFER:36161,RGBA4:32854,RGB5_A1:32855,RGBA8:32856,RGB565:36194,DEPTH_COMPONENT16:33189,STENCIL_INDEX8:36168,DEPTH_STENCIL:34041,RENDERBUFFER_WIDTH:36162,RENDERBUFFER_HEIGHT:36163,RENDERBUFFER_INTERNAL_FORMAT:36164,RENDERBUFFER_RED_SIZE:36176,RENDERBUFFER_GREEN_SIZE:36177,RENDERBUFFER_BLUE_SIZE:36178,RENDERBUFFER_ALPHA_SIZE:36179,RENDERBUFFER_DEPTH_SIZE:36180,RENDERBUFFER_STENCIL_SIZE:36181,FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE:36048,FRAMEBUFFER_ATTACHMENT_OBJECT_NAME:36049,FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL:36050,FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:36051,COLOR_ATTACHMENT0:36064,DEPTH_ATTACHMENT:36096,STENCIL_ATTACHMENT:36128,DEPTH_STENCIL_ATTACHMENT:33306,NONE:0,FRAMEBUFFER_COMPLETE:36053,FRAMEBUFFER_INCOMPLETE_ATTACHMENT:36054,FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT:36055,FRAMEBUFFER_INCOMPLETE_DIMENSIONS:36057,FRAMEBUFFER_UNSUPPORTED:36061,FRAMEBUFFER_BINDING:36006,RENDERBUFFER_BINDING:36007,MAX_RENDERBUFFER_SIZE:34024,INVALID_FRAMEBUFFER_OPERATION:1286,UNPACK_FLIP_Y_WEBGL:37440,UNPACK_PREMULTIPLY_ALPHA_WEBGL:37441,CONTEXT_LOST_WEBGL:37442,UNPACK_COLORSPACE_CONVERSION_WEBGL:37443,BROWSER_DEFAULT_WEBGL:37444};
@@ -87,14 +99,21 @@ function lose(s) {
   DIRTY.delete(s);
   s.lost = true;
   s.lostError = K.CONTEXT_LOST_WEBGL;
-  CV.reset(nid(s.el), s.w >>> 0, s.h >>> 0);
+  dropBlank(s);
+  if (!s.offscreen) CV.reset(nid(s.el), s.w >>> 0, s.h >>> 0);
+  else if (s.offscreen.handle) CV.resetHandle(s.offscreen.handle, s.w, s.h, s.alpha);
   s.w = s.h = 0;
   setTimeout(() => {
-    I.loadChunk('misc');
-    const ev = new I.WebGLContextEvent('webglcontextlost', { cancelable: true });
+    const ev = new (contextEvent())('webglcontextlost', { cancelable: true });
     I.evs(ev).trusted = true;
     I.dispatch(s.el, ev);
   }, 0);
+}
+
+// (A worker has no `misc` chunk.)
+function contextEvent() {
+  I.loadChunk('misc');
+  return I.WebGLContextEvent || (I.WebGLContextEvent = I.evClass(I.Event, 'WebGLContextEvent', { statusMessage: '' }));
 }
 
 function meta(o) { return o && o[KEY]; }
@@ -160,20 +179,24 @@ I.webglContext = function (el, type, opts) {
   const existing = STATES.get(el);
   if (existing) return existing.type === t ? existing.ctx : null;
   const o = opts && typeof opts === 'object' ? opts : {};
+  const flag = (v, unset) => (v === undefined ? unset : !!v);
   const v2 = t === 'webgl2';
-  const alpha = o.alpha !== false;
-  const depth = o.depth !== false;
-  const stencil = !!o.stencil;
-  const antialias = !!o.antialias;
-  const premultiplied = o.premultipliedAlpha !== false;
-  const preserve = !!o.preserveDrawingBuffer;
-  const w = attrDim(el, 'width', 300), h = attrDim(el, 'height', 150);
+  const alpha = flag(o.alpha, true);
+  const depth = flag(o.depth, true);
+  const stencil = flag(o.stencil, false);
+  const antialias = flag(o.antialias, true);
+  const premultiplied = flag(o.premultipliedAlpha, true);
+  const preserve = flag(o.preserveDrawingBuffer, false);
+  const offscreen = I.ocState(el);
+  const w = offscreen ? offscreen.w : attrDim(el, 'width', 300), h = offscreen ? offscreen.h : attrDim(el, 'height', 150);
   const flags = (alpha ? 1 : 0) | (depth ? 2 : 0) | (stencil ? 4 : 0) | (antialias ? 8 : 0)
     | (premultiplied ? 16 : 0) | (preserve ? 32 : 0) | (v2 ? 64 : 0);
-  const handle = C.create(nid(el), w >>> 0, h >>> 0, flags);
-  if (!handle) return null;
+  // An offscreen canvas that shows on no element gets its surface when
+  // something reads it.
+  const visible = !offscreen || !offscreen.owned && !!offscreen.handle;
+  const handle = C.create(visible ? surface({ el, offscreen, alpha }) : 0, w >>> 0, h >>> 0, flags);
   const s = {
-    glid: handle, el, type: t, v2, w, h, alpha, depth, stencil, antialias, premultiplied, preserve,
+    glid: handle, el, offscreen, visible, blank: 0, type: t, v2, w, h, alpha, depth, stencil, antialias, premultiplied, preserve,
     powerPreference: typeof o.powerPreference === 'string' ? o.powerPreference : 'default',
     objects: new Map(), exts: Object.create(null), ctx: null,
     unpackFlipY: false, unpackPremultiply: false, colorSpace: 'srgb', unpackColorSpace: 'srgb',
@@ -189,18 +212,34 @@ I.webglContext = function (el, type, opts) {
   return ctx;
 };
 I.hasGlContext = el => STATES.has(el);
-I.glAlphaOf = el => { const s = STATES.get(el); return s ? s.alpha : null; };
-I.glUpload = function (el) {
+// A surface with what reading the canvas gives now: its drawing buffer,
+// which is empty once the page showed its frame (unless it is preserved).
+I.glFrame = function (el) {
   const s = STATES.get(el);
-  if (s) C.upload(s.glid);
+  I.canvasFlush();
+  const h = surface(s);
+  if (!h || s.lost || C.frame(s.glid, h)) return h;
+  return s.blank || (s.blank = CV.create(s.w, s.h, s.alpha) || 0);
+};
+// Move the drawing buffer to `handle` (`transferToImageBitmap`).
+I.glTake = function (el, handle) {
+  const s = STATES.get(el);
+  I.canvasFlush();
+  dropBlank(s);
+  if (!s.lost) C.take(s.glid, handle);
 };
 I.glResized = function (el) {
   const s = STATES.get(el);
   if (!s) return;
-  if (s.lost) { CV.reset(nid(el), attrDim(el, 'width', 300) >>> 0, attrDim(el, 'height', 150) >>> 0); return; }
-  s.w = attrDim(el, 'width', 300);
-  s.h = attrDim(el, 'height', 150);
-  C.resize(s.glid, s.w >>> 0, s.h >>> 0);
+  I.canvasFlush();
+  dropBlank(s);
+  // (The surface of an OffscreenCanvas has its new size already.)
+  const w = s.offscreen ? s.offscreen.w : attrDim(el, 'width', 300), h = s.offscreen ? s.offscreen.h : attrDim(el, 'height', 150);
+  const handle = s.offscreen ? s.visible && s.offscreen.handle : CV.reset(nid(el), w >>> 0, h >>> 0);
+  if (s.lost) return;
+  s.w = w;
+  s.h = h;
+  C.resize(s.glid, handle || 0, w >>> 0, h >>> 0);
 };
 
 // getParameter names whose value is an object, typed array or boolean list.
@@ -263,19 +302,21 @@ function pixelSource(source, ctx, method) {
     const s = source[KEY];
     return { w: s.width, h: s.height, pixels: s.data, premultiplied: false };
   }
-  // (Its pending 2D drawing lands first, and with it any taint.)
-  if (I.canvasFlush) I.canvasFlush();
-  const info = I.canvasSourceInfo ? I.canvasSourceInfo(source) : null;
+  // (Its pending drawing lands first, and with it any taint.)
+  I.canvasFlush();
+  const info = I.canvasSourceInfo(source);
   if (!info || !info.kind && !info.id) return null;
   if (info.kind === 1) {
     if (!info.id) return null;
-    const gl = STATES.get(source);
-    if (gl) C.upload(gl.glid);
-    const img = CV.imageData(info.id);
+    // (Surfaces hold premultiplied colours. How a bitmap's look was settled
+    // when it was made: the UNPACK_* parameters do not apply.)
+    const bitmap = source instanceof I.ImageBitmap;
+    const premultiplied = bitmap ? !info.straight : ctx[KEY].unpackPremultiply;
+    const img = CV.imageData(info.id, premultiplied);
     // `false`: not origin-clean, script may not read it.
-    if (img === false) throw taintedSource(ctx, method, source instanceof I.ImageBitmap ? 'The ImageBitmap contains cross-origin data, and may not be loaded.' : 'Tainted canvases may not be loaded.');
+    if (img === false) throw taintedSource(ctx, method, bitmap ? 'The ImageBitmap contains cross-origin data, and may not be loaded.' : 'Tainted canvases may not be loaded.');
     if (!img) return null;
-    return { w: img.width, h: img.height, pixels: new Uint8Array(img.data), premultiplied: false };
+    return { w: img.width, h: img.height, pixels: new Uint8Array(img.data), premultiplied, bitmap };
   }
   if (info.kind === 0) {
     const px = CV.elementPixels(info.id);
@@ -297,7 +338,7 @@ function texData(ctx, nums, pixels, srcOffset, method) {
     const src = pixelSource(pixels, ctx, method);
     if (!src || !src.pixels) return;
     if (nums[7] < 0) { nums[7] = src.w; nums[8] = src.h; }
-    C.texData(s.glid, nums, src.pixels, 2 | (src.premultiplied ? 1 : 0));
+    C.texData(s.glid, nums, src.pixels, src.bitmap ? 6 : 2 | (src.premultiplied ? 1 : 0));
     return;
   }
   let data = null;
@@ -306,6 +347,18 @@ function texData(ctx, nums, pixels, srcOffset, method) {
     if (data === undefined || data === null) { setError(s, K.INVALID_OPERATION); return; }
   }
   C.texData(s.glid, nums, data, 0);
+}
+// nums: [sub, target, level, format, x, y, z, w, h, d, border]
+function compressedTexData(ctx, method, need, args, nums) {
+  if (args.length < need) throw new TypeError(`Failed to execute '${method}' on '${ctx.constructor.name}': ${need} arguments required, but only ${args.length} present.`);
+  const s = ctx[KEY];
+  const [data, a, b] = args.slice(need - 1);
+  // (A size and an offset in the PIXEL_UNPACK_BUFFER.)
+  if (typeof data === 'number' && s.v2) { C.compressedTexData(s.glid, [...nums, data], +a || 0); return; }
+  if (!ArrayBuffer.isView(data)) throw new TypeError(`Failed to execute '${method}' on '${ctx.constructor.name}': parameter ${need} is not of type 'ArrayBufferView'.`);
+  const bytes = viewBytes(data, a, b);
+  if (!bytes) { setError(s, K.INVALID_VALUE); return; }
+  C.compressedTexData(s.glid, [...nums, 0], bytes);
 }
 function draw(ctx, mode, first, count, type, offset, instances, drawId) {
   const s = ctx[KEY];
@@ -319,7 +372,7 @@ function getParameterImpl(ctx, pname) {
   if (OBJECT_PNAMES.has(pname)) return fromId(s, v);
   if (Array.isArray(v)) {
     if (pname === K.COLOR_WRITEMASK) return v.map(x => !!x);
-    if (pname === K.COMPRESSED_TEXTURE_FORMATS) return new Uint32Array(0);
+    if (pname === K.COMPRESSED_TEXTURE_FORMATS) return new Uint32Array(v);
     if (FLOAT_PNAMES.has(pname)) return new Float32Array(v);
     return new Int32Array(v);
   }
@@ -345,6 +398,10 @@ function extension(ctx, name) {
     case 'WEBGL_depth_texture': e = { UNSIGNED_INT_24_8_WEBGL: 0x84FA }; break;
     case 'EXT_sRGB': e = { SRGB_EXT: 0x8C40, SRGB_ALPHA_EXT: 0x8C42, SRGB8_ALPHA8_EXT: 0x8C43, FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT: 0x8210 }; break;
     case 'EXT_blend_minmax': e = { MIN_EXT: 0x8007, MAX_EXT: 0x8008 }; break;
+    case 'WEBGL_compressed_texture_s3tc': e = { COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83F0, COMPRESSED_RGBA_S3TC_DXT1_EXT: 0x83F1, COMPRESSED_RGBA_S3TC_DXT3_EXT: 0x83F2, COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83F3 }; break;
+    case 'WEBGL_compressed_texture_s3tc_srgb': e = { COMPRESSED_SRGB_S3TC_DXT1_EXT: 0x8C4C, COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: 0x8C4D, COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: 0x8C4E, COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: 0x8C4F }; break;
+    case 'EXT_texture_compression_bptc': e = { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8E8C, COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT: 0x8E8D, COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT: 0x8E8E, COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT: 0x8E8F }; break;
+    case 'EXT_texture_compression_rgtc': e = { COMPRESSED_RED_RGTC1_EXT: 0x8DBB, COMPRESSED_SIGNED_RED_RGTC1_EXT: 0x8DBC, COMPRESSED_RED_GREEN_RGTC2_EXT: 0x8DBD, COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT: 0x8DBE }; break;
     case 'ANGLE_instanced_arrays': e = {
       VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88FE,
       drawArraysInstancedANGLE: (m, f, c, n) => g2.drawArraysInstanced.call(ctx, m, f, c, n),
@@ -481,8 +538,12 @@ const M = {
   copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height) {
     callN(this[KEY], OP.COPY_TEX_IMAGE, [1, +target, +level, 0, +xoffset, +yoffset, 0, +x, +y, +width, +height]);
   },
-  compressedTexImage2D() { callN(this[KEY], OP.TEX_STORAGE, [0, 0, 0, 0, 0, 0]); },
-  compressedTexSubImage2D() { callN(this[KEY], OP.TEX_STORAGE, [0, 0, 0, 0, 0, 0]); },
+  compressedTexImage2D(...a) {
+    compressedTexData(this, 'compressedTexImage2D', 7, a, [0, +a[0], +a[1], +a[2], 0, 0, 0, +a[3], +a[4], 1, +a[5]]);
+  },
+  compressedTexSubImage2D(...a) {
+    compressedTexData(this, 'compressedTexSubImage2D', 8, a, [1, +a[0], +a[1], +a[6], +a[2], +a[3], 0, +a[4], +a[5], 1, 0]);
+  },
   // --- shaders and programs ---
   createShader(type) { const s = this[KEY]; return make(WebGLShader, s, callN(s, OP.CREATE_SHADER, [+type]), KIND.shader); },
   deleteShader(sh) { del(this, sh, KIND.shader); },
@@ -689,8 +750,12 @@ const M2 = {
   copyTexSubImage3D(target, level, xoffset, yoffset, zoffset, x, y, width, height) {
     callN(this[KEY], OP.COPY_TEX_IMAGE, [1, +target, +level, 0, +xoffset, +yoffset, +zoffset, +x, +y, +width, +height]);
   },
-  compressedTexImage3D() { callN(this[KEY], OP.TEX_STORAGE, [0, 0, 0, 0, 0, 0]); },
-  compressedTexSubImage3D() { callN(this[KEY], OP.TEX_STORAGE, [0, 0, 0, 0, 0, 0]); },
+  compressedTexImage3D(...a) {
+    compressedTexData(this, 'compressedTexImage3D', 8, a, [0, +a[0], +a[1], +a[2], 0, 0, 0, +a[3], +a[4], +a[5], +a[6]]);
+  },
+  compressedTexSubImage3D(...a) {
+    compressedTexData(this, 'compressedTexSubImage3D', 10, a, [1, +a[0], +a[1], +a[8], +a[2], +a[3], +a[4], +a[5], +a[6], +a[7], 0]);
+  },
   texStorage2D(target, levels, internalformat, width, height) {
     callN(this[KEY], OP.TEX_STORAGE, [+target, +levels, +internalformat, +width, +height, 1]);
   },
@@ -895,7 +960,8 @@ defineProps(WebGL2RenderingContext.prototype, CONSTANTS);
 defineProps(WebGL2RenderingContext, CONSTANTS2);
 defineProps(WebGL2RenderingContext.prototype, CONSTANTS2);
 
-({ WebGLRenderingContext, WebGL2RenderingContext, WebGLObject, WebGLBuffer, WebGLTexture, WebGLShader,
+({ ...(nid ? null : { WebGLContextEvent: contextEvent() }),
+   WebGLRenderingContext, WebGL2RenderingContext, WebGLObject, WebGLBuffer, WebGLTexture, WebGLShader,
    WebGLProgram, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLActiveInfo,
    WebGLShaderPrecisionFormat, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync,
    WebGLTransformFeedback });

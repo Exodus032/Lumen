@@ -309,6 +309,7 @@ impl Registration {
             caches: Some(self.manager.clone()),
             limits: manager.limits,
             waker: None,
+            tab: None,
             hub: manager.hub.clone(),
             storage: manager.storage.clone(),
             shared: false,
@@ -1751,8 +1752,7 @@ pub(crate) fn install_page<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>) -> Result<Object
         out.set(
             "registrations",
             Function::new(ctx.clone(), move || -> Vec<Vec<String>> {
-                sh.sw
-                    .registrations_info(&sh.origin().ascii_serialization())
+                sh.sw.registrations_info(&sh.origin().ascii_serialization())
             })?,
         )?;
     }

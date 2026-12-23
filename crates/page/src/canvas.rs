@@ -127,7 +127,7 @@ impl DocState {
             let image = shown
                 .then(|| {
                     handle
-                        .and_then(|h| self.services.canvas.snapshot(h))
+                        .and_then(|h| self.services.canvas.compose(h))
                         .map(|img| {
                             Arc::new(DecodedImage::raster(img.width, img.height, img.pixels))
                         })

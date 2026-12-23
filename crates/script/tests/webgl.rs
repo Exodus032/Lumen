@@ -68,7 +68,7 @@ fn context_creation_and_constants() {
     );
     assert_eq!(
         f.eval("(() => { try { return [!!gl, gl.MAX_TEXTURE_SIZE, String(gl.getParameter(gl.MAX_TEXTURE_SIZE))].join('|'); } catch (e) { return 'ERR ' + e; } })()"),
-        "true|3379|4096"
+        "true|3379|8192"
     );
     assert_eq!(f.eval("gl.getError()"), "0");
     // Chrome's precision formats: highp floats (three.js picks its precision
@@ -438,10 +438,15 @@ fn webgl2_instanced_quads() {
 
 /// Two colour attachments (RGBA8 and RGBA32F with EXT_color_buffer_float)
 /// written by one draw through `drawBuffers`, read back per `readBuffer`;
-/// then `blitFramebuffer` copies attachment 0 to the canvas.
+/// then `blitFramebuffer` copies attachment 0 to the canvas (possible as
+/// that one has no antialiasing).
 #[test]
 fn webgl2_mrt_float_targets_readpixels_and_blit() {
-    let mut f = ctx2_setup(32, 32);
+    let mut f = fixture();
+    f.run(
+        "globalThis.c = document.createElement('canvas'); c.width = c.height = 32; \
+         globalThis.gl = c.getContext('webgl2', { antialias: false });",
+    );
     assert!(
         make_program(
             &mut f,

@@ -4026,7 +4026,14 @@ fn fill_chunks<'js>(ctx: &Ctx<'js>, s: &Rc<Shared>, n: &Object<'js>) -> Result<(
     // Software WebGL natives, built when the `webgl` chunk first loads (see
     // `webgl/mod.rs`).
     def!("webgl", |sh, ctx: Ctx<'js>| -> Result<Object<'js>> {
-        crate::webgl::install(&ctx, &sh)
+        let realm = crate::webgl::Realm {
+            gl: Default::default(),
+            canvas: sh.services.canvas.clone(),
+            handles: sh.canvas_handles.clone(),
+            deadline: sh.deadline.clone(),
+            host: Box::new(sh.clone()),
+        };
+        crate::webgl::install(&ctx, realm)
     });
     // WebAssembly natives, built when the `wasm` chunk first loads (see
     // `wasm.rs`).
