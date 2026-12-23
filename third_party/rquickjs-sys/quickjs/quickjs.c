@@ -18889,8 +18889,7 @@ int JS_SetRealmHook(JSContext *ctx, int32_t id, JSValueConst owner, JSValueConst
     JS_FreeAtomRT(ctx->rt, ctx->rt->owner_atom);
     ctx->rt->owner_atom = atom;
     ctx->realm_id = id;
-    JS_FreeValue(ctx, ctx->realm_hook);
-    ctx->realm_hook = js_dup(hook);
+    set_value(ctx, &ctx->realm_hook, js_dup(hook));
     return 0;
 }
 
@@ -18921,10 +18920,17 @@ static JSContext *lumen_find_realm(JSRuntime *rt, int32_t id)
 JS_EXTERN JSValue JS_CallRealmHook(JSContext *ctx, int32_t id, int argc, JSValueConst *argv);
 JSValue JS_CallRealmHook(JSContext *ctx, int32_t id, int argc, JSValueConst *argv)
 {
+    JSValue hook, ret;
     JSContext *realm = lumen_find_realm(ctx->rt, id);
     if (!realm)
         return JS_UNDEFINED;
-    return JS_Call(realm, realm->realm_hook, JS_UNDEFINED, argc, argv);
+    /* (The hook runs code, which may replace it or drop its realm.) */
+    realm = JS_DupContext(realm);
+    hook = js_dup(realm->realm_hook);
+    ret = JS_Call(realm, hook, JS_UNDEFINED, argc, argv);
+    JS_FreeValue(realm, hook);
+    JS_FreeContext(realm);
+    return ret;
 }
 
 /* Asks the hooks of the runtime's other realms; the first answer that is not

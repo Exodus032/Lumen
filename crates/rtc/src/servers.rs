@@ -8,6 +8,7 @@ use std::time::Duration;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
+use crate::Connection;
 use crate::candidate::RelayProtocol;
 
 const CONNECT: Duration = Duration::from_secs(10);
@@ -96,10 +97,54 @@ static TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     Arc::new(config)
 });
 
+/// The TLS sessions around a connection's data, the one next to the socket
+/// first: a proxy's, then the relay's.
+struct Layers(Vec<ClientConnection>);
+
+impl Layers {
+    /// What goes to the socket for `data` and whatever else is to be said.
+    fn seal(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut data = data.to_vec();
+        for tls in self.0.iter_mut().rev() {
+            tls.writer().write_all(&data)?;
+            data.clear();
+            while tls.wants_write() {
+                tls.write_tls(&mut data)?;
+            }
+        }
+        Ok(data)
+    }
+
+    /// The data in `input` from the socket.
+    fn open(&mut self, input: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut data = input.to_vec();
+        for tls in &mut self.0 {
+            let mut plain = Vec::new();
+            let mut input = &data[..];
+            loop {
+                let state = tls.process_new_packets().map_err(std::io::Error::other)?;
+                let from = plain.len();
+                plain.resize(from + state.plaintext_bytes_to_read(), 0);
+                tls.reader().read_exact(&mut plain[from..])?;
+                if input.is_empty() {
+                    break;
+                }
+                // (0: the other side is done, nothing after that counts.)
+                if tls.read_tls(&mut input)? == 0 {
+                    break;
+                }
+            }
+            data = plain;
+        }
+        Ok(data)
+    }
+}
+
 /// The writing half of a relay connection.
 pub(crate) struct Writer {
     socket: TcpStream,
-    tls: Option<Arc<Mutex<ClientConnection>>>,
+    /// `None`: no TLS at all.
+    tls: Option<Arc<Mutex<Layers>>>,
 }
 
 impl Writer {
@@ -108,8 +153,9 @@ impl Writer {
             None => self.socket.write_all(data),
             Some(tls) => {
                 let mut tls = tls.lock().unwrap_or_else(PoisonError::into_inner);
-                tls.writer().write_all(data)?;
-                flush(&mut tls, &mut self.socket)
+                let sealed = tls.seal(data)?;
+                // (Under the lock: records go out in their order.)
+                self.socket.write_all(&sealed)
             }
         }
     }
@@ -122,55 +168,65 @@ impl Drop for Writer {
     }
 }
 
-fn flush(tls: &mut ClientConnection, socket: &mut TcpStream) -> std::io::Result<()> {
-    while tls.wants_write() {
-        tls.write_tls(socket)?;
-    }
-    Ok(())
-}
-
-/// Connect (with TLS for `host`), hand the writer to `up` and then every
-/// piece of data to `data` until either says no or the connection ends.
-pub(crate) fn run_stream(
-    addrs: &[SocketAddr],
-    host: Option<&str>,
-    up: impl FnOnce(SocketAddr, Writer) -> bool,
-    mut data: impl FnMut(&[u8]) -> bool,
-) -> std::io::Result<()> {
+/// Connect to the first of `addrs` that answers.
+pub(crate) fn connect(addrs: &[SocketAddr]) -> std::io::Result<Connection> {
     let mut last = std::io::Error::from(std::io::ErrorKind::HostUnreachable);
-    let mut connected = None;
     for addr in addrs {
         match TcpStream::connect_timeout(addr, CONNECT) {
-            Ok(s) => {
-                connected = Some((*addr, s));
-                break;
-            }
+            Ok(socket) => return Ok(Connection { socket, tls: None }),
             Err(e) => last = e,
         }
     }
-    let Some((addr, mut socket)) = connected else {
-        return Err(last);
+    Err(last)
+}
+
+/// A TLS session with `host` that has not said anything yet.
+pub(crate) fn tls_to(host: &str) -> std::io::Result<ClientConnection> {
+    let name = match host.parse::<IpAddr>() {
+        Ok(ip) => ServerName::IpAddress(ip.into()),
+        Err(_) => ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?,
     };
+    ClientConnection::new(Arc::clone(&TLS), name).map_err(std::io::Error::other)
+}
+
+/// Start `tls` on the connection if there is any, hand the writer to `up`
+/// and then every piece of data to `data` until either says no or the
+/// connection ends.
+pub(crate) fn run_stream(
+    connection: Connection,
+    tls: Option<ClientConnection>,
+    up: impl FnOnce(SocketAddr, Writer) -> bool,
+    mut data: impl FnMut(&[u8]) -> bool,
+) -> std::io::Result<()> {
+    let mut socket = connection.socket;
+    let addr = socket.peer_addr()?;
     socket.set_nodelay(true)?;
     socket.set_write_timeout(Some(WRITE))?;
-    let tls = match host {
-        None => None,
-        Some(host) => {
-            let name = match host.parse::<IpAddr>() {
-                Ok(ip) => ServerName::IpAddress(ip.into()),
-                Err(_) => ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?,
-            };
-            let mut tls =
-                ClientConnection::new(Arc::clone(&TLS), name).map_err(std::io::Error::other)?;
-            socket.set_read_timeout(Some(CONNECT))?;
-            while tls.is_handshaking() {
-                tls.complete_io(&mut socket)?;
+    let mut layers = Layers(connection.tls.into_iter().collect());
+    let mut buf = vec![0; 16 * 1024];
+    let mut early = Vec::new();
+    if let Some(tls) = tls {
+        layers.0.push(tls);
+        socket.set_read_timeout(Some(CONNECT))?;
+        loop {
+            let hello = layers.seal(&[])?;
+            socket.write_all(&hello)?;
+            if !layers.0.iter().any(|tls| tls.is_handshaking()) {
+                break;
             }
-            flush(&mut tls, &mut socket)?;
-            socket.set_read_timeout(None)?;
-            Some(Arc::new(Mutex::new(tls)))
+            let n = socket.read(&mut buf)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            early.extend(layers.open(&buf[..n])?);
         }
-    };
+    }
+    socket.set_read_timeout(None)?;
+    for tls in &mut layers.0 {
+        // (What is written leaves at once.)
+        tls.set_buffer_limit(None);
+    }
+    let tls = (!layers.0.is_empty()).then(|| Arc::new(Mutex::new(layers)));
     let writer = Writer {
         socket: socket.try_clone()?,
         tls: tls.clone(),
@@ -178,7 +234,9 @@ pub(crate) fn run_stream(
     if !up(addr, writer) {
         return Ok(());
     }
-    let mut buf = vec![0; 16 * 1024];
+    if !early.is_empty() && !data(&early) {
+        return Ok(());
+    }
     loop {
         let n = socket.read(&mut buf)?;
         if n == 0 {
@@ -190,19 +248,13 @@ pub(crate) fn run_stream(
             }
             continue;
         };
-        let mut input = &buf[..n];
-        let mut plain = Vec::new();
-        {
+        let plain = {
             let mut tls = tls.lock().unwrap_or_else(PoisonError::into_inner);
-            while !input.is_empty() {
-                tls.read_tls(&mut input)?;
-                let state = tls.process_new_packets().map_err(std::io::Error::other)?;
-                let mut part = vec![0; state.plaintext_bytes_to_read()];
-                tls.reader().read_exact(&mut part)?;
-                plain.append(&mut part);
-            }
-            flush(&mut tls, &mut socket)?;
-        }
+            let plain = tls.open(&buf[..n])?;
+            let answer = tls.seal(&[])?;
+            socket.write_all(&answer)?;
+            plain
+        };
         if !plain.is_empty() && !data(&plain) {
             return Ok(());
         }
@@ -212,6 +264,125 @@ pub(crate) fn run_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Takes any certificate.
+    #[derive(Debug)]
+    struct Anyone(rustls::crypto::CryptoProvider);
+
+    impl rustls::client::danger::ServerCertVerifier for Anyone {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// The relay's TLS inside the proxy's, and each alone.
+    #[test]
+    fn data_goes_through_every_layer_of_tls() {
+        use rustls::pki_types::PrivateKeyDer;
+        use rustls::{ServerConfig, ServerConnection, StreamOwned};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = crate::cert::Certificate::generate(Duration::from_secs(3600));
+        let key = PrivateKeyDer::try_from(cert.pkcs8.clone()).unwrap();
+        // (The server's side knows no post-quantum exchange.)
+        let mut plain = (*provider).clone();
+        plain.kx_groups = vec![rustls::crypto::ring::kx_group::X25519];
+        let server = ServerConfig::builder_with_provider(Arc::new(plain))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der.clone().into()], key)
+            .unwrap();
+        let server = Arc::new(server);
+        let client = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Anyone((*provider).clone())))
+            .with_no_client_auth();
+        let client = Arc::new(client);
+        for layers in 0..4 {
+            let (outer, inner) = (layers & 1 != 0, layers & 2 != 0);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = Arc::clone(&server);
+            let echo = std::thread::spawn(move || {
+                let accept = || ServerConnection::new(Arc::clone(&server)).unwrap();
+                let mut stream: Box<dyn ReadWrite> = Box::new(listener.accept().unwrap().0);
+                for on in [outer, inner] {
+                    if on {
+                        stream = Box::new(StreamOwned::new(accept(), stream));
+                    }
+                }
+                let mut data = vec![0; 100_000];
+                stream.read_exact(&mut data).unwrap();
+                stream.write_all(&data).unwrap();
+                stream.flush().unwrap();
+                // (Until the client is done.)
+                let _ = stream.read(&mut [0]);
+            });
+            let session = |on: bool| {
+                let name = ServerName::try_from("relay.test").unwrap();
+                on.then(|| ClientConnection::new(Arc::clone(&client), name).unwrap())
+            };
+            let mut writer = None;
+            let sent: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            let mut got = Vec::new();
+            let connection = Connection {
+                socket: TcpStream::connect(addr).unwrap(),
+                tls: session(outer),
+            };
+            run_stream(
+                connection,
+                session(inner),
+                |_, mut w| {
+                    w.send(&sent[..10]).unwrap();
+                    w.send(&sent[10..]).unwrap();
+                    writer = Some(w);
+                    true
+                },
+                |data| {
+                    got.extend_from_slice(data);
+                    got.len() < sent.len()
+                },
+            )
+            .unwrap();
+            assert!(got == sent, "outer {outer}, inner {inner}");
+            drop(writer);
+            echo.join().unwrap();
+        }
+    }
+
+    trait ReadWrite: Read + Write + Send {}
+    impl<T: Read + Write + Send> ReadWrite for T {}
 
     #[test]
     fn server_urls() {

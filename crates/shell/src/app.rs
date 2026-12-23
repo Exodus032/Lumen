@@ -2202,7 +2202,7 @@ impl App {
             return;
         };
         if !active {
-            let _ = engine.send(msg::EngineCommand::FilesChosen(Vec::new()));
+            let _ = engine.send(msg::EngineCommand::FilesChosen(request.id, Vec::new()));
             return;
         }
         let owner = self

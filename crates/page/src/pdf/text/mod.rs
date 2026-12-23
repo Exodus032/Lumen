@@ -20,6 +20,7 @@ mod overview;
 mod tables;
 mod update;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -36,6 +37,10 @@ use update::Update;
 /// Stands for the hyphen at the end of a line inside a word: not part of
 /// the text when searching and copying.
 pub(super) const SOFT_HYPHEN: char = '\u{FFFE}';
+
+/// Text of fields, options and links kept of one page (and of titles for the
+/// overview).
+const MAX_KEPT: usize = 8 << 20;
 
 /// A character and where it is, in 1/65535 of the page's width and height
 /// from its top left corner as shown.
@@ -59,6 +64,15 @@ pub(super) struct PageText {
     pub fix: bool,
 }
 
+impl PageText {
+    /// Memory it takes.
+    pub fn bytes(&self) -> usize {
+        let links: usize = self.links.iter().map(Link::bytes).sum();
+        let fields: usize = self.fields.iter().map(Field::bytes).sum();
+        std::mem::size_of_val(&*self.chars) + links + fields
+    }
+}
+
 /// An open document; lives on one thread.
 pub(super) struct Reader {
     file: File,
@@ -67,6 +81,8 @@ pub(super) struct Reader {
     numbers: HashMap<u32, u32>,
     fonts: Fonts,
     edits: Edits,
+    /// Bytes kept of the page being read ([`Reader::keep`]).
+    kept: Cell<usize>,
 }
 
 /// A page box, turned as shown.
@@ -105,6 +121,7 @@ impl Reader {
             numbers,
             fonts: Fonts::default(),
             edits: Edits::new(),
+            kept: Cell::new(0),
         })
     }
 
@@ -124,11 +141,25 @@ impl Reader {
         self.edits = edits;
     }
 
+    /// Count `bytes` that stay in memory with the page (or the overview):
+    /// objects can be shared, what is read from them is not. `false` once it
+    /// is too much; what is asked for is then left out.
+    fn keep(&self, bytes: usize) -> bool {
+        self.kept.set(self.kept.get().saturating_add(bytes));
+        self.file.charge(bytes) && self.kept.get() <= MAX_KEPT
+    }
+
+    /// A new page or task: nothing is kept yet.
+    fn begin(&self) {
+        self.file.begin();
+        self.kept.set(0);
+    }
+
     pub fn page(&mut self, index: usize) -> PageText {
         let Some(page) = self.pages.get(index).cloned() else {
             return PageText::default();
         };
-        self.file.begin();
+        self.begin();
         let view = self.view(&page);
         let dict = self.file.page_dict(&page);
         let contents = self.file.value(&dict, "Contents");

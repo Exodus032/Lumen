@@ -19,6 +19,10 @@ const MAX_OPTIONS: usize = 10_000;
 const MAX_VALUE: usize = 1 << 16;
 /// Parents followed.
 const MAX_PARENTS: usize = 16;
+/// What an option takes besides its text, in the page's document too.
+const OPTION: usize = 256;
+/// Longest `/DA` read.
+const MAX_STYLE: usize = 4096;
 /// What writing one appearance counts as at least, in bytes of work.
 const APPEARANCE_WORK: usize = 16 << 10;
 /// The font sizes PDFium chooses from when a field leaves it open.
@@ -83,6 +87,22 @@ pub(crate) struct Field {
     pub read_only: bool,
     pub style: Style,
     pub kind: Kind,
+}
+
+impl Field {
+    pub fn bytes(&self) -> usize {
+        let own = match &self.kind {
+            Kind::Text { value, .. } => value.len(),
+            Kind::Check { on, .. } => on.len(),
+            Kind::Choice {
+                options, selected, ..
+            } => {
+                let text: usize = options.iter().map(String::len).sum();
+                text + size_of_val(&**options) + size_of_val(&**selected)
+            }
+        };
+        size_of::<Field>() + self.label.len() + own
+    }
 }
 
 /// A value the user gave a field.
@@ -250,7 +270,7 @@ impl Reader {
             }
         };
         let (mut font, mut size, mut color) = (b"Helv".to_vec(), 0.0, vec![0.0]);
-        let mut lexer = Lexer::content(&own);
+        let mut lexer = Lexer::content(&own[..own.len().min(MAX_STYLE)]);
         let mut args: Vec<Obj> = Vec::new();
         while let Some(o) = lexer.object() {
             let Obj::Op(op) = &o else {
@@ -380,19 +400,23 @@ impl Reader {
         let has = |bit: usize| ff & 1 << (bit - 1) != 0;
         let edit = self.edits.get(&field);
         let value = self.inherited(dict, "V");
-        let text = |o: &Obj| -> String {
+        // `None`: the page has too much already, the field is left out (one
+        // with half its value would be saved like that).
+        let text = |o: &Obj| -> Option<String> {
+            let cut = |s: &[u8]| s.len().min(MAX_VALUE);
             let raw = match o {
-                Obj::Str(s) => text_string(&s[..s.len().min(MAX_VALUE)]),
-                Obj::Name(n) => String::from_utf8_lossy(n).into_owned(),
-                _ => String::new(),
+                Obj::Str(s) => text_string(&s[..cut(s)]),
+                Obj::Name(n) => String::from_utf8_lossy(&n[..cut(n)]).into_owned(),
+                _ => return Some(String::new()),
             };
-            raw.replace("\r\n", "\n").replace('\r', "\n")
+            let kept = self.keep(raw.len());
+            kept.then(|| raw.replace("\r\n", "\n").replace('\r', "\n"))
         };
         let kind = match kind.name()? {
             b"Tx" => Kind::Text {
                 value: match edit {
                     Some(Value::Text(t)) => t.clone(),
-                    _ => text(&value),
+                    _ => text(&value)?,
                 },
                 multiline: has(13),
                 password: has(14),
@@ -404,6 +428,9 @@ impl Reader {
             },
             b"Btn" if !has(17) => {
                 let on = self.on_state(dict)?;
+                if !self.keep(on.len()) {
+                    return None;
+                }
                 let state = match edit {
                     Some(Value::State(s)) => s.clone(),
                     _ => match self.file.value(dict, "AS") {
@@ -418,7 +445,7 @@ impl Reader {
                 }
             }
             b"Ch" => {
-                let options = self.options(dict);
+                let options = self.options(dict)?;
                 let selected = match edit {
                     Some(Value::Selected(s)) => s.clone(),
                     _ => {
@@ -431,7 +458,7 @@ impl Reader {
                             .iter()
                             .take(MAX_WIDGETS)
                             .map(|v| text(&self.file.resolve(v)))
-                            .collect();
+                            .collect::<Option<_>>()?;
                         let chosen = options.iter().enumerate();
                         chosen
                             .filter(|(_, (export, label))| {
@@ -457,7 +484,7 @@ impl Reader {
         let down = |v: f64| super::links::fraction(view.height - v, view.height);
         let label = ["TU", "T"]
             .iter()
-            .map(|k| text(&self.inherited(dict, k)))
+            .filter_map(|k| text(&self.inherited(dict, k)))
             .find(|l| !l.is_empty())
             .unwrap_or_default();
         let (_, size, components) = self.default_appearance(dict);
@@ -505,8 +532,8 @@ impl Reader {
         own.or_else(default).filter(|q| *q <= 2).unwrap_or(0) as u8
     }
 
-    /// A choice's options: export values and labels.
-    fn options(&self, dict: &Rc<Dict>) -> Vec<(String, String)> {
+    /// A choice's options: export values and labels; `None`: too much.
+    fn options(&self, dict: &Rc<Dict>) -> Option<Vec<(String, String)>> {
         let options = self.inherited(dict, "Opt");
         let options = options.array().iter().take(MAX_OPTIONS);
         let text = |o: &Obj| {
@@ -516,12 +543,16 @@ impl Reader {
                 .unwrap_or_default()
         };
         options
-            .map(|o| match self.file.resolve(o) {
-                Obj::Array(pair) if pair.len() >= 2 => (text(&pair[0]), text(&pair[1])),
-                o => {
-                    let label = text(&o);
-                    (label.clone(), label)
-                }
+            .map(|o| {
+                let (export, label) = match self.file.resolve(o) {
+                    Obj::Array(pair) if pair.len() >= 2 => (text(&pair[0]), text(&pair[1])),
+                    o => {
+                        let label = text(&o);
+                        (label.clone(), label)
+                    }
+                };
+                self.keep(OPTION + export.len() + label.len())
+                    .then_some((export, label))
             })
             .collect()
     }
@@ -533,7 +564,7 @@ impl Reader {
     /// annotations when `hide` is set. The flag says whether the password
     /// has to go with it.
     pub fn updates(&self, hide: bool, fix: bool) -> (Vec<u8>, Vec<u8>, bool) {
-        self.file.begin();
+        self.begin();
         let whole = !self.file.sound();
         let mut saved = Update::new(&self.file);
         self.store(&mut saved);
@@ -568,7 +599,8 @@ impl Reader {
                 Value::Text(t) => changes.push(("V", text_object(&t.replace('\n', "\r")))),
                 Value::State(s) => changes.push(("V", Obj::Name(s.as_slice().into()))),
                 Value::Selected(chosen) => {
-                    let options = self.options(&field);
+                    self.kept.set(0);
+                    let options = self.options(&field).unwrap_or_default();
                     let mut values: Vec<Obj> = chosen
                         .iter()
                         .filter_map(|&i| Some(text_object(&options.get(i)?.0)))
@@ -694,6 +726,7 @@ impl Reader {
         let dict = object.dict()?;
         let frame = self.frame(dict)?;
         let view = View::unit();
+        self.kept.set(0);
         let field = self.field(widget, dict, &view, 0)?;
         let (name, size, components) = self.default_appearance(dict);
         let inset = 2.0 * frame.border.max(1.0);

@@ -917,13 +917,21 @@ pub trait ScriptHost {
         false
     }
 
-    /// The files of the OS file drag being dispatched (empty without one);
-    /// script asks once per drag (`EventDetail::Drag::file_drag`).
+    /// The types of the files of the OS file drag being dispatched (empty
+    /// without one): all a document may know of them before the drop.
+    fn drag_file_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The files of the `drop` being dispatched. Empty at any other time:
+    /// the page can reach whatever its realm is given.
     fn drag_files(&self) -> Vec<crate::forms::SelectedFile> {
         Vec::new()
     }
 
-    /// What the drag from elsewhere being dispatched carries besides files.
+    /// What the drag being dispatched carries besides files: with values
+    /// during a `drop`; before it only the formats, and only of a drag from
+    /// elsewhere (the realm knows its own).
     fn drag_data(&self) -> Option<Arc<crate::msg::DragData>> {
         None
     }
@@ -1256,9 +1264,10 @@ pub enum EventDetail {
     /// `dropEffect` other than `none`, or a field that takes the text; see
     /// [`ScriptHost::set_drag_operation`]). `operation`: for `drop` and
     /// `dragend`, what the drop does. `file_drag`: the number of the drag
-    /// from elsewhere this event belongs to (no source element here; its
-    /// store holds [`ScriptHost::drag_files`] and
-    /// [`ScriptHost::drag_data`]), 0 for an in-page drag.
+    /// from elsewhere this event belongs to (no source element here), 0
+    /// for an in-page drag. The contents come from
+    /// [`ScriptHost::drag_files`] and [`ScriptHost::drag_data`], for `drop`
+    /// only.
     Drag {
         mouse: MouseDetail,
         operation: DragOperation,

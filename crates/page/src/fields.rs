@@ -95,8 +95,9 @@ pub(crate) struct FormUi {
     pub drag: Option<Drag>,
     /// The control a `RequestPaste` was sent for.
     pub paste: Option<NodeId>,
-    /// The file input a `FileChooser` was sent for (one chooser at a time).
-    pub file_chooser: Option<NodeId>,
+    /// The number of the `FileChooser` sent and the file input it is for (one
+    /// at a time).
+    pub file_chooser: Option<(u64, NodeId)>,
     /// The text of the paste being dispatched (`clipboard_text`).
     pub clipboard: Option<String>,
     /// Last `TextInput` sent.
@@ -147,7 +148,7 @@ impl FormUi {
         if self.paste == Some(node) {
             self.paste = None;
         }
-        if self.file_chooser == Some(node) {
+        if self.file_chooser.is_some_and(|c| c.1 == node) {
             self.file_chooser = None;
         }
         self.select.purge(node);
@@ -510,7 +511,7 @@ impl DocState {
         let Some(request) = self.doc.element(element).map(forms::chooser_request) else {
             return false;
         };
-        self.forms.file_chooser = Some(element);
+        self.forms.file_chooser = Some((request.id, element));
         self.emit(EngineEvent::FileChooser(request));
         true
     }

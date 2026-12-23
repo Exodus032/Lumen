@@ -358,6 +358,8 @@ pub(crate) struct DocState {
     pub selection_drag: Option<crate::selection::SelectionDrag>,
     /// Files dragged from the OS over this document.
     pub file_drag: Option<crate::dnd::FileDrag>,
+    /// What the `drop` being dispatched delivers (script may read it).
+    pub dropped: Option<crate::dnd::Dropped>,
     /// What script said during `dragstart`: what the drag carries, and its
     /// picture with the pointer's place in it.
     pub drag_data: Option<Arc<lumen_common::msg::DragData>>,
@@ -604,6 +606,7 @@ impl DocState {
             selection: None,
             selection_drag: None,
             file_drag: None,
+            dropped: None,
             drag_data: None,
             drag_image: None,
             drag_operation: Default::default(),
@@ -3741,13 +3744,23 @@ impl ScriptHost for DocState {
     }
 
     fn drag_files(&self) -> Vec<lumen_common::forms::SelectedFile> {
-        self.file_drag
+        self.dropped
             .as_ref()
             .map_or_else(Vec::new, |d| d.files.clone())
     }
 
+    fn drag_file_types(&self) -> Vec<String> {
+        self.file_drag.as_ref().map_or_else(Vec::new, |d| {
+            d.files.iter().map(|f| f.mime.clone()).collect()
+        })
+    }
+
     fn drag_data(&self) -> Option<Arc<lumen_common::msg::DragData>> {
-        self.file_drag.as_ref()?.data.clone()
+        if let Some(dropped) = &self.dropped {
+            return dropped.data.clone();
+        }
+        let data = self.file_drag.as_ref()?.data.as_ref()?;
+        Some(Arc::new(data.before_drop()))
     }
 
     fn set_drag_data(&mut self, data: lumen_common::msg::DragData) {
