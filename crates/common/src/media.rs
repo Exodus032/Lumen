@@ -20,6 +20,7 @@ use crate::dom::NodeId;
 use crate::geom::Rect;
 use crate::image::ImageRef;
 use crate::net::{Fetcher, Request};
+use crate::tracks::{Track, TrackSource};
 
 /// Largest frame a surface holds; bigger streams are refused by
 /// `is_type_supported` (width/height params) or downscaled 2:1.
@@ -111,6 +112,8 @@ pub enum PlayerSource {
     },
     /// MSE: bytes arrive through `MediaPlayer::append`.
     MediaSource,
+    /// `srcObject`: live tracks, set with [`MediaPlayer::set_tracks`].
+    Stream,
 }
 
 /// The pixels of one media element, shared by the player threads, the page's
@@ -221,6 +224,56 @@ pub trait MediaPlayer {
     /// instead of the speakers (`None` detaches). Default: no-op (players
     /// without audio).
     fn set_audio_tap(&mut self, _tap: Option<Arc<AudioTap>>) {}
+    /// What a [`PlayerSource::Stream`] player shows and plays (all audio
+    /// tracks mixed).
+    fn set_tracks(&mut self, _video: Option<Arc<Track>>, _audio: Vec<Arc<Track>>) {}
+    /// False: the media came from another origin without CORS; script may not
+    /// read what it plays.
+    fn origin_clean(&self) -> bool {
+        true
+    }
+    /// `captureStream()`: also push what this player plays into these
+    /// sources (`None` stops). Unreadable media is held back.
+    fn set_capture(&mut self, _video: Option<Arc<TrackSource>>, _audio: Option<Arc<TrackSource>>) {
+    }
+}
+
+/// What `new MediaRecorder` and `start()` ask for.
+#[derive(Clone, Debug)]
+pub struct RecorderOptions {
+    /// As [`MediaService::recorder_type`] accepted it.
+    pub mime: String,
+    pub video: Option<Arc<Track>>,
+    pub audio: Option<Arc<Track>>,
+    /// Bits per second.
+    pub video_bitrate: u32,
+    pub audio_bitrate: u32,
+    /// Hand data out this often (`None`: at the end).
+    pub timeslice: Option<std::time::Duration>,
+}
+
+/// What a recorder reports, from its own thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecorderEvent {
+    /// The first bytes are written; the type with its real codecs.
+    Started(String),
+    /// Bytes of the file; one `dataavailable`.
+    Data(Vec<u8>),
+    Error(String),
+    /// Every track ended: the recording stops by itself.
+    TracksEnded,
+    /// The last event: everything was handed out.
+    Stopped,
+}
+
+/// A running recording. Dropping it discards what is not handed out yet.
+pub trait MediaRecorder {
+    fn pause(&self);
+    fn resume(&self);
+    /// `requestData()`: hand out what there is.
+    fn flush(&self);
+    /// Finish the file ([`RecorderEvent::Data`], [`RecorderEvent::Stopped`]).
+    fn stop(&self);
 }
 
 /// Process-wide. Implemented by `lumen-media` (`MediaEngine`) and, for tests,
@@ -235,6 +288,19 @@ pub trait MediaService: Send + Sync {
         source: PlayerSource,
         video: bool,
     ) -> crate::Result<Box<dyn MediaPlayer>>;
+    /// The type a recording asked for as `mime` (possibly empty) gets, for a
+    /// stream with these kinds of tracks; `None`: it cannot be made.
+    fn recorder_type(&self, _mime: &str, _video: bool, _audio: bool) -> Option<String> {
+        None
+    }
+    /// Start recording. `event` runs on the recorder's thread.
+    fn create_recorder(
+        &self,
+        _options: RecorderOptions,
+        _event: Box<dyn Fn(RecorderEvent) + Send>,
+    ) -> crate::Result<Box<dyn MediaRecorder>> {
+        Err(crate::Error::Other("no media encoders".to_owned()))
+    }
     /// The process-wide Web Audio render engine (`lumen-media`), if this
     /// service has one. Hosts without audio return `None` and the JS layer
     /// keeps its silent graph.
@@ -486,6 +552,11 @@ pub enum AudioCommand {
     SetTap {
         node: u32,
         tap: Option<Arc<AudioTap>>,
+    },
+    /// Send what reaches a `MediaStreamDestination` node to `source`.
+    SetTrackSource {
+        node: u32,
+        source: Arc<TrackSource>,
     },
     /// The graph has no more work until a new command arrives (all sources
     /// ended); the online engine may stop rendering.
@@ -748,6 +819,17 @@ impl AudioTap {
         let free = cap.saturating_sub(inner.samples.len());
         let take = free.min(samples.len());
         inner.samples.extend(samples[..take].iter().copied());
+    }
+
+    /// Live sound: once more than `max` frames wait, only the newest `keep`
+    /// stay, so a graph that started late does not lag behind for good.
+    pub fn catch_up(&self, max: usize, keep: usize) {
+        let mut inner = lock(&self.inner);
+        let channels = usize::from(inner.channels.max(1));
+        let frames = inner.samples.len() / channels;
+        if frames > max {
+            inner.samples.drain(..(frames - keep) * channels);
+        }
     }
 
     pub fn clear(&self) {

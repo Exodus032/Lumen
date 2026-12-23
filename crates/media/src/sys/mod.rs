@@ -7,9 +7,12 @@
 #![allow(unsafe_code)]
 
 pub mod aac;
+pub mod camera;
 pub mod com;
+pub mod encode;
 pub mod h264;
 pub mod mf_audio;
+pub mod mic;
 pub mod nv12;
 pub mod opus;
 pub mod pdf;

@@ -227,6 +227,49 @@ impl AudioBlock {
     }
 }
 
+/// Frames for a producer to fill again once every reader let go of them, so
+/// steady capture does not allocate.
+#[derive(Default)]
+pub struct FramePool {
+    frames: Vec<Arc<VideoFrame>>,
+}
+
+impl FramePool {
+    /// Frames kept: readers hold a few each.
+    const KEPT: usize = 6;
+
+    /// The next frame, filled by `paint` (which gets the old contents).
+    pub fn frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        paint: impl FnOnce(&mut VideoFrame),
+    ) -> Arc<VideoFrame> {
+        let free = self.frames.iter().position(|f| Arc::strong_count(f) == 1);
+        let mut frame = match free {
+            Some(at) => self.frames.swap_remove(at),
+            None => Arc::new(VideoFrame {
+                width,
+                height,
+                format,
+                bt709: false,
+                timestamp_us: 0,
+                data: Vec::new(),
+            }),
+        };
+        if let Some(f) = Arc::get_mut(&mut frame) {
+            (f.width, f.height, f.format) = (width, height, format);
+            f.data.resize(format.size(width, height), 0);
+            paint(f);
+        }
+        if self.frames.len() < Self::KEPT {
+            self.frames.push(Arc::clone(&frame));
+        }
+        frame
+    }
+}
+
 /// What a [`TrackReader`] receives; a track only carries samples of its kind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sample {
@@ -280,6 +323,11 @@ impl TrackSource {
     /// Someone reads a track of this source.
     pub fn wanted(&self) -> bool {
         self.readers.load(Ordering::Acquire) > 0
+    }
+
+    /// A live track of this source exists.
+    pub fn in_use(&self) -> bool {
+        !lock(&self.tracks).is_empty()
     }
 
     pub fn push_video(&self, frame: Arc<VideoFrame>) {
