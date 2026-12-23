@@ -308,13 +308,15 @@ function pixelSource(source, ctx, method) {
   if (!info || !info.kind && !info.id) return null;
   if (info.kind === 1) {
     if (!info.id) return null;
-    // (Surfaces hold premultiplied colours.)
-    const premultiplied = ctx[KEY].unpackPremultiply;
+    // (Surfaces hold premultiplied colours. How a bitmap's look was settled
+    // when it was made: the UNPACK_* parameters do not apply.)
+    const bitmap = source instanceof I.ImageBitmap;
+    const premultiplied = bitmap ? !info.straight : ctx[KEY].unpackPremultiply;
     const img = CV.imageData(info.id, premultiplied);
     // `false`: not origin-clean, script may not read it.
-    if (img === false) throw taintedSource(ctx, method, source instanceof I.ImageBitmap ? 'The ImageBitmap contains cross-origin data, and may not be loaded.' : 'Tainted canvases may not be loaded.');
+    if (img === false) throw taintedSource(ctx, method, bitmap ? 'The ImageBitmap contains cross-origin data, and may not be loaded.' : 'Tainted canvases may not be loaded.');
     if (!img) return null;
-    return { w: img.width, h: img.height, pixels: new Uint8Array(img.data), premultiplied };
+    return { w: img.width, h: img.height, pixels: new Uint8Array(img.data), premultiplied, bitmap };
   }
   if (info.kind === 0) {
     const px = CV.elementPixels(info.id);
@@ -336,7 +338,7 @@ function texData(ctx, nums, pixels, srcOffset, method) {
     const src = pixelSource(pixels, ctx, method);
     if (!src || !src.pixels) return;
     if (nums[7] < 0) { nums[7] = src.w; nums[8] = src.h; }
-    C.texData(s.glid, nums, src.pixels, 2 | (src.premultiplied ? 1 : 0));
+    C.texData(s.glid, nums, src.pixels, src.bitmap ? 6 : 2 | (src.premultiplied ? 1 : 0));
     return;
   }
   let data = null;

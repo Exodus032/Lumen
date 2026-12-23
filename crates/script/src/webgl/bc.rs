@@ -157,11 +157,9 @@ pub fn decode(image: &mut Image, [x, y, z, w, h, d]: [u32; 6], src: &[u8]) {
 fn unorm_block(format: u32, block: &[u8]) -> [[u8; 4]; 16] {
     let mut out = [[0, 0, 0, 255]; 16];
     match format {
+        // (Direct3D has one BC1: the RGB formats have transparent texels too.)
         e::RGB_DXT1 | e::SRGB_DXT1 | e::RGBA_DXT1 | e::SRGB_ALPHA_DXT1 => {
             colors(block, true, &mut out);
-            if matches!(format, e::RGB_DXT1 | e::SRGB_DXT1) {
-                out.iter_mut().for_each(|t| t[3] = 255);
-            }
         }
         e::RGBA_DXT3 | e::SRGB_ALPHA_DXT3 => {
             colors(&block[8..], false, &mut out);

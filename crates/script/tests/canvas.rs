@@ -629,8 +629,10 @@ fn clean_bitmaps_cross_realms() {
 fn taint_survives_every_message_path() {
     let mut f = fixture_waking();
     f.run(
-        "globalThis.o = new OffscreenCanvas(1, 1); o.getContext('2d'); \
-         globalThis.p = new OffscreenCanvas(1, 1); p.getContext('2d');",
+        // (A canvas with a context cannot be transferred: `o` gets its
+        // surface by being drawn.)
+        "globalThis.o = new OffscreenCanvas(1, 1); \
+         globalThis.p = new OffscreenCanvas(1, 1); p.getContext('2d').drawImage(o, 0, 0);",
     );
     for s in f.canvas.model.lock().unwrap().surfaces.values_mut() {
         s.tainted = true;

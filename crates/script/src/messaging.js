@@ -132,7 +132,7 @@ function clone(value, transfer, where, source, many) {
       if (s.closed) fail(`ImageBitmap at index ${i} is already detached.`);
       if (!I.bitmapClean(item)) fail('Non-origin-clean ImageBitmap cannot be transferred.');
       const t = ticket();
-      moved.set(item, `["IB","${t}",${s.width},${s.height}]`);
+      moved.set(item, `["IB","${t}",${s.width},${s.height},${s.straight ? 1 : 0}]`);
       push(commits, () => I.bitmapTransfer(item, t));
       continue;
     }
@@ -187,7 +187,7 @@ function clone(value, transfer, where, source, many) {
         if (!I.bitmapClean(v)) fail('Non-origin-clean ImageBitmap cannot be cloned.');
         const t = ticket();
         I.bitmapCopy(v, t);
-        return `["IB","${t}",${k.width},${k.height}]`;
+        return `["IB","${t}",${k.width},${k.height},${k.straight ? 1 : 0}]`;
       }
       const name = geometryName(v);
       if (name) {
@@ -311,7 +311,7 @@ function deserialize(text, ports) {
       case 'FI': return put(new I.File([bytesOf(w[4])], w[2], { type: w[1], lastModified: w[3] }));
       case 'FL': return late(() => I.fileList(list(w[1], de)));
       case 'ID': return late(() => { if (!I.ImageData) I.loadChunk('canvas'); return new I.ImageData(de(w[3]), w[1], w[2]); });
-      case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3]));
+      case 'IB': if (!I.bitmapFrom) I.loadChunk('canvas'); return put(I.bitmapFrom(w[1], w[2], w[3], w[4] !== 0));
       case 'G': {
         if (!I.geometry) I.loadChunk('dom');
         const o = put(create(I.geometry[w[1]].prototype));

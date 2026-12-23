@@ -533,7 +533,8 @@ impl Image {
                             + u16::from(s[k + 4])
                             + u16::from(s[k + 8])
                             + u16::from(s[k + 12]);
-                        out[k] = ((sum + 2) >> 2) as u8;
+                        // (Halves round down, as on a GPU.)
+                        out[k] = ((sum + 1) >> 2) as u8;
                     }
                 }
             }
@@ -547,7 +548,7 @@ impl Image {
                             (linear_to_srgb(sum / n as f32) * 255.0).round() as u8
                         } else {
                             let sum: usize = values.map(|v| *v as usize).sum();
-                            ((sum + n / 2) / n) as u8
+                            ((sum + (n - 1) / 2) / n) as u8
                         };
                     }
                 }

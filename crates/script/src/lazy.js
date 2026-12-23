@@ -2677,8 +2677,8 @@ htmlClass('HTMLCanvasElement', ['canvas'], p => {
   const dim = (el, name, def) => { const raw = N.getAttr(nid(el), name); if (raw == null) return def; const m = /^[ \t\n\f\r]*([0-9]+)/.exec(raw); return m ? Math.min(+m[1], 0xffffffff) : def; };
   const ulong = v => Math.trunc(+v) >>> 0;
   getters(p, {
-    width: [function () { return dim(this, 'width', 300); }, function (v) { setAttr(nid(this), 'width', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
-    height: [function () { return dim(this, 'height', 150); }, function (v) { setAttr(nid(this), 'height', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
+    width: [function () { return dim(this, 'width', 300); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'width'); setAttr(nid(this), 'width', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
+    height: [function () { return dim(this, 'height', 150); }, function (v) { if (I.canvasOwned) I.canvasOwned(this, 'height'); setAttr(nid(this), 'height', String(ulong(v))); if (I.canvasResized) I.canvasResized(this); }],
   });
   defineProps(p, {
     getContext(type, opts) { I.loadChunk('canvas'); return I.canvasContext(this, type, opts); },

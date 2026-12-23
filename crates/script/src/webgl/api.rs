@@ -421,7 +421,8 @@ pub fn get_buffer_sub_data(
 /// z, width, height, depth, border, format, type]. `pixels` is a
 /// `Uint8Array` view, a PIXEL_UNPACK_BUFFER offset (number) or null.
 /// `flags`: 1 = the source is premultiplied (DOM image), 2 = the source is
-/// RGBA bytes of a DOM image/canvas/ImageData.
+/// RGBA bytes of a DOM image/canvas/ImageData, 4 = they stay as they are
+/// (`ImageBitmap`).
 pub fn tex_data(
     sh: &Realm,
     handle: u32,
@@ -504,9 +505,10 @@ pub fn tex_data(
     };
     let want_premul = ctx.state.unpack_premultiply;
     let src_premul = flags & 1 != 0;
+    let as_is = flags & 4 != 0;
     let upload_flags = tex::UploadFlags {
-        flip_y: ctx.state.unpack_flip_y && !is_3d,
-        premultiply: want_premul && !src_premul && format_has_alpha(src_format),
+        flip_y: ctx.state.unpack_flip_y && !is_3d && !as_is,
+        premultiply: want_premul && !src_premul && format_has_alpha(src_format) && !as_is,
         unpremultiply: src_premul && !want_premul,
     };
     let mut room = ctx.room();
@@ -3575,6 +3577,41 @@ fn clear_buffer(ctx: &mut GlContext, buffer: u32, drawbuffer: i32, kind: u32, v:
     put_draw_targets(ctx, dt);
 }
 
+/// Copy texels of `source` that lie `by` away into the part of `dst` within
+/// `region` (both x0, y0, x1, y1) of a target of the same format.
+fn copy_rows(
+    source: &ReadSource,
+    target: &mut TargetData<'_>,
+    width: usize,
+    region: [u32; 4],
+    dst: [i64; 4],
+    by: [i64; 2],
+) {
+    let img = &source.image;
+    let c = img.format.channels as usize;
+    let region = region.map(i64::from);
+    let x0 = dst[0].max(region[0]).max(-by[0]);
+    let y0 = dst[1].max(region[1]).max(-by[1]);
+    let x1 = dst[2].min(region[2]).min(i64::from(img.w) - by[0]);
+    let y1 = dst[3].min(region[3]).min(i64::from(img.h) - by[1]);
+    if x0 >= x1 {
+        return;
+    }
+    let n = (x1 - x0) as usize * c;
+    for y in y0..y1 {
+        let to = (y as usize * width + x0 as usize) * c;
+        let row = source.layer as usize * img.h as usize + (y + by[1]) as usize;
+        let from = (row * img.w as usize + (x0 + by[0]) as usize) * c;
+        match (&mut *target, &img.data) {
+            (TargetData::U8(t), Texels::U8(s)) => t[to..to + n].copy_from_slice(&s[from..from + n]),
+            (TargetData::F32(t), Texels::F32(s)) => {
+                t[to..to + n].copy_from_slice(&s[from..from + n]);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `blitFramebuffer` (colour from the read buffer to every draw buffer;
 /// depth/stencil nearest only).
 fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u32) {
@@ -3588,7 +3625,8 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
         return;
     }
     // Samples only resolve pixel by pixel.
-    if ctx.framebuffer_samples(read_fb) > 0 && src != dst {
+    let resolves = ctx.framebuffer_samples(read_fb) > 0;
+    if resolves && src != dst {
         ctx.set_error(g::INVALID_OPERATION);
         return;
     }
@@ -3601,6 +3639,19 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
     } else {
         None
     };
+    if resolves && let Some(source) = &color_src {
+        // ... into the same format.
+        let sizes = |f: tex::Format| (f.bits, f.kind, f.srgb);
+        let same = |a| {
+            ctx.attachment_format(a)
+                .is_none_or(|f| sizes(f) == sizes(source.image.format))
+        };
+        let target = ctx.framebuffers.get(&ctx.state.draw_framebuffer);
+        if !target.is_none_or(|fb| fb.colors.iter().flatten().all(|a| same(*a))) {
+            ctx.set_error(g::INVALID_OPERATION);
+            return;
+        }
+    }
     // Depth/stencil source image.
     let ds_src: Option<(Arc<Image>, u32)> =
         if mask & (g::DEPTH_BUFFER_BIT | g::STENCIL_BUFFER_BIT) != 0 {
@@ -3628,6 +3679,35 @@ fn blit(ctx: &mut GlContext, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u3
     };
     let width = dt.width as usize;
     let mut targets = raster_targets(&mut dt);
+    // Colours that only move are copied by rows.
+    let mut color_src = color_src;
+    let (from, to) = (src.map(i64::from), dst.map(i64::from));
+    let moves = (dsx, dsy) == (1.0, 1.0)
+        && to[2] - to[0] == from[2] - from[0]
+        && to[3] - to[1] == from[3] - from[1]
+        && to[0] < to[2]
+        && to[1] < to[3];
+    if moves
+        && let Some(cs) = &color_src
+        && cs.scale == (1.0, 1.0)
+        && !cs.opaque
+        && targets
+            .colors
+            .iter()
+            .flatten()
+            .all(|t| t.format == cs.image.format)
+    {
+        let by = [from[0] - to[0], from[1] - to[1]];
+        for t in targets.colors.iter_mut().flatten() {
+            copy_rows(cs, &mut t.data, width, [x0, y0, x1, y1], to, by);
+        }
+        color_src = None;
+    }
+    if color_src.is_none() && ds_src.is_none() {
+        drop(targets);
+        put_draw_targets(ctx, dt);
+        return;
+    }
     let (dx0, dy0, dx1, dy1) = (dst[0] as f32, dst[1] as f32, dst[2] as f32, dst[3] as f32);
     let (sx0, sy0, sx1, sy1) = (src[0] as f32, src[1] as f32, src[2] as f32, src[3] as f32);
     if dx1 == dx0 || dy1 == dy0 {

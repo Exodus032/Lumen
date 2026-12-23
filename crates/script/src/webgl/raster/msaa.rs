@@ -49,11 +49,26 @@ fn all(n: usize) -> u8 {
     ((1u32 << n) - 1) as u8
 }
 
-/// The first `share` of `n` samples (alpha to coverage, sample coverage).
+/// The first `share` of `n` samples (alpha to coverage).
 fn first(share: f32, n: usize) -> u8 {
     // (NaN covers nothing.)
     all((share.clamp(0.0, 1.0) * n as f32 + 0.5) as usize)
 }
+
+/// `sampleCoverage`: `share` of `n` samples, spread as ANGLE does.
+fn spread(share: f32, n: usize) -> u8 {
+    let (mut mask, mut threshold) = (0, 0.5);
+    for i in 1..=n {
+        let covered = share > 0.0 && i as f32 * share >= threshold;
+        threshold += f32::from(u8::from(covered));
+        mask = mask << 1 | u8::from(covered);
+    }
+    mask
+}
+
+/// Half the width of a line: Direct3D draws multisampled ones wider (what
+/// Chrome shows on an NVIDIA GPU).
+const HALF_LINE: f32 = 0.6875;
 
 /// A triangle's plane equations at the samples of a pixel.
 struct Plane {
@@ -297,7 +312,7 @@ impl FragShader<'_> {
         }
     }
 
-    /// Add the pixels of a line: a rectangle one pixel wide.
+    /// Add the pixels of a line: a narrow rectangle.
     pub(super) fn line_samples(&mut self, band: &mut Band<'_>, s: &Segment) {
         let (bx0, by0, bx1, by1) = self.ctx.bounds;
         let (by0, by1) = (
@@ -312,7 +327,7 @@ impl FragShader<'_> {
         let (ux, uy) = (dx / length, dy / length);
         let source = Source::Line(s.a, s.b, s.provoking);
         self.begin(band, source);
-        // Walk along the longer axis; the line is less than two pixels high
+        // Walk along the longer axis; the line is less than two pixels thick
         // across it.
         let steep = dy.abs() > dx.abs();
         let (from, to, slope) = if steep {
@@ -326,8 +341,8 @@ impl FragShader<'_> {
         let origin = if steep { s.from[0] } else { s.from[1] };
         for major in start..=end {
             let middle = origin + (major as f32 + 0.5 - from) * slope;
-            let minor = (middle - 1.5).floor() as i32;
-            for minor in minor..=minor + 3 {
+            let minor = (middle - 2.0).floor() as i32;
+            for minor in minor..=minor + 4 {
                 let (x, y) = if steep {
                     (minor, major)
                 } else {
@@ -342,7 +357,9 @@ impl FragShader<'_> {
                     let (px, py) = (cx + *ox as f32 / 256.0, cy + *oy as f32 / 256.0);
                     let along = px * ux + py * uy;
                     let across = px * uy - py * ux;
-                    let inside = along >= 0.0 && along < length && across >= -0.5 && across < 0.5;
+                    let inside = along >= 0.0
+                        && along < length
+                        && (-HALF_LINE..HALF_LINE).contains(&across);
                     cover |= u8::from(inside) << i;
                 }
                 if cover == 0 {
@@ -405,7 +422,7 @@ impl FragShader<'_> {
         };
         if state.sample_coverage {
             let [value, invert] = state.sample_coverage_value;
-            let mask = first(value, n);
+            let mask = spread(value, n);
             let mask = if invert != 0.0 { !mask } else { mask };
             multi.cover.iter_mut().for_each(|c| *c &= mask);
         }
