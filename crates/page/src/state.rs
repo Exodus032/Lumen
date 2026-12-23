@@ -639,6 +639,8 @@ impl DocState {
             || self.doc.has_changes()
             || self.sheets_changed
             || !self.animated.is_empty()
+            // (Waiting for their events.)
+            || !self.motion.is_empty()
     }
 
     /// New media (viewport, scale, color scheme): full restyle, and

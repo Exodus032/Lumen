@@ -4308,6 +4308,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 list(Prop::TransitionDelay),
                 list(Prop::TransitionTimingFunction),
             );
+            // Items without a duration start nothing (`0s` with a delay
+            // holds the change back), but let what runs go on.
+            let runs = self.ctx.motion.borrow().trans.contains_key(&self.id);
             let items: Vec<TransitionItem> = props
                 .iter()
                 .enumerate()
@@ -4317,13 +4320,10 @@ impl<'b, 'a> Builder<'b, 'a> {
                     delay: at(delays, i, 0.0),
                     timing: TimingFunction::from_css(nth(timings, i, "ease")).unwrap_or_default(),
                 })
+                .filter(|t| runs || t.duration.max(0.0) + t.delay > 0.0)
                 .filter(|t| &*t.property != "none")
                 .collect();
-            // (Items without a duration start nothing, but let what runs go
-            // on.)
-            let lasts = |t: &TransitionItem| t.duration.max(0.0) + t.delay > 0.0;
-            let runs = || self.ctx.motion.borrow().trans.contains_key(&self.id);
-            (items.iter().any(lasts) || !items.is_empty() && runs()).then(|| items.into())
+            (!items.is_empty()).then(|| items.into())
         });
         (animations, transitions)
     }
@@ -6802,6 +6802,7 @@ mod tests {
     use lumen_common::style::{ColorScheme, LengthPercentage, LengthPercentageAuto, StyleEngine};
 
     use super::*;
+    use lumen_common::style::{MotionChange, MotionEvent};
     use crate::CssEngine;
 
     const CSS: &str = "
@@ -7745,7 +7746,10 @@ mod tests {
             doc.set_attribute(x, "class", class);
             let changes = doc.take_changes();
             engine.restyle(&motion_input(doc, &sheets, &media), map, &changes);
-            (map.take_motion().len(), map.get(x).unwrap().opacity)
+            let starts = |e: &&MotionEvent| e.change == MotionChange::Start;
+            let events = map.take_motion();
+            let started = events.iter().filter(starts).count();
+            (started, map.get(x).unwrap().opacity)
         };
         for round in 0..3 {
             // (The page's tick then puts it at its first value.)
@@ -7771,5 +7775,54 @@ mod tests {
         assert!((map.get(x).unwrap().opacity - 0.52).abs() < 1e-5);
         assert_eq!(set(&mut doc, &mut map, ""), (0, 1.0), "canceled at once");
         assert!(engine.motion_targets(&map).is_empty());
+    }
+
+    /// Transitions and animations say when they are canceled, retargeted or
+    /// retimed; a reversed transition takes as long as it ran.
+    #[test]
+    fn runs_report_what_happens_to_them() {
+        use MotionChange::{Cancel, Retime, Start};
+        advance(0);
+        let (engine, mut doc, sheets, x) = motion_fixture(
+            "#x { opacity: 1; transition: opacity .2s linear } #x.go { opacity: 0 }
+             #x.half { opacity: .5 } #x.stop { opacity: 0; transition: none }
+             @keyframes k { to { color: red } }
+             #x.k { animation: k .4s } #x.long { animation: k 1s }
+             #x.wait { animation: k .4s; animation-play-state: paused } #x.gone { display: none }",
+        );
+        let media = MediaContext {
+            viewport: Size::new(800.0, 600.0),
+            device_pixel_ratio: 1.0,
+            color_scheme: ColorScheme::Light,
+            scripting: false,
+            print: false,
+        };
+        let mut map = engine.compute_styles(&motion_input(&doc, &sheets, &media));
+        let mut set = |class: &str| {
+            for _ in 0..3 {
+                engine.tick_motion(&motion_input(&doc, &sheets, &media), &mut map, None);
+            }
+            advance(50);
+            engine.tick_motion(&motion_input(&doc, &sheets, &media), &mut map, None);
+            doc.set_attribute(x, "class", class);
+            let changes = doc.take_changes();
+            engine.restyle(&motion_input(&doc, &sheets, &media), &mut map, &changes);
+            map.take_motion()
+                .iter()
+                .map(|e| (e.change, (e.duration * 1000.0).round()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(set("go"), [(Start, 200.0)]);
+        assert_eq!(set("half"), [(Cancel, 200.0), (Start, 200.0)]);
+        assert_eq!(set("stop"), [(Cancel, 200.0)]);
+        assert_eq!(set(""), [(Start, 200.0)]);
+        // Back after a quarter of the way.
+        assert_eq!(set("go"), [(Cancel, 200.0), (Start, 50.0)]);
+        assert_eq!(set(""), [(Start, 200.0)], "the other one was over");
+        assert_eq!(set("gone"), [(Cancel, 200.0)]);
+        assert_eq!(set("k"), [(Start, 400.0)]);
+        assert_eq!(set("long"), [(Retime, 1000.0)]);
+        assert_eq!(set("wait"), [(Retime, 400.0)]);
+        assert_eq!(set(""), [(Cancel, 400.0)]);
     }
 }

@@ -8432,7 +8432,6 @@ function play(a, rewind) {
   if (hold !== null) s.start = null;
   s.hold = hold;
   s.replaced = s.replaced === 'removed' ? 'active' : s.replaced;
-  applyRate(s);
   wait(a, 'play');
   settle(a, false);
   changed(a, true);
@@ -8445,6 +8444,7 @@ function wait(a, what) {
   s.pending = what;
   s.asked = N.now();
   s.readyTimer = lateTimer(() => {
+    applyRate(s);
     if (s.pending === 'play') {
       if (s.hold !== null) { s.start = s.rate === 0 ? s.asked : s.asked - s.hold / s.rate; if (s.rate !== 0) s.hold = null; }
     }
@@ -8518,7 +8518,7 @@ function changed(a, frames) {
   const list = frames || !s.shown ? e.frames.map(f => [f.computed, css(f), f.easing, (f.composite === 'auto' ? e.composite : f.composite) !== 'replace']) : undefined;
   const forever = v => (v === Infinity ? 3.2e7 : v / 1000);
   const stands = s.start === null && s.pending !== 'play' || s.hold !== null && s.pending !== 'play';
-  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, a.currentTime / 1000, s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
+  N.animate(id, s.seq, list, [forever(lengthOf(t)), t.delay / 1000, t.iterations, t.iterationStart, a.currentTime / 1000, s.nextRate ?? s.rate], [t.direction, t.fill === 'auto' ? 'none' : t.fill, t.easing, stands ? 'paused' : 'running']);
   s.shown = true;
 }
 // It has no effect any more; `known`: `getAnimations()` still has it.
