@@ -30,6 +30,8 @@
 //! - [`image`]   — [`image::DecodedImage`], [`image::ImageDecoder`].
 //! - [`media`]   — media elements: [`media::VideoSurface`], [`media::MediaPlayer`],
 //!   the process-wide [`media::MediaService`] and [`media::VideoMap`].
+//! - [`tracks`]  — live media tracks behind `MediaStreamTrack`: producers,
+//!   readers, frames and sound blocks.
 //! - [`layout`]  — fragment tree [`layout::LayoutTree`] + [`layout::LayoutEngine`].
 //! - [`display`] — [`display::DisplayList`], builder and [`display::Rasterizer`].
 //! - [`script`]  — JavaScript: [`script::ScriptService`], [`script::ScriptContext`],
@@ -63,6 +65,7 @@ pub mod security;
 pub mod site;
 pub mod style;
 pub mod text;
+pub mod tracks;
 
 use std::sync::Arc;
 
