@@ -1,9 +1,9 @@
 //! `ComputedStyle` → `taffy::Style` mapping.
 
 use lumen_common::style::{
-    BoxSizing, CalcLength, Clear, ComputedStyle, ContainerType, ContentDistribution, Direction,
-    Display, FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, ItemAlignment,
-    LengthPercentage, LengthPercentageAuto, Overflow, Position, TextAlign, TrackSize,
+    BoxSizing, CalcLength, Clear, ComputedStyle, ContentDistribution, Direction, Display,
+    FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, ItemAlignment, LengthPercentage,
+    LengthPercentageAuto, Overflow, Position, TextAlign, TrackSize,
 };
 
 use crate::tree::calc_handle;
@@ -245,12 +245,7 @@ pub(crate) fn taffy_style(
         width: c.dimension(cs.width),
         height: c.dimension(cs.height),
     };
-    // `container-type: size` size-containment: an auto block size does not
-    // depend on the contents (0), so a container's own size never depends on
-    // what is inside it (one style pass per layout iteration).
-    if cs.container_type == ContainerType::Size && cs.height.is_auto() {
-        size.height = taffy::Dimension::length(0.0);
-    }
+
     // taffy has no intrinsic minimum sizes: a flex or grid item with an
     // automatic width and `min-width: max-content | fit-content` is at least
     // that wide, which (its content being what sizes the track or basis) is
@@ -281,11 +276,12 @@ pub(crate) fn taffy_style(
             BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
             BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
         },
-        // A `flow-root` block establishes a BFC like a scroll container
+        // A `flow-root` block (or one with layout or paint containment)
+        // establishes a BFC like a scroll container
         // does (no margin collapsing through it, floats contained); taffy
         // and the inline layout key both on the overflow.
         // (Flex and grid items are independent formatting contexts anyway.)
-        overflow: if cs.flow_root
+        overflow: if (cs.flow_root || cs.containment.layout || cs.containment.paint)
             && role.in_flow_parent
             && matches!(cs.overflow_x, Overflow::Visible | Overflow::Clip)
             && matches!(cs.overflow_y, Overflow::Visible | Overflow::Clip)

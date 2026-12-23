@@ -14,7 +14,7 @@ use lumen_common::display::DisplayItem;
 use lumen_common::fakes::MapFetcher;
 use lumen_common::geom::Point;
 use lumen_common::layout::FragmentKind;
-use lumen_common::media::controls_layout;
+use lumen_common::media::{ControlsBar, controls_layout};
 
 fn media_fetcher() -> MapFetcher {
     MapFetcher::new().with(HOME, "text/html", "<html>").with(
@@ -83,7 +83,7 @@ fn video_surface_layout_paint_and_controls() {
     let FragmentKind::Video(video) = &fragment.kind else {
         panic!("expected a video fragment: {:?}", fragment.kind);
     };
-    assert!(video.controls);
+    assert_eq!(video.controls, ControlsBar::Video);
     assert!(video.poster.is_some(), "poster missing");
     let frames_list = frames(&events);
     let frame = *frames_list.last().expect("a frame");
@@ -91,7 +91,7 @@ fn video_surface_layout_paint_and_controls() {
         frame.display_list.items.iter().any(|item| matches!(
             item,
             DisplayItem::Video { rect, controls, .. }
-                if *controls && *rect == fragment.content_box()
+                if *controls == ControlsBar::Video && *rect == fragment.content_box()
         )),
         "{:?}",
         frame.display_list.items
@@ -99,7 +99,7 @@ fn video_surface_layout_paint_and_controls() {
 
     // Native controls: the play rect starts playback.
     let content = fragment.content_box();
-    let controls = controls_layout(content);
+    let controls = controls_layout(content, ControlsBar::Video);
     click(&h, Point::new(controls.play.x + 2.0, controls.play.y + 2.0));
     let _ = drain(&h, Duration::from_millis(50));
     assert!(

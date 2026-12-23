@@ -20,6 +20,7 @@ use crate::dom::NodeId;
 use crate::geom::Rect;
 use crate::image::ImageRef;
 use crate::net::{Fetcher, Request};
+use crate::tracks::{Sample, Track, TrackReader, TrackSource};
 
 /// Largest frame a surface holds; bigger streams are refused by
 /// `is_type_supported` (width/height params) or downscaled 2:1.
@@ -111,6 +112,8 @@ pub enum PlayerSource {
     },
     /// MSE: bytes arrive through `MediaPlayer::append`.
     MediaSource,
+    /// `srcObject`: live tracks, set with [`MediaPlayer::set_tracks`].
+    Stream,
 }
 
 /// The pixels of one media element, shared by the player threads, the page's
@@ -124,6 +127,40 @@ pub trait VideoSurface: Send + Sync {
     /// Natural size in CSS px once metadata is known (pixel aspect applied).
     fn video_size(&self) -> Option<(u32, u32)>;
     fn controls(&self) -> ControlsState;
+    /// The native control with keyboard focus ([`ControlsState::focused`]).
+    fn set_focused_part(&self, part: Option<MediaPart>) {
+        let _ = part;
+    }
+}
+
+/// Which native controls bar a media element shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlsBar {
+    #[default]
+    None,
+    Audio,
+    /// With a fullscreen button.
+    Video,
+}
+
+/// One of the native media controls; the order is Tab's (Chrome).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaPart {
+    Play,
+    Timeline,
+    Volume,
+    Mute,
+    Fullscreen,
+}
+
+impl MediaPart {
+    pub const ALL: [MediaPart; 5] = [
+        MediaPart::Play,
+        MediaPart::Timeline,
+        MediaPart::Volume,
+        MediaPart::Mute,
+        MediaPart::Fullscreen,
+    ];
 }
 
 /// State the native controls overlay draws.
@@ -133,6 +170,10 @@ pub struct ControlsState {
     pub muted: bool,
     pub position: f64,
     pub duration: f64,
+    /// `0.0..=1.0`, whether or not it is muted.
+    pub volume: f64,
+    /// The control drawn with a focus ring.
+    pub focused: Option<MediaPart>,
 }
 
 /// `Arc<dyn VideoSurface>` with pointer equality (fragments and display items
@@ -221,6 +262,55 @@ pub trait MediaPlayer {
     /// instead of the speakers (`None` detaches). Default: no-op (players
     /// without audio).
     fn set_audio_tap(&mut self, _tap: Option<Arc<AudioTap>>) {}
+    /// What a [`PlayerSource::Stream`] player shows and plays (all audio
+    /// tracks mixed).
+    fn set_tracks(&mut self, _video: Option<Arc<Track>>, _audio: Vec<Arc<Track>>) {}
+    /// False: the media came from another origin without CORS; script may not
+    /// read what it plays.
+    fn origin_clean(&self) -> bool {
+        true
+    }
+    /// `captureStream()`: also push what this player plays into these
+    /// sources (`None` stops). Unreadable media is held back.
+    fn set_capture(&mut self, _video: Option<Arc<TrackSource>>, _audio: Option<Arc<TrackSource>>) {}
+}
+
+/// What `new MediaRecorder` and `start()` ask for.
+#[derive(Clone, Debug)]
+pub struct RecorderOptions {
+    /// As [`MediaService::recorder_type`] accepted it.
+    pub mime: String,
+    pub video: Option<Arc<Track>>,
+    pub audio: Option<Arc<Track>>,
+    /// Bits per second.
+    pub video_bitrate: u32,
+    pub audio_bitrate: u32,
+    /// Hand data out this often (`None`: at the end).
+    pub timeslice: Option<std::time::Duration>,
+}
+
+/// What a recorder reports, from its own thread.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecorderEvent {
+    /// The first bytes are written; the type with its real codecs.
+    Started(String),
+    /// Bytes of the file; one `dataavailable`.
+    Data(Vec<u8>),
+    Error(String),
+    /// Every track ended: the recording stops by itself.
+    TracksEnded,
+    /// The last event: everything was handed out.
+    Stopped,
+}
+
+/// A running recording. Dropping it discards what is not handed out yet.
+pub trait MediaRecorder {
+    fn pause(&self);
+    fn resume(&self);
+    /// `requestData()`: hand out what there is.
+    fn flush(&self);
+    /// Finish the file ([`RecorderEvent::Data`], [`RecorderEvent::Stopped`]).
+    fn stop(&self);
 }
 
 /// Process-wide. Implemented by `lumen-media` (`MediaEngine`) and, for tests,
@@ -235,6 +325,19 @@ pub trait MediaService: Send + Sync {
         source: PlayerSource,
         video: bool,
     ) -> crate::Result<Box<dyn MediaPlayer>>;
+    /// The type a recording asked for as `mime` (possibly empty) gets, for a
+    /// stream with these kinds of tracks; `None`: it cannot be made.
+    fn recorder_type(&self, _mime: &str, _video: bool, _audio: bool) -> Option<String> {
+        None
+    }
+    /// Start recording. `event` runs on the recorder's thread.
+    fn create_recorder(
+        &self,
+        _options: RecorderOptions,
+        _event: Box<dyn Fn(RecorderEvent) + Send>,
+    ) -> crate::Result<Box<dyn MediaRecorder>> {
+        Err(crate::Error::Other("no media encoders".to_owned()))
+    }
     /// The process-wide Web Audio render engine (`lumen-media`), if this
     /// service has one. Hosts without audio return `None` and the JS layer
     /// keeps its silent graph.
@@ -547,6 +650,11 @@ pub enum AudioCommand {
         node: u32,
         tap: Option<Arc<AudioTap>>,
     },
+    /// Send what reaches a `MediaStreamDestination` node to `source`.
+    SetTrackSource {
+        node: u32,
+        source: Arc<TrackSource>,
+    },
     /// The graph has no more work until a new command arrives (all sources
     /// ended); the online engine may stop rendering.
     SetState {
@@ -746,6 +854,8 @@ impl AnalyserRing {
 /// a `MediaElementAudioSourceNode`. One tap per element; the player pushes,
 /// the render graph reads (both sides are cheap, lock-guarded deque ops).
 pub struct AudioTap {
+    /// A live tap's subscription ([`AudioTap::live`]).
+    reader: std::sync::OnceLock<TrackReader>,
     inner: Mutex<TapInner>,
     /// The element is playing (paused/ended elements feed silence).
     playing: std::sync::atomic::AtomicBool,
@@ -773,8 +883,47 @@ impl AudioTap {
     /// Capacity in source frames (~2 s at 48 kHz).
     const CAPACITY: usize = 96_000;
 
+    /// Sound that waits before a live tap catches up, and what then stays
+    /// (frames; 150 and 40 ms).
+    const LATE: usize = 7_200;
+    const CUSHION: usize = 1_920;
+
+    /// A tap fed by a live track, for as long as the tap exists. It stops
+    /// playing when the track ends.
+    pub fn live(track: &Arc<Track>) -> Arc<AudioTap> {
+        let tap = Arc::new(AudioTap::new());
+        tap.set_playing(track.live());
+        let weak = Arc::downgrade(&tap);
+        let reader = track.reader(
+            50,
+            Some(Arc::new(move || {
+                if let Some(tap) = weak.upgrade() {
+                    tap.drain();
+                }
+            })),
+        );
+        let _ = tap.reader.set(reader);
+        tap.drain();
+        tap
+    }
+
+    /// Take over what the track delivered.
+    fn drain(&self) {
+        let Some(reader) = self.reader.get() else {
+            return;
+        };
+        while let Some(Sample::Audio(block)) = reader.try_next() {
+            self.push(&block.samples, crate::tracks::AUDIO_RATE, block.channels);
+        }
+        self.catch_up(Self::LATE, Self::CUSHION);
+        if !reader.track().live() {
+            self.set_playing(false);
+        }
+    }
+
     pub fn new() -> AudioTap {
         AudioTap {
+            reader: std::sync::OnceLock::new(),
             inner: Mutex::new(TapInner {
                 samples: std::collections::VecDeque::new(),
                 rate: 0,
@@ -808,6 +957,17 @@ impl AudioTap {
         let free = cap.saturating_sub(inner.samples.len());
         let take = free.min(samples.len());
         inner.samples.extend(samples[..take].iter().copied());
+    }
+
+    /// Live sound: once more than `max` frames wait, only the newest `keep`
+    /// stay, so a graph that started late does not lag behind for good.
+    pub fn catch_up(&self, max: usize, keep: usize) {
+        let mut inner = lock(&self.inner);
+        let channels = usize::from(inner.channels.max(1));
+        let frames = inner.samples.len() / channels;
+        if frames > max {
+            inner.samples.drain(..(frames - keep) * channels);
+        }
     }
 
     pub fn clear(&self) {
@@ -1005,9 +1165,7 @@ impl ScriptBridge {
     /// Graph side: an empty input block (`input_channels` vectors).
     pub fn take_input(&self) -> Vec<Vec<f32>> {
         let mut block = lock(&self.inner).free.pop().unwrap_or_default();
-        block.resize_with(self.input_channels, || {
-            Vec::with_capacity(self.buffer_size)
-        });
+        block.resize_with(self.input_channels, || Vec::with_capacity(self.buffer_size));
         for channel in &mut block {
             channel.clear();
         }
@@ -1308,6 +1466,11 @@ impl WorkletBridge {
 /// Height of the native controls bar, CSS px.
 pub const CONTROLS_HEIGHT: f32 = 36.0;
 
+/// From this width on the bar has a volume slider (and, for video, a
+/// fullscreen button).
+const CONTROLS_WIDE: f32 = 260.0;
+const VOLUME_WIDTH: f32 = 48.0;
+
 /// Native controls geometry, shared by the rasterizer (drawing) and the page
 /// (hit testing). All rectangles are in document px.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1315,11 +1478,35 @@ pub struct ControlsLayout {
     pub bar: Rect,
     pub play: Rect,
     pub track: Rect,
+    /// The volume slider (empty in a narrow bar).
+    pub volume: Rect,
     pub mute: Rect,
+    /// Empty for `<audio>` and in a narrow bar.
+    pub fullscreen: Rect,
+}
+
+impl ControlsLayout {
+    pub fn part(&self, part: MediaPart) -> Rect {
+        match part {
+            MediaPart::Play => self.play,
+            MediaPart::Timeline => self.track,
+            MediaPart::Volume => self.volume,
+            MediaPart::Mute => self.mute,
+            MediaPart::Fullscreen => self.fullscreen,
+        }
+    }
+
+    /// The controls that are there, in Tab order.
+    pub fn parts(&self) -> impl DoubleEndedIterator<Item = MediaPart> + '_ {
+        MediaPart::ALL
+            .into_iter()
+            .filter(|&p| !self.part(p).is_empty())
+    }
 }
 
 /// Controls geometry for a media element's content box.
-pub fn controls_layout(content: Rect) -> ControlsLayout {
+pub fn controls_layout(content: Rect, bar: ControlsBar) -> ControlsLayout {
+    let video = bar == ControlsBar::Video;
     let height = CONTROLS_HEIGHT.min(content.height.max(0.0));
     let bar = Rect::new(
         content.x,
@@ -1329,10 +1516,22 @@ pub fn controls_layout(content: Rect) -> ControlsLayout {
     );
     let button = height.min(36.0);
     let play = Rect::new(bar.x, bar.y, button, height);
-    let mute = Rect::new(bar.x + bar.width - button, bar.y, button, height);
+    let wide = bar.width >= CONTROLS_WIDE && height >= CONTROLS_HEIGHT;
+    let mut end = bar.x + bar.width;
+    let mut take = |width: f32| {
+        end -= width;
+        Rect::new(end, bar.y, width, height)
+    };
+    let fullscreen = if wide && video {
+        take(button)
+    } else {
+        Rect::ZERO
+    };
+    let mute = take(button);
+    let volume = if wide { take(VOLUME_WIDTH) } else { Rect::ZERO };
     let inset = 8.0_f32.min((bar.width - 2.0 * button) / 2.0).max(0.0);
     let track_x = play.x + button + inset;
-    let track_w = (mute.x - inset - track_x).max(0.0);
+    let track_w = (end - inset - track_x).max(0.0);
     let track = Rect::new(
         track_x,
         bar.y + inset.min(height / 2.0),
@@ -1343,7 +1542,9 @@ pub fn controls_layout(content: Rect) -> ControlsLayout {
         bar,
         play,
         track,
+        volume,
         mute,
+        fullscreen,
     }
 }
 
@@ -1408,16 +1609,24 @@ mod tests {
 
     #[test]
     fn controls_fit_small_and_large_boxes() {
-        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0));
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 200.0), ControlsBar::Video);
         assert_eq!(l.bar, Rect::new(10.0, 184.0, 300.0, 36.0));
         assert_eq!(l.play, Rect::new(10.0, 184.0, 36.0, 36.0));
-        assert_eq!(l.mute, Rect::new(274.0, 184.0, 36.0, 36.0));
-        assert!(l.track.x >= l.play.x + l.play.width);
-        assert!(l.track.x + l.track.width <= l.mute.x);
+        assert_eq!(l.fullscreen, Rect::new(274.0, 184.0, 36.0, 36.0));
+        assert_eq!(l.mute, Rect::new(238.0, 184.0, 36.0, 36.0));
+        assert_eq!(l.volume.max_x(), l.mute.x);
+        assert!(l.track.x >= l.play.max_x() && l.track.max_x() <= l.volume.x);
+        assert_eq!(l.parts().collect::<Vec<_>>(), MediaPart::ALL);
 
-        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0));
+        // `<audio>` has nothing to show full screen.
+        let l = controls_layout(Rect::new(10.0, 20.0, 300.0, 54.0), ControlsBar::Audio);
+        assert_eq!(l.mute, Rect::new(274.0, 38.0, 36.0, 36.0));
+        assert_eq!(l.parts().next_back(), Some(MediaPart::Mute));
+
+        let l = controls_layout(Rect::new(0.0, 0.0, 20.0, 10.0), ControlsBar::Video);
         assert_eq!(l.bar, Rect::new(0.0, 0.0, 20.0, 10.0));
         assert_eq!(l.track.width, 0.0);
         assert!(l.track.height >= 0.0);
+        assert!(l.volume.is_empty() && l.fullscreen.is_empty());
     }
 }

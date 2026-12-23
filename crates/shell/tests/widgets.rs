@@ -1,0 +1,547 @@
+//! Keyboard and pointer behaviour of controls, popups and drags through the
+//! real pipeline. The expected values are Chrome's; `tests/popups` compares
+//! the whole event logs of such pages against a Chromium.
+
+mod support;
+
+use lumen_common::Point;
+use lumen_common::msg::{
+    EngineCommand, EngineEvent, FileDragPhase, InputEvent, Key, KeyEvent, Modifiers, MouseButton,
+    NamedKey,
+};
+use support::Page;
+
+/// Every test page logs with `L` and names elements by id.
+const HEAD: &str = "<!doctype html><script>\
+const LOG = []; const L = s => LOG.push(s);\
+const at = () => document.activeElement.id || document.activeElement.localName;\
+const listen = (target, ...types) => { for (const t of types) target.addEventListener(t, e => L(t + '@' + (e.target.id || 'window'))) };\
+</script><style>body { margin: 0; font: 16px Arial } button { font: inherit }</style>";
+
+fn open(body: &str) -> Page {
+    Page::open(&format!("{HEAD}{body}"))
+}
+
+fn event(key: Key, shift: bool) -> KeyEvent {
+    KeyEvent {
+        key,
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
+        repeat: false,
+    }
+}
+
+fn press(page: &Page, key: Key, shift: bool) {
+    page.send(EngineCommand::Input(InputEvent::KeyDown(event(key, shift))));
+    let text = match key {
+        Key::Character(c) => Some(c),
+        Key::Named(NamedKey::Enter) => Some('\r'),
+        _ => None,
+    };
+    if let Some(c) = text {
+        page.send(EngineCommand::Input(InputEvent::Text(c)));
+    }
+}
+
+fn release(page: &Page, key: Key) {
+    page.send(EngineCommand::Input(InputEvent::KeyUp(event(key, false))));
+}
+
+fn key(page: &Page, name: NamedKey) {
+    press(page, Key::Named(name), false);
+    release(page, Key::Named(name));
+}
+
+fn pointer(page: &Page, x: f32, y: f32, down: Option<bool>) {
+    let (pos, button) = (Point::new(x, y), MouseButton::Left);
+    let modifiers = Modifiers::default();
+    page.send(EngineCommand::Input(match down {
+        None => InputEvent::MouseMove { pos },
+        Some(true) => InputEvent::MouseDown {
+            pos,
+            button,
+            modifiers,
+        },
+        Some(false) => InputEvent::MouseUp {
+            pos,
+            button,
+            modifiers,
+        },
+    }));
+}
+
+fn click(page: &Page, x: f32, y: f32) {
+    pointer(page, x, y, None);
+    pointer(page, x, y, Some(true));
+    pointer(page, x, y, Some(false));
+}
+
+/// A drag from the first point over the others; the button stays down.
+fn drag(page: &Page, from: (f32, f32), over: &[(f32, f32)]) {
+    pointer(page, from.0, from.1, None);
+    pointer(page, from.0, from.1, Some(true));
+    pointer(page, from.0 + 12.0, from.1, None);
+    for &(x, y) in over {
+        pointer(page, x, y, None);
+    }
+}
+
+/// Wait until `source` gives `want` (timers and other engines take turns).
+fn until(page: &Page, source: &str, want: &str) {
+    let mut got = String::new();
+    for _ in 0..2000 {
+        got = page.eval(source);
+        if got == want {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("{source}: {got:?}, not {want:?}");
+}
+
+fn tabs(page: &Page, count: usize, shift: bool) -> String {
+    let mut stops = Vec::new();
+    for _ in 0..count {
+        press(page, Key::Named(NamedKey::Tab), shift);
+        stops.push(page.eval("at()"));
+    }
+    stops.join(" ")
+}
+
+#[test]
+fn tab_stops_at_scrollers_and_radio_groups() {
+    let page = open(
+        "<button id=first>x</button>\
+         <div id=plain style='height:40px;overflow:auto'><div style=height:200px></div></div>\
+         <div id=withbtn style='height:40px;overflow:auto'><button id=inner>x</button><div style=height:200px></div></div>\
+         <div id=hidden style='height:40px;overflow:hidden'><div style=height:200px></div></div>\
+         <div id=fits style='height:40px;overflow:auto'></div>\
+         <div id=neg tabindex=-1 style='height:40px;overflow:auto'><div style=height:200px></div></div>\
+         <input type=radio name=r id=r1><input type=radio name=r id=r2>\
+         <input type=radio name=q id=q1><input type=radio name=q id=q2 checked>\
+         <button id=last>x</button>",
+    );
+    page.eval("first.focus()");
+    assert_eq!(tabs(&page, 5, false), "plain inner r1 q2 last");
+    assert_eq!(tabs(&page, 5, true), "q2 r2 inner plain first");
+    let script = "[plain, withbtn, hidden, fits].map(e => { first.focus(); e.focus(); return at() }).join(' ')";
+    assert_eq!(page.eval(script), "plain withbtn first first");
+    page.close();
+}
+
+#[test]
+fn a_modal_dialog_holds_the_focus_and_gives_it_back() {
+    let page = open(
+        "<button id=start>x</button><dialog id=d><button id=a>x</button><button id=b>x</button></dialog>\
+         <dialog id=empty></dialog>",
+    );
+    page.eval("start.focus(); d.showModal()");
+    assert_eq!(page.eval("at()"), "a");
+    // Past the end the focus is on no element, never behind the dialog.
+    assert_eq!(tabs(&page, 3, false), "b body a");
+    assert_eq!(page.eval("start.focus(); at()"), "a", "inert");
+    key(&page, NamedKey::Escape);
+    assert_eq!(page.eval("d.open + ' ' + at()"), "false start");
+    // Also when the focus has left the dialog's elements.
+    page.eval("empty.showModal()");
+    tabs(&page, 1, false);
+    assert_eq!(page.eval("at()"), "body");
+    key(&page, NamedKey::Escape);
+    assert_eq!(page.eval("at()"), "start");
+    page.close();
+}
+
+#[test]
+fn autofocus_skips_what_is_not_shown() {
+    let page = open(
+        "<dialog><button id=closed autofocus>x</button></dialog>\
+         <script>listen(document, 'focusin', 'focusout')</script>\
+         <button id=shown autofocus>x</button>",
+    );
+    assert_eq!(page.eval("at() + ' ' + LOG.join()"), "shown focusin@shown");
+    page.close();
+}
+
+#[test]
+fn a_popover_follows_its_invoker_in_the_tab_order() {
+    let page = open(
+        "<div id=pop popover><button id=p1>x</button></div>\
+         <button id=menu popovertarget=pop>x</button><button id=after>x</button>",
+    );
+    page.eval("menu.focus(); menu.click()");
+    assert_eq!(tabs(&page, 2, false), "p1 after");
+    assert_eq!(tabs(&page, 2, true), "p1 menu");
+    page.close();
+}
+
+#[test]
+fn tab_goes_through_frames_and_moves_the_window_focus() {
+    let page = open(
+        "<button id=before>x</button>\
+         <iframe id=fr srcdoc='<button id=in1>x</button><button id=in2>x</button>'></iframe>\
+         <button id=after>x</button>\
+         <script>fr.onload = () => { for (const t of ['focus', 'blur']) { fr.contentWindow.addEventListener(t, () => L('inner ' + t)); addEventListener(t, () => L('outer ' + t)) } listen(fr, 'focus', 'blur'); L('loaded') }</script>",
+    );
+    until(&page, "LOG.join()", "loaded");
+    page.send(EngineCommand::SetFocus(true));
+    page.eval("before.focus(); LOG.length = 0");
+    let inner = "at() + ' ' + (fr.contentDocument.activeElement.id || '')";
+    press(&page, Key::Named(NamedKey::Tab), false);
+    until(&page, inner, "fr in1");
+    press(&page, Key::Named(NamedKey::Tab), false);
+    until(&page, inner, "fr in2");
+    press(&page, Key::Named(NamedKey::Tab), false);
+    until(&page, "at()", "after");
+    until(
+        &page,
+        "LOG.join()",
+        "outer blur,inner focus,inner blur,outer focus",
+    );
+    press(&page, Key::Named(NamedKey::Tab), true);
+    until(&page, inner, "fr in2");
+    page.close();
+}
+
+#[test]
+fn space_activates_on_release_and_enter_on_press() {
+    let page = open(
+        "<button id=b>x</button><input type=checkbox id=c><details id=d><summary id=s>x</summary></details>\
+         <script>listen(document, 'keydown', 'keyup', 'click'); b.addEventListener('click', e => L([e.detail, e.pointerType, e.pointerId].join('/')))</script>",
+    );
+    page.eval("b.focus()");
+    press(&page, Key::Character(' '), false);
+    assert_eq!(page.eval("LOG.join()"), "keydown@b");
+    release(&page, Key::Character(' '));
+    assert_eq!(
+        page.eval("LOG.splice(0).join()"),
+        "keydown@b,keyup@b,0//-1,click@b"
+    );
+    press(&page, Key::Named(NamedKey::Enter), false);
+    assert_eq!(page.eval("LOG.splice(0).join()"), "keydown@b,0//-1,click@b");
+    release(&page, Key::Named(NamedKey::Enter));
+    // Moving on while the key is down activates nothing.
+    page.eval("c.focus()");
+    press(&page, Key::Character(' '), false);
+    page.eval("b.focus()");
+    release(&page, Key::Character(' '));
+    assert_eq!(page.eval("c.checked + ''"), "false");
+    page.eval("s.focus()");
+    press(&page, Key::Character(' '), false);
+    assert_eq!(page.eval("d.open + ''"), "false");
+    release(&page, Key::Character(' '));
+    assert_eq!(page.eval("d.open + ''"), "true");
+    page.close();
+}
+
+const SELECT: &str = "<select id=s><option>Alpha</option><option disabled>Beta</option><option>Gamma</option><option>Giraffe</option><option>Zeta</option></select>\
+     <script>s.addEventListener('input', () => L('input ' + s.value)); listen(s, 'change', 'click')</script>";
+
+#[test]
+fn a_closed_select_moves_with_keys_and_typing() {
+    let page = open(SELECT);
+    page.eval("s.focus()");
+    key(&page, NamedKey::ArrowDown);
+    assert_eq!(page.eval("LOG.splice(0).join()"), "input Gamma,change@s");
+    key(&page, NamedKey::End);
+    key(&page, NamedKey::ArrowDown);
+    assert_eq!(page.eval("LOG.splice(0).join()"), "input Zeta,change@s");
+    press(&page, Key::Character('a'), false);
+    assert_eq!(page.eval("s.value"), "Alpha");
+    page.close();
+}
+
+#[test]
+fn picks_from_the_select_list_reach_the_page() {
+    let page = open(SELECT);
+    page.eval("s.focus()");
+    let popup = |page: &Page| {
+        press(page, Key::Character(' '), false);
+        release(page, Key::Character(' '));
+        page.until(|e| matches!(e, EngineEvent::SelectPopup(Some(_))));
+    };
+    let reply = |index, click| page.send(EngineCommand::SelectPopupReply { index, click });
+    popup(&page);
+    reply(Some(3), true);
+    assert_eq!(
+        page.eval("LOG.splice(0).join()"),
+        "input Giraffe,change@s,click@s"
+    );
+    // The same option again: no change, still a click.
+    popup(&page);
+    reply(Some(3), true);
+    assert_eq!(page.eval("LOG.splice(0).join()"), "click@s");
+    // Closed after moving with the keyboard: the choice stays.
+    popup(&page);
+    reply(Some(4), false);
+    assert_eq!(page.eval("LOG.splice(0).join()"), "input Zeta,change@s");
+    page.close();
+}
+
+#[test]
+fn a_select_in_a_frame_opens_where_it_is_and_gets_the_answer() {
+    let page = open(
+        "<iframe id=fr style='position:absolute;left:100px;top:200px;border:0' \
+         srcdoc='<body style=margin:0><select id=s style=position:absolute;left:10px;top:20px><option>one</option><option>two</option></select>'></iframe>\
+         <script>fr.onload = () => L('loaded')</script>",
+    );
+    until(&page, "LOG.join()", "loaded");
+    click(&page, 115.0, 228.0);
+    let EngineEvent::SelectPopup(Some(popup)) =
+        page.until(|e| matches!(e, EngineEvent::SelectPopup(Some(_))))
+    else {
+        unreachable!()
+    };
+    assert_eq!((popup.anchor.x, popup.anchor.y), (110.0, 220.0));
+    page.send(EngineCommand::SelectPopupReply {
+        index: Some(1),
+        click: true,
+    });
+    until(&page, "fr.contentDocument.getElementById('s').value", "two");
+    page.close();
+}
+
+#[test]
+fn a_listbox_extends_drags_and_scrolls() {
+    let page = open(
+        "<select id=m multiple size=3 style='position:absolute;left:0;top:0;width:100px;font:16px Arial'><option>a</option><option>b</option><option>c</option><option>d</option><option>e</option></select>\
+         <script>const sel = () => [...m.selectedOptions].map(o => o.text).join(''); m.addEventListener('input', () => L('input ' + sel())); listen(m, 'change')</script>",
+    );
+    page.eval("m.focus()");
+    key(&page, NamedKey::ArrowDown);
+    press(&page, Key::Named(NamedKey::ArrowDown), true);
+    press(&page, Key::Named(NamedKey::ArrowDown), true);
+    assert_eq!(page.eval("sel()"), "abc");
+    press(&page, Key::Named(NamedKey::ArrowUp), true);
+    assert_eq!(page.eval("sel()"), "ab");
+    key(&page, NamedKey::End);
+    assert_eq!(page.eval("sel()"), "e");
+    // End scrolled two rows: the first visible one is now `c`. The page
+    // hears of a drag when it ends.
+    page.eval("LOG.length = 0");
+    let height = page.eval("m.clientHeight + ''").parse::<f32>().unwrap();
+    pointer(&page, 15.0, height / 6.0, None);
+    pointer(&page, 15.0, height / 6.0, Some(true));
+    pointer(&page, 15.0, height / 2.0, None);
+    assert_eq!(page.eval("sel() + ' ' + LOG.join()"), "cd ");
+    pointer(&page, 15.0, height / 2.0, Some(false));
+    assert_eq!(page.eval("LOG.join()"), "input cd,change@m");
+    page.close();
+}
+
+#[test]
+fn the_audio_bar_takes_keys_and_has_its_own_tab_stops() {
+    let page = open(
+        "<button id=before>x</button><audio id=a controls></audio><button id=after>x</button>\
+         <script>a.addEventListener('volumechange', () => L([a.volume.toFixed(2), a.muted].join()))</script>",
+    );
+    page.eval("before.focus()");
+    // The bar's controls are stops inside the element.
+    assert_eq!(tabs(&page, 4, false), "a a a after");
+    assert_eq!(tabs(&page, 4, true), "a a a before");
+    page.eval("a.volume = 0.5; a.muted = true; a.muted = true");
+    until(&page, "LOG.splice(0).join(' ')", "0.50,true 0.50,true");
+    page.eval("a.muted = false; a.focus()");
+    until(&page, "LOG.splice(0).join(' ')", "0.50,false");
+    key(&page, NamedKey::ArrowUp);
+    until(&page, "a.volume.toFixed(2)", "0.55");
+    key(&page, NamedKey::ArrowDown);
+    key(&page, NamedKey::ArrowDown);
+    until(&page, "a.volume.toFixed(2)", "0.45");
+    assert_eq!(
+        page.eval("try { a.volume = 2 } catch (e) { e.name }"),
+        "IndexSizeError"
+    );
+    page.close();
+}
+
+/// Fires once per task however often the state changed in it.
+#[test]
+fn toggle_events_are_coalesced() {
+    let page = open(
+        "<div id=p popover>x</div><script>p.addEventListener('toggle', e => L(e.oldState + '>' + e.newState))</script>",
+    );
+    page.eval("p.showPopover(); p.hidePopover(); p.showPopover()");
+    until(&page, "LOG.join()", "closed>open");
+    page.close();
+}
+
+/// The top layer is laid out against the window and ordered by opening.
+#[test]
+fn the_top_layer_leaves_its_ancestors() {
+    let page = open(
+        "<div style='position:relative;margin:50px;width:300px;height:100px;transform:translate(10px,5px);overflow:hidden'>\
+         <div id=p popover=manual style='position:absolute;inset:auto;left:20px;top:30px;margin:0;border:0;padding:0;width:80px;height:30px'></div>\
+         <dialog id=late style='width:200px;height:100px'></dialog></div>\
+         <dialog id=early style='width:500px;height:300px'></dialog>",
+    );
+    page.eval("p.showPopover(); early.showModal(); late.showModal()");
+    assert_eq!(
+        page.eval("const r = p.getBoundingClientRect(); [r.x, r.y].join()"),
+        "20,30"
+    );
+    let hit = "document.elementFromPoint(innerWidth / 2, innerHeight / 2).id";
+    assert_eq!(page.eval(hit), "late");
+    page.eval("late.close(); early.close(); late.showModal(); early.showModal()");
+    assert_eq!(page.eval(hit), "early");
+    page.close();
+}
+
+const DRAG: &str = "<div id=src draggable=true style='position:absolute;left:0;top:0;width:80px;height:40px'>drag</div>\
+     <div id=zone style='position:absolute;left:0;top:100px;width:200px;height:80px'></div>\
+     <input id=field value=abcdef style='position:absolute;left:0;top:200px;width:200px;height:30px;font:16px monospace'>\
+     <div id=ce contenteditable style='position:absolute;left:0;top:300px;width:300px;height:30px;font:16px monospace'></div>\
+     <input id=num type=number style='position:absolute;left:0;top:400px;width:100px;height:30px'>\
+     <script>let overs = 0; src.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'XY'));\
+     zone.addEventListener('dragover', e => { overs++; e.preventDefault() });\
+     for (const t of ['beforeinput', 'input']) document.addEventListener(t, e => L([t, e.target.id, e.inputType, e.data, e.dataTransfer && e.dataTransfer.getData('text/plain')].join('/')))</script>";
+
+#[test]
+fn dragover_repeats_while_the_pointer_rests() {
+    let page = open(DRAG);
+    drag(&page, (10.0, 10.0), &[(50.0, 140.0)]);
+    until(&page, "(overs > 5) + ''", "true");
+    pointer(&page, 50.0, 140.0, Some(false));
+    page.eval("overs = 0");
+    page.close();
+}
+
+#[test]
+fn dropped_text_goes_into_fields_and_editors() {
+    let page = open(DRAG);
+    drag(&page, (10.0, 10.0), &[(1.0, 215.0)]);
+    pointer(&page, 1.0, 215.0, Some(false));
+    assert_eq!(
+        page.eval("field.value + ' ' + at() + ' ' + field.selectionStart + field.selectionEnd"),
+        "XYabcdef field 02"
+    );
+    assert_eq!(
+        page.eval("LOG.splice(0).join()"),
+        "beforeinput/field/insertFromDrop/XY/,input/field/insertFromDrop/XY/"
+    );
+    // Between two words the editor adds the space the drop needs.
+    page.eval("ce.textContent = 'word'");
+    drag(&page, (10.0, 10.0), &[(1.0, 310.0)]);
+    pointer(&page, 1.0, 310.0, Some(false));
+    assert_eq!(page.eval("ce.textContent"), "XY word");
+    assert_eq!(
+        page.eval("LOG.splice(0).join()"),
+        "beforeinput/ce/insertFromDrop//XY,input/ce/insertFromDrop//XY"
+    );
+    // Not a number: the page is told, the value stays.
+    drag(&page, (10.0, 10.0), &[(20.0, 415.0)]);
+    pointer(&page, 20.0, 415.0, Some(false));
+    assert_eq!(
+        page.eval("num.value + LOG.splice(0).join()"),
+        "beforeinput/num/insertFromDrop/XY/,input/num/insertFromDrop//"
+    );
+    page.close();
+}
+
+/// Of dragged markup an editor takes the image and nothing that could run.
+#[test]
+fn a_dropped_image_arrives_without_its_handlers() {
+    let page = open(
+        "<img id=img src='data:image/gif;base64,R0lGODlhAQABAAAAACw=' alt=pic onerror='1' style='position:absolute;left:0;top:0;width:80px;height:80px'>\
+         <div id=ce contenteditable style='position:absolute;left:0;top:100px;width:300px;height:40px'>text</div>",
+    );
+    drag(&page, (10.0, 10.0), &[(150.0, 110.0)]);
+    pointer(&page, 150.0, 110.0, Some(false));
+    assert_eq!(
+        page.eval("ce.textContent + ' ' + [...ce.querySelectorAll('img')].map(i => [i.alt, i.hasAttribute('onerror')].join()).join()"),
+        "text pic,false"
+    );
+    page.close();
+}
+
+#[test]
+fn a_drag_carries_its_picture() {
+    let page = open(
+        "<div id=src draggable=true style='position:absolute;left:0;top:0;width:80px;height:40px;background:rgb(1,2,3)'></div>\
+         <div id=pic style='position:absolute;left:400px;top:300px;width:60px;height:20px;background:rgb(9,8,7)'></div>\
+         <script>src.addEventListener('dragstart', e => { if (window.own) e.dataTransfer.setDragImage(pic, 5, 5) })</script>",
+    );
+    // The colours painted inside the dragged picture (its opacity layer).
+    let picture = |page: &Page| {
+        let list = page.until(|e| match e {
+            EngineEvent::FrameReady(f) => format!("{:?}", f.display_list.items).contains("Opacity"),
+            _ => false,
+        });
+        let EngineEvent::FrameReady(f) = list else {
+            unreachable!()
+        };
+        let items = format!("{:?}", f.display_list.items);
+        items.split_once("Opacity").unwrap().1.to_owned()
+    };
+    drag(&page, (10.0, 10.0), &[(200.0, 200.0)]);
+    let own = picture(&page);
+    assert!(
+        own.contains("r: 1, g: 2, b: 3") && !own.contains("r: 9, g: 8, b: 7"),
+        "{own}"
+    );
+    pointer(&page, 200.0, 200.0, Some(false));
+    page.eval("own = 1");
+    drag(&page, (10.0, 10.0), &[(200.0, 200.0)]);
+    let set = picture(&page);
+    assert!(
+        set.contains("r: 9, g: 8, b: 7") && !set.contains("r: 1, g: 2, b: 3"),
+        "{set}"
+    );
+    page.close();
+}
+
+/// Files and drags of the page reach the document in a frame.
+#[test]
+fn drops_reach_child_frames() {
+    let page = open(
+        "<div id=src draggable=true style='position:absolute;left:0;top:0;width:80px;height:40px'>drag</div>\
+         <iframe id=fr style='position:absolute;left:0;top:100px;width:300px;height:200px;border:0' srcdoc='<body style=margin:0><div id=zone style=height:100px></div>'></iframe>\
+         <script>src.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'payload'));\
+         src.addEventListener('dragend', e => L('end ' + e.dataTransfer.dropEffect));\
+         fr.onload = () => { const z = fr.contentDocument.getElementById('zone');\
+         z.addEventListener('dragover', e => e.preventDefault());\
+         z.addEventListener('drop', e => { e.preventDefault(); L('drop ' + e.clientY + e.dataTransfer.getData('text/plain') + [...e.dataTransfer.files].map(f => f.name)) }); L('loaded') }</script>",
+    );
+    until(&page, "LOG.splice(0).join()", "loaded");
+    drag(&page, (10.0, 10.0), &[(50.0, 130.0), (51.0, 130.0)]);
+    // The frame's document answers what a drop would do there.
+    page.until(|e| {
+        matches!(
+            e,
+            EngineEvent::CursorChanged(lumen_common::style::Cursor::Copy)
+        )
+    });
+    pointer(&page, 51.0, 130.0, Some(false));
+    until(&page, "LOG.join()", "drop 30payload,end copy");
+    page.eval("LOG.length = 0");
+    let path = std::env::temp_dir().join(format!("lumen-widgets-{}.txt", std::process::id()));
+    std::fs::write(&path, "x").unwrap();
+    let file = lumen_common::forms::SelectedFile::from_path(&path).unwrap();
+    for phase in [FileDragPhase::Over, FileDragPhase::Drop] {
+        page.send(EngineCommand::FileDrag {
+            phase,
+            pos: Point::new(50.0, 130.0),
+            files: vec![file.clone()],
+        });
+    }
+    until(&page, "LOG.join()", &format!("drop 30{}", file.name));
+    let _ = std::fs::remove_file(path);
+    page.close();
+}
+
+#[test]
+fn files_made_by_script_can_be_put_in_an_input() {
+    let page = open(
+        "<form id=f><input type=file id=one name=up></form>\
+         <script>const list = (...names) => { const d = new DataTransfer(); for (const n of names) d.items.add(new File(['body of ' + n], n, { type: 'text/plain', lastModified: 5 })); return d.files }</script>",
+    );
+    assert_eq!(
+        page.eval("one.files = list('a.txt'); [one.value, one.files.length, one.files[0].size, one.files[0].type, one.files[0].lastModified].join()"),
+        r"C:\\fakepath\\a.txt,1,13,text/plain,5"
+    );
+    page.eval("one.files[0].text().then(L); new Response(new FormData(f)).text().then(t => L(/filename=.a.txt.[^]*body of a.txt/.test(t)))");
+    until(&page, "LOG.sort().join()", "body of a.txt,true");
+    assert_eq!(page.eval("f.reset(); one.files.length + ''"), "0");
+    page.close();
+}

@@ -179,12 +179,13 @@ impl StyleEngine for FakeStyle {
                     family: family.into(),
                     sources: words
                         .filter_map(|u| base_url.join(u).ok())
-                        .map(|url| FontSource { url, format: None })
+                        .map(|url| FontSource::Url { url, format: None })
                         .collect(),
                     weight: None,
                     style: FontStyle::default(),
                     unicode_range: Arc::new([]),
                     display: Default::default(),
+                    overrides: Default::default(),
                 })
             })
             .collect();
@@ -470,7 +471,11 @@ impl FakeLayout {
                 (Some(surface), poster, _) => FragmentKind::Video(VideoFragment {
                     surface: surface.clone(),
                     poster: poster.cloned(),
-                    controls: doc.element(id).is_some_and(|e| e.has_attr("controls")),
+                    controls: if doc.element(id).is_some_and(|e| e.has_attr("controls")) {
+                        lumen_common::media::ControlsBar::Video
+                    } else {
+                        lumen_common::media::ControlsBar::None
+                    },
                 }),
                 (None, Some(image), _) => FragmentKind::Image(image.clone()),
                 (None, None, Some(widget)) => FragmentKind::Control(widget, doc.element_state(id)),
@@ -860,6 +865,7 @@ pub fn names(events: &[EngineEvent]) -> Vec<&'static str> {
             EngineEvent::SelectPopup(_) => "SelectPopup",
             EngineEvent::Picker(_) => "Picker",
             EngineEvent::Autofill(_) => "Autofill",
+            EngineEvent::DragOperation(_) => "DragOperation",
             EngineEvent::ValidationMessage(_) => "ValidationMessage",
             EngineEvent::SetClipboard(_) => "SetClipboard",
             EngineEvent::RequestPaste => "RequestPaste",
@@ -1147,7 +1153,7 @@ impl MediaService for TestMedia {
     fn create_player(&self, source: PlayerSource, video: bool) -> Result<Box<dyn MediaPlayer>> {
         let request = match source {
             PlayerSource::Url { request, .. } => Some(request),
-            PlayerSource::MediaSource => None,
+            PlayerSource::MediaSource | PlayerSource::Stream => None,
         };
         self.created.lock().unwrap().push(match &request {
             Some(request) => format!("url {} video={video}", request.url),

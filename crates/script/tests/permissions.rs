@@ -40,6 +40,7 @@ impl DeviceServices for FakeDevices {
             kind: MediaKind::VideoInput,
             id: "cam-1".into(),
             label: "Front Camera".into(),
+            group: "unit-1".into(),
         }]);
     }
 

@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style><style>#m{position:fixed;top:80px;left:80px;width:400px;height:250px;border:2px solid;background:#fff;z-index:9}</style></head><body>
+<button id="under" style="position:absolute;left:200px;top:200px">under</button>
+<div id="m"><iframe id="fr" src="frame-inner.html" style="width:380px;height:200px;border:0"></iframe></div>
+<script>under.onclick=()=>L('APP under (BAD)');
+window.addEventListener('message',e=>L('APP msg '+e.data));
+window.__steps=[{wait:800},{clickXY:[200,210]},{wait:300},{clickXY:[150,130]},{wait:300}];
+</script></body></html>

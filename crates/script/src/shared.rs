@@ -629,7 +629,7 @@ pub(crate) struct Shared {
     pub user_activation: Cell<bool>,
     /// Files the user chose or dropped that script has seen: a `File`
     /// object holds its index here (its bytes are read on first use).
-    pub host_files: RefCell<Vec<lumen_common::forms::SelectedFile>>,
+    pub host_files: RefCell<Vec<crate::forms::HostFile>>,
     /// A trusted `copy`/`cut` is being dispatched (`clipboardData.setData`
     /// in a canceled one writes the clipboard).
     pub clipboard_event: Cell<bool>,
@@ -659,6 +659,11 @@ pub(crate) struct Shared {
     pub media: RefCell<MediaState>,
     /// Web Audio natives once the `audio` chunk loaded (`audio.rs`).
     pub audio: RefCell<Option<Rc<crate::audio::AudioNatives>>>,
+    /// Media stream tracks and what feeds and reads them (`mstream.rs`).
+    pub mstream: RefCell<Option<Rc<crate::mstream::Streams>>>,
+    /// Asked to hear about devices being plugged in; the platform's guard, if
+    /// it can tell.
+    pub device_watch: RefCell<Option<Option<Box<dyn std::any::Any + Send>>>>,
     /// A trusted `click`, `keydown`, `mouseup` or `pointerup` happened in
     /// this document: unmuted playback is allowed from now on (sticky
     /// activation; never cleared while the document lives).
@@ -841,6 +846,8 @@ impl Shared {
             opaque_origin: RefCell::new(None),
             sockets: RefCell::default(),
             audio: RefCell::new(None),
+            mstream: RefCell::new(None),
+            device_watch: RefCell::new(None),
             media: RefCell::new(MediaState {
                 next_id: 1,
                 ..MediaState::default()

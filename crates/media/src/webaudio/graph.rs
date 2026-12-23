@@ -42,6 +42,7 @@ use super::param::{AudioParam, Clock};
 use super::shaper::Shaper;
 use super::source::{BufferSource, Schedule};
 use super::wave::{Oscillator, PeriodicWave, Pitch, Shape};
+use crate::track_out::TrackOut;
 
 /// Node id of the context's `AudioListener`.
 pub const LISTENER: u32 = 0x7f_ffff;
@@ -353,9 +354,10 @@ enum Kind {
     MediaElementSource {
         tap: Option<Arc<AudioTap>>,
         position: f64,
+        /// A `MediaStreamAudioSourceNode`: it goes on without the page's node.
+        live: bool,
     },
-    MediaStreamSource,
-    MediaStreamDestination,
+    MediaStreamDestination(Option<Box<TrackOut>>),
     Worklet(Option<Arc<WorkletBridge>>),
 }
 
@@ -378,7 +380,10 @@ impl Kind {
 
     /// Rendered although no output leads to the destination.
     fn pulled(&self) -> bool {
-        matches!(self, Kind::Worklet(Some(_)) | Kind::Analyser(_))
+        matches!(
+            self,
+            Kind::Worklet(Some(_)) | Kind::Analyser(_) | Kind::MediaStreamDestination(Some(_))
+        )
     }
 
     /// Seconds the node can sound on after its input fell silent.
@@ -400,6 +405,8 @@ impl Kind {
                 ..
             } if !bridge.is_closed() => f64::INFINITY,
             Kind::MediaElementSource { tap: Some(_), .. } => f64::INFINITY,
+            // Silence goes to the track, too.
+            Kind::MediaStreamDestination(Some(out)) if out.in_use() => f64::INFINITY,
             _ => 0.0,
         }
     }
@@ -734,12 +741,22 @@ impl Graph {
             }
             AudioCommand::SetTap { node, tap: new } => {
                 if let Some(Node {
-                    kind: Kind::MediaElementSource { tap, position },
+                    kind: Kind::MediaElementSource { tap, position, .. },
                     ..
                 }) = self.node_mut(node)
                 {
                     *tap = new;
                     *position = 0.0;
+                }
+            }
+            AudioCommand::SetTrackSource { node, source } => {
+                if let Some(Node {
+                    kind: Kind::MediaStreamDestination(out),
+                    ..
+                }) = self.node_mut(node)
+                {
+                    *out = Some(Box::new(TrackOut::new(source)));
+                    self.dirty = true;
                 }
             }
             AudioCommand::SetState { .. } => {}
@@ -1367,21 +1384,19 @@ impl Node {
                 1,
                 Vec::new(),
             ),
-            AudioNodeKind::MediaElementSource => (
+            AudioNodeKind::MediaElementSource | AudioNodeKind::MediaStreamSource => (
                 Kind::MediaElementSource {
                     tap: None,
                     position: 0.0,
+                    live: kind == AudioNodeKind::MediaStreamSource,
                 },
                 Layout::new(2, Max),
                 0,
                 1,
                 Vec::new(),
             ),
-            AudioNodeKind::MediaStreamSource => {
-                (Kind::MediaStreamSource, Layout::new(2, Max), 0, 1, Vec::new())
-            }
             AudioNodeKind::MediaStreamDestination => (
-                Kind::MediaStreamDestination,
+                Kind::MediaStreamDestination(None),
                 Layout::new(2, Explicit),
                 1,
                 0,
@@ -1424,6 +1439,11 @@ impl Node {
     fn lasts(&self, clock: Clock) -> bool {
         match &self.kind {
             Kind::Worklet(Some(bridge)) => !bridge.is_finished(),
+            Kind::MediaElementSource {
+                tap: Some(tap),
+                live: true,
+                ..
+            } => tap.playing(),
             // Their other ends are gone with the page's node.
             Kind::ScriptProcessor { .. } | Kind::MediaElementSource { .. } => false,
             kind => match kind.schedule() {
@@ -1552,7 +1572,12 @@ impl Node {
         // Nodes with one input and one output start from these.
         let (blocks, channels) = input.map_or((&[][..], 1), |b| (b.blocks(), b.channels()));
         match kind {
-            Kind::Destination | Kind::Listener | Kind::MediaStreamDestination => {}
+            Kind::Destination | Kind::Listener | Kind::MediaStreamDestination(None) => {}
+            Kind::MediaStreamDestination(Some(out)) => {
+                if let Some(input) = input {
+                    out.push_bus(input, rate);
+                }
+            }
             Kind::Gain => {
                 let out = &mut outputs[0];
                 out.set_channels(channels);
@@ -1814,7 +1839,7 @@ impl Node {
                     *position = 0;
                 }
             }
-            Kind::MediaElementSource { tap, position } => {
+            Kind::MediaElementSource { tap, position, .. } => {
                 let out = &mut outputs[0];
                 if let Some(tap) = tap {
                     out.set_channels(tap.channels().min(MAX_CHANNELS));
@@ -1824,7 +1849,6 @@ impl Node {
                 }
                 out.clear();
             }
-            Kind::MediaStreamSource => outputs[0].clear(),
             Kind::Worklet(bridge) => {
                 let Some(bridge) = bridge.as_ref() else {
                     return;

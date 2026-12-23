@@ -29,9 +29,9 @@ use lumen_common::script::{
 };
 use lumen_common::security::Sandbox;
 use lumen_common::style::{
-    Color, ComputedStyle, ContainerSize, Display, FontFace, FontStyle, FontWeight, MediaContext,
-    Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage, StyleInput,
-    StyleMap, Stylesheet,
+    Color, ComputedStyle, ContainerSize, Display, FontFace, FontSource, FontStyle, FontWeight,
+    MediaContext, Overflow, Position, PseudoElement, ScopedSheets, StyleChange, StyleDamage,
+    StyleInput, StyleMap, Stylesheet,
 };
 use lumen_common::text::FontScope;
 use lumen_common::{EngineServices, Url};
@@ -348,6 +348,12 @@ pub(crate) struct DocState {
     pub selection_drag: Option<crate::selection::SelectionDrag>,
     /// Files dragged from the OS over this document.
     pub file_drag: Option<crate::dnd::FileDrag>,
+    /// What script said during `dragstart`: what the drag carries, and its
+    /// picture with the pointer's place in it.
+    pub drag_data: Option<Arc<lumen_common::msg::DragData>>,
+    pub drag_image: Option<(NodeId, Point)>,
+    /// The answer of the last `dragover`.
+    pub drag_operation: lumen_common::script::DragOperation,
     /// Find in page: query, matches and the active one (`None`: bar closed).
     pub find: Option<crate::find::FindState>,
     /// The IME composition in progress (`ime.rs`).
@@ -438,10 +444,12 @@ impl DocState {
                 .map(|f| f.content_box());
         let mut out: Vec<Rect> = own.into_iter().filter(|r| r.width > 0.0).collect();
         for b in blocks {
-            for r in self
-                .layout
-                .document_rects_in(b, self.viewport.scroll, &self.geometry)
-            {
+            for r in self.layout.document_rects_in(
+                b,
+                self.styles.get(b),
+                self.viewport.scroll,
+                &self.geometry,
+            ) {
                 out.push(match container {
                     Some(c) => Rect::new(c.x, r.y, c.width, r.height),
                     None => r,
@@ -570,6 +578,9 @@ impl DocState {
             selection: None,
             selection_drag: None,
             file_drag: None,
+            drag_data: None,
+            drag_image: None,
+            drag_operation: Default::default(),
             find: None,
             ime: None,
             ime_text: None,
@@ -752,8 +763,9 @@ impl DocState {
         }
         self.motion_plan.stale |= !nodes.is_empty();
         // Running CSS animations and transitions advance once per frame; the
-        // ones nobody sees when script asks for a value (at most as often: a
-        // read/write loop must not re-cascade each time).
+        // ones nobody sees when script asks for a value (once per task, as
+        // Chrome's timeline stands still inside one: a read/write loop must
+        // not re-cascade each time).
         if !frame && self.motion_plan.behind(now, self.viewport.visible) {
             // What shows keeps the values of the last frame.
             nodes.extend(self.motion_plan.hidden());
@@ -876,7 +888,10 @@ impl DocState {
             // Visibility and opacity decide whether an animation shows.
             self.motion_plan.stale |= match (old, new) {
                 (Some(o), Some(n)) => {
-                    o.visibility != n.visibility || (o.opacity <= 0.0) != (n.opacity <= 0.0)
+                    o.visibility != n.visibility
+                        || (o.opacity <= 0.0) != (n.opacity <= 0.0)
+                        // May have canceled one that was running.
+                        || o.transitions != n.transitions
                 }
                 _ => true,
             };
@@ -1330,6 +1345,10 @@ impl DocState {
                             && forms::is_text_control(&self.doc, *element))
                     {
                         self.invalidate_control(*element);
+                    }
+                    // (Also when only the order in the top layer changed.)
+                    if changed.intersects(ElementState::MODAL | ElementState::POPOVER_OPEN) {
+                        self.invalidate_layout();
                     }
                 }
                 DomChange::Recycled { node } => self.purge(*node),
@@ -2342,9 +2361,29 @@ impl DocState {
             .collect();
         for (key, face) in jobs {
             self.fonts_requested.insert(key);
-            let url = face.sources[0].url.clone();
-            self.loader
-                .push(Target::Font { face, source: 0 }, Work::Font(url));
+            self.load_font(face, 0);
+        }
+    }
+
+    /// Load `face` from its first source from `source` on that may work:
+    /// installed fonts (`local()`) at once, others from the network.
+    fn load_font(&mut self, face: FontFace, mut source: usize) {
+        while let Some(from) = face.sources.get(source) {
+            match from {
+                FontSource::Local(name) => {
+                    let text = &self.services.text;
+                    if text.register_local_font(self.doc.font_scope, &face, name) {
+                        self.font_registered(face);
+                        return;
+                    }
+                }
+                FontSource::Url { url, .. } => {
+                    let work = Work::Font(url.clone());
+                    self.loader.push(Target::Font { face, source }, work);
+                    return;
+                }
+            }
+            source += 1;
         }
     }
 
@@ -2359,24 +2398,19 @@ impl DocState {
                 .is_ok()
         });
         if registered {
-            // Text changes only where the new face is the best match.
-            let loaded: Vec<&FontFace> = self.fonts_loaded.iter().collect();
-            if font_matters(&face, &loaded, &self.styles.used_fonts()) {
-                self.web_font_registered();
-            }
-            self.fonts_loaded.push(face);
-            return;
+            self.font_registered(face);
+        } else {
+            self.load_font(face, source + 1);
         }
-        if let Some(next) = face.sources.get(source + 1) {
-            let url = next.url.clone();
-            self.loader.push(
-                Target::Font {
-                    face,
-                    source: source + 1,
-                },
-                Work::Font(url),
-            );
+    }
+
+    /// `face` can draw text now, which changes where it is the best match.
+    fn font_registered(&mut self, face: FontFace) {
+        let loaded: Vec<&FontFace> = self.fonts_loaded.iter().collect();
+        if font_matters(&face, &loaded, &self.styles.used_fonts()) {
+            self.web_font_registered();
         }
+        self.fonts_loaded.push(face);
     }
 
     /// A web font was registered: text using it relays out.
@@ -2585,12 +2619,9 @@ impl DocState {
         let target = crate::svg::hit_target(&self.doc, hit.node, &chain)?;
         // `pointer-events: none` on the shape (e.g. `svg * { … }`) leaves
         // the hit on the `<svg>`.
-        let ignored = self
-            .styles
-            .get(target)
-            .is_some_and(|s| {
-                s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
-            });
+        let ignored = self.styles.get(target).is_some_and(|s| {
+            s.pointer_events != lumen_common::style::PointerEvents::Auto || s.inert
+        });
         (!ignored).then_some(target)
     }
 
@@ -2650,6 +2681,14 @@ impl DocState {
             self.scroll_events.push(element);
         }
         Some(to)
+    }
+
+    /// The first box of `element` itself, not of its pseudo-elements.
+    fn own_fragment(&self, element: NodeId) -> Option<&lumen_common::layout::Fragment> {
+        let i = self
+            .layout
+            .own_fragment(element, self.styles.get(element))?;
+        self.layout.fragments.get(i)
     }
 
     /// The raw (unscrolled, untransformed) border box of `element`'s
@@ -2771,7 +2810,7 @@ impl DocState {
         loop {
             let f = &fragments[i];
             let is_box = !matches!(f.kind, FragmentKind::Text(_));
-            let transformed = is_box && f.style.transform.is_some();
+            let transformed = is_box && f.style.contains_out_of_flow();
             let contains = i != own
                 && match position {
                     Position::Fixed => transformed,
@@ -3063,9 +3102,12 @@ impl ScriptHost for DocState {
     fn layout_rects(&mut self, node: NodeId) -> Vec<Rect> {
         self.update_style_query();
         self.flush_layout();
-        let rects = self
-            .layout
-            .document_rects_in(node, self.viewport.scroll, &self.geometry);
+        let rects = self.layout.document_rects_in(
+            node,
+            self.styles.get(node),
+            self.viewport.scroll,
+            &self.geometry,
+        );
         self.with_block_in_inline_boxes(node, rects)
     }
 
@@ -3075,25 +3117,20 @@ impl ScriptHost for DocState {
     ) -> Option<(lumen_common::geom::EdgeSizes, lumen_common::geom::EdgeSizes)> {
         self.update_style_query();
         self.flush_layout();
-        self.layout
-            .first_fragment_for(node)
-            .map(|f| (f.margin, f.padding))
+        self.own_fragment(node).map(|f| (f.margin, f.padding))
     }
 
     fn layout_box(&mut self, node: NodeId) -> Option<Rect> {
         self.update_style_query();
         self.flush_layout();
-        self.layout.first_fragment_for(node).map(|f| f.rect)
+        let i = self.layout.own_fragment(node, self.styles.get(node))?;
+        Some(self.layout.element_rect(i))
     }
 
     fn offset_box(&mut self, node: NodeId) -> Option<(Rect, Rect)> {
         self.update_style_query();
         self.flush_layout();
-        let found = self
-            .layout
-            .fragments
-            .iter()
-            .position(|f| f.node == Some(node));
+        let found = self.layout.own_fragment(node, self.styles.get(node));
         let is_inline = found.is_none_or(|i| {
             let f = &self.layout.fragments[i];
             f.style.display == Display::Inline && matches!(f.kind, FragmentKind::Box)
@@ -3111,11 +3148,12 @@ impl ScriptHost for DocState {
             return Some((rect, rect));
         };
         let f = &self.layout.fragments[first];
-        let mut rect = f.rect;
+        let mut rect = self.layout.element_rect(first);
+        let mut padding = rect.deflate(&f.border);
         if let Some(all) = all {
             (rect.width, rect.height) = (all.width, all.height);
         }
-        let mut padding = f.padding_box();
+
         if self.layout.has_sticky()
             && let Some(shifts) = self.layout.sticky_shifts()
         {
@@ -3147,6 +3185,18 @@ impl ScriptHost for DocState {
 
     fn focus_target(&mut self, node: NodeId, kind: bool) -> Option<NodeId> {
         self.update_style_query();
+        // Whatever the user can scroll takes focus (Chrome).
+        let kind = kind || {
+            let user = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+            let may = self
+                .styles
+                .get(node)
+                .is_some_and(|s| user(s.overflow_x) || user(s.overflow_y));
+            if may {
+                self.flush_layout();
+            }
+            may && self.is_scroller(node)
+        };
         crate::input::focus_target(&self.doc, &self.styles, node, kind)
     }
 
@@ -3257,7 +3307,10 @@ impl ScriptHost for DocState {
         self.update_style_query();
         self.flush_layout();
         let at = DocState::caret_at(self, point, self.viewport.scroll)?;
-        self.doc.text(at.node).is_some().then_some((at.node, at.offset))
+        self.doc
+            .text(at.node)
+            .is_some()
+            .then_some((at.node, at.offset))
     }
 
     fn element_scroll(&mut self, element: NodeId) -> Option<ElementScroll> {
@@ -3491,6 +3544,26 @@ impl ScriptHost for DocState {
         self.file_drag
             .as_ref()
             .map_or_else(Vec::new, |d| d.files.clone())
+    }
+
+    fn drag_data(&self) -> Option<Arc<lumen_common::msg::DragData>> {
+        self.file_drag.as_ref()?.data.clone()
+    }
+
+    fn set_drag_data(&mut self, data: lumen_common::msg::DragData) {
+        self.drag_data = Some(Arc::new(data));
+    }
+
+    fn set_drag_image(&mut self, element: NodeId, hotspot: Point) {
+        self.drag_image = Some((element, hotspot));
+    }
+
+    fn set_drag_operation(&mut self, operation: lumen_common::script::DragOperation) {
+        self.drag_operation = operation;
+    }
+
+    fn takes_dropped_text(&mut self, element: NodeId) -> bool {
+        self.text_drop_target(element).is_some()
     }
 
     fn submit_form(&mut self, form: NodeId, submitter: Option<NodeId>) {
@@ -3756,10 +3829,13 @@ fn face_key(face: &FontFace) -> u64 {
     let mut hasher = DefaultHasher::new();
     face.family.hash(&mut hasher);
     for source in face.sources.iter() {
-        source.url.as_str().hash(&mut hasher);
+        match source {
+            FontSource::Local(name) => name.hash(&mut hasher),
+            FontSource::Url { url, .. } => url.as_str().hash(&mut hasher),
+        }
     }
     face.unicode_range.hash(&mut hasher);
-    format!("{:?}{:?}", face.weight, face.style).hash(&mut hasher);
+    format!("{:?}{:?}{:?}", face.weight, face.style, face.overrides).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -4068,6 +4144,7 @@ mod tests {
             style,
             unicode_range: Vec::new().into(),
             display: Default::default(),
+            overrides: Default::default(),
         };
         let (normal, italic) = (FontStyle::Normal, FontStyle::Italic);
         let faces: Vec<FontFace> = [300, 400, 700, 800]

@@ -114,6 +114,13 @@ impl SegmentParser {
         self.next_dts.clear();
     }
 
+    /// Continue at another place of a file, whose bytes from `position` on
+    /// come next.
+    pub fn jump(&mut self, position: u64) {
+        self.reset();
+        self.stream_pos = position;
+    }
+
     /// Drop the initialization segment (`SourceBuffer.changeType`).
     pub fn clear_init(&mut self) {
         self.init = None;
@@ -211,6 +218,20 @@ impl SegmentParser {
         }
         Ok(())
     }
+}
+
+/// When the samples of a `moof` box begin (seconds): the video's, if it has
+/// any.
+pub fn start_time(moof: &[u8], init: &Init) -> Option<f64> {
+    let mut samples = Vec::new();
+    parse_moof(moof, init, &mut HashMap::new(), MAX_SAMPLES, &mut samples).ok()?;
+    let first = |kind: Kind| {
+        let track = init.tracks.iter().find(|t| t.kind == kind)?;
+        let sample = samples.iter().find(|s| s.track_id == track.id)?;
+        let ticks = sample.dts as i64 + sample.cts - track.edit_start;
+        Some(ticks as f64 / f64::from(track.timescale))
+    };
+    first(Kind::Video).or_else(|| first(Kind::Audio))
 }
 
 fn parse_moof(

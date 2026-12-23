@@ -1,0 +1,18 @@
+<!doctype html><html><head><meta charset="utf-8"><script src="log.js"></script><style>body{font:16px sans-serif;margin:20px} button{font:inherit;padding:8px 14px}</style></head><body>
+<style>#wrap{position:relative;margin:50px;width:300px;height:100px;transform:translate(10px,5px);overflow:hidden;background:#eee} .b{width:80px;height:30px;padding:0;border:0;margin:0}</style>
+<div id="wrap"><div id="p1" class="b" popover="manual" style="position:absolute;inset:auto;left:20px;top:30px">1</div>
+<div id="p2" class="b" popover="manual" style="position:absolute;inset:auto">2</div>
+<div id="p3" class="b" popover="manual" style="inset:auto;right:0;bottom:0">3</div>
+<div id="p4" popover="manual">centered</div>
+<dialog id="late"><button id="x">late</button></dialog></div>
+<dialog id="early" style="width:500px;height:300px"><button id="y">early</button></dialog>
+<div id="p5" class="b" popover="manual" style="position:absolute;inset:0;width:50%;height:25%">5</div>
+<div style="height:2000px"></div>
+<script>
+const box=id=>({eval:"(()=>{const r=document.getElementById('"+id+"').getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(Math.round).join()})()"});
+const hit={eval:"__desc(document.elementFromPoint(innerWidth/2,innerHeight/2))"};
+window.__steps=[{eval:"for(const p of [p1,p2,p3,p4,p5])p.showPopover();0"},...['p1','p2','p3','p4','p5'].map(box),{wheel:['#p4',200]},{wait:400},...['p1','p2','p3','p5'].map(box),
+ {eval:"for(const p of [p1,p2,p3,p4,p5])p.hidePopover();0"},{eval:"early.showModal();late.showModal();0"},hit,box('late'),{eval:"late.close();early.close();late.showModal();early.showModal();0"},hit,box('early'),
+ {eval:"btn=document.createElement('button');btn.id='outside';document.body.append(btn);btn.focus();document.activeElement.id"},{eval:"x.focus();document.activeElement.id"},{eval:"early.close();document.activeElement.id"},{eval:"late.close();0"},
+ {eval:"p4.showPopover();p1.showPopover();late.show();getComputedStyle(late).position+getComputedStyle(p1).position"}];
+</script></body></html>
